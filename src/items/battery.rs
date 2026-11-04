@@ -3,7 +3,7 @@
 //! choice of `desktop/bin/panel-battery` (D2-013..D2-016) and of the plasmoid's bolt clock (IND:127-133, 281-284).
 //!
 //! * [`render`] makes the original's SVG texts byte for byte (the 0.7 fixture `battery.json` is the oracle: every case's files
-//!   are compared as strings). They are rasterised by resvg at the sourceSize the layout gives (`round(logical * dpr)`, the
+//!   are compared as strings). They are rasterised by `render::vector` through the Qt Quick `Image` path (`sourceSize` = `round(logical * dpr)`, the
 //!   rule of `oracle/pictures`), once per reading, not per tick.
 //! * Time: the wrapper picked the frame from the wall clock at every genmon run, the plasmoid by its animation clock. Here the
 //!   item is told the wall clock by [`BatteryItem::tick`] and shows `(now_ms / 500) % 5` while filling (five frames x 500 ms, the
@@ -14,12 +14,12 @@
 
 use tiny_skia::Pixmap;
 
-use super::Item;
+use super::{Feed, Item};
 use crate::data::sysfs::{NoBattery, Reading};
 use crate::layout::Rect as LRect;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
-use crate::render::icons::rasterize_svg;
+use super::clock::Raster;
 
 /// Case, segments and bolt are drawn on this 44 px canvas (`HEIGHT`); `UNIT` scales the font-sized 30-unit case onto it.
 const HEIGHT: f64 = 44.0;
@@ -319,7 +319,7 @@ struct Pictures {
 
 pub struct BatteryItem {
     bounds: IRect,
-    size: (u32, u32),
+    raster_of: Raster,
     theme: BatteryTheme,
     glyphs: Glyphs,
     dpi: f64,
@@ -337,7 +337,7 @@ impl BatteryItem {
         let size = ((picture.w * dpr).round().max(1.0) as u32, (picture.h * dpr).round().max(1.0) as u32);
         let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
         let bounds = IRect::new(x, y, x + size.0 as i32, y + size.1 as i32);
-        BatteryItem { bounds, size, theme, glyphs, dpi, rendered: None, pictures: None, pick: Pick::Steady, shown: None, lit: false }
+        BatteryItem { bounds, raster_of: Raster::new(&picture, dpr), theme, glyphs, dpi, rendered: None, pictures: None, pick: Pick::Steady, shown: None, lit: false }
     }
 
     /// A new look at the power supplies (an event of `data::upower`, or the start). `now_ms` is the displayed wall clock. Answers with
@@ -364,8 +364,7 @@ impl BatteryItem {
     }
 
     fn rasterise(&self, r: &Rendered) -> Option<Pictures> {
-        let (w, h) = self.size;
-        let one = |svg: &str| rasterize_svg(svg.as_bytes(), w, h);
+        let one = |svg: &str| self.raster_of.svg(svg);
         Some(Pictures {
             steady: one(&r.steady)?,
             off: r.off.as_deref().and_then(one),
@@ -381,7 +380,7 @@ impl BatteryItem {
                 Pick::Steady => None,
             }
             .unwrap_or(&p.steady);
-            fade(base, crate::wayland::input::opacity(self.lit))
+            crate::render::vector::fade(base, crate::wayland::input::opacity(self.lit))
         });
     }
 
@@ -429,20 +428,22 @@ impl BatteryItem {
     }
 }
 
-/// `pixmap` at opacity `o` (premultiplied: every channel scales).
-fn fade(pixmap: &Pixmap, o: f64) -> Pixmap {
-    let mut out = pixmap.clone();
-    let k = (o * 255.0).round() as u32;
-    if k >= 255 {
-        return out;
-    }
-    for b in out.data_mut() {
-        *b = ((u32::from(*b) * k + 127) / 255) as u8;
-    }
-    out
-}
-
 impl Item for BatteryItem {
+    fn feed(&mut self, feed: &Feed, now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Battery(reading) => self.set_reading(reading.clone(), now_ms),
+            _ => None,
+        }
+    }
+
+    fn tick_period_ms(&self) -> Option<u32> {
+        BatteryItem::tick_period_ms(self)
+    }
+
+    fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        self.tick(now_ms)
+    }
+
     fn kind(&self) -> &str {
         "battery"
     }

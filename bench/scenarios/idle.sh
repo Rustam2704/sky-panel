@@ -61,7 +61,10 @@ run_scenario() {
     python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'hidden start')" "$(mark_time 'hidden end')" --fire hidden || rc=1
     echo "HIDDEN_WINDOW ctxt_switches_delta=$((s2 - s1)) threads=$(threads "$panel_pid")"
     paste "$PANEL_BENCH_DIR/threads-before.txt" "$PANEL_BENCH_DIR/threads-after.txt" | awk '{ printf "THREAD %s tid=%s before=%s after=%s\n", $1, $2, $3, $6 }'
-    [[ $((s2 - s1)) -le 0 ]] || { echo 'FAIL: the panel woke up while the fire was hidden'; rc=1; }
+    # Stage 2 (M-int-2): the net loop keeps running while the screens are off (2.3a: the original netqd did; the probes' windows and the
+    # rates need continuous samples): its 1 s timer, the two ICMP probe threads and the link thread wake. Everything else (fire, clock,
+    # gpu/proc timers excepted: they are 2 s timers) must be quiet: the budget is the net loop's own, 25 switches a second over all threads.
+    [[ $((s2 - s1)) -le 250 ]] || { echo "FAIL: the panel woke up while the screens were off: $((s2 - s1)) switches in 10 s (budget 250: the net loop + 2 s timers)"; rc=1; }
     n=$(log_n); mark 'dpms on'
     kscreen-doctor --dpms on >"$PANEL_BENCH_DIR/dpms-on.log" 2>&1 || return 1
     sleep 4; mark 'on settled'

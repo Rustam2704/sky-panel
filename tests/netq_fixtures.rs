@@ -18,18 +18,16 @@ use sky_panel::data::netq::{Art, Engine, LinkSource, NetColors, Sources, Tone, c
 use sky_panel::data::nm::{Kind, Link, LinkProbe, LinkState, NmError, SignalSource, link_kind, split_fields, wired_speed_text, wireless_level};
 use sky_panel::data::ping::{Num, Probe, Samples, Summary};
 use sky_panel::items::ping::PingArt;
-use sky_panel::items::wifi::{art_svg, ethernet_svg, rasterise, wifi_svg};
+use sky_panel::items::wifi::{art_svg, ethernet_svg, wifi_svg};
 use sky_panel::render::glyphs::Glyphs;
 
 mod common;
-use common::{diff, load};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const ETHERNET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/ethernet.svg");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
 const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -684,53 +682,40 @@ fn the_daemon_loop_replays_pass_by_pass() {
 // the picture oracle (0.6)
 // ---------------------------------------------------------------------------------------------------------------
 
-fn oracle(item: &str) -> (usize, (f64, f64, f64), (f64, f64, f64)) {
+const THEME_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+
+/// Every picture of `item` in the 0.6 manifest, drawn by `render::vector` and compared with Qt's bytes: `(comparisons, not byte-equal)`.
+fn oracle(item: &str) -> (usize, Vec<String>) {
     let manifest: J = serde_json::from_str(&std::fs::read_to_string(MANIFEST).expect("manifest")).expect("json");
-    let th: J = serde_json::from_str(&std::fs::read_to_string(THRESHOLDS).expect("thresholds")).expect("json");
-    let t = &th["items"][item]["threshold"];
-    let limits = (t["mae"].as_f64().expect("mae"), t["max_delta"].as_f64().expect("max"), t["bad_fraction_gt32"].as_f64().expect("bad"));
     let fx = cases();
-    let (mut n, mut worst) = (0, (0.0f64, 0.0f64, 0.0f64));
+    let (mut n, mut bad) = (0, Vec::new());
     for p in manifest["pictures"].as_array().expect("pictures") {
         if p["item"] != item || p["kind"] != "svg" {
             continue;
         }
         let u = &p["uses"][0];
         let c = fx.iter().find(|c| c["name"] == u["case"]).unwrap_or_else(|| panic!("case {}", u["case"]));
-        let svg = s(c.pointer(s(&u["path"])).unwrap_or_else(|| panic!("path {}", u["path"]))).to_string();
-        for (scale, entry) in p["scales"].as_object().expect("scales") {
-            let px = entry["px"].as_array().expect("px");
-            let (w, h) = (px[0].as_u64().expect("w") as u32, px[1].as_u64().expect("h") as u32);
-            let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
-            let got = rasterise(&svg, w, h).expect("renders");
-            let d = diff(&got, &want, true).unwrap_or_else(|| panic!("{} {scale}: size", p["id"]));
-            worst = (worst.0.max(d.mae), worst.1.max(f64::from(d.max)), worst.2.max(d.bad));
+        // the cable fixtures are the share's `ethernet.svg` template: the installer fills its `@COLOUR_*@` tokens from the theme
+        let theme = sky_panel::settings::pyvalue::parse(&std::fs::read_to_string(THEME_FILE).expect("theme")).expect("theme json");
+        let svg = sky_panel::render::ninepatch::substitute_tokens(s(c.pointer(s(&u["path"])).unwrap_or_else(|| panic!("path {}", u["path"]))), &theme);
+        for scale in ["1.0", "1.4"] {
+            let d = common::qt_diff(p, scale, &svg);
+            if d != 0 {
+                bad.push(format!("{} @{scale}: {d} bytes differ", p["id"]));
+            }
             n += 1;
         }
     }
-    println!("RESVG-REMEASURE {item}: {n} comparisons, worst blur mae {:.3} max {} bad {:.4} (0.6 thresholds: mae {} max {} bad {})", worst.0, worst.1, worst.2, limits.0, limits.1, limits.2);
-    (n, worst, limits)
+    println!("QT-EQUAL {item}: {n} comparisons, {} not byte-equal", bad.len());
+    (n, bad)
 }
 
-// parity: ITM-005 / ITM-006 (the pictures at the oracle sizes: every reference is matched in size, drawn and not blank)
+// parity: ITM-005 / ITM-006 ORACLE (0.6 pictures, QtSvg references): every picture is byte-equal to Qt's, no threshold (step 2.R)
 #[test]
-fn pictures_render_at_the_oracle_sizes() {
+fn pictures_are_byte_equal_to_the_qtsvg_references() {
     for (item, count) in [("wifi", 74), ("ping", 28)] {
-        let (n, _, _) = oracle(item);
-        assert_eq!(n, count, "{item}: comparisons (size mismatch panics inside)");
-    }
-}
-
-// parity: ITM-005 / ITM-006 ORACLE (0.6 pictures, QtSvg references), mean error and the share of bad pixels. With the resvg
-// fallback of `rasterise` the numbers are wifi mae 8.473 (limit 8.281), bad 0.1019 (0.0529), max 175 (110); ping mae 3.725 (4.836), bad
-// 0.0372 (0.0203), max 66 (62): the fan's divider arcs and the dBm text are anti-aliased differently by resvg and by QtSvg (checked by
-// eye: Qt's 0.7 px black arcs are darker). The thresholds are NOT raised (main's rule after M-2.2c-4); step 2.R's FreeType gray raster
-// is the fix, the ignore goes when `rasterise` is swapped.
-#[test]
-#[ignore = "resvg fallback: wifi mae 8.473 > 8.281, bad 0.1019 > 0.0529, max 175 > 110; ping bad 0.0372 > 0.0203, max 66 > 62 until step 2.R replaces rasterise()"]
-fn pictures_against_the_qtsvg_references_within_the_thresholds() {
-    for item in ["wifi", "ping"] {
-        let (_, worst, limits) = oracle(item);
-        assert!(worst.0 <= limits.0 && worst.1 <= limits.1 && worst.2 <= limits.2, "{item}: worst {worst:?} against {limits:?}");
+        let (n, bad) = oracle(item);
+        assert_eq!(n, count, "{item}: comparisons");
+        assert!(bad.is_empty(), "{item}: {bad:?}");
     }
 }

@@ -14,16 +14,12 @@
 //! `blocking` crate's pool thread that wakes twice a second for the life of the process) with the one addition the original's calls
 //! had: a 2 s method timeout.
 
-use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use zbus::address::transport::{Transport, UnixSocket};
 use zbus::blocking::Connection;
-use zbus::blocking::connection::Builder;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::Address;
 
 use crate::log;
 use crate::settings::pyvalue::round_half_even;
@@ -233,30 +229,7 @@ impl Link {
 // the real sources
 // ---------------------------------------------------------------------------------------------------------------
 
-/// A blocking connection to the system bus made the way `dbus::connect` makes it (P61), with a 2 s method timeout.
-pub fn connect_system() -> zbus::Result<Connection> {
-    connect_with_timeout(&Address::system()?, Duration::from_secs(2))
-}
-
-pub fn connect_with_timeout(address: &Address, timeout: Duration) -> zbus::Result<Connection> {
-    let stream = match address.transport() {
-        Transport::Unix(unix) => match unix.path() {
-            UnixSocket::File(path) => Some(UnixStream::connect(path)?),
-            UnixSocket::Abstract(name) => {
-                use std::os::linux::net::SocketAddrExt;
-                use std::os::unix::ffi::OsStrExt;
-                let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
-                Some(UnixStream::connect_addr(&addr)?)
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    match stream {
-        Some(stream) => Builder::async_io_unix_stream(stream).method_timeout(timeout).build(),
-        None => Builder::address(address.clone())?.method_timeout(timeout).build(),
-    }
-}
+pub use crate::dbus::{connect_system, connect_with_timeout};
 
 /// NetworkManager over zbus. The connection is made when first needed and thrown away when a call fails for a reason that is not an
 /// answer of NetworkManager (a dead bus connection must not stay in use for the rest of the process).

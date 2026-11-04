@@ -2,26 +2,22 @@
 //! cable, the dark "off" fan, and the phone glyph.
 //!
 //! Translation of `write_wifi_icon`, `ethernet_svg` and the picture half of `Link.markup` of `desktop/bin/netqd`. The SVG TEXT is
-//! made here ([`wifi_svg`], [`ethernet_svg`]: equal to the originals' for every fixture case), rasterised by [`rasterise`] at the
-//! device size of the plasmoid's `Image { sourceSize }` and painted over the static layer at the item's opacity (0.62, lit 1.0).
+//! made here ([`wifi_svg`], [`ethernet_svg`]: equal to the originals' for every fixture case), rasterised through the Qt Quick `Image` path of `render::vector` ([`Raster`], `sourceSize` =
+//! `round(logical * dpr)`) and painted over the static layer at the item's opacity (0.62, lit 1.0).
 //!
-//! * The fan carries a `<text>` (the dBm number, `font-family="Consolas"`, bold): usvg draws text only from a font database, so
-//!   [`rasterise`] gives resvg one that holds the face fontconfig names for the family. Step 2.R swaps the body of that ONE function.
+//! * The fan carries a `<text>` (the dBm number, `font-family="Consolas"`, bold): `render::vector::svgtext` draws it as QtSvg does
+//!   (the face fontconfig names for the family).
 //! * The phone state (`kind` other than wired / Wi-Fi) is not a picture: the original's genmon printed `<txt>` markup and the
 //!   indicator drew it as its fallback `Text` (LAY-009). [`WifiItem::fallback`] says what that text is; the layout / scene own its
 //!   drawing and width, and [`WifiItem::picture`] is `None` then, so the layout reserves the text's width instead of 52 x 30.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-
 use tiny_skia::Pixmap;
 
-use super::Item;
-use super::clock::{faded, picture_box};
+use super::{Feed, Item, StaticCx};
+use super::clock::{faded, picture_box, Raster};
 use crate::data::netq::{Art, Frame, NetColors, TETHER, TETHER_FAMILY, TETHER_SIZE, Tone};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
-use crate::settings::{FcMatch, SystemFcMatch};
 
 /// `ETHERNET_SOURCE` below the sky-desktop share.
 pub const ETHERNET_FILE: &str = "ethernet.svg";
@@ -135,50 +131,11 @@ pub fn art_svg(colors: &NetColors, art: &Art, tone: Tone, ethernet_source: Optio
 // rasterising
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Font databases per family (fontconfig is asked once per family: `fc-match` for the regular and the bold face).
-fn font_db(family: &str) -> Arc<resvg::usvg::fontdb::Database> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<resvg::usvg::fontdb::Database>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut map) = cache.lock() else { return Arc::new(resvg::usvg::fontdb::Database::new()) };
-    map.entry(family.to_string())
-        .or_insert_with(|| {
-            let mut db = resvg::usvg::fontdb::Database::new();
-            for pattern in [family.to_string(), format!("{family}:bold")] {
-                match SystemFcMatch.file_of(&pattern) {
-                    Ok(file) if !file.is_empty() => {
-                        if let Err(e) = db.load_font_file(&file) {
-                            crate::log::error("net-font", &[("file", &file), ("error", &e.to_string())]);
-                        }
-                    }
-                    other => crate::log::error("net-font", &[("pattern", &pattern), ("error", &format!("{other:?}"))]),
-                }
-            }
-            Arc::new(db)
-        })
-        .clone()
-}
-
-/// The `font-family="..."` of the first `<text>` of an SVG text.
-fn text_family(svg: &str) -> Option<&str> {
-    let at = svg.find("<text")?;
-    let rest = &svg[at..];
-    let from = rest.find("font-family=\"")? + "font-family=\"".len();
-    rest[from..].split('"').next()
-}
-
-/// SVG text to premultiplied pixels of exactly `w` x `h` device px. The ONE place the rasteriser is named for the net block: step 2.R's
-/// shared vector module replaces the body (`items::ping` calls this too).
+/// SVG text to premultiplied pixels of exactly `w` x `h` device px (the picture at device pixel ratio 1, `render::vector`: QtSvg
+/// and QPainter's raster engine translated, the dBm number drawn from fontconfig's face for the family like QtSvg does). The panel
+/// itself draws through [`Raster`], the Qt Quick `Image` path; this one is for callers that have only a device size.
 pub fn rasterise(svg: &str, w: u32, h: u32) -> Option<Pixmap> {
-    let mut options = resvg::usvg::Options::default();
-    if let Some(family) = text_family(svg) {
-        options.fontdb = font_db(family);
-    }
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &options).ok()?;
-    let size = tree.size();
-    let mut pm = Pixmap::new(w, h)?;
-    let transform = tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height());
-    resvg::render(&tree, transform, &mut pm.as_mut());
-    Some(pm)
+    crate::render::vector::render_svg(svg.as_bytes(), (w, h)).ok()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -201,7 +158,10 @@ pub struct WifiItem {
     colors: NetColors,
     ethernet: Option<String>,
     bounds: IRect,
-    size: (u32, u32),
+    raster_of: Raster,
+    /// the logical rectangle of the slot (the phone's fallback text is drawn at its left edge)
+    slot: LRect,
+    dpr: f64,
     art: Option<Art>,
     svg: Option<String>,
     raster: Option<Pixmap>,
@@ -219,8 +179,8 @@ impl WifiItem {
     /// `picture`: the logical rectangle of the picture (layout `Slot.picture`; natural size [`natural_picture`] = 52 x 30).
     /// `ethernet_source`: the content of `ethernet.svg` (`None`: the cable is not drawn).
     pub fn new(picture: LRect, dpr: f64, colors: NetColors, ethernet_source: Option<String>) -> WifiItem {
-        let (bounds, size) = picture_box(picture, dpr);
-        WifiItem { colors, ethernet: ethernet_source, bounds, size, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, renders: 0 }
+        let (bounds, _) = picture_box(picture, dpr);
+        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&picture, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, renders: 0 }
     }
 
     /// A new pass of the loop: the device rectangle that looks different now (`None` when the picture is the same: the original
@@ -240,7 +200,7 @@ impl WifiItem {
         if unchanged {
             return None;
         }
-        let raster = svg.as_deref().and_then(|s| rasterise(s, self.size.0, self.size.1));
+        let raster = svg.as_deref().and_then(|s| self.raster_of.svg(s));
         let changed = raster.is_some() || self.raster.is_some();
         self.svg = svg;
         self.raster = raster;
@@ -287,6 +247,27 @@ pub fn natural_picture() -> Picture {
 }
 
 impl Item for WifiItem {
+    /// The phone state has no picture: the indicator's fallback `Text` (U+F011C of the Nerd Font at 140 % of the panel font, accent) is
+    /// drawn into the static layer, vertically centred in the item band. The scene is built again whenever the state changes between
+    /// the fan and the phone, so the static layer is always the right one. (Deviation M-int-3: it keeps its 0.62 opacity under the pointer.)
+    fn paint_static(&mut self, cx: &mut StaticCx<'_>) {
+        let Some(fb) = self.fallback() else { return };
+        let Some(engine) = cx.text.as_deref_mut() else { return };
+        let colour = crate::theme::parse_hex(&fb.colour).map_or([0, 0, 0, 255], |c| [c.0, c.1, c.2, 255]);
+        let style = super::live::Live::fallback_style(self.dpr, colour);
+        let run = engine.shape(&fb.text, &style);
+        let y = crate::layout::SLOT_Y + (crate::layout::SLOT_H - run.height) / 2.0;
+        engine.draw(cx.layer, &run, &style, self.slot.x, y, crate::render::text::Raster::Freetype);
+    }
+
+
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Net(frame) => self.apply(frame),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &str {
         "wifi"
     }

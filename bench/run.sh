@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss idle input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
+SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss scene idle input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
@@ -48,10 +48,18 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     if [[ -x $panel_bin ]]; then cp "$panel_bin" "$run_dir/bin/sky-panel"
     elif [[ ${PANEL_RUST_REQUIRE_BIN:-} == 1 ]]; then echo "panel-rust bench: no built sky-panel at $panel_bin (PANEL_RUST_REQUIRE_BIN=1)" >&2; exit 2
     fi
+    if declare -F scenario_prepare >/dev/null; then scenario_prepare; fi   # a scenario's fakes (env of the panel), made before the bench starts
     if [[ $SCENARIO_ORIGINAL_PANEL == 1 ]]; then source "$here/lib/original.sh"; original_prepare; fi
     "$here/lib/build.sh" "$run_dir/bin" >"$run_dir/build-fake-input.log" 2>&1 || { cat "$run_dir/build-fake-input.log" >&2; exit 2; }
     export PATH="$run_dir/bin:$PATH" PANEL_BENCH_INSIDE=1
     export SKY_THEME=${SKY_THEME:-$repo/desktop/share/sky-desktop/theme.json}   # the private XDG_DATA_HOME has no installed copy
+    # the share the items read (strings, icons, mask, ethernet.svg): what tools/desktop.py installs = desktop/share + the host's, as symlinks
+    if [[ -z ${SKY_DESKTOP_SHARE:-} ]]; then
+        mkdir -p "$run_dir/share"
+        cp -as "$repo/desktop/share/sky-desktop/." "$run_dir/share/" 2>/dev/null || :
+        cp -as "$repo/desktop-hosts/spectre/share/sky-desktop/." "$run_dir/share/" 2>/dev/null || :
+        export SKY_DESKTOP_SHARE=$run_dir/share
+    fi
     export KWIN_WAYLAND_NO_PERMISSION_CHECKS=1   # bench KWin only (inherited through systemd-run --scope); live KWin never sees it
     trap '"$bench" --stop' EXIT
     echo "RUN_DIR=$run_dir"
@@ -128,6 +136,8 @@ if [[ ${PANEL_BENCH_NEEDS_PLASMASHELL:-0} == 1 ]]; then
     evaluate 'panels().forEach(p => p.remove()); print("private stock panels removed")' >/dev/null
 fi
 
+source "$here/scenarios/$scenario.sh"   # defines the scenario's functions early: scenario_pre_panel may need the bus
+if declare -F scenario_pre_panel >/dev/null; then scenario_pre_panel || exit 1; fi
 if [[ ${PANEL_BENCH_ORIGINAL:-0} == 1 ]]; then
     source "$here/lib/original.sh"; original_apply
     echo 'SKY_PANEL=not started: original-panel scenario (plasmashell + Sky plasmoids)'

@@ -1,6 +1,6 @@
 //! The timers of the single calloop loop (step 1.4): the 60 ms fire clock and the wall-second clock.
 //!
-//! Both exist only while something needs them. [`Timers::sync`] is the one place that registers or removes them, it is
+//! Both (and the third, the items' own tick of step 2: the battery's bolt and blink) exist only while something needs them. [`Timers::sync`] is the one place that registers or removes them, it is
 //! idempotent, and the owner calls it after every fact that can change the answer (a panel appears or goes, a fire verdict
 //! changes, the fire index changes). With neither wanted nothing is registered and the loop sleeps in `poll` with no timeout:
 //! zero wake-ups. There is no timer "just in case" and no timer that stops itself (state belongs to the owner, not to the callback).
@@ -111,27 +111,39 @@ fn read_wake(fd: BorrowedFd<'_>) -> Result<WallWake, Errno> {
     classify(rustix::io::read(fd, &mut buf))
 }
 
+/// Delay until the next tick of an item timer with period `period_ms`, for the wall time `since_epoch`: the clock's formula
+/// `period - (now_ms % period) + 8` (GM:273-281).
+pub fn until_next_period(since_epoch: Duration, period_ms: u32) -> Duration {
+    let period = u64::from(period_ms.max(1));
+    let now_ms = since_epoch.as_millis() as u64;
+    Duration::from_millis(period - (now_ms % period) + CLOCK_OFFSET_MS)
+}
+
 /// What the timers call.
 pub trait Ticks {
     /// One 60 ms step of the fire.
     fn fire_tick(&mut self);
     /// A wall second.
     fn clock_tick(&mut self);
+    /// The items' own tick (their smallest period, aligned to the wall clock).
+    fn item_tick(&mut self) {}
 }
 
 pub struct Timers<D: 'static> {
     handle: LoopHandle<'static, D>,
     fire: Option<RegistrationToken>,
     clock: Option<RegistrationToken>,
+    /// the items' timer: (period ms, token)
+    items: Option<(u32, RegistrationToken)>,
 }
 
 impl<D: Ticks + 'static> Timers<D> {
     pub fn new(handle: LoopHandle<'static, D>) -> Timers<D> {
-        Timers { handle, fire: None, clock: None }
+        Timers { handle, fire: None, clock: None, items: None }
     }
 
     /// Make the registered timers equal to what is wanted.
-    pub fn sync(&mut self, want_fire: bool, want_clock: bool) -> Result<(), String> {
+    pub fn sync(&mut self, want_fire: bool, want_clock: bool, item_period: Option<u32>) -> Result<(), String> {
         match (want_fire, self.fire) {
             (true, None) => {
                 let mut next = Instant::now() + FIRE_STEP;
@@ -190,7 +202,34 @@ impl<D: Ticks + 'static> Timers<D> {
             }
             _ => {}
         }
+        match (item_period, self.items) {
+            (Some(p), Some((q, _))) if p == q => {}
+            (Some(p), old) => {
+                if let Some((_, token)) = old {
+                    self.handle.remove(token);
+                    self.items = None;
+                }
+                let token = self
+                    .handle
+                    .insert_source(Timer::from_duration(until_next_period(wall_since_epoch(), p)), move |_, _, data: &mut D| {
+                        data.item_tick();
+                        TimeoutAction::ToDuration(until_next_period(wall_since_epoch(), p))
+                    })
+                    .map_err(|e| format!("item timer: {e}"))?;
+                self.items = Some((p, token));
+            }
+            (None, Some((_, token))) => {
+                self.handle.remove(token);
+                self.items = None;
+            }
+            (None, None) => {}
+        }
         Ok(())
+    }
+
+    /// The period (ms) of the registered item timer.
+    pub fn items_registered(&self) -> Option<u32> {
+        self.items.map(|(p, _)| p)
     }
 
     pub fn fire_registered(&self) -> bool {
@@ -211,8 +250,12 @@ mod tests {
     struct Counter {
         fire: u32,
         clock: u32,
+        items: u32,
     }
     impl Ticks for Counter {
+        fn item_tick(&mut self) {
+            self.items += 1;
+        }
         fn fire_tick(&mut self) {
             self.fire += 1;
         }
@@ -296,17 +339,47 @@ mod tests {
         let mut data = Counter::default();
         run_for(&mut event_loop, &mut data, 150);
         assert_eq!((data.fire, data.clock), (0, 0), "nothing wanted: nothing runs");
-        timers.sync(true, false).expect("sync");
-        timers.sync(true, false).expect("sync twice");
+        timers.sync(true, false, None).expect("sync");
+        timers.sync(true, false, None).expect("sync twice");
         assert!(timers.fire_registered() && !timers.clock_registered());
         run_for(&mut event_loop, &mut data, 500);
         // 60 ms steps: 500 ms holds 8 ticks; allow scheduling slack of one either way
         assert!((7..=9).contains(&data.fire), "fire ticks in 500 ms: {}", data.fire);
-        timers.sync(false, false).expect("sync");
+        timers.sync(false, false, None).expect("sync");
         let stopped_at = data.fire;
         run_for(&mut event_loop, &mut data, 300);
         assert_eq!(data.fire, stopped_at, "removed timer does not fire");
         assert!(!timers.fire_registered());
+    }
+
+    #[test]
+    fn the_item_timer_waits_for_the_next_period_boundary_plus_8_ms() {
+        let at = |s: u64, ms: u64, p: u32| until_next_period(Duration::from_millis(s * 1000 + ms), p);
+        assert_eq!(at(1_700_000_000, 0, 500), Duration::from_millis(508));
+        assert_eq!(at(1_700_000_000, 250, 500), Duration::from_millis(258));
+        assert_eq!(at(1_700_000_000, 700, 1000), Duration::from_millis(308));
+        assert_eq!(at(1_700_000_000, 700, 500), Duration::from_millis(308));
+    }
+
+    #[test]
+    fn the_item_timer_runs_only_for_a_period_and_follows_a_change_of_it() {
+        let mut event_loop: EventLoop<'static, Counter> = EventLoop::try_new().expect("loop");
+        let mut timers = Timers::new(event_loop.handle());
+        let mut data = Counter::default();
+        run_for(&mut event_loop, &mut data, 200);
+        assert_eq!(data.items, 0, "no item wants a tick: nothing runs");
+        timers.sync(false, false, Some(100)).expect("sync");
+        timers.sync(false, false, Some(100)).expect("sync twice");
+        assert_eq!(timers.items_registered(), Some(100));
+        run_for(&mut event_loop, &mut data, 520);
+        assert!((4..=6).contains(&data.items), "ticks in 520 ms at 100 ms: {}", data.items);
+        timers.sync(false, false, Some(1000)).expect("a longer period replaces the timer");
+        assert_eq!(timers.items_registered(), Some(1000));
+        timers.sync(false, false, None).expect("sync");
+        let stopped = data.items;
+        run_for(&mut event_loop, &mut data, 1200);
+        assert_eq!(data.items, stopped);
+        assert_eq!(timers.items_registered(), None);
     }
 
     // parity: G1-058
@@ -315,13 +388,13 @@ mod tests {
         let mut event_loop: EventLoop<'static, Counter> = EventLoop::try_new().expect("loop");
         let mut timers = Timers::new(event_loop.handle());
         let mut data = Counter::default();
-        timers.sync(false, true).expect("sync");
+        timers.sync(false, true, None).expect("sync");
         let started = Instant::now();
         run_for(&mut event_loop, &mut data, 2_300);
         let elapsed = started.elapsed();
         // at least one and at most three boundaries fall into 2.3 s
         assert!((1..=3).contains(&data.clock), "clock ticks in {elapsed:?}: {}", data.clock);
-        timers.sync(false, false).expect("sync");
+        timers.sync(false, false, None).expect("sync");
         let stopped_at = data.clock;
         run_for(&mut event_loop, &mut data, 1_200);
         assert_eq!(data.clock, stopped_at);

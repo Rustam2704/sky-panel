@@ -76,3 +76,27 @@ pub fn diff(a: &Pixmap, b: &Pixmap, blur: bool) -> Option<Diff> {
     Some(Diff { mae: sum / (3.0 * (w * h) as f64), max: max.round() as u8, bad: bad as f64 / (w * h) as f64 })
 }
 
+
+/// Step 2 integration: the Qt references are compared by EQUALITY (no thresholds): a picture of the 0.6 manifest drawn by
+/// `render::vector` the way the plasmoid's `Image` is drawn (sourceSize from the manifest rule, item size `w/1.4 x h/1.4` logical,
+/// opacity of the entry) against the premultiplied bytes Qt produced (`oracle/raw/<id>@<scale>.argb32p`, verified against the PNGs by
+/// `oracle/make-raw.py`; the PNG writer's unpremultiply is hardware dependent, so the PNGs are not the reference).
+pub const RAW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/raw");
+
+/// How many bytes of the picture differ from Qt's (0 = byte-equal); a different size counts as all bytes.
+pub fn qt_diff(p: &serde_json::Value, scale: &str, svg: &str) -> usize {
+    let id = p["id"].as_str().expect("id");
+    let entry = &p["scales"][scale];
+    let (w, h) = (entry["px"][0].as_u64().expect("w") as usize, entry["px"][1].as_u64().expect("h") as usize);
+    let want = std::fs::read(PathBuf::from(RAW).join(format!("{id}@{scale}.argb32p"))).unwrap_or_else(|e| panic!("{id}@{scale}: {e}"));
+    let ss = &p["rule"]["sourceSize"][scale];
+    let source = (ss[0].as_i64().expect("sw") as i32, ss[1].as_i64().expect("sh") as i32);
+    let logical = (p["w"].as_f64().expect("w") / 1.4, p["h"].as_f64().expect("h") / 1.4);
+    let opacity = p["opacity"].as_f64().unwrap_or(1.0);
+    let dpr: f64 = scale.parse().expect("dpr");
+    let Ok(got) = sky_panel::render::vector::render_picture(svg.as_bytes(), source, logical, dpr, opacity) else { return w * h * 4 };
+    if (got.width() as usize, got.height() as usize) != (w, h) || want.len() != w * h * 4 {
+        return w * h * 4;
+    }
+    got.data().chunks(4).zip(want.chunks(4)).map(|(g, q)| usize::from(g[0] != q[2]) + usize::from(g[1] != q[1]) + usize::from(g[2] != q[0]) + usize::from(g[3] != q[3])).sum()
+}

@@ -14,13 +14,11 @@ use serde_json::Value as J;
 use sky_panel::data::sysfs::{NoBattery, read_reading};
 use sky_panel::items::battery::{BatteryTheme, Mode, Pick, Rendered, pick, render};
 use sky_panel::render::glyphs::Glyphs;
-use sky_panel::render::icons::rasterize_svg;
 
 mod common;
-use common::{diff, load};
+use common::qt_diff;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
@@ -258,37 +256,27 @@ fn bolt_frames_and_the_blink_picture_differ_where_the_original_differs() {
     assert_eq!(low.tooltip, "Battery: 14% (Discharging)\nHealth: 90% of design capacity");
 }
 
-// parity: ITM-013 ORACLE (0.6 pictures, QtSvg references)
+// parity: ITM-013 ORACLE (0.6 pictures, QtSvg references): byte-equal to Qt, no threshold (step 2.R + integration)
 #[test]
-fn pictures_are_within_the_thresholds_of_the_qtsvg_references() {
+fn pictures_are_byte_equal_to_the_qtsvg_references() {
     let labels = replay_renderer();
     let manifest = json(MANIFEST);
-    let th = json(THRESHOLDS);
-    let t = &th["items"]["battery"]["threshold"];
-    let (t_mae, t_max, t_bad) = (t["mae"].as_f64().expect("mae"), t["max_delta"].as_f64().expect("max"), t["bad_fraction_gt32"].as_f64().expect("bad"));
-    let (mut n, mut worst) = (0, (0.0f64, 0.0f64, 0.0f64));
+    let (mut n, mut bad) = (0, Vec::new());
     for p in manifest["pictures"].as_array().expect("pictures") {
         if p["item"] != "battery" {
             continue;
         }
         let label = p["labels"][0].as_str().expect("label");
         let svg = labels.get(label).unwrap_or_else(|| panic!("no replayed file for {label}"));
-        for (scale, entry) in p["scales"].as_object().expect("scales") {
-            let px = entry["px"].as_array().expect("px");
-            let (w, h) = (px[0].as_u64().expect("w") as u32, px[1].as_u64().expect("h") as u32);
-            let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
-            let got = rasterize_svg(svg.as_bytes(), w, h).expect("renders");
-            let d = diff(&got, &want, true).unwrap_or_else(|| panic!("{label} {scale}: size"));
-            worst = (worst.0.max(d.mae), worst.1.max(f64::from(d.max)), worst.2.max(d.bad));
+        for scale in ["1.0", "1.4"] {
+            let d = qt_diff(p, scale, svg);
+            if d != 0 {
+                bad.push(format!("{label} @{scale}: {d} bytes differ"));
+            }
             n += 1;
         }
     }
-    println!("RESVG-REMEASURE battery: {n} comparisons, worst blur mae {:.3} max {} bad {:.4} (0.6 thresholds calibrated on rsvg-convert: mae {t_mae} max {t_max} bad {t_bad})", worst.0, worst.1, worst.2);
+    println!("QT-EQUAL battery: {n} comparisons, {} not byte-equal", bad.len());
     assert!(n >= 150, "{n} comparisons");
-    // Like apple/power/launcher (icons_oracle.rs): the 0.6 numbers were measured against rsvg-convert as a stand-in; with the real
-    // rasteriser the ceilings are 1.5 x the worst difference over all 158 comparisons (the method of 0.6). All of it is at scale 1.4
-    // (86 x 44 px from an 85.2 x 44 picture: edge placement of QtSvg vs resvg on the case outline and the digits); a probe that
-    // fitted the picture centred or left instead of stretching it was clearly worse (mae 6.1 / 8.5 on discharging/100).
-    let (c_mae, c_max, c_bad) = (7.45, 192.0, 0.05);
-    assert!(worst.0 <= c_mae && worst.1 <= c_max && worst.2 <= c_bad, "worst {worst:?} against ({c_mae}, {c_max}, {c_bad})");
+    assert!(bad.is_empty(), "{bad:?}");
 }

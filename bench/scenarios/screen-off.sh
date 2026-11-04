@@ -40,7 +40,8 @@ run_scenario() {
     echo "OFF_WINDOW commits=$c1 ctxt_switches_delta=$((s2 - s1)) threads=$(threads "$panel_pid")"
     paste "$PANEL_BENCH_DIR/threads-before.txt" "$PANEL_BENCH_DIR/threads-after.txt" | awk '{ printf "THREAD %s tid=%s before=%s after=%s\n", $1, $2, $3, $6 }'
     [[ $c1 == 0 ]] || { echo 'FAIL: the panel committed while the screens were off'; rc=1; }
-    [[ $((s2 - s1)) -le 0 ]] || { echo 'FAIL: the panel woke up while the screens were off (a poll or timer)'; rc=1; }
+    # Stage 2 (M-int-2): the net loop (1 s timer, ICMP probe threads, link thread) keeps running with the screens off, see idle.sh: 25/s budget
+    [[ $((s2 - s1)) -le 200 ]] || { echo "FAIL: the panel woke up while the screens were off: $((s2 - s1)) switches in 8 s (budget 200: the net loop + 2 s timers)"; rc=1; }
     # (3a) wake by request
     n=$(log_n); mark 'dpms on'
     kscreen-doctor --dpms on >"$PANEL_BENCH_DIR/dpms-on.log" 2>&1 || { echo "DPMS_ON_FAILED: $(cat "$PANEL_BENCH_DIR/dpms-on.log")"; return 1; }

@@ -8,9 +8,8 @@
 
 use tiny_skia::Pixmap;
 
-use super::Item;
-use super::clock::{faded, picture_box};
-use super::wifi::rasterise;
+use super::{Feed, Item};
+use super::clock::{faded, picture_box, Raster};
 use crate::data::netq::{Frame, NetColors, PingView, Tone, colour, fmt};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
@@ -105,7 +104,7 @@ impl PingArt {
 pub struct PingItem {
     art: PingArt,
     bounds: IRect,
-    size: (u32, u32),
+    raster_of: Raster,
     svg: Option<String>,
     raster: Option<Pixmap>,
     ready: Option<(bool, Pixmap)>,
@@ -118,8 +117,8 @@ pub struct PingItem {
 impl PingItem {
     /// `picture`: the logical rectangle of the picture (layout `Slot.picture`; natural size [`PingArt::natural`], 47 x 44 at 144 dpi).
     pub fn new(art: PingArt, picture: LRect, dpr: f64) -> PingItem {
-        let (bounds, size) = picture_box(picture, dpr);
-        PingItem { art, bounds, size, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, renders: 0 }
+        let (bounds, _) = picture_box(picture, dpr);
+        PingItem { art, bounds, raster_of: Raster::new(&picture, dpr), svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, renders: 0 }
     }
 
     /// A new pass of the loop: the device rectangle that looks different now (`None` when the SVG text is the same).
@@ -129,7 +128,7 @@ impl PingItem {
         if self.svg.as_deref() == Some(svg.as_str()) {
             return None;
         }
-        let raster = rasterise(&svg, self.size.0, self.size.1);
+        let raster = self.raster_of.svg(&svg);
         self.svg = Some(svg);
         self.raster = raster;
         self.ready = None;
@@ -152,6 +151,13 @@ impl PingItem {
 }
 
 impl Item for PingItem {
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Net(frame) => self.apply(frame),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &str {
         "ping"
     }

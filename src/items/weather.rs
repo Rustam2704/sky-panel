@@ -25,7 +25,7 @@ use std::rc::Rc;
 
 use tiny_skia::{Color, FillRule, IntRect, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
-use super::Item;
+use super::{Feed, Item};
 use crate::data::date::Strings;
 use crate::data::weather::{Snapshot, icon_file, tooltip};
 use crate::layout::{Picture, Rect as LRect};
@@ -644,6 +644,13 @@ impl WeatherItem {
 }
 
 impl Item for WeatherItem {
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Weather(snapshot) => self.apply(snapshot.clone()),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &str {
         "weather"
     }

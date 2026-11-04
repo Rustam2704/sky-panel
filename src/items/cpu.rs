@@ -5,7 +5,7 @@
 
 use tiny_skia::Pixmap;
 
-use super::Item;
+use super::{Feed, Item};
 use super::sysicons::{BandIcon, Kind, SysColors, SysIcons};
 use crate::layout::Rect as LRect;
 use crate::render::frame::IRect;
@@ -46,6 +46,13 @@ impl CpuItem {
 }
 
 impl Item for CpuItem {
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Proc(sample) => self.apply(sample.cpu),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &str {
         "cpu"
     }

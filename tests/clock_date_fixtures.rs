@@ -13,18 +13,17 @@ use sky_panel::items::clock::{ClockFace, ClockItem, ClockStyle, FONT_FALLBACK};
 use sky_panel::items::date::{DAY_SCALE, DateItem, DateRenderer, DateStyle, render_day};
 use sky_panel::layout::Rect;
 use sky_panel::render::frame::IRect;
-use sky_panel::render::icons::rasterize_svg;
+use sky_panel::render::vector::render_svg;
 use sky_panel::settings::{self, Env, FcMatch, pyvalue};
 use tiny_skia::Pixmap;
 
 mod common;
-use common::{diff, load};
+use common::diff;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const SHARE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
 const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 
 fn fixture(name: &str) -> J {
@@ -62,7 +61,7 @@ fn assert_same_svg(name: &str, got: &str, want: &str) {
     assert_eq!(mask_colon(got), mask_colon(want), "{name}: text");
     if got != want {
         let size = (240, 88);
-        let (a, b) = (rasterize_svg(got.as_bytes(), size.0, size.1).expect("raster"), rasterize_svg(want.as_bytes(), size.0, size.1).expect("raster"));
+        let (a, b) = (render_svg(got.as_bytes(), size).expect("raster"), render_svg(want.as_bytes(), size).expect("raster"));
         let d = diff(&a, &b, false).expect("same size");
         assert!(d.max <= 3 && d.mae < 0.01, "{name}: the colon draws differently: max {} mae {}", d.max, d.mae);
     }
@@ -281,38 +280,30 @@ fn svg_of(entry: &J, fixtures: &mut std::collections::HashMap<String, J>) -> Str
     case.pointer(u["path"].as_str().expect("path")).and_then(J::as_str).expect("svg text").to_string()
 }
 
-/// Rasterised pictures against the Qt references with the thresholds of `thresholds.json` (SVG items: 1.5 x the largest QtSvg vs
-/// rsvg-convert difference). The thresholds were calibrated on rsvg-convert "to be re-measured with the real renderer": the numbers
-/// printed here are that measurement for resvg; the asserted ceilings are the thresholds, and the measured values stay far inside.
+/// The pictures against the Qt references, byte for byte (no thresholds: `render::vector` is a translation of the Qt path).
 #[test]
-fn clock_and_date_pictures_are_within_the_thresholds() {
+fn clock_and_date_pictures_are_byte_equal_to_the_qtsvg_references() {
     let manifest = json(MANIFEST);
-    let th = json(THRESHOLDS);
     let mut fixtures = std::collections::HashMap::new();
-    let mut worst: std::collections::BTreeMap<String, (f64, f64, f64, usize)> = std::collections::BTreeMap::new();
+    let mut count: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut bad = Vec::new();
     for p in manifest["pictures"].as_array().expect("pictures") {
         let item = p["item"].as_str().expect("item");
         if !matches!(item, "clock" | "date") {
             continue;
         }
         let svg = svg_of(p, &mut fixtures);
-        for (scale, entry) in p["scales"].as_object().expect("scales") {
-            let px = entry["px"].as_array().expect("px");
-            let (w, h) = (px[0].as_u64().expect("w") as u32, px[1].as_u64().expect("h") as u32);
-            let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
-            let got = rasterize_svg(svg.as_bytes(), w, h).expect("rasterise");
-            let d = diff(&got, &want, true).unwrap_or_else(|| panic!("{} {scale}: size", p["id"]));
-            let t = &th["items"][item]["threshold"];
-            let (t_mae, t_max, t_bad) = (t["mae"].as_f64().expect("mae"), t["max_delta"].as_f64().expect("max"), t["bad_fraction_gt32"].as_f64().expect("bad"));
-            assert!(d.mae <= t_mae && f64::from(d.max) <= t_max && d.bad <= t_bad, "{} {scale}: blur mae {:.3} (<= {t_mae}) max {} (<= {t_max}) bad {:.4} (<= {t_bad})", p["id"], d.mae, d.max, d.bad);
-            let w = worst.entry(item.to_string()).or_insert((0.0, 0.0, 0.0, 0));
-            *w = (w.0.max(d.mae), w.1.max(f64::from(d.max)), w.2.max(d.bad), w.3 + 1);
+        for scale in ["1.0", "1.4"] {
+            let d = common::qt_diff(p, scale, &svg);
+            if d != 0 {
+                bad.push(format!("{} @{scale}: {d} bytes differ", p["id"]));
+            }
+            *count.entry(item.to_string()).or_default() += 1;
         }
     }
-    for (item, (mae, max, bad, n)) in &worst {
-        println!("RESVG-MEASURED {item}: {n} comparisons, worst blur mae {mae:.3} max {max} bad {bad:.4}");
-    }
-    assert!(worst["clock"].3 >= 100 && worst["date"].3 >= 140, "{worst:?}");
+    println!("QT-EQUAL {count:?}, {} not byte-equal", bad.len());
+    assert!(count["clock"] >= 100 && count["date"] >= 140, "{count:?}");
+    assert!(bad.is_empty(), "{bad:?}");
 }
 
 #[test]

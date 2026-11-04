@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 
-use super::Item;
+use super::{Feed, Item};
 use crate::data::gpu::Reading;
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::IRect;
@@ -404,6 +404,13 @@ impl GpuItem {
 }
 
 impl Item for GpuItem {
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Gpu(reading) => self.apply(reading.clone()),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &str {
         "gpu"
     }

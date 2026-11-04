@@ -12,13 +12,11 @@ use std::collections::BTreeMap;
 use serde_json::Value as J;
 use sky_panel::items::layout::{BadgeTheme, Badges, NAMES, badge_svg};
 use sky_panel::render::glyphs::Glyphs;
-use sky_panel::render::icons::rasterize_svg;
 
 mod common;
-use common::{diff, load};
+
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/layout.json");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
@@ -113,41 +111,30 @@ fn svg_for_label(label: &str, cases: &[(String, J, String)]) -> String {
     cases.iter().find(|c| c.0 == label).unwrap_or_else(|| panic!("no replayed case for {label}")).2.clone()
 }
 
-// parity: ITM-015 LAY-007 ORACLE (0.6 pictures, QtSvg references at DPR 1.0 and 1.4)
+// parity: ITM-015 LAY-007 ORACLE (0.6 pictures, QtSvg references at DPR 1.0 and 1.4): byte-equal to Qt, no threshold
 #[test]
-fn pictures_are_within_the_thresholds_of_the_qtsvg_references() {
+fn pictures_are_byte_equal_to_the_qtsvg_references() {
     let (theme, mut g) = (theme(), glyphs());
     let rendered: BTreeMap<String, String> = panel_markup_cases().iter().map(|(n, input, _)| (n.clone(), render_case(input, &theme, &mut g))).collect();
     let manifest = json(MANIFEST);
-    let th = json(THRESHOLDS);
-    let t = &th["items"]["layout"]["threshold"];
-    let (t_mae, t_max, t_bad) = (t["mae"].as_f64().expect("mae"), t["max_delta"].as_f64().expect("max"), t["bad_fraction_gt32"].as_f64().expect("bad"));
-    // The 0.6 thresholds are NOT raised (main's decision 04.11 on M-2.2c-4: the fix is the FreeType-gray raster of step 2.R, not a looser
-    // ceiling). Every picture at the owner's DPI (144) and at 96 is inside them. The one picture outside is the 192 dpi one at DPR 1.4
-    // (a DPI the owner does not run; 84.8 px of SVG stretched to 84 device px): it is measured and printed, not gated, and stays a
-    // named exception until 2.R.
-    let (mut n, mut worst, mut worst_off) = (0, (0.0f64, 0.0f64, 0.0f64), (0.0f64, 0.0f64, 0.0f64));
+    let (mut n, mut bad) = (0, Vec::new());
     for p in manifest["pictures"].as_array().expect("pictures") {
         if p["item"] != "layout" {
             continue;
         }
         let label = p["labels"][0].as_str().expect("label");
         let svg = rendered.get(label).unwrap_or_else(|| panic!("no replayed file for {label}"));
-        for (scale, entry) in p["scales"].as_object().expect("scales") {
-            let px = entry["px"].as_array().expect("px");
-            let (w, h) = (px[0].as_u64().expect("w") as u32, px[1].as_u64().expect("h") as u32);
-            let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
-            let got = rasterize_svg(svg.as_bytes(), w, h).expect("renders");
-            let d = diff(&got, &want, true).unwrap_or_else(|| panic!("{label} {scale}: size"));
-            println!("  {label} @{scale} {w}x{h}: blur mae {:.3} max {} bad {:.4}", d.mae, d.max, d.bad);
-            let w = if label.contains("192dpi") { &mut worst_off } else { &mut worst };
-            *w = (w.0.max(d.mae), w.1.max(f64::from(d.max)), w.2.max(d.bad));
+        for scale in ["1.0", "1.4"] {
+            let d = common::qt_diff(p, scale, svg);
+            if d != 0 {
+                bad.push(format!("{label} @{scale}: {d} bytes differ"));
+            }
             n += 1;
         }
     }
-    println!("RESVG-REMEASURE layout: {n} comparisons, worst blur mae {:.3} max {} bad {:.4}; 192 dpi (not gated, 2.R): mae {:.3} max {} bad {:.4} (0.6 thresholds calibrated on rsvg-convert: mae {t_mae} max {t_max} bad {t_bad})", worst.0, worst.1, worst.2, worst_off.0, worst_off.1, worst_off.2);
+    println!("QT-EQUAL layout: {n} comparisons, {} not byte-equal", bad.len());
     assert!(n >= 26, "{n} comparisons");
-    assert!(worst.0 <= t_mae && worst.1 <= t_max && worst.2 <= t_bad, "worst {worst:?} against ({t_mae}, {t_max}, {t_bad})");
+    assert!(bad.is_empty(), "{bad:?}");
 }
 
 // parity: LAY-003 LAY-007 (artMeasure: the layout needs the natural size; at DPR 1.4 the reference is that size)

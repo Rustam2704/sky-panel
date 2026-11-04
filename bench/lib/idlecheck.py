@@ -5,7 +5,7 @@ Reads the WAYLAND_DEBUG trace + the `sky-panel: event=scene ...` lines of ONE sk
 surface, inside the window [T0, T1] (epoch seconds from the scenario's marks):
   * commits, commits per second, frame requests, attaches (like S1-bench/idle.py),
   * the damage rectangles of every commit (the `damage_buffer` requests before it) and which part of the scene each belongs to
-    (`clock` = the clock picture, `fire` = the animated sprites of the active digit, both from the panel's own `scene` line),
+    (`clock` = the clock picture, `fire` = the animated sprites of the active digit, `item` = the picture of a data item of Stage 2 that changed (wifi, ping, cpu, memory, gpu, weather, battery, audio, layout, date); all from the panel's own `scene` line),
   * checks: every damage rectangle lies inside the clock rectangle or the fire rectangle (damage is the changed cell only, M6),
     no commit is a whole-surface commit, with --fire yes the fire runs at the 60 ms cadence (13..17.5 commits/s) and the clock at
     1/s, frame requests only come with fire commits (frame callbacks only while an animation runs), with --fire no there are no
@@ -109,7 +109,9 @@ def main(argv):
                 elif inside(r, fire):
                     kinds.add('fire')
                 else:
-                    kinds.add('other')
+                    # Stage 2: a data item changed (net 1/s, cpu/memory/gpu 2 s, battery, ...): its own rectangle from the scene line
+                    owner = next((n for n, rect in sc['rects'].items() if n not in ('clock', 'fire', 'cells', 'tray') and inside(r, rect)), None)
+                    kinds.add('item' if owner else 'other')
             if not s['pending']:
                 kinds.add('nodamage')
             s['kinds'][('+'.join(sorted(kinds)))] += 1

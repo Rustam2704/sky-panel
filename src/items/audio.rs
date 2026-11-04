@@ -27,13 +27,13 @@ use std::thread;
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 use zbus::blocking::Connection;
 
-use super::Item;
+use super::{Feed, Item};
+use super::clock::Raster;
 use crate::data::pulse::AudioState;
 use crate::layout::Rect as LRect;
 use crate::log;
 use crate::render::frame::IRect;
 use crate::render::glyphs::Glyphs;
-use crate::render::icons::rasterize_svg;
 use crate::settings::pyvalue::{Value, round_half_even};
 
 /// `DIM`: the opacity of an arc that is not lit.
@@ -172,9 +172,10 @@ pub fn tooltip(s: &AudioState) -> String {
     tip
 }
 
-/// SVG text to pixels at exactly `w` x `h`. The ONE function every picture of this item goes through (step 2.R swaps the body).
+/// SVG text to pixels at exactly `w` x `h` device px (`render::vector`, the picture at device pixel ratio 1). The panel draws
+/// through [`Raster`] (the Qt Quick `Image` path); this one is for callers that have only a device size.
 pub fn rasterise(svg: &str, w: u32, h: u32) -> Option<Pixmap> {
-    rasterize_svg(svg.as_bytes(), w, h)
+    crate::render::vector::render_svg(svg.as_bytes(), (w, h)).ok()
 }
 
 /// What decides the picture (the `lru_cache` key of the original without `level`, which only bucketed the cache): two states with the
@@ -195,7 +196,7 @@ fn key_of(s: &AudioState) -> Key {
 
 pub struct AudioItem {
     bounds: IRect,
-    size: (u32, u32),
+    raster_of: Raster,
     style: Rc<AudioStyle>,
     state: Option<AudioState>,
     shown_key: Option<Key>,
@@ -211,7 +212,7 @@ impl AudioItem {
         let size = ((picture.w * dpr).round().max(1.0) as u32, (picture.h * dpr).round().max(1.0) as u32);
         let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
         let bounds = IRect::new(x, y, x + size.0 as i32, y + size.1 as i32);
-        AudioItem { bounds, size, style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false }
+        AudioItem { bounds, raster_of: Raster::new(&picture, dpr), style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false }
     }
 
     /// A new state from `data::pulse` (or the start). Answers with the device rectangle that looks different now.
@@ -228,7 +229,7 @@ impl AudioItem {
         self.shown_key = Some(key);
         if !self.cache.contains_key(&key) {
             let svg = svg_for_state(&self.style, &state);
-            self.cache.insert(key, rasterise(&svg, self.size.0, self.size.1));
+            self.cache.insert(key, self.raster_of.svg(&svg));
         }
         Some(self.bounds)
     }
@@ -254,6 +255,13 @@ impl AudioItem {
 }
 
 impl Item for AudioItem {
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Audio(state) => self.apply(*state),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &str {
         "audio"
     }

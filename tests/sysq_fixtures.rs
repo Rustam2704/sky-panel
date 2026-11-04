@@ -14,17 +14,15 @@ use sky_panel::data::proc::{Sampler, cpu_percent, cpu_times, memory};
 use sky_panel::items::Item;
 use sky_panel::items::cpu::{CLICK_COMMAND, CpuItem};
 use sky_panel::items::memory::MemoryItem;
-use sky_panel::items::sysicons::{FONT, Kind, SysColors, SysIcons, level, num, rasterise};
+use sky_panel::items::sysicons::{FONT, Kind, SysColors, SysIcons, level, num};
 use sky_panel::layout::Rect;
 use sky_panel::render::frame::IRect;
 use sky_panel::settings::pyvalue::Value;
 use tiny_skia::Pixmap;
 
 mod common;
-use common::{diff, load};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 
@@ -240,14 +238,11 @@ fn the_daemon_loop_replays_pass_by_pass() {
     assert!(total_passes >= 10, "{total_passes}");
 }
 
-/// The 0.6 comparison of one item: `(comparisons, worst (mae, max, bad), thresholds (mae, max, bad))`.
-fn oracle(item: &str) -> (usize, (f64, f64, f64), (f64, f64, f64)) {
+/// The 0.6 comparison of one item, byte for byte against Qt: `(comparisons, not byte-equal)`.
+fn oracle(item: &str) -> (usize, Vec<String>) {
     let (icons, colors) = (icons(), colors());
     let manifest = json(MANIFEST);
-    let th = json(THRESHOLDS);
-    let t = &th["items"][item]["threshold"];
-    let limits = (t["mae"].as_f64().expect("mae"), t["max_delta"].as_f64().expect("max"), t["bad_fraction_gt32"].as_f64().expect("bad"));
-    let (mut n, mut worst) = (0, (0.0f64, 0.0f64, 0.0f64));
+    let (mut n, mut bad) = (0, Vec::new());
     for p in manifest["pictures"].as_array().expect("pictures") {
         if p["item"] != item {
             continue;
@@ -255,41 +250,26 @@ fn oracle(item: &str) -> (usize, (f64, f64, f64), (f64, f64, f64)) {
         for label in p["labels"].as_array().expect("labels") {
             let pct: f64 = label.as_str().expect("label").rsplit('/').next().expect("pct").parse().expect("number");
             let svg = icons.svg(kind(item), pct, &colors);
-            for (scale, entry) in p["scales"].as_object().expect("scales") {
-                let px = entry["px"].as_array().expect("px");
-                let (w, h) = (px[0].as_u64().expect("w") as u32, px[1].as_u64().expect("h") as u32);
-                let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
-                let got = rasterise(&svg, w, h).expect("renders");
-                let d = diff(&got, &want, true).unwrap_or_else(|| panic!("{item} {label} {scale}: size"));
-                worst = (worst.0.max(d.mae), worst.1.max(f64::from(d.max)), worst.2.max(d.bad));
+            for scale in ["1.0", "1.4"] {
+                let d = common::qt_diff(p, scale, &svg);
+                if d != 0 {
+                    bad.push(format!("{label} @{scale}: {d} bytes differ"));
+                }
                 n += 1;
             }
         }
     }
-    println!("RESVG-REMEASURE {item}: {n} comparisons, worst blur mae {:.3} max {} bad {:.4} (0.6 thresholds: mae {} max {} bad {})", worst.0, worst.1, worst.2, limits.0, limits.1, limits.2);
-    (n, worst, limits)
+    println!("QT-EQUAL {item}: {n} comparisons, {} not byte-equal", bad.len());
+    (n, bad)
 }
 
-// parity: ITM-009, ITM-010 ORACLE (0.6 pictures, QtSvg references): the mean error and the share of bad pixels, with the resvg
-// fallback of `rasterise`. The thresholds are NOT raised (main's rule after M-2.2c-4).
+// parity: ITM-009, ITM-010 ORACLE (0.6 pictures, QtSvg references): byte-equal to Qt, no threshold (step 2.R)
 #[test]
-fn pictures_are_within_the_mae_and_bad_thresholds_of_the_qtsvg_references() {
+fn pictures_are_byte_equal_to_the_qtsvg_references() {
     for item in ["cpu", "memory"] {
-        let (n, worst, limits) = oracle(item);
+        let (n, bad) = oracle(item);
         assert!(n >= 30, "{item}: {n} comparisons");
-        assert!(worst.0 <= limits.0 && worst.2 <= limits.2, "{item}: worst {worst:?} against {limits:?}");
-    }
-}
-
-// parity: ITM-009, ITM-010 ORACLE, the max channel delta. With resvg the cpu picture reaches 125 against the 0.6 threshold 120 and
-// the memory picture 129 against 105 (anti-aliasing of the glyph edge: QtSvg's grey raster vs resvg's); the shared vector module of step 2.R (FreeType gray raster like
-// Qt's) is the fix, not a higher threshold. Run with `--ignored` to see the number; the ignore goes when `rasterise` is swapped.
-#[test]
-#[ignore = "resvg fallback: max delta cpu 125 > 120, memory 129 > 105 until step 2.R replaces rasterise()"]
-fn pictures_are_within_the_max_delta_threshold_of_the_qtsvg_references() {
-    for item in ["cpu", "memory"] {
-        let (_, worst, limits) = oracle(item);
-        assert!(worst.1 <= limits.1, "{item}: max delta {} against {}", worst.1, limits.1);
+        assert!(bad.is_empty(), "{item}: {bad:?}");
     }
 }
 
@@ -312,7 +292,7 @@ fn the_cpu_item_damages_the_picture_when_the_band_count_changes_and_not_for_a_to
     assert_eq!(item.apply(26), Some(bounds));
     assert_eq!(item.apply(100), Some(bounds));
     assert_eq!(item.apply(100), None);
-    let want = rasterise(&icons.svg(Kind::Cpu, 100.0, &colors), 36, 44).expect("renders");
+    let want = sky_panel::render::vector::item_picture(&icons.svg(Kind::Cpu, 100.0, &colors), (36.0 / 1.4, 44.0 / 1.4), 1.4).expect("renders");
     assert_eq!(pixels(item.drawn().expect("picture")), pixels(&want));
     assert_eq!(item.set_lit(true), Some(bounds));
     assert_eq!(item.set_lit(true), None);

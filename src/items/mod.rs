@@ -11,11 +11,21 @@
 //! stays right, the natural picture sizes of the 0.5 oracle are used) and draw nothing. A real item replaces its placeholder in
 //! [`scene::Scene::build`] and keeps the same trait.
 
+pub mod audio;
+pub mod battery;
 pub mod clock;
+pub mod cpu;
 pub mod date;
+pub mod gpu;
+pub mod layout;
+pub mod memory;
+pub mod ping;
 pub mod scene;
 pub mod strip;
+pub mod sysicons;
 pub mod tray;
+pub mod weather;
+pub mod wifi;
 
 use tiny_skia::Pixmap;
 
@@ -23,6 +33,9 @@ use crate::layout::Picture;
 use crate::render::frame::IRect;
 use crate::render::text::TextEngine;
 
+pub mod live;
+
+pub use live::{Feed, Live};
 pub use scene::{FireAssets, Scene, SceneInputs};
 
 /// What a static paint may use.
@@ -82,6 +95,27 @@ pub trait Item {
     /// One 60 ms step of the fire clock.
     fn on_fire_tick(&mut self) -> Option<IRect> {
         None
+    }
+
+    /// A fact from a data source (`live::Feed`): the item takes what concerns it and answers with the device rectangle that looks
+    /// different now. `now_ms` is the displayed wall clock in milliseconds.
+    fn feed(&mut self, _feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        None
+    }
+
+    /// How often the item wants [`Item::on_tick`] right now (ms, aligned to the wall clock like genmond's `Panel.tick`); `None` = never.
+    fn tick_period_ms(&self) -> Option<u32> {
+        None
+    }
+
+    /// One tick of the item's own timer (`now_ms` = displayed wall clock).
+    fn on_tick(&mut self, _now_ms: i64) -> Option<IRect> {
+        None
+    }
+
+    /// The item's natural picture changed since the layout was made: the scene is laid out again.
+    fn needs_relayout(&self) -> bool {
+        false
     }
 
     /// The fire verdict of step 1.7 for this panel (`fireVisible`).

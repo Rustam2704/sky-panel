@@ -3,7 +3,7 @@
 //! Invariant (tested): painting only the damage after every tick gives the same picture as painting everything at that moment.
 
 use std::cell::{RefCell, RefMut};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use tiny_skia::{Color, Paint, Pixmap, Transform};
@@ -11,7 +11,8 @@ use tiny_skia::{Color, Paint, Pixmap, Transform};
 use super::clock::ClockItem;
 use super::strip::{StripItem, StripModel};
 use super::tray::{TrayButton, TrayChange, TrayEvent};
-use super::{placeholder_picture, Item, Placeholder, StaticCx};
+use super::live::{Dynamic, Feed, Live};
+use super::{Item, Placeholder, StaticCx};
 use crate::data::fire::FireIndex;
 use crate::layout::{self, Params, Slot, SlotKind, TrayWidths};
 use crate::render::frame::{copy_rect, merge, IRect};
@@ -42,6 +43,8 @@ pub struct SceneInputs {
     pub fire: FireAssets,
     /// `SKY_FIXED_TIME`: the time every clock shows
     pub fixed_time: Option<f64>,
+    /// Stage 2: the resources of the data items and the last fact of every data source
+    pub live: Live,
 }
 
 impl SceneInputs {
@@ -59,7 +62,13 @@ pub fn load_text_engine(env: &dyn Fn(&str) -> Option<String>) -> Result<TextEngi
         .or_else(|| env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local/share/fonts")))
         .ok_or("neither SKY_FONT_DIR nor HOME is set")?;
     let (diablo, cyr) = (dir.join("Diablo.ttf"), dir.join("DiabloCyr.ttf"));
-    TextEngine::new(&[diablo.as_path(), cyr.as_path()]).map_err(|e| format!("fonts in {}: {e}", dir.display()))
+    // the phone state of the wifi item draws a Nerd Font glyph (ITM-005 fallback `Text`, LAY-009)
+    let nerd = Path::new(super::sysicons::FONT);
+    let mut files: Vec<&Path> = vec![diablo.as_path(), cyr.as_path()];
+    if nerd.is_file() {
+        files.push(nerd);
+    }
+    TextEngine::new(&files).map_err(|e| format!("fonts in {}: {e}", dir.display()))
 }
 
 /// Seconds since the epoch (the wall clock, `CLOCK_REALTIME`).
@@ -138,14 +147,18 @@ pub struct Scene {
     /// the layout's areas without the tray's (it exists only while the tray has icons)
     layout_hits: HitTable,
     tray: Option<TrayHandle>,
+    /// the data-driven layout inputs this scene was laid out with (a change of them lays the panel out again)
+    dynamic: Dynamic,
 }
 
 impl Scene {
     /// Lay out the panel for a window of `logical` size drawn at `dpr` into a picture of `size` device px, and draw the static
     /// layer. `None` when the picture cannot be allocated.
     pub fn build(inputs: &mut SceneInputs, logical: (u32, u32), size: (u32, u32), dpr: f64) -> Option<Scene> {
-        let pic = |key: &str| placeholder_picture(key);
-        let no_text = |_: &str| 0.0;
+        let naturals = inputs.live.naturals(&inputs.items, inputs.now());
+        let pic = |key: &str| Live::picture_of(&naturals, key);
+        let phone_width = inputs.live.fallback_width("wifi", &mut inputs.text, dpr);
+        let no_text = |key: &str| if key == "wifi" { phone_width } else { 0.0 };
         let params = Params {
             window_width: f64::from(logical.0),
             trays: TrayWidths::default(),
@@ -163,7 +176,6 @@ impl Scene {
             let SlotKind::Item(kind) = &slot.kind else { continue };
             let scale = inputs.items.iter().find(|i| i.key == slot.key).map_or(1.0, |i| i.scale);
             let item: Box<dyn Item> = match (kind.as_str(), slot.picture, tray_rects) {
-                ("clock", Some(pic), _) => Box::new(ClockItem::new(pic, dpr, inputs.palette.text)),
                 ("workspace", ..) => {
                     let model = StripModel::placeholder(slot.cells.len());
                     let mut strip = StripItem::new(slot.cells.clone(), scale, dpr, size, inputs.palette, model);
@@ -175,9 +187,26 @@ impl Scene {
                     tray = Some(TrayHandle { button: Rc::clone(&button), item: items.len() });
                     Box::new(TrayItem(button))
                 }
-                _ => Box::new(Placeholder::new(kind, slot_bounds(slot, dpr, size))),
+                (k, picture, _) => {
+                    // an item without a picture draws nothing, except the wifi item in the phone state (its glyph is text)
+                    let rect = picture.or_else(|| (k == "wifi").then_some(slot.rect));
+                    let made = rect.and_then(|r| inputs.live.make_item(k, r, dpr, scale));
+                    match (made, k, picture) {
+                        (Some(i), ..) => i,
+                        // a bare scene (no resources loaded, unit tests) still has the step 1.4 clock
+                        (None, "clock", Some(p)) => Box::new(ClockItem::new(p, dpr, inputs.palette.text)),
+                        _ => Box::new(Placeholder::new(k, slot_bounds(slot, dpr, size))),
+                    }
+                }
             };
             items.push(item);
+        }
+        // the facts the sources already delivered: the new items start from them (before the static layer, the phone glyph needs it)
+        let now_ms = (inputs.now() * 1000.0) as i64;
+        for feed in inputs.live.replay() {
+            for item in &mut items {
+                item.feed(&feed, now_ms);
+            }
         }
         let mut base = Pixmap::new(size.0, size.1)?;
         let Rgb(r, g, b) = inputs.palette.background;
@@ -187,7 +216,8 @@ impl Scene {
             item.paint_static(&mut cx);
         }
         let layout_hits = HitTable::from_layout(&laid.slots);
-        let mut scene = Scene { items, base, size, dpr, hits: HitTable::default(), underline: None, layout_hits, tray };
+        let dynamic = inputs.live.dynamic();
+        let mut scene = Scene { items, base, size, dpr, hits: HitTable::default(), underline: None, layout_hits, tray, dynamic };
         scene.hits = scene.hits_with_tray();
         Some(scene)
     }
@@ -332,6 +362,27 @@ impl Scene {
         damage
     }
 
+    /// A fact from a data source: the rectangle that changed in any item.
+    pub fn feed(&mut self, feed: &Feed, now_ms: i64) -> Option<IRect> {
+        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.feed(feed, now_ms)))
+    }
+
+    /// The smallest period (ms) any item wants its own tick at; `None` = no item wants one.
+    pub fn tick_period_ms(&self) -> Option<u32> {
+        self.items.iter().filter_map(|i| i.tick_period_ms()).min()
+    }
+
+    /// The items' own tick (`now_ms` = displayed wall clock): the rectangle that changed.
+    pub fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.on_tick(now_ms)))
+    }
+
+    /// The panel must be laid out again: an item's natural picture changed (the date's width), or the data-driven layout inputs
+    /// (`live`: the wifi picture, the layout badge) are not the ones this scene was laid out with.
+    pub fn needs_relayout(&self, live: &Live) -> bool {
+        self.dynamic != live.dynamic() || self.items.iter().any(|i| i.needs_relayout())
+    }
+
     /// A wall second: the rectangle that changed.
     pub fn on_second(&mut self, unix_secs: f64) -> Option<IRect> {
         self.items.iter_mut().filter(|i| i.wants_clock()).fold(None, |acc, i| merge(acc, i.on_second(unix_secs)))
@@ -396,7 +447,7 @@ mod tests {
         let cfg = Config::defaults();
         let items = settings::effective(&cfg, &theme, &DesktopDirs { dirs: vec![] }).expect("effective");
         let palette = crate::theme::palette_from_json(&text).expect("palette");
-        SceneInputs { items, palette, text: None, fire, fixed_time: None }
+        SceneInputs { items, palette, text: None, fire, fixed_time: None, live: Live::default() }
     }
 
     fn fire_dir() -> (Scratch, FireAssets) {

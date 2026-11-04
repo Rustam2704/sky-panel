@@ -31,6 +31,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use super::input::{Ev, Source};
 use super::layer::{make_shadow_buffer, DrawEnv, Identity, Panel};
 use super::seat::SeatDevices;
+use super::sources::{self, Sources};
 use super::output::{log_roster, Role, Roster};
 use super::protocols::dpms::client::org_kde_kwin_dpms::{self, OrgKdeKwinDpms};
 use super::protocols::dpms::client::org_kde_kwin_dpms_manager::OrgKdeKwinDpmsManager;
@@ -43,7 +44,7 @@ use crate::data::screen::{Change, ScreenPower};
 use crate::data::state::{FireGate, Input, PanelView, StateModel};
 use crate::dbus::genmon_state;
 use crate::log;
-use crate::items::{scene, FireAssets, SceneInputs};
+use crate::items::{scene, Feed, FireAssets, Live, SceneInputs};
 use crate::render::frameloop::{Ticks, Timers};
 use crate::start::{Hooks, Start};
 
@@ -141,6 +142,8 @@ pub struct App {
     next_panel_id: u32,
     /// Step 1.5: pointer, touch and tablet tools of the seat (devices appear and go at runtime).
     pub(crate) seat: SeatDevices,
+    /// Stage 2: the state of the data sources that is not in the items (started in `run`)
+    pub(crate) sources: Sources,
     pub(crate) exit: bool,
 }
 
@@ -166,6 +169,7 @@ impl App {
             text,
             fire: FireAssets::default(),
             fixed_time: start.hooks.fixed_time,
+            live: Live::load(crate::data::clock::process_env, &start.theme_text),
         };
         Ok(App {
             registry_state: RegistryState::new(globals),
@@ -187,6 +191,7 @@ impl App {
             dpms: Vec::new(),
             next_panel_id: 1,
             seat: SeatDevices::default(),
+            sources: Sources::new(&env),
             exit: false,
         })
     }
@@ -296,11 +301,21 @@ impl App {
     /// The timers follow what the panels need (idempotent; the only place that registers or removes them).
     fn sync_timers(&mut self) {
         let (fire, clock) = self.panels.iter().map(Panel::wants).fold((false, false), |a, w| (a.0 || w.0, a.1 || w.1));
+        let items = self.panels.iter().filter_map(Panel::item_period).min();
         if let Some(timers) = self.timers.as_mut()
-            && let Err(e) = timers.sync(fire, clock)
+            && let Err(e) = timers.sync(fire, clock, items)
         {
             log::error("timer-failed", &[("error", &e)]);
         }
+    }
+
+    /// One fact from a data source: remembered, given to the items of every panel, the damage committed; the timers follow (the
+    /// battery's bolt and blink start and stop with the reading).
+    pub(crate) fn feed(&mut self, feed: Feed) {
+        self.inputs.live.remember(&feed);
+        let now_ms = (self.inputs.now() * 1000.0) as i64;
+        self.each_panel(|p, env| p.feed(&feed, now_ms, env));
+        self.sync_timers();
     }
 
     /// Run `f` on every panel with a drawing environment.
@@ -368,6 +383,9 @@ impl App {
             let Some(panel) = self.panels.iter_mut().find(|p| p.id == c.key) else { return };
             let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
             panel.redraw(&mut env);
+            // the items read their sources again and tick once (the original re-ran every item at `screen_on`)
+            self.sources_woke();
+            self.item_tick();
         }
     }
 
@@ -437,6 +455,11 @@ impl Ticks for App {
     fn clock_tick(&mut self) {
         let now = self.inputs.now();
         self.each_panel(|p, env| p.clock_tick(now, env));
+    }
+
+    fn item_tick(&mut self) {
+        let now_ms = (self.inputs.now() * 1000.0) as i64;
+        self.each_panel(|p, env| p.item_tick(now_ms, env));
     }
 }
 
@@ -526,6 +549,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })) {
         log::error("dbus-worker-failed", &[("worker", "genmon-state"), ("error", &e.to_string())]);
     }
+    sources::start(&handle, &mut app, &|k| std::env::var(k).ok());
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
     handle
         .insert_source(signals, |_, _, app: &mut App| app.exit = true)

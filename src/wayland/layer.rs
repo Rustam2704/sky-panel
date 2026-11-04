@@ -24,7 +24,7 @@ use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::app::{FrameData, PanelData, Plain};
 use crate::geometry::{self, Placement};
-use crate::items::{FireAssets, Scene, SceneInputs};
+use crate::items::{Feed, FireAssets, Scene, SceneInputs};
 use crate::log;
 use crate::render::frame::{merge, BufferError, Canvas, Damage, IRect};
 use super::input::{opacity, press_flips_underline, Effect, Ev, HitTable, Interaction, Source};
@@ -349,6 +349,46 @@ impl Panel {
         if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.on_second(now)) {
             self.commit_damage(d, false, env);
         }
+        // a new day can change the date's width: the panel is laid out again
+        self.relayout_if_needed(env);
+    }
+
+    /// The items' own tick (the battery's bolt and blink): damage of the pictures that changed.
+    pub fn item_tick(&mut self, now_ms: i64, env: &mut DrawEnv<'_>) {
+        if !self.draw.visible {
+            return;
+        }
+        if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.on_tick(now_ms)) {
+            self.commit_damage(d, false, env);
+        }
+    }
+
+    /// A fact from a data source (the caller has already given it to `env.inputs.live`). The picture that changed is committed; a
+    /// hidden panel (screen off, fullscreen) keeps the damage for when it is shown. When the fact changes a natural picture the
+    /// panel is laid out again and drawn whole.
+    pub fn feed(&mut self, feed: &Feed, now_ms: i64, env: &mut DrawEnv<'_>) {
+        let Some(scene) = self.draw.scene.as_mut() else { return };
+        let damage = scene.feed(feed, now_ms);
+        if scene.needs_relayout(&env.inputs.live) {
+            self.draw.built_for = None;
+            self.present(env);
+            return;
+        }
+        if let Some(d) = damage {
+            if self.draw.visible {
+                self.commit_damage(d, false, env);
+            } else {
+                self.draw.pending.add(d);
+            }
+        }
+    }
+
+    /// The date changed width (a new day): lay out again like for a fact.
+    pub fn relayout_if_needed(&mut self, env: &mut DrawEnv<'_>) {
+        if self.draw.scene.as_ref().is_some_and(|s| s.needs_relayout(&env.inputs.live)) {
+            self.draw.built_for = None;
+            self.present(env);
+        }
     }
 
     /// The compositor says the frame was shown: deferred animation damage goes out now.
@@ -432,6 +472,11 @@ impl Panel {
     pub fn wants(&self) -> (bool, bool) {
         let Some(scene) = &self.draw.scene else { return (false, false) };
         (self.draw.visible && scene.fire_running(), self.draw.visible && scene.wants_clock())
+    }
+
+    /// The smallest period (ms) an item of this panel wants its own tick at; none while the panel is hidden.
+    pub fn item_period(&self) -> Option<u32> {
+        self.draw.scene.as_ref().filter(|_| self.draw.visible).and_then(Scene::tick_period_ms)
     }
 
     pub fn commits(&self) -> u64 {

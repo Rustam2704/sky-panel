@@ -24,7 +24,6 @@ use sky_panel::items::battery::{BatteryItem, BatteryTheme, Mode, Pick, render};
 use sky_panel::layout::Rect;
 use sky_panel::render::frame::IRect;
 use sky_panel::render::glyphs::Glyphs;
-use sky_panel::render::icons::rasterize_svg;
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{ObjectPath, Value};
@@ -158,7 +157,7 @@ impl Panel {
 
     /// The pixels the original would show for `svg` at the item's size.
     fn raster(&self, svg: &str) -> tiny_skia::Pixmap {
-        rasterize_svg(svg.as_bytes(), 86, 44).unwrap()
+        sky_panel::render::vector::item_picture(svg, (86.0 / 1.4, 44.0 / 1.4), 1.4).unwrap()
     }
 
     fn rendered_now(&mut self) -> Option<sky_panel::items::battery::Rendered> {

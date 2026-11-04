@@ -13,13 +13,12 @@
 use tiny_skia::Pixmap;
 
 use super::Item;
-use super::clock::{faded, picture_box};
+use super::clock::{faded, picture_box, Raster};
 use crate::data::clock::{self, Civil, Local, Look};
 use crate::data::date::{self, Strings};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
-use crate::render::icons::rasterize_svg;
 use crate::theme::Rgb;
 
 /// Height of the picture in px (same as the sysqd icons: centred in the 66 px panel).
@@ -207,7 +206,7 @@ pub fn natural_picture(style: &DateStyle, lang: &str, day: Civil) -> Result<Pict
 
 pub struct DateItem {
     bounds: IRect,
-    size: (u32, u32),
+    raster_of: Raster,
     rendering: Option<(DateRenderer, Strings)>,
     env: EnvFn,
     /// the cache key of the picture on screen (`YYYY-MM-DD:<language file text>`)
@@ -238,8 +237,8 @@ impl DateItem {
     }
 
     pub fn with_renderer(picture: LRect, dpr: f64, rendering: Option<(DateRenderer, Strings)>, env: EnvFn) -> DateItem {
-        let (bounds, size) = picture_box(picture, dpr);
-        DateItem { bounds, size, rendering, env, key: None, checked: None, raster: None, tooltip: String::new(), natural: None, laid_out: None, ready: None, lit: false, renders: 0, paints: 0 }
+        let (bounds, _) = picture_box(picture, dpr);
+        DateItem { bounds, raster_of: Raster::new(&picture, dpr), rendering, env, key: None, checked: None, raster: None, tooltip: String::new(), natural: None, laid_out: None, ready: None, lit: false, renders: 0, paints: 0 }
     }
 
     /// The tooltip text (`panel-date.tool`): the full date in the language; empty until the first picture.
@@ -273,7 +272,7 @@ impl DateItem {
         let lang = date::lang_of(lang_text.as_deref());
         let Some((renderer, strings)) = self.rendering.as_mut() else { return false };
         let made = render_day(renderer, strings, lang, local.date).and_then(|p| {
-            rasterize_svg(p.svg.as_bytes(), self.size.0, self.size.1).map(|r| (p, r)).ok_or_else(|| "the picture could not be rasterised".to_string())
+            self.raster_of.svg(&p.svg).map(|r| (p, r)).ok_or_else(|| "the picture could not be rasterised".to_string())
         });
         match made {
             Ok((p, raster)) => {
@@ -296,6 +295,10 @@ impl DateItem {
 }
 
 impl Item for DateItem {
+    fn needs_relayout(&self) -> bool {
+        DateItem::needs_relayout(self)
+    }
+
     fn kind(&self) -> &str {
         "date"
     }
@@ -499,7 +502,7 @@ mod tests {
             assert!(pm.pixels().iter().enumerate().all(|(i, p)| p.alpha() == 0 || b.contains(&IRect::new((i % 3000) as i32, (i / 3000) as i32, (i % 3000) as i32 + 1, (i / 3000) as i32 + 1))));
             pm.pixels().iter().map(|p| p.alpha()).max().unwrap_or(0)
         };
-        assert_eq!(alpha(&mut item), 158);
+        assert_eq!(alpha(&mut item), 157, "Qt's intOpacity 158: BYTE_MUL(255, 157)");
         assert_eq!(item.set_lit(true), Some(item.bounds()));
         assert_eq!(item.set_lit(true), None);
         assert_eq!(alpha(&mut item), 255);

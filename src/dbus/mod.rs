@@ -2,6 +2,7 @@
 //! loop through a calloop channel, so the loop never blocks on the bus and never polls it.
 
 pub mod genmon_state;
+pub mod keyboard;
 
 use std::os::unix::net::UnixStream;
 
@@ -23,6 +24,20 @@ pub fn connect_session() -> zbus::Result<Connection> {
 }
 
 pub fn connect(address: &Address) -> zbus::Result<Connection> {
+    open(address, None)
+}
+
+/// A blocking connection to the system bus, the same socket-first way, with a 2 s method timeout (what the original's NetworkManager
+/// calls had).
+pub fn connect_system() -> zbus::Result<Connection> {
+    connect_with_timeout(&Address::system()?, std::time::Duration::from_secs(2))
+}
+
+pub fn connect_with_timeout(address: &Address, timeout: std::time::Duration) -> zbus::Result<Connection> {
+    open(address, Some(timeout))
+}
+
+fn open(address: &Address, timeout: Option<std::time::Duration>) -> zbus::Result<Connection> {
     let stream = match address.transport() {
         Transport::Unix(unix) => match unix.path() {
             UnixSocket::File(path) => Some(UnixStream::connect(path)?),
@@ -36,9 +51,15 @@ pub fn connect(address: &Address) -> zbus::Result<Connection> {
         },
         _ => None,
     };
+    fn with_timeout(b: Builder<'_>, timeout: Option<std::time::Duration>) -> Builder<'_> {
+        match timeout {
+            Some(t) => b.method_timeout(t),
+            None => b,
+        }
+    }
     match stream {
-        Some(stream) => Builder::async_io_unix_stream(stream).build(),
-        // another transport (tcp, launchd...) is not how a session bus is reached here; the library's own path still serves it
-        None => Builder::address(address.clone())?.build(),
+        Some(stream) => with_timeout(Builder::async_io_unix_stream(stream), timeout).build(),
+        // another transport (tcp, launchd...) is not how a bus is reached here; the library's own path still serves it
+        None => with_timeout(Builder::address(address.clone())?, timeout).build(),
     }
 }

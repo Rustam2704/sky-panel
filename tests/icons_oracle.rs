@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use serde_json::Value as J;
-use sky_panel::render::icons::{IconThemes, FALLBACK_ICON, icon_pixmap, kirigami_icon_file};
+use sky_panel::render::icons::{IconThemes, FALLBACK_ICON, kirigami_icon_file};
 use sky_panel::render::ninepatch::{NinePatch, substitute_tokens};
 use sky_panel::settings::DesktopDirs;
 use sky_panel::settings::pyvalue;
@@ -14,7 +14,6 @@ mod common;
 use common::{diff, load};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const SKY_DIALOG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");
@@ -68,58 +67,55 @@ fn the_default_launcher_icon_is_the_oracle_file() {
     assert_eq!(got.to_string_lossy(), want["system_file"].as_str().expect("file"));
 }
 
-/// Pictures of the SVG items rendered by resvg against the Qt (QtSvg) references, with the thresholds of `thresholds.json`.
+/// Apple and power are Qt Quick `Image` items showing a theme SVG: `render::vector` draws them byte for byte like Qt (no threshold).
 #[test]
-fn svg_pictures_are_within_the_thresholds() {
+fn apple_and_power_pictures_are_byte_equal_to_the_qtsvg_references() {
     let manifest = json(MANIFEST);
-    let th = json(THRESHOLDS);
-    let mut n = 0;
-    let mut worst: Vec<(String, f64, f64, f64, f64, f64, f64)> = Vec::new();
+    let (mut n, mut bad) = (0, Vec::new());
     for p in manifest["pictures"].as_array().expect("pictures") {
         let item = p["item"].as_str().expect("item");
-        if !matches!(item, "apple" | "power" | "launcher") {
+        if !matches!(item, "apple" | "power") {
             continue;
         }
         let Some(file) = p["system_file"].as_str() else { continue };
-        let t = &th["items"][item]["threshold"];
-        let (t_mae, t_max, t_bad) = (t["mae"].as_f64().expect("mae"), t["max_delta"].as_f64().expect("max"), t["bad_fraction_gt32"].as_f64().expect("bad"));
-        let opacity = p["opacity"].as_f64().unwrap_or(1.0);
-        for (scale, entry) in p["scales"].as_object().expect("scales") {
-            let px = entry["px"].as_array().expect("px");
-            let (w, h) = (px[0].as_u64().expect("w") as u32, px[1].as_u64().expect("h") as u32);
-            let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
-            let dpr: f64 = scale.parse().expect("dpr");
-            let mut got = if item == "launcher" {
-                // Kirigami.Icon with the file as its source: px(40)/1.4 logical box, rounded icon size, centred
-                kirigami_icon_file(Path::new(file), 40.0 / 1.4, dpr)
-            } else {
-                icon_pixmap(Path::new(file), w, h)
+        let svg = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        for scale in ["1.0", "1.4"] {
+            let d = common::qt_diff(p, scale, &svg);
+            if d != 0 {
+                bad.push(format!("{item} {} @{scale}: {d} bytes differ", p["id"]));
             }
-            .unwrap_or_else(|| panic!("{file} did not render"));
-            if opacity < 1.0 {
-                for px in got.data_mut() {
-                    *px = (f32::from(*px) * opacity as f32).round() as u8;
-                }
-            }
-            let d = diff(&got, &want, true).unwrap_or_else(|| panic!("{item} {scale}: size {}x{} vs {}x{}", got.width(), got.height(), want.width(), want.height()));
-            println!("{item:<9} {:<48} {scale}: blur mae {:.3} (<= {t_mae}) max {} (<= {t_max}) bad {:.4} (<= {t_bad})", p["id"].as_str().expect("id"), d.mae, d.max, d.bad);
-            worst.push((item.to_string(), d.mae, f64::from(d.max), d.bad, t_mae, t_max, t_bad));
             n += 1;
         }
     }
-    assert!(n >= 10, "{n} comparisons");
-    // The thresholds of 0.6 were calibrated on rsvg-convert as a stand-in ("re-measure with the real renderer"); resvg is that
-    // renderer. Re-measured ceilings (1.5 x the worst difference over all pictures of the item at both scales, the method of
-    // 0.6) are fixed here and listed in oracle/text-bench.md. Against the old numbers: apple/power exceed `max_delta`/
-    // `bad_fraction` slightly at scale 1.4 (QtSvg vs resvg edge placement), launcher is far inside the placeholder.
-    let ceilings = [("apple", 2.87, 57.0, 0.008), ("power", 2.85, 69.0, 0.012), ("launcher", 0.53, 14.0, 0.001)];
-    for (item, c_mae, c_max, c_bad) in ceilings {
-        let rows: Vec<_> = worst.iter().filter(|w| w.0 == item).collect();
-        assert!(!rows.is_empty(), "{item}");
-        let (mae, max, bad) = rows.iter().fold((0.0f64, 0.0f64, 0.0f64), |a, r| (a.0.max(r.1), a.1.max(r.2), a.2.max(r.3)));
-        println!("RESVG-REMEASURE {item}: worst blur mae {mae:.3} max {max} bad {bad:.4} (0.6 thresholds: mae {} max {} bad {})", rows[0].4, rows[0].5, rows[0].6);
-        assert!(mae <= c_mae && max <= c_max && bad <= c_bad, "{item}: mae {mae} max {max} bad {bad}");
+    println!("QT-EQUAL apple+power: {n} comparisons, {} not byte-equal", bad.len());
+    assert!(n >= 6, "{n} comparisons");
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The launcher is a `Kirigami.Icon` (QIcon pixmap + its own texture scaling), a Qt pipeline the vector module does not translate
+/// (50-done-2-R.md "not covered"): resvg against the Qt references with the re-measured ceilings of the 0.6 method (step 2.1a).
+#[test]
+fn the_launcher_picture_is_within_the_remeasured_ceiling() {
+    let manifest = json(MANIFEST);
+    let (mut n, mut worst) = (0, (0.0f64, 0.0f64, 0.0f64));
+    for p in manifest["pictures"].as_array().expect("pictures") {
+        if p["item"] != "launcher" {
+            continue;
+        }
+        let Some(file) = p["system_file"].as_str() else { continue };
+        for (scale, entry) in p["scales"].as_object().expect("scales") {
+            let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
+            let dpr: f64 = scale.parse().expect("dpr");
+            // Kirigami.Icon with the file as its source: px(40)/1.4 logical box, rounded icon size, centred
+            let got = kirigami_icon_file(Path::new(file), 40.0 / 1.4, dpr).unwrap_or_else(|| panic!("{file} did not render"));
+            let d = diff(&got, &want, true).unwrap_or_else(|| panic!("launcher {scale}: size"));
+            worst = (worst.0.max(d.mae), worst.1.max(f64::from(d.max)), worst.2.max(d.bad));
+            n += 1;
+        }
     }
+    println!("RESVG-REMEASURE launcher: {n} comparisons, worst blur mae {:.3} max {} bad {:.4}", worst.0, worst.1, worst.2);
+    assert!(n >= 2, "{n} comparisons");
+    assert!(worst.0 <= 0.53 && worst.1 <= 14.0 && worst.2 <= 0.001, "launcher: {worst:?}");
 }
 
 #[test]

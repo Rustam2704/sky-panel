@@ -11,12 +11,11 @@
 
 use std::path::Path;
 
-use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
+use tiny_skia::Pixmap;
 
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::IRect;
 use crate::render::glyphs::{OutlineFont, PathCmd, bounds, svg_path_commands_with};
-use crate::render::icons::rasterize_svg;
 use crate::settings::pyvalue::Value;
 
 /// `FONT`
@@ -208,10 +207,10 @@ impl SysIcons {
     }
 }
 
-/// SVG text to premultiplied pixels of exactly `w` x `h` device px. The ONE place the rasteriser is named: step 2.R's shared
-/// vector module replaces the body.
+/// SVG text to premultiplied pixels of exactly `w` x `h` device px (`render::vector`, the picture at device pixel ratio 1). The
+/// panel draws through the Qt Quick `Image` path ([`BandIcon::new`]); this one is for callers that have only a device size.
 pub fn rasterise(svg: &str, w: u32, h: u32) -> Option<Pixmap> {
-    rasterize_svg(svg.as_bytes(), w, h)
+    crate::render::vector::render_svg(svg.as_bytes(), (w, h)).ok()
 }
 
 /// One band icon in the panel: the four level pictures at device size, the level on screen, the item's light.
@@ -229,7 +228,7 @@ impl BandIcon {
     pub fn new(kind: Kind, icons: &SysIcons, colors: &SysColors, picture: LRect, dpr: f64) -> BandIcon {
         let (w, h) = (((picture.w * dpr).round() as i32).max(1), ((picture.h * dpr).round() as i32).max(1));
         let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
-        let pictures = (1..=4u32).map(|n| rasterise(&icons.svg(kind, f64::from(n * 25), colors), w as u32, h as u32)).collect();
+        let pictures = (1..=4u32).map(|n| crate::render::vector::item_picture(&icons.svg(kind, f64::from(n * 25), colors), (picture.w, picture.h), dpr)).collect();
         BandIcon { bounds: IRect::new(x, y, x + w, y + h), pictures, level: 1, lit: false }
     }
 
@@ -265,17 +264,15 @@ impl BandIcon {
         Some(self.bounds)
     }
 
-    /// Paint the current picture into `canvas`, limited to `clip`, at the item's opacity (LAY-012).
+    /// Paint the current picture into `canvas`, limited to `clip`, at the item's opacity (LAY-012; Qt's own blend, `render::vector::fade`).
     pub fn paint(&self, canvas: &mut Pixmap, clip: IRect) {
         let Some(pm) = self.picture() else { return };
         let area = self.bounds.intersect(clip).clip_to((canvas.width(), canvas.height()));
         if area.is_empty() {
             return;
         }
-        let local = IntRect::from_xywh(area.x0 - self.bounds.x0, area.y0 - self.bounds.y0, area.width() as u32, area.height() as u32);
-        let Some(part) = local.and_then(|r| pm.clone_rect(r)) else { return };
-        let paint = PixmapPaint { opacity: crate::wayland::input::opacity(self.lit) as f32, ..PixmapPaint::default() };
-        canvas.draw_pixmap(area.x0, area.y0, part.as_ref(), &paint, Transform::identity(), None);
+        let shown = crate::render::vector::fade(pm, crate::wayland::input::opacity(self.lit));
+        crate::render::frame::blit_over(canvas, &shown, self.bounds.x0, self.bounds.y0, clip);
     }
 }
 

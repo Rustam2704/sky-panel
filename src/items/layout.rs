@@ -21,11 +21,11 @@ use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
-use super::Item;
+use super::{Feed, Item};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::Glyphs;
-use crate::render::icons::rasterize_svg;
+use crate::render::vector::{fade, item_picture};
 
 /// `BADGE_CANVAS`: the height of every panel picture.
 pub const BADGE_CANVAS: f64 = 44.0;
@@ -144,19 +144,6 @@ impl Badges {
     }
 }
 
-/// `pixmap` at opacity `o` (premultiplied: every channel scales).
-fn fade(pixmap: &Pixmap, o: f64) -> Pixmap {
-    let mut out = pixmap.clone();
-    let k = (o * 255.0).round() as u32;
-    if k >= 255 {
-        return out;
-    }
-    for b in out.data_mut() {
-        *b = ((u32::from(*b) * k + 127) / 255) as u8;
-    }
-    out
-}
-
 /// The layout item of one panel.
 pub struct LayoutItem {
     bounds: IRect,
@@ -176,7 +163,7 @@ impl LayoutItem {
         let (w, h) = ((picture.w * dpr).round().max(1.0) as u32, (picture.h * dpr).round().max(1.0) as u32);
         let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
         let bounds = IRect::new(x, y, x + w as i32, y + h as i32);
-        let pictures = NAMES.map(|n| badges.svg(n).and_then(|svg| rasterize_svg(svg.as_bytes(), w, h)));
+        let pictures = NAMES.map(|n| badges.svg(n).and_then(|svg| item_picture(svg, (picture.w, picture.h), dpr)));
         LayoutItem { bounds, pictures, code: None, lit: false, shown: None }
     }
 
@@ -208,6 +195,13 @@ impl LayoutItem {
 }
 
 impl Item for LayoutItem {
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Layout(short_name) => self.set_short_name(short_name.as_deref()),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> &str {
         "layout"
     }

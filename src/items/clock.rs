@@ -21,7 +21,6 @@ use crate::data::clock::{self, Look};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::OutlineFont;
-use crate::render::icons::rasterize_svg;
 use crate::settings::{FcMatch, SystemFcMatch};
 use crate::theme::Rgb;
 
@@ -167,20 +166,31 @@ pub(crate) fn picture_box(picture: LRect, dpr: f64) -> (IRect, (u32, u32)) {
     (IRect::new(x, y, x + size.0 as i32, y + size.1 as i32), size)
 }
 
-/// A copy of `src` at `opacity` (an `Item.opacity` multiplies every premultiplied channel).
+/// A copy of `src` (drawn at opacity 1.0) at item opacity `opacity`, as Qt shows it (`render::vector::fade`).
 pub(crate) fn faded(src: &Pixmap, opacity: f64) -> Pixmap {
-    let mut out = src.clone();
-    if opacity < 1.0 {
-        for b in out.data_mut() {
-            *b = (f64::from(*b) * opacity).round() as u8;
-        }
+    crate::render::vector::fade(src, opacity)
+}
+
+/// How an item's SVG becomes pixels: the Qt Quick `Image` path of `render::vector` for the item's logical rectangle at `dpr`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Raster {
+    logical: (f64, f64),
+    dpr: f64,
+}
+
+impl Raster {
+    pub(crate) fn new(picture: &LRect, dpr: f64) -> Raster {
+        Raster { logical: (picture.w, picture.h), dpr }
     }
-    out
+
+    pub(crate) fn svg(&self, svg: &str) -> Option<Pixmap> {
+        crate::render::vector::item_picture(svg, self.logical, self.dpr)
+    }
 }
 
 pub struct ClockItem {
     bounds: IRect,
-    size: (u32, u32),
+    raster_of: Raster,
     face: Option<ClockFace>,
     /// what the picture shows now: (colon lit, `HHMM` as a number)
     shown: Option<(bool, u32)>,
@@ -211,8 +221,8 @@ impl ClockItem {
     }
 
     pub fn with_face(picture: LRect, dpr: f64, face: Option<ClockFace>) -> ClockItem {
-        let (bounds, size) = picture_box(picture, dpr);
-        ClockItem { bounds, size, face, shown: None, faces: [None, None], raster_for: None, ready: None, paints: 0, rasterised: 0, lit: false }
+        let (bounds, _) = picture_box(picture, dpr);
+        ClockItem { bounds, raster_of: Raster::new(&picture, dpr), face, shown: None, faces: [None, None], raster_for: None, ready: None, paints: 0, rasterised: 0, lit: false }
     }
 
     /// What the clock shows at `unix_secs` (the displayed time): the colon phase of the epoch second and the local `HHMM`.
@@ -241,7 +251,7 @@ impl ClockItem {
             for lit in [false, true] {
                 let svg = self.face.as_ref()?.svg(&format!("{hhmm:04}"), lit).ok()?;
                 self.rasterised += 1;
-                self.faces[usize::from(lit)] = rasterize_svg(svg.as_bytes(), self.size.0, self.size.1);
+                self.faces[usize::from(lit)] = self.raster_of.svg(&svg);
             }
         }
         self.faces[usize::from(colon)].as_ref()
@@ -363,12 +373,12 @@ mod tests {
         };
         let mut c = item();
         c.on_second(10.0);
-        assert_eq!(alpha(&mut c), 158, "0.62 of a full digit pixel");
+        assert_eq!(alpha(&mut c), 157, "0.62 of a full digit pixel the Qt way: BYTE_MUL(255, (158 * 255) >> 8)");
         assert_eq!(c.set_lit(true), Some(c.bounds()));
         assert_eq!(c.set_lit(true), None, "no change, no damage");
         assert_eq!(alpha(&mut c), 255, "1.0");
         assert_eq!(c.set_lit(false), Some(c.bounds()));
-        assert_eq!(alpha(&mut c), 158);
+        assert_eq!(alpha(&mut c), 157);
     }
 
     // parity: ITM-017
@@ -412,7 +422,7 @@ mod tests {
         c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
         let (state_colon, hhmm) = ClockItem::state_of(secs).expect("state");
         let svg = face.svg(&format!("{hhmm:04}"), state_colon).expect("svg");
-        let want = rasterize_svg(svg.as_bytes(), c.size.0, c.size.1).expect("raster");
+        let want = c.raster_of.svg(&svg).expect("raster");
         let b = c.bounds();
         for y in 0..want.height() {
             for x in 0..want.width() {

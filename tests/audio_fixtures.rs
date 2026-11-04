@@ -16,20 +16,16 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value as J;
 use sky_panel::data::pulse::{AudioState, Device, Replies, percent_of, state_of};
-use sky_panel::items::audio::{AudioColors, AudioItem, AudioStyle, MuteMark, rasterise, svg_for_state, tooltip};
+use sky_panel::items::audio::{AudioColors, AudioItem, AudioStyle, MuteMark, svg_for_state, tooltip};
 use sky_panel::render::glyphs::Glyphs;
 use sky_panel::settings::pyvalue::{self, Value};
 use sky_panel::settings::{Env, FcFailure, FcMatch, LookOf, load_text, look};
 
 mod common;
-use common::{diff, load};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/audio.json");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
-/// 1.5 x the worst resvg-vs-QtSvg bad fraction over the 26 comparisons (worst 0.0291, measured with this step)
-const CEIL_BAD: f64 = 0.044;
 const FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
 
 fn json(path: &str) -> J {
@@ -224,16 +220,12 @@ fn a_look_change_repaints_where_the_original_kept_the_stale_picture() {
     assert!(after.contains("#aabbcc"));
 }
 
-// parity: ITM-014 (the oracle pictures: size exact, blurred mae / max / bad fraction within thresholds.json)
+// parity: ITM-014 (the oracle pictures: byte-equal to Qt, no threshold)
 #[test]
-fn pictures_are_inside_the_oracle_thresholds() {
+fn pictures_are_byte_equal_to_the_qtsvg_references() {
     let manifest = json(MANIFEST);
-    let th = json(THRESHOLDS);
-    let t = &th["items"]["audio"]["threshold"];
-    let (t_mae, t_max, t_bad) = (t["mae"].as_f64().expect("mae"), t["max_delta"].as_f64().expect("max"), t["bad_fraction_gt32"].as_f64().expect("bad"));
     let all = cases();
-    let mut n = 0;
-    let (mut worst_mae, mut worst_max, mut worst_bad) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut n, mut bad) = (0, Vec::new());
     for p in manifest["pictures"].as_array().expect("pictures") {
         if p["item"] != "audio" {
             continue;
@@ -242,30 +234,20 @@ fn pictures_are_inside_the_oracle_thresholds() {
         let u = &p["uses"][0];
         let c = case(&all, u["case"].as_str().expect("case"));
         let svg = c["expected"][u["path"].as_str().expect("path").trim_start_matches("/expected/")].as_str().expect("svg");
-        for (scale, entry) in p["scales"].as_object().expect("scales") {
-            let px = entry["px"].as_array().expect("px");
-            let (w, h) = (px[0].as_u64().expect("w") as u32, px[1].as_u64().expect("h") as u32);
-            let got = rasterise(svg, w, h).expect("rasterised");
-            let want = load(entry["file"].as_str().expect("file"));
-            let d = diff(&got, &want, true).expect("size is exact");
-            println!("audio {:<70} {scale}: blur mae {:.3} (<= {t_mae}) max {} (<= {t_max}) bad {:.4} (<= {t_bad})", p["id"].as_str().expect("id"), d.mae, d.max, d.bad);
-            worst_mae = worst_mae.max(d.mae);
-            worst_max = worst_max.max(f64::from(d.max));
-            worst_bad = worst_bad.max(d.bad);
+        for scale in ["1.0", "1.4"] {
+            let d = common::qt_diff(p, scale, svg);
+            if d != 0 {
+                bad.push(format!("{} @{scale}: {d} bytes differ", p["id"]));
+            }
             n += 1;
         }
     }
-    println!("RESVG-REMEASURE audio: {n} comparisons, worst blur mae {worst_mae:.3} max {worst_max} bad {worst_bad:.4} (0.6 thresholds: mae {t_mae} max {t_max} bad {t_bad})");
-    // The 0.6 thresholds were calibrated on rsvg-convert as a stand-in ("re-measure with the real renderer"); resvg is that renderer.
-    // Re-measured ceilings, the method of 0.6 (1.5 x the worst difference over all pictures at both scales), as icons_oracle.rs does
-    // for apple/power/launcher: the blurred max and mean are inside the old thresholds, the bad fraction (QtSvg vs resvg edge
-    // placement at scale 1.4) is slightly above the old one.
-    assert!(worst_mae <= t_mae && worst_max <= t_max, "mae / max inside the 0.6 thresholds");
-    assert!(worst_bad <= CEIL_BAD, "bad fraction {worst_bad} above the re-measured ceiling {CEIL_BAD}");
+    println!("QT-EQUAL audio: {n} comparisons, {} not byte-equal", bad.len());
     assert_eq!(n, 26, "13 pictures x 2 scales");
+    assert!(bad.is_empty(), "{bad:?}");
 }
 
-// parity: ITM-014 (the item draws the same pixels as rasterise() of the fixture text at the layout's rectangle, both scales)
+// parity: ITM-014 (the item draws the same pixels as the Qt Image path makes of the fixture text at the layout's rectangle, both scales)
 #[test]
 fn the_item_paints_what_the_oracle_picture_is() {
     use sky_panel::items::Item;
@@ -277,7 +259,7 @@ fn the_item_paints_what_the_oracle_picture_is() {
         let mut it = AudioItem::new(Rect { x: 10.0, y: 4.0, w: 86.0 / 1.4, h: 38.0 / 1.4 }, dpr, style.clone());
         assert!(it.apply(s).is_some());
         let b = it.bounds();
-        let want = rasterise(&svg_for_state(&style, &s), (b.x1 - b.x0) as u32, (b.y1 - b.y0) as u32).expect("pixmap");
+        let want = sky_panel::render::vector::item_picture(&svg_for_state(&style, &s), (86.0 / 1.4, 38.0 / 1.4), dpr).expect("pixmap");
         let mut canvas = tiny_skia::Pixmap::new(200, 80).expect("canvas");
         it.set_lit(true);
         it.paint_dynamic(&mut canvas, IRect::new(0, 0, 200, 80));
