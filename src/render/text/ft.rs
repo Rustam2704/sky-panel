@@ -1,0 +1,286 @@
+//! Qt's FreeType text path, translated (Qt 6.12.0 tag v6.12.0, read at `work/2026-11-04-panel-rust/src-qt/`), so that the panel's
+//! text pixels come from the same library with the same load flags as `QFontEngineFT` + `QRasterPaintEngine` give the Qt Quick
+//! (software) `Text` item of the original.
+//!
+//! Chain, with the Qt source of each step:
+//! * hint style: `QFontconfigDatabase::defaultHintStyleFromMatch` (`unix/qfontconfigdatabase.cpp:705`): DPR scaling
+//!   (`devicePixelRatio != 1`) -> `HintNone`; else `FC_HINT_STYLE` of the font match (none -> 1 `HintLight`, 2 `HintMedium`,
+//!   3 `HintFull`), and `HintFull` when the match carries none;
+//! * size: `QFreetypeFace::computeSize` (`freetype/qfontengine_ft.cpp:545`): `FT_Set_Char_Size(qRound(pixelSize * 64))` at the
+//!   LOGICAL pixel size (the DPR scale is applied by FreeType's transform, never by the size);
+//! * load flags `QFontEngineFT::loadFlags` (`:1139`): `FT_LOAD_DEFAULT | NO_BITMAP`, target LIGHT for `HintLight`, NORMAL else,
+//!   `FT_LOAD_NO_HINTING` for `HintNone`; render mode LIGHT for `HintLight`, NORMAL else (`:1960`), grey (`Format_A8`: the
+//!   machine's fontconfig has no `rgba`, so no subpixel layout);
+//! * advances: design metrics (`recalcAdvances`, `linearHoriAdvance >> 10`: Qt Quick `Text` sets `useDesignMetrics`), rounded to whole
+//!   pixels when the hint style has no subpixel positions (`QTextEngine::shapeTextWithHarfbuzzNG`);
+//! * `QFontEngineFT::loadGlyph` (`:1832`): `FT_Set_Transform(matrix, subpixel delta)`, fake bold = `FT_GlyphSlot_Embolden`
+//!   (`:1882`, set when weight >= 700 and the face is not bold, `:1018`), `FT_Render_Glyph`;
+//! * `QFontEngine::subPixelPositionFor` (`qfontengine.cpp:905`): 4 horizontal positions when the hint style is none or light;
+//! * `QRasterPaintEngine::drawCachedGlyphs` (`painting/qpaintengine_raster.cpp:2761`): glyph x = `floor(position.x) + left`,
+//!   y = `round(position.y) - top`, positions are device positions `QFixed::fromReal(logical * dpr)` (truncating);
+//! * blend `qt_alphamapblit_argb32` / `blend_pixel` (`painting/qdrawhelper.cpp:5415`, `qdrawhelper_p.h:645`): no gamma for A8.
+
+use std::path::Path;
+
+use freetype::{Face, Library, face::LoadFlag, ffi, glyph_slot::GlyphSlot, RenderMode};
+
+/// `QFontEngine::HintStyle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintStyle {
+    None,
+    Light,
+    Medium,
+    Full,
+}
+
+impl HintStyle {
+    /// `defaultHintStyleFromMatch` for `PreferDefaultHinting`: `fc_hint_style` is `FC_HINT_STYLE` of the fontconfig match
+    /// (0 none, 1 slight, 2 medium, 3 full) or `None` when the match has no such entry.
+    pub fn for_output(dpr: f64, fc_hint_style: Option<i32>) -> HintStyle {
+        if (dpr - 1.0).abs() > f64::EPSILON * 8.0 {
+            return HintStyle::None; // isDprScaling()
+        }
+        match fc_hint_style {
+            Some(0) => HintStyle::None,
+            Some(1) => HintStyle::Light,
+            Some(2) => HintStyle::Medium,
+            Some(3) | None => HintStyle::Full,
+            Some(_) => HintStyle::Full,
+        }
+    }
+
+    /// `supportsHorizontalSubPixelPositions` (`qfontengine_ft_p.h:170`).
+    fn subpixel_positions(self) -> bool {
+        matches!(self, HintStyle::None | HintStyle::Light)
+    }
+
+}
+
+/// `FC_HINT_STYLE` of the fontconfig match for `family` on this machine (`fc-match -f '%{hintstyle}'`, read-only), `None` when the
+/// match carries no such value or fontconfig cannot be run.
+pub fn fontconfig_hint_style(family: &str) -> Option<i32> {
+    let out = std::process::Command::new("fc-match").args(["-f", "%{hintstyle}", family]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// One rendered glyph bitmap (`QFontEngineFT::Glyph`, format A8).
+pub struct GlyphBitmap {
+    pub left: i32,
+    pub top: i32,
+    pub width: usize,
+    pub rows: usize,
+    pub data: Vec<u8>,
+}
+
+/// A face at a logical pixel size with Qt's engine settings.
+pub struct QtFace {
+    face: Face,
+    _lib: Library,
+    pub hint: HintStyle,
+    embolden: bool,
+    /// ascender / descender / line height of `face->size->metrics`, 26.6.
+    ascender: i64,
+    descender: i64,
+    height: i64,
+}
+
+fn qround(x: f64) -> i64 {
+    (x + 0.5).floor() as i64
+}
+
+impl QtFace {
+    /// `bold`: the requested weight is >= 700 (`QFont::Bold`); the face is only emboldened when it is not bold itself.
+    pub fn new(path: &Path, pixel_size: f64, hint: HintStyle, bold: bool) -> Result<QtFace, freetype::Error> {
+        let lib = Library::init()?;
+        let face = lib.new_face(path, 0)?;
+        let xsize = qround(pixel_size * 64.0) as isize;
+        face.set_char_size(xsize, xsize, 0, 0)?;
+        let is_bold_face = face.style_flags().contains(freetype::face::StyleFlag::BOLD);
+        // `calculateActualWeight` reads OS/2 usWeightClass: the faces here are regular (400)
+        let embolden = bold && !is_bold_face && !face.is_fixed_width() && pixel_size < 64.0;
+        let m = face.size_metrics().ok_or(freetype::Error::InvalidSizeHandle)?;
+        Ok(QtFace { face, _lib: lib, hint, embolden, ascender: m.ascender, descender: m.descender, height: m.height })
+    }
+
+    /// Glyph index of a code point (`QFontEngineFT::glyphIndex`).
+    pub fn glyph_index(&self, ch: char) -> Option<u32> {
+        self.face.get_char_index(ch as usize)
+    }
+
+    /// Ascent / descent / leading in logical px, as `QFontEngineFT` reports `face->size->metrics` (FreeType rounds them for scalable
+    /// fonts: ceil / floor / round).
+    pub fn ascent(&self) -> f64 {
+        self.ascender as f64 / 64.0
+    }
+
+    pub fn descent(&self) -> f64 {
+        -(self.descender as f64) / 64.0
+    }
+
+    pub fn leading(&self) -> f64 {
+        ((self.height - self.ascender + self.descender) as f64 / 64.0).max(0.0)
+    }
+
+    fn load_flags(&self, hint: HintStyle) -> LoadFlag {
+        // FT_LOAD_DEFAULT | default_load_flags (0) | FT_LOAD_NO_BITMAP (outline faces, format A8)
+        let mut flags = LoadFlag::NO_BITMAP;
+        if hint == HintStyle::None {
+            flags |= LoadFlag::NO_HINTING;
+        } else if hint == HintStyle::Light {
+            flags |= LoadFlag::TARGET_LIGHT;
+        } else {
+            flags |= LoadFlag::TARGET_NORMAL;
+        }
+        flags
+    }
+
+    /// Advance of a glyph in 26.6 logical px as `QTextEngine::shapeTextWithHarfbuzzNG` ends up with it: Qt Quick's `Text` shapes with
+    /// `useDesignMetrics` (renderType != NativeRendering, `qquicktext.cpp:514`), so `recalcAdvances` returns the design advance
+    /// `linearHoriAdvance >> 10`; the engines without horizontal subpixel positions (medium/full hinting) then round it to a whole
+    /// pixel (`qtextengine.cpp:1782`).
+    pub fn advance(&self, glyph: u32) -> i64 {
+        self.face.set_transform(&mut ffi::FT_Matrix { xx: 0x10000, xy: 0, yx: 0, yy: 0x10000 }, &mut ffi::FT_Vector { x: 0, y: 0 });
+        if self.face.load_glyph(glyph, self.load_flags(self.hint)).is_err() {
+            return 0;
+        }
+        let design = self.face.glyph().linear_hori_advance() >> 10;
+        if self.hint.subpixel_positions() { design } else { (design + 32) & !63 }
+    }
+
+    /// `QFontEngineFT::alphaMapBoundingBox` at the identity transform (what `QSGSoftwareGlyphNode::calculateBoundingRect` asks for): the
+    /// glyph box in whole px from the unscaled metrics, `(left, top, width, height)` with `top` positive upward (`loadGlyph`,
+    /// `fetchMetricsOnly`: FLOOR/CEIL of the bearings, `qfontengine_ft.cpp:1898`).
+    pub fn metrics_box(&self, glyph: u32) -> (i64, i64, i64, i64) {
+        self.face.set_transform(&mut ffi::FT_Matrix { xx: 0x10000, xy: 0, yx: 0, yy: 0x10000 }, &mut ffi::FT_Vector { x: 0, y: 0 });
+        if self.face.load_glyph(glyph, self.load_flags(self.hint)).is_err() {
+            return (0, 0, 0, 0);
+        }
+        if self.embolden {
+            unsafe { ffi::FT_GlyphSlot_Embolden(self.face.raw().glyph) }; // loadGlyph embolden also for the metrics-only path
+        }
+        let m = self.face.glyph().metrics();
+        let (bx, by, w, h) = (m.horiBearingX, m.horiBearingY, m.width, m.height);
+        let floor = |v: i64| v & !63;
+        let ceil = |v: i64| (v + 63) & !63;
+        let (left, right, bottom, top) = (floor(bx), ceil(bx + w), floor(by - h), ceil(by));
+        (left >> 6, top >> 6, (right - left) >> 6, (top - bottom) >> 6)
+    }
+
+    /// Rasterise `glyph` as `loadGlyph` does for the cache of a painter with the pure scale `dpr` (identity at 1.0), at the
+    /// subpixel offset `subpixel_x` (26.6: 0, 16, 32 or 48).
+    pub fn bitmap(&self, glyph: u32, dpr: f64, subpixel_x: i64) -> Option<GlyphBitmap> {
+        // loadGlyphFor: a scale transform (not a pure rotation) disables hinting for this load
+        let scaled = (dpr - 1.0).abs() > f64::EPSILON * 8.0;
+        let hint = if scaled { HintStyle::None } else { self.hint };
+        // QTransformToFTMatrix: FT_Fixed(m * 65536) truncates
+        let mut matrix = ffi::FT_Matrix { xx: (dpr * 65536.0) as ffi::FT_Fixed, xy: 0, yx: 0, yy: (dpr * 65536.0) as ffi::FT_Fixed };
+        let mut delta = ffi::FT_Vector { x: subpixel_x as ffi::FT_Pos, y: 0 };
+        self.face.set_transform(&mut matrix, &mut delta);
+        self.face.load_glyph(glyph, self.load_flags(hint)).ok()?;
+        if self.embolden {
+            // FT_GlyphSlot_Embolden on the slot of the face just loaded
+            unsafe { ffi::FT_GlyphSlot_Embolden(self.face.raw().glyph) };
+        }
+        let slot: &GlyphSlot = self.face.glyph();
+        let mode = if hint == HintStyle::Light { RenderMode::Light } else { RenderMode::Normal };
+        slot.render_glyph(mode).ok()?;
+        let bmp = slot.bitmap();
+        let (width, rows, pitch) = (bmp.width() as usize, bmp.rows() as usize, bmp.pitch().unsigned_abs() as usize);
+        if width == 0 || rows == 0 {
+            return None;
+        }
+        let buf = bmp.buffer();
+        let mut data = Vec::with_capacity(width * rows);
+        for r in 0..rows {
+            data.extend_from_slice(&buf[r * pitch..r * pitch + width]);
+        }
+        Some(GlyphBitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data })
+    }
+
+    /// `QFontEngine::subPixelPositionFor` for the x of a device position (26.6 in, 26.6 out in {0, 16, 32, 48}).
+    pub fn subpixel_for(&self, fixed_x: i64) -> i64 {
+        if !self.hint.subpixel_positions() {
+            return 0;
+        }
+        subpixel_quarter(fixed_x)
+    }
+}
+
+/// The arithmetic of `QFontEngine::subPixelPositionFor` (count 4): a nonzero QFixed `v` becomes `v - floor(v) + 1` (one 26.6 unit),
+/// then `floor(v * 4) / 4`.
+pub fn subpixel_quarter(fixed_x: i64) -> i64 {
+    if fixed_x == 0 {
+        return 0;
+    }
+    let frac = fixed_x - (fixed_x & !63) + 1;
+    ((frac * 4) & !63) / 4
+}
+
+/// `blend_pixel(dst, src, coverage)` on premultiplied ARGB bytes `[b, g, r, a]` (qdrawhelper_p.h:645).
+pub fn blend_pixel(dst: &mut [u8; 4], src_pm: [u8; 4], coverage: u32) {
+    if coverage == 0 {
+        return;
+    }
+    // BYTE_MUL(x, a) per byte: t = x*a + 0x80; (t + (t >> 8)) >> 8
+    let byte_mul = |x: u32, a: u32| -> u32 {
+        let t = x * a + 0x80;
+        (t + (t >> 8)) >> 8
+    };
+    let s: [u32; 4] = if coverage == 255 { src_pm.map(u32::from) } else { src_pm.map(|c| byte_mul(u32::from(c), coverage)) };
+    let inv = 255 - s[3];
+    for i in 0..4 {
+        dst[i] = (s[i] + byte_mul(u32::from(dst[i]), inv)).min(255) as u8;
+    }
+}
+
+/// `QRasterPaintEngine` pen colour with painter opacity: `qPremultiplyWithExtraAlpha(color, intOpacity)`, `intOpacity =
+/// (int)(opacity * 256)` (`qpaintengine_raster.cpp:766`); the result as premultiplied 8-bit `[r, g, b, a]`.
+pub fn pen_premultiplied(rgba: [u8; 4], opacity: f64) -> [u8; 4] {
+    let alpha256 = (opacity * 256.0) as u32;
+    // 16-bit channels as QRgba64: c8 * 257, extra alpha: a16 * alpha256 >> 8
+    let a16 = (u32::from(rgba[3]) * 257 * alpha256) >> 8;
+    let pm = |c: u8| -> u8 {
+        let c16 = u32::from(c) * 257;
+        // qPremultiply(QRgba64): (c * a + 32767) / 65535 (div_65535)
+        let v = (c16 * a16 + 32767) / 65535;
+        ((v + 128) / 257).min(255) as u8
+    };
+    let a = ((a16 + 128) / 257).min(255) as u8;
+    [pm(rgba[0]), pm(rgba[1]), pm(rgba[2]), a]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hint_style_follows_the_dpr_rule() {
+        assert_eq!(HintStyle::for_output(1.4, Some(1)), HintStyle::None);
+        assert_eq!(HintStyle::for_output(1.0, Some(1)), HintStyle::Light);
+        assert_eq!(HintStyle::for_output(1.0, None), HintStyle::Full);
+        assert_eq!(HintStyle::for_output(1.0, Some(0)), HintStyle::None);
+    }
+
+    #[test]
+    fn subpixel_position_quarters() {
+        // QFixed 0.30 -> 0.25, 5.0 -> 0 (one unit above the integer is below the first quarter)
+        assert_eq!(subpixel_quarter(19), 16);
+        assert_eq!(subpixel_quarter(5 * 64), 0);
+        assert_eq!(subpixel_quarter(0), 0);
+        assert_eq!(subpixel_quarter(5 * 64 + 40), 32);
+        assert_eq!(subpixel_quarter(-30), 0.max(subpixel_quarter(-30)));
+    }
+
+    #[test]
+    fn blend_over_transparent_scales_by_coverage() {
+        let mut dst = [0u8; 4];
+        blend_pixel(&mut dst, [100, 120, 140, 255], 128);
+        assert_eq!(dst, [50, 60, 70, 128]);
+        let mut dst = [10, 10, 10, 255];
+        blend_pixel(&mut dst, [200, 200, 200, 255], 255);
+        assert_eq!(dst, [200, 200, 200, 255]);
+    }
+}

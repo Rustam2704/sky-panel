@@ -41,3 +41,9 @@ pub mod slide {
 pub mod plasma_shell {
     protocol!("./protocols/plasma-shell.xml", []);
 }
+
+/// `org_kde_kwin_dpms_manager` v1 / `org_kde_kwin_dpms` v1: KWin pushes the DPMS mode of an output on creation and on every
+/// change (`KWin/src/wayland/dpms.cpp:79-85`): the screen-off event source (step 1.7, M2).
+pub mod dpms {
+    protocol!("./protocols/dpms.xml", []);
+}

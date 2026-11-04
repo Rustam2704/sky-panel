@@ -27,3 +27,9 @@ sha256:
 3796bbc8d922df764dbee8ff147c3b945c023469d92695c0d59eabe39793afaa  protocols/shadow.xml
 44b94434b6476bf76b3bb887081d66f199cb4a891f90cf39a55fde7656ac20e7  protocols/slide.xml
 e41e3f3db9d0bc728e3e400b0a1ea821820a17890de21ed082e5272769a2e0c7  protocols/wlr-layer-shell-unstable-v1.xml
+
+dpms.xml          org_kde_kwin_dpms_manager v1, org_kde_kwin_dpms v1 (step 1.7: screen-off event source, M2)
+    Same origin and licence as shadow.xml (plasma-wayland-protocols tree inside crate wayland-protocols-plasma 0.3.12).
+    KWin 6.8.2 still ships the server side: src/wayland/dpms.cpp, global version 1, listed in the bench's global table
+    (oracle R5-raw/outputs-tables/globals.md: org_kde_kwin_dpms_manager 1, "not bound" by the original).
+948b8249aad3bd7929d5442f48cf9d0105a37689756fe1f388052361cd9e0463  protocols/dpms.xml

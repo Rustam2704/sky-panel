@@ -7,19 +7,28 @@
 //! 2. Each Sky indicator publishes `Layout.preferredWidth = kindWidth + (effectiveGap - trayComp) / 1.4`
 //!    (indicator `main.qml:518-520`), `min = max = preferred`; the widths are reference px divided by the constant
 //!    `PanelScale.referencePxPerLogicalPx = 1.4`, on every output (not the output's own scale).
-//! 3. Plasma's panel containment is a `QQuickGridLayout`, 8 px inset on both sides, `rowSpacing` 4. Every cell of a
-//!    fixed item is `ceil(preferred)` wide (the item itself keeps its fractional width), cells follow each other with the
-//!    spacing, so slot x are integers and the visible gap is 4.0..5.0. A cell whose preferred width is mathematically an
-//!    integer but is `55.00000000000001` in IEEE doubles (layout, power) takes the next pixel: the expressions below keep
-//!    the original's operand order so the doubles are bit-equal.
-//! 4. The spacer (`panelspacer`, preferred = `containment width - everything else`) and the dock (preferred 600, minimum
-//!    `max(60 + round(62/1.4), row)`) share what is left.
+//! 3. Plasma's panel containment is a `QQuickGridLayout` (plasma-desktop v6.8.2 `containments/panel/main.qml:405-445`): every
+//!    applet sits in an `AppletContainer` whose `Layout.minimum/preferred/maximumWidth` come from the applet's hints by the
+//!    `findPositive` rules of `main.qml:278-285` (`container_hints`), `columnSpacing` 4, the grid inset 8 px on both sides. The grid
+//!    arithmetic is Qt 6.12.0's `QGridLayoutEngine` (`layout/qgrid.rs`, a translation of `calculateGeometries` with
+//!    `snapToPixelGrid`): a fixed item's cell is `ceil(hint)` wide while the item keeps its fractional width (slot x are integers, the
+//!    visible gap 4.0..5.0); a cell whose preferred width is mathematically an integer but is `55.00000000000001` in IEEE doubles
+//!    (layout, power) takes the next pixel, so the expressions below keep the original's operand order.
+//! 4. The spacer (`panelspacer`: minimum 1, preferred `optimalSize` = containment width minus every other child at its preferred width
+//!    plus one `rowSpacing` each, the `Repeater` child included, `panel_spacer_optimal_sizes`) and the dock (minimum
+//!    `max(60 + round(62/1.4), row)`, preferred 600) both fill the width; when the sum of the preferred sizes exceeds the grid, Qt
+//!    shrinks them by `desired * (available / sumDesired) ^ (desired / sumDesired)` (`growthFactorBelowPreferredSize`).
+//!    `lastSpacer` (visible when no applet fills the width) is a layout child too.
+//! 5. Pictures and glyphs inside a slot are positioned by `QQuickAnchors` (`centerIn`: `qRound(parent/2) - qRound(item/2) +
+//!    offset`), see `finish_slot`.
 //!
-//! Evidence: `oracle/geom-owner/` (0.5, owner config at scale 1.4 and 1.0). Open: the exact split of the free width between
-//! spacer and dock is Qt's shrink arithmetic; the model here (interpolation between minimum and preferred) is within 3 px
-//! of the oracle on the two measured panels, see `50-done-1-3a.md`.
+//! Evidence: `oracle/geom-owner/` (0.5, owner config at scale 1.4 and 1.0) and `oracle/geom-owner/layout-hints.txt` (the container
+//! hints of every layout child read in the bench, step 1.3a-fix); 0 px on all 21 slots of both panels (`tests/layout_owner.rs`).
 
 use crate::settings::EffItem;
+
+mod qgrid;
+use qgrid::{SizeHints, arrange_row, q_round};
 
 /// `Sky.PanelScale.referencePxPerLogicalPx`.
 pub const REF: f64 = 1.4;
@@ -226,27 +235,68 @@ fn preferred_width(item: &EffItem, m: &Metrics, p: &Params) -> (f64, Option<Pict
     (base + m.gap_term(), pic)
 }
 
+/// `Layout.*` of the applet (`PlasmoidItem`), as `libplasma` propagates the representation's hints. Negative = the QML
+/// default (`preferredWidth -1`); the maximum defaults to infinity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppletHints {
+    min: f64,
+    pref: f64,
+    max: f64,
+    fill: bool,
+}
+
+impl AppletHints {
+    /// A Sky indicator: `Layout.minimumWidth = maximumWidth = preferredWidth` (indicator `main.qml:19-21`).
+    fn fixed(w: f64) -> Self {
+        Self { min: w, pref: w, max: w, fill: false }
+    }
+}
+
+/// `findPositive(first, second)` of the containment's `AppletContainer`.
+fn find_positive(first: f64, second: f64) -> f64 {
+    if first > 0.0 { first } else { second }
+}
+
+/// The three `Layout.*Width` values of the `AppletContainer` that wraps an applet (containment `main.qml:278-285`, horizontal).
+fn container_hints(a: &AppletHints, avail_height: f64, root_width: f64) -> SizeHints {
+    let min = find_positive(a.min, avail_height);
+    let pref = find_positive(a.pref, min);
+    let max = if a.fill { find_positive(a.max, root_width) } else { a.max.min(pref) };
+    SizeHints { min, pref, max }
+}
+
 struct Draft {
     slot: Slot,
     metrics: Option<Metrics>,
     pic: Option<Picture>,
     item: Option<EffItem>,
+    applet: AppletHints,
+    /// `panelspacer` with `expanding` true: its preferred width is `optimalSize`.
+    expanding_spacer: bool,
 }
 
 /// Lay out `items` (hidden ones are skipped here, like the JS does).
 pub fn layout(items: &[EffItem], p: &Params) -> Layout {
     let mut drafts: Vec<Draft> = Vec::new();
+    let dock_min = (60.0 + js_round(62.0 / REF)).max(p.dock_row_width);
     for item in items.iter().filter(|i| i.visible) {
         let kind = item.kind.as_str();
         match kind {
-            "kickoff" => drafts.push(fixed_draft(item, KICKOFF_W, None, None)),
+            // the stock kickoff applet: Layout.minimumWidth = preferredWidth = panel height, maximum default (measured 0.5/1.3a-fix)
+            "kickoff" => {
+                let a = AppletHints { min: KICKOFF_W, pref: KICKOFF_W, max: f64::INFINITY, fill: false };
+                drafts.push(fixed_draft(item, KICKOFF_W, None, None, a, false));
+            }
+            // panelspacer: min 1 (edit mode off), preferred = optimalSize (filled in below), fillWidth = `expanding`
             "spacer" => {
-                let mut d = fixed_draft(item, SPACER_MIN, None, None);
+                let a = AppletHints { min: SPACER_MIN, pref: 0.0, max: f64::INFINITY, fill: true };
+                let mut d = fixed_draft(item, SPACER_MIN, None, None, a, true);
                 d.slot.stretch = true;
                 drafts.push(d);
             }
             "dock" => {
-                let mut d = fixed_draft(item, DOCK_PREFERRED, None, None);
+                let a = AppletHints { min: dock_min, pref: DOCK_PREFERRED, max: f64::INFINITY, fill: true };
+                let mut d = fixed_draft(item, DOCK_PREFERRED, None, None, a, false);
                 d.slot.stretch = true;
                 drafts.push(d);
             }
@@ -257,38 +307,63 @@ pub fn layout(items: &[EffItem], p: &Params) -> Layout {
                         "org.kde.plasma.battery" => p.trays.battery,
                         _ => p.trays.volume,
                     };
-                    drafts.push(Draft { slot: tray_slot(plugin, key, w), metrics: None, pic: None, item: None });
+                    // the stock system tray: Layout.minimumWidth = content + smallSpacing, preferred unset, maximum default
+                    let a = AppletHints { min: w, pref: -1.0, max: f64::INFINITY, fill: false };
+                    drafts.push(Draft { slot: tray_slot(plugin, key, w), metrics: None, pic: None, item: None, applet: a, expanding_spacer: false });
                 }
                 let m = Metrics::of(item, p.no_trays);
                 let (hint, pic) = preferred_width(item, &m, p);
-                drafts.push(fixed_draft(item, hint, Some(m), pic));
+                drafts.push(fixed_draft(item, hint, Some(m), pic, AppletHints::fixed(hint), false));
             }
         }
     }
 
     let n = drafts.len();
     let grid_width = p.window_width - 2.0 * INSET;
-    let gaps = SPACING * n.saturating_sub(1) as f64;
-    let fixed_cells: f64 = drafts.iter().filter(|d| !d.slot.stretch).map(|d| d.slot.cell).sum();
-    let free = grid_width - fixed_cells - gaps;
-    distribute_stretch(&mut drafts, free, p);
+    let root_width = p.window_width;
 
-    // positions: x of the first cell = inset, every next = ceil of the previous end plus spacing (cells are integers)
-    let mut x = INSET;
-    let mut slots = Vec::with_capacity(n);
-    for mut d in drafts {
-        d.slot.rect.x = x;
-        if !d.slot.stretch {
-            d.slot.rect.w = d.slot.hint;
+    // the containers' own hints (everything except the expanding spacers, whose preferred width depends on them)
+    let mut containers: Vec<SizeHints> = drafts.iter().map(|d| container_hints(&d.applet, SLOT_H, root_width)).collect();
+    let optimal = panel_spacer_optimal_sizes(&drafts, &containers, root_width, !has_fill(&drafts));
+    let mut next_spacer = 0;
+    for (i, d) in drafts.iter_mut().enumerate() {
+        if d.expanding_spacer {
+            d.applet.pref = optimal[next_spacer];
+            d.slot.hint = optimal[next_spacer];
+            next_spacer += 1;
+            containers[i] = container_hints(&d.applet, SLOT_H, root_width);
         }
-        x += d.slot.cell + SPACING;
+    }
+
+    // the children of the containment's GridLayout that take part: every visible container, plus `lastSpacer` (visible when no
+    // applet fills the width; hints: minimum 0, preferred unset -> fallback width 0, maximum default, fillWidth)
+    let mut hints: Vec<SizeHints> = containers.iter().map(|c| c.effective()).collect();
+    let last_spacer = !has_fill(&drafts);
+    if last_spacer {
+        hints.push(LAST_SPACER_HINTS.effective());
+    }
+    let cells = arrange_row(&hints, SPACING, grid_width);
+
+    let mut slots = Vec::with_capacity(n);
+    for (mut d, c) in drafts.into_iter().zip(&cells) {
+        d.slot.rect.x = INSET + c.x;
+        d.slot.rect.w = c.width;
+        d.slot.cell = c.cell;
         finish_slot(&mut d, p);
         slots.push(d.slot);
     }
     Layout { slots, grid_width }
 }
 
-fn fixed_draft(item: &EffItem, hint: f64, m: Option<Metrics>, pic: Option<Picture>) -> Draft {
+/// `Layout.fillWidth` of at least one applet (`checkLastSpacer`: `hasSpacer`).
+fn has_fill(drafts: &[Draft]) -> bool {
+    drafts.iter().any(|d| d.applet.fill)
+}
+
+/// The `lastSpacer` item of the containment (`Layout.fillWidth: true`, nothing else set).
+const LAST_SPACER_HINTS: SizeHints = SizeHints { min: 0.0, pref: -1.0, max: f64::INFINITY };
+
+fn fixed_draft(item: &EffItem, hint: f64, m: Option<Metrics>, pic: Option<Picture>, applet: AppletHints, expanding_spacer: bool) -> Draft {
     Draft {
         slot: Slot {
             key: item.key.clone(),
@@ -305,45 +380,39 @@ fn fixed_draft(item: &EffItem, hint: f64, m: Option<Metrics>, pic: Option<Pictur
         metrics: m,
         pic,
         item: Some(item.clone()),
+        applet,
+        expanding_spacer,
     }
 }
 
-/// Spacer + dock share `free`: the spacer's preferred width is what the panel width leaves after every other item at its
-/// preferred width and the spacings (`panelspacer/main.qml optimalSize`), both shrink between preferred and minimum in
-/// proportion to `preferred - minimum` (Qt Quick Layouts), the dock is rounded to whole px and the spacer takes the rest.
-fn distribute_stretch(drafts: &mut [Draft], free: f64, p: &Params) {
-    let spacer = drafts.iter().position(|d| d.slot.stretch && d.slot.key == "spacer");
-    let dock = drafts.iter().position(|d| d.slot.stretch && d.slot.key == "dock");
-    let dock_min = dock.map(|_| (60.0 + js_round(62.0 / REF)).max(p.dock_row_width));
-    match (spacer, dock) {
-        (Some(s), Some(d)) => {
-            let dmin = dock_min.unwrap_or(0.0);
-            let dpref = DOCK_PREFERRED.max(dmin);
-            let n = drafts.len() as f64;
-            let others: f64 = drafts.iter().filter(|x| x.slot.key != "spacer" && x.slot.key != "dock").map(|x| x.slot.hint).sum();
-            let spacer_pref = (p.window_width - (others + dpref + SPACING * (n - 1.0))).max(0.0);
-            let min_sum = SPACER_MIN + dmin;
-            let (dock_w, spacer_w) = if free <= min_sum {
-                (dmin, SPACER_MIN)
-            } else {
-                let span = (dpref - dmin) + (spacer_pref - SPACER_MIN);
-                let f = if span > 0.0 { ((free - min_sum) / span).min(1.0) } else { 0.0 };
-                let dw = js_round(dmin + (dpref - dmin) * f);
-                (dw, free - dw)
-            };
-            drafts[d].slot.rect.w = dock_w;
-            drafts[d].slot.cell = dock_w;
-            drafts[s].slot.rect.w = spacer_w.max(0.0);
-            drafts[s].slot.cell = spacer_w.max(0.0);
-        }
-        (Some(i), None) | (None, Some(i)) => {
-            let min = if Some(i) == dock { dock_min.unwrap_or(0.0) } else { SPACER_MIN };
-            let w = free.floor().max(min);
-            drafts[i].slot.rect.w = w;
-            drafts[i].slot.cell = w;
-        }
-        (None, None) => {}
+/// `panelspacer/main.qml` `optimalSize` for every expanding spacer, translated line by line (plasma-workspace v6.8.2). The
+/// children visited are those of the containment's GridLayout in child order: the containers, then the `Repeater` (visible, its
+/// attached `Layout` has minimum 0 / preferred -1 / maximum infinity, so it adds one `rowSpacing`), then `lastSpacer` when it
+/// is visible. Measured: `oracle/geom-owner/layout-hints.txt` (spacer preferred 238.714 = 2057 - 1814.286 - 4).
+fn panel_spacer_optimal_sizes(drafts: &[Draft], containers: &[SizeHints], root_width: f64, last_spacer: bool) -> Vec<f64> {
+    let mut expanding_spacers = 0usize;
+    let mut size_hints: Vec<f64> = vec![0.0];
+    // (min, pref, max) as `child.Layout.*` read them
+    let mut others: Vec<(f64, f64, f64)> = containers.iter().map(|c| (c.min, c.pref, c.max)).collect();
+    others.push((0.0, -1.0, f64::INFINITY)); // Repeater
+    if last_spacer {
+        others.push((LAST_SPACER_HINTS.min, LAST_SPACER_HINTS.pref, LAST_SPACER_HINTS.max));
     }
+    for (i, (min, pref, max)) in others.iter().enumerate() {
+        if drafts.get(i).is_some_and(|d| d.expanding_spacer) {
+            size_hints.push(0.0);
+            expanding_spacers += 1;
+        } else {
+            let last = size_hints.len() - 1;
+            size_hints[last] += max.min(min.max(*pref)) + SPACING;
+        }
+    }
+    let last = size_hints.len() - 1;
+    size_hints[0] *= 2.0;
+    size_hints[last] *= 2.0;
+    (0..expanding_spacers)
+        .map(|idx| (root_width / expanding_spacers as f64 - size_hints[idx] / 2.0 - size_hints[idx + 1] / 2.0).max(0.0))
+        .collect()
 }
 
 /// Picture, glyph and hit rectangles of a slot whose rect is final.
@@ -363,8 +432,10 @@ fn finish_slot(d: &mut Draft, p: &Params) {
         return;
     };
     let centre_off = m.gap_term() / 2.0; // anchors.horizontalCenterOffset = (effectiveGap - trayComp) / (2 * 1.4)
-    let local_y = |h: f64| (SLOT_H - h) / 2.0; // anchors.centerIn
-    let ceil_y = |h: f64| r.y + local_y(h).ceil(); // Qt snaps the centred y up to a whole logical px
+    // `anchors.centerIn` / `verticalCenter`: QQuickAnchors `hcenter`/`vcenter` use `qRound(size / 2)` of the parent and of the item
+    // (qquickanchors.cpp:48-62, `alignWhenCentering` default true); the offset is added unrounded (centerInChanged, :188-197)
+    let centre_y = |h: f64| r.y + q_round(r.h / 2.0) - q_round(h / 2.0);
+    let centre_x = |w: f64| r.x + q_round(r.w / 2.0) - q_round(w / 2.0) + centre_off;
     match item.kind.as_str() {
         "apple" => {
             let appl_box = m.px(70.0);
@@ -376,12 +447,12 @@ fn finish_slot(d: &mut Draft, p: &Params) {
         "power" => {
             let side = m.px(65.0) / REF;
             let right_margin = m.px(-9.0) / REF;
-            d.slot.glyph = Some(Rect { x: r.right() - side - right_margin, y: ceil_y(side), w: side, h: side });
+            d.slot.glyph = Some(Rect { x: r.right() - side - right_margin, y: centre_y(side), w: side, h: side });
             d.slot.hit = Some(r);
         }
         "launcher" => {
             let side = m.px(40.0) / REF;
-            d.slot.glyph = Some(Rect { x: r.x + (r.w - side) / 2.0 + centre_off, y: ceil_y(side), w: side, h: side });
+            d.slot.glyph = Some(Rect { x: centre_x(side), y: centre_y(side), w: side, h: side });
             d.slot.hit = Some(r);
         }
         "gap" => {}
@@ -404,7 +475,7 @@ fn finish_slot(d: &mut Draft, p: &Params) {
                 let factor = if pic.svg { m.scale } else { 1.0 };
                 let w = js_round(pic.w * factor) / REF;
                 let h = js_round(pic.h * factor) / REF;
-                d.slot.picture = Some(Rect { x: r.x + (r.w - w) / 2.0 + centre_off, y: ceil_y(h), w, h });
+                d.slot.picture = Some(Rect { x: centre_x(w), y: centre_y(h), w, h });
             }
             // the shared MouseArea spans the tray slot to the left (`width: compact.width + trayComp / 1.4`)
             let tray = m.tray_comp / REF;

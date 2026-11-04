@@ -6,6 +6,7 @@ use std::error::Error;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::OutputState;
+use calloop::channel::{self, Channel};
 use calloop::signals::{Signal, Signals};
 use calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -29,16 +30,23 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use super::layer::{make_shadow_buffer, DrawEnv, Identity, Panel};
 use super::output::{log_roster, Role, Roster};
+use super::protocols::dpms::client::org_kde_kwin_dpms::{self, OrgKdeKwinDpms};
+use super::protocols::dpms::client::org_kde_kwin_dpms_manager::OrgKdeKwinDpmsManager;
 use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
 use super::protocols::slide::client::org_kde_kwin_slide_manager::OrgKdeKwinSlideManager;
+use crate::data::fire::{self, FireIndex};
+use crate::data::screen::{Change, ScreenPower};
+use crate::data::state::{FireGate, Input, PanelView, StateModel};
+use crate::dbus::genmon_state;
 use crate::log;
 use crate::start::{Hooks, Start};
 use crate::theme::Rgb;
 
 /// Protocol globals the panel binds. The versions equal what the original negotiates in the bench (R5 section 1): layer
-/// shell 5, viewporter 1, fractional scale 1, background effect 1, shadow 2, slide 1, cursor shape 1.
+/// shell 5, viewporter 1, fractional scale 1, background effect 1, shadow 2, slide 1, cursor shape 1. Step 1.7 adds one the
+/// original never bound: `org_kde_kwin_dpms_manager` 1, the screen-off event source (M2).
 pub struct Globals {
     pub layer_shell: ZwlrLayerShellV1,
     pub viewporter: WpViewporter,
@@ -47,6 +55,7 @@ pub struct Globals {
     pub shadow: Option<OrgKdeKwinShadowManager>,
     pub slide: Option<OrgKdeKwinSlideManager>,
     pub cursor_shape: Option<WpCursorShapeManagerV1>,
+    pub dpms: Option<OrgKdeKwinDpmsManager>,
 }
 
 impl Globals {
@@ -73,7 +82,12 @@ impl Globals {
         optional("org_kde_kwin_slide_manager", slide.is_some());
         let cursor_shape = globals.bind::<WpCursorShapeManagerV1, _, _>(qh, 1..=1, Plain).ok();
         optional("wp_cursor_shape_manager_v1", cursor_shape.is_some());
-        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape })
+        let dpms = globals.bind::<OrgKdeKwinDpmsManager, _, _>(qh, 1..=1, Plain).ok();
+        if dpms.is_none() {
+            // the strip then falls back to the screen_off of genmond's state JSON (the original's only source)
+            log::warn("global-missing", &[("global", "org_kde_kwin_dpms_manager"), ("effect", "screen-off from the state JSON only")]);
+        }
+        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms })
     }
 }
 
@@ -101,6 +115,14 @@ pub struct App {
     /// Test hooks of this run (step 1.8); read by the steps that own the hooked inputs.
     pub hooks: Hooks,
     pub(crate) panels: Vec<Panel>,
+    /// Step 1.7: what the session bus and the compositor say about the fire (built fresh at start).
+    pub(crate) state: StateModel,
+    pub(crate) power: ScreenPower,
+    gate: FireGate,
+    /// the DPMS object of each panel's output (panel id, object)
+    dpms: Vec<(u32, OrgKdeKwinDpms)>,
+    /// `index.json` of the directory `/org/sky/Genmon/fire` names; read when the directory changes (IND:57-64)
+    pub(crate) fire_index: FireIndex,
     next_panel_id: u32,
     pointer: Option<PointerState>,
     pub(crate) exit: bool,
@@ -130,6 +152,11 @@ impl App {
             background: start.background,
             hooks: start.hooks,
             panels: Vec::new(),
+            state: StateModel::new(&std::env::var("HOME").unwrap_or_default()),
+            power: ScreenPower::new(),
+            gate: FireGate::new(),
+            dpms: Vec::new(),
+            fire_index: FireIndex::default(),
             next_panel_id: 1,
             pointer: None,
             exit: false,
@@ -162,7 +189,14 @@ impl App {
             &[("panel", &id.to_string()), ("output", panel.label()), ("role", role.as_str()), ("wl_output", &panel.output.id().protocol_id().to_string())],
         );
         self.panels.push(panel);
+        if let Some(manager) = &self.globals.dpms {
+            // the compositor answers with `supported`, `mode`, `done`: the start state of this screen, no probe
+            let object = manager.get(&self.panels[self.panels.len() - 1].output, qh, PanelData { id });
+            self.power.track(id);
+            self.dpms.push((id, object));
+        }
         log_roster(&self.roster());
+        self.refresh_fire();
     }
 
     /// `update_output`: the name may arrive after the announcement on a server without wl_output v4.
@@ -177,6 +211,8 @@ impl App {
         panel.output_name = name;
         panel.role = role;
         log_roster(&self.roster());
+        // the fullscreen list names outputs: a late name can change the verdict
+        self.refresh_fire();
     }
 
     /// Destroy the panel of an output that went away.
@@ -191,7 +227,80 @@ impl App {
             let panel = self.panels.remove(i);
             log::info("panel-remove", &[("panel", &id.to_string()), ("output", panel.label()), ("role", panel.role.as_str()), ("reason", reason)]);
             panel.destroy(&self.globals);
+            if let Some(i) = self.dpms.iter().position(|(k, _)| *k == id) {
+                self.dpms.remove(i).1.release();
+            }
+            self.power.forget(id);
+            self.gate.forget(id);
             log_roster(&self.roster());
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------- step 1.7 inputs
+
+    /// Verdicts of the fire on every panel; every change is one log line (`fire-visible`). The strip of step 3.5 reads the same
+    /// verdict to start and stop its 60 ms clock; until then the line is the observable.
+    fn refresh_fire(&mut self) {
+        let views: Vec<(u32, String, Option<bool>)> = self
+            .panels
+            .iter()
+            .map(|p| {
+                let name = p.output_name.clone().unwrap_or_default();
+                let off = self.power.is_off(p.id, p.output_name.as_deref(), &self.hooks);
+                (p.id, name, off)
+            })
+            .collect();
+        let panels: Vec<PanelView<'_>> = views.iter().map(|(key, output, screen_off)| PanelView { key: *key, output, screen_off: *screen_off }).collect();
+        for (key, paused) in self.gate.refresh(&self.state, &panels) {
+            let Some(p) = self.panels.iter().find(|p| p.id == key) else { continue };
+            log::info(
+                "fire-visible",
+                &[("output", p.label()), ("visible", if paused.is_none() { "true" } else { "false" }), ("reason", paused.map_or("-", |r| r.as_str()))],
+            );
+        }
+    }
+
+    /// One fact from the session bus.
+    pub(crate) fn input(&mut self, input: Input) {
+        match &input {
+            Input::GenmonOwner(p) => log::info("genmon-owner", &[("present", &p.to_string())]),
+            Input::ScreenSaverOwner(p) => log::info("screensaver-owner", &[("present", &p.to_string())]),
+            Input::Locked(l) => log::info("locked", &[("value", &l.to_string())]),
+            Input::StateJson(_) | Input::FireJson(_) => {}
+        }
+        let changed = self.state.apply(input);
+        if changed.fire_dir {
+            self.load_fire_index();
+        }
+        if changed.visibility {
+            self.refresh_fire();
+        }
+    }
+
+    /// `readFireIndex()` (IND:57-64): the index of the directory the state names, at start and whenever the directory changes.
+    pub(crate) fn load_fire_index(&mut self) {
+        let dir = self.state.fire_dir().clone();
+        self.fire_index = fire::read_index(&dir);
+        log::info("fire-dir", &[("dir", &dir.display().to_string()), ("sheets", &self.fire_index.has_sheets().to_string())]);
+    }
+
+    /// `org_kde_kwin_dpms.done` of one panel's output.
+    fn dpms_done(&mut self, id: u32) {
+        let change = self.power.done(id);
+        if let Some(c) = change {
+            self.screen_changed(c);
+        }
+        self.refresh_fire();
+    }
+
+    fn screen_changed(&mut self, c: Change) {
+        let label = self.panels.iter().find(|p| p.id == c.key).map(|p| p.label().to_string()).unwrap_or_default();
+        log::info(if c.now_off { "screen-off" } else { "screen-on" }, &[("output", &label)]);
+        if c.woke() {
+            // `screen_on()`: every item runs again; items arrive in steps 2.x, the panel's own picture is redrawn now
+            let Some(panel) = self.panels.iter_mut().find(|p| p.id == c.key) else { return };
+            let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, background: self.background };
+            panel.redraw(&mut env);
         }
     }
 
@@ -219,6 +328,19 @@ impl Dispatch2<ZwlrLayerSurfaceV1, App> for PanelData {
             // the compositor closed the surface (output removed): the panel goes with it, nothing is recreated here;
             // a returning output arrives as a new wl_output global
             zwlr_layer_surface_v1::Event::Closed => app.remove_panel(self.id, "closed"),
+        }
+    }
+}
+
+impl Dispatch2<OrgKdeKwinDpms, App> for PanelData {
+    fn event(&self, app: &mut App, _: &OrgKdeKwinDpms, event: org_kde_kwin_dpms::Event, _: &Connection, _: &QueueHandle<App>) {
+        match event {
+            org_kde_kwin_dpms::Event::Supported { supported } => {
+                // virtual/nested outputs say 0; `mode` is pushed all the same (dpms.xml), so nothing depends on it
+                log::info("dpms-supported", &[("panel", &self.id.to_string()), ("supported", &supported.to_string())]);
+            }
+            org_kde_kwin_dpms::Event::Mode { mode } => app.power.mode(self.id, mode),
+            org_kde_kwin_dpms::Event::Done => app.dpms_done(self.id),
         }
     }
 }
@@ -330,12 +452,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let (globals, event_queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("registry: {e}"))?;
     let qh = event_queue.handle();
     let mut app = App::new(&globals, &qh, start)?;
+    app.load_fire_index();
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
     WaylandSource::new(conn, event_queue)
         .insert(handle.clone())
         .map_err(|e| format!("wayland source: {e}"))?;
+    // session-bus facts (genmond state, fire dir, ScreenSaver): one worker thread blocks on the bus, the loop wakes per message
+    let (tx, rx): (_, Channel<Input>) = channel::channel();
+    handle
+        .insert_source(rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(input) = event {
+                app.input(input);
+            }
+        })
+        .map_err(|e| format!("bus channel: {e}"))?;
+    if let Err(e) = genmon_state::spawn(Box::new(move |input| {
+        // the loop is gone only when the process is stopping
+        let _ = tx.send(input);
+    })) {
+        log::error("dbus-worker-failed", &[("worker", "genmon-state"), ("error", &e.to_string())]);
+    }
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
     handle
         .insert_source(signals, |_, _, app: &mut App| app.exit = true)

@@ -3,6 +3,8 @@
 //! Step 1.1: one layer surface per output with the exact values of the original panel, fractional scale + viewport by
 //! formula, blur region, shadow, slide, cursor shape, and a plain background drawn from `theme.json`.
 
+pub mod data;
+pub mod dbus;
 pub mod geometry;
 pub mod layout;
 pub mod log;

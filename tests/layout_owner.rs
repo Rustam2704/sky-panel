@@ -1,6 +1,6 @@
 //! Layout engine against the 0.5 oracle: the owner's `panel.json` (gpu re-inserted by the loader) on the 2057 px panel of the
-//! 1.4 output and the 2880 px panel of the 1.0 output. Slot x and width must equal the table (0 px), except the two items
-//! that share the free width, which are checked against the documented residual.
+//! 1.4 output and the 2880 px panel of the 1.0 output. Slot x and width of all 21 slots must equal the table (0 px), the
+//! spacer/dock split included (step 1.3a-fix: Qt's `QGridLayoutEngine` arithmetic translated into `src/layout/qgrid.rs`).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
@@ -53,6 +53,12 @@ fn run(which: &str) -> (layout::Layout, Vec<J>) {
     let t = tables();
     let rows = t[which]["rows"].as_array().expect("rows").clone();
     let window = t[which]["window_w"].as_f64().expect("w");
+    (run_at(window), rows)
+}
+
+/// The owner panel at an arbitrary window width (no oracle: the engine is Qt's, see `src/layout/qgrid.rs`).
+fn run_at(window: f64) -> layout::Layout {
+    let t = tables();
     // natural sizes = sourceSize at scale 1.4 (at 1.0 the Image's sourceSize is the device size of the logical box)
     let pics = pictures(t["v14"]["rows"].as_array().expect("rows"));
     let pic = |k: &str| pics.get(k).copied();
@@ -65,7 +71,7 @@ fn run(which: &str) -> (layout::Layout, Vec<J>) {
         picture: &pic,
         fallback_width: &fb,
     };
-    (layout::layout(&owner_items(), &params), rows)
+    layout::layout(&owner_items(), &params)
 }
 
 fn kind_name(s: &layout::Slot) -> String {
@@ -75,11 +81,10 @@ fn kind_name(s: &layout::Slot) -> String {
     }
 }
 
-/// Compare with the oracle. Returns (max |dx|, max |dw|) over the two stretch items (spacer, dock).
-fn compare(which: &str) -> (f64, f64) {
+/// Compare with the oracle: every slot, x and width, 0 px (LAY-013, ITM-003 for the spacer/dock pair). Returns the number of slots.
+fn compare(which: &str) -> usize {
     let (lay, rows) = run(which);
     assert_eq!(lay.slots.len(), rows.len(), "slot count");
-    let (mut stretch_dx, mut stretch_dw) = (0.0f64, 0.0f64);
     for (i, (slot, row)) in lay.slots.iter().zip(&rows).enumerate() {
         let widget = row["widget"].as_str().expect("widget");
         let kind = row["kind"].as_str().expect("kind");
@@ -93,28 +98,48 @@ fn compare(which: &str) -> (f64, f64) {
         };
         assert!(ok_name, "{which} #{i}: ours {name}, oracle {kind} ({widget})");
         let (wx, ww) = (row["x"].as_f64().expect("x"), row["w"].as_f64().expect("w"));
-        let (dx, dw) = ((slot.rect.x - wx).abs(), (slot.rect.w - ww).abs());
-        if slot.stretch {
-            stretch_dx = stretch_dx.max(dx);
-            stretch_dw = stretch_dw.max(dw);
-        } else {
-            // the dock's own x moves with the spacer width; everything else is exact to 0 px
-            if name != "dock" {
-                assert_eq!(dx, 0.0, "{which} #{i} {name}: x {} vs {wx}", slot.rect.x);
-            }
-            assert!(dw < 1e-9, "{which} #{i} {name}: w {} vs {ww}", slot.rect.w);
-        }
+        let id = if slot.stretch { "LAY-013/ITM-003" } else { "LAY-015" };
+        assert_eq!(slot.rect.x, wx, "{id} {which} #{i} {name}: x {} vs {wx}", slot.rect.x);
+        assert!((slot.rect.w - ww).abs() < 1e-9, "{id} {which} #{i} {name}: w {} vs {ww}", slot.rect.w);
     }
-    (stretch_dx, stretch_dw)
+    lay.slots.len()
 }
 
 #[test]
-fn every_fixed_slot_equals_the_oracle_on_both_panels() {
-    let (dx14, dw14) = compare("v14");
-    let (dx10, dw10) = compare("v10");
-    // the spacer/dock split is the documented residual (50-done-1-3a.md)
-    println!("stretch residual: v14 dx {dx14} dw {dw14}; v10 dx {dx10} dw {dw10}");
-    assert!(dx14 <= 3.0 && dw14 <= 3.0 && dx10 <= 3.0 && dw10 <= 3.0);
+fn every_slot_equals_the_oracle_on_both_panels() {
+    // LAY-013, ITM-003: spacer width, dock x and width are 0 px off at 2057 and 2880 (21 slots each)
+    assert_eq!(compare("v14"), 21);
+    assert_eq!(compare("v10"), 21);
+}
+
+/// Widths without an oracle: the same engine must keep the arithmetic consistent (growth branch of `calculateGeometries` when the
+/// panel is wider than the preferred sizes, minimum branch when it is narrower than the minimum sizes).
+#[test]
+fn other_panel_widths_stay_consistent() {
+    // wider than preferred (4000 px): spacer and dock share exactly what the 19 fixed cells and the gaps leave
+    let wide = run_at(4000.0);
+    let stretch: f64 = wide.slots.iter().filter(|s| s.stretch).map(|s| s.rect.w).sum();
+    assert_eq!(stretch, 4000.0 - 16.0 - 1142.0 - 80.0);
+    let last = wide.slots.last().expect("last");
+    assert_eq!(last.rect.x + last.cell, layout::INSET + wide.grid_width);
+    // narrower than the minimum sizes (900 px): everything sits at its minimum, the dock keeps its row width and the layout overflows
+    let narrow = run_at(900.0);
+    let dock = narrow.slots.iter().find(|s| s.key == "dock").expect("dock");
+    let spacer = narrow.slots.iter().find(|s| s.key == "spacer").expect("spacer");
+    assert_eq!((dock.rect.w, spacer.rect.w), (308.0, 1.0));
+    let last = narrow.slots.last().expect("last");
+    assert!(last.rect.x + last.cell > layout::INSET + narrow.grid_width);
+}
+
+#[test]
+fn spacer_preferred_width_is_the_optimal_size_of_panelspacer() {
+    // measured in the bench (oracle/geom-owner/layout-hints.txt): spacer container preferred 238.714285... at the 2057 panel and
+    // 1061.714285... at the 2880 panel (window width - children at preferred width - one rowSpacing per child incl. the Repeater)
+    for (which, want) in [("v14", 238.71428571428578), ("v10", 1061.7142857142858)] {
+        let (lay, _) = run(which);
+        let spacer = lay.slots.iter().find(|s| s.key == "spacer").expect("spacer");
+        assert!((spacer.hint - want).abs() < 1e-9, "LAY-013 {which}: preferred {} vs {want}", spacer.hint);
+    }
 }
 
 #[test]
@@ -131,12 +156,17 @@ fn total_of_the_free_width_matches_the_oracle() {
     }
 }
 
-/// Picture / glyph rectangles against the oracle: size and y are exact; x of centred art follows the formula
-/// (`centre + (effectiveGap - trayComp)/2.8`) and differs from Qt's by at most 1 px (Qt snaps the child's x in a way the
-/// two measured panels do not pin down: documented in 50-done-1-3a.md, parity rows LAY-007/008).
+/// Picture / glyph rectangles against the oracle (LAY-007, LAY-008): size, x and y exact (0 px). Qt's `anchors.centerIn` uses
+/// `qRound(parent / 2) - qRound(item / 2) + offset` (qquickanchors.cpp), translated in `layout.rs::finish_slot`.
 #[test]
 fn pictures_against_the_oracle() {
-    let (lay, rows) = run("v14");
+    for which in ["v14", "v10"] {
+        pictures_of(which);
+    }
+}
+
+fn pictures_of(which: &str) {
+    let (lay, rows) = run(which);
     let mut worst_x = 0.0f64;
     let mut checked = 0;
     for (slot, row) in lay.slots.iter().zip(&rows) {
@@ -146,14 +176,15 @@ fn pictures_against_the_oracle() {
         let got = got.unwrap_or_else(|| panic!("{name}: no picture rect"));
         let (wx, wy, ww, wh) = (p["x"].as_f64().expect("x"), p["y"].as_f64().expect("y"), p["w"].as_f64().expect("w"), p["h"].as_f64().expect("h"));
         assert!((got.w - ww).abs() < 1e-9 && (got.h - wh).abs() < 1e-9, "{name}: size {}x{} vs {ww}x{wh}", got.w, got.h);
-        assert!((got.y - wy).abs() < 0.05, "{name}: y {} vs {wy}", got.y);
+        assert!((got.y - wy).abs() < 1e-9, "LAY-008 {which} {name}: y {} vs {wy}", got.y);
         worst_x = worst_x.max((got.x - wx).abs());
+        assert!((got.x - wx).abs() < 1e-9, "LAY-008 {which} {name}: x {} vs {wx}", got.x);
         println!("{name:<10} picture x {:8.3} (oracle {wx:8.3})", got.x);
         checked += 1;
     }
     println!("pictures checked {checked}, worst |dx| {worst_x:.3}");
     assert!(checked >= 14);
-    assert!(worst_x <= 1.0, "worst x {worst_x}");
+    assert!(worst_x < 1e-9, "LAY-008 worst x {worst_x}");
 }
 
 /// Workspace strip areas, kickoff blank slot and the stock tray slots of the oracle (mouse areas of the 0.5 table).
@@ -219,6 +250,9 @@ fn own_item_widths_follow_the_indicator_expressions() {
 // parity: LAY-001
 // parity: LAY-002
 // parity: LAY-007
+// parity: LAY-008
+// parity: LAY-013
+// parity: ITM-003
 // parity: LAY-014
 // parity: LAY-015
 // parity: LAY-016

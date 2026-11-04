@@ -1,49 +1,77 @@
-# fullscreen (S1 section 5): a fullscreen client must stack above the panel and the exclusive zone must stay.
-# Oracle (S1): fullscreen window layer 5 > dock layer 3, clientArea(MaximizeArea).y == panel height (47), FullScreenArea == output.
-SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_NEEDS_PLASMASHELL=1
+# parity: WIN-010
+# parity: LIF-006
+# parity: STR-007
+# parity: STR-008
+# parity: STR-009
+# parity: G1-111
+# parity: G1-134
+# fullscreen (plan step 1.7, S1 section 5): a fullscreen client stacks ABOVE the panel (KWin layer 5 > dock layer 3), the exclusive zone
+# stays 47 on every output, and the fire pauses ONLY on the output that carries the fullscreen window.
+# The producer is the ORIGINAL chain: the real sky-genmond (wallpaper half) + the real sky-wallpaper-state.js in the bench KWin publish
+# /org/sky/Genmon/state; the panel consumes it. 2 outputs, one fullscreen window moved between them. Oracle expectation: IND:73-75,
+# `fireVisible = !locked && !screen_off && !fullscreen_outputs.includes(Screen.name)` (S1 section 5: only the dock's own output pauses).
+SCENARIO_OUTPUTS=2 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 run_scenario() {
-    local rc=0
-    cat >"$PANEL_BENCH_DIR/fs.qml" <<'QML'
-import QtQuick
-import QtQuick.Window
-Window {
-    id: w
-    visible: true
-    title: "rust-bench-fullscreen"
-    width: 800; height: 600
-    color: "#202020"
-    Text { anchors.centerIn: parent; color: "white"; text: "fullscreen client"; font.pixelSize: 48 }
-    Timer { interval: 3000; running: true; onTriggered: w.visibility = Window.FullScreen }
-    Timer { interval: 40000; running: true; onTriggered: Qt.quit() }
-}
-QML
-    cat >"$PANEL_BENCH_DIR/probe.js" <<'JS'
-var ws = workspace.windowList();
-for (var i = 0; i < ws.length; i++) { var w = ws[i]; print("RUSTFS WIN " + (w.caption||"") + " class=" + w.resourceClass + " fullScreen=" + w.fullScreen + " dock=" + w.dock + " layer=" + w.layer + " frame=" + w.frameGeometry.x + "," + w.frameGeometry.y + "," + w.frameGeometry.width + "x" + w.frameGeometry.height) }
-var s = workspace.activeScreen;
-print("RUSTFS AREA full=" + JSON.stringify(workspace.clientArea(KWin.FullScreenArea, s, workspace.currentDesktop)) + " max=" + JSON.stringify(workspace.clientArea(KWin.MaximizeArea, s, workspace.currentDesktop)))
-JS
-    sleep 4
-    QT_QPA_PLATFORM=wayland qml6 "$PANEL_BENCH_DIR/fs.qml" >"$PANEL_BENCH_DIR/fs-client.log" 2>&1 &
-    local fs=$!
-    sleep 1; shotm fs-windowed
-    sleep 5; mark 'fullscreen active'
-    local id out
-    id=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$PANEL_BENCH_DIR/probe.js" rust-fs-probe)
-    qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.run >/dev/null 2>&1 || :
+    need_panel || return $?
+    source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
+    local rc=0 n out la wa
+    [[ $(enabled_names) == 'Virtual-0 Virtual-1' ]] || { echo 'SKIP: need exactly Virtual-0 and Virtual-1'; return 77; }
+    start_genmond || return 1
+    start_saver || return 1
+    wait_until 20 grep -q '"outputs"' <(genmon_state) || { echo "FAIL: no per-output state from genmond: $(genmon_state)"; return 1; }
+    sleep 2
+    expect_ev 0 'event=genmon-owner present=true' 1 'the panel sees genmond' || rc=1
+    expect_ev 0 'event=fire-dir .*sheets=true' 1 'fire index read at start (real sheets of this machine)' || rc=1
+    start_window rust-bench-fs
+    move_window fs-move rust-bench-fs Virtual-1 >/dev/null; sleep 2
+    # windowed: nothing pauses
+    n=$(log_n)
+    echo "WINDOWED: $(window_info fs-w rust-bench-fs)  docks: $(dock_layers fs-dw)  work areas: $(work_areas fs-wa)"
+    echo "STATE: $(genmon_state)"
+    [[ $(last_verdict 0 Virtual-0) == true && $(last_verdict 0 Virtual-1) == true ]] || { echo 'FAIL: fire must run on both outputs while nothing is fullscreen'; rc=1; }
+    # fullscreen on Virtual-1
+    mark 'fullscreen on Virtual-1'
+    set_fullscreen fs-on rust-bench-fs true >/dev/null
+    wait_until 10 test "$(last_verdict "$n" Virtual-1)" = false || true
     sleep 1
-    out=$(journalctl --user --no-pager -o cat --since '-20 seconds' 2>/dev/null | grep 'RUSTFS' || :)
-    echo "$out"
-    qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.stop >/dev/null 2>&1 || :
+    out=$(window_info fs-fs rust-bench-fs); la=$(dock_layers fs-dl); wa=$(work_areas fs-wa2)
+    echo "FULLSCREEN: $out  docks: $la  work areas: $wa"
+    echo "STATE: $(genmon_state)"
     shotm fs-fullscreen
-    if panel_alive; then
-        local fsl dockl
-        fsl=$(grep -o 'rust-bench-fullscreen.*' <<<"$out" | grep -o 'layer=[0-9]*' | head -1 | cut -d= -f2)
-        dockl=$(grep 'dock=true' <<<"$out" | grep -o 'layer=[0-9]*' | head -1 | cut -d= -f2)
-        echo "FULLSCREEN_LAYER=${fsl:-none} DOCK_LAYER=${dockl:-none}"
-        [[ -n $fsl && -n $dockl && $fsl -gt $dockl ]] || { echo 'FULLSCREEN_NOT_ABOVE_PANEL (or probe output not found)'; rc=1; }
-        grep -q 'max={"x":0,"y":47' <<<"$out" || { echo 'EXCLUSIVE_ZONE_NOT_47'; rc=1; }
-    else echo 'SKIP panel assertions: no sky-panel'; rc=77; fi
-    kill "$fs" 2>/dev/null || :
+    expect_ev "$n" 'event=fire-visible output=Virtual-1 visible=false reason=fullscreen' 1 'fire paused on the fullscreen output' || rc=1
+    expect_ev "$n" 'event=fire-visible output=Virtual-0' 0 'no verdict change on the other output' || rc=1
+    [[ $out == *"output=Virtual-1 fullScreen=true layer=5" ]] || { echo "FAIL: fullscreen window not on Virtual-1 at layer 5: $out"; rc=1; }
+    [[ $la == "sky-panel@Virtual-0:3 sky-panel@Virtual-1:3" ]] || { echo "FAIL: panels must stay at layer 3 under it: $la"; rc=1; }
+    [[ $wa == 'Virtual-0=47+853 Virtual-1=47+595.85'* ]] || { echo "FAIL: exclusive zone must stay 47 on both outputs: $wa"; rc=1; }
+    # the window moves to the other output while fullscreen
+    n=$(log_n); mark 'fullscreen moves to Virtual-0'
+    move_window fs-move2 rust-bench-fs Virtual-0 >/dev/null
+    wait_until 10 test "$(last_verdict "$n" Virtual-0)" = false || true
+    sleep 1
+    echo "MOVED: $(window_info fs-m2 rust-bench-fs)  STATE: $(genmon_state)"
+    [[ $(last_verdict "$n" Virtual-0) == false && $(last_verdict "$n" Virtual-1) == true ]] || { echo 'FAIL: the pause must follow the window to Virtual-0'; rc=1; }
+    # leaves fullscreen
+    n=$(log_n); mark 'fullscreen off'
+    set_fullscreen fs-off rust-bench-fs false >/dev/null
+    wait_until 10 test "$(last_verdict "$n" Virtual-0)" = true || true
+    sleep 1
+    expect_ev "$n" 'event=fire-visible output=Virtual-0 visible=true reason=-' 1 'fire resumes when the window leaves fullscreen' || rc=1
+    [[ $(last_verdict "$n" Virtual-1) == none ]] || { echo 'FAIL: Virtual-1 was already running'; rc=1; }
+    # a panel that starts while a window is fullscreen takes the state from genmond (Get), no signal needed
+    set_fullscreen fs-on2 rust-bench-fs true >/dev/null; sleep 2
+    mark 'panel restart under fullscreen'
+    kill -9 "$panel_pid"; wait "$panel_pid" 2>/dev/null
+    start_panel "$PANEL_BENCH_DIR/panel-run2.wl.log" || return 1
+    sleep 2
+    PANEL_LOG="$PANEL_BENCH_DIR/panel-run2.wl.log"
+    echo "RUN2 verdicts: V0=$(last_verdict 0 Virtual-0) V1=$(last_verdict 0 Virtual-1)  (window on $(window_info fs-r rust-bench-fs))"
+    out=$(window_info fs-r2 rust-bench-fs)
+    case $out in
+        *output=Virtual-0*) [[ $(last_verdict 0 Virtual-0) == false && $(last_verdict 0 Virtual-1) == true ]] || { echo 'FAIL: run 2 start state wrong'; rc=1; } ;;
+        *output=Virtual-1*) [[ $(last_verdict 0 Virtual-1) == false && $(last_verdict 0 Virtual-0) == true ]] || { echo 'FAIL: run 2 start state wrong'; rc=1; } ;;
+        *) echo "FAIL: window lost: $out"; rc=1 ;;
+    esac
+    kill "$win_pid" "$genmond_pid" "$saver_pid" 2>/dev/null || :
+    panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"
 }

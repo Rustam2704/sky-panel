@@ -1,67 +1,88 @@
-//! Text: shaping and drawing of the panel's fallback texts and workspace digits (step 1.6), plus the `sky_text.py` helpers.
+//! Text: shaping and drawing of the panel's fallback texts and workspace digits, plus the `sky_text.py` helpers.
 //!
-//! Decision by measurement (plan rule 3, `oracle/text-bench.md`): shaping is cosmic-text (harfrust + fontdb, already linked
-//! for the layout step), drawing is either the swash glyph raster (hinted bitmaps, what Qt's software path resembles) or the
-//! glyph outline filled by tiny-skia (vector, any scale). Both are exposed so the benchmark can compare them against the
-//! Qt references of step 0.6; the panel uses the one the benchmark names.
+//! Step 1.3a-fix (owner rejection of D-1.6-1 "text raster != Qt"): the pixels now come from FreeType called the way Qt calls
+//! it (`QFontEngineFT`, see `ft.rs`: hint style by the DPR rule, load flags, design or hinted advances, subpixel positions, fake
+//! bold by `FT_GlyphSlot_Embolden`, scale by FreeType's transform, `blend_pixel` without gamma). Shaping (glyph ids) is
+//! cosmic-text (harfrust); the advances are FreeType's, as Qt replaces HarfBuzz's with the font engine's. The faces used by the panel
+//! (Diablo, Diablo Cyr) have no GPOS/kern, so no pair adjustment is lost.
+//!
+//! The glyph OUTLINE drawing through tiny-skia stays available (`Raster::Outline`, used by `glyphs.rs` paths).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use cosmic_text::{
-    Attrs, Buffer, CacheKey, Command, Family, FeatureTag, FontFeatures, FontSystem, Metrics, PhysicalGlyph, Shaping, SwashCache, SwashContent,
-};
+use cosmic_text::{Attrs, Buffer, Command, FeatureTag, FontFeatures, FontSystem, Family, Metrics, Shaping, SwashCache};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
+
+pub mod ft;
+use ft::{HintStyle, QtFace, blend_pixel, pen_premultiplied};
 
 /// Which rasteriser draws the glyphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Raster {
-    /// swash bitmaps (hinted, one per glyph size and subpixel bin).
-    Swash,
+    /// FreeType as Qt calls it (the default of the panel).
+    Freetype,
     /// glyph outlines filled by tiny-skia (unhinted vector).
     Outline,
 }
 
-/// How a run of text looks: the font family as the font database names it, size in device px, colour, OpenType features.
+/// How a run of text looks: the font family as the font database names it, LOGICAL size in px, colour, features.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     pub family: String,
+    /// Logical pixel size (`pointSize * 96 / 72`): Qt lays text out and sizes the face at the logical size.
     pub size_px: f32,
     pub colour: [u8; 4],
     /// `font.features: {"tnum": 1}` (the workspace digits).
     pub tabular_figures: bool,
-    /// Device pixels per logical pixel (`QT_SCALE_FACTOR` / the output scale). `size_px` is the LOGICAL size: Qt lays the
-    /// text out at the logical size with whole-pixel (hinted) advances and then scales the picture.
+    /// `font.bold` (weight 700): synthesised by `FT_GlyphSlot_Embolden` for a face without a bold style.
+    pub bold: bool,
+    /// Device pixels per logical pixel (`QT_SCALE_FACTOR` / the output scale).
     pub dpr: f64,
-    /// Qt `Text.RichText` adds a 1 px margin on every side (the command item's fallback); plain `Text` (the strip digits) does not.
-    pub rich: bool,
+    /// `FC_HINT_STYLE` of the fontconfig match (`ft::fontconfig_hint_style`), `None` = the match has none (then full hinting at DPR 1).
+    pub fc_hint_style: Option<i32>,
+    /// Item opacity (`Item.opacity`): Qt multiplies the pen alpha by `(int)(opacity * 256) / 256`.
+    pub opacity: f64,
+}
+
+impl TextStyle {
+    pub fn hint(&self) -> HintStyle {
+        HintStyle::for_output(self.dpr, self.fc_hint_style)
+    }
+}
+
+/// One glyph of a shaped line: index and pen position in 26.6 logical px from the item origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacedGlyph {
+    id: u32,
+    x: i64,
 }
 
 /// A shaped single line.
 pub struct Run {
-    /// Logical width of the item (`implicitWidth`): the whole-pixel advances plus Qt's 1 px rich-text margin on each side.
-    pub width: f32,
-    /// Logical distance from the top of the item to the baseline (margin + rounded ascent).
-    pub baseline: f32,
-    /// Logical height of the item (rounded ascent + rounded descent + the margins).
-    pub height: f32,
-    glyphs: Vec<PhysicalGlyph>,
+    /// Logical width of the item (`implicitWidth`): the sum of the advances.
+    pub width: f64,
+    /// Logical distance from the top of the item to the baseline (the ascent).
+    pub baseline: f64,
+    /// Logical height of the item (ascent + descent: `QTextLine` height).
+    pub height: f64,
+    glyphs: Vec<PlacedGlyph>,
+    font: usize,
 }
 
 impl Run {
-    /// Device size of the picture Qt grabs for this item: `ceil(logical * dpr)` (IEEE doubles, so `100 * 1.4` is 141).
+    /// Device size of the picture Qt grabs for an item of this run's size (`grabToImage`: the logical size times the DPR,
+    /// rounded).
     pub fn device_size(&self, dpr: f64) -> (u32, u32) {
-        let d = dpr;
-        ((f64::from(self.width) * d).ceil() as u32, (f64::from(self.height) * d).ceil() as u32)
+        ((self.width * dpr).round() as u32, (self.height * dpr).round() as u32)
     }
 }
-
-/// Qt's rich-text margin around the laid-out text, logical px (oracle: ink starts at column 1, height = 25 + 2).
-const RICH_MARGIN: f32 = 1.0;
 
 /// Loaded fonts plus the glyph caches.
 pub struct TextEngine {
     fs: FontSystem,
     swash: SwashCache,
+    files: Vec<(String, PathBuf)>,
+    faces: Vec<((usize, u32, HintStyle, bool), QtFace)>,
 }
 
 impl TextEngine {
@@ -69,10 +90,15 @@ impl TextEngine {
     /// installed Nerd Font and DSEG7 given by path).
     pub fn new(files: &[&Path]) -> std::io::Result<Self> {
         let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), Default::default());
+        let mut named = Vec::new();
         for f in files {
+            let before: Vec<_> = fs.db().faces().map(|x| x.id).collect();
             fs.db_mut().load_font_file(f)?;
+            if let Some((name, _)) = fs.db().faces().find(|x| !before.contains(&x.id)).and_then(|face| face.families.first()) {
+                named.push((name.clone(), f.to_path_buf()));
+            }
         }
-        Ok(Self { fs, swash: SwashCache::new() })
+        Ok(Self { fs, swash: SwashCache::new(), files: named, faces: Vec::new() })
     }
 
     /// The family names of the loaded faces (first name of each face).
@@ -80,9 +106,36 @@ impl TextEngine {
         self.fs.db().faces().filter_map(|f| f.families.first().map(|(n, _)| n.clone())).collect()
     }
 
-    /// Shape one line of text the way Qt's software Text item does it (oracle 0.6): size and advances in logical px, every
-    /// advance rounded to a whole pixel (hinted metrics), glyph raster at the device size.
+    fn face_index(&mut self, style: &TextStyle) -> Option<usize> {
+        let file = self.files.iter().position(|(n, _)| *n == style.family)?;
+        let key = (file, style.size_px.to_bits(), style.hint(), style.bold);
+        if let Some(i) = self.faces.iter().position(|(k, _)| *k == key) {
+            return Some(i);
+        }
+        let face = QtFace::new(&self.files[file].1, f64::from(style.size_px), style.hint(), style.bold).ok()?;
+        self.faces.push((key, face));
+        Some(self.faces.len() - 1)
+    }
+
+    /// Shape one line of text the way Qt's Text item does it: glyph ids from the shaper, advances from the FreeType engine (26.6
+    /// logical px, design or hinted by the hint style), item size = ascent + descent (+ the rich-text margins).
     pub fn shape(&mut self, text: &str, style: &TextStyle) -> Run {
+        let ids = self.shape_ids(text, style);
+        let Some(font) = self.face_index(style) else {
+            return Run { width: 0.0, baseline: 0.0, height: 0.0, glyphs: Vec::new(), font: usize::MAX };
+        };
+        let face = &self.faces[font].1;
+        let mut pen = 0i64;
+        let mut glyphs = Vec::with_capacity(ids.len());
+        for id in ids {
+            glyphs.push(PlacedGlyph { id, x: pen });
+            pen += face.advance(id);
+        }
+        let (ascent, descent) = (face.ascent(), face.descent());
+        Run { width: pen as f64 / 64.0, baseline: ascent, height: ascent + descent, glyphs, font }
+    }
+
+    fn shape_ids(&mut self, text: &str, style: &TextStyle) -> Vec<u32> {
         let size = style.size_px;
         let mut buffer = Buffer::new(&mut self.fs, Metrics::new(size, size));
         buffer.set_size(None, None);
@@ -93,98 +146,126 @@ impl TextEngine {
         let attrs = Attrs::new().family(Family::Name(&style.family)).font_features(features);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fs, false);
-        let margin = if style.rich { RICH_MARGIN } else { 0.0 };
-        let mut pen = 0.0f32;
-        let mut glyphs = Vec::new();
+        let mut ids = Vec::new();
         for run in buffer.layout_runs() {
             for g in run.glyphs {
-                let mut placed = g.clone();
-                placed.x = pen + margin;
-                pen += g.w.round();
-                glyphs.push(placed.physical((0.0, 0.0), style.dpr as f32));
+                ids.push(u32::from(g.glyph_id));
             }
         }
-        let (ascent, descent) = self.vertical_metrics(&style.family, size).unwrap_or((size * 0.8, size * 0.2));
-        let (ascent, descent) = (ascent.round(), descent.round());
-        Run { width: pen + 2.0 * margin, baseline: margin + ascent, height: ascent + descent + 2.0 * margin, glyphs }
+        ids
     }
 
-    fn vertical_metrics(&mut self, family: &str, size: f32) -> Option<(f32, f32)> {
-        let id = self.fs.db().faces().find(|f| f.families.iter().any(|(n, _)| n == family)).map(|f| f.id)?;
-        let font = self.fs.get_font(id, cosmic_text::Weight::NORMAL)?;
-        let m = font.as_swash().metrics(&[]).scale(size);
-        Some((m.ascent, m.descent))
-    }
-
-    /// Draw a shaped run with its top-left at `(x, y)` onto `pixmap` (premultiplied RGBA, source-over).
-    pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f32, y: f32, raster: Raster) {
-        let [r, g, b, a] = style.colour;
-        let baseline = y + (f64::from(run.baseline) * style.dpr).round() as f32;
+    /// Draw a shaped run with its top-left at the LOGICAL position `(x, y)` onto `pixmap` (device px, premultiplied RGBA,
+    /// source-over like Qt's `blend_pixel`).
+    pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64, raster: Raster) {
         match raster {
-            Raster::Swash => {
-                for pg in &run.glyphs {
-                    let Some(img) = self.swash.get_image(&mut self.fs, pg.cache_key).clone() else { continue };
-                    if !matches!(img.content, SwashContent::Mask) {
+            Raster::Freetype => self.draw_freetype(pixmap, run, style, x, y),
+            Raster::Outline => self.draw_outline(pixmap, run, style, x, y),
+        }
+    }
+
+    fn draw_freetype(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64) {
+        if run.font == usize::MAX {
+            return;
+        }
+        let face = &self.faces[run.font].1;
+        let src = pen_premultiplied(style.colour, style.opacity);
+        let src_bgra = [src[2], src[1], src[0], src[3]];
+        let (pw, ph) = (pixmap.width() as i64, pixmap.height() as i64);
+        let stride = pw as usize * 4;
+        // QPointF position + glyph position -> d->state->transform().map() -> QFixedPoint::fromPointF (truncating (int)(r * 64))
+        let base_y_dev = (y + run.baseline) * style.dpr;
+        let fixed_y = (base_y_dev * 64.0) as i64;
+        let clip = self.node_clip(run, style, x, y);
+        for g in &run.glyphs {
+            // QTransform::map: m11 * glyph.x + dx, with dx = (item origin) * dpr
+            let fixed_x = ((g.x as f64 / 64.0 * style.dpr + x * style.dpr) * 64.0) as i64;
+            let sub = face.subpixel_for(fixed_x);
+            let Some(bmp) = face.bitmap(g.id, style.dpr, sub) else { continue };
+            // x = qFloor(position.x) + left; y = qRound(position.y) (QFixed::round) - top
+            let bx = (fixed_x >> 6) + i64::from(bmp.left);
+            let by = (((fixed_y + 32) & !63) >> 6) - i64::from(bmp.top);
+            let data = pixmap.data_mut();
+            for my in 0..bmp.rows as i64 {
+                let py = by + my;
+                if py < 0 || py >= ph {
+                    continue;
+                }
+                for mx in 0..bmp.width as i64 {
+                    let px = bx + mx;
+                    if px < 0 || px >= pw || px < clip.0 || px >= clip.2 || py < clip.1 || py >= clip.3 {
                         continue;
                     }
-                    let gx = (x + pg.x as f32 + img.placement.left as f32).round() as i32;
-                    let gy = (baseline + pg.y as f32 - img.placement.top as f32).round() as i32;
-                    blit_mask(pixmap, &img.data, img.placement.width as i32, img.placement.height as i32, gx, gy, [r, g, b, a]);
-                }
-            }
-            Raster::Outline => {
-                let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(r, g, b, a));
-                paint.anti_alias = true;
-                for pg in &run.glyphs {
-                    let key: CacheKey = pg.cache_key;
-                    let Some(cmds) = self.swash.get_outline_commands(&mut self.fs, key) else { continue };
-                    let mut pb = PathBuilder::new();
-                    for c in cmds {
-                        match *c {
-                            Command::MoveTo(p) => pb.move_to(p.x, -p.y),
-                            Command::LineTo(p) => pb.line_to(p.x, -p.y),
-                            Command::QuadTo(c1, p) => pb.quad_to(c1.x, -c1.y, p.x, -p.y),
-                            Command::CurveTo(c1, c2, p) => pb.cubic_to(c1.x, -c1.y, c2.x, -c2.y, p.x, -p.y),
-                            Command::Close => pb.close(),
-                        }
+                    let cov = u32::from(bmp.data[(my * bmp.width as i64 + mx) as usize]);
+                    if cov == 0 {
+                        continue;
                     }
-                    if let Some(path) = pb.finish() {
-                        let t = Transform::from_translate(x + pg.x as f32, baseline + pg.y as f32);
-                        pixmap.fill_path(&path, &paint, FillRule::Winding, t, None);
-                    }
+                    let o = py as usize * stride + px as usize * 4;
+                    // tiny-skia stores premultiplied RGBA; Qt's blend_pixel runs on the same bytes in any channel order
+                    let mut d = [data[o + 2], data[o + 1], data[o], data[o + 3]];
+                    blend_pixel(&mut d, src_bgra, cov);
+                    data[o] = d[2];
+                    data[o + 1] = d[1];
+                    data[o + 2] = d[0];
+                    data[o + 3] = d[3];
                 }
             }
         }
     }
-}
 
-/// Source-over blend of an 8-bit coverage mask, tinted with an (unpremultiplied) colour, onto a premultiplied pixmap.
-fn blit_mask(pixmap: &mut Pixmap, mask: &[u8], w: i32, h: i32, x0: i32, y0: i32, rgba: [u8; 4]) {
-    let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
-    let stride = pw as usize * 4;
-    let data = pixmap.data_mut();
-    for my in 0..h {
-        let py = y0 + my;
-        if py < 0 || py >= ph {
-            continue;
+    /// The clip of the glyph node (`QSGSoftwareRenderableNode`): the glyph run's bounding rectangle (`calculateBoundingRect`: per glyph
+    /// the unscaled whole-pixel box at the glyph's pen position), mapped to the world and aligned outward (`toAlignedRect`, logical px),
+    /// then set as a region under the painter's DPR scale, i.e. `qt_mapFillRect`: both corners `qRound(x * dpr)`. Device rect
+    /// `(x0, y0, x1, y1)`, end exclusive. Without it Qt's faint antialiasing rows outside the logical box would show.
+    fn node_clip(&self, run: &Run, style: &TextStyle, x: f64, y: f64) -> (i64, i64, i64, i64) {
+        if run.glyphs.is_empty() {
+            return (0, 0, 0, 0);
         }
-        for mx in 0..w {
-            let px = x0 + mx;
-            if px < 0 || px >= pw {
-                continue;
+        let face = &self.faces[run.font].1;
+        let fixed = |r: f64| (r * 64.0) as i64; // QFixed::fromReal
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        let ascent = fixed(run.baseline);
+        for g in &run.glyphs {
+            let (left, top, width, height) = face.metrics_box(g.id);
+            let gx = (left << 6) + g.x;
+            let gy = (-top << 6) + ascent;
+            min_x = min_x.min(gx);
+            min_y = min_y.min(gy);
+            max_x = max_x.max(gx + (width << 6));
+            max_y = max_y.max(gy + (height << 6));
+        }
+        let (x0, x1) = (x + min_x as f64 / 64.0, x + max_x as f64 / 64.0);
+        let (y0, y1) = (y + min_y as f64 / 64.0, y + max_y as f64 / 64.0);
+        let qround = |v: f64| if v >= 0.0 { (v + 0.5).trunc() as i64 } else { (v - 0.5).trunc() as i64 };
+        (qround(x0.floor() * style.dpr), qround(y0.floor() * style.dpr), qround(x1.ceil() * style.dpr), qround(y1.ceil() * style.dpr))
+    }
+
+    fn draw_outline(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64) {
+        use cosmic_text::{CacheKey, CacheKeyFlags};
+        let [r, g, b, a] = style.colour;
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(r, g, b, a));
+        paint.anti_alias = true;
+        let Some(face_id) = self.fs.db().faces().find(|f| f.families.iter().any(|(n, _)| *n == style.family)).map(|f| f.id) else { return };
+        for pg in &run.glyphs {
+            let Ok(gid) = u16::try_from(pg.id) else { continue };
+            let (key, _, _) = CacheKey::new(face_id, gid, style.size_px * style.dpr as f32, (0.0, 0.0), cosmic_text::Weight::NORMAL, CacheKeyFlags::DISABLE_HINTING);
+            let Some(cmds) = self.swash.get_outline_commands(&mut self.fs, key) else { continue };
+            let mut pb = PathBuilder::new();
+            for c in cmds {
+                match *c {
+                    Command::MoveTo(p) => pb.move_to(p.x, -p.y),
+                    Command::LineTo(p) => pb.line_to(p.x, -p.y),
+                    Command::QuadTo(c1, p) => pb.quad_to(c1.x, -c1.y, p.x, -p.y),
+                    Command::CurveTo(c1, c2, p) => pb.cubic_to(c1.x, -c1.y, c2.x, -c2.y, p.x, -p.y),
+                    Command::Close => pb.close(),
+                }
             }
-            let cov = u32::from(mask[(my * w + mx) as usize]) * u32::from(rgba[3]) / 255;
-            if cov == 0 {
-                continue;
+            if let Some(path) = pb.finish() {
+                let tx = ((x + pg.x as f64 / 64.0) * style.dpr) as f32;
+                let ty = ((y + run.baseline) * style.dpr).round() as f32;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::from_translate(tx, ty), None);
             }
-            let o = py as usize * stride + px as usize * 4;
-            let inv = 255 - cov;
-            for (i, c) in rgba[..3].iter().enumerate() {
-                let src = u32::from(*c) * cov / 255;
-                data[o + i] = (src + u32::from(data[o + i]) * inv / 255).min(255) as u8;
-            }
-            data[o + 3] = (cov + u32::from(data[o + 3]) * inv / 255).min(255) as u8;
         }
     }
 }

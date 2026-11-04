@@ -164,6 +164,11 @@ impl Panel {
         self.present(env);
     }
 
+    /// Draw and commit again with the current size and scale (the screen came back, step 1.7: `screen_on` re-runs the items).
+    pub fn redraw(&mut self, env: &mut DrawEnv<'_>) {
+        self.present(env);
+    }
+
     /// Placement of the surface now (logical size from configure, scale from the compositor).
     pub fn placement(&self) -> Option<Placement> {
         self.logical.map(|logical| Placement { logical, scale120: self.scale120 })

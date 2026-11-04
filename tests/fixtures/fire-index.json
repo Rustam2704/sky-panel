@@ -1,0 +1,551 @@
+{
+ "font": "Diablo 22.5",
+ "dpi": 144.0,
+ "frames": 15,
+ "sheets": {
+  "flame1-digit1.png": {
+   "flame": 1,
+   "digit": 1,
+   "width": 35,
+   "height": 61,
+   "above": 30,
+   "hole_x": 10,
+   "digit_width": 10,
+   "digit_height": 28
+  },
+  "flame1-digit2.png": {
+   "flame": 1,
+   "digit": 2,
+   "width": 48,
+   "height": 73,
+   "above": 42,
+   "hole_x": 11,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame1-digit3.png": {
+   "flame": 1,
+   "digit": 3,
+   "width": 47,
+   "height": 73,
+   "above": 41,
+   "hole_x": 11,
+   "digit_width": 19,
+   "digit_height": 29
+  },
+  "flame1-digit4.png": {
+   "flame": 1,
+   "digit": 4,
+   "width": 48,
+   "height": 71,
+   "above": 42,
+   "hole_x": 11,
+   "digit_width": 20,
+   "digit_height": 26
+  },
+  "flame1-digit5.png": {
+   "flame": 1,
+   "digit": 5,
+   "width": 47,
+   "height": 74,
+   "above": 41,
+   "hole_x": 11,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame1-digit6.png": {
+   "flame": 1,
+   "digit": 6,
+   "width": 47,
+   "height": 74,
+   "above": 41,
+   "hole_x": 11,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame1-digit7.png": {
+   "flame": 1,
+   "digit": 7,
+   "width": 48,
+   "height": 73,
+   "above": 42,
+   "hole_x": 11,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame1-digit8.png": {
+   "flame": 1,
+   "digit": 8,
+   "width": 44,
+   "height": 71,
+   "above": 38,
+   "hole_x": 11,
+   "digit_width": 17,
+   "digit_height": 30
+  },
+  "flame1-digit9.png": {
+   "flame": 1,
+   "digit": 9,
+   "width": 48,
+   "height": 73,
+   "above": 42,
+   "hole_x": 11,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame2-digit1.png": {
+   "flame": 2,
+   "digit": 1,
+   "width": 52,
+   "height": 97,
+   "above": 66,
+   "hole_x": 24,
+   "digit_width": 10,
+   "digit_height": 28
+  },
+  "flame2-digit2.png": {
+   "flame": 2,
+   "digit": 2,
+   "width": 52,
+   "height": 97,
+   "above": 66,
+   "hole_x": 19,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame2-digit3.png": {
+   "flame": 2,
+   "digit": 3,
+   "width": 52,
+   "height": 98,
+   "above": 66,
+   "hole_x": 20,
+   "digit_width": 19,
+   "digit_height": 29
+  },
+  "flame2-digit4.png": {
+   "flame": 2,
+   "digit": 4,
+   "width": 52,
+   "height": 95,
+   "above": 66,
+   "hole_x": 19,
+   "digit_width": 20,
+   "digit_height": 26
+  },
+  "flame2-digit5.png": {
+   "flame": 2,
+   "digit": 5,
+   "width": 52,
+   "height": 99,
+   "above": 66,
+   "hole_x": 20,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame2-digit6.png": {
+   "flame": 2,
+   "digit": 6,
+   "width": 52,
+   "height": 99,
+   "above": 66,
+   "hole_x": 20,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame2-digit7.png": {
+   "flame": 2,
+   "digit": 7,
+   "width": 52,
+   "height": 97,
+   "above": 66,
+   "hole_x": 19,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame2-digit8.png": {
+   "flame": 2,
+   "digit": 8,
+   "width": 52,
+   "height": 99,
+   "above": 66,
+   "hole_x": 21,
+   "digit_width": 17,
+   "digit_height": 30
+  },
+  "flame2-digit9.png": {
+   "flame": 2,
+   "digit": 9,
+   "width": 52,
+   "height": 97,
+   "above": 66,
+   "hole_x": 19,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame3-digit1.png": {
+   "flame": 3,
+   "digit": 1,
+   "width": 37,
+   "height": 74,
+   "above": 43,
+   "hole_x": 12,
+   "digit_width": 10,
+   "digit_height": 28
+  },
+  "flame3-digit2.png": {
+   "flame": 3,
+   "digit": 2,
+   "width": 51,
+   "height": 91,
+   "above": 60,
+   "hole_x": 13,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame3-digit3.png": {
+   "flame": 3,
+   "digit": 3,
+   "width": 49,
+   "height": 90,
+   "above": 58,
+   "hole_x": 13,
+   "digit_width": 19,
+   "digit_height": 29
+  },
+  "flame3-digit4.png": {
+   "flame": 3,
+   "digit": 4,
+   "width": 51,
+   "height": 89,
+   "above": 60,
+   "hole_x": 13,
+   "digit_width": 20,
+   "digit_height": 26
+  },
+  "flame3-digit5.png": {
+   "flame": 3,
+   "digit": 5,
+   "width": 49,
+   "height": 91,
+   "above": 58,
+   "hole_x": 13,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame3-digit6.png": {
+   "flame": 3,
+   "digit": 6,
+   "width": 49,
+   "height": 91,
+   "above": 58,
+   "hole_x": 13,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame3-digit7.png": {
+   "flame": 3,
+   "digit": 7,
+   "width": 51,
+   "height": 91,
+   "above": 60,
+   "hole_x": 13,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame3-digit8.png": {
+   "flame": 3,
+   "digit": 8,
+   "width": 46,
+   "height": 88,
+   "above": 55,
+   "hole_x": 13,
+   "digit_width": 17,
+   "digit_height": 30
+  },
+  "flame3-digit9.png": {
+   "flame": 3,
+   "digit": 9,
+   "width": 51,
+   "height": 91,
+   "above": 60,
+   "hole_x": 13,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame4-digit1.png": {
+   "flame": 4,
+   "digit": 1,
+   "width": 39,
+   "height": 78,
+   "above": 47,
+   "hole_x": 20,
+   "digit_width": 10,
+   "digit_height": 28
+  },
+  "flame4-digit2.png": {
+   "flame": 4,
+   "digit": 2,
+   "width": 54,
+   "height": 96,
+   "above": 65,
+   "hole_x": 24,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame4-digit3.png": {
+   "flame": 4,
+   "digit": 3,
+   "width": 52,
+   "height": 95,
+   "above": 63,
+   "hole_x": 24,
+   "digit_width": 19,
+   "digit_height": 29
+  },
+  "flame4-digit4.png": {
+   "flame": 4,
+   "digit": 4,
+   "width": 54,
+   "height": 94,
+   "above": 65,
+   "hole_x": 24,
+   "digit_width": 20,
+   "digit_height": 26
+  },
+  "flame4-digit5.png": {
+   "flame": 4,
+   "digit": 5,
+   "width": 52,
+   "height": 96,
+   "above": 63,
+   "hole_x": 24,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame4-digit6.png": {
+   "flame": 4,
+   "digit": 6,
+   "width": 52,
+   "height": 96,
+   "above": 63,
+   "hole_x": 24,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame4-digit7.png": {
+   "flame": 4,
+   "digit": 7,
+   "width": 54,
+   "height": 96,
+   "above": 65,
+   "hole_x": 24,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame4-digit8.png": {
+   "flame": 4,
+   "digit": 8,
+   "width": 49,
+   "height": 93,
+   "above": 60,
+   "hole_x": 23,
+   "digit_width": 17,
+   "digit_height": 30
+  },
+  "flame4-digit9.png": {
+   "flame": 4,
+   "digit": 9,
+   "width": 54,
+   "height": 96,
+   "above": 65,
+   "hole_x": 24,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame5-digit1.png": {
+   "flame": 5,
+   "digit": 1,
+   "width": 42,
+   "height": 82,
+   "above": 51,
+   "hole_x": 13,
+   "digit_width": 10,
+   "digit_height": 28
+  },
+  "flame5-digit2.png": {
+   "flame": 5,
+   "digit": 2,
+   "width": 55,
+   "height": 97,
+   "above": 66,
+   "hole_x": 14,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame5-digit3.png": {
+   "flame": 5,
+   "digit": 3,
+   "width": 55,
+   "height": 98,
+   "above": 66,
+   "hole_x": 14,
+   "digit_width": 19,
+   "digit_height": 29
+  },
+  "flame5-digit4.png": {
+   "flame": 5,
+   "digit": 4,
+   "width": 55,
+   "height": 95,
+   "above": 66,
+   "hole_x": 14,
+   "digit_width": 20,
+   "digit_height": 26
+  },
+  "flame5-digit5.png": {
+   "flame": 5,
+   "digit": 5,
+   "width": 55,
+   "height": 99,
+   "above": 66,
+   "hole_x": 14,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame5-digit6.png": {
+   "flame": 5,
+   "digit": 6,
+   "width": 55,
+   "height": 99,
+   "above": 66,
+   "hole_x": 14,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame5-digit7.png": {
+   "flame": 5,
+   "digit": 7,
+   "width": 55,
+   "height": 97,
+   "above": 66,
+   "hole_x": 14,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame5-digit8.png": {
+   "flame": 5,
+   "digit": 8,
+   "width": 54,
+   "height": 97,
+   "above": 64,
+   "hole_x": 15,
+   "digit_width": 17,
+   "digit_height": 30
+  },
+  "flame5-digit9.png": {
+   "flame": 5,
+   "digit": 9,
+   "width": 55,
+   "height": 97,
+   "above": 66,
+   "hole_x": 14,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame6-digit1.png": {
+   "flame": 6,
+   "digit": 1,
+   "width": 37,
+   "height": 63,
+   "above": 32,
+   "hole_x": 19,
+   "digit_width": 10,
+   "digit_height": 28
+  },
+  "flame6-digit2.png": {
+   "flame": 6,
+   "digit": 2,
+   "width": 51,
+   "height": 75,
+   "above": 44,
+   "hole_x": 23,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame6-digit3.png": {
+   "flame": 6,
+   "digit": 3,
+   "width": 49,
+   "height": 75,
+   "above": 43,
+   "hole_x": 22,
+   "digit_width": 19,
+   "digit_height": 29
+  },
+  "flame6-digit4.png": {
+   "flame": 6,
+   "digit": 4,
+   "width": 51,
+   "height": 73,
+   "above": 44,
+   "hole_x": 23,
+   "digit_width": 20,
+   "digit_height": 26
+  },
+  "flame6-digit5.png": {
+   "flame": 6,
+   "digit": 5,
+   "width": 49,
+   "height": 76,
+   "above": 43,
+   "hole_x": 22,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame6-digit6.png": {
+   "flame": 6,
+   "digit": 6,
+   "width": 49,
+   "height": 76,
+   "above": 43,
+   "hole_x": 22,
+   "digit_width": 19,
+   "digit_height": 30
+  },
+  "flame6-digit7.png": {
+   "flame": 6,
+   "digit": 7,
+   "width": 51,
+   "height": 75,
+   "above": 44,
+   "hole_x": 23,
+   "digit_width": 20,
+   "digit_height": 28
+  },
+  "flame6-digit8.png": {
+   "flame": 6,
+   "digit": 8,
+   "width": 46,
+   "height": 73,
+   "above": 40,
+   "hole_x": 21,
+   "digit_width": 17,
+   "digit_height": 30
+  },
+  "flame6-digit9.png": {
+   "flame": 6,
+   "digit": 9,
+   "width": 51,
+   "height": 75,
+   "above": 44,
+   "hole_x": 23,
+   "digit_width": 20,
+   "digit_height": 28
+  }
+ },
+ "spin": {
+  "size": 26,
+  "frames": 8
+ }
+}

@@ -1,5 +1,6 @@
-//! Text against the 0.6 Qt references (`oracle/pictures`): the fallback command text (Diablo 18 pt) and the workspace strip
-//! digits (Diablo 22.5 pt, tnum). Numbers go to `oracle/text-bench.md`.
+//! Text against the 0.6 Qt references (`oracle/pictures`, Qt 6.12 software scene graph): the fallback command text (Diablo 18 pt)
+//! and the workspace strip digits (Diablo 22.5 pt, tnum) in the four strip states (occupied, empty, active and urgent are bold).
+//! The text pixels are FreeType driven like `QFontEngineFT` (`src/render/text/ft.rs`). Numbers go to `oracle/text-bench.md`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::Path;
@@ -7,6 +8,7 @@ use std::path::Path;
 mod common;
 use common::{diff, load};
 
+use sky_panel::render::text::ft::HintStyle;
 use sky_panel::render::text::{Raster, TextEngine, TextStyle};
 use tiny_skia::Pixmap;
 
@@ -17,84 +19,103 @@ fn engine() -> TextEngine {
     TextEngine::new(&[Path::new(DIABLO), Path::new(CYR)]).expect("fonts")
 }
 
-/// (picture, text, dpr, ceiling of the blurred mae for the swash raster = 1.5 x what was measured, see oracle/text-bench.md)
-const COMMAND_CASES: [(&str, &str, f64, f64); 4] = [
-    ("dpr1.0/command/fallback-cmd-output.png", "hello 42", 1.0, 2.8),
-    ("dpr1.4/command/fallback-cmd-output.png", "hello 42", 1.4, 5.7),
-    ("dpr1.0/command/fallback-text-88.png", "88", 1.0, 3.8),
-    ("dpr1.4/command/fallback-text-88.png", "88", 1.4, 9.7),
+/// The oracle run's fontconfig (`render-qtsvg.sh`: a private `FONTCONFIG_FILE` with only `<dir>` entries) has no
+/// `hintstyle`: `None` -> full hinting at DPR 1, none at DPR 1.4 (`HintStyle::for_output`).
+const ORACLE_FC_HINT: Option<i32> = None;
+
+fn style(size_px: f32, colour: [u8; 4], tnum: bool, bold: bool, dpr: f64, opacity: f64) -> TextStyle {
+    TextStyle { family: "Diablo".into(), size_px, colour, tabular_figures: tnum, bold, dpr, fc_hint_style: ORACLE_FC_HINT, opacity }
+}
+
+#[test]
+fn oracle_hint_styles() {
+    assert_eq!(style(24.0, [0; 4], false, false, 1.0, 1.0).hint(), HintStyle::Full);
+    assert_eq!(style(24.0, [0; 4], false, false, 1.4, 1.0).hint(), HintStyle::None);
+}
+
+/// (picture, text, dpr)
+const COMMAND_CASES: [(&str, &str, f64); 4] = [
+    ("dpr1.0/command/fallback-cmd-output.png", "hello 42", 1.0),
+    ("dpr1.4/command/fallback-cmd-output.png", "hello 42", 1.4),
+    ("dpr1.0/command/fallback-text-88.png", "88", 1.0),
+    ("dpr1.4/command/fallback-text-88.png", "88", 1.4),
 ];
+
+/// The oracle's wrapper `Item { width: ceil(implicitWidth) + 2; height: ceil(implicitHeight) + 2 }` with the Text at (1, 1).
+fn render_command(e: &mut TextEngine, text: &str, dpr: f64, raster: Raster) -> Pixmap {
+    let st = style(24.0, [0x48, 0xda, 0xf9, 255], false, false, dpr, 1.0);
+    let run = e.shape(text, &st);
+    let (w, h) = (run.width.ceil() + 2.0, run.height.ceil() + 2.0);
+    let mut pm = Pixmap::new((w * dpr).round() as u32, (h * dpr).round() as u32).expect("pixmap");
+    e.draw(&mut pm, &run, &st, 1.0, 1.0, raster);
+    pm
+}
 
 #[test]
 fn command_fallback_text_matches_the_qt_pictures() {
     let mut e = engine();
     assert_eq!(e.families(), ["Diablo", "Diablo Cyr"]);
-    for (rel, text, dpr, ceiling) in COMMAND_CASES {
+    for (rel, text, dpr) in COMMAND_CASES {
         let want = load(rel);
-        let style = TextStyle { family: "Diablo".into(), size_px: 24.0, colour: [0x48, 0xda, 0xf9, 255], tabular_figures: false, dpr, rich: true };
-        let run = e.shape(text, &style);
-        let (w, h) = run.device_size(dpr);
-        // sizes: exact, except "hello 42" at 1.4 where Qt's item is one device pixel wider (141, logical width not integral)
-        assert_eq!(h, want.height(), "{rel}");
-        assert!(w == want.width() || (w + 1 == want.width() && rel.contains("dpr1.4/command/fallback-cmd")), "{rel}: {w} vs {}", want.width());
-        for raster in [Raster::Swash, Raster::Outline] {
-            let mut pm = Pixmap::new(want.width(), want.height()).expect("pixmap");
-            e.draw(&mut pm, &run, &style, 0.0, 0.0, raster);
-            let d = diff(&pm, &want, true).expect("same size");
-            println!("{rel} {raster:?}: blur mae {:.2} max {} bad {:.4}", d.mae, d.max, d.bad);
-            if raster == Raster::Swash {
-                assert!(d.mae <= ceiling, "{rel}: blur mae {}", d.mae);
-            }
-        }
+        let pm = render_command(&mut e, text, dpr, Raster::Freetype);
+        assert_eq!((pm.width(), pm.height()), (want.width(), want.height()), "size {rel}");
+        assert_bit_equal(&pm, &want, rel);
     }
 }
 
-/// The strip: six cells `[82 x 5, 62]` reference px / 1.4, each digit centred at `32 ref px` of its cell, vertically centred
-/// in the 39 px slot, Diablo 22.5 pt (30 logical px) with `tnum`.
-fn render_strip(e: &mut TextEngine, colour: [u8; 4], opacity: f32, dpr: f64, raster: Raster) -> Pixmap {
+/// Every byte of the premultiplied pixmap equals the Qt picture (all four channels: the black "active" digits differ only in alpha).
+fn assert_bit_equal(got: &Pixmap, want: &Pixmap, what: &str) {
+    let raw = diff(got, want, false).expect("same size");
+    let blur = diff(got, want, true).expect("same size");
+    let worst = got.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    println!("TEXT {what}: raw mae {:.3} max {} bad {:.4}; blur mae {:.3}; worst byte {worst}", raw.mae, raw.max, raw.bad, blur.mae);
+    assert_eq!(worst, 0, "{what}: not bit-equal with the Qt picture (text rows G2-192..198 / D-1.6-1)");
+}
+
+/// The strip: six cells `[82 x 5, 62]` reference px / 1.4, each digit's Text at `x = 32 / 1.4 - implicitWidth / 2` of its cell and
+/// `anchors.verticalCenter` of the 39 px slot (QQuickAnchors: `qRound(39 / 2) - qRound(height / 2)`), Diablo 22.5 pt (30 logical px)
+/// with `tnum`, bold for the active and urgent states.
+fn render_strip(e: &mut TextEngine, colour: [u8; 4], opacity: f64, bold: bool, dpr: f64, raster: Raster) -> Pixmap {
     let cells = [82.0f64, 82.0, 82.0, 82.0, 82.0, 62.0];
-    let total: f64 = cells.iter().sum::<f64>() / 1.4;
-    let (w, h) = ((total * dpr).round() as u32, (39.0 * dpr).round() as u32);
-    let mut pm = Pixmap::new(w, h).expect("pixmap");
-    let style = TextStyle { family: "Diablo".into(), size_px: 30.0, colour, tabular_figures: true, dpr, rich: false };
+    let total: f64 = (82.0 * 5.0 + 62.0) / 1.4;
+    let mut pm = Pixmap::new((total * dpr).round() as u32, (39.0 * dpr).round() as u32).expect("pixmap");
+    let st = style(30.0, colour, true, bold, dpr, opacity);
     let mut x = 0.0f64;
     for (i, c) in cells.iter().enumerate() {
-        let run = e.shape(&(i + 1).to_string(), &style);
-        let lx = x + 32.0 / 1.4 - f64::from(run.width) / 2.0;
-        let ly = ((39.0 - f64::from(run.height)) / 2.0).ceil();
-        e.draw(&mut pm, &run, &style, (lx * dpr) as f32, (ly * dpr) as f32, raster);
+        let run = e.shape(&(i + 1).to_string(), &st);
+        let lx = 32.0 / 1.4 - run.width / 2.0;
+        let ly = qgrid_round(39.0 / 2.0) - qgrid_round(run.height / 2.0);
+        // the scene graph keeps every item offset in a float QMatrix4x4 (QSGTransformNode): cell x and label x are rounded to f32
+        let origin = f64::from(x as f32) + f64::from(lx as f32);
+        e.draw(&mut pm, &run, &st, origin, ly, raster);
         x += c / 1.4;
     }
-    let _ = opacity;
     pm
 }
 
-/// (state, colour, dpr, picture dir, ceiling of the blurred mae for the swash raster)
-const STRIP_CASES: [(&str, [u8; 4], f64, &str, f64); 4] = [
-    ("occupied", [0xc6, 0xd0, 0xd9, 255], 1.0, "dpr1.0", 1.7),
-    ("occupied", [0xc6, 0xd0, 0xd9, 255], 1.4, "dpr1.4", 0.4),
-    ("empty", [0x3f, 0x4a, 0x52, 255], 1.0, "dpr1.0", 0.6),
-    ("empty", [0x3f, 0x4a, 0x52, 255], 1.4, "dpr1.4", 0.2),
+/// `qRound` of QQuickAnchors (half away from zero) for positive values.
+fn qgrid_round(v: f64) -> f64 {
+    (v + 0.5).floor()
+}
+
+/// (state, colour, bold, opacity)
+const STRIP_STATES: [(&str, [u8; 4], bool, f64); 4] = [
+    ("occupied", [0xc6, 0xd0, 0xd9, 255], false, 0.62),
+    ("empty", [0x3f, 0x4a, 0x52, 255], false, 0.62),
+    ("active", [0x00, 0x00, 0x00, 255], true, 1.0),
+    ("urgent", [0x0d, 0x8e, 0xcb, 255], true, 0.62),
 ];
 
-/// Non-bold strip states (occupied, empty): the bold ones (active, urgent) need synthetic emboldening, not done in 1.6.
 #[test]
 fn strip_digits_match_the_qt_pictures() {
     let mut e = engine();
-    for (state, colour, dpr, dir, ceiling) in STRIP_CASES {
-        let want = load(&format!("{dir}/strip/digits-{state}.png"));
-        for raster in [Raster::Swash, Raster::Outline] {
-            let mut pm = render_strip(&mut e, colour, 0.62, dpr, raster);
-            // the oracle picture carries the item opacity 0.62
-            for px in pm.data_mut() {
-                *px = (f32::from(*px) * 0.62).round() as u8;
-            }
+    for dpr in [1.0, 1.4] {
+        for (state, colour, bold, opacity) in STRIP_STATES {
+            let dir = if dpr == 1.0 { "dpr1.0" } else { "dpr1.4" };
+            let want = load(&format!("{dir}/strip/digits-{state}.png"));
+            let pm = render_strip(&mut e, colour, opacity, bold, dpr, Raster::Freetype);
             assert_eq!((pm.width(), pm.height()), (want.width(), want.height()), "{state} {dir}");
-            let d = diff(&pm, &want, true).expect("same size");
-            println!("{state} {dir} {raster:?}: blur mae {:.2} max {} bad {:.4}", d.mae, d.max, d.bad);
-            if raster == Raster::Swash {
-                assert!(d.mae <= ceiling, "{state} {dir}: blur mae {}", d.mae);
-            }
+            assert_bit_equal(&pm, &want, &format!("strip {state} {dir}"));
         }
     }
 }
@@ -102,14 +123,19 @@ fn strip_digits_match_the_qt_pictures() {
 #[test]
 fn cost_of_the_two_rasters() {
     let mut e = engine();
-    let style = TextStyle { family: "Diablo".into(), size_px: 24.0, colour: [0x48, 0xda, 0xf9, 255], tabular_figures: false, dpr: 1.4, rich: true };
-    let run = e.shape("hello 42", &style);
-    for raster in [Raster::Swash, Raster::Outline] {
+    let st = style(24.0, [0x48, 0xda, 0xf9, 255], false, false, 1.4, 1.0);
+    let run = e.shape("hello 42", &st);
+    for raster in [Raster::Freetype, Raster::Outline] {
         let mut pm = Pixmap::new(141, 38).expect("pixmap");
         let t = std::time::Instant::now();
         for _ in 0..200 {
-            e.draw(&mut pm, &run, &style, 0.0, 0.0, raster);
+            e.draw(&mut pm, &run, &st, 1.0, 1.0, raster);
         }
         println!("COST {raster:?}: {:.1} us per draw of \"hello 42\" at 1.4", t.elapsed().as_secs_f64() * 1e6 / 200.0);
     }
 }
+
+// parity: G2-225
+// parity: G2-226
+// parity: G2-227
+
