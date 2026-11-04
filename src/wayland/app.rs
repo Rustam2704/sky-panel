@@ -1,0 +1,311 @@
+//! Application state, protocol dispatch and the event loop (calloop; no timers: the loop sleeps until the compositor or a
+//! signal wakes it).
+
+use std::error::Error;
+
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::output::OutputState;
+use calloop::signals::{Signal, Signals};
+use calloop::EventLoop;
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{delegate_registry, registry_handlers};
+use wayland_client::globals::{registry_queue_init, GlobalList};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
+    self, ExtBackgroundEffectManagerV1,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+
+use super::layer::{make_shadow_buffer, DrawEnv, Panel};
+use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
+use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
+use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
+use super::protocols::slide::client::org_kde_kwin_slide_manager::OrgKdeKwinSlideManager;
+use crate::theme::{self, Rgb};
+
+/// Protocol globals the panel binds. The versions equal what the original negotiates in the bench (R5 section 1): layer
+/// shell 5, viewporter 1, fractional scale 1, background effect 1, shadow 2, slide 1, cursor shape 1.
+pub struct Globals {
+    pub layer_shell: ZwlrLayerShellV1,
+    pub viewporter: WpViewporter,
+    pub fractional: Option<WpFractionalScaleManagerV1>,
+    pub blur: Option<ExtBackgroundEffectManagerV1>,
+    pub shadow: Option<OrgKdeKwinShadowManager>,
+    pub slide: Option<OrgKdeKwinSlideManager>,
+    pub cursor_shape: Option<WpCursorShapeManagerV1>,
+}
+
+impl Globals {
+    fn bind(globals: &GlobalList, qh: &QueueHandle<App>) -> Result<Globals, Box<dyn Error>> {
+        let layer_shell = globals
+            .bind::<ZwlrLayerShellV1, _, _>(qh, 1..=5, Plain)
+            .map_err(|e| format!("zwlr_layer_shell_v1 is not available: {e}"))?;
+        let viewporter = globals
+            .bind::<WpViewporter, _, _>(qh, 1..=1, Plain)
+            .map_err(|e| format!("wp_viewporter is not available: {e}"))?;
+        // Optional: without them the panel still shows, only the extras are missing (reported once).
+        let optional = |name: &str, found: bool| {
+            if !found {
+                eprintln!("sky-panel: {name} is not offered by the compositor; running without it");
+            }
+        };
+        let fractional = globals.bind::<WpFractionalScaleManagerV1, _, _>(qh, 1..=1, Plain).ok();
+        optional("wp_fractional_scale_manager_v1", fractional.is_some());
+        let blur = globals.bind::<ExtBackgroundEffectManagerV1, _, _>(qh, 1..=1, BlurManagerData).ok();
+        optional("ext_background_effect_manager_v1", blur.is_some());
+        let shadow = globals.bind::<OrgKdeKwinShadowManager, _, _>(qh, 1..=2, Plain).ok();
+        optional("org_kde_kwin_shadow_manager", shadow.is_some());
+        let slide = globals.bind::<OrgKdeKwinSlideManager, _, _>(qh, 1..=1, Plain).ok();
+        optional("org_kde_kwin_slide_manager", slide.is_some());
+        let cursor_shape = globals.bind::<WpCursorShapeManagerV1, _, _>(qh, 1..=1, Plain).ok();
+        optional("wp_cursor_shape_manager_v1", cursor_shape.is_some());
+        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape })
+    }
+}
+
+/// User data of objects whose events the panel ignores.
+pub struct Plain;
+
+/// User data of a panel's layer surface and fractional-scale object: which panel the event belongs to.
+pub struct PanelData {
+    pub id: u32,
+}
+
+/// User data of `ext_background_effect_manager_v1` (its only event announces the capabilities).
+pub struct BlurManagerData;
+
+pub struct App {
+    pub(crate) registry_state: RegistryState,
+    pub(crate) output_state: OutputState,
+    pub(crate) seat_state: SeatState,
+    pub(crate) compositor: CompositorState,
+    pub(crate) shm: Shm,
+    pub(crate) pool: SlotPool,
+    pub(crate) globals: Globals,
+    pub(crate) shadow_buffer: Option<Buffer>,
+    pub(crate) background: Rgb,
+    pub(crate) panels: Vec<Panel>,
+    next_panel_id: u32,
+    pointer: Option<PointerState>,
+    pub(crate) exit: bool,
+}
+
+struct PointerState {
+    pointer: wl_pointer::WlPointer,
+    shape: Option<WpCursorShapeDeviceV1>,
+}
+
+impl App {
+    fn new(globals: &GlobalList, qh: &QueueHandle<App>, background: Rgb) -> Result<App, Box<dyn Error>> {
+        let compositor = CompositorState::bind(globals, qh).map_err(|e| format!("wl_compositor: {e}"))?;
+        let shm = Shm::bind(globals, qh).map_err(|e| format!("wl_shm: {e}"))?;
+        let mut pool = SlotPool::new(1441 * 66 * 4, &shm).map_err(|e| format!("shm pool: {e}"))?;
+        let bound = Globals::bind(globals, qh)?;
+        let shadow_buffer = make_shadow_buffer(&mut pool);
+        Ok(App {
+            registry_state: RegistryState::new(globals),
+            output_state: OutputState::new(globals, qh),
+            seat_state: SeatState::new(globals, qh),
+            compositor,
+            shm,
+            pool,
+            globals: bound,
+            shadow_buffer,
+            background,
+            panels: Vec::new(),
+            next_panel_id: 1,
+            pointer: None,
+            exit: false,
+        })
+    }
+
+    /// Create the panel of one output (idempotent per output).
+    pub(crate) fn add_panel(&mut self, qh: &QueueHandle<App>, output: wl_output::WlOutput) {
+        if self.panels.iter().any(|p| p.output == output) {
+            return;
+        }
+        let name = self
+            .output_state
+            .info(&output)
+            .and_then(|i| i.name)
+            .unwrap_or_else(|| format!("wl_output@{}", output.id().protocol_id()));
+        let id = self.next_panel_id;
+        self.next_panel_id += 1;
+        let panel =
+            Panel::create(&self.globals, &self.compositor, self.shadow_buffer.as_ref(), qh, id, output, name);
+        self.panels.push(panel);
+    }
+
+    /// Destroy the panel of an output that went away.
+    pub(crate) fn remove_panel_of(&mut self, output: &wl_output::WlOutput) {
+        if let Some(i) = self.panels.iter().position(|p| &p.output == output) {
+            let panel = self.panels.remove(i);
+            panel.destroy(&self.globals);
+        }
+    }
+
+    fn remove_panel(&mut self, id: u32) {
+        if let Some(i) = self.panels.iter().position(|p| p.id == id) {
+            let panel = self.panels.remove(i);
+            panel.destroy(&self.globals);
+        }
+    }
+
+    fn panel_configure(&mut self, id: u32, serial: u32, w: u32, h: u32) {
+        let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, background: self.background };
+        panel.configure(serial, w, h, &mut env);
+    }
+
+    fn panel_scale(&mut self, id: u32, scale120: u32) {
+        let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, background: self.background };
+        panel.set_scale(scale120, &mut env);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- protocol events
+
+impl Dispatch2<ZwlrLayerSurfaceV1, App> for PanelData {
+    fn event(&self, app: &mut App, _: &ZwlrLayerSurfaceV1, event: zwlr_layer_surface_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+                app.panel_configure(self.id, serial, width, height);
+            }
+            // the compositor closed the surface (output removed): the panel goes with it, nothing is recreated here;
+            // a returning output arrives as a new wl_output global
+            zwlr_layer_surface_v1::Event::Closed => app.remove_panel(self.id),
+        }
+    }
+}
+
+impl Dispatch2<WpFractionalScaleV1, App> for PanelData {
+    fn event(&self, app: &mut App, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            app.panel_scale(self.id, scale);
+        }
+    }
+}
+
+impl Dispatch2<ExtBackgroundEffectManagerV1, App> for BlurManagerData {
+    fn event(&self, _: &mut App, _: &ExtBackgroundEffectManagerV1, _: ext_background_effect_manager_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+        // capabilities: KWin advertises blur; a compositor without it would reject set_blur_region, none is supported here
+    }
+}
+
+impl<I: Proxy> Dispatch2<I, App> for Plain {
+    fn event(&self, _: &mut App, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<App>) {}
+}
+
+// ---------------------------------------------------------------------------------------------- sctk handlers
+
+impl CompositorHandler for App {
+    // the integer scale is never used: the logical size goes through wp_viewport and the physical one through
+    // wp_fractional_scale (R5 2.1)
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    /// Seat capabilities come and go at runtime (the bench's fake input device appears per gesture, bench finding 2).
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        if capability != Capability::Pointer || self.pointer.is_some() {
+            return;
+        }
+        let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) else { return };
+        let shape = self.globals.cursor_shape.as_ref().map(|m| m.get_pointer(&pointer, qh, Plain));
+        self.pointer = Some(PointerState { pointer, shape });
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+        if capability != Capability::Pointer {
+            return;
+        }
+        if let Some(p) = self.pointer.take() {
+            if let Some(s) = p.shape {
+                s.destroy();
+            }
+            if p.pointer.version() >= 3 {
+                p.pointer.release();
+            }
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for App {
+    /// Cursor shape: every point of the panel shows the default cursor (`set_shape(serial, 1)` over every item in the
+    /// original's wire trace, oracle/probes/surface).
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for e in events {
+            if let PointerEventKind::Enter { serial } = e.kind
+                && let Some(PointerState { shape: Some(device), .. }) = &self.pointer
+            {
+                device.set_shape(serial, Shape::Default);
+            }
+        }
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);
+
+// ---------------------------------------------------------------------------------------------- run
+
+/// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout: nothing wakes the loop
+/// except the compositor and SIGINT/SIGTERM.
+pub fn run() -> Result<(), Box<dyn Error>> {
+    let background = theme::load_background()?;
+    let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to the Wayland compositor: {e}"))?;
+    let (globals, event_queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("registry: {e}"))?;
+    let qh = event_queue.handle();
+    let mut app = App::new(&globals, &qh, background)?;
+
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
+    let handle = event_loop.handle();
+    WaylandSource::new(conn, event_queue)
+        .insert(handle.clone())
+        .map_err(|e| format!("wayland source: {e}"))?;
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
+    handle
+        .insert_source(signals, |_, _, app: &mut App| app.exit = true)
+        .map_err(|e| format!("signal source: {e}"))?;
+
+    while !app.exit {
+        event_loop.dispatch(None, &mut app).map_err(|e| format!("event loop: {e}"))?;
+    }
+    for panel in std::mem::take(&mut app.panels) {
+        panel.destroy(&app.globals);
+    }
+    Ok(())
+}

@@ -143,5 +143,29 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(wlcheck.check(str(oracle), str(LIB / "r5-rows.json"), None, 2), 0)
 
 
+class SurfaceCheckTest(unittest.TestCase):
+    """surfacecheck.py (plan 1.1) on a real sky-panel trace captured in the bench (2 outputs, scale 1.0 and 1.4)."""
+    FIXTURE = LIB / "fixtures" / "sky-panel-1.1-surface.wl.log"
+
+    def run_check(self, path, *extra):
+        return subprocess.run([sys.executable, "-I", str(LIB / "surfacecheck.py"), str(path), "--outputs", "2", *extra],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_real_trace_passes(self):
+        r = self.run_check(self.FIXTURE, "--expect-scales", "120,168", "--expect-cursor")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("SURFACECHECK PASS", r.stdout)
+
+    def test_mutations_fail(self):
+        text = self.FIXTURE.read_text()
+        for old, new in (("1441, 66, 5764", "1440, 66, 5760"), ("set_bottom_offset(10.0000)", "set_bottom_offset(40.0000)"),
+                         ("set_location(1)", "set_location(3)"), ("set_blur_region", "set_input_region")):
+            with tempfile.TemporaryDirectory(dir="/tmp") as d:
+                p = Path(d) / "m.log"
+                p.write_text(text.replace(old, new))
+                r = self.run_check(p)
+                self.assertEqual(r.returncode, 1, f"{old}: {r.stdout[-400:]}")
+
+
 if __name__ == "__main__":
     unittest.main()

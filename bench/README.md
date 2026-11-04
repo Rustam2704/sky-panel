@@ -25,6 +25,7 @@ plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: 
 | scenario | what | result rules |
 |---|---|---|
 | `smoke` | bench boots, helper + `sky-windows` on the private bus, panel (if built) matches R5 rows on 1 output | PASS; panel part SKIPped without binary |
+| `surface` | plan 1.1: R5 rows + first request final + fractional scale, buffer by formula (checker computes it from the trace), viewport, blur, shadow, slide, cursor shape; 2 outputs at 1.0 and 1.4 (`lib/surfacecheck.py`) | needs binary |
 | `layer` | R5 section 2.1 rows (2 outputs, scale 1.4) + idle commit rate | needs binary |
 | `outputs` | R5 section 3: disable/enable the second output; live panel layer surfaces 2 -> 1 -> 2, rows hold each time | needs binary |
 | `fullscreen` | S1 section 5: fullscreen client above the panel, exclusive zone stays 47 | needs binary for the assertion; plasmashell hosts wallpaper |

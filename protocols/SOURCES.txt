@@ -1,0 +1,29 @@
+Protocol XML used by sky-panel (generated into Rust by wayland-scanner macros in src/wayland/protocols.rs).
+Licence headers are kept inside each file (<copyright>).
+
+wlr-layer-shell-unstable-v1.xml   zwlr_layer_shell_v1 / zwlr_layer_surface_v1, version 5 (has set_exclusive_edge)
+    copied byte-for-byte from KWin v6.8.2, src/wayland/protocols/wlr-layer-shell-unstable-v1.xml
+    (the file KWin itself builds its server side from; licence: wlroots MIT-style notice in the file).
+    Why not the crates: smithay-client-toolkit 0.21.1 binds zwlr_layer_shell_v1 with 1..=4 (src/shell/wlr_layer/mod.rs:41), so a
+    surface made through it cannot send set_exclusive_edge (since 5), which the original panel sends (R5 2.1).
+    «готовой поддержки v5 в sctk не нашёл»: own binding from KWin's XML.
+
+shadow.xml        org_kde_kwin_shadow_manager v2, org_kde_kwin_shadow v2
+slide.xml         org_kde_kwin_slide_manager v1, org_kde_kwin_slide v1
+plasma-shell.xml  org_kde_plasma_shell v8, org_kde_plasma_surface v8 (declared and generated now; used by later steps: tooltip/popup roles)
+    The KWin v6.8.2 source tree does not contain these three files (it includes them from the external package
+    plasma-wayland-protocols via ${PLASMA_WAYLAND_PROTOCOLS_DIR}, src/wayland/CMakeLists.txt:27-32), and that package is not installed
+    on this machine (`pacman -Q plasma-wayland-protocols`: not found). They were copied byte-for-byte from the upstream
+    plasma-wayland-protocols tree shipped inside the crate wayland-protocols-plasma 0.3.12 (crates.io, vcs sha1
+    a3d7927d87799b2955bf491b51c7c2a3a82da661), path plasma-wayland-protocols/src/protocols/. Interface versions equal what
+    KWin 6.8.2 advertises in the bench (R5-oracle-wire.md section 1: shadow_manager 2, slide_manager 1, plasma_shell 8).
+    Licence: LGPL-2.1-or-later (SPDX header inside each file; licence texts in the same package, LICENSES/).
+
+Not copied (already in the wayland-protocols crate 0.32.13, features client+staging): wp-fractional-scale-v1, wp-viewporter,
+wp-cursor-shape-v1, ext-background-effect-v1, xdg-shell.
+
+sha256:
+1b686f6f015a872e6dc856498d505b1d4a76be0c11509a83988ce28ffa75868c  protocols/plasma-shell.xml
+3796bbc8d922df764dbee8ff147c3b945c023469d92695c0d59eabe39793afaa  protocols/shadow.xml
+44b94434b6476bf76b3bb887081d66f199cb4a891f90cf39a55fde7656ac20e7  protocols/slide.xml
+e41e3f3db9d0bc728e3e400b0a1ea821820a17890de21ed082e5272769a2e0c7  protocols/wlr-layer-shell-unstable-v1.xml

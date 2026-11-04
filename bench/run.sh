@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bench driver for the Rust panel (plan step 0.8): runs the built `sky-panel` inside tools/kwin-bench ONLY.
 #   tests/panel_rust_bench/run.sh <scenario> [--outputs 1|2]
-# Scenarios: smoke layer outputs fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-* kickoff-place   (see README.md)
+# Scenarios: smoke layer surface outputs fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-* kickoff-place   (see README.md)
 # Original-panel scenarios (geom-owner, probe-*, kickoff-place; plan 0.5/0.9/0.10) set SCENARIO_ORIGINAL_PANEL=1: they run the
 # ORIGINAL plasmashell panel (lib/original.sh) instead of sky-panel.
 # Safety (live-desktop control): the driver refuses to run without tools/kwin-bench, never starts kwin_wayland/plasmashell
@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='smoke layer outputs fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
+SCENARIOS='smoke layer surface outputs fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
@@ -49,6 +49,7 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     if [[ $SCENARIO_ORIGINAL_PANEL == 1 ]]; then source "$here/lib/original.sh"; original_prepare; fi
     "$here/lib/build.sh" "$run_dir/bin" >"$run_dir/build-fake-input.log" 2>&1 || { cat "$run_dir/build-fake-input.log" >&2; exit 2; }
     export PATH="$run_dir/bin:$PATH" PANEL_BENCH_INSIDE=1
+    export SKY_THEME=${SKY_THEME:-$repo/desktop/share/sky-desktop/theme.json}   # the private XDG_DATA_HOME has no installed copy
     export KWIN_WAYLAND_NO_PERMISSION_CHECKS=1   # bench KWin only (inherited through systemd-run --scope); live KWin never sees it
     trap '"$bench" --stop' EXIT
     echo "RUN_DIR=$run_dir"
