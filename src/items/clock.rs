@@ -20,6 +20,8 @@ pub struct ClockItem {
     shown: Option<(bool, i64)>,
     /// how many times the picture was drawn (a tick without a change draws nothing)
     pub paints: u32,
+    /// the item is lit (pointer over it, or its popup open): opacity 1.0 instead of 0.62 (LAY-012, step 1.5)
+    lit: bool,
 }
 
 impl ClockItem {
@@ -29,7 +31,7 @@ impl ClockItem {
         let (cx, w) = ((bounds.x0 + bounds.x1) / 2, ((3.0 * dpr).round() as i32).max(1));
         let dot = |y: i32| IRect::new(cx - w / 2, y - w / 2, cx - w / 2 + w, y - w / 2 + w);
         let (h, y0) = (bounds.height(), bounds.y0);
-        ClockItem { bounds, colon: [dot(y0 + h / 3), dot(y0 + 2 * h / 3)], colour, shown: None, paints: 0 }
+        ClockItem { bounds, colon: [dot(y0 + h / 3), dot(y0 + 2 * h / 3)], colour, shown: None, paints: 0, lit: false }
     }
 
     /// `panel-clock-render`: the colon is on when `second % 2 == 0`.
@@ -60,6 +62,14 @@ impl Item for ClockItem {
         vec![("clock", self.bounds)]
     }
 
+    fn set_lit(&mut self, lit: bool) -> Option<IRect> {
+        if self.lit == lit {
+            return None;
+        }
+        self.lit = lit;
+        Some(self.bounds)
+    }
+
     fn on_second(&mut self, unix_secs: f64) -> Option<IRect> {
         let now = Self::state_of(unix_secs);
         if self.shown == Some(now) {
@@ -75,9 +85,9 @@ impl Item for ClockItem {
             return;
         }
         let mut paint = Paint::default();
-        // the clock item sits at the compact opacity 0.62 (LAY-012) in the original; placeholder colour only
+        // the clock item sits at the compact opacity 0.62, lit 1.0 (LAY-012); placeholder colour only
         let Rgb(r, g, b) = self.colour;
-        paint.set_color_rgba8(r, g, b, 158);
+        paint.set_color_rgba8(r, g, b, (crate::wayland::input::opacity(self.lit) * 255.0).round() as u8);
         for dot in self.colon {
             let d = dot.intersect(clip).clip_to((canvas.width(), canvas.height()));
             if d.is_empty() {
@@ -131,6 +141,24 @@ mod tests {
         c.on_second(1_700_000_000.0);
         // the clock was set back an hour: the very next tick draws the new state (M8)
         assert!(c.on_second(1_700_000_000.0 - 3600.0 + 1.0).is_some());
+    }
+
+    // parity: LAY-012
+    #[test]
+    fn the_clock_is_dim_until_lit_and_a_change_of_light_damages_its_picture() {
+        let alpha = |c: &mut ClockItem| {
+            let mut pm = Pixmap::new(2900, 66).expect("pixmap");
+            c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
+            pm.pixels().iter().map(|p| p.alpha()).max().unwrap_or(0)
+        };
+        let mut c = item();
+        c.on_second(10.0);
+        assert_eq!(alpha(&mut c), 158, "0.62");
+        assert_eq!(c.set_lit(true), Some(c.bounds()));
+        assert_eq!(c.set_lit(true), None, "no change, no damage");
+        assert_eq!(alpha(&mut c), 255, "1.0");
+        assert_eq!(c.set_lit(false), Some(c.bounds()));
+        assert_eq!(alpha(&mut c), 158);
     }
 
     #[test]

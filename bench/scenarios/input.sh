@@ -1,0 +1,120 @@
+# parity: INP-001
+# parity: INP-002
+# parity: INP-003
+# parity: INP-004
+# parity: INP-019
+# parity: INP-023
+# parity: LAY-011
+# parity: LAY-012
+# input (plan step 1.5): the pointer matrix of R1 section 3.2 and the touch tap on the REAL sky-panel inside the bench KWin, injected through
+# org_kde_kwin_fake_input (lib/fake-input: pointer motion/buttons/wheel and touch, no host device). Aim: the panel logs its mouse areas
+# (`event=hit-table`, logical px from the layout), lib/hitaim.py reads them. Each click is a log line
+#   sky-panel: event=click item=<id> button=<left|middle|right> source=<pointer|touch|pen>
+# and the matrix is asserted on those lines:
+#   every Sky indicator: Left and Middle click, Right does not (event=unaccepted: goes to the stock context menu, step 2.5b);
+#   telegram: Left and Right click, Middle does not; the workspace strip, the spacer and any blank point: no area (no event at all);
+#   a touch tap (down+up) = ONE Left click with source=touch; hover lights the item under the pointer (light opacity=1.00) and dims it when
+#   the device goes (0.62); a press on a popup kind flips the underline (event=underline); the wheel over audio is `event=wheel`.
+# Pen (zwp_tablet_tool_v2): not injectable here (scenarios/pen.sh: «готового не нашёл», P57); the pen path is proven by CARGO (input.rs
+# `ToolState` frames) and stays a live row of 5.8.
+SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
+run_scenario() {
+    need_panel || return $?
+    source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
+    local rc=0 n k x y out=Virtual-0 pause="${PANEL_RUST_INPUT_PAUSE:-0.4}"
+    sleep "${PANEL_RUST_COST_SETTLE:-3}"
+    grep -a 'event=hit-table' "$PANEL_LOG" | sed 's/^/START /'
+    local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out") || { echo "FAIL: no hit-table line"; return 1; }
+    [[ $(wc -l <<<"$aim") -ge 8 ]] || { echo "FAIL: too few mouse areas: $aim"; return 1; }
+    echo "AREAS: $(tr '\n' ';' <<<"$aim")"
+    # --- the matrix ---------------------------------------------------------------------------------------------------------------
+    while read -r k x y; do
+        local left=1 middle=1 right=0
+        [[ $k == telegram ]] && { middle=0; right=1; }
+        n=$(log_n); finput left "$x" "$y"; sleep "$pause"
+        expect_ev "$n" "event=click item=$k button=left source=pointer( |\$)" 1 "$k: left click" || rc=1
+        n=$(log_n); finput middle "$x" "$y"; sleep "$pause"
+        expect_ev "$n" "event=click item=$k button=middle source=pointer( |\$)" "$middle" "$k: middle click ($middle)" || rc=1
+        [[ $middle == 1 ]] || { expect_ev "$n" "event=unaccepted item=$k button=middle source=pointer( |\$)" 1 "$k: middle not accepted" || rc=1; }
+        n=$(log_n); finput right "$x" "$y"; sleep "$pause"
+        expect_ev "$n" "event=click item=$k button=right source=pointer( |\$)" "$right" "$k: right click ($right)" || rc=1
+        [[ $right == 1 ]] || { expect_ev "$n" "event=unaccepted item=$k button=right source=pointer( |\$)" 1 "$k: right not accepted (stock menu)" || rc=1; }
+        n=$(log_n); finput tap "$x" "$y" 120; sleep "$pause"
+        expect_ev "$n" "event=click item=$k button=left source=touch( |\$)" 1 "$k: touch tap = left click" || rc=1
+        expect_ev "$n" "event=click .*source=pointer" 0 "$k: a tap is not a pointer click" || rc=1
+    done <<<"$aim"
+    # --- no area: strip, blank ----------------------------------------------------------------------------------------------------
+    local strip blank
+    strip=$(python3 "$here/lib/hitaim.py" strip "$PANEL_LOG" "$out") && blank=$(python3 "$here/lib/hitaim.py" blank "$PANEL_LOG" "$out") || { echo 'FAIL: no strip/blank aim'; return 1; }
+    echo "NO_AREA strip=($strip) blank=($blank)"
+    for pt in "$strip" "$blank"; do
+        read -r x y <<<"$pt"
+        # the bench KWin keeps its pointer where the last gesture left it, and a new fake device enters there: park the pointer on the
+        # aim first, so the enter/exit of the item it was on before is not counted (it is not an event of this point)
+        finput move "$x" "$y"; sleep "$pause"
+        n=$(log_n)
+        finput left "$x" "$y"; sleep "$pause"; finput middle "$x" "$y"; sleep "$pause"; finput right "$x" "$y"; sleep "$pause"; finput tap "$x" "$y" 120; sleep "$pause"
+        expect_ev "$n" 'event=(click|press|hover|light|unaccepted|underline)' 0 "no mouse area at ($pt): nothing happens" || rc=1
+    done
+    # --- hover: lit while the device is over the item, dim when it goes ---------------------------------------------------------------
+    read -r k x y <<<"$(head -1 <<<"$aim")"
+    n=$(log_n); finput move "$x" "$y"; sleep "$pause"
+    expect_ev "$n" "event=hover item=$k state=enter source=pointer( |\$)" 1 "$k: hover enter" || rc=1
+    expect_ev "$n" "event=light item=$k opacity=1.00" 1 "$k: lit (opacity 1.00)" || rc=1
+    expect_ev "$n" "event=hover item=$k state=exit source=pointer( |\$)" 1 "$k: hover exit when the device goes" || rc=1
+    expect_ev "$n" "event=light item=$k opacity=0.62" 1 "$k: dim again (opacity 0.62)" || rc=1
+    # telegram: enter / exit are the seam of `interactions.enter(slot)` / `exit(slot)` (INP-018; the 45 ms window list is step 2.2g / 3.x)
+    if grep -q '^telegram ' <<<"$aim"; then
+        local tx ty
+        read -r tx ty <<<"$(grep '^telegram ' <<<"$aim" | cut -d' ' -f2-)"
+        n=$(log_n); finput move "$tx" "$ty"; sleep "$pause"
+        expect_ev "$n" 'event=hover item=telegram state=enter source=pointer( |$)' 1 'telegram: enter' || rc=1
+        expect_ev "$n" 'event=hover item=telegram state=exit source=pointer( |$)' 1 'telegram: exit' || rc=1
+    fi
+    # only the item under the pointer lights: hold the pointer on A (one fake device), move it to B with a second one
+    local k2 x2 y2 bx by
+    read -r k2 x2 y2 <<<"$(sed -n 2p <<<"$aim")"
+    # (park the pointer on a blank point first: the bench KWin keeps it where the last gesture left it and every new fake device enters there)
+    read -r bx by <<<"$blank"; finput move "$bx" "$by"; sleep "$pause"
+    n=$(log_n)
+    finput hold "$x" "$y" 2500 & local hold_pid=$!
+    sleep 1.2; finput move "$x2" "$y2"; sleep 0.5
+    wait "$hold_pid" || :
+    echo "HOVER_MOVE_LOG:"; ev_since "$n" | grep -aE 'event=(hover|light)' | sed 's/^/    /'
+    expect_ev "$n" "event=light item=$k opacity=1.00" 1 "$k lit while the pointer is on it" || rc=1
+    expect_ev "$n" "event=light item=$k2 opacity=1.00" 1 "$k2 lit when the pointer moves onto it" || rc=1
+    # the rule itself: at no moment are two items lit (the light of the old item goes before or with the new one)
+    local maxlit; maxlit=$(ev_since "$n" | grep -a 'event=light' | awk '{ split($3, a, "="); split($4, b, "="); if (b[2] == "1.00") lit[a[2]] = 1; else delete lit[a[2]]; c = 0; for (i in lit) c++; if (c > m) m = c } END { print m + 0 }')
+    [[ $maxlit -le 1 ]] && echo "OK   at most one item lit at any moment (max $maxlit)" || { echo "FAIL: $maxlit items lit at once"; rc=1; }
+    # --- popup underline: a press flips it, the next press on the same item closes it ----------------------------------------------------
+    local popup=''
+    for k in wifi audio date clock power battery weather ping; do grep -q "^$k " <<<"$aim" && { popup=$k; break; }; done
+    if [[ -n $popup ]]; then
+        read -r x y <<<"$(grep "^$popup " <<<"$aim" | cut -d' ' -f2-)"
+        n=$(log_n); finput left "$x" "$y"; sleep "$pause"
+        expect_ev "$n" "event=underline item=$popup on=true" 1 "$popup: underline on after the press" || rc=1
+        expect_ev "$n" "event=press item=$popup button=left source=pointer underline=on" 1 "$popup: press logs the flipped state" || rc=1
+        n=$(log_n); finput left "$x" "$y"; sleep "$pause"
+        expect_ev "$n" "event=underline item=$popup on=false" 1 "$popup: second press closes it" || rc=1
+    else echo 'NOTE: no popup kind in this panel'; fi
+    # --- wheel over audio ---------------------------------------------------------------------------------------------------------------
+    if grep -q '^audio ' <<<"$aim"; then
+        read -r x y <<<"$(grep '^audio ' <<<"$aim" | cut -d' ' -f2-)"
+        n=$(log_n); finput scroll "$x" "$y" -1; sleep "$pause"
+        expect_ev "$n" 'event=wheel item=audio steps=[0-9.]+ direction=up' 1 'audio: wheel up = event=wheel direction=up' || rc=1
+        n=$(log_n); finput scroll "$x" "$y" 1; sleep "$pause"
+        expect_ev "$n" 'event=wheel item=audio steps=-[0-9.]+ direction=down' 1 'audio: wheel down' || rc=1
+        read -r x y <<<"$(head -1 <<<"$aim" | cut -d' ' -f2-)"
+        n=$(log_n); finput scroll "$x" "$y" -1; sleep "$pause"
+        expect_ev "$n" 'event=wheel' 0 'the first item is not audio: the wheel is not accepted' || rc=1
+    else echo 'NOTE: no audio item in this panel'; fi
+    # wire facts: a click never creates a popup (INP-033: `fullRepresentation: Item {}`), the cursor is the default shape (INP-024), the tablet
+    # seat was requested (the pen path is live; no tablet device exists in the bench)
+    local wl="$PANEL_BENCH_DIR/panel.wl.log"
+    [[ $(grep -ac 'get_popup' "$wl" || :) == 0 ]] && echo 'OK   no xdg_popup was created by any click' || { echo 'FAIL: a popup was created'; rc=1; }
+    [[ $(grep -ac 'wp_cursor_shape_device_v1@[0-9]*\.set_shape([0-9]*, 1)' "$wl" || :) -ge 1 ]] && echo "OK   cursor shape default on enter ($(grep -ac 'set_shape(' "$wl") requests)" || { echo 'FAIL: no set_shape'; rc=1; }
+    [[ $(grep -ac 'zwp_tablet_manager_v2@[0-9]*\.get_tablet_seat' "$wl" || :) -ge 1 ]] && echo 'OK   tablet seat requested' || { echo 'FAIL: no get_tablet_seat'; rc=1; }
+    ev_since 0 | grep -aE 'event=(click|unaccepted)' | awk '{ print $3, $4, $5 }' | sort | uniq -c | sed 's/^/MATRIX /'
+    panel_alive || { echo PANEL_DEAD; rc=1; }
+    return "$rc"
+}

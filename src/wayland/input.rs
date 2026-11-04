@@ -1,0 +1,988 @@
+//! The input model of the panel (step 1.5): what pointer, touch and pen events mean for the items. Pure logic, no Wayland types, so
+//! every rule is unit-tested; `seat.rs` / `seat_tablet.rs` translate protocol events into [`Ev`], `Panel::input` applies the
+//! resulting [`Effect`]s (logging, dim/lit, underline, damage).
+//!
+//! Original (indicator `main.qml`, one shared `MouseArea` per indicator, IND:597-634), every rule checked against Qt 6.12
+//! `qquickmousearea.cpp` (clone at `src-qt/`):
+//! * `enabled: kind != gap && kind != workspace` (gap and strip have no area here; the strip's per-cell handlers are step 3.5), the stock
+//!   kickoff slot is not ours either (its stock applet owns it, step 5.4): no [`Area`].
+//! * `acceptedButtons` = Left + Middle, telegram Left + Right (INP-001). A press of another button is not accepted: it falls through to
+//!   the stock applet's context menu (CTX rows, step 2.5b): [`Effect::Unaccepted`].
+//! * `hoverEnabled: true`, `containsMouse` drives the light: `opacity = 1` for the item under the pointer (or with an open popup), else
+//!   0.62 (IND:482, LAY-012). A press sets `hovered` (mousePressEvent:641); while a button is held `hovered = contains(pos)`
+//!   (mouseMoveEvent:660).
+//! * `clicked` = release of a button that was pressed in this area with `hovered` true (setPressed:1244): no timer, no long press
+//!   (`pressAndHold` is not connected), `doubleClicked` is not connected either, so a second quick click clicks again.
+//! * `contains` = `x >= 0 && y >= 0 && x < width && y < height` of the item (qquickitem.cpp:8941): half-open.
+//! * Press on a popup kind flips the underline in the same frame: `PopupClicks.press(anchor, !popupOpen)` (IND:613-618), telegram only
+//!   for the Right button. The underline is the optimistic `desiredCentre`; popupd (step 2.4b) clears it when the popup starts closing
+//!   ([`Interaction::popup_closed`]).
+//! * Wheel: `onWheel` accepts only the audio indicator, `steps = angleDelta.y / 120` (IND:626-633).
+//!
+//! Sources: `pointer`, `touch` (Qt turns the first touch point into mouse press/release when no item takes touch: tap = Left click, no
+//! long press, R1 §3.2) and `pen` (a `zwp_tablet_tool_v2` tool: Qt's `QWaylandTabletToolV2` collects a frame and sends one tablet
+//! event; `ToolState` is that frame logic).
+
+use crate::layout::{Rect, Slot, SlotKind};
+
+/// Which device the event came from (the `source=` of the click log line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Pointer,
+    Touch,
+    Pen,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Pointer => "pointer",
+            Source::Touch => "touch",
+            Source::Pen => "pen",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Source::Pointer => 0,
+            Source::Touch => 1,
+            Source::Pen => 2,
+        }
+    }
+
+    pub const ALL: [Source; 3] = [Source::Pointer, Source::Touch, Source::Pen];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+impl Button {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Button::Left => "left",
+            Button::Middle => "middle",
+            Button::Right => "right",
+        }
+    }
+
+    /// `BTN_LEFT/RIGHT/MIDDLE` of `wl_pointer.button`; the other buttons (side, extra, ...) are not Qt mouse buttons the area accepts.
+    pub fn from_pointer(code: u32) -> Option<Button> {
+        match code {
+            0x110 => Some(Button::Left),
+            0x111 => Some(Button::Right),
+            0x112 => Some(Button::Middle),
+            _ => None,
+        }
+    }
+
+    /// Qt's `mouseButtonFromTablet` (qwaylandtabletv2.cpp:500-508): `BTN_LEFT`, `BTN_STYLUS` -> Middle, `BTN_STYLUS2` -> Right.
+    pub fn from_tablet(code: u32) -> Option<Button> {
+        match code {
+            0x110 => Some(Button::Left),
+            0x14b => Some(Button::Middle),
+            0x14c => Some(Button::Right),
+            _ => None,
+        }
+    }
+}
+
+/// `acceptedButtons` of the shared MouseArea.
+pub fn accepts(kind: &str, button: Button) -> bool {
+    if kind == "telegram" { matches!(button, Button::Left | Button::Right) } else { matches!(button, Button::Left | Button::Middle) }
+}
+
+/// `hasPopup` (IND:36).
+pub fn has_popup(kind: &str) -> bool {
+    matches!(kind, "tray" | "wifi" | "ping" | "battery" | "audio" | "weather" | "date" | "clock" | "power" | "telegram")
+}
+
+/// Does a press of `button` on `kind` flip the underline (IND:613-618: popup kinds, telegram only for the Right button).
+pub fn press_flips_underline(kind: &str, button: Button) -> bool {
+    has_popup(kind) && (kind != "telegram" || button == Button::Right)
+}
+
+/// Opacity of an indicator (LAY-012): lit 1.0, else 0.62.
+pub fn opacity(lit: bool) -> f64 {
+    if lit { 1.0 } else { 0.62 }
+}
+
+/// One clickable item: a MouseArea.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Area {
+    pub key: String,
+    pub kind: String,
+    /// Index of the item in the scene (the order of the `SlotKind::Item` slots).
+    pub item: usize,
+    /// The area in panel-window logical px (layout `Slot.hit`: the slot plus the hidden tray slot in front, INP-002).
+    pub rect: Rect,
+    /// What the open-popup underline spans (`underlineItem`: the picture or the glyph; popup kinds only), logical px.
+    pub underline: Option<Rect>,
+}
+
+impl Area {
+    pub fn contains(&self, p: (f64, f64)) -> bool {
+        p.0 >= self.rect.x && p.1 >= self.rect.y && p.0 < self.rect.x + self.rect.w && p.1 < self.rect.y + self.rect.h
+    }
+}
+
+/// The hit-test table of one panel, from the layout.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HitTable {
+    pub areas: Vec<Area>,
+}
+
+impl HitTable {
+    /// One area per Sky indicator with a hit rectangle; gap, workspace (no hit), the kickoff slot and the dock are not ours.
+    pub fn from_layout(slots: &[Slot]) -> HitTable {
+        let mut areas = Vec::new();
+        let mut item = 0usize;
+        for slot in slots {
+            let SlotKind::Item(kind) = &slot.kind else { continue };
+            let index = item;
+            item += 1;
+            if matches!(kind.as_str(), "kickoff" | "spacer" | "dock" | "gap" | "workspace") {
+                continue;
+            }
+            let Some(rect) = slot.hit else { continue };
+            let underline = has_popup(kind).then(|| slot.picture.or(slot.glyph).unwrap_or(slot.rect));
+            areas.push(Area { key: slot.key.clone(), kind: kind.clone(), item: index, rect, underline });
+        }
+        HitTable { areas }
+    }
+
+    /// The area under `p` (the last one wins when areas overlap: the later slot is on top, as in the original's z order).
+    pub fn at(&self, p: (f64, f64)) -> Option<usize> {
+        self.areas.iter().rposition(|a| a.contains(p))
+    }
+}
+
+/// What the protocol layers tell the model, per source. Positions are surface-local logical px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ev {
+    /// The device is over the panel's surface at `pos` (pointer enter, pen proximity in).
+    Enter((f64, f64)),
+    Motion((f64, f64)),
+    /// The device left the surface (pointer leave, pen proximity out, touch never hovers).
+    Leave,
+    Button { button: Button, down: bool, pos: (f64, f64) },
+    /// The sequence was cancelled (touch cancel, capability gone): no click.
+    Cancel,
+    /// `angleDelta.y / 120` of one wheel event (positive = away from the user = up).
+    Wheel { steps: f64, pos: (f64, f64) },
+}
+
+/// What a model change asks the panel to do. Indices are areas of the table.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// `containsMouse` of an area changed (the telegram's `enter(slot)` / `exit(slot)` seam of step 2.2g).
+    Hover { area: usize, enter: bool, source: Source },
+    /// The item's light changed: `opacity` 1.0 / 0.62.
+    Lit { area: usize, on: bool },
+    Underline { area: usize, on: bool },
+    /// `onPressed` of an accepted button.
+    Press { area: usize, button: Button, source: Source },
+    /// `onClicked`: the dispatch seam, Stage 2 fills the actions.
+    Click { area: usize, button: Button, source: Source },
+    /// A button the area does not accept: the stock applet's context menu gets it (step 2.5b).
+    Unaccepted { area: usize, button: Button, source: Source },
+    /// `onWheel` accepted (audio only).
+    Wheel { area: usize, steps: f64 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pressed {
+    area: usize,
+    button: Button,
+}
+
+/// The state of all sources on one panel.
+#[derive(Debug)]
+pub struct Interaction {
+    table: HitTable,
+    /// last position of each source while it is over the surface
+    pos: [Option<(f64, f64)>; 3],
+    /// `containsMouse` per source
+    hover: [Option<usize>; 3],
+    pressed: [Option<Pressed>; 3],
+    /// the item whose popup underline is shown (`popupOpen`)
+    underline: Option<usize>,
+}
+
+impl Interaction {
+    pub fn new(table: HitTable) -> Interaction {
+        Interaction { table, pos: [None; 3], hover: [None; 3], pressed: [None; 3], underline: None }
+    }
+
+    pub fn table(&self) -> &HitTable {
+        &self.table
+    }
+
+    pub fn underline(&self) -> Option<usize> {
+        self.underline
+    }
+
+    pub fn hovered(&self, source: Source) -> Option<usize> {
+        self.hover[source.index()]
+    }
+
+    fn lit_of(&self, area: usize) -> bool {
+        self.underline == Some(area) || self.hover.contains(&Some(area))
+    }
+
+    fn lit(&self) -> Vec<bool> {
+        (0..self.table.areas.len()).map(|a| self.lit_of(a)).collect()
+    }
+
+    /// Hover of a source from its position: while a button is held the pressed area keeps the grab (`hovered = contains`).
+    fn rehover(&mut self, src: Source, fx: &mut Vec<Effect>) {
+        let i = src.index();
+        let new = match (self.pressed[i], self.pos[i]) {
+            (Some(p), Some(pos)) => self.table.areas[p.area].contains(pos).then_some(p.area),
+            (Some(_), None) => None,
+            // touch never hovers: it only lights what it holds (a finger is not a pointer)
+            (None, _) if src == Source::Touch => None,
+            (None, Some(pos)) => self.table.at(pos),
+            (None, None) => None,
+        };
+        let old = self.hover[i];
+        if old != new {
+            if let Some(a) = old {
+                fx.push(Effect::Hover { area: a, enter: false, source: src });
+            }
+            if let Some(a) = new {
+                fx.push(Effect::Hover { area: a, enter: true, source: src });
+            }
+            self.hover[i] = new;
+        }
+    }
+
+    /// One event of one source. The effects come in the order the original's handlers run: hover, press / click, then the light.
+    pub fn handle(&mut self, src: Source, ev: Ev) -> Vec<Effect> {
+        let before = self.lit();
+        let underline_before = self.underline;
+        let mut fx = Vec::new();
+        let i = src.index();
+        match ev {
+            Ev::Enter(p) | Ev::Motion(p) => {
+                self.pos[i] = Some(p);
+                self.rehover(src, &mut fx);
+            }
+            Ev::Leave => {
+                self.pos[i] = None;
+                // a held button keeps its grab: the release still arrives and decides the click
+                if self.pressed[i].is_none() {
+                    self.rehover(src, &mut fx);
+                }
+            }
+            Ev::Button { button, down, pos } => {
+                self.pos[i] = Some(pos);
+                if down {
+                    self.press(src, button, pos, &mut fx);
+                } else {
+                    self.release(src, button, pos, &mut fx);
+                }
+            }
+            Ev::Cancel => {
+                self.pressed[i] = None;
+                self.rehover(src, &mut fx);
+            }
+            Ev::Wheel { steps, pos } => {
+                self.pos[i] = Some(pos);
+                if let Some(a) = self.table.at(pos)
+                    && self.table.areas[a].kind == "audio"
+                    && steps != 0.0
+                {
+                    fx.push(Effect::Wheel { area: a, steps });
+                }
+            }
+        }
+        self.underline_changes(underline_before, &mut fx);
+        self.light_changes(&before, &mut fx);
+        fx
+    }
+
+    fn press(&mut self, src: Source, button: Button, pos: (f64, f64), fx: &mut Vec<Effect>) {
+        let i = src.index();
+        let Some(a) = self.table.at(pos) else { return };
+        let kind = self.table.areas[a].kind.clone();
+        if !accepts(&kind, button) {
+            fx.push(Effect::Unaccepted { area: a, button, source: src });
+            return;
+        }
+        // one held button per source: a second button while one is held is not tracked (a chord is not a click anywhere in the original)
+        if self.pressed[i].is_some() {
+            return;
+        }
+        self.pressed[i] = Some(Pressed { area: a, button });
+        // mousePressEvent: `setHovered(true)`
+        self.rehover(src, fx);
+        fx.push(Effect::Press { area: a, button, source: src });
+        if press_flips_underline(&kind, button) {
+            self.underline = if self.underline == Some(a) { None } else { Some(a) };
+        }
+    }
+
+    fn release(&mut self, src: Source, button: Button, pos: (f64, f64), fx: &mut Vec<Effect>) {
+        let i = src.index();
+        let Some(p) = self.pressed[i] else { return };
+        if p.button != button {
+            return;
+        }
+        self.pressed[i] = None;
+        // `isclick = wasPressed && hovered`: the pointer is still inside the area it pressed
+        if self.table.areas[p.area].contains(pos) {
+            fx.push(Effect::Click { area: p.area, button, source: src });
+        }
+        self.rehover(src, fx);
+    }
+
+    /// Light changes since `before`: the ones that go dim come first, so a log or a frame never shows two lit items for one move.
+    fn light_changes(&self, before: &[bool], fx: &mut Vec<Effect>) {
+        for on in [false, true] {
+            for (a, was) in before.iter().enumerate() {
+                if self.lit_of(a) != *was && self.lit_of(a) == on {
+                    fx.push(Effect::Lit { area: a, on });
+                }
+            }
+        }
+    }
+
+    /// popupd says the popup starts closing (or is gone): the underline goes (step 2.4b feeds this; until then only a press flips it).
+    pub fn popup_closed(&mut self) -> Vec<Effect> {
+        let before = self.lit();
+        let mut fx = Vec::new();
+        if let Some(a) = self.underline.take() {
+            fx.push(Effect::Underline { area: a, on: false });
+        }
+        self.light_changes(&before, &mut fx);
+        fx
+    }
+
+    /// A source is gone (capability removed, tool removed): its hover and its held button end, no click.
+    pub fn reset(&mut self, src: Source) -> Vec<Effect> {
+        let before = self.lit();
+        let mut fx = Vec::new();
+        let i = src.index();
+        self.pressed[i] = None;
+        self.pos[i] = None;
+        self.rehover(src, &mut fx);
+        self.light_changes(&before, &mut fx);
+        fx
+    }
+
+    /// The panel was laid out again (size or scale changed): new table, state carried over by item key. Held buttons end (the
+    /// geometry under them is gone), hover is derived again from the positions. Returns the effects that bring a FRESH scene to the
+    /// current state: every lit area and the underline.
+    pub fn replace_table(&mut self, table: HitTable) -> Vec<Effect> {
+        let keys: Vec<String> = self.table.areas.iter().map(|a| a.key.clone()).collect();
+        let carry = |old: Option<usize>| old.and_then(|o| keys.get(o)).and_then(|k| table.areas.iter().position(|a| &a.key == k));
+        let underline = carry(self.underline);
+        self.table = table;
+        self.underline = underline;
+        self.pressed = [None; 3];
+        self.hover = [None; 3];
+        let mut ignored = Vec::new();
+        for src in Source::ALL {
+            self.rehover(src, &mut ignored);
+        }
+        let mut fx: Vec<Effect> = Vec::new();
+        if let Some(a) = self.underline {
+            fx.push(Effect::Underline { area: a, on: true });
+        }
+        for a in 0..self.table.areas.len() {
+            if self.lit_of(a) {
+                fx.push(Effect::Lit { area: a, on: true });
+            }
+        }
+        fx
+    }
+
+    /// The underline moved since `before`: the old one goes off, the new one comes on.
+    fn underline_changes(&self, before: Option<usize>, fx: &mut Vec<Effect>) {
+        if before == self.underline {
+            return;
+        }
+        if let Some(a) = before {
+            fx.push(Effect::Underline { area: a, on: false });
+        }
+        if let Some(a) = self.underline {
+            fx.push(Effect::Underline { area: a, on: true });
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ pen: tablet-v2 frames
+
+/// Wire state of one tool between two `frame` events (Qt's `QWaylandTabletToolV2::State`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolWire<S> {
+    /// the surface the tool is in proximity of
+    pub surface: Option<S>,
+    pub pos: (f64, f64),
+    /// the tip touches (`down` / `up`)
+    pub down: bool,
+    /// barrel buttons: middle (`BTN_STYLUS`), right (`BTN_STYLUS2`), left (`BTN_LEFT`, rare)
+    pub buttons: [bool; 3],
+}
+
+impl<S> Default for ToolWire<S> {
+    fn default() -> Self {
+        ToolWire { surface: None, pos: (0.0, 0.0), down: false, buttons: [false; 3] }
+    }
+}
+
+/// One event of a frame, for the panel that owns `surface`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolOut<S> {
+    pub surface: S,
+    pub ev: Ev,
+}
+
+/// A tablet tool: `pending` is what the events since the last frame say, `applied` what the last frame already delivered.
+#[derive(Debug, Default)]
+pub struct ToolState<S> {
+    pub pending: ToolWire<S>,
+    applied: ToolWire<S>,
+}
+
+impl<S: Clone + PartialEq> ToolState<S> {
+    pub fn new() -> ToolState<S> {
+        ToolState { pending: ToolWire::default(), applied: ToolWire::default() }
+    }
+
+    pub fn set_button(&mut self, button: Button, down: bool) {
+        let i = match button {
+            Button::Left => 0,
+            Button::Middle => 1,
+            Button::Right => 2,
+        };
+        self.pending.buttons[i] = down;
+    }
+
+    /// `buttons` of the tablet event: the barrel buttons plus Left while the tip touches (`m_pending.buttons | down ? Left`).
+    fn held(w: &ToolWire<S>) -> [bool; 3] {
+        [w.buttons[0] || w.down, w.buttons[1], w.buttons[2]]
+    }
+
+    /// `zwp_tablet_tool_v2.frame`: turn the pending state into pointer-like events. Leaving proximity delivers the releases of the same
+    /// frame first (protocol: "a button release event is sent before this proximity event ... in the same frame"), then the leave.
+    pub fn frame(&mut self) -> Vec<ToolOut<S>> {
+        let mut out = Vec::new();
+        let now = self.pending.clone();
+        match (&now.surface, &self.applied.surface) {
+            (None, None) => {}
+            (None, Some(old)) => {
+                let (was, is) = (Self::held(&self.applied), Self::held(&now));
+                for (i, b) in [Button::Left, Button::Middle, Button::Right].into_iter().enumerate() {
+                    if was[i] && !is[i] {
+                        out.push(ToolOut { surface: old.clone(), ev: Ev::Button { button: b, down: false, pos: self.applied.pos } });
+                    }
+                }
+                // buttons the wire did not release end with the proximity (Qt resets both states): no click
+                if was.iter().zip(is.iter()).any(|(w, i)| *w && *i) {
+                    out.push(ToolOut { surface: old.clone(), ev: Ev::Cancel });
+                }
+                out.push(ToolOut { surface: old.clone(), ev: Ev::Leave });
+                self.applied = ToolWire::default();
+                self.pending = ToolWire::default();
+                return out;
+            }
+            (Some(s), prev) => {
+                let mut was = Self::held(&self.applied);
+                if prev.as_ref() != Some(s) {
+                    if let Some(old) = prev {
+                        out.push(ToolOut { surface: old.clone(), ev: Ev::Cancel });
+                        out.push(ToolOut { surface: old.clone(), ev: Ev::Leave });
+                    }
+                    out.push(ToolOut { surface: s.clone(), ev: Ev::Enter(now.pos) });
+                    was = [false; 3];
+                } else if now.pos != self.applied.pos {
+                    out.push(ToolOut { surface: s.clone(), ev: Ev::Motion(now.pos) });
+                }
+                let is = Self::held(&now);
+                for (i, b) in [Button::Left, Button::Middle, Button::Right].into_iter().enumerate() {
+                    if was[i] != is[i] {
+                        out.push(ToolOut { surface: s.clone(), ev: Ev::Button { button: b, down: is[i], pos: now.pos } });
+                    }
+                }
+            }
+        }
+        self.applied = now;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, w: f64) -> Rect {
+        Rect { x, y: 4.0, w, h: 39.0 }
+    }
+
+    fn area(key: &str, kind: &str, item: usize, x: f64, w: f64) -> Area {
+        let underline = has_popup(kind).then(|| rect(x + 2.0, w - 4.0));
+        Area { key: key.into(), kind: kind.into(), item, rect: rect(x, w), underline }
+    }
+
+    /// apple 0..60, wifi 100..160, telegram 200..260, audio 300..360, cpu 400..440
+    fn table() -> HitTable {
+        HitTable {
+            areas: vec![
+                area("apple", "apple", 0, 0.0, 60.0),
+                area("wifi", "wifi", 2, 100.0, 60.0),
+                area("telegram", "telegram", 4, 200.0, 60.0),
+                area("audio", "audio", 5, 300.0, 60.0),
+                area("cpu", "cpu", 6, 400.0, 40.0),
+            ],
+        }
+    }
+
+    fn at(a: usize) -> (f64, f64) {
+        let r = table().areas[a].rect;
+        (r.x + r.w / 2.0, 20.0)
+    }
+
+    fn click(i: &mut Interaction, src: Source, a: usize, b: Button) -> Vec<Effect> {
+        let p = at(a);
+        let mut fx = i.handle(src, Ev::Enter(p));
+        fx.extend(i.handle(src, Ev::Button { button: b, down: true, pos: p }));
+        fx.extend(i.handle(src, Ev::Button { button: b, down: false, pos: p }));
+        fx
+    }
+
+    fn clicks(fx: &[Effect]) -> Vec<(usize, Button, Source)> {
+        fx.iter().filter_map(|e| if let Effect::Click { area, button, source } = e { Some((*area, *button, *source)) } else { None }).collect()
+    }
+
+    // parity: INP-001
+    #[test]
+    fn buttons_per_item_follow_the_r1_matrix() {
+        // every popup-less and popup kind: Left and Middle click, Right does not; telegram: Left and Right, not Middle
+        for (a, kind) in [(0usize, "apple"), (1, "wifi"), (3, "audio"), (4, "cpu")] {
+            for src in Source::ALL {
+                let mut i = Interaction::new(table());
+                assert_eq!(clicks(&click(&mut i, src, a, Button::Left)), vec![(a, Button::Left, src)], "{kind} left {src:?}");
+                let mut i = Interaction::new(table());
+                assert_eq!(clicks(&click(&mut i, src, a, Button::Middle)), vec![(a, Button::Middle, src)], "{kind} middle");
+                let mut i = Interaction::new(table());
+                let fx = click(&mut i, src, a, Button::Right);
+                assert!(clicks(&fx).is_empty(), "{kind} right is not accepted");
+                assert!(fx.contains(&Effect::Unaccepted { area: a, button: Button::Right, source: src }));
+            }
+        }
+        let mut i = Interaction::new(table());
+        assert_eq!(clicks(&click(&mut i, Source::Pointer, 2, Button::Left)), vec![(2, Button::Left, Source::Pointer)]);
+        let mut i = Interaction::new(table());
+        assert_eq!(clicks(&click(&mut i, Source::Pointer, 2, Button::Right)), vec![(2, Button::Right, Source::Pointer)]);
+        let mut i = Interaction::new(table());
+        let fx = click(&mut i, Source::Pointer, 2, Button::Middle);
+        assert!(clicks(&fx).is_empty() && fx.contains(&Effect::Unaccepted { area: 2, button: Button::Middle, source: Source::Pointer }));
+    }
+
+    // parity: INP-001
+    #[test]
+    fn gap_workspace_and_empty_panel_have_no_area_so_nothing_happens() {
+        let mut i = Interaction::new(table());
+        // between the items and far to the right
+        for x in [80.0, 180.0, 500.0, 2000.0] {
+            let p = (x, 20.0);
+            let mut fx = i.handle(Source::Pointer, Ev::Enter(p));
+            fx.extend(i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p }));
+            fx.extend(i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p }));
+            assert!(fx.is_empty(), "{x}: {fx:?}");
+        }
+    }
+
+    // parity: INP-001
+    #[test]
+    fn the_area_is_half_open_like_qquickitem_contains() {
+        let t = table();
+        assert_eq!(t.at((100.0, 4.0)), Some(1));
+        assert_eq!(t.at((99.99, 20.0)), None);
+        assert_eq!(t.at((159.99, 42.99)), Some(1));
+        assert_eq!(t.at((160.0, 20.0)), None);
+        assert_eq!(t.at((130.0, 43.0)), None, "y = 4 + 39 is outside");
+        assert_eq!(t.at((130.0, 3.99)), None);
+    }
+
+    // parity: LAY-012 parity: INP-019
+    #[test]
+    fn only_the_item_under_the_pointer_is_lit() {
+        let mut i = Interaction::new(table());
+        let fx = i.handle(Source::Pointer, Ev::Enter(at(1)));
+        assert_eq!(fx, vec![Effect::Hover { area: 1, enter: true, source: Source::Pointer }, Effect::Lit { area: 1, on: true }]);
+        // moving inside the item changes nothing
+        assert!(i.handle(Source::Pointer, Ev::Motion((at(1).0 + 5.0, 30.0))).is_empty());
+        // moving to the next item: the first goes dim, the second lights
+        let fx = i.handle(Source::Pointer, Ev::Motion(at(3)));
+        assert_eq!(
+            fx,
+            vec![
+                Effect::Hover { area: 1, enter: false, source: Source::Pointer },
+                Effect::Hover { area: 3, enter: true, source: Source::Pointer },
+                Effect::Lit { area: 1, on: false },
+                Effect::Lit { area: 3, on: true },
+            ]
+        );
+        // leaving the surface dims everything
+        let fx = i.handle(Source::Pointer, Ev::Leave);
+        assert_eq!(fx, vec![Effect::Hover { area: 3, enter: false, source: Source::Pointer }, Effect::Lit { area: 3, on: false }]);
+        assert_eq!(opacity(true), 1.0);
+        assert_eq!(opacity(false), 0.62);
+    }
+
+    // parity: LAY-012
+    #[test]
+    fn the_old_item_goes_dim_before_the_new_one_lights_whatever_their_order() {
+        let mut i = Interaction::new(table());
+        i.handle(Source::Pointer, Ev::Enter(at(3)));
+        // from area 3 to area 1: the dim of 3 is listed before the light of 1 although 1 < 3
+        let fx = i.handle(Source::Pointer, Ev::Motion(at(1)));
+        let lits: Vec<&Effect> = fx.iter().filter(|e| matches!(e, Effect::Lit { .. })).collect();
+        assert_eq!(lits, vec![&Effect::Lit { area: 3, on: false }, &Effect::Lit { area: 1, on: true }]);
+    }
+
+    // parity: INP-003 parity: LAY-011
+    #[test]
+    fn a_press_on_a_popup_item_flips_the_underline_in_the_same_event() {
+        let mut i = Interaction::new(table());
+        let p = at(1);
+        i.handle(Source::Pointer, Ev::Enter(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert_eq!(i.underline(), Some(1), "underline is on after the press, before the release");
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
+        assert_eq!(i.underline(), Some(1));
+        // the second press on the same item closes it (`!popupOpen` = false)
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert_eq!(i.underline(), None);
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
+        // a press on another popup item moves it
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        let q = at(3);
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
+        i.handle(Source::Pointer, Ev::Motion(q));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Middle, down: true, pos: q });
+        assert_eq!(i.underline(), Some(3), "middle presses too (acceptedButtons)");
+        // a kind without popup (apple, cpu) never underlines
+        let mut j = Interaction::new(table());
+        click(&mut j, Source::Pointer, 0, Button::Left);
+        click(&mut j, Source::Pointer, 4, Button::Left);
+        assert_eq!(j.underline(), None);
+    }
+
+    // parity: INP-003
+    #[test]
+    fn telegram_underlines_only_on_the_right_button_and_not_on_left() {
+        let mut i = Interaction::new(table());
+        click(&mut i, Source::Pointer, 2, Button::Left);
+        assert_eq!(i.underline(), None, "left on telegram goes to the window list / toggle, no underline");
+        click(&mut i, Source::Pointer, 2, Button::Right);
+        assert_eq!(i.underline(), Some(2));
+    }
+
+    // parity: INP-003
+    #[test]
+    fn the_underline_lights_its_item_and_goes_when_the_popup_closes() {
+        let mut i = Interaction::new(table());
+        let fx = click(&mut i, Source::Pointer, 1, Button::Left);
+        assert!(fx.contains(&Effect::Lit { area: 1, on: true }));
+        // the pointer leaves: the item stays lit (popupOpen), the underline stays
+        let fx = i.handle(Source::Pointer, Ev::Leave);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Lit { on: false, .. })), "{fx:?}");
+        assert_eq!(i.underline(), Some(1));
+        // popupd: the popup starts closing
+        let fx = i.popup_closed();
+        assert_eq!(fx, vec![Effect::Underline { area: 1, on: false }, Effect::Lit { area: 1, on: false }]);
+        assert_eq!(i.underline(), None);
+        assert!(i.popup_closed().is_empty(), "idempotent");
+    }
+
+    // parity: INP-004
+    #[test]
+    fn a_release_outside_the_pressed_area_is_not_a_click_and_a_return_is() {
+        let mut i = Interaction::new(table());
+        let p = at(1);
+        i.handle(Source::Pointer, Ev::Enter(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        // drag out: the pressed area loses `containsMouse`, nothing else gains it (grab)
+        let fx = i.handle(Source::Pointer, Ev::Motion(at(3)));
+        assert!(fx.contains(&Effect::Hover { area: 1, enter: false, source: Source::Pointer }));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Hover { area: 3, .. })), "{fx:?}");
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: at(3) });
+        assert!(clicks(&fx).is_empty());
+        // press, drag out, come back, release: a click
+        i.handle(Source::Pointer, Ev::Motion(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        i.handle(Source::Pointer, Ev::Motion(at(3)));
+        i.handle(Source::Pointer, Ev::Motion(p));
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
+        assert_eq!(clicks(&fx), vec![(1, Button::Left, Source::Pointer)]);
+    }
+
+    // parity: INP-004
+    #[test]
+    fn the_surface_leave_during_a_held_button_keeps_the_grab_and_the_release_decides() {
+        let mut i = Interaction::new(table());
+        let p = at(1);
+        i.handle(Source::Pointer, Ev::Enter(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        i.handle(Source::Pointer, Ev::Leave);
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
+        assert_eq!(clicks(&fx), vec![(1, Button::Left, Source::Pointer)]);
+    }
+
+    // parity: INP-004
+    #[test]
+    fn a_second_button_while_one_is_held_is_not_tracked() {
+        let mut i = Interaction::new(table());
+        let p = at(1);
+        i.handle(Source::Pointer, Ev::Enter(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Middle, down: true, pos: p });
+        assert!(fx.is_empty());
+        assert!(clicks(&i.handle(Source::Pointer, Ev::Button { button: Button::Middle, down: false, pos: p })).is_empty());
+        assert_eq!(clicks(&i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p })).len(), 1);
+    }
+
+    // parity: INP-023
+    #[test]
+    fn a_touch_tap_is_a_left_click_and_a_finger_does_not_hover() {
+        let mut i = Interaction::new(table());
+        let p = at(3);
+        // touch down: motion to the point, then the Left press
+        assert!(i.handle(Source::Touch, Ev::Motion(p)).is_empty(), "a finger above the glass hovers nothing");
+        let fx = i.handle(Source::Touch, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert!(fx.contains(&Effect::Lit { area: 3, on: true }) && fx.contains(&Effect::Press { area: 3, button: Button::Left, source: Source::Touch }));
+        let fx = i.handle(Source::Touch, Ev::Button { button: Button::Left, down: false, pos: p });
+        assert_eq!(clicks(&fx), vec![(3, Button::Left, Source::Touch)]);
+        // the item is lit by the underline (audio is a popup kind), not by a hover that never existed
+        assert_eq!(i.hovered(Source::Touch), None);
+        // a tap on cpu (no popup): lit only while the finger is down
+        let q = at(4);
+        i.handle(Source::Touch, Ev::Motion(q));
+        let down = i.handle(Source::Touch, Ev::Button { button: Button::Left, down: true, pos: q });
+        assert!(down.contains(&Effect::Lit { area: 4, on: true }));
+        let up = i.handle(Source::Touch, Ev::Button { button: Button::Left, down: false, pos: q });
+        assert!(up.contains(&Effect::Lit { area: 4, on: false }), "{up:?}");
+    }
+
+    // parity: INP-023
+    #[test]
+    fn a_cancelled_touch_is_no_click() {
+        let mut i = Interaction::new(table());
+        let p = at(4);
+        i.handle(Source::Touch, Ev::Motion(p));
+        i.handle(Source::Touch, Ev::Button { button: Button::Left, down: true, pos: p });
+        let fx = i.handle(Source::Touch, Ev::Cancel);
+        assert!(clicks(&fx).is_empty() && fx.contains(&Effect::Lit { area: 4, on: false }), "{fx:?}");
+        assert!(clicks(&i.handle(Source::Touch, Ev::Button { button: Button::Left, down: false, pos: p })).is_empty());
+    }
+
+    // parity: INP-023
+    #[test]
+    fn sources_are_independent() {
+        let mut i = Interaction::new(table());
+        i.handle(Source::Pointer, Ev::Enter(at(0)));
+        let p = at(4);
+        i.handle(Source::Pen, Ev::Enter(p));
+        assert_eq!((i.hovered(Source::Pointer), i.hovered(Source::Pen)), (Some(0), Some(4)));
+        // the pen clicks, the pointer stays where it is
+        let fx = i.handle(Source::Pen, Ev::Button { button: Button::Left, down: true, pos: p });
+        let fx2 = i.handle(Source::Pen, Ev::Button { button: Button::Left, down: false, pos: p });
+        assert!(fx.contains(&Effect::Press { area: 4, button: Button::Left, source: Source::Pen }));
+        assert_eq!(clicks(&fx2), vec![(4, Button::Left, Source::Pen)]);
+        assert_eq!(i.hovered(Source::Pointer), Some(0));
+        // the lit state is the union: leaving with the pen leaves the pointer's item lit
+        i.handle(Source::Pen, Ev::Leave);
+        assert_eq!(i.hovered(Source::Pen), None);
+    }
+
+    // parity: INP-001
+    #[test]
+    fn only_audio_takes_the_wheel() {
+        let mut i = Interaction::new(table());
+        assert_eq!(i.handle(Source::Pointer, Ev::Wheel { steps: 1.0, pos: at(3) }), vec![Effect::Wheel { area: 3, steps: 1.0 }]);
+        assert_eq!(i.handle(Source::Pointer, Ev::Wheel { steps: -2.0, pos: at(3) }), vec![Effect::Wheel { area: 3, steps: -2.0 }]);
+        assert!(i.handle(Source::Pointer, Ev::Wheel { steps: 1.0, pos: at(1) }).is_empty(), "wifi: `wheel.accepted = false`");
+        assert!(i.handle(Source::Pointer, Ev::Wheel { steps: 0.0, pos: at(3) }).is_empty(), "`if (steps)`");
+        assert!(i.handle(Source::Pointer, Ev::Wheel { steps: 1.0, pos: (700.0, 20.0) }).is_empty());
+    }
+
+    #[test]
+    fn a_vanished_source_ends_its_hover_and_its_held_button_without_a_click() {
+        let mut i = Interaction::new(table());
+        let p = at(4);
+        i.handle(Source::Pointer, Ev::Enter(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        let fx = i.reset(Source::Pointer);
+        assert!(clicks(&fx).is_empty());
+        assert!(fx.contains(&Effect::Lit { area: 4, on: false }), "{fx:?}");
+        assert!(clicks(&i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p })).is_empty());
+    }
+
+    #[test]
+    fn a_new_layout_carries_the_underline_by_key_and_rederives_the_hover() {
+        let mut i = Interaction::new(table());
+        click(&mut i, Source::Pointer, 3, Button::Left); // audio: underline + hover
+        // the same panel at another width: the items moved
+        let moved = HitTable {
+            areas: vec![area("apple", "apple", 0, 0.0, 60.0), area("audio", "audio", 5, 500.0, 60.0), area("wifi", "wifi", 2, 100.0, 60.0)],
+        };
+        let fx = i.replace_table(moved);
+        // the pointer still sits at x = 330: nothing is there any more; the underline follows the key
+        assert_eq!(i.underline(), Some(1));
+        assert!(fx.contains(&Effect::Underline { area: 1, on: true }) && fx.contains(&Effect::Lit { area: 1, on: true }), "{fx:?}");
+        assert_eq!(i.hovered(Source::Pointer), None);
+        // an underline whose item is gone is dropped
+        let fx = i.replace_table(HitTable { areas: vec![area("apple", "apple", 0, 0.0, 60.0)] });
+        assert!(fx.is_empty() && i.underline().is_none());
+    }
+
+    // parity: INP-002
+    #[test]
+    fn the_area_comes_from_the_layout_hit_rectangle_with_the_tray_slot_and_skips_the_stock_slots() {
+        use crate::layout::{Params, Picture, TrayWidths, layout};
+        use crate::settings::EffItem;
+        let item = |kind: &str| EffItem {
+            kind: kind.into(),
+            visible: true,
+            gap: 15,
+            scale: 1.0,
+            key: kind.into(),
+            tray: (kind == "wifi").then_some(44),
+            width: None,
+            app: None,
+            icon: None,
+            click: None,
+            period: None,
+        };
+        let items: Vec<EffItem> = ["apple", "kickoff", "spacer", "wifi", "gap", "workspace", "clock"].iter().map(|k| item(k)).collect();
+        let pic = |k: &str| match k {
+            "wifi" => Some(Picture { w: 52.0, h: 30.0, svg: true }),
+            "clock" => Some(Picture { w: 121.0, h: 44.0, svg: true }),
+            _ => None,
+        };
+        let none = |_: &str| 0.0;
+        let params = Params { window_width: 2057.0, trays: TrayWidths::default(), no_trays: false, dock_row_width: 308.0, picture: &pic, fallback_width: &none };
+        let laid = layout(&items, &params);
+        let table = HitTable::from_layout(&laid.slots);
+        let keys: Vec<&str> = table.areas.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, vec!["apple", "wifi", "clock"], "kickoff, spacer, gap, workspace and tray slots have no area");
+        let wifi_slot = laid.slots.iter().find(|s| s.key == "wifi").expect("wifi slot");
+        let wifi = &table.areas[1];
+        assert_eq!(Some(wifi.rect), wifi_slot.hit);
+        assert!(wifi.rect.x < wifi_slot.rect.x, "the area reaches over the hidden tray slot in front (INP-002)");
+        assert_eq!(wifi.underline, wifi_slot.picture, "the underline spans the drawn picture");
+        assert_eq!(table.areas[0].underline, None, "apple has no popup");
+        // item indices count every Item slot (the scene's order)
+        let order: Vec<&str> = laid.slots.iter().filter_map(|s| if let SlotKind::Item(k) = &s.kind { Some(k.as_str()) } else { None }).collect();
+        assert_eq!(order[table.areas[2].item], "clock");
+    }
+
+    // ---------------------------------------------------------------- pen frames
+
+    type Tool = ToolState<&'static str>;
+
+    #[test]
+    fn a_pen_touching_down_and_up_is_one_left_click_with_hover_before_it() {
+        let mut t = Tool::new();
+        t.pending.surface = Some("panel");
+        t.pending.pos = (130.0, 20.0);
+        let out = t.frame();
+        assert_eq!(out, vec![ToolOut { surface: "panel", ev: Ev::Enter((130.0, 20.0)) }]);
+        t.pending.down = true;
+        assert_eq!(t.frame(), vec![ToolOut { surface: "panel", ev: Ev::Button { button: Button::Left, down: true, pos: (130.0, 20.0) } }]);
+        assert!(t.frame().is_empty(), "a frame without change says nothing");
+        t.pending.down = false;
+        assert_eq!(t.frame(), vec![ToolOut { surface: "panel", ev: Ev::Button { button: Button::Left, down: false, pos: (130.0, 20.0) } }]);
+        // feed the whole sequence into the model: hover, then a click
+        let mut i = Interaction::new(table());
+        let mut all = Vec::new();
+        let mut t = Tool::new();
+        t.pending.surface = Some("panel");
+        t.pending.pos = at(3);
+        for step in 0..3 {
+            match step {
+                1 => t.pending.down = true,
+                2 => t.pending.down = false,
+                _ => {}
+            }
+            for o in t.frame() {
+                all.extend(i.handle(Source::Pen, o.ev));
+            }
+        }
+        assert_eq!(clicks(&all), vec![(3, Button::Left, Source::Pen)]);
+    }
+
+    #[test]
+    fn barrel_buttons_map_like_qt_stylus_middle_stylus2_right() {
+        assert_eq!(Button::from_tablet(0x14b), Some(Button::Middle));
+        assert_eq!(Button::from_tablet(0x14c), Some(Button::Right));
+        assert_eq!(Button::from_tablet(0x110), Some(Button::Left));
+        assert_eq!(Button::from_tablet(0x149), None);
+        let mut t = Tool::new();
+        t.pending.surface = Some("p");
+        t.frame();
+        t.set_button(Button::Right, true);
+        assert_eq!(t.frame(), vec![ToolOut { surface: "p", ev: Ev::Button { button: Button::Right, down: true, pos: (0.0, 0.0) } }]);
+    }
+
+    #[test]
+    fn leaving_proximity_with_the_tip_down_releases_first_then_leaves_and_resets() {
+        let mut t = Tool::new();
+        t.pending.surface = Some("p");
+        t.pending.pos = (5.0, 5.0);
+        t.pending.down = true;
+        let out = t.frame();
+        assert_eq!(out.len(), 2, "enter and press");
+        // the wire: up, proximity_out in one frame
+        t.pending.down = false;
+        t.pending.surface = None;
+        let out = t.frame();
+        assert_eq!(
+            out,
+            vec![
+                ToolOut { surface: "p", ev: Ev::Button { button: Button::Left, down: false, pos: (5.0, 5.0) } },
+                ToolOut { surface: "p", ev: Ev::Leave },
+            ]
+        );
+        assert_eq!(t.pending, ToolWire::default());
+        // proximity out with the tip still down on the wire (no up): the press ends without a click
+        let mut t = Tool::new();
+        t.pending.surface = Some("p");
+        t.pending.down = true;
+        t.frame();
+        t.pending.surface = None;
+        let out = t.frame();
+        assert_eq!(out.iter().map(|o| o.ev).collect::<Vec<_>>(), vec![Ev::Cancel, Ev::Leave]);
+    }
+
+    #[test]
+    fn a_pen_moving_between_two_panels_leaves_the_first_and_enters_the_second() {
+        let mut t = Tool::new();
+        t.pending.surface = Some("a");
+        t.frame();
+        t.pending.surface = Some("b");
+        t.pending.pos = (9.0, 9.0);
+        let out = t.frame();
+        assert_eq!(
+            out,
+            vec![
+                ToolOut { surface: "a", ev: Ev::Cancel },
+                ToolOut { surface: "a", ev: Ev::Leave },
+                ToolOut { surface: "b", ev: Ev::Enter((9.0, 9.0)) },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_without_proximity_and_never_entered_says_nothing() {
+        let mut t = Tool::new();
+        assert!(t.frame().is_empty());
+    }
+}

@@ -26,7 +26,8 @@ use super::app::{FrameData, PanelData, Plain};
 use crate::geometry::{self, Placement};
 use crate::items::{FireAssets, Scene, SceneInputs};
 use crate::log;
-use crate::render::frame::{BufferError, Canvas, Damage, IRect};
+use crate::render::frame::{merge, BufferError, Canvas, Damage, IRect};
+use super::input::{opacity, press_flips_underline, Effect, Ev, HitTable, Interaction, Source};
 
 /// Who a panel is: the connector name of its output (if known) and the role derived from it.
 pub struct Identity {
@@ -73,11 +74,13 @@ struct Draw {
     visible: bool,
     /// commits made (observable in the bench log: `commit` events are counted by the checker from the wire, this one is for tests)
     commits: u64,
+    /// Step 1.5: hover / press / underline state of every input source on this panel (built with the scene)
+    interaction: Option<Interaction>,
 }
 
 impl Draw {
     fn new() -> Draw {
-        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0 }
+        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0, interaction: None }
     }
 }
 
@@ -236,6 +239,19 @@ impl Panel {
             return false;
         };
         scene.set_fire_visible(self.draw.visible);
+        // the new layout: hover is derived again from the pointer positions, the popup underline is carried by item key, and the fresh
+        // scene is brought to that state before its first picture
+        let table: HitTable = scene.hit_table().clone();
+        let restore = match self.draw.interaction.as_mut() {
+            Some(i) => i.replace_table(table),
+            None => {
+                self.draw.interaction = Some(Interaction::new(table));
+                Vec::new()
+            }
+        };
+        for e in &restore {
+            visual(&mut scene, e);
+        }
         self.draw.canvas = Some(canvas);
         self.draw.scene = Some(scene);
         self.draw.built_for = Some((placement.logical, placement.scale120));
@@ -259,6 +275,10 @@ impl Panel {
                 ("rects", &scene.describe()),
             ],
         );
+        // the mouse areas in logical panel px (the bench aims its fake pointer at them): `key=x,y,w,h`
+        let areas: Vec<String> =
+            scene.hit_table().areas.iter().map(|a| format!("{}={:.2},{:.2},{:.2},{:.2}", a.key, a.rect.x, a.rect.y, a.rect.w, a.rect.h)).collect();
+        log::info("hit-table", &[("surface", &self.surface.id().protocol_id().to_string()), ("output", self.label()), ("areas", &areas.join(" "))]);
     }
 
     /// Paint the pending rectangle into the canvas, write it into a buffer, attach, damage, commit. `animation` asks for a frame
@@ -375,6 +395,39 @@ impl Panel {
         }
     }
 
+    /// One event of one input source over this panel (step 1.5): the model decides, the effects are logged and drawn.
+    pub fn input(&mut self, src: Source, ev: Ev, env: &mut DrawEnv<'_>) {
+        let Some(i) = self.draw.interaction.as_mut() else { return };
+        let fx = i.handle(src, ev);
+        self.apply_input(&fx, env);
+    }
+
+    /// A source is gone (capability or tool removed): its hover and held button end.
+    pub fn input_reset(&mut self, src: Source, env: &mut DrawEnv<'_>) {
+        let Some(i) = self.draw.interaction.as_mut() else { return };
+        let fx = i.reset(src);
+        self.apply_input(&fx, env);
+    }
+
+    /// popupd says the popup of this panel's underlined item starts closing (seam of step 2.4b).
+    pub fn popup_closed(&mut self, env: &mut DrawEnv<'_>) {
+        let Some(i) = self.draw.interaction.as_mut() else { return };
+        let fx = i.popup_closed();
+        self.apply_input(&fx, env);
+    }
+
+    fn apply_input(&mut self, fx: &[Effect], env: &mut DrawEnv<'_>) {
+        let (Some(i), Some(scene)) = (self.draw.interaction.as_ref(), self.draw.scene.as_mut()) else { return };
+        let mut damage = None;
+        for e in fx {
+            log_effect(i, e);
+            damage = merge(damage, visual(scene, e));
+        }
+        if let Some(d) = damage {
+            self.commit_damage(d, false, env);
+        }
+    }
+
     /// Which timers this panel needs right now: (fire, clock). Hidden panels need none.
     pub fn wants(&self) -> (bool, bool) {
         let Some(scene) = &self.draw.scene else { return (false, false) };
@@ -423,6 +476,65 @@ impl Panel {
         self.viewport.destroy();
         self.layer.destroy();
         self.surface.destroy();
+    }
+}
+
+/// What an effect changes in the picture (the light of an item, the popup underline); everything else is only logged.
+fn visual(scene: &mut Scene, e: &Effect) -> Option<IRect> {
+    match e {
+        Effect::Lit { area, on } => scene.set_lit(*area, *on),
+        Effect::Underline { area, on: true } => scene.set_underline(Some(*area)),
+        Effect::Underline { area, on: false } if scene.underline() == Some(*area) => scene.set_underline(None),
+        _ => None,
+    }
+}
+
+/// One log line per effect: `sky-panel: event=click item=<id> button=<b> source=<pointer|touch|pen>` is what the bench asserts; the
+/// action behind a click is the seam of Stage 2.
+fn log_effect(i: &Interaction, e: &Effect) {
+    let area = |a: usize| i.table().areas.get(a);
+    match e {
+        Effect::Hover { area: a, enter, source } => {
+            if let Some(a) = area(*a) {
+                log::info("hover", &[("item", &a.key), ("state", if *enter { "enter" } else { "exit" }), ("source", source.as_str())]);
+            }
+        }
+        Effect::Lit { area: a, on } => {
+            if let Some(a) = area(*a) {
+                log::info("light", &[("item", &a.key), ("opacity", &format!("{:.2}", opacity(*on)))]);
+            }
+        }
+        Effect::Underline { area: a, on } => {
+            if let Some(a) = area(*a) {
+                log::info("underline", &[("item", &a.key), ("on", &on.to_string())]);
+            }
+        }
+        Effect::Press { area: a_idx, button, source } => {
+            if let Some(a) = area(*a_idx) {
+                // the underline after this press (the flip happened in the model in the same event)
+                let underline = match (press_flips_underline(&a.kind, *button), i.underline() == Some(*a_idx)) {
+                    (false, _) => "-",
+                    (true, true) => "on",
+                    (true, false) => "off",
+                };
+                log::info("press", &[("item", &a.key), ("button", button.as_str()), ("source", source.as_str()), ("underline", underline)]);
+            }
+        }
+        Effect::Click { area: a, button, source } => {
+            if let Some(a) = area(*a) {
+                log::info("click", &[("item", &a.key), ("button", button.as_str()), ("source", source.as_str())]);
+            }
+        }
+        Effect::Unaccepted { area: a, button, source } => {
+            if let Some(a) = area(*a) {
+                log::info("unaccepted", &[("item", &a.key), ("button", button.as_str()), ("source", source.as_str()), ("goes-to", "stock-context-menu")]);
+            }
+        }
+        Effect::Wheel { area: a, steps } => {
+            if let Some(a) = area(*a) {
+                log::info("wheel", &[("item", &a.key), ("steps", &steps.to_string()), ("direction", if *steps > 0.0 { "up" } else { "down" })]);
+            }
+        }
     }
 }
 

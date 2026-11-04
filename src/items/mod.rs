@@ -14,6 +14,7 @@
 pub mod clock;
 pub mod scene;
 pub mod strip;
+pub mod tray;
 
 use tiny_skia::Pixmap;
 
@@ -54,6 +55,12 @@ pub trait Item {
 
     /// Draw the time-dependent part into `canvas`, limited to `clip`.
     fn paint_dynamic(&mut self, _canvas: &mut Pixmap, _clip: IRect) {}
+
+    /// The item's light changed (step 1.5): lit = the pointer is over it or its popup is open (opacity 1.0), else 0.62 (LAY-012). Answers
+    /// with the device rectangle that looks different now. Placeholders draw nothing, so nothing changes for them.
+    fn set_lit(&mut self, _lit: bool) -> Option<IRect> {
+        None
+    }
 
     /// The item shows the wall clock and wants the second tick.
     fn wants_clock(&self) -> bool {

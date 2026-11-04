@@ -12,24 +12,25 @@ use calloop::signals::{Signal, Signals};
 use calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
-use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::{registry_queue_init, GlobalList};
-use wayland_client::protocol::{wl_callback, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::protocol::{wl_callback, wl_output, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
     self, ExtBackgroundEffectManagerV1,
 };
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
+use super::input::{Ev, Source};
 use super::layer::{make_shadow_buffer, DrawEnv, Identity, Panel};
+use super::seat::SeatDevices;
 use super::output::{log_roster, Role, Roster};
 use super::protocols::dpms::client::org_kde_kwin_dpms::{self, OrgKdeKwinDpms};
 use super::protocols::dpms::client::org_kde_kwin_dpms_manager::OrgKdeKwinDpmsManager;
@@ -58,6 +59,8 @@ pub struct Globals {
     pub slide: Option<OrgKdeKwinSlideManager>,
     pub cursor_shape: Option<WpCursorShapeManagerV1>,
     pub dpms: Option<OrgKdeKwinDpmsManager>,
+    /// Step 1.5: tablet-v2 (the pen). Version 1 only: the events of later versions (pad dial) are not used.
+    pub tablet: Option<ZwpTabletManagerV2>,
 }
 
 impl Globals {
@@ -89,7 +92,9 @@ impl Globals {
             // the strip then falls back to the screen_off of genmond's state JSON (the original's only source)
             log::warn("global-missing", &[("global", "org_kde_kwin_dpms_manager"), ("effect", "screen-off from the state JSON only")]);
         }
-        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms })
+        let tablet = globals.bind::<ZwpTabletManagerV2, _, _>(qh, 1..=1, Plain).ok();
+        optional("zwp_tablet_manager_v2", tablet.is_some());
+        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms, tablet })
     }
 }
 
@@ -134,13 +139,9 @@ pub struct App {
     /// the DPMS object of each panel's output (panel id, object)
     dpms: Vec<(u32, OrgKdeKwinDpms)>,
     next_panel_id: u32,
-    pointer: Option<PointerState>,
+    /// Step 1.5: pointer, touch and tablet tools of the seat (devices appear and go at runtime).
+    pub(crate) seat: SeatDevices,
     pub(crate) exit: bool,
-}
-
-struct PointerState {
-    pointer: wl_pointer::WlPointer,
-    shape: Option<WpCursorShapeDeviceV1>,
 }
 
 impl App {
@@ -185,7 +186,7 @@ impl App {
             gate: FireGate::new(),
             dpms: Vec::new(),
             next_panel_id: 1,
-            pointer: None,
+            seat: SeatDevices::default(),
             exit: false,
         })
     }
@@ -308,6 +309,18 @@ impl App {
         for p in &mut self.panels {
             f(p, &mut env);
         }
+    }
+
+    /// Step 1.5: one input event of `src` over the surface `surface` (a panel's, else ignored).
+    pub(crate) fn deliver(&mut self, surface: &wl_surface::WlSurface, src: Source, ev: Ev) {
+        let Some(panel) = self.panels.iter_mut().find(|p| p.surface() == surface) else { return };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        panel.input(src, ev, &mut env);
+    }
+
+    /// Step 1.5: a source is gone (its device, capability or tool was removed): hover and held buttons end on every panel.
+    pub(crate) fn reset_source(&mut self, src: Source) {
+        self.each_panel(|p, env| p.input_reset(src, env));
     }
 
     /// One fact from the session bus.
@@ -460,50 +473,6 @@ impl CompositorHandler for App {
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
-    }
-}
-
-impl SeatHandler for App {
-    fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seat_state
-    }
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    /// Seat capabilities come and go at runtime (the bench's fake input device appears per gesture, bench finding 2).
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
-        if capability != Capability::Pointer || self.pointer.is_some() {
-            return;
-        }
-        let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) else { return };
-        let shape = self.globals.cursor_shape.as_ref().map(|m| m.get_pointer(&pointer, qh, Plain));
-        self.pointer = Some(PointerState { pointer, shape });
-    }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
-        if capability != Capability::Pointer {
-            return;
-        }
-        if let Some(p) = self.pointer.take() {
-            if let Some(s) = p.shape {
-                s.destroy();
-            }
-            if p.pointer.version() >= 3 {
-                p.pointer.release();
-            }
-        }
-    }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-}
-
-impl PointerHandler for App {
-    /// Cursor shape: every point of the panel shows the default cursor (`set_shape(serial, 1)` over every item in the
-    /// original's wire trace, oracle/probes/surface).
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        for e in events {
-            if let PointerEventKind::Enter { serial } = e.kind
-                && let Some(PointerState { shape: Some(device), .. }) = &self.pointer
-            {
-                device.set_shape(serial, Shape::Default);
-            }
-        }
     }
 }
 

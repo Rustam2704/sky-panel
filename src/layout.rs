@@ -42,6 +42,9 @@ pub const SLOT_H: f64 = 39.0;
 pub const SPACING: f64 = 4.0;
 /// Width of the blank stock kickoff slot (its compact item is a panel-high square, rule K keeps it).
 pub const KICKOFF_W: f64 = 39.0;
+/// Picture box of the hidden-tray button in the blank kickoff slot, reference px (0.13 mockup: the `blank.svg` picture of the 0.5
+/// slot 1, 48 ref px = 34.29 logical). The box sits at the slot's top-left corner.
+pub const TRAY_BUTTON_REF: f64 = 48.0;
 /// Dock `Layout.preferredWidth`.
 pub const DOCK_PREFERRED: f64 = 600.0;
 /// Spacer `Layout.minimumWidth` outside edit mode.
@@ -142,6 +145,24 @@ pub struct Layout {
     pub slots: Vec<Slot>,
     /// Width of the grid (`window - 16`).
     pub grid_width: f64,
+}
+
+impl Layout {
+    /// The slot that carries the hidden-tray button (the blank kickoff slot) and its picture box; `None` when the panel has no
+    /// visible kickoff item.
+    pub fn tray_button(&self) -> Option<TrayButtonRects> {
+        let slot = self.slots.iter().find(|s| s.kind == SlotKind::Item("kickoff".to_string()))?;
+        Some(TrayButtonRects { slot: slot.rect, picture: slot.glyph? })
+    }
+}
+
+/// Geometry of the hidden-tray button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrayButtonRects {
+    /// The kickoff slot (x 57, y 4, 39 x 39 on the owner's panel).
+    pub slot: Rect,
+    /// Where the chevron's picture box sits (34.29 x 34.29 at the slot's top-left).
+    pub picture: Rect,
 }
 
 /// JavaScript `Math.round` (half toward +inf): the original's `px()` and `Math.round(natural * factor)`.
@@ -425,7 +446,14 @@ fn finish_slot(d: &mut Draft, p: &Params) {
     let Some(m) = d.metrics.as_ref() else {
         // kickoff, spacer, dock
         match item.kind.as_str() {
-            "kickoff" => d.slot.hit = Some(r),
+            // the hidden-tray button lives in the blank kickoff slot (step 1.3b, decisions D4, mockup `oracle/tray-mockup`): the slot
+            // keeps its 39 px and its x, only its picture box is new. `hit` stays the geometric slot; whether it answers a click
+            // at all (no hit area while the tray is empty) is the item's state (`items::tray::TrayButton::hit`).
+            "kickoff" => {
+                let side = TRAY_BUTTON_REF / REF;
+                d.slot.glyph = Some(Rect { x: r.x, y: r.y, w: side, h: side });
+                d.slot.hit = Some(r);
+            }
             "dock" => d.slot.cells = dock_cells(r, p.dock_row_width),
             _ => {}
         }

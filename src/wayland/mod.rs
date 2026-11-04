@@ -1,6 +1,9 @@
 //! Wayland side of the panel.
 
 pub mod app;
+pub mod input;
 pub mod layer;
 pub mod output;
 pub mod protocols;
+pub mod seat;
+pub mod seat_tablet;

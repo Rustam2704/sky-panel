@@ -30,6 +30,8 @@ freetype-rs = "0.38"
 zbus = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 1.5 (M8): timerfd on CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the wall-second clock
+rustix = { version = "1", features = ["time"] }
 
 [lints.clippy]
 unwrap_used = "deny"

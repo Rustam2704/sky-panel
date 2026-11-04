@@ -2,12 +2,15 @@
 //!
 //! Invariant (tested): painting only the damage after every tick gives the same picture as painting everything at that moment.
 
+use std::cell::{RefCell, RefMut};
 use std::path::PathBuf;
+use std::rc::Rc;
 
-use tiny_skia::{Color, Pixmap};
+use tiny_skia::{Color, Paint, Pixmap, Transform};
 
 use super::clock::ClockItem;
 use super::strip::{StripItem, StripModel};
+use super::tray::{TrayButton, TrayChange, TrayEvent};
 use super::{placeholder_picture, Item, Placeholder, StaticCx};
 use crate::data::fire::FireIndex;
 use crate::layout::{self, Params, Slot, SlotKind, TrayWidths};
@@ -16,6 +19,12 @@ use crate::render::text::TextEngine;
 use crate::settings::pyvalue::{self, Value};
 use crate::settings::{self, Config, DesktopDirs, EffItem, Env, SystemFcMatch};
 use crate::theme::{Palette, Rgb};
+use crate::wayland::input::{Area, HitTable};
+
+/// The colour Plasma drew under an open popup (`main.qml:526-533`, measured in the bench).
+pub const UNDERLINE_COLOUR: Rgb = Rgb(0x39, 0xa3, 0xda);
+/// Height of the underline in reference px (`4 / referencePxPerLogicalPx` logical).
+const UNDERLINE_REF_PX: f64 = 4.0;
 
 /// The fire the strip animates: the directory `/org/sky/Genmon/fire` names (default `~/.local/share/sky-desktop/fire`) and its
 /// parsed `index.json`.
@@ -84,11 +93,51 @@ fn slot_bounds(slot: &Slot, dpr: f64, size: (u32, u32)) -> IRect {
     b.clip_to(size)
 }
 
+/// The hidden-tray button in the item list: the scene keeps the other end of the `Rc` as the typed handle of the SNI host (4.1).
+struct TrayItem(Rc<RefCell<TrayButton>>);
+
+impl Item for TrayItem {
+    fn kind(&self) -> &str {
+        "tray"
+    }
+    fn bounds(&self) -> IRect {
+        self.0.borrow().bounds()
+    }
+    fn paint_static(&mut self, cx: &mut StaticCx<'_>) {
+        self.0.borrow_mut().paint_static(cx);
+    }
+    fn rects(&self) -> Vec<(&'static str, IRect)> {
+        self.0.borrow().rects()
+    }
+    fn static_paints(&self) -> u32 {
+        self.0.borrow().static_paints()
+    }
+    fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
+        self.0.borrow_mut().paint_dynamic(canvas, clip);
+    }
+    fn set_lit(&mut self, lit: bool) -> Option<IRect> {
+        self.0.borrow_mut().set_lit(lit)
+    }
+}
+
+/// The tray button's place in the scene: its typed handle and where its area goes in the hit table.
+struct TrayHandle {
+    button: Rc<RefCell<TrayButton>>,
+    /// index of its item in `Scene::items`
+    item: usize,
+}
+
 pub struct Scene {
     items: Vec<Box<dyn Item>>,
     base: Pixmap,
     size: (u32, u32),
     dpr: f64,
+    /// Step 1.5: what a click can hit (from the layout) and the item whose popup underline is shown (an area of `hits`).
+    hits: HitTable,
+    underline: Option<usize>,
+    /// the layout's areas without the tray's (it exists only while the tray has icons)
+    layout_hits: HitTable,
+    tray: Option<TrayHandle>,
 }
 
 impl Scene {
@@ -108,16 +157,23 @@ impl Scene {
         };
         let laid = layout::layout(&inputs.items, &params);
         let mut items: Vec<Box<dyn Item>> = Vec::new();
+        let mut tray: Option<TrayHandle> = None;
+        let tray_rects = laid.tray_button();
         for slot in &laid.slots {
             let SlotKind::Item(kind) = &slot.kind else { continue };
             let scale = inputs.items.iter().find(|i| i.key == slot.key).map_or(1.0, |i| i.scale);
-            let item: Box<dyn Item> = match (kind.as_str(), slot.picture) {
-                ("clock", Some(pic)) => Box::new(ClockItem::new(pic, dpr, inputs.palette.text)),
-                ("workspace", _) => {
+            let item: Box<dyn Item> = match (kind.as_str(), slot.picture, tray_rects) {
+                ("clock", Some(pic), _) => Box::new(ClockItem::new(pic, dpr, inputs.palette.text)),
+                ("workspace", ..) => {
                     let model = StripModel::placeholder(slot.cells.len());
                     let mut strip = StripItem::new(slot.cells.clone(), scale, dpr, size, inputs.palette, model);
                     strip.set_fire(&inputs.fire, dpr);
                     Box::new(strip)
+                }
+                ("kickoff", _, Some(rects)) => {
+                    let button = Rc::new(RefCell::new(TrayButton::new(rects, dpr, inputs.palette.text)));
+                    tray = Some(TrayHandle { button: Rc::clone(&button), item: items.len() });
+                    Box::new(TrayItem(button))
                 }
                 _ => Box::new(Placeholder::new(kind, slot_bounds(slot, dpr, size))),
             };
@@ -130,7 +186,50 @@ impl Scene {
             let mut cx = StaticCx { layer: &mut base, dpr, text: inputs.text.as_mut() };
             item.paint_static(&mut cx);
         }
-        Some(Scene { items, base, size, dpr })
+        let layout_hits = HitTable::from_layout(&laid.slots);
+        let mut scene = Scene { items, base, size, dpr, hits: HitTable::default(), underline: None, layout_hits, tray };
+        scene.hits = scene.hits_with_tray();
+        Some(scene)
+    }
+
+    /// The layout's areas plus the tray's while it has icons (`TrayButton::hit()`; the kickoff slot itself is not ours, see
+    /// `HitTable::from_layout`). The tray draws its own underline (its box, `TrayButton::set_open`), so its area has none here.
+    fn hits_with_tray(&self) -> HitTable {
+        let mut table = self.layout_hits.clone();
+        if let Some(t) = &self.tray
+            && let Some(hit) = t.button.borrow().hit()
+        {
+            let at = table.areas.iter().position(|a| a.item > t.item).unwrap_or(table.areas.len());
+            table.areas.insert(at, Area { key: hit.id.to_string(), kind: "tray".to_string(), item: t.item, rect: hit.rect, underline: None });
+        }
+        table
+    }
+
+    /// The typed handle of the hidden-tray button (`None` when the layout has no kickoff slot): step 4.1 feeds `TrayModel` through
+    /// it. After a change of `TrayButton::hit()` call [`Scene::tray_hits_changed`] (`tray_apply` does both).
+    pub fn tray_mut(&self) -> Option<RefMut<'_, TrayButton>> {
+        self.tray.as_ref().map(|t| t.button.borrow_mut())
+    }
+
+    /// One host event for the tray: the button changes, the hit table follows (an empty tray has no area, a non-empty one has).
+    /// The caller gives the new table to `Interaction::replace_table` when `hit_table_changed` is true.
+    pub fn tray_apply(&mut self, event: TrayEvent) -> (TrayChange, bool) {
+        let Some(t) = &self.tray else { return (TrayChange::default(), false) };
+        let change = t.button.borrow_mut().apply(event);
+        let changed = self.tray_hits_changed();
+        (change, changed)
+    }
+
+    /// Rebuild the hit table from the tray's present state; the popup underline index is carried by key. True when it changed.
+    pub fn tray_hits_changed(&mut self) -> bool {
+        let table = self.hits_with_tray();
+        if table == self.hits {
+            return false;
+        }
+        let key = self.underline.and_then(|u| self.hits.areas.get(u)).map(|a| a.key.clone());
+        self.underline = key.and_then(|k| table.areas.iter().position(|a| a.key == k));
+        self.hits = table;
+        true
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -163,7 +262,7 @@ impl Scene {
         self.paint_rect(canvas, IRect::full(self.size));
     }
 
-    /// One rectangle: the static layer there, then the dynamic part of every item that reaches into it.
+    /// One rectangle: the static layer there, then the dynamic part of every item that reaches into it, then the popup underline.
     pub fn paint_rect(&mut self, canvas: &mut Pixmap, rect: IRect) {
         let rect = rect.clip_to(self.size);
         if rect.is_empty() {
@@ -175,6 +274,62 @@ impl Scene {
                 item.paint_dynamic(canvas, rect);
             }
         }
+        if let Some(u) = self.underline_rect().map(|u| u.intersect(rect)).filter(|u| !u.is_empty()) {
+            let Rgb(r, g, b) = UNDERLINE_COLOUR;
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(r, g, b, 255);
+            if let Some(fill) = tiny_skia::Rect::from_ltrb(u.x0 as f32, u.y0 as f32, u.x1 as f32, u.y1 as f32) {
+                canvas.fill_rect(fill, &paint, Transform::identity(), None);
+            }
+        }
+    }
+
+    /// The hit-test table of this layout.
+    pub fn hit_table(&self) -> &HitTable {
+        &self.hits
+    }
+
+    /// The device rectangle of the underline: the width of the item's drawn picture, `4 / 1.4` logical px high, at the bottom of the
+    /// slot (`Rectangle { x: underlineItem.x; width: underlineItem.width; anchors.bottom: parent.bottom }`, qml `main.qml:526-533`),
+    /// edges rounded to the nearest device pixel (a non-antialiased rectangle covers the pixels whose centre is inside).
+    fn underline_rect(&self) -> Option<IRect> {
+        let u = self.hits.areas.get(self.underline?)?.underline?;
+        let bottom = layout::SLOT_Y + layout::SLOT_H;
+        let top = bottom - UNDERLINE_REF_PX / layout::REF;
+        let px = |v: f64| (v * self.dpr).round() as i32;
+        Some(IRect::new(px(u.x), px(top), px(u.x + u.w), px(bottom)).clip_to(self.size))
+    }
+
+    /// The light of an item changed (an area of the hit table): the rectangle that looks different now.
+    pub fn set_lit(&mut self, area: usize, on: bool) -> Option<IRect> {
+        let item = self.hits.areas.get(area)?.item;
+        self.items.get_mut(item)?.set_lit(on)
+    }
+
+    /// The item whose popup underline is shown (an area of the hit table).
+    pub fn underline(&self) -> Option<usize> {
+        self.underline
+    }
+
+    /// The popup underline moved (`None` = no popup): old and new rectangle.
+    pub fn set_underline(&mut self, area: Option<usize>) -> Option<IRect> {
+        if self.underline == area {
+            return None;
+        }
+        let old = self.underline_rect();
+        let old_area = self.underline;
+        self.underline = area;
+        // the tray's underline is its own (`TrayButton::set_open`), the others' is drawn by `paint_rect`
+        let tray = |s: &Scene, a: Option<usize>| a.and_then(|a| s.hits.areas.get(a)).is_some_and(|a| a.kind == "tray");
+        let mut damage = merge(old, self.underline_rect());
+        for (a, open) in [(old_area, false), (area, true)] {
+            if tray(self, a)
+                && let Some(t) = &self.tray
+            {
+                damage = merge(damage, t.button.borrow_mut().set_open(open));
+            }
+        }
+        damage
     }
 
     /// A wall second: the rectangle that changed.
@@ -345,7 +500,7 @@ mod tests {
         inp.text = Some(TextEngine::new(&[std::path::Path::new(&d), std::path::Path::new(&c)]).expect("fonts"));
         let size = (2880u32, 66u32);
         let mut scene = Scene::build(&mut inp, (2057, 47), size, 1.4).expect("scene");
-        assert_eq!(scene.static_paints(), 1, "the strip drew its digits once");
+        assert_eq!(scene.static_paints(), 2, "the strip drew its digits once, the tray its chevron once");
         let mut canvas = Pixmap::new(size.0, size.1).expect("canvas");
         scene.paint_all(&mut canvas, 1.0);
         let digits_bounds = IRect::new(1298, 5, 1298 + 330, 60);
@@ -364,7 +519,129 @@ mod tests {
                 scene.paint_rect(&mut canvas, d);
             }
         }
-        assert_eq!(scene.static_paints(), 1, "60 fire ticks and 15 seconds drew no glyph");
+        assert_eq!(scene.static_paints(), 2, "60 fire ticks and 15 seconds drew no glyph");
+    }
+
+    // parity: INP-001 parity: INP-002
+    #[test]
+    fn the_hit_table_of_the_default_panel_has_the_indicators_and_neither_gap_nor_strip() {
+        let (_d, fire) = fire_dir();
+        let (scene, _) = build(1.4, fire);
+        let kinds: Vec<&str> = scene.hit_table().areas.iter().map(|a| a.kind.as_str()).collect();
+        for k in ["apple", "wifi", "audio", "clock", "date", "power"] {
+            assert!(kinds.contains(&k), "{k} in {kinds:?}");
+        }
+        for k in ["workspace", "gap", "kickoff", "spacer", "dock"] {
+            assert!(!kinds.contains(&k), "{k} has no mouse area");
+        }
+        // every area lies inside the 47 px panel's slot band and inside the window
+        for a in &scene.hit_table().areas {
+            assert!(a.rect.y == 4.0 && a.rect.h == 39.0 && a.rect.x >= 0.0 && a.rect.right() <= 2057.0, "{a:?}");
+        }
+    }
+
+    // step 1.3b/1.5: the hidden-tray button sits in the kickoff slot; no icon = no hit area, an icon = an area that lights and underlines
+    #[test]
+    fn the_tray_button_has_a_hit_area_only_while_it_has_icons_and_lights_and_underlines_like_a_popup_item() {
+        use crate::items::tray::{TrayEntry, TrayEvent};
+        use crate::wayland::input::{Button, Effect, Ev, Interaction, Source};
+        let (_d, fire) = fire_dir();
+        let (mut scene, mut canvas) = build(1.4, fire);
+        assert!(scene.kinds().contains(&"tray") && !scene.kinds().contains(&"kickoff"), "{:?}", scene.kinds());
+        assert!(scene.hit_table().areas.iter().all(|a| a.key != "tray"), "empty tray: no area");
+        let mut inter = Interaction::new(scene.hit_table().clone());
+        let p = (57.0 + 19.0, 20.0);
+        let fx = inter.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert!(fx.is_empty(), "empty tray: no press, no click: {fx:?}");
+
+        let entry = TrayEntry { id: "Steam".into(), service: ":1.7/SNI".into(), title: "Steam".into() };
+        let (change, table_changed) = scene.tray_apply(TrayEvent::Added(entry.clone()));
+        assert!(change.damage.is_some() && table_changed);
+        let area = scene.hit_table().areas.iter().position(|a| a.key == "tray").expect("tray area");
+        assert_eq!(scene.hit_table().areas[area].rect, scene.tray_mut().expect("handle").hit().expect("hit").rect);
+        scene.paint_all(&mut canvas, 1.0);
+        let rest = canvas.data().to_vec();
+        // the pointer is still at `p` from the first press: the new table puts it over the button at once (hover lights it)
+        let restore = inter.replace_table(scene.hit_table().clone());
+        assert!(restore.iter().any(|e| matches!(e, Effect::Lit { on: true, .. })), "{restore:?}");
+        let lit_damage = restore.iter().filter_map(|e| if let Effect::Lit { area, on } = e { scene.set_lit(*area, *on) } else { None }).next().expect("damage");
+        scene.paint_rect(&mut canvas, lit_damage);
+        assert_ne!(canvas.data(), &rest[..], "lit is brighter than the 0.62 rest");
+        let fx = inter.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert!(fx.iter().any(|e| matches!(e, Effect::Press { .. })) && fx.iter().any(|e| matches!(e, Effect::Underline { on: true, .. })), "{fx:?}");
+        let d = scene.set_underline(inter.underline()).expect("underline damage");
+        scene.paint_rect(&mut canvas, d);
+        let tray_px = scene.tray_mut().expect("handle").underline_px();
+        let at = ((tray_px.y0 + 1) as usize * canvas.width() as usize + (tray_px.x0 + 5) as usize) * 4;
+        assert_eq!(&canvas.data()[at..at + 3], &[0x39, 0xa3, 0xda], "underline row of the tray");
+        let fx = inter.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
+        assert!(fx.iter().any(|e| matches!(e, Effect::Click { .. })));
+
+        // the last icon leaves: the popup closes, the area goes
+        let (change, table_changed) = scene.tray_apply(TrayEvent::Removed(entry.service));
+        assert!(change.close_popup && table_changed);
+        assert!(scene.hit_table().areas.iter().all(|a| a.key != "tray"));
+    }
+
+    // parity: LAY-011 parity: INP-003
+    #[test]
+    fn the_underline_is_4_ref_px_of_39a3da_under_the_picture_and_repaints_incrementally() {
+        for dpr in [1.4, 1.0] {
+            let (_d, fire) = fire_dir();
+            let (mut scene, mut canvas) = build(dpr, fire);
+            scene.paint_all(&mut canvas, 100.0);
+            let before = canvas.clone();
+            let area = scene.hit_table().areas.iter().position(|a| a.kind == "wifi").expect("wifi area");
+            let pic = scene.hit_table().areas[area].underline.expect("wifi picture");
+            let damage = scene.set_underline(Some(area)).expect("underline damage");
+            scene.paint_rect(&mut canvas, damage);
+            // the rectangle: the picture's width, 4/1.4 logical px high, ending at the slot's bottom (43)
+            let (x0, x1) = ((pic.x * dpr).round() as i32, ((pic.x + pic.w) * dpr).round() as i32);
+            let (y0, y1) = (((43.0 - 4.0 / 1.4) * dpr).round() as i32, (43.0 * dpr).round() as i32);
+            assert_eq!(damage, IRect::new(x0, y0, x1, y1), "dpr {dpr}");
+            let px = |c: &Pixmap, x: i32, y: i32| {
+                let p = c.pixel(x as u32, y as u32).expect("pixel");
+                (p.red(), p.green(), p.blue(), p.alpha())
+            };
+            assert_eq!(px(&canvas, (x0 + x1) / 2, y0), (0x39, 0xa3, 0xda, 255));
+            assert_eq!(px(&canvas, (x0 + x1) / 2, y1 - 1), (0x39, 0xa3, 0xda, 255));
+            assert_eq!(px(&canvas, (x0 + x1) / 2, y0 - 1), px(&before, (x0 + x1) / 2, y0 - 1), "nothing above the rectangle changes");
+            assert_eq!(px(&canvas, x1, y0), px(&before, x1, y0), "nothing right of the picture changes");
+            if dpr == 1.4 {
+                assert_eq!(y1 - y0, 4, "4 reference px at the reference scale");
+            }
+            // incremental == full
+            let mut full = Pixmap::new(canvas.width(), canvas.height()).expect("pixmap");
+            scene.paint_rect(&mut full, IRect::full(scene.size()));
+            assert_eq!(canvas.data(), full.data(), "dpr {dpr}");
+            // moving it: both rectangles are damage; clearing restores the picture
+            let other = scene.hit_table().areas.iter().position(|a| a.kind == "audio").expect("audio area");
+            let moved = scene.set_underline(Some(other)).expect("moved");
+            assert!(moved.contains(&damage));
+            scene.paint_rect(&mut canvas, moved);
+            let cleared = scene.set_underline(None).expect("cleared");
+            scene.paint_rect(&mut canvas, cleared);
+            assert_eq!(scene.set_underline(None), None, "idempotent");
+            assert_eq!(canvas.data(), before.data(), "no trace of the underline is left");
+        }
+    }
+
+    // parity: LAY-012
+    #[test]
+    fn lighting_the_clock_damages_only_its_picture_and_equals_a_full_repaint() {
+        let (_d, fire) = fire_dir();
+        let (mut scene, mut canvas) = build(1.4, fire);
+        scene.paint_all(&mut canvas, 100.0);
+        let clock = scene.hit_table().areas.iter().position(|a| a.kind == "clock").expect("clock area");
+        let d = scene.set_lit(clock, true).expect("the clock draws its light");
+        assert_eq!(scene.set_lit(clock, true), None);
+        scene.paint_rect(&mut canvas, d);
+        let mut full = Pixmap::new(canvas.width(), canvas.height()).expect("pixmap");
+        scene.paint_rect(&mut full, IRect::full(scene.size()));
+        assert_eq!(canvas.data(), full.data());
+        // a placeholder has nothing to draw: its light changes nothing visible
+        let wifi = scene.hit_table().areas.iter().position(|a| a.kind == "wifi").expect("wifi area");
+        assert_eq!(scene.set_lit(wifi, true), None);
     }
 
     #[test]

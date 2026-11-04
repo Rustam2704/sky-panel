@@ -7,16 +7,23 @@
 //!
 //! * Fire: `Timer { interval: 60 }` of the strip (IND:481). Deadlines advance by exactly 60 ms from the previous deadline (no drift
 //!   from callback time); a loop that fell behind does not fire a burst, the next deadline is one step after now.
-//! * Clock: aligned to the wall second, `delay = period - (now_ms % period) + 8` (genmond `Panel.tick`, GM:273-281; period 1000),
-//!   re-armed from the wall clock every time, so a jump of the system time (resume, DST, `date -s`) is seen at the next tick,
-//!   at most one second later. M8 asks for a `timerfd` on `CLOCK_REALTIME` with `TFD_TIMER_CANCEL_ON_SET`, which would make the jump
-//!   immediate; neither `libc` nor `rustix` is a dependency of this crate and `Cargo.toml` is not part of this step, so the bound
-//!   stays "one tick" (recorded as M-31).
+//! * Clock: aligned to the wall second, absolute deadline `(floor(now) + 1 s) + 8 ms` (genmond `Panel.tick`, GM:273-281; period 1000),
+//!   driven by a `timerfd` on `CLOCK_REALTIME` armed with `TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET` (M8, step 1.5): when the wall
+//!   clock is set (resume, DST, `date -s`, NTP step) the kernel wakes the fd at once and `read` fails with `ECANCELED`; the panel
+//!   draws the new time immediately and re-arms from the new wall clock. The decision "what does this wake mean, when is the next
+//!   deadline" is a pure function ([`on_wall_wake`]) so a fake clock tests it; the fd is only the I/O.
 
 use std::time::{Duration, Instant};
 
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{LoopHandle, RegistrationToken};
+use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use rustix::io::Errno;
+use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
+
+use crate::log;
 
 /// `Timer { interval: 60 }` of the strip.
 pub const FIRE_STEP: Duration = Duration::from_millis(60);
@@ -32,6 +39,76 @@ pub fn until_next_second(since_epoch: Duration) -> Duration {
 
 fn wall_since_epoch() -> Duration {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
+/// Absolute wall time (since the epoch) of the tick that follows `now`: `now + until_next_second(now)`.
+pub fn next_deadline(now: Duration) -> Duration {
+    Duration::from_millis(now.as_millis() as u64 + until_next_second(now).as_millis() as u64)
+}
+
+/// What a wake of the wall-second `timerfd` was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallWake {
+    /// The deadline passed (one or more expirations).
+    Expired,
+    /// The wall clock was set discontinuously (`TFD_TIMER_CANCEL_ON_SET`: `read` fails with `ECANCELED`).
+    Jumped,
+    /// Readable without data (`EAGAIN`): nothing happened.
+    Spurious,
+}
+
+/// The result of `read(timerfd)` as a wake.
+pub fn classify(read: Result<usize, Errno>) -> Result<WallWake, Errno> {
+    match read {
+        Ok(_) => Ok(WallWake::Expired),
+        Err(Errno::CANCELED) => Ok(WallWake::Jumped),
+        Err(Errno::AGAIN) => Ok(WallWake::Spurious),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the owner does after a wake: draw the second now, and re-arm at an absolute wall deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockWake {
+    pub tick: bool,
+    pub rearm: Option<Duration>,
+}
+
+/// The one decision of the wall-second clock: an expiry and a clock jump both draw now and re-arm from the wall clock as it is NOW
+/// (after a jump the old deadline belongs to a timeline that no longer exists); a spurious wake does nothing.
+pub fn on_wall_wake(wake: WallWake, now: Duration) -> ClockWake {
+    match wake {
+        WallWake::Expired | WallWake::Jumped => ClockWake { tick: true, rearm: Some(next_deadline(now)) },
+        WallWake::Spurious => ClockWake { tick: false, rearm: None },
+    }
+}
+
+/// The fd of the wall-second clock.
+struct WallFd(OwnedFd);
+
+impl AsFd for WallFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// Arm `fd` at the absolute wall time `at`: one shot, cancelled (readable with `ECANCELED`) when the wall clock is set.
+fn arm(fd: BorrowedFd<'_>, at: Duration) -> Result<(), Errno> {
+    let value = Timespec { tv_sec: at.as_secs() as _, tv_nsec: at.subsec_nanos().into() };
+    let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
+    timerfd_settime(fd, TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET, &Itimerspec { it_interval: zero, it_value: value })?;
+    Ok(())
+}
+
+fn new_wall_fd(at: Duration) -> Result<WallFd, Errno> {
+    let fd = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK)?;
+    arm(fd.as_fd(), at)?;
+    Ok(WallFd(fd))
+}
+
+fn read_wake(fd: BorrowedFd<'_>) -> Result<WallWake, Errno> {
+    let mut buf = [0u8; 8];
+    classify(rustix::io::read(fd, &mut buf))
 }
 
 /// What the timers call.
@@ -79,11 +156,30 @@ impl<D: Ticks + 'static> Timers<D> {
         }
         match (want_clock, self.clock) {
             (true, None) => {
+                let fd = new_wall_fd(next_deadline(wall_since_epoch())).map_err(|e| format!("clock timerfd: {e}"))?;
                 let token = self
                     .handle
-                    .insert_source(Timer::from_duration(until_next_second(wall_since_epoch())), |_, _, data: &mut D| {
-                        data.clock_tick();
-                        TimeoutAction::ToDuration(until_next_second(wall_since_epoch()))
+                    .insert_source(Generic::new(fd, Interest::READ, Mode::Level), |_, fd, data: &mut D| {
+                        let wake = match read_wake(fd.as_fd()) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                log::error("timer-failed", &[("error", &format!("clock timerfd read: {e}"))]);
+                                WallWake::Spurious
+                            }
+                        };
+                        let out = on_wall_wake(wake, wall_since_epoch());
+                        if let Some(at) = out.rearm
+                            && let Err(e) = arm(fd.as_fd(), at)
+                        {
+                            log::error("timer-failed", &[("error", &format!("clock timerfd arm: {e}"))]);
+                        }
+                        if wake == WallWake::Jumped {
+                            log::info("clock-jump", &[("action", "redraw-now")]);
+                        }
+                        if out.tick {
+                            data.clock_tick();
+                        }
+                        Ok(PostAction::Continue)
                     })
                     .map_err(|e| format!("clock timer: {e}"))?;
                 self.clock = Some(token);
@@ -133,6 +229,56 @@ mod tests {
         assert_eq!(at(1_700_000_000, 250), Duration::from_millis(758));
         assert_eq!(at(1_700_000_000, 999), Duration::from_millis(9));
         assert_eq!(at(1_700_000_000, 992), Duration::from_millis(16));
+    }
+
+    // parity: G1-058 parity: ITM-017 (M8)
+    #[test]
+    fn the_next_deadline_is_the_next_wall_second_plus_8_ms_absolute() {
+        let at = |s: u64, ms: u64| next_deadline(Duration::from_millis(s * 1000 + ms));
+        assert_eq!(at(1_700_000_000, 250), Duration::from_millis(1_700_000_001_008));
+        assert_eq!(at(1_700_000_000, 999), Duration::from_millis(1_700_000_001_008));
+        assert_eq!(at(1_700_000_000, 0), Duration::from_millis(1_700_000_001_008));
+    }
+
+    #[test]
+    fn a_read_result_is_classified_as_expiry_jump_or_nothing() {
+        assert_eq!(classify(Ok(8)), Ok(WallWake::Expired));
+        assert_eq!(classify(Err(Errno::CANCELED)), Ok(WallWake::Jumped));
+        assert_eq!(classify(Err(Errno::AGAIN)), Ok(WallWake::Spurious));
+        assert_eq!(classify(Err(Errno::BADF)), Err(Errno::BADF));
+    }
+
+    /// Fake wall clock: the timer is armed for an absolute deadline, the clock then jumps; the wake after the jump draws at once and
+    /// re-arms from the NEW time (forward: resume after a long sleep; backward: `date -s` into the past).
+    #[test]
+    fn a_wall_clock_jump_redraws_at_once_and_rearms_from_the_new_time() {
+        let secs = |s: f64| Duration::from_secs_f64(s);
+        // armed at 1000.25 -> deadline 1001.008
+        let armed = next_deadline(secs(1000.25));
+        assert_eq!(armed, Duration::from_millis(1_001_008));
+        // the normal expiry at 1001.009
+        let w = on_wall_wake(WallWake::Expired, secs(1001.009));
+        assert_eq!(w, ClockWake { tick: true, rearm: Some(Duration::from_millis(1_002_008)) });
+        // resume: the clock jumps forward one hour while the deadline was 1002.008: the kernel cancels the timer at the jump (1002.5 + 3600)
+        let w = on_wall_wake(WallWake::Jumped, secs(4602.5));
+        assert_eq!(w, ClockWake { tick: true, rearm: Some(Duration::from_millis(4_603_008)) });
+        // backward: set into the past, the next deadline is in the new timeline, not 1 s after the old one
+        let w = on_wall_wake(WallWake::Jumped, secs(500.4));
+        assert_eq!(w, ClockWake { tick: true, rearm: Some(Duration::from_millis(501_008)) });
+        // a wake with no data does nothing
+        assert_eq!(on_wall_wake(WallWake::Spurious, secs(5.0)), ClockWake { tick: false, rearm: None });
+    }
+
+    /// The real fd: armed with the flags the kernel needs for `CANCEL_ON_SET`, expires at its deadline, and `EAGAIN` before it.
+    #[test]
+    fn the_real_timerfd_expires_at_its_absolute_wall_deadline() {
+        let now = wall_since_epoch();
+        let fd = new_wall_fd(now + Duration::from_millis(80)).expect("timerfd with ABSTIME|CANCEL_ON_SET");
+        assert_eq!(read_wake(fd.as_fd()), Ok(WallWake::Spurious), "not yet");
+        std::thread::sleep(Duration::from_millis(160));
+        assert_eq!(read_wake(fd.as_fd()), Ok(WallWake::Expired));
+        assert_eq!(read_wake(fd.as_fd()), Ok(WallWake::Spurious), "one shot");
+        arm(fd.as_fd(), next_deadline(wall_since_epoch())).expect("re-arm");
     }
 
     fn run_for(event_loop: &mut EventLoop<'static, Counter>, data: &mut Counter, ms: u64) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bench driver for the Rust panel (plan step 0.8): runs the built `sky-panel` inside tools/kwin-bench ONLY.
 #   tests/panel_rust_bench/run.sh <scenario> [--outputs 1|2]
-# Scenarios: smoke layer surface outputs idle fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-* kickoff-place   (see README.md)
+# Scenarios: smoke layer surface outputs idle input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-* kickoff-place   (see README.md)
 # Original-panel scenarios (geom-owner, probe-*, kickoff-place; plan 0.5/0.9/0.10) set SCENARIO_ORIGINAL_PANEL=1: they run the
 # ORIGINAL plasmashell panel (lib/original.sh) instead of sky-panel.
 # Safety (live-desktop control): the driver refuses to run without tools/kwin-bench, never starts kwin_wayland/plasmashell
@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss idle fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
+SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss idle input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
