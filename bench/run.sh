@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Bench driver for the Rust panel (plan step 0.8): runs the built `sky-panel` inside tools/kwin-bench ONLY.
 #   tests/panel_rust_bench/run.sh <scenario> [--outputs 1|2]
-# Scenarios: smoke layer outputs fullscreen kickoff tooltip rclick cost touch pen   (see README.md)
+# Scenarios: smoke layer outputs fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-* kickoff-place   (see README.md)
+# Original-panel scenarios (geom-owner, probe-*, kickoff-place; plan 0.5/0.9/0.10) set SCENARIO_ORIGINAL_PANEL=1: they run the
+# ORIGINAL plasmashell panel (lib/original.sh) instead of sky-panel.
 # Safety (live-desktop control): the driver refuses to run without tools/kwin-bench, never starts kwin_wayland/plasmashell
 # itself outside that boundary, never uses the live bus, never pkills by name, and compares the live plasmashell pid list
 # before and after (a bench plasmashell lives in a kwin-bench-*.scope cgroup and is not counted).
@@ -9,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='smoke layer outputs fullscreen kickoff tooltip rclick cost touch pen'
+SCENARIOS='smoke layer outputs fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
@@ -29,19 +31,22 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     if [[ ${2:-} == --outputs && ${3:-} =~ ^[12]$ && $# == 3 ]]; then output_count=$3
     elif [[ $# -gt 1 && ${PANEL_BENCH_SCENARIO:-} == '' ]]; then usage; fi
     # scenario defaults (SCENARIO_OUTPUTS / SCENARIO_SIZE / SCENARIO_SCALE / SCENARIO_NEEDS_PLASMASHELL); sourcing only defines
-    SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE='' SCENARIO_NEEDS_PLASMASHELL=0
+    SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE='' SCENARIO_NEEDS_PLASMASHELL=0 SCENARIO_ORIGINAL_PANEL=0 SCENARIO_OWNER_CONFIG=0
     source "$here/scenarios/$scenario.sh"
     output_count=${output_count:-$SCENARIO_OUTPUTS}
     run_dir=$(mktemp -d /tmp/panel-rust-bench-XXXXXX) || exit 2
     export PANEL_BENCH_DIR=$run_dir PANEL_BENCH_SCENARIO=$scenario KWIN_BENCH_OUTPUT_COUNT=$output_count
     export PANEL_BENCH_SIZE=${PANEL_BENCH_SIZE:-$SCENARIO_SIZE} PANEL_BENCH_SCALE=${PANEL_BENCH_SCALE-$SCENARIO_SCALE}
     export PANEL_BENCH_NEEDS_PLASMASHELL=${PANEL_BENCH_NEEDS_PLASMASHELL:-$SCENARIO_NEEDS_PLASMASHELL}
+    export PANEL_BENCH_ORIGINAL=$SCENARIO_ORIGINAL_PANEL PANEL_BENCH_OWNER_CONFIG=${PANEL_BENCH_OWNER_CONFIG:-$SCENARIO_OWNER_CONFIG}
+    [[ $SCENARIO_ORIGINAL_PANEL != 1 ]] || export PANEL_BENCH_NEEDS_PLASMASHELL=1
     export XDG_RUNTIME_DIR=$run_dir/runtime XDG_CONFIG_HOME=$run_dir/config XDG_DATA_HOME=$run_dir/data XDG_CACHE_HOME=$run_dir/cache
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$run_dir/bin"
     panel_bin=${PANEL_RUST_BIN:-$repo/rust/target/debug/sky-panel}
     if [[ -x $panel_bin ]]; then cp "$panel_bin" "$run_dir/bin/sky-panel"
     elif [[ ${PANEL_RUST_REQUIRE_BIN:-} == 1 ]]; then echo "panel-rust bench: no built sky-panel at $panel_bin (PANEL_RUST_REQUIRE_BIN=1)" >&2; exit 2
     fi
+    if [[ $SCENARIO_ORIGINAL_PANEL == 1 ]]; then source "$here/lib/original.sh"; original_prepare; fi
     "$here/lib/build.sh" "$run_dir/bin" >"$run_dir/build-fake-input.log" 2>&1 || { cat "$run_dir/build-fake-input.log" >&2; exit 2; }
     export PATH="$run_dir/bin:$PATH" PANEL_BENCH_INSIDE=1
     export KWIN_WAYLAND_NO_PERMISSION_CHECKS=1   # bench KWin only (inherited through systemd-run --scope); live KWin never sees it
@@ -120,8 +125,11 @@ if [[ ${PANEL_BENCH_NEEDS_PLASMASHELL:-0} == 1 ]]; then
     evaluate 'panels().forEach(p => p.remove()); print("private stock panels removed")' >/dev/null
 fi
 
+if [[ ${PANEL_BENCH_ORIGINAL:-0} == 1 ]]; then
+    source "$here/lib/original.sh"; original_apply
+    echo 'SKY_PANEL=not started: original-panel scenario (plasmashell + Sky plasmoids)'
 # the Rust panel (WAYLAND_DEBUG=1 trace is the layer-request oracle comparison input)
-if [[ -x $PANEL_BENCH_DIR/bin/sky-panel ]]; then
+elif [[ -x $PANEL_BENCH_DIR/bin/sky-panel ]]; then
     # shellcheck disable=SC2086
     WAYLAND_DEBUG=1 sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_BENCH_DIR/panel.wl.log" 2>&1 &
     panel_pid=$!

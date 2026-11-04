@@ -1,0 +1,585 @@
+{
+ "caveats": [
+  "The reference is drawn by the Qt SOFTWARE scene graph (offscreen); the live panel uses the GPU scene graph. Image textures drawn 1:1 are identical; fractional placement is not part of the picture oracle (layout geometry has its own oracle, 0.5).",
+  "No Rust rasteriser exists yet: SVG thresholds are calibrated on rsvg-convert as a stand-in and must be re-measured when 1.x has the real renderer (the number to check is `measured` vs the Rust diff).",
+  "Text items (strip digits, fallback text) are Qt glyph rasters; Diablo is taken from desktop/share/fonts."
+ ],
+ "items": {
+  "apple": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.0,
+     "mae": 1.6717,
+     "max_delta": 29
+    },
+    "comparisons": 4,
+    "raw": {
+     "bad_fraction_gt32": 0.04571,
+     "mae": 2.2131,
+     "max_delta": 132
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.002,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 2.508,
+    "max_delta": 37,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.0686,
+     "mae": 3.32,
+     "max_delta": 165
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "audio": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.00826,
+     "mae": 3.7851,
+     "max_delta": 150
+    },
+    "comparisons": 26,
+    "raw": {
+     "bad_fraction_gt32": 0.10343,
+     "mae": 5.3638,
+     "max_delta": 240
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0124,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 5.678,
+    "max_delta": 188,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.1551,
+     "mae": 8.046,
+     "max_delta": 255
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "audio-menu": {
+   "measured": null,
+   "note": "auxiliary picture (menu / glyph-metric fixture); not a panel item, no panel threshold",
+   "threshold": null
+  },
+  "battery": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.01506,
+     "mae": 4.0651,
+     "max_delta": 80
+    },
+    "comparisons": 158,
+    "raw": {
+     "bad_fraction_gt32": 0.10624,
+     "mae": 6.0378,
+     "max_delta": 255
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0226,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 6.098,
+    "max_delta": 100,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.1594,
+     "mae": 9.057,
+     "max_delta": 255
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "clock": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.04119,
+     "mae": 5.856,
+     "max_delta": 181
+    },
+    "comparisons": 116,
+    "raw": {
+     "bad_fraction_gt32": 0.11049,
+     "mae": 7.1768,
+     "max_delta": 249
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0618,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 8.784,
+    "max_delta": 227,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.1657,
+     "mae": 10.765,
+     "max_delta": 255
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "command": {
+   "measured": null,
+   "note": "Text through Qt (software glyph raster, Diablo): only comparable with the SAME Qt text stack; a Rust text path needs its own tolerance, decided when step 1.6 has a glyph renderer (not measured here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0,
+    "compare": "as the other items",
+    "mae": 0.0,
+    "max_delta": 0,
+    "size": "exact"
+   }
+  },
+  "cpu": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.08081,
+     "mae": 6.8072,
+     "max_delta": 96
+    },
+    "comparisons": 8,
+    "raw": {
+     "bad_fraction_gt32": 0.13636,
+     "mae": 7.9731,
+     "max_delta": 254
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.1212,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 10.211,
+    "max_delta": 120,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.2045,
+     "mae": 11.96,
+     "max_delta": 255
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "date": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.02643,
+     "mae": 3.408,
+     "max_delta": 156
+    },
+    "comparisons": 150,
+    "raw": {
+     "bad_fraction_gt32": 0.08142,
+     "mae": 4.1872,
+     "max_delta": 255
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0396,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 5.112,
+    "max_delta": 195,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.1221,
+     "mae": 6.281,
+     "max_delta": 255
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "dock": {
+   "measured": null,
+   "note": "Kirigami.Icon (icon engine, scale 1.16 for dock): not calibrated against another rasteriser; generous placeholder, tighten when the Rust icon path exists",
+   "threshold": {
+    "bad_fraction_gt32": 0.05,
+    "compare": "as the other items",
+    "mae": 6.0,
+    "max_delta": 96,
+    "size": "exact"
+   }
+  },
+  "glyphs": {
+   "measured": null,
+   "note": "auxiliary picture (menu / glyph-metric fixture); not a panel item, no panel threshold",
+   "threshold": null
+  },
+  "gpu": {
+   "measured": {
+    "against": [
+     "PIL HAMMING resize",
+     "identity (PNG drawn 1:1)"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.01444,
+     "mae": 0.8193,
+     "max_delta": 98
+    },
+    "comparisons": 50,
+    "raw": {
+     "bad_fraction_gt32": 0.00778,
+     "mae": 1.6251,
+     "max_delta": 238
+    }
+   },
+   "note": "raster picture: drawn 1:1 at DPR 1.4 (identity: reference differs from the PNG only by Qt's premultiplied-alpha rounding); at DPR 1.0 Qt scales it, the reference is what Qt drew",
+   "threshold": {
+    "bad_fraction_gt32": 0.0217,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 1.229,
+    "max_delta": 123,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.0117,
+     "mae": 2.438,
+     "max_delta": 255
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "launcher": {
+   "measured": null,
+   "note": "Kirigami.Icon (icon engine, scale 1.16 for dock): not calibrated against another rasteriser; generous placeholder, tighten when the Rust icon path exists",
+   "threshold": {
+    "bad_fraction_gt32": 0.05,
+    "compare": "as the other items",
+    "mae": 6.0,
+    "max_delta": 96,
+    "size": "exact"
+   }
+  },
+  "layout": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.00974,
+     "mae": 2.8176,
+     "max_delta": 51
+    },
+    "comparisons": 26,
+    "raw": {
+     "bad_fraction_gt32": 0.06304,
+     "mae": 3.7239,
+     "max_delta": 142
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0146,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 4.226,
+    "max_delta": 64,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.0946,
+     "mae": 5.586,
+     "max_delta": 178
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "memory": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.05323,
+     "mae": 3.1415,
+     "max_delta": 84
+    },
+    "comparisons": 8,
+    "raw": {
+     "bad_fraction_gt32": 0.04725,
+     "mae": 3.6352,
+     "max_delta": 200
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0798,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 4.712,
+    "max_delta": 105,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.0709,
+     "mae": 5.453,
+     "max_delta": 250
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "ping": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.01354,
+     "mae": 3.2239,
+     "max_delta": 49
+    },
+    "comparisons": 28,
+    "raw": {
+     "bad_fraction_gt32": 0.11074,
+     "mae": 4.9133,
+     "max_delta": 140
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0203,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 4.836,
+    "max_delta": 62,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.1661,
+     "mae": 7.37,
+     "max_delta": 175
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "power": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.0,
+     "mae": 1.696,
+     "max_delta": 32
+    },
+    "comparisons": 2,
+    "raw": {
+     "bad_fraction_gt32": 0.0445,
+     "mae": 2.4512,
+     "max_delta": 139
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.002,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 2.544,
+    "max_delta": 40,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.0667,
+     "mae": 3.677,
+     "max_delta": 174
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "strip": {
+   "measured": null,
+   "note": "Text through Qt (software glyph raster, Diablo): only comparable with the SAME Qt text stack; a Rust text path needs its own tolerance, decided when step 1.6 has a glyph renderer (not measured here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0,
+    "compare": "as the other items",
+    "mae": 0.0,
+    "max_delta": 0,
+    "size": "exact"
+   }
+  },
+  "telegram": {
+   "measured": {
+    "against": [
+     "PIL HAMMING resize",
+     "identity (PNG drawn 1:1)"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.0018,
+     "mae": 0.3942,
+     "max_delta": 70
+    },
+    "comparisons": 20,
+    "raw": {
+     "bad_fraction_gt32": 0.0018,
+     "mae": 0.6743,
+     "max_delta": 140
+    }
+   },
+   "note": "raster picture: drawn 1:1 at DPR 1.4 (identity: reference differs from the PNG only by Qt's premultiplied-alpha rounding); at DPR 1.0 Qt scales it, the reference is what Qt drew",
+   "threshold": {
+    "bad_fraction_gt32": 0.0027,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 0.591,
+    "max_delta": 88,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.0027,
+     "mae": 1.011,
+     "max_delta": 175
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "weather": {
+   "measured": {
+    "against": [
+     "PIL BILINEAR resize",
+     "identity (PNG drawn 1:1)"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.0,
+     "mae": 1.4426,
+     "max_delta": 32
+    },
+    "comparisons": 30,
+    "raw": {
+     "bad_fraction_gt32": 0.01892,
+     "mae": 2.2384,
+     "max_delta": 74
+    }
+   },
+   "note": "raster picture: drawn 1:1 at DPR 1.4 (identity: reference differs from the PNG only by Qt's premultiplied-alpha rounding); at DPR 1.0 Qt scales it, the reference is what Qt drew",
+   "threshold": {
+    "bad_fraction_gt32": 0.002,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 2.164,
+    "max_delta": 40,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.0284,
+     "mae": 3.358,
+     "max_delta": 93
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  },
+  "wifi": {
+   "measured": {
+    "against": [
+     "rsvg-convert"
+    ],
+    "blurred_r1": {
+     "bad_fraction_gt32": 0.03526,
+     "mae": 5.5205,
+     "max_delta": 88
+    },
+    "comparisons": 74,
+    "raw": {
+     "bad_fraction_gt32": 0.19167,
+     "mae": 11.6799,
+     "max_delta": 191
+    }
+   },
+   "note": "SVG item: thresholds = 1.5x the largest difference measured between QtSvg and rsvg-convert over all its pictures at both scales; re-measure against the real Rust rasteriser when it exists (resvg/tiny-skia is not installed here)",
+   "threshold": {
+    "bad_fraction_gt32": 0.0529,
+    "compare": "composite both over black, GaussianBlur(radius 1) both, per-channel abs difference",
+    "mae": 8.281,
+    "max_delta": 110,
+    "raw_unblurred": {
+     "bad_fraction_gt32": 0.2875,
+     "mae": 17.52,
+     "max_delta": 239
+    },
+    "size": "exact (same pixel width and height as the reference)"
+   }
+  }
+ },
+ "method": "Picture oracle = what Qt draws (critique #6). Per item: mean abs error over the RGB planes (composited over black), max channel delta, fraction of pixels whose max channel delta > 32. A Rust picture passes when size is exact and all three are <= the threshold. Thresholds come from `render-qtsvg.sh --calibrate`: the largest difference between the QtSvg reference and a second rasteriser (rsvg-convert for SVG, PIL resize for PNG) over every picture of the item and both scales, x1.5 (floors: mae 0.25, max_delta 64, bad_fraction 0.002); exact (0) when the two agree bit for bit.",
+ "picture_size_rule": "natural = ceil(svg width,height) or the PNG IHDR; logical = round(natural*itemScale)/1.4; pixels = max(1, round(logical*dpr)); smooth only for weather",
+ "qtsvg_whitelist": {
+  "attributes": [
+   "color",
+   "cx",
+   "cy",
+   "d",
+   "fill",
+   "fill-opacity",
+   "fill-rule",
+   "font-family",
+   "font-size",
+   "font-weight",
+   "gradientUnits",
+   "height",
+   "id",
+   "letter-spacing",
+   "mask",
+   "maskUnits",
+   "offset",
+   "opacity",
+   "points",
+   "preserveAspectRatio",
+   "r",
+   "rx",
+   "ry",
+   "stop-color",
+   "stop-opacity",
+   "stroke",
+   "stroke-linecap",
+   "stroke-linejoin",
+   "stroke-opacity",
+   "stroke-width",
+   "text-anchor",
+   "transform",
+   "viewBox",
+   "width",
+   "x",
+   "x1",
+   "x2",
+   "y",
+   "y1",
+   "y2"
+  ],
+  "elements": [
+   "circle",
+   "defs",
+   "desc",
+   "ellipse",
+   "g",
+   "line",
+   "linearGradient",
+   "mask",
+   "path",
+   "polygon",
+   "polyline",
+   "radialGradient",
+   "rect",
+   "stop",
+   "svg",
+   "text",
+   "title",
+   "tspan"
+  ],
+  "rules": [
+   "root is the only <svg> (nested <svg> draws nothing)",
+   "root has width, height and viewBox",
+   "no <use>, <clipPath>, <filter>, <pattern>, <marker>, <symbol>, <image>, <style>, <foreignObject>, animation",
+   "every url(#id) points to an id in the file",
+   "no unrendered @TOKEN@",
+   "the generators are QtSvg-safe on purpose: flattened outlines, no clip-path / mask"
+  ]
+ },
+ "step": "0.6",
+ "uncalibrated_pictures": {
+  "audio-menu": 6,
+  "command": 2,
+  "dock": 4,
+  "glyphs": 4,
+  "launcher": 2,
+  "strip": 4,
+  "wifi": 1
+ },
+ "whitelist_source": "tests/test_panel_qtsvg.py (qtsvg_problems)"
+}

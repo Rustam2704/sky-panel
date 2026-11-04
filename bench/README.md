@@ -34,6 +34,21 @@ plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: 
 | `touch` | pointer/wheel/touch injection proven on a reference client (`input-probe`), then a tap on the panel | reference part runs without binary |
 | `pen` | search for a pen/tablet path | SKIP (77) = «готового не нашёл» |
 
+## Original-panel scenarios (plan steps 0.5, 0.9, 0.10)
+These run the ORIGINAL panel (private plasmashell + the repo's rendered Sky plasmoids from `tools/desktop.py build`, owner `panel.json` and
+`launchers.json` copied read-only, `sky-genmond`/`sky-popupd`/`sysqd`/`netqd`/`sky-layout-badges` on the private bus/runtime) instead of `sky-panel`
+(`SCENARIO_ORIGINAL_PANEL=1`; `lib/original.sh`; observation hooks are injected into the PRIVATE copies of the dock/indicator QML by
+`lib/original-hooks.py`, never into the repo). Outputs: Virtual-1 2880x1800 scale 1.4 (logical 2057 wide; kscreen prints 2058) + Virtual-0 scale 1.0.
+| scenario | what | output dir (`PANEL_BENCH_OUT` overrides) |
+|---|---|---|
+| `geom-owner` | slot / picture / mouse-area rects per item, `Screen.name`, leadingGap/trayComp effect (`lib/geomtable.py`) | `work/2026-11-04-panel-rust/oracle/geom-owner/` (compare two runs with `lib/geomdiff.py`) |
+| `probe-dock` | dock hover window list wire (kitty window) + hide path | `.../oracle/probes/dock/` |
+| `probe-tooltip` | hover every item: tooltip surfaces, position, timing, hide path, items without `<tool>` | `.../oracle/probes/tooltip/` |
+| `probe-rclick` | right click apple / telegram / strip / clock | `.../oracle/probes/rclick/` |
+| `probe-surface` | shadow/slide/blur/cursor-shape of the panel layer surfaces, keyboard-interactivity transitions | `.../oracle/probes/surface/` |
+| `kickoff-place` | launcher popup position: panel kickoff per output (+ disable/re-enable), then desktop-hosted kickoff and the `addWidget(x,y,w,h)` lever | `.../oracle/kickoff-place/` |
+Wire tools: `lib/probewire.py` (all requests per surface per mark interval), `lib/probesummary.py` (episodes), `lib/popuppos.py` (role-7 popup positions).
+
 ## Wire comparison (`lib/wlcheck.py`)
 `check LOG [--namespace NS] [--outputs N]` compares every live layer surface with `lib/r5-rows.json` (R5-oracle-wire.md 2.1: layer 2,
 anchor 13, size (0,47), zone 47, edge 1, margin 0, keyboard 0, configure height 47, viewport destination == configure, no
