@@ -1,0 +1,368 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@HOME@/.local/share/panel-icons/telegram-off.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": []
+   },
+   "input": {
+    "count": 0,
+    "running": false
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=False/count=0"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@HOME@/.local/share/panel-icons/telegram-off.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": []
+   },
+   "input": {
+    "count": 5,
+    "running": false
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=False/count=5"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@HOME@/.local/share/panel-icons/telegram.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": []
+   },
+   "input": {
+    "count": 0,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=0"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-1.png",
+     "sha256": "f8f1c4fe94faa016512a4831d068e5cb330febcfe1b52e1dc77eabfbd9362adb"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-1.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram-1.png"
+    ]
+   },
+   "input": {
+    "count": 1,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=1"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-9.png",
+     "sha256": "a05a8844033dff8608b164c2b3e9b39ebe35804074596f1cb852ab53313386ba"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-9.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram-9.png"
+    ]
+   },
+   "input": {
+    "count": 9,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=9"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-10.png",
+     "sha256": "d512371942201d9f6056c0bc6f8fd9e46a0519edece3c09ccd6ed6033608c034"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-10.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram-10.png"
+    ]
+   },
+   "input": {
+    "count": 10,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=10"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-42.png",
+     "sha256": "90916019146d5a4fa1f1449874ccbb72c3b2092665404e5b58c08ff931b8e3d8"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-42.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram-42.png"
+    ]
+   },
+   "input": {
+    "count": 42,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=42"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-99.png",
+     "sha256": "76f481a1859361512ada072757bb6f83e0a015d07652cc9cc52079108e3becd5"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-99.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram-99.png"
+    ]
+   },
+   "input": {
+    "count": 99,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=99"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-99plus.png",
+     "sha256": "e102852435f79f127d73b7e7f44bd3ad8f538da11c992bd59415405e4bff1aae"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-99+.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram-99+.png"
+    ]
+   },
+   "input": {
+    "count": 100,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=100"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-99plus.png",
+     "sha256": "e102852435f79f127d73b7e7f44bd3ad8f538da11c992bd59415405e4bff1aae"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-99+.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram-99+.png"
+    ]
+   },
+   "input": {
+    "count": 1234,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=1234"
+  },
+  {
+   "expected": {
+    "badge_png": {
+     "png": "telegram-badge-minus1.png",
+     "sha256": "28d65ac7e961dc689560dc52087805652d37e0533d938d070362eb131236aa26"
+    },
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram--1.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n",
+    "run_files": [
+     "panel-telegram--1.png"
+    ]
+   },
+   "input": {
+    "count": -1,
+    "running": true
+   },
+   "inventory": [
+    "G2-252",
+    "G2-253",
+    "G2-254",
+    "G2-255",
+    "G2-256",
+    "G2-257",
+    "G2-258",
+    "G2-259",
+    "G2-260",
+    "TGM-005"
+   ],
+   "name": "render/running=True/count=-1"
+  },
+  {
+   "expected": {
+    "file_after": "SENTINEL",
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-telegram-7.png</img>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n<tool></tool>\n"
+   },
+   "input": {
+    "count": 7,
+    "pre_existing_file": "panel-telegram-7.png = SENTINEL bytes",
+    "running": true
+   },
+   "inventory": [
+    "G2-253"
+   ],
+   "name": "render/badge-cache-hit-reuses-file"
+  },
+  {
+   "expected": {
+    "markup_lines": [
+     "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>",
+     "<img>@HOME@/.local/share/panel-icons/telegram.png</img>",
+     "<click>@HOME@/.local/bin/telegram-toggle</click>",
+     "<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>",
+     "<tool></tool>",
+     ""
+    ]
+   },
+   "input": {
+    "count": 0,
+    "running": true
+   },
+   "inventory": [
+    "G2-259",
+    "G2-260"
+   ],
+   "name": "render/plain-markup-lines"
+  }
+ ],
+ "fixture": "telegram",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "G2-252",
+  "G2-253",
+  "G2-254",
+  "G2-255",
+  "G2-256",
+  "G2-257",
+  "G2-258",
+  "G2-259",
+  "G2-260",
+  "TGM-005"
+ ],
+ "notes": [
+  "telegram_panel.render(running, count): three art states = off (telegram-off.png), plain (telegram.png), badge (telegram-accent.png + pill with the number, cached per label).",
+  "label = str(count) up to 99, else '99+'; font Consolas Bold 11 (9 when the label has 3+ chars); pill = accent #0d8ecb, white text. The badge PNGs are stored next to this json.",
+  "NOT covered here (not runnable without the session bus): the Unity LauncherEntry signal handler and `pgrep -x Telegram` of sky-telegram-watch (inventory G2-045..G2-056)."
+ ],
+ "originals": [
+  "desktop-hosts/spectre/bin/sky-telegram-watch",
+  "desktop/share/panel-icons/telegram-accent.png",
+  "desktop/share/panel-icons/telegram-off.png",
+  "desktop/share/panel-icons/telegram.png",
+  "desktop/share/sky-desktop/telegram_panel.py"
+ ],
+ "script_transform": []
+}

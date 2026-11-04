@@ -1,0 +1,666 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ],
+    "ok": {
+     "family": "Foo",
+     "file": "@HOME@/fonts/a.ttf"
+    }
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "@HOME@/fonts/a.ttf",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/ttf"
+  },
+  {
+   "expected": {
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ],
+    "ok": {
+     "family": "Foo",
+     "file": "@HOME@/fonts/b.OTF"
+    }
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "@HOME@/fonts/b.OTF",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/otf-upper-ext"
+  },
+  {
+   "expected": {
+    "error": "Font 'Foo' resolved to non-TTF/OTF file: @HOME@/fonts/c.ttc",
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ]
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "@HOME@/fonts/c.ttc",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/ttc-rejected"
+  },
+  {
+   "expected": {
+    "error": "Font 'Foo' resolved to non-TTF/OTF file: @HOME@/fonts/noext",
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ]
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "@HOME@/fonts/noext",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/no-extension"
+  },
+  {
+   "expected": {
+    "error": "Resolved font file does not exist: @HOME@/fonts/missing.ttf",
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ]
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "@HOME@/fonts/missing.ttf",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/file-missing"
+  },
+  {
+   "expected": {
+    "error": "Font 'Foo' did not match any file",
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ]
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/empty-output"
+  },
+  {
+   "expected": {
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ],
+    "ok": {
+     "family": "Foo",
+     "file": "@HOME@/fonts/a.ttf"
+    }
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "  @HOME@/fonts/a.ttf \n",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/whitespace-output-stripped"
+  },
+  {
+   "expected": {
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ],
+    "ok": {
+     "family": "Foo",
+     "file": "@HOME@/fonts/a.ttf"
+    }
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": "fonts/a.ttf",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/relative-output-made-absolute"
+  },
+  {
+   "expected": {
+    "error": "Failed to resolve font 'Foo': Command 'fc-match' returned non-zero exit status 1.",
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ]
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": null,
+    "raises": "CalledProcessError"
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/fc-match-error"
+  },
+  {
+   "expected": {
+    "error": "Failed to resolve font 'Foo': fc-match",
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo"
+     ]
+    ]
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "Foo",
+    "fc_match_stdout": null,
+    "raises": "FileNotFoundError"
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/fc-match-missing"
+  },
+  {
+   "expected": {
+    "error": "Invalid font family: '  '",
+    "fc_match_calls": []
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "  ",
+    "fc_match_stdout": "x",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/blank-family"
+  },
+  {
+   "expected": {
+    "error": "Invalid font family: ''",
+    "fc_match_calls": []
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "",
+    "fc_match_stdout": "x",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/empty-family"
+  },
+  {
+   "expected": {
+    "error": "Invalid font family: None",
+    "fc_match_calls": []
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": null,
+    "fc_match_stdout": "x",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/none-family"
+  },
+  {
+   "expected": {
+    "error": "Invalid font family: 5",
+    "fc_match_calls": []
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": 5,
+    "fc_match_stdout": "x",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/int-family"
+  },
+  {
+   "expected": {
+    "fc_match_calls": [
+     [
+      "fc-match",
+      "-f",
+      "%{file}",
+      "Foo Bar"
+     ]
+    ],
+    "ok": {
+     "family": "Foo Bar",
+     "file": "@HOME@/fonts/a.ttf"
+    }
+   },
+   "input": {
+    "cwd": "@HOME@",
+    "family": "  Foo Bar  ",
+    "fc_match_stdout": "@HOME@/fonts/a.ttf",
+    "raises": null
+   },
+   "inventory": [
+    "S1-007",
+    "S1-008",
+    "S1-009",
+    "S1-010",
+    "S1-011",
+    "S1-012"
+   ],
+   "name": "resolve_font/family-stripped"
+  },
+  {
+   "expected": {
+    "look_font": {
+     "family": "Foo",
+     "file": "@HOME@/fonts/a.ttf"
+    },
+    "ping_font": null,
+    "strict": {
+     "error": "Resolved font file does not exist: @HOME@/fonts/none.ttf"
+    },
+    "wifi_font": {
+     "family": "Foo",
+     "file": "@HOME@/fonts/a.ttf"
+    }
+   },
+   "input": {
+    "fc_match": {
+     "Bad": "@HOME@/fonts/none.ttf",
+     "Foo": "@HOME@/fonts/a.ttf"
+    }
+   },
+   "inventory": [
+    "S1-017",
+    "S1-042",
+    "S1-045"
+   ],
+   "name": "validate/string-font-resolved-or-dropped"
+  },
+  {
+   "expected": {
+    "BUILTIN_ORDER": [
+     "apple",
+     "kickoff",
+     "spacer",
+     "dock",
+     "workspace",
+     "telegram",
+     "wifi",
+     "ping",
+     "cpu",
+     "memory",
+     "gpu",
+     "weather",
+     "battery",
+     "audio",
+     "layout",
+     "date",
+     "clock",
+     "power"
+    ],
+    "DEFAULT_ITEMS": [
+     {
+      "color": null,
+      "font": null,
+      "gap": 0,
+      "kind": "apple",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "fixed": true,
+      "font": null,
+      "gap": 0,
+      "kind": "kickoff",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "fixed": true,
+      "font": null,
+      "gap": 0,
+      "kind": "spacer",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 0,
+      "kind": "dock",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 13,
+      "kind": "workspace",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "telegram",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "wifi",
+      "scale": 1.0,
+      "tray": 44,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 6,
+      "kind": "ping",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "cpu",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "memory",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "gpu",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "weather",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "battery",
+      "scale": 1.0,
+      "tray": 42,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "audio",
+      "scale": 1.0,
+      "tray": 42,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 17,
+      "kind": "layout",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "date",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 12,
+      "kind": "clock",
+      "scale": 1.0,
+      "visible": true
+     },
+     {
+      "color": null,
+      "font": null,
+      "gap": 3,
+      "kind": "power",
+      "scale": 1.0,
+      "visible": true
+     }
+    ],
+    "DEFAULT_LOOK": {
+     "accent": null,
+     "font": null,
+     "gap_scale": 1.0,
+     "light": null,
+     "muted": null,
+     "text": null,
+     "text_scale": 1.0
+    },
+    "FIXED_KINDS": [
+     "kickoff",
+     "spacer"
+    ],
+    "HEX_COLOR_RE": "^#[0-9a-fA-F]{6}$",
+    "OWN_KINDS": [
+     "command",
+     "gap",
+     "launcher"
+    ]
+   },
+   "input": {},
+   "inventory": [
+    "S1-001",
+    "S1-002",
+    "S1-003",
+    "S1-004"
+   ],
+   "name": "constants"
+  }
+ ],
+ "fixture": "panel-settings-fonts",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "S1-001",
+  "S1-002",
+  "S1-003",
+  "S1-004",
+  "S1-007",
+  "S1-008",
+  "S1-009",
+  "S1-010",
+  "S1-011",
+  "S1-012",
+  "S1-017",
+  "S1-042",
+  "S1-045"
+ ],
+ "notes": [
+  "resolve_font(family) and the string-font path of validate(): `fc-match -f %{file} <family>` is scripted (subprocess.run replaced); the resolved file must exist and be .ttf/.otf.",
+  "files named in the script are created empty in the sandbox (@HOME@/fonts/...)."
+ ],
+ "originals": [
+  "desktop/share/sky-desktop/panel_settings.py"
+ ],
+ "script_transform": []
+}

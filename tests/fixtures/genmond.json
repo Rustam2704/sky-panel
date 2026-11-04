@@ -1,0 +1,1569 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "EMPTY": "<txt></txt>\n<tool></tool>",
+    "markup": {
+     "capital-tag-not-matched": "<txt></txt>\n<tool></tool>",
+     "empty": "<txt></txt>\n<tool></tool>",
+     "len-3999": "<txt>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</txt>",
+     "len-4000": "<txt></txt>\n<tool></tool>",
+     "len-4000-after-rstrip-newlines": "<txt>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</txt>",
+     "multi-line": "<css>c</css>\n<img>/a.svg</img>\n<click>x</click>\n<tool>t</tool>",
+     "no-tag": "<txt></txt>\n<tool></tool>",
+     "ok-css-only": "<css>a</css>",
+     "ok-img-only": "<img>/a.svg</img>",
+     "ok-txt": "<txt>x</txt>",
+     "only-newlines": "<txt></txt>\n<tool></tool>",
+     "tag-in-the-middle": "junk <img>x</img> junk"
+    }
+   },
+   "input": {
+    "outputs": {
+     "capital-tag-not-matched": "<TXT>x</TXT>",
+     "empty": "",
+     "len-3999": "<txt>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</txt>\n",
+     "len-4000": "<txt>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</txt>\n",
+     "len-4000-after-rstrip-newlines": "<txt>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</txt>\n\n\n\n",
+     "multi-line": "<css>c</css>\n<img>/a.svg</img>\n<click>x</click>\n<tool>t</tool>\n",
+     "no-tag": "hello\n",
+     "ok-css-only": "<css>a</css>\n\n",
+     "ok-img-only": "<img>/a.svg</img>",
+     "ok-txt": "<txt>x</txt>\n",
+     "only-newlines": "\n\n",
+     "tag-in-the-middle": "junk <img>x</img> junk"
+    }
+   },
+   "inventory": [
+    "G1-008",
+    "G1-053",
+    "G1-054",
+    "G1-055"
+   ],
+   "name": "Panel.finish"
+  },
+  {
+   "expected": {
+    "PANELS": {
+     "panel-audio": [
+      60000,
+      [
+       "panel-audio.txt"
+      ]
+     ],
+     "panel-battery": [
+      500,
+      []
+     ],
+     "panel-clock": [
+      1000,
+      []
+     ],
+     "panel-date": [
+      60000,
+      []
+     ],
+     "panel-gpu": [
+      2000,
+      []
+     ],
+     "panel-net": [
+      60000,
+      [
+       "netq.txt"
+      ]
+     ],
+     "panel-ram": [
+      60000,
+      [
+       "sysq-memory.txt"
+      ]
+     ],
+     "panel-sys": [
+      60000,
+      [
+       "sysq-cpu.txt"
+      ]
+     ],
+     "panel-telegram": [
+      60000,
+      [
+       "panel-telegram.txt"
+      ]
+     ],
+     "panel-weather": [
+      60000,
+      [
+       "@CACHE@/panel-weather.json"
+      ]
+     ],
+     "panel-wifi": [
+      60000,
+      [
+       "netq-wifi.txt"
+      ]
+     ]
+    },
+    "PANEL_KINDS": {
+     "panel-audio": "audio",
+     "panel-battery": "battery",
+     "panel-clock": "clock",
+     "panel-date": "date",
+     "panel-gpu": "gpu",
+     "panel-net": "ping",
+     "panel-ram": "memory",
+     "panel-sys": "cpu",
+     "panel-telegram": "telegram",
+     "panel-weather": "weather",
+     "panel-wifi": "wifi"
+    }
+   },
+   "input": {},
+   "inventory": [
+    "G1-011",
+    "G1-012",
+    "G1-013"
+   ],
+   "name": "tables"
+  },
+  {
+   "expected": {
+    "results": [
+     {
+      "case": "battery-no-markup",
+      "interval_ms": 500
+     },
+     {
+      "case": "battery-markup-no-state-file",
+      "interval_ms": 5000
+     },
+     {
+      "case": "battery-blink",
+      "interval_ms": 1000
+     },
+     {
+      "case": "battery-fill",
+      "interval_ms": 5000
+     },
+     {
+      "case": "battery-steady",
+      "interval_ms": 5000
+     },
+     {
+      "case": "battery-state-garbage",
+      "interval_ms": 5000
+     },
+     {
+      "case": "clock",
+      "interval_ms": 1000
+     },
+     {
+      "case": "gpu",
+      "interval_ms": 2000
+     },
+     {
+      "case": "weather",
+      "interval_ms": 60000
+     }
+    ]
+   },
+   "input": {
+    "cases": [
+     "battery-no-markup",
+     "battery-markup-no-state-file",
+     "battery-blink",
+     "battery-fill",
+     "battery-steady",
+     "battery-state-garbage",
+     "clock",
+     "gpu",
+     "weather"
+    ]
+   },
+   "inventory": [
+    "D2-059",
+    "G1-056",
+    "G1-057"
+   ],
+   "name": "Panel.interval"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<css>c</css>\n<img>@RUN@/sky-genmon/pictures/panel-x-d138d7431b3cf1a2c698.svg</img>\n<size>86,44</size>\n<tool>t</tool>",
+      "markup_in": "<css>c</css>\n<img>@RUN@/panel-x.svg</img>\n<tool>t</tool>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-d138d7431b3cf1a2c698.svg",
+      "panel.markup": "<css>c</css>\n<img>@RUN@/sky-genmon/pictures/panel-x-d138d7431b3cf1a2c698.svg</img>\n<size>86,44</size>\n<tool>t</tool>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-d138d7431b3cf1a2c698.svg"
+      ],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<css>c</css>\n<img>@RUN@/panel-x.svg</img>\n<tool>t</tool>",
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.2\" height=\"44\" viewBox=\"0 0 85.2 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-015",
+    "G1-017",
+    "G1-019",
+    "G1-020",
+    "G1-021",
+    "G1-024",
+    "G1-072",
+    "G1-078",
+    "G1-080",
+    "G1-082"
+   ],
+   "name": "Panel.publish/single-svg-size-rounded-up"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-b22a2acc7a89a0d9f537.svg</img>\n<size>10,10</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-b22a2acc7a89a0d9f537.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-b22a2acc7a89a0d9f537.svg</img>\n<size>10,10</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-b22a2acc7a89a0d9f537.svg"
+      ],
+      "published": 1,
+      "step": 0
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-b22a2acc7a89a0d9f537.svg</img>\n<size>10,10</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-b22a2acc7a89a0d9f537.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-b22a2acc7a89a0d9f537.svg</img>\n<size>10,10</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-b22a2acc7a89a0d9f537.svg"
+      ],
+      "published": 1,
+      "step": 1
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>"
+     }
+    ]
+   },
+   "inventory": [
+    "G1-016",
+    "G1-028"
+   ],
+   "name": "Panel.publish/same-content-twice-no-rewrite"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-9a0ac3296dea3df59514.svg</img>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-9a0ac3296dea3df59514.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-9a0ac3296dea3df59514.svg</img>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-9a0ac3296dea3df59514.svg"
+      ],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "write": {
+       "panel-x.svg": "<svg xmlns='http://www.w3.org/2000/svg'><rect/></svg>"
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-022"
+   ],
+   "name": "Panel.publish/svg-no-intrinsic-size"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>",
+      "markup_in": "<img>@RUN@/panel-x.SVG</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>",
+      "panel.svg": "@RUN@/panel-x.SVG",
+      "pictures": [
+       "panel-x-99557442689e6b280012.svg"
+      ],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-x.SVG</img>",
+      "write": {
+       "panel-x.SVG": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"30\" viewBox=\"0 0 20 30\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-013"
+   ],
+   "name": "Panel.publish/svg-uppercase-extension"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-99557442689e6b280012.svg"
+      ],
+      "published": 1,
+      "step": 0
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>\n<tool>second</tool>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>\n<tool>second</tool>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>\n<tool>second</tool>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-99557442689e6b280012.svg"
+      ],
+      "published": 2,
+      "step": 1
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"30\" viewBox=\"0 0 20 30\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>\n<tool>second</tool>",
+      "write": {
+       "panel-x.svg": null
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-014",
+    "G1-079"
+   ],
+   "name": "Panel.publish/svg-missing-then-last-picture"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/panel-x.svg</img>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/panel-x.svg</img>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "write": {}
+     }
+    ]
+   },
+   "inventory": [
+    "G1-014",
+    "G1-079"
+   ],
+   "name": "Panel.publish/svg-missing-never-seen"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-99557442689e6b280012.svg</img>\n<size>20,30</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-99557442689e6b280012.svg"
+      ],
+      "published": 1,
+      "step": 0
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-a31fb2b9a9f41b7ed81e.svg</img>\n<size>21,30</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-a31fb2b9a9f41b7ed81e.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-a31fb2b9a9f41b7ed81e.svg</img>\n<size>21,30</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-99557442689e6b280012.svg",
+       "panel-x-a31fb2b9a9f41b7ed81e.svg"
+      ],
+      "published": 2,
+      "step": 1
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"30\" viewBox=\"0 0 20 30\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"21\" height=\"30\" viewBox=\"0 0 21 30\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-015",
+    "G1-017"
+   ],
+   "name": "Panel.publish/svg-changes-new-snapshot"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<css>c</css>\n<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg</frames>\n<size>81,44|82,44|83,44|84,44|85,44</size>\n<tool>t</tool>",
+      "markup_in": "<css>c</css>\n<img>@RUN@/panel-battery-bolt-2.svg</img>\n<tool>t</tool>",
+      "panel.last_frames": [
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg"
+      ],
+      "panel.last_picture": null,
+      "panel.markup": "<css>c</css>\n<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg</frames>\n<size>81,44|82,44|83,44|84,44|85,44</size>\n<tool>t</tool>",
+      "panel.svg": "@RUN@/panel-battery-bolt-0.svg",
+      "pictures": [
+       "panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg"
+      ],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<css>c</css>\n<img>@RUN@/panel-battery-bolt-2.svg</img>\n<tool>t</tool>",
+      "panel": "panel-battery",
+      "write": {
+       "panel-battery-bolt-0.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80.5\" height=\"44\" viewBox=\"0 0 80.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-1.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"81.5\" height=\"44\" viewBox=\"0 0 81.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-2.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"82.5\" height=\"44\" viewBox=\"0 0 82.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-3.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"83.5\" height=\"44\" viewBox=\"0 0 83.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-4.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"84.5\" height=\"44\" viewBox=\"0 0 84.5 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-073",
+    "G1-074",
+    "G1-076"
+   ],
+   "name": "Panel.publish/bolt-five-frames"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg</frames>\n<size>81,44|82,44|83,44|84,44|85,44</size>",
+      "markup_in": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "panel.last_frames": [
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg"
+      ],
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg</frames>\n<size>81,44|82,44|83,44|84,44|85,44</size>",
+      "panel.svg": "@RUN@/panel-battery-bolt-0.svg",
+      "pictures": [
+       "panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg"
+      ],
+      "published": 1,
+      "step": 0
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg</frames>\n<size>81,44|82,44|83,44|84,44|85,44</size>",
+      "markup_in": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "panel.last_frames": [
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg"
+      ],
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg</frames>\n<size>81,44|82,44|83,44|84,44|85,44</size>",
+      "panel.svg": "@RUN@/panel-battery-bolt-0.svg",
+      "pictures": [
+       "panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "panel-battery-bolt-4-a6fcbcff2e97b1efb3f3.svg"
+      ],
+      "published": 1,
+      "step": 1
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "panel": "panel-battery",
+      "write": {
+       "panel-battery-bolt-0.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80.5\" height=\"44\" viewBox=\"0 0 80.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-1.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"81.5\" height=\"44\" viewBox=\"0 0 81.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-2.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"82.5\" height=\"44\" viewBox=\"0 0 82.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-3.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"83.5\" height=\"44\" viewBox=\"0 0 83.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-4.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"84.5\" height=\"44\" viewBox=\"0 0 84.5 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "write": {
+       "panel-battery-bolt-3.svg": null
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-075",
+    "G1-076"
+   ],
+   "name": "Panel.publish/bolt-frame-missing-uses-last-frames"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "markup_in": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "panel.svg": "@RUN@/panel-battery-bolt-0.svg",
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-battery-bolt-0.svg</img>",
+      "panel": "panel-battery",
+      "write": {}
+     }
+    ]
+   },
+   "inventory": [
+    "G1-077"
+   ],
+   "name": "Panel.publish/bolt-without-any-frames"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a3e4ae9552a6b740d84f.svg</frames>\n<size>81,44|82,44|83,44|84,44|100,44</size>",
+      "markup_in": "<img>@RUN@/panel-battery-bolt-4.svg</img>",
+      "panel.last_frames": [
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a3e4ae9552a6b740d84f.svg"
+      ],
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg</img>\n<frames>@RUN@/sky-genmon/pictures/panel-battery-bolt-0-9001aa98d1d8050fb446.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-1-5d7edfb08015bc6d3568.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg|@RUN@/sky-genmon/pictures/panel-battery-bolt-4-a3e4ae9552a6b740d84f.svg</frames>\n<size>81,44|82,44|83,44|84,44|100,44</size>",
+      "panel.svg": "@RUN@/panel-battery-bolt-0.svg",
+      "pictures": [
+       "panel-battery-bolt-0-9001aa98d1d8050fb446.svg",
+       "panel-battery-bolt-1-5d7edfb08015bc6d3568.svg",
+       "panel-battery-bolt-2-d3c1ef45b20512dfcc46.svg",
+       "panel-battery-bolt-3-00b0801f0f7290b4f3ad.svg",
+       "panel-battery-bolt-4-a3e4ae9552a6b740d84f.svg"
+      ],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-battery-bolt-4.svg</img>",
+      "panel": "panel-battery",
+      "write": {
+       "panel-battery-bolt-0.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80.5\" height=\"44\" viewBox=\"0 0 80.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-1.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"81.5\" height=\"44\" viewBox=\"0 0 81.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-2.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"82.5\" height=\"44\" viewBox=\"0 0 82.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-3.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"83.5\" height=\"44\" viewBox=\"0 0 83.5 44\"><rect width=\"1\" height=\"1\"/></svg>",
+       "panel-battery-bolt-4.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"44\" viewBox=\"0 0 100 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-074",
+    "G1-076"
+   ],
+   "name": "Panel.publish/bolt-frame-with-different-size"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<css>c</css>\n<img>@RUN@/panel-weather.png</img>\n<tool>t</tool>\n<size>128,128</size>",
+      "markup_in": "<css>c</css>\n<img>@RUN@/panel-weather.png</img>\n<tool>t</tool>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<css>c</css>\n<img>@RUN@/panel-weather.png</img>\n<tool>t</tool>\n<size>128,128</size>",
+      "panel.svg": null,
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<css>c</css>\n<img>@RUN@/panel-weather.png</img>\n<tool>t</tool>",
+      "panel": "panel-weather",
+      "write": {
+       "panel-weather.png": {
+        "copy_of": "desktop/share/sky-desktop/weather/clear-day.png"
+       }
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-025",
+    "G1-027",
+    "G1-081"
+   ],
+   "name": "Panel.publish/png-size-from-header"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/panel-weather.png</img>",
+      "markup_in": "<img>@RUN@/panel-weather.png</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/panel-weather.png</img>",
+      "panel.svg": null,
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-weather.png</img>",
+      "panel": "panel-weather",
+      "write": {
+       "panel-weather.png": {
+        "hex": "6e6f74206120706e6720617420616c6c2c20627574206c6f6e6720656e6f75676820746f2062652072656164206279207468652068656164657220726561646572"
+       }
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-026"
+   ],
+   "name": "Panel.publish/png-bad-header"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/panel-weather.png</img>",
+      "markup_in": "<img>@RUN@/panel-weather.png</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/panel-weather.png</img>",
+      "panel.svg": null,
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-weather.png</img>",
+      "panel": "panel-weather",
+      "write": {
+       "panel-weather.png": {
+        "hex": "89504e47"
+       }
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-026"
+   ],
+   "name": "Panel.publish/png-too-short"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/nothere.png</img>",
+      "markup_in": "<img>@RUN@/nothere.png</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/nothere.png</img>",
+      "panel.svg": null,
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/nothere.png</img>",
+      "panel": "panel-weather",
+      "write": {}
+     }
+    ]
+   },
+   "inventory": [
+    "G1-025"
+   ],
+   "name": "Panel.publish/png-missing-file"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/panel-weather.png</img>\n<size>1,2</size>",
+      "markup_in": "<img>@RUN@/panel-weather.png</img>\n<size>1,2</size>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<img>@RUN@/panel-weather.png</img>\n<size>1,2</size>",
+      "panel.svg": null,
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-weather.png</img>\n<size>1,2</size>",
+      "panel": "panel-weather",
+      "write": {
+       "panel-weather.png": {
+        "copy_of": "desktop/share/sky-desktop/weather/clear-day.png"
+       }
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-081"
+   ],
+   "name": "Panel.publish/png-markup-with-size-already"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<txt>hello</txt>\n<tool>t</tool>",
+      "markup_in": "<txt>hello</txt>\n<tool>t</tool>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<txt>hello</txt>\n<tool>t</tool>",
+      "panel.svg": null,
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<txt>hello</txt>\n<tool>t</tool>"
+     }
+    ]
+   },
+   "inventory": [
+    "G1-072",
+    "G1-082"
+   ],
+   "name": "Panel.publish/txt-only-no-picture"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<txt></txt>\n<tool></tool>",
+      "markup_in": "<txt></txt>\n<tool></tool>",
+      "panel.last_frames": null,
+      "panel.last_picture": null,
+      "panel.markup": "<txt></txt>\n<tool></tool>",
+      "panel.svg": null,
+      "pictures": [],
+      "published": 1,
+      "step": 0
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<txt></txt>\n<tool></tool>"
+     }
+    ]
+   },
+   "inventory": [
+    "G1-082"
+   ],
+   "name": "Panel.publish/empty-markup"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-754e97c4756ac7f71fbc.svg</img>\n<size>10,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-754e97c4756ac7f71fbc.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-754e97c4756ac7f71fbc.svg</img>\n<size>10,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-754e97c4756ac7f71fbc.svg"
+      ],
+      "published": 1,
+      "step": 0
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-718ea433fad7356aa456.svg</img>\n<size>11,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-718ea433fad7356aa456.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-718ea433fad7356aa456.svg</img>\n<size>11,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-754e97c4756ac7f71fbc.svg"
+      ],
+      "published": 2,
+      "step": 1
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-fcaa4672780d1e0d7211.svg</img>\n<size>12,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-fcaa4672780d1e0d7211.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-fcaa4672780d1e0d7211.svg</img>\n<size>12,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-754e97c4756ac7f71fbc.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 3,
+      "step": 2
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-c446e5760c0cb1eba157.svg</img>\n<size>13,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-c446e5760c0cb1eba157.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-c446e5760c0cb1eba157.svg</img>\n<size>13,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-754e97c4756ac7f71fbc.svg",
+       "panel-x-c446e5760c0cb1eba157.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 4,
+      "step": 3
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-9c97377ca0587cd52375.svg</img>\n<size>14,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-9c97377ca0587cd52375.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-9c97377ca0587cd52375.svg</img>\n<size>14,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-754e97c4756ac7f71fbc.svg",
+       "panel-x-9c97377ca0587cd52375.svg",
+       "panel-x-c446e5760c0cb1eba157.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 5,
+      "step": 4
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-471152a69682f888922a.svg</img>\n<size>15,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-471152a69682f888922a.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-471152a69682f888922a.svg</img>\n<size>15,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-471152a69682f888922a.svg",
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-754e97c4756ac7f71fbc.svg",
+       "panel-x-9c97377ca0587cd52375.svg",
+       "panel-x-c446e5760c0cb1eba157.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 6,
+      "step": 5
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-6e5884021eddbc31699a.svg</img>\n<size>16,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-6e5884021eddbc31699a.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-6e5884021eddbc31699a.svg</img>\n<size>16,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-471152a69682f888922a.svg",
+       "panel-x-6e5884021eddbc31699a.svg",
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-754e97c4756ac7f71fbc.svg",
+       "panel-x-9c97377ca0587cd52375.svg",
+       "panel-x-c446e5760c0cb1eba157.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 7,
+      "step": 6
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-2e5a80c7fdce73708054.svg</img>\n<size>17,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-2e5a80c7fdce73708054.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-2e5a80c7fdce73708054.svg</img>\n<size>17,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-2e5a80c7fdce73708054.svg",
+       "panel-x-471152a69682f888922a.svg",
+       "panel-x-6e5884021eddbc31699a.svg",
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-754e97c4756ac7f71fbc.svg",
+       "panel-x-9c97377ca0587cd52375.svg",
+       "panel-x-c446e5760c0cb1eba157.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 8,
+      "step": 7
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-5a5457d66b1ad942bdcd.svg</img>\n<size>18,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-5a5457d66b1ad942bdcd.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-5a5457d66b1ad942bdcd.svg</img>\n<size>18,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-2e5a80c7fdce73708054.svg",
+       "panel-x-471152a69682f888922a.svg",
+       "panel-x-5a5457d66b1ad942bdcd.svg",
+       "panel-x-6e5884021eddbc31699a.svg",
+       "panel-x-718ea433fad7356aa456.svg",
+       "panel-x-9c97377ca0587cd52375.svg",
+       "panel-x-c446e5760c0cb1eba157.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 9,
+      "step": 8
+     },
+     {
+      "markup_file": "<img>@RUN@/sky-genmon/pictures/panel-x-2df3318475a2d1797c6e.svg</img>\n<size>19,44</size>",
+      "markup_in": "<img>@RUN@/panel-x.svg</img>",
+      "panel.last_frames": null,
+      "panel.last_picture": "@RUN@/sky-genmon/pictures/panel-x-2df3318475a2d1797c6e.svg",
+      "panel.markup": "<img>@RUN@/sky-genmon/pictures/panel-x-2df3318475a2d1797c6e.svg</img>\n<size>19,44</size>",
+      "panel.svg": "@RUN@/panel-x.svg",
+      "pictures": [
+       "panel-x-2df3318475a2d1797c6e.svg",
+       "panel-x-2e5a80c7fdce73708054.svg",
+       "panel-x-471152a69682f888922a.svg",
+       "panel-x-5a5457d66b1ad942bdcd.svg",
+       "panel-x-6e5884021eddbc31699a.svg",
+       "panel-x-9c97377ca0587cd52375.svg",
+       "panel-x-c446e5760c0cb1eba157.svg",
+       "panel-x-fcaa4672780d1e0d7211.svg"
+      ],
+      "published": 10,
+      "step": 9
+     }
+    ]
+   },
+   "input": {
+    "note": "steps share one Panel and one run dir",
+    "steps": [
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"44\" viewBox=\"0 0 10 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"11\" height=\"44\" viewBox=\"0 0 11 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"44\" viewBox=\"0 0 12 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"13\" height=\"44\" viewBox=\"0 0 13 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"44\" viewBox=\"0 0 14 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"44\" viewBox=\"0 0 15 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"44\" viewBox=\"0 0 16 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"17\" height=\"44\" viewBox=\"0 0 17 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"18\" height=\"44\" viewBox=\"0 0 18 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     },
+     {
+      "markup": "<img>@RUN@/panel-x.svg</img>",
+      "normalise_mtimes": true,
+      "write": {
+       "panel-x.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"19\" height=\"44\" viewBox=\"0 0 19 44\"><rect width=\"1\" height=\"1\"/></svg>"
+      }
+     }
+    ]
+   },
+   "inventory": [
+    "G1-018"
+   ],
+   "name": "Panel.publish/prune-keeps-8-newest-of-10"
+  },
+  {
+   "expected": {
+    "result": [
+     [
+      null,
+      "@HOME@/.local/share/sky-desktop/fire"
+     ],
+     [
+      "Foo 22.5",
+      "@CACHE@/sky-desktop/fire/a37bba422b8717f8"
+     ],
+     [
+      null,
+      "@HOME@/.local/share/sky-desktop/fire"
+     ],
+     [
+      "Diablo 28.125",
+      "@CACHE@/sky-desktop/fire/7173f53c19d7601b"
+     ],
+     [
+      "Diablo 16.875",
+      "@CACHE@/sky-desktop/fire/ca06451821a3e09c"
+     ],
+     [
+      "Bar Baz 33.75",
+      "@CACHE@/sky-desktop/fire/7de1ba366b308298"
+     ],
+     [
+      "Diablo 27",
+      "@CACHE@/sky-desktop/fire/9a6f766239815d51"
+     ],
+     [
+      "Foo 22.5023",
+      "@CACHE@/sky-desktop/fire/25948cc090dc5552"
+     ],
+     [
+      null,
+      "@HOME@/.local/share/sky-desktop/fire"
+     ],
+     [
+      "Diablo 24.75",
+      "@CACHE@/sky-desktop/fire/77e35e06bb3ae23c"
+     ]
+    ]
+   },
+   "input": {
+    "appearances": [
+     {},
+     {
+      "font": "/x/foo.ttf",
+      "font_family": "Foo",
+      "scale": 1.0
+     },
+     {
+      "font": null,
+      "font_family": "Foo",
+      "scale": 1.0
+     },
+     {
+      "scale": 1.25
+     },
+     {
+      "font": "/x/y.ttf",
+      "scale": 0.75
+     },
+     {
+      "font": "/f.ttf",
+      "font_family": "Bar Baz",
+      "scale": 1.5
+     },
+     {
+      "font": "/f.ttf",
+      "font_family": "",
+      "scale": 1.2
+     },
+     {
+      "font": "/f",
+      "font_family": "Foo",
+      "scale": 1.0001
+     },
+     {
+      "scale": 1
+     },
+     {
+      "scale": "1.1"
+     }
+    ],
+    "cache_dir": "@CACHE@/sky-desktop/fire",
+    "default_dir": "@HOME@/.local/share/sky-desktop/fire"
+   },
+   "inventory": [
+    "G1-164",
+    "G1-165"
+   ],
+   "name": "fire_choice"
+  },
+  {
+   "expected": {
+    "keys": [
+     "c1",
+     "my_cmd",
+     "a_b_c",
+     "_n_",
+     "",
+     "x.y-z_1",
+     "..",
+     "",
+     "5",
+     "a_b_c"
+    ]
+   },
+   "input": {
+    "ids": [
+     "c1",
+     "my cmd",
+     "a/b\\c",
+     "ünï",
+     "",
+     "x.y-z_1",
+     "..",
+     null,
+     5,
+     "a:b*c"
+    ]
+   },
+   "inventory": [
+    "G1-178"
+   ],
+   "name": "command_key"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.0]"
+   },
+   "input": {
+    "panel_json": null
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/default"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.0]"
+   },
+   "input": {
+    "panel_json": {
+     "items": [
+      {
+       "color": "#ff0000",
+       "font": {
+        "family": "F",
+        "file": "@HOME@/f/ok.ttf"
+       },
+       "kind": "wifi"
+      }
+     ],
+     "look": {
+      "accent": "#111111"
+     }
+    }
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/colors-and-fonts-ignored"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.0]"
+   },
+   "input": {
+    "panel_json": {
+     "items": [
+      {
+       "gap": 3,
+       "kind": "wifi"
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/gap-changes"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"click\": null, \"gap\": 12, \"id\": \"c1\", \"kind\": \"command\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.0]"
+   },
+   "input": {
+    "panel_json": {
+     "items": [
+      {
+       "exec": "a",
+       "id": "c1",
+       "kind": "command",
+       "period": 1000
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/exec-period-ignored"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"click\": null, \"gap\": 12, \"id\": \"c1\", \"kind\": \"command\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.0]"
+   },
+   "input": {
+    "panel_json": {
+     "items": [
+      {
+       "exec": "b",
+       "id": "c1",
+       "kind": "command",
+       "period": 5000
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/exec-period-ignored-2"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.5]"
+   },
+   "input": {
+    "panel_json": {
+     "look": {
+      "gap_scale": 1.5
+     }
+    }
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/gap-scale"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.0]"
+   },
+   "input": {
+    "panel_json": {
+     "look": {
+      "text_scale": 1.3
+     }
+    }
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/text-scale-ignored"
+  },
+  {
+   "expected": {
+    "config_loaded": true,
+    "signature": "[[{\"gap\": 0, \"kind\": \"apple\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"kickoff\", \"scale\": 1.0, \"visible\": true}, {\"fixed\": true, \"gap\": 0, \"kind\": \"spacer\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 0, \"kind\": \"dock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 13, \"kind\": \"workspace\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"telegram\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"wifi\", \"scale\": 1.0, \"tray\": 44, \"visible\": true}, {\"gap\": 6, \"kind\": \"ping\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"cpu\", \"scale\": 1.0, \"visible\": false}, {\"gap\": 12, \"kind\": \"memory\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"gpu\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"weather\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"battery\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 12, \"kind\": \"audio\", \"scale\": 1.0, \"tray\": 42, \"visible\": true}, {\"gap\": 17, \"kind\": \"layout\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"date\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 12, \"kind\": \"clock\", \"scale\": 1.0, \"visible\": true}, {\"gap\": 3, \"kind\": \"power\", \"scale\": 1.0, \"visible\": true}], 1.0]"
+   },
+   "input": {
+    "panel_json": {
+     "items": [
+      {
+       "kind": "cpu",
+       "visible": false
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "G1-177",
+    "G1-186",
+    "G1-189"
+   ],
+   "name": "panel_signature/visible-false"
+  },
+  {
+   "expected": {
+    "signature": [
+     null,
+     null
+    ]
+   },
+   "input": {
+    "cfg": [
+     null,
+     {}
+    ]
+   },
+   "inventory": [
+    "G1-177"
+   ],
+   "name": "panel_signature/falsy-config"
+  }
+ ],
+ "fixture": "genmond",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "D2-059",
+  "G1-008",
+  "G1-011",
+  "G1-012",
+  "G1-013",
+  "G1-014",
+  "G1-015",
+  "G1-016",
+  "G1-017",
+  "G1-018",
+  "G1-019",
+  "G1-020",
+  "G1-021",
+  "G1-022",
+  "G1-024",
+  "G1-025",
+  "G1-026",
+  "G1-027",
+  "G1-028",
+  "G1-053",
+  "G1-054",
+  "G1-055",
+  "G1-056",
+  "G1-057",
+  "G1-072",
+  "G1-073",
+  "G1-074",
+  "G1-075",
+  "G1-076",
+  "G1-077",
+  "G1-078",
+  "G1-079",
+  "G1-080",
+  "G1-081",
+  "G1-082",
+  "G1-164",
+  "G1-165",
+  "G1-177",
+  "G1-178",
+  "G1-186",
+  "G1-189"
+ ],
+ "notes": [
+  "Panel.finish (panel-run's checks), Panel.interval, Panel.publish (picture snapshot by content hash, bolt frames, <size> from Rsvg / PNG header, prune to 8), fire_choice, panel_signature, command_key.",
+  "module-level paths come from the sandbox env; D-Bus (ItemBus) is not created; svg inputs are hand-made files (inputs, not expectations), the markup written is the original's output.",
+  "NOT covered here: the GLib timers (tick/request debounce), the worker thread/timeout (10 s), ItemBus, wallpaper state, PanelLive file watch: they are event plumbing, not data logic."
+ ],
+ "originals": [
+  "desktop-hosts/spectre/bin/sky-genmond"
+ ],
+ "script_transform": []
+}

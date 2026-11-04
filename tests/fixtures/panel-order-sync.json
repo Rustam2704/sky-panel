@@ -1,0 +1,460 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "dock_launchers": [
+     [
+      "2",
+      "main",
+      [
+       "applications:a.desktop",
+       "applications:b.desktop"
+      ]
+     ]
+    ],
+    "groups_count": 14,
+    "order": [
+     "kickoff",
+     "spacer",
+     "dock",
+     "workspace",
+     "c1",
+     "clock"
+    ]
+   },
+   "input": {
+    "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=10;11;12;13;14;15;16\n\n[Containments][2][Applets][10]\nplugin=org.kde.plasma.kickoff\n\n[Containments][2][Applets][11]\nplugin=org.kde.plasma.panelspacer\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][2][Applets][13]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][13][Configuration][General]\nkind=workspace\n\n[Containments][2][Applets][14]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][14][Configuration][General]\nkind=command\nitemId=c1\n\n[Containments][2][Applets][15]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][15][Configuration][General]\nkind=clock\n\n[Containments][2][Applets][16]\nplugin=org.kde.plasma.digitalclock\n\n"
+   },
+   "inventory": [
+    "S1-215",
+    "S1-216",
+    "S1-217",
+    "S1-218",
+    "S1-219",
+    "S1-220",
+    "S1-221",
+    "S1-222",
+    "S1-223",
+    "S1-224",
+    "S1-226",
+    "S1-227"
+   ],
+   "name": "panel_order/main-panel"
+  },
+  {
+   "expected": {
+    "dock_launchers": [
+     [
+      "3",
+      "copy",
+      [
+       "applications:z.desktop"
+      ]
+     ]
+    ],
+    "groups_count": 7,
+    "order": []
+   },
+   "input": {
+    "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][3]\nplugin=org.kde.panel\nskyRole=copy\n\n[Containments][3][General]\nAppletOrder=20;21\n\n[Containments][3][Applets][20]\nplugin=org.sky.panel.dock\n\n[Containments][3][Applets][20][Configuration][General]\nlaunchers=applications:z.desktop\n\n[Containments][3][Applets][21]\nplugin=org.sky.panel.indicator\n\n[Containments][3][Applets][21][Configuration][General]\nkind=wifi\n\n"
+   },
+   "inventory": [
+    "S1-225"
+   ],
+   "name": "panel_order/copy-by-role-ignored"
+  },
+  {
+   "expected": {
+    "dock_launchers": [
+     [
+      "4",
+      "copy",
+      [
+       "applications:q.desktop"
+      ]
+     ]
+    ],
+    "groups_count": 7,
+    "order": []
+   },
+   "input": {
+    "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][4]\nplugin=org.kde.panel\n\n[Containments][4][General]\nAppletOrder=30;31\n\n[Containments][4][Applets][30]\nplugin=org.sky.panel.indicator\n\n[Containments][4][Applets][30][Configuration][General]\nkind=cpu\npanelCopy=true\n\n[Containments][4][Applets][31]\nplugin=org.sky.panel.dock\n\n[Containments][4][Applets][31][Configuration][General]\nlaunchers=applications:q.desktop\n\n"
+   },
+   "inventory": [
+    "S1-225"
+   ],
+   "name": "panel_order/copy-by-applet-config-ignored"
+  },
+  {
+   "expected": {
+    "dock_launchers": [
+     [
+      "2",
+      "main",
+      [
+       "applications:a.desktop",
+       "applications:b.desktop"
+      ]
+     ]
+    ],
+    "groups_count": 18,
+    "order": [
+     "kickoff",
+     "spacer",
+     "dock",
+     "workspace",
+     "c1",
+     "clock"
+    ]
+   },
+   "input": {
+    "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=10;11;12;13;14;15;16\n\n[Containments][2][Applets][10]\nplugin=org.kde.plasma.kickoff\n\n[Containments][2][Applets][11]\nplugin=org.kde.plasma.panelspacer\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][2][Applets][13]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][13][Configuration][General]\nkind=workspace\n\n[Containments][2][Applets][14]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][14][Configuration][General]\nkind=command\nitemId=c1\n\n[Containments][2][Applets][15]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][15][Configuration][General]\nkind=clock\n\n[Containments][2][Applets][16]\nplugin=org.kde.plasma.digitalclock\n\n[Containments][5]\nplugin=org.kde.panel\n\n[Containments][5][General]\nAppletOrder=40\n\n[Containments][5][Applets][40]\nplugin=org.sky.panel.indicator\n\n[Containments][5][Applets][40][Configuration][General]\nkind=date\n\n"
+   },
+   "inventory": [
+    "S1-228"
+   ],
+   "name": "panel_order/two-panels-more-sky-applets-wins"
+  },
+  {
+   "expected": {
+    "dock_launchers": [],
+    "groups_count": 8,
+    "order": [
+     "gpu"
+    ]
+   },
+   "input": {
+    "appletsrc": "[Containments][7]\nplugin=org.kde.panel\n\n[Containments][7][General]\nAppletOrder=1\n\n[Containments][7][Applets][1]\nplugin=org.sky.panel.indicator\n\n[Containments][7][Applets][1][Configuration][General]\nkind=cpu\n\n[Containments][8]\nplugin=org.kde.panel\n\n[Containments][8][General]\nAppletOrder=2\n\n[Containments][8][Applets][2]\nplugin=org.sky.panel.indicator\n\n[Containments][8][Applets][2][Configuration][General]\nkind=gpu\n\n"
+   },
+   "inventory": [
+    "S1-228"
+   ],
+   "name": "panel_order/tie-higher-containment-id-wins"
+  },
+  {
+   "expected": {
+    "dock_launchers": [],
+    "groups_count": 3,
+    "order": []
+   },
+   "input": {
+    "appletsrc": "[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=1\n\n[Containments][2][Applets][1]\nplugin=org.kde.plasma.kickoff\n\n"
+   },
+   "inventory": [
+    "S1-227"
+   ],
+   "name": "panel_order/no-sky-applets"
+  },
+  {
+   "expected": {
+    "dock_launchers": [],
+    "groups_count": 2,
+    "order": []
+   },
+   "input": {
+    "appletsrc": "[Containments][1]\nplugin=org.kde.desktopcontainment\n[Containments][1][General]\nAppletOrder=1\n"
+   },
+   "inventory": [
+    "S1-222"
+   ],
+   "name": "panel_order/non-panel-containment"
+  },
+  {
+   "expected": {
+    "dock_launchers": [],
+    "groups_count": 6,
+    "order": [
+     "battery"
+    ]
+   },
+   "input": {
+    "appletsrc": "# c\n[Containments][2]\n  plugin = org.kde.panel \n; x\n[Containments][2][General]\n AppletOrder = 5 ; ;6\n[Containments][2][Applets][5]\nplugin=org.sky.panel.indicator\n[Containments][2][Applets][5][Configuration][General]\nkind=power\n[Containments][2][Applets][6]\nplugin=org.sky.panel.indicator\n[Containments][2][Applets][6][Configuration][General]\nkind=battery\n"
+   },
+   "inventory": [
+    "S1-217",
+    "S1-218"
+   ],
+   "name": "panel_order/comments-and-spaces"
+  },
+  {
+   "expected": {
+    "dock_launchers": [],
+    "groups_count": 6,
+    "order": [
+     "apple"
+    ]
+   },
+   "input": {
+    "appletsrc": "[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=1;2\n\n[Containments][2][Applets][1]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][1][Configuration][General]\nkind=launcher\n\n[Containments][2][Applets][2]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][2][Configuration][General]\nkind=apple\n\n"
+   },
+   "inventory": [
+    "S1-219"
+   ],
+   "name": "panel_order/own-item-without-itemId-is-empty"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=10;11;12;13;14;15;16\n\n[Containments][2][Applets][10]\nplugin=org.kde.plasma.kickoff\n\n[Containments][2][Applets][11]\nplugin=org.kde.plasma.panelspacer\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][2][Applets][13]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][13][Configuration][General]\nkind=workspace\n\n[Containments][2][Applets][14]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][14][Configuration][General]\nkind=command\nitemId=c1\n\n[Containments][2][Applets][15]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][15][Configuration][General]\nkind=clock\n\n[Containments][2][Applets][16]\nplugin=org.kde.plasma.digitalclock\n\n",
+      "helper_calls": [],
+      "rc": 0,
+      "seen_file": "kickoff,spacer,dock,workspace,c1,clock\n",
+      "step": "first-run-records"
+     },
+     {
+      "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=10;11;12;13;14;15;16\n\n[Containments][2][Applets][10]\nplugin=org.kde.plasma.kickoff\n\n[Containments][2][Applets][11]\nplugin=org.kde.plasma.panelspacer\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][2][Applets][13]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][13][Configuration][General]\nkind=workspace\n\n[Containments][2][Applets][14]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][14][Configuration][General]\nkind=command\nitemId=c1\n\n[Containments][2][Applets][15]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][15][Configuration][General]\nkind=clock\n\n[Containments][2][Applets][16]\nplugin=org.kde.plasma.digitalclock\n\n",
+      "helper_calls": [],
+      "rc": 0,
+      "seen_file": "kickoff,spacer,dock,workspace,c1,clock\n",
+      "step": "same-order"
+     },
+     {
+      "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=10;11;12;15;14;13;16\n\n[Containments][2][Applets][10]\nplugin=org.kde.plasma.kickoff\n\n[Containments][2][Applets][11]\nplugin=org.kde.plasma.panelspacer\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][2][Applets][13]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][13][Configuration][General]\nkind=workspace\n\n[Containments][2][Applets][14]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][14][Configuration][General]\nkind=command\nitemId=c1\n\n[Containments][2][Applets][15]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][15][Configuration][General]\nkind=clock\n\n[Containments][2][Applets][16]\nplugin=org.kde.plasma.digitalclock\n\n",
+      "helper_calls": [
+       "adopt-order ids=kickoff,spacer,dock,clock,c1,workspace"
+      ],
+      "rc": 0,
+      "seen_file": "kickoff,spacer,dock,clock,c1,workspace\n",
+      "step": "changed-order"
+     },
+     {
+      "appletsrc": "[Containments][2]\nplugin=org.kde.panel\n",
+      "helper_calls": [
+       "adopt-order ids=kickoff,spacer,dock,clock,c1,workspace"
+      ],
+      "rc": 0,
+      "seen_file": "kickoff,spacer,dock,clock,c1,workspace\n",
+      "step": "no-ids"
+     },
+     {
+      "appletsrc": "[ActionPlugins][0]\nRightButton;NoModifier=org.kde.contextmenu\n\n[Containments][2]\nplugin=org.kde.panel\n\n[Containments][2][General]\nAppletOrder=10;11;12;13;14;15;16\n\n[Containments][2][Applets][10]\nplugin=org.kde.plasma.kickoff\n\n[Containments][2][Applets][11]\nplugin=org.kde.plasma.panelspacer\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][2][Applets][13]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][13][Configuration][General]\nkind=workspace\n\n[Containments][2][Applets][14]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][14][Configuration][General]\nkind=command\nitemId=c1\n\n[Containments][2][Applets][15]\nplugin=org.sky.panel.indicator\n\n[Containments][2][Applets][15][Configuration][General]\nkind=clock\n\n[Containments][2][Applets][16]\nplugin=org.kde.plasma.digitalclock\n\n",
+      "helper_calls": [
+       "adopt-order ids=kickoff,spacer,dock,clock,c1,workspace",
+       "adopt-order ids=kickoff,spacer,dock,workspace,c1,clock"
+      ],
+      "rc": 3,
+      "seen_file": "kickoff,spacer,dock,workspace,c1,clock\n",
+      "step": "helper-fails"
+     }
+    ]
+   },
+   "input": {
+    "note": "each step reuses the state of the previous one (seen file; helper log is cumulative)",
+    "steps": [
+     "first-run-records",
+     "same-order",
+     "changed-order",
+     "no-ids",
+     "helper-fails"
+    ]
+   },
+   "inventory": [
+    "S1-229",
+    "S1-230",
+    "S1-231",
+    "S1-232",
+    "S1-233",
+    "S1-234",
+    "S1-235",
+    "S1-236"
+   ],
+   "name": "main/sequence"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "appletsrc": "[Containments][2]\nplugin=org.kde.panel\nskyConnector=1\n\n[Containments][2][General]\nAppletOrder=12\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][3]\nplugin=org.kde.panel\nskyRole=copy\n\n[Containments][3][General]\nAppletOrder=20\n\n[Containments][3][Applets][20]\nplugin=org.sky.panel.dock\n\n[Containments][3][Applets][20][Configuration][General]\nlaunchers=applications:z.desktop\n\n",
+      "changed": true,
+      "error": null,
+      "reconcile_calls": [
+       "first-no-shared-file-seeds-from-main"
+      ],
+      "seen": {
+       "2": [
+        "applications:a.desktop",
+        "applications:b.desktop"
+       ],
+       "3": [
+        "applications:z.desktop"
+       ]
+      },
+      "shared_before": null,
+      "shared_file": "[\"applications:a.desktop\",\"applications:b.desktop\"]\n",
+      "step": "first-no-shared-file-seeds-from-main"
+     },
+     {
+      "appletsrc": "[Containments][2]\nplugin=org.kde.panel\nskyConnector=1\n\n[Containments][2][General]\nAppletOrder=12\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][3]\nplugin=org.kde.panel\nskyRole=copy\n\n[Containments][3][General]\nAppletOrder=20\n\n[Containments][3][Applets][20]\nplugin=org.sky.panel.dock\n\n[Containments][3][Applets][20][Configuration][General]\nlaunchers=applications:z.desktop\n\n",
+      "changed": false,
+      "error": null,
+      "reconcile_calls": [
+       "first-no-shared-file-seeds-from-main"
+      ],
+      "seen": {
+       "2": [
+        "applications:a.desktop",
+        "applications:b.desktop"
+       ],
+       "3": [
+        "applications:z.desktop"
+       ]
+      },
+      "shared_before": null,
+      "shared_file": "[\"applications:a.desktop\",\"applications:b.desktop\"]\n",
+      "step": "unchanged"
+     },
+     {
+      "appletsrc": "[Containments][2]\nplugin=org.kde.panel\nskyConnector=1\n\n[Containments][2][General]\nAppletOrder=12\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop\n\n[Containments][3]\nplugin=org.kde.panel\nskyRole=copy\n\n[Containments][3][General]\nAppletOrder=20\n\n[Containments][3][Applets][20]\nplugin=org.sky.panel.dock\n\n[Containments][3][Applets][20][Configuration][General]\nlaunchers=applications:z.desktop\n\n",
+      "changed": true,
+      "error": null,
+      "reconcile_calls": [
+       "first-no-shared-file-seeds-from-main",
+       "main-dock-unpins-b"
+      ],
+      "seen": {
+       "2": [
+        "applications:a.desktop"
+       ],
+       "3": [
+        "applications:z.desktop"
+       ]
+      },
+      "shared_before": null,
+      "shared_file": "[\"applications:a.desktop\"]\n",
+      "step": "main-dock-unpins-b"
+     },
+     {
+      "appletsrc": "[Containments][2]\nplugin=org.kde.panel\nskyConnector=1\n\n[Containments][2][General]\nAppletOrder=12\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop\n\n[Containments][3]\nplugin=org.kde.panel\nskyRole=copy\n\n[Containments][3][General]\nAppletOrder=20\n\n[Containments][3][Applets][20]\nplugin=org.sky.panel.dock\n\n[Containments][3][Applets][20][Configuration][General]\nlaunchers=applications:z.desktop\n\n",
+      "changed": null,
+      "error": "JSONDecodeError",
+      "reconcile_calls": [
+       "first-no-shared-file-seeds-from-main",
+       "main-dock-unpins-b"
+      ],
+      "seen": {
+       "2": [
+        "applications:a.desktop"
+       ],
+       "3": [
+        "applications:z.desktop"
+       ]
+      },
+      "shared_before": "BAD",
+      "shared_file": "BAD",
+      "step": "copy-dock-differs-no-seen"
+     },
+     {
+      "appletsrc": "[Containments][1]\nplugin=org.kde.panel\n",
+      "changed": false,
+      "error": null,
+      "reconcile_calls": [
+       "first-no-shared-file-seeds-from-main",
+       "main-dock-unpins-b"
+      ],
+      "seen": {
+       "2": [
+        "applications:a.desktop"
+       ],
+       "3": [
+        "applications:z.desktop"
+       ]
+      },
+      "shared_before": null,
+      "shared_file": "BAD",
+      "step": "no-docks"
+     },
+     {
+      "appletsrc": "[Containments][2]\nplugin=org.kde.panel\nskyConnector=1\n\n[Containments][2][General]\nAppletOrder=12\n\n[Containments][2][Applets][12]\nplugin=org.sky.panel.dock\n\n[Containments][2][Applets][12][Configuration][General]\nlaunchers=applications:a.desktop,applications:b.desktop\n\n[Containments][3]\nplugin=org.kde.panel\nskyRole=copy\n\n[Containments][3][General]\nAppletOrder=20\n\n[Containments][3][Applets][20]\nplugin=org.sky.panel.dock\n\n[Containments][3][Applets][20][Configuration][General]\nlaunchers=applications:z.desktop\n\n",
+      "changed": null,
+      "error": "ValueError",
+      "reconcile_calls": [
+       "first-no-shared-file-seeds-from-main",
+       "main-dock-unpins-b"
+      ],
+      "seen": {
+       "2": [
+        "applications:a.desktop"
+       ],
+       "3": [
+        "applications:z.desktop"
+       ]
+      },
+      "shared_before": "[1,2]",
+      "shared_file": "[1,2]",
+      "step": "shared-invalid-list"
+     }
+    ]
+   },
+   "input": {
+    "note": "steps reuse seen/state dicts"
+   },
+   "inventory": [
+    "G1-192",
+    "G1-193",
+    "G1-194",
+    "G1-195",
+    "G1-196",
+    "G1-197",
+    "G1-198",
+    "G1-199",
+    "G1-200",
+    "G1-201",
+    "G1-202",
+    "G1-203",
+    "G1-204",
+    "G1-205"
+   ],
+   "name": "sync_shared_launchers/sequence"
+  }
+ ],
+ "fixture": "panel-order-sync",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "G1-192",
+  "G1-193",
+  "G1-194",
+  "G1-195",
+  "G1-196",
+  "G1-197",
+  "G1-198",
+  "G1-199",
+  "G1-200",
+  "G1-201",
+  "G1-202",
+  "G1-203",
+  "G1-204",
+  "G1-205",
+  "S1-215",
+  "S1-216",
+  "S1-217",
+  "S1-218",
+  "S1-219",
+  "S1-220",
+  "S1-221",
+  "S1-222",
+  "S1-223",
+  "S1-224",
+  "S1-225",
+  "S1-226",
+  "S1-227",
+  "S1-228",
+  "S1-229",
+  "S1-230",
+  "S1-231",
+  "S1-232",
+  "S1-233",
+  "S1-234",
+  "S1-235",
+  "S1-236"
+ ],
+ "notes": [
+  "groups()/panel_order() run on appletsrc text; main() run with a recording stand-in for sky-panel-set (the stand-in stores its argv).",
+  "sky-genmond's own reader sky_dock_launchers() and sync_shared_launchers() (shared dock launcher list) are in this file too."
+ ],
+ "originals": [
+  "desktop-hosts/spectre/bin/sky-genmond",
+  "desktop-hosts/spectre/bin/sky-panel-order-sync"
+ ],
+ "script_transform": []
+}

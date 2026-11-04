@@ -1,0 +1,1281 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<txt>Wi-Fi</txt><txtclick>@HOME@/.local/bin/osd menu wifi</txtclick><tool></tool>\n"
+   },
+   "input": {
+    "content": null,
+    "file": "netq-wifi.txt"
+   },
+   "inventory": [
+    "G2-125",
+    "G2-126"
+   ],
+   "name": "panel-wifi/missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>x.svg</img>\n"
+   },
+   "input": {
+    "content": "<img>x.svg</img>\n",
+    "file": "netq-wifi.txt"
+   },
+   "inventory": [
+    "G2-125",
+    "G2-126"
+   ],
+   "name": "panel-wifi/one-line"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n<click>c</click>\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n",
+    "file": "netq-wifi.txt"
+   },
+   "inventory": [
+    "G2-125",
+    "G2-126"
+   ],
+   "name": "panel-wifi/three-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n<tool>last</tool>"
+   },
+   "input": {
+    "content": "<img>a</img>\n<tool>last</tool>",
+    "file": "netq-wifi.txt"
+   },
+   "inventory": [
+    "G2-125",
+    "G2-126"
+   ],
+   "name": "panel-wifi/no-trailing-newline"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n\n<tool>t</tool>\n",
+    "file": "netq-wifi.txt"
+   },
+   "inventory": [
+    "G2-125",
+    "G2-126"
+   ],
+   "name": "panel-wifi/blank-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<tool>50%\\n \\t -n</tool>\n"
+   },
+   "input": {
+    "content": "<tool>50%\\n \\t -n</tool>\n",
+    "file": "netq-wifi.txt"
+   },
+   "inventory": [
+    "G2-125",
+    "G2-126"
+   ],
+   "name": "panel-wifi/backslash-and-percent"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n"
+   },
+   "input": {
+    "content": "",
+    "file": "netq-wifi.txt"
+   },
+   "inventory": [
+    "G2-125",
+    "G2-126"
+   ],
+   "name": "panel-wifi/empty-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 6px; }</css>\n<txt>…</txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "content": null,
+    "file": "netq.txt"
+   },
+   "inventory": [
+    "G2-127",
+    "G2-128",
+    "G2-129"
+   ],
+   "name": "panel-net/missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 6px; }</css>\n<img>x.svg</img>\n"
+   },
+   "input": {
+    "content": "<img>x.svg</img>\n",
+    "file": "netq.txt"
+   },
+   "inventory": [
+    "G2-127",
+    "G2-128",
+    "G2-129"
+   ],
+   "name": "panel-net/one-line"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 6px; }</css>\n<img>a</img>\n<click>c</click>\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n",
+    "file": "netq.txt"
+   },
+   "inventory": [
+    "G2-127",
+    "G2-128",
+    "G2-129"
+   ],
+   "name": "panel-net/three-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 6px; }</css>\n<img>a</img>\n<tool>last</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<tool>last</tool>",
+    "file": "netq.txt"
+   },
+   "inventory": [
+    "G2-127",
+    "G2-128",
+    "G2-129"
+   ],
+   "name": "panel-net/no-trailing-newline"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 6px; }</css>\n<img>a</img>\n\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n\n<tool>t</tool>\n",
+    "file": "netq.txt"
+   },
+   "inventory": [
+    "G2-127",
+    "G2-128",
+    "G2-129"
+   ],
+   "name": "panel-net/blank-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 6px; }</css>\n<tool>50%\\n \\t -n</tool>\n"
+   },
+   "input": {
+    "content": "<tool>50%\\n \\t -n</tool>\n",
+    "file": "netq.txt"
+   },
+   "inventory": [
+    "G2-127",
+    "G2-128",
+    "G2-129"
+   ],
+   "name": "panel-net/backslash-and-percent"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 6px; }</css>\n"
+   },
+   "input": {
+    "content": "",
+    "file": "netq.txt"
+   },
+   "inventory": [
+    "G2-127",
+    "G2-128",
+    "G2-129"
+   ],
+   "name": "panel-net/empty-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<txt>CPU</txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "content": null,
+    "file": "sysq-cpu.txt"
+   },
+   "inventory": [
+    "G2-130",
+    "G2-131",
+    "G2-132"
+   ],
+   "name": "panel-sys/missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>x.svg</img>\n"
+   },
+   "input": {
+    "content": "<img>x.svg</img>\n",
+    "file": "sysq-cpu.txt"
+   },
+   "inventory": [
+    "G2-130",
+    "G2-131",
+    "G2-132"
+   ],
+   "name": "panel-sys/one-line"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n<click>c</click>\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n",
+    "file": "sysq-cpu.txt"
+   },
+   "inventory": [
+    "G2-130",
+    "G2-131",
+    "G2-132"
+   ],
+   "name": "panel-sys/three-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n<tool>last</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<tool>last</tool>",
+    "file": "sysq-cpu.txt"
+   },
+   "inventory": [
+    "G2-130",
+    "G2-131",
+    "G2-132"
+   ],
+   "name": "panel-sys/no-trailing-newline"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n\n<tool>t</tool>\n",
+    "file": "sysq-cpu.txt"
+   },
+   "inventory": [
+    "G2-130",
+    "G2-131",
+    "G2-132"
+   ],
+   "name": "panel-sys/blank-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<tool>50%\\n \\t -n</tool>\n"
+   },
+   "input": {
+    "content": "<tool>50%\\n \\t -n</tool>\n",
+    "file": "sysq-cpu.txt"
+   },
+   "inventory": [
+    "G2-130",
+    "G2-131",
+    "G2-132"
+   ],
+   "name": "panel-sys/backslash-and-percent"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n"
+   },
+   "input": {
+    "content": "",
+    "file": "sysq-cpu.txt"
+   },
+   "inventory": [
+    "G2-130",
+    "G2-131",
+    "G2-132"
+   ],
+   "name": "panel-sys/empty-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<txt>RAM</txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "content": null,
+    "file": "sysq-memory.txt"
+   },
+   "inventory": [
+    "G2-133",
+    "G2-134",
+    "G2-135"
+   ],
+   "name": "panel-ram/missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>x.svg</img>\n"
+   },
+   "input": {
+    "content": "<img>x.svg</img>\n",
+    "file": "sysq-memory.txt"
+   },
+   "inventory": [
+    "G2-133",
+    "G2-134",
+    "G2-135"
+   ],
+   "name": "panel-ram/one-line"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n<click>c</click>\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n",
+    "file": "sysq-memory.txt"
+   },
+   "inventory": [
+    "G2-133",
+    "G2-134",
+    "G2-135"
+   ],
+   "name": "panel-ram/three-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n<tool>last</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<tool>last</tool>",
+    "file": "sysq-memory.txt"
+   },
+   "inventory": [
+    "G2-133",
+    "G2-134",
+    "G2-135"
+   ],
+   "name": "panel-ram/no-trailing-newline"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>a</img>\n\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n\n<tool>t</tool>\n",
+    "file": "sysq-memory.txt"
+   },
+   "inventory": [
+    "G2-133",
+    "G2-134",
+    "G2-135"
+   ],
+   "name": "panel-ram/blank-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<tool>50%\\n \\t -n</tool>\n"
+   },
+   "input": {
+    "content": "<tool>50%\\n \\t -n</tool>\n",
+    "file": "sysq-memory.txt"
+   },
+   "inventory": [
+    "G2-133",
+    "G2-134",
+    "G2-135"
+   ],
+   "name": "panel-ram/backslash-and-percent"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n"
+   },
+   "input": {
+    "content": "",
+    "file": "sysq-memory.txt"
+   },
+   "inventory": [
+    "G2-133",
+    "G2-134",
+    "G2-135"
+   ],
+   "name": "panel-ram/empty-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<txt>audio unavailable</txt>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable</tool>\n"
+   },
+   "input": {
+    "content": null,
+    "file": "panel-audio.txt"
+   },
+   "inventory": [
+    "G2-136",
+    "G2-137"
+   ],
+   "name": "panel-audio/missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>x.svg</img>\n"
+   },
+   "input": {
+    "content": "<img>x.svg</img>\n",
+    "file": "panel-audio.txt"
+   },
+   "inventory": [
+    "G2-136",
+    "G2-137"
+   ],
+   "name": "panel-audio/one-line"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n",
+    "file": "panel-audio.txt"
+   },
+   "inventory": [
+    "G2-136",
+    "G2-137"
+   ],
+   "name": "panel-audio/three-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>a</img>\n<tool>last</tool>"
+   },
+   "input": {
+    "content": "<img>a</img>\n<tool>last</tool>",
+    "file": "panel-audio.txt"
+   },
+   "inventory": [
+    "G2-136",
+    "G2-137"
+   ],
+   "name": "panel-audio/no-trailing-newline"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>a</img>\n\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n\n<tool>t</tool>\n",
+    "file": "panel-audio.txt"
+   },
+   "inventory": [
+    "G2-136",
+    "G2-137"
+   ],
+   "name": "panel-audio/blank-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<tool>50%\\n \\t -n</tool>\n"
+   },
+   "input": {
+    "content": "<tool>50%\\n \\t -n</tool>\n",
+    "file": "panel-audio.txt"
+   },
+   "inventory": [
+    "G2-136",
+    "G2-137"
+   ],
+   "name": "panel-audio/backslash-and-percent"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": ""
+   },
+   "input": {
+    "content": "",
+    "file": "panel-audio.txt"
+   },
+   "inventory": [
+    "G2-136",
+    "G2-137"
+   ],
+   "name": "panel-audio/empty-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@HOME@/.local/share/panel-icons/telegram-off.png</img>\n<tool></tool>\n<click>@HOME@/.local/bin/telegram-toggle</click>\n<txtclick>@HOME@/.local/bin/telegram-toggle</txtclick>\n"
+   },
+   "input": {
+    "content": null,
+    "file": "panel-telegram.txt"
+   },
+   "inventory": [
+    "G2-161",
+    "G2-162"
+   ],
+   "name": "panel-telegram/missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>x.svg</img>\n"
+   },
+   "input": {
+    "content": "<img>x.svg</img>\n",
+    "file": "panel-telegram.txt"
+   },
+   "inventory": [
+    "G2-161",
+    "G2-162"
+   ],
+   "name": "panel-telegram/one-line"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<click>c</click>\n<tool>t</tool>\n",
+    "file": "panel-telegram.txt"
+   },
+   "inventory": [
+    "G2-161",
+    "G2-162"
+   ],
+   "name": "panel-telegram/three-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>a</img>\n<tool>last</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n<tool>last</tool>",
+    "file": "panel-telegram.txt"
+   },
+   "inventory": [
+    "G2-161",
+    "G2-162"
+   ],
+   "name": "panel-telegram/no-trailing-newline"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>a</img>\n\n<tool>t</tool>\n"
+   },
+   "input": {
+    "content": "<img>a</img>\n\n<tool>t</tool>\n",
+    "file": "panel-telegram.txt"
+   },
+   "inventory": [
+    "G2-161",
+    "G2-162"
+   ],
+   "name": "panel-telegram/blank-lines"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<tool>50%\\n \\t -n</tool>\n"
+   },
+   "input": {
+    "content": "<tool>50%\\n \\t -n</tool>\n",
+    "file": "panel-telegram.txt"
+   },
+   "inventory": [
+    "G2-161",
+    "G2-162"
+   ],
+   "name": "panel-telegram/backslash-and-percent"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": ""
+   },
+   "input": {
+    "content": "",
+    "file": "panel-telegram.txt"
+   },
+   "inventory": [
+    "G2-161",
+    "G2-162"
+   ],
+   "name": "panel-telegram/empty-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>1 2</txt>\n"
+   },
+   "input": {
+    "argv": [],
+    "files": {
+     "deskd-workspaces.txt": "<txt>1 2</txt>\n"
+    }
+   },
+   "inventory": [
+    "G2-163",
+    "G2-164",
+    "G2-165"
+   ],
+   "name": "panel-workspaces/no-arg-main-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>9</txt>"
+   },
+   "input": {
+    "argv": [
+     "HDMI-2"
+    ],
+    "files": {
+     "deskd-workspaces-HDMI-2.txt": "<txt>9</txt>"
+    }
+   },
+   "inventory": [
+    "G2-163",
+    "G2-164",
+    "G2-165"
+   ],
+   "name": "panel-workspaces/screen-file"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>…</txt><tool></tool>\n"
+   },
+   "input": {
+    "argv": [],
+    "files": {}
+   },
+   "inventory": [
+    "G2-163",
+    "G2-164",
+    "G2-165"
+   ],
+   "name": "panel-workspaces/no-arg-missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>…</txt><tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "DP-1"
+    ],
+    "files": {
+     "deskd-workspaces.txt": "<txt>1</txt>\n"
+    }
+   },
+   "inventory": [
+    "G2-163",
+    "G2-164",
+    "G2-165"
+   ],
+   "name": "panel-workspaces/screen-missing-does-not-fall-back"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "x\n"
+   },
+   "input": {
+    "argv": [
+     ""
+    ],
+    "files": {
+     "deskd-workspaces.txt": "x\n"
+    }
+   },
+   "inventory": [
+    "G2-163",
+    "G2-164",
+    "G2-165"
+   ],
+   "name": "panel-workspaces/empty-arg-is-no-arg"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>hello</txt>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/valid-markup"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<img>/x.svg</img>\n<tool>t</tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\nprintf '<img>/x.svg</img>\\n<tool>t</tool>\\n'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/img-tool"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<css>a</css>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<css>a</css>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/css-only-tag"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho hello\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/plain-text-rejected"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>x</txt>'\nexit 3\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/script-fails"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\n:\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/empty-output"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a",
+     "one",
+     "two"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho \"<txt>$1|$2|$#</txt>\"\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/args-passed"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a",
+     "1",
+     "2",
+     "3"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho \"<txt>$1|$2|$#</txt>\"\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/too-many-args"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/no-args"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>ok</txt>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho err >&2\necho '<txt>ok</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/stderr-ignored"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</txt>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\nprintf '<txt>%s</txt>' \"$(head -c 3988 /dev/zero | tr '\\0' a)\"\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/len-3999-ok"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\nprintf '<txt>%s</txt>' \"$(head -c 3989 /dev/zero | tr '\\0' a)\"\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/len-4000-rejected"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>x</txt>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\nprintf '<txt>x</txt>\\n\\n\\n'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/trailing-newlines-trimmed-by-substitution"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-run"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/name-panel-run"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "foo"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/name-not-panel"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a.b"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/name-bad-char"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-../x"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/name-with-slash"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel- a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/name-with-space"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-nothere"
+    ],
+    "executable": true,
+    "script_body": null
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/script-missing"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt></txt>\n<tool></tool>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": false,
+    "script_body": "#!/bin/sh\necho '<txt>hello</txt>'\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/script-not-executable"
+  },
+  {
+   "expected": {
+    "rc": 0,
+    "stderr": "",
+    "stdout": "<txt>C</txt>\n"
+   },
+   "input": {
+    "argv": [
+     "panel-a"
+    ],
+    "executable": true,
+    "script_body": "#!/bin/sh\necho \"<txt>$LC_ALL</txt>\"\n"
+   },
+   "inventory": [
+    "G2-120",
+    "G2-121",
+    "G2-122",
+    "G2-123"
+   ],
+   "name": "panel-run/env-LC_ALL-C"
+  }
+ ],
+ "fixture": "readers",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "G2-120",
+  "G2-121",
+  "G2-122",
+  "G2-123",
+  "G2-125",
+  "G2-126",
+  "G2-127",
+  "G2-128",
+  "G2-129",
+  "G2-130",
+  "G2-131",
+  "G2-132",
+  "G2-133",
+  "G2-134",
+  "G2-135",
+  "G2-136",
+  "G2-137",
+  "G2-161",
+  "G2-162",
+  "G2-163",
+  "G2-164",
+  "G2-165"
+ ],
+ "notes": [
+  "the small shell readers (they only print a prepared file, or their fallback) and panel-run (the guard that keeps malformed output out of genmon).",
+  "@PANEL_CSS@ / @PANEL_CSS_INNER@ / @HOME@ filled like the installer; `logger` replaced by a no-op in PATH (no journal writes). The 10 s timeout of panel-run is not exercised («не проверено» here)."
+ ],
+ "originals": [
+  "desktop/bin/panel-audio",
+  "desktop/bin/panel-net",
+  "desktop/bin/panel-ram",
+  "desktop/bin/panel-run",
+  "desktop/bin/panel-sys",
+  "desktop/bin/panel-telegram",
+  "desktop/bin/panel-wifi",
+  "desktop/bin/panel-workspaces"
+ ],
+ "script_transform": []
+}

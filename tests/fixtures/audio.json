@@ -1,0 +1,2133 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 0%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 0
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=0,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 0
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=0,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 1%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 1
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=1,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 1
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=1,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 33%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 33
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=33,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 33
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=33,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 34%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 34
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=34,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 34
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=34,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 66%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 66
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=66,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 66
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=66,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 67%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 67
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=67,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 67
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=67,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 99%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 99
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=99,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 99
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=99,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 100%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 100
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=100,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 100
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=100,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 150%\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 150
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=150,muted=False,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: 50%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 50,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 150
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=150,muted=True,mic=50,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": false,
+     "mic": 0,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 40
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=False,volume=40,muted=False,mic=0,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#ff5f57\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": false,
+     "mic": 0,
+     "mic_muted": false,
+     "muted": false,
+     "recording": true,
+     "volume": 40
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=False,volume=40,muted=False,mic=0,mic_muted=False,recording=True"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": false,
+     "mic": 0,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 40
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=False,volume=40,muted=True,mic=0,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#ff5f57\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": false,
+     "mic": 0,
+     "mic_muted": false,
+     "muted": true,
+     "recording": true,
+     "volume": 40
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=False,volume=40,muted=True,mic=0,mic_muted=False,recording=True"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 50%\nMicrophone: 70%\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#ff5f57\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 70,
+     "mic_muted": false,
+     "muted": false,
+     "recording": true,
+     "volume": 50
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=50,muted=False,mic=70,mic_muted=False,recording=True"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 50%\nMicrophone: muted\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#5b6b76\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 70,
+     "mic_muted": true,
+     "muted": false,
+     "recording": true,
+     "volume": 50
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=50,muted=False,mic=70,mic_muted=True,recording=True"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 50%\nMicrophone: muted\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 70,
+     "mic_muted": true,
+     "muted": false,
+     "recording": false,
+     "volume": 50
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=50,muted=False,mic=70,mic_muted=True,recording=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: muted\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#5b6b76\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 0,
+     "mic_muted": true,
+     "muted": true,
+     "recording": true,
+     "volume": 20
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=20,muted=True,mic=0,mic_muted=True,recording=True"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 40%\nMicrophone: 0%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "muted": false,
+     "volume": 40
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/volume=40,muted=False"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 40%\nMicrophone: 0%\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#ff5f57\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "muted": false,
+     "recording": true,
+     "volume": 40
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/volume=40,muted=False,recording=True"
+  },
+  {
+   "expected": {
+    "markup": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 0%\nMicrophone: 0%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>"
+   },
+   "input": {
+    "state": {
+     "available": true,
+     "mic": 0,
+     "mic_muted": false,
+     "muted": false,
+     "recording": false,
+     "volume": 0
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-192",
+    "D2-193",
+    "D2-194",
+    "D2-195",
+    "D2-196",
+    "D2-197",
+    "D2-198",
+    "D2-199",
+    "D2-200",
+    "D2-201",
+    "D2-203",
+    "D2-204",
+    "D2-205",
+    "D2-206",
+    "D2-207"
+   ],
+   "name": "svg_for_state/available=True,volume=0,muted=False,mic=0,mic_muted=False,recording=False"
+  },
+  {
+   "expected": {
+    "svg": [
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"48\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"24\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>"
+    ]
+   },
+   "input": {
+    "calls": [
+     [
+      0,
+      false,
+      true,
+      48
+     ],
+     [
+      0,
+      true,
+      true,
+      48
+     ],
+     [
+      30,
+      false,
+      true,
+      48
+     ],
+     [
+      30,
+      true,
+      true,
+      48
+     ],
+     [
+      50,
+      false,
+      true,
+      48
+     ],
+     [
+      50,
+      true,
+      true,
+      48
+     ],
+     [
+      90,
+      false,
+      true,
+      48
+     ],
+     [
+      90,
+      true,
+      true,
+      48
+     ],
+     [
+      40,
+      false,
+      false,
+      48
+     ],
+     [
+      40,
+      true,
+      false,
+      24
+     ]
+    ]
+   },
+   "inventory": [
+    "D2-202"
+   ],
+   "name": "speaker_svg/menu-variant"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 42575 /  65% / -11.74 dB,   front-right: 42575 /  65% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: no\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 52400 /  80% / -11.74 dB,   front-right: 52400 /  80% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": ""
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/all-quiet"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: muted\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: yes\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 19650 /  30% / -11.74 dB,   front-right: 19650 /  30% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: yes\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 6550 /  10% / -11.74 dB,   front-right: 6550 /  10% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": ""
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/muted-sink-and-mic"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#ff5f57\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 42575 /  65% / -11.74 dB,   front-right: 42575 /  65% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: no\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 52400 /  80% / -11.74 dB,   front-right: 52400 /  80% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": "12\t3\t45\tPipeWire\tfloat32le 2ch 48000Hz\n"
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/recording-client-stream"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 42575 /  65% / -11.74 dB,   front-right: 42575 /  65% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: no\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 52400 /  80% / -11.74 dB,   front-right: 52400 /  80% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": "12\t3\t-\tmodule-echo-cancel.c\tfloat32le 1ch 48000Hz\n"
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/recording-module-stream-only-not-counted"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g fill=\"none\" stroke=\"#ff5f57\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\"><rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/><path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nRecording now\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 42575 /  65% / -11.74 dB,   front-right: 42575 /  65% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: no\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 52400 /  80% / -11.74 dB,   front-right: 52400 /  80% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": "\n12\t3\t-\tmodule\tx\n13\t3\t77\tfirefox\tx\n"
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/recording-mixed-lines"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 42575 /  65% / -11.74 dB,   front-right: 42575 /  65% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: no\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 52400 /  80% / -11.74 dB,   front-right: 52400 /  80% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": "12\t3\n"
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/source-outputs-short-lines"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": [
+      1,
+      ""
+     ],
+     "get-sink-volume @DEFAULT_SINK@": [
+      1,
+      ""
+     ],
+     "get-source-mute @DEFAULT_SOURCE@": [
+      1,
+      ""
+     ],
+     "get-source-volume @DEFAULT_SOURCE@": [
+      1,
+      ""
+     ],
+     "list source-outputs short": [
+      1,
+      ""
+     ]
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/sink-unavailable-rc1"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "*": "!oserror"
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/pactl-missing-OSError"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Audio unavailable\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "*": "!timeout"
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/pactl-timeout"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 0%\nMicrophone: 0%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: weird\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: no\n",
+     "get-source-volume @DEFAULT_SOURCE@": "",
+     "list source-outputs short": ""
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/volume-text-without-percent"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 150%\nMicrophone: 100%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 98250 /  150% / -11.74 dB,   front-right: 98250 /  150% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Mute: no\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 65500 /  100% / -11.74 dB,   front-right: 65500 /  100% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": ""
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/volume-150-percent"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"#ff5f57\" d=\"M544 288V256V224H512V192V160H480V128H448V96H416H384V64H352H320H288H256H224H192H160V96H128H96V128H64V160V192H32V224H0V256V288V320V352V384V416V448H32V480V512H64V544H96H128V576H160H192V608H224H256H288H320V640H352V608H384H416V576H448H480V544V512H512V480H544V448H512V416H544V384V352V320ZM224 512H192H160V480H128V448H96V416H128V384H96H64V352H96H128H160V384H192H224V416V448V480H256V512ZM128 224V192H160H192V160V128H224V160V192V224V256V288H192H160H128H96V256H128ZM480 384H448V416V448H416V480H384V512H352H320V544H288V512V480V448V416V384V352H320H352H384H416H448H480ZM320 288H288V256V224V192H320V160H352V192H384V224H416H448V256V288H416H384H352Z\" transform=\"translate(34.000 45.588) scale(0.040441 -0.040441)\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: muted\nMicrophone: muted\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no (yes)\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 26200 /  40% / -11.74 dB,   front-right: 26200 /  40% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": "Stummschaltung: yes\n",
+     "get-source-volume @DEFAULT_SOURCE@": "Volume: front-left: 26200 /  40% / -11.74 dB,   front-right: 26200 /  40% / -11.74 dB\n        balance 0.00\n",
+     "list source-outputs short": ""
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/mute-text-yes-anywhere"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 55%\nMicrophone: 0%\nClick: sound menu · scroll: volume · middle: mute</tool>\n",
+    "run_files": [
+     "panel-audio.svg",
+     "panel-audio.txt"
+    ]
+   },
+   "input": {
+    "pactl_answers": {
+     "get-sink-mute @DEFAULT_SINK@": "Mute: no\n",
+     "get-sink-volume @DEFAULT_SINK@": "Volume: front-left: 36025 /  55% / -11.74 dB,   front-right: 36025 /  55% / -11.74 dB\n        balance 0.00\n",
+     "get-source-mute @DEFAULT_SOURCE@": [
+      1,
+      ""
+     ],
+     "get-source-volume @DEFAULT_SOURCE@": [
+      1,
+      ""
+     ],
+     "list source-outputs short": [
+      1,
+      ""
+     ]
+    }
+   },
+   "inventory": [
+    "D2-190",
+    "D2-193",
+    "D2-194",
+    "D2-199",
+    "D2-200",
+    "D2-208",
+    "G1-097",
+    "G1-098",
+    "G1-099",
+    "G1-100",
+    "G1-106"
+   ],
+   "name": "genmond-render/sink-ok-sources-broken"
+  },
+  {
+   "expected": {
+    "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#5b6b76\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\" opacity=\".14\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\" opacity=\".14\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/><path fill=\"none\" stroke=\"#ff5f57\" stroke-width=\"4\" d=\"m36 24 16 16m0-16L36 40\"/></g></svg>"
+   },
+   "input": {
+    "MUTE_MARK": "cross",
+    "state": {
+     "available": true,
+     "mic": 0,
+     "mic_muted": false,
+     "muted": true,
+     "recording": false,
+     "volume": 40
+    }
+   },
+   "inventory": [
+    "D2-191",
+    "D2-198"
+   ],
+   "name": "mute-mark-cross-variant"
+  },
+  {
+   "expected": {
+    "names": [
+     "EN",
+     "RU",
+     "UA"
+    ]
+   },
+   "input": {
+    "setxkbmap_query": "rules:      evdev\nlayout:     us,ru,ua\nvariant:    ,,\n"
+   },
+   "inventory": [
+    "D2-216"
+   ],
+   "name": "layout_names/us-ru-ua"
+  },
+  {
+   "expected": {
+    "names": [
+     "EN"
+    ]
+   },
+   "input": {
+    "setxkbmap_query": "layout: gb\n"
+   },
+   "inventory": [
+    "D2-216"
+   ],
+   "name": "layout_names/gb-only"
+  },
+  {
+   "expected": {
+    "names": [
+     "DE",
+     "FR"
+    ]
+   },
+   "input": {
+    "setxkbmap_query": "layout: de,fr\n"
+   },
+   "inventory": [
+    "D2-216"
+   ],
+   "name": "layout_names/de-fr-uppercased"
+  },
+  {
+   "expected": {
+    "names": [
+     "EN",
+     "RU"
+    ]
+   },
+   "input": {
+    "setxkbmap_query": "layout: us , ru\n"
+   },
+   "inventory": [
+    "D2-216"
+   ],
+   "name": "layout_names/spaces"
+  },
+  {
+   "expected": {
+    "names": [
+     "EN"
+    ]
+   },
+   "input": {
+    "setxkbmap_query": "rules: evdev\n"
+   },
+   "inventory": [
+    "D2-216"
+   ],
+   "name": "layout_names/no-layout-line"
+  },
+  {
+   "expected": {
+    "names": [
+     "EN"
+    ]
+   },
+   "input": {
+    "setxkbmap_query": ""
+   },
+   "inventory": [
+    "D2-216"
+   ],
+   "name": "layout_names/empty-output"
+  },
+  {
+   "expected": {
+    "names": [
+     ""
+    ]
+   },
+   "input": {
+    "setxkbmap_query": "layout:\n"
+   },
+   "inventory": [
+    "D2-216"
+   ],
+   "name": "layout_names/layout-empty-value"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "irrelevant-client-event",
+      "timers": []
+     },
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "irrelevant-card-line",
+      "timers": []
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "sink-event-arms-150ms",
+      "timers": [
+       [
+        "timeout_add",
+        150,
+        "flush"
+       ]
+      ]
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "second-relevant-while-pending-no-new-timer",
+      "timers": []
+     },
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "returns": null,
+      "step": "flush-resets-batch",
+      "timers": [
+       [
+        "refresh"
+       ]
+      ]
+     },
+     {
+      "batch_armed": false,
+      "buffer": "Event 'change' on si",
+      "process_is_None": false,
+      "returns": true,
+      "step": "partial-line-no-event-yet",
+      "timers": []
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "rest-of-line-completes-event",
+      "timers": [
+       [
+        "timeout_add",
+        150,
+        "flush"
+       ]
+      ]
+     },
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "returns": null,
+      "step": "flush-again",
+      "timers": [
+       [
+        "refresh"
+       ]
+      ]
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "source-output",
+      "timers": [
+       [
+        "timeout_add",
+        150,
+        "flush"
+       ]
+      ]
+     },
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "returns": null,
+      "step": "flush-3",
+      "timers": [
+       [
+        "refresh"
+       ]
+      ]
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "server-event",
+      "timers": [
+       [
+        "timeout_add",
+        150,
+        "flush"
+       ]
+      ]
+     },
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "returns": null,
+      "step": "flush-4",
+      "timers": [
+       [
+        "refresh"
+       ]
+      ]
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "two-lines-one-irrelevant-one-relevant",
+      "timers": [
+       [
+        "timeout_add",
+        150,
+        "flush"
+       ]
+      ]
+     },
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "returns": null,
+      "step": "flush-5",
+      "timers": [
+       [
+        "refresh"
+       ]
+      ]
+     },
+     {
+      "batch_armed": false,
+      "buffer": "",
+      "process_is_None": false,
+      "returns": true,
+      "step": "nothing-to-read",
+      "timers": []
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": true,
+      "returns": false,
+      "step": "data-with-HUP-flag-still-processed",
+      "timers": [
+       [
+        "timeout_add",
+        150,
+        "flush"
+       ],
+       [
+        "timeout_add_seconds",
+        5,
+        "restart"
+       ]
+      ]
+     },
+     {
+      "batch_armed": true,
+      "buffer": "",
+      "process_is_None": true,
+      "returns": false,
+      "step": "eof",
+      "timers": [
+       [
+        "timeout_add_seconds",
+        5,
+        "restart"
+       ]
+      ]
+     }
+    ]
+   },
+   "input": {
+    "note": "FLUSH = the 150 ms timer fires (flush() -> refresh()); condition 16 = G_IO_HUP",
+    "steps": [
+     [
+      "irrelevant-client-event",
+      "Event 'change' on client #5\n",
+      0
+     ],
+     [
+      "irrelevant-card-line",
+      "Event 'new' on card #1\n",
+      0
+     ],
+     [
+      "sink-event-arms-150ms",
+      "Event 'change' on sink #5\n",
+      0
+     ],
+     [
+      "second-relevant-while-pending-no-new-timer",
+      "Event 'change' on source #2\n",
+      0
+     ],
+     [
+      "flush-resets-batch",
+      "FLUSH",
+      0
+     ],
+     [
+      "partial-line-no-event-yet",
+      "Event 'change' on si",
+      0
+     ],
+     [
+      "rest-of-line-completes-event",
+      "nk #7\n",
+      0
+     ],
+     [
+      "flush-again",
+      "FLUSH",
+      0
+     ],
+     [
+      "source-output",
+      "Event 'new' on source-output #3\n",
+      0
+     ],
+     [
+      "flush-3",
+      "FLUSH",
+      0
+     ],
+     [
+      "server-event",
+      "Event 'change' on server\n",
+      0
+     ],
+     [
+      "flush-4",
+      "FLUSH",
+      0
+     ],
+     [
+      "two-lines-one-irrelevant-one-relevant",
+      "Event 'x' on client #1\nEvent 'remove' on source #9\n",
+      0
+     ],
+     [
+      "flush-5",
+      "FLUSH",
+      0
+     ],
+     [
+      "nothing-to-read",
+      null,
+      0
+     ],
+     [
+      "data-with-HUP-flag-still-processed",
+      "Event 'change' on sink #1\n",
+      16
+     ],
+     [
+      "eof",
+      "",
+      0
+     ]
+    ]
+   },
+   "inventory": [
+    "G1-089",
+    "G1-090",
+    "G1-091",
+    "G1-092",
+    "G1-093",
+    "G1-094",
+    "G1-095"
+   ],
+   "name": "AudioEvents.on_read/sequence"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#ff00ff\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nClick: sound menu · scroll: volume · middle: mute</tool>\n"
+   },
+   "input": {
+    "pactl_answers": "all-quiet",
+    "panel_json": {
+     "items": [
+      {
+       "color": "#ff00ff",
+       "kind": "audio"
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "D2-208",
+    "G1-101",
+    "G1-102",
+    "G1-103",
+    "G1-104"
+   ],
+   "name": "genmond-render-look/item-color"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#aabbcc\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nClick: sound menu · scroll: volume · middle: mute</tool>\n"
+   },
+   "input": {
+    "pactl_answers": "all-quiet",
+    "panel_json": {
+     "items": [],
+     "look": {
+      "accent": "#112233",
+      "light": "#aabbcc",
+      "muted": "#445566",
+      "text": "#778899"
+     }
+    }
+   },
+   "inventory": [
+    "D2-208",
+    "G1-101",
+    "G1-102",
+    "G1-103",
+    "G1-104"
+   ],
+   "name": "genmond-render-look/look-accent-muted-text"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nClick: sound menu · scroll: volume · middle: mute</tool>\n"
+   },
+   "input": {
+    "pactl_answers": "all-quiet",
+    "panel_json": {
+     "items": [
+      {
+       "color": "#ff00ff",
+       "kind": "wifi"
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "D2-208",
+    "G1-101",
+    "G1-102",
+    "G1-103",
+    "G1-104"
+   ],
+   "name": "genmond-render-look/other-item-color-ignored"
+  },
+  {
+   "expected": {
+    "audio_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\"><path fill=\"none\" stroke=\"#dfe8ee\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/><path fill=\"none\" stroke=\"#febc2e\" stroke-width=\"4\" d=\"M34 26q6 6 0 12\"/><path fill=\"none\" stroke=\"#28c840\" stroke-width=\"4\" d=\"M41 20q12 12 0 24\"/><path fill=\"none\" stroke=\"#48daf9\" stroke-width=\"4\" d=\"M48 14q18 18 0 36\" opacity=\".14\"/></g></svg>",
+    "audio_txt": "<css>* { background-color: transparent; background-image: none; box-shadow: none; margin: 0; padding: 0; } button { margin: 0; padding: 0; } image { padding: 0 0 0 12px; }</css>\n<img>@RUN@/panel-audio.svg</img>\n<click>@HOME@/.local/bin/osd menu audio</click>\n<tool>Volume: 65%\nMicrophone: 80%\nClick: sound menu · scroll: volume · middle: mute</tool>\n"
+   },
+   "input": {
+    "pactl_answers": "all-quiet",
+    "panel_json": "{no"
+   },
+   "inventory": [
+    "D2-208",
+    "G1-101",
+    "G1-102",
+    "G1-103",
+    "G1-104"
+   ],
+   "name": "genmond-render-look/broken-json"
+  },
+  {
+   "expected": {
+    "first_svg_sha256": "4f23dfc156c06cdc1182fc04312a8c7e6f4f49069837b2b0ebad9f1d28987aaf",
+    "identical": true,
+    "second_svg_sha256": "4f23dfc156c06cdc1182fc04312a8c7e6f4f49069837b2b0ebad9f1d28987aaf"
+   },
+   "input": {
+    "sequence": [
+     "render without panel.json",
+     "panel.json light=#aabbcc written",
+     "render again (same state)"
+    ]
+   },
+   "inventory": [
+    "D2-195",
+    "G1-105"
+   ],
+   "name": "genmond-render-look/stale-svg-cache-after-look-change"
+  }
+ ],
+ "fixture": "audio",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "D2-190",
+  "D2-191",
+  "D2-192",
+  "D2-193",
+  "D2-194",
+  "D2-195",
+  "D2-196",
+  "D2-197",
+  "D2-198",
+  "D2-199",
+  "D2-200",
+  "D2-201",
+  "D2-202",
+  "D2-203",
+  "D2-204",
+  "D2-205",
+  "D2-206",
+  "D2-207",
+  "D2-208",
+  "D2-216",
+  "G1-089",
+  "G1-090",
+  "G1-091",
+  "G1-092",
+  "G1-093",
+  "G1-094",
+  "G1-095",
+  "G1-097",
+  "G1-098",
+  "G1-099",
+  "G1-100",
+  "G1-101",
+  "G1-102",
+  "G1-103",
+  "G1-104",
+  "G1-105",
+  "G1-106"
+ ],
+ "notes": [
+  "osd.audio.svg_for_state(state) / render_markup(state): the speaker + three arcs (lit 0..3 by volume 33/66, muted/unavailable = 0), the red Diablo O when muted, the mic when recording.",
+  "genmond AudioEvents.render() run with scripted `pactl` answers: state dict -> files panel-audio.svg / panel-audio.txt. pactl is never started.",
+  "arcs lit: vol <= 33 -> 1, <= 66 -> 2, else 3 (volume 0 still lights arc 1); the svg cache key ignores colours (inventory G1-105)."
+ ],
+ "originals": [
+  "desktop-hosts/spectre/bin/sky-genmond",
+  "desktop/share/sky-desktop/osd/audio.py",
+  "desktop/share/sky-desktop/sysicons.py"
+ ],
+ "script_transform": []
+}

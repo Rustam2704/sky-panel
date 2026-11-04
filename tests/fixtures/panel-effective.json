@@ -1,0 +1,1767 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 13,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 44,
+       "visible": true
+      },
+      {
+       "gap": 6,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 17,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 3,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":13,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":17,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":3,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": null
+   },
+   "inventory": [
+    "S1-187",
+    "S1-188",
+    "S1-190",
+    "S1-191",
+    "S1-195",
+    "S1-196"
+   ],
+   "name": "default-panel"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 20,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 44,
+       "visible": true
+      },
+      {
+       "gap": 9,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 26,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 4,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":20,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":9,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":26,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":4,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": {
+     "look": {
+      "gap_scale": 1.5
+     }
+    }
+   },
+   "inventory": [
+    "S1-081",
+    "S1-188"
+   ],
+   "name": "gap-scale-1-5"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 13,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 3,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.3,
+       "tray": 44,
+       "visible": false
+      },
+      {
+       "gap": 6,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 9,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 0.8,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 17,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 3,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":13,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":false,\"gap\":3,\"scale\":1.3,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":9,\"scale\":0.8,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":17,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":3,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": {
+     "items": [
+      {
+       "gap": 3,
+       "kind": "wifi",
+       "scale": 1.3,
+       "visible": false
+      },
+      {
+       "gap": 9,
+       "kind": "cpu",
+       "scale": 0.8
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "S1-188"
+   ],
+   "name": "hidden-and-scaled"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "click": "do it",
+       "gap": 12,
+       "key": "my_cmd_1",
+       "kind": "command",
+       "period": 2000,
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "click": "",
+       "gap": 12,
+       "key": "c2",
+       "kind": "command",
+       "period": 1000,
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "g_1",
+       "kind": "gap",
+       "scale": 1.0,
+       "visible": true,
+       "width": 15
+      },
+      {
+       "app": "org.kde.konsole",
+       "gap": 12,
+       "icon": "utilities-terminal",
+       "key": "l1",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 13,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 44,
+       "visible": true
+      },
+      {
+       "gap": 6,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 17,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 3,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"command\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"my_cmd_1\",\"click\":\"do it\",\"period\":2000},{\"kind\":\"command\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"c2\",\"click\":\"\",\"period\":1000},{\"kind\":\"gap\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"g_1\",\"width\":15},{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l1\",\"app\":\"org.kde.konsole\",\"icon\":\"utilities-terminal\"},{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":13,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":17,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":3,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": {
+     "items": [
+      {
+       "click": "do it",
+       "exec": "e",
+       "id": "my cmd/1",
+       "kind": "command",
+       "period": 2000
+      },
+      {
+       "exec": "e",
+       "id": "c2",
+       "kind": "command"
+      },
+      {
+       "id": "g/1",
+       "kind": "gap",
+       "width": 15
+      },
+      {
+       "app": "org.kde.konsole.desktop",
+       "id": "l1",
+       "kind": "launcher"
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "S1-183",
+    "S1-189",
+    "S1-192",
+    "S1-193",
+    "S1-194"
+   ],
+   "name": "own-items-keys"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "app": "org.kde.konsole",
+       "gap": 12,
+       "icon": "utilities-terminal",
+       "key": "l0",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "app": "noicon",
+       "gap": 12,
+       "icon": "application-x-executable",
+       "key": "l1",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "app": "other-group",
+       "gap": 12,
+       "icon": "application-x-executable",
+       "key": "l2",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "app": "icon-in-action-only",
+       "gap": 12,
+       "icon": "application-x-executable",
+       "key": "l3",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "app": "spaces",
+       "gap": 12,
+       "icon": "real-icon",
+       "key": "l4",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "app": "second-dir-app",
+       "gap": 12,
+       "icon": "from-second",
+       "key": "l5",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "app": "missing-app",
+       "gap": 12,
+       "icon": "application-x-executable",
+       "key": "l6",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 13,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 44,
+       "visible": true
+      },
+      {
+       "gap": 6,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 17,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 3,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l0\",\"app\":\"org.kde.konsole\",\"icon\":\"utilities-terminal\"},{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l1\",\"app\":\"noicon\",\"icon\":\"application-x-executable\"},{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l2\",\"app\":\"other-group\",\"icon\":\"application-x-executable\"},{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l3\",\"app\":\"icon-in-action-only\",\"icon\":\"application-x-executable\"},{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l4\",\"app\":\"spaces\",\"icon\":\"real-icon\"},{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l5\",\"app\":\"second-dir-app\",\"icon\":\"from-second\"},{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"l6\",\"app\":\"missing-app\",\"icon\":\"application-x-executable\"},{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":13,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":17,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":3,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": {
+     "items": [
+      {
+       "app": "org.kde.konsole",
+       "id": "l0",
+       "kind": "launcher"
+      },
+      {
+       "app": "noicon",
+       "id": "l1",
+       "kind": "launcher"
+      },
+      {
+       "app": "other-group",
+       "id": "l2",
+       "kind": "launcher"
+      },
+      {
+       "app": "icon-in-action-only",
+       "id": "l3",
+       "kind": "launcher"
+      },
+      {
+       "app": "spaces",
+       "id": "l4",
+       "kind": "launcher"
+      },
+      {
+       "app": "second-dir-app",
+       "id": "l5",
+       "kind": "launcher"
+      },
+      {
+       "app": "missing-app",
+       "id": "l6",
+       "kind": "launcher"
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "S1-184",
+    "S1-185",
+    "S1-186",
+    "S1-193"
+   ],
+   "name": "launcher-icons"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "app": "ok-app+1",
+       "gap": 12,
+       "icon": "application-x-executable",
+       "key": "c",
+       "kind": "launcher",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 13,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 44,
+       "visible": true
+      },
+      {
+       "gap": 6,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 17,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 3,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"launcher\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"c\",\"app\":\"ok-app+1\",\"icon\":\"application-x-executable\"},{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":13,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":17,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":3,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": {
+     "items": [
+      {
+       "app": "bad app",
+       "id": "a",
+       "kind": "launcher"
+      },
+      {
+       "app": "x/y",
+       "id": "b",
+       "kind": "launcher"
+      },
+      {
+       "app": "ok-app+1.desktop",
+       "id": "c",
+       "kind": "launcher"
+      },
+      {
+       "app": ".desktop",
+       "id": "d",
+       "kind": "launcher"
+      }
+     ]
+    }
+   },
+   "inventory": [
+    "S1-193"
+   ],
+   "name": "launcher-invalid-app-skipped"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "gap": 0,
+       "key": "g",
+       "kind": "gap",
+       "scale": 1.0,
+       "visible": true,
+       "width": 10
+      },
+      {
+       "gap": 0,
+       "key": "h",
+       "kind": "gap",
+       "scale": 1.0,
+       "visible": true,
+       "width": 4
+      },
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 20,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 44,
+       "visible": true
+      },
+      {
+       "gap": 9,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 26,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 18,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 4,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"gap\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"g\",\"width\":10},{\"kind\":\"gap\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"h\",\"width\":4},{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":20,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":9,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":26,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":18,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":4,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": {
+     "items": [
+      {
+       "id": "g",
+       "kind": "gap",
+       "width": 7
+      },
+      {
+       "id": "h",
+       "kind": "gap",
+       "width": 3
+      }
+     ],
+     "look": {
+      "gap_scale": 1.5
+     }
+    }
+   },
+   "inventory": [
+    "S1-081",
+    "S1-192"
+   ],
+   "name": "gap-width-scaled"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 26,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 50,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 34,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 24,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 6,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":26,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"wifi\",\"tray\":50},{\"kind\":\"ping\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":34,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":24,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": {
+     "items": [
+      {
+       "kind": "wifi",
+       "tray": 50
+      },
+      {
+       "kind": "battery"
+      }
+     ],
+     "look": {
+      "gap_scale": 2.0
+     }
+    }
+   },
+   "inventory": [
+    "S1-191"
+   ],
+   "name": "tray-not-scaled"
+  },
+  {
+   "expected": {
+    "effective": {
+     "items": [
+      {
+       "gap": 0,
+       "key": "apple",
+       "kind": "apple",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "kickoff",
+       "kind": "kickoff",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "spacer",
+       "kind": "spacer",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 0,
+       "key": "dock",
+       "kind": "dock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 13,
+       "key": "workspace",
+       "kind": "workspace",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "telegram",
+       "kind": "telegram",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "wifi",
+       "kind": "wifi",
+       "scale": 1.0,
+       "tray": 44,
+       "visible": true
+      },
+      {
+       "gap": 6,
+       "key": "ping",
+       "kind": "ping",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "cpu",
+       "kind": "cpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "memory",
+       "kind": "memory",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "gpu",
+       "kind": "gpu",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "weather",
+       "kind": "weather",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "battery",
+       "kind": "battery",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "audio",
+       "kind": "audio",
+       "scale": 1.0,
+       "tray": 42,
+       "visible": true
+      },
+      {
+       "gap": 17,
+       "key": "layout",
+       "kind": "layout",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "date",
+       "kind": "date",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 12,
+       "key": "clock",
+       "kind": "clock",
+       "scale": 1.0,
+       "visible": true
+      },
+      {
+       "gap": 3,
+       "key": "power",
+       "kind": "power",
+       "scale": 1.0,
+       "visible": true
+      }
+     ]
+    },
+    "rc": 0,
+    "stdout_line": "{\"items\":[{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"apple\"},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"kickoff\"},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"spacer\"},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"key\":\"dock\"},{\"kind\":\"workspace\",\"visible\":true,\"gap\":13,\"scale\":1.0,\"key\":\"workspace\"},{\"kind\":\"telegram\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"telegram\"},{\"kind\":\"wifi\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"wifi\",\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"key\":\"ping\"},{\"kind\":\"cpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"cpu\"},{\"kind\":\"memory\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"memory\"},{\"kind\":\"gpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"gpu\"},{\"kind\":\"weather\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"weather\"},{\"kind\":\"battery\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"battery\",\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"audio\",\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":17,\"scale\":1.0,\"key\":\"layout\"},{\"kind\":\"date\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"date\"},{\"kind\":\"clock\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"key\":\"clock\"},{\"kind\":\"power\",\"visible\":true,\"gap\":3,\"scale\":1.0,\"key\":\"power\"}]}\n"
+   },
+   "input": {
+    "desktop_files": {
+     "$XDG_DATA_DIRS/applications": {
+      "second-dir-app": "[Desktop Entry]\nIcon=from-second\n"
+     },
+     "$XDG_DATA_HOME/applications": {
+      "icon-in-action-only": "[Desktop Entry]\nName=Z\n[Desktop Action a]\nIcon=in-action\n",
+      "noicon": "[Desktop Entry]\nName=X\nExec=x\n",
+      "org.kde.konsole": "[Desktop Entry]\nName=Konsole\nIcon=utilities-terminal\nExec=konsole\n",
+      "other-group": "[Desktop Action new]\nIcon=wrong\n[Desktop Entry]\nName=Y\n",
+      "spaces": "[Desktop Entry]\nIcon =  spaced-icon  \nIcon=real-icon\n"
+     }
+    },
+    "panel_json": "{oops"
+   },
+   "inventory": [
+    "S1-187"
+   ],
+   "name": "broken-file-is-default-panel"
+  },
+  {
+   "expected": {
+    "keys": [
+     "a_b",
+     "_n_",
+     "x_y_z",
+     "ok-1_2.3",
+     "",
+     "..",
+     "a_b_c"
+    ]
+   },
+   "input": {
+    "ids": [
+     "a b",
+     "ünï",
+     "x/y\\z",
+     "ok-1_2.3",
+     "",
+     "..",
+     "a:b*c"
+    ]
+   },
+   "inventory": [
+    "S1-182",
+    "S1-183"
+   ],
+   "name": "safe_key"
+  },
+  {
+   "expected": {
+    "icon": "inside"
+   },
+   "input": {
+    "app": "a",
+    "desktop": "Icon=before-group\\n[Desktop Entry]\\nIcon=inside\\n"
+   },
+   "inventory": [
+    "S1-185"
+   ],
+   "name": "desktop_icon-line-before-any-group-ignored"
+  }
+ ],
+ "fixture": "panel-effective",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "S1-081",
+  "S1-182",
+  "S1-183",
+  "S1-184",
+  "S1-185",
+  "S1-186",
+  "S1-187",
+  "S1-188",
+  "S1-189",
+  "S1-190",
+  "S1-191",
+  "S1-192",
+  "S1-193",
+  "S1-194",
+  "S1-195",
+  "S1-196"
+ ],
+ "notes": [
+  "effective(cfg) result and the exact JSON line sky-panel-effective prints (`var skyPanel = <json>;` is added by sky-panel-apply).",
+  "desktop files are created in $XDG_DATA_HOME/applications and $XDG_DATA_DIRS/applications of the sandbox."
+ ],
+ "originals": [
+  "desktop-hosts/spectre/bin/sky-panel-effective",
+  "desktop/share/sky-desktop/panel_settings.py"
+ ],
+ "script_transform": []
+}

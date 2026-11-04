@@ -1,0 +1,667 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "samples": [
+     [
+      100.0,
+      12.3
+     ],
+     [
+      101.0,
+      null
+     ],
+     [
+      102.0,
+      0.045
+     ],
+     [
+      103.0,
+      15.0
+     ],
+     [
+      104.0,
+      100.0
+     ],
+     [
+      105.0,
+      3.0
+     ],
+     [
+      106.0,
+      7.5
+     ]
+    ]
+   },
+   "input": {
+    "lines": [
+     "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\n",
+     "64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.3 ms\n",
+     "no answer yet for icmp_seq=2\n",
+     "64 bytes from 1.1.1.1: icmp_seq=3 ttl=57 time=abc ms\n",
+     "64 bytes from 1.1.1.1: icmp_seq=4 ttl=57 time=\n",
+     "From 192.168.1.1 icmp_seq=5 Destination Host Unreachable\n",
+     "64 bytes from 1.1.1.1: icmp_seq=6 ttl=57 time=0.045 ms\n",
+     "time=15 ms\n",
+     "64 bytes from 1.1.1.1: icmp_seq=7 ttl=57 time=1e2 ms\n",
+     "no answer yet for icmp_seq=8 and time=3 ms\n",
+     "\n",
+     "64 bytes: time=7.5 ms extra words\n"
+    ],
+    "monotonic": "100.0, 101.0, ... (one tick per accepted line)"
+   },
+   "inventory": [
+    "D1-065",
+    "D1-066",
+    "D1-067"
+   ],
+   "name": "Pinger._read"
+  },
+  {
+   "expected": {
+    "summary": {
+     "all-lost": {
+      "fresh": false,
+      "loss": 100,
+      "lost": 2,
+      "median": null,
+      "now": null,
+      "window": 10
+     },
+     "all-ok": {
+      "fresh": false,
+      "loss": 0,
+      "lost": 0,
+      "median": 20.0,
+      "now": 30.0,
+      "window": 10
+     },
+     "all-pruned-is-None": null,
+     "empty": null,
+     "exactly-window-kept": {
+      "fresh": false,
+      "loss": 0,
+      "lost": 0,
+      "median": 5.0,
+      "now": 5.0,
+      "window": 10
+     },
+     "fresh-edge-2.99": {
+      "fresh": true,
+      "loss": 0,
+      "lost": 0,
+      "median": 5.0,
+      "now": 5.0,
+      "window": 10
+     },
+     "fresh-edge-3.0-not-fresh": {
+      "fresh": false,
+      "loss": 0,
+      "lost": 0,
+      "median": 5.0,
+      "now": 5.0,
+      "window": 10
+     },
+     "loss-rounding": {
+      "fresh": true,
+      "loss": 67,
+      "lost": 2,
+      "median": 1.0,
+      "now": null,
+      "window": 10
+     },
+     "loss-rounding-half": {
+      "fresh": true,
+      "loss": 25,
+      "lost": 1,
+      "median": 1.0,
+      "now": null,
+      "window": 10
+     },
+     "median-even-count": {
+      "fresh": true,
+      "loss": 0,
+      "lost": 0,
+      "median": 25.0,
+      "now": 50.0,
+      "window": 10
+     },
+     "old-pruned-by-window": {
+      "fresh": false,
+      "loss": 0,
+      "lost": 0,
+      "median": 12.5,
+      "now": 13.0,
+      "window": 10
+     },
+     "router-window-30": {
+      "fresh": true,
+      "loss": 17,
+      "lost": 1,
+      "median": 3.0,
+      "now": 3.0,
+      "window": 30
+     },
+     "some-lost": {
+      "fresh": true,
+      "loss": 50,
+      "lost": 2,
+      "median": 20.0,
+      "now": null,
+      "window": 10
+     }
+    }
+   },
+   "input": {
+    "cases": {
+     "all-lost": {
+      "now": 1000,
+      "samples": [
+       [
+        995,
+        null
+       ],
+       [
+        996,
+        null
+       ]
+      ],
+      "window": 10
+     },
+     "all-ok": {
+      "now": 1000,
+      "samples": [
+       [
+        995,
+        10.0
+       ],
+       [
+        996,
+        20.0
+       ],
+       [
+        997,
+        30.0
+       ]
+      ],
+      "window": 10
+     },
+     "all-pruned-is-None": {
+      "now": 1000,
+      "samples": [
+       [
+        900,
+        5.0
+       ]
+      ],
+      "window": 10
+     },
+     "empty": {
+      "now": 1000,
+      "samples": [],
+      "window": 10
+     },
+     "exactly-window-kept": {
+      "now": 1000,
+      "samples": [
+       [
+        990,
+        5.0
+       ]
+      ],
+      "window": 10
+     },
+     "fresh-edge-2.99": {
+      "now": 1000,
+      "samples": [
+       [
+        997.01,
+        5.0
+       ]
+      ],
+      "window": 10
+     },
+     "fresh-edge-3.0-not-fresh": {
+      "now": 1000,
+      "samples": [
+       [
+        997.0,
+        5.0
+       ]
+      ],
+      "window": 10
+     },
+     "loss-rounding": {
+      "now": 1000,
+      "samples": [
+       [
+        999,
+        1.0
+       ],
+       [
+        999.1,
+        null
+       ],
+       [
+        999.2,
+        null
+       ]
+      ],
+      "window": 10
+     },
+     "loss-rounding-half": {
+      "now": 1000,
+      "samples": [
+       [
+        999,
+        1.0
+       ],
+       [
+        999.1,
+        1.0
+       ],
+       [
+        999.2,
+        1.0
+       ],
+       [
+        999.3,
+        null
+       ]
+      ],
+      "window": 10
+     },
+     "median-even-count": {
+      "now": 1000,
+      "samples": [
+       [
+        995,
+        10.0
+       ],
+       [
+        996,
+        20.0
+       ],
+       [
+        997,
+        30.0
+       ],
+       [
+        998,
+        50.0
+       ]
+      ],
+      "window": 10
+     },
+     "old-pruned-by-window": {
+      "now": 1000,
+      "samples": [
+       [
+        980,
+        10.0
+       ],
+       [
+        989.9,
+        11.0
+       ],
+       [
+        990.0,
+        12.0
+       ],
+       [
+        995,
+        13.0
+       ]
+      ],
+      "window": 10
+     },
+     "router-window-30": {
+      "now": 1000,
+      "samples": [
+       [
+        975,
+        3.0
+       ],
+       [
+        980,
+        4.0
+       ],
+       [
+        985,
+        null
+       ],
+       [
+        990,
+        3.0
+       ],
+       [
+        995,
+        3.0
+       ],
+       [
+        1000,
+        3.0
+       ]
+      ],
+      "window": 30
+     },
+     "some-lost": {
+      "now": 1000,
+      "samples": [
+       [
+        995,
+        10.0
+       ],
+       [
+        996,
+        null
+       ],
+       [
+        997,
+        30.0
+       ],
+       [
+        998,
+        null
+       ]
+      ],
+      "window": 10
+     }
+    }
+   },
+   "inventory": [
+    "D1-068",
+    "D1-069",
+    "D1-070"
+   ],
+   "name": "Pinger.summary"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "alive": true,
+      "killed": [],
+      "popen": [
+       [
+        [
+         "stdbuf",
+         "-oL",
+         "ping",
+         "-n",
+         "-O",
+         "-i",
+         "1",
+         "-W",
+         "1",
+         "1.1.1.1"
+        ],
+        [
+         "stderr",
+         "stdout",
+         "text"
+        ]
+       ]
+      ],
+      "samples_after": 0,
+      "step": "first-target",
+      "target": "1.1.1.1"
+     },
+     {
+      "alive": true,
+      "killed": [],
+      "popen": [],
+      "samples_after": 1,
+      "step": "same-target-no-op",
+      "target": "1.1.1.1"
+     },
+     {
+      "alive": true,
+      "killed": [
+       "1.1.1.1"
+      ],
+      "popen": [
+       [
+        [
+         "stdbuf",
+         "-oL",
+         "ping",
+         "-n",
+         "-O",
+         "-i",
+         "5",
+         "-W",
+         "1",
+         "1.1.1.1"
+        ],
+        [
+         "stderr",
+         "stdout",
+         "text"
+        ]
+       ]
+      ],
+      "samples_after": 0,
+      "step": "same-target-forced",
+      "target": "1.1.1.1"
+     },
+     {
+      "alive": true,
+      "killed": [
+       "1.1.1.1"
+      ],
+      "popen": [
+       [
+        [
+         "stdbuf",
+         "-oL",
+         "ping",
+         "-n",
+         "-O",
+         "-i",
+         "5",
+         "-W",
+         "1",
+         "192.168.1.1"
+        ],
+        [
+         "stderr",
+         "stdout",
+         "text"
+        ]
+       ]
+      ],
+      "samples_after": 0,
+      "step": "other-target",
+      "target": "192.168.1.1"
+     },
+     {
+      "alive": false,
+      "killed": [
+       "192.168.1.1"
+      ],
+      "popen": [],
+      "samples_after": 0,
+      "step": "target-None-stops",
+      "target": null
+     },
+     {
+      "alive": false,
+      "killed": [],
+      "popen": [],
+      "samples_after": 1,
+      "step": "target-None-again",
+      "target": null
+     },
+     {
+      "alive": true,
+      "killed": [],
+      "popen": [
+       [
+        [
+         "stdbuf",
+         "-oL",
+         "ping",
+         "-n",
+         "-O",
+         "-i",
+         "5",
+         "-W",
+         "1",
+         "10.0.0.1"
+        ],
+        [
+         "stderr",
+         "stdout",
+         "text"
+        ]
+       ]
+      ],
+      "samples_after": 0,
+      "step": "back-to-target-interval-5",
+      "target": "10.0.0.1"
+     }
+    ]
+   },
+   "input": {
+    "steps": [
+     [
+      "first-target",
+      "1.1.1.1",
+      1,
+      false
+     ],
+     [
+      "same-target-no-op",
+      "1.1.1.1",
+      1,
+      false
+     ],
+     [
+      "same-target-forced",
+      "1.1.1.1",
+      5,
+      true
+     ],
+     [
+      "other-target",
+      "192.168.1.1",
+      5,
+      false
+     ],
+     [
+      "target-None-stops",
+      null,
+      1,
+      true
+     ],
+     [
+      "target-None-again",
+      null,
+      1,
+      false
+     ],
+     [
+      "back-to-target-interval-5",
+      "10.0.0.1",
+      5,
+      false
+     ]
+    ]
+   },
+   "inventory": [
+    "D1-060",
+    "D1-061",
+    "D1-062",
+    "D1-063",
+    "D1-064"
+   ],
+   "name": "Pinger.retarget"
+  },
+  {
+   "expected": {
+    "rx_tx": {
+     "": [
+      0,
+      0
+     ],
+     "enp1s0": [
+      7,
+      8
+     ],
+     "file-missing": [
+      0,
+      0
+     ],
+     "lo": [
+      100,
+      200
+     ],
+     "nope": [
+      0,
+      0
+     ],
+     "wlan0": [
+      12345,
+      6789
+     ]
+    }
+   },
+   "input": {
+    "/proc/net/dev": "Inter-|   Receive |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: 100 5 0 0 0 0 0 0 200 5 0 0 0 0 0 0\n wlan0: 12345 10 0 0 0 0 0 0 6789 20 0 0 0 0 0 0\nenp1s0:7 1 0 0 0 0 0 0 8 1 0 0 0 0 0 0\n"
+   },
+   "inventory": [
+    "D1-071"
+   ],
+   "name": "counters"
+  },
+  {
+   "expected": {
+    "result": {
+     "file-missing": [
+      null,
+      null
+     ],
+     "present": [
+      "wlan0",
+      "192.168.1.1"
+     ]
+    }
+   },
+   "input": {
+    "/proc/net/route": "Iface Destination Gateway Flags RefCnt Use Metric Mask\nwlan0 00000000 0101A8C0 0003 0 0 600 00000000\n"
+   },
+   "inventory": [
+    "D1-056",
+    "D1-059"
+   ],
+   "name": "default_route"
+  }
+ ],
+ "fixture": "netqd-pinger",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "D1-056",
+  "D1-059",
+  "D1-060",
+  "D1-061",
+  "D1-062",
+  "D1-063",
+  "D1-064",
+  "D1-065",
+  "D1-066",
+  "D1-067",
+  "D1-068",
+  "D1-069",
+  "D1-070",
+  "D1-071"
+ ],
+ "notes": [
+  "Pinger: _read() fed with scripted `ping -O` lines (time.monotonic scripted), summary() on scripted samples, retarget() with Popen/Thread replaced; counters() / default_route() on fake /proc files.",
+  "No ping process is started: subprocess.Popen and threading.Thread are replaced for retarget()."
+ ],
+ "originals": [
+  "desktop/bin/netqd"
+ ],
+ "script_transform": []
+}

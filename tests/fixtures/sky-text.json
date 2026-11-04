@@ -1,0 +1,837 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "markup": [
+     "<span foreground=\"#fff\"><span alpha=\"1\">0</span>5</span>",
+     "<span foreground=\"#48daf9\"><span alpha=\"1\"></span>42</span>",
+     "<span size=\"150%\" foreground=\"#fff\"><span alpha=\"1\">00</span>7</span>",
+     "<span foreground=\"#fff\"><span alpha=\"1\"></span>123</span>",
+     "<span foreground=\"#000\"><span alpha=\"1\">00</span></span>",
+     "<span font_features=\"tnum\" foreground=\"#fff\"><span alpha=\"1\">0</span>5</span>",
+     "<span font_features=\"tnum\" foreground=\"#fff\"><span alpha=\"1\">00</span>42</span>"
+    ]
+   },
+   "input": {
+    "calls": [
+     [
+      "5",
+      "#fff",
+      2,
+      "",
+      false
+     ],
+     [
+      "42",
+      "#48daf9",
+      2,
+      "",
+      false
+     ],
+     [
+      "7",
+      "#fff",
+      3,
+      " size=\"150%\"",
+      false
+     ],
+     [
+      "123",
+      "#fff",
+      2,
+      "",
+      false
+     ],
+     [
+      "",
+      "#000",
+      2,
+      "",
+      false
+     ],
+     [
+      "5",
+      "#fff",
+      2,
+      "",
+      true
+     ],
+     [
+      "42",
+      "#fff",
+      4,
+      " size=\"80%\"",
+      true
+     ]
+    ]
+   },
+   "inventory": [
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "fixed_digits"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "file_hex": "610a",
+      "files": [
+       "f.txt"
+      ],
+      "returns": true,
+      "step": "new-file"
+     },
+     {
+      "file_hex": "610a",
+      "files": [
+       "f.txt"
+      ],
+      "returns": false,
+      "step": "same"
+     },
+     {
+      "file_hex": "620a",
+      "files": [
+       "f.txt"
+      ],
+      "returns": true,
+      "step": "different"
+     },
+     {
+      "file_hex": "",
+      "files": [
+       "f.txt"
+      ],
+      "returns": true,
+      "step": "empty"
+     },
+     {
+      "file_hex": "",
+      "files": [
+       "f.txt"
+      ],
+      "returns": false,
+      "step": "same-empty"
+     },
+     {
+      "file_hex": "d0bad0bbd18ed1870a",
+      "files": [
+       "f.txt"
+      ],
+      "returns": true,
+      "step": "unicode"
+     },
+     {
+      "file_hex": "6200",
+      "files": [
+       "f.txt"
+      ],
+      "returns": true,
+      "step": "bytes-over-text"
+     },
+     {
+      "file_hex": "6200",
+      "files": [
+       "f.txt"
+      ],
+      "returns": false,
+      "step": "bytes-same"
+     },
+     {
+      "file_hex": "78",
+      "files": [
+       "f.txt"
+      ],
+      "returns": true,
+      "step": "text-over-bytes"
+     }
+    ]
+   },
+   "input": {
+    "steps": [
+     [
+      "new-file",
+      "a\n"
+     ],
+     [
+      "same",
+      "a\n"
+     ],
+     [
+      "different",
+      "b\n"
+     ],
+     [
+      "empty",
+      ""
+     ],
+     [
+      "same-empty",
+      ""
+     ],
+     [
+      "unicode",
+      "ключ\n"
+     ],
+     [
+      "bytes-over-text",
+      {
+       "hex": "6200"
+      }
+     ],
+     [
+      "bytes-same",
+      {
+       "hex": "6200"
+      }
+     ],
+     [
+      "text-over-bytes",
+      "x"
+     ]
+    ]
+   },
+   "inventory": [
+    "D1-111",
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "write_changed/sequence"
+  },
+  {
+   "expected": {
+    "first": 144.0,
+    "second": 144.0,
+    "stdout": "",
+    "xrdb_calls": 1
+   },
+   "input": {
+    "Xresources": null,
+    "xrdb_query": {
+     "rc": 0,
+     "stdout": "Xft.antialias:\t1\nXft.dpi:\t144\nXft.hinting:\t1\n"
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-144"
+  },
+  {
+   "expected": {
+    "first": 120.5,
+    "second": 120.5,
+    "stdout": "",
+    "xrdb_calls": 1
+   },
+   "input": {
+    "Xresources": null,
+    "xrdb_query": {
+     "rc": 0,
+     "stdout": "Xft.dpi: 120.5\n"
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-120.5"
+  },
+  {
+   "expected": {
+    "first": 110.0,
+    "second": 110.0,
+    "stdout": "",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "Xft.dpi: 110\n",
+    "xrdb_query": {
+     "rc": 0,
+     "stdout": "Xft.antialias: 1\n"
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-no-dpi-line-xresources-fallback"
+  },
+  {
+   "expected": {
+    "first": 110.0,
+    "second": 110.0,
+    "stdout": "",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "Xft.dpi: 110\n",
+    "xrdb_query": {
+     "rc": 1,
+     "stdout": ""
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-fails-xresources"
+  },
+  {
+   "expected": {
+    "first": 96.0,
+    "second": 96.0,
+    "stdout": "sky_text: Xresources DPI unavailable: [Errno 2] No such file or directory: '@HOME@/.Xresources'\nsky_text: Xresources DPI unavailable: [Errno 2] No such file or directory: '@HOME@/.Xresources'\n",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": null,
+    "xrdb_query": {
+     "rc": 1,
+     "stdout": ""
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-fails-no-xresources-96"
+  },
+  {
+   "expected": {
+    "first": 100.0,
+    "second": 100.0,
+    "stdout": "sky_text: xrdb -query failed: could not convert string to float: 'abc'\nsky_text: xrdb -query failed: could not convert string to float: 'abc'\n",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "Xft.dpi: 100\n",
+    "xrdb_query": {
+     "rc": 0,
+     "stdout": "Xft.dpi: abc\n"
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-garbage-value"
+  },
+  {
+   "expected": {
+    "first": 99.0,
+    "second": 99.0,
+    "stdout": "sky_text: xrdb -query failed: list index out of range\nsky_text: xrdb -query failed: list index out of range\n",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "Xft.dpi: 99\n",
+    "xrdb_query": {
+     "rc": 0,
+     "stdout": "Xft.dpi:\n"
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-dpi-no-value"
+  },
+  {
+   "expected": {
+    "first": 96.0,
+    "second": 96.0,
+    "stdout": "sky_text: Xresources DPI unavailable: could not convert string to float: 'zzz'\nsky_text: Xresources DPI unavailable: could not convert string to float: 'zzz'\n",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "Xft.dpi: zzz\n",
+    "xrdb_query": {
+     "rc": 1,
+     "stdout": ""
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xresources-garbage-96"
+  },
+  {
+   "expected": {
+    "first": 130.0,
+    "second": 130.0,
+    "stdout": "",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "  Xft.dpi: 130\n",
+    "xrdb_query": {
+     "rc": 1,
+     "stdout": ""
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xresources-indented-line"
+  },
+  {
+   "expected": {
+    "first": 150.0,
+    "second": 150.0,
+    "stdout": "",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "*foreground: #fff\nXft.dpi: 150\n",
+    "xrdb_query": {
+     "rc": 1,
+     "stdout": ""
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xresources-other-lines-first"
+  },
+  {
+   "expected": {
+    "first": 101.0,
+    "second": 101.0,
+    "stdout": "sky_text: xrdb -query failed: scripted\nsky_text: xrdb -query failed: scripted\n",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": "Xft.dpi: 101\n",
+    "xrdb_query": {
+     "rc": 0,
+     "stdout": "!oserror"
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-oserror"
+  },
+  {
+   "expected": {
+    "first": 96.0,
+    "second": 96.0,
+    "stdout": "sky_text: xrdb -query timed out\nsky_text: Xresources DPI unavailable: [Errno 2] No such file or directory: '@HOME@/.Xresources'\nsky_text: xrdb -query timed out\nsky_text: Xresources DPI unavailable: [Errno 2] No such file or directory: '@HOME@/.Xresources'\n",
+    "xrdb_calls": 2
+   },
+   "input": {
+    "Xresources": null,
+    "xrdb_query": {
+     "rc": 0,
+     "stdout": "!timeout"
+    }
+   },
+   "inventory": [
+    "D1-076",
+    "G2-146",
+    "G2-192"
+   ],
+   "name": "dpi/xrdb-timeout"
+  },
+  {
+   "expected": {
+    "font": "Consolas 12",
+    "theme_panel_font": "Diablo 18"
+   },
+   "input": {
+    "raises": false,
+    "xfconf_query_stdout": "Consolas 12\n"
+   },
+   "inventory": [
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "panel_font/xfconf-value"
+  },
+  {
+   "expected": {
+    "font": "Diablo 18",
+    "theme_panel_font": "Diablo 18"
+   },
+   "input": {
+    "raises": false,
+    "xfconf_query_stdout": "\n"
+   },
+   "inventory": [
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "panel_font/empty-falls-to-theme-font"
+  },
+  {
+   "expected": {
+    "font": "Diablo 18",
+    "theme_panel_font": "Diablo 18"
+   },
+   "input": {
+    "raises": true,
+    "xfconf_query_stdout": ""
+   },
+   "inventory": [
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "panel_font/oserror-falls-to-theme-font"
+  },
+  {
+   "expected": {
+    "width": {
+     "Consolas 11|+12°": 53248,
+     "Consolas 11|0": 13312,
+     "Consolas 11|00": 26624,
+     "Consolas 11|88": 26624,
+     "Consolas 11|<span alpha=\"1\" size=\"5%\">0</span>": 1024,
+     "Consolas 11|<span alpha=\"1\">0</span>": 13312,
+     "Consolas 11|<span font_features=\"tnum\">00</span>": 26624,
+     "Consolas 11|EN": 26624,
+     "Consolas 11|RU": 26624,
+     "Consolas 11|UA": 26624,
+     "Consolas 11|Wi-Fi": 66560,
+     "Consolas 11|offline": 93184,
+     "Consolas 11|text with spaces": 212992,
+     "Diablo 18|+12°": 79872,
+     "Diablo 18|0": 21504,
+     "Diablo 18|00": 43008,
+     "Diablo 18|88": 43008,
+     "Diablo 18|<span alpha=\"1\" size=\"5%\">0</span>": 1024,
+     "Diablo 18|<span alpha=\"1\">0</span>": 21504,
+     "Diablo 18|<span font_features=\"tnum\">00</span>": 43008,
+     "Diablo 18|EN": 48128,
+     "Diablo 18|RU": 49152,
+     "Diablo 18|UA": 50176,
+     "Diablo 18|Wi-Fi": 83968,
+     "Diablo 18|offline": 109568,
+     "Diablo 18|text with spaces": 274432
+    }
+   },
+   "input": {
+    "dpi": 144.0,
+    "fonts": [
+     "Diablo 18",
+     "Consolas 11"
+    ],
+    "markups": [
+     "0",
+     "00",
+     "88",
+     "<span font_features=\"tnum\">00</span>",
+     "EN",
+     "UA",
+     "RU",
+     "offline",
+     "+12°",
+     "Wi-Fi",
+     "<span alpha=\"1\">0</span>",
+     "<span alpha=\"1\" size=\"5%\">0</span>",
+     "text with spaces"
+    ],
+    "unit": "Pango units (1/1024 px)"
+   },
+   "inventory": [
+    "D1-076",
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "width/144dpi"
+  },
+  {
+   "expected": {
+    "width": {
+     "Consolas 11|+12°": 36864,
+     "Consolas 11|0": 9216,
+     "Consolas 11|00": 18432,
+     "Consolas 11|88": 18432,
+     "Consolas 11|<span alpha=\"1\" size=\"5%\">0</span>": 0,
+     "Consolas 11|<span alpha=\"1\">0</span>": 9216,
+     "Consolas 11|<span font_features=\"tnum\">00</span>": 18432,
+     "Consolas 11|EN": 18432,
+     "Consolas 11|RU": 18432,
+     "Consolas 11|UA": 18432,
+     "Consolas 11|Wi-Fi": 46080,
+     "Consolas 11|offline": 64512,
+     "Consolas 11|text with spaces": 147456,
+     "Diablo 18|+12°": 53248,
+     "Diablo 18|0": 14336,
+     "Diablo 18|00": 28672,
+     "Diablo 18|88": 28672,
+     "Diablo 18|<span alpha=\"1\" size=\"5%\">0</span>": 1024,
+     "Diablo 18|<span alpha=\"1\">0</span>": 14336,
+     "Diablo 18|<span font_features=\"tnum\">00</span>": 28672,
+     "Diablo 18|EN": 31744,
+     "Diablo 18|RU": 33792,
+     "Diablo 18|UA": 32768,
+     "Diablo 18|Wi-Fi": 55296,
+     "Diablo 18|offline": 74752,
+     "Diablo 18|text with spaces": 185344
+    }
+   },
+   "input": {
+    "dpi": 96.0,
+    "fonts": [
+     "Diablo 18",
+     "Consolas 11"
+    ],
+    "markups": [
+     "0",
+     "00",
+     "88",
+     "<span font_features=\"tnum\">00</span>",
+     "EN",
+     "UA",
+     "RU",
+     "offline",
+     "+12°",
+     "Wi-Fi",
+     "<span alpha=\"1\">0</span>",
+     "<span alpha=\"1\" size=\"5%\">0</span>",
+     "text with spaces"
+    ],
+    "unit": "Pango units (1/1024 px)"
+   },
+   "inventory": [
+    "D1-076",
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "width/96dpi"
+  },
+  {
+   "expected": {
+    "results": [
+     {
+      "align": "right",
+      "markup": "5",
+      "out": "5",
+      "out_after_empty": "5",
+      "out_before": "5",
+      "target": 2000
+     },
+     {
+      "align": "center",
+      "markup": "5",
+      "out": "5",
+      "out_after_empty": "5",
+      "out_before": "5",
+      "target": 2000
+     },
+     {
+      "align": "right",
+      "markup": "5",
+      "out": "5",
+      "out_after_empty": "5",
+      "out_before": "5",
+      "target": 3000
+     },
+     {
+      "align": "center",
+      "markup": "5",
+      "out": "5",
+      "out_after_empty": "5",
+      "out_before": "5",
+      "target": 3000
+     },
+     {
+      "align": "right",
+      "markup": "42",
+      "out": "42",
+      "out_after_empty": "42",
+      "out_before": "42",
+      "target": 3000
+     },
+     {
+      "align": "center",
+      "markup": "42",
+      "out": "42",
+      "out_after_empty": "42",
+      "out_before": "42",
+      "target": 3000
+     },
+     {
+      "align": "right",
+      "markup": "42",
+      "out": "42",
+      "out_after_empty": "42",
+      "out_before": "42",
+      "target": 100
+     },
+     {
+      "align": "center",
+      "markup": "42",
+      "out": "42",
+      "out_after_empty": "42",
+      "out_before": "42",
+      "target": 100
+     },
+     {
+      "align": "right",
+      "markup": "7",
+      "out": "7",
+      "out_after_empty": "7",
+      "out_before": "7",
+      "target": 12000
+     },
+     {
+      "align": "center",
+      "markup": "7",
+      "out": "7",
+      "out_after_empty": "7",
+      "out_before": "7",
+      "target": 12000
+     },
+     {
+      "align": "right",
+      "markup": "EN",
+      "out": "EN",
+      "out_after_empty": "EN",
+      "out_before": "EN",
+      "target": 20000
+     },
+     {
+      "align": "center",
+      "markup": "EN",
+      "out": "EN",
+      "out_after_empty": "EN",
+      "out_before": "EN",
+      "target": 20000
+     },
+     {
+      "align": "right",
+      "markup": "offline",
+      "out": "offline",
+      "out_after_empty": "offline",
+      "out_before": "offline",
+      "target": 20000
+     },
+     {
+      "align": "center",
+      "markup": "offline",
+      "out": "offline",
+      "out_after_empty": "offline",
+      "out_before": "offline",
+      "target": 20000
+     },
+     {
+      "align": "right",
+      "markup": "5",
+      "out": "5",
+      "out_after_empty": "5",
+      "out_before": "5",
+      "target": 7777
+     },
+     {
+      "align": "center",
+      "markup": "5",
+      "out": "5",
+      "out_after_empty": "5",
+      "out_before": "5",
+      "target": 7777
+     },
+     {
+      "align": "right",
+      "markup": "12",
+      "out": "12",
+      "out_after_empty": "12",
+      "out_before": "12",
+      "target": 14000
+     },
+     {
+      "align": "center",
+      "markup": "12",
+      "out": "12",
+      "out_after_empty": "12",
+      "out_before": "12",
+      "target": 14000
+     }
+    ]
+   },
+   "input": {
+    "calls": [
+     [
+      "5",
+      2000
+     ],
+     [
+      "5",
+      3000
+     ],
+     [
+      "42",
+      3000
+     ],
+     [
+      "42",
+      100
+     ],
+     [
+      "7",
+      12000
+     ],
+     [
+      "EN",
+      20000
+     ],
+     [
+      "offline",
+      20000
+     ],
+     [
+      "5",
+      7777
+     ],
+     [
+      "12",
+      14000
+     ]
+    ],
+    "dpi": 144.0,
+    "font": "Consolas 11"
+   },
+   "inventory": [
+    "G2-192",
+    "G2-193"
+   ],
+   "name": "pad_to/consolas11-144dpi"
+  }
+ ],
+ "fixture": "sky-text",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "D1-076",
+  "D1-111",
+  "G2-146",
+  "G2-192",
+  "G2-193"
+ ],
+ "notes": [
+  "sky_text: dpi() resolution (xrdb -query, ~/.Xresources, 96.0), write_changed(), fixed_digits(), panel_font(), Pango width() and pad_to() (needs the Diablo/Consolas fonts of this machine).",
+  "dpi() and panel_font() run with subprocess.run scripted; the DPI used by the pictures is 144 on the target (Xft.dpi in ~/.Xresources)."
+ ],
+ "originals": [
+  "desktop/share/sky-desktop/glyphs.py",
+  "desktop/share/sky-desktop/sky_text.py"
+ ],
+ "script_transform": []
+}

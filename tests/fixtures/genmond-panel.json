@@ -1,0 +1,1182 @@
+{
+ "cases": [
+  {
+   "expected": {
+    "PANEL_BIN": [
+     "@BOX@/b1",
+     "@BOX@/b2"
+    ],
+    "command": [
+     "@BOX@/b1/panel-x"
+    ]
+   },
+   "input": {
+    "SKY_PANEL_BIN": "@BOX@/b1::@BOX@/b2 (empty parts ignored)",
+    "installed": {
+     "b1": true,
+     "b2": true,
+     "home": true
+    }
+   },
+   "inventory": [
+    "G1-007",
+    "G1-051",
+    "G1-052"
+   ],
+   "name": "Panel.command/first-dir-wins"
+  },
+  {
+   "expected": {
+    "PANEL_BIN": [
+     "@BOX@/b1",
+     "@BOX@/b2"
+    ],
+    "command": [
+     "@BOX@/b2/panel-x"
+    ]
+   },
+   "input": {
+    "SKY_PANEL_BIN": "@BOX@/b1::@BOX@/b2 (empty parts ignored)",
+    "installed": {
+     "b1": false,
+     "b2": true,
+     "home": true
+    }
+   },
+   "inventory": [
+    "G1-007",
+    "G1-051",
+    "G1-052"
+   ],
+   "name": "Panel.command/second-dir"
+  },
+  {
+   "expected": {
+    "PANEL_BIN": [
+     "@BOX@/b1",
+     "@BOX@/b2"
+    ],
+    "command": [
+     "@HOME@/.local/bin/panel-x"
+    ]
+   },
+   "input": {
+    "SKY_PANEL_BIN": "@BOX@/b1::@BOX@/b2 (empty parts ignored)",
+    "installed": {
+     "b1": false,
+     "b2": false,
+     "home": true
+    }
+   },
+   "inventory": [
+    "G1-007",
+    "G1-051",
+    "G1-052"
+   ],
+   "name": "Panel.command/home-local-bin"
+  },
+  {
+   "expected": {
+    "PANEL_BIN": [
+     "@BOX@/b1",
+     "@BOX@/b2"
+    ],
+    "command": null
+   },
+   "input": {
+    "SKY_PANEL_BIN": "@BOX@/b1::@BOX@/b2 (empty parts ignored)",
+    "installed": {
+     "b1": false,
+     "b2": false,
+     "home": false
+    }
+   },
+   "inventory": [
+    "G1-007",
+    "G1-051",
+    "G1-052"
+   ],
+   "name": "Panel.command/none-found"
+  },
+  {
+   "expected": {
+    "PANEL_BIN": [
+     "@BOX@/b1",
+     "@BOX@/b2"
+    ],
+    "command": [
+     "@BOX@/b2/panel-x"
+    ]
+   },
+   "input": {
+    "SKY_PANEL_BIN": "@BOX@/b1::@BOX@/b2 (empty parts ignored)",
+    "installed": {
+     "b1": "noexec",
+     "b2": true,
+     "home": false
+    }
+   },
+   "inventory": [
+    "G1-007",
+    "G1-051",
+    "G1-052"
+   ],
+   "name": "Panel.command/not-executable-skipped"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt>cpu|C</txt>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-sys",
+    "script": "#!/bin/sh\necho \"<txt>$SKY_PANEL_KIND|$LC_ALL</txt>\"\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-sys/print-env"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt></txt>\n<tool></tool>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-sys",
+    "script": "#!/bin/sh\necho '<txt>x</txt>'\nexit 2\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-sys/fails"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt></txt>\n<tool></tool>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-sys",
+    "script": "#!/bin/sh\necho hello\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-sys/plain"
+  },
+  {
+   "expected": {
+    "markup_file": "<img>/nonexistent.svg</img>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-sys",
+    "script": "#!/bin/sh\necho '<img>/nonexistent.svg</img>'\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-sys/img"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt>ok</txt>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-sys",
+    "script": "#!/bin/sh\necho oops >&2\necho '<txt>ok</txt>'\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-sys/stderr-ignored"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt></txt>\n<tool></tool>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-sys",
+    "script": "#!/bin/sh\nprintf '<txt>%s</txt>' \"$(head -c 4000 /dev/zero | tr '\\0' a)\"\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-sys/too-long"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt>|C</txt>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-x",
+    "script": "#!/bin/sh\necho \"<txt>$SKY_PANEL_KIND|$LC_ALL</txt>\"\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-x/print-env"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt></txt>\n<tool></tool>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-x",
+    "script": "#!/bin/sh\necho '<txt>x</txt>'\nexit 2\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-x/fails"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt></txt>\n<tool></tool>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-x",
+    "script": "#!/bin/sh\necho hello\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-x/plain"
+  },
+  {
+   "expected": {
+    "markup_file": "<img>/nonexistent.svg</img>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-x",
+    "script": "#!/bin/sh\necho '<img>/nonexistent.svg</img>'\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-x/img"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt>ok</txt>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-x",
+    "script": "#!/bin/sh\necho oops >&2\necho '<txt>ok</txt>'\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-x/stderr-ignored"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt></txt>\n<tool></tool>",
+    "published": 1,
+    "running_after": false,
+    "runs": 1
+   },
+   "input": {
+    "panel": "panel-x",
+    "script": "#!/bin/sh\nprintf '<txt>%s</txt>' \"$(head -c 4000 /dev/zero | tr '\\0' a)\"\n"
+   },
+   "inventory": [
+    "G1-053",
+    "G1-054",
+    "G1-055",
+    "G1-062",
+    "G1-063",
+    "G1-065",
+    "G1-066",
+    "G1-067",
+    "G1-069",
+    "G1-070",
+    "G1-071"
+   ],
+   "name": "Panel.run/panel-x/too-long"
+  },
+  {
+   "expected": {
+    "markup_file": "<txt></txt>\n<tool></tool>",
+    "runs": 1
+   },
+   "input": {},
+   "inventory": [
+    "G1-064"
+   ],
+   "name": "Panel.run/no-renderer-found"
+  },
+  {
+   "expected": {
+    "left": [
+     "0123456789abcde",
+     "0123456789abcdeg",
+     "bbbbbbbbbbbbbbbb",
+     "cccccccccccccccc",
+     "dddddddddddddddd",
+     "eeeeeeeeeeeeeeee",
+     "short"
+    ]
+   },
+   "input": {
+    "dirs_with_mtimes": {
+     "0123456789abcde": 1080,
+     "0123456789abcdef": 1000,
+     "0123456789abcdeg": 1070,
+     "aaaaaaaaaaaaaaaa": 1020,
+     "bbbbbbbbbbbbbbbb": 1030,
+     "cccccccccccccccc": 1040,
+     "dddddddddddddddd": 1050,
+     "fedcba9876543210": 1010,
+     "short": 1060
+    },
+    "plus": "file eeeeeeeeeeeeeeee"
+   },
+   "inventory": [
+    "G1-166"
+   ],
+   "name": "prune_fire_cache"
+  },
+  {
+   "expected": {
+    "steps": [
+     {
+      "commands": {},
+      "debounce_calls": null,
+      "markup_files_left": [],
+      "reconcile_popen": [],
+      "signature_is_None": false,
+      "signature_sha": "52230bbdb10f0b6ded121dc612d6716066a3afd783792bae9d41abb9330c9826",
+      "step": "no-config",
+      "timers_armed": []
+     },
+     {
+      "commands": {
+       "c1": [
+        "command-c1",
+        "echo a",
+        1000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo a"
+        ]
+       ],
+       "c2": [
+        "command-c2",
+        "echo b",
+        2000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo b"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        1
+       ]
+      },
+      "markup_files_left": [
+       "command-c1.markup",
+       "command-c2.markup"
+      ],
+      "reconcile_popen": [
+       [
+        "@BOX@/bin/sky-panel-apply",
+        "--reconcile"
+       ]
+      ],
+      "signature_is_None": false,
+      "signature_sha": "8e4df5de6d91f9ad34aa20eec5a3ee7fa6a344df3a699b08010f8d3d990109c1",
+      "step": "two-commands",
+      "timers_armed": [
+       [
+        0,
+        "go"
+       ],
+       [
+        885,
+        "go"
+       ],
+       [
+        0,
+        "go"
+       ],
+       [
+        2000,
+        "go"
+       ]
+      ]
+     },
+     {
+      "commands": {
+       "c1": [
+        "command-c1",
+        "echo A",
+        1000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo A"
+        ]
+       ],
+       "c2": [
+        "command-c2",
+        "echo b",
+        2000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo b"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        7
+       ]
+      },
+      "markup_files_left": [
+       "command-c1.markup",
+       "command-c2.markup"
+      ],
+      "reconcile_popen": [
+       [
+        "@BOX@/bin/sky-panel-apply",
+        "--reconcile"
+       ]
+      ],
+      "signature_is_None": false,
+      "signature_sha": "7a95cd4b0e2450f55678e09ff3fb06b125e027be8b0c38bb3e40f8635df55ef2",
+      "step": "exec-changed-restarts",
+      "timers_armed": [
+       [
+        0,
+        "go"
+       ],
+       [
+        885,
+        "go"
+       ]
+      ]
+     },
+     {
+      "commands": {
+       "c1": [
+        "command-c1",
+        "echo A",
+        500,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo A"
+        ]
+       ],
+       "c2": [
+        "command-c2",
+        "echo b",
+        2000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo b"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        11
+       ]
+      },
+      "markup_files_left": [
+       "command-c1.markup",
+       "command-c2.markup"
+      ],
+      "reconcile_popen": [],
+      "signature_is_None": false,
+      "signature_sha": "7a95cd4b0e2450f55678e09ff3fb06b125e027be8b0c38bb3e40f8635df55ef2",
+      "step": "period-changed-restarts",
+      "timers_armed": [
+       [
+        0,
+        "go"
+       ],
+       [
+        385,
+        "go"
+       ]
+      ]
+     },
+     {
+      "commands": {
+       "c1": [
+        "command-c1",
+        "echo A",
+        500,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo A"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        15
+       ]
+      },
+      "markup_files_left": [
+       "command-c1.markup"
+      ],
+      "reconcile_popen": [
+       [
+        "@BOX@/bin/sky-panel-apply",
+        "--reconcile"
+       ]
+      ],
+      "signature_is_None": false,
+      "signature_sha": "6fad6948f60c5b6861f1e0d7e9fdfd4bb8dfd7b0ec837100ed37d5b10df4ce03",
+      "step": "c2-removed",
+      "timers_armed": []
+     },
+     {
+      "commands": {
+       "c1": [
+        "command-c1",
+        "echo A",
+        500,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo A"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        17
+       ]
+      },
+      "markup_files_left": [
+       "command-c1.markup"
+      ],
+      "reconcile_popen": [],
+      "signature_is_None": false,
+      "signature_sha": "6fad6948f60c5b6861f1e0d7e9fdfd4bb8dfd7b0ec837100ed37d5b10df4ce03",
+      "step": "colour-only-no-signature-change",
+      "timers_armed": []
+     },
+     {
+      "commands": {
+       "c1": [
+        "command-c1",
+        "echo A",
+        500,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo A"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        19
+       ]
+      },
+      "markup_files_left": [
+       "command-c1.markup"
+      ],
+      "reconcile_popen": [
+       [
+        "@BOX@/bin/sky-panel-apply",
+        "--reconcile"
+       ]
+      ],
+      "signature_is_None": false,
+      "signature_sha": "5393746b895018d433a8f3d431e371139c93fffb97cdc12d6ac069c2bb8c0da6",
+      "step": "gap-changed-signature",
+      "timers_armed": []
+     },
+     {
+      "commands": {
+       "my_cmd_1": [
+        "command-my_cmd_1",
+        "echo z",
+        1000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo z"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        21
+       ]
+      },
+      "markup_files_left": [
+       "command-my_cmd_1.markup"
+      ],
+      "reconcile_popen": [
+       [
+        "@BOX@/bin/sky-panel-apply",
+        "--reconcile"
+       ]
+      ],
+      "signature_is_None": false,
+      "signature_sha": "c83cad0add8b191c94aed004de7e59b0ceb87849168a8983436be34f7b6066ac",
+      "step": "odd-id-safe-key",
+      "timers_armed": [
+       [
+        0,
+        "go"
+       ],
+       [
+        885,
+        "go"
+       ]
+      ]
+     },
+     {
+      "commands": {
+       "my_cmd_1": [
+        "command-my_cmd_1",
+        "echo z",
+        1000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo z"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        25
+       ]
+      },
+      "markup_files_left": [
+       "command-my_cmd_1.markup"
+      ],
+      "reconcile_popen": [
+       [
+        "@BOX@/bin/sky-panel-apply",
+        "--reconcile"
+       ]
+      ],
+      "signature_is_None": false,
+      "signature_sha": "610f1230d05e7be6f6b9d867a384d1d629e16a10455dc06f7909916fd411fc7e",
+      "step": "gap-scale",
+      "timers_armed": []
+     },
+     {
+      "commands": {
+       "my_cmd_1": [
+        "command-my_cmd_1",
+        "echo z",
+        1000,
+        false,
+        [
+         "sh",
+         "-c",
+         "echo z"
+        ]
+       ]
+      },
+      "debounce_calls": {
+       "changed_timers": [
+        [
+         300,
+         "fire"
+        ],
+        [
+         300,
+         "fire"
+        ]
+       ],
+       "removed_timer_ids": [
+        27
+       ]
+      },
+      "markup_files_left": [
+       "command-my_cmd_1.markup"
+      ],
+      "reconcile_popen": [],
+      "signature_is_None": false,
+      "signature_sha": "610f1230d05e7be6f6b9d867a384d1d629e16a10455dc06f7909916fd411fc7e",
+      "step": "text-scale-no-signature-change",
+      "timers_armed": []
+     }
+    ]
+   },
+   "input": {
+    "note": "one PanelLive across the steps; panel.json rewritten before each step; the first step constructs it, later steps call changed() twice then fire()",
+    "steps": [
+     [
+      "no-config",
+      null
+     ],
+     [
+      "two-commands",
+      {
+       "items": [
+        {
+         "exec": "echo a",
+         "id": "c1",
+         "kind": "command",
+         "period": 1000,
+         "visible": true
+        },
+        {
+         "exec": "echo b",
+         "id": "c2",
+         "kind": "command",
+         "period": 2000,
+         "visible": true
+        },
+        {
+         "exec": "echo c",
+         "id": "c3",
+         "kind": "command",
+         "period": 1000,
+         "visible": false
+        }
+       ]
+      }
+     ],
+     [
+      "exec-changed-restarts",
+      {
+       "items": [
+        {
+         "exec": "echo A",
+         "id": "c1",
+         "kind": "command",
+         "period": 1000,
+         "visible": true
+        },
+        {
+         "exec": "echo b",
+         "id": "c2",
+         "kind": "command",
+         "period": 2000,
+         "visible": true
+        }
+       ]
+      }
+     ],
+     [
+      "period-changed-restarts",
+      {
+       "items": [
+        {
+         "exec": "echo A",
+         "id": "c1",
+         "kind": "command",
+         "period": 500,
+         "visible": true
+        },
+        {
+         "exec": "echo b",
+         "id": "c2",
+         "kind": "command",
+         "period": 2000,
+         "visible": true
+        }
+       ]
+      }
+     ],
+     [
+      "c2-removed",
+      {
+       "items": [
+        {
+         "exec": "echo A",
+         "id": "c1",
+         "kind": "command",
+         "period": 500,
+         "visible": true
+        }
+       ]
+      }
+     ],
+     [
+      "colour-only-no-signature-change",
+      {
+       "items": [
+        {
+         "color": "#ff0000",
+         "exec": "echo A",
+         "id": "c1",
+         "kind": "command",
+         "period": 500,
+         "visible": true
+        }
+       ]
+      }
+     ],
+     [
+      "gap-changed-signature",
+      {
+       "items": [
+        {
+         "exec": "echo A",
+         "gap": 30,
+         "id": "c1",
+         "kind": "command",
+         "period": 500,
+         "visible": true
+        }
+       ]
+      }
+     ],
+     [
+      "odd-id-safe-key",
+      {
+       "items": [
+        {
+         "exec": "echo z",
+         "id": "my cmd/1",
+         "kind": "command",
+         "period": 1000,
+         "visible": true
+        }
+       ]
+      }
+     ],
+     [
+      "gap-scale",
+      {
+       "items": [
+        {
+         "exec": "echo z",
+         "id": "my cmd/1",
+         "kind": "command",
+         "period": 1000,
+         "visible": true
+        }
+       ],
+       "look": {
+        "gap_scale": 1.5
+       }
+      }
+     ],
+     [
+      "text-scale-no-signature-change",
+      {
+       "items": [
+        {
+         "exec": "echo z",
+         "id": "my cmd/1",
+         "kind": "command",
+         "period": 1000,
+         "visible": true
+        }
+       ],
+       "look": {
+        "gap_scale": 1.5,
+        "text_scale": 1.2
+       }
+      }
+     ]
+    ]
+   },
+   "inventory": [
+    "G1-175",
+    "G1-176",
+    "G1-177",
+    "G1-178",
+    "G1-180",
+    "G1-181",
+    "G1-183",
+    "G1-184",
+    "G1-185",
+    "G1-186",
+    "G1-187",
+    "G1-188",
+    "G1-189",
+    "G1-190",
+    "G1-191"
+   ],
+   "name": "PanelLive/sequence"
+  }
+ ],
+ "fixture": "genmond-panel",
+ "generator": "tools/panel-fixtures-gen.py",
+ "inventory": [
+  "G1-007",
+  "G1-051",
+  "G1-052",
+  "G1-053",
+  "G1-054",
+  "G1-055",
+  "G1-062",
+  "G1-063",
+  "G1-064",
+  "G1-065",
+  "G1-066",
+  "G1-067",
+  "G1-069",
+  "G1-070",
+  "G1-071",
+  "G1-166",
+  "G1-175",
+  "G1-176",
+  "G1-177",
+  "G1-178",
+  "G1-180",
+  "G1-181",
+  "G1-183",
+  "G1-184",
+  "G1-185",
+  "G1-186",
+  "G1-187",
+  "G1-188",
+  "G1-189",
+  "G1-190",
+  "G1-191"
+ ],
+ "notes": [
+  "Panel.command() search, Panel.run()/work() with a real stand-in script as the renderer (env LC_ALL=C, SKY_PANEL_KIND per panel), CommandPanel, PanelLive.sync/fire (GLib timers and Popen recorded),",
+  "prune_fire_cache. The renderer scripts are inputs (they print what the case says); everything else is the original code. The 10 s timeout is not exercised («не проверено»)."
+ ],
+ "originals": [
+  "desktop-hosts/spectre/bin/sky-genmond"
+ ],
+ "script_transform": []
+}
