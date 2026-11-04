@@ -1,0 +1,266 @@
+//! Step 2.2f, the weather data worker with a fake network and a real directory (no Open-Meteo, ever): the events that replace the 60 s
+//! `sky-weather.timer`.
+//!
+//! * no cache -> one fetch -> a snapshot, the cache in the original's format, no second request while it is fresh;
+//! * a failed fetch -> `.retry` with 15 minutes, the offline note, no second request (backoff);
+//! * the menu's Python `--fetch` writing the cache (inotify, no request of ours); another fetcher holding the lock (no request, wake
+//!   when it lets go, and when it wrote nothing we fetch ourselves);
+//! * the 3 h dim arrives as an event at its moment; a clock jump + `nudge` re-evaluates; the cache removed -> "no data" -> refetch;
+//! * the real client (`ureq`) against a local HTTP server: body, status >= 400, refused connection.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sky_panel::data::weather::{self, Http, Paths, Snapshot, Source, UreqHttp};
+
+const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
+
+fn sandbox(name: &str) -> Paths {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = PathBuf::from(TARGET_TMP).join(format!("weather-ev-{name}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    Paths::new(dir.join("panel-weather.json"), dir.join("location"))
+}
+
+fn body(temp: f64) -> String {
+    let times = format!("[{}]", vec!["\"t\""; 24].join(","));
+    let zeros = format!("[{}]", vec!["0"; 24].join(","));
+    format!(
+        r#"{{"current":{{"weather_code":0,"temperature_2m":{temp},"apparent_temperature":1.5,"wind_speed_10m":5.2,"relative_humidity_2m":63,"is_day":1}},"daily":{{"temperature_2m_min":[3.0,1.0],"temperature_2m_max":[14.0,2.0]}},"hourly":{{"time":{times},"weather_code":{zeros},"temperature_2m":{zeros},"is_day":{zeros}}}}}"#
+    )
+}
+
+fn cache_text(temp: f64, fetched: f64) -> String {
+    let v: serde_json::Value = serde_json::from_str(&body(temp)).expect("json");
+    let mut v = v;
+    v["fetched"] = serde_json::Value::from(fetched);
+    v.to_string()
+}
+
+/// Write like Python's `os.replace(tmp, path)`.
+fn put(path: &std::path::Path, text: &str) {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, text).expect("write");
+    std::fs::rename(&tmp, path).expect("rename");
+}
+
+#[derive(Clone)]
+struct Fake {
+    calls: Arc<AtomicUsize>,
+    /// `None`: every request fails
+    answer: Arc<Mutex<Option<String>>>,
+}
+
+impl Fake {
+    fn new(answer: Option<String>) -> Fake {
+        Fake { calls: Arc::new(AtomicUsize::new(0)), answer: Arc::new(Mutex::new(answer)) }
+    }
+}
+
+impl Http for Fake {
+    fn get(&self, _url: &str) -> Result<Vec<u8>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answer.lock().expect("lock").clone().map(String::into_bytes).ok_or_else(|| "offline".to_string())
+    }
+}
+
+fn start(paths: &Paths, fake: &Fake, now: Arc<dyn Fn() -> f64 + Send + Sync>) -> (weather::Handle, Receiver<Snapshot>) {
+    let (tx, rx) = channel();
+    let h = weather::spawn(Source { paths: paths.clone(), http: Box::new(fake.clone()), now }, Box::new(move |s| tx.send(s).expect("send"))).expect("spawn");
+    (h, rx)
+}
+
+fn real_now() -> Arc<dyn Fn() -> f64 + Send + Sync> {
+    Arc::new(weather::wall_now)
+}
+
+/// Snapshots until one satisfies `pred` (or the time is up).
+fn wait_for(rx: &Receiver<Snapshot>, secs: f64, pred: impl Fn(&Snapshot) -> bool) -> Option<Snapshot> {
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(s) if pred(&s) => return Some(s),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn quiet(rx: &Receiver<Snapshot>, ms: u64) -> bool {
+    rx.recv_timeout(Duration::from_millis(ms)).is_err()
+}
+
+#[test]
+fn no_cache_one_fetch_then_fresh_and_quiet() {
+    let paths = sandbox("first");
+    let fake = Fake::new(Some(body(12.4)));
+    let (h, rx) = start(&paths, &fake, real_now());
+    let first = rx.recv_timeout(Duration::from_secs(2)).expect("first snapshot");
+    // (the first snapshot may already be the fetched one when the fetch is fast)
+    let got = if first.reading.is_some() { first } else { wait_for(&rx, 3.0, |s| s.reading.is_some()).expect("snapshot after the fetch") };
+    let r = got.reading.expect("reading");
+    assert_eq!((r.code, r.temp, r.feels, r.tmin, r.tmax), (0, 12, 2, 3, 14)); // round(1.5) = 2 (half to even)
+    assert!(!got.offline && !got.stale);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    let text = std::fs::read_to_string(&paths.cache).expect("cache");
+    assert!(text.contains(r#""fetched": "#) && text.contains(r#"{"current": {"#), "{text}"); // parity: D2-133
+    assert!(paths.lock.exists() && !paths.retry.exists());
+    assert!(quiet(&rx, 400), "fresh: nothing more to say");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "fresh for 15 minutes: no second request"); // parity: D2-157
+    h.stop();
+}
+
+#[test]
+fn a_failed_fetch_backs_off_and_shows_the_offline_note() {
+    let paths = sandbox("fail");
+    let fake = Fake::new(None);
+    let (h, rx) = start(&paths, &fake, real_now());
+    let s = wait_for(&rx, 3.0, |s| s.offline).expect("offline snapshot");
+    assert!(s.reading.is_none());
+    let retry: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&paths.retry).expect("retry")).expect("json");
+    assert_eq!(retry["delay"], 15); // parity: D2-151
+    let next = retry["next"].as_f64().expect("next");
+    assert!((next - weather::wall_now() - 900.0).abs() < 5.0, "next = now + 15 min: {next}");
+    assert!(quiet(&rx, 500));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "backoff: no second request");
+    h.stop();
+}
+
+#[test]
+fn the_menus_python_fetch_is_seen_without_a_request_of_ours() {
+    let paths = sandbox("external");
+    put(&paths.cache, &cache_text(12.4, weather::wall_now() - 5.0));
+    let fake = Fake::new(Some(body(99.0)));
+    let (h, rx) = start(&paths, &fake, real_now());
+    let first = rx.recv_timeout(Duration::from_secs(2)).expect("first");
+    assert_eq!(first.reading.expect("reading").temp, 12);
+    // what `weathermenu` -> `panel-weather --fetch` does: flock the lock, write cache.tmp, os.replace, close the lock
+    put(&paths.cache, &cache_text(20.0, weather::wall_now()));
+    let s = wait_for(&rx, 2.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 20)).expect("new reading by inotify"); // parity: D2-175
+    assert!(!s.stale);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    h.stop();
+}
+
+#[test]
+fn another_fetcher_holding_the_lock_is_waited_for() {
+    // it writes the cache
+    let paths = sandbox("lock-writes");
+    let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
+    let fake = Fake::new(Some(body(7.0)));
+    let (h, rx) = start(&paths, &fake, real_now());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
+    assert!(quiet(&rx, 500));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "a fetch is running elsewhere: no request"); // parity: D2-154
+    put(&paths.cache, &cache_text(21.0, weather::wall_now()));
+    drop(holder);
+    assert!(wait_for(&rx, 2.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 21)).is_some());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    h.stop();
+
+    // it dies without a result: its lock closing wakes us and we fetch
+    let paths = sandbox("lock-dies");
+    let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
+    rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
+    let fake = Fake::new(Some(body(8.0)));
+    let (h, rx) = start(&paths, &fake, real_now());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("first"), Snapshot::EMPTY);
+    assert!(quiet(&rx, 300));
+    drop(holder);
+    assert!(wait_for(&rx, 3.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 8)).is_some());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    h.stop();
+}
+
+#[test]
+fn the_dim_arrives_as_an_event_at_three_hours() {
+    let paths = sandbox("dim");
+    let fetched = weather::wall_now() - weather::STALE_AFTER + 0.7;
+    put(&paths.cache, &cache_text(12.4, fetched));
+    let fake = Fake::new(None); // stale (> 15 min): a fetch is tried and fails: backoff
+    let (h, rx) = start(&paths, &fake, real_now());
+    let first = rx.recv_timeout(Duration::from_secs(2)).expect("first");
+    assert!(!first.stale);
+    let dim = wait_for(&rx, 3.0, |s| s.stale).expect("the dimmed snapshot"); // parity: D2-160
+    assert!(dim.reading.is_some() && dim.offline);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    h.stop();
+}
+
+#[test]
+fn a_clock_jump_and_nudge_reevaluate_the_deadlines() {
+    let paths = sandbox("nudge");
+    let jump = Arc::new(Mutex::new(0.0f64));
+    let j = Arc::clone(&jump);
+    let now: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(move || weather::wall_now() + *j.lock().expect("lock"));
+    put(&paths.cache, &cache_text(12.4, weather::wall_now() - 800.0)); // due in 100 s
+    let fake = Fake::new(Some(body(13.0)));
+    let (h, rx) = start(&paths, &fake, now);
+    rx.recv_timeout(Duration::from_secs(2)).expect("first");
+    assert!(quiet(&rx, 300));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    *jump.lock().expect("lock") = 200.0; // suspend: the wall clock is 200 s ahead of the monotonic timeout
+    h.nudge();
+    let s = wait_for(&rx, 3.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 13)).expect("fetched after the jump");
+    assert!(!s.stale);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    h.stop();
+}
+
+#[test]
+fn the_cache_removed_shows_no_data_and_is_fetched_again() {
+    let paths = sandbox("removed");
+    put(&paths.cache, &cache_text(12.4, weather::wall_now() - 10.0));
+    let fake = Fake::new(Some(body(14.0)));
+    let (h, rx) = start(&paths, &fake, real_now());
+    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").reading.is_some());
+    std::fs::remove_file(&paths.cache).expect("rm");
+    assert!(wait_for(&rx, 2.0, |s| s.reading.is_none()).is_some(), "no data first"); // parity: D2-158
+    let s = wait_for(&rx, 3.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == 14)).expect("fetched again");
+    assert!(!s.offline);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    h.stop();
+}
+
+/// One HTTP answer on a local port: returns the address and the request line it saw.
+fn serve(status: &str, payload: &'static str) -> (String, std::thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = format!("http://{}/v1/forecast?latitude=50.26", listener.local_addr().expect("addr"));
+    let status = status.to_string();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 2048];
+        let n = s.read(&mut buf).expect("read");
+        let request = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+        s.write_all(reply.as_bytes()).expect("write");
+        request
+    });
+    (addr, t)
+}
+
+#[test]
+fn the_real_client_reads_a_body_and_fails_like_urlopen() {
+    let client = UreqHttp::new();
+    let (url, t) = serve("200 OK", r#"{"ok": true}"#);
+    assert_eq!(client.get(&url).expect("body"), br#"{"ok": true}"#);
+    assert!(t.join().expect("server").starts_with("GET /v1/forecast?latitude=50.26 HTTP/1.1")); // parity: D2-131
+    let (url, t) = serve("500 Internal Server Error", "nope");
+    assert!(client.get(&url).is_err(), "HTTP errors raise in urlopen");
+    t.join().expect("server");
+    let dead = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        format!("http://{}/", l.local_addr().expect("addr"))
+    };
+    assert!(client.get(&dead).is_err(), "connection refused");
+}

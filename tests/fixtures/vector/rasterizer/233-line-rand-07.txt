@@ -1,0 +1,30 @@
+kind line
+aa 1
+size 24 20
+clip none
+bg 0xffcccccc
+color 0xffe05020
+xf 1.4038 1.4038 -0.8342903744882064 -0.7491140224862023
+line 0.03887301889252637 9.920411748678639 0.03887301889252637 0.7050823109133337 6.98158282346021 square
+premult bg 0xffcccccc color 0xffe05020
+expect
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffe05020 ffe05020 ffe05020 ffe05020 ffcebdb8 ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffcec3bf ffcec3bf ffcec3bf ffcec3bf ffcccbca ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc

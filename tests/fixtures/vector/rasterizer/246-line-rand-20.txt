@@ -1,0 +1,30 @@
+kind line
+aa 0
+size 24 20
+clip none
+bg 0xff404040
+color 0xffffffff
+xf 2.0 2.0 -0.012256225234275497 0.4191375741724128
+line 1.6244377261181686 4.065368098545873 19.433785448257417 6.915066564971518 5.692942436210647 flat
+premult bg 0xff404040 color 0xffffffff
+expect
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040
+ff404040 ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040
+ff404040 ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040
+ff404040 ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ff404040 ff404040 ff404040 ff404040
+ff404040 ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff ffffffff
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ffffffff
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040
+ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040 ff404040

@@ -1,0 +1,707 @@
+//! The weather item's data (step 2.2f, inventory D2-092..D2-176, deviation M9): the translation of `desktop-hosts/spectre/bin/panel-weather`
+//! (main run, `--fetch`) and of the 60 s `sky-weather.timer` that ran it.
+//!
+//! The original ran every minute (timer -> `panel-weather` -> genmond picture): it read `~/.cache/panel-weather.json`, and when
+//! the reading was older than 15 minutes (or absent) and no `.retry` backoff was pending and no fetch held `panel-weather.json.lock`,
+//! it started a DETACHED `panel-weather --fetch` (so the panel never waited for the network). A failed fetch wrote
+//! `panel-weather.json.retry` = `{"delay": minutes, "next": epoch}` with the delay 15, 30, 60, 60 ... minutes. The reading is dimmed
+//! after 3 hours. The Python module stays on disk as the library of `weathermenu.py` (`--fetch` when the menu opens without a
+//! cache, `--locate` -> `--fetch-force`), so the file format, the paths and the lock are kept exactly: after the flip the panel is
+//! the only periodic writer, and the menu's own Python runs take the same `flock`.
+//!
+//! Here one worker thread does all of it with no 60 s poll: it sleeps in `poll(2)` on an inotify descriptor (the cache directory:
+//! `panel-weather.json`, `.retry`, `.lock`, i.e. what the menu's Python fetch writes) and an eventfd (`Handle::nudge`: after a
+//! screen wake), with the deadline of the next due event as timeout: the moment `age > 900` and `now >= retry.next`, and the moment
+//! `age > 10800` (the dim). Every change is delivered as a [`Snapshot`]; the fetch itself runs on that same thread (the render loop
+//! never waits for the network, like the detached child).
+
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::fs::{FlockOperation, flock, inotify};
+use serde_json::Value;
+
+use crate::data::date::Strings;
+use crate::settings::pyvalue::{self, py_float_repr, round_half_even};
+
+/// `MAX_AGE`: refetch after 15 minutes (strictly older).
+pub const MAX_AGE: f64 = 900.0;
+/// `STALE_AFTER`: dim after 3 hours (strictly older).
+pub const STALE_AFTER: f64 = 10_800.0;
+/// `LAT, LON` without `~/.config/sky-desktop/weather`: the city centre of Zhytomyr.
+pub const DEFAULT_LAT_LON: (f64, f64) = (50.26, 28.67);
+/// `urlopen(URL, timeout=8)`.
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// The minimum distance between two attempts of this process that left no trace (neither cache nor `.retry` could be written; the
+/// old timer's period), so the loop cannot spin.
+pub const ATTEMPT_GAP_SECS: f64 = 60.0;
+
+/// The files of the item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paths {
+    /// `CACHE`: `${XDG_CACHE_HOME:-~/.cache}/panel-weather.json`
+    pub cache: PathBuf,
+    /// `RETRY`: `CACHE + ".retry"`
+    pub retry: PathBuf,
+    /// `CACHE + ".lock"`
+    pub lock: PathBuf,
+    /// `~/.config/sky-desktop/weather` (not XDG: the original uses `expanduser`)
+    pub location: PathBuf,
+}
+
+impl Paths {
+    /// `os.environ.get("XDG_CACHE_HOME", ~/.cache)`: the variable is used when it is SET, even empty (then the path is relative).
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Paths {
+        let home = env("HOME").filter(|h| !h.is_empty()).map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        let dir = match env("XDG_CACHE_HOME") {
+            Some(d) => PathBuf::from(d),
+            None => home.join(".cache"),
+        };
+        Paths::new(dir.join("panel-weather.json"), home.join(".config/sky-desktop/weather"))
+    }
+
+    pub fn new(cache: PathBuf, location: PathBuf) -> Paths {
+        let with = |suffix: &str| {
+            let mut s = cache.clone().into_os_string();
+            s.push(suffix);
+            PathBuf::from(s)
+        };
+        Paths { retry: with(".retry"), lock: with(".lock"), cache, location }
+    }
+
+    fn cache_dir(&self) -> &Path {
+        match self.cache.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        }
+    }
+}
+
+/// `LAT, LON` of the location file: the first two whitespace separated fields as floats; anything wrong keeps the default.
+pub fn read_lat_lon(location: &Path) -> (f64, f64) {
+    let Ok(text) = std::fs::read_to_string(location) else { return DEFAULT_LAT_LON };
+    let mut fields = text.split_whitespace();
+    match (fields.next().map(str::parse::<f64>), fields.next().map(str::parse::<f64>)) {
+        (Some(Ok(lat)), Some(Ok(lon))) => (lat, lon),
+        _ => DEFAULT_LAT_LON,
+    }
+}
+
+/// `URL`: the Open-Meteo request (f-string of the two floats: Python's `repr`).
+pub fn url_for(lat: f64, lon: f64) -> String {
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
+&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m,is_day\
+&hourly=weather_code,temperature_2m,is_day&forecast_hours=24\
+&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=2",
+        py_float_repr(lat),
+        py_float_repr(lon)
+    )
+}
+
+// ------------------------------------------------------------------------------------------------------------- picture names
+
+/// `icon_file(code, is_day)`: the PNG of a WMO weather code (`None` and unknown codes: `not-available.png`).
+pub fn icon_file(code: Option<i64>, is_day: bool) -> String {
+    let day_or = |day: &'static str, night: &'static str| if is_day { day } else { night };
+    let name = match code {
+        Some(0) => day_or("clear-day", "clear-night"),
+        Some(1 | 2) => day_or("partly-cloudy-day", "partly-cloudy-night"),
+        Some(3) => "overcast",
+        Some(45 | 48) => "fog",
+        Some(51 | 53 | 55 | 56 | 57) => "drizzle",
+        Some(61 | 63 | 65) => "rain",
+        Some(66 | 67) => "sleet",
+        Some(71 | 73 | 75 | 77) => "snow",
+        Some(80..=82) => day_or("partly-cloudy-day-rain", "rain"),
+        Some(85 | 86) => day_or("partly-cloudy-day-snow", "snow"),
+        Some(95) => "thunderstorms",
+        Some(96 | 99) => "thunderstorms-rain",
+        _ => "not-available",
+    };
+    format!("{name}.png")
+}
+
+// ------------------------------------------------------------------------------------------------------------------ the cache
+
+/// `isinstance(v, (int, float)) and not bool and math.isfinite(v)` for a JSON value (the parser refuses NaN and out-of-range ints).
+fn number(v: Option<&Value>) -> bool {
+    v.is_some_and(|v| v.is_number() && v.as_f64().is_some_and(f64::is_finite))
+}
+
+/// `valid(data, fetched)`: `current.{weather_code,temperature_2m,apparent_temperature}` and `daily.temperature_2m_{min,max}[0]` are
+/// finite numbers (and `fetched` when required). Everything else of the answer is not validated here.
+pub fn valid(data: &Value, fetched: bool) -> bool {
+    let cur = data.get("current");
+    if !["weather_code", "temperature_2m", "apparent_temperature"].iter().all(|k| number(cur.and_then(|c| c.get(k)))) {
+        return false;
+    }
+    let daily = data.get("daily");
+    if !["temperature_2m_min", "temperature_2m_max"].iter().all(|k| number(daily.and_then(|d| d.get(k)).and_then(|l| l.get(0)))) {
+        return false;
+    }
+    !fetched || number(data.get("fetched"))
+}
+
+/// `json.loads` (the loader's own parser: exact floats, `NaN` accepted and then refused by [`valid`]).
+pub fn parse_json(text: &str) -> Option<Value> {
+    pyvalue::parse(text).ok().map(|v| v.to_serde())
+}
+
+/// `load_cache()`: the parsed file, when it is valid and carries `fetched`.
+pub fn load_cache(path: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let data = parse_json(&text)?;
+    valid(&data, true).then_some(data)
+}
+
+/// `retry_state()`: the parsed `.retry` file; `None` (the original's `{}`) when unreadable or not JSON. A JSON value that is not an
+/// object is kept: it is truthy (offline) in the original too.
+pub fn retry_state(path: &Path) -> Option<Value> {
+    parse_json(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Python truthiness of a JSON value (`bool(retry)`).
+pub fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// `retry.get("next", 0)`: a number, else 0. (The original crashes with `AttributeError` when the file holds a list and the reading is
+/// stale; here such a file means "no next": deviation M-2.2f-6.)
+pub fn retry_next(retry: Option<&Value>) -> f64 {
+    retry.and_then(|r| r.get("next")).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+/// The numbers of one cached reading.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    pub code: i64,
+    pub is_day: bool,
+    /// `round(current.temperature_2m)` (half to even)
+    pub temp: i64,
+    pub feels: i64,
+    pub tmin: i64,
+    pub tmax: i64,
+    /// `str(current.get("wind_speed_10m", "?"))`
+    pub wind: String,
+    /// `str(current.get("relative_humidity_2m", "?"))`
+    pub humidity: String,
+    /// `fetched` (epoch seconds)
+    pub fetched: f64,
+}
+
+fn rounded(v: Option<&Value>) -> i64 {
+    v.and_then(Value::as_f64).map_or(0, |f| round_half_even(f) as i64)
+}
+
+fn py_text(v: Option<&Value>) -> String {
+    v.map_or_else(|| "?".to_string(), |v| pyvalue::Value::from_serde(v).py_str())
+}
+
+impl Reading {
+    /// The numbers of a VALID cache ([`load_cache`]).
+    pub fn from_cache(data: &Value) -> Option<Reading> {
+        if !valid(data, true) {
+            return None;
+        }
+        let cur = data.get("current")?;
+        let daily = data.get("daily")?;
+        let first = |k: &str| daily.get(k).and_then(|l| l.get(0));
+        Some(Reading {
+            code: cur.get("weather_code").and_then(Value::as_f64).map_or(0, |f| f.trunc() as i64),
+            is_day: cur.get("is_day").is_none_or(truthy),
+            temp: rounded(cur.get("temperature_2m")),
+            feels: rounded(cur.get("apparent_temperature")),
+            tmin: rounded(first("temperature_2m_min")),
+            tmax: rounded(first("temperature_2m_max")),
+            wind: py_text(cur.get("wind_speed_10m")),
+            humidity: py_text(cur.get("relative_humidity_2m")),
+            fetched: data.get("fetched").and_then(Value::as_f64)?,
+        })
+    }
+
+    /// `age = time.time() - float(cached["fetched"])` (negative when the clock jumped back).
+    pub fn age(&self, now: f64) -> f64 {
+        now - self.fetched
+    }
+
+    /// `age > STALE_AFTER`: the picture is dimmed.
+    pub fn stale(&self, now: f64) -> bool {
+        self.age(now) > STALE_AFTER
+    }
+}
+
+/// What the item shows at a given moment: the reading (`None` = "no data"), the offline note, the dim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub reading: Option<Reading>,
+    /// `bool(retry_state())`
+    pub offline: bool,
+    /// `age > 3 h` (always false without a reading)
+    pub stale: bool,
+}
+
+impl Snapshot {
+    pub const EMPTY: Snapshot = Snapshot { reading: None, offline: false, stale: false };
+}
+
+/// The two files the decision depends on, as one run of the wrapper read them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct State {
+    pub cache: Option<Value>,
+    pub retry: Option<Value>,
+}
+
+impl State {
+    pub fn load(paths: &Paths) -> State {
+        State { cache: load_cache(&paths.cache), retry: retry_state(&paths.retry) }
+    }
+
+    pub fn reading(&self) -> Option<Reading> {
+        self.cache.as_ref().and_then(Reading::from_cache)
+    }
+
+    pub fn offline(&self) -> bool {
+        self.retry.as_ref().is_some_and(truthy)
+    }
+
+    pub fn snapshot(&self, now: f64) -> Snapshot {
+        let reading = self.reading();
+        let stale = reading.as_ref().is_some_and(|r| r.stale(now));
+        Snapshot { reading, offline: self.offline(), stale }
+    }
+
+    /// `(age is None or age > MAX_AGE) and time.time() >= retry.get("next", 0)`; the `not fetching()` part is the caller's.
+    pub fn wants_fetch(&self, now: f64) -> bool {
+        let age = self.reading().map(|r| r.age(now));
+        age.is_none_or(|a| a > MAX_AGE) && now >= retry_next(self.retry.as_ref())
+    }
+
+    /// The first moment after `now` at which [`State::wants_fetch`] becomes true: `max(fetched + 900, retry.next)`.
+    pub fn fetch_due(&self) -> f64 {
+        let aged = self.reading().map_or(f64::NEG_INFINITY, |r| r.fetched + MAX_AGE);
+        aged.max(retry_next(self.retry.as_ref()))
+    }
+
+    /// The moment the dim starts (`fetched + 10800`), when it has not started.
+    pub fn stale_due(&self, now: f64) -> Option<f64> {
+        let r = self.reading()?;
+        (!r.stale(now)).then_some(r.fetched + STALE_AFTER)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------------ the tooltip
+
+/// Python `str.capitalize()`: the first character upper case, the rest lower case.
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect(),
+        None => String::new(),
+    }
+}
+
+/// `{value:+d}`
+fn signed(v: i64) -> String {
+    format!("{v:+}")
+}
+
+/// The `<tool>` text of the wrapper (language `lang` = `strings.lang()`): "no data" + credit, or `weather.tip.body` + credit.
+pub fn tooltip(strings: &mut Strings, lang: &str, snap: &Snapshot, now: f64) -> String {
+    let credit = strings.t(lang, "weather.tip.credit", &[]);
+    let Some(r) = &snap.reading else {
+        return format!("{}\n{credit}", strings.t(lang, "weather.tip.no_data", &[]));
+    };
+    let age = r.age(now);
+    let when = if age < 90.0 {
+        strings.t(lang, "weather.tip.just_now", &[])
+    } else if age < 3600.0 {
+        strings.t(lang, "weather.tip.minutes", &[&((age / 60.0).floor() as i64).to_string()])
+    } else {
+        strings.t(lang, "weather.tip.hours", &[&((age / 3600.0).floor() as i64).to_string()])
+    };
+    let note = if snap.offline { format!("\n({})", strings.t(lang, "weather.tip.offline", &[])) } else { String::new() };
+    let condition = capitalize(&strings.t(lang, &format!("weather.wmo.{}", r.code), &[]));
+    let body = strings.t(
+        lang,
+        "weather.tip.body",
+        &[&condition, &signed(r.temp), &signed(r.feels), &signed(r.tmin), &signed(r.tmax), &r.wind, &r.humidity, &when, &note],
+    );
+    format!("{body}\n{credit}")
+}
+
+// -------------------------------------------------------------------------------------------------------------------- the fetch
+
+/// The network seam: one GET, the whole body. Any error is a failed fetch (the original catches every `Exception`).
+pub trait Http: Send {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String>;
+}
+
+/// The real client: `ureq` (rustls, bundled roots), `timeout=8` as a global limit, redirects followed, status >= 400 is an error
+/// (like `urllib.request.urlopen`).
+pub struct UreqHttp {
+    agent: ureq::Agent,
+}
+
+impl UreqHttp {
+    pub fn new() -> UreqHttp {
+        let config = ureq::Agent::config_builder().timeout_global(Some(FETCH_TIMEOUT)).build();
+        UreqHttp { agent: config.into() }
+    }
+}
+
+impl Default for UreqHttp {
+    fn default() -> Self {
+        UreqHttp::new()
+    }
+}
+
+impl Http for UreqHttp {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        let mut response = self.agent.get(url).call().map_err(|e| e.to_string())?;
+        response.body_mut().read_to_vec().map_err(|e| e.to_string())
+    }
+}
+
+/// `json.dump(data, f)` with Python's defaults: separators `", "` and `": "`, `ensure_ascii`. (Key order is sorted, not the
+/// answer's order: M-2.2f-5; every reader parses the JSON.)
+struct PyFormatter;
+
+impl serde_json::ser::Formatter for PyFormatter {
+    fn begin_array_value<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { w.write_all(b", ") }
+    }
+
+    fn begin_object_key<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { w.write_all(b", ") }
+    }
+
+    fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(b": ")
+    }
+
+    fn write_string_fragment<W: ?Sized + Write>(&mut self, w: &mut W, fragment: &str) -> io::Result<()> {
+        let mut plain = String::new();
+        for c in fragment.chars() {
+            if c.is_ascii() {
+                plain.push(c);
+            } else {
+                w.write_all(plain.as_bytes())?;
+                plain.clear();
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    write!(w, "\\u{u:04x}")?;
+                }
+            }
+        }
+        w.write_all(plain.as_bytes())
+    }
+}
+
+/// The text `json.dumps` writes for a value.
+pub fn dumps(v: &Value) -> String {
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, PyFormatter);
+    if serde::Serialize::serialize(v, &mut ser).is_err() {
+        return String::new();
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Epoch seconds as Python prints a float (`time.time()` is one).
+fn float_value(f: f64) -> Value {
+    serde_json::from_str(&py_float_repr(f)).unwrap_or(Value::Null)
+}
+
+/// `os.replace(tmp, path)` after writing `text` to `<path>.tmp`.
+fn write_replace(path: &Path, text: &str) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// `fetch()`: GET, validate, stamp `fetched`, write the cache. Any failure is an `Err` (the caller records the backoff).
+pub fn fetch(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<Value, String> {
+    let (lat, lon) = read_lat_lon(&paths.location);
+    let body = http.get(&url_for(lat, lon))?;
+    let mut data = parse_json(&String::from_utf8(body).map_err(|e| e.to_string())?).ok_or("invalid JSON")?;
+    if !valid(&data, false) {
+        return Err("Incomplete weather response".into());
+    }
+    let hourly_ok = data.get("hourly").is_some_and(|h| {
+        h.is_object() && ["time", "weather_code", "temperature_2m", "is_day"].iter().all(|k| h.get(k).and_then(Value::as_array).is_some_and(|l| l.len() >= 24))
+    });
+    if !hourly_ok {
+        return Err("Incomplete hourly weather response".into());
+    }
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("fetched".into(), float_value(now()));
+    }
+    std::fs::create_dir_all(paths.cache_dir()).map_err(|e| e.to_string())?;
+    write_replace(&paths.cache, &dumps(&data)).map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+/// How a `--fetch` run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetched {
+    /// the cache was written (the `.retry` file removed)
+    Done,
+    /// the request failed: the `.retry` file now says when to try again
+    Failed,
+    /// another process holds `panel-weather.json.lock` (`fetch_now` returned `True` without fetching)
+    Busy,
+}
+
+/// `delay = min(60, retry.get("delay", 0) * 2 or 15)` minutes, as the JSON number the original writes (an int stays an int).
+fn next_delay(retry: Option<&Value>) -> Value {
+    let Some(old) = retry.and_then(|r| r.get("delay")) else { return Value::from(15) };
+    if let Some(i) = old.as_i64() {
+        return Value::from(if i == 0 { 15 } else { (i * 2).min(60) });
+    }
+    match old.as_f64() {
+        Some(f) if f != 0.0 => float_value((f * 2.0).min(60.0)),
+        _ => Value::from(15),
+    }
+}
+
+/// `fetch_now(force)`: the detached child of the original, as a function. `force` waits for the lock (`--fetch-force`).
+pub fn fetch_now(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64, force: bool) -> io::Result<Fetched> {
+    std::fs::create_dir_all(paths.cache_dir())?;
+    let lock = OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock)?;
+    let op = if force { FlockOperation::LockExclusive } else { FlockOperation::NonBlockingLockExclusive };
+    match flock(&lock, op) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return Ok(Fetched::Busy),
+        Err(e) => return Err(e.into()),
+    }
+    let retry = retry_state(&paths.retry);
+    let outcome = fetch(paths, http, now).and_then(|_| {
+        if paths.retry.exists() {
+            std::fs::remove_file(&paths.retry).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => Ok(Fetched::Done),
+        Err(_) => {
+            let delay = next_delay(retry.as_ref());
+            let minutes = delay.as_f64().unwrap_or(15.0);
+            let record = serde_json::json!({"delay": delay, "next": float_value(now() + minutes * 60.0)});
+            write_replace(&paths.retry, &dumps(&record))?;
+            Ok(Fetched::Failed)
+        }
+    }
+}
+
+/// `fetching()`: another process holds the lock right now.
+pub fn fetching(paths: &Paths) -> bool {
+    let Ok(file) = std::fs::File::open(&paths.lock) else { return false };
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => false,
+        Err(e) => e == rustix::io::Errno::WOULDBLOCK,
+    }
+}
+
+// -------------------------------------------------------------------------------------------------------------------- the worker
+
+/// Wall clock, epoch seconds (`time.time()`).
+pub fn wall_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The worker's handle: `nudge` re-reads everything at once (after a screen wake), `stop` ends the thread.
+pub struct Handle {
+    wake: Arc<OwnedFd>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Handle {
+    /// Wake the worker: it reloads the files and re-evaluates its deadlines (suspend and clock jumps leave a monotonic timeout wrong).
+    pub fn nudge(&self) {
+        let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
+    }
+
+    /// End the thread and wait for it (an unfinished fetch is waited for, at most the 8 s timeout).
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.nudge();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.nudge();
+    }
+}
+
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut buf = [0u8; 8];
+    let _ = rustix::io::read(fd, &mut buf);
+}
+
+/// Drain the inotify descriptor; true when an event concerned one of our files.
+fn drain_inotify(fd: &OwnedFd, names: &[&str]) -> bool {
+    let mut hit = false;
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut reader = inotify::Reader::new(fd, &mut buf);
+    while let Ok(ev) = reader.next() {
+        if ev.file_name().and_then(|n| n.to_str().ok()).is_some_and(|n| names.contains(&n)) {
+            hit = true;
+        }
+    }
+    hit
+}
+
+fn timespec(secs: f64) -> rustix::time::Timespec {
+    let s = secs.max(0.0);
+    rustix::time::Timespec { tv_sec: s.trunc() as i64, tv_nsec: (s.fract() * 1e9) as i64 + 1_000_000 }
+}
+
+/// What the worker needs from the process.
+pub struct Source {
+    pub paths: Paths,
+    pub http: Box<dyn Http>,
+    pub now: Arc<dyn Fn() -> f64 + Send + Sync>,
+}
+
+/// Start the worker. `notify` gets the first snapshot at once and every later change (a new reading, the offline note, the dim). The
+/// cache directory is created (`os.makedirs`) and watched BEFORE the first read, so a write cannot fall between.
+pub fn spawn(source: Source, notify: Box<dyn Fn(Snapshot) + Send>) -> io::Result<Handle> {
+    std::fs::create_dir_all(source.paths.cache_dir())?;
+    let ino = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+    inotify::add_watch(
+        &ino,
+        source.paths.cache_dir(),
+        inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::CREATE | inotify::WatchFlags::DELETE,
+    )?;
+    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (w, s) = (Arc::clone(&wake), Arc::clone(&stop));
+    let join = std::thread::Builder::new().name("weather".into()).spawn(move || run(source, notify, &ino, &w, &s))?;
+    Ok(Handle { wake, stop, join: Some(join) })
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Sleep until `due` (epoch seconds, `None` = no deadline), a relevant file event or a nudge. Unrelated events of the cache directory
+/// do not end the sleep.
+fn sleep_until(due: Option<f64>, now: &dyn Fn() -> f64, ino: &OwnedFd, wake: &OwnedFd, names: &[&str]) {
+    loop {
+        let timeout = due.map(|d| timespec(d - now()));
+        let mut fds = [PollFd::new(ino, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                return;
+            }
+        }
+        let nudged = fds[1].revents().contains(PollFlags::IN);
+        if nudged {
+            drain_eventfd(wake);
+        }
+        let touched = fds[0].revents().contains(PollFlags::IN) && drain_inotify(ino, names);
+        if nudged || touched || due.is_some_and(|d| now() >= d) {
+            return;
+        }
+    }
+}
+
+fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool) {
+    let Source { paths, http, now } = source;
+    let names_owned = [file_name(&paths.cache), file_name(&paths.retry), file_name(&paths.lock)];
+    let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
+    let mut last: Option<Snapshot> = None;
+    let mut last_attempt = f64::NEG_INFINITY;
+    while !stop.load(Ordering::SeqCst) {
+        let t = now();
+        let state = State::load(&paths);
+        let snap = state.snapshot(t);
+        if last.as_ref() != Some(&snap) {
+            notify(snap.clone());
+            last = Some(snap);
+        }
+        // The original's run: `(age is None or age > 900) and now >= retry.next and not fetching()` -> a detached fetch.
+        let mut due: Option<f64> = None;
+        if state.wants_fetch(t) {
+            if fetching(&paths) {
+                // another fetch (the menu's Python run): its lock closing is an event
+            } else if t - last_attempt < ATTEMPT_GAP_SECS {
+                due = Some(last_attempt + ATTEMPT_GAP_SECS);
+            } else {
+                last_attempt = t;
+                if !matches!(fetch_now(&paths, http.as_ref(), &*now, false), Ok(Fetched::Busy)) {
+                    continue;
+                }
+            }
+        } else {
+            due = Some(state.fetch_due());
+        }
+        if let Some(s) = state.stale_due(t) {
+            due = Some(due.map_or(s, |d| d.min(s)));
+        }
+        sleep_until(due, &*now, ino, wake, &names);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_dumps_format() {
+        let v: Value = serde_json::from_str(r#"{"b": [1, 2.5, "é"], "a": {"x": null}}"#).unwrap_or(Value::Null);
+        assert_eq!(dumps(&v), "{\"a\": {\"x\": null}, \"b\": [1, 2.5, \"\\u00e9\"]}");
+    }
+
+    #[test]
+    fn url_matches_the_original_for_default_and_moved_coordinates() {
+        assert!(url_for(50.26, 28.67).starts_with("https://api.open-meteo.com/v1/forecast?latitude=50.26&longitude=28.67&current="));
+        assert!(url_for(50.0, -2.0).contains("latitude=50.0&longitude=-2.0&"));
+    }
+
+    #[test]
+    fn capitalize_and_signs() {
+        assert_eq!(capitalize("thunderstorm with hail"), "Thunderstorm with hail");
+        assert_eq!(capitalize("ЯСНО"), "Ясно");
+        assert_eq!(signed(0), "+0");
+        assert_eq!(signed(-3), "-3");
+    }
+
+    #[test]
+    fn delays_double_up_to_an_hour() {
+        let d = |v: &str| next_delay(serde_json::from_str::<Value>(v).ok().as_ref());
+        assert_eq!(d(r#"{"delay": 15}"#), Value::from(30));
+        assert_eq!(d(r#"{"delay": 40}"#), Value::from(60));
+        assert_eq!(d(r#"{"delay": 0}"#), Value::from(15));
+        assert_eq!(d(r#"[1]"#), Value::from(15));
+        assert_eq!(next_delay(None), Value::from(15));
+    }
+}

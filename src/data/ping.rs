@@ -1,0 +1,556 @@
+//! The two probes of the net block (step 2.3a, D1): the translation of `Pinger` of `desktop/bin/netqd`.
+//!
+//! The original started one `stdbuf -oL ping -n -O -i <interval> -W 1 <target>` per target and parsed its lines: a line with
+//! `time=` is a sample `(now, rtt)`, a line with `no answer yet` is a lost sample `(now, None)`, every other line (the banner,
+//! `From x icmp_seq=N Destination Host Unreachable`, ...) is ignored. This file does the same work in the process:
+//!
+//! * FACT (04.11, this machine): `net.ipv4.ping_group_range = 0 2147483647` and `/usr/bin/ping` has no file capabilities
+//!   (`getcap` prints nothing) yet `ping -c1 1.1.1.1` works, i.e. iputils itself uses the unprivileged ICMP socket
+//!   (`socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`). The panel opens the very same socket: no subprocess, no `stdbuf`, no line parser.
+//!   Where the sysctl forbids it the original's ping would fail the same way (no raw capability either): the worker does not start,
+//!   the pinger is not `alive()`, and the engine's 5 s route look restarts it, exactly as it restarted a dead `ping`.
+//! * `-O` of iputils (`ping_common.c`, `pinger()`): before every send, if the packet sent last has not been answered, print `no
+//!   answer yet`. The worker does the same (a lost sample is recorded one interval late) and records every echo reply it receives
+//!   with the round-trip time of its own send time (a late reply is still a sample, as `ping` printed it).
+//! * Not copied (not verified against the iputils source, which is not in this tree): `DUP!` replies are recorded once; a failed
+//!   `sendto` (no route) records nothing and the next tick tries again (iputils may exit there; the engine would restart it).
+//!
+//! The reader of the samples is [`Pinger::summary`] (the statistics of `Pinger.summary`); the sender/receiver loop is generic over a
+//! [`Wire`] so tests drive it with a socket pair instead of the network.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, ipproto};
+
+use crate::log;
+use crate::settings::pyvalue::round_half_even;
+
+/// `time.monotonic()` of the original: seconds on a monotonic clock. A process-wide base, so the samples of the probes and the
+/// engine's `t0` are on one clock.
+pub fn mono() -> f64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// A number as Python's `json` prints it: the original's summaries carried whatever `statistics.median` / `float()` made, and the
+/// fixtures (written by running it) contain both `300` and `25.0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Num {
+    Int(i64),
+    Float(f64),
+}
+
+impl Num {
+    pub fn f64(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Float(f) => f,
+        }
+    }
+
+    /// `json.dumps` of the number.
+    pub fn json(self) -> String {
+        match self {
+            Num::Int(i) => i.to_string(),
+            Num::Float(f) => py_float(f),
+        }
+    }
+}
+
+/// Python's `repr(float)`: shortest round-trip digits, `1e-05` / `1e+16` style exponents (same switch points as Rust's `{:?}`).
+pub fn py_float(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".to_string();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    let text = format!("{v:?}");
+    let Some((mantissa, exp)) = text.split_once('e') else { return text };
+    let exp: i32 = exp.parse().unwrap_or(0);
+    format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+}
+
+/// `Pinger.summary()`: what the last `window` seconds of one target look like.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Summary {
+    pub now: Option<Num>,
+    pub median: Option<Num>,
+    pub loss: i64,
+    pub lost: i64,
+    pub fresh: bool,
+    pub window: i64,
+}
+
+impl Summary {
+    /// The dict in the order `Pinger.summary` builds it (the order of `netq.json`).
+    pub fn json(&self) -> String {
+        let n = |v: Option<Num>| v.map_or_else(|| "null".to_string(), Num::json);
+        format!(
+            "{{\"now\": {}, \"median\": {}, \"loss\": {}, \"lost\": {}, \"fresh\": {}, \"window\": {}}}",
+            n(self.now),
+            n(self.median),
+            self.loss,
+            self.lost,
+            if self.fresh { "true" } else { "false" },
+            self.window
+        )
+    }
+}
+
+/// The samples of one target: `(monotonic time, rtt in ms or None)`.
+#[derive(Debug)]
+pub struct Samples {
+    window: f64,
+    items: VecDeque<(f64, Option<f64>)>,
+}
+
+impl Samples {
+    pub fn new(window: i64) -> Samples {
+        Samples { window: window as f64, items: VecDeque::new() }
+    }
+
+    pub fn push(&mut self, t: f64, rtt: Option<f64>) {
+        self.items.push_back((t, rtt));
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// `summary()`: samples older than `window` are dropped (strictly older: a sample exactly `window` old stays), `None` when
+    /// nothing is left.
+    pub fn summary(&mut self, now: f64) -> Option<Summary> {
+        while self.items.front().is_some_and(|(t, _)| now - t > self.window) {
+            self.items.pop_front();
+        }
+        let last = *self.items.back()?;
+        let mut ok: Vec<f64> = self.items.iter().filter_map(|(_, r)| *r).collect();
+        let (total, lost) = (self.items.len() as i64, (self.items.len() - ok.len()) as i64);
+        ok.sort_by(f64::total_cmp);
+        // statistics.median: the middle one, or the mean of the two middle ones
+        let median = match ok.len() {
+            0 => None,
+            n if n % 2 == 1 => Some(ok[n / 2]),
+            n => Some((ok[n / 2 - 1] + ok[n / 2]) / 2.0),
+        };
+        Some(Summary {
+            now: last.1.map(Num::Float),
+            median: median.map(Num::Float),
+            loss: round_half_even(100.0 * lost as f64 / total as f64) as i64,
+            lost,
+            fresh: now - last.0 < 3.0,
+            window: self.window as i64,
+        })
+    }
+}
+
+/// What the engine needs of a probe (the engine is generic so the fixtures drive it with scripted summaries).
+pub trait Probe {
+    /// `Pinger.retarget(target, interval, force)`.
+    fn retarget(&mut self, target: Option<&str>, interval: u32, force: bool);
+    /// `Pinger.alive()`: the probe runs.
+    fn alive(&self) -> bool;
+    fn summary(&mut self, now: f64) -> Option<Summary>;
+}
+
+/// One end of an echo exchange: the real ICMP socket, or a test double.
+pub trait Wire: Send {
+    /// Send echo request number `seq`.
+    fn send(&mut self, seq: u16) -> std::io::Result<()>;
+    /// The descriptor the worker waits on for replies.
+    fn fd(&self) -> BorrowedFd<'_>;
+    /// One queued echo reply: `Ok(Some(seq))`, `Ok(None)` when nothing (more) is queued. Errors that mean "the network said no"
+    /// (unreachable) are returned as `Err` with the kind of the OS error; the worker ignores them like `ping` lines it did not parse.
+    fn recv(&mut self) -> std::io::Result<Option<u16>>;
+}
+
+/// The unprivileged ICMP echo socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): the kernel fills the identifier and the checksum.
+pub struct IcmpWire {
+    fd: OwnedFd,
+    to: SocketAddrV4,
+}
+
+impl IcmpWire {
+    pub fn connect(target: Ipv4Addr) -> std::io::Result<IcmpWire> {
+        let fd = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC, Some(ipproto::ICMP))?;
+        Ok(IcmpWire { fd, to: SocketAddrV4::new(target, 0) })
+    }
+}
+
+impl Wire for IcmpWire {
+    fn send(&mut self, seq: u16) -> std::io::Result<()> {
+        // type 8 (echo request), code 0, checksum (kernel), identifier (kernel), sequence, 48 bytes of pattern as ping's 56-byte default
+        let mut packet = [0u8; 8 + 48];
+        packet[0] = 8;
+        packet[6..8].copy_from_slice(&seq.to_be_bytes());
+        for (i, b) in packet[8..].iter_mut().enumerate() {
+            *b = 0x10 + i as u8;
+        }
+        net::sendto(&self.fd, &packet, SendFlags::empty(), &self.to)?;
+        Ok(())
+    }
+
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    fn recv(&mut self) -> std::io::Result<Option<u16>> {
+        let mut buf = [0u8; 256];
+        loop {
+            match net::recvfrom(&self.fd, &mut buf[..], RecvFlags::empty()) {
+                // a datagram socket gives the ICMP message without the IP header: type 0 = echo reply, sequence at bytes 6..8
+                Ok((got, _, _)) => {
+                    if got >= 8 && buf[0] == 0 {
+                        return Ok(Some(u16::from_be_bytes([buf[6], buf[7]])));
+                    }
+                }
+                Err(rustix::io::Errno::AGAIN) => return Ok(None),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// The round-trip time as `ping` prints it after `time=`: three significant digits (`123`, `12.3`, `5.24`, `0.598`). The original read the
+/// number from that text, so `netq.json` carries values of this precision; the thresholds are those of the output observed on this
+/// machine (`5.24`, `0.779`, fixture `12.3`), not read from the iputils source.
+pub fn printed_like_ping(ms: f64) -> f64 {
+    let decimals = if ms >= 99.95 {
+        0
+    } else if ms >= 9.995 {
+        1
+    } else if ms >= 0.9995 {
+        2
+    } else {
+        3
+    };
+    let scale = 10f64.powi(decimals);
+    (ms * scale).round() / scale
+}
+
+/// The sender/receiver loop of one target until `stop` becomes readable. `interval` is `ping -i`.
+///
+/// Every `interval`: if the packet sent last is unanswered, record `(now, None)` (`-O`), then send the next. Every reply that arrives
+/// records `(now, rtt)`. `mono_now` is injected for tests; `alive` is cleared when the loop ends for any reason.
+fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
+    let mut seq: u16 = 0;
+    let mut sent: HashMap<u16, Instant> = HashMap::new();
+    let mut acked_last = true;
+    let mut next = Instant::now();
+    'outer: loop {
+        let now = Instant::now();
+        if now >= next {
+            if seq > 0 && !acked_last
+                && let Ok(mut s) = samples.lock()
+            {
+                s.push(mono_now(), None);
+            }
+            let try_seq = seq.wrapping_add(1);
+            match wire.send(try_seq) {
+                Ok(()) => {
+                    seq = try_seq;
+                    acked_last = false;
+                    sent.insert(seq, now);
+                    sent.retain(|k, _| seq.wrapping_sub(*k) < 64);
+                }
+                // no route, buffer full, ...: nothing was sent, nothing is recorded; the next tick tries again
+                Err(e) => log::error("ping-send", &[("error", &e.to_string())]),
+            }
+            next += interval;
+            if next < now {
+                next = now + interval;
+            }
+        }
+        let wait = next.saturating_duration_since(Instant::now());
+        let timeout = rustix::time::Timespec { tv_sec: wait.as_secs() as _, tv_nsec: wait.subsec_nanos() as _ };
+        let (stopped, readable) = {
+            let wire_fd = wire.fd();
+            let mut fds = [PollFd::new(&wire_fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => {
+                    log::error("ping-poll", &[("error", &e.to_string())]);
+                    break;
+                }
+            }
+            (fds[1].revents().intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP), fds[0].revents().intersects(PollFlags::IN | PollFlags::ERR))
+        };
+        if stopped {
+            break;
+        }
+        if readable {
+            loop {
+                match wire.recv() {
+                    Ok(Some(got)) => {
+                        let Some(at) = sent.get(&got).copied() else { continue };
+                        // a duplicate of an answered packet is not a new sample
+                        if got == seq {
+                            if acked_last {
+                                continue;
+                            }
+                            acked_last = true;
+                        }
+                        if let Ok(mut s) = samples.lock() {
+                            s.push(mono_now(), Some(printed_like_ping(at.elapsed().as_secs_f64() * 1000.0)));
+                        }
+                    }
+                    Ok(None) => break,
+                    // "Destination Host Unreachable" and friends: ping printed a line the original did not parse
+                    Err(e) if matches!(e.raw_os_error(), Some(c) if c == rustix::io::Errno::HOSTUNREACH.raw_os_error() || c == rustix::io::Errno::NETUNREACH.raw_os_error() || c == rustix::io::Errno::CONNREFUSED.raw_os_error()) => {}
+                    Err(e) => {
+                        log::error("ping-recv", &[("error", &e.to_string())]);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    alive.store(false, Ordering::SeqCst);
+}
+
+struct Worker {
+    stop: Arc<OwnedFd>,
+    alive: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn stop(mut self) {
+        let _ = rustix::io::write(&*self.stop, &1u64.to_ne_bytes());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// How a worker gets its wire (the real socket; tests give a pair).
+pub type Connect = Box<dyn Fn(Ipv4Addr) -> std::io::Result<Box<dyn Wire>> + Send>;
+
+/// One probe: `Pinger` of the original.
+pub struct Pinger {
+    samples: Arc<Mutex<Samples>>,
+    target: Option<String>,
+    worker: Option<Worker>,
+    connect: Connect,
+}
+
+impl Pinger {
+    /// `Pinger(window)` on the real ICMP socket.
+    pub fn new(window: i64) -> Pinger {
+        Pinger::with_connect(window, Box::new(|ip| Ok(Box::new(IcmpWire::connect(ip)?) as Box<dyn Wire>)))
+    }
+
+    pub fn with_connect(window: i64, connect: Connect) -> Pinger {
+        Pinger { samples: Arc::new(Mutex::new(Samples::new(window))), target: None, worker: None, connect }
+    }
+
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    fn stop(&mut self) {
+        if let Some(w) = self.worker.take() {
+            w.stop();
+        }
+    }
+
+    fn start(&mut self, target: &str, interval: u32) {
+        let Ok(ip) = target.parse::<Ipv4Addr>() else {
+            log::error("ping-target", &[("target", target)]);
+            return;
+        };
+        let wire = match (self.connect)(ip) {
+            Ok(w) => w,
+            Err(e) => {
+                // the original's `ping` died here and was started again by the 5 s route look
+                log::error("ping-socket", &[("target", target), ("error", &e.to_string())]);
+                return;
+            }
+        };
+        let stop = match eventfd(0, EventfdFlags::CLOEXEC) {
+            Ok(fd) => Arc::new(fd),
+            Err(e) => {
+                log::error("ping-eventfd", &[("error", &e.to_string())]);
+                return;
+            }
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        let (samples, stop2, alive2) = (self.samples.clone(), stop.clone(), alive.clone());
+        let spawned = thread::Builder::new().name(format!("ping-{target}")).spawn(move || {
+            run(BoxedWire(wire), Duration::from_secs(u64::from(interval)), &stop2, &samples, &alive2, &mono);
+        });
+        match spawned {
+            Ok(handle) => self.worker = Some(Worker { stop, alive, handle: Some(handle) }),
+            Err(e) => log::error("ping-thread", &[("error", &e.to_string())]),
+        }
+    }
+}
+
+struct BoxedWire(Box<dyn Wire>);
+
+impl Wire for BoxedWire {
+    fn send(&mut self, seq: u16) -> std::io::Result<()> {
+        self.0.send(seq)
+    }
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.0.fd()
+    }
+    fn recv(&mut self) -> std::io::Result<Option<u16>> {
+        self.0.recv()
+    }
+}
+
+impl Probe for Pinger {
+    fn retarget(&mut self, target: Option<&str>, interval: u32, force: bool) {
+        if target == self.target.as_deref() && !force {
+            return;
+        }
+        self.stop();
+        self.target = target.map(str::to_string);
+        if let Ok(mut s) = self.samples.lock() {
+            s.clear();
+        }
+        if let Some(t) = target {
+            self.start(t, interval);
+        }
+    }
+
+    fn alive(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.alive.load(Ordering::SeqCst))
+    }
+
+    fn summary(&mut self, now: f64) -> Option<Summary> {
+        self.samples.lock().ok()?.summary(now)
+    }
+}
+
+impl Drop for Pinger {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixDatagram;
+
+    use super::*;
+
+    #[test]
+    fn python_float_text() {
+        let got: Vec<String> = [25.0, 3.5, 0.045, 1e-5, 1.5e-7, 1e16, 123456789.5, 0.0, -2.5].iter().map(|v| py_float(*v)).collect();
+        assert_eq!(got, ["25.0", "3.5", "0.045", "1e-05", "1.5e-07", "1e+16", "123456789.5", "0.0", "-2.5"]);
+    }
+
+    // parity: D1-063..D1-070 (the numbers of Pinger.summary)
+    #[test]
+    fn the_round_trip_time_has_the_precision_ping_prints() {
+        let got: Vec<f64> = [123.456, 99.96, 12.34, 5.2047, 0.598118, 0.0004].iter().map(|v| printed_like_ping(*v)).collect();
+        assert_eq!(got, [123.0, 100.0, 12.3, 5.2, 0.598, 0.0]);
+        assert_eq!(printed_like_ping(5.2399), 5.24);
+    }
+
+    #[test]
+    fn summary_statistics_and_window() {
+        let mut s = Samples::new(10);
+        assert!(s.summary(1000.0).is_none());
+        for (t, r) in [(995.0, Some(10.0)), (996.0, Some(20.0)), (997.0, Some(30.0)), (998.0, None)] {
+            s.push(t, r);
+        }
+        let got = s.summary(1001.5).expect("summary");
+        assert_eq!((got.now, got.median, got.loss, got.lost, got.fresh, got.window), (None, Some(Num::Float(20.0)), 25, 1, false, 10), "3.5 s old: not fresh");
+        s.push(999.5, Some(40.0));
+        let got = s.summary(1000.0).expect("summary");
+        assert_eq!((got.now, got.median, got.fresh), (Some(Num::Float(40.0)), Some(Num::Float(25.0)), true), "even count: mean of the two middle");
+        assert!(s.summary(1100.0).is_none(), "everything pruned");
+    }
+
+    /// A wire whose far end is a datagram socket pair: `send` writes the sequence to the peer, `recv` reads sequences the test wrote.
+    struct PairWire {
+        near: UnixDatagram,
+    }
+
+    impl Wire for PairWire {
+        fn send(&mut self, seq: u16) -> std::io::Result<()> {
+            self.near.send(&seq.to_be_bytes()).map(|_| ())
+        }
+        fn fd(&self) -> BorrowedFd<'_> {
+            self.near.as_fd()
+        }
+        fn recv(&mut self) -> std::io::Result<Option<u16>> {
+            let mut b = [0u8; 2];
+            match self.near.recv(&mut b) {
+                Ok(_) => Ok(Some(u16::from_be_bytes(b))),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    fn pair() -> (PairWire, UnixDatagram) {
+        let (a, b) = UnixDatagram::pair().expect("pair");
+        a.set_nonblocking(true).expect("nb");
+        b.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        (PairWire { near: a }, b)
+    }
+
+    #[test]
+    fn replies_are_samples_and_an_unanswered_packet_is_a_lost_sample_one_interval_late() {
+        let (wire, far) = pair();
+        let stop = Arc::new(eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd"));
+        let samples = Arc::new(Mutex::new(Samples::new(10)));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (s2, st2, a2) = (samples.clone(), stop.clone(), alive.clone());
+        let t = thread::spawn(move || run(wire, Duration::from_millis(150), &st2, &s2, &a2, &mono));
+        let mut b = [0u8; 2];
+        far.recv(&mut b).expect("echo 1");
+        assert_eq!(u16::from_be_bytes(b), 1);
+        far.send(&b).expect("reply 1");
+        far.recv(&mut b).expect("echo 2");
+        assert_eq!(u16::from_be_bytes(b), 2);
+        // no reply to 2: the next send records the loss first
+        far.recv(&mut b).expect("echo 3");
+        assert_eq!(u16::from_be_bytes(b), 3);
+        let s = samples.lock().expect("lock").summary(mono()).expect("samples");
+        assert_eq!((s.lost, s.loss), (1, 50), "{s:?}");
+        assert!(matches!(s.median, Some(Num::Float(m)) if (0.0..100.0).contains(&m)));
+        // a late reply to 2 is still a sample, as `ping` printed it
+        far.send(&2u16.to_be_bytes()).expect("late reply");
+        rustix::io::write(&*stop, &1u64.to_ne_bytes()).expect("stop");
+        t.join().expect("worker ends");
+        assert!(!alive.load(Ordering::SeqCst), "the worker says it ended");
+    }
+
+    #[test]
+    fn the_real_icmp_socket_answers_from_loopback_where_the_kernel_allows_it() {
+        let Ok(wire) = IcmpWire::connect(Ipv4Addr::LOCALHOST) else {
+            eprintln!("SKIP: unprivileged ICMP sockets are not allowed here");
+            return;
+        };
+        let mut p = Pinger::with_connect(10, Box::new(|_| Ok(Box::new(IcmpWire::connect(Ipv4Addr::LOCALHOST)?) as Box<dyn Wire>)));
+        drop(wire);
+        p.retarget(Some("127.0.0.1"), 1, false);
+        assert!(p.alive());
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut got = None;
+        while Instant::now() < until && got.is_none() {
+            thread::sleep(Duration::from_millis(20));
+            got = p.summary(mono()).filter(|s| s.now.is_some());
+        }
+        let s = got.expect("a reply from loopback");
+        assert_eq!((s.lost, s.fresh), (0, true));
+        p.retarget(None, 1, true);
+        assert!(!p.alive());
+        assert!(p.summary(mono()).is_none(), "retarget clears the samples");
+    }
+}

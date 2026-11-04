@@ -1,0 +1,1 @@
+Fixtures of tests/vector_stroker.rs: each NAME.txt = job + "---" + real-Qt-6.12 output; regenerate with QSTROKER_HARNESS=<built harness.cpp> ./gen.py (harness source: work scratchpad stroker-diff/harness.cpp, copied to harness.cpp here).

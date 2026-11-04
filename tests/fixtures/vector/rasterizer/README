@@ -1,0 +1,1 @@
+Fixtures: gen.py runs harness.cpp (build.sh; real Qt 6.12 QPainter pixels) over generated cases; regenerate: QT_QPA_PLATFORM=offscreen python3 gen.py ./harness <this dir>.

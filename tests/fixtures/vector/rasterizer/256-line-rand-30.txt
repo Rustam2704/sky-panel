@@ -1,0 +1,30 @@
+kind line
+aa 1
+size 24 20
+clip none
+bg 0xffcccccc
+color 0xc03060c0
+xf 1.5 1.5 0.38029691424045664 0.009143247460258852
+line 4.175817005601083 17.477313181266947 20.65853337431507 2.6863247237050665 7.204124931690242 flat
+premult bg 0xffcccccc color 0xc0244891
+expect
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffb4bccb
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffabb5ca ff5c7fc4
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffa0aec8 ff597dc4 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ff95a6c8 ff577bc3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcacbcb ff899ec7 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffc9cacc ff7e96c7 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffc5c7cc ff748fc6 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffc0c3cb ff6c89c5 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffbabfcb ff6584c4 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffb1b9ca ff5f81c4 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffa8b3c9 ff5c7ec4 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ff9dacc8 ff587cc4 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ff91a3c7 ff577bc3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcacbcc ff869bc7 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffc7c9cb ff7b94c6 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff587bc4
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffc4c6cb ff728dc5 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff597cc3 ffa3b0c8
+ffcccccc ffcccccc ffcccccc ffcccccc ffcccccc ffbec2cb ff6a88c5 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff567ac3 ff5d7fc3 ffadb7ca ffcccccc

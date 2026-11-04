@@ -1,0 +1,6 @@
+flags 0
+clip 0 0 10 10
+points 0
+contours 0
+
+expect

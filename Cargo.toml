@@ -32,6 +32,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 1.5 (M8): timerfd on CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the wall-second clock
 rustix = { version = "1", features = ["time"] }
+# 2.2f: the HTTPS client of the weather fetch (`urllib` in bin/panel-weather): blocking, rustls with bundled roots, no async runtime
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+# step 2.R: tests/vector_oracle.rs reads the oracle PNGs as raw (unpremultiplied) RGBA to compare bytes; png is already in Cargo.lock (tiny-skia)
+[dev-dependencies]
+png = "0.18"
 
 [lints.clippy]
 unwrap_used = "deny"

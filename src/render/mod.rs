@@ -61,3 +61,6 @@ pub mod glyphs;
 pub mod icons;
 pub mod ninepatch;
 pub mod text;
+
+// Step 2.R (vector pictures exactly like Qt's QSvgRenderer + raster engine).
+pub mod vector;
