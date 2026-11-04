@@ -12,6 +12,7 @@
 //! [`scene::Scene::build`] and keeps the same trait.
 
 pub mod clock;
+pub mod date;
 pub mod scene;
 pub mod strip;
 pub mod tray;

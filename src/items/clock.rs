@@ -1,47 +1,245 @@
-//! The clock item (ITM-017, step 1.4 part): the wall-second tick, the colon that is on at even seconds, the damage of one second.
+//! The clock item (ITM-017, step 2.2a): `HH:MM` as a seven-segment picture with ghost segments, the colon lit on even seconds.
 //!
-//! The picture itself (`panel-clock-{on,off}.svg`, DSEG7 Classic Bold Italic, `clockface.py`) is Stage 2. Until then the item draws
-//! a placeholder colon in the slot's picture rectangle, so the commit and its damage are real: the original repaints the whole
-//! picture rectangle every second (the markup swaps `on`/`off`), and so does this item.
+//! Translation of `panel-clock` (the minute / colon-phase decision), `panel-clock-render` and `clockface.py` (the drawing: DSEG7
+//! Classic Bold Italic outlines at 18 pt of the screen DPI, ghost `88:88` at 20 % of the foreground colour, the time in `light`, the
+//! colon hidden on odd seconds, one canvas either way). The original writes two SVG files and the plasmoid shows one of them;
+//! here the same SVG text is made in process ([`ClockFace::svg`], equal to `clockface.svg` for every fixture case), rasterised at
+//! the device size the plasmoid's `Image { sourceSize }` asks for, and drawn over the static layer at the compact opacity (0.62,
+//! lit 1.0, LAY-012).
+//!
+//! Time: the wall second arrives through [`Item::on_second`] (step 1.5, `timerfd` M8). The colon phase is the parity of the EPOCH
+//! second (`$(( $2 % 2 ))` of `%s`), the digits are the LOCAL `%H%M` (`data::clock::local`, libc's `localtime_r`).
+//! A tick that changes neither damages nothing; a new minute rasterises both faces once (the original renders both files then).
 
-use tiny_skia::{Paint, Pixmap, Rect, Transform};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use tiny_skia::Pixmap;
 
 use super::Item;
-use crate::layout::Rect as LRect;
-use crate::render::frame::IRect;
+use crate::data::clock::{self, Look};
+use crate::layout::{Picture, Rect as LRect};
+use crate::render::frame::{IRect, blit_over};
+use crate::render::glyphs::OutlineFont;
+use crate::render::icons::rasterize_svg;
+use crate::settings::{FcMatch, SystemFcMatch};
 use crate::theme::Rgb;
+
+pub const FONT_FILE: &str = "DSEG7Classic-BoldItalic.ttf";
+pub const FONT_FALLBACK: &str = "/usr/share/fonts/TTF/DSEG7Classic-BoldItalic.ttf";
+/// The clock's size in pt (it was "DSEG7 Classic Bold Italic 18" in xfconf).
+pub const POINTS: f64 = 18.0;
+/// `EM` of `clockface.py`: units per em when the font's head table cannot be read.
+pub const EM: f64 = 1000.0;
+/// Canvas height in px (same as the date block): centred in the 66 px panel.
+pub const HEIGHT: i32 = 44;
+/// Opacity of the ghost segments (of the foreground colour).
+pub const GHOST_OPACITY: f64 = 0.20;
+pub const GHOST: &str = "88:88";
+
+/// `font_path()`: the item's font from `panel.json` when it is a file, else the `fc-match` answer when it is the DSEG7 file, else the
+/// Arch location.
+pub fn dseg_font(look: &Look, fc: &dyn FcMatch) -> PathBuf {
+    if let Some(f) = look.font_file() {
+        return f;
+    }
+    let found = fc.file_of("DSEG7 Classic:bold:italic").unwrap_or_default();
+    if found.ends_with(FONT_FILE) { PathBuf::from(found) } else { PathBuf::from(FONT_FALLBACK) }
+}
+
+/// Everything the drawing depends on besides the time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockStyle {
+    pub font: PathBuf,
+    pub text_scale: f64,
+    /// `THEME["foreground"]` (ghost segments)
+    pub foreground: String,
+    /// `THEME["light"]` (lit segments), `look("clock")` applied
+    pub light: String,
+    pub dpi: f64,
+}
+
+impl ClockStyle {
+    pub fn from_look(look: &Look, dpi: f64, fc: &dyn FcMatch) -> Result<ClockStyle, String> {
+        let token = |name: &str| look.token(name).ok_or_else(|| format!("KeyError: '{name}' (theme.json)"));
+        Ok(ClockStyle { font: dseg_font(look, fc), text_scale: look.text_scale(), foreground: token("foreground")?, light: token("light")?, dpi })
+    }
+
+    /// This system: `theme.json`, `panel.json`, `~/.Xresources`, fontconfig.
+    pub fn load_system(env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch) -> Result<ClockStyle, String> {
+        let look = Look::load_system("clock", env, fc)?;
+        let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
+        ClockStyle::from_look(&look, dpi, fc)
+    }
+}
+
+struct FaceGlyph {
+    path: String,
+    advance: i32,
+    xmin: f64,
+    xmax: f64,
+}
+
+/// The DSEG7 outlines of `0123456789:` and the drawing rules of `clockface.py`.
+pub struct ClockFace {
+    glyphs: BTreeMap<char, FaceGlyph>,
+    em: f64,
+    style: ClockStyle,
+}
+
+impl ClockFace {
+    pub fn load(style: &ClockStyle) -> Result<ClockFace, String> {
+        let mut font = OutlineFont::open(&style.font).map_err(|e| format!("{}: {e}", style.font.display()))?;
+        let mut glyphs = BTreeMap::new();
+        for ch in "0123456789:".chars() {
+            let g = font.glyph(ch).ok_or_else(|| format!("KeyError: {}", ch as u32))?;
+            glyphs.insert(ch, FaceGlyph { path: g.svg_path(), advance: g.advance, xmin: g.xmin, xmax: g.xmax });
+        }
+        let upem = f64::from(font.units_per_em());
+        Ok(ClockFace { glyphs, em: if upem > 0.0 { upem } else { EM }, style: style.clone() })
+    }
+
+    /// `scale(dpi)`: px per font unit.
+    pub fn scale(&self) -> f64 {
+        POINTS * self.style.text_scale * self.style.dpi / 72.0 / self.em
+    }
+
+    fn glyph(&self, c: char) -> Result<&FaceGlyph, String> {
+        self.glyphs.get(&c).ok_or_else(|| format!("KeyError: {c:?}"))
+    }
+
+    /// `canvas(dpi)`: ink width of the complete ghost face in px.
+    pub fn canvas(&self) -> f64 {
+        let ghost: Vec<char> = GHOST.chars().collect();
+        let (first, last) = (&self.glyphs[&ghost[0]], &self.glyphs[&ghost[ghost.len() - 1]]);
+        let advances: i32 = ghost[..ghost.len() - 1].iter().map(|c| self.glyphs[c].advance).sum();
+        (f64::from(advances) + last.xmax - first.xmin) * self.scale()
+    }
+
+    /// The natural picture the layout needs (`size_rule`: ceil of the SVG's width and height, `sky-genmond picture_size`).
+    pub fn picture(&self) -> Picture {
+        Picture { w: self.canvas().ceil(), h: f64::from(HEIGHT), svg: true }
+    }
+
+    /// `_paths(text, fill, opacity, dpi, hide)`: the characters of `hide` keep their place and are not drawn.
+    fn paths(&self, text: &str, fill: &str, opacity: f64, hide: &str) -> Result<String, String> {
+        let s = self.scale();
+        let baseline = (f64::from(HEIGHT) + self.em * s) / 2.0;
+        let mut pen = -self.glyph(GHOST.chars().next().unwrap_or('8'))?.xmin * s;
+        let mut out = String::new();
+        for c in text.chars() {
+            let g = self.glyph(c)?;
+            if !hide.contains(c) {
+                out.push_str(&format!("<path d=\"{}\" transform=\"translate({:.3} {:.3}) scale({:.6} {:.6})\"/>", g.path, pen, baseline, s, -s));
+            }
+            pen += f64::from(g.advance) * s;
+        }
+        let fade = if opacity < 1.0 { format!(" fill-opacity=\"{opacity}\"") } else { String::new() };
+        Ok(format!("<g fill=\"{fill}\"{fade}>{out}</g>"))
+    }
+
+    /// `svg(hhmm, colon_lit, dpi)`: ghost `88:88` and the time on top; the colon is lit or at the ghost level; the canvas is the
+    /// same either way. `hhmm` is sliced as given (`hhmm[:2]`, `hhmm[2:]`); a character the font lacks is an error.
+    pub fn svg(&self, hhmm: &str, colon_lit: bool) -> Result<String, String> {
+        let split = hhmm.char_indices().nth(2).map_or(hhmm.len(), |(i, _)| i);
+        let time = format!("{}:{}", &hhmm[..split], &hhmm[split..]);
+        let body = self.paths(GHOST, &self.style.foreground, GHOST_OPACITY, "")? + &self.paths(&time, &self.style.light, 1.0, if colon_lit { "" } else { ":" })?;
+        let w = self.canvas();
+        Ok(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"{HEIGHT}\" viewBox=\"0 0 {w:.3} {HEIGHT}\">{body}</svg>"))
+    }
+}
+
+/// `Sky.PanelScale.device(logical, dpr)`.
+pub(crate) fn device(logical: f64, dpr: f64) -> u32 {
+    (logical * dpr).round().max(1.0) as u32
+}
+
+/// Where a picture of the logical rectangle `picture` lands on the device grid: the size the `Image { sourceSize }` asks for
+/// (`device(width)`, `device(height)`) at the rounded device position of its top-left corner.
+pub(crate) fn picture_box(picture: LRect, dpr: f64) -> (IRect, (u32, u32)) {
+    let size = (device(picture.w, dpr), device(picture.h, dpr));
+    let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
+    (IRect::new(x, y, x + size.0 as i32, y + size.1 as i32), size)
+}
+
+/// A copy of `src` at `opacity` (an `Item.opacity` multiplies every premultiplied channel).
+pub(crate) fn faded(src: &Pixmap, opacity: f64) -> Pixmap {
+    let mut out = src.clone();
+    if opacity < 1.0 {
+        for b in out.data_mut() {
+            *b = (f64::from(*b) * opacity).round() as u8;
+        }
+    }
+    out
+}
 
 pub struct ClockItem {
     bounds: IRect,
-    /// device rectangle of the colon (the placeholder's whole drawing)
-    colon: [IRect; 2],
-    colour: Rgb,
-    /// what the picture shows now: (second parity is even, minute since the epoch)
-    shown: Option<(bool, i64)>,
+    size: (u32, u32),
+    face: Option<ClockFace>,
+    /// what the picture shows now: (colon lit, `HHMM` as a number)
+    shown: Option<(bool, u32)>,
+    /// the two faces of `raster_for`'s minute: [colon at the ghost level, colon lit]
+    faces: [Option<Pixmap>; 2],
+    raster_for: Option<u32>,
+    /// `faces[..]` at the current light, ready to blit: (colon lit, lit, minute)
+    ready: Option<((bool, bool, u32), Pixmap)>,
     /// how many times the picture was drawn (a tick without a change draws nothing)
     pub paints: u32,
+    /// how many SVGs were rasterised (two per minute, none per second)
+    pub rasterised: u32,
     /// the item is lit (pointer over it, or its popup open): opacity 1.0 instead of 0.62 (LAY-012, step 1.5)
     lit: bool,
 }
 
 impl ClockItem {
-    /// `picture`: the logical rectangle of the clock's picture in the panel (layout `Slot.picture`).
-    pub fn new(picture: LRect, dpr: f64, colour: Rgb) -> ClockItem {
-        let bounds = IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr);
-        let (cx, w) = ((bounds.x0 + bounds.x1) / 2, ((3.0 * dpr).round() as i32).max(1));
-        let dot = |y: i32| IRect::new(cx - w / 2, y - w / 2, cx - w / 2 + w, y - w / 2 + w);
-        let (h, y0) = (bounds.height(), bounds.y0);
-        ClockItem { bounds, colon: [dot(y0 + h / 3), dot(y0 + 2 * h / 3)], colour, shown: None, paints: 0, lit: false }
+    /// `picture`: the logical rectangle of the clock's picture in the panel (layout `Slot.picture`). Style and face are this
+    /// system's (`ClockStyle::load_system`); the colour argument is not used any more (the drawing takes its colours from the theme
+    /// like the renderer did). A system whose theme or font cannot be read gets an item that keeps its slot and draws nothing, with
+    /// one error line.
+    pub fn new(picture: LRect, dpr: f64, _colour: Rgb) -> ClockItem {
+        let face = ClockStyle::load_system(&clock::process_env, &SystemFcMatch).and_then(|s| ClockFace::load(&s));
+        if let Err(e) = &face {
+            crate::log::error("clock-face", &[("error", e)]);
+        }
+        ClockItem::with_face(picture, dpr, face.ok())
     }
 
-    /// `panel-clock-render`: the colon is on when `second % 2 == 0`.
-    pub fn state_of(unix_secs: f64) -> (bool, i64) {
+    pub fn with_face(picture: LRect, dpr: f64, face: Option<ClockFace>) -> ClockItem {
+        let (bounds, size) = picture_box(picture, dpr);
+        ClockItem { bounds, size, face, shown: None, faces: [None, None], raster_for: None, ready: None, paints: 0, rasterised: 0, lit: false }
+    }
+
+    /// What the clock shows at `unix_secs` (the displayed time): the colon phase of the epoch second and the local `HHMM`.
+    /// `None` when libc cannot convert the instant.
+    pub fn state_of(unix_secs: f64) -> Option<(bool, u32)> {
         let s = unix_secs.floor() as i64;
-        (s.rem_euclid(2) == 0, s.div_euclid(60))
+        let local = clock::local(s)?;
+        Some((s.rem_euclid(2) == 0, local.hour * 100 + local.minute))
     }
 
     pub fn colon_on(&self) -> bool {
         self.shown.is_some_and(|(on, _)| on)
+    }
+
+    /// The picture the layout reserves (`None` without a face).
+    pub fn picture(&self) -> Option<Picture> {
+        self.face.as_ref().map(ClockFace::picture)
+    }
+
+    fn raster(&mut self, colon: bool, hhmm: u32) -> Option<&Pixmap> {
+        if self.raster_for != Some(hhmm) {
+            self.faces = [None, None];
+            self.ready = None;
+            self.raster_for = Some(hhmm);
+            // the renderer writes both pictures of a minute together
+            for lit in [false, true] {
+                let svg = self.face.as_ref()?.svg(&format!("{hhmm:04}"), lit).ok()?;
+                self.rasterised += 1;
+                self.faces[usize::from(lit)] = rasterize_svg(svg.as_bytes(), self.size.0, self.size.1);
+            }
+        }
+        self.faces[usize::from(colon)].as_ref()
     }
 }
 
@@ -71,7 +269,7 @@ impl Item for ClockItem {
     }
 
     fn on_second(&mut self, unix_secs: f64) -> Option<IRect> {
-        let now = Self::state_of(unix_secs);
+        let now = Self::state_of(unix_secs)?;
         if self.shown == Some(now) {
             return None;
         }
@@ -81,21 +279,16 @@ impl Item for ClockItem {
 
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
         self.paints += 1;
-        if !self.colon_on() {
-            return;
+        let Some((colon, hhmm)) = self.shown else { return };
+        let key = (colon, self.lit, hhmm);
+        if self.ready.as_ref().map(|r| r.0) != Some(key) {
+            let opacity = crate::wayland::input::opacity(self.lit);
+            let Some(raster) = self.raster(colon, hhmm) else { return };
+            let pic = faded(raster, opacity);
+            self.ready = Some((key, pic));
         }
-        let mut paint = Paint::default();
-        // the clock item sits at the compact opacity 0.62, lit 1.0 (LAY-012); placeholder colour only
-        let Rgb(r, g, b) = self.colour;
-        paint.set_color_rgba8(r, g, b, (crate::wayland::input::opacity(self.lit) * 255.0).round() as u8);
-        for dot in self.colon {
-            let d = dot.intersect(clip).clip_to((canvas.width(), canvas.height()));
-            if d.is_empty() {
-                continue;
-            }
-            if let Some(rect) = Rect::from_ltrb(d.x0 as f32, d.y0 as f32, d.x1 as f32, d.y1 as f32) {
-                canvas.fill_rect(rect, &paint, Transform::identity(), None);
-            }
+        if let Some((_, pic)) = &self.ready {
+            blit_over(canvas, pic, self.bounds.x0, self.bounds.y0, clip);
         }
     }
 }
@@ -104,19 +297,30 @@ impl Item for ClockItem {
 mod tests {
     use super::*;
 
-    fn item() -> ClockItem {
-        ClockItem::new(LRect { x: 1917.78, y: 8.0, w: 86.43, h: 31.43 }, 1.4, Rgb(0xc6, 0xd0, 0xd9))
+    const THEME: &str = r##"{"foreground": "#dfe8ee", "light": "#48daf9"}"##;
+
+    fn style(dpi: f64) -> ClockStyle {
+        ClockStyle { font: PathBuf::from(FONT_FALLBACK), text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi }
     }
 
-    // parity: ITM-017 parity: G1-253
+    fn item() -> ClockItem {
+        let face = ClockFace::load(&style(144.0)).expect("face");
+        ClockItem::with_face(LRect { x: 1917.78, y: 8.0, w: 86.43, h: 31.43 }, 1.4, Some(face))
+    }
+
+    // parity: ITM-017 parity: G2-141
     #[test]
-    fn the_colon_is_on_at_even_seconds() {
-        assert!(ClockItem::state_of(1_700_000_000.2).0, "even second");
-        assert!(!ClockItem::state_of(1_700_000_001.9).0, "odd second");
-        // 1_699_999_980 = 28_333_333 * 60: a minute boundary
-        assert_eq!(ClockItem::state_of(1_699_999_980.0 + 59.5).1, ClockItem::state_of(1_699_999_981.0).1, "same minute");
-        assert_ne!(ClockItem::state_of(1_699_999_980.0 + 60.0).1, ClockItem::state_of(1_699_999_980.0 + 59.9).1);
-        assert!(!ClockItem::state_of(-1.0).0, "before the epoch: second -1 is odd");
+    fn the_colon_is_on_at_even_epoch_seconds_and_the_digits_are_local() {
+        assert!(ClockItem::state_of(1_700_000_000.2).expect("t").0, "even second");
+        assert!(!ClockItem::state_of(1_700_000_001.9).expect("t").0, "odd second");
+        let (_, a) = ClockItem::state_of(1_699_999_980.0 + 59.5).expect("t");
+        let (_, b) = ClockItem::state_of(1_699_999_981.0).expect("t");
+        assert_eq!(a, b, "same minute");
+        let (_, c) = ClockItem::state_of(1_699_999_980.0 + 60.0).expect("t");
+        assert_ne!(a, c);
+        assert!(!ClockItem::state_of(-1.0).expect("t").0, "before the epoch: second -1 is odd");
+        let local = clock::local(1_793_786_400).expect("local");
+        assert_eq!(ClockItem::state_of(1_793_786_400.0).expect("t").1, local.hour * 100 + local.minute);
     }
 
     #[test]
@@ -135,11 +339,12 @@ mod tests {
         }
     }
 
+    // parity: M8 (critique #30)
     #[test]
     fn a_time_jump_is_shown_at_the_next_tick() {
         let mut c = item();
         c.on_second(1_700_000_000.0);
-        // the clock was set back an hour: the very next tick draws the new state (M8)
+        // the clock was set back an hour: the very next tick draws the new state
         assert!(c.on_second(1_700_000_000.0 - 3600.0 + 1.0).is_some());
     }
 
@@ -153,7 +358,7 @@ mod tests {
         };
         let mut c = item();
         c.on_second(10.0);
-        assert_eq!(alpha(&mut c), 158, "0.62");
+        assert_eq!(alpha(&mut c), 158, "0.62 of a full digit pixel");
         assert_eq!(c.set_lit(true), Some(c.bounds()));
         assert_eq!(c.set_lit(true), None, "no change, no damage");
         assert_eq!(alpha(&mut c), 255, "1.0");
@@ -161,19 +366,108 @@ mod tests {
         assert_eq!(alpha(&mut c), 158);
     }
 
+    // parity: ITM-017
     #[test]
-    fn the_colon_is_drawn_inside_the_bounds_and_only_when_on() {
+    fn the_picture_is_drawn_inside_the_bounds_and_the_colon_blinks() {
         let mut c = item();
-        let mut pm = Pixmap::new(2900, 66).expect("pixmap");
-        c.on_second(10.0);
-        c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
-        let lit: Vec<usize> = pm.pixels().iter().enumerate().filter(|(_, p)| p.alpha() != 0).map(|(i, _)| i).collect();
-        assert!(!lit.is_empty());
+        let draw = |c: &mut ClockItem, secs: f64| {
+            let mut pm = Pixmap::new(2900, 66).expect("pixmap");
+            c.on_second(secs);
+            c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
+            pm
+        };
+        let on = draw(&mut c, 1_700_000_000.0);
+        let off = draw(&mut c, 1_700_000_001.0);
         let b = c.bounds();
-        assert!(lit.iter().all(|i| b.contains(&IRect::new((i % 2900) as i32, (i / 2900) as i32, (i % 2900) as i32 + 1, (i / 2900) as i32 + 1))));
-        let mut off = Pixmap::new(2900, 66).expect("pixmap");
-        c.on_second(11.0);
-        c.paint_dynamic(&mut off, IRect::full((2900, 66)));
-        assert!(off.pixels().iter().all(|p| p.alpha() == 0), "odd second: colon off");
+        for pm in [&on, &off] {
+            let lit: Vec<usize> = pm.pixels().iter().enumerate().filter(|(_, p)| p.alpha() != 0).map(|(i, _)| i).collect();
+            assert!(!lit.is_empty());
+            assert!(lit.iter().all(|i| b.contains(&IRect::new((i % 2900) as i32, (i / 2900) as i32, (i % 2900) as i32 + 1, (i / 2900) as i32 + 1))));
+        }
+        let ink = |pm: &Pixmap| pm.pixels().iter().filter(|p| p.alpha() > 100).count();
+        assert!(ink(&on) > ink(&off), "the lit colon adds ink: {} vs {}", ink(&on), ink(&off));
+        // two faces per minute, none per second
+        assert_eq!(c.rasterised, 2);
+        draw(&mut c, 1_700_000_002.0);
+        draw(&mut c, 1_700_000_003.0);
+        assert_eq!(c.rasterised, 2, "seconds of the same minute draw from the cache");
+        draw(&mut c, 1_700_000_000.0 + 60.0);
+        assert_eq!(c.rasterised, 4, "a new minute rasterises both faces");
+    }
+
+    /// The item draws exactly what the rasteriser makes of the SVG at the device size (lit: opacity 1): no second pipeline.
+    #[test]
+    fn the_item_draws_the_rasterised_svg_at_its_bounds() {
+        let face = ClockFace::load(&style(144.0)).expect("face");
+        let mut c = item();
+        let secs = 1_700_000_000.0; // even second
+        c.on_second(secs);
+        c.set_lit(true);
+        let mut pm = Pixmap::new(2900, 66).expect("pixmap");
+        c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
+        let (state_colon, hhmm) = ClockItem::state_of(secs).expect("state");
+        let svg = face.svg(&format!("{hhmm:04}"), state_colon).expect("svg");
+        let want = rasterize_svg(svg.as_bytes(), c.size.0, c.size.1).expect("raster");
+        let b = c.bounds();
+        for y in 0..want.height() {
+            for x in 0..want.width() {
+                let got = pm.pixel((b.x0 as u32) + x, (b.y0 as u32) + y).expect("px");
+                assert_eq!(got, want.pixel(x, y).expect("px"), "pixel {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn damage_clip_limits_the_drawing() {
+        let mut c = item();
+        c.on_second(1_700_000_000.0);
+        let b = c.bounds();
+        let clip = IRect::new(b.x0, b.y0, b.x0 + 10, b.y1);
+        let mut pm = Pixmap::new(2900, 66).expect("pixmap");
+        c.paint_dynamic(&mut pm, clip);
+        assert!(pm.pixels().iter().enumerate().all(|(i, p)| p.alpha() == 0 || ((i % 2900) as i32) < b.x0 + 10));
+    }
+
+    #[test]
+    fn without_a_face_the_slot_is_kept_and_nothing_is_drawn() {
+        let mut c = ClockItem::with_face(LRect { x: 100.0, y: 8.0, w: 86.43, h: 31.43 }, 1.4, None);
+        assert!(c.on_second(10.0).is_some());
+        let mut pm = Pixmap::new(400, 66).expect("pixmap");
+        c.paint_dynamic(&mut pm, IRect::full((400, 66)));
+        assert!(pm.pixels().iter().all(|p| p.alpha() == 0));
+        assert!(c.picture().is_none());
+    }
+
+    #[test]
+    fn the_natural_picture_is_the_ceil_of_the_canvas() {
+        let face = ClockFace::load(&style(144.0)).expect("face");
+        assert_eq!(face.picture(), Picture { w: 121.0, h: 44.0, svg: true });
+        let small = ClockFace::load(&style(96.0)).expect("face");
+        assert_eq!(small.picture().w, 81.0);
+        let _ = THEME;
+    }
+
+    #[test]
+    fn the_picture_box_is_the_devices_size_at_the_rounded_position() {
+        let (b, size) = picture_box(LRect { x: 1917.78, y: 8.0, w: 86.4286, h: 31.4286 }, 1.4);
+        assert_eq!(size, (121, 44));
+        assert_eq!((b.width(), b.height()), (121, 44));
+        assert_eq!(b.x0, (1917.78_f64 * 1.4).round() as i32);
+        let (_, one) = picture_box(LRect { x: 0.0, y: 0.0, w: 86.4286, h: 31.4286 }, 1.0);
+        assert_eq!(one, (86, 31), "oracle sourceSize at scale 1.0");
+    }
+
+    #[test]
+    fn a_font_the_system_does_not_name_falls_back_to_the_arch_path() {
+        struct Fc(&'static str);
+        impl FcMatch for Fc {
+            fn file_of(&self, _: &str) -> Result<String, crate::settings::FcFailure> {
+                Ok(self.0.to_string())
+            }
+        }
+        let theme = crate::settings::pyvalue::parse(THEME).expect("theme");
+        let look = Look::from_parts("clock", theme, None);
+        assert_eq!(dseg_font(&look, &Fc("/x/DSEG7Classic-BoldItalic.ttf")), PathBuf::from("/x/DSEG7Classic-BoldItalic.ttf"));
+        assert_eq!(dseg_font(&look, &Fc("/x/DejaVuSans.ttf")), PathBuf::from(FONT_FALLBACK));
     }
 }
