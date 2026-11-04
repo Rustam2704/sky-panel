@@ -27,12 +27,15 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
-use super::layer::{make_shadow_buffer, DrawEnv, Panel};
+use super::layer::{make_shadow_buffer, DrawEnv, Identity, Panel};
+use super::output::{log_roster, Role, Roster};
 use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
 use super::protocols::slide::client::org_kde_kwin_slide_manager::OrgKdeKwinSlideManager;
-use crate::theme::{self, Rgb};
+use crate::log;
+use crate::start::{Hooks, Start};
+use crate::theme::Rgb;
 
 /// Protocol globals the panel binds. The versions equal what the original negotiates in the bench (R5 section 1): layer
 /// shell 5, viewporter 1, fractional scale 1, background effect 1, shadow 2, slide 1, cursor shape 1.
@@ -57,7 +60,7 @@ impl Globals {
         // Optional: without them the panel still shows, only the extras are missing (reported once).
         let optional = |name: &str, found: bool| {
             if !found {
-                eprintln!("sky-panel: {name} is not offered by the compositor; running without it");
+                log::warn("global-missing", &[("global", name), ("effect", "running without it")]);
             }
         };
         let fractional = globals.bind::<WpFractionalScaleManagerV1, _, _>(qh, 1..=1, Plain).ok();
@@ -95,6 +98,8 @@ pub struct App {
     pub(crate) globals: Globals,
     pub(crate) shadow_buffer: Option<Buffer>,
     pub(crate) background: Rgb,
+    /// Test hooks of this run (step 1.8); read by the steps that own the hooked inputs.
+    pub hooks: Hooks,
     pub(crate) panels: Vec<Panel>,
     next_panel_id: u32,
     pointer: Option<PointerState>,
@@ -107,7 +112,7 @@ struct PointerState {
 }
 
 impl App {
-    fn new(globals: &GlobalList, qh: &QueueHandle<App>, background: Rgb) -> Result<App, Box<dyn Error>> {
+    fn new(globals: &GlobalList, qh: &QueueHandle<App>, start: Start) -> Result<App, Box<dyn Error>> {
         let compositor = CompositorState::bind(globals, qh).map_err(|e| format!("wl_compositor: {e}"))?;
         let shm = Shm::bind(globals, qh).map_err(|e| format!("wl_shm: {e}"))?;
         let mut pool = SlotPool::new(1441 * 66 * 4, &shm).map_err(|e| format!("shm pool: {e}"))?;
@@ -122,7 +127,8 @@ impl App {
             pool,
             globals: bound,
             shadow_buffer,
-            background,
+            background: start.background,
+            hooks: start.hooks,
             panels: Vec::new(),
             next_panel_id: 1,
             pointer: None,
@@ -130,35 +136,62 @@ impl App {
         })
     }
 
-    /// Create the panel of one output (idempotent per output).
+    /// Connector name of an output as the compositor announced it on that very `wl_output`.
+    fn output_name(&self, output: &wl_output::WlOutput) -> Option<String> {
+        self.output_state.info(output).and_then(|i| i.name).filter(|n| !n.is_empty())
+    }
+
+    pub(crate) fn roster(&self) -> Roster {
+        Roster::of(self.panels.iter().map(|p| (p.label(), p.role)))
+    }
+
+    /// Create the panel of one output (idempotent per output). The role comes from the connector name; a panel whose
+    /// name is not known yet is a copy until `refresh_name` learns it.
     pub(crate) fn add_panel(&mut self, qh: &QueueHandle<App>, output: wl_output::WlOutput) {
         if self.panels.iter().any(|p| p.output == output) {
             return;
         }
-        let name = self
-            .output_state
-            .info(&output)
-            .and_then(|i| i.name)
-            .unwrap_or_else(|| format!("wl_output@{}", output.id().protocol_id()));
+        let name = self.output_name(&output);
+        let role = name.as_deref().map_or(Role::Copy, |n| Role::of(n, &self.hooks.internal_outputs));
         let id = self.next_panel_id;
         self.next_panel_id += 1;
         let panel =
-            Panel::create(&self.globals, &self.compositor, self.shadow_buffer.as_ref(), qh, id, output, name);
+            Panel::create(&self.globals, &self.compositor, self.shadow_buffer.as_ref(), qh, id, output, Identity { name, role });
+        log::info(
+            "panel-add",
+            &[("panel", &id.to_string()), ("output", panel.label()), ("role", role.as_str()), ("wl_output", &panel.output.id().protocol_id().to_string())],
+        );
         self.panels.push(panel);
+        log_roster(&self.roster());
+    }
+
+    /// `update_output`: the name may arrive after the announcement on a server without wl_output v4.
+    pub(crate) fn refresh_name(&mut self, output: &wl_output::WlOutput) {
+        let name = self.output_name(output);
+        let Some(panel) = self.panels.iter_mut().find(|p| &p.output == output) else { return };
+        if panel.output_name == name || name.is_none() {
+            return;
+        }
+        let role = name.as_deref().map_or(Role::Copy, |n| Role::of(n, &self.hooks.internal_outputs));
+        log::info("panel-named", &[("panel", &panel.id.to_string()), ("output", name.as_deref().unwrap_or("?")), ("role", role.as_str())]);
+        panel.output_name = name;
+        panel.role = role;
+        log_roster(&self.roster());
     }
 
     /// Destroy the panel of an output that went away.
-    pub(crate) fn remove_panel_of(&mut self, output: &wl_output::WlOutput) {
-        if let Some(i) = self.panels.iter().position(|p| &p.output == output) {
-            let panel = self.panels.remove(i);
-            panel.destroy(&self.globals);
+    pub(crate) fn remove_panel_of(&mut self, output: &wl_output::WlOutput, reason: &str) {
+        if let Some(id) = self.panels.iter().find(|p| &p.output == output).map(|p| p.id) {
+            self.remove_panel(id, reason);
         }
     }
 
-    fn remove_panel(&mut self, id: u32) {
+    fn remove_panel(&mut self, id: u32, reason: &str) {
         if let Some(i) = self.panels.iter().position(|p| p.id == id) {
             let panel = self.panels.remove(i);
+            log::info("panel-remove", &[("panel", &id.to_string()), ("output", panel.label()), ("role", panel.role.as_str()), ("reason", reason)]);
             panel.destroy(&self.globals);
+            log_roster(&self.roster());
         }
     }
 
@@ -185,7 +218,7 @@ impl Dispatch2<ZwlrLayerSurfaceV1, App> for PanelData {
             }
             // the compositor closed the surface (output removed): the panel goes with it, nothing is recreated here;
             // a returning output arrives as a new wl_output global
-            zwlr_layer_surface_v1::Event::Closed => app.remove_panel(self.id),
+            zwlr_layer_surface_v1::Event::Closed => app.remove_panel(self.id, "closed"),
         }
     }
 }
@@ -285,11 +318,18 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 /// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout: nothing wakes the loop
 /// except the compositor and SIGINT/SIGTERM.
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let background = theme::load_background()?;
+    let (start, reset) = Start::prepare(&|k| std::env::var(k).ok())?;
+    log::info("start", &[("pid", &std::process::id().to_string()), ("hooks", &start.hooks.active().join(","))]);
+    for path in &reset.removed {
+        log::info("reset-removed", &[("file", &path.display().to_string())]);
+    }
+    for (path, e) in &reset.failed {
+        log::warn("reset-failed", &[("file", &path.display().to_string()), ("error", &e.to_string())]);
+    }
     let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to the Wayland compositor: {e}"))?;
     let (globals, event_queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("registry: {e}"))?;
     let qh = event_queue.handle();
-    let mut app = App::new(&globals, &qh, background)?;
+    let mut app = App::new(&globals, &qh, start)?;
 
     let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
@@ -307,5 +347,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     for panel in std::mem::take(&mut app.panels) {
         panel.destroy(&app.globals);
     }
+    log::info("stop", &[("reason", "signal")]);
     Ok(())
 }

@@ -1,0 +1,1039 @@
+//! `panel.json` loader: a branch-by-branch translation of `desktop/share/sky-desktop/panel_settings.py` (step 1.3a).
+//!
+//! The schema owner is this module while both implementations exist (plan 4.x: shared fixture test). Everything here is
+//! pure except `load_file` / `desktop_icon` (file reads) and the `fc-match` runner, which is injected so tests script it
+//! exactly as the 0.7 fixtures do. The oracle is `tests/fixtures/panel-settings*.json` + `panel-effective.json`: the
+//! original run on 64 + 17 + 11 inputs.
+//!
+//! Python semantics that matter and are reproduced (see `pyvalue`): `float()` on numbers/bools/strings, `round()` half to
+//! even, `bool()` truthiness, `json.loads` accepting NaN/Infinity, a bad value in `load()` (strict = false) falling back
+//! to the default of that field, and any `TypeError`/`ValueError` anywhere in `load()` returning the built-in panel.
+
+pub mod pyvalue;
+
+use std::path::{Path, PathBuf};
+
+pub use pyvalue::{PyErr, Value};
+use pyvalue::{HashKey, round_half_even, round4};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Constants (panel_settings.py:14-48)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `BUILTIN_ORDER`: the 18 built-in kinds in their default order.
+pub const BUILTIN_ORDER: [&str; 18] = [
+    "apple", "kickoff", "spacer", "dock", "workspace", "telegram", "wifi", "ping", "cpu", "memory", "gpu", "weather",
+    "battery", "audio", "layout", "date", "clock", "power",
+];
+
+/// `OWN_KINDS`.
+pub const OWN_KINDS: [&str; 3] = ["command", "launcher", "gap"];
+
+/// (kind, gap, tray, fixed) of `DEFAULT_ITEMS`; every item has visible = true, scale = 1.0, colour/font null.
+const DEFAULTS: [(&str, i64, Option<i64>, bool); 18] = [
+    ("apple", 0, None, false),
+    ("kickoff", 0, None, true),
+    ("spacer", 0, None, true),
+    ("dock", 0, None, false),
+    ("workspace", 13, None, false),
+    ("telegram", 12, None, false),
+    ("wifi", 12, Some(44), false),
+    ("ping", 6, None, false),
+    ("cpu", 12, None, false),
+    ("memory", 12, None, false),
+    ("gpu", 12, None, false),
+    ("weather", 12, None, false),
+    ("battery", 12, Some(42), false),
+    ("audio", 12, Some(42), false),
+    ("layout", 17, None, false),
+    ("date", 12, None, false),
+    ("clock", 12, None, false),
+    ("power", 3, None, false),
+];
+
+fn default_row(kind: &str) -> Option<&'static (&'static str, i64, Option<i64>, bool)> {
+    DEFAULTS.iter().find(|d| d.0 == kind)
+}
+
+/// A resolved font: `{"family", "file"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Font {
+    pub family: String,
+    pub file: String,
+}
+
+impl Font {
+    fn to_value(&self) -> Value {
+        Value::Object(vec![("family".into(), Value::Str(self.family.clone())), ("file".into(), Value::Str(self.file.clone()))])
+    }
+}
+
+/// Validated `look` block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LookCfg {
+    pub font: Option<Font>,
+    pub text_scale: f64,
+    pub gap_scale: f64,
+    pub accent: Option<String>,
+    pub light: Option<String>,
+    pub muted: Option<String>,
+    pub text: Option<String>,
+}
+
+impl LookCfg {
+    /// `DEFAULT_LOOK`.
+    pub fn defaults() -> Self {
+        Self { font: None, text_scale: 1.0, gap_scale: 1.0, accent: None, light: None, muted: None, text: None }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let opt = |s: &Option<String>| s.as_ref().map_or(Value::Null, |s| Value::Str(s.clone()));
+        Value::Object(vec![
+            ("font".into(), self.font.as_ref().map_or(Value::Null, Font::to_value)),
+            ("text_scale".into(), Value::Float(self.text_scale)),
+            ("gap_scale".into(), Value::Float(self.gap_scale)),
+            ("accent".into(), opt(&self.accent)),
+            ("light".into(), opt(&self.light)),
+            ("muted".into(), opt(&self.muted)),
+            ("text".into(), opt(&self.text)),
+        ])
+    }
+}
+
+/// What an item is. Built-in kinds are the 18 of `BUILTIN_ORDER`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Builtin(String),
+    Command,
+    Launcher,
+    Gap,
+}
+
+impl Kind {
+    pub fn name(&self) -> &str {
+        match self {
+            Kind::Builtin(k) => k,
+            Kind::Command => "command",
+            Kind::Launcher => "launcher",
+            Kind::Gap => "gap",
+        }
+    }
+}
+
+/// One validated item. Fields that do not exist for a kind in the original dict are `None`/absent here as well
+/// (a `gap` item has no gap/scale/visible/colour/font keys; only built-ins carry `tray`/`fixed`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub kind: Kind,
+    pub id: Option<String>,
+    pub visible: bool,
+    pub gap: i64,
+    pub scale: f64,
+    pub color: Option<String>,
+    pub font: Option<Font>,
+    pub tray: Option<i64>,
+    pub fixed: bool,
+    pub exec: Option<String>,
+    pub period: Option<i64>,
+    /// `click` key of a command item (present, possibly null).
+    pub click: Option<String>,
+    pub app: Option<String>,
+    pub width: Option<i64>,
+}
+
+impl Item {
+    fn builtin_default(kind: &str) -> Option<Item> {
+        let &(k, gap, tray, fixed) = default_row(kind)?;
+        Some(Item {
+            kind: Kind::Builtin(k.to_string()),
+            id: None,
+            visible: true,
+            gap,
+            scale: 1.0,
+            color: None,
+            font: None,
+            tray,
+            fixed,
+            exec: None,
+            period: None,
+            click: None,
+            app: None,
+            width: None,
+        })
+    }
+
+    /// The Python dict of this item (key order as the original builds it).
+    pub fn to_value(&self) -> Value {
+        let mut o: Vec<(String, Value)> = vec![("kind".into(), Value::Str(self.kind.name().to_string()))];
+        let opt = |s: &Option<String>| s.as_ref().map_or(Value::Null, |s| Value::Str(s.clone()));
+        let font = self.font.as_ref().map_or(Value::Null, Font::to_value);
+        match &self.kind {
+            Kind::Gap => {
+                o.push(("id".into(), Value::Str(self.id.clone().unwrap_or_default())));
+                o.push(("width".into(), Value::Int(self.width.unwrap_or(20))));
+            }
+            Kind::Command => {
+                o.push(("id".into(), Value::Str(self.id.clone().unwrap_or_default())));
+                o.push(("exec".into(), opt(&self.exec)));
+                o.push(("period".into(), Value::Int(self.period.unwrap_or(1000))));
+                o.push(("click".into(), opt(&self.click)));
+                o.push(("visible".into(), Value::Bool(self.visible)));
+                o.push(("gap".into(), Value::Int(self.gap)));
+                o.push(("scale".into(), Value::Float(self.scale)));
+                o.push(("color".into(), opt(&self.color)));
+                o.push(("font".into(), font));
+            }
+            Kind::Launcher => {
+                o.push(("id".into(), Value::Str(self.id.clone().unwrap_or_default())));
+                o.push(("app".into(), opt(&self.app)));
+                o.push(("visible".into(), Value::Bool(self.visible)));
+                o.push(("gap".into(), Value::Int(self.gap)));
+                o.push(("scale".into(), Value::Float(self.scale)));
+                o.push(("color".into(), opt(&self.color)));
+                o.push(("font".into(), font));
+            }
+            Kind::Builtin(_) => {
+                o.push(("visible".into(), Value::Bool(self.visible)));
+                o.push(("gap".into(), Value::Int(self.gap)));
+                o.push(("scale".into(), Value::Float(self.scale)));
+                o.push(("color".into(), opt(&self.color)));
+                o.push(("font".into(), font));
+                if let Some(t) = self.tray {
+                    o.push(("tray".into(), Value::Int(t)));
+                }
+                if self.fixed {
+                    o.push(("fixed".into(), Value::Bool(true)));
+                }
+            }
+        }
+        Value::Object(o)
+    }
+}
+
+/// A validated configuration: `{"items": [...], "look": {...}}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub items: Vec<Item>,
+    pub look: LookCfg,
+}
+
+impl Config {
+    /// What `load()` returns for a missing or corrupt file: `DEFAULT_ITEMS` + `DEFAULT_LOOK`.
+    pub fn defaults() -> Self {
+        Self { items: BUILTIN_ORDER.iter().filter_map(|k| Item::builtin_default(k)).collect(), look: LookCfg::defaults() }
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::Object(vec![
+            ("items".into(), Value::List(self.items.iter().map(Item::to_value).collect())),
+            ("look".into(), self.look.to_value()),
+        ])
+    }
+}
+
+/// `ValueError` / `TypeError` raised by the original (the text is what `str(err)` gives, used by `sky-panel-set`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsError {
+    Value(String),
+    Type(String),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SettingsError::Value(s) | SettingsError::Type(s) => f.write_str(s),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+fn verr(s: impl Into<String>) -> SettingsError {
+    SettingsError::Value(s.into())
+}
+
+fn from_py(e: PyErr, v: &Value) -> SettingsError {
+    match e {
+        PyErr::Type => SettingsError::Type(format!("float() argument must be a string or a real number, not {}", py_type_name(v))),
+        PyErr::Value => match v {
+            Value::Str(s) => SettingsError::Value(format!("could not convert string to float: {}", pyvalue::py_str_repr(s))),
+            _ => SettingsError::Value("invalid number".into()),
+        },
+        PyErr::Overflow => SettingsError::Value("cannot convert float infinity to integer".into()),
+    }
+}
+
+fn py_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "'NoneType'",
+        Value::Bool(_) => "'bool'",
+        Value::Int(_) | Value::BigInt(_) => "'int'",
+        Value::Float(_) => "'float'",
+        Value::Str(_) => "'str'",
+        Value::List(_) => "'list'",
+        Value::Object(_) => "'dict'",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// fc-match (resolve_font)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// How `fc-match -f %{file} <family>` ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FcFailure {
+    /// `subprocess.CalledProcessError`: "Command 'fc-match' returned non-zero exit status N."
+    Status(i32),
+    /// `OSError` / `SubprocessError` text (e.g. the program is not installed).
+    Other(String),
+}
+
+/// Runs `fc-match -f %{file} <family>`; injected so tests can script it.
+pub trait FcMatch {
+    fn file_of(&self, family: &str) -> Result<String, FcFailure>;
+}
+
+/// The real thing.
+pub struct SystemFcMatch;
+
+impl FcMatch for SystemFcMatch {
+    fn file_of(&self, family: &str) -> Result<String, FcFailure> {
+        let out = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", family])
+            .output()
+            .map_err(|e| FcFailure::Other(e.to_string()))?;
+        if !out.status.success() {
+            return Err(FcFailure::Status(out.status.code().unwrap_or(-1)));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+/// Environment a validation needs besides the JSON: the `fc-match` runner and the cwd (for `os.path.abspath`).
+pub struct Env<'a> {
+    pub fc: &'a dyn FcMatch,
+    pub cwd: PathBuf,
+}
+
+/// `os.path.abspath`: join with cwd, collapse `.`/`..`/repeated slashes.
+pub fn abspath(p: &str, cwd: &Path) -> String {
+    let joined = if p.starts_with('/') { PathBuf::from(p) } else { cwd.join(p) };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in joined.to_string_lossy().split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c.to_string()),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn ext_lower(path: &str) -> String {
+    // os.path.splitext(path)[1].lower(): the last dot of the final component, not a leading dot
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stripped = name.trim_start_matches('.');
+    match stripped.rfind('.') {
+        Some(i) => name[name.len() - stripped.len() + i..].to_lowercase(),
+        None => String::new(),
+    }
+}
+
+fn is_file(path: &str) -> bool {
+    !path.contains('\0') && Path::new(path).is_file()
+}
+
+/// `resolve_font(family)`.
+pub fn resolve_font(family: &Value, env: &Env) -> Result<Font, SettingsError> {
+    let Some(fam) = family.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(verr(format!("Invalid font family: {}", family.py_repr())));
+    };
+    let stdout = match env.fc.file_of(fam) {
+        Ok(s) => s,
+        Err(FcFailure::Status(code)) => {
+            return Err(verr(format!(
+                "Failed to resolve font {}: Command 'fc-match' returned non-zero exit status {code}.",
+                pyvalue::py_str_repr(fam)
+            )));
+        }
+        Err(FcFailure::Other(msg)) => {
+            return Err(verr(format!("Failed to resolve font {}: {msg}", pyvalue::py_str_repr(fam))));
+        }
+    };
+    let path_str = stdout.trim();
+    if path_str.is_empty() {
+        return Err(verr(format!("Font {} did not match any file", pyvalue::py_str_repr(fam))));
+    }
+    let resolved = abspath(path_str, &env.cwd);
+    if !is_file(&resolved) {
+        return Err(verr(format!("Resolved font file does not exist: {resolved}")));
+    }
+    let ext = ext_lower(&resolved);
+    if ext != ".ttf" && ext != ".otf" {
+        return Err(verr(format!("Font {} resolved to non-TTF/OTF file: {resolved}", pyvalue::py_str_repr(fam))));
+    }
+    Ok(Font { family: fam.to_string(), file: resolved })
+}
+
+fn validate_color(val: &Value) -> Result<Option<String>, SettingsError> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Str(s) if is_hex_colour(s) => Ok(Some(s.to_lowercase())),
+        other => Err(verr(format!("Invalid colour {}, must be #rrggbb or null", other.py_repr()))),
+    }
+}
+
+/// `re.match(r"^#[0-9a-fA-F]{6}$", s)`: `$` also matches before one trailing newline.
+fn is_hex_colour(s: &str) -> bool {
+    let body = s.strip_suffix('\n').unwrap_or(s);
+    body.len() == 7 && body.starts_with('#') && body[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_font(val: &Value, env: &Env) -> Result<Option<Font>, SettingsError> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Str(_) => resolve_font(val, env).map(Some),
+        Value::Object(_) => {
+            let family = val.get("family").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let Some(family) = family else {
+                return Err(verr(format!("Font dict missing valid family: {}", val.py_repr())));
+            };
+            let file = val.get("file").and_then(Value::as_str).filter(|f| f.starts_with('/'));
+            let Some(file) = file else {
+                return Err(verr(format!("Font dict file must be an absolute path: {}", val.py_repr())));
+            };
+            if !is_file(file) {
+                return Err(verr(format!("Font file does not exist: {}", pyvalue::py_str_repr(file))));
+            }
+            let ext = ext_lower(file);
+            if ext != ".ttf" && ext != ".otf" {
+                return Err(verr(format!("Font file must be .ttf or .otf: {}", pyvalue::py_str_repr(file))));
+            }
+            Ok(Some(Font { family: family.to_string(), file: file.to_string() }))
+        }
+        other => Err(verr(format!("Invalid font {}", other.py_repr()))),
+    }
+}
+
+/// `_lenient`: strict raises, loading falls back to None.
+fn lenient<T>(r: Result<Option<T>, SettingsError>, strict: bool) -> Result<Option<T>, SettingsError> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(SettingsError::Value(_)) if !strict => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `_clamp(val, lo, hi)` with `is_int` false: `round(max(lo, min(hi, float(val))), 4)`.
+fn clamp_f(val: &Value, lo: f64, hi: f64) -> Result<f64, SettingsError> {
+    Ok(round4(clamp_core(val, lo, hi)?))
+}
+
+/// `_clamp(..., is_int=True)`: `int(round(max(lo, min(hi, float(val)))))`.
+fn clamp_i(val: &Value, lo: f64, hi: f64) -> Result<i64, SettingsError> {
+    let c = clamp_core(val, lo, hi)?;
+    // clamp keeps NaN out of reach: python's min/max return the bound for NaN, so c is finite here
+    Ok(round_half_even(c) as i64)
+}
+
+/// `max(lo, min(hi, f))` with Python's argument-order rules (`min(a, b)` returns `a` unless `b < a`).
+fn clamp_core(val: &Value, lo: f64, hi: f64) -> Result<f64, SettingsError> {
+    let f = val.to_float().map_err(|e| from_py(e, val))?;
+    let m = if f < hi { f } else { hi }; // min(hi, f): NaN -> hi
+    Ok(if lo > m { lo } else { m }) // max(lo, m): returns lo unless m > lo; m is not NaN here
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// validate / reconcile
+// ---------------------------------------------------------------------------------------------------------------
+
+fn obj_get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key)
+}
+
+/// `item.get(key, default)` as a Value.
+fn get_or(v: &Value, key: &str, default: Value) -> Value {
+    obj_get(v, key).cloned().unwrap_or(default)
+}
+
+fn default_item_value(kind: &str) -> Option<Value> {
+    Item::builtin_default(kind).map(|i| i.to_value())
+}
+
+/// `_reconcile_missing_builtins`.
+fn reconcile(items: &[Value]) -> Result<Vec<Value>, SettingsError> {
+    let mut present: Vec<String> = Vec::new();
+    let mut cleaned: Vec<Value> = Vec::new();
+    let mut seen_ids: Vec<HashKey> = Vec::new();
+    for item in items {
+        if !item.is_object() {
+            continue;
+        }
+        let kind = obj_get(item, "kind");
+        // `kind in BUILTIN_BY_KIND` hashes the kind: a list/dict raises TypeError (-> load() defaults)
+        let hk = match kind {
+            Some(k) => Some(k.hash_key().map_err(|_| SettingsError::Type("unhashable type".into()))?),
+            None => None,
+        };
+        let kind_str = match (kind, &hk) {
+            (Some(Value::Str(s)), _) => Some(s.as_str()),
+            _ => None,
+        };
+        if let Some(k) = kind_str.filter(|k| default_row(k).is_some()) {
+            if present.iter().any(|p| p == k) {
+                continue;
+            }
+            present.push(k.to_string());
+            cleaned.push(item.clone());
+        } else if kind_str.is_some_and(|k| OWN_KINDS.contains(&k)) {
+            let id = obj_get(item, "id");
+            if !id.is_some_and(Value::truthy) {
+                continue;
+            }
+            // `item_id in seen_ids` hashes the id
+            let key = id.map(Value::hash_key).transpose().map_err(|_| SettingsError::Type("unhashable type".into()))?;
+            let Some(key) = key else { continue };
+            if seen_ids.contains(&key) {
+                continue;
+            }
+            seen_ids.push(key);
+            cleaned.push(item.clone());
+        }
+    }
+    let kind_of = |v: &Value| obj_get(v, "kind").and_then(Value::as_str).map(str::to_string);
+    for (def_idx, k) in BUILTIN_ORDER.iter().enumerate() {
+        if present.iter().any(|p| p == k) {
+            continue;
+        }
+        let mut insert_at: Option<usize> = None;
+        for prev_k in BUILTIN_ORDER[..def_idx].iter().rev() {
+            if let Some(idx) = cleaned.iter().position(|it| kind_of(it).as_deref() == Some(prev_k)) {
+                insert_at = Some(idx + 1);
+                break;
+            }
+        }
+        if insert_at.is_none() {
+            for next_k in &BUILTIN_ORDER[def_idx + 1..] {
+                if let Some(idx) = cleaned.iter().position(|it| kind_of(it).as_deref() == Some(next_k)) {
+                    insert_at = Some(idx);
+                    break;
+                }
+            }
+        }
+        let at = insert_at.unwrap_or(cleaned.len());
+        if let Some(d) = default_item_value(k) {
+            cleaned.insert(at, d);
+        }
+    }
+    Ok(cleaned)
+}
+
+/// `validate(d, strict)`.
+pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsError> {
+    if !d.is_object() {
+        return Err(verr("Configuration must be a dictionary"));
+    }
+    let raw_look = match obj_get(d, "look") {
+        Some(l) if l.is_object() => l.clone(),
+        _ => Value::Object(Vec::new()),
+    };
+    let look_font = lenient(validate_font(&obj_get(&raw_look, "font").cloned().unwrap_or(Value::Null), env), strict)?;
+    let text_scale = clamp_f(&get_or(&raw_look, "text_scale", Value::Float(1.0)), 0.75, 1.5)?;
+    let gap_scale = clamp_f(&get_or(&raw_look, "gap_scale", Value::Float(1.0)), 0.5, 2.0)?;
+    let mut cols: Vec<Option<String>> = Vec::new();
+    for key in ["accent", "light", "muted", "text"] {
+        cols.push(lenient(validate_color(&get_or(&raw_look, key, Value::Null)), strict)?);
+    }
+    let look = LookCfg {
+        font: look_font,
+        text_scale,
+        gap_scale,
+        accent: cols[0].clone(),
+        light: cols[1].clone(),
+        muted: cols[2].clone(),
+        text: cols[3].clone(),
+    };
+
+    let raw_items: Vec<Value> = match obj_get(d, "items") {
+        Some(Value::List(l)) => l.clone(),
+        _ => BUILTIN_ORDER.iter().filter_map(|k| default_item_value(k)).collect(),
+    };
+    let reconciled = reconcile(&raw_items)?;
+    let mut items: Vec<Item> = Vec::new();
+    for item in &reconciled {
+        let kind = obj_get(item, "kind").and_then(Value::as_str).unwrap_or("");
+        if let Some(&(_, dgap, dtray, is_fixed)) = default_row(kind) {
+            let mut visible = obj_get(item, "visible").is_none_or(Value::truthy);
+            if is_fixed && !visible {
+                if strict {
+                    return Err(verr(format!("Fixed item {} cannot be hidden", pyvalue::py_str_repr(kind))));
+                }
+                visible = true;
+            }
+            let gap = clamp_i(&get_or(item, "gap", Value::Int(dgap)), -20.0, 200.0)?;
+            let scale = clamp_f(&get_or(item, "scale", Value::Float(1.0)), 0.75, 1.5)?;
+            let color = lenient(validate_color(&get_or(item, "color", Value::Null)), strict)?;
+            let font = lenient(validate_font(&get_or(item, "font", Value::Null), env), strict)?;
+            let tray = match dtray {
+                Some(t) => Some(int_of(&get_or(item, "tray", Value::Int(t)))?),
+                None => None,
+            };
+            items.push(Item {
+                kind: Kind::Builtin(kind.to_string()),
+                id: None,
+                visible,
+                gap,
+                scale,
+                color,
+                font,
+                tray,
+                fixed: is_fixed,
+                exec: None,
+                period: None,
+                click: None,
+                app: None,
+                width: None,
+            });
+        } else if kind == "command" {
+            let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
+            let exec = obj_get(item, "exec").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let Some(exec) = exec else {
+                if strict {
+                    return Err(verr(format!("Command item {} missing exec string", pyvalue::py_str_repr(&item_id))));
+                }
+                continue;
+            };
+            let click = match obj_get(item, "click") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.py_str()),
+            };
+            let click = click.filter(|c| !c.is_empty()).map(|c| c.trim().to_string());
+            let period = clamp_i(&get_or(item, "period", Value::Int(1000)), 500.0, 3_600_000.0)?;
+            let gap = clamp_i(&get_or(item, "gap", Value::Int(12)), -20.0, 200.0)?;
+            let scale = clamp_f(&get_or(item, "scale", Value::Float(1.0)), 0.75, 1.5)?;
+            let visible = obj_get(item, "visible").is_none_or(Value::truthy);
+            let color = lenient(validate_color(&get_or(item, "color", Value::Null)), strict)?;
+            let font = lenient(validate_font(&get_or(item, "font", Value::Null), env), strict)?;
+            items.push(Item {
+                kind: Kind::Command,
+                id: Some(item_id),
+                visible,
+                gap,
+                scale,
+                color,
+                font,
+                tray: None,
+                fixed: false,
+                exec: Some(exec.to_string()),
+                period: Some(period),
+                click,
+                app: None,
+                width: None,
+            });
+        } else if kind == "launcher" {
+            let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
+            let app = obj_get(item, "app").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let Some(app) = app else {
+                if strict {
+                    return Err(verr(format!("Launcher item {} missing app desktop file", pyvalue::py_str_repr(&item_id))));
+                }
+                continue;
+            };
+            let gap = clamp_i(&get_or(item, "gap", Value::Int(12)), -20.0, 200.0)?;
+            let scale = clamp_f(&get_or(item, "scale", Value::Float(1.0)), 0.75, 1.5)?;
+            let visible = obj_get(item, "visible").is_none_or(Value::truthy);
+            let color = lenient(validate_color(&get_or(item, "color", Value::Null)), strict)?;
+            let font = lenient(validate_font(&get_or(item, "font", Value::Null), env), strict)?;
+            items.push(Item {
+                kind: Kind::Launcher,
+                id: Some(item_id),
+                visible,
+                gap,
+                scale,
+                color,
+                font,
+                tray: None,
+                fixed: false,
+                exec: None,
+                period: None,
+                click: None,
+                app: Some(app.to_string()),
+                width: None,
+            });
+        } else if kind == "gap" {
+            let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
+            let width = clamp_i(&get_or(item, "width", Value::Int(20)), 1.0, 400.0)?;
+            items.push(Item {
+                kind: Kind::Gap,
+                id: Some(item_id),
+                visible: true,
+                gap: 0,
+                scale: 1.0,
+                color: None,
+                font: None,
+                tray: None,
+                fixed: false,
+                exec: None,
+                period: None,
+                click: None,
+                app: None,
+                width: Some(width),
+            });
+        }
+    }
+    Ok(Config { items, look })
+}
+
+/// `int(value)` for the `tray` key.
+fn int_of(v: &Value) -> Result<i64, SettingsError> {
+    v.to_int().map_err(|e| match e {
+        PyErr::Type => SettingsError::Type(format!("int() argument must be a string, a bytes-like object or a real number, not {}", py_type_name(v))),
+        PyErr::Value => SettingsError::Value(format!("invalid literal for int() with base 10: {}", v.py_repr())),
+        PyErr::Overflow => SettingsError::Value("cannot convert float infinity to integer".into()),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// load / config dir
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `config_dir()`: `$XDG_CONFIG_HOME` (when set and non-empty) else `~/.config`, plus `sky-desktop`.
+pub fn config_dir(env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let base = match env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        Some(b) => PathBuf::from(b),
+        None => PathBuf::from(env("HOME").unwrap_or_default()).join(".config"),
+    };
+    base.join("sky-desktop")
+}
+
+/// `default_config_path()`.
+pub fn default_config_path(env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    config_dir(env).join("panel.json")
+}
+
+/// `load(path)` on text already read: any parse/validation error returns the built-in panel.
+pub fn load_text(text: Option<&str>, env: &Env) -> Config {
+    let Some(text) = text else { return Config::defaults() };
+    let Ok(raw) = pyvalue::parse(text) else { return Config::defaults() };
+    if !raw.is_object() {
+        return Config::defaults();
+    }
+    validate(&raw, false, env).unwrap_or_else(|_| Config::defaults())
+}
+
+/// `load(path)`: a missing, unreadable (or not UTF-8) file is the built-in panel.
+pub fn load_file(path: &Path, env: &Env) -> Config {
+    let text = std::fs::read(path).ok().and_then(|b| String::from_utf8(b).ok());
+    load_text(text.as_deref(), env)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// look()
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Which item `look()` describes.
+pub enum LookOf<'a> {
+    /// A kind name or an own item's id.
+    Name(&'a str),
+    /// A literal item dict (used as is, no validation).
+    Item(&'a Value),
+}
+
+/// `look(kind, cfg)`: the effective appearance of an item. `cfg` is the already validated configuration (the original
+/// validates the raw dict it is given with strict = false; callers do that with [`validate`]); `theme` is `theme.json`.
+pub fn look(kind: LookOf, cfg: &Config, theme: &Value) -> Result<Value, SettingsError> {
+    let items: Vec<Value> = cfg.items.iter().map(Item::to_value).collect();
+    let item: Value = match kind {
+        LookOf::Item(v) => v.clone(),
+        LookOf::Name(name) => {
+            let found = items.iter().find(|it| {
+                it.get("kind").and_then(Value::as_str) == Some(name) || it.get("id").and_then(Value::as_str) == Some(name)
+            });
+            match found {
+                Some(f) => f.clone(),
+                None => match default_item_value(name) {
+                    Some(d) => d,
+                    None => Value::Object(vec![
+                        ("kind".into(), Value::Str(name.to_string())),
+                        ("visible".into(), Value::Bool(true)),
+                        ("gap".into(), Value::Int(12)),
+                        ("scale".into(), Value::Float(1.0)),
+                        ("color".into(), Value::Null),
+                        ("font".into(), Value::Null),
+                    ]),
+                },
+            }
+        }
+    };
+    let look_v = cfg.look.to_value();
+    let font_of = |v: Option<&Value>| -> Option<(String, String)> {
+        let f = v?;
+        if !f.is_object() {
+            return None;
+        }
+        let file = f.get("file").filter(|x| x.truthy())?;
+        let family = f.get("family").map(Value::py_str).unwrap_or_default();
+        Some((file.py_str(), family))
+    };
+    let chosen = font_of(item.get("font")).or_else(|| font_of(look_v.get("font")));
+    let (font_file, font_family) = match &chosen {
+        Some((f, fam)) => (Value::Str(f.clone()), Value::Str(fam.clone())),
+        None => (Value::Null, Value::Null),
+    };
+
+    let num = |v: &Value| -> Result<f64, SettingsError> { v.to_float().map_err(|e| from_py(e, v)) };
+    let scale = num(&get_or(&item, "scale", Value::Float(1.0)))?;
+    let text_scale = num(&get_or(&look_v, "text_scale", Value::Float(1.0)))?;
+    let gap_scale = num(&get_or(&look_v, "gap_scale", Value::Float(1.0)))?;
+    let numeric = |v: &Value| -> Result<f64, SettingsError> {
+        match v {
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::BigInt(_) => num(v),
+            other => Err(SettingsError::Type(format!("can't multiply sequence by non-int of type 'float' ({})", py_type_name(other)))),
+        }
+    };
+    let gap_px = round_half_even(numeric(&get_or(&item, "gap", Value::Int(0)))? * gap_scale) as i64;
+
+    let theme_tok = |k: &str| theme.get(k).cloned().unwrap_or(Value::Null);
+    let pick = |lk: &str| -> Value {
+        match look_v.get(lk) {
+            Some(v) if v.truthy() => v.clone(),
+            _ => theme_tok(lk),
+        }
+    };
+
+    let mut res: Vec<(String, Value)> = vec![
+        ("kind".into(), item.get("kind").cloned().unwrap_or(Value::Null)),
+        ("visible".into(), Value::Bool(item.get("visible").is_none_or(Value::truthy))),
+        ("font".into(), font_file.clone()),
+        ("font_file".into(), font_file),
+        ("font_family".into(), font_family),
+        ("scale".into(), Value::Float(scale)),
+        ("text_scale".into(), Value::Float(text_scale)),
+        ("gap".into(), Value::Int(gap_px)),
+        ("gap_scale".into(), Value::Float(gap_scale)),
+        ("color".into(), item.get("color").cloned().unwrap_or(Value::Null)),
+    ];
+    let set = |res: &mut Vec<(String, Value)>, k: &str, v: Value| {
+        if let Some(slot) = res.iter_mut().find(|(rk, _)| rk == k) {
+            slot.1 = v;
+        } else {
+            res.push((k.to_string(), v));
+        }
+    };
+    if let Value::Object(entries) = theme {
+        for (k, v) in entries {
+            if let Value::Str(s) = v
+                && s.starts_with('#')
+                && s.chars().count() == 7
+            {
+                set(&mut res, k, v.clone());
+            }
+        }
+    }
+    for k in ["accent", "light", "muted", "text"] {
+        set(&mut res, k, pick(k));
+    }
+    if let Some(v) = item.get("id") {
+        set(&mut res, "id", v.clone());
+    }
+    if let Some(v) = item.get("tray") {
+        set(&mut res, "tray", Value::Int(int_of(v)?));
+    }
+    if let Some(v) = item.get("fixed") {
+        set(&mut res, "fixed", Value::Bool(v.truthy()));
+    }
+    if let Some(v) = item.get("width") {
+        set(&mut res, "width", Value::Int(round_half_even(numeric(v)? * gap_scale) as i64));
+    }
+    if let Some(v) = item.get("exec") {
+        set(&mut res, "exec", v.clone());
+    }
+    if let Some(v) = item.get("period") {
+        set(&mut res, "period", Value::Int(int_of(v)?));
+    }
+    if let Some(v) = item.get("click") {
+        set(&mut res, "click", v.clone());
+    }
+    if let Some(v) = item.get("app") {
+        set(&mut res, "app", v.clone());
+    }
+    Ok(Value::Object(res))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// effective() (desktop-hosts/spectre/bin/sky-panel-effective)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `safe_key(item_id)`: every character outside `[A-Za-z0-9_.-]` becomes `_` (one `_` per character).
+pub fn safe_key(item_id: &str) -> String {
+    item_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect()
+}
+
+/// Where `.desktop` files are looked up (`$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`).
+pub struct DesktopDirs {
+    pub dirs: Vec<PathBuf>,
+}
+
+impl DesktopDirs {
+    /// Python: `XDG_DATA_HOME or ~/.local/share`, then `(XDG_DATA_DIRS or "/usr/local/share:/usr/share").split(":")`.
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Self {
+        let first = match env("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => PathBuf::from(env("HOME").unwrap_or_default()).join(".local/share"),
+        };
+        let rest = env("XDG_DATA_DIRS").filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        let mut dirs = vec![first];
+        dirs.extend(rest.split(':').map(PathBuf::from));
+        Self { dirs }
+    }
+
+    /// `desktop_icon(app)`: `Icon=` of `<app>.desktop` inside `[Desktop Entry]` ("" when not found).
+    pub fn icon_of(&self, app: &str) -> String {
+        for dir in &self.dirs {
+            let path = dir.join("applications").join(format!("{app}.desktop"));
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
+            let mut inside = false;
+            for line in text.split('\n') {
+                let line = line.trim();
+                if line.starts_with('[') {
+                    inside = line == "[Desktop Entry]";
+                } else if let (true, Some(rest)) = (inside, line.strip_prefix("Icon=")) {
+                    return rest.trim().to_string();
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+/// One row of the effective panel (what `sky-panel.js` used to receive as `skyPanel.items`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffItem {
+    pub kind: String,
+    pub visible: bool,
+    /// Gap in reference px after `look.gap_scale` (already rounded half to even).
+    pub gap: i64,
+    pub scale: f64,
+    /// Widget key: the kind for built-ins, the file-name safe id for own items.
+    pub key: String,
+    pub tray: Option<i64>,
+    pub width: Option<i64>,
+    pub app: Option<String>,
+    pub icon: Option<String>,
+    pub click: Option<String>,
+    pub period: Option<i64>,
+}
+
+impl EffItem {
+    /// The JSON object `sky-panel-effective` prints (same key order).
+    pub fn to_value(&self) -> Value {
+        let mut o: Vec<(String, Value)> = vec![
+            ("kind".into(), Value::Str(self.kind.clone())),
+            ("visible".into(), Value::Bool(self.visible)),
+            ("gap".into(), Value::Int(self.gap)),
+            ("scale".into(), Value::Float(self.scale)),
+            ("key".into(), Value::Str(self.key.clone())),
+        ];
+        if let Some(t) = self.tray {
+            o.push(("tray".into(), Value::Int(t)));
+        }
+        if let Some(w) = self.width {
+            o.push(("width".into(), Value::Int(w)));
+        }
+        if let Some(a) = &self.app {
+            o.push(("app".into(), Value::Str(a.clone())));
+        }
+        if let Some(i) = &self.icon {
+            o.push(("icon".into(), Value::Str(i.clone())));
+        }
+        if let Some(c) = &self.click {
+            o.push(("click".into(), Value::Str(c.clone())));
+        }
+        if let Some(p) = self.period {
+            o.push(("period".into(), Value::Int(p)));
+        }
+        Value::Object(o)
+    }
+}
+
+/// `re.match(r"^[A-Za-z0-9_.+-]+$", app)`: `$` accepts one trailing newline.
+fn app_matches(app: &str) -> bool {
+    let body = app.strip_suffix('\n').unwrap_or(app);
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+/// `re.sub(r"\.desktop$", "", app)`: also before one trailing newline.
+fn strip_desktop_suffix(app: &str) -> String {
+    if let Some(body) = app.strip_suffix(".desktop\n") {
+        return format!("{body}\n");
+    }
+    app.strip_suffix(".desktop").unwrap_or(app).to_string()
+}
+
+/// `effective(cfg)`: the rows of the panel for the layout.
+pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<Vec<EffItem>, SettingsError> {
+    let mut out = Vec::new();
+    for item in &cfg.items {
+        let item_v = item.to_value();
+        let lk = look(LookOf::Item(&item_v), cfg, theme)?;
+        let gap = match lk.get("gap") {
+            Some(Value::Int(g)) => *g,
+            _ => 0,
+        };
+        let scale = lk.get("scale").and_then(|s| s.to_float().ok()).unwrap_or(1.0);
+        let mut row = EffItem {
+            kind: item.kind.name().to_string(),
+            visible: item.visible,
+            gap,
+            scale,
+            key: String::new(),
+            tray: None,
+            width: None,
+            app: None,
+            icon: None,
+            click: None,
+            period: None,
+        };
+        if matches!(item.kind, Kind::Command | Kind::Launcher | Kind::Gap) {
+            row.key = safe_key(item.id.as_deref().unwrap_or(""));
+            if row.key.is_empty() {
+                continue;
+            }
+        } else {
+            row.key = item.kind.name().to_string();
+        }
+        row.tray = item.tray;
+        match item.kind {
+            Kind::Gap => {
+                row.width = match lk.get("width") {
+                    Some(Value::Int(w)) => Some(*w),
+                    _ => None,
+                };
+            }
+            Kind::Launcher => {
+                let app = strip_desktop_suffix(item.app.as_deref().unwrap_or(""));
+                if !app_matches(&app) {
+                    continue;
+                }
+                let icon = desktop.icon_of(&app);
+                row.icon = Some(if icon.is_empty() { "application-x-executable".to_string() } else { icon });
+                row.app = Some(app);
+            }
+            Kind::Command => {
+                row.click = Some(item.click.clone().unwrap_or_default());
+                row.period = item.period;
+            }
+            Kind::Builtin(_) => {}
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// The stdout line of `sky-panel-effective`: `{"items":[...]}` in `json.dumps(separators=(",", ":"))` form.
+pub fn effective_line(rows: &[EffItem]) -> String {
+    Value::Object(vec![("items".into(), Value::List(rows.iter().map(EffItem::to_value).collect()))]).dumps_compact()
+}

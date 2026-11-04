@@ -17,20 +17,30 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 
 use super::app::{App, Globals};
+use super::output::Role;
 use super::protocols::layer_shell::client::zwlr_layer_shell_v1::Layer;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{Anchor, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::app::{PanelData, Plain};
 use crate::geometry::{self, Placement};
+use crate::log;
 use crate::render;
 use crate::theme::Rgb;
+
+/// Who a panel is: the connector name of its output (if known) and the role derived from it.
+pub struct Identity {
+    pub name: Option<String>,
+    pub role: Role,
+}
 
 /// The layer surface that carries the panel on one output, with its helper objects.
 pub struct Panel {
     pub id: u32,
     pub output: WlOutput,
-    pub output_name: String,
+    /// Connector name the compositor sent on this `wl_output` (`None` until it is known); never guessed.
+    pub output_name: Option<String>,
+    pub role: Role,
     surface: WlSurface,
     layer: ZwlrLayerSurfaceV1,
     viewport: WpViewport,
@@ -55,8 +65,9 @@ impl Panel {
         qh: &QueueHandle<App>,
         id: u32,
         output: WlOutput,
-        output_name: String,
+        who: Identity,
     ) -> Panel {
+        let Identity { name: output_name, role } = who;
         let surface = compositor.create_surface(qh);
         let viewport = g.viewporter.get_viewport(&surface, qh, Plain);
         let fractional = g.fractional.as_ref().map(|m| m.get_fractional_scale(&surface, qh, PanelData { id }));
@@ -106,6 +117,7 @@ impl Panel {
             id,
             output,
             output_name,
+            role,
             surface,
             layer,
             viewport,
@@ -117,6 +129,11 @@ impl Panel {
             logical: None,
             regions_for: None,
         }
+    }
+
+    /// Name for messages: the connector, or `?` while it is unknown.
+    pub fn label(&self) -> &str {
+        self.output_name.as_deref().unwrap_or("?")
     }
 
     pub fn surface(&self) -> &WlSurface {
@@ -167,12 +184,12 @@ impl Panel {
         let (buffer, canvas) = match env.pool.create_buffer(wi, hi, stride, wl_shm::Format::Argb8888) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("sky-panel: output {}: cannot allocate a {bw}x{bh} buffer: {e}", self.output_name);
+                log::error("buffer-failed", &[("output", self.label()), ("size", &format!("{bw}x{bh}")), ("error", &e.to_string())]);
                 return;
             }
         };
         if !render::paint_background(canvas, bw, bh, stride as usize, env.background) {
-            eprintln!("sky-panel: output {}: cannot paint a {bw}x{bh} buffer", self.output_name);
+            log::error("paint-failed", &[("output", self.label()), ("size", &format!("{bw}x{bh}"))]);
             return;
         }
         if buffer.attach_to(&self.surface).is_err() {

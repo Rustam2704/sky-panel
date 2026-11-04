@@ -4,6 +4,10 @@
 //! formula, blur region, shadow, slide, cursor shape, and a plain background drawn from `theme.json`.
 
 pub mod geometry;
+pub mod layout;
+pub mod log;
 pub mod render;
+pub mod settings;
+pub mod start;
 pub mod theme;
 pub mod wayland;

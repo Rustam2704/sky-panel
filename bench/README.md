@@ -10,7 +10,7 @@ python3 -m unittest discover -s tests/panel_rust_bench -p 'test_*.py'     # guar
 
 Env: `PANEL_RUST_BIN` (default `rust/target/debug/sky-panel`; missing binary = panel assertions SKIP, `PANEL_RUST_REQUIRE_BIN=1` makes
 it an error), `PANEL_RUST_ARGS`, `PANEL_RUST_SETTLE` (s), `PANEL_RUST_GEOM` (json {item: global logical x}), `PANEL_RUST_COST_SECS`,
-`PANEL_RUST_IDLE_SECS`, `PANEL_BENCH_SIZE`, `PANEL_BENCH_SCALE`, `KWIN_BENCH_TIMEOUT`.
+`PANEL_RUST_IDLE_SECS`, `PANEL_RUST_OUTPUT_SETTLE` (s, default 3, after each output change), `SKY_FAKE_INTERNAL_OUTPUT` (connector names that get the main role; set by the scenarios that need it), `PANEL_BENCH_SIZE`, `PANEL_BENCH_SCALE`, `KWIN_BENCH_TIMEOUT`.
 
 ## What the driver does
 Outside: refuses without executable `tools/kwin-bench` (exit 2); builds `lib/fake-input` + `lib/input-probe` into the run dir; exports
@@ -27,7 +27,9 @@ plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: 
 | `smoke` | bench boots, helper + `sky-windows` on the private bus, panel (if built) matches R5 rows on 1 output | PASS; panel part SKIPped without binary |
 | `surface` | plan 1.1: R5 rows + first request final + fractional scale, buffer by formula (checker computes it from the trace), viewport, blur, shadow, slide, cursor shape; 2 outputs at 1.0 and 1.4 (`lib/surfacecheck.py`) | needs binary |
 | `layer` | R5 section 2.1 rows (2 outputs, scale 1.4) + idle commit rate | needs binary |
-| `outputs` | R5 section 3: disable/enable the second output; live panel layer surfaces 2 -> 1 -> 2, rows hold each time | needs binary |
+| `outputs` | plan 1.2: disable/enable Virtual-1, then Virtual-0 (internal via `SKY_FAKE_INTERNAL_OUTPUT`), then a fast double flap of each, then a client window that follows Virtual-1 away and back (unchanged sky-windows script); after every step live panels from three sources (wire `wl_output.name` of each layer surface's output, `panel-add/remove` lines, roster line) == kscreen-doctor's enabled outputs with the roles of the original rule, R5 + 1.1 rows hold (`lib/outputscheck.py`, `lib/outputs.sh`) | needs binary |
+| `clamshell` | plan 1.2 (OUT-006): internal output off -> only a copy panel, `clamshell=true`; panel cold start with only the external output; internal back -> main again | needs binary |
+| `crash` | plan 1.8: `kill -9` -> KWin work area released -> stale published files planted -> restart -> same surfaces (fingerprint equal), work area back, stale files removed, foreign file kept; same again after SIGTERM | needs binary |
 | `fullscreen` | S1 section 5: fullscreen client above the panel, exclusive zone stays 47 | needs binary for the assertion; plasmashell hosts wallpaper |
 | `kickoff` | S1 Q2 / V2: kickoff in a desktop containment, `invokeShortcut` open/close, popup role/position | runs without binary (plasmashell only) |
 | `tooltip`, `rclick` | S1 sections 3, 4: hover / right click each item; surfaces created (`episodes.txt`) | observation only until Rust rows exist |

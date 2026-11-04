@@ -1,0 +1,385 @@
+//! Icon lookup and rasterising (step 1.6): freedesktop Icon Theme Specification 0.13 lookup (own implementation: the
+//! `freedesktop-icons` crate is not a declared dependency) and SVG/PNG pictures at an exact pixel size through resvg and
+//! tiny-skia.
+//!
+//! The panel needs icons for: the apple (`/usr/share/icons/Papirus/48x48/apps/basilisk2.svg`), the power glyph
+//! (`.../Papirus-Dark/48x48/categories/system-shutdown.svg`), launcher indicators (`Icon=` of the `.desktop` file, fallback
+//! `application-x-executable`: critique #19) and the dock's window and launcher icons (name or path from the task model).
+//! Qt/Kirigami resolve names through the active theme (`kdeglobals [Icons] Theme=Sky-Dark-Icons`, which inherits
+//! Papirus-Dark); the chain is a parameter here so tests pin it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use tiny_skia::{Pixmap, PixmapPaint, Transform};
+
+/// Fallback of a launcher whose `.desktop` file has no usable `Icon=`.
+pub const FALLBACK_ICON: &str = "application-x-executable";
+
+/// One directory of a theme (`[48x48/apps]` section of `index.theme`).
+#[derive(Clone, Debug, PartialEq)]
+struct Dir {
+    path: String,
+    size: i32,
+    scale: i32,
+    kind: DirKind,
+    min: i32,
+    max: i32,
+    threshold: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirKind {
+    Fixed,
+    Scalable,
+    Threshold,
+}
+
+impl Dir {
+    /// `DirectoryMatchesSize`.
+    fn matches(&self, size: i32, scale: i32) -> bool {
+        if self.scale != scale {
+            return false;
+        }
+        match self.kind {
+            DirKind::Fixed => self.size == size,
+            DirKind::Scalable => self.min <= size && size <= self.max,
+            DirKind::Threshold => self.size - self.threshold <= size && size <= self.size + self.threshold,
+        }
+    }
+
+    /// `DirectorySizeDistance`.
+    fn distance(&self, size: i32, scale: i32) -> i32 {
+        let want = size * scale;
+        match self.kind {
+            DirKind::Fixed => (self.size * self.scale - want).abs(),
+            DirKind::Scalable => {
+                if want < self.min * self.scale {
+                    self.min * self.scale - want
+                } else if want > self.max * self.scale {
+                    want - self.max * self.scale
+                } else {
+                    0
+                }
+            }
+            DirKind::Threshold => {
+                if want < (self.size - self.threshold) * self.scale {
+                    (self.size - self.threshold) * self.scale - want
+                } else if want > (self.size + self.threshold) * self.scale {
+                    want - (self.size + self.threshold) * self.scale
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+/// A theme found in the search path: where it lives, its directories, its parents.
+#[derive(Clone, Debug)]
+struct Theme {
+    roots: Vec<PathBuf>,
+    dirs: Vec<Dir>,
+    inherits: Vec<String>,
+}
+
+/// Icon theme search over the XDG data directories.
+pub struct IconThemes {
+    /// Base directories that hold `<theme>/index.theme` (`~/.icons`, `$XDG_DATA_HOME/icons`, `$XDG_DATA_DIRS/icons`).
+    bases: Vec<PathBuf>,
+    pixmaps: Vec<PathBuf>,
+    cache: HashMap<String, Option<Theme>>,
+}
+
+impl IconThemes {
+    /// Search path of the spec: `$HOME/.icons`, `$XDG_DATA_HOME/icons`, `$XDG_DATA_DIRS/icons`, then `/usr/share/pixmaps`.
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Self {
+        let home = env("HOME").unwrap_or_default();
+        let data_home = env("XDG_DATA_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.local/share"));
+        let data_dirs = env("XDG_DATA_DIRS").filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        let mut bases = vec![PathBuf::from(format!("{home}/.icons")), PathBuf::from(&data_home).join("icons")];
+        bases.extend(data_dirs.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("icons")));
+        Self { bases, pixmaps: vec![PathBuf::from("/usr/share/pixmaps")], cache: HashMap::new() }
+    }
+
+    /// An explicit set of base directories (tests).
+    pub fn with_bases(bases: Vec<PathBuf>) -> Self {
+        Self { bases, pixmaps: Vec::new(), cache: HashMap::new() }
+    }
+
+    fn theme(&mut self, name: &str) -> Option<Theme> {
+        if !self.cache.contains_key(name) {
+            let t = self.load_theme(name);
+            self.cache.insert(name.to_string(), t);
+        }
+        self.cache.get(name).cloned().flatten()
+    }
+
+    fn load_theme(&self, name: &str) -> Option<Theme> {
+        let mut roots = Vec::new();
+        let mut index: Option<String> = None;
+        for b in &self.bases {
+            let root = b.join(name);
+            if root.is_dir() {
+                if index.is_none() {
+                    index = std::fs::read_to_string(root.join("index.theme")).ok();
+                }
+                roots.push(root);
+            }
+        }
+        if roots.is_empty() {
+            return None;
+        }
+        let (dirs, inherits) = index.map_or((Vec::new(), Vec::new()), |t| parse_index(&t));
+        Some(Theme { roots, dirs, inherits })
+    }
+
+    /// `FindIcon(name, size, scale)` through `chain` (theme names, in order), then `hicolor`, then pixmaps. An absolute path
+    /// is returned as it is when it exists.
+    pub fn lookup(&mut self, chain: &[&str], name: &str, size: i32, scale: i32) -> Option<PathBuf> {
+        if name.starts_with('/') {
+            return Path::new(name).is_file().then(|| PathBuf::from(name));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for t in chain {
+            if let Some(p) = self.find_in_theme(t, name, size, scale, &mut seen) {
+                return Some(p);
+            }
+        }
+        if let Some(p) = self.find_in_theme("hicolor", name, size, scale, &mut seen) {
+            return Some(p);
+        }
+        for dir in &self.pixmaps {
+            for ext in ["png", "svg", "xpm"] {
+                let f = dir.join(format!("{name}.{ext}"));
+                if f.is_file() {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_in_theme(&mut self, theme: &str, name: &str, size: i32, scale: i32, seen: &mut Vec<String>) -> Option<PathBuf> {
+        if seen.iter().any(|s| s == theme) {
+            return None;
+        }
+        seen.push(theme.to_string());
+        let t = self.theme(theme)?;
+        if let Some(p) = lookup_icon(&t, name, size, scale) {
+            return Some(p);
+        }
+        for parent in &t.inherits {
+            if let Some(p) = self.find_in_theme(parent, name, size, scale, seen) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// The icon of a launcher: `Icon=` through the chain, else [`FALLBACK_ICON`].
+    pub fn launcher_icon(&mut self, chain: &[&str], icon_name: &str, size: i32, scale: i32) -> Option<PathBuf> {
+        let name = if icon_name.is_empty() { FALLBACK_ICON } else { icon_name };
+        self.lookup(chain, name, size, scale).or_else(|| self.lookup(chain, FALLBACK_ICON, size, scale))
+    }
+}
+
+/// `LookupIcon` in one theme: an exact size match first, else the closest directory.
+fn lookup_icon(theme: &Theme, name: &str, size: i32, scale: i32) -> Option<PathBuf> {
+    let exts = ["png", "svg", "xpm"];
+    for dir in theme.dirs.iter().filter(|d| d.matches(size, scale)) {
+        for root in &theme.roots {
+            for ext in exts {
+                let f = root.join(&dir.path).join(format!("{name}.{ext}"));
+                if f.is_file() {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    // closest directory: KDE (KIconLoader) looks at the directories of the requested scale first and only then at the
+    // others; on equal distance the larger directory wins (a 40 px request is answered from 48x48, not 32x32)
+    for same_scale in [true, false] {
+        let mut best: Option<(i32, i32, PathBuf)> = None;
+        for dir in theme.dirs.iter().filter(|d| (d.scale == scale) == same_scale) {
+            let dist = dir.distance(size, scale);
+            if best.as_ref().is_some_and(|(d, s, _)| dist > *d || (dist == *d && dir.size <= *s)) {
+                continue;
+            }
+            for root in &theme.roots {
+                if let Some(f) = exts.iter().map(|ext| root.join(&dir.path).join(format!("{name}.{ext}"))).find(|f| f.is_file()) {
+                    best = Some((dist, dir.size, f));
+                    break;
+                }
+            }
+        }
+        if let Some((_, _, p)) = best {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Parse the parts of `index.theme` the lookup needs.
+fn parse_index(text: &str) -> (Vec<Dir>, Vec<String>) {
+    let mut sections: Vec<(String, HashMap<String, String>)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            sections.push((name.to_string(), HashMap::new()));
+        } else if let (Some((k, v)), Some(last)) = (line.split_once('='), sections.last_mut()) {
+            last.1.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    let split = |s: &str| -> Vec<String> { s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect() };
+    let head = sections.iter().find(|(n, _)| n == "Icon Theme").map(|(_, m)| m.clone()).unwrap_or_default();
+    let mut dir_names = split(head.get("Directories").map_or("", String::as_str));
+    dir_names.extend(split(head.get("ScaledDirectories").map_or("", String::as_str)));
+    let inherits = split(head.get("Inherits").map_or("", String::as_str));
+    let mut dirs = Vec::new();
+    for dn in dir_names {
+        let Some((_, m)) = sections.iter().find(|(n, _)| *n == dn) else { continue };
+        let int = |k: &str, d: i32| m.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let size = int("Size", 0);
+        let kind = match m.get("Type").map(String::as_str) {
+            Some("Fixed") => DirKind::Fixed,
+            Some("Scalable") => DirKind::Scalable,
+            _ => DirKind::Threshold,
+        };
+        dirs.push(Dir { path: dn.clone(), size, scale: int("Scale", 1), kind, min: int("MinSize", size), max: int("MaxSize", size), threshold: int("Threshold", 2) });
+    }
+    (dirs, inherits)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// rasterising
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Rasterise an SVG file to exactly `w` x `h` device pixels (stretched like `Image.fillMode: Stretch` with `sourceSize`).
+pub fn rasterize_svg_file(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
+    let data = std::fs::read(path).ok()?;
+    rasterize_svg(&data, w, h)
+}
+
+/// Rasterise SVG bytes to exactly `w` x `h` pixels.
+pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(data, &opt).ok()?;
+    let size = tree.size();
+    let mut pm = Pixmap::new(w, h)?;
+    let sx = w as f32 / size.width();
+    let sy = h as f32 / size.height();
+    resvg::render(&tree, Transform::from_scale(sx, sy), &mut pm.as_mut());
+    Some(pm)
+}
+
+/// A PNG file stretched to `w` x `h` (bilinear; 1:1 when the size already matches).
+pub fn load_png_scaled(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
+    let src = Pixmap::load_png(path).ok()?;
+    if src.width() == w && src.height() == h {
+        return Some(src);
+    }
+    let mut dst = Pixmap::new(w, h)?;
+    let t = Transform::from_scale(w as f32 / src.width() as f32, h as f32 / src.height() as f32);
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+    dst.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
+    Some(dst)
+}
+
+/// `Kirigami::Units::roundedIconSize` (logical px): Kirigami.Icon draws the theme icon at the standard size at or below the
+/// item's size and centres it in the box (oracle 0.6: a 28.57 logical launcher box shows the 22 px icon).
+pub fn rounded_icon_size(size: f64) -> f64 {
+    if size < 16.0 {
+        size
+    } else if size < 22.0 {
+        16.0
+    } else if size < 32.0 {
+        22.0
+    } else if size < 48.0 {
+        32.0
+    } else if size < 64.0 {
+        48.0
+    } else if size < 128.0 {
+        64.0
+    } else {
+        size
+    }
+}
+
+/// Geometry of a `Kirigami.Icon` of `box_logical` x `box_logical` at `dpr`: `(box_px, icon_px, offset_px)`. The icon is
+/// `round(rounded_icon_size * dpr)` device px, centred with `round((box - icon_logical) / 2 * dpr)` (measured against the 0.6
+/// pictures: 29 px box -> 22 px at offset 3, 40 px box at 1.4 -> 31 px at offset 5, mae 0.2 against Qt).
+pub fn kirigami_icon_geometry(box_logical: f64, dpr: f64) -> (u32, u32, i32) {
+    let icon_logical = rounded_icon_size(box_logical);
+    let box_px = (box_logical * dpr).round() as u32;
+    let icon_px = (icon_logical * dpr).round() as u32;
+    let offset = ((box_logical - icon_logical) / 2.0 * dpr).round() as i32;
+    (box_px, icon_px, offset)
+}
+
+/// A `Kirigami.Icon` showing the icon file at `path` (a file path as source: the 0.6 references do this).
+pub fn kirigami_icon_file(path: &Path, box_logical: f64, dpr: f64) -> Option<Pixmap> {
+    let (box_px, icon_px, off) = kirigami_icon_geometry(box_logical, dpr);
+    let icon = icon_pixmap(path, icon_px, icon_px)?;
+    let mut out = Pixmap::new(box_px, box_px)?;
+    out.draw_pixmap(off, off, icon.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Some(out)
+}
+
+impl IconThemes {
+    /// `Kirigami.Icon { source: name }`: the theme file looked up at the rounded logical size, then drawn like
+    /// [`kirigami_icon_file`]. `None` when neither the name nor the fallback icon exists.
+    pub fn kirigami_icon(&mut self, chain: &[&str], name: &str, box_logical: f64, dpr: f64) -> Option<Pixmap> {
+        let inner = rounded_icon_size(box_logical).round() as i32;
+        let path = self.launcher_icon(chain, name, inner, 1)?;
+        kirigami_icon_file(&path, box_logical, dpr)
+    }
+}
+
+/// The picture of an icon file at `w` x `h`: SVG through resvg, PNG scaled.
+pub fn icon_pixmap(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("svg") => rasterize_svg_file(path, w, h),
+        Some("png") => load_png_scaled(path, w, h),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_distance_rules() {
+        let fixed = Dir { path: "48x48/apps".into(), size: 48, scale: 1, kind: DirKind::Fixed, min: 48, max: 48, threshold: 2 };
+        assert!(fixed.matches(48, 1));
+        assert!(!fixed.matches(47, 1));
+        assert_eq!(fixed.distance(40, 1), 8);
+        let scalable = Dir { path: "scalable/apps".into(), size: 48, scale: 1, kind: DirKind::Scalable, min: 8, max: 512, threshold: 2 };
+        assert!(scalable.matches(100, 1));
+        assert_eq!(scalable.distance(600, 1), 88);
+        let thr = Dir { path: "x".into(), size: 32, scale: 1, kind: DirKind::Threshold, min: 32, max: 32, threshold: 2 };
+        assert!(thr.matches(34, 1) && !thr.matches(35, 1));
+        assert_eq!(thr.distance(40, 1), 6);
+    }
+
+    #[test]
+    fn kirigami_geometry_matches_the_references() {
+        // 28.5714 logical box (px(40)/1.4): 29 x 29 at 1.0 with a 22 px icon at 3; 40 x 40 at 1.4 with 31 px at 5
+        assert_eq!(kirigami_icon_geometry(40.0 / 1.4, 1.0), (29, 22, 3));
+        assert_eq!(kirigami_icon_geometry(40.0 / 1.4, 1.4), (40, 31, 5));
+    }
+
+    #[test]
+    fn index_parsing() {
+        let (dirs, inh) = parse_index("[Icon Theme]\nName=T\nInherits=a, b\nDirectories=16x16/apps,scalable/apps\n\n[16x16/apps]\nSize=16\n\n[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nType=Scalable\n");
+        assert_eq!(inh, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0].kind, DirKind::Threshold);
+        assert_eq!(dirs[1].kind, DirKind::Scalable);
+        assert_eq!(dirs[1].max, 512);
+    }
+}

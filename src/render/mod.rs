@@ -50,3 +50,9 @@ mod tests {
         assert!(!paint_background(&mut small, 0, 3, 20, Rgb(0, 0, 0)));
     }
 }
+
+// Step 1.6 (text, fonts, icons, 9-patch): modules owned by the 1.6 delegate.
+pub mod glyphs;
+pub mod icons;
+pub mod ninepatch;
+pub mod text;

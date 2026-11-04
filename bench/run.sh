@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='smoke layer surface outputs fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
+SCENARIOS='smoke layer surface outputs clamshell crash fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
@@ -31,13 +31,15 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     if [[ ${2:-} == --outputs && ${3:-} =~ ^[12]$ && $# == 3 ]]; then output_count=$3
     elif [[ $# -gt 1 && ${PANEL_BENCH_SCENARIO:-} == '' ]]; then usage; fi
     # scenario defaults (SCENARIO_OUTPUTS / SCENARIO_SIZE / SCENARIO_SCALE / SCENARIO_NEEDS_PLASMASHELL); sourcing only defines
-    SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE='' SCENARIO_NEEDS_PLASMASHELL=0 SCENARIO_ORIGINAL_PANEL=0 SCENARIO_OWNER_CONFIG=0
+    SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE='' SCENARIO_NEEDS_PLASMASHELL=0 SCENARIO_ORIGINAL_PANEL=0 SCENARIO_OWNER_CONFIG=0 SCENARIO_FAKE_INTERNAL_OUTPUT=''
     source "$here/scenarios/$scenario.sh"
     output_count=${output_count:-$SCENARIO_OUTPUTS}
     run_dir=$(mktemp -d /tmp/panel-rust-bench-XXXXXX) || exit 2
     export PANEL_BENCH_DIR=$run_dir PANEL_BENCH_SCENARIO=$scenario KWIN_BENCH_OUTPUT_COUNT=$output_count
     export PANEL_BENCH_SIZE=${PANEL_BENCH_SIZE:-$SCENARIO_SIZE} PANEL_BENCH_SCALE=${PANEL_BENCH_SCALE-$SCENARIO_SCALE}
     export PANEL_BENCH_NEEDS_PLASMASHELL=${PANEL_BENCH_NEEDS_PLASMASHELL:-$SCENARIO_NEEDS_PLASMASHELL}
+    # test seam of the panel's role rule (bench connectors are Virtual-N, never eDP-*), see src/start.rs
+    export SKY_FAKE_INTERNAL_OUTPUT=${SKY_FAKE_INTERNAL_OUTPUT:-$SCENARIO_FAKE_INTERNAL_OUTPUT}
     export PANEL_BENCH_ORIGINAL=$SCENARIO_ORIGINAL_PANEL PANEL_BENCH_OWNER_CONFIG=${PANEL_BENCH_OWNER_CONFIG:-$SCENARIO_OWNER_CONFIG}
     [[ $SCENARIO_ORIGINAL_PANEL != 1 ]] || export PANEL_BENCH_NEEDS_PLASMASHELL=1
     export XDG_RUNTIME_DIR=$run_dir/runtime XDG_CONFIG_HOME=$run_dir/config XDG_DATA_HOME=$run_dir/data XDG_CACHE_HOME=$run_dir/cache
