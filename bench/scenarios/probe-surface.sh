@@ -44,5 +44,5 @@ run_scenario() {
     echo "PROBE_OUT=$out"
     python3 "$here/lib/probesummary.py" "$out/layer-surfaces.txt" '^(?!fake|shot)' --keys 'set_keyboard_interactivity|org_kde_kwin_slide|org_kde_kwin_shadow#[0-9]+\.(?:set_\w*offset|attach_\w+|destroy)|set_blur_region|set_exclusive|get_layer_surface|set_size|set_anchor|cursor' | tee "$out/layer-summary.txt"
     echo '--- keyboard interactivity per episode (probewire.txt)'
-    python3 "$here/lib/probesummary.py" "$out/probewire.txt" '^(start|rclick|dismiss|kickoff|invokeShortcut|after|pointer)' --keys 'set_keyboard_interactivity|get_popup|grab|popup_done|set_role|set_position' | tee "$out/summary.txt"
+    python3 "$here/lib/probesummary.py" "$out/probewire.txt" '^(start|rclick|dismiss|kickoff|invokeShortcut|after|pointer)' --keys 'set_keyboard_interactivity|get_popup|grab|popup_done|set_role|set_position|xdg_popup#[0-9]+\.destroy|attach\(nil' | tee "$out/summary.txt"
 }

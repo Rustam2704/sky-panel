@@ -80,10 +80,23 @@ for tree in sorted(trees, key=lambda t: (-dpr(t), -int(win(t)[0]))):
                                   painted=s["painted"]) for s in sub if s["cls"].startswith("QQuickImage") or "Image" in s["cls"] and s["src"]],
                    mouse=[dict(cls=s["cls"], x=s["x"], y=s["y"], w=s["w"], h=s["h"], vis=s["vis"], eff_op=round(s["eff_op"], 3)) for s in sub if "MouseArea" in s["cls"] or "ToolTipArea" in s["cls"] or "HoverHandler" in s["cls"] or "TapHandler" in s["cls"]])
         rows.append(row)
+    # items that are NOT under any AppletContainer but are mouse/tooltip/geometry areas: reparented by the indicators (PanelGeometry parent =
+    # window content item when trayComp > 0: the hit areas of wifi/battery/audio live here, not in their slots)
+    in_slot = set()
+    for n, start in enumerate(containers):
+        end = containers[n + 1] if n + 1 < len(containers) else len(items)
+        for k in range(start, end):
+            if k == start or items[k]["d"] > items[start]["d"]:
+                in_slot.add(k)
+            else:
+                break
+    orphans = [dict(cls=it["cls"], d=it["d"], x=it["x"], y=it["y"], w=it["w"], h=it["h"], vis=it["vis"], eff_op=round(it["eff_op"], 3))
+               for k, it in enumerate(items) if k not in in_slot and it["d"] >= 2
+               and ("MouseArea" in it["cls"] or "ToolTipArea" in it["cls"] or "Geometry" in it["cls"] or "HoverHandler" in it["cls"] or "TapHandler" in it["cls"] or "DropArea" in it["cls"])]
     structure = [dict(cls=i["cls"], d=i["d"], x=i["x"], y=i["y"], w=i["w"], h=i["h"]) for i in items
                  if i["d"] <= 5 and (i["cls"] in ("Panel", "ContainmentItem", "DeclarativeDropArea", "QQuickGridLayout") or i["d"] == 5 and i["w"] > 100)]
     result = dict(header=tree["hdr"], dpr=d, window_w=wpx, window_h=int(win(tree)[1]), panel_id=panel["id"] if panel else None,
-                  screen=items[0]["screen"] if items else None, slots=rows, structure=structure)
+                  screen=items[0]["screen"] if items else None, slots=rows, structure=structure, orphans=orphans)
     (out / f"geom-{name}.json").write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
     lines = [f"## {name}: {tree['hdr']}  panel={result['panel_id']}", "",
              "%-3s %-30s %-10s %9s %8s %5s | %9s %8s | %s" % ("#", "widget", "kind", "x_log", "w_log", "h", "x_phys", "w_phys", "gap_prev_log")]
@@ -100,6 +113,8 @@ for tree in sorted(trees, key=lambda t: (-dpr(t), -int(win(t)[0]))):
                 lines.append("  #%-2d %-10s IMAGE %-40.40s rect=(%.2f,%.2f,%.2f,%.2f) vis=%s opacity=%s sourceSize=%s painted=%s" % (r["n"], r["kind"], p["src"].rsplit("/", 1)[-1], p["x"], p["y"], p["w"], p["h"], p["vis"], p["eff_op"], p["sourceSize"], p["painted"]))
         for m in r["mouse"]:
             lines.append("  #%-2d %-10s %-18s rect=(%.2f,%.2f,%.2f,%.2f) vis=%s opacity=%s" % (r["n"], r["kind"], m["cls"], m["x"], m["y"], m["w"], m["h"], m["vis"], m["eff_op"]))
+    lines += ["", "areas outside every slot (reparented / containment level), panel-window-local logical px:"]
+    lines += ["  d=%d %-28s rect=(%.2f,%.2f,%.2f,%.2f) vis=%s opacity=%s" % (o["d"], o["cls"], o["x"], o["y"], o["w"], o["h"], o["vis"], o["eff_op"]) for o in orphans]
     lines += ["", "structure:"] + ["  d=%d %-22s x=%.2f y=%.2f w=%.2f h=%.2f" % (s["d"], s["cls"], s["x"], s["y"], s["w"], s["h"]) for s in structure]
     text.append("\n".join(lines))
 # BENCH_GEOMETRY: per indicator Screen.name / DPR / leadingGap / trayComp as the applet itself reports them (P50: not copied)

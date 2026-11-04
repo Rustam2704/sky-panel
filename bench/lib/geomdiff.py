@@ -30,6 +30,14 @@ for fa in sorted(a.glob("geom-*.json")):
                 worst = max(worst, d)
                 if d > 0:
                     print("DIFF", fa.name, "#%d %s %s %s: %s vs %s" % (sa["n"], sa["kind"], key, f, x[f], y[f])); bad += 1
+    oa, ob = ja.get("orphans", []), jb.get("orphans", [])
+    if len(oa) != len(ob):
+        print(fa.name, "orphan area count", len(oa), len(ob)); bad += 1
+    for x, y in zip(oa, ob):
+        for f in ("x", "y", "w", "h"):
+            total += 1
+            if abs(x[f] - y[f]) > 0:
+                print("DIFF", fa.name, "orphan", x["cls"], f, x[f], y[f]); bad += 1
     print("%s: %d slots, max |delta| = %.4f px" % (fa.name, len(ja["slots"]), worst))
 print("COMPARED_RECT_FIELDS=%d DIFFS=%d" % (total, bad))
 sys.exit(1 if bad else 0)
