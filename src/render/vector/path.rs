@@ -255,6 +255,7 @@ impl VectorPath {
     pub const EXPLICIT_OPEN: u32 = 0x8000;
     pub const RECTANGLE_HINT: u32 = Self::AREA_SHAPE | Self::RECTANGLE_SHAPE;
     pub const LINES_HINT: u32 = Self::LINES_SHAPE;
+    pub const POLYGON_HINT: u32 = Self::AREA_SHAPE | Self::NON_CONVEX_SHAPE;
     pub const ARBITRARY_SHAPE_HINT: u32 = Self::AREA_SHAPE | Self::NON_CONVEX_SHAPE | Self::CURVED_SHAPE;
     pub const ROUNDED_RECT_HINT: u32 = Self::AREA_SHAPE | Self::CURVED_SHAPE;
 

@@ -219,6 +219,19 @@ fn rect_intersects(a: &RectF, b: &RectF) -> bool {
     !(t1 >= b2 || t2 >= b1)
 }
 
+/// `QPointF::operator==` (fuzzy)
+fn point_eq(a: (f64, f64), b: (f64, f64)) -> bool {
+    let eq = |p: f64, q: f64| if p == 0.0 || q == 0.0 { super::transform::fuzzy_is_null(p - q) } else { fuzzy_compare(p, q) };
+    eq(a.0, b.0) && eq(a.1, b.1)
+}
+
+/// `QVectorPath::isRect` for a polygon of `points`
+fn is_rect_polygon(pts: &[(f64, f64)]) -> bool {
+    let n = pts.len();
+    (n == 5 && pts[0] == pts[4] && pts[0].0 == pts[3].0 && pts[1].0 == pts[2].0 && pts[0].1 == pts[1].1 && pts[2].1 == pts[3].1 && pts[0].0 != pts[1].0 && pts[0].1 != pts[2].1)
+        || (n == 4 && pts[0].0 == pts[3].0 && pts[1].0 == pts[2].0 && pts[0].1 == pts[1].1 && pts[2].1 == pts[3].1 && pts[0].0 != pts[1].0 && pts[0].1 != pts[2].1)
+}
+
 fn rect_contains_point(r: &RectF, x: f64, y: f64) -> bool {
     // QRectF::contains(QPointF)
     let (mut l, mut rr) = (r.x, r.x);
@@ -524,6 +537,47 @@ impl<'a> Painter<'a> {
             self.st.world = t.mul(&self.st.world);
         } else {
             self.st.world = t.clone();
+        }
+    }
+    /// `QPainter::resetTransform()`
+    pub fn reset_transform(&mut self) {
+        self.st.world = Transform::new();
+    }
+    #[must_use]
+    pub fn is_antialiased(&self) -> bool {
+        self.st.antialiased
+    }
+    /// `QPainter::drawImage(QRect(x, y, w, h), image)` for an ARGB32_Premultiplied image at its own size, identity world
+    /// transform, SourceOver: `QRasterPaintEnginePrivate::drawImage` with `qt_blend_argb32_on_argb32`.
+    pub fn draw_image_over(&mut self, x: i32, y: i32, img: &Image) {
+        let const_alpha = self.int_opacity();
+        if const_alpha == 0 {
+            return;
+        }
+        let m_alpha = ((const_alpha as u32) * 255) >> 8;
+        for iy in 0..img.height {
+            let dy = y + iy;
+            if dy < 0 || dy >= self.image.height {
+                continue;
+            }
+            for ix in 0..img.width {
+                let dx = x + ix;
+                if dx < 0 || dx >= self.image.width {
+                    continue;
+                }
+                let s = img.data[(iy * img.width + ix) as usize];
+                let d = &mut self.image.data[(dy * self.image.width + dx) as usize];
+                if const_alpha == 256 || m_alpha == 255 {
+                    if s >= 0xff00_0000 {
+                        *d = s;
+                    } else if s != 0 {
+                        *d = s.wrapping_add(byte_mul(*d, (!s) >> 24));
+                    }
+                } else if s != 0 {
+                    let sm = byte_mul(s, m_alpha);
+                    *d = sm.wrapping_add(byte_mul(*d, (!sm) >> 24));
+                }
+            }
         }
     }
     pub fn translate(&mut self, dx: f64, dy: f64) {
@@ -917,15 +971,159 @@ impl<'a> Painter<'a> {
         let aa = self.st.antialiased;
         let fast_pen = (cosmetic && pen_width <= 1.0) || (!cosmetic && (tx_noshear || !aa) && pen_width * txscale <= 1.0);
         if fast_pen {
-            self.unsupported("cosmetic stroker (QCosmeticStroker)");
+            self.stroke_cosmetic(vp, pen);
             return;
         }
         let non_complex_pen = pen.cap != CapStyle::Round && tx_noshear;
         if non_complex_pen && vp.shape() == VectorPath::LINES_HINT {
-            self.unsupported("two-point line stroke (QRasterizer::rasterizeLine)");
+            self.stroke_lines_hint(vp, pen, &matrix, txscale);
             return;
         }
         self.stroke_generic(vp, pen);
+    }
+
+    /// The `LinesHint` branch of `QRasterPaintEngine::stroke`: every 2-point line through `QRasterizer::rasterizeLine`
+    /// (solid pens; dashed lines are not translated).
+    fn stroke_lines_hint(&mut self, vp: &VectorPath, pen: &Pen, matrix: &Transform, txscale: f64) {
+        use super::rasterizer;
+        let Some(fill) = self.span_fill(&pen.brush, matrix) else { return };
+        let width = if pen.is_cosmetic() { if pen.width == 0.0 { 1.0 } else { pen.width } } else { pen.width * txscale };
+        let (w, h) = (self.image.width, self.image.height);
+        let mut batches: Vec<Vec<Span>> = Vec::new();
+        let mut sink = |spans: &[rasterizer::Span]| {
+            batches.push(spans.iter().map(|s| Span { x: s.x, y: s.y, len: s.len, coverage: s.coverage }).collect());
+        };
+        let clip = rasterizer::IRect { x: 0, y: 0, w, h };
+        for pair in vp.points.as_chunks::<2>().0 {
+            let (p1, p2) = (matrix.map(pair[0].0, pair[0].1), matrix.map(pair[1].0, pair[1].1));
+            if point_eq(p1, p2) {
+                if pen.cap != CapStyle::Flat {
+                    let delta = (width / 2.0, 0.0);
+                    rasterizer::rasterize_line((p1.0 - delta.0, p1.1 - delta.1), (p1.0 + delta.0, p1.1 + delta.1), 1.0, false, self.st.antialiased, clip, &mut sink);
+                }
+                continue;
+            }
+            let len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+            rasterizer::rasterize_line(p1, p2, width / len, pen.cap == CapStyle::Square, self.st.antialiased, clip, &mut sink);
+        }
+        for b in &batches {
+            self.blend_spans(&fill, b);
+        }
+    }
+
+    /// `QPainter::drawLine(QLineF)`: `QRasterPaintEngine::drawLines`.
+    pub fn draw_line(&mut self, p1: (f64, f64), p2: (f64, f64)) {
+        let pen = self.st.pen.clone();
+        if !pen.solid || pen.brush.is_none() {
+            return;
+        }
+        let matrix = self.st.world.clone();
+        let (txscale, tx_noshear) = scale_for_transform(&matrix);
+        let cosmetic = pen.is_cosmetic();
+        let fast_pen = (cosmetic && pen.width <= 1.0) || (!cosmetic && (tx_noshear || !self.st.antialiased) && pen.width * txscale <= 1.0);
+        if fast_pen {
+            self.stroke_cosmetic_line(&pen, p1, p2);
+            return;
+        }
+        // QPaintEngineEx::drawLines: LinesHint path of one line through stroke()
+        let vp = VectorPath { points: vec![p1, p2], types: Some(vec![ElementType::MoveTo, ElementType::LineTo]), hints: VectorPath::LINES_HINT };
+        self.stroke(&vp, &pen);
+    }
+
+    /// `QPainter::drawPolygon(points, fillRule)` / `drawPolyline(points)`: `QRasterPaintEngine::drawPolygon`.
+    pub fn draw_polygon(&mut self, points: &[(f64, f64)], winding: bool, polyline: bool) {
+        if points.len() < 2 {
+            return;
+        }
+        if !polyline && is_rect_polygon(points) {
+            let (a, c) = (points[0], points[2]);
+            self.draw_rect(RectF::new(a.0, a.1, c.0 - a.0, c.1 - a.1));
+            return;
+        }
+        let flags = if polyline {
+            VectorPath::POLYGON_HINT | VectorPath::EXPLICIT_OPEN
+        } else if winding {
+            VectorPath::POLYGON_HINT | VectorPath::WINDING_FILL | VectorPath::IMPLICIT_CLOSE
+        } else {
+            VectorPath::POLYGON_HINT | VectorPath::ODD_EVEN_FILL | VectorPath::IMPLICIT_CLOSE
+        };
+        let vp = VectorPath { points: points.to_vec(), types: None, hints: flags };
+        if !polyline {
+            let brush = self.st.brush.clone();
+            if !brush.is_none() {
+                self.fill(&vp, &brush);
+            }
+        }
+        let pen = self.st.pen.clone();
+        if pen.solid && !pen.brush.is_none() {
+            self.stroke(&vp, &pen);
+        }
+    }
+
+    /// `QCosmeticStroker::drawLine`
+    fn stroke_cosmetic_line(&mut self, pen: &Pen, p1: (f64, f64), p2: (f64, f64)) {
+        use super::cosmetic;
+        let BrushStyle::Solid(c) = &pen.brush.style else {
+            self.unsupported("cosmetic stroke with a gradient pen");
+            return;
+        };
+        let int_opacity = self.int_opacity();
+        let sc = premultiply_with_extra_alpha(*c, int_opacity);
+        let solid_color = u64::from(sc.r) | (u64::from(sc.g) << 16) | (u64::from(sc.b) << 32) | (u64::from(sc.a) << 48);
+        let state = cosmetic::State {
+            matrix: self.st.world.clone(),
+            antialiased: self.st.antialiased,
+            pen: cosmetic::Pen {
+                width: pen.width,
+                cap: match pen.cap {
+                    CapStyle::Flat => cosmetic::Cap::Flat,
+                    CapStyle::Square => cosmetic::Cap::Square,
+                    CapStyle::Round => cosmetic::Cap::Round,
+                },
+                dash: None,
+                dash_offset: 0.0,
+                cosmetic: pen.cosmetic,
+            },
+            solid_color,
+            int_opacity,
+            rect_clip: None,
+        };
+        let (w, h) = (self.image.width, self.image.height);
+        let mut target = cosmetic::Target { pixels: &mut self.image.data, width: w, height: h };
+        cosmetic::draw_line(&state, crate::render::frame::IRect::new(0, 0, w, h), &mut target, p1, p2);
+    }
+
+    /// `QCosmeticStroker stroker(s, d->deviceRect, d->deviceRectUnclipped); stroker.drawPath(path);`
+    fn stroke_cosmetic(&mut self, vp: &VectorPath, pen: &Pen) {
+        use super::cosmetic;
+        let BrushStyle::Solid(c) = &pen.brush.style else {
+            self.unsupported("cosmetic stroke with a gradient pen");
+            return;
+        };
+        let int_opacity = self.int_opacity();
+        let sc = premultiply_with_extra_alpha(*c, int_opacity);
+        let solid_color = u64::from(sc.r) | (u64::from(sc.g) << 16) | (u64::from(sc.b) << 32) | (u64::from(sc.a) << 48);
+        let state = cosmetic::State {
+            matrix: self.st.world.clone(),
+            antialiased: self.st.antialiased,
+            pen: cosmetic::Pen {
+                width: pen.width,
+                cap: match pen.cap {
+                    CapStyle::Flat => cosmetic::Cap::Flat,
+                    CapStyle::Square => cosmetic::Cap::Square,
+                    CapStyle::Round => cosmetic::Cap::Round,
+                },
+                dash: None,
+                dash_offset: 0.0,
+                cosmetic: pen.cosmetic,
+            },
+            solid_color,
+            int_opacity,
+            rect_clip: None,
+        };
+        let (w, h) = (self.image.width, self.image.height);
+        let mut target = cosmetic::Target { pixels: &mut self.image.data, width: w, height: h };
+        cosmetic::draw_path(&state, crate::render::frame::IRect::new(0, 0, w, h), &mut target, vp);
     }
 
     fn unsupported(&mut self, what: &str) {
@@ -1008,8 +1206,58 @@ impl<'a> Painter<'a> {
     }
 
     /// `QPainter::drawRect(QRectF)`: `QRasterPaintEngine::drawRects` (QRasterizer; ported by the rasterizer module).
-    pub fn draw_rect(&mut self, _r: RectF) {
-        self.unsupported.push("drawRect (QRasterizer)".into());
+    pub fn draw_rect(&mut self, r: RectF) {
+        use super::rasterizer;
+        let matrix = self.st.world.clone();
+        let (_, tx_noshear) = scale_for_transform(&matrix);
+        if !tx_noshear {
+            // QPaintEngineEx::drawRects(const QRectF *): the rectangle as a 5 point RectangleHint polygon through draw()
+            let right = r.x + r.w;
+            let bottom = r.y + r.h;
+            let vp = VectorPath {
+                points: vec![(r.x, r.y), (right, r.y), (right, bottom), (r.x, bottom), (r.x, r.y)],
+                types: None,
+                hints: VectorPath::RECTANGLE_HINT,
+            };
+            self.draw(&vp);
+            return;
+        }
+        let brush = self.st.brush.clone();
+        if let Some(fill) = self.span_fill(&brush, &matrix) {
+            let rect = r.normalized();
+            if !rect.is_empty() {
+                let (ax, ay) = matrix.map((rect.x + rect.x) * 0.5, (rect.y + (rect.y + rect.h)) * 0.5);
+                let (bx, by) = matrix.map(((rect.x + rect.w) + (rect.x + rect.w)) * 0.5, (rect.y + (rect.y + rect.h)) * 0.5);
+                let (w, h) = (self.image.width, self.image.height);
+                let mut batches: Vec<Vec<Span>> = Vec::new();
+                rasterizer::rasterize_line(
+                    (ax, ay),
+                    (bx, by),
+                    rect.h / rect.w,
+                    false,
+                    self.st.antialiased,
+                    rasterizer::IRect { x: 0, y: 0, w, h },
+                    &mut |spans: &[rasterizer::Span]| {
+                        batches.push(spans.iter().map(|s| Span { x: s.x, y: s.y, len: s.len, coverage: s.coverage }).collect());
+                    },
+                );
+                for b in &batches {
+                    self.blend_spans(&fill, b);
+                }
+            }
+        }
+        let pen = self.st.pen.clone();
+        if pen.solid && !pen.brush.is_none() {
+            // QRectVectorPath: 4 points, RectangleHint | ImplicitClose
+            let right = r.x + r.w;
+            let bottom = r.y + r.h;
+            let vp = VectorPath {
+                points: vec![(r.x, r.y), (right, r.y), (right, bottom), (r.x, bottom)],
+                types: None,
+                hints: VectorPath::RECTANGLE_HINT | VectorPath::IMPLICIT_CLOSE,
+            };
+            self.stroke(&vp, &pen);
+        }
     }
 
     /// `QPainter::fillPath`-like helper used by the mask code: fill `path` with `brush` (no pen).
@@ -1024,5 +1272,49 @@ impl<'a> Painter<'a> {
     #[must_use]
     pub fn fill_rule_hint(rule: FillRule) -> bool {
         rule == FillRule::Winding
+    }
+
+    /// `QPainter::compositionMode()`.
+    #[must_use]
+    pub fn composition_mode(&self) -> CompositionMode {
+        self.st.mode
+    }
+
+    /// `QRasterPaintEngine::alphaPenBlt` for an 8-bit coverage map (`depth == 8`, no clip but the device rect): the glyph bitmap `map`
+    /// (`w` x `h`, rows `w` bytes apart) is blended at `(x, y)` with the pen colour `brush` (the pen of `QTextLine::draw` is
+    /// `QPen(foreground brush, 0)`) through `QSpanData::setup` (painter opacity, composition mode) and the solid span function. The
+    /// `fast_text` branch (`qt_alphamapblit_argb32` -> `blend_pixel`) and the span branch give the same bytes for a solid colour, so one
+    /// code path (runs of equal non-zero coverage, as `alphaPenBlt` builds its spans) serves both. A brush that is not solid is
+    /// not a text pen of the panel: recorded as unsupported.
+    pub fn blend_a8_map(&mut self, brush: &Brush, x: i32, y: i32, w: usize, h: usize, map: &[u8]) {
+        if !matches!(brush.style, BrushStyle::Solid(_)) {
+            if !brush.is_none() {
+                self.unsupported("text pen that is not a solid colour");
+            }
+            return;
+        }
+        let world = self.st.world.clone();
+        let Some(fill) = self.span_fill(brush, &world) else { return };
+        let mut spans: Vec<Span> = Vec::new();
+        for row in 0..h {
+            let line = &map[row * w..row * w + w];
+            let mut col = 0;
+            while col < w {
+                let coverage = line[col];
+                if coverage == 0 {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                col += 1;
+                while col < w && line[col] == coverage {
+                    col += 1;
+                }
+                spans.push(Span { x: x + start as i32, y: y + row as i32, len: (col - start) as u32, coverage });
+            }
+        }
+        if !spans.is_empty() {
+            self.blend_spans(&fill, &spans);
+        }
     }
 }

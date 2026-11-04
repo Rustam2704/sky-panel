@@ -1,15 +1,21 @@
 //! QSvgRenderer (qtsvg 6.12: qsvghandler.cpp, qsvgnode.cpp, qsvggraphics.cpp, qsvgstructure.cpp, qsvgstyle.cpp,
 //! qsvgdocument.cpp) for the SVG subset the panel's generators and icon themes use, drawing through `engine::Painter`.
 //! Number parsing and the path-data parser are `QGuiSvg` (qtbase/src/gui/util/qguisvg.cpp).
+//!
+//! The module is a transcription of the C++ control flow (branch for branch, same names in snake_case), so a few style lints
+//! that would restructure it are allowed.
+#![allow(clippy::collapsible_if, clippy::too_many_arguments, clippy::needless_range_loop, clippy::manual_clamp)]
 
 use std::collections::HashMap;
 
+use super::bounds;
 use super::color::{color_from_name, Color};
 use super::engine::{Brush, BrushStyle, CompositionMode, Image, Painter, Pen, RoundedRect};
 use super::gradient::{LinearGradient, Spread};
 use super::path::{FillRule, PainterPath};
 use super::stroker::{CapStyle, JoinStyle};
 use super::transform::{fuzzy_compare, fuzzy_is_null, RectF, Transform};
+use super::svgtext::{self, Anchor, FontSpec, TextNode};
 use super::xml::{self, Element, Node as XmlNode};
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -351,7 +357,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
             match path_elem {
                 b'm' => {
                     if count < 2 {
-                        count -= 1;
                         done = true;
                         break;
                     }
@@ -366,7 +371,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b'M' => {
                     if count < 2 {
-                        count -= 1;
                         done = true;
                         break;
                     }
@@ -388,7 +392,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b'l' => {
                     if count < 2 {
-                        count -= 1;
                         done = true;
                         break;
                     }
@@ -400,7 +403,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b'L' => {
                     if count < 2 {
-                        count -= 1;
                         done = true;
                         break;
                     }
@@ -436,7 +438,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b'c' | b'C' => {
                     if count < 6 {
-                        count = 0;
                         done = true;
                         break;
                     }
@@ -453,7 +454,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b's' | b'S' => {
                     if count < 4 {
-                        count = 0;
                         done = true;
                         break;
                     }
@@ -470,7 +470,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b'q' | b'Q' => {
                     if count < 4 {
-                        count = 0;
                         done = true;
                         break;
                     }
@@ -486,7 +485,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b't' | b'T' => {
                     if count < 2 {
-                        count = 0;
                         done = true;
                         break;
                     }
@@ -502,7 +500,6 @@ fn parse_path(data: &str, limit_length: bool) -> Option<PainterPath> {
                 }
                 b'a' | b'A' => {
                     if count < 7 {
-                        count = 0;
                         done = true;
                         break;
                     }
@@ -666,12 +663,30 @@ struct StrokeStyle {
     vector_effect: Option<bool>,
 }
 
+/// `QSvgFontStyle`
+#[derive(Clone, Debug, Default)]
+struct FontStyle {
+    family: Option<String>,
+    size: Option<f64>,
+    weight: Option<i32>,
+    italic: Option<bool>,
+    anchor: Option<Anchor>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Style {
     fill: Option<FillStyle>,
     stroke: Option<StrokeStyle>,
+    font: Option<FontStyle>,
     transform: Option<Transform>,
     opacity: Option<f64>,
+}
+
+/// `QSvgMask`: x, y, width, height with their unit types (true = `objectBoundingBox`), and `maskContentUnits`.
+#[derive(Clone, Debug)]
+struct MaskInfo {
+    rect: [(f64, bool); 4],
+    content_object_bbox: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -682,9 +697,11 @@ enum Kind {
     Path(PainterPath),
     Rect { rect: RectF, rx: f64, ry: f64 },
     Ellipse(RectF),
-    Line,
-    Text,
-    Mask,
+    Line((f64, f64), (f64, f64)),
+    Polygon(Vec<(f64, f64)>),
+    Polyline(Vec<(f64, f64)>),
+    Text(TextNode),
+    Mask(MaskInfo),
     Other,
 }
 
@@ -696,7 +713,7 @@ struct SvgNode {
     visible: bool,
     display_none: bool,
     mask_id: Option<String>,
-    xml: Option<Element>,
+    id: Option<String>,
 }
 
 pub struct SvgDocument {
@@ -706,14 +723,16 @@ pub struct SvgDocument {
     width_set: bool,
     height_set: bool,
     view_box: RectF,
-    paint_servers: HashMap<String, LinearGradient>,
-    /// elements by id (masks)
-    ids: HashMap<String, Element>,
+    paint_servers: HashMap<String, Server>,
+    /// `mask` elements by id
+    masks: HashMap<String, SvgNode>,
+    unsupported: Vec<String>,
 }
 
 struct ParseCtx {
-    paint_servers: HashMap<String, LinearGradient>,
-    ids: HashMap<String, Element>,
+    paint_servers: HashMap<String, Server>,
+    /// QtSvg features of the document this port does not have (strict: reported, never silently drawn differently)
+    unsupported: Vec<String>,
 }
 
 /// Attribute set of one element after `style=""` has been merged (QSvgAttributes + css attributes).
@@ -780,7 +799,7 @@ fn resolve_color(s: &str, current: Color) -> Option<Color> {
             }
         }
         b'r' if t.len() >= 7 && t.ends_with(')') && t.starts_with("rgb(") => {
-            let mut sv: &[u8] = t[4..].as_bytes();
+            let mut sv: &[u8] = &t.as_bytes()[4..];
             let compo = parse_numbers_list(&mut sv);
             if compo.len() == 3 {
                 Some(Color::rgb(compo[0] as i32 as u8, compo[1] as i32 as u8, compo[2] as i32 as u8))
@@ -832,9 +851,8 @@ fn parse_style(a: &Attrs<'_>, current_color: &mut Color, ctx: &ParseCtx) -> Styl
     let mut style = Style::default();
     // parseColor
     if let Some(cs) = a.get("color") {
-        let mut c = Color::TRANSPARENT;
         if let Some(rc) = resolve_color(cs, *current_color) {
-            c = rc;
+            let mut c = rc;
             if let Some(op) = a.get("color-opacity") {
                 set_alpha(op, &mut c);
             }
@@ -946,6 +964,39 @@ fn parse_style(a: &Attrs<'_>, current_color: &mut Color, ctx: &ParseCtx) -> Styl
         }
         style.stroke = Some(s);
     }
+    // parseFont
+    {
+        let family = a.get("font-family");
+        let size = a.get("font-size").filter(|s| *s != "inherit").and_then(|s| {
+            let (v, ty, ok) = parse_length(s);
+            ok.then(|| convert_to_pixels(v, ty).min(f64::from(0xffff_u32)))
+        });
+        let weight = a.get("font-weight").and_then(|s| match s {
+            "inherit" => None,
+            "normal" => Some(400),
+            "bold" => Some(700),
+            other => other.trim().parse::<i32>().ok(),
+        });
+        let anchor = match a.get("text-anchor") {
+            Some("start") => Some(Anchor::Start),
+            Some("middle") => Some(Anchor::Middle),
+            Some("end") => Some(Anchor::End),
+            _ => None,
+        };
+        let italic = match a.get("font-style") {
+            Some("normal") => Some(false),
+            Some("italic" | "oblique") => Some(true),
+            _ => None,
+        };
+        if family.is_some() || size.is_some() || weight.is_some() || anchor.is_some() || italic.is_some() {
+            let family = family.filter(|f| *f != "inherit").map(|f| {
+                let f = f.trim();
+                let f = if f.starts_with('\'') || f.starts_with('"') { &f[1..f.len().saturating_sub(1).max(1)] } else { f };
+                f.to_string()
+            });
+            style.font = Some(FontStyle { family, size, weight, italic, anchor });
+        }
+    }
     // parseTransform
     if let Some(t) = a.get("transform") {
         let m = parse_transform(t.trim());
@@ -1013,7 +1064,15 @@ fn create_rect(el: &Element) -> Option<Kind> {
     Some(Kind::Rect { rect: bounds, rx: nrx, ry: nry })
 }
 
-fn parse_gradient(el: &Element, ctx: &ParseCtx) -> LinearGradient {
+/// A `QSvgGradientPaint`: the gradient, its `gradientTransform` and the `xlink:href` it takes stops from.
+#[derive(Clone, Debug)]
+struct Server {
+    gradient: LinearGradient,
+    transform: Transform,
+    href: Option<String>,
+}
+
+fn parse_gradient(el: &Element, ctx: &ParseCtx) -> Server {
     let conv = |v: Option<&str>, d: f64| -> f64 {
         match v {
             Some(s) if !s.is_empty() => {
@@ -1028,11 +1087,17 @@ fn parse_gradient(el: &Element, ctx: &ParseCtx) -> LinearGradient {
     g.color_interpolation = false;
     let mut stops_set = false;
     // xlink:href inheritance of stops
-    if let Some(href) = el.attr("xlink:href").and_then(id_from_iri) {
-        if let Some(inh) = ctx.paint_servers.get(href) {
-            g.stops = inh.stops.clone();
-            stops_set = !inh.stops.is_empty();
+    let href = el.attr("xlink:href").and_then(id_from_iri).map(str::to_string);
+    let mut transform = Transform::new();
+    if let Some(h) = &href {
+        if let Some(inh) = ctx.paint_servers.get(h) {
+            g.stops = inh.gradient.stops.clone();
+            stops_set = !inh.gradient.stops.is_empty();
+            transform = inh.transform.clone();
         }
+    }
+    if let Some(tr) = el.attr("gradientTransform").filter(|s| !s.is_empty()) {
+        transform = parse_transform(tr);
     }
     if let Some(sp) = el.attr("spreadMethod") {
         g.spread = match sp {
@@ -1072,18 +1137,10 @@ fn parse_gradient(el: &Element, ctx: &ParseCtx) -> LinearGradient {
             offset = 0.0;
         }
         let stop_opacity = a.get("stop-opacity");
-        let mut color = Color::TRANSPARENT;
-        let resolved = a.get("stop-color").and_then(|s| resolve_color(s, current));
-        if let Some(c) = resolved {
-            color = c;
-            if let Some(op) = stop_opacity {
-                set_alpha(op, &mut color);
-            }
-        } else {
-            color = Color::rgb(0, 0, 0);
-            if let Some(op) = stop_opacity {
-                set_alpha(op, &mut color);
-            }
+        // constructColor(stop-color, stop-opacity); an unresolvable colour is black with the stop opacity applied
+        let mut color = a.get("stop-color").and_then(|s| resolve_color(s, current)).unwrap_or(Color::rgb(0, 0, 0));
+        if let Some(op) = stop_opacity {
+            set_alpha(op, &mut color);
         }
         offset = offset.clamp(0.0, 1.0);
         if stops_set {
@@ -1103,14 +1160,24 @@ fn parse_gradient(el: &Element, ctx: &ParseCtx) -> LinearGradient {
         g.set_color_at(offset, color);
         stops_set = true;
     }
-    g
+    Server { gradient: g, transform, href }
 }
 
-fn build_node(el: &Element, parent_visible: bool, mut current_color: Color, ctx: &mut ParseCtx, depth: u32) -> Option<SvgNode> {
+fn build_node(el: &Element, parent_visible: bool, mut current_color: Color, ctx: &mut ParseCtx, ctx_view_box: RectF, depth: u32) -> Option<SvgNode> {
     if depth > 256 {
         return None;
     }
     let a = Attrs::new(el);
+    // whitelist of what this port translates (the panel's generators and the Papirus icons); anything else is reported
+    const KNOWN: [&str; 17] = ["svg", "g", "defs", "path", "rect", "circle", "ellipse", "line", "polygon", "polyline", "text", "mask", "linearGradient", "stop", "title", "desc", "metadata"];
+    if !KNOWN.contains(&el.name.as_str()) {
+        ctx.unsupported.push(format!("element <{}>", el.name));
+    }
+    for name in ["stroke-dasharray", "clip-path", "filter", "marker-start", "marker-mid", "marker-end", "mix-blend-mode"] {
+        if a.get(name).is_some_and(|v| v != "none") {
+            ctx.unsupported.push(format!("attribute {name}"));
+        }
+    }
     let mut kind = match el.name.as_str() {
         "svg" => Kind::Doc,
         "g" => Kind::Group,
@@ -1133,19 +1200,34 @@ fn build_node(el: &Element, parent_visible: bool, mut current_color: Color, ctx:
             let (rx, ry) = (attr_to_double(el.attr("rx")), attr_to_double(el.attr("ry")));
             Kind::Ellipse(RectF::new(cx - rx, cy - ry, rx * 2.0, ry * 2.0))
         }
-        "line" => Kind::Line,
-        "text" => Kind::Text,
-        "mask" => Kind::Mask,
+        "line" => Kind::Line(
+            (attr_to_double(el.attr("x1")), attr_to_double(el.attr("y1"))),
+            (attr_to_double(el.attr("x2")), attr_to_double(el.attr("y2"))),
+        ),
+        "polygon" | "polyline" => {
+            let mut s: &[u8] = el.attr("points").unwrap_or("").as_bytes();
+            let nums = parse_numbers_list(&mut s);
+            if nums.len() < 4 {
+                return None;
+            }
+            let pts: Vec<(f64, f64)> = nums.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
+            if el.name == "polygon" { Kind::Polygon(pts) } else { Kind::Polyline(pts) }
+        }
+        "text" => {
+            let (x, _, _) = parse_length(el.attr("x").unwrap_or(""));
+            let (y, _, _) = parse_length(el.attr("y").unwrap_or(""));
+            let chunks = el.children.iter().filter_map(|c| if let XmlNode::Text(s) = c { Some(s.clone()) } else { None }).collect();
+            Kind::Text(TextNode { coord: (x, y), chunks })
+        }
+        "mask" => create_mask(el, ctx_view_box)?,
         _ => Kind::Other,
     };
     let style = parse_style(&a, &mut current_color, ctx);
     let visible = visibility(&a, parent_visible);
     let mask_id = a.get("mask").and_then(id_from_func_iri).map(str::to_string);
-    if let Some(id) = el.attr("id").or_else(|| el.attr("xml:id")) {
-        ctx.ids.insert(id.to_string(), el.clone());
-    }
+    let id = el.attr("id").or_else(|| el.attr("xml:id")).map(str::to_string);
     let mut children = Vec::new();
-    if matches!(kind, Kind::Doc | Kind::Group | Kind::Defs) || matches!(kind, Kind::Mask) {
+    if matches!(kind, Kind::Doc | Kind::Group | Kind::Defs | Kind::Mask(_)) {
         for c in &el.children {
             let XmlNode::Element(ce) = c else { continue };
             match ce.name.as_str() {
@@ -1157,10 +1239,14 @@ fn build_node(el: &Element, parent_visible: bool, mut current_color: Color, ctx:
                 }
                 "radialGradient" | "solidColor" | "pattern" => {
                     // paint servers the panel's pictures do not use
+                    ctx.unsupported.push(format!("paint server <{}>", ce.name));
                 }
                 _ => {
-                    if let Some(n) = build_node(ce, visible, current_color, ctx, depth + 1) {
-                        children.push(n);
+                    if let Some(n) = build_node(ce, visible, current_color, ctx, ctx_view_box, depth + 1) {
+                        // QtSvg creates no node for elements it only parses (title, desc, metadata, unknown ones)
+                        if !matches!(n.kind, Kind::Other) {
+                            children.push(n);
+                        }
                     }
                 }
             }
@@ -1177,8 +1263,37 @@ fn build_node(el: &Element, parent_visible: bool, mut current_color: Color, ctx:
         visible,
         display_none: display_none(&a),
         mask_id,
-        xml: if matches!(el.name.as_str(), "text" | "mask") { Some(el.clone()) } else { None },
+        id,
     })
+}
+
+/// `createMaskNode` (qsvghandler.cpp 2150)
+fn create_mask(el: &Element, view_box: RectF) -> Option<Kind> {
+    let mu_user = el.attr("maskUnits").is_some_and(|s| s.contains("userSpaceOnUse"));
+    let mcu_object = el.attr("maskContentUnits").is_some_and(|s| s.contains("objectBoundingBox"));
+    let mut rect = [(0.0, true); 4];
+    let defaults = [-0.1, -0.1, 1.2, 1.2];
+    let names = ["x", "y", "width", "height"];
+    let dims = [view_box.w, view_box.h, view_box.w, view_box.h];
+    for i in 0..4 {
+        let s = el.attr(names[i]).unwrap_or("");
+        let (v, ty, ok) = parse_length(s);
+        let v = convert_to_pixels(v, ty);
+        if s.is_empty() || !ok {
+            rect[i] = (defaults[i], true);
+        } else if ty == LengthType::Percent && mu_user {
+            rect[i] = (v / 100.0 * dims[i], !mu_user);
+        } else if ty == LengthType::Percent {
+            rect[i] = (v / 100.0, !mu_user);
+        } else {
+            rect[i] = (v, !mu_user);
+        }
+    }
+    let bounds = RectF::new(rect[0].0, rect[1].0, rect[2].0, rect[3].0);
+    if bounds.is_empty() {
+        return None;
+    }
+    Some(Kind::Mask(MaskInfo { rect, content_object_bbox: mcu_object }))
 }
 
 fn parse_view_box(s: &str) -> Option<RectF> {
@@ -1188,6 +1303,15 @@ fn parse_view_box(s: &str) -> Option<RectF> {
         Some(RectF::new(nums[0], nums[1], nums[2], nums[3]))
     } else {
         None
+    }
+}
+
+fn collect_masks(n: &SvgNode, out: &mut HashMap<String, SvgNode>) {
+    if let (Kind::Mask(_), Some(id)) = (&n.kind, &n.id) {
+        out.insert(id.clone(), n.clone());
+    }
+    for c in &n.children {
+        collect_masks(c, out);
     }
 }
 
@@ -1235,9 +1359,11 @@ impl SvgDocument {
         } else {
             RectF::new(0.0, 0.0, 0.0, 0.0)
         };
-        let mut ctx = ParseCtx { paint_servers: HashMap::new(), ids: HashMap::new() };
-        let node = build_node(&root, true, Color::rgb(0, 0, 0), &mut ctx, 0).ok_or("bad root")?;
-        Ok(SvgDocument { root: node, width: size_w, height: size_h, width_set: w_set, height_set: h_set, view_box, paint_servers: ctx.paint_servers, ids: ctx.ids })
+        let mut ctx = ParseCtx { paint_servers: HashMap::new(), unsupported: Vec::new() };
+        let node = build_node(&root, true, Color::rgb(0, 0, 0), &mut ctx, view_box, 0).ok_or("bad root")?;
+        let mut masks = HashMap::new();
+        collect_masks(&node, &mut masks);
+        Ok(SvgDocument { root: node, width: size_w, height: size_h, width_set: w_set, height_set: h_set, view_box, paint_servers: ctx.paint_servers, masks, unsupported: ctx.unsupported })
     }
 
     /// `QSvgDocument::size()` (integer default size).
@@ -1258,6 +1384,14 @@ struct States {
     fill_opacity: f64,
     stroke_opacity: f64,
     fill_rule: FillRule,
+    font: FontSpec,
+    anchor: Anchor,
+}
+
+impl States {
+    fn new() -> States {
+        States { fill_opacity: 1.0, stroke_opacity: 1.0, fill_rule: FillRule::Winding, font: FontSpec::default(), anchor: Anchor::Start }
+    }
 }
 
 struct Saved {
@@ -1268,17 +1402,32 @@ struct Saved {
     fill_opacity: f64,
     stroke_opacity: f64,
     fill_rule: FillRule,
+    font: Option<(FontSpec, Anchor)>,
 }
 
 impl SvgDocument {
     fn server_brush(&self, id: &str) -> Brush {
         match self.paint_servers.get(id) {
-            Some(g) => {
-                let mut g = g.clone();
+            Some(server) => {
+                let mut g = server.gradient.clone();
+                // QSvgGradientPaint::resolveStops: stops of the linked gradient when this one has none
+                let mut link = server.href.clone();
+                let mut visited = vec![id.to_string()];
+                while g.stops.is_empty() {
+                    let Some(l) = link.take() else { break };
+                    if visited.contains(&l) {
+                        break;
+                    }
+                    let Some(next) = self.paint_servers.get(&l) else { break };
+                    g.stops = next.gradient.stops.clone();
+                    visited.push(l);
+                    link = next.href.clone();
+                }
+                // if the gradient is marked as empty, insert transparent black
                 if g.stops.is_empty() {
                     g.stops.push((0.0, Color::TRANSPARENT));
                 }
-                Brush { style: BrushStyle::LinearGradient(g), transform: Transform::new() }
+                Brush { style: BrushStyle::LinearGradient(g), transform: server.transform.clone() }
             }
             None => Brush::none(),
         }
@@ -1286,7 +1435,7 @@ impl SvgDocument {
 
     /// `QSvgStaticStyle::apply`
     fn apply_style(&self, style: &Style, p: &mut Painter<'_>, st: &mut States) -> Saved {
-        let mut saved = Saved { brush: None, pen: None, world: None, opacity: None, fill_opacity: st.fill_opacity, stroke_opacity: st.stroke_opacity, fill_rule: st.fill_rule };
+        let mut saved = Saved { brush: None, pen: None, world: None, opacity: None, fill_opacity: st.fill_opacity, stroke_opacity: st.stroke_opacity, fill_rule: st.fill_rule, font: None };
         if let Some(f) = &style.fill {
             saved.brush = Some(p.brush().clone());
             if let Some(r) = f.rule {
@@ -1329,6 +1478,25 @@ impl SvgDocument {
             pen.cosmetic = s.vector_effect.unwrap_or(false);
             p.set_pen(pen);
         }
+        if let Some(f) = &style.font {
+            // QSvgFontStyle::apply
+            saved.font = Some((st.font.clone(), st.anchor));
+            if let Some(a) = f.anchor {
+                st.anchor = a;
+            }
+            if let Some(fam) = &f.family {
+                st.font.families = vec![fam.clone()];
+            }
+            if let Some(s) = f.size {
+                st.font.point_size = s;
+            }
+            if let Some(w) = f.weight {
+                st.font.weight = w.clamp(100, 900);
+            }
+            if let Some(i) = f.italic {
+                st.font.italic = i;
+            }
+        }
         if let Some(t) = &style.transform {
             saved.world = Some(p.world_transform());
             p.set_world_transform(t, true);
@@ -1354,6 +1522,10 @@ impl SvgDocument {
         if let Some(o) = saved.opacity {
             p.set_opacity(o);
         }
+        if let Some((f, a)) = saved.font {
+            st.font = f;
+            st.anchor = a;
+        }
         st.fill_opacity = saved.fill_opacity;
         st.stroke_opacity = saved.stroke_opacity;
         st.fill_rule = saved.fill_rule;
@@ -1361,7 +1533,7 @@ impl SvgDocument {
 
     fn separate_fill_stroke(&self, node: &SvgNode, p: &Painter<'_>, st: &States) -> bool {
         match &node.kind {
-            Kind::Ellipse(_) | Kind::Rect { .. } | Kind::Text => true,
+            Kind::Ellipse(_) | Kind::Rect { .. } | Kind::Text(_) | Kind::Polygon(_) | Kind::Polyline(_) => true,
             Kind::Path(_) => !fuzzy_compare(st.fill_opacity, st.stroke_opacity) || fuzzy_is_null(p.pen().width),
             _ => false,
         }
@@ -1402,9 +1574,276 @@ impl SvgDocument {
                 }
             }
             Kind::Ellipse(r) => p.draw_ellipse(*r),
-            Kind::Line | Kind::Text | Kind::Mask => p.unsupported.push(format!("node {:?}", std::mem::discriminant(&node.kind))),
+            Kind::Text(tn) => {
+                svgtext::draw_helper(p, tn, &st.font, st.anchor, false);
+            }
+            Kind::Line(p1, p2) => {
+                if p.pen().width != 0.0 {
+                    let old = p.opacity();
+                    p.set_opacity(old * st.stroke_opacity);
+                    let eq = |a: f64, b: f64| if a == 0.0 || b == 0.0 { fuzzy_is_null(a - b) } else { fuzzy_compare(a, b) };
+                    if eq(p1.0, p2.0) && eq(p1.1, p2.1) && p.pen().cap != CapStyle::Flat {
+                        p.unsupported.push("drawPoint".into());
+                    } else {
+                        p.draw_line(*p1, *p2);
+                    }
+                    p.set_opacity(old);
+                }
+            }
+            Kind::Polygon(poly) => {
+                if poly_bounding_is_null(poly) && p.pen().cap != CapStyle::Flat {
+                    p.unsupported.push("drawPoint".into());
+                } else {
+                    p.draw_polygon(poly, st.fill_rule == FillRule::Winding, false);
+                }
+            }
+            Kind::Polyline(poly) => {
+                if !p.brush().is_none() {
+                    p.draw_polygon(poly, st.fill_rule == FillRule::Winding, false);
+                } else if poly_bounding_is_null(poly) && p.pen().cap != CapStyle::Flat {
+                    p.unsupported.push("drawPoint".into());
+                } else {
+                    p.draw_polygon(poly, false, true);
+                }
+            }
+            Kind::Mask(_) => {}
             Kind::Doc | Kind::Defs | Kind::Other => {}
         }
+    }
+
+
+    /// `QSvgNode::bounds(p, states)` / `decoratedBounds`: the node's style applied around `internalBounds`.
+    fn node_bounds(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States, decorated: bool) -> Option<RectF> {
+        let saved = self.apply_style(&node.style, p, st);
+        let r = self.internal_bounds(node, p, st, decorated);
+        self.revert_style(saved, p, st);
+        r
+    }
+
+    /// `QSvgNode::internalBounds` (`decorated`: `decoratedInternalBounds`, i.e. `BoundsMode::IncludeMiterLimit`) for the node
+    /// kinds this port draws; `None` for the others (reported as unsupported by the caller).
+    fn internal_bounds(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States, decorated: bool) -> Option<RectF> {
+        let join = if decorated { Some((p.pen().join, p.pen().miter_limit)) } else { None };
+        let sw = stroke_width(p);
+        let t = p.world_transform();
+        match &node.kind {
+            Kind::Doc | Kind::Group | Kind::Defs | Kind::Mask(_) => {
+                let mut bounds = RectF::new(0.0, 0.0, 0.0, 0.0);
+                for c in &node.children {
+                    bounds = bounds::united(bounds, self.node_bounds(c, p, st, decorated)?);
+                }
+                Some(bounds)
+            }
+            Kind::Path(path) => {
+                if fuzzy_is_null(sw) {
+                    bounds::map_path(&t, path).map(|m| bounds::path_bounding_rect(&m))
+                } else {
+                    Some(bounds::bounds_on_stroke(&t, path, sw, join))
+                }
+            }
+            Kind::Rect { rect, .. } => {
+                if fuzzy_is_null(sw) {
+                    Some(t.map_rect(*rect))
+                } else {
+                    let mut path = PainterPath::new();
+                    path.add_rect(*rect);
+                    Some(bounds::bounds_on_stroke(&t, &path, sw, join))
+                }
+            }
+            Kind::Ellipse(r) => {
+                let path = bounds::ellipse_path(*r);
+                if fuzzy_is_null(sw) {
+                    bounds::map_path(&t, &path).map(|m| bounds::path_bounding_rect(&m))
+                } else {
+                    Some(bounds::bounds_on_stroke(&t, &path, sw, join))
+                }
+            }
+            Kind::Text(tn) => {
+                let brect = svgtext::draw_helper(p, tn, &st.font, st.anchor, true).unwrap_or(RectF::new(0.0, 0.0, 0.0, 0.0));
+                Some(t.map_rect(brect))
+            }
+            Kind::Line(..) | Kind::Polyline(_) => Some(RectF::new(0.0, 0.0, 0.0, 0.0)),
+            Kind::Polygon(poly) => {
+                if fuzzy_is_null(sw) {
+                    let mapped: Vec<(f64, f64)> = poly.iter().map(|q| t.map(q.0, q.1)).collect();
+                    Some(poly_bounding_rect(&mapped))
+                } else {
+                    let mut path = PainterPath::new();
+                    path.move_to(poly[0].0, poly[0].1);
+                    for q in &poly[1..] {
+                        path.line_to(q.0, q.1);
+                    }
+                    Some(bounds::bounds_on_stroke(&t, &path, sw, join))
+                }
+            }
+            Kind::Other => None,
+        }
+    }
+
+    /// `QSvgNode::requiresGroupRendering`
+    fn requires_group_rendering(node: &SvgNode) -> bool {
+        matches!(node.kind, Kind::Group) && node.children.len() > 1
+    }
+
+    /// `QSvgNode::drawIntoBuffer(p, states, boundsRect)`
+    fn draw_into_buffer(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States, x: i32, y: i32, w: i32, h: i32) -> Image {
+        let mut proxy = Image::new(w, h);
+        let t = p.world_transform();
+        let mut pp = Painter::new(&mut proxy);
+        pp.set_pen(p.pen().clone());
+        pp.set_brush(p.brush().clone());
+        pp.set_antialiasing(p.is_antialiased());
+        pp.translate(-f64::from(x), -f64::from(y));
+        pp.set_world_transform(&t, true);
+        if self.separate_fill_stroke(node, &pp, st) {
+            self.fill_then_stroke(node, &mut pp, st);
+        } else {
+            self.draw_command(node, &mut pp, st);
+        }
+        p.unsupported.append(&mut pp.unsupported);
+        proxy
+    }
+
+    /// The group rendering branch of `QSvgNode::draw` (qsvgnode.cpp 88-107): the node is drawn into a buffer and composed with
+    /// the painter's opacity.
+    fn draw_group_rendering(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States) {
+        let xf = p.world_transform();
+        p.reset_transform();
+        let Some(local) = self.internal_bounds_decorated(node, p, st) else {
+            p.unsupported.push("group bounds of a node kind the port does not have".into());
+            p.set_world_transform(&xf, false);
+            return;
+        };
+        let mut b = xf.map_rect(local);
+        // adding safety border needed because of the antialiazing effects
+        let dx = (b.w * 0.1) as i32;
+        let dy = (b.h * 0.1) as i32;
+        b = RectF::new(b.x - f64::from(dx), b.y - f64::from(dy), b.w + f64::from(dx) + f64::from(dx), b.h + f64::from(dy) + f64::from(dy));
+        p.set_world_transform(&xf, false);
+        // QRectF::toAlignedRect
+        let xmin = b.x.floor() as i32;
+        let xmax = (b.x + b.w).ceil() as i32;
+        let ymin = b.y.floor() as i32;
+        let ymax = (b.y + b.h).ceil() as i32;
+        if xmax <= xmin || ymax <= ymin {
+            return;
+        }
+        let proxy = self.draw_into_buffer(node, p, st, xmin, ymin, xmax - xmin, ymax - ymin);
+        // applyBufferToCanvas
+        let xf = p.world_transform();
+        p.reset_transform();
+        p.draw_image_over(xmin, ymin, &proxy);
+        p.set_world_transform(&xf, false);
+    }
+
+    /// `QSvgNode::decoratedInternalBounds` (no filters in this port).
+    fn internal_bounds_decorated(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States) -> Option<RectF> {
+        self.internal_bounds(node, p, st, true)
+    }
+
+    /// `internalBounds` as the mask code needs it (`createMask` uses `targetNode->internalBounds(p, states)`).
+    fn mask_target_bounds(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States) -> Option<RectF> {
+        self.internal_bounds(node, p, st, false)
+    }
+
+    /// `QSvgNode::drawWithMask` with `QSvgMask::createMask(p, states, targetNode, &boundsRect)` (qsvgnode.cpp 107-150,
+    /// qsvgstructure.cpp 775-866).
+    fn draw_with_mask(&self, node: &SvgNode, mask: &SvgNode, p: &mut Painter<'_>, st: &mut States) {
+        let Kind::Mask(info) = &mask.kind else { return };
+        // createMask(p, states, targetNode, globalRect)
+        let t = p.world_transform();
+        p.reset_transform();
+        let Some(basic) = self.mask_target_bounds(node, p, st) else {
+            p.unsupported.push("mask on this node kind (QSvgNode::internalBounds)".into());
+            p.set_world_transform(&t, false);
+            return;
+        };
+        let global = t.map_rect(basic);
+        p.set_world_transform(&t, false);
+        let local = basic;
+        // QRectF::toAlignedRect
+        let xmin = global.x.floor() as i32;
+        let xmax = (global.x + global.w).ceil() as i32;
+        let ymin = global.y.floor() as i32;
+        let ymax = (global.y + global.h).ceil() as i32;
+        let (bw, bh) = (xmax - xmin, ymax - ymin);
+        if bw <= 0 || bh <= 0 {
+            return;
+        }
+        let mut mask_img = Image::new(bw, bh);
+        {
+            let mut mp = Painter::new(&mut mask_img);
+            mp.set_pen(Pen::svg_default());
+            mp.set_brush(Brush::solid(Color::rgb(0, 0, 0)));
+            mp.set_antialiasing(true);
+            let mut ms = States::new();
+            // applyStyleRecursive: the document's style, then the mask's own
+            let s_root = self.apply_style(&self.root.style, &mut mp, &mut ms);
+            let s_mask = self.apply_style(&mask.style, &mut mp, &mut ms);
+            mp.reset_transform();
+            mp.translate(-f64::from(xmin), -f64::from(ymin));
+            mp.set_world_transform(&t, true);
+            let old_t = mp.world_transform();
+            if info.content_object_bbox {
+                mp.translate(local.x, local.y);
+                mp.scale(local.w, local.h);
+            }
+            for c in &mask.children {
+                if c.visible && !c.display_none {
+                    self.draw_node(c, &mut mp, &mut ms);
+                }
+            }
+            // luminanceToAlpha times alpha (the buffer is RGBA8888 in Qt: bytes R G B A read back as QRgb = swapped R/B)
+            for px in mask_img_data(&mut mp).iter_mut() {
+                let a = *px >> 24;
+                let r = (*px >> 16) & 0xff;
+                let g = (*px >> 8) & 0xff;
+                let b = *px & 0xff;
+                // qRed(line[j]) of RGBA8888 memory is the B byte, qBlue the R byte
+                let (qr, qg, qb) = (b, g, r);
+                let (rc, gc, bc) = (0.2125f64, 0.7154f64, 0.0721f64);
+                let alpha = (255.0 - (f64::from(qr) * rc + f64::from(qg) * gc + f64::from(qb) * bc) * f64::from(a) / 255.0) as i32;
+                *px = (alpha as u32) << 24;
+            }
+            // the clip rectangle drawn inverted in black
+            let clip_rect = RectF::new(
+                if info.rect[0].1 { local.x + info.rect[0].0 * local.w } else { info.rect[0].0 },
+                if info.rect[1].1 { local.y + info.rect[1].0 * local.h } else { info.rect[1].0 },
+                if info.rect[2].1 { info.rect[2].0 * local.w } else { info.rect[2].0 },
+                if info.rect[3].1 { info.rect[3].0 * local.h } else { info.rect[3].0 },
+            );
+            let mut clip_path = PainterPath::new();
+            clip_path.set_fill_rule(FillRule::OddEven);
+            clip_path.add_rect(RectF::new(-10.0, -10.0, f64::from(bw) + 30.0, f64::from(bh) + 30.0));
+            let corners = [
+                (clip_rect.x, clip_rect.y),
+                (clip_rect.x + clip_rect.w, clip_rect.y),
+                (clip_rect.x + clip_rect.w, clip_rect.y + clip_rect.h),
+                (clip_rect.x, clip_rect.y + clip_rect.h),
+                (clip_rect.x, clip_rect.y),
+            ];
+            let mapped: Vec<(f64, f64)> = corners.iter().map(|c| old_t.map(c.0, c.1)).collect();
+            clip_path.move_to(mapped[0].0, mapped[0].1);
+            for c in &mapped[1..] {
+                clip_path.line_to(c.0, c.1);
+            }
+            mp.reset_transform();
+            mp.fill_path(&clip_path, &Brush::solid(Color::rgb(0, 0, 0)));
+            self.revert_style(s_mask, &mut mp, &mut ms);
+            self.revert_style(s_root, &mut mp, &mut ms);
+            p.unsupported.append(&mut mp.unsupported);
+        }
+        // drawWithMask(p, states, mask, boundsRect.toRect()) -> drawIntoBuffer
+        let mut proxy = self.draw_into_buffer(node, p, st, xmin, ymin, bw, bh);
+        // applyMaskToBuffer: DestinationOut, drawImage(QRect(0, 0, mask.w, mask.h), mask)
+        for (d, m) in proxy.data.iter_mut().zip(mask_img.data.iter()) {
+            *d = super::color::byte_mul(*d, 255 - (*m >> 24));
+        }
+        // p->save(); p->resetTransform(); p->drawImage(boundsRect, proxy); p->restore();
+        p.save();
+        p.reset_transform();
+        p.draw_image_over(xmin, ymin, &proxy);
+        p.restore();
     }
 
     /// `QSvgNode::fillThenStroke`
@@ -1432,12 +1871,22 @@ impl SvgDocument {
 
     /// `QSvgNode::draw`
     fn draw_node(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States) {
-        if node.display_none {
+        if node.display_none || matches!(node.kind, Kind::Defs | Kind::Mask(_)) {
+            // QSvgDefs::shouldDrawNode / QSvgMask::shouldDrawNode are false
             return;
         }
         let saved = self.apply_style(&node.style, p, st);
-        if node.mask_id.is_some() {
-            p.unsupported.push("mask".into());
+        if let Some(mask) = node.mask_id.as_ref().and_then(|id| self.masks.get(id)) {
+            self.draw_with_mask(node, mask, p, st);
+        } else if node.mask_id.is_some() {
+            // `maskNode && maskNode->type() == Mask` failed: drawn without the mask
+            if self.separate_fill_stroke(node, p, st) {
+                self.fill_then_stroke(node, p, st);
+            } else {
+                self.draw_command(node, p, st);
+            }
+        } else if !fuzzy_compare(p.opacity(), 1.0) && Self::requires_group_rendering(node) {
+            self.draw_group_rendering(node, p, st);
         } else if self.separate_fill_stroke(node, p, st) {
             self.fill_then_stroke(node, p, st);
         } else {
@@ -1454,7 +1903,7 @@ impl SvgDocument {
         p.set_pen(Pen::svg_default());
         p.set_brush(Brush::solid(Color::rgb(0, 0, 0)));
         p.set_antialiasing(true);
-        let mut st = States { fill_opacity: 1.0, stroke_opacity: 1.0, fill_rule: FillRule::Winding };
+        let mut st = States::new();
         let saved = self.apply_style(&self.root.style, p, &mut st);
         for c in &self.root.children {
             if c.visible && !c.display_none {
@@ -1497,14 +1946,46 @@ impl SvgDocument {
             bounds = t.map_rect(bounds);
         }
         let mut image = Image::new(final_w, final_h);
-        let unsupported;
+        let mut unsupported = self.unsupported.clone();
         {
             let mut p = Painter::new(&mut image);
             self.draw_document(&mut p, bounds);
-            unsupported = std::mem::take(&mut p.unsupported);
+            unsupported.append(&mut p.unsupported);
         }
         (image, unsupported)
     }
+}
+
+/// `QPolygonF::boundingRect`
+fn poly_bounding_rect(poly: &[(f64, f64)]) -> RectF {
+    let (mut minx, mut maxx, mut miny, mut maxy) = (poly[0].0, poly[0].0, poly[0].1, poly[0].1);
+    for q in &poly[1..] {
+        if q.0 < minx {
+            minx = q.0;
+        } else if q.0 > maxx {
+            maxx = q.0;
+        }
+        if q.1 < miny {
+            miny = q.1;
+        } else if q.1 > maxy {
+            maxy = q.1;
+        }
+    }
+    RectF::new(minx, miny, maxx - minx, maxy - miny)
+}
+
+fn poly_bounding_is_null(poly: &[(f64, f64)]) -> bool {
+    poly_bounding_rect(poly).is_null()
+}
+
+fn stroke_width(p: &Painter<'_>) -> f64 {
+    // QSvgNode::strokeWidth
+    let pen = p.pen();
+    if !pen.solid || pen.brush.is_none() || pen.is_cosmetic() { 0.0 } else { pen.width }
+}
+
+fn mask_img_data<'a>(p: &'a mut Painter<'_>) -> &'a mut Vec<u32> {
+    &mut p.image.data
 }
 
 fn rect_eq(a: &RectF, b: &RectF) -> bool {

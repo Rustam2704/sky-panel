@@ -148,16 +148,13 @@ fn generate_table64(gradient: &LinearGradient, opacity: u32) -> Vec<Color> {
     let mut current_color = stops[0].1.combine_alpha256(opacity);
     if stop_count == 1 {
         let c = current_color.premultiplied();
-        for t in &mut table {
-            *t = c;
-        }
+        table.fill(c);
         return table;
     }
 
     let begin_pos = stops[0].0;
     let end_pos = stops[stop_count - 1].0;
     let mut pos = 0usize;
-    let mut next_color = Color::TRANSPARENT;
     let incr = 1.0 / size as f64;
     let mut dpos = 1.5 * incr;
 
@@ -177,7 +174,7 @@ fn generate_table64(gradient: &LinearGradient, opacity: u32) -> Vec<Color> {
         if current_stop != 0 {
             current_color = stops[current_stop].1.combine_alpha256(opacity);
         }
-        next_color = stops[current_stop + 1].1.combine_alpha256(opacity);
+        let mut next_color = stops[current_stop + 1].1.combine_alpha256(opacity);
         if color_interpolation {
             current_color = current_color.premultiplied();
             next_color = next_color.premultiplied();
