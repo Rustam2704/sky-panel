@@ -200,6 +200,11 @@ fn num(v: f64) -> String {
 /// `M` as an implicit lineto (` x y`), other slanted lines are `L x y`, `Q`, `C`, `Z`; the same command letter is repeated
 /// (`H96H128`), never merged. (Oracle: the DSEG7 path of `svg_seconds`, `M583 562 640 499 573 438H232L175 500L243 562Z`.)
 pub fn svg_path_commands(path: &[PathCmd]) -> String {
+    svg_path_commands_with(path, num)
+}
+
+/// [`svg_path_commands`] with the pen's `ntos` (number to string) given: `sysicons.py` prints `%.3f` trimmed (2.3b).
+pub fn svg_path_commands_with(path: &[PathCmd], num: impl Fn(f64) -> String) -> String {
     let mut out = String::new();
     let (mut cx, mut cy) = (0.0, 0.0);
     let (mut sx, mut sy) = (0.0, 0.0);

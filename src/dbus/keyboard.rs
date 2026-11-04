@@ -261,7 +261,7 @@ mod tests {
         s.apply(Event::Layout(1));
         assert!(s.apply(Event::List(Vec::new())));
         assert_eq!(s.short_name(), None);
-        assert!(s.apply(Event::Layout(0)));
+        assert!(!s.apply(Event::Layout(0)), "still no entry: nothing moved");
         assert_eq!((s.layout(), s.list().len()), (0, 0));
     }
 }
