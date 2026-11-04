@@ -1,0 +1,339 @@
+//! Step 2.2d, negative scenario `pulse-loss` (plan §5 item 5) at integration level: the worker of `data::pulse` against a PRIVATE
+//! PipeWire + pipewire-pulse (own `XDG_RUNTIME_DIR` under /tmp, no D-Bus, no session manager, no devices: the live sound server is
+//! never touched; `pactl` is used only as the oracle and to drive the private server).
+//!
+//! Without WirePlumber the private server has no default sink, so the worker is pointed at a null sink by NAME (`t1`, source
+//! `t1.monitor`) through `Config`; the aliases `@DEFAULT_SINK@` / `@DEFAULT_SOURCE@` of the original are exercised against the live
+//! server by the ignored test `live_server_equals_pactl` (read-only).
+//!
+//! Covered: the state of a real server equals `pactl`'s (volume percent of the first channel, mute, a client's recording stream
+//! against a module stream); events arrive batched; the server stopped (SIGTERM and SIGKILL with a stale socket) shows "unavailable",
+//! and its restart is found again by itself (inotify on the socket directory, no restart of the worker); a server that does not exist
+//! yet when the panel starts (even its directory) is picked up when it appears. Skipped when `pipewire`, `pipewire-pulse` or `pactl` is
+//! missing.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use sky_panel::data::pulse::{self, AudioState, Config, Handle};
+
+static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
+}
+
+struct Stack {
+    dir: PathBuf,
+    pipewire: Option<Child>,
+    pulse: Option<Child>,
+    recorder: Option<Child>,
+}
+
+impl Stack {
+    fn new() -> Option<Stack> {
+        if !(have("pipewire") && have("pipewire-pulse") && have("pactl") && have("parecord")) {
+            eprintln!("skipped: pipewire / pipewire-pulse / pactl / parecord not available");
+            return None;
+        }
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // a unix socket path is limited to 108 bytes: a short directory
+        let dir = PathBuf::from(format!("/tmp/skp-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("mode");
+        Some(Stack { dir, pipewire: None, pulse: None, recorder: None })
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let d = &self.dir;
+        let mut c = Command::new(program);
+        c.env("XDG_RUNTIME_DIR", d)
+            .env("PIPEWIRE_RUNTIME_DIR", d)
+            .env("HOME", d)
+            .env("XDG_CONFIG_HOME", d.join("cfg"))
+            .env("XDG_STATE_HOME", d.join("state"))
+            .env("XDG_CACHE_HOME", d.join("cache"))
+            .env("XDG_DATA_HOME", d.join("data"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+            .env("PULSE_SERVER", self.server())
+            .env_remove("PIPEWIRE_REMOTE")
+            .env_remove("PULSE_RUNTIME_PATH")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join("pulse/native")
+    }
+
+    fn server(&self) -> String {
+        format!("unix:{}", self.socket().display())
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            server: Some(self.server()),
+            sink: "t1".into(),
+            source: "t1.monitor".into(),
+            env: vec![("XDG_RUNTIME_DIR".into(), self.dir.display().to_string())],
+        }
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(10), "timeout: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// pipewire, then pipewire-pulse, then the null sink `t1`.
+    fn start(&mut self) {
+        self.pipewire = Some(self.command("pipewire").spawn().expect("pipewire"));
+        Stack::wait_until("pipewire socket", || self.dir.join("pipewire-0").exists());
+        self.start_pulse();
+    }
+
+    fn start_pulse(&mut self) {
+        self.pulse = Some(self.command("pipewire-pulse").spawn().expect("pipewire-pulse"));
+        Stack::wait_until("pactl info", || self.command("pactl").arg("info").status().is_ok_and(|s| s.success()));
+        self.load_sink();
+    }
+
+    fn load_sink(&self) {
+        let ok = self.command("pactl").args(["load-module", "module-null-sink", "sink_name=t1", "channels=2"]).status().expect("pactl").success();
+        assert!(ok, "null sink");
+    }
+
+    fn pactl_out(&self, args: &[&str]) -> String {
+        let out = self.command("pactl").args(args).env("LC_ALL", "C").stdout(Stdio::piped()).output().expect("pactl");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn pactl(&self, args: &[&str]) {
+        assert!(self.command("pactl").args(args).status().expect("pactl").success(), "pactl {args:?}");
+    }
+
+    /// `pactl`'s own answer: the first `NN%` of `get-sink-volume`, and `Mute: yes`.
+    fn oracle_sink(&self) -> (u32, bool) {
+        (first_percent(&self.pactl_out(&["get-sink-volume", "t1"])), self.pactl_out(&["get-sink-mute", "t1"]).contains("yes"))
+    }
+
+    fn stop_pulse(&mut self, kill: bool) {
+        if let Some(mut c) = self.pulse.take() {
+            if kill {
+                let _ = c.kill();
+            } else {
+                let _ = Command::new("kill").arg("-TERM").arg(c.id().to_string()).status();
+            }
+            let _ = c.wait();
+        }
+    }
+
+    fn stop_pipewire(&mut self) {
+        if let Some(mut c) = self.pipewire.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn record(&mut self) {
+        self.recorder = Some(self.command("parecord").args(["--device=t1.monitor", "--raw", "/dev/null"]).spawn().expect("parecord"));
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(mut c) = self.recorder.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        self.stop_recording();
+        self.stop_pulse(true);
+        self.stop_pipewire();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn first_percent(text: &str) -> u32 {
+    let end = text.find('%').expect("a percent");
+    text[..end].rsplit(|c: char| !c.is_ascii_digit()).next().expect("digits").parse().expect("number")
+}
+
+fn worker(cfg: Config) -> (Handle, Receiver<AudioState>) {
+    let (tx, rx) = mpsc::channel();
+    let h = pulse::spawn(cfg, Box::new(move |s| {
+        let _ = tx.send(s);
+    }))
+    .expect("spawn");
+    (h, rx)
+}
+
+/// The first state that satisfies `pred` within `secs`; states that do not are skipped (and returned in `seen`).
+fn expect(rx: &Receiver<AudioState>, what: &str, secs: u64, mut pred: impl FnMut(&AudioState) -> bool) -> AudioState {
+    let t = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        let left = Duration::from_secs(secs).saturating_sub(t.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(s) if pred(&s) => return s,
+            Ok(s) => seen.push(s),
+            Err(_) => panic!("timeout ({what}); states seen: {seen:?}"),
+        }
+    }
+}
+
+fn nothing_for(rx: &Receiver<AudioState>, ms: u64, what: &str) {
+    if let Ok(s) = rx.recv_timeout(Duration::from_millis(ms)) {
+        panic!("{what}: unexpected state {s:?}");
+    }
+}
+
+// parity: G1-085..G1-100 D2-208 (M4: the state of a real server = pactl's answers; events are batched; a recording is a client stream)
+#[test]
+fn the_state_of_a_real_server_equals_pactls() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    st.pactl(&["set-sink-volume", "t1", "42%"]);
+    let (_h, rx) = worker(st.config());
+    let s = expect(&rx, "first state", 10, |s| s.available);
+    let (pct, muted) = st.oracle_sink();
+    assert_eq!((s.volume, s.muted), (pct, muted));
+    assert_eq!(s.volume, 42);
+    assert_eq!(s.mic, first_percent(&st.pactl_out(&["get-source-volume", "t1.monitor"])), "the source's volume is the one pactl prints");
+    assert!(!s.recording && !s.mic_muted);
+
+    // an event: volume (the 150 ms batch), then the mute flag, then values pactl rounds the same way
+    for v in ["70%", "0%", "33%", "100%", "150%"] {
+        st.pactl(&["set-sink-volume", "t1", v]);
+        let want = first_percent(&st.pactl_out(&["get-sink-volume", "t1"]));
+        let s = expect(&rx, v, 3, |s| s.volume == want);
+        assert_eq!(s.volume, want, "{v}: native percent = pactl percent");
+    }
+    st.pactl(&["set-sink-mute", "t1", "1"]);
+    expect(&rx, "muted", 3, |s| s.muted);
+    st.pactl(&["set-sink-mute", "t1", "0"]);
+    expect(&rx, "unmuted", 3, |s| !s.muted);
+    st.pactl(&["set-source-mute", "t1.monitor", "1"]);
+    let s = expect(&rx, "mic muted", 3, |s| s.mic_muted);
+    assert!(!s.recording);
+
+    // a client's stream on the source = recording (the original's `list source-outputs short`, client != "-")
+    st.record();
+    expect(&rx, "recording", 5, |s| s.recording);
+    st.stop_recording();
+    expect(&rx, "recording ended", 5, |s| !s.recording);
+    nothing_for(&rx, 400, "idle: no event, no state");
+}
+
+// parity: G1-085 G1-096 G1-098 (a burst is one refresh: the last value shows, in far fewer states than events)
+#[test]
+fn a_burst_of_changes_is_batched() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    let (_h, rx) = worker(st.config());
+    expect(&rx, "first state", 10, |s| s.available);
+    for i in 1..=8 {
+        st.pactl(&["set-sink-volume", "t1", &format!("{}%", 10 * i)]);
+    }
+    let mut states = Vec::new();
+    let last = expect(&rx, "final volume", 3, |s| {
+        states.push(*s);
+        s.volume == 80
+    });
+    assert_eq!(last.volume, 80);
+    assert!(states.len() <= 8, "never more states than changes: {states:?}");
+}
+
+// parity: G1-093 G1-088 G1-089 SL (M4 negative scenario: the sound server stopped -> unavailable; restarted -> found again, no restart of the item)
+#[test]
+fn a_stopped_and_restarted_server_is_recovered_without_restarting_the_worker() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    st.pactl(&["set-sink-volume", "t1", "55%"]);
+    let (_h, rx) = worker(st.config());
+    expect(&rx, "first state", 10, |s| s.available && s.volume == 55);
+
+    // the server goes away cleanly (SIGTERM: the socket file is removed)
+    st.stop_pulse(false);
+    let down = expect(&rx, "unavailable after SIGTERM", 5, |s| !s.available);
+    assert_eq!(down, AudioState::unavailable());
+    nothing_for(&rx, 300, "nothing more while it is down (no polling, no flapping)");
+
+    // it comes back (new process, new socket, no sink yet): the connection is made by itself; the sink appears -> events -> available
+    st.start_pulse();
+    st.pactl(&["set-sink-volume", "t1", "30%"]);
+    let up = expect(&rx, "available again", 10, |s| s.available);
+    assert_eq!(up.volume, 30);
+
+    // and once more with the whole of PipeWire (core socket and pulse) killed
+    st.stop_pulse(true);
+    st.stop_pipewire();
+    expect(&rx, "unavailable after SIGKILL of both", 5, |s| !s.available);
+    st.start();
+    st.pactl(&["set-sink-volume", "t1", "20%"]);
+    let up = expect(&rx, "available after the full restart", 10, |s| s.available);
+    assert_eq!(up.volume, 20);
+}
+
+// parity: G1-088 (a SIGKILLed server leaves a stale socket file: connecting is refused; the restart's new socket still wakes the worker)
+#[test]
+fn a_killed_server_with_a_stale_socket_is_recovered() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    let (_h, rx) = worker(st.config());
+    expect(&rx, "first state", 10, |s| s.available);
+    st.stop_pulse(true);
+    expect(&rx, "unavailable", 5, |s| !s.available);
+    assert!(st.socket().exists(), "SIGKILL leaves the socket file behind: the stale case");
+    st.start_pulse();
+    st.pactl(&["set-sink-volume", "t1", "64%"]);
+    let up = expect(&rx, "available again", 10, |s| s.available);
+    assert_eq!(up.volume, 64);
+}
+
+// parity: G1-086 G1-088 (the panel starts before the server exists, even its directory: unavailable first, then found)
+#[test]
+fn a_server_that_starts_after_the_panel_is_picked_up() {
+    let Some(mut st) = Stack::new() else { return };
+    let (_h, rx) = worker(st.config());
+    let first = expect(&rx, "unavailable at start", 5, |_| true);
+    assert_eq!(first, AudioState::unavailable());
+    nothing_for(&rx, 300, "waiting");
+    st.start();
+    st.pactl(&["set-sink-volume", "t1", "77%"]);
+    let up = expect(&rx, "available", 10, |s| s.available);
+    assert_eq!(up.volume, 77);
+}
+
+// the aliases of the original against the LIVE server (read-only queries): `cargo test -- --ignored live_server_equals_pactl`
+#[test]
+#[ignore = "reads the live sound server"]
+fn live_server_equals_pactl() {
+    let out = |args: &[&str]| String::from_utf8_lossy(&Command::new("pactl").args(args).env("LC_ALL", "C").output().expect("pactl").stdout).into_owned();
+    let cfg = Config::from_env();
+    let (_h, rx) = worker(cfg);
+    let s = expect(&rx, "live state", 10, |_| true);
+    let sink = out(&["get-sink-volume", "@DEFAULT_SINK@"]);
+    let want = if sink.contains('%') { first_percent(&sink) } else { 0 };
+    assert_eq!(s.available, sink.contains('%'));
+    assert_eq!(s.volume, want);
+    assert_eq!(s.muted, out(&["get-sink-mute", "@DEFAULT_SINK@"]).contains("yes"));
+    let source = out(&["get-source-volume", "@DEFAULT_SOURCE@"]);
+    assert_eq!(s.mic, if source.contains('%') { first_percent(&source) } else { 0 });
+    assert_eq!(s.mic_muted, out(&["get-source-mute", "@DEFAULT_SOURCE@"]).contains("yes"));
+    let outputs = out(&["list", "source-outputs", "short"]);
+    let recording = outputs.lines().filter(|l| !l.trim().is_empty()).any(|l| !matches!(l.split('\t').nth(2), None | Some("-")));
+    assert_eq!(s.recording, recording);
+    println!("live: {s:?}");
+}

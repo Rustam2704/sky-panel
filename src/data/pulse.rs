@@ -1,0 +1,734 @@
+//! The audio item's data (step 2.2d, inventory ITM-014, G1-083..G1-109, D2-208, deviation M4): the translation of `AudioEvents` of
+//! `desktop-hosts/spectre/bin/sky-genmond` (GM:371-489).
+//!
+//! The original: one `pactl subscribe` child; every complete line that contains `on sink`, `on source`, `on source-output` or
+//! `on server` arms ONE 150 ms timer (a second such line while it is armed arms nothing); the timer runs `refresh()`, which starts
+//! five `pactl` queries in parallel (`get-sink-volume`/`get-sink-mute @DEFAULT_SINK@`, `get-source-volume`/`get-source-mute
+//! @DEFAULT_SOURCE@`, `list source-outputs short`; 3 s timeout each, `LC_ALL=C`) and builds the state dict; one render at a time and
+//! one queued (`running` / `pending`). EOF of the child: the pipe closes and a 5 s timer starts the child again and refreshes (the
+//! state shows "unavailable" while the sound server is gone).
+//!
+//! Here (M4) the same facts come from the sound server's own protocol, in this process, through libpulse (`pulseaudio`'s client
+//! library, which `pipewire-pulse` speaks): ONE connection holds the subscription (`SINK | SOURCE | SOURCE_OUTPUT | SERVER`) and runs
+//! the same queries (`get_sink_info_by_name("@DEFAULT_SINK@")`, `get_source_info_by_name("@DEFAULT_SOURCE@")`,
+//! `get_source_output_info_list`, the same alias names, resolved by the server exactly as `pactl` does), all asked together and
+//! combined into one [`AudioState`]. The batching ([`Scheduler`]) is the original's, branch for branch.
+//!
+//! * No `pactl` child, no 3 s query timeout (a server that does not answer leaves the last picture; its death is an event).
+//! * Loss: the context state callback (`Failed` / `Terminated`) is the event. The picture changes to "unavailable" at once (the
+//!   original showed it up to 5 s later, at the next restart tick) and the worker reconnects at once; when that fails it sleeps on an
+//!   inotify watch of the socket's directory and tries again when the socket file appears (no 5 s loop). A socket that appears
+//!   before it listens (`bind` precedes `listen`) is covered by [`SETTLE_TRIES`] short retries after an event, then it sleeps again.
+//!   A server address that is not a `unix:` path (nothing to watch) is retried every [`BLIND_RETRY`], the original's period.
+//! * One connection, one worker thread (the libpulse threaded mainloop runs in its own thread; the callbacks only post messages to
+//!   the worker, which owns every decision), like `data::upower`.
+
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use libpulse_binding::callbacks::ListResult;
+use libpulse_binding::context::subscribe::InterestMaskSet;
+use libpulse_binding::context::{Context, FlagSet, State};
+use libpulse_binding::mainloop::threaded::Mainloop;
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::fs::inotify;
+
+use crate::log;
+
+/// `GLib.timeout_add(150, self.flush)`: a burst of events is one refresh.
+pub const BATCH: Duration = Duration::from_millis(150);
+/// What `pactl` sends to the server for `@DEFAULT_SINK@` / `@DEFAULT_SOURCE@` (the server resolves the alias).
+pub const DEFAULT_SINK: &str = "@DEFAULT_SINK@";
+pub const DEFAULT_SOURCE: &str = "@DEFAULT_SOURCE@";
+/// Attempts after a socket event that still fail (the socket file exists but nothing listens yet), `SETTLE_GAP` apart.
+pub const SETTLE_TRIES: u32 = 20;
+pub const SETTLE_GAP: Duration = Duration::from_millis(50);
+/// `GLib.timeout_add_seconds(5, self.restart)`: kept only where there is no socket file to watch (a `tcp:` server).
+pub const BLIND_RETRY: Duration = Duration::from_secs(5);
+/// `PA_VOLUME_NORM`
+const VOLUME_NORM: u64 = 0x10000;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the state (the dict of `AudioEvents.render`)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// `{"available", "volume", "muted", "mic", "mic_muted", "recording"}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioState {
+    pub available: bool,
+    pub volume: u32,
+    pub muted: bool,
+    pub mic: u32,
+    pub mic_muted: bool,
+    pub recording: bool,
+}
+
+impl AudioState {
+    /// Every `pactl` failed (no server, no default sink): the dict of the original's `pactl-missing-OSError` case.
+    pub const fn unavailable() -> AudioState {
+        AudioState { available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: false }
+    }
+}
+
+/// What one `get-sink-info` / `get-source-info` says: the first channel's volume (the first `NN%` of `pactl`'s text is the first
+/// channel's) and the mute flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// raw `pa_volume_t` of channel 0, `None` for a device without channels (`pactl` prints no `%`)
+    pub volume: Option<u32>,
+    pub muted: bool,
+}
+
+/// The server's answers to one round of queries; `None` = the query failed (the original: `pactl` returned non-zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Replies {
+    pub sink: Option<Device>,
+    pub source: Option<Device>,
+    /// at least one source output belongs to a client (module streams, `client = -`, do not count)
+    pub recording: bool,
+}
+
+/// `pa_volume_snprint`'s percent: `(v * 100 + NORM / 2) / NORM` (`pactl` prints this, the original reads it back with `(\d+)%`).
+pub fn percent_of(raw: u32) -> u32 {
+    ((u64::from(raw) * 100 + VOLUME_NORM / 2) / VOLUME_NORM) as u32
+}
+
+fn percent(d: Option<Device>) -> u32 {
+    d.and_then(|d| d.volume).map_or(0, percent_of)
+}
+
+/// GM:455-459: `available = sink is not None`, the volumes as percents (no match -> 0), the mute flags, the recording flag.
+pub fn state_of(r: &Replies) -> AudioState {
+    AudioState {
+        available: r.sink.is_some(),
+        volume: percent(r.sink),
+        muted: r.sink.is_some_and(|d| d.muted),
+        mic: percent(r.source),
+        mic_muted: r.source.is_some_and(|d| d.muted),
+        recording: r.recording,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// batching (on_read / flush / refresh / finished)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Which kinds of events matter: `on sink`, `on source`, `on source-output`, `on server` (GM:413). `on sink-input` also contains the
+/// substring `on sink` and so woke the original too; it is not subscribed here (a playback stream coming or going changes none of the
+/// five answers: deviation M-2.2d-3).
+pub fn interest() -> InterestMaskSet {
+    InterestMaskSet::SINK | InterestMaskSet::SOURCE | InterestMaskSet::SOURCE_OUTPUT | InterestMaskSet::SERVER
+}
+
+/// The three state variables of `AudioEvents`: `batch` (a 150 ms timer is armed), `running`, `pending`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scheduler {
+    deadline: Option<Instant>,
+    running: bool,
+    pending: bool,
+}
+
+impl Scheduler {
+    /// A relevant event: arms the timer only when none is armed (`and not self.batch`).
+    pub fn on_event(&mut self, now: Instant) {
+        if self.deadline.is_none() {
+            self.deadline = Some(now + BATCH);
+        }
+    }
+
+    /// When the 150 ms timer fires, if armed.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// The loop woke at `now`: `flush()` when the timer is due. `true` = start the queries now.
+    pub fn on_timer(&mut self, now: Instant) -> bool {
+        match self.deadline {
+            Some(d) if now >= d => {
+                self.deadline = None;
+                self.refresh()
+            }
+            _ => false,
+        }
+    }
+
+    /// `refresh()`: one at a time, one queued. `true` = start the queries now.
+    pub fn refresh(&mut self) -> bool {
+        if self.running {
+            self.pending = true;
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+
+    /// `finished()`: the round is over. `true` = a queued refresh starts now.
+    pub fn done(&mut self) -> bool {
+        self.running = false;
+        if self.pending {
+            self.pending = false;
+            self.refresh()
+        } else {
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the socket the server listens on
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Where libpulse will look for the server: an explicit `unix:/path` or `/path` server string, else `$PULSE_SERVER` the same way,
+/// else `$PULSE_RUNTIME_PATH/native`, else `$XDG_RUNTIME_DIR/pulse/native`. `None` = no file to watch (`tcp:`, empty).
+pub fn socket_path(server: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let spec = server.map(str::to_string).or_else(|| env("PULSE_SERVER").filter(|s| !s.is_empty()));
+    if let Some(spec) = spec {
+        let first = spec.split_whitespace().next()?;
+        let path = first.strip_prefix("unix:").unwrap_or(first);
+        return path.starts_with('/').then(|| PathBuf::from(path));
+    }
+    let dir = match env("PULSE_RUNTIME_PATH").filter(|s| !s.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(env("XDG_RUNTIME_DIR").filter(|s| !s.is_empty())?).join("pulse"),
+    };
+    Some(dir.join("native"))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the connection
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What the worker needs to know.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// `None` = libpulse's own choice (`$PULSE_SERVER`, the runtime socket); tests give `unix:<path>`
+    pub server: Option<String>,
+    /// the devices asked for; the aliases of the original unless a test has a server without a default device
+    pub sink: String,
+    pub source: String,
+    /// `$XDG_RUNTIME_DIR` etc. for [`socket_path`] (a test passes its private one)
+    pub env: Vec<(String, String)>,
+}
+
+impl Config {
+    pub fn from_env() -> Config {
+        Config { server: None, sink: DEFAULT_SINK.into(), source: DEFAULT_SOURCE.into(), env: std::env::vars().collect() }
+    }
+
+    fn socket_path(&self) -> Option<PathBuf> {
+        socket_path(self.server.as_deref(), |k| self.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+}
+
+enum Part {
+    Sink(Option<Device>),
+    Source(Option<Device>),
+    Outputs(bool),
+}
+
+/// What the libpulse thread (callbacks) and the handle post to the worker. `u64` = the connection's number: a late message of an
+/// older connection is ignored.
+enum Msg {
+    Ctx(u64),
+    Event(u64),
+    Part(u64, Part),
+    Stop,
+}
+
+/// One round of the five queries, collecting.
+#[derive(Default)]
+struct Round {
+    sink: Option<Option<Device>>,
+    source: Option<Option<Device>>,
+    outputs: Option<bool>,
+}
+
+impl Round {
+    fn add(&mut self, p: Part) {
+        match p {
+            Part::Sink(d) => self.sink = Some(d),
+            Part::Source(d) => self.source = Some(d),
+            Part::Outputs(r) => self.outputs = Some(r),
+        }
+    }
+
+    /// All three answers are in: the state, and the round is empty again.
+    fn take(&mut self) -> Option<AudioState> {
+        let (Some(sink), Some(source), Some(recording)) = (self.sink, self.source, self.outputs) else { return None };
+        *self = Round::default();
+        Some(state_of(&Replies { sink, source, recording }))
+    }
+}
+
+enum OpenError {
+    Stopped,
+    Failed(String),
+}
+
+/// A context on a threaded mainloop. Everything libpulse is called with the mainloop lock held.
+struct Conn {
+    // `ctx` before `ml`: the context goes first (see `Drop`)
+    ctx: Context,
+    ml: Mainloop,
+    id: u64,
+    tx: Sender<Msg>,
+    sink: String,
+    source: String,
+}
+
+impl Conn {
+    /// Connect and wait until the context is ready (`Failed` / `Terminated` / a stop message end the wait).
+    fn open(cfg: &Config, id: u64, tx: &Sender<Msg>, rx: &Receiver<Msg>) -> Result<Conn, OpenError> {
+        let mut ml = Mainloop::new().ok_or_else(|| OpenError::Failed("no mainloop".into()))?;
+        let mut ctx = Context::new(&ml, "sky-panel").ok_or_else(|| OpenError::Failed("no context".into()))?;
+        let t = tx.clone();
+        ctx.set_state_callback(Some(Box::new(move || {
+            let _ = t.send(Msg::Ctx(id));
+        })));
+        ml.lock();
+        let connected = ctx.connect(cfg.server.as_deref(), FlagSet::NOAUTOSPAWN, None);
+        ml.unlock();
+        let mut conn = Conn { ctx, ml, id, tx: tx.clone(), sink: cfg.sink.clone(), source: cfg.source.clone() };
+        connected.map_err(|e| OpenError::Failed(e.to_string().unwrap_or_default()))?;
+        conn.ml.start().map_err(|e| OpenError::Failed(e.to_string().unwrap_or_default()))?;
+        loop {
+            match conn.state() {
+                State::Ready => return Ok(conn),
+                State::Failed | State::Terminated => return Err(OpenError::Failed(conn.errno())),
+                _ => {}
+            }
+            match rx.recv() {
+                Ok(Msg::Stop) | Err(_) => return Err(OpenError::Stopped),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn state(&mut self) -> State {
+        self.ml.lock();
+        let s = self.ctx.get_state();
+        self.ml.unlock();
+        s
+    }
+
+    fn errno(&mut self) -> String {
+        self.ml.lock();
+        let e = self.ctx.errno().to_string().unwrap_or_default();
+        self.ml.unlock();
+        e
+    }
+
+    fn subscribe(&mut self) {
+        let (tx, id) = (self.tx.clone(), self.id);
+        self.ml.lock();
+        self.ctx.set_subscribe_callback(Some(Box::new(move |_, _, _| {
+            let _ = tx.send(Msg::Event(id));
+        })));
+        let _ = self.ctx.subscribe(interest(), |_| {});
+        self.ml.unlock();
+    }
+
+    /// Start one round: the three queries, asked together (the original's five `pactl` in a pool of 5). Each answer is one message.
+    fn query(&mut self) {
+        let (id, sink, source) = (self.id, self.sink.clone(), self.source.clone());
+        self.ml.lock();
+        let intro = self.ctx.introspect();
+        let tx = self.tx.clone();
+        let mut seen = false;
+        let _ = intro.get_sink_info_by_name(&sink, move |r| match r {
+            ListResult::Item(i) => {
+                seen = true;
+                let _ = tx.send(Msg::Part(id, Part::Sink(Some(Device { volume: i.volume.get().first().map(|v| v.0), muted: i.mute }))));
+            }
+            ListResult::End | ListResult::Error => {
+                if !seen {
+                    let _ = tx.send(Msg::Part(id, Part::Sink(None)));
+                }
+            }
+        });
+        let tx = self.tx.clone();
+        let mut seen = false;
+        let _ = intro.get_source_info_by_name(&source, move |r| match r {
+            ListResult::Item(i) => {
+                seen = true;
+                let _ = tx.send(Msg::Part(id, Part::Source(Some(Device { volume: i.volume.get().first().map(|v| v.0), muted: i.mute }))));
+            }
+            ListResult::End | ListResult::Error => {
+                if !seen {
+                    let _ = tx.send(Msg::Part(id, Part::Source(None)));
+                }
+            }
+        });
+        let tx = self.tx.clone();
+        let mut recording = false;
+        let _ = intro.get_source_output_info_list(move |r| match r {
+            ListResult::Item(i) => recording |= i.client.is_some(),
+            ListResult::End => {
+                let _ = tx.send(Msg::Part(id, Part::Outputs(recording)));
+            }
+            ListResult::Error => {
+                let _ = tx.send(Msg::Part(id, Part::Outputs(false)));
+            }
+        });
+        self.ml.unlock();
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.ml.lock();
+        self.ctx.set_state_callback(None);
+        self.ctx.set_subscribe_callback(None);
+        self.ctx.disconnect();
+        self.ml.unlock();
+        self.ml.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the worker
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Where the worker hands the state: in the panel a calloop channel sender, in tests a std channel. Called only when the state
+/// changed (the original's `write_changed`).
+pub type Emit = Box<dyn Fn(AudioState) + Send>;
+
+/// The worker's handle; dropping it ends the thread (and with it the connection).
+pub struct Handle {
+    tx: Sender<Msg>,
+    wake: Arc<OwnedFd>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Handle {
+    fn signal(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(Msg::Stop);
+        let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
+    }
+
+    /// End the thread and wait for it.
+    pub fn stop(mut self) {
+        self.signal();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+/// Start the worker. `emit` gets the first state as soon as it is known (also "unavailable" when there is no server) and then every
+/// change.
+pub fn spawn(cfg: Config, emit: Emit) -> io::Result<Handle> {
+    let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let (w, s, t) = (Arc::clone(&wake), Arc::clone(&stop), tx.clone());
+    let join = std::thread::Builder::new().name("pulse".into()).spawn(move || run(&cfg, &emit, &t, &rx, &w, &s))?;
+    Ok(Handle { tx, wake, stop, join: Some(join) })
+}
+
+/// `emit` only for a state that differs from the last one handed out.
+struct Publisher<'a> {
+    emit: &'a Emit,
+    last: Option<AudioState>,
+}
+
+impl Publisher<'_> {
+    fn publish(&mut self, s: AudioState) {
+        if self.last != Some(s) {
+            self.last = Some(s);
+            (self.emit)(s);
+        }
+    }
+}
+
+enum Outcome {
+    Stop,
+    Lost,
+}
+
+fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &OwnedFd, stop: &AtomicBool) {
+    let path = cfg.socket_path();
+    let mut out = Publisher { emit, last: None };
+    let mut id = 0u64;
+    let mut settle = 0u32;
+    while !stop.load(Ordering::SeqCst) {
+        // watch BEFORE the attempt: a socket created between a failed attempt and the sleep still wakes it
+        let watcher = path.as_deref().and_then(|p| Watcher::new(p).ok());
+        id += 1;
+        match Conn::open(cfg, id, tx, rx) {
+            Ok(conn) => match serve(conn, id, &mut out, rx, stop) {
+                Outcome::Stop => return,
+                Outcome::Lost => {
+                    log::warn("pulse-lost", &[]);
+                    out.publish(AudioState::unavailable());
+                    settle = SETTLE_TRIES;
+                }
+            },
+            Err(OpenError::Stopped) => return,
+            Err(OpenError::Failed(why)) => {
+                if out.last != Some(AudioState::unavailable()) {
+                    log::warn("pulse-unavailable", &[("error", &why)]);
+                }
+                out.publish(AudioState::unavailable());
+                // a socket file that is there but does not answer yet: a few short retries, then sleep
+                if settle > 0 && path.as_deref().is_some_and(Path::exists) {
+                    settle -= 1;
+                    sleep(wake, Some(SETTLE_GAP));
+                    continue;
+                }
+                match &watcher {
+                    Some(w) => w.wait(wake),
+                    None => sleep(wake, Some(BLIND_RETRY)),
+                }
+                settle = SETTLE_TRIES;
+            }
+        }
+    }
+}
+
+fn serve(mut conn: Conn, id: u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, stop: &AtomicBool) -> Outcome {
+    conn.subscribe();
+    let mut sched = Scheduler::default();
+    let mut round = Round::default();
+    // `self.refresh()` at construction: the initial state, including a recording that began before the panel
+    if sched.refresh() {
+        conn.query();
+    }
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Outcome::Stop;
+        }
+        let msg = match sched.deadline() {
+            Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => {
+                    if sched.on_timer(Instant::now()) {
+                        conn.query();
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Outcome::Stop,
+            },
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => return Outcome::Stop,
+            },
+        };
+        match msg {
+            Msg::Stop => return Outcome::Stop,
+            Msg::Ctx(g) if g == id => {
+                if matches!(conn.state(), State::Failed | State::Terminated) {
+                    return Outcome::Lost;
+                }
+            }
+            Msg::Event(g) if g == id => sched.on_event(Instant::now()),
+            Msg::Part(g, p) if g == id => {
+                round.add(p);
+                if let Some(state) = round.take() {
+                    out.publish(state);
+                    if sched.done() {
+                        conn.query();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// waiting for the server's socket
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// An inotify watch on the nearest existing directory above the server's socket, filtered to the name that leads to it.
+struct Watcher {
+    ino: OwnedFd,
+    name: std::ffi::OsString,
+}
+
+impl Watcher {
+    fn new(socket: &Path) -> io::Result<Watcher> {
+        let mut dir = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+        while !dir.is_dir() {
+            if !dir.pop() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "no directory above the socket"));
+            }
+        }
+        let name = socket.strip_prefix(&dir).ok().and_then(|rest| rest.components().next()).map(|c| c.as_os_str().to_os_string()).unwrap_or_default();
+        let ino = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+        inotify::add_watch(&ino, &dir, inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO)?;
+        Ok(Watcher { ino, name })
+    }
+
+    /// Sleep until the socket (or the directory leading to it) is created, or the handle is dropped.
+    fn wait(&self, wake: &OwnedFd) {
+        loop {
+            let mut fds = [PollFd::new(&self.ino, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
+            match poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return,
+            }
+            if fds[1].revents().contains(PollFlags::IN) {
+                return;
+            }
+            let mut hit = false;
+            let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+            let mut reader = inotify::Reader::new(&self.ino, &mut buf);
+            while let Ok(ev) = reader.next() {
+                hit |= ev.file_name().is_some_and(|n| n.to_bytes() == self.name.as_encoded_bytes());
+            }
+            if hit {
+                return;
+            }
+        }
+    }
+}
+
+/// Sleep `gap` or until the handle is dropped.
+fn sleep(wake: &OwnedFd, gap: Option<Duration>) {
+    let timeout = gap.map(|d| rustix::time::Timespec { tv_sec: d.as_secs() as i64, tv_nsec: i64::from(d.subsec_nanos()) });
+    loop {
+        let mut fds = [PollFd::new(wake, PollFlags::IN)];
+        match poll(&mut fds, timeout.as_ref()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            _ => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(raw: Option<u32>, muted: bool) -> Option<Device> {
+        Some(Device { volume: raw, muted })
+    }
+
+    // parity: G1-099 (`pactl`'s percent of the first channel: 42575 -> 65, 98250 -> 150; weird -> 0)
+    #[test]
+    fn percent_is_pulses_rounding_of_the_raw_volume() {
+        for (raw, want) in [(0, 0), (42575, 65), (52400, 80), (98250, 150), (26200, 40), (65536, 100), (32768, 50), (32767, 50), (327, 0), (328, 1), (19650, 30)] {
+            assert_eq!(percent_of(raw), want, "{raw}");
+        }
+        assert_eq!(percent(None), 0);
+        assert_eq!(percent(dev(None, false)), 0, "a device without channels prints no %");
+    }
+
+    // parity: G1-100 (the dict: available = sink answered; failed answers are 0 / not muted / not recording)
+    #[test]
+    fn the_state_is_the_dict_of_render() {
+        let all = Replies { sink: dev(Some(42575), false), source: dev(Some(52400), true), recording: true };
+        assert_eq!(state_of(&all), AudioState { available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: true });
+        let none = Replies { sink: None, source: None, recording: false };
+        assert_eq!(state_of(&none), AudioState::unavailable());
+        let sources_broken = Replies { sink: dev(Some(36025), false), source: None, recording: false };
+        assert_eq!(state_of(&sources_broken), AudioState { available: true, volume: 55, muted: false, mic: 0, mic_muted: false, recording: false });
+        let muted_sink_gone = Replies { sink: None, source: dev(Some(1), true), recording: false };
+        let s = state_of(&muted_sink_gone);
+        assert!(!s.available && !s.muted && s.mic_muted, "{s:?}");
+    }
+
+    // parity: G1-092 G1-095 G1-096 G1-108 (batching: one timer armed by the first event; refresh one at a time, one queued)
+    #[test]
+    fn the_scheduler_is_batch_running_pending() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::default();
+        assert_eq!(s.deadline(), None);
+        s.on_event(t0);
+        assert_eq!(s.deadline(), Some(t0 + BATCH));
+        s.on_event(t0 + Duration::from_millis(100));
+        assert_eq!(s.deadline(), Some(t0 + BATCH), "a second event while armed arms nothing");
+        assert!(!s.on_timer(t0 + Duration::from_millis(149)), "not due");
+        assert!(s.on_timer(t0 + BATCH), "flush: batch = 0, refresh()");
+        assert_eq!(s.deadline(), None);
+        // another burst while the queries still run: queued once
+        s.on_event(t0 + Duration::from_millis(200));
+        assert!(!s.on_timer(t0 + Duration::from_millis(350)), "running: pending = True");
+        s.on_event(t0 + Duration::from_millis(360));
+        assert!(!s.on_timer(t0 + Duration::from_millis(510)), "still one queued");
+        assert!(s.done(), "finished(): the queued refresh starts");
+        assert!(!s.done(), "...and only one");
+        assert!(!s.done());
+    }
+
+    fn lines(text: &str) -> Vec<&str> {
+        text.split_inclusive('\n').filter(|l| l.ends_with('\n')).collect()
+    }
+
+    /// The facility of a `pactl subscribe` line: `Event 'change' on sink #5` -> `sink`.
+    fn facility(line: &str) -> Option<&str> {
+        line.split(" on ").nth(1)?.split([' ', '\n']).next()
+    }
+
+    // parity: G1-091 G1-092 G1-095 (the fixture's `AudioEvents.on_read/sequence`: which lines arm the 150 ms timer, replayed with typed events)
+    #[test]
+    fn the_on_read_fixture_arms_the_timer_on_the_same_events() {
+        let fixture: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/audio.json")).expect("fixture")).expect("json");
+        let case = fixture["cases"].as_array().expect("cases").iter().find(|c| c["name"] == "AudioEvents.on_read/sequence").expect("case");
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut s = Scheduler::default();
+        let mut buffer = String::new();
+        let mut refreshes = 0;
+        for (input, want) in case["input"]["steps"].as_array().expect("steps").iter().zip(case["expected"]["steps"].as_array().expect("expected")) {
+            let name = input[0].as_str().expect("name");
+            let data = input[1].as_str();
+            match data {
+                Some("FLUSH") => {
+                    now += BATCH;
+                    if s.on_timer(now) {
+                        refreshes += 1;
+                        s.done();
+                    }
+                }
+                Some(text) if !text.is_empty() => {
+                    buffer.push_str(text);
+                    let complete: Vec<String> = lines(&buffer).iter().map(|l| l.to_string()).collect();
+                    let keep = buffer.rfind('\n').map_or(0, |i| i + 1);
+                    buffer = buffer[keep..].to_string();
+                    // `Facility` of the typed event of the native subscription
+                    for l in &complete {
+                        if matches!(facility(l), Some("sink" | "source" | "source-output" | "server")) {
+                            s.on_event(now);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if name != "eof" && !name.starts_with("data-with-HUP") {
+                assert_eq!(s.deadline().is_some(), want["batch_armed"].as_bool().expect("armed"), "{name}");
+            }
+        }
+        assert_eq!(refreshes, 5, "five FLUSH steps -> five refreshes");
+    }
+
+    // parity: G1-097 (server address -> socket file to watch)
+    #[test]
+    fn the_socket_path_follows_libpulses_choice() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+        assert_eq!(socket_path(None, env(&[("XDG_RUNTIME_DIR", "/run/user/1000")])), Some("/run/user/1000/pulse/native".into()));
+        assert_eq!(socket_path(None, env(&[("XDG_RUNTIME_DIR", "/run/user/1000"), ("PULSE_RUNTIME_PATH", "/x/p")])), Some("/x/p/native".into()));
+        assert_eq!(socket_path(None, env(&[("PULSE_SERVER", "unix:/a/b"), ("XDG_RUNTIME_DIR", "/r")])), Some("/a/b".into()));
+        assert_eq!(socket_path(None, env(&[("PULSE_SERVER", "/a/b unix:/c")])), Some("/a/b".into()));
+        assert_eq!(socket_path(Some("unix:/t/native"), env(&[("PULSE_SERVER", "unix:/a/b")])), Some("/t/native".into()), "the explicit one wins");
+        assert_eq!(socket_path(None, env(&[("PULSE_SERVER", "tcp:host")])), None, "nothing to watch");
+        assert_eq!(socket_path(None, env(&[])), None);
+    }
+}

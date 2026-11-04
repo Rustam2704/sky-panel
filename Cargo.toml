@@ -28,6 +28,8 @@ cosmic-text = "0.19"
 # 1.3a-fix: Qt rasterises text with FreeType (QFontEngineFT); the panel calls the same library with the same load flags
 freetype-rs = "0.38"
 zbus = "5"
+# 2.2d (M4): the audio item's pulse subscription (libpulse client library, speaks to pipewire-pulse); the same crate sky-chords uses
+libpulse-binding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 1.5 (M8): timerfd on CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the wall-second clock

@@ -1,0 +1,487 @@
+//! The audio item (step 2.2d, inventory ITM-014, D2-190..D2-209, INP-016): the speaker with three arcs, the red mute mark, the
+//! microphone while something records, the tooltip, and the wheel that moves the volume. A translation of
+//! `desktop/share/sky-desktop/osd/audio.py` (`svg_for_state`, `speaker_body`, `_mute_mark`, `render_markup`; the file stays Python for
+//! the OSD and the menus, D-16), of the look override of `AudioEvents.render` (GM:460-471) and of the indicator's audio wheel branch
+//! (IND:626-633).
+//!
+//! * The SVG TEXT is made here byte for byte as the original's ([`svg_for_state`]: the 0.7 fixture `audio.json` is compared as
+//!   strings, 57 cases) and rasterised by [`rasterise`] at the size the layout gives (`round(natural * item scale) / 1.4 * dpr`, the
+//!   rule of `oracle/pictures`). [`rasterise`] is the ONE function through which SVG text becomes pixels; step 2.R replaces its body.
+//! * The colours are the look's (`look("audio")`: `accent`, `light`, `muted`, `text` overrides, the item colour replaces `light`),
+//!   read when the item is built, like the other items. The original cached the SVG by `(level, lit, available, muted, recording,
+//!   mic_muted)` WITHOUT the colours (`lru_cache`, G1-105: a colour change did not show until genmond restarted); here the cache
+//!   lives in the object that owns the colours, so a new look is a new [`AudioStyle`] and repaints (deviation M-2.2d-4).
+//! * Data: `data::pulse` posts an [`AudioState`] on every change; [`AudioItem::apply`] answers with the device rectangle that looks
+//!   different (a tooltip that changed alone is no damage).
+//! * Wheel: [`VolumeKeys`] owns one session-bus connection on its own thread; one call `org.kde.kglobalaccel /component/kmix
+//!   org.kde.kglobalaccel.Component.invokeShortcut("increase_volume" | "decrease_volume")` per wheel EVENT (`steps = angleDelta.y /
+//!   120`, the number of notches is not used, 0 = nothing); a failure is a log line (the indicator's `console.warn`).
+//! * The tooltip's last line `Click: sound menu · scroll: volume · middle: mute` is copied as it is (P42: the middle click opens the
+//!   menu; recorded in REGISTER, not fixed here).
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+
+use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
+use zbus::blocking::Connection;
+
+use super::Item;
+use crate::data::pulse::AudioState;
+use crate::layout::Rect as LRect;
+use crate::log;
+use crate::render::frame::IRect;
+use crate::render::glyphs::Glyphs;
+use crate::render::icons::rasterize_svg;
+use crate::settings::pyvalue::{Value, round_half_even};
+
+/// `DIM`: the opacity of an arc that is not lit.
+const DIM: &str = ".14";
+/// `MARK_INK`: the ink height of the mute mark.
+const MARK_INK: f64 = 22.0;
+
+/// `MUTE_MARK`: `"O"` is the default, `"cross"` the other variant of the original (a test, dead on the owner's machine).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuteMark {
+    Letter,
+    Cross,
+}
+
+/// The theme tokens the picture uses (`sky_theme.THEME` as `AudioEvents.render` leaves it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioColors {
+    pub foreground: String,
+    pub muted: String,
+    pub light: String,
+    pub success: String,
+    pub warning: String,
+    pub danger: String,
+}
+
+impl AudioColors {
+    /// From `look("audio")` (`Value` object: the theme's `#rrggbb` tokens, with the look's `accent`/`light`/`muted`/`text` already
+    /// applied). GM:463-469: a value that is not `None` replaces the token; a truthy item `color` replaces `light` last. The tokens
+    /// go into the SVG text as they are (the original interpolates whatever string the look holds).
+    pub fn from_look(look: &Value) -> Option<AudioColors> {
+        let tok = |k: &str| look.get(k).filter(|v| !matches!(v, Value::Null)).map(Value::py_str);
+        let light = look.get("color").filter(|c| c.truthy()).map(Value::py_str).or_else(|| tok("light"))?;
+        Some(AudioColors { foreground: tok("foreground")?, muted: tok("muted")?, light, success: tok("success")?, warning: tok("warning")?, danger: tok("danger")? })
+    }
+}
+
+/// The colours plus the mute mark: everything the SVG text needs besides the state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioStyle {
+    colors: AudioColors,
+    mark: String,
+}
+
+impl AudioStyle {
+    /// `_mute_mark()`: the red Diablo `O` centred on x 45, y 32 of the speaker group (22 px of ink), or the red cross.
+    pub fn new(colors: AudioColors, mark: MuteMark, glyphs: &mut Glyphs) -> AudioStyle {
+        let mark = match mark {
+            MuteMark::Cross => format!("<path fill=\"none\" stroke=\"{}\" stroke-width=\"4\" d=\"m36 24 16 16m0-16L36 40\"/>", colors.danger),
+            MuteMark::Letter => {
+                let g = glyphs.glyph('O');
+                let scale = MARK_INK / glyphs.cap();
+                let x = 45.0 - (g.xmin + g.xmax) / 2.0 * scale;
+                let y = 32.0 + MARK_INK / 2.0 + glyphs.base() * scale;
+                format!("<path fill=\"{}\" d=\"{}\" transform=\"translate({x:.3} {y:.3}) scale({scale:.6} {:.6})\"/>", colors.danger, g.svg_path(), -scale)
+            }
+        };
+        AudioStyle { colors, mark }
+    }
+
+    pub fn colors(&self) -> &AudioColors {
+        &self.colors
+    }
+
+    /// `speaker_body(lit, available, muted)`: horn, arcs, mute mark, in the speaker's own 7..59 x 12..52 coordinates.
+    fn speaker_body(&self, lit: usize, available: bool, muted: bool) -> String {
+        let c = &self.colors;
+        let arcs = [("M34 26q6 6 0 12", &c.warning), ("M41 20q12 12 0 24", &c.success), ("M48 14q18 18 0 36", &c.light)];
+        let horn = if muted || !available { &c.muted } else { &c.foreground };
+        let mut body = format!("<path fill=\"none\" stroke=\"{horn}\" stroke-width=\"2.6\" d=\"M7 24h9l12-10v36L16 40H7z\"/>");
+        for (i, (d, colour)) in arcs.iter().enumerate() {
+            let extra = if i < lit { String::new() } else { format!(" opacity=\"{DIM}\"") };
+            body.push_str(&format!("<path fill=\"none\" stroke=\"{colour}\" stroke-width=\"4\" d=\"{d}\"{extra}/>"));
+        }
+        if muted {
+            body.push_str(&self.mark);
+        }
+        body
+    }
+
+    /// `speaker_svg(volume, muted, available, size)`: the speaker alone, `size` px high, for the sound menu.
+    pub fn speaker_svg(&self, volume: u32, muted: bool, available: bool, size: u32) -> String {
+        let lit = lit_arcs(volume, muted, available);
+        let width = round_half_even(f64::from(size) * 56.0 / 42.0) as i64;
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{size}\" viewBox=\"5 11 56 42\"><g stroke-linecap=\"round\" stroke-linejoin=\"round\">{}</g></svg>",
+            self.speaker_body(lit, available, muted)
+        )
+    }
+}
+
+/// How many arcs are lit: none when muted or unavailable; else 1 up to 33 %, 2 up to 66 %, else 3 (volume 0 not muted still lights one).
+pub fn lit_arcs(volume: u32, muted: bool, available: bool) -> usize {
+    if muted || !available {
+        0
+    } else if volume <= 33 {
+        1
+    } else if volume <= 66 {
+        2
+    } else {
+        3
+    }
+}
+
+/// `svg_for_state(state)`: the panel picture, 85.5 x 38 reference px (the microphone slot on the left is always reserved).
+pub fn svg_for_state(style: &AudioStyle, s: &AudioState) -> String {
+    let c = &style.colors;
+    let body = style.speaker_body(lit_arcs(s.volume, s.muted, s.available), s.available, s.muted);
+    let mic = if s.recording {
+        let colour = if s.mic_muted { &c.muted } else { &c.danger };
+        format!(
+            "<g fill=\"none\" stroke=\"{colour}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\">\
+             <rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/>\
+             <path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g>"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\">{mic}<g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\">{body}</g></svg>"
+    )
+}
+
+/// The `<tool>` text of `render_markup(state)`.
+pub fn tooltip(s: &AudioState) -> String {
+    let mut tip = if !s.available {
+        "Audio unavailable".to_string()
+    } else {
+        let vol = if s.muted { "muted".to_string() } else { format!("{}%", s.volume) };
+        let mic = if s.mic_muted { "muted".to_string() } else { format!("{}%", s.mic) };
+        format!("Volume: {vol}\nMicrophone: {mic}")
+    };
+    if s.recording {
+        tip.push_str("\nRecording now");
+    }
+    tip.push_str("\nClick: sound menu \u{b7} scroll: volume \u{b7} middle: mute");
+    tip
+}
+
+/// SVG text to pixels at exactly `w` x `h`. The ONE function every picture of this item goes through (step 2.R swaps the body).
+pub fn rasterise(svg: &str, w: u32, h: u32) -> Option<Pixmap> {
+    rasterize_svg(svg.as_bytes(), w, h)
+}
+
+/// What decides the picture (the `lru_cache` key of the original without `level`, which only bucketed the cache): two states with the
+/// same key draw the same pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    lit: usize,
+    available: bool,
+    muted: bool,
+    recording: bool,
+    /// the microphone's grey shows only while something records
+    mic_muted: bool,
+}
+
+fn key_of(s: &AudioState) -> Key {
+    Key { lit: lit_arcs(s.volume, s.muted, s.available), available: s.available, muted: s.muted, recording: s.recording, mic_muted: s.recording && s.mic_muted }
+}
+
+pub struct AudioItem {
+    bounds: IRect,
+    size: (u32, u32),
+    style: Rc<AudioStyle>,
+    state: Option<AudioState>,
+    shown_key: Option<Key>,
+    /// rasterised pictures, at most 2 x 2 x 2 x 4 x 2
+    cache: HashMap<Key, Option<Pixmap>>,
+    tooltip: String,
+    lit: bool,
+}
+
+impl AudioItem {
+    /// `picture`: the logical rectangle of the picture in the panel (layout `Slot.picture`).
+    pub fn new(picture: LRect, dpr: f64, style: Rc<AudioStyle>) -> AudioItem {
+        let size = ((picture.w * dpr).round().max(1.0) as u32, (picture.h * dpr).round().max(1.0) as u32);
+        let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
+        let bounds = IRect::new(x, y, x + size.0 as i32, y + size.1 as i32);
+        AudioItem { bounds, size, style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false }
+    }
+
+    /// A new state from `data::pulse` (or the start). Answers with the device rectangle that looks different now.
+    pub fn apply(&mut self, state: AudioState) -> Option<IRect> {
+        if self.state == Some(state) {
+            return None;
+        }
+        self.state = Some(state);
+        self.tooltip = tooltip(&state);
+        let key = key_of(&state);
+        if self.shown_key == Some(key) {
+            return None;
+        }
+        self.shown_key = Some(key);
+        if !self.cache.contains_key(&key) {
+            let svg = svg_for_state(&self.style, &state);
+            self.cache.insert(key, rasterise(&svg, self.size.0, self.size.1));
+        }
+        Some(self.bounds)
+    }
+
+    /// The tooltip (`<tool>`); empty until the first state.
+    pub fn tooltip(&self) -> &str {
+        &self.tooltip
+    }
+
+    pub fn state(&self) -> Option<AudioState> {
+        self.state
+    }
+
+    /// The SVG text on screen now (tests and the bench compare it with the original's `panel-audio.svg`).
+    pub fn svg(&self) -> Option<String> {
+        self.state.map(|s| svg_for_state(&self.style, &s))
+    }
+
+    /// The pixels on screen now at full opacity.
+    pub fn picture(&self) -> Option<&Pixmap> {
+        self.shown_key.and_then(|k| self.cache.get(&k)).and_then(Option::as_ref)
+    }
+}
+
+impl Item for AudioItem {
+    fn kind(&self) -> &str {
+        "audio"
+    }
+
+    fn bounds(&self) -> IRect {
+        self.bounds
+    }
+
+    fn rects(&self) -> Vec<(&'static str, IRect)> {
+        vec![("audio", self.bounds)]
+    }
+
+    fn set_lit(&mut self, lit: bool) -> Option<IRect> {
+        if self.lit == lit {
+            return None;
+        }
+        self.lit = lit;
+        self.picture().is_some().then_some(self.bounds)
+    }
+
+    fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
+        let area = self.bounds.intersect(clip).clip_to((canvas.width(), canvas.height()));
+        if area.is_empty() {
+            return;
+        }
+        let Some(pm) = self.picture() else { return };
+        let local = IntRect::from_xywh(area.x0 - self.bounds.x0, area.y0 - self.bounds.y0, area.width() as u32, area.height() as u32);
+        let Some(part) = local.and_then(|r| pm.clone_rect(r)) else { return };
+        let paint = PixmapPaint { opacity: crate::wayland::input::opacity(self.lit) as f32, ..PixmapPaint::default() };
+        canvas.draw_pixmap(area.x0, area.y0, part.as_ref(), &paint, Transform::identity(), None);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the wheel (IND:626-633)
+// ---------------------------------------------------------------------------------------------------------------------
+
+pub const KGLOBALACCEL: &str = "org.kde.kglobalaccel";
+pub const KMIX_PATH: &str = "/component/kmix";
+pub const COMPONENT_IFACE: &str = "org.kde.kglobalaccel.Component";
+
+/// `steps = wheel.angleDelta.y / 120`: `if (steps)` then `steps > 0 ? "increase_volume" : "decrease_volume"`. 0 (and NaN) does nothing.
+pub fn shortcut_for(steps: f64) -> Option<&'static str> {
+    if steps.is_nan() || steps == 0.0 {
+        None
+    } else if steps > 0.0 {
+        Some("increase_volume")
+    } else {
+        Some("decrease_volume")
+    }
+}
+
+/// The call of one wheel event over `conn`; the reply (a method return) is awaited, an error is returned.
+pub fn invoke_on(conn: &Connection, shortcut: &str) -> zbus::Result<()> {
+    conn.call_method(Some(KGLOBALACCEL), KMIX_PATH, Some(COMPONENT_IFACE), "invokeShortcut", &(shortcut,))?;
+    Ok(())
+}
+
+/// The volume keys: a thread with one session-bus connection (opened by the first wheel event, dropped after a failure, so the next
+/// event reconnects). The event loop only queues the shortcut name; it never waits for the bus. One call per wheel event, in order.
+pub struct VolumeKeys {
+    tx: Sender<&'static str>,
+}
+
+impl VolumeKeys {
+    pub fn start() -> VolumeKeys {
+        VolumeKeys::start_with(crate::dbus::connect_session)
+    }
+
+    pub fn start_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static) -> VolumeKeys {
+        let (tx, rx) = mpsc::channel::<&'static str>();
+        let started = thread::Builder::new().name("volume-keys".into()).spawn(move || {
+            let mut conn: Option<Connection> = None;
+            while let Ok(shortcut) = rx.recv() {
+                let result = match conn.take() {
+                    Some(c) => Ok(c),
+                    None => connect(),
+                }
+                .and_then(|c| invoke_on(&c, shortcut).map(|()| c));
+                match result {
+                    Ok(c) => conn = Some(c),
+                    Err(e) => log::warn("volume-action-unavailable", &[("shortcut", shortcut), ("error", &e.to_string())]),
+                }
+            }
+        });
+        if let Err(e) = started {
+            log::warn("volume-action-unavailable", &[("error", &e.to_string())]);
+        }
+        VolumeKeys { tx }
+    }
+
+    /// One wheel event over the audio item (`Effect::Wheel`).
+    pub fn wheel(&self, steps: f64) {
+        if let Some(shortcut) = shortcut_for(steps) {
+            let _ = self.tx.send(shortcut);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::pyvalue;
+
+    fn theme() -> Value {
+        pyvalue::parse(include_str!("../../../../desktop/share/sky-desktop/theme.json")).expect("theme")
+    }
+
+    fn glyphs() -> Glyphs {
+        Glyphs::diablo(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf")),
+        )
+        .expect("fonts")
+    }
+
+    fn style() -> Rc<AudioStyle> {
+        Rc::new(AudioStyle::new(AudioColors::from_look(&theme()).expect("colours"), MuteMark::Letter, &mut glyphs()))
+    }
+
+    fn state(volume: u32, muted: bool) -> AudioState {
+        AudioState { available: true, volume, muted, mic: 50, mic_muted: false, recording: false }
+    }
+
+    // parity: D2-193 D2-194 (arcs lit: <=33 one, <=66 two, else three; muted or unavailable none; volume 0 still one)
+    #[test]
+    fn arcs_are_lit_by_the_two_cutoffs() {
+        let got: Vec<usize> = [0, 1, 33, 34, 66, 67, 100, 150].iter().map(|v| lit_arcs(*v, false, true)).collect();
+        assert_eq!(got, [1, 1, 1, 2, 2, 3, 3, 3]);
+        assert_eq!(lit_arcs(80, true, true), 0);
+        assert_eq!(lit_arcs(80, false, false), 0);
+    }
+
+    // parity: D2-203..D2-206 (the four tooltip lines; the stale "middle: mute" is copied, P42)
+    #[test]
+    fn the_tooltip_has_the_four_lines() {
+        let tail = "Click: sound menu \u{b7} scroll: volume \u{b7} middle: mute";
+        assert_eq!(tooltip(&state(65, false)), format!("Volume: 65%\nMicrophone: 50%\n{tail}"));
+        assert_eq!(tooltip(&AudioState { mic_muted: true, muted: true, recording: true, ..state(65, true) }), format!("Volume: muted\nMicrophone: muted\nRecording now\n{tail}"));
+        assert_eq!(tooltip(&AudioState::unavailable()), format!("Audio unavailable\n{tail}"));
+        assert_eq!(tooltip(&AudioState { recording: true, ..AudioState::unavailable() }), format!("Audio unavailable\nRecording now\n{tail}"));
+    }
+
+    // parity: G1-102 G1-103 (accent/light/muted/text of the look replace the tokens; a truthy item colour replaces `light` last)
+    #[test]
+    fn the_look_overrides_the_theme_tokens() {
+        let plain = AudioColors::from_look(&theme()).expect("plain");
+        assert_eq!((plain.foreground.as_str(), plain.muted.as_str(), plain.light.as_str()), ("#dfe8ee", "#5b6b76", "#48daf9"));
+        let mut v = theme();
+        if let Value::Object(entries) = &mut v {
+            entries.push(("color".into(), Value::Str("#ff00ff".into())));
+            for (k, val) in entries.iter_mut() {
+                if k == "muted" {
+                    *val = Value::Str("#445566".into());
+                }
+            }
+        }
+        let c = AudioColors::from_look(&v).expect("coloured");
+        assert_eq!((c.light.as_str(), c.muted.as_str()), ("#ff00ff", "#445566"));
+        assert_eq!(c.danger, "#ff5f57");
+    }
+
+    // parity: G1-105 (the cache is not blind to the colours: a new style paints the new colour)
+    #[test]
+    fn a_new_look_is_a_new_picture() {
+        let s = state(80, false);
+        let a = svg_for_state(&style(), &s);
+        let mut colors = style().colors().clone();
+        colors.light = "#ff00ff".into();
+        let b = svg_for_state(&AudioStyle::new(colors, MuteMark::Letter, &mut glyphs()), &s);
+        assert!(a.contains("#48daf9") && !a.contains("#ff00ff"));
+        assert!(b.contains("#ff00ff") && !b.contains("#48daf9"));
+    }
+
+    fn item() -> AudioItem {
+        AudioItem::new(LRect { x: 100.0, y: 8.0, w: 86.0 / 1.4, h: 38.0 / 1.4 }, 1.4, style())
+    }
+
+    // parity: ITM-014 LAY-012 (the picture sits at its layout rectangle, compact opacity 0.62, lit 1.0; clip respected)
+    #[test]
+    fn the_picture_is_painted_at_its_rectangle_with_the_item_opacity() {
+        let mut it = item();
+        assert_eq!(it.bounds(), IRect::new(140, 11, 226, 49));
+        let mut empty = Pixmap::new(300, 70).expect("pixmap");
+        it.paint_dynamic(&mut empty, IRect::new(0, 0, 300, 70));
+        assert!(empty.data().iter().all(|b| *b == 0), "nothing before the first state");
+        assert_eq!(it.apply(state(80, false)), Some(it.bounds()));
+        let mut dim = Pixmap::new(300, 70).expect("pixmap");
+        it.paint_dynamic(&mut dim, IRect::new(0, 0, 300, 70));
+        let a = dim.data().chunks(4).map(|p| u32::from(p[3])).max().expect("pixels");
+        assert!((150..=160).contains(&a), "0.62 of 255 is 158, got {a}");
+        assert!(dim.data().chunks(4).enumerate().all(|(i, p)| p[3] == 0 || it.bounds().contains(&IRect::new((i % 300) as i32, (i / 300) as i32, (i % 300) as i32 + 1, (i / 300) as i32 + 1))));
+        assert_eq!(it.set_lit(true), Some(it.bounds()));
+        assert_eq!(it.set_lit(true), None);
+        let mut lit = Pixmap::new(300, 70).expect("pixmap");
+        it.paint_dynamic(&mut lit, IRect::new(0, 0, 300, 70));
+        assert_eq!(lit.data().chunks(4).map(|p| u32::from(p[3])).max(), Some(255));
+        let mut half = Pixmap::new(300, 70).expect("pixmap");
+        it.paint_dynamic(&mut half, IRect::new(183, 0, 300, 70));
+        assert!(half.data().chunks(4).enumerate().all(|(i, p)| p[3] == 0 || (i % 300) >= 183));
+    }
+
+    // parity: G1-106 D2-195 (no repaint for a state that draws the same: a tooltip alone, the volume inside one arc bucket, mic mute without recording)
+    #[test]
+    fn only_a_visible_change_is_damage() {
+        let mut it = item();
+        assert!(it.apply(state(40, false)).is_some());
+        assert_eq!(it.apply(state(40, false)), None, "same state");
+        assert_eq!(it.apply(state(50, false)), None, "34..66: still two arcs; the number is in the tooltip only");
+        assert!(it.tooltip().contains("Volume: 50%"));
+        assert_eq!(it.apply(AudioState { mic_muted: true, ..state(50, false) }), None, "the mic is not drawn while nothing records");
+        assert!(it.apply(state(70, false)).is_some(), "third arc");
+        assert!(it.apply(state(70, true)).is_some(), "mute mark");
+        assert!(it.apply(AudioState { recording: true, ..state(70, true) }).is_some(), "microphone");
+        assert!(it.apply(AudioState { recording: true, mic_muted: true, ..state(70, true) }).is_some(), "grey microphone");
+        assert!(it.apply(AudioState::unavailable()).is_some());
+        assert_eq!(it.state(), Some(AudioState::unavailable()));
+    }
+
+    // parity: INP-016 (steps = angleDelta.y / 120: >0 up, <0 down, 0 nothing; one call per event, not per notch)
+    #[test]
+    fn the_wheel_picks_the_shortcut_by_sign() {
+        assert_eq!(shortcut_for(1.0), Some("increase_volume"));
+        assert_eq!(shortcut_for(3.0), Some("increase_volume"));
+        assert_eq!(shortcut_for(0.5), Some("increase_volume"));
+        assert_eq!(shortcut_for(-1.0), Some("decrease_volume"));
+        assert_eq!(shortcut_for(-2.5), Some("decrease_volume"));
+        assert_eq!(shortcut_for(0.0), None);
+        assert_eq!(shortcut_for(f64::NAN), None);
+    }
+}
