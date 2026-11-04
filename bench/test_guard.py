@@ -1,0 +1,147 @@
+"""Guard tests for the Rust-panel bench driver (equivalent of tests/test_kwin_bench_guard.py for tests/panel_rust_bench/run.sh):
+the driver must refuse to run without tools/kwin-bench and without the bench boundary, and the trace parser must handle both
+WAYLAND_DEBUG formats. No KDE binary is started."""
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+LIB = HERE / "lib"
+sys.path.insert(0, str(LIB))
+import wlcheck  # noqa: E402
+import wlparse  # noqa: E402
+
+
+class DriverGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="panel-rust-bench-guard-", dir="/tmp")
+        self.addCleanup(self.temp.cleanup)
+
+    def copy_tree(self, with_bench):
+        root = Path(self.temp.name) / "repo"
+        shutil.copytree(HERE, root / "tests" / "panel_rust_bench", ignore=shutil.ignore_patterns("__pycache__"))
+        if with_bench:
+            (root / "tools").mkdir()
+            (root / "tools" / "kwin-bench").write_text("#!/bin/sh\nexit 0\n")
+            (root / "tools" / "kwin-bench").chmod(0o755)
+        return root / "tests" / "panel_rust_bench" / "run.sh"
+
+    def run_driver(self, script, *args, env=None):
+        return subprocess.run([str(script), *args], capture_output=True, text=True, timeout=20,
+                              env=env or dict(os.environ))
+
+    def test_refuses_without_kwin_bench(self):
+        result = self.run_driver(self.copy_tree(with_bench=False), "smoke")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("tools/kwin-bench is required", result.stderr)
+
+    def test_rejects_unknown_scenario_and_bad_outputs(self):
+        script = self.copy_tree(with_bench=True)
+        for args in (("nope",), ("smoke", "--outputs", "3"), ("smoke", "extra"), ()):
+            with self.subTest(args=args):
+                result = self.run_driver(script, *args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("usage:", result.stderr)
+
+    def test_inner_refuses_outside_the_boundary(self):
+        script = REPO / "tests" / "panel_rust_bench" / "run.sh"
+        base = dict(os.environ, PANEL_BENCH_INSIDE="1", PANEL_BENCH_SCENARIO="smoke")
+        live = dict(base, DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{os.getuid()}/bus")
+        result = self.run_driver(script, env=live)
+        self.assertEqual(result.returncode, 125, result.stderr)
+        self.assertIn("private D-Bus required", result.stderr)
+        private = dict(base, DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/dbus-fake", KWIN_BENCH_SCRIPT="/bin/true",
+                       XDG_RUNTIME_DIR="/tmp/not-a-bench/runtime")
+        result = self.run_driver(script, env=private)
+        self.assertEqual(result.returncode, 125, result.stderr)
+        self.assertIn("kwin-bench boundary required", result.stderr)
+
+    def test_driver_never_starts_kde_binaries_outside_the_bench_branch(self):
+        text = (HERE / "run.sh").read_text()
+        outer = text.split("inside the bench (kwin-bench session script)", 1)[0]
+        code = "\n".join(l for l in outer.splitlines() if not l.lstrip().startswith("#"))
+        for pattern in (r"\bkwin_wayland\b", r"(^|[;&|(]\s*)plasmashell\s", r"\bpkill\b", r"\bkillall\b", r"/run/user", r"/bus\b"):
+            self.assertIsNone(re.search(pattern, code, re.M), pattern)
+
+
+RS_LOG = """\
+[ 123456.789][rs] -> wl_display@1.get_registry(wl_registry@2)
+[ 123456.790][rs] <- wl_registry@2.global(1, "wl_compositor", 6)
+[ 123456.791][rs] -> wl_registry@2.bind(1, "wl_compositor", 6, wl_compositor@3)
+[ 123456.792][rs] -> wl_compositor@3.create_surface(wl_surface@4)
+[ 123456.793][rs] -> zwlr_layer_shell_v1@5.get_layer_surface(zwlr_layer_surface_v1@6, wl_surface@4, wl_output@7, 2, "dock")
+[ 123456.794][rs] -> zwlr_layer_surface_v1@6.set_anchor(13)
+[ 123456.795][rs] -> zwlr_layer_surface_v1@6.set_size(0, 47)
+[ 123456.796][rs] -> zwlr_layer_surface_v1@6.set_exclusive_zone(47)
+[ 123456.797][rs] -> zwlr_layer_surface_v1@6.set_exclusive_edge(1)
+[ 123456.798][rs] -> zwlr_layer_surface_v1@6.set_margin(0, 0, 0, 0)
+[ 123456.799][rs] -> zwlr_layer_surface_v1@6.set_keyboard_interactivity(0)
+[ 123456.800][rs] <- zwlr_layer_surface_v1@6.configure, (7, 1440, 47)
+[ 123456.801][rs] -> wl_compositor@3.create_region(wl_region@8)
+[ 123456.802][rs] -> wl_region@8.add(0, 0, 1440, 47)
+[ 123456.803][rs] -> wl_surface@4.set_input_region(wl_region@8)
+[ 123456.804][rs] -> wp_viewporter@9.get_viewport(wp_viewport@10, wl_surface@4)
+[ 123456.805][rs] -> wp_viewport@10.set_destination(1440, 47)
+"""
+LW_LOG = """\
+[12:49:05.237283] {Default Queue}  -> wl_display#1.get_registry(new id wl_registry#2)
+[12:49:05.237284] {Default Queue}  -> wl_compositor#3.create_surface(new id wl_surface#4)
+[12:49:05.237285] {Default Queue}  -> zwlr_layer_shell_v1#5.get_layer_surface(new id zwlr_layer_surface_v1#6, wl_surface#4, wl_output#7, 2, "dock")
+[12:49:05.237286] {Default Queue}  -> zwlr_layer_surface_v1#6.set_anchor(14)
+[12:49:05.237287] {Default Queue}  -> zwlr_layer_surface_v1#6.set_size(0, 47)
+"""
+
+
+class ParserTest(unittest.TestCase):
+    def write(self, text):
+        path = Path(self.id().replace(".", "_") + ".log")
+        d = tempfile.mkdtemp(prefix="wlcheck-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = Path(d) / path.name
+        path.write_text(text)
+        return str(path)
+
+    def test_rust_format_passes_r5_rows(self):
+        log = self.write(RS_LOG)
+        panels = [d for d in wlcheck.layer_surfaces(log) if d["namespace"] == "dock"]
+        self.assertEqual(len(panels), 1)
+        self.assertEqual(wlcheck.check(log, str(LIB / "r5-rows.json"), None, 1), 0)
+        self.assertEqual(wlparse.CLOCK[0], "rs")
+
+    def test_wrong_values_and_counts_fail(self):
+        log = self.write(RS_LOG.replace("set_anchor(13)", "set_anchor(14)"))
+        self.assertEqual(wlcheck.check(log, str(LIB / "r5-rows.json"), None, 1), 1)
+        log = self.write(RS_LOG)
+        self.assertEqual(wlcheck.check(log, str(LIB / "r5-rows.json"), None, 2), 1)
+        self.assertEqual(wlcheck.check(log, str(LIB / "r5-rows.json"), "other-namespace", None), 1)
+
+    def test_libwayland_format(self):
+        log = self.write(LW_LOG)
+        panels = wlcheck.layer_surfaces(log)
+        self.assertEqual((panels[0]["anchor"], panels[0]["size"], panels[0]["layer"]), (14, [0, 47], 2))
+        self.assertEqual(wlparse.CLOCK[0], "wall")
+
+    def test_real_rust_client_log_parses(self):
+        real = REPO / "work/2026-11-04-panel-rust/10-research/R3-src/lnp-dock-wldebug-nested-kwin.log"
+        if not real.exists():
+            self.skipTest("R3 lnp-dock log not present")
+        panels = wlcheck.layer_surfaces(str(real))
+        self.assertEqual([(d["namespace"], d["layer"], d["anchor"]) for d in panels], [("lnp-dock", 2, 2)])
+        self.assertEqual(wlparse.CLOCK[0], "rs")
+
+    def test_r5_oracle_passes_its_own_rows(self):
+        oracle = REPO / "work/2026-11-04-panel-rust/10-research/R5-raw/push-plasmashell.log"
+        if not oracle.exists():
+            self.skipTest("R5 raw log not present")
+        self.assertEqual(wlcheck.check(str(oracle), str(LIB / "r5-rows.json"), None, 2), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

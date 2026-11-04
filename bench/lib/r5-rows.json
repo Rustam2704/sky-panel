@@ -1,0 +1,17 @@
+{
+  "source": "work/2026-11-04-panel-rust/10-research/R5-oracle-wire.md sections 2.1 and 3 (plasmashell 6.8.2 + Sky plasmoids, nested bench)",
+  "panel": {
+    "namespace": "dock",
+    "layer": 2,
+    "anchor": 13,
+    "size": [0, 47],
+    "exclusive_zone": 47,
+    "exclusive_edge": 1,
+    "margin": [0, 0, 0, 0],
+    "keyboard_interactivity": 0,
+    "configure_height": 47,
+    "viewport_destination_height": 47,
+    "set_buffer_scale_requests": 0,
+    "input_region": "whole surface"
+  }
+}

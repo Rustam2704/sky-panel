@@ -1,0 +1,60 @@
+# Rust panel bench (plan step 0.8)
+
+Driver for `sky-panel` (the Rust top panel). Everything that starts KWin or any KDE binary goes through `tools/kwin-bench`
+(bwrap, private D-Bus, private XDG dirs, own systemd scope). `tests/panel_bench/` (the plasmashell-panel bench) is untouched.
+
+```sh
+tests/panel_rust_bench/run.sh <scenario> [--outputs 1|2]
+python3 -m unittest discover -s tests/panel_rust_bench -p 'test_*.py'     # guard + parser tests, no KDE binary started
+```
+
+Env: `PANEL_RUST_BIN` (default `rust/target/debug/sky-panel`; missing binary = panel assertions SKIP, `PANEL_RUST_REQUIRE_BIN=1` makes
+it an error), `PANEL_RUST_ARGS`, `PANEL_RUST_SETTLE` (s), `PANEL_RUST_GEOM` (json {item: global logical x}), `PANEL_RUST_COST_SECS`,
+`PANEL_RUST_IDLE_SECS`, `PANEL_BENCH_SIZE`, `PANEL_BENCH_SCALE`, `KWIN_BENCH_TIMEOUT`.
+
+## What the driver does
+Outside: refuses without executable `tools/kwin-bench` (exit 2); builds `lib/fake-input` + `lib/input-probe` into the run dir; exports
+`KWIN_WAYLAND_NO_PERMISSION_CHECKS=1` (bench KWin only); prints `LIVE_PLASMASHELL_BEFORE/AFTER` (live plasmashell pids, excluding any
+process in a `kwin-bench` cgroup), `BENCH_UNIT=... STATE=gone`, `KWIN_BENCH_UNITS_ACTIVE_NOW`; exit 3 if the live pids changed or the
+scope is still active. Inside (session script of kwin-bench): refuses without the private bus / `/tmp/panel-rust-bench-*` runtime /
+boundary (exit 125); starts `memory-helper.py` and loads the `sky-windows` KWin script on the PRIVATE bus (P39); optionally a private
+plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: wallpaper + kickoff host); starts `sky-panel` with
+`WAYLAND_DEBUG=1` (`panel.wl.log`); runs the scenario; screenshot; `RESULT=<scenario> PASS|FAIL|SKIP`.
+
+## Scenarios
+| scenario | what | result rules |
+|---|---|---|
+| `smoke` | bench boots, helper + `sky-windows` on the private bus, panel (if built) matches R5 rows on 1 output | PASS; panel part SKIPped without binary |
+| `layer` | R5 section 2.1 rows (2 outputs, scale 1.4) + idle commit rate | needs binary |
+| `outputs` | R5 section 3: disable/enable the second output; live panel layer surfaces 2 -> 1 -> 2, rows hold each time | needs binary |
+| `fullscreen` | S1 section 5: fullscreen client above the panel, exclusive zone stays 47 | needs binary for the assertion; plasmashell hosts wallpaper |
+| `kickoff` | S1 Q2 / V2: kickoff in a desktop containment, `invokeShortcut` open/close, popup role/position | runs without binary (plasmashell only) |
+| `tooltip`, `rclick` | S1 sections 3, 4: hover / right click each item; surfaces created (`episodes.txt`) | observation only until Rust rows exist |
+| `cost` | S1 Q6: PSS/RSS/threads/CPU of `sky-panel` (+ memory helper) over `PANEL_RUST_COST_SECS` | needs binary |
+| `touch` | pointer/wheel/touch injection proven on a reference client (`input-probe`), then a tap on the panel | reference part runs without binary |
+| `pen` | search for a pen/tablet path | SKIP (77) = «готового не нашёл» |
+
+## Wire comparison (`lib/wlcheck.py`)
+`check LOG [--namespace NS] [--outputs N]` compares every live layer surface with `lib/r5-rows.json` (R5-oracle-wire.md 2.1: layer 2,
+anchor 13, size (0,47), zone 47, edge 1, margin 0, keyboard 0, configure height 47, viewport destination == configure, no
+`set_buffer_scale`, input region = whole surface); namespace default `dock` (R5), override `SKY_PANEL_NAMESPACE`. `layers`, `idle`,
+`episodes` print the state / commit rate / role requests per mark interval. Both libwayland (`[HH:MM:SS.us] {queue} -> iface#id.msg(...)`) and
+wayland-backend (`[ms.us][rs] -> iface@id.msg(...)`) logs parse; verified on the R5 plasmashell oracle (passes its own rows with 2
+outputs, fails with wrong counts) and on a real wayland-rs client log (R3 lnp-dock).
+
+## Input
+`lib/fake-input` (superset of `tools/spectre/fake-input/fake-click`): `move`, `left|right|middle`, `scroll`, `hold`, `tap`, `swipe`,
+via `org_kde_kwin_fake_input` of the bench KWin. Facts measured here: KWin creates the fake device (seat caps pointer+keyboard+touch)
+at bind and removes it at disconnect, so clients see `capabilities 2 -> 3 -> 7 -> ... -> 6 -> 2` around every gesture and bind
+`wl_pointer`/`wl_touch` only then (the tool waits 250 ms after authenticate; without it `touch_down` is lost, `touch_up/motion` arrive).
+The Rust panel must therefore handle seat capabilities appearing at runtime (plasmashell does). A touch is a real `wl_touch` sequence
+(`touch_down/motion/up` reached `input-probe`), not a mouse emulation.
+
+Pen / tablet: «готового не нашёл». `fake_input` (KWin 6.8.2 server, version 6) has no tablet requests; the bench KWin has no libinput
+devices; a `uinput` tablet would be a host-wide device (the live KWin would see it; and `/dev/uinput` is `root:input`, user not in
+`input`) so it is not used. Plan rows 1.5 pen/touch-specific behaviour stay 5.8 live rows, never «parity proven».
+
+## Not verified
+Everything that needs the built `sky-panel` (rows on the real binary, Rust-format log from `sky-panel`, `layer`/`outputs`/`cost` numbers,
+touch on the panel); `pen`; `tooltip`/`rclick` have no pass/fail rows yet. Stand-in runs (a copy of `sleep` as the panel) exercised
+only the plumbing (start, pid, cost sampling, negative control of the wire check).
