@@ -7,7 +7,7 @@
 //! functions are declared here and no crate is added.
 
 use std::ffi::{CString, c_char, c_int, c_long};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Once;
 
 use crate::render::text::{XrdbResult, dpi};
@@ -279,11 +279,6 @@ pub fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-/// Whether `p` exists as a file (kept here so the callers' tests can name it).
-pub fn is_file(p: &Path) -> bool {
-    p.is_file()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +320,19 @@ mod tests {
         assert!(strftime_local(1_793_786_400, "").is_none(), "empty output is no output");
     }
 
+    // parity: ITX-010 parity: G2-142
+    #[test]
+    fn the_clock_tooltip_is_weekday_zero_padded_day_month_year() {
+        let words: Vec<String> = clock_tooltip(1_793_786_400).expect("tooltip").split(' ').map(str::to_string).collect();
+        assert_eq!(words.len(), 4, "{words:?}");
+        assert_eq!(words[1], "04", "the day is zero padded (the date item's tooltip is not)");
+        assert_eq!(words[3], "2026");
+        // under the C and English locales the names are English; elsewhere they are libc's, as bash's printf gave them
+        if std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).is_ok_and(|l| l.starts_with("en") || l.starts_with("C")) {
+            assert_eq!((words[0].as_str(), words[2].as_str()), ("Wednesday", "November"));
+        }
+    }
+
     #[test]
     fn dpi_is_the_xresources_value_else_96() {
         let dir = std::env::temp_dir().join(format!("sky-clock-dpi-{}", std::process::id()));
@@ -340,6 +348,25 @@ mod tests {
         assert_eq!(system_dpi(&env, &mut |l| lines.push(l.to_string())), 96.0);
         assert_eq!(lines.len(), 1, "one line says why: {lines:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `panel.json` through the real loader: the item's font file and `text_scale` reach the drawing rules.
+    #[test]
+    fn the_look_takes_the_font_file_and_text_scale_from_panel_json() {
+        struct Fc;
+        impl FcMatch for Fc {
+            fn file_of(&self, _: &str) -> Result<String, settings::FcFailure> {
+                Ok("/usr/share/fonts/TTF/DSEG7Classic-Bold.ttf".to_string())
+            }
+        }
+        let theme = pyvalue::parse(r##"{"foreground": "#dfe8ee", "light": "#48daf9"}"##).expect("theme");
+        let env = Env { fc: &Fc, cwd: PathBuf::from("/") };
+        let cfg = settings::load_text(Some(r#"{"items": [], "look": {"font": "DSEG7 Classic", "text_scale": 1.5}}"#), &env);
+        let look = Look::from_parts("clock", theme.clone(), Some(&cfg));
+        assert_eq!(look.text_scale(), 1.5);
+        assert_eq!(look.font_file(), Some(PathBuf::from("/usr/share/fonts/TTF/DSEG7Classic-Bold.ttf")));
+        let none = Look::from_parts("clock", theme, None);
+        assert_eq!((none.text_scale(), none.font_file()), (1.0, None), "without panel.json: the defaults");
     }
 
     #[test]

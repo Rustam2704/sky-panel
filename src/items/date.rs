@@ -195,6 +195,16 @@ pub fn render_day(renderer: &mut DateRenderer, strings: &mut Strings, lang: &str
 /// How the item reads its environment (the language file's directory): injected so tests use their own.
 pub type EnvFn = Box<dyn Fn(&str) -> Option<String>>;
 
+/// The date block's natural picture for `day` in `lang` (what the layout reserves before the item exists): it changes with the
+/// month and weekday names, 184..237 px at 144 dpi.
+pub fn natural_picture(style: &DateStyle, lang: &str, day: Civil) -> Result<Picture, String> {
+    let mut renderer = DateRenderer::new(style)?;
+    let mut strings = Strings::new(&style.strings);
+    let month = strings.t(lang, &format!("date.month_abbr.{}", day.month), &[]);
+    let week = strings.t(lang, &format!("date.week_abbr.{}", day.iso_weekday()), &[]);
+    Ok(Picture { w: renderer.geometry(&month, &week, style.dpi).widths.3.ceil(), h: f64::from(HEIGHT), svg: true })
+}
+
 pub struct DateItem {
     bounds: IRect,
     size: (u32, u32),
@@ -350,6 +360,10 @@ mod tests {
         Look::from_parts("date", crate::settings::pyvalue::parse(&text).expect("json"), None)
     }
 
+    fn theme_json() -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(format!("{SHARE}/theme.json")).expect("theme")).expect("json")
+    }
+
     fn rendering() -> (DateRenderer, Strings) {
         let style = DateStyle { look: theme(), dpi: 144.0, diablo: (DIABLO.into(), CYR.into()), strings: format!("{SHARE}/strings").into() };
         (DateRenderer::new(&style).expect("renderer"), Strings::new(&style.strings))
@@ -416,6 +430,47 @@ mod tests {
         assert!(item.on_second(next_day).is_some(), "next day renders");
         assert_eq!(item.tooltip(), "Thursday, 5 November 2026");
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn the_natural_picture_before_the_item_exists_is_the_one_the_item_makes() {
+        let style = DateStyle { look: theme(), dpi: 144.0, diablo: (DIABLO.into(), CYR.into()), strings: format!("{SHARE}/strings").into() };
+        let day = Civil::parse_iso("2026-11-04").expect("day");
+        assert_eq!(natural_picture(&style, "en", day), Ok(Picture { w: 235.0, h: 44.0, svg: true }));
+        let (mut r, mut s) = rendering();
+        assert_eq!(natural_picture(&style, "ru", day), render_day(&mut r, &mut s, "ru", day).map(|p| p.natural));
+    }
+
+    // parity: G2-151
+    #[test]
+    fn a_render_that_fails_keeps_the_old_picture_and_is_tried_again_at_the_next_minute() {
+        let home = temp("fail");
+        let mut item = item_in(&home);
+        item.on_second(1_793_786_400.0);
+        let key = item.key().map(str::to_string);
+        assert!(key.is_some());
+        // a theme that lost a colour token: the next day cannot be drawn
+        let bad = Look::from_parts("date", crate::settings::pyvalue::parse(r##"{"panel_font": "Diablo 18", "panel_gap": 12, "light": "#48daf9"}"##).expect("json"), None);
+        let style = DateStyle { look: bad, dpi: 144.0, diablo: (DIABLO.into(), CYR.into()), strings: format!("{SHARE}/strings").into() };
+        item.rendering = Some((DateRenderer::new(&style).expect("renderer"), Strings::new(&style.strings)));
+        assert_eq!(item.on_second(1_793_786_400.0 + 86_400.0), None, "no new picture, no damage");
+        assert_eq!(item.key().map(str::to_string), key, "the key of the picture on screen stays");
+        assert_eq!(item.renders, 1);
+        assert_eq!(item.tooltip(), "Wednesday, 4 November 2026");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    // parity: G2-153
+    #[test]
+    fn text_scale_scales_the_whole_block() {
+        let plain = rendering().0;
+        let theme = theme();
+        let cfg = crate::settings::load_text(Some(r#"{"items": [], "look": {"text_scale": 1.5}}"#), &crate::settings::Env { fc: &crate::settings::SystemFcMatch, cwd: "/".into() });
+        let look = Look::from_parts("date", crate::settings::pyvalue::parse(&serde_json::to_string(&theme_json()).expect("json")).expect("v"), Some(&cfg));
+        let style = DateStyle { look, dpi: 144.0, diablo: (DIABLO.into(), CYR.into()), strings: format!("{SHARE}/strings").into() };
+        let big = DateRenderer::new(&style).expect("renderer");
+        assert_eq!(big.em_px(144.0), plain.em_px(144.0) * 1.5);
+        let _ = theme;
     }
 
     #[test]

@@ -149,6 +149,11 @@ impl ClockFace {
     }
 }
 
+/// The clock's natural picture for this style (what the layout reserves before the item exists: `size_rule` = ceil of the SVG).
+pub fn natural_picture(style: &ClockStyle) -> Result<Picture, String> {
+    ClockFace::load(style).map(|f| f.picture())
+}
+
 /// `Sky.PanelScale.device(logical, dpr)`.
 pub(crate) fn device(logical: f64, dpr: f64) -> u32 {
     (logical * dpr).round().max(1.0) as u32
@@ -444,6 +449,7 @@ mod tests {
         assert_eq!(face.picture(), Picture { w: 121.0, h: 44.0, svg: true });
         let small = ClockFace::load(&style(96.0)).expect("face");
         assert_eq!(small.picture().w, 81.0);
+        assert_eq!(natural_picture(&style(144.0)), Ok(face.picture()));
         let _ = THEME;
     }
 
