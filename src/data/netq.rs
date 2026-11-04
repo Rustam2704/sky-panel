@@ -523,6 +523,37 @@ mod tests {
         assert_eq!(fmt(None, true), "\u{2014}");
     }
 
+    // parity: D1-001, D1-002, D1-059, D1-108, D1-111
+    #[test]
+    fn the_state_file_is_written_atomically_and_only_when_it_changed_and_missing_files_are_empty_readings() {
+        let dir = std::env::temp_dir().join(format!("sky-netq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let env = |k: &str| match k {
+            "XDG_RUNTIME_DIR" => Some(dir.display().to_string()),
+            "HOME" => Some("/home/x".to_string()),
+            _ => None,
+        };
+        let path = state_path(&env);
+        assert_eq!((path.file_name().and_then(|n| n.to_str()), path.parent()), (Some("netq.json"), Some(dir.as_path())));
+        assert_eq!(speed_path(&env), PathBuf::from("/home/x/.cache/netq-speed.json"));
+        assert_eq!(state_path(&|_: &str| None), PathBuf::from("/tmp/netq.json"));
+        assert!(write_state(&path, "{\"a\": 1}").expect("write"), "new file");
+        assert!(!write_state(&path, "{\"a\": 1}").expect("write"), "same text: not written");
+        assert!(write_state(&path, "{\"a\": 2}").expect("write"));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "{\"a\": 2}");
+        assert!(!dir.join("netq.json.tmp").exists(), "no tmp file left");
+        let mut io = FsSources { proc_root: dir.join("nothing-here"), sys_root: dir.join("nothing-here"), speed: dir.join("none.json") };
+        assert_eq!((io.route(), io.counters("wlan0"), io.speed_file(), io.wired_speed_file("enp1s0")), ((None, None), (0, 0), None, None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_colours_come_from_the_theme() {
+        let c = NetColors::from_theme("{\"light\": \"#1\", \"warning\": \"#2\", \"danger\": \"#3\", \"muted\": \"#4\", \"fan_dark\": \"#5\", \"font\": \"F\"}").expect("colours");
+        assert_eq!([c.hex(Tone::Accent), c.hex(Tone::Warn), c.hex(Tone::Crit), c.hex(Tone::Dim)], ["#1", "#2", "#3", "#4"]);
+        assert!(NetColors::from_theme("{}").is_err());
+    }
+
     #[test]
     fn json_strings_are_ascii_like_pythons() {
         assert_eq!(json_string("a\"b\\c\né\u{1f600}"), "\"a\\\"b\\\\c\\n\\u00e9\\ud83d\\ude00\"");

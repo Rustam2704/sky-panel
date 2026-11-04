@@ -3,7 +3,7 @@
 //! `rate`, `reading_svg`, `word_svg`, `line`, `split_fields`, `route_from_text`, `link_kind`, `wired_speed`, `signal_dbm`, `Link.refresh`,
 //! `Link.markup` and the `main()` loop pass by pass, files compared as text), plus the picture oracle of step 0.6 (QtSvg references).
 //!
-//! Not replayed here, by design (deviation M-2.3a-2): the two `netqd-pinger.json` cases that exercise the `ping` subprocess (`Pinger._read`
+//! Not replayed here, by design (deviation M-2302): the two `netqd-pinger.json` cases that exercise the `ping` subprocess (`Pinger._read`
 //! parses the lines of `ping -O`, `Pinger.retarget` checks the `Popen` arguments): the panel opens the ICMP socket itself, see
 //! `data::ping`. `Pinger.summary`, `counters` and `default_route` of that file are replayed.
 #![allow(clippy::expect_used, clippy::unwrap_used)]

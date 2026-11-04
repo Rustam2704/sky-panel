@@ -453,6 +453,33 @@ mod tests {
     }
 
     // parity: D1-063..D1-070 (the numbers of Pinger.summary)
+    // parity: D1-062, D1-063, D1-064
+    #[test]
+    fn retarget_to_the_same_target_does_nothing_unless_forced_and_none_stops() {
+        let made = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = made.clone();
+        let connect: Connect = Box::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (near, _far) = UnixDatagram::pair()?;
+            near.set_nonblocking(true)?;
+            Ok(Box::new(PairWire { near }) as Box<dyn Wire>)
+        });
+        let mut p = Pinger::with_connect(10, connect);
+        let started = |m: &Arc<std::sync::atomic::AtomicU32>| m.load(Ordering::SeqCst);
+        p.retarget(Some("1.1.1.1"), 1, false);
+        p.retarget(Some("1.1.1.1"), 1, false);
+        assert_eq!((started(&made), p.target(), p.alive()), (1, Some("1.1.1.1"), true));
+        p.retarget(Some("1.1.1.1"), 1, true);
+        assert_eq!(started(&made), 2, "forced: restarted");
+        p.retarget(Some("192.168.1.1"), 5, false);
+        assert_eq!((started(&made), p.target()), (3, Some("192.168.1.1")));
+        p.retarget(None, 1, true);
+        assert_eq!((started(&made), p.target(), p.alive()), (3, None, false), "None starts nothing");
+        p.retarget(None, 1, false);
+        p.retarget(Some("not an address"), 1, false);
+        assert!(!p.alive(), "an unparsable target starts nothing");
+    }
+
     #[test]
     fn the_round_trip_time_has_the_precision_ping_prints() {
         let got: Vec<f64> = [123.456, 99.96, 12.34, 5.2047, 0.598118, 0.0004].iter().map(|v| printed_like_ping(*v)).collect();

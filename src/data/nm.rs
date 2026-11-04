@@ -8,7 +8,7 @@
 //!
 //! [`Link`] is the original's class, generic over [`LinkProbe`] so the fixtures script NetworkManager, nmcli and the proc files. The
 //! blocking part (the bus call has a 2 s timeout, `nmcli` 4 s, `iw` 3 s in the original) must not run on the panel's loop thread:
-//! [`LinkHandle`] runs one [`Link`] on its own thread and shows its last answer (M-2.3a-1 in deviations).
+//! [`LinkHandle`] runs one [`Link`] on its own thread and shows its last answer (M-2301 in deviations).
 //!
 //! The connection is opened through the same socket-first path as `dbus::connect` (P61: `Connection::system()` would start the
 //! `blocking` crate's pool thread that wakes twice a second for the life of the process) with the one addition the original's calls
@@ -421,7 +421,7 @@ impl LinkProbe for SystemProbe {
     }
 }
 
-/// The link on its own thread (M-2.3a-1). `refresh` is the loop's side: it asks only when a look is due (the same rule as
+/// The link on its own thread (M-2301). `refresh` is the loop's side: it asks only when a look is due (the same rule as
 /// [`Link::due`]) and never blocks; `state` is the last answer. Until the first answer for a new interface the state carries the
 /// kind the interface's NAME suggests (what the original showed while NetworkManager did not answer).
 pub struct LinkHandle {
@@ -555,7 +555,7 @@ mod tests {
         }
     }
 
-    // M-2.3a-1: the look runs on its own thread; the loop only asks when one is due and reads the last answer
+    // M-2301: the look runs on its own thread; the loop only asks when one is due and reads the last answer
     #[test]
     fn the_handle_asks_off_thread_caches_for_ten_seconds_and_resets_without_an_interface() {
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));

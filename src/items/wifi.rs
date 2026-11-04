@@ -26,6 +26,15 @@ use crate::settings::{FcMatch, SystemFcMatch};
 /// `ETHERNET_SOURCE` below the sky-desktop share.
 pub const ETHERNET_FILE: &str = "ethernet.svg";
 
+/// Where `ethernet.svg` lives (D1-004): `$SKY_DESKTOP_SHARE`, else the installed copy `~/.local/share/sky-desktop`.
+pub fn ethernet_path(env: impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    let share = match env("SKY_DESKTOP_SHARE").filter(|s| !s.is_empty()) {
+        Some(s) => std::path::PathBuf::from(s),
+        None => std::path::PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(".local/share/sky-desktop"),
+    };
+    Some(share.join(ETHERNET_FILE))
+}
+
 /// `write_wifi_icon(signal, dbm, online, ping_colour)`: the fan as an SVG text. Python's `round` is half to even.
 pub fn wifi_svg(colors: &NetColors, signal: Option<i64>, dbm: Option<i64>, online: bool, ping_colour: &str) -> String {
     let signal = signal.map_or(0, |s| s.clamp(0, 100));
@@ -328,6 +337,18 @@ mod tests {
         let off = wifi_svg(&c, Some(80), Some(-40), false, &c.accent);
         assert!(off.contains(">off</text>") && !off.contains("fill=\"#48daf9\"/><path"), "{off}");
         assert!(wifi_svg(&c, Some(50), None, true, &c.accent).contains(">---</text>"));
+    }
+
+    // parity: D1-004
+    #[test]
+    fn the_cable_source_is_found_like_the_original_finds_its_share() {
+        let env = |share: Option<&'static str>| move |k: &str| match k {
+            "SKY_DESKTOP_SHARE" => share.map(str::to_string),
+            "HOME" => Some("/home/x".to_string()),
+            _ => None,
+        };
+        assert_eq!(ethernet_path(env(Some("/s"))), Some("/s/ethernet.svg".into()));
+        assert_eq!(ethernet_path(env(None)), Some("/home/x/.local/share/sky-desktop/ethernet.svg".into()));
     }
 
     #[test]
