@@ -40,6 +40,11 @@ run_scenario() {
     shotm fs-fullscreen
     expect_ev "$n" 'event=fire-visible output=Virtual-1 visible=false reason=fullscreen' 1 'fire paused on the fullscreen output' || rc=1
     expect_ev "$n" 'event=fire-visible output=Virtual-0' 0 'no verdict change on the other output' || rc=1
+    # step 1.4: a hidden panel is silent (no fire step, no clock second); the visible one keeps animating
+    mark 'fs window start'; sleep 4; mark 'fs window end'
+    oc=$(python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'fs window start')" "$(mark_time 'fs window end')" --count-full | sed -n 's/^OUTPUT_COMMITS //p')
+    echo "FULLSCREEN_WINDOW commits per output: $oc"
+    [[ $oc == *"Virtual-1=0"* && $oc != *"Virtual-0=0"* ]] || { echo "FAIL: the covered panel must not commit and the other one must keep animating: $oc"; rc=1; }
     [[ $out == *"output=Virtual-1 fullScreen=true layer=5" ]] || { echo "FAIL: fullscreen window not on Virtual-1 at layer 5: $out"; rc=1; }
     [[ $la == "sky-panel@Virtual-0:3 sky-panel@Virtual-1:3" ]] || { echo "FAIL: panels must stay at layer 3 under it: $la"; rc=1; }
     [[ $wa == 'Virtual-0=47+853 Virtual-1=47+595.85'* ]] || { echo "FAIL: exclusive zone must stay 47 on both outputs: $wa"; rc=1; }

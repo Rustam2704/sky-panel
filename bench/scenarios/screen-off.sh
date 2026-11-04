@@ -48,8 +48,9 @@ run_scenario() {
     expect_ev "$n" 'event=screen-on output=Virtual-0' 1 'Virtual-0 woke (request)' || rc=1
     expect_ev "$n" 'event=screen-on output=Virtual-1' 1 'Virtual-1 woke (request)' || rc=1
     expect_ev "$n" 'event=fire-visible .*visible=true reason=-' 2 'fire resumes on both outputs (request)' || rc=1
-    c2=$(commits_between 'dpms on' 'on settled')
-    echo "WAKE_COMMITS=$c2 (one redraw per panel = 2)"
+    # since step 1.4 the panels also animate (fire 60 ms, clock 1 s): the wake is the commit with the whole buffer as damage
+    c2=$(python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'dpms on')" "$(mark_time 'on settled')" --count-full | sed -n 's/^FULL_COMMITS=\([0-9]*\).*/\1/p')
+    echo "WAKE_COMMITS=$c2 whole-buffer redraws (one per panel = 2; ticks after the wake are cell commits)"
     [[ $c2 == 2 ]] || { echo 'FAIL: wake must redraw each panel once'; rc=1; }
     # (3b) wake by input: off again, then a pointer event reaches KWin's DPMS input filter
     n=$(log_n); mark 'dpms off 2'

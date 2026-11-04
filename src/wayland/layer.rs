@@ -22,11 +22,11 @@ use super::protocols::layer_shell::client::zwlr_layer_shell_v1::Layer;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{Anchor, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
-use super::app::{PanelData, Plain};
+use super::app::{FrameData, PanelData, Plain};
 use crate::geometry::{self, Placement};
+use crate::items::{FireAssets, Scene, SceneInputs};
 use crate::log;
-use crate::render;
-use crate::theme::Rgb;
+use crate::render::frame::{BufferError, Canvas, Damage, IRect};
 
 /// Who a panel is: the connector name of its output (if known) and the role derived from it.
 pub struct Identity {
@@ -54,6 +54,31 @@ pub struct Panel {
     logical: Option<(u32, u32)>,
     /// The size for which the input/blur regions were last set (they follow the surface size, R5 2.1).
     regions_for: Option<(u32, u32)>,
+    /// Step 1.4: the picture of this surface, the items drawn into it and what is still to be committed.
+    draw: Draw,
+}
+
+/// The drawing state of one panel (step 1.4).
+struct Draw {
+    /// `(logical size, scale120)` the canvas and scene were built for
+    built_for: Option<((u32, u32), u32)>,
+    canvas: Option<Canvas>,
+    scene: Option<Scene>,
+    /// damage (device px) painted into the canvas's future, not yet committed
+    pending: Damage,
+    /// generation of the outstanding `wl_surface.frame` request; `None` = no callback is expected
+    frame_wait: Option<u32>,
+    frame_gen: u32,
+    /// `fireVisible` of step 1.7 for this panel: false = locked, screen off or a fullscreen window on this output
+    visible: bool,
+    /// commits made (observable in the bench log: `commit` events are counted by the checker from the wire, this one is for tests)
+    commits: u64,
+}
+
+impl Draw {
+    fn new() -> Draw {
+        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0 }
+    }
 }
 
 impl Panel {
@@ -128,6 +153,7 @@ impl Panel {
             scale120: geometry::SCALE_DENOMINATOR,
             logical: None,
             regions_for: None,
+            draw: Draw::new(),
         }
     }
 
@@ -174,7 +200,8 @@ impl Panel {
         self.logical.map(|logical| Placement { logical, scale120: self.scale120 })
     }
 
-    /// Viewport destination, regions, one buffer of `ceil(logical * scale)`, damage, commit.
+    /// Viewport destination, regions, the picture of `ceil(logical * scale)` px (the scene is rebuilt when the size or the scale
+    /// changed), every item brought to now, then ONE commit with the whole surface as damage.
     fn present(&mut self, env: &mut DrawEnv<'_>) {
         let Some(placement) = self.placement() else { return };
         let (dw, dh) = placement.viewport_destination();
@@ -183,25 +210,179 @@ impl Panel {
             self.set_regions(placement, env.compositor);
             self.regions_for = Some(placement.logical);
         }
-        let (bw, bh) = placement.buffer_size();
-        let (Ok(wi), Ok(hi)) = (i32::try_from(bw), i32::try_from(bh)) else { return };
-        let stride = wi.saturating_mul(4);
-        let (buffer, canvas) = match env.pool.create_buffer(wi, hi, stride, wl_shm::Format::Argb8888) {
-            Ok(b) => b,
+        let size = placement.buffer_size();
+        let key = (placement.logical, placement.scale120);
+        if self.draw.built_for != Some(key) && !self.rebuild(&placement, size, env) {
+            return;
+        }
+        let now = env.inputs.now();
+        if let Some(scene) = self.draw.scene.as_mut() {
+            // every item shows the present: the clock's colon belongs to this second
+            scene.on_second(now);
+        }
+        // an explicit full repaint: whatever deferred damage there was is part of it, and a frame callback that may never come
+        // (the screen was off) is not waited for
+        self.draw.pending.clear();
+        self.draw.pending.add(IRect::full(size));
+        self.draw.frame_wait = None;
+        self.flush(env, false);
+    }
+
+    /// New canvas and scene for a new size or scale (all shm buffers of the old size go with the old canvas).
+    fn rebuild(&mut self, placement: &Placement, size: (u32, u32), env: &mut DrawEnv<'_>) -> bool {
+        let dpr = f64::from(placement.scale120) / f64::from(geometry::SCALE_DENOMINATOR);
+        let (Some(canvas), Some(mut scene)) = (Canvas::new(size), Scene::build(env.inputs, placement.logical, size, dpr)) else {
+            log::error("paint-failed", &[("output", self.label()), ("size", &format!("{}x{}", size.0, size.1))]);
+            return false;
+        };
+        scene.set_fire_visible(self.draw.visible);
+        self.draw.canvas = Some(canvas);
+        self.draw.scene = Some(scene);
+        self.draw.built_for = Some((placement.logical, placement.scale120));
+        self.draw.pending.clear();
+        self.log_scene();
+        true
+    }
+
+    /// One log line with the rectangles the bench checks damage against (and the size of the picture).
+    fn log_scene(&self) {
+        let (Some(canvas), Some(scene)) = (&self.draw.canvas, &self.draw.scene) else { return };
+        let (w, h) = canvas.size();
+        log::info(
+            "scene",
+            &[
+                ("surface", &self.surface.id().protocol_id().to_string()),
+                ("output", self.label()),
+                ("buffer", &format!("{w}x{h}")),
+                ("dpr", &format!("{:.4}", scene.dpr())),
+                ("items", &scene.kinds().len().to_string()),
+                ("rects", &scene.describe()),
+            ],
+        );
+    }
+
+    /// Paint the pending rectangle into the canvas, write it into a buffer, attach, damage, commit. `animation` asks for a frame
+    /// callback (and only an animation commit does): the next animation commit waits for it.
+    fn flush(&mut self, env: &mut DrawEnv<'_>, animation: bool) {
+        let label = self.output_name.as_deref().unwrap_or("?");
+        let (Some(canvas), Some(scene)) = (self.draw.canvas.as_mut(), self.draw.scene.as_mut()) else { return };
+        let damage = self.draw.pending.clipped(canvas.size());
+        if damage.is_empty() {
+            self.draw.pending.clear();
+            return;
+        }
+        for rect in damage.rects() {
+            scene.paint_rect(&mut canvas.pixmap, *rect);
+        }
+        let index = match canvas.take(env.pool, &damage) {
+            Ok(i) => i,
             Err(e) => {
-                log::error("buffer-failed", &[("output", self.label()), ("size", &format!("{bw}x{bh}")), ("error", &e.to_string())]);
+                // every buffer is still held (or the pool failed): the damage stays pending, the next commit carries it
+                let what = match &e {
+                    BufferError::Busy => "buffers-busy".to_string(),
+                    BufferError::Create(m) => m.clone(),
+                };
+                log::error("buffer-failed", &[("output", label), ("error", &what)]);
                 return;
             }
         };
-        if !render::paint_background(canvas, bw, bh, stride as usize, env.background) {
-            log::error("paint-failed", &[("output", self.label()), ("size", &format!("{bw}x{bh}"))]);
+        if canvas.buffer(index).attach_to(&self.surface).is_err() {
             return;
         }
-        if buffer.attach_to(&self.surface).is_err() {
-            return;
+        self.draw.pending.clear();
+        for r in damage.rects() {
+            self.surface.damage_buffer(r.x0, r.y0, r.width(), r.height());
         }
-        self.surface.damage_buffer(0, 0, wi, hi);
+        if animation && self.draw.frame_wait.is_none() {
+            self.draw.frame_gen = self.draw.frame_gen.wrapping_add(1);
+            self.surface.frame(env.qh, FrameData { id: self.id, wait: self.draw.frame_gen });
+            self.draw.frame_wait = Some(self.draw.frame_gen);
+        }
         self.surface.commit();
+        self.draw.commits += 1;
+    }
+
+    /// Record damage and commit it; an animation commit waits for the frame callback of the previous one.
+    fn commit_damage(&mut self, damage: IRect, animation: bool, env: &mut DrawEnv<'_>) {
+        self.draw.pending.add(damage);
+        if animation && self.draw.frame_wait.is_some() {
+            return;
+        }
+        self.flush(env, animation);
+    }
+
+    /// One 60 ms step of the fire: damage of the sprites only.
+    pub fn fire_tick(&mut self, env: &mut DrawEnv<'_>) {
+        if !self.draw.visible {
+            return;
+        }
+        if let Some(d) = self.draw.scene.as_mut().and_then(Scene::on_fire_tick) {
+            self.commit_damage(d, true, env);
+        }
+    }
+
+    /// A wall second: damage of the clock's picture only (nothing when the picture did not change).
+    pub fn clock_tick(&mut self, now: f64, env: &mut DrawEnv<'_>) {
+        if !self.draw.visible {
+            return;
+        }
+        if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.on_second(now)) {
+            self.commit_damage(d, false, env);
+        }
+    }
+
+    /// The compositor says the frame was shown: deferred animation damage goes out now.
+    pub fn frame_done(&mut self, wait: u32, env: &mut DrawEnv<'_>) {
+        if self.draw.frame_wait != Some(wait) {
+            return; // a callback of an earlier wait that was reset
+        }
+        self.draw.frame_wait = None;
+        if !self.draw.pending.is_empty() && self.draw.visible {
+            let animation = self.draw.scene.as_ref().is_some_and(Scene::fire_running);
+            self.flush(env, animation);
+        }
+    }
+
+    /// The fire verdict of step 1.7. Hidden: no frame callback is expected any more (the compositor may never send it). Shown again:
+    /// deferred damage and a clock that moved on go out in one commit.
+    pub fn set_visible(&mut self, visible: bool, env: &mut DrawEnv<'_>) {
+        if self.draw.visible == visible {
+            return;
+        }
+        self.draw.visible = visible;
+        if let Some(scene) = self.draw.scene.as_mut() {
+            scene.set_fire_visible(visible);
+        }
+        if !visible {
+            self.draw.frame_wait = None;
+            return;
+        }
+        let now = env.inputs.now();
+        let moved = self.draw.scene.as_mut().and_then(|s| s.on_second(now));
+        if let Some(d) = moved {
+            self.draw.pending.add(d);
+        }
+        if !self.draw.pending.is_empty() {
+            self.flush(env, false);
+        }
+    }
+
+    /// A new fire index / directory: sprites that were drawn may be gone, new ones may appear.
+    pub fn set_fire(&mut self, assets: &FireAssets, env: &mut DrawEnv<'_>) {
+        if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.set_fire(assets)) {
+            self.log_scene();
+            self.commit_damage(d, false, env);
+        }
+    }
+
+    /// Which timers this panel needs right now: (fire, clock). Hidden panels need none.
+    pub fn wants(&self) -> (bool, bool) {
+        let Some(scene) = &self.draw.scene else { return (false, false) };
+        (self.draw.visible && scene.fire_running(), self.draw.visible && scene.wants_clock())
+    }
+
+    pub fn commits(&self) -> u64 {
+        self.draw.commits
     }
 
     /// Input region = blur region = the whole surface, in logical coordinates (R5 2.1: (0,0,1440,47) / (0,0,1029,47)).
@@ -249,7 +430,8 @@ impl Panel {
 pub struct DrawEnv<'a> {
     pub compositor: &'a CompositorState,
     pub pool: &'a mut SlotPool,
-    pub background: Rgb,
+    pub inputs: &'a mut SceneInputs,
+    pub qh: &'a QueueHandle<App>,
 }
 
 /// The shadow edge picture shared by every panel surface (the original shares one `wl_buffer` between its panels too).

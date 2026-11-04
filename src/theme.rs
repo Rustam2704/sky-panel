@@ -52,6 +52,36 @@ pub fn background_from_json(text: &str) -> Result<Rgb, ThemeError> {
     parse_hex(&tokens.background)
 }
 
+/// The tokens the strip digits and the clock use besides the background (`@COLOUR_TEXT@`, `@COLOUR_DIM@`, `@COLOUR_ACCENT@` of the
+/// indicator QML). Step 1.4 reads them; an absent token takes the value the repo's `theme.json` has today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub background: Rgb,
+    pub text: Rgb,
+    pub dim: Rgb,
+    pub accent: Rgb,
+}
+
+#[derive(Deserialize)]
+struct PaletteTokens {
+    background: String,
+    text: Option<String>,
+    dim: Option<String>,
+    accent: Option<String>,
+}
+
+/// The palette of a theme.json text; `background` is required, the others default to `#c6d0d9` / `#3f4a52` / `#0d8ecb`.
+pub fn palette_from_json(text: &str) -> Result<Palette, ThemeError> {
+    let t: PaletteTokens = serde_json::from_str(text).map_err(ThemeError::Json)?;
+    let pick = |v: &Option<String>, default: Rgb| v.as_deref().map_or(Ok(default), parse_hex);
+    Ok(Palette {
+        background: parse_hex(&t.background)?,
+        text: pick(&t.text, Rgb(0xc6, 0xd0, 0xd9))?,
+        dim: pick(&t.dim, Rgb(0x3f, 0x4a, 0x52))?,
+        accent: pick(&t.accent, Rgb(0x0d, 0x8e, 0xcb))?,
+    })
+}
+
 /// Where theme.json lives: `$SKY_THEME` (explicit file), else `$XDG_DATA_HOME/sky-desktop/theme.json`, else
 /// `~/.local/share/sky-desktop/theme.json` (the installed copy, `tools/desktop.py` puts it there).
 pub fn theme_path(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -93,6 +123,16 @@ mod tests {
         let text = std::fs::read_to_string(path).unwrap();
         // value of the `background` token in the repo file today: #000000 (panel-background.svg is this colour)
         assert_eq!(background_from_json(&text).ok(), Some(Rgb(0, 0, 0)));
+    }
+
+    #[test]
+    fn palette_reads_the_tokens_and_defaults_the_missing_ones() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+        let p = palette_from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!((p.background, p.text, p.dim, p.accent), (Rgb(0, 0, 0), Rgb(0xc6, 0xd0, 0xd9), Rgb(0x3f, 0x4a, 0x52), Rgb(0x0d, 0x8e, 0xcb)));
+        let only_bg = palette_from_json(r##"{"background": "#12171a"}"##).unwrap();
+        assert_eq!((only_bg.text, only_bg.dim, only_bg.accent), (p.text, p.dim, p.accent));
+        assert!(palette_from_json(r##"{"background": "#000000", "dim": "red"}"##).is_err());
     }
 
     #[test]

@@ -35,7 +35,7 @@ check_outputs() {
 # start_panel <log>: a new sky-panel process, WAYLAND_DEBUG trace in <log> (the stand-in for systemd Restart= of step 5.5)
 start_panel() {
     PANEL_LOG=$1
-    WAYLAND_DEBUG=1 sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_LOG" 2>&1 &
+    WAYLAND_DEBUG=${PANEL_WAYLAND_DEBUG:-1} sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_LOG" 2>&1 &
     panel_pid=$!
     export panel_pid
     sleep "${PANEL_RUST_SETTLE:-3}"

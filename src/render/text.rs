@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use cosmic_text::{Attrs, Buffer, Command, FeatureTag, FontFeatures, FontSystem, Family, Metrics, Shaping, SwashCache};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
+pub mod fc;
 pub mod ft;
-use ft::{HintStyle, QtFace, blend_pixel, pen_premultiplied};
+use fc::{EngineSettings, FcConfig, FontSettings};
+use ft::{QtFace, blend_pixel, pen_premultiplied};
 
 /// Which rasteriser draws the glyphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,16 +40,8 @@ pub struct TextStyle {
     pub bold: bool,
     /// Device pixels per logical pixel (`QT_SCALE_FACTOR` / the output scale).
     pub dpr: f64,
-    /// `FC_HINT_STYLE` of the fontconfig match (`ft::fontconfig_hint_style`), `None` = the match has none (then full hinting at DPR 1).
-    pub fc_hint_style: Option<i32>,
     /// Item opacity (`Item.opacity`): Qt multiplies the pen alpha by `(int)(opacity * 256) / 256`.
     pub opacity: f64,
-}
-
-impl TextStyle {
-    pub fn hint(&self) -> HintStyle {
-        HintStyle::for_output(self.dpr, self.fc_hint_style)
-    }
 }
 
 /// One glyph of a shaped line: index and pen position in 26.6 logical px from the item origin.
@@ -82,13 +76,22 @@ pub struct TextEngine {
     fs: FontSystem,
     swash: SwashCache,
     files: Vec<(String, PathBuf)>,
-    faces: Vec<((usize, u32, HintStyle, bool), QtFace)>,
+    faces: Vec<((usize, u32, EngineSettings, bool), QtFace)>,
+    /// The fontconfig configuration the settings are asked from (`FcConfig::current()` = what Qt uses).
+    fc: FcConfig,
+    /// fontconfig answers per (file index, pixel size bits): one `FcFontMatch` per font, as `setupFontEngine` runs once per engine.
+    settings: Vec<((usize, u32), FontSettings)>,
 }
 
 impl TextEngine {
     /// Load exactly these font files (no system fonts: the panel's faces are the repo's Diablo/Consolas files plus the
     /// installed Nerd Font and DSEG7 given by path).
     pub fn new(files: &[&Path]) -> std::io::Result<Self> {
+        Self::with_fontconfig(files, FcConfig::current())
+    }
+
+    /// As [`TextEngine::new`] with an explicit fontconfig configuration (tests build a private one).
+    pub fn with_fontconfig(files: &[&Path], fc: FcConfig) -> std::io::Result<Self> {
         let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), Default::default());
         let mut named = Vec::new();
         for f in files {
@@ -98,7 +101,7 @@ impl TextEngine {
                 named.push((name.clone(), f.to_path_buf()));
             }
         }
-        Ok(Self { fs, swash: SwashCache::new(), files: named, faces: Vec::new() })
+        Ok(Self { fs, swash: SwashCache::new(), files: named, faces: Vec::new(), fc, settings: Vec::new() })
     }
 
     /// The family names of the loaded faces (first name of each face).
@@ -106,13 +109,33 @@ impl TextEngine {
         self.fs.db().faces().filter_map(|f| f.families.first().map(|(n, _)| n.clone())).collect()
     }
 
+    /// What fontconfig says about the font `files[file]` at the logical pixel size `size_px` (`QFontconfigDatabase::setupFontEngine`:
+    /// family, file and index of the face, pixel size), asked once per font.
+    fn font_settings(&mut self, file: usize, size_px: f32) -> FontSettings {
+        let key = (file, size_px.to_bits());
+        if let Some((_, s)) = self.settings.iter().find(|(k, _)| *k == key) {
+            return s.clone();
+        }
+        let (family, path) = &self.files[file];
+        let s = FontSettings::query(&self.fc, family, f64::from(size_px), Some((path, 0)));
+        self.settings.push((key, s.clone()));
+        s
+    }
+
+    /// The fontconfig-derived settings of the face a style names (hint style, anti-aliasing, subpixel layout, autohint, lcd filter).
+    pub fn engine_settings(&mut self, style: &TextStyle) -> Option<EngineSettings> {
+        let file = self.files.iter().position(|(n, _)| *n == style.family)?;
+        Some(self.font_settings(file, style.size_px).resolve(style.dpr))
+    }
+
     fn face_index(&mut self, style: &TextStyle) -> Option<usize> {
         let file = self.files.iter().position(|(n, _)| *n == style.family)?;
-        let key = (file, style.size_px.to_bits(), style.hint(), style.bold);
+        let engine = self.font_settings(file, style.size_px).resolve(style.dpr);
+        let key = (file, style.size_px.to_bits(), engine, style.bold);
         if let Some(i) = self.faces.iter().position(|(k, _)| *k == key) {
             return Some(i);
         }
-        let face = QtFace::new(&self.files[file].1, f64::from(style.size_px), style.hint(), style.bold).ok()?;
+        let face = QtFace::new(&self.files[file].1, f64::from(style.size_px), engine, style.bold).ok()?;
         self.faces.push((key, face));
         Some(self.faces.len() - 1)
     }

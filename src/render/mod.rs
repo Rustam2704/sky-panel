@@ -1,4 +1,5 @@
-//! Drawing. Step 1.1 draws only the plain background; items arrive in 1.4+ (tiny-skia is the renderer).
+//! Drawing (tiny-skia is the renderer). `frame` is the picture + shm buffers + damage of one surface (step 1.4), `frameloop` the
+//! timers of the single calloop loop, `crate::items` the items. `paint_background` is the first frame of step 1.1.
 
 use tiny_skia::{Color, Pixmap};
 
@@ -50,6 +51,10 @@ mod tests {
         assert!(!paint_background(&mut small, 0, 3, 20, Rgb(0, 0, 0)));
     }
 }
+
+// Step 1.4 (render loop and damage): the drawing target with damage tracking, and the timers of the loop.
+pub mod frame;
+pub mod frameloop;
 
 // Step 1.6 (text, fonts, icons, 9-patch): modules owned by the 1.6 delegate.
 pub mod glyphs;

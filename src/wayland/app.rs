@@ -1,5 +1,6 @@
-//! Application state, protocol dispatch and the event loop (calloop; no timers: the loop sleeps until the compositor or a
-//! signal wakes it).
+//! Application state, protocol dispatch and the event loop (calloop; the loop sleeps until the compositor, the bus or a signal
+//! wakes it; the only timers are the fire clock and the wall-second clock of step 1.4, registered while a visible panel needs
+//! them: `App::sync_timers`).
 
 use std::error::Error;
 
@@ -17,7 +18,7 @@ use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::{registry_queue_init, GlobalList};
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::protocol::{wl_callback, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
     self, ExtBackgroundEffectManagerV1,
@@ -36,13 +37,14 @@ use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
 use super::protocols::slide::client::org_kde_kwin_slide_manager::OrgKdeKwinSlideManager;
-use crate::data::fire::{self, FireIndex};
+use crate::data::fire;
 use crate::data::screen::{Change, ScreenPower};
 use crate::data::state::{FireGate, Input, PanelView, StateModel};
 use crate::dbus::genmon_state;
 use crate::log;
+use crate::items::{scene, FireAssets, SceneInputs};
+use crate::render::frameloop::{Ticks, Timers};
 use crate::start::{Hooks, Start};
-use crate::theme::Rgb;
 
 /// Protocol globals the panel binds. The versions equal what the original negotiates in the bench (R5 section 1): layer
 /// shell 5, viewporter 1, fractional scale 1, background effect 1, shadow 2, slide 1, cursor shape 1. Step 1.7 adds one the
@@ -99,6 +101,12 @@ pub struct PanelData {
     pub id: u32,
 }
 
+/// User data of a `wl_surface.frame` callback: which panel asked and for which wait (a callback of a wait that was reset is ignored).
+pub struct FrameData {
+    pub id: u32,
+    pub wait: u32,
+}
+
 /// User data of `ext_background_effect_manager_v1` (its only event announces the capabilities).
 pub struct BlurManagerData;
 
@@ -111,7 +119,11 @@ pub struct App {
     pub(crate) pool: SlotPool,
     pub(crate) globals: Globals,
     pub(crate) shadow_buffer: Option<Buffer>,
-    pub(crate) background: Rgb,
+    /// Step 1.4: what the scenes of all panels are built from (items of `panel.json`, colours, fonts, the fire, test hooks).
+    pub(crate) inputs: SceneInputs,
+    qh: QueueHandle<App>,
+    /// The loop's timers (set in `run`); registered only while a panel needs them.
+    timers: Option<Timers<App>>,
     /// Test hooks of this run (step 1.8); read by the steps that own the hooked inputs.
     pub hooks: Hooks,
     pub(crate) panels: Vec<Panel>,
@@ -121,8 +133,6 @@ pub struct App {
     gate: FireGate,
     /// the DPMS object of each panel's output (panel id, object)
     dpms: Vec<(u32, OrgKdeKwinDpms)>,
-    /// `index.json` of the directory `/org/sky/Genmon/fire` names; read when the directory changes (IND:57-64)
-    pub(crate) fire_index: FireIndex,
     next_panel_id: u32,
     pointer: Option<PointerState>,
     pub(crate) exit: bool,
@@ -140,6 +150,22 @@ impl App {
         let mut pool = SlotPool::new(1441 * 66 * 4, &shm).map_err(|e| format!("shm pool: {e}"))?;
         let bound = Globals::bind(globals, qh)?;
         let shadow_buffer = make_shadow_buffer(&mut pool);
+        let env = |k: &str| std::env::var(k).ok();
+        let text = match scene::load_text_engine(&env) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                // the digits of the strip cannot be drawn; everything else still works
+                log::error("fonts-failed", &[("error", &e)]);
+                None
+            }
+        };
+        let inputs = SceneInputs {
+            items: scene::load_items(&env, &start.theme_text),
+            palette: start.palette,
+            text,
+            fire: FireAssets::default(),
+            fixed_time: start.hooks.fixed_time,
+        };
         Ok(App {
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
@@ -149,14 +175,15 @@ impl App {
             pool,
             globals: bound,
             shadow_buffer,
-            background: start.background,
+            inputs,
+            qh: qh.clone(),
+            timers: None,
             hooks: start.hooks,
             panels: Vec::new(),
             state: StateModel::new(&std::env::var("HOME").unwrap_or_default()),
             power: ScreenPower::new(),
             gate: FireGate::new(),
             dpms: Vec::new(),
-            fire_index: FireIndex::default(),
             next_panel_id: 1,
             pointer: None,
             exit: false,
@@ -233,13 +260,14 @@ impl App {
             self.power.forget(id);
             self.gate.forget(id);
             log_roster(&self.roster());
+            self.sync_timers();
         }
     }
 
     // ------------------------------------------------------------------------------------------- step 1.7 inputs
 
-    /// Verdicts of the fire on every panel; every change is one log line (`fire-visible`). The strip of step 3.5 reads the same
-    /// verdict to start and stop its 60 ms clock; until then the line is the observable.
+    /// Verdicts of the fire on every panel; every change is one log line (`fire-visible`) and is handed to the panel (its fire and
+    /// its clock run only while it is visible); the timers follow.
     fn refresh_fire(&mut self) {
         let views: Vec<(u32, String, Option<bool>)> = self
             .panels
@@ -251,12 +279,34 @@ impl App {
             })
             .collect();
         let panels: Vec<PanelView<'_>> = views.iter().map(|(key, output, screen_off)| PanelView { key: *key, output, screen_off: *screen_off }).collect();
-        for (key, paused) in self.gate.refresh(&self.state, &panels) {
-            let Some(p) = self.panels.iter().find(|p| p.id == key) else { continue };
+        let changes = self.gate.refresh(&self.state, &panels);
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        for (key, paused) in changes {
+            let Some(p) = self.panels.iter_mut().find(|p| p.id == key) else { continue };
             log::info(
                 "fire-visible",
                 &[("output", p.label()), ("visible", if paused.is_none() { "true" } else { "false" }), ("reason", paused.map_or("-", |r| r.as_str()))],
             );
+            p.set_visible(paused.is_none(), &mut env);
+        }
+        self.sync_timers();
+    }
+
+    /// The timers follow what the panels need (idempotent; the only place that registers or removes them).
+    fn sync_timers(&mut self) {
+        let (fire, clock) = self.panels.iter().map(Panel::wants).fold((false, false), |a, w| (a.0 || w.0, a.1 || w.1));
+        if let Some(timers) = self.timers.as_mut()
+            && let Err(e) = timers.sync(fire, clock)
+        {
+            log::error("timer-failed", &[("error", &e)]);
+        }
+    }
+
+    /// Run `f` on every panel with a drawing environment.
+    fn each_panel(&mut self, mut f: impl FnMut(&mut Panel, &mut DrawEnv<'_>)) {
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        for p in &mut self.panels {
+            f(p, &mut env);
         }
     }
 
@@ -280,8 +330,12 @@ impl App {
     /// `readFireIndex()` (IND:57-64): the index of the directory the state names, at start and whenever the directory changes.
     pub(crate) fn load_fire_index(&mut self) {
         let dir = self.state.fire_dir().clone();
-        self.fire_index = fire::read_index(&dir);
-        log::info("fire-dir", &[("dir", &dir.display().to_string()), ("sheets", &self.fire_index.has_sheets().to_string())]);
+        let index = fire::read_index(&dir);
+        log::info("fire-dir", &[("dir", &dir.display().to_string()), ("sheets", &index.has_sheets().to_string())]);
+        self.inputs.fire = FireAssets { dir, index };
+        let assets = self.inputs.fire.clone();
+        self.each_panel(|p, env| p.set_fire(&assets, env));
+        self.sync_timers();
     }
 
     /// `org_kde_kwin_dpms.done` of one panel's output.
@@ -297,23 +351,32 @@ impl App {
         let label = self.panels.iter().find(|p| p.id == c.key).map(|p| p.label().to_string()).unwrap_or_default();
         log::info(if c.now_off { "screen-off" } else { "screen-on" }, &[("output", &label)]);
         if c.woke() {
-            // `screen_on()`: every item runs again; items arrive in steps 2.x, the panel's own picture is redrawn now
+            // `screen_on()`: every item runs again: the whole picture is drawn and committed once
             let Some(panel) = self.panels.iter_mut().find(|p| p.id == c.key) else { return };
-            let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, background: self.background };
+            let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
             panel.redraw(&mut env);
         }
     }
 
     fn panel_configure(&mut self, id: u32, serial: u32, w: u32, h: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, background: self.background };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
         panel.configure(serial, w, h, &mut env);
+        self.sync_timers();
     }
 
     fn panel_scale(&mut self, id: u32, scale120: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, background: self.background };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
         panel.set_scale(scale120, &mut env);
+        self.sync_timers();
+    }
+
+    /// A frame callback: the previous animation commit was shown, deferred damage may go.
+    fn frame_done(&mut self, id: u32, wait: u32) {
+        let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        panel.frame_done(wait, &mut env);
     }
 }
 
@@ -342,6 +405,25 @@ impl Dispatch2<OrgKdeKwinDpms, App> for PanelData {
             org_kde_kwin_dpms::Event::Mode { mode } => app.power.mode(self.id, mode),
             org_kde_kwin_dpms::Event::Done => app.dpms_done(self.id),
         }
+    }
+}
+
+impl Dispatch2<wl_callback::WlCallback, App> for FrameData {
+    fn event(&self, app: &mut App, _: &wl_callback::WlCallback, event: wl_callback::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let wl_callback::Event::Done { .. } = event {
+            app.frame_done(self.id, self.wait);
+        }
+    }
+}
+
+impl Ticks for App {
+    fn fire_tick(&mut self) {
+        self.each_panel(|p, env| p.fire_tick(env));
+    }
+
+    fn clock_tick(&mut self) {
+        let now = self.inputs.now();
+        self.each_panel(|p, env| p.clock_tick(now, env));
     }
 }
 
@@ -437,8 +519,8 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 
 // ---------------------------------------------------------------------------------------------- run
 
-/// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout: nothing wakes the loop
-/// except the compositor and SIGINT/SIGTERM.
+/// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout unless a visible panel has a
+/// running fire (60 ms) or a clock (wall second): nothing else wakes the loop.
 pub fn run() -> Result<(), Box<dyn Error>> {
     let (start, reset) = Start::prepare(&|k| std::env::var(k).ok())?;
     log::info("start", &[("pid", &std::process::id().to_string()), ("hooks", &start.hooks.active().join(","))]);
@@ -454,8 +536,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut app = App::new(&globals, &qh, start)?;
     app.load_fire_index();
 
-    let mut event_loop: EventLoop<App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
+    let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
+    app.timers = Some(Timers::new(handle.clone()));
     WaylandSource::new(conn, event_queue)
         .insert(handle.clone())
         .map_err(|e| format!("wayland source: {e}"))?;

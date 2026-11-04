@@ -1,0 +1,382 @@
+//! The scene of one panel: the laid-out items, the static layer, and the two ways to repaint (everything, or one rectangle).
+//!
+//! Invariant (tested): painting only the damage after every tick gives the same picture as painting everything at that moment.
+
+use std::path::PathBuf;
+
+use tiny_skia::{Color, Pixmap};
+
+use super::clock::ClockItem;
+use super::strip::{StripItem, StripModel};
+use super::{placeholder_picture, Item, Placeholder, StaticCx};
+use crate::data::fire::FireIndex;
+use crate::layout::{self, Params, Slot, SlotKind, TrayWidths};
+use crate::render::frame::{copy_rect, merge, IRect};
+use crate::render::text::TextEngine;
+use crate::settings::pyvalue::{self, Value};
+use crate::settings::{self, Config, DesktopDirs, EffItem, Env, SystemFcMatch};
+use crate::theme::{Palette, Rgb};
+
+/// The fire the strip animates: the directory `/org/sky/Genmon/fire` names (default `~/.local/share/sky-desktop/fire`) and its
+/// parsed `index.json`.
+#[derive(Clone, Debug, Default)]
+pub struct FireAssets {
+    pub dir: PathBuf,
+    pub index: FireIndex,
+}
+
+/// Everything the scenes of all panels share: the effective items of `panel.json`, colours, fonts, the fire, the test hooks.
+pub struct SceneInputs {
+    pub items: Vec<EffItem>,
+    pub palette: Palette,
+    pub text: Option<TextEngine>,
+    pub fire: FireAssets,
+    /// `SKY_FIXED_TIME`: the time every clock shows
+    pub fixed_time: Option<f64>,
+}
+
+impl SceneInputs {
+    /// The displayed time: the fixed test time, else the wall clock.
+    pub fn now(&self) -> f64 {
+        self.fixed_time.unwrap_or_else(wall_seconds)
+    }
+}
+
+/// The panel's faces: Diablo and Diablo Cyr from `$SKY_FONT_DIR` or `~/.local/share/fonts` (where `tools/desktop.py` installs them).
+pub fn load_text_engine(env: &dyn Fn(&str) -> Option<String>) -> Result<TextEngine, String> {
+    let dir = env("SKY_FONT_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local/share/fonts")))
+        .ok_or("neither SKY_FONT_DIR nor HOME is set")?;
+    let (diablo, cyr) = (dir.join("Diablo.ttf"), dir.join("DiabloCyr.ttf"));
+    TextEngine::new(&[diablo.as_path(), cyr.as_path()]).map_err(|e| format!("fonts in {}: {e}", dir.display()))
+}
+
+/// Seconds since the epoch (the wall clock, `CLOCK_REALTIME`).
+pub fn wall_seconds() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The effective rows of the panel (`sky-panel-effective`): `panel.json` of the config dir through the loader of step 1.3a;
+/// a file that fails any rule gives the built-in panel, as the original's `load()` does.
+pub fn load_items(env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> Vec<EffItem> {
+    let fc = SystemFcMatch;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let loader_env = Env { fc: &fc, cwd };
+    let cfg = settings::load_file(&settings::default_config_path(env), &loader_env);
+    let theme = pyvalue::parse(theme_text).unwrap_or(Value::Object(Vec::new()));
+    let desktop = DesktopDirs::from_env(env);
+    match settings::effective(&cfg, &theme, &desktop) {
+        Ok(rows) => rows,
+        // a theme that lacks a token the look rules need: the built-in panel with the same theme, else nothing to show
+        Err(_) => settings::effective(&Config::defaults(), &theme, &desktop).unwrap_or_default(),
+    }
+}
+
+/// Device rectangle of everything a slot may paint (slot, picture, glyph, cells).
+fn slot_bounds(slot: &Slot, dpr: f64, size: (u32, u32)) -> IRect {
+    let cover = |r: &layout::Rect| IRect::covering(r.x, r.y, r.w, r.h, dpr);
+    let mut b = cover(&slot.rect);
+    for r in slot.picture.iter().chain(slot.glyph.iter()).chain(slot.cells.iter()) {
+        b = b.union(cover(r));
+    }
+    b.clip_to(size)
+}
+
+pub struct Scene {
+    items: Vec<Box<dyn Item>>,
+    base: Pixmap,
+    size: (u32, u32),
+    dpr: f64,
+}
+
+impl Scene {
+    /// Lay out the panel for a window of `logical` size drawn at `dpr` into a picture of `size` device px, and draw the static
+    /// layer. `None` when the picture cannot be allocated.
+    pub fn build(inputs: &mut SceneInputs, logical: (u32, u32), size: (u32, u32), dpr: f64) -> Option<Scene> {
+        let pic = |key: &str| placeholder_picture(key);
+        let no_text = |_: &str| 0.0;
+        let params = Params {
+            window_width: f64::from(logical.0),
+            trays: TrayWidths::default(),
+            no_trays: false,
+            // the dock's icon row (`row.width`): 7 icons x 44, the value of the 0.5 oracle; the dock itself is step 2.x
+            dock_row_width: 308.0,
+            picture: &pic,
+            fallback_width: &no_text,
+        };
+        let laid = layout::layout(&inputs.items, &params);
+        let mut items: Vec<Box<dyn Item>> = Vec::new();
+        for slot in &laid.slots {
+            let SlotKind::Item(kind) = &slot.kind else { continue };
+            let scale = inputs.items.iter().find(|i| i.key == slot.key).map_or(1.0, |i| i.scale);
+            let item: Box<dyn Item> = match (kind.as_str(), slot.picture) {
+                ("clock", Some(pic)) => Box::new(ClockItem::new(pic, dpr, inputs.palette.text)),
+                ("workspace", _) => {
+                    let model = StripModel::placeholder(slot.cells.len());
+                    let mut strip = StripItem::new(slot.cells.clone(), scale, dpr, size, inputs.palette, model);
+                    strip.set_fire(&inputs.fire, dpr);
+                    Box::new(strip)
+                }
+                _ => Box::new(Placeholder::new(kind, slot_bounds(slot, dpr, size))),
+            };
+            items.push(item);
+        }
+        let mut base = Pixmap::new(size.0, size.1)?;
+        let Rgb(r, g, b) = inputs.palette.background;
+        base.fill(Color::from_rgba8(r, g, b, 255));
+        for item in &mut items {
+            let mut cx = StaticCx { layer: &mut base, dpr, text: inputs.text.as_mut() };
+            item.paint_static(&mut cx);
+        }
+        Some(Scene { items, base, size, dpr })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn dpr(&self) -> f64 {
+        self.dpr
+    }
+
+    /// `name=x0,y0,x1,y1` for every reported rectangle of every item (the `scene` log line).
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        for (name, r) in self.items.iter().flat_map(|i| i.rects()) {
+            parts.push(format!("{name}={},{},{},{}", r.x0, r.y0, r.x1, r.y1));
+        }
+        parts.join(" ")
+    }
+
+    pub fn kinds(&self) -> Vec<&str> {
+        self.items.iter().map(|i| i.kind()).collect()
+    }
+
+    /// Everything: the static layer, then every item's dynamic part. The clocks are brought to `now` first, so the picture is the
+    /// one a tick at `now` would give.
+    pub fn paint_all(&mut self, canvas: &mut Pixmap, now: f64) {
+        for item in &mut self.items {
+            item.on_second(now);
+        }
+        self.paint_rect(canvas, IRect::full(self.size));
+    }
+
+    /// One rectangle: the static layer there, then the dynamic part of every item that reaches into it.
+    pub fn paint_rect(&mut self, canvas: &mut Pixmap, rect: IRect) {
+        let rect = rect.clip_to(self.size);
+        if rect.is_empty() {
+            return;
+        }
+        copy_rect(canvas, &self.base, rect);
+        for item in &mut self.items {
+            if !item.bounds().intersect(rect).is_empty() {
+                item.paint_dynamic(canvas, rect);
+            }
+        }
+    }
+
+    /// A wall second: the rectangle that changed.
+    pub fn on_second(&mut self, unix_secs: f64) -> Option<IRect> {
+        self.items.iter_mut().filter(|i| i.wants_clock()).fold(None, |acc, i| merge(acc, i.on_second(unix_secs)))
+    }
+
+    /// One 60 ms fire step: the rectangle that changed.
+    pub fn on_fire_tick(&mut self) -> Option<IRect> {
+        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.on_fire_tick()))
+    }
+
+    pub fn wants_clock(&self) -> bool {
+        self.items.iter().any(|i| i.wants_clock())
+    }
+
+    pub fn fire_running(&self) -> bool {
+        self.items.iter().any(|i| i.fire_running())
+    }
+
+    pub fn set_fire_visible(&mut self, visible: bool) {
+        self.items.iter_mut().for_each(|i| i.set_fire_visible(visible));
+    }
+
+    /// New fire index / directory: the rectangle whose picture may differ now.
+    pub fn set_fire(&mut self, assets: &FireAssets) -> Option<IRect> {
+        let dpr = self.dpr;
+        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.set_fire(assets, dpr)))
+    }
+
+    /// How often the digits were drawn into the static layer (not per tick); test and bench observable.
+    pub fn static_paints(&self) -> u32 {
+        self.items.iter().map(|i| i.static_paints()).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::frame::Damage;
+    use crate::settings::Config;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Scratch {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!("sky-panel-scene-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).expect("dir");
+            Scratch(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn inputs(fire: FireAssets) -> SceneInputs {
+        let text = std::fs::read_to_string(THEME).expect("theme");
+        let theme = pyvalue::parse(&text).expect("theme json");
+        let cfg = Config::defaults();
+        let items = settings::effective(&cfg, &theme, &DesktopDirs { dirs: vec![] }).expect("effective");
+        let palette = crate::theme::palette_from_json(&text).expect("palette");
+        SceneInputs { items, palette, text: None, fire, fixed_time: None }
+    }
+
+    fn fire_dir() -> (Scratch, FireAssets) {
+        let dir = Scratch::new();
+        let mut sheet = Pixmap::new(35, 61 * 15).expect("sheet");
+        for (i, px) in sheet.pixels_mut().iter_mut().enumerate() {
+            *px = tiny_skia::PremultipliedColorU8::from_rgba((i / (35 * 61)) as u8 * 9 + 20, 10, 0, 255).expect("px");
+        }
+        sheet.save_png(dir.0.join("flame1-digit1.png")).expect("png");
+        let mut spin = Pixmap::new(26, 26 * 8).expect("spin");
+        spin.fill(tiny_skia::Color::from_rgba8(0, 200, 0, 255));
+        spin.save_png(dir.0.join("spin.png")).expect("png");
+        let index = FireIndex::parse(
+            r#"{"frames":15,"spin":{"size":26},"sheets":{"flame1-digit1.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28}}}"#,
+        );
+        let assets = FireAssets { dir: dir.0.clone(), index };
+        (dir, assets)
+    }
+
+    fn build(dpr: f64, fire: FireAssets) -> (Scene, Pixmap) {
+        let mut inp = inputs(fire);
+        let logical = (2057u32, 47u32);
+        let size = ((2057.0 * dpr).ceil() as u32, (47.0 * dpr).ceil() as u32);
+        let scene = Scene::build(&mut inp, logical, size, dpr).expect("scene");
+        (scene, Pixmap::new(size.0, size.1).expect("canvas"))
+    }
+
+    // parity: LIF-007 parity: STR-012 parity: ITM-017
+    #[test]
+    fn the_owner_panel_has_the_clock_and_the_strip_in_their_slots() {
+        let (_d, fire) = fire_dir();
+        let (scene, _) = build(1.4, fire);
+        let kinds = scene.kinds();
+        assert!(kinds.contains(&"clock") && kinds.contains(&"workspace") && kinds.contains(&"apple"), "{kinds:?}");
+        assert!(scene.wants_clock() && scene.fire_running());
+    }
+
+    #[test]
+    fn damage_only_repainting_equals_a_full_repaint() {
+        for dpr in [1.4, 1.0] {
+            let (_d, fire) = fire_dir();
+            let (mut scene, mut canvas) = build(dpr, fire);
+            scene.paint_all(&mut canvas, 100.0);
+            let mut damage_total = Damage::new();
+            for step in 1..=40u32 {
+                // the two inputs arrive as separate events and are added to the pending damage separately
+                let fire_damage = scene.on_fire_tick().expect("a fire tick always changes something");
+                let clock_damage = (step % 5 == 0).then(|| scene.on_second(100.0 + f64::from(step / 5))).flatten();
+                let mut pending = Damage::of(fire_damage);
+                if let Some(c) = clock_damage {
+                    pending.add(c);
+                }
+                damage_total.add_all(&pending);
+                for r in pending.rects() {
+                    scene.paint_rect(&mut canvas, *r);
+                }
+                // a full repaint of the same state
+                let mut full = Pixmap::new(canvas.width(), canvas.height()).expect("pixmap");
+                scene.paint_rect(&mut full, IRect::full(scene.size()));
+                assert_eq!(canvas.data(), full.data(), "step {step} at {dpr}: the incremental picture differs");
+            }
+            // 1/s clock + 60 ms fire only ever touch a small part of the panel
+            let all = i64::from(scene.size().0) * i64::from(scene.size().1);
+            assert!(damage_total.area() * 10 < all, "damage {damage_total:?} is not a small part of {:?}", scene.size());
+        }
+    }
+
+    // parity: LIF-007
+    #[test]
+    fn a_hidden_fire_leaves_nothing_to_tick_and_the_second_is_the_only_input() {
+        let (_d, fire) = fire_dir();
+        let (mut scene, _) = build(1.4, fire);
+        scene.set_fire_visible(false);
+        assert!(!scene.fire_running());
+        assert_eq!(scene.on_fire_tick(), None);
+        let first = scene.on_second(10.0).expect("first second");
+        assert_eq!(scene.on_second(10.4), None);
+        assert!(!first.is_empty());
+        scene.set_fire_visible(true);
+        assert!(scene.fire_running());
+    }
+
+    #[test]
+    fn the_clock_damage_is_the_clock_picture_and_the_fire_damage_lies_inside_the_strip_column() {
+        let (_d, fire) = fire_dir();
+        let (mut scene, _) = build(1.4, fire);
+        let fire_rect = scene.on_fire_tick().expect("fire");
+        let clock_rect = scene.on_second(5.0).expect("clock");
+        assert!(fire_rect.intersect(clock_rect).is_empty());
+        // strip cell 1 of the owner panel starts at logical 927
+        assert!(fire_rect.x0 >= (927.0f64 * 1.4) as i32 - 12 && fire_rect.x1 <= ((927.0f64 + 82.0 / 1.4) * 1.4) as i32 + 12, "{fire_rect:?}");
+    }
+
+    // parity: STR-012 (no glyph is rasterised per tick: the digits are drawn once into the static layer)
+    #[test]
+    fn ticks_do_not_rasterise_the_digits_again() {
+        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
+        let (d, c) = (format!("{fonts}/Diablo.ttf"), format!("{fonts}/DiabloCyr.ttf"));
+        let (_dir, fire) = fire_dir();
+        let mut inp = inputs(fire);
+        inp.text = Some(TextEngine::new(&[std::path::Path::new(&d), std::path::Path::new(&c)]).expect("fonts"));
+        let size = (2880u32, 66u32);
+        let mut scene = Scene::build(&mut inp, (2057, 47), size, 1.4).expect("scene");
+        assert_eq!(scene.static_paints(), 1, "the strip drew its digits once");
+        let mut canvas = Pixmap::new(size.0, size.1).expect("canvas");
+        scene.paint_all(&mut canvas, 1.0);
+        let digits_bounds = IRect::new(1298, 5, 1298 + 330, 60);
+        let lit = |c: &Pixmap| c.pixels().iter().enumerate().filter(|(i, p)| {
+            let (x, y) = ((i % 2880) as i32, (i / 2880) as i32);
+            digits_bounds.contains(&IRect::new(x, y, x + 1, y + 1)) && (p.red() | p.green() | p.blue()) != 0
+        }).count();
+        assert!(lit(&canvas) > 100, "the digits are in the picture");
+        for step in 0..60u32 {
+            if let Some(d) = scene.on_fire_tick() {
+                scene.paint_rect(&mut canvas, d);
+            }
+            if step % 4 == 0
+                && let Some(d) = scene.on_second(f64::from(step))
+            {
+                scene.paint_rect(&mut canvas, d);
+            }
+        }
+        assert_eq!(scene.static_paints(), 1, "60 fire ticks and 15 seconds drew no glyph");
+    }
+
+    #[test]
+    fn items_come_from_panel_json_or_the_builtin_panel() {
+        let env = |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some("/nonexistent-config".to_string()),
+            "XDG_DATA_HOME" => Some("/nonexistent-data".to_string()),
+            _ => None,
+        };
+        let text = std::fs::read_to_string(THEME).expect("theme");
+        let rows = load_items(&env, &text);
+        let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+        assert!(kinds.contains(&"clock") && kinds.contains(&"workspace"), "{kinds:?}");
+    }
+}

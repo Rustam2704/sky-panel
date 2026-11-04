@@ -19,18 +19,23 @@ fn engine() -> TextEngine {
     TextEngine::new(&[Path::new(DIABLO), Path::new(CYR)]).expect("fonts")
 }
 
-/// The oracle run's fontconfig (`render-qtsvg.sh`: a private `FONTCONFIG_FILE` with only `<dir>` entries) has no
-/// `hintstyle`: `None` -> full hinting at DPR 1, none at DPR 1.4 (`HintStyle::for_output`).
-const ORACLE_FC_HINT: Option<i32> = None;
-
 fn style(size_px: f32, colour: [u8; 4], tnum: bool, bold: bool, dpr: f64, opacity: f64) -> TextStyle {
-    TextStyle { family: "Diablo".into(), size_px, colour, tabular_figures: tnum, bold, dpr, fc_hint_style: ORACLE_FC_HINT, opacity }
+    TextStyle { family: "Diablo".into(), size_px, colour, tabular_figures: tnum, bold, dpr, opacity }
 }
 
+/// The oracle run (`render-qtsvg.sh`, P62 fix) has the owner's fontconfig (system `conf.d` + `~/.config/fontconfig`): Diablo gets
+/// `hintstyle 1` (slight), `antialias`, `autohint false`, no `rgba`. The engine reads that through `FcFontMatch` like Qt: slight
+/// hinting at DPR 1.0, none at DPR 1.4 (`isDprScaling`).
 #[test]
-fn oracle_hint_styles() {
-    assert_eq!(style(24.0, [0; 4], false, false, 1.0, 1.0).hint(), HintStyle::Full);
-    assert_eq!(style(24.0, [0; 4], false, false, 1.4, 1.0).hint(), HintStyle::None);
+fn oracle_hint_styles_come_from_fontconfig() {
+    let mut e = engine();
+    let a = e.engine_settings(&style(24.0, [0; 4], false, false, 1.0, 1.0)).expect("Diablo is loaded");
+    assert_eq!(a.hint, HintStyle::Light, "fc-match -v Diablo says hintstyle 1; is the owner's fontconfig what this test runs under?");
+    assert!(a.antialias && !a.force_autohint);
+    assert_eq!(a.format, sky_panel::render::text::fc::GlyphFormat::A8);
+    let b = e.engine_settings(&style(24.0, [0; 4], false, false, 1.4, 1.0)).expect("Diablo is loaded");
+    assert_eq!(b.hint, HintStyle::None);
+    assert!(b.antialias);
 }
 
 /// (picture, text, dpr)

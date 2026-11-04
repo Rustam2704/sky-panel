@@ -24,6 +24,8 @@ use std::path::Path;
 
 use freetype::{Face, Library, face::LoadFlag, ffi, glyph_slot::GlyphSlot, RenderMode};
 
+use super::fc::{EngineSettings, GlyphFormat};
+
 /// `QFontEngine::HintStyle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HintStyle {
@@ -56,16 +58,6 @@ impl HintStyle {
 
 }
 
-/// `FC_HINT_STYLE` of the fontconfig match for `family` on this machine (`fc-match -f '%{hintstyle}'`, read-only), `None` when the
-/// match carries no such value or fontconfig cannot be run.
-pub fn fontconfig_hint_style(family: &str) -> Option<i32> {
-    let out = std::process::Command::new("fc-match").args(["-f", "%{hintstyle}", family]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-}
-
 /// One rendered glyph bitmap (`QFontEngineFT::Glyph`, format A8).
 pub struct GlyphBitmap {
     pub left: i32,
@@ -80,6 +72,8 @@ pub struct QtFace {
     face: Face,
     _lib: Library,
     pub hint: HintStyle,
+    /// `setupFontEngine` result for this font at this DPR (fontconfig: `fc.rs`).
+    settings: EngineSettings,
     embolden: bool,
     /// ascender / descender / line height of `face->size->metrics`, 26.6.
     ascender: i64,
@@ -93,7 +87,7 @@ fn qround(x: f64) -> i64 {
 
 impl QtFace {
     /// `bold`: the requested weight is >= 700 (`QFont::Bold`); the face is only emboldened when it is not bold itself.
-    pub fn new(path: &Path, pixel_size: f64, hint: HintStyle, bold: bool) -> Result<QtFace, freetype::Error> {
+    pub fn new(path: &Path, pixel_size: f64, settings: EngineSettings, bold: bool) -> Result<QtFace, freetype::Error> {
         let lib = Library::init()?;
         let face = lib.new_face(path, 0)?;
         let xsize = qround(pixel_size * 64.0) as isize;
@@ -102,7 +96,7 @@ impl QtFace {
         // `calculateActualWeight` reads OS/2 usWeightClass: the faces here are regular (400)
         let embolden = bold && !is_bold_face && !face.is_fixed_width() && pixel_size < 64.0;
         let m = face.size_metrics().ok_or(freetype::Error::InvalidSizeHandle)?;
-        Ok(QtFace { face, _lib: lib, hint, embolden, ascender: m.ascender, descender: m.descender, height: m.height })
+        Ok(QtFace { face, _lib: lib, hint: settings.hint, settings, embolden, ascender: m.ascender, descender: m.descender, height: m.height })
     }
 
     /// Glyph index of a code point (`QFontEngineFT::glyphIndex`).
@@ -124,15 +118,23 @@ impl QtFace {
         ((self.height - self.ascender + self.descender) as f64 / 64.0).max(0.0)
     }
 
+    /// `QFontEngineFT::loadFlags` (`qfontengine_ft.cpp:1139`): `FT_LOAD_DEFAULT | default_load_flags` (`FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH`),
+    /// target MONO for the mono format, LIGHT for `HintLight`, NORMAL else (`FT_LOAD_NO_BITMAP` for outline faces), `NO_HINTING` for
+    /// `HintNone`, `FORCE_AUTOHINT` from `FC_AUTOHINT`.
     fn load_flags(&self, hint: HintStyle) -> LoadFlag {
-        // FT_LOAD_DEFAULT | default_load_flags (0) | FT_LOAD_NO_BITMAP (outline faces, format A8)
-        let mut flags = LoadFlag::NO_BITMAP;
+        // (the crate spells the constant IGNORE_GLOBAL_ADVANCE_WITH)
+        let mut flags = LoadFlag::IGNORE_GLOBAL_ADVANCE_WITH | LoadFlag::NO_BITMAP;
         if hint == HintStyle::None {
             flags |= LoadFlag::NO_HINTING;
+        } else if self.settings.format == GlyphFormat::Mono {
+            flags |= LoadFlag::TARGET_MONO;
         } else if hint == HintStyle::Light {
             flags |= LoadFlag::TARGET_LIGHT;
         } else {
             flags |= LoadFlag::TARGET_NORMAL;
+        }
+        if self.settings.force_autohint {
+            flags |= LoadFlag::FORCE_AUTOHINT;
         }
         flags
     }
@@ -177,7 +179,9 @@ impl QtFace {
         let hint = if scaled { HintStyle::None } else { self.hint };
         // QTransformToFTMatrix: FT_Fixed(m * 65536) truncates
         let mut matrix = ffi::FT_Matrix { xx: (dpr * 65536.0) as ffi::FT_Fixed, xy: 0, yx: 0, yy: (dpr * 65536.0) as ffi::FT_Fixed };
-        let mut delta = ffi::FT_Vector { x: subpixel_x as ffi::FT_Pos, y: 0 };
+        // `loadGlyphFor`: no subpixel delta for the mono format
+        let mono = self.settings.format == GlyphFormat::Mono;
+        let mut delta = ffi::FT_Vector { x: if mono { 0 } else { subpixel_x as ffi::FT_Pos }, y: 0 };
         self.face.set_transform(&mut matrix, &mut delta);
         self.face.load_glyph(glyph, self.load_flags(hint)).ok()?;
         if self.embolden {
@@ -185,8 +189,23 @@ impl QtFace {
             unsafe { ffi::FT_GlyphSlot_Embolden(self.face.raw().glyph) };
         }
         let slot: &GlyphSlot = self.face.glyph();
-        let mode = if hint == HintStyle::Light { RenderMode::Light } else { RenderMode::Normal };
-        slot.render_glyph(mode).ok()?;
+        // `renderMode` of `loadGlyph` (`:1955`): LIGHT for `HintLight` (the engine's hint style, not the per-load one), MONO for the mono
+        // format; the A32 format would use LCD / LCD_V and is drawn as A8 (see `GlyphFormat::A32`).
+        let mode = if mono {
+            RenderMode::Mono
+        } else if self.settings.hint == HintStyle::Light {
+            RenderMode::Light
+        } else {
+            RenderMode::Normal
+        };
+        // `FT_Library_SetLcdFilter(lib, lcdFilterType)` around the render, then NONE (a no-op for grey and mono; FreeType built without
+        // subpixel rendering answers Unimplemented_Feature, which Qt ignores too)
+        // SAFETY: the library handle is alive for as long as `self._lib`.
+        unsafe { ffi::FT_Library_SetLcdFilter(self._lib.raw(), self.settings.lcd_filter as ffi::FT_LcdFilter) };
+        let rendered = slot.render_glyph(mode);
+        // SAFETY: as above.
+        unsafe { ffi::FT_Library_SetLcdFilter(self._lib.raw(), ffi::FT_LCD_FILTER_NONE) };
+        rendered.ok()?;
         let bmp = slot.bitmap();
         let (width, rows, pitch) = (bmp.width() as usize, bmp.rows() as usize, bmp.pitch().unsigned_abs() as usize);
         if width == 0 || rows == 0 {
@@ -195,7 +214,12 @@ impl QtFace {
         let buf = bmp.buffer();
         let mut data = Vec::with_capacity(width * rows);
         for r in 0..rows {
-            data.extend_from_slice(&buf[r * pitch..r * pitch + width]);
+            if mono {
+                // 1 bit per pixel, most significant bit first: a set bit is full coverage (`qt_bitmapblit` paints the pen colour)
+                data.extend((0..width).map(|c| if buf[r * pitch + c / 8] & (0x80 >> (c % 8)) != 0 { 255 } else { 0 }));
+            } else {
+                data.extend_from_slice(&buf[r * pitch..r * pitch + width]);
+            }
         }
         Some(GlyphBitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data })
     }
@@ -258,6 +282,7 @@ mod tests {
 
     #[test]
     fn hint_style_follows_the_dpr_rule() {
+        assert_eq!(HintStyle::for_output(1.0, Some(2)), HintStyle::Medium);
         assert_eq!(HintStyle::for_output(1.4, Some(1)), HintStyle::None);
         assert_eq!(HintStyle::for_output(1.0, Some(1)), HintStyle::Light);
         assert_eq!(HintStyle::for_output(1.0, None), HintStyle::Full);

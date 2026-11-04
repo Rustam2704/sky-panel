@@ -302,6 +302,8 @@ def fixture_pictures():
         found[key]["uses"].append(use)
     for f in sorted(FIX.glob("*.json")):
         data = json.loads(f.read_text())
+        if not isinstance(data, dict):      # launchers-owner.json is a list of owner data, not a fixture of cases
+            continue
         for case in data.get("cases", []):
             def walk(o, p):
                 if isinstance(o, dict):
@@ -639,9 +641,34 @@ render_into() {
     python3 -I "$BOX/oracle.py" prepare "$out"
     # dead session bus, private dirs, offscreen software rendering: nothing can reach the live session
     mkdir -p "$BOX/home" "$BOX/config" "$BOX/cache" "$BOX/data" "$BOX/run"; chmod 700 "$BOX/run"
+    # Fonts exactly as the live session sees them (P62): the SYSTEM fontconfig (/etc/fonts/fonts.conf and conf.d: hintslight,
+    # antialias, lcdfilter default ...) plus the owner's ~/.config/fontconfig copied into the private XDG_CONFIG_HOME (the
+    # system fonts.conf includes it through prefix="xdg"), plus the repo font files (identical to ~/.local/share/fonts, the
+    # installer copies them). The copy is read-only for the run; a missing owner dir is an error, not a silent default.
+    local OWNER_FC="${ORACLE_OWNER_FONTCONFIG:-$HOME/.config/fontconfig}" OWNER_KDEGLOBALS="${ORACLE_OWNER_KDEGLOBALS:-$HOME/.config/kdeglobals}"
+    [ -d "$OWNER_FC/conf.d" ] || { echo "render-qtsvg: no $OWNER_FC/conf.d (the owner's fontconfig is part of the oracle)" >&2; exit 1; }
+    rm -rf "$BOX/config/fontconfig"; mkdir -p "$BOX/config"
+    cp -rL "$OWNER_FC" "$BOX/config/fontconfig"
+    # kdeglobals: only the font keys of [General]. The Plasma platform theme (plasma-integration 6.8.2) has no hinting /
+    # antialiasing / subpixel code (grepped), so no font-rendering key lives there; the copy is for the default font only.
+    if [ -f "$OWNER_KDEGLOBALS" ]; then
+        python3 -I - "$OWNER_KDEGLOBALS" "$BOX/config/kdeglobals" <<'PYK'
+import sys
+keep = ("font", "fixed", "smallestReadableFont", "toolBarFont", "menuFont", "activeFont")
+out, sec = [], None
+for line in open(sys.argv[1], encoding="utf-8"):
+    t = line.strip()
+    if t.startswith("["):
+        sec = t
+        continue
+    if sec == "[General]" and "=" in t and t.split("=", 1)[0] in keep:
+        out.append(line)
+open(sys.argv[2], "w", encoding="utf-8").write("[General]\n" + "".join(out))
+PYK
+    fi
     cat > "$BOX/fonts.conf" <<FC
 <?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd">
-<fontconfig><dir>/usr/share/fonts</dir><dir>$ROOT/desktop/share/fonts</dir><cachedir>$BOX/cache/fontconfig</cachedir></fontconfig>
+<fontconfig><include>/etc/fonts/fonts.conf</include><dir>$ROOT/desktop/share/fonts</dir><cachedir>$BOX/cache/fontconfig</cachedir></fontconfig>
 FC
     local dpr
     for dpr in 1.0 1.4; do
@@ -649,7 +676,7 @@ FC
         env -i PATH="$PATH" HOME="$BOX/home" XDG_CONFIG_HOME="$BOX/config" XDG_CACHE_HOME="$BOX/cache" XDG_DATA_HOME="$BOX/data" \
             XDG_RUNTIME_DIR="$BOX/run" XDG_DATA_DIRS=/usr/share XDG_CONFIG_DIRS=/etc/xdg \
             DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
-            QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 QML_XHR_ALLOW_FILE_READ=1 \
+            XDG_CURRENT_DESKTOP=KDE QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 QML_XHR_ALLOW_FILE_READ=1 \
             QT_SCALE_FACTOR="$dpr" QT_SCALE_FACTOR_ROUNDING_POLICY=PassThrough QT_ENABLE_HIGHDPI_SCALING=1 \
             FONTCONFIG_FILE="$BOX/fonts.conf" LC_ALL=C.UTF-8 TZ=UTC \
             timeout 600 qml6 "$BOX/render.qml" >"$BOX/qml-$dpr.log" 2>&1 || { tail -20 "$BOX/qml-$dpr.log" >&2; echo "qml6 failed at dpr $dpr" >&2; exit 1; }

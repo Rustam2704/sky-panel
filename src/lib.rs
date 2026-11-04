@@ -6,6 +6,7 @@
 pub mod data;
 pub mod dbus;
 pub mod geometry;
+pub mod items;
 pub mod layout;
 pub mod log;
 pub mod render;

@@ -176,6 +176,10 @@ fn is_digits_file(name: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Start {
     pub background: Rgb,
+    /// background + the tokens the strip digits and the clock use (step 1.4)
+    pub palette: theme::Palette,
+    /// the theme.json text (the settings `look()` rules read its tokens)
+    pub theme_text: String,
     pub hooks: Hooks,
     pub dirs: RuntimeDirs,
 }
@@ -196,10 +200,11 @@ impl Start {
             .ok_or_else(|| StartError::Theme("neither SKY_THEME, XDG_DATA_HOME nor HOME is set".into()))?;
         let text = std::fs::read_to_string(&theme_file)
             .map_err(|e| StartError::Theme(format!("cannot read theme {}: {e}", Path::new(&theme_file).display())))?;
-        let background = theme::background_from_json(&text).map_err(|e| StartError::Theme(e.to_string()))?;
+        let palette = theme::palette_from_json(&text).map_err(|e| StartError::Theme(e.to_string()))?;
+        let background = palette.background;
         let dirs = RuntimeDirs::from_env(env);
         let (removed, failed) = dirs.reset_owned();
-        Ok((Start { background, hooks, dirs }, ResetReport { removed, failed }))
+        Ok((Start { background, palette, theme_text: text, hooks, dirs }, ResetReport { removed, failed }))
     }
 
     /// The first frame of a panel of this placement: the bytes of the buffer the first `configure` produces.
