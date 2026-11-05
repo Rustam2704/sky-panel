@@ -315,6 +315,10 @@ impl App {
     /// (`geometry::KEYBOARD_INTERACTIVITY` 0), so Qt never learns the keyboard modifiers and `modifiers & (Control | Shift)` is 0 in the
     /// original as well.
     fn dock_click(&mut self, at: usize, target: &TargetId, slot: Option<Key>, button: Button) {
+        // `acceptedButtons: Qt.LeftButton | Qt.RightButton` (dock `main.qml:172-178`): a middle click never reaches `click()`
+        if button == Button::Middle {
+            return;
+        }
         // `showTimer.stop(); hideList(true)`
         let now = self.dock.ui.now();
         let acts = self.dock.ui.model(target).click_began(now);
@@ -468,6 +472,11 @@ impl App {
             let now = self.dock.ui.now();
             let acts = self.dock.ui.model(&other).hide(true, now);
             self.dock_apply(&other, acts);
+        }
+        // the same instance's list moved to another slot (`showList`, moved branch: the ONE Dialog is re-anchored): its old window goes
+        // before the new one is opened, or it would stay on screen with nobody owning it
+        if let Some(old) = self.dock.ui.list.take() {
+            old.win.close();
         }
         let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
         let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };

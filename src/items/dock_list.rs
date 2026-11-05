@@ -177,6 +177,9 @@ impl ListModel {
                 self.anim = Anim::Idle;
                 self.visible = false;
                 self.anchor = None;
+                // the window is destroyed, so no leave event will come: `listHover.hovered` is false by itself in the original
+                self.hover_row = None;
+                self.list_hovered = false;
                 vec![Act::Unmap]
             }
             _ => vec![Act::Redraw],
@@ -282,6 +285,8 @@ impl ListModel {
         self.anim = Anim::In { from: self.offset, start: now };
         self.visible = true;
         self.hover_row = None;
+        // a new window is mapped (the old one, if any, is destroyed): the pointer is not over it yet
+        self.list_hovered = false;
         vec![Act::Map, Act::Animate]
     }
 
