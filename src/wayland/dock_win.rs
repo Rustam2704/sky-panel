@@ -266,19 +266,23 @@ impl Win {
         self.buffer = Some(buffer);
     }
 
-    /// The window changed size (the list gained or lost a row): `xdg_popup.reposition` with a new positioner, the picture follows the configure.
-    pub fn resize(&mut self, env: &mut Env<'_>, anchor: (i32, i32), size: (i32, i32), plasma_at: Option<(i32, i32)>) {
+    /// The window is placed again: another size (the list gained or lost a row) or another anchor (the list went to another slot).
+    /// `xdg_popup.reposition` with a new positioner, the picture follows the configure. False when this window cannot be placed
+    /// again (an xdg_popup older than version 3 has no `reposition`): the caller then replaces the window.
+    #[must_use]
+    pub fn resize(&mut self, env: &mut Env<'_>, anchor: (i32, i32), size: (i32, i32), plasma_at: Option<(i32, i32)>) -> bool {
+        if self.popup.version() < 3 {
+            return false;
+        }
+        let Some(p) = positioner(env, anchor, size) else { return false };
         self.size = size;
-        if let (Some(p), Some(at)) = (&self.plasma, plasma_at) {
-            p.set_position(at.0, at.1);
+        if let (Some(plasma), Some(at)) = (&self.plasma, plasma_at) {
+            plasma.set_position(at.0, at.1);
         }
-        if self.popup.version() >= 3
-            && let Some(p) = positioner(env, anchor, size)
-        {
-            self.popup.reposition(&p, 0);
-            p.destroy();
-            self.configured = false;
-        }
+        self.popup.reposition(&p, 0);
+        p.destroy();
+        self.configured = false;
+        true
     }
 
     /// Ask for a `frame` callback (the drop animation draws one picture per frame).
@@ -286,21 +290,24 @@ impl Win {
         self.surface.frame(qh, FrameData { generation: self.generation });
         self.surface.commit();
     }
+}
 
-    /// Destroy the popup, its xdg_surface, the contents, then the surface (the wire's order).
-    pub fn close(self) {
+/// The window goes with its owner: whoever drops or replaces a `Win` closes it (the popup, its xdg_surface, the contents, then the
+/// surface: the wire's order). There is no other way to close one, so a window cannot outlive the state that owns it.
+impl Drop for Win {
+    fn drop(&mut self) {
         self.popup.destroy();
         self.xdg.destroy();
         self.surface.attach(None, 0, 0);
         self.surface.commit();
         self.viewport.destroy();
-        if let Some(b) = self.blur {
+        if let Some(b) = &self.blur {
             b.destroy();
         }
-        if let Some(s) = self.shadow {
+        if let Some(s) = &self.shadow {
             s.destroy();
         }
-        if let Some(p) = self.plasma {
+        if let Some(p) = &self.plasma {
             p.destroy();
         }
         self.surface.destroy();

@@ -473,11 +473,6 @@ impl App {
             let acts = self.dock.ui.model(&other).hide(true, now);
             self.dock_apply(&other, acts);
         }
-        // the same instance's list moved to another slot (`showList`, moved branch: the ONE Dialog is re-anchored): its old window goes
-        // before the new one is opened, or it would stay on screen with nobody owning it
-        if let Some(old) = self.dock.ui.list.take() {
-            old.win.close();
-        }
         let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
         let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };
         let Some(geo) = self.dock_geo(at) else { return };
@@ -495,6 +490,9 @@ impl App {
         let spec = Spec { which: Which::List, generation, layer: &layer, anchor: anchor_local, size, grab: None, plasma_at: Some(global), shadow: None };
         let Some(mut win) = Win::open(&mut env, &spec) else {
             log::warn("dock-win", &[("window", "List"), ("state", "open-failed")]);
+            // no window: the model must not go on believing the list is up (`listPopup.visible` is the window in the original)
+            let now = dock.ui.now();
+            let _ = dock.ui.model(target).hide(true, now);
             return;
         };
         if let Some(ui) = dock.ui.ui.as_mut()
@@ -510,7 +508,7 @@ impl App {
         if self.dock.ui.list.as_ref().is_some_and(|l| &l.target == target)
             && let Some(l) = self.dock.ui.list.take()
         {
-            l.win.close();
+            drop(l);
             log::info("dock-win", &[("window", "List"), ("state", "closed")]);
         }
     }
@@ -530,7 +528,7 @@ impl App {
         }
     }
 
-    /// The number of rows changed under an open list: the window is repositioned with its new size, centred on the slot again.
+    /// The open list has another number of rows or another slot: the same window is placed again, centred on its slot.
     fn dock_list_resize(&mut self, target: &TargetId) {
         let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
         let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };
@@ -542,9 +540,18 @@ impl App {
         let anchor_local = (global.0 - geo.window.0, global.1 - geo.window.1);
         let App { dock, globals, compositor, pool, qh, .. } = self;
         let mut env = Env { globals, compositor, pool, qh };
-        if let Some(l) = dock.ui.list.as_mut().filter(|l| &l.target == target) {
-            l.global = global;
-            l.win.resize(&mut env, anchor_local, size, Some(global));
+        let placed = match dock.ui.list.as_mut().filter(|l| &l.target == target) {
+            Some(l) => {
+                l.global = global;
+                l.win.resize(&mut env, anchor_local, size, Some(global))
+            }
+            None => return,
+        };
+        if !placed {
+            // this window cannot be placed again: it goes (dropping it closes it) and the list is mapped anew at the new place
+            dock.ui.list = None;
+            self.dock_list_map(target);
+            return;
         }
         self.dock_list_draw(target);
     }
@@ -634,7 +641,7 @@ impl App {
     fn dock_close_menus(&mut self, notify: bool) {
         let had_menu = self.dock.ui.menu.is_some();
         if let Some(m) = self.dock.ui.menu.take() {
-            m.win.close();
+            drop(m);
             log::info("dock-win", &[("window", "Menu"), ("state", "closed")]);
         }
         self.dock.ui.menu_anchor = None;
@@ -647,7 +654,7 @@ impl App {
     fn dock_close_window_menu(&mut self, notify: bool) {
         let Some(m) = self.dock.ui.wmenu.take() else { return };
         let target = m.target.clone();
-        m.win.close();
+        drop(m);
         log::info("dock-win", &[("window", "WindowMenu"), ("state", "closed")]);
         if notify {
             let now = self.dock.ui.now();

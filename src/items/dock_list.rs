@@ -103,7 +103,7 @@ pub enum Act {
     Redraw,
     /// a drop animation runs: ask for frames until [`ListModel::animating`] is false
     Animate,
-    /// the list's size changed (`wins` changed while it is up)
+    /// the list that is up changed its size (`wins`) or its slot (`anchorItem`): the same window is placed again
     Resize,
 }
 
@@ -162,6 +162,18 @@ impl ListModel {
         self.anim = Anim::Idle;
     }
 
+    /// `listPopup.visible = false; listPopup.anchorItem = null`: the ONE place where the list ends (`hideList(true)` and the end of
+    /// `dropOut`). The window goes with it, and a destroyed window sends no leave, so what the pointer did over it ends here too
+    /// (`listHover.hovered` and the rows' hover are false by themselves in the original once the Dialog is hidden).
+    fn closed(&mut self) -> Vec<Act> {
+        self.anim = Anim::Idle;
+        self.visible = false;
+        self.anchor = None;
+        self.hover_row = None;
+        self.list_hovered = false;
+        vec![Act::Unmap]
+    }
+
     /// A frame at `now`: an animation that ended leaves its value; `dropOut` ends with `listPopup.visible = false; anchorItem = null`
     /// (`ScriptAction`, `:277`).
     pub fn tick(&mut self, now: f64) -> Vec<Act> {
@@ -174,13 +186,7 @@ impl ListModel {
             }
             Anim::Out { start, .. } if now - start >= DROP_MS => {
                 self.offset = -self.height();
-                self.anim = Anim::Idle;
-                self.visible = false;
-                self.anchor = None;
-                // the window is destroyed, so no leave event will come: `listHover.hovered` is false by itself in the original
-                self.hover_row = None;
-                self.list_hovered = false;
-                vec![Act::Unmap]
+                self.closed()
             }
             _ => vec![Act::Redraw],
         }
@@ -283,11 +289,12 @@ impl ListModel {
         self.anim = Anim::Idle;
         self.offset = -self.height();
         self.anim = Anim::In { from: self.offset, start: now };
-        self.visible = true;
         self.hover_row = None;
-        // a new window is mapped (the old one, if any, is destroyed): the pointer is not over it yet
-        self.list_hovered = false;
-        vec![Act::Map, Act::Animate]
+        // The Dialog is ONE object: `visible = true` on a list that is already up changes nothing, its new `anchorItem` moves it
+        // (`visualParent`) and the new `wins` resize it. Only a hidden list is mapped.
+        let first = if self.visible { Act::Resize } else { Act::Map };
+        self.visible = true;
+        vec![first, Act::Animate]
     }
 
     /// `hideList(now)` (`:293-300`).
@@ -301,12 +308,7 @@ impl ListModel {
             return Vec::new();
         }
         if now_flag {
-            self.anim = Anim::Idle;
-            self.visible = false;
-            self.anchor = None;
-            self.hover_row = None;
-            self.list_hovered = false;
-            return vec![Act::Unmap];
+            return self.closed();
         }
         if matches!(self.anim, Anim::Out { .. }) {
             return Vec::new();
@@ -514,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_to_another_slot_with_windows_reopens_from_above() {
+    fn moving_to_another_slot_with_windows_moves_the_one_window_and_drops_in_from_above() {
         let rows = vec![win(0, false), win(1, false)];
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
@@ -522,7 +524,9 @@ mod tests {
         m.tick(40.0);
         m.enter(Some("w:1".into()));
         let acts = m.show_fired(&rows, &[], 50.0);
-        assert_eq!(acts, [Act::Map, Act::Animate]);
+        // the Dialog is one object: it is already visible, so it is placed at the new slot, not mapped again
+        assert_eq!(acts, [Act::Resize, Act::Animate]);
+        assert!(m.visible);
         assert_eq!(m.anchor.as_deref(), Some("w:1"));
         assert_eq!(m.offset_at(50.0), -46.0);
     }
