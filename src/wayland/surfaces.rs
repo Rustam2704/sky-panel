@@ -780,8 +780,9 @@ impl App {
     pub(crate) fn menu_input(&mut self, ev: super::input::Ev) {
         if let popup::Outcome::Activate(i) = self.surfaces.menu.input(ev) {
             let Some(entry) = popup::ENTRIES.get(i) else { return };
-            // the action of "Configure Sky Panel…" is the settings window of step 4.2; until then it is the event the bench asserts
+            // the action of "Configure Sky Panel…" starts `sky-panel settings` (step 4.2); the event is what the bench asserts
             log::info("settings-open", &[("source", "context-menu"), ("entry", entry.id)]);
+            crate::settingswin::launch::start_window();
             log::info("menu", &[("state", "closed"), ("reason", "entry")]);
             self.surfaces.menu.close();
         }

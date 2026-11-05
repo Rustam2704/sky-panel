@@ -6,6 +6,10 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("set") {
         std::process::exit(sky_panel::cli::set_main(&args[2..]));
     }
+    // step 4.2: the settings window is a process of its own
+    if args.get(1).map(String::as_str) == Some("settings") {
+        std::process::exit(sky_panel::settingswin::settings_main());
+    }
     if let Err(e) = sky_panel::wayland::app::run() {
         sky_panel::log::error("fatal", &[("error", &e.to_string())]);
         std::process::exit(1);

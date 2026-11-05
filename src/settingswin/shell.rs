@@ -1,0 +1,321 @@
+//! The window's frame: the category list on the left, the page, and the OK / Apply / Cancel row, with the rules of Plasma's
+//! `AppletConfiguration.qml` (plasma-desktop `desktoppackage/contents/configuration/`), which hosts the two pages in the original:
+//! - categories "Icons" then "Look" (the plasmoids' `config.qml`, `ConfigModel`), the Icons page first (config.qml:6-14);
+//! - Apply is enabled once the page signalled a change (`wasConfigurationChangedSignalSent`, :40, :166-170) and is cleared by Apply, OK
+//!   and by opening a page (:467, :459, :143);
+//! - OK = apply and close (:456-461); Apply = `saveConfig()` (:464-469);
+//! - Cancel, Escape and the window's close button = `closing()` (:42-49, :80-85): with Apply enabled the "Apply Settings" prompt opens
+//!   (Apply / Discard / Cancel, :382-402) and the window stays; otherwise it closes;
+//! - choosing another category with Apply enabled asks the same (:287-296); Discard opens the page anyway, the old page's session is closed
+//!   and so restores its snapshot (SettingsSession.onDestruction); Apply applies and then does the same as Discard;
+//! - Return = OK, Escape = Cancel when no field took the key (:480-481).
+//!
+//! The window size rule of SkyDialogSize.qml is in `size_rule` below.
+
+use super::geom::Rect;
+use super::input::{Ev, Key};
+use super::kit::{Align, Gui, T, with_alpha};
+use super::pages::{IconsPage, LookPage};
+use super::session::Runner;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageId {
+    Icons,
+    Look,
+}
+
+impl PageId {
+    pub const ALL: [PageId; 2] = [PageId::Icons, PageId::Look];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PageId::Icons => "Icons",
+            PageId::Look => "Look",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            PageId::Icons => "preferences-desktop-icons",
+            PageId::Look => "preferences-desktop-color",
+        }
+    }
+}
+
+enum Page {
+    Icons(Box<IconsPage>),
+    Look(Box<LookPage>),
+}
+
+impl Page {
+    fn id(&self) -> PageId {
+        match self {
+            Page::Icons(_) => PageId::Icons,
+            Page::Look(_) => PageId::Look,
+        }
+    }
+
+    fn session(&mut self) -> &mut super::session::Session {
+        match self {
+            Page::Icons(p) => &mut p.session,
+            Page::Look(p) => &mut p.session,
+        }
+    }
+
+    fn modal_open(&self) -> bool {
+        match self {
+            Page::Icons(p) => p.modal_open(),
+            Page::Look(p) => p.modal_open(),
+        }
+    }
+}
+
+/// The "Apply Settings" prompt: `Some(target)` while open; the target is the page to open afterwards, or `None` to close the window.
+type Prompt = Option<PageId>;
+
+pub struct Shell {
+    factory: Box<dyn Fn() -> Runner>,
+    page: Page,
+    /// the Apply button's enabled state (`wasConfigurationChangedSignalSent`)
+    pub apply_enabled: bool,
+    /// the count of changes the page's session had when last looked at
+    seen_runs: u32,
+    prompt: Option<Prompt>,
+    /// the window should go away
+    pub quit: bool,
+}
+
+/// SkyDialogSize.qml:13-23: the window opens at 900 x 700, at most the screen's available area; a size the owner set by resizing is left
+/// alone (the stock rule only changes the stock size, 45 x 35 grid units).
+pub fn size_rule(available: Option<(u32, u32)>) -> (u32, u32) {
+    match available {
+        Some((w, h)) => (900.min(w), 700.min(h)),
+        None => (900, 700),
+    }
+}
+
+impl Shell {
+    pub fn new(factory: Box<dyn Fn() -> Runner>) -> Shell {
+        let page = Page::Icons(Box::new(IconsPage::open(factory())));
+        Shell { factory, page, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
+    }
+
+    pub fn current(&self) -> PageId {
+        self.page.id()
+    }
+
+    /// `open(item)` (:118-150): the old page goes away (its session restores unsaved changes), the new one starts from the file.
+    fn open_page(&mut self, id: PageId) {
+        self.page.session().close();
+        self.page = match id {
+            PageId::Icons => Page::Icons(Box::new(IconsPage::open((self.factory)()))),
+            PageId::Look => Page::Look(Box::new(LookPage::open((self.factory)()))),
+        };
+        self.apply_enabled = false;
+        self.seen_runs = 0;
+    }
+
+    /// `applyAction`: `saveConfig()`, the button is disabled again.
+    fn apply(&mut self) {
+        self.page.session().save();
+        self.apply_enabled = false;
+    }
+
+    /// `closing()` (:42-49): false when the prompt took over.
+    pub fn request_close(&mut self) {
+        if self.apply_enabled {
+            self.prompt = Some(None);
+        } else {
+            self.quit = true;
+        }
+    }
+
+    /// `categories.openCategory(item)` (:287-296)
+    fn open_category(&mut self, id: PageId) {
+        if id == self.page.id() {
+            return;
+        }
+        if self.apply_enabled {
+            self.prompt = Some(Some(id));
+        } else {
+            self.open_page(id);
+        }
+    }
+
+    /// The window is going away: unsaved changes of the page's session are restored (`Component.onDestruction`).
+    pub fn shutdown(&mut self) {
+        self.page.session().close();
+    }
+
+    fn sync_changes(&mut self) {
+        let runs = self.page.session().runs;
+        if runs != self.seen_runs {
+            self.seen_runs = runs;
+            self.apply_enabled = true;
+        }
+    }
+
+    pub fn frame(&mut self, g: &mut Gui, win: Rect) {
+        g.fill(win, 0.0, g.pal.window);
+        let blocked = self.prompt.is_some() || self.page.modal_open();
+        let side_w = 170.0;
+        let foot_h = 52.0;
+        let content = Rect::new(win.x + side_w + 1.0, win.y, win.w - side_w - 1.0, win.h - foot_h);
+        g.blocked = blocked;
+
+        // ---- categories
+        for (i, id) in PageId::ALL.iter().enumerate() {
+            let r = Rect::new(win.x, win.y + i as f64 * 56.0, side_w, 56.0);
+            if category(g, &format!("cat.{}", id.name()), r, id.icon(), id.name(), *id == self.page.id()) {
+                self.open_category(*id);
+            }
+        }
+        g.fill(Rect::new(win.x + side_w, win.y, 1.0, win.h), 0.0, g.pal.border);
+
+        // ---- the page
+        match &mut self.page {
+            Page::Icons(p) => p.frame(g, content),
+            Page::Look(p) => p.frame(g, content),
+        }
+        self.sync_changes();
+
+        // ---- OK / Apply / Cancel (:404-436)
+        g.fill(Rect::new(win.x + side_w + 1.0, win.bottom() - foot_h, win.w - side_w - 1.0, 1.0), 0.0, g.pal.border);
+        let by = win.bottom() - foot_h + 11.0;
+        let mut x = win.right() - 16.0 - 96.0;
+        let cancel = g.button("foot.cancel", Rect::new(x, by, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
+        x -= 8.0 + 96.0;
+        let apply = g.button("foot.apply", Rect::new(x, by, 96.0, 30.0), Some("dialog-ok-apply"), "Apply", self.apply_enabled);
+        x -= 8.0 + 96.0;
+        let ok = g.button("foot.ok", Rect::new(x, by, 96.0, 30.0), Some("dialog-ok"), "OK", true);
+        // Keys.onReturnPressed / onEscapePressed (:480-481): only what no widget took
+        let mut key_ok = false;
+        let mut key_cancel = false;
+        if !blocked && !g.consumed_already() {
+            match g.ev {
+                Some(Ev::Key(Key::Enter, _)) => {
+                    key_ok = true;
+                    g.consume();
+                }
+                Some(Ev::Key(Key::Escape, _)) => {
+                    key_cancel = true;
+                    g.consume();
+                }
+                _ => {}
+            }
+        }
+        g.blocked = false;
+        if ok || key_ok {
+            // acceptAction: apply, then close (the session is saved, nothing to restore)
+            self.apply();
+            self.quit = true;
+        } else if apply {
+            self.apply();
+        } else if cancel || key_cancel {
+            self.request_close();
+        }
+
+        // ---- dialogs of the page (on top of the page, over the dimmed window)
+        if self.prompt.is_none() {
+            match &mut self.page {
+                Page::Icons(p) => p.modal_frame(g, win),
+                Page::Look(p) => p.modal_frame(g, win),
+            }
+        }
+        self.sync_changes();
+        g.draw_popups();
+        if let Some(target) = self.prompt {
+            self.prompt_frame(g, win, target);
+        }
+    }
+
+    /// `messageDialog` (:382-402)
+    fn prompt_frame(&mut self, g: &mut Gui, win: Rect, target: Prompt) {
+        let f = g.dialog_frame(win, (440.0, 190.0), "Apply Settings");
+        let lines = g.wrap("The current page has unsaved changes. Apply the changes or discard them?", T::NORMAL, f.w - 32.0);
+        let lh = g.text_h(T::NORMAL);
+        for (i, l) in lines.iter().enumerate() {
+            g.text(f.x + 16.0, f.y + 54.0 + i as f64 * lh, l, T::NORMAL);
+        }
+        let y = f.bottom() - 42.0;
+        let mut x = f.right() - 16.0 - 96.0;
+        let cancel = g.button("prompt.cancel", Rect::new(x, y, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
+        x -= 8.0 + 100.0;
+        let discard = g.button("prompt.discard", Rect::new(x, y, 100.0, 30.0), Some("dialog-cancel"), "Discard", true);
+        x -= 8.0 + 96.0;
+        let apply = g.button("prompt.apply", Rect::new(x, y, 96.0, 30.0), Some("dialog-ok-apply"), "Apply", true);
+        let mut esc = false;
+        if !g.consumed_already() && matches!(g.ev, Some(Ev::Key(Key::Escape, _))) {
+            esc = true;
+            g.consume();
+        }
+        let _ = with_alpha;
+        let _ = Align::Left;
+        if apply {
+            // onApplied: applyAction, then discarded()
+            self.apply();
+            self.discarded(target);
+        } else if discard {
+            self.discarded(target);
+        } else if cancel || esc {
+            self.prompt = None;
+        }
+    }
+
+    /// `onDiscarded` (:392-401)
+    fn discarded(&mut self, target: Prompt) {
+        self.apply_enabled = false;
+        self.prompt = None;
+        match target {
+            Some(id) => self.open_page(id),
+            None => self.quit = true,
+        }
+    }
+}
+
+/// One row of the category list (`ConfigCategoryDelegate`): icon and name, the open page highlighted. True when activated.
+fn category(g: &mut Gui, id: &str, r: Rect, icon: &str, name: &str, selected: bool) -> bool {
+    let sid = g.id(id);
+    g.focusable(sid, true);
+    let hit = g.hit(r);
+    let mut clicked = false;
+    match &g.ev {
+        Some(Ev::Down(..)) if hit => {
+            g.st.active = Some(sid);
+            g.st.focus = Some(sid);
+            g.consume();
+        }
+        Some(Ev::Up(..)) if g.st.active == Some(sid) => {
+            clicked = hit;
+            g.consume();
+        }
+        Some(Ev::Key(Key::Enter | Key::Space, _)) if g.focused(sid) => {
+            clicked = true;
+            g.consume();
+        }
+        _ => {}
+    }
+    if selected {
+        g.fill(r, 0.0, with_alpha(g.pal.accent, 0.45));
+    } else if hit {
+        g.fill(r, 0.0, with_alpha(g.pal.accent, 0.15));
+    }
+    if g.focused(sid) {
+        g.stroke(r.inset(2.0), 3.0, g.pal.accent, 2.0);
+    }
+    g.icon(icon, 22, r.x + 14.0, r.y + 8.0, 1.0);
+    g.text_in(Rect::new(r.x, r.y + 32.0, r.w, 20.0), name, T::NORMAL, Align::Centre);
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_opens_at_900_by_700_and_fits_small_screens() {
+        assert_eq!(size_rule(None), (900, 700));
+        assert_eq!(size_rule(Some((2880, 1800))), (900, 700));
+        assert_eq!(size_rule(Some((800, 600))), (800, 600));
+    }
+}

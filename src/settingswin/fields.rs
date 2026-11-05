@@ -1,0 +1,363 @@
+//! Text field, spin box and editable combo box of the widget kit (`QQC2.TextField`, `QQC2.SpinBox`, `QQC2.ComboBox { editable }` as the
+//! settings pages use them). `editingFinished` of the original = Enter or the focus leaving the field.
+
+use super::geom::Rect;
+use super::input::{Ev, Key};
+use super::kit::{Align, Gui, Id, T, mix, with_alpha};
+use super::textedit::TextEdit;
+
+/// What a field did in one pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FieldOut {
+    /// the text changed by typing
+    pub changed: bool,
+    /// `editingFinished`: Enter, or the focus left the field
+    pub finished: bool,
+    /// the field just got the focus
+    pub gained: bool,
+}
+
+/// JS `parseInt(text)`: leading blanks, an optional sign, the leading digits; anything else is `None` (NaN).
+pub fn parse_int_prefix(t: &str) -> Option<i32> {
+    let t = t.trim_start();
+    let (neg, rest) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let v: i64 = digits.parse().ok()?;
+    i32::try_from(if neg { -v } else { v }).ok()
+}
+
+impl Gui<'_> {
+    /// Width of the first `n` characters of `text`.
+    pub fn prefix_w(&mut self, text: &str, n: usize) -> f64 {
+        let end = text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+        self.text_w(&text[..end], T::NORMAL)
+    }
+
+    /// The character boundary nearest to `x` (logical px from the start of the text).
+    pub fn index_at(&mut self, text: &str, x: f64) -> usize {
+        let n = text.chars().count();
+        let mut prev = 0.0;
+        for i in 1..=n {
+            let w = self.prefix_w(text, i);
+            if x < (prev + w) / 2.0 {
+                return i - 1;
+            }
+            prev = w;
+        }
+        n
+    }
+
+    /// The shared field machinery: focus by click or Tab, the cursor, typing, `finished`. `text` is the field's string.
+    fn edit_core(&mut self, id: Id, r: Rect, text: &mut String, placeholder: &str, enabled: bool, digits_only: bool) -> FieldOut {
+        self.focusable(id, enabled);
+        let hit = enabled && self.hit(r);
+        let inner = Rect::new(r.x + 6.0, r.y, (r.w - 12.0).max(1.0), r.h);
+        let mut out = FieldOut::default();
+        let mut es = self.st.edits.remove(&id).unwrap_or_default();
+        es.te.clamp(text);
+        match self.ev.clone() {
+            Some(Ev::Down(x, _)) if hit => {
+                self.st.active = Some(id);
+                self.st.focus = Some(id);
+                self.consume();
+                let i = self.index_at(text, x - inner.x + es.scroll_x);
+                es.te.cursor = i;
+                if !self.mods.shift {
+                    es.te.anchor = i;
+                }
+            }
+            Some(Ev::Move(x, _)) if self.st.active == Some(id) && self.st.down => {
+                self.consume();
+                es.te.cursor = self.index_at(text, x - inner.x + es.scroll_x);
+            }
+            Some(Ev::Up(..)) if self.st.active == Some(id) => self.consume(),
+            Some(Ev::Key(k, mods)) if self.focused(id) && enabled => {
+                let (changed, took) = es.te.key(text, k, mods);
+                out.changed |= changed;
+                if took {
+                    self.consume();
+                } else if k == Key::Enter {
+                    out.finished = true;
+                    self.consume();
+                }
+            }
+            Some(Ev::Text(s)) if self.focused(id) && enabled => {
+                let s: String = if digits_only { s.chars().filter(|c| c.is_ascii_digit() || *c == '-' || *c == '+').collect() } else { s };
+                if es.te.insert(text, &s) {
+                    out.changed = true;
+                }
+                self.consume();
+            }
+            _ => {}
+        }
+        let now = self.focused(id);
+        if now && !es.had_focus {
+            out.gained = true;
+            if self.st.active != Some(id) {
+                es.te = TextEdit::at_end(text);
+            }
+        }
+        if es.had_focus && !now {
+            out.finished = true;
+        }
+        es.had_focus = now;
+        es.te.clamp(text);
+
+        // keep the cursor inside the visible part
+        let caret = self.prefix_w(text, es.te.cursor);
+        if self.text_w(text, T::NORMAL) <= inner.w - 2.0 {
+            es.scroll_x = 0.0;
+        } else if caret - es.scroll_x > inner.w - 2.0 {
+            es.scroll_x = caret - inner.w + 2.0;
+        } else if caret - es.scroll_x < 0.0 {
+            es.scroll_x = caret;
+        }
+
+        if self.paint {
+            self.paint_field(r, inner, text, placeholder, enabled, hit, now, &es, caret);
+        }
+        self.st.edits.insert(id, es);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_field(&mut self, r: Rect, inner: Rect, text: &str, placeholder: &str, enabled: bool, hit: bool, focused: bool, es: &super::kit::EditState, caret: f64) {
+        self.fill(r, 3.0, self.pal.field);
+        let edge = if focused { self.pal.accent } else if hit { mix(self.pal.border, self.pal.accent, 0.5) } else { self.pal.border };
+        self.stroke(r, 3.0, edge, if focused { 2.0 } else { 1.0 });
+        let t = T::NORMAL.disabled(enabled);
+        let th = self.text_h(t);
+        let ty = r.y + ((r.h - th) / 2.0).trunc();
+        let (a, b) = es.te.range();
+        let (xa, xb) = (self.prefix_w(text, a), self.prefix_w(text, b));
+        let (accent, fg) = (self.pal.accent, self.pal.fg);
+        let x0 = inner.x - es.scroll_x;
+        self.clipped(inner, |g| {
+            if focused && a != b {
+                g.fill(Rect::new(x0 + xa, ty, xb - xa, th), 0.0, with_alpha(accent, 0.55));
+            }
+            if text.is_empty() && !placeholder.is_empty() && !focused {
+                g.text(x0, ty, placeholder, T::NORMAL.dim(0.5).disabled(enabled));
+            } else {
+                g.text(x0, ty, text, t);
+            }
+            if focused {
+                g.fill(Rect::new(x0 + caret, ty, 1.0, th), 0.0, fg);
+            }
+        });
+    }
+
+    /// A one-line text field. The string is the caller's; cursor and selection are the kit's.
+    pub fn text_field(&mut self, id: &str, r: Rect, text: &mut String, placeholder: &str, enabled: bool) -> FieldOut {
+        let id = self.id(id);
+        self.edit_core(id, r, text, placeholder, enabled, false)
+    }
+
+    /// A spin box (`QQC2.SpinBox`): `[-] value [+]`. The text is `fmt(value)` until the field gets the focus; typed text is read with
+    /// `parseInt` and clamped when editing finishes. Returns the new value when the user changed it (`onValueModified`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spin(&mut self, id: &str, r: Rect, value: i32, from: i32, to: i32, step: i32, fmt: &dyn Fn(i32) -> String, enabled: bool) -> Option<i32> {
+        let sid = self.id(id);
+        let bw = 26.0;
+        let (rest, plus_r) = r.split_right(bw);
+        let (minus_r, field_r) = rest.split_left(bw);
+        let mut new = None;
+        let clamp = |v: i32| v.clamp(from, to);
+        if self.button(&format!("{id}.minus"), minus_r, None, "−", enabled && value > from) {
+            new = Some(clamp(value - step));
+        }
+        if self.button(&format!("{id}.plus"), plus_r, None, "+", enabled && value < to) {
+            new = Some(clamp(value + step));
+        }
+        let mut es_buf = self.st.edits.get_mut(&sid).and_then(|e| e.buf.take());
+        let mut shown = es_buf.clone().unwrap_or_else(|| fmt(value));
+        let out = self.edit_core(sid, field_r, &mut shown, "", enabled, true);
+        if out.gained {
+            es_buf = Some(shown.clone());
+            if let Some(e) = self.st.edits.get_mut(&sid) {
+                e.te.select_all(&shown);
+            }
+        }
+        if out.changed {
+            es_buf = Some(shown.clone());
+        }
+        if out.finished {
+            if let Some(v) = es_buf.as_deref().and_then(parse_int_prefix).map(clamp)
+                && v != value
+            {
+                new = Some(v);
+            }
+            es_buf = None;
+        }
+        // the keys and the wheel of a focused / hovered spin box
+        if enabled {
+            let focused = self.focused(sid);
+            let hover = self.hit(r);
+            let dir = match self.ev {
+                Some(Ev::Key(Key::Up, _)) if focused => 1,
+                Some(Ev::Key(Key::Down, _)) if focused => -1,
+                Some(Ev::Wheel(w)) if hover => {
+                    if w < 0.0 {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+                _ => 0,
+            };
+            if dir != 0 {
+                self.consume();
+                let v = clamp(value + dir * step);
+                if v != value {
+                    new = Some(v);
+                }
+                es_buf = None;
+            }
+        }
+        if new.is_some() {
+            es_buf = None;
+        }
+        if let Some(e) = self.st.edits.get_mut(&sid) {
+            e.buf = es_buf;
+        }
+        new
+    }
+
+    /// An editable combo box: a text field with an arrow; its list (all `options` that contain the typed text) opens on the arrow or while
+    /// typing. Returns `(finished, text_changed_by_choice)`: `finished` = `editingFinished` / `accepted` / a choice; the chosen option
+    /// replaces the text.
+    pub fn combo(&mut self, id: &str, r: Rect, text: &mut String, options: &[String], enabled: bool) -> FieldOut {
+        let cid = self.id(id);
+        let (field_r, arrow_r) = r.split_right(26.0);
+        let mut out = self.edit_core(cid, field_r, text, "", enabled, false);
+        let open = self.st.combo_open == Some(cid);
+        if self.button(&format!("{id}.arrow"), arrow_r, None, if open { "▴" } else { "▾" }, enabled) {
+            self.st.combo_open = if open { None } else { Some(cid) };
+            self.st.focus = Some(cid);
+        }
+        if out.changed && self.focused(cid) {
+            self.st.combo_open = Some(cid);
+        }
+        if !self.focused(cid) && self.st.combo_open == Some(cid) && !self.st.captures.iter().any(|c| c.contains(self.st.pointer)) {
+            self.st.combo_open = None;
+        }
+        if matches!(self.ev, Some(Ev::Key(Key::Escape, _))) && self.st.combo_open == Some(cid) {
+            self.st.combo_open = None;
+            self.consume();
+        }
+        if self.st.combo_open == Some(cid) {
+            let needle = text.to_lowercase();
+            let shown: Vec<&String> = options.iter().filter(|o| needle.is_empty() || o.to_lowercase().contains(&needle)).collect();
+            let rows = shown.len().min(8);
+            if rows > 0 {
+                let row_h = 26.0;
+                let list = Rect::new(r.x, r.bottom() + 1.0, r.w, row_h * rows as f64 + 2.0);
+                self.capture(list);
+                let off_id = id_scroll(cid);
+                let content = row_h * shown.len() as f64;
+                let off = self.scroll_offset(off_id, list, content);
+                let mut chosen = None;
+                let hit_list = self.hit_popup(list);
+                if let Some(Ev::Down(..)) = self.ev
+                    && hit_list
+                {
+                    let y = self.st.pointer.1 - list.y - 1.0 + off;
+                    let i = (y / row_h).floor();
+                    if i >= 0.0 && (i as usize) < shown.len() {
+                        chosen = Some(shown[i as usize].clone());
+                    }
+                    self.consume();
+                }
+                self.popups.push(PopupDraw { list, shown: shown.iter().map(|s| (*s).clone()).collect(), off, row_h });
+                if let Some(c) = chosen {
+                    *text = c;
+                    out.finished = true;
+                    out.changed = true;
+                    self.st.combo_open = None;
+                    if let Some(e) = self.st.edits.get_mut(&cid) {
+                        e.te = TextEdit::at_end(text);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn id_scroll(id: Id) -> Id {
+    id ^ 0x0005_c011
+}
+
+/// A popup list that is drawn after the page (so it is on top).
+pub struct PopupDraw {
+    pub list: Rect,
+    pub shown: Vec<String>,
+    pub off: f64,
+    pub row_h: f64,
+}
+
+impl Gui<'_> {
+    /// The scroll offset of a scrollable region `view` showing `content` px of height; the wheel over it scrolls by 3 rows of 26 px.
+    pub fn scroll_offset(&mut self, id: Id, view: Rect, content: f64) -> f64 {
+        let max = (content - view.h).max(0.0);
+        let mut off = self.st.scroll.get(&id).copied().unwrap_or(0.0);
+        if let Some(Ev::Wheel(w)) = self.ev
+            && (self.hit(view) || self.hit_popup(view))
+        {
+            off += w * 26.0 * 3.0;
+            self.consume();
+        }
+        off = off.clamp(0.0, max);
+        self.st.scroll.insert(id, off);
+        off
+    }
+
+    /// Paints the popups queued by this pass (call at the end of the page's pass).
+    pub fn draw_popups(&mut self) {
+        let popups = std::mem::take(&mut self.popups);
+        if !self.paint {
+            return;
+        }
+        for p in popups {
+            self.fill(p.list, 3.0, self.pal.raised);
+            self.stroke(p.list, 3.0, self.pal.accent, 1.0);
+            let inner = p.list.inset(1.0);
+            let hover = self.hit_popup(p.list).then(|| ((self.st.pointer.1 - inner.y + p.off) / p.row_h).floor());
+            self.clipped(inner, |g| {
+                for (i, s) in p.shown.iter().enumerate() {
+                    let y = inner.y + i as f64 * p.row_h - p.off;
+                    if y + p.row_h < inner.y || y > inner.bottom() {
+                        continue;
+                    }
+                    let row = Rect::new(inner.x, y, inner.w, p.row_h);
+                    if hover == Some(i as f64) {
+                        g.fill(row, 0.0, with_alpha(g.pal.accent, 0.6));
+                    }
+                    g.text_in(Rect::new(row.x + 6.0, row.y, row.w - 12.0, row.h), s, T::NORMAL, Align::Left);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_int_prefix;
+
+    #[test]
+    fn parse_int_is_js_parse_int() {
+        assert_eq!(parse_int_prefix("105%"), Some(105));
+        assert_eq!(parse_int_prefix("  -20 px"), Some(-20));
+        assert_eq!(parse_int_prefix("+7"), Some(7));
+        assert_eq!(parse_int_prefix("abc"), None);
+        assert_eq!(parse_int_prefix(""), None);
+        assert_eq!(parse_int_prefix("-"), None);
+        assert_eq!(parse_int_prefix("12abc3"), Some(12));
+    }
+}

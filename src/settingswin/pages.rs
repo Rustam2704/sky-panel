@@ -1,0 +1,400 @@
+//! The two pages: Look (SkyPanelLookPage.qml, with SkyColorField.qml and SkyFontField.qml) and Icons (SkyPanelIconsPage.qml). Data rules are in
+//! `models.rs`; this file lays the widgets out and turns what the user did into `Session` calls.
+
+use super::composite::{Act, FIELD_H, dialog_start};
+use super::dialogs::{ColourDialog, DialogOut, FontDialog, installed_families};
+use super::geom::Rect;
+use super::kit::{Align, Gui, T};
+use super::list::ListOut;
+use super::models::{self, AddForm, AppEntry, OwnFields};
+use super::session::{Runner, Session};
+
+/// Kirigami `Units.gridUnit` of the window's default font (the line height of Noto Sans 10).
+const LABEL_W: f64 = 130.0;
+const ROW: f64 = 38.0;
+/// `QQC2.SpinBox` width in the forms.
+const SPIN_W: f64 = 132.0;
+/// The colour a `SkyColorField` shows for an unset value unless the page gives one (SkyColorField.qml:12).
+const GREY: [u8; 3] = [0x80, 0x80, 0x80];
+
+/// What a chooser sets when accepted.
+pub enum Target {
+    /// `look.<prop>`
+    Look(&'static str),
+    /// `item.<key>.color` / `item.<key>.font`
+    Item(String),
+}
+
+pub enum Chooser {
+    Colour { target: Target, dlg: ColourDialog },
+    Font { target: Target, dlg: FontDialog },
+}
+
+impl Chooser {
+    fn colour(target: Target, title: &str, value: &str, shown_default: [u8; 3]) -> Chooser {
+        Chooser::Colour { target, dlg: ColourDialog::new(title, &dialog_start(value, shown_default)) }
+    }
+
+    fn font(g: &Gui, target: Target, family: &str) -> Chooser {
+        // `Qt.font({family: field.family !== "" ? field.family : Qt.application.font.family})` (SkyFontField.qml:22)
+        let current = if family.is_empty() { g.default_family() } else { family.to_string() };
+        Chooser::Font { target, dlg: FontDialog::new("Choose font", installed_families(), &current) }
+    }
+}
+
+/// Draws the open chooser; when accepted its value goes to the session as the page's `setLook` / `setItem`.
+fn chooser_frame(chooser: &mut Option<Chooser>, g: &mut Gui, win: Rect, session: &mut Session) {
+    let Some(c) = chooser else { return };
+    let (out, call) = match c {
+        Chooser::Colour { target, dlg } => {
+            let out = dlg.frame(g, win);
+            let v = dlg.result();
+            (
+                out,
+                match target {
+                    Target::Look(p) => models::look_call(p, Some(&v)),
+                    Target::Item(k) => models::item_call(k, "color", Some(v)),
+                },
+            )
+        }
+        Chooser::Font { target, dlg } => {
+            let out = dlg.frame(g, win);
+            let v = dlg.selected.clone();
+            (
+                out,
+                match target {
+                    Target::Look(p) => models::look_call(p, Some(&v)),
+                    Target::Item(k) => models::item_call(k, "font", Some(v)),
+                },
+            )
+        }
+    };
+    match out {
+        DialogOut::Accept => {
+            session.set(&call);
+            *chooser = None;
+        }
+        DialogOut::Cancel => *chooser = None,
+        DialogOut::None => {}
+    }
+}
+
+// =====================================================================================================================================
+// Look
+
+pub struct LookPage {
+    pub session: Session,
+    chooser: Option<Chooser>,
+}
+
+impl LookPage {
+    pub fn open(runner: Runner) -> LookPage {
+        LookPage { session: Session::open(runner), chooser: None }
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.chooser.is_some()
+    }
+
+    /// Look:38-114 (the `Kirigami.FormLayout`).
+    pub fn frame(&mut self, g: &mut Gui, area: Rect) {
+        let look = self.session.look().clone();
+        let enabled = self.session.ready();
+        let (lx, fx) = (area.x + 16.0, area.x + 16.0 + LABEL_W + 16.0);
+        let mut y = area.y + 16.0;
+        let label = |g: &mut Gui, y: f64, s: &str| g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), s, T::NORMAL, Align::Right);
+
+        label(g, y, "Font:");
+        let family = models::font_family(&look["font"]).to_string();
+        match g.font_field("look.font", fx, y, &family, enabled) {
+            Act::Open => self.chooser = Some(Chooser::font(g, Target::Look("font"), &family)),
+            Act::Reset => self.session.set(&models::look_call("font", None)),
+            Act::None => {}
+        }
+        y += ROW;
+        for (prop, text, from, to, id) in [("text_scale", "Text size:", 75, 150, "look.text"), ("gap_scale", "Gaps:", 50, 200, "look.gaps")] {
+            label(g, y, text);
+            let pct = models::percent_of(&look, prop);
+            if let Some(v) = g.spin(id, Rect::new(fx, y, SPIN_W, FIELD_H), pct, from, to, 5, &|v| format!("{v}%"), enabled) {
+                self.session.set(&models::look_percent_call(prop, v));
+            }
+            y += ROW;
+        }
+        y += 14.0;
+        let accent = [g.pal.accent[0], g.pal.accent[1], g.pal.accent[2]];
+        for (prop, text, title, shown) in [
+            ("accent", "Accent colour:", "Accent colour", accent),
+            ("light", "Light colour:", "Light colour", GREY),
+            ("muted", "Muted colour:", "Muted colour", GREY),
+            ("text", "Text colour:", "Text colour", GREY),
+        ] {
+            label(g, y, text);
+            let value = look[prop].as_str().unwrap_or("").to_string();
+            match g.colour_field(&format!("look.{prop}"), fx, y, &value, shown, enabled) {
+                Act::Open => self.chooser = Some(Chooser::colour(Target::Look(prop), title, &value, shown)),
+                Act::Reset => self.session.set(&models::look_call(prop, None)),
+                Act::None => {}
+            }
+            y += ROW;
+        }
+        y += 14.0;
+        if g.button("look.reset", Rect::new(fx, y, 230.0, FIELD_H), Some("edit-reset"), "Reset panel to defaults", enabled) {
+            self.session.run("reset", &[]);
+        }
+        error_line(g, area, &self.session);
+    }
+
+    pub fn modal_frame(&mut self, g: &mut Gui, win: Rect) {
+        chooser_frame(&mut self.chooser, g, win, &mut self.session);
+    }
+}
+
+fn error_line(g: &mut Gui, area: Rect, session: &Session) {
+    if let Some(e) = &session.error {
+        let c = g.pal.danger;
+        g.text_in(Rect::new(area.x + 16.0, area.bottom() - 28.0, area.w - 32.0, 22.0), e, T::NORMAL.dim(0.9), Align::Left);
+        g.fill(Rect::new(area.x + 8.0, area.bottom() - 26.0, 3.0, 18.0), 1.0, c);
+    }
+}
+
+// =====================================================================================================================================
+// Icons
+
+pub struct IconsPage {
+    pub session: Session,
+    sel_key: String,
+    /// the key the own fields were loaded for (`onSelKeyChanged: loadOwnFields()`)
+    loaded_key: Option<String>,
+    own: OwnFields,
+    apps: Vec<AppEntry>,
+    chooser: Option<Chooser>,
+    add: Option<AddForm>,
+}
+
+const DETAILS_H: f64 = 372.0;
+
+impl IconsPage {
+    pub fn open(runner: Runner) -> IconsPage {
+        let mut session = Session::open(runner);
+        // Icons:381-385 `sky-panel set apps` at page start
+        let out = session.run_raw(&["apps".to_string()]);
+        let apps = if out.code == 0 { models::parse_apps(&out.stdout) } else { Vec::new() };
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps, chooser: None, add: None }
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.chooser.is_some() || self.add.is_some()
+    }
+
+    fn sel(&self) -> Option<&serde_json::Value> {
+        models::selected(self.session.items(), &self.sel_key)
+    }
+
+    fn load_own_fields(&mut self) {
+        let sel = models::selected(self.session.items(), &self.sel_key);
+        self.own = models::own_fields(sel, &self.apps);
+        self.loaded_key = Some(self.sel_key.clone());
+    }
+
+    fn call(&mut self, pairs: Option<Vec<(String, Option<String>)>>) {
+        if let Some(p) = pairs {
+            self.session.set(&p);
+        }
+    }
+
+    pub fn frame(&mut self, g: &mut Gui, area: Rect) {
+        let items: Vec<serde_json::Value> = self.session.items().to_vec();
+        let rows = models::rows_of(&items);
+        // sync(): a selected row that is gone clears the selection (Icons:78-79)
+        if !self.sel_key.is_empty() && !rows.iter().any(|r| r.key == self.sel_key) {
+            self.sel_key.clear();
+        }
+        if self.loaded_key.as_deref() != Some(self.sel_key.as_str()) {
+            self.load_own_fields();
+        }
+        let enabled = self.session.ready();
+
+        // ---- the list (Icons:122-181)
+        let list_r = Rect::new(area.x, area.y, area.w, (area.h - DETAILS_H).max(80.0));
+        for out in g.row_list("icons.list", list_r, &rows, &self.sel_key) {
+            match out {
+                ListOut::Select(k) => self.sel_key = k,
+                ListOut::Visible(k, on) => self.session.set(&models::visible_call(&k, on)),
+                ListOut::Moved { from, to } => self.session.run("move", &models::move_args(&items, from, to)),
+            }
+        }
+
+        // ---- the details block (Icons:183-376)
+        let top = list_r.bottom();
+        g.fill(Rect::new(area.x, top, area.w, 1.0), 0.0, g.pal.border);
+        let sel = self.sel().cloned();
+        let title = sel.as_ref().map_or_else(|| "Select an item to change its size, colour, font and gap".to_string(), models::label_of);
+        g.text_in(Rect::new(area.x + 8.0, top + 6.0, area.w - 16.0, 24.0), &title, T::BOLD, Align::Left);
+        let d = models::details_of(sel.as_ref());
+        let key = self.sel_key.clone();
+        let (lx, fx) = (area.x + 16.0, area.x + 16.0 + LABEL_W + 16.0);
+        let mut y = top + 36.0;
+        let label = |g: &mut Gui, y: f64, s: &str| g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), s, T::NORMAL, Align::Right);
+        let form = enabled && d.editable;
+
+        label(g, y, "Size:");
+        if let Some(v) = g.spin("icons.size", Rect::new(fx, y, SPIN_W, FIELD_H), d.size_pct, 75, 150, 5, &|v| format!("{v}%"), form && d.size_enabled) {
+            self.session.set(&models::scale_call(&key, v));
+        }
+        y += 34.0;
+        label(g, y, "Colour:");
+        match g.colour_field("icons.colour", fx, y, &d.colour, GREY, form && d.size_enabled) {
+            Act::Open => self.chooser = Some(Chooser::colour(Target::Item(key.clone()), "Item colour", &d.colour, GREY)),
+            Act::Reset => self.session.set(&models::item_call(&key, "color", None)),
+            Act::None => {}
+        }
+        y += 34.0;
+        label(g, y, "Font:");
+        match g.font_field("icons.font", fx, y, &d.font, form && d.size_enabled) {
+            Act::Open => self.chooser = Some(Chooser::font(g, Target::Item(key.clone()), &d.font)),
+            Act::Reset => self.session.set(&models::item_call(&key, "font", None)),
+            Act::None => {}
+        }
+        y += 34.0;
+        label(g, y, d.gap_label);
+        let gap_fmt = |v: i32| format!("{v} px");
+        if let Some(v) = g.spin("icons.gap", Rect::new(fx, y, SPIN_W, FIELD_H), d.gap_value, d.gap_from, d.gap_to, 1, &gap_fmt, form && d.gap_enabled) {
+            let prop = if sel.as_ref().is_some_and(|s| models::kind_of(s) == "gap") { "width" } else { "gap" };
+            self.session.set(&models::item_call(&key, prop, Some(v.to_string())));
+        }
+        y += 40.0;
+
+        // the own item's fields (Icons:307-355): one stack, the rows keep their place
+        let kind = sel.as_ref().map_or("", |s| models::kind_of(s)).to_string();
+        let (ox, ow) = (area.x + 16.0, (area.w - 32.0).min(560.0));
+        let field_x = ox + 126.0 + 16.0;
+        let field_w = (ow - 126.0 - 16.0).max(80.0);
+        match kind.as_str() {
+            "command" => {
+                g.text_in(Rect::new(ox, y, 126.0, FIELD_H), "Command:", T::NORMAL, Align::Left);
+                let mut text = std::mem::take(&mut self.own.exec);
+                let out = g.text_field("icons.exec", Rect::new(field_x, y, field_w, FIELD_H), &mut text, "prints <txt>text</txt>", enabled);
+                self.own.exec = text;
+                if out.finished {
+                    let call = models::exec_finished(sel.as_ref(), &self.own.exec);
+                    self.call(call);
+                }
+                y += 34.0;
+                g.text_in(Rect::new(ox, y, 126.0, FIELD_H), "Every (seconds):", T::NORMAL, Align::Left);
+                if let Some(v) = g.spin("icons.period", Rect::new(field_x, y, SPIN_W, FIELD_H), self.own.period, 1, 3600, 1, &|v| v.to_string(), enabled) {
+                    self.own.period = v;
+                    let call = models::period_call(sel.as_ref(), v);
+                    self.call(call);
+                }
+                y += 34.0;
+                g.text_in(Rect::new(ox, y, 126.0, FIELD_H), "On click:", T::NORMAL, Align::Left);
+                let mut text = std::mem::take(&mut self.own.click);
+                let out = g.text_field("icons.click", Rect::new(field_x, y, field_w, FIELD_H), &mut text, "command to run", enabled);
+                self.own.click = text;
+                if out.finished {
+                    let call = models::click_finished(sel.as_ref(), &self.own.click);
+                    self.call(call);
+                }
+            }
+            "launcher" => {
+                g.text_in(Rect::new(ox, y, 126.0, FIELD_H), "Application:", T::NORMAL, Align::Left);
+                let names: Vec<String> = self.apps.iter().map(|a| a.name.clone()).collect();
+                let mut text = std::mem::take(&mut self.own.app);
+                let out = g.combo("icons.app", Rect::new(field_x, y, field_w, FIELD_H), &mut text, &names, enabled);
+                self.own.app = text;
+                // onActivated / onAccepted / focus lost -> commitApp()
+                if out.finished {
+                    let call = models::commit_app(sel.as_ref(), &self.apps, &self.own.app);
+                    self.call(call);
+                }
+            }
+            _ => {}
+        }
+
+        // ---- Add… / Remove (Icons:356-376)
+        let by = area.bottom() - 40.0;
+        if g.button("icons.add", Rect::new(area.x + 8.0, by, 100.0, FIELD_H), Some("list-add"), "Add…", enabled) {
+            self.add = Some(AddForm::default());
+        }
+        let own_sel = sel.as_ref().is_some_and(models::is_own);
+        if g.button("icons.remove", Rect::new(area.x + 8.0 + 108.0, by, 110.0, FIELD_H), Some("list-remove"), "Remove", enabled && own_sel) {
+            self.sel_key.clear();
+            self.session.run("remove", &models::remove_args(&key));
+        }
+        error_line(g, Rect::new(area.x, area.y, area.w, area.h - 44.0), &self.session);
+    }
+
+    pub fn modal_frame(&mut self, g: &mut Gui, win: Rect) {
+        chooser_frame(&mut self.chooser, g, win, &mut self.session);
+        if self.add.is_some() {
+            self.add_frame(g, win);
+        }
+    }
+
+    /// The "Add to the panel" dialog (Icons:386-480).
+    fn add_frame(&mut self, g: &mut Gui, win: Rect) {
+        let Some(mut form) = self.add.take() else { return };
+        let f = g.dialog_frame(win, (560.0, 300.0), "Add to the panel");
+        let x = f.x + 16.0;
+        g.text_in(Rect::new(x, f.y + 52.0, 110.0, FIELD_H), "Type:", T::NORMAL, Align::Left);
+        // QQC2.ComboBox of three entries: three buttons, the chosen one marked
+        for (i, name) in models::ADD_KINDS.iter().enumerate() {
+            let r = Rect::new(x + 126.0 + i as f64 * 122.0, f.y + 52.0, 118.0, FIELD_H);
+            if g.button(&format!("add.kind.{i}"), r, None, name, true) {
+                form.kind = i;
+            }
+            if form.kind == i {
+                g.stroke(r, 4.0, g.pal.accent, 2.0);
+            }
+        }
+        let (fx, fw) = (x + 126.0, f.w - 32.0 - 126.0);
+        let mut y = f.y + 100.0;
+        match form.kind {
+            0 => {
+                g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Command:", T::NORMAL, Align::Left);
+                g.text_field("add.exec", Rect::new(fx, y, fw, FIELD_H), &mut form.exec, "prints <txt>text</txt>", true);
+                y += 38.0;
+                g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Every (seconds):", T::NORMAL, Align::Left);
+                if let Some(v) = g.spin("add.period", Rect::new(fx, y, SPIN_W, FIELD_H), form.period, 1, 3600, 1, &|v| v.to_string(), true) {
+                    form.period = v;
+                }
+                y += 38.0;
+                g.text_in(Rect::new(x, y, 126.0, FIELD_H), "On click:", T::NORMAL, Align::Left);
+                g.text_field("add.click", Rect::new(fx, y, fw, FIELD_H), &mut form.click, "command to run", true);
+            }
+            1 => {
+                g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Application:", T::NORMAL, Align::Left);
+                let names: Vec<String> = self.apps.iter().map(|a| a.name.clone()).collect();
+                g.combo("add.app", Rect::new(fx, y, fw, FIELD_H), &mut form.app, &names, true);
+            }
+            _ => {
+                g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Width (px):", T::NORMAL, Align::Left);
+                if let Some(v) = g.spin("add.width", Rect::new(fx, y, SPIN_W, FIELD_H), form.width, 1, 400, 1, &|v| v.to_string(), true) {
+                    form.width = v;
+                }
+            }
+        }
+        let valid = form.valid(&self.apps);
+        let out = match g.dialog_buttons(f, valid) {
+            DialogOut::None => g.dialog_keys(valid),
+            o => o,
+        };
+        g.draw_popups();
+        match out {
+            DialogOut::Accept => {
+                let before = models::rows_of(self.session.items()).len();
+                self.session.run("add", &form.args(&self.apps));
+                let rows = models::rows_of(self.session.items());
+                // `selectNewest`: a row that appeared is selected and shown (Icons:84, 74-77)
+                if rows.len() > before
+                    && let Some(last) = rows.last()
+                {
+                    self.sel_key = last.key.clone();
+                    g.scroll_list_to_end("icons.list");
+                }
+            }
+            DialogOut::Cancel => {}
+            DialogOut::None => self.add = Some(form),
+        }
+    }
+}

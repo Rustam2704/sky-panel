@@ -1,0 +1,478 @@
+//! The data rules of the two pages, free of drawing: what each field shows from the state and which `sky-panel set` call each change makes.
+//! Every function names the QML lines of `desktop-hosts/spectre/share/sky-desktop/plasma/` it translates (`Look` = SkyPanelLookPage.qml,
+//! `Icons` = SkyPanelIconsPage.qml).
+
+use serde_json::Value;
+
+use super::list::Row;
+
+/// JS `Math.round`: halves go up.
+pub fn js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+/// `value || fallback` of a JSON number (0 and a missing value take the fallback).
+fn num_or(v: &Value, fallback: f64) -> f64 {
+    v.as_f64().filter(|x| *x != 0.0).unwrap_or(fallback)
+}
+
+/// A string field, empty when missing or not a string.
+fn text_of(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+// ---- Look page ---------------------------------------------------------------------------------------------------------------
+
+/// `Math.round(factor * 100)` of the PercentSpin (Look:36-37): `look.text_scale || 1`, `look.gap_scale || 1`.
+pub fn percent_of(look: &Value, prop: &str) -> i32 {
+    js_round(num_or(&look[prop], 1.0) * 100.0) as i32
+}
+
+/// `onChosen: setLook(prop, value / 100)` (Look:62-66): the call for a percentage.
+pub fn look_percent_call(prop: &str, pct: i32) -> Vec<(String, Option<String>)> {
+    // JS `String(1.05)`: the shortest text that reads back the same number, which is what `{}` prints
+    vec![(format!("look.{prop}"), Some(format!("{}", f64::from(pct) / 100.0)))]
+}
+
+/// `setLook(prop, value)` (Look:36-45): `value === null` is the word `null` (reset to the default).
+pub fn look_call(prop: &str, value: Option<&str>) -> Vec<(String, Option<String>)> {
+    vec![(format!("look.{prop}"), value.map(str::to_string))]
+}
+
+/// The family of `look.font` (Look:72): empty when no font is set.
+pub fn font_family(font: &Value) -> &str {
+    text_of(&font["family"])
+}
+
+// ---- Icons page: rows ----------------------------------------------------------------------------------------------------------
+
+pub const OWN_KINDS: [&str; 3] = ["command", "launcher", "gap"];
+
+/// `names[kind] || kind` (Icons:47-50)
+pub fn kind_name(kind: &str) -> &str {
+    match kind {
+        "apple" => "Apple menu",
+        "kickoff" => "Application launcher",
+        "spacer" => "Space between the sides",
+        "dock" => "Dock",
+        "workspace" => "Desktops",
+        "telegram" => "Telegram",
+        "wifi" => "Wi-Fi",
+        "ping" => "Ping",
+        "cpu" => "CPU",
+        "memory" => "Memory",
+        "gpu" => "GPU",
+        "weather" => "Weather",
+        "battery" => "Battery",
+        "audio" => "Sound",
+        "layout" => "Keyboard layout",
+        "date" => "Date",
+        "clock" => "Clock",
+        "power" => "Power",
+        other => other,
+    }
+}
+
+/// `keyOf(it)` (Icons:51): the id of an own item, else the kind.
+pub fn key_of(it: &Value) -> String {
+    match it["id"].as_str().filter(|s| !s.is_empty()) {
+        Some(id) => id.to_string(),
+        None => text_of(&it["kind"]).to_string(),
+    }
+}
+
+pub fn kind_of(it: &Value) -> &str {
+    text_of(&it["kind"])
+}
+
+pub fn is_own(it: &Value) -> bool {
+    OWN_KINDS.contains(&kind_of(it))
+}
+
+pub fn is_fixed(it: &Value) -> bool {
+    it["fixed"].as_bool().unwrap_or(false)
+}
+
+/// `labelOf(it)` (Icons:52-57)
+pub fn label_of(it: &Value) -> String {
+    match kind_of(it) {
+        "command" => format!("Command: {}", text_of(&it["exec"])),
+        "launcher" => format!("App: {}", text_of(&it["app"])),
+        "gap" => "Gap".to_string(),
+        k => kind_name(k).to_string(),
+    }
+}
+
+/// `detailOf(it)` (Icons:58-63)
+pub fn detail_of(it: &Value) -> String {
+    if is_fixed(it) {
+        return "Stays in place: items move on either side of it".to_string();
+    }
+    match kind_of(it) {
+        "command" => format!("Every {} s", js_round(num_or(&it["period"], 1000.0) / 100.0) / 10.0),
+        "gap" => format!("{} px wide", num_or(&it["width"], 0.0)),
+        _ => String::new(),
+    }
+}
+
+/// `row(it)` (Icons:64-67)
+pub fn row_of(it: &Value) -> Row {
+    Row { key: key_of(it), label: label_of(it), detail: detail_of(it), vis: it["visible"].as_bool() != Some(false), fixed: is_fixed(it) }
+}
+
+/// The rows of the list: every item except the Application launcher, which is part of the Apple menu (Icons:71-73).
+pub fn rows_of(items: &[Value]) -> Vec<Row> {
+    items.iter().filter(|it| kind_of(it) != "kickoff").map(row_of).collect()
+}
+
+/// `itemIndex(r)` (Icons:116-120): list row -> index in `panel.json` items (the hidden kickoff row sits at a fixed place no drag crosses).
+pub fn item_index(items: &[Value], r: usize) -> usize {
+    match items.iter().position(|it| kind_of(it) == "kickoff") {
+        Some(k) if r >= k => r + 1,
+        _ => r,
+    }
+}
+
+/// `onDropped` (Icons:208-212): the `move` call of a drop.
+pub fn move_args(items: &[Value], from: usize, to: usize) -> Vec<String> {
+    vec![format!("from={}", item_index(items, from)), format!("to={}", item_index(items, to))]
+}
+
+/// `sel` (Icons:23-26)
+pub fn selected<'a>(items: &'a [Value], sel_key: &str) -> Option<&'a Value> {
+    items.iter().find(|it| key_of(it) == sel_key)
+}
+
+// ---- Icons page: the details block ---------------------------------------------------------------------------------------------
+
+/// What the fixed rows of the details block show for the selected item (Icons:262-306).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Details {
+    /// `FormLayout.enabled`: an item is selected and it is not fixed (QML:258, `selEditable`)
+    pub editable: bool,
+    pub size_enabled: bool,
+    pub size_pct: i32,
+    pub colour: String,
+    pub font: String,
+    pub gap_enabled: bool,
+    pub gap_label: &'static str,
+    pub gap_from: i32,
+    pub gap_to: i32,
+    pub gap_value: i32,
+}
+
+pub fn details_of(sel: Option<&Value>) -> Details {
+    let editable = sel.is_some_and(|s| !is_fixed(s));
+    let kind = sel.map_or("", kind_of);
+    let is_gap = kind == "gap";
+    Details {
+        editable,
+        size_enabled: editable && !is_gap,
+        size_pct: sel.map_or(100, |s| if num_or(&s["scale"], 0.0) != 0.0 { js_round(num_or(&s["scale"], 0.0) * 100.0) as i32 } else { 100 }),
+        colour: sel.map_or("", |s| text_of(&s["color"])).to_string(),
+        font: sel.map_or("", |s| font_family(&s["font"])).to_string(),
+        gap_enabled: editable && kind != "dock",
+        gap_label: if is_gap { "Width:" } else { "Gap:" },
+        gap_from: if is_gap { 1 } else { -20 },
+        gap_to: if is_gap { 400 } else { 200 },
+        gap_value: match sel {
+            None => 0,
+            Some(s) if is_gap => num_or(&s["width"], 0.0) as i32,
+            Some(s) => num_or(&s["gap"], 0.0) as i32,
+        },
+    }
+}
+
+/// `setItem(prop, value)` (Icons:75-91): the path is `item.<key>.<prop>`; `None` is the word `null`.
+pub fn item_call(key: &str, prop: &str, value: Option<String>) -> Vec<(String, Option<String>)> {
+    vec![(format!("item.{key}.{prop}"), value)]
+}
+
+/// `setVisible(key, on)` (Icons:92-98)
+pub fn visible_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
+    item_call(key, "visible", Some(on.to_string()))
+}
+
+/// `onValueModified: setItem("scale", (value / 100).toFixed(2))` (Icons:270)
+pub fn scale_call(key: &str, pct: i32) -> Vec<(String, Option<String>)> {
+    item_call(key, "scale", Some(format!("{:.2}", f64::from(pct) / 100.0)))
+}
+
+/// `ownPeriod` shows `Math.round(period / 1000)` (Icons:109)
+pub fn period_seconds(it: &Value) -> i32 {
+    js_round(num_or(&it["period"], 1000.0) / 1000.0) as i32
+}
+
+// ---- Icons page: applications --------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+}
+
+/// The answer of `sky-panel set apps`: `[{id, name, icon}]` (Icons:381-383).
+pub fn parse_apps(text: &str) -> Vec<AppEntry> {
+    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(text.trim()) else { return Vec::new() };
+    list.iter()
+        .filter_map(|a| Some(AppEntry { id: a["id"].as_str()?.to_string(), name: a["name"].as_str()?.to_string() }))
+        .collect()
+}
+
+/// `appId(text)` (Icons:99-103): the id of the application of that name, else the text as typed.
+pub fn app_id(apps: &[AppEntry], text: &str) -> String {
+    let t = text.trim();
+    apps.iter().find(|a| a.name == t).map_or_else(|| t.to_string(), |a| a.id.clone())
+}
+
+/// `appName(id)` (Icons:104-108)
+pub fn app_name(apps: &[AppEntry], id: &str) -> String {
+    apps.iter().find(|a| a.id == id).map_or_else(|| id.to_string(), |a| a.name.clone())
+}
+
+// ---- Icons page: the fields of an own item ---------------------------------------------------------------------------------------
+
+/// `loadOwnFields()` (Icons:109-114): the text fields under the list for the selected item.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct OwnFields {
+    pub exec: String,
+    pub period: i32,
+    pub click: String,
+    pub app: String,
+}
+
+pub fn own_fields(sel: Option<&Value>, apps: &[AppEntry]) -> OwnFields {
+    let command = sel.filter(|s| kind_of(s) == "command");
+    OwnFields {
+        exec: command.map_or("", |s| text_of(&s["exec"])).to_string(),
+        period: command.map_or(5, period_seconds),
+        click: command.map_or("", |s| text_of(&s["click"])).to_string(),
+        app: sel.filter(|s| kind_of(s) == "launcher").map_or(String::new(), |s| app_name(apps, text_of(&s["app"]))),
+    }
+}
+
+/// `ownExec.onEditingFinished` (Icons:340): the call, if the text is a change.
+pub fn exec_finished(sel: Option<&Value>, text: &str) -> Option<Vec<(String, Option<String>)>> {
+    let s = sel.filter(|s| kind_of(s) == "command")?;
+    let t = text.trim();
+    (!t.is_empty() && t != text_of(&s["exec"])).then(|| item_call(&key_of(s), "exec", Some(t.to_string())))
+}
+
+/// `ownClick.onEditingFinished` (Icons:352): an empty text sets `null`.
+pub fn click_finished(sel: Option<&Value>, text: &str) -> Option<Vec<(String, Option<String>)>> {
+    let s = sel.filter(|s| kind_of(s) == "command")?;
+    let t = text.trim();
+    (t != text_of(&s["click"])).then(|| item_call(&key_of(s), "click", if t.is_empty() { None } else { Some(t.to_string()) }))
+}
+
+/// `ownPeriod.onValueModified` (Icons:346)
+pub fn period_call(sel: Option<&Value>, seconds: i32) -> Option<Vec<(String, Option<String>)>> {
+    let s = sel.filter(|s| kind_of(s) == "command")?;
+    Some(item_call(&key_of(s), "period", Some((i64::from(seconds) * 1000).to_string())))
+}
+
+/// `commitApp()` (Icons:109-113)
+pub fn commit_app(sel: Option<&Value>, apps: &[AppEntry], text: &str) -> Option<Vec<(String, Option<String>)>> {
+    let s = sel.filter(|s| kind_of(s) == "launcher")?;
+    let id = app_id(apps, text);
+    (!id.is_empty() && id != text_of(&s["app"])).then(|| item_call(&key_of(s), "app", Some(id)))
+}
+
+/// `Remove` (Icons:373): `run("remove", "id=" + quote(key))`; the argv carries the key as it is.
+pub fn remove_args(key: &str) -> Vec<String> {
+    vec![format!("id={key}")]
+}
+
+// ---- Icons page: the Add dialog ----------------------------------------------------------------------------------------------------
+
+/// The form of "Add to the panel" (Icons:386-480); `openFresh()` resets it (Icons:397-402).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddForm {
+    /// 0 command output, 1 app launcher, 2 gap
+    pub kind: usize,
+    pub exec: String,
+    pub period: i32,
+    pub click: String,
+    pub app: String,
+    pub width: i32,
+}
+
+impl Default for AddForm {
+    fn default() -> AddForm {
+        AddForm { kind: 0, exec: String::new(), period: 5, click: String::new(), app: String::new(), width: 20 }
+    }
+}
+
+pub const ADD_KINDS: [&str; 3] = ["Command output", "App launcher", "Gap"];
+
+impl AddForm {
+    /// `valid` (Icons:407-408): the OK button's enabled state.
+    pub fn valid(&self, apps: &[AppEntry]) -> bool {
+        match self.kind {
+            0 => !self.exec.trim().is_empty(),
+            1 => !app_id(apps, &self.app).is_empty(),
+            _ => true,
+        }
+    }
+
+    /// `onAccepted` (Icons:410-421): the arguments of `add`.
+    pub fn args(&self, apps: &[AppEntry]) -> Vec<String> {
+        match self.kind {
+            0 => {
+                let mut a = vec!["kind=command".to_string(), format!("exec={}", self.exec.trim()), format!("period={}", i64::from(self.period) * 1000)];
+                if !self.click.trim().is_empty() {
+                    a.push(format!("click={}", self.click.trim()));
+                }
+                a
+            }
+            1 => vec!["kind=launcher".to_string(), format!("app={}", app_id(apps, &self.app))],
+            _ => vec!["kind=gap".to_string(), format!("width={}", self.width)],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn items() -> Vec<Value> {
+        vec![
+            json!({"kind": "apple", "visible": true, "gap": 0, "scale": 1.0, "color": null, "font": null}),
+            json!({"kind": "kickoff", "visible": true, "gap": 0, "scale": 1.0, "color": null, "font": null}),
+            json!({"kind": "spacer", "visible": true, "gap": 0, "scale": 1.0, "color": null, "font": null, "fixed": true}),
+            json!({"kind": "command", "id": "c1", "visible": false, "exec": "date", "period": 2500, "click": "foot"}),
+            json!({"kind": "launcher", "id": "l1", "visible": true, "app": "org.kde.dolphin"}),
+            json!({"kind": "gap", "id": "g1", "visible": true, "width": 20}),
+            json!({"kind": "dock", "visible": true, "gap": 6, "scale": 1.25, "color": "#112233", "font": {"family": "Consolas", "file": "x"}}),
+        ]
+    }
+
+    #[test]
+    fn rows_skip_kickoff_and_carry_the_original_labels() {
+        let rows = rows_of(&items());
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].label, "Apple menu");
+        assert_eq!(rows[1].key, "spacer");
+        assert!(rows[1].fixed && rows[1].detail.starts_with("Stays in place"));
+        assert_eq!(rows[2].key, "c1");
+        assert_eq!(rows[2].label, "Command: date");
+        assert_eq!(rows[2].detail, "Every 2.5 s");
+        assert!(!rows[2].vis);
+        assert_eq!(rows[3].label, "App: org.kde.dolphin");
+        assert_eq!((rows[4].label.as_str(), rows[4].detail.as_str()), ("Gap", "20 px wide"));
+        assert_eq!(rows[5].label, "Dock");
+    }
+
+    #[test]
+    fn a_drop_maps_list_rows_to_panel_indexes_around_kickoff() {
+        let it = items();
+        // kickoff sits at index 1: list row 0 -> item 0, list row 1 -> item 2
+        assert_eq!(item_index(&it, 0), 0);
+        assert_eq!(item_index(&it, 1), 2);
+        assert_eq!(item_index(&it, 3), 4);
+        assert_eq!(move_args(&it, 3, 5), vec!["from=4", "to=6"]);
+        // no kickoff: unchanged
+        assert_eq!(item_index(&it[..1], 0), 0);
+    }
+
+    #[test]
+    fn look_calls_follow_the_original() {
+        assert_eq!(look_percent_call("text_scale", 105), vec![("look.text_scale".to_string(), Some("1.05".to_string()))]);
+        assert_eq!(look_percent_call("gap_scale", 100), vec![("look.gap_scale".to_string(), Some("1".to_string()))]);
+        assert_eq!(look_percent_call("gap_scale", 50), vec![("look.gap_scale".to_string(), Some("0.5".to_string()))]);
+        assert_eq!(look_call("accent", None), vec![("look.accent".to_string(), None)]);
+        assert_eq!(percent_of(&json!({"text_scale": 1.15}), "text_scale"), 115);
+        assert_eq!(percent_of(&json!({"text_scale": 0.0}), "text_scale"), 100);
+        assert_eq!(percent_of(&json!({}), "gap_scale"), 100);
+    }
+
+    #[test]
+    fn item_calls_use_the_item_path() {
+        assert_eq!(scale_call("dock", 115), vec![("item.dock.scale".to_string(), Some("1.15".to_string()))]);
+        assert_eq!(visible_call("c1", false), vec![("item.c1.visible".to_string(), Some("false".to_string()))]);
+        assert_eq!(item_call("dock", "color", None), vec![("item.dock.color".to_string(), None)]);
+    }
+
+    #[test]
+    fn details_follow_the_selection() {
+        let it = items();
+        let none = details_of(None);
+        assert!(!none.editable && none.gap_value == 0);
+        let dock = details_of(Some(&it[6]));
+        assert!(dock.size_enabled && !dock.gap_enabled);
+        assert_eq!((dock.size_pct, dock.colour.as_str(), dock.font.as_str()), (125, "#112233", "Consolas"));
+        let gap = details_of(Some(&it[5]));
+        assert!(!gap.size_enabled && gap.gap_enabled);
+        assert_eq!((gap.gap_label, gap.gap_from, gap.gap_to, gap.gap_value), ("Width:", 1, 400, 20));
+        let apple = details_of(Some(&it[0]));
+        assert_eq!((apple.gap_label, apple.gap_from, apple.gap_to), ("Gap:", -20, 200));
+        let fixed = details_of(Some(&it[2]));
+        assert!(!fixed.editable && !fixed.size_enabled && !fixed.gap_enabled);
+    }
+
+    #[test]
+    fn own_fields_commit_rules() {
+        let it = items();
+        let cmd = Some(&it[3]);
+        let apps = vec![AppEntry { id: "org.kde.dolphin".into(), name: "Dolphin".into() }];
+        assert_eq!(own_fields(cmd, &apps), OwnFields { exec: "date".into(), period: 3, click: "foot".into(), app: String::new() });
+        assert_eq!(own_fields(Some(&it[4]), &apps).app, "Dolphin");
+        assert_eq!(own_fields(None, &apps), OwnFields { exec: String::new(), period: 5, click: String::new(), app: String::new() });
+        // exec: only a non-empty change
+        assert_eq!(exec_finished(cmd, "  uptime "), Some(vec![("item.c1.exec".to_string(), Some("uptime".to_string()))]));
+        assert_eq!(exec_finished(cmd, "date"), None);
+        assert_eq!(exec_finished(cmd, "   "), None);
+        // click: an empty text clears it
+        assert_eq!(click_finished(cmd, ""), Some(vec![("item.c1.click".to_string(), None)]));
+        assert_eq!(click_finished(cmd, "foot"), None);
+        // period in ms
+        assert_eq!(period_call(cmd, 7), Some(vec![("item.c1.period".to_string(), Some("7000".to_string()))]));
+        // the launcher: a name becomes its id, an unknown text stays
+        assert_eq!(commit_app(Some(&it[4]), &apps, "Dolphin"), None);
+        assert_eq!(commit_app(Some(&it[4]), &apps, "firefox"), Some(vec![("item.l1.app".to_string(), Some("firefox".to_string()))]));
+        assert_eq!(commit_app(Some(&it[4]), &apps, ""), None);
+        // wrong kinds do nothing
+        assert_eq!(exec_finished(Some(&it[4]), "x"), None);
+    }
+
+    #[test]
+    fn the_add_form_validates_and_builds_arguments() {
+        let apps = vec![AppEntry { id: "org.kde.dolphin".into(), name: "Dolphin".into() }];
+        let mut f = AddForm::default();
+        assert!(!f.valid(&apps));
+        f.exec = " date ".into();
+        f.click = " foot ".into();
+        f.period = 3;
+        assert!(f.valid(&apps));
+        assert_eq!(f.args(&apps), vec!["kind=command", "exec=date", "period=3000", "click=foot"]);
+        f.click = "  ".into();
+        assert_eq!(f.args(&apps), vec!["kind=command", "exec=date", "period=3000"]);
+        f.kind = 1;
+        assert!(!f.valid(&apps));
+        f.app = "Dolphin".into();
+        assert!(f.valid(&apps));
+        assert_eq!(f.args(&apps), vec!["kind=launcher", "app=org.kde.dolphin"]);
+        f.kind = 2;
+        assert!(f.valid(&apps));
+        assert_eq!(f.args(&apps), vec!["kind=gap", "width=20"]);
+    }
+
+    #[test]
+    fn apps_parse_and_map() {
+        let apps = parse_apps(r#"[{"id":"a","name":"Alpha","icon":"x"},{"id":"b","name":"Beta"}]"#);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(app_id(&apps, " Beta "), "b");
+        assert_eq!(app_id(&apps, "zeta"), "zeta");
+        assert_eq!(app_name(&apps, "a"), "Alpha");
+        assert_eq!(app_name(&apps, "q"), "q");
+        assert!(parse_apps("not json").is_empty());
+    }
+
+    #[test]
+    fn js_round_rounds_halves_up() {
+        assert_eq!(js_round(2.5), 3.0);
+        assert_eq!(js_round(-2.5), -2.0);
+        assert_eq!(js_round(104.99999999999999), 105.0);
+    }
+}
