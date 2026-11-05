@@ -5,7 +5,7 @@
 # this scenario talks to that server over a unix socket in the run dir. No scope in, no call to, the owner's live manager.
 # Only ExecStart= and Environment=/log of the unit are replaced by a drop-in (the bench binary, wrapped in bwrap with the live /run/user
 # hidden, the bench's Wayland socket by ABSOLUTE path, bench bus and XDG dirs, one log file per process); Restart=, RestartSec=, StartLimit*,
-# Type=, SyslogIdentifier=, OnFailure= are the unit's own (OnFailure's desk-notify@ is a stub in the private config that writes the unit name).
+# Type=notify, SyslogIdentifier=, OnFailure= are the unit's own (OnFailure's desk-notify@ is a stub in the private config that writes the unit name).
 # Checks: (0) `systemd-analyze --user verify`; (1) unit properties as systemd reads them; (2) one kill -9 -> restarted <= 1 s, both docks and
 # the 47 px work areas back, exactly one panel process and one layer surface per output on the wire (no double strut), flap numbers measured
 # from a KWin monitor script (recorded, not claimed); (3) a crash loop: 5 kills inside StartLimitIntervalSec -> the unit stays `failed`
@@ -64,6 +64,7 @@ JS
     mkdir -p "$sd/cfg/systemd/user/sky-panel.service.d"
     {
         echo '[Service]'
+        echo 'NotifyAccess=all'   # the unit is Type=notify; the panel is a child of bwrap here, not the main pid
         echo 'ExecStart='
         echo "ExecStart=/bin/sh -c 'exec /usr/bin/bwrap --ro-bind / / --bind /tmp /tmp --ro-bind $home $home --tmpfs /run/user/$uid --dev /dev --dev-bind-try /dev/dri /dev/dri --proc /proc --die-with-parent -- $PANEL_BENCH_DIR/bin/sky-panel 2>$sd/plog/panel.\$\$\$\$.log'"
         for v in XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME DBUS_SESSION_BUS_ADDRESS SKY_THEME SKY_DESKTOP_SHARE SKY_FAKE_INTERNAL_OUTPUT; do
@@ -76,7 +77,7 @@ JS
     sdctl daemon-reload
     echo "UNIT_PROPS: $(sdctl show "$unit" -p Type -p Restart -p RestartUSec -p StartLimitIntervalUSec -p StartLimitBurst -p SyslogIdentifier -p OnFailure -p WantedBy -p After -p PartOf | tr '\n' ' ')"
     local props; props=$(sdctl show "$unit" -p Type -p Restart -p RestartUSec -p StartLimitIntervalUSec -p StartLimitBurst -p SyslogIdentifier)
-    for want in Type=exec Restart=always RestartUSec=200ms StartLimitIntervalUSec=30s StartLimitBurst=5 SyslogIdentifier=sky-panel; do
+    for want in Type=notify Restart=always RestartUSec=200ms StartLimitIntervalUSec=30s StartLimitBurst=5 SyslogIdentifier=sky-panel; do
         grep -qx "$want" <<<"$props" && echo "OK   unit property $want" || { echo "FAIL unit property $want"; rc=1; }
     done
     sdctl show "$unit" -p OnFailure | grep -q 'desk-notify@sky-panel.service' && echo 'OK   OnFailure=desk-notify@sky-panel.service' || { echo 'FAIL OnFailure'; rc=1; }

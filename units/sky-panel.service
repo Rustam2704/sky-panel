@@ -10,7 +10,10 @@ StartLimitBurst=5
 OnFailure=desk-notify@%n.service
 
 [Service]
-Type=exec
+# Type=notify: the panel sends READY=1 (src/notify.rs) when every output has its surface and the 47 px zone is in force, so `systemctl start`
+# (and `sky-panel migrate`) returns exactly then; a panel that never gets there is stopped by TimeoutStartSec and restarted by Restart=always
+Type=notify
+TimeoutStartSec=30s
 ExecStart=%h/.local/bin/sky-panel
 # any exit is restarted (the panel has no reason to end by itself); the short delay keeps the work-area flap of a crash short (D-15)
 Restart=always
@@ -20,6 +23,6 @@ Slice=session.slice
 # no watchdog and no cleanup unit: the panel resets the files it publishes itself at every start (step 1.8)
 TimeoutStopSec=5
 
-# Installed as a file, enabled by step 5.6 only: units.txt carries the row as a comment until then
+# Installed as a file by `make apply` (units.txt carries the row as a comment); enabled and started only by `sky-panel migrate` (step 5.6)
 [Install]
 WantedBy=graphical-session.target

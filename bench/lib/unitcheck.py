@@ -30,16 +30,21 @@ import sys
 import time
 
 ALLOWED = {"show", "cat", "start", "stop", "reset-failed", "daemon-reload", "is-system-running", "is-active", "status", "list-units",
-           "kill", "restart"}
+           "kill", "restart", "enable", "disable", "is-enabled", "is-failed", "list-unit-files"}
 
 
 class Stop(Exception):
     """Raised by the SIGTERM handler: it interrupts the blocking accept(), so the server needs no wake-up timer."""
 
 
+CFG = None   # the private unit directory (set by serve): enable/disable of a unit must never be able to fall back to ~/.config/systemd/user
+
+
 def clean_env(rt):
     env = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "XDG_CONFIG_HOME")}
     env["XDG_RUNTIME_DIR"] = rt
+    if CFG:
+        env["XDG_CONFIG_HOME"] = CFG
     return env
 
 
@@ -170,6 +175,8 @@ def on_term(_signo, _frame):
 
 
 def serve(rt, cfg, sock_path):
+    global CFG
+    CFG = cfg
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl(1, signal.SIGTERM, 0, 0, 0)       # PR_SET_PDEATHSIG: the bench driver died -> we are asked to stop
     if os.getppid() == 1:
