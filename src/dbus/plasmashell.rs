@@ -225,6 +225,9 @@ pub enum Event {
     /// `org.kde.plasmashell` has an owner on the bus
     ShellUp,
     ShellDown,
+    /// plasmashell's desktop window of this output appeared in KWin (reported by the KWin script `sky-desktop-ready` over
+    /// `org.sky.KickoffHost.DesktopReady`, see `dbus::desktopready`): the screen's containment exists, so `ensure` can succeed now (R-13)
+    DesktopReady(String),
 }
 
 /// What the worker must do.
@@ -246,6 +249,8 @@ struct Slot {
     declared: Option<Rect>,
     /// the last `ensure` found the screen in plasmashell (status other than `no-screen`)
     screen_known: bool,
+    /// the last `ensure` ended in `present` / `added`: the output has its host (`no-screen`, `no-desktop` and a failed call do not)
+    ensured: bool,
 }
 
 /// The state behind the decision: which outputs the panel knows, where they are, and what plasmashell was told. Pure; the worker only
@@ -275,7 +280,7 @@ impl Host {
                 let Some(slot) = self.outputs.get_mut(&name) else { return Vec::new() };
                 slot.rect = Some(rect);
                 // a move or rescale: the strut of the old geometry is stale (R-14). Only when plasmashell has the screen; an output it does
-                // not know yet gets its rect from the `ensure` that finds it (R-13 is open: no event says when that is)
+                // not know yet gets its rect from the `ensure` that finds it (`DesktopReady` says when that is, R-13)
                 if self.shell_up && slot.screen_known && slot.declared != Some(rect) {
                     vec![Action::Declare(name, rect)]
                 } else {
@@ -286,6 +291,12 @@ impl Host {
                 self.outputs.remove(&name);
                 Vec::new()
             }
+            // the desktop window of an output appeared (R-13): an output that has no host yet is asked again; an ensured one is not (idempotent);
+            // an unknown name is not ours; without plasmashell on the bus the `ShellUp` that comes ensures every output anyway
+            Event::DesktopReady(name) => match self.outputs.get(&name) {
+                Some(slot) if self.shell_up && !slot.ensured => vec![Action::Ensure(name, slot.rect)],
+                _ => Vec::new(),
+            },
             Event::ShellUp => {
                 self.shell_up = true;
                 self.forget_declarations();
@@ -304,6 +315,7 @@ impl Host {
         for slot in self.outputs.values_mut() {
             slot.declared = None;
             slot.screen_known = false;
+            slot.ensured = false;
         }
     }
 
@@ -311,6 +323,7 @@ impl Host {
     pub fn ensured(&mut self, name: &str, result: Option<&Ensured>) {
         let (Some(result), Some(slot)) = (result, self.outputs.get_mut(name)) else { return };
         slot.screen_known = result.outcome.status != Status::NoScreen;
+        slot.ensured = matches!(result.outcome.status, Status::Present | Status::Added);
         slot.declared = result.declared;
     }
 
@@ -414,6 +427,9 @@ pub fn declare(shell: &mut dyn Shell, screen: &str, rect: Rect) -> bool {
 pub fn run_loop(rx: &Receiver<Event>, shell: &mut dyn Shell, config: &Config) {
     let mut host = Host::new();
     while let Ok(event) = rx.recv() {
+        if let Event::DesktopReady(name) = &event {
+            log::info("kickoff-host-desktop-ready", &[("output", name)]);
+        }
         for action in host.apply(event) {
             match action {
                 Action::Ensure(screen, rect) => {
@@ -447,6 +463,11 @@ impl Handle {
     pub fn output_removed(&self, name: &str) {
         let _ = self.tx.send(Event::OutputRemoved(name.to_string()));
     }
+
+    /// The KWin script reported plasmashell's desktop window of this output (`dbus::desktopready`).
+    pub fn desktop_ready(&self, name: &str) {
+        let _ = self.tx.send(Event::DesktopReady(name.to_string()));
+    }
 }
 
 /// Start the worker on the session bus. `Handle` is usable at once; events sent before plasmashell is on the bus wait in the worker.
@@ -457,6 +478,7 @@ pub fn spawn(config: Config) -> std::io::Result<(Handle, JoinHandle<()>)> {
 pub fn spawn_with(config: Config, connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static) -> std::io::Result<(Handle, JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel::<Event>();
     let watcher_tx = tx.clone();
+    let tx_for_reports = Handle { tx: tx.clone() };
     let join = thread::Builder::new().name("kickoff-host".into()).spawn(move || {
         let conn = match connect() {
             Ok(c) => c,
@@ -465,6 +487,12 @@ pub fn spawn_with(config: Config, connect: impl FnOnce() -> zbus::Result<Connect
                 return;
             }
         };
+        // the object and the name BEFORE the first `ensure`: a desktop window that appears from here on is reported; one that appeared
+        // earlier has its containment already, so the `ensure` of `ShellUp` finds it
+        if let Err(e) = super::desktopready::serve(&conn, tx_for_reports) {
+            log::error("dbus-worker-ended", &[("worker", "kickoff-host-ready"), ("error", &e.to_string())]);
+            return;
+        }
         if let Err(e) = watch_shell(&conn, watcher_tx) {
             log::error("dbus-worker-ended", &[("worker", "kickoff-host-watch"), ("error", &e.to_string())]);
             return;
@@ -737,7 +765,7 @@ mod tests {
 
     #[test]
     fn an_unknown_screen_is_not_declared_to_and_nothing_retries_it_on_a_geometry_event() {
-        // R-13 stays open: no event says plasmashell now has the screen, so a geometry event does not stand in for one
+        // only `DesktopReady` retries an unknown screen (R-13): a geometry event does not stand in for it
         let mut h = Host::new();
         h.apply(Event::ShellUp);
         assert_eq!(ensure_of(h.apply(Event::OutputAdded("DP-3".into()))), ["DP-3"]);
@@ -772,6 +800,55 @@ mod tests {
         h.apply(Event::ShellUp);
         assert!(h.apply(Event::OutputGeometry("ghost".into(), [0, 0, 1, 1])).is_empty());
         assert!(h.apply(Event::ShellUp).is_empty());
+    }
+
+    #[test]
+    fn a_desktop_report_asks_again_an_output_that_has_no_host_and_nothing_else() {
+        let mut fake = Fake::new(Ok("no-screen 0,0,0,0".into()));
+        fake.replies = vec![Ok("no-screen 0,0,0,0".into()), Ok("added 0,0,1920,1080".into())];
+        run(
+            vec![
+                Event::ShellUp,
+                Event::OutputAdded("DP-3".into()),
+                Event::OutputGeometry("DP-3".into(), [0, 0, 1920, 1080]), // unknown to plasmashell: nothing is declared
+                Event::DesktopReady("DP-3".into()),                         // its desktop window appeared: asked again, from the panel's rect
+            ],
+            &mut fake,
+        );
+        assert_eq!(fake.scripts.len(), 2, "no-screen, then added");
+        assert_eq!(fake.rects, [("DP-3".to_string(), [0, 43, 1920, 1037])]);
+    }
+
+    #[test]
+    fn a_desktop_report_for_an_ensured_output_or_an_unknown_name_asks_nothing() {
+        let mut h = Host::new();
+        h.apply(Event::ShellUp);
+        h.apply(Event::OutputAdded("A".into()));
+        h.ensured("A", Some(&Ensured { outcome: Outcome { status: Status::Added, screen: [0, 0, 100, 100] }, declared: None }));
+        assert!(h.apply(Event::DesktopReady("A".into())).is_empty(), "ensured: idempotent");
+        assert!(h.apply(Event::DesktopReady("ghost".into())).is_empty(), "unknown output");
+        // `present` counts as ensured too; `no-desktop` and a failed call do not
+        h.apply(Event::OutputAdded("B".into()));
+        h.ensured("B", Some(&Ensured { outcome: Outcome { status: Status::NoDesktop, screen: [0, 0, 100, 100] }, declared: None }));
+        assert_eq!(ensure_of(h.apply(Event::DesktopReady("B".into()))), ["B"]);
+        h.ensured("B", Some(&Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None }));
+        assert!(h.apply(Event::DesktopReady("B".into())).is_empty());
+        h.apply(Event::OutputAdded("C".into()));
+        h.ensured("C", None);
+        assert_eq!(ensure_of(h.apply(Event::DesktopReady("C".into()))), ["C"]);
+    }
+
+    #[test]
+    fn a_desktop_report_without_plasmashell_asks_nothing_and_a_restart_forgets_what_was_ensured() {
+        let mut h = Host::new();
+        h.apply(Event::OutputAdded("A".into()));
+        assert!(h.apply(Event::DesktopReady("A".into())).is_empty(), "no plasmashell: the ShellUp that comes ensures");
+        h.apply(Event::ShellUp);
+        h.ensured("A", Some(&Ensured { outcome: Outcome { status: Status::Added, screen: [0, 0, 100, 100] }, declared: None }));
+        h.apply(Event::ShellDown);
+        h.apply(Event::ShellUp);
+        // the new session has not answered yet: its desktop window is a reason to ask
+        assert_eq!(ensure_of(h.apply(Event::DesktopReady("A".into()))), ["A"]);
     }
 
     /// review R-28: a renamed output is removed under the old name before it is added under the new one; the host forgets the old one

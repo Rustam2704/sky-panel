@@ -12,6 +12,10 @@
 #   (visibility) the host draws nothing on the desktop: the wallpaper around it is pixel-equal with and without it
 #   5 the panel restarts: nothing is added twice; a kickoff that lives in a STOCK PANEL containment of the screen counts as present and the
 #     panel containment is not changed
+#   6 (review R-13, F3b) cold start: plasmashell is restarted while the panel runs; with the KWin script sky-desktop-ready loaded (bench only)
+#     the panel logs `kickoff-host-desktop-ready` per output and every output ends with one kickoff, popup at origin + (0,47) (rows host-cold);
+#     an output that answered no-screen/no-desktop is asked again after its report (lib/retrycheck.py). 6b the same for a re-plugged output.
+#     Whether the race (panel's first ensure earlier than plasmashell's containment) happens is not forced: COLD_FIRST_ANSWERS / EMPTY_ANSWER say.
 # Outputs: PANEL_BENCH_OUT (must be under /tmp: /home is read-only in the bench, P81; default: evidence/ in the run dir, which run.sh removes after
 #   a PASS, so set PANEL_BENCH_OUT=/tmp/<name> to keep): popups.txt, host-log.txt, counts.txt, host-visible.png, host-gone.png
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_NEEDS_PLASMASHELL=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
@@ -70,7 +74,11 @@ kh_wait_strut() {
     done
     return 1
 }
-kh_popups() { python3 "$here/lib/popuppos.py" "$PANEL_BENCH_DIR/plasmashell.log" "$PANEL_BENCH_DIR/marks.txt"; }
+# the cold-start plasmashell (step 6) is a second process with a trace of its own (object ids start again): its host-cold rows come from it
+kh_popups() {
+    python3 "$here/lib/popuppos.py" "$PANEL_BENCH_DIR/plasmashell.log" "$PANEL_BENCH_DIR/marks.txt" | grep -av '^POPUP host-cold '
+    [[ ! -f $PANEL_BENCH_DIR/plasmashell-cold.log ]] || python3 "$here/lib/popuppos.py" "$PANEL_BENCH_DIR/plasmashell-cold.log" "$PANEL_BENCH_DIR/marks.txt" | grep -a '^POPUP host-cold '
+}
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"
@@ -169,6 +177,58 @@ PY
     c=$(kh_counts); echo "COUNTS stock panel host: $c" | tee -a "$out/counts.txt"
     [[ $c == *'Virtual-0:desk=0 panel=1'* ]] || { echo 'FAIL: kickoff in the stock panel was not recognised (duplicate added or removed)'; rc=1; }
     grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel3.wl.log" | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt"
+    # 6 (review R-13, F3b) cold start: plasmashell is stopped and started again while the panel runs, with no panels and no kickoff in its
+    #   configuration. The panel's `ensure` at ShellUp may find no screen / no desktop yet (it says so in its log); the KWin script
+    #   sky-desktop-ready (loaded here only, never enabled in the live session) reports plasmashell's desktop window, the panel asks again.
+    #   Asserted from the panel's log after the restart: a `kickoff-host-desktop-ready` line per output, `added`/`present` for each output
+    #   (whatever the first answer was: whether the race produced no-screen/no-desktop is printed as COLD_FIRST_ANSWERS), one kickoff per
+    #   desktop, the popup at origin + (0,47) (rows host-cold, in the parity check below).
+    mark 'cold start'
+    evaluate 'panels().forEach(function(p){ p.remove() }); desktops().forEach(function(c){ c.widgets("org.kde.plasma.kickoff").forEach(function(w){ w.remove() }) }); print("clean")' >/dev/null
+    sleep 1
+    local sid cold_from cold_log
+    cold_log=$PANEL_BENCH_DIR/panel3.wl.log
+    sid=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$repo/desktop-hosts/spectre/share/kwin/scripts/sky-desktop-ready/contents/code/main.js" sky-desktop-ready) || { echo 'FAIL: cannot load sky-desktop-ready'; return 1; }
+    qdbus6 org.kde.KWin "/Scripting/Script$sid" org.kde.kwin.Script.run >/dev/null 2>&1 || { echo 'FAIL: cannot run sky-desktop-ready'; return 1; }
+    sleep 1
+    kill -TERM "$shell_pid" 2>/dev/null; wait "$shell_pid" 2>/dev/null
+    sleep 1
+    cold_from=$(grep -ac . "$cold_log")
+    WAYLAND_DEBUG=1 plasmashell --no-respawn >"$PANEL_BENCH_DIR/plasmashell-cold.log" 2>&1 &
+    shell_pid=$!
+    export shell_pid
+    local i got=0
+    for i in $(seq 80); do   # bounded at 40 s: the panel's own log is the event (two outputs answered added/present after the restart)
+        got=$(tail -n +$((cold_from + 1)) "$cold_log" | grep -a 'event=kickoff-host ' | grep -ac 'status=\(added\|present\)')
+        [[ $got -ge 2 ]] && break
+        sleep .5
+    done
+    sleep 2
+    tail -n +$((cold_from + 1)) "$cold_log" | grep -a 'event=kickoff-host' | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt" >"$PANEL_BENCH_DIR/cold-log.txt"
+    cat "$PANEL_BENCH_DIR/cold-log.txt"
+    echo "COLD_FIRST_ANSWERS: $(grep -a 'event=kickoff-host ' "$PANEL_BENCH_DIR/cold-log.txt" | sed 's/.*output=\(\S*\) status=\(\S*\).*/\1=\2/' | tr '\n' ' ')" | tee -a "$out/counts.txt"
+    [[ $(grep -ac 'status=\(added\|present\)' "$PANEL_BENCH_DIR/cold-log.txt") -ge 2 ]] || { echo 'FAIL: cold start: not every output got added/present'; rc=1; }
+    [[ $(grep -ac 'event=kickoff-host-desktop-ready' "$PANEL_BENCH_DIR/cold-log.txt") -ge 2 ]] || { echo 'FAIL: cold start: no desktop-ready report per output'; rc=1; }
+    ! grep -aq 'kickoff-host-failed' "$PANEL_BENCH_DIR/cold-log.txt" || { echo 'FAIL: cold start: an ensure call failed'; rc=1; }
+    # an output that answered no-screen/no-desktop must have been asked again after its desktop-ready (EMPTY_ANSWER/RETRY lines say if the race happened)
+    python3 "$here/lib/retrycheck.py" "$PANEL_BENCH_DIR/cold-log.txt" cold || { echo 'FAIL: cold start: an output without a host was not asked again'; rc=1; }
+    c=$(kh_counts); echo "COUNTS after cold start: $c" | tee -a "$out/counts.txt"
+    [[ $(grep -o 'desk=1 panel=0' <<<"$c" | grep -c .) == 2 ]] || { echo 'FAIL: cold start: not exactly one kickoff per desktop'; rc=1; }
+    kh_open_all 'host-cold'
+    # 6b a monitor plasmashell has no containment for: Virtual-1 goes away, its (screen-less) desktop containment is removed, it comes back.
+    #   plasmashell builds a new containment and shows its desktop window while the panel asks about the same output: whether the panel's first
+    #   ensure is early enough to get no-screen/no-desktop is a race (EMPTY_ANSWER lines say; none = it was not early, nothing to retry)
+    mark 'fresh monitor'
+    cold_from=$(grep -ac . "$cold_log")
+    output_cmd disable Virtual-1 || return 1; sleep 4
+    evaluate 'desktops().forEach(function(c){ if (c.screen < 0) c.remove() }); print("removed")' >/dev/null
+    output_cmd enable Virtual-1 || return 1; sleep 10
+    tail -n +$((cold_from + 1)) "$cold_log" | grep -a 'event=kickoff-host' | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt" >"$PANEL_BENCH_DIR/fresh-log.txt"
+    cat "$PANEL_BENCH_DIR/fresh-log.txt"
+    python3 "$here/lib/retrycheck.py" "$PANEL_BENCH_DIR/fresh-log.txt" fresh || { echo 'FAIL: fresh monitor: an output without a host was not asked again'; rc=1; }
+    c=$(kh_counts); echo "COUNTS after fresh monitor: $c" | tee -a "$out/counts.txt"
+    [[ $(grep -o 'desk=1 panel=0' <<<"$c" | grep -c .) == 2 ]] || { echo 'FAIL: fresh monitor: not exactly one kickoff per desktop'; rc=1; }
+    qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript sky-desktop-ready >/dev/null 2>&1 || :
     mark end
     kh_popups | tee "$out/popups.txt"
     # parity with the original (oracle/kickoff-place/outputs2/popups.txt: origin + (0, 47)), +-1 px; size is a recorded difference (D-6)
@@ -184,7 +244,7 @@ for line in open(sys.argv[1]):
     print(f"PARITY {m[1]} {m[2]} dx={dx} dy={dy} {'ok' if good else 'FAIL'}")
     ok += good; bad += not good
 print(f"PARITY_ROWS ok={ok} bad={bad}")
-sys.exit(0 if ok >= 12 and bad == 0 else 1)   # 6 rows before the R-14 step + 6 of host-moved/-rescaled/-restored (2 outputs each)
+sys.exit(0 if ok >= 14 and bad == 0 else 1)   # 6 rows before the R-14 step + 6 of host-moved/-rescaled/-restored + 2 of host-cold (2 outputs each)
 PY
     panel_alive || rc=1
     return "$rc"
