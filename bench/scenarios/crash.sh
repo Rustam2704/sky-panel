@@ -3,7 +3,7 @@
 # Proof: (1) fingerprint of the final surface values per output (layer rows, configure, buffer, scale, viewport, blur, shadow, slide) of
 # run 1 == run 2 == run 3; (2) KWin's MaximizeArea per screen: 47 px reserved while the panel runs, released right after kill -9 (the
 # old surfaces are really gone, windows would jump: D-15), reserved again after the restart; (3) every R5 / 1.1 row on every run;
-# (4) debris (stale panel-screen.json, digits of a vanished output) planted before run 2 is removed by the start reset.
+# (4) debris (stale panel-screen.json, digits of a vanished output) planted before run 2 is removed by the start reset (panel-screen.json may be written again by this run: step 3.5).
 # The restart here is made by the scenario; the unit with Restart= is step 5.5 (no watchdog in the panel).
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 run_scenario() {
@@ -30,7 +30,9 @@ run_scenario() {
     check_outputs run2-after-kill9 false || rc=1
     $OUTPUTSCHECK fingerprint "$PANEL_LOG" >"$PANEL_BENCH_DIR/fp2.json" || rc=1
     a3=$(work_areas restarted); echo "WORK_AREAS restarted: $a3"
-    if [[ ! -e $XDG_RUNTIME_DIR/sky-genmon/panel-screen.json && ! -e $XDG_CACHE_HOME/sky-windows/digits.GONE-9.json ]]; then echo 'STALE_FILES_REMOVED=yes'
+    # since step 3.5 the panel publishes panel-screen.json / digits.<output>.json itself: the stale ones are gone when the planted content
+    # (GONE-9) is no longer there (the file may exist again, written by this run for the live output)
+    if ! grep -qs 'GONE-9' "$XDG_RUNTIME_DIR/sky-genmon/panel-screen.json" && [[ ! -e $XDG_CACHE_HOME/sky-windows/digits.GONE-9.json ]]; then echo 'STALE_FILES_REMOVED=yes'
     else echo 'STALE_FILES_REMOVED=NO'; rc=1; fi
     [[ -e $XDG_RUNTIME_DIR/sky-genmon/telegram-count ]] && echo 'FOREIGN_FILE_KEPT=yes' || { echo 'FOREIGN_FILE_KEPT=NO'; rc=1; }
     grep 'event=reset-removed' "$PANEL_LOG" | sed 's/^/LOG /'

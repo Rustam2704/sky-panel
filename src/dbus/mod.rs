@@ -1,8 +1,12 @@
 //! Session-bus side of the panel. Each file is the owner of one contract; the worker threads hand their facts to the event
 //! loop through a calloop channel, so the loop never blocks on the bus and never polls it.
 
+pub mod calls;
 pub mod genmon_state;
 pub mod keyboard;
+pub mod kglobalaccel;
+pub mod menu;
+pub mod windowmemory;
 
 use std::os::unix::net::UnixStream;
 

@@ -159,7 +159,9 @@ impl Scene {
         let naturals = inputs.live.naturals(&inputs.items, inputs.now());
         let pic = |key: &str| Live::picture_of(&naturals, key);
         let phone_width = inputs.live.fallback_width("wifi", &mut inputs.text, dpr);
-        let no_text = |key: &str| if key == "wifi" { phone_width } else { 0.0 };
+        // the own command items that show text: the text's implicit width
+        let command_widths = inputs.live.command_widths(&inputs.items, dpr);
+        let no_text = |key: &str| if key == "wifi" { phone_width } else { command_widths.get(key).copied().unwrap_or(0.0) };
         let params = Params {
             window_width: f64::from(logical.0),
             trays: TrayWidths::default(),
@@ -168,6 +170,7 @@ impl Scene {
             dock_row_width: 308.0,
             picture: &pic,
             fallback_width: &no_text,
+            strip_cells: inputs.live.dynamic().strip_cells,
         };
         let laid = layout::layout(&inputs.items, &params);
         let mut items: Vec<Box<dyn Item>> = Vec::new();
@@ -187,6 +190,13 @@ impl Scene {
                     let button = Rc::new(RefCell::new(TrayButton::new(rects, dpr, inputs.palette.text)));
                     tray = Some(TrayHandle { button: Rc::clone(&button), item: items.len() });
                     Box::new(TrayItem(button))
+                }
+                // step 2.1a: apple, power, launcher (the glyph rectangle), command (picture or the slot for its text) and gap
+                (k @ ("apple" | "power" | "launcher" | "command" | "gap"), picture, _) => {
+                    let rect = picture.or(slot.glyph).unwrap_or(slot.rect);
+                    let eff = inputs.items.iter().find(|i| i.key == slot.key);
+                    let made = eff.and_then(|e| inputs.live.make_own_item(e, Placed::in_slot(&slot.rect, rect, View::window(logical, size)), &slot.rect, dpr));
+                    made.unwrap_or_else(|| Box::new(Placeholder::new(k, slot_bounds(slot, dpr, size))))
                 }
                 (k, picture, _) => {
                     // an item without a picture draws nothing, except the wifi item in the phone state (its glyph is text)
@@ -231,7 +241,7 @@ impl Scene {
             && let Some(hit) = t.button.borrow().hit()
         {
             let at = table.areas.iter().position(|a| a.item > t.item).unwrap_or(table.areas.len());
-            table.areas.insert(at, Area { key: hit.id.to_string(), kind: "tray".to_string(), item: t.item, rect: hit.rect, underline: None });
+            table.areas.insert(at, Area { key: hit.id.to_string(), kind: "tray".to_string(), item: t.item, rect: hit.rect, underline: None, anchor_x: None });
         }
         table
     }
@@ -333,8 +343,36 @@ impl Scene {
 
     /// The light of an item changed (an area of the hit table): the rectangle that looks different now.
     pub fn set_lit(&mut self, area: usize, on: bool) -> Option<IRect> {
-        let item = self.hits.areas.get(area)?.item;
+        let a = self.hits.areas.get(area)?;
+        let item = a.item;
+        // a cell of the workspace strip lights alone (`HoverHandler` per cell, step 3.5): its key is `cell-<n>`
+        if a.kind == "cell" {
+            let cell = a.key.strip_prefix("cell-").and_then(|n| n.parse::<usize>().ok())?.checked_sub(1)?;
+            return self.items.get_mut(item)?.set_lit_cell(cell, on);
+        }
         self.items.get_mut(item)?.set_lit(on)
+    }
+
+    /// Step 3.5: the connector name of this scene's output reaches the items that look themselves up by it (the strip).
+    pub fn set_output(&mut self, name: Option<&str>) -> Option<IRect> {
+        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.set_output(name)))
+    }
+
+    /// Step 3.5: items whose static part changed (digits of the strip) draw it again into the static layer; the changed rectangle.
+    /// Call before committing any damage that came from a fact or a light change.
+    pub fn repaint_static(&mut self, text: Option<&mut TextEngine>) -> Option<IRect> {
+        let mut text = text;
+        let mut damage = None;
+        for item in &mut self.items {
+            let mut cx = StaticCx { layer: &mut self.base, dpr: self.dpr, text: text.as_deref_mut() };
+            damage = merge(damage, item.repaint_static(&mut cx));
+        }
+        damage
+    }
+
+    /// Step 3.5: the cells of the workspace strip (panel-window logical px), if the scene has one.
+    pub fn strip_cells(&self) -> Option<Vec<layout::Rect>> {
+        self.items.iter().find_map(|i| i.cells()).map(<[layout::Rect]>::to_vec)
     }
 
     /// The item whose popup underline is shown (an area of the hit table).

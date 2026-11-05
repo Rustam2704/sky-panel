@@ -1,0 +1,183 @@
+//! The owner's menu service `org.sky.Menu` (`/Menu`, interface `org.sky.Menu`; served by `sky-menud` until the menus block): the panel
+//! opens and closes its menus through it (step 2.4a; inventory IND-021, IND-025, INP-011..INP-014; menus-gate.md section 1).
+//!
+//! Interface (sky-menud:`MENU_XML`): `Toggle(s name, d x)`, `ToggleAt(s name, d x, d y)`, `Close()`. `x` = the clicked item's centre and
+//! `y` = the bottom of the panel, both in global logical px, rounded to integers (`popupAnchor`, IND:298-301). A second call with the
+//! same name closes the menu, another name switches: the daemon toggles, the panel only calls.
+//!
+//! Fifo fallback (D-13, IND:251-255): when `ToggleAt` fails the indicator ran `sky-menu <name> <x> <y>` (a shell script):
+//!
+//! ```sh
+//! [ -p "$fifo" ] || { systemctl --user start sky-menud.service; sleep 1; }
+//! printf 'menu %s %s %s\n' "$1" "${2:-}" "${3:-}" > "$fifo"          # fifo = ${XDG_RUNTIME_DIR:-/tmp}/sky-menu.fifo
+//! ```
+//!
+//! `sky-menud` reads the fifo on its own thread (`reader`, sky-menud:131-143) that is started BEFORE the daemon asks for its bus name,
+//! so the fifo does not depend on D-Bus: the fallback is kept. Translation, branch by branch:
+//! * the line is `menu <name> <x> <y>\n`, integers as the shell printed them;
+//! * not a fifo (daemon never started): `systemctl --user start sky-menud.service`, then the write is tried once. The script slept 1 s
+//!   and then wrote into a fresh REGULAR file at the fifo path when the daemon was still not up (the daemon deletes it at its start):
+//!   the click was lost. Here no sleep and no regular file: the write is tried once and its failure is a log line (deviation M-2a-2);
+//! * a fifo with no reader (stale after the daemon died): the script's `>` blocked for ever; here the open is `O_NONBLOCK`, `ENXIO` is
+//!   a log line (deviation M-2a-2).
+
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use zbus::blocking::Connection;
+
+use crate::log;
+
+pub const NAME: &str = "org.sky.Menu";
+pub const PATH: &str = "/Menu";
+pub const IFACE: &str = "org.sky.Menu";
+pub const FIFO_NAME: &str = "sky-menu.fifo";
+pub const SERVICE: &str = "sky-menud.service";
+
+/// `ToggleAt(name, x, y)`; the reply is awaited.
+pub fn toggle_at(conn: &Connection, name: &str, x: f64, y: f64) -> zbus::Result<()> {
+    conn.call_method(Some(NAME), PATH, Some(IFACE), "ToggleAt", &(name, x, y))?;
+    Ok(())
+}
+
+/// `Toggle(name, x)` (no `y`: the menu module's default panel height); the panel's own clicks use `ToggleAt`.
+pub fn toggle(conn: &Connection, name: &str, x: f64) -> zbus::Result<()> {
+    conn.call_method(Some(NAME), PATH, Some(IFACE), "Toggle", &(name, x))?;
+    Ok(())
+}
+
+/// `closeOwnMenu()` (IND:217-220): `Close()`; an error is the caller's to ignore.
+pub fn close(conn: &Connection) -> zbus::Result<()> {
+    conn.call_method(Some(NAME), PATH, Some(IFACE), "Close", &())?;
+    Ok(())
+}
+
+/// `${XDG_RUNTIME_DIR:-/tmp}/sky-menu.fifo` (`sky-menu`).
+pub fn fifo_path(runtime_dir: Option<&OsStr>) -> PathBuf {
+    let dir = runtime_dir.filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    dir.join(FIFO_NAME)
+}
+
+/// The line the daemon's reader splits (`parts[0] == "menu"`, name, x, y).
+pub fn fifo_line(name: &str, x: f64, y: f64) -> String {
+    format!("menu {name} {x} {y}\n")
+}
+
+/// `[ -p "$fifo" ]`.
+pub fn is_fifo(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
+}
+
+/// `systemctl --user start sky-menud.service`, waited for (the script ran it in the foreground).
+fn start_daemon() -> io::Result<()> {
+    let status = Command::new("systemctl").args(["--user", "start", SERVICE]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    if status.success() { Ok(()) } else { Err(io::Error::other(format!("systemctl --user start {SERVICE}: {status}"))) }
+}
+
+/// Write one line into the fifo without ever blocking: `ENXIO` = nobody reads.
+fn write_line(fifo: &Path, line: &str) -> io::Result<()> {
+    let mut f = OpenOptions::new().write(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(fifo)?;
+    f.write_all(line.as_bytes())
+}
+
+/// The `sky-menu` script: see the module comment. `start` is the "daemon is not up" branch (a parameter for the tests).
+pub fn fifo_fallback(fifo: &Path, name: &str, x: f64, y: f64, start: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    if !is_fifo(fifo)
+        && let Err(e) = start()
+    {
+        log::warn("menu-daemon-start-failed", &[("error", &e.to_string())]);
+    }
+    write_line(fifo, &fifo_line(name, x, y))
+}
+
+/// A click that opens a menu: `ToggleAt`, and when it fails the fifo (IND:251-255). Returns `Ok` also after a fallback: the job has
+/// handled its error.
+pub fn toggle_at_or_fifo(conn: &Connection, fifo: &Path, name: &str, x: f64, y: f64) -> zbus::Result<()> {
+    let Err(e) = toggle_at(conn, name, x, y) else { return Ok(()) };
+    log::warn("menu-toggle-failed", &[("menu", name), ("error", &e.to_string()), ("fallback", "fifo")]);
+    if let Err(io) = fifo_fallback(fifo, name, x, y, &start_daemon) {
+        log::warn("menu-fifo-failed", &[("menu", name), ("fifo", &fifo.display().to_string()), ("error", &io.to_string())]);
+    } else {
+        log::info("menu-fifo", &[("menu", name), ("x", &x.to_string()), ("y", &y.to_string())]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::io::Read;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sky-panel-menu-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn mkfifo(path: &Path) {
+        rustix::fs::mknodat(rustix::fs::CWD, path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).unwrap();
+    }
+
+    // parity: INP-014 IND-025 (the fifo path and line are the `sky-menu` script's)
+    #[test]
+    fn the_fifo_path_and_line_are_the_scripts() {
+        assert_eq!(fifo_path(Some(OsStr::new("/run/user/1000"))), PathBuf::from("/run/user/1000/sky-menu.fifo"));
+        assert_eq!(fifo_path(None), PathBuf::from("/tmp/sky-menu.fifo"));
+        assert_eq!(fifo_path(Some(OsStr::new(""))), PathBuf::from("/tmp/sky-menu.fifo"), "an empty XDG_RUNTIME_DIR counts as unset (shell :-)");
+        assert_eq!(fifo_line("wifi", 1234.0, 47.0), "menu wifi 1234 47\n");
+        assert_eq!(fifo_line("audio", -3.0, 47.0), "menu audio -3 47\n");
+    }
+
+    // parity: INP-014 (D-13: a live fifo gets the line and the daemon is not started)
+    #[test]
+    fn a_fifo_with_a_reader_gets_the_line_and_the_daemon_is_not_started() {
+        let d = scratch("live");
+        let fifo = d.join(FIFO_NAME);
+        mkfifo(&fifo);
+        let mut reader = OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(&fifo).unwrap();
+        let started = Cell::new(false);
+        fifo_fallback(&fifo, "wifi", 1000.0, 47.0, &|| {
+            started.set(true);
+            Ok(())
+        })
+        .unwrap();
+        let mut got = String::new();
+        reader.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "menu wifi 1000 47\n");
+        assert!(!started.get());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // parity: INP-014 (D-13: no fifo = the daemon was never started: it is started, the one write that follows fails and is reported)
+    #[test]
+    fn a_missing_fifo_starts_the_daemon_and_does_not_create_a_regular_file() {
+        let d = scratch("missing");
+        let fifo = d.join(FIFO_NAME);
+        let started = Cell::new(false);
+        let r = fifo_fallback(&fifo, "audio", 5.0, 47.0, &|| {
+            started.set(true);
+            Ok(())
+        });
+        assert!(started.get());
+        assert!(r.is_err(), "nothing to write to");
+        assert!(!fifo.exists(), "the script's `>` would have created a regular file here");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // parity: INP-014 (a stale fifo, nobody reads: the write gives up at once instead of blocking for ever)
+    #[test]
+    fn a_fifo_without_a_reader_is_an_error_not_a_hang() {
+        let d = scratch("stale");
+        let fifo = d.join(FIFO_NAME);
+        mkfifo(&fifo);
+        let r = fifo_fallback(&fifo, "power", 5.0, 47.0, &|| Ok(()));
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(rustix::io::Errno::NXIO.raw_os_error()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

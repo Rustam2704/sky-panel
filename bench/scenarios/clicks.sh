@@ -1,0 +1,128 @@
+# parity: IND-019
+# parity: IND-021
+# parity: IND-024
+# parity: INP-005
+# parity: INP-006
+# parity: INP-007
+# parity: INP-008
+# parity: INP-013
+# parity: INP-015
+# clicks (plan steps 2.1b + 2.4a, M-int-5): what a Left and a Middle click DO on every kind of item, against recorders on the private bus:
+#   * org.sky.Menu = lib/fake-menud.py (Toggle / ToggleAt / Close; one stdout line per call, `toggle <name> -> open at <x> <y>`),
+#   * the stock launcher / volume components of the REAL org.kde.kglobalaccel (the bench KWin hosts it) = lib/fake-accel-clients.py
+#     (`pressed <component> <action>`), the keyboard service is the bench KWin's own (org.kde.keyboard): `dbus-monitor` records the method call (`member=switchToNextLayout`),
+#   * gtk-launch / kitty = scripts first in PATH that append their argv to $PANEL_BENCH_DIR/spawn.log; the command item's click is a
+#     shell line that touches $PANEL_BENCH_DIR/cmd-ran.
+# Table (actions.rs): apple = Close() then invokeShortcut("activate application launcher") IN THAT ORDER; launcher = `gtk-launch <app>`;
+# command = `sh -c <click>`; layout = switchToNextLayout; wifi->wifi, ping->info, weather->weather, clock->time, date->calendar, power->session,
+# battery->power, audio->audio (ToggleAt name x y: x = the item's centre, y = 47); cpu/memory = `kitty --class btop-float -e btop`;
+# gpu = nothing. The wheel over audio = kmix increase_volume / decrease_volume (one call per event). A right click does nothing here.
+SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
+source "$here/lib/fakes.sh"
+scenario_prepare() { scene_fakes; }
+scenario_pre_panel() {
+    source "$here/lib/popup.sh"
+    # the panel the clicks are made on: every kind of the table, one launcher and one command item
+    mkdir -p "$XDG_CONFIG_HOME/sky-desktop"
+    python3 - "$XDG_CONFIG_HOME/sky-desktop/panel.json" "$PANEL_BENCH_DIR" <<'PY'
+import json, sys
+out, d = sys.argv[1], sys.argv[2]
+def b(kind, gap=12): return {"kind": kind, "visible": True, "gap": gap, "scale": 1.0, "color": None, "font": None}
+items = [b("apple", 0), {"kind": "launcher", "id": "L1", "app": "fake-app", "gap": 12}, {"kind": "command", "id": "C1", "exec": "echo 7", "click": f"touch {d}/cmd-ran", "period": 60000, "gap": 12},
+         b("cpu"), b("memory"), b("gpu"), b("wifi"), b("ping", 6), b("weather"), b("battery"), b("audio"), b("layout"), b("date"), b("clock"), b("power")]
+json.dump({"items": items}, open(out, "w"), indent=1)
+PY
+    mkdir -p "$PANEL_BENCH_DIR/fakebin"
+    for p in gtk-launch kitty; do printf '#!/bin/sh\necho "%s $*" >>"%s/spawn.log"\n' "$p" "$PANEL_BENCH_DIR" >"$PANEL_BENCH_DIR/fakebin/$p"; chmod +x "$PANEL_BENCH_DIR/fakebin/$p"; done
+    export PATH="$PANEL_BENCH_DIR/fakebin:$PATH"
+    : >"$PANEL_BENCH_DIR/spawn.log"; : >"$PANEL_BENCH_DIR/menud.log"; : >"$PANEL_BENCH_DIR/accel.log"; : >"$PANEL_BENCH_DIR/keyboard.log"
+    # org.kde.keyboard is served by the bench KWin itself (owner :1.0): no stand-in; the call is observed on the bus
+    local i; bus_has org.kde.keyboard || { echo 'FAIL: the bench KWin does not serve org.kde.keyboard'; return 1; }
+    dbus-monitor --session "type='method_call',interface='org.kde.KeyboardLayouts',member='switchToNextLayout'" >>"$PANEL_BENCH_DIR/keyboard.log" 2>&1 & keyboard_pid=$!
+    start_menud || return 1
+    bus_has org.kde.kglobalaccel || { echo 'FAIL: the bench KWin does not host org.kde.kglobalaccel'; return 1; }
+    python3 "$here/lib/fake-accel-clients.py" >>"$PANEL_BENCH_DIR/accel.log" 2>&1 & accel_pid=$!
+    for ((i=0; i<50; ++i)); do grep -q '^component kmix' "$PANEL_BENCH_DIR/accel.log" && break; sleep .2; done
+    grep -q '^component kmix' "$PANEL_BENCH_DIR/accel.log" || { echo 'FAIL: recorder clients did not register'; cat "$PANEL_BENCH_DIR/accel.log"; return 1; }
+    sed 's/^/ACCEL /' "$PANEL_BENCH_DIR/accel.log"
+}
+# lines_of <file> <ERE>: how many lines match (after n lines: <file> <ERE> <n>)
+fcount() { tail -n +"$(( ${3:-0} + 1 ))" "$1" | grep -aEc -- "$2" || :; }
+fexpect() {   # fexpect <file> <ERE> <n-lines-before> <want> <label>: waits up to 3 s for the want to be reached (the calls run on their own threads)
+    local got i; got=$(fcount "$1" "$2" "$3")
+    for ((i=0; i<15 && got < $4; ++i)); do sleep .2; got=$(fcount "$1" "$2" "$3"); done
+    if [[ $got == "$4" ]]; then echo "OK   $5 ($got x /$2/)"; else echo "FAIL: $5: want $4, got $got x /$2/"; tail -n +"$(( $3 + 1 ))" "$1" | tail -5 | sed 's/^/     /'; return 1; fi
+}
+run_scenario() {
+    need_panel || return $?
+    source "$here/lib/outputs.sh"; source "$here/lib/state.sh"; source "$here/lib/popup.sh"
+    local rc=0 n k x y pause="${PANEL_RUST_INPUT_PAUSE:-0.6}" out=Virtual-0
+    local M="$PANEL_BENCH_DIR/menud.log" A="$PANEL_BENCH_DIR/accel.log" S="$PANEL_BENCH_DIR/spawn.log" K="$PANEL_BENCH_DIR/keyboard.log"
+    sleep "${PANEL_RUST_COST_SETTLE:-3}"
+    # the strip's digits (`cell-<n>`) are mouse areas of the strip scenario, not part of the click table
+    local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out" | grep -v '^cell-') || { echo 'FAIL: no hit-table line'; return 1; }
+    echo "AREAS: $(tr '\n' ';' <<<"$aim")"
+    declare -A MENU=([wifi]=wifi [ping]=info [weather]=weather [clock]=time [date]=calendar [power]=session [battery]=power [audio]=audio)
+    local button
+    for button in left middle; do
+        while read -r k x y; do
+            local mm ma ms mk
+            mm=$(wc -l <"$M"); ma=$(wc -l <"$A"); ms=$(wc -l <"$S"); mk=$(wc -l <"$K"); n=$(log_n)
+            finput "$button" "$x" "$y"; sleep "$pause"
+            # telegram: Left and Right are the dock's (DockInteractions, step 2.2g: no action in the table), Middle is not accepted
+            if [[ $k == telegram ]]; then
+                if [[ $button == middle ]]; then expect_ev "$n" 'event=unaccepted item=telegram button=middle' 1 'telegram middle: not accepted' || rc=1
+                else expect_ev "$n" 'event=action item=telegram button=left do=nothing' 1 'telegram left: no table action (dock interaction)' || rc=1; fi
+                continue
+            fi
+            expect_ev "$n" "event=action item=$k button=$button do=" 1 "$k $button: one action line" || rc=1
+            case $k in
+                apple)
+                    fexpect "$M" '^Close was_open=' "$mm" 1 "apple $button: org.sky.Menu.Close() first" || rc=1
+                    fexpect "$A" '^pressed plasmashell activate application launcher$' "$ma" 1 "apple $button: invokeShortcut(activate application launcher)" || rc=1
+                    ;;
+                L1) fexpect "$S" '^gtk-launch fake-app$' "$ms" 1 "launcher $button: gtk-launch fake-app" || rc=1 ;;
+                C1) for _ in 1 2 3 4 5; do [[ -e $PANEL_BENCH_DIR/cmd-ran ]] && break; sleep .3; done
+                    [[ -e $PANEL_BENCH_DIR/cmd-ran ]] && echo "OK   command $button: the click shell line ran" || { echo "FAIL: command $button: click line did not run"; rc=1; }
+                    rm -f "$PANEL_BENCH_DIR/cmd-ran" ;;
+                layout) fexpect "$K" 'member=switchToNextLayout' "$mk" 1 "layout $button: switchToNextLayout" || rc=1 ;;
+                cpu|memory) fexpect "$S" '^kitty --class btop-float -e btop$' "$ms" 1 "$k $button: kitty btop-float" || rc=1 ;;
+                gpu)
+                    expect_ev "$n" "event=action item=gpu button=$button do=nothing" 1 'gpu: do nothing' || rc=1
+                    fexpect "$M" '.' "$mm" 0 "gpu $button: no menu call" || rc=1; fexpect "$S" '.' "$ms" 0 "gpu $button: no process" || rc=1 ;;
+                *)
+                    if [[ -n ${MENU[$k]:-} ]]; then
+                        fexpect "$M" "^toggle ${MENU[$k]} -> open at " "$mm" 1 "$k $button: ToggleAt ${MENU[$k]}" || rc=1
+                        local at; at=$(tail -n +"$((mm + 1))" "$M" | grep -a "^toggle ${MENU[$k]} -> open at " | tail -1 | awk '{ print $6, $7 }')
+                        # x = the item's centre (popupAnchor, Math.round), y = the bottom of the panel (47)
+                        python3 - "$at" "$x" <<'PY' && echo "OK   $k $button: anchor ($at) = centre $x, y 47" || { echo "FAIL: $k $button: anchor ($at) vs centre $x"; rc=1; }
+import sys
+ax, ay = (float(v) for v in sys.argv[1].split()); cx = float(sys.argv[2])
+sys.exit(0 if abs(ax - cx) <= 4 and ay == 47 else 1)
+PY
+                        menu_call Close; sleep 0.2
+                    else echo "NOTE: $k has no expectation in this scenario"; fi ;;
+            esac
+        done <<<"$aim"
+    done
+    # a right click does nothing on the table's items (the stock context menu is step 2.5b)
+    read -r k x y <<<"$(grep '^wifi ' <<<"$aim")"
+    mm=$(wc -l <"$M"); ms=$(wc -l <"$S"); finput right "$x" "$y"; sleep "$pause"
+    fexpect "$M" '.' "$mm" 0 'wifi right click: no menu call' || rc=1
+    # wheel over audio: kmix increase / decrease, one call per event
+    read -r k x y <<<"$(grep '^audio ' <<<"$aim")"
+    ma=$(wc -l <"$A"); finput scroll "$x" "$y" -1; sleep "$pause"
+    fexpect "$A" '^pressed kmix increase_volume$' "$ma" 1 'audio wheel up: kmix increase_volume' || rc=1
+    ma=$(wc -l <"$A"); finput scroll "$x" "$y" 1; sleep "$pause"
+    fexpect "$A" '^pressed kmix decrease_volume$' "$ma" 1 'audio wheel down: kmix decrease_volume' || rc=1
+    # the menu service gone: a click is logged, nothing hangs (the panel keeps answering the next click)
+    kill -9 "$menud_pid" 2>/dev/null; wait "$menud_pid" 2>/dev/null
+    read -r k x y <<<"$(grep '^clock ' <<<"$aim")"
+    n=$(log_n); finput left "$x" "$y"; sleep 1.5
+    expect_ev "$n" 'event=action item=clock button=left do=menu menu=time' 1 'service gone: the click is still an action' || rc=1
+    n=$(log_n); finput left "$x" "$y"; sleep 1.5
+    expect_ev "$n" 'event=action item=clock button=left do=menu menu=time' 1 'service gone: the second click is answered too (no hang)' || rc=1
+    kill "${keyboard_pid:-0}" "${accel_pid:-0}" 2>/dev/null || :
+    panel_alive || { echo PANEL_DEAD; rc=1; }
+    return "$rc"
+}

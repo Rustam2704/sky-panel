@@ -152,6 +152,58 @@ impl Value {
         out
     }
 
+    /// Python's `json.dumps(value)` (default separators `", "` / `": "`, `ensure_ascii=True`): what `sky-panel-set apps` prints.
+    pub fn dumps(&self) -> String {
+        let mut out = String::new();
+        self.dump_with(&mut out, &Layout { item: ", ", key: ": ", indent: None }, 0);
+        out
+    }
+
+    /// Python's `json.dumps(value, indent=n)` (separators `","` + newline and `": "`; empty containers stay `[]` / `{}`).
+    pub fn dumps_indent(&self, indent: usize) -> String {
+        let mut out = String::new();
+        self.dump_with(&mut out, &Layout { item: ",", key: ": ", indent: Some(indent) }, 0);
+        out
+    }
+
+    fn dump_with(&self, out: &mut String, lay: &Layout, depth: usize) {
+        let newline = |out: &mut String, depth: usize| {
+            if let Some(n) = lay.indent {
+                out.push('\n');
+                out.push_str(&" ".repeat(n * depth));
+            }
+        };
+        match self {
+            Value::List(l) if !l.is_empty() => {
+                out.push('[');
+                for (i, v) in l.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(lay.item);
+                    }
+                    newline(out, depth + 1);
+                    v.dump_with(out, lay, depth + 1);
+                }
+                newline(out, depth);
+                out.push(']');
+            }
+            Value::Object(o) if !o.is_empty() => {
+                out.push('{');
+                for (i, (k, v)) in o.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(lay.item);
+                    }
+                    newline(out, depth + 1);
+                    dump_str(k, out);
+                    out.push_str(lay.key);
+                    v.dump_with(out, lay, depth + 1);
+                }
+                newline(out, depth);
+                out.push('}');
+            }
+            other => other.dump_into(out),
+        }
+    }
+
     fn dump_into(&self, out: &mut String) {
         match self {
             Value::Null => out.push_str("null"),
@@ -226,6 +278,12 @@ impl Value {
     }
 }
 
+struct Layout {
+    item: &'static str,
+    key: &'static str,
+    indent: Option<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HashKey {
     Null,
@@ -278,6 +336,18 @@ fn parse_py_float(s: &str) -> Option<f64> {
         return None;
     }
     cleaned.parse::<f64>().ok()
+}
+
+/// Python `int(str)` for a decimal literal of any size that fits 128 bits (`sky-panel-set` seq, move indices): the same
+/// grammar as `parse_py_int` (whitespace around, sign, single underscores between digits).
+pub fn parse_py_int_wide(s: &str) -> Option<i128> {
+    let t = s.trim_matches(|c: char| c.is_whitespace());
+    let cleaned = strip_underscores(t)?;
+    let digits = cleaned.strip_prefix(['+', '-']).unwrap_or(&cleaned);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    cleaned.parse::<i128>().ok()
 }
 
 fn parse_py_int(s: &str) -> Option<i64> {

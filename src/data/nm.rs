@@ -394,20 +394,36 @@ impl LinkProbe for SystemProbe {
     }
 }
 
+/// What the worker and the loop share: the last accepted answer and the generation it belongs to. The generation is bumped by the
+/// side that asks, whenever the interface it asks about changes (another interface, or none): an answer is accepted only when the
+/// generation it was asked under is still the current one, so an answer for interface A can never land in the state of B (P73).
+#[derive(Debug, Default)]
+struct Shared {
+    generation: u64,
+    link: Link,
+}
+
+/// One ask: the generation and interface it was made for, and the loop's monotonic time.
+struct Request {
+    generation: u64,
+    iface: String,
+    now: f64,
+}
+
 /// The link on its own thread (M-2301). `refresh` is the loop's side: it asks only when a look is due (the same rule as
 /// [`Link::due`]) and never blocks; `state` is the last answer. Until the first answer for a new interface the state carries the
 /// kind the interface's NAME suggests (what the original showed while NetworkManager did not answer).
 pub struct LinkHandle {
-    shared: Arc<Mutex<(Link, bool)>>,
+    shared: Arc<Mutex<Shared>>,
     asked: Option<(String, f64)>,
-    tx: mpsc::Sender<(String, f64)>,
+    tx: mpsc::Sender<Request>,
 }
 
 impl LinkHandle {
     /// Start the worker with the probe `make` builds inside the thread (connecting waits for the bus).
     pub fn spawn(make: impl FnOnce() -> Box<dyn LinkProbe + Send> + Send + 'static) -> std::io::Result<LinkHandle> {
-        let shared = Arc::new(Mutex::new((Link::new(), false)));
-        let (tx, rx) = mpsc::channel::<(String, f64)>();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (tx, rx) = mpsc::channel::<Request>();
         let worker = shared.clone();
         thread::Builder::new().name("netlink".into()).spawn(move || {
             let mut probe = make();
@@ -417,12 +433,15 @@ impl LinkHandle {
                     request = newer;
                 }
                 let mut link = match worker.lock() {
-                    Ok(g) => Link { at: g.0.at, state: g.0.state.clone() },
+                    // the interface was changed after this ask: nobody wants the answer
+                    Ok(g) if g.generation != request.generation => continue,
+                    Ok(g) => Link { at: g.link.at, state: g.link.state.clone() },
                     Err(_) => return,
                 };
-                link.refresh(Some(&request.0), request.1, probe.as_mut());
+                link.refresh(Some(&request.iface), request.now, probe.as_mut());
                 match worker.lock() {
-                    Ok(mut g) => *g = (link, true),
+                    Ok(mut g) if g.generation == request.generation => g.link = link,
+                    Ok(_) => {}
                     Err(_) => return,
                 }
             }
@@ -435,10 +454,12 @@ impl LinkHandle {
         let Some(iface) = iface.filter(|i| !i.is_empty()) else {
             self.asked = None;
             if let Ok(mut g) = self.shared.lock() {
-                g.0.state = LinkState::default();
+                g.generation += 1;
+                g.link = Link::new();
             }
             return;
         };
+        let same = matches!(&self.asked, Some((i, _)) if i == iface);
         let due = match &self.asked {
             Some((i, at)) => !(i == iface && now - at < LINK_EVERY),
             None => true,
@@ -446,15 +467,23 @@ impl LinkHandle {
         if !due {
             return;
         }
+        let Ok(mut g) = self.shared.lock() else { return };
+        if !same {
+            // another interface: what is held (and what is in flight) belonged to the old one
+            g.generation += 1;
+            g.link = Link::new();
+        }
+        let request = Request { generation: g.generation, iface: iface.to_string(), now };
+        drop(g);
         self.asked = Some((iface.to_string(), now));
-        let _ = self.tx.send((iface.to_string(), now));
+        let _ = self.tx.send(request);
     }
 
     /// The link as the engine reads it.
     pub fn state(&self) -> LinkState {
         let asked = self.asked.as_ref().map(|(i, _)| i.as_str());
         let Ok(g) = self.shared.lock() else { return LinkState::default() };
-        let state = &g.0.state;
+        let state = &g.link.state;
         match asked {
             None => LinkState::default(),
             Some(i) if state.iface.as_deref() == Some(i) => state.clone(),
@@ -505,9 +534,10 @@ mod tests {
     struct Scripted(Arc<std::sync::atomic::AtomicU32>);
 
     impl LinkProbe for Scripted {
-        fn nm_device(&mut self, _iface: &str) -> Result<(String, u32), NmError> {
+        fn nm_device(&mut self, iface: &str) -> Result<(String, u32), NmError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(("/dev/1".into(), 2))
+            // the type NetworkManager reports for the name: the answer for `enp1s0` may land at any moment, it must say what the name says
+            Ok(("/dev/1".into(), if iface.starts_with("wl") { 2 } else { 1 }))
         }
         fn nm_wifi(&mut self, _device: &str) -> Result<Option<(String, i64)>, NmError> {
             Ok(Some(("Home".into(), 70)))
@@ -550,6 +580,86 @@ mod tests {
         assert_eq!(h.state(), LinkState::default());
         h.refresh(Some("enp1s0"), 112.0);
         assert_eq!(h.state().kind, Some(Kind::Wired), "another interface: the name's kind until NetworkManager answers");
+    }
+
+    /// A probe whose `nm_device` reports the interface it was asked about and then blocks until the test lets it go.
+    struct Gated {
+        entered: mpsc::Sender<String>,
+        gate: mpsc::Receiver<()>,
+    }
+
+    impl LinkProbe for Gated {
+        fn nm_device(&mut self, iface: &str) -> Result<(String, u32), NmError> {
+            self.entered.send(iface.to_string()).expect("test is alive");
+            self.gate.recv().expect("test is alive");
+            Ok(("/dev/1".into(), if iface.starts_with("wl") { 2 } else { 1 }))
+        }
+        fn nm_wifi(&mut self, _device: &str) -> Result<Option<(String, i64)>, NmError> {
+            Ok(Some(("Home".into(), 70)))
+        }
+        fn nmcli(&mut self) -> Option<String> {
+            None
+        }
+        fn signal_dbm(&mut self, _iface: &str, _percent: Option<i64>) -> Option<i64> {
+            Some(-52)
+        }
+    }
+
+    fn gated() -> (LinkHandle, mpsc::Receiver<String>, mpsc::Sender<()>) {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let h = LinkHandle::spawn(move || Box::new(Gated { entered: entered_tx, gate })).expect("spawn");
+        (h, entered, release)
+    }
+
+    fn entered(rx: &mpsc::Receiver<String>) -> String {
+        rx.recv_timeout(Duration::from_secs(5)).expect("the worker entered a look")
+    }
+
+    fn held(h: &LinkHandle) -> LinkState {
+        h.shared.lock().expect("lock").link.state.clone()
+    }
+
+    // P73: an answer asked for interface A that arrives after the loop moved to interface B must not become B's state
+    #[test]
+    fn a_late_answer_for_the_old_interface_is_dropped() {
+        let (mut h, in_look, release) = gated();
+        h.refresh(Some("wlan0"), 100.0);
+        assert_eq!(entered(&in_look), "wlan0");
+        // the loop moves on while the look for wlan0 is still running
+        h.refresh(Some("enp1s0"), 101.0);
+        release.send(()).expect("release wlan0");
+        // the worker took the enp1s0 ask next: the wlan0 answer has been judged by now
+        assert_eq!(entered(&in_look), "enp1s0");
+        assert_eq!(held(&h), LinkState::default(), "nothing of wlan0 is held");
+        assert_eq!(h.state(), LinkState { iface: Some("enp1s0".into()), kind: Some(Kind::Wired), ..LinkState::default() });
+        release.send(()).expect("release enp1s0");
+        wait_for("enp1s0 answer", || held(&h).iface.as_deref() == Some("enp1s0"));
+        assert_eq!(held(&h).kind, Some(Kind::Wired));
+        assert_eq!(held(&h).ssid, None);
+    }
+
+    // P73: a reset (no interface) is not undone by an answer that was already on its way; the next ask is a fresh look, not the cache
+    #[test]
+    fn a_late_answer_does_not_undo_a_reset_or_feed_the_cache() {
+        let (mut h, in_look, release) = gated();
+        h.refresh(Some("wlan0"), 100.0);
+        assert_eq!(entered(&in_look), "wlan0");
+        h.refresh(None, 101.0);
+        h.refresh(Some("wlan0"), 102.0);
+        release.send(()).expect("release the stale look");
+        // the stale answer (asked at 100) was dropped; the ask at 102 is due and is looked at again
+        assert_eq!(entered(&in_look), "wlan0");
+        assert_eq!(held(&h), LinkState::default());
+        release.send(()).expect("release the fresh look");
+        wait_for("fresh answer", || held(&h).ssid.is_some());
+        assert_eq!(h.state(), LinkState { iface: Some("wlan0".into()), kind: Some(Kind::Wifi), ssid: Some("Home".into()), signal: Some(70), dbm: Some(-52) });
+        // and a late answer for the same interface keeps the 10 s cache of the original
+        h.refresh(Some("wlan0"), 105.0);
+        assert!(in_look.recv_timeout(Duration::from_millis(100)).is_err(), "cached for LINK_EVERY");
+        h.refresh(Some("wlan0"), 112.0);
+        assert_eq!(entered(&in_look), "wlan0");
+        release.send(()).expect("release");
     }
 
     #[test]

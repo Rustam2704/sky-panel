@@ -92,6 +92,11 @@ impl Button {
 
 /// `acceptedButtons` of the shared MouseArea.
 pub fn accepts(kind: &str, button: Button) -> bool {
+    // a cell of the workspace strip has its own MouseArea with the default `acceptedButtons` (Left only, IND:714); the right button
+    // goes through to the stock context menu (INP-027)
+    if kind == "cell" {
+        return button == Button::Left;
+    }
     if kind == "telegram" { matches!(button, Button::Left | Button::Right) } else { matches!(button, Button::Left | Button::Middle) }
 }
 
@@ -121,6 +126,8 @@ pub struct Area {
     pub rect: Rect,
     /// What the open-popup underline spans (`underlineItem`: the picture or the glyph; popup kinds only), logical px.
     pub underline: Option<Rect>,
+    /// Where a menu of this item hangs (`popupAnchor().x` before rounding, panel-local logical px; `Slot::anchor_x`).
+    pub anchor_x: Option<f64>,
 }
 
 impl Area {
@@ -144,12 +151,19 @@ impl HitTable {
             let SlotKind::Item(kind) = &slot.kind else { continue };
             let index = item;
             item += 1;
-            if matches!(kind.as_str(), "kickoff" | "spacer" | "dock" | "gap" | "workspace") {
+            // step 3.5: each cell of the workspace strip is its own mouse area (`MouseArea { anchors.fill: parent }` in the cell, IND:714)
+            if kind == "workspace" {
+                for (n, cell) in slot.cells.iter().enumerate() {
+                    areas.push(Area { key: format!("cell-{}", n + 1), kind: "cell".to_string(), item: index, rect: *cell, underline: None, anchor_x: None });
+                }
+                continue;
+            }
+            if matches!(kind.as_str(), "kickoff" | "spacer" | "dock" | "gap") {
                 continue;
             }
             let Some(rect) = slot.hit else { continue };
             let underline = has_popup(kind).then(|| slot.picture.or(slot.glyph).unwrap_or(slot.rect));
-            areas.push(Area { key: slot.key.clone(), kind: kind.clone(), item: index, rect, underline });
+            areas.push(Area { key: slot.key.clone(), kind: kind.clone(), item: index, rect, underline, anchor_x: slot.anchor_x });
         }
         HitTable { areas }
     }
@@ -526,7 +540,7 @@ mod tests {
 
     fn area(key: &str, kind: &str, item: usize, x: f64, w: f64) -> Area {
         let underline = has_popup(kind).then(|| rect(x + 2.0, w - 4.0));
-        Area { key: key.into(), kind: kind.into(), item, rect: rect(x, w), underline }
+        Area { key: key.into(), kind: kind.into(), item, rect: rect(x, w), underline, anchor_x: None }
     }
 
     /// apple 0..60, wifi 100..160, telegram 200..260, audio 300..360, cpu 400..440
@@ -868,11 +882,15 @@ mod tests {
             _ => None,
         };
         let none = |_: &str| 0.0;
-        let params = Params { window_width: 2057.0, trays: TrayWidths::default(), no_trays: false, dock_row_width: 308.0, picture: &pic, fallback_width: &none };
+        let params = Params { window_width: 2057.0, trays: TrayWidths::default(), no_trays: false, dock_row_width: 308.0, picture: &pic, fallback_width: &none, strip_cells: 6 };
         let laid = layout(&items, &params);
         let table = HitTable::from_layout(&laid.slots);
         let keys: Vec<&str> = table.areas.iter().map(|a| a.key.as_str()).collect();
-        assert_eq!(keys, vec!["apple", "wifi", "clock"], "kickoff, spacer, gap, workspace and tray slots have no area");
+        assert_eq!(
+            keys,
+            vec!["apple", "wifi", "cell-1", "cell-2", "cell-3", "cell-4", "cell-5", "cell-6", "clock"],
+            "kickoff, spacer, gap and tray slots have no area; each cell of the workspace strip has its own (step 3.5)"
+        );
         let wifi_slot = laid.slots.iter().find(|s| s.key == "wifi").expect("wifi slot");
         let wifi = &table.areas[1];
         assert_eq!(Some(wifi.rect), wifi_slot.hit);
@@ -881,7 +899,54 @@ mod tests {
         assert_eq!(table.areas[0].underline, None, "apple has no popup");
         // item indices count every Item slot (the scene's order)
         let order: Vec<&str> = laid.slots.iter().filter_map(|s| if let SlotKind::Item(k) = &s.kind { Some(k.as_str()) } else { None }).collect();
-        assert_eq!(order[table.areas[2].item], "clock");
+        assert_eq!(order[table.areas[8].item], "clock");
+        // the six cells belong to the strip item, in order, 82/82/82/82/82/62 reference px wide, and carry no underline
+        let strip_slot = laid.slots.iter().find(|s| s.key == "workspace").expect("workspace slot");
+        let cells: Vec<&Area> = table.areas.iter().filter(|a| a.kind == "cell").collect();
+        assert_eq!(cells.len(), 6);
+        for (a, r) in cells.iter().zip(&strip_slot.cells) {
+            assert_eq!(a.rect, *r);
+            assert!(a.underline.is_none() && order[a.item] == "workspace");
+        }
+        assert!((cells[0].rect.w - 82.0 / 1.4).abs() < 1e-9 && (cells[5].rect.w - 62.0 / 1.4).abs() < 1e-9);
+    }
+
+    // parity: INP-025 parity: INP-026 parity: INP-027
+    #[test]
+    fn a_cell_takes_the_left_button_only_lights_alone_and_clicks_by_its_number() {
+        let cell = |n: usize, x: f64| Area { key: format!("cell-{n}"), kind: "cell".into(), item: 3, rect: rect(x, 58.0), underline: None, anchor_x: None };
+        let table = HitTable { areas: vec![cell(1, 100.0), cell(2, 158.0), cell(3, 216.0)] };
+        let at = |n: usize| (100.0 + 58.0 * (n as f64 - 1.0) + 29.0, 20.0);
+        let press = |i: &mut Interaction, src: Source, n: usize, b: Button| {
+            let mut fx = i.handle(src, Ev::Enter(at(n)));
+            fx.extend(i.handle(src, Ev::Button { button: b, down: true, pos: at(n) }));
+            fx.extend(i.handle(src, Ev::Button { button: b, down: false, pos: at(n) }));
+            fx
+        };
+        let mut i = Interaction::new(table.clone());
+        // Left: a click on the cell under the pointer
+        let fx = press(&mut i, Source::Pointer, 1, Button::Left);
+        assert_eq!(clicks(&fx), vec![(0, Button::Left, Source::Pointer)]);
+        // Right and Middle are not accepted (INP-027: the right button goes to the stock context menu), no click
+        for b in [Button::Right, Button::Middle] {
+            let fx = press(&mut i, Source::Pointer, 2, b);
+            assert!(clicks(&fx).is_empty(), "{b:?}");
+            assert!(fx.iter().any(|e| matches!(e, Effect::Unaccepted { area: 1, .. })), "{b:?}: {fx:?}");
+        }
+        // a tap is a Left click (the QML MouseArea takes touch)
+        let mut i = Interaction::new(table.clone());
+        let fx = i.handle(Source::Touch, Ev::Button { button: Button::Left, down: true, pos: at(3) });
+        let mut fx2 = i.handle(Source::Touch, Ev::Button { button: Button::Left, down: false, pos: at(3) });
+        fx2.splice(0..0, fx);
+        assert_eq!(clicks(&fx2), vec![(2, Button::Left, Source::Touch)]);
+        // hovering: only the cell under the pointer lights
+        let mut i = Interaction::new(table);
+        let fx = i.handle(Source::Pointer, Ev::Enter(at(1)));
+        assert!(fx.contains(&Effect::Lit { area: 0, on: true }));
+        let fx = i.handle(Source::Pointer, Ev::Motion(at(2)));
+        let lit: Vec<(usize, bool)> = fx.iter().filter_map(|e| if let Effect::Lit { area, on } = e { Some((*area, *on)) } else { None }).collect();
+        assert_eq!(lit, vec![(0, false), (1, true)], "the old cell goes dim before the new one lights");
+        assert!(!accepts("cell", Button::Right) && !accepts("cell", Button::Middle) && accepts("cell", Button::Left) && !has_popup("cell"));
     }
 
     // ---------------------------------------------------------------- pen frames

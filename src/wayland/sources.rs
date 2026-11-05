@@ -8,7 +8,9 @@
 //! * audio: the pulse subscription worker (channel); the first message is the state at start;
 //! * weather: the single-fetcher worker (channel); a screen wake nudges it;
 //! * wifi and ping: one timer every second runs one pass of `data::netq`, which also writes `netq.json` (the one writer);
-//! * layout: the keyboard layout service worker (channel).
+//! * layout: the keyboard layout service worker (channel);
+//! * own command items: `data::command::Hub` (a worker thread per run, a channel for the results that changed; the runs are triggered by the
+//!   items' own tick).
 //!
 //! Every fact becomes a [`Feed`] and goes through `App::feed`: it is remembered (a scene that is built again replays it), given to the
 //! items of every panel, and the damage is committed.
@@ -22,7 +24,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, LoopHandle, Mode, PostAction};
 
 use super::app::App;
-use crate::data::{self, gpu, netq, proc, pulse, sysfs, upower, weather};
+use crate::data::{self, command, gpu, launchers, netq, proc, pulse, sysfs, upower, weather};
 use crate::dbus::keyboard;
 use crate::items::Feed;
 use crate::log;
@@ -36,6 +38,8 @@ pub struct Sources {
     net: Option<netq::System>,
     net_state: PathBuf,
     weather: Option<weather::Handle>,
+    /// `launchers.json`: the single writer and its inotify watcher (step 3.6); the dock (3.2) writes through it
+    pub(crate) launchers: Option<launchers::Handle>,
     /// the audio worker lives as long as the process
     _pulse: Option<pulse::Handle>,
 }
@@ -58,6 +62,7 @@ impl Sources {
             net,
             net_state: netq::state_path(env),
             weather: None,
+            launchers: None,
             _pulse: None,
         }
     }
@@ -124,6 +129,45 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     })) {
         Ok(h) => app.sources.weather = Some(h),
         Err(e) => log::error("source-failed", &[("source", "weather"), ("error", &e.to_string())]),
+    }
+
+    // launchers.json (step 3.6): import at start (read-only), then every edit by somebody else; the model is the dock's (3.2). The bench
+    // seam SKY_BENCH_LAUNCHERS_OPS makes the panel write once, right after the import was reported.
+    let (tx, rx): (_, Channel<launchers::Update>) = channel::channel();
+    let mut pending_ops = match env(launchers::OPS_ENV).filter(|s| !s.is_empty()).map(|s| launchers::parse_ops(&s)) {
+        Some(Ok(ops)) => Some(ops),
+        Some(Err(e)) => {
+            log::error("source-failed", &[("source", "launchers-ops"), ("error", &e)]);
+            None
+        }
+        None => None,
+    };
+    insert_channel(handle, rx, "launchers", move |app, update| {
+        launchers::log_update(&update);
+        if update.origin == launchers::Origin::Start
+            && let (Some(ops), Some(h)) = (pending_ops.take(), app.sources.launchers.as_ref())
+        {
+            launchers::run_ops(h, &ops);
+        }
+    });
+    match launchers::spawn(launchers::Paths::from_env(env), Box::new(move |u| {
+        let _ = tx.send(u);
+    })) {
+        Ok(h) => app.sources.launchers = Some(h),
+        Err(e) => log::error("source-failed", &[("source", "launchers"), ("error", &e.to_string())]),
+    }
+
+    // own command items (step 2.1a, G1-180..G1-191): the hub runs `sh -c` on worker threads, the first run at once; the items' tick asks it
+    // again when due. Only when `panel.json` has a visible command item.
+    let specs = app.inputs.live.command_specs();
+    if !specs.is_empty() {
+        let (tx, rx): (_, Channel<command::Done>) = channel::channel();
+        insert_channel(handle, rx, "command", |app, done| app.feed(Feed::Command(Box::new(done))));
+        let hub = command::Hub::new(std::sync::Arc::new(move |done| {
+            let _ = tx.send(done);
+        }));
+        hub.sync(&specs, (app.inputs.now() * 1000.0) as i64);
+        app.inputs.live.set_command_hub(hub);
     }
 
     // keyboard layout, only when the panel has a layout item (the original loads `KeyboardLayout` only for that kind)

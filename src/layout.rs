@@ -106,6 +106,9 @@ pub struct Params<'a> {
     pub picture: &'a dyn Fn(&str) -> Option<Picture>,
     /// Implicit width of the fallback text (logical px) of an indicator without picture; 0 = nothing to show.
     pub fallback_width: &'a dyn Fn(&str) -> f64,
+    /// Cells the workspace strip shows: `Math.min(6, stripDesktopIds.length)` (IND:644); the slot keeps its full width. 6 until the
+    /// window model has said how many desktops there are.
+    pub strip_cells: usize,
 }
 
 /// What a slot is.
@@ -137,6 +140,9 @@ pub struct Slot {
     pub hit: Option<Rect>,
     /// Sub-areas: the workspace strip digits, the dock icons.
     pub cells: Vec<Rect>,
+    /// `popupAnchor().x` before `Math.round` (IND:298-301), panel-local logical px: `slot.x + (slot.width + (effectiveGap - trayComp) / 1.4) / 2`.
+    /// Sky items only; the menus hang at it.
+    pub anchor_x: Option<f64>,
 }
 
 /// The result.
@@ -182,6 +188,7 @@ fn tray_slot(plugin: &'static str, key: &str, width: f64) -> Slot {
         glyph: None,
         hit: None,
         cells: Vec::new(),
+        anchor_x: None,
     }
 }
 
@@ -397,6 +404,7 @@ fn fixed_draft(item: &EffItem, hint: f64, m: Option<Metrics>, pic: Option<Pictur
             glyph: None,
             hit: None,
             cells: Vec::new(),
+            anchor_x: None,
         },
         metrics: m,
         pic,
@@ -459,6 +467,7 @@ fn finish_slot(d: &mut Draft, p: &Params) {
         }
         return;
     };
+    d.slot.anchor_x = Some(r.x + (r.w + m.gap_term()) / 2.0);
     let centre_off = m.gap_term() / 2.0; // anchors.horizontalCenterOffset = (effectiveGap - trayComp) / (2 * 1.4)
     // `anchors.centerIn` / `verticalCenter`: QQuickAnchors `hcenter`/`vcenter` use `qRound(size / 2)` of the parent and of the item
     // (qquickanchors.cpp:48-62, `alignWhenCentering` default true); the offset is added unrounded (centerInChanged, :188-197)
@@ -489,6 +498,7 @@ fn finish_slot(d: &mut Draft, p: &Params) {
             let mut x = r.x + (m.effective_gap + off) / REF;
             let cells = STRIP_CELLS
                 .iter()
+                .take(p.strip_cells)
                 .map(|c| {
                     let w = m.px(*c) / REF;
                     let cell = Rect { x, y: r.y, w, h: SLOT_H };

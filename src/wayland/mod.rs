@@ -4,6 +4,7 @@ pub mod app;
 pub mod input;
 pub mod layer;
 pub mod output;
+pub mod plasma_window;
 pub mod protocols;
 pub mod seat;
 pub mod seat_tablet;

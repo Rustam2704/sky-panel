@@ -75,10 +75,82 @@ pub struct QtFace {
     /// `setupFontEngine` result for this font at this DPR (fontconfig: `fc.rs`).
     settings: EngineSettings,
     embolden: bool,
-    /// ascender / descender / line height of `face->size->metrics`, 26.6.
+    /// `QFontEngine::ascent() / descent() / leading()` (26.6): the font's own table values, see [`line_metrics`] (`descender` is positive, like Qt's `m_descent`).
     ascender: i64,
     descender: i64,
-    height: i64,
+    leading: i64,
+}
+
+/// `QFixed::fromReal`: the product truncated to 1/64.
+fn fixed_from_real(x: f64) -> i64 {
+    (x * 64.0) as i64
+}
+
+/// `QFixed::round`.
+fn fixed_round(v: i64) -> i64 {
+    ((v + 32) >> 6) << 6
+}
+
+/// The table `tag` of an sfnt file (`QFontEngine::getSfntTable`); `None` for a collection or a missing table.
+fn sfnt_table(data: &[u8], tag: &[u8; 4]) -> Option<Vec<u8>> {
+    let be32 = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let head = data.get(0..4)?;
+    if head == b"ttcf" {
+        return None;
+    }
+    let tables = data.get(4..6).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))?;
+    for i in 0..tables {
+        let rec = 12 + 16 * i;
+        if data.get(rec..rec + 4)? == tag {
+            let (offset, length) = (be32(rec + 8)?, be32(rec + 12)?);
+            return data.get(offset..offset.checked_add(length)?).map(<[u8]>::to_vec);
+        }
+    }
+    None
+}
+
+/// Ascent, descent (positive) and leading in 26.6 logical px as Qt 6.12 reports them: `QFontEngineFT::initializeHeightMetrics` takes
+/// FreeType's size metrics (`ft`), then `QFontEngine::initializeHeightMetrics` (`qfontengine.cpp:424`) replaces them, unless the font has
+/// embedded bitmaps (EBLC / CBLC / bdat), with the `hhea` values and, when present (`OS/2` >= 78 bytes), the `OS/2` ones (typo values when
+/// fsSelection USE_TYPO_METRICS (0x80) is set, else win values with no leading), each `value * pixelSize / unitsPerEm` truncated to
+/// 1/64; an engine without subpixel positions (hint medium / full) rounds ascent and descent to whole pixels.
+fn line_metrics(path: &Path, pixel_size: f64, units_per_em: i64, subpixel: bool, ft: (i64, i64, i64)) -> (i64, i64, i64) {
+    let Ok(data) = std::fs::read(path) else { return (ft.0, ft.1, ft.2) };
+    let has = |tag: &[u8; 4]| sfnt_table(&data, tag).is_some_and(|t| !t.is_empty());
+    if has(b"EBLC") || has(b"CBLC") || has(b"bdat") || units_per_em <= 0 {
+        return (ft.0, ft.1, ft.2);
+    }
+    let (mut ascent, mut descent, mut leading) = (ft.0, ft.1, ft.2);
+    let scale = |v: i64| fixed_from_real(v as f64 * pixel_size / units_per_em as f64);
+    let be16 = |t: &[u8], at: usize| t.get(at..at + 2).map(|b| i64::from(i16::from_be_bytes([b[0], b[1]])));
+    let be16u = |t: &[u8], at: usize| t.get(at..at + 2).map(|b| i64::from(u16::from_be_bytes([b[0], b[1]])));
+    if let Some(hhea) = sfnt_table(&data, b"hhea").filter(|t| t.len() >= 10)
+        && let (Some(a), Some(d), Some(l)) = (be16(&hhea, 4), be16(&hhea, 6), be16(&hhea, 8))
+        && !(a == 0 && d == 0)
+    {
+        (ascent, descent, leading) = (scale(a), -scale(d), scale(l));
+    }
+    if let Some(os2) = sfnt_table(&data, b"OS/2").filter(|t| t.len() >= 78) {
+        let selection = be16u(&os2, 62).unwrap_or(0);
+        if selection & 0x80 != 0 {
+            if let (Some(a), Some(d), Some(l)) = (be16(&os2, 68), be16(&os2, 70), be16(&os2, 72))
+                && !(a == 0 && d == 0)
+            {
+                (ascent, descent, leading) = (scale(a), -scale(d), scale(l));
+            }
+        } else if let (Some(a), Some(d)) = (be16u(&os2, 74), be16u(&os2, 76))
+            && !(a == 0 && d == 0)
+        {
+            (ascent, descent, leading) = (scale(a), scale(d), 0);
+        }
+    }
+    if !subpixel {
+        let actual = ascent + descent + leading;
+        ascent = fixed_round(ascent);
+        descent = fixed_round(descent);
+        leading = fixed_round(actual) - ascent - descent;
+    }
+    (ascent, descent, leading)
 }
 
 fn qround(x: f64) -> i64 {
@@ -96,7 +168,10 @@ impl QtFace {
         // `calculateActualWeight` reads OS/2 usWeightClass: the faces here are regular (400)
         let embolden = bold && !is_bold_face && !face.is_fixed_width() && pixel_size < 64.0;
         let m = face.size_metrics().ok_or(freetype::Error::InvalidSizeHandle)?;
-        Ok(QtFace { face, _lib: lib, hint: settings.hint, settings, embolden, ascender: m.ascender, descender: m.descender, height: m.height })
+        let ft = (m.ascender, -m.descender, m.height - m.ascender + m.descender);
+        let subpixel = settings.hint.subpixel_positions();
+        let (ascender, descender, leading) = line_metrics(path, pixel_size, i64::from(face.em_size()), subpixel, ft);
+        Ok(QtFace { face, _lib: lib, hint: settings.hint, settings, embolden, ascender, descender, leading })
     }
 
     /// Glyph index of a code point (`QFontEngineFT::glyphIndex`).
@@ -104,18 +179,17 @@ impl QtFace {
         self.face.get_char_index(ch as usize)
     }
 
-    /// Ascent / descent / leading in logical px, as `QFontEngineFT` reports `face->size->metrics` (FreeType rounds them for scalable
-    /// fonts: ceil / floor / round).
+    /// Ascent / descent / leading in logical px as `QFontEngine::ascent() / descent() / leading()` of Qt 6.12 (see [`line_metrics`]).
     pub fn ascent(&self) -> f64 {
         self.ascender as f64 / 64.0
     }
 
     pub fn descent(&self) -> f64 {
-        -(self.descender as f64) / 64.0
+        self.descender as f64 / 64.0
     }
 
     pub fn leading(&self) -> f64 {
-        ((self.height - self.ascender + self.descender) as f64 / 64.0).max(0.0)
+        self.leading as f64 / 64.0
     }
 
     /// `QFontEngineFT::loadFlags` (`qfontengine_ft.cpp:1139`): `FT_LOAD_DEFAULT | default_load_flags` (`FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH`),
@@ -143,13 +217,33 @@ impl QtFace {
     /// `useDesignMetrics` (renderType != NativeRendering, `qquicktext.cpp:514`), so `recalcAdvances` returns the design advance
     /// `linearHoriAdvance >> 10`; the engines without horizontal subpixel positions (medium/full hinting) then round it to a whole
     /// pixel (`qtextengine.cpp:1782`).
-    pub fn advance(&self, glyph: u32) -> i64 {
+    pub fn advance(&self, glyph: u32, kern: i64) -> i64 {
         self.face.set_transform(&mut ffi::FT_Matrix { xx: 0x10000, xy: 0, yx: 0, yy: 0x10000 }, &mut ffi::FT_Vector { x: 0, y: 0 });
         if self.face.load_glyph(glyph, self.load_flags(self.hint)).is_err() {
             return 0;
         }
-        let design = self.face.glyph().linear_hori_advance() >> 10;
-        if self.hint.subpixel_positions() { design } else { (design + 32) & !63 }
+        // HarfBuzz's `x_advance` = the font function's advance (the design advance) + the GPOS `kern` of the pair; the rounding comes after
+        let advance = (self.face.glyph().linear_hori_advance() >> 10) + kern;
+        if self.hint.subpixel_positions() { advance } else { (advance + 32) & !63 }
+    }
+
+    /// The glyph's advance in font units (`hmtx`), unscaled.
+    pub fn units_advance(&self, glyph: u32) -> i64 {
+        if self.face.load_glyph(glyph, LoadFlag::NO_SCALE | LoadFlag::NO_RECURSE).is_err() {
+            return 0;
+        }
+        self.face.glyph().metrics().horiAdvance
+    }
+
+    pub fn units_per_em(&self) -> i64 {
+        i64::from(self.face.em_size()).max(1)
+    }
+
+    /// `units` font units scaled the way HarfBuzz scales them for Qt's font (`hb_font_set_scale(pixelSize * 64)`, `em_mult`:
+    /// `(v * x_mult + 32768) >> 16`, `x_mult = (scale << 16) / upem`), 26.6 logical px.
+    pub fn scale_units(&self, units: i64, pixel_size: f64) -> i64 {
+        let x_mult = ((qround(pixel_size) * 64) << 16) / self.units_per_em();
+        (units * x_mult + 32768) >> 16
     }
 
     /// `QFontEngineFT::alphaMapBoundingBox` at the identity transform (what `QSGSoftwareGlyphNode::calculateBoundingRect` asks for): the

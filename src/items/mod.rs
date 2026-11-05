@@ -11,15 +11,20 @@
 //! stays right, the natural picture sizes of the 0.5 oracle are used) and draw nothing. A real item replaces its placeholder in
 //! [`scene::Scene::build`] and keeps the same trait.
 
+pub mod apple;
 pub mod audio;
 pub mod battery;
 pub mod clock;
+pub mod command;
 pub mod cpu;
 pub mod date;
+pub mod gap;
 pub mod gpu;
+pub mod launcher;
 pub mod layout;
 pub mod memory;
 pub mod ping;
+pub mod power;
 pub mod scene;
 pub mod strip;
 pub mod sysicons;
@@ -69,6 +74,28 @@ pub trait Item {
 
     /// Draw the time-dependent part into `canvas`, limited to `clip`.
     fn paint_dynamic(&mut self, _canvas: &mut Pixmap, _clip: IRect) {}
+
+    /// Step 3.5: the connector name of the output this panel is on (`None` while the compositor has not said it). The workspace strip
+    /// looks up its own desktop by it.
+    fn set_output(&mut self, _name: Option<&str>) -> Option<IRect> {
+        None
+    }
+
+    /// Step 3.5: the static layer needs part of this item drawn again (the digits of the strip whose look changed): clear and draw
+    /// them in `cx.layer`; answers with the device rectangle that changed.
+    fn repaint_static(&mut self, _cx: &mut StaticCx<'_>) -> Option<IRect> {
+        None
+    }
+
+    /// Step 3.5: the light of ONE sub-area of the item (a cell of the strip, `HoverHandler` per cell); the rectangle that looks different now.
+    fn set_lit_cell(&mut self, _cell: usize, _lit: bool) -> Option<IRect> {
+        None
+    }
+
+    /// Step 3.5: the cells of the workspace strip in panel-window logical px (none for every other item).
+    fn cells(&self) -> Option<&[crate::layout::Rect]> {
+        None
+    }
 
     /// The item's light changed (step 1.5): lit = the pointer is over it or its popup is open (opacity 1.0), else 0.62 (LAY-012). Answers
     /// with the device rectangle that looks different now. Placeholders draw nothing, so nothing changes for them.

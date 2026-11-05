@@ -1,0 +1,512 @@
+//! What a click, a wheel notch and a panel shortcut DO (step 2.1b click table, 2.4a menu clicks, 2.6 global shortcuts, M-int-5 audio wheel).
+//! Translation of `org.sky.panel.indicator/contents/ui/main.qml` `click()` (IND:307-324), `openLauncher()`, `ownMenu()`, `switchLayout()`,
+//! `popupAnchor()`, `run()` and the audio `onWheel` (IND:626-633), with the owner's decisions D2/D-1 (every panel click opens OUR menu)
+//! and D-2 (Meta+Ctrl+Alt+F1/F2/F3 open our menus). `input.rs` decides WHICH item and button were clicked; this file decides what that means.
+//!
+//! The table (item kind x button; Left and Middle are the accepted buttons, the Right one never reaches it except on the telegram, whose
+//! clicks belong to `DockInteractions` - step 2.2g - and are no action here):
+//!
+//! | kind | action | original |
+//! |---|---|---|
+//! | apple | close our menu, then `invokeShortcut("activate application launcher")` | IND:244-250, INP-005 |
+//! | launcher | spawn `gtk-launch <appId>` | INP-006, M12 |
+//! | command | `sh -c <clickCommand>`; empty: nothing | INP-007 |
+//! | layout | `org.kde.keyboard` `switchToNextLayout` | INP-008 |
+//! | wifi / ping / weather / clock | menu `wifi` / `info` / `weather` / `time` | INP-013, INP-014 |
+//! | date / power | menu `calendar` / `session` | INP-012 / INP-011 |
+//! | battery / audio | menu `power` / `audio` (D2: was the stock tray popup with Left, our menu with Middle) | INP-010, D-1 |
+//! | cpu / memory | spawn `kitty --class btop-float -e btop` | INP-015, M12 |
+//! | gpu | nothing (`run("")`) | INP-013 |
+//!
+//! Every action is queued and returns at once: the D-Bus calls run on two threads (`menu-calls`: our menu service and the apple's
+//! Close + launcher in that order; `shortcut-calls`: the volume), processes are spawned detached. The event loop never waits.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+
+use crate::dbus::calls::CallThread;
+use crate::dbus::{connect_session, kglobalaccel, keyboard, menu};
+use crate::layout::js_round;
+use crate::log;
+use crate::settings::EffItem;
+use crate::wayland::input::{Area, Button};
+
+/// What a click on an item does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Do {
+    /// No action here (gpu: `run("")`; telegram: `DockInteractions`; an item kind without a click).
+    Nothing,
+    /// `closeOwnMenu()` then the stock launcher shortcut.
+    Launcher,
+    /// `org.sky.Menu.ToggleAt(name, x, y)`.
+    Menu(&'static str),
+    SwitchLayout,
+    /// A process by argv (M12).
+    Spawn(Vec<String>),
+    /// `sh -c <text>`: the owner's own command items run user text.
+    Shell(String),
+}
+
+impl Do {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Do::Nothing => "nothing",
+            Do::Launcher => "launcher",
+            Do::Menu(_) => "menu",
+            Do::SwitchLayout => "layout",
+            Do::Spawn(_) => "spawn",
+            Do::Shell(_) => "shell",
+        }
+    }
+}
+
+/// What an own item is configured with: `launcher` -> `appId`, `command` -> `clickCommand`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    pub app: Option<String>,
+    pub command: Option<String>,
+}
+
+/// `kitty --class btop-float -e btop` (sysqd's `<click>`; the KWin script `sky-windows` rule `btopFloat` places the window).
+pub fn btop() -> Vec<String> {
+    ["kitty", "--class", "btop-float", "-e", "btop"].map(String::from).to_vec()
+}
+
+/// The click table. `button` is an ACCEPTED button (Left or Middle; both do the same); the table has no use for Right.
+pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
+    let _ = button;
+    match kind {
+        "apple" => Do::Launcher,
+        // `run("gtk-launch " + appId)`: an empty id ran `gtk-launch ` and failed silently; the argv has no empty word
+        "launcher" => {
+            let mut argv = vec!["gtk-launch".to_string()];
+            argv.extend(target.app.iter().filter(|a| !a.is_empty()).cloned());
+            Do::Spawn(argv)
+        }
+        "command" => match target.command.as_deref() {
+            Some(c) if !c.is_empty() => Do::Shell(c.to_string()),
+            _ => Do::Nothing,
+        },
+        "layout" => Do::SwitchLayout,
+        "wifi" => Do::Menu("wifi"),
+        "ping" => Do::Menu("info"),
+        "weather" => Do::Menu("weather"),
+        "clock" => Do::Menu("time"),
+        "date" => Do::Menu("calendar"),
+        "power" => Do::Menu("session"),
+        "battery" => Do::Menu("power"),
+        "audio" => Do::Menu("audio"),
+        "cpu" | "memory" => Do::Spawn(btop()),
+        // gpu has no click string; telegram is DockInteractions' (2.2g); tray is the SNI host's
+        _ => Do::Nothing,
+    }
+}
+
+/// `popupAnchor()` (IND:298-301): where a menu hangs. `x` = the item's centre, `y` = the bottom of the panel, global logical px,
+/// each `Math.round`ed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Anchor {
+    /// `local_x`: `slot.x + (slot.width + (effectiveGap - trayComp) / 1.4) / 2` in the panel's own px (`Area::anchor_x`); `origin`: the
+    /// output's logical position; `height`: the panel's logical height (47).
+    pub fn of(origin: (i32, i32), local_x: f64, height: f64) -> Anchor {
+        Anchor { x: js_round(f64::from(origin.0) + local_x), y: js_round(f64::from(origin.1) + height) }
+    }
+}
+
+/// One click, as the panel knows it.
+pub struct Click<'a> {
+    pub key: &'a str,
+    pub kind: &'a str,
+    pub button: Button,
+    pub anchor_x: Option<f64>,
+    pub origin: (i32, i32),
+    pub height: f64,
+}
+
+/// One panel as the shortcuts see it.
+pub struct PanelAnchors<'a> {
+    pub main: bool,
+    pub origin: (i32, i32),
+    pub height: f64,
+    pub areas: &'a [Area],
+}
+
+/// Where a shortcut's menu hangs: the item of kind `item` on the main panel (the stock applets lived on it), else on the first panel
+/// (clamshell: only copies are left). `None`: that panel has no such item.
+pub fn shortcut_anchor(panels: &[PanelAnchors<'_>], item: &str) -> Option<Anchor> {
+    let panel = panels.iter().find(|p| p.main).or_else(|| panels.first())?;
+    let area = panel.areas.iter().find(|a| a.kind == item)?;
+    Some(Anchor::of(panel.origin, area.anchor_x?, panel.height))
+}
+
+/// The side effects an action has. The real one talks to the bus and starts processes; the tests record.
+pub trait Sink {
+    fn menu(&self, name: &'static str, at: Anchor);
+    /// `closeOwnMenu()` then the launcher, in that order.
+    fn launcher(&self);
+    fn volume(&self, steps: f64);
+    fn spawn(&self, argv: Vec<String>);
+    fn switch_layout(&self);
+}
+
+/// The actions of a panel process.
+pub struct Actions<S: Sink = Bus> {
+    targets: HashMap<String, Target>,
+    sink: S,
+}
+
+impl Actions<Bus> {
+    /// The real thing: two call threads and detached processes. `runtime_dir` = `XDG_RUNTIME_DIR` (the menu daemon's fifo).
+    pub fn new(items: &[EffItem], runtime_dir: Option<OsString>) -> Actions<Bus> {
+        Actions::with_sink(items, Bus::start(runtime_dir))
+    }
+}
+
+impl<S: Sink> Actions<S> {
+    pub fn with_sink(items: &[EffItem], sink: S) -> Actions<S> {
+        let targets = items.iter().map(|i| (i.key.clone(), Target { app: i.app.clone(), command: i.click.clone() })).collect();
+        Actions { targets, sink }
+    }
+
+    /// `onClicked` (IND:620-622) for an accepted button.
+    pub fn click(&self, c: &Click<'_>) -> Do {
+        let default = Target::default();
+        let what = resolve(c.kind, c.button, self.targets.get(c.key).unwrap_or(&default));
+        let item = [("item", c.key), ("button", c.button.as_str()), ("do", what.name())];
+        match &what {
+            Do::Nothing => log::info("action", &item),
+            Do::Launcher => {
+                log::info("action", &item);
+                self.sink.launcher();
+            }
+            Do::Menu(name) => {
+                let Some(local) = c.anchor_x else {
+                    log::warn("action-no-anchor", &[("item", c.key), ("menu", name)]);
+                    return Do::Nothing;
+                };
+                let at = Anchor::of(c.origin, local, c.height);
+                log::info("action", &[item[0], item[1], item[2], ("menu", name), ("x", &at.x.to_string()), ("y", &at.y.to_string())]);
+                self.sink.menu(name, at);
+            }
+            Do::SwitchLayout => {
+                log::info("action", &item);
+                self.sink.switch_layout();
+            }
+            Do::Spawn(argv) => {
+                log::info("action", &[item[0], item[1], item[2], ("argv", &argv.join(" "))]);
+                self.sink.spawn(argv.clone());
+            }
+            Do::Shell(text) => {
+                log::info("action", &[item[0], item[1], item[2], ("command", text)]);
+                self.sink.spawn(vec!["sh".into(), "-c".into(), text.clone()]);
+            }
+        }
+        what
+    }
+
+    /// `onWheel` (IND:626-633): only the audio item takes it (`input.rs` accepts it only there); one call per event.
+    pub fn wheel(&self, kind: &str, steps: f64) {
+        if kind != "audio" {
+            return;
+        }
+        match kglobalaccel::volume_shortcut(steps) {
+            Some(action) => {
+                log::info("action", &[("item", kind), ("do", "volume"), ("shortcut", action)]);
+                self.sink.volume(steps);
+            }
+            None => log::info("action", &[("item", kind), ("do", "nothing"), ("steps", &steps.to_string())]),
+        }
+    }
+
+    /// A press of one of the panel's own keys (2.6): the menu opens at the item. No such item on the panel: nothing opens.
+    pub fn shortcut(&self, b: &kglobalaccel::Binding, panels: &[PanelAnchors<'_>]) {
+        match shortcut_anchor(panels, b.item) {
+            Some(at) => {
+                log::info("action", &[("shortcut", b.action), ("do", "menu"), ("menu", b.menu), ("x", &at.x.to_string()), ("y", &at.y.to_string())]);
+                self.sink.menu(b.menu, at);
+            }
+            None => log::warn("shortcut-no-item", &[("action", b.action), ("item", b.item)]),
+        }
+    }
+
+    pub fn sink(&self) -> &S {
+        &self.sink
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the real sink
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Two call threads and the process spawner.
+pub struct Bus {
+    menu_calls: CallThread,
+    shortcut_calls: CallThread,
+    fifo: PathBuf,
+}
+
+impl Bus {
+    pub fn start(runtime_dir: Option<OsString>) -> Bus {
+        Bus {
+            menu_calls: CallThread::start("menu-calls", connect_session),
+            shortcut_calls: CallThread::start("shortcut-calls", connect_session),
+            fifo: menu::fifo_path(runtime_dir.as_deref()),
+        }
+    }
+}
+
+impl Sink for Bus {
+    fn menu(&self, name: &'static str, at: Anchor) {
+        let fifo = self.fifo.clone();
+        self.menu_calls.send(Box::new(move |c| menu::toggle_at_or_fifo(c, &fifo, name, at.x, at.y)));
+    }
+
+    fn launcher(&self) {
+        // `closeOwnMenu()` (errors ignored) and then the launcher: one thread, so the Close is on the bus first
+        self.menu_calls.send(Box::new(|c| {
+            let _ = menu::close(c);
+            kglobalaccel::open_launcher(c)
+        }));
+    }
+
+    fn volume(&self, steps: f64) {
+        self.shortcut_calls.send(Box::new(move |c| kglobalaccel::volume_wheel(c, steps)));
+    }
+
+    fn spawn(&self, argv: Vec<String>) {
+        spawn_detached(&argv);
+    }
+
+    fn switch_layout(&self) {
+        keyboard::switch_to_next_layout();
+    }
+}
+
+/// A process the panel does not wait for (the `executable` engine of the original: fire and forget). The process is reaped by a thread
+/// that sleeps in `waitpid`, no polling; all three standard streams are closed.
+pub fn spawn_detached(argv: &[String]) {
+    let Some((program, args)) = argv.split_first() else { return };
+    match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            let reaper = thread::Builder::new().name("reap".into()).spawn(move || {
+                let _ = child.wait();
+            });
+            if let Err(e) = reaper {
+                log::warn("spawn-reaper-failed", &[("program", program), ("error", &e.to_string())]);
+            }
+        }
+        Err(e) => log::warn("spawn-failed", &[("program", program), ("error", &e.to_string())]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Rect;
+    use std::cell::RefCell;
+
+    const L: Button = Button::Left;
+    const M: Button = Button::Middle;
+
+    fn argv(v: &[&str]) -> Do {
+        Do::Spawn(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    fn app(id: &str) -> Target {
+        Target { app: Some(id.into()), command: None }
+    }
+
+    // parity: INP-005 INP-006 INP-007 INP-008 INP-010 INP-011 INP-012 INP-013 INP-014 INP-015 (the whole table, both accepted buttons)
+    #[test]
+    fn the_click_table_has_a_row_for_every_item_kind_and_both_buttons() {
+        let none = Target::default();
+        let rows: [(&str, Do); 14] = [
+            ("apple", Do::Launcher),
+            ("wifi", Do::Menu("wifi")),
+            ("ping", Do::Menu("info")),
+            ("cpu", argv(&["kitty", "--class", "btop-float", "-e", "btop"])),
+            ("memory", argv(&["kitty", "--class", "btop-float", "-e", "btop"])),
+            ("gpu", Do::Nothing),
+            ("weather", Do::Menu("weather")),
+            ("battery", Do::Menu("power")),
+            ("audio", Do::Menu("audio")),
+            ("layout", Do::SwitchLayout),
+            ("date", Do::Menu("calendar")),
+            ("clock", Do::Menu("time")),
+            ("power", Do::Menu("session")),
+            ("telegram", Do::Nothing),
+        ];
+        for (kind, want) in rows {
+            for button in [L, M] {
+                assert_eq!(resolve(kind, button, &none), want, "{kind} {button:?}");
+            }
+        }
+        assert_eq!(resolve("tray", L, &none), Do::Nothing, "the hidden tray button is the SNI host's");
+        assert_eq!(resolve("something-new", L, &none), Do::Nothing);
+    }
+
+    // parity: INP-006 (`gtk-launch <appId>`; an empty id is `gtk-launch` alone, no empty word)
+    #[test]
+    fn the_launcher_spawns_gtk_launch_with_its_app_id() {
+        assert_eq!(resolve("launcher", L, &app("org.kde.dolphin")), argv(&["gtk-launch", "org.kde.dolphin"]));
+        assert_eq!(resolve("launcher", M, &app("org.kde.dolphin")), argv(&["gtk-launch", "org.kde.dolphin"]));
+        assert_eq!(resolve("launcher", L, &app("")), argv(&["gtk-launch"]));
+        assert_eq!(resolve("launcher", L, &Target::default()), argv(&["gtk-launch"]));
+    }
+
+    // parity: INP-007 (`run(clickCommand)`: the user's text goes to a shell; empty is ignored)
+    #[test]
+    fn a_command_item_runs_its_text_in_a_shell_and_an_empty_one_nothing() {
+        let t = Target { app: None, command: Some("notify-send 'a b' && true".into()) };
+        assert_eq!(resolve("command", L, &t), Do::Shell("notify-send 'a b' && true".into()));
+        assert_eq!(resolve("command", L, &Target { app: None, command: Some(String::new()) }), Do::Nothing);
+        assert_eq!(resolve("command", L, &Target::default()), Do::Nothing);
+    }
+
+    // parity: IND-020 (`Math.round` of the global centre: half rounds up, also below zero)
+    #[test]
+    fn the_anchor_is_rounded_like_math_round() {
+        assert_eq!(Anchor::of((0, 0), 100.4, 47.0), Anchor { x: 100.0, y: 47.0 });
+        assert_eq!(Anchor::of((0, 0), 100.5, 47.0), Anchor { x: 101.0, y: 47.0 });
+        assert_eq!(Anchor::of((2057, 0), 1500.25, 47.0), Anchor { x: 3557.0, y: 47.0 });
+        assert_eq!(Anchor::of((0, 100), 10.0, 47.0), Anchor { x: 10.0, y: 147.0 });
+        assert_eq!(Anchor::of((-1440, 0), 1000.5, 47.0).x, -439.0);
+    }
+
+    #[derive(Default)]
+    struct Rec(RefCell<Vec<String>>);
+
+    impl Sink for &Rec {
+        fn menu(&self, name: &'static str, at: Anchor) {
+            self.0.borrow_mut().push(format!("menu {name} {} {}", at.x, at.y));
+        }
+        fn launcher(&self) {
+            self.0.borrow_mut().push("close+launcher".into());
+        }
+        fn volume(&self, steps: f64) {
+            self.0.borrow_mut().push(format!("volume {steps}"));
+        }
+        fn spawn(&self, argv: Vec<String>) {
+            self.0.borrow_mut().push(format!("spawn {}", argv.join("|")));
+        }
+        fn switch_layout(&self) {
+            self.0.borrow_mut().push("layout".into());
+        }
+    }
+
+    fn item(key: &str, kind: &str, app: Option<&str>, click: Option<&str>) -> EffItem {
+        EffItem {
+            kind: kind.into(),
+            visible: true,
+            gap: 12,
+            scale: 1.0,
+            key: key.into(),
+            tray: None,
+            width: None,
+            app: app.map(String::from),
+            icon: None,
+            click: click.map(String::from),
+            period: None,
+        }
+    }
+
+    fn actions(rec: &Rec) -> Actions<&Rec> {
+        let items = [item("wifi", "wifi", None, None), item("files", "launcher", Some("org.kde.dolphin"), None), item("note", "command", None, Some("touch /tmp/x"))];
+        Actions::with_sink(&items, rec)
+    }
+
+    fn click<'a>(key: &'a str, kind: &'a str, button: Button) -> Click<'a> {
+        Click { key, kind, button, anchor_x: Some(1234.4), origin: (0, 0), height: 47.0 }
+    }
+
+    // parity: IND-025 IND-020 (ToggleAt gets the rounded centre and the panel bottom)
+    #[test]
+    fn a_menu_click_calls_toggle_at_with_the_anchor() {
+        let rec = Rec::default();
+        let a = actions(&rec);
+        assert_eq!(a.click(&click("wifi", "wifi", L)), Do::Menu("wifi"));
+        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("wifi", "wifi", M) }), Do::Menu("wifi"));
+        assert_eq!(*rec.0.borrow(), ["menu wifi 1234 47", "menu wifi 3291 47"]);
+    }
+
+    // parity: IND-024 IND-021 INP-005 (the apple closes our menu, then the stock launcher)
+    #[test]
+    fn the_apple_closes_our_menu_then_opens_the_launcher() {
+        let rec = Rec::default();
+        actions(&rec).click(&click("apple", "apple", L));
+        assert_eq!(*rec.0.borrow(), ["close+launcher"]);
+    }
+
+    // parity: INP-006 INP-007 INP-015 INP-008 (spawns by argv; the user's command through sh -c; the layout call)
+    #[test]
+    fn spawns_and_the_layout_switch() {
+        let rec = Rec::default();
+        let a = actions(&rec);
+        a.click(&click("files", "launcher", L));
+        a.click(&click("note", "command", M));
+        a.click(&click("cpu", "cpu", L));
+        a.click(&click("layout", "layout", L));
+        a.click(&click("gpu", "gpu", L));
+        a.click(&click("telegram", "telegram", Button::Right));
+        assert_eq!(*rec.0.borrow(), ["spawn gtk-launch|org.kde.dolphin", "spawn sh|-c|touch /tmp/x", "spawn kitty|--class|btop-float|-e|btop", "layout"]);
+    }
+
+    // parity: INP-025 (a menu kind whose slot has no anchor opens nothing instead of a menu at 0,0)
+    #[test]
+    fn a_menu_click_without_an_anchor_does_nothing() {
+        let rec = Rec::default();
+        assert_eq!(actions(&rec).click(&Click { anchor_x: None, ..click("wifi", "wifi", L) }), Do::Nothing);
+        assert!(rec.0.borrow().is_empty());
+    }
+
+    // parity: INP-016 INP-017 (one call per event for audio, by sign; none for 0; other items take no wheel)
+    #[test]
+    fn the_wheel_moves_the_volume_only_over_audio() {
+        let rec = Rec::default();
+        let a = actions(&rec);
+        a.wheel("audio", 1.0);
+        a.wheel("audio", -2.0);
+        a.wheel("audio", 0.0);
+        a.wheel("wifi", 1.0);
+        assert_eq!(*rec.0.borrow(), ["volume 1", "volume -2"]);
+    }
+
+    fn area(kind: &str, anchor_x: Option<f64>) -> Area {
+        Area { key: kind.into(), kind: kind.into(), item: 0, rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, underline: None, anchor_x }
+    }
+
+    // parity: LIF-009 (the keys open the menu at the item of the MAIN panel; else the first panel; no such item = nothing)
+    #[test]
+    fn a_shortcut_hangs_its_menu_at_the_item_of_the_main_panel() {
+        let rec = Rec::default();
+        let a = actions(&rec);
+        let copy = [area("wifi", Some(100.0)), area("audio", Some(200.0)), area("battery", Some(300.0))];
+        let main = [area("wifi", Some(1000.4)), area("audio", Some(1100.0)), area("battery", Some(1200.0))];
+        let panels = [PanelAnchors { main: false, origin: (0, 0), height: 47.0, areas: &copy }, PanelAnchors { main: true, origin: (2057, 0), height: 47.0, areas: &main }];
+        for b in &kglobalaccel::BINDINGS {
+            a.shortcut(b, &panels);
+        }
+        assert_eq!(*rec.0.borrow(), ["menu wifi 3057 47", "menu audio 3157 47", "menu power 3257 47"]);
+
+        let rec = Rec::default();
+        let a = actions(&rec);
+        let only_copies = [PanelAnchors { main: false, origin: (0, 0), height: 47.0, areas: &copy }];
+        a.shortcut(&kglobalaccel::BINDINGS[2], &only_copies);
+        assert_eq!(*rec.0.borrow(), ["menu power 300 47"], "clamshell: the first panel serves");
+
+        let rec = Rec::default();
+        let a = actions(&rec);
+        let no_battery = [area("wifi", Some(1.0))];
+        a.shortcut(&kglobalaccel::BINDINGS[2], &[PanelAnchors { main: true, origin: (0, 0), height: 47.0, areas: &no_battery }]);
+        a.shortcut(&kglobalaccel::BINDINGS[0], &[]);
+        assert!(rec.0.borrow().is_empty());
+    }
+}

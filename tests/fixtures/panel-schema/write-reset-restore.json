@@ -1,0 +1,183 @@
+{
+  "name": "write-reset-restore",
+  "panel_json": "{\"items\": [{\"kind\": \"apple\"}, {\"kind\": \"kickoff\", \"fixed\": true}, {\"kind\": \"spacer\", \"fixed\": true}, {\"kind\": \"dock\"}, {\"kind\": \"workspace\"}, {\"kind\": \"telegram\"}, {\"kind\": \"cpu\"}, {\"kind\": \"memory\"}, {\"kind\": \"wifi\"}, {\"kind\": \"ping\"}, {\"kind\": \"weather\"}, {\"kind\": \"battery\"}, {\"kind\": \"audio\"}, {\"kind\": \"layout\"}, {\"kind\": \"date\"}, {\"kind\": \"clock\"}, {\"kind\": \"power\"}], \"look\": {\"text_scale\": 1.0}}",
+  "writes": [
+    [
+      "set",
+      "seq=1",
+      "item.cpu.gap=3"
+    ],
+    [
+      "reset",
+      "seq=2"
+    ],
+    [
+      "restore",
+      "seq=3",
+      "state=eyJpdGVtcyI6IFt7ImtpbmQiOiAid2lmaSIsICJnYXAiOiA3fV0sICJsb29rIjogeyJ0ZXh0X3NjYWxlIjogMS4xfX0="
+    ]
+  ],
+  "compact": "{\"items\":[{\"kind\":\"apple\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"kickoff\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"color\":null,\"font\":null,\"fixed\":true},{\"kind\":\"spacer\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"color\":null,\"font\":null,\"fixed\":true},{\"kind\":\"dock\",\"visible\":true,\"gap\":0,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"workspace\",\"visible\":true,\"gap\":13,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"telegram\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"wifi\",\"visible\":true,\"gap\":7,\"scale\":1.0,\"color\":null,\"font\":null,\"tray\":44},{\"kind\":\"ping\",\"visible\":true,\"gap\":6,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"cpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"memory\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"gpu\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"weather\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"battery\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null,\"tray\":42},{\"kind\":\"audio\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null,\"tray\":42},{\"kind\":\"layout\",\"visible\":true,\"gap\":17,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"date\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"clock\",\"visible\":true,\"gap\":12,\"scale\":1.0,\"color\":null,\"font\":null},{\"kind\":\"power\",\"visible\":true,\"gap\":3,\"scale\":1.0,\"color\":null,\"font\":null}],\"look\":{\"font\":null,\"text_scale\":1.1,\"gap_scale\":1.0,\"accent\":null,\"light\":null,\"muted\":null,\"text\":null}}",
+  "expected": {
+    "items": [
+      {
+        "kind": "apple",
+        "visible": true,
+        "gap": 0,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "kickoff",
+        "visible": true,
+        "gap": 0,
+        "scale": 1.0,
+        "color": null,
+        "font": null,
+        "fixed": true
+      },
+      {
+        "kind": "spacer",
+        "visible": true,
+        "gap": 0,
+        "scale": 1.0,
+        "color": null,
+        "font": null,
+        "fixed": true
+      },
+      {
+        "kind": "dock",
+        "visible": true,
+        "gap": 0,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "workspace",
+        "visible": true,
+        "gap": 13,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "telegram",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "wifi",
+        "visible": true,
+        "gap": 7,
+        "scale": 1.0,
+        "color": null,
+        "font": null,
+        "tray": 44
+      },
+      {
+        "kind": "ping",
+        "visible": true,
+        "gap": 6,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "cpu",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "memory",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "gpu",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "weather",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "battery",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null,
+        "tray": 42
+      },
+      {
+        "kind": "audio",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null,
+        "tray": 42
+      },
+      {
+        "kind": "layout",
+        "visible": true,
+        "gap": 17,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "date",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "clock",
+        "visible": true,
+        "gap": 12,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      },
+      {
+        "kind": "power",
+        "visible": true,
+        "gap": 3,
+        "scale": 1.0,
+        "color": null,
+        "font": null
+      }
+    ],
+    "look": {
+      "font": null,
+      "text_scale": 1.1,
+      "gap_scale": 1.0,
+      "accent": null,
+      "light": null,
+      "muted": null,
+      "text": null
+    }
+  }
+}

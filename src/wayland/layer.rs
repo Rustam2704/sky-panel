@@ -27,7 +27,16 @@ use crate::geometry::{self, Placement};
 use crate::items::{Feed, FireAssets, Scene, SceneInputs};
 use crate::log;
 use crate::render::frame::{merge, BufferError, Canvas, Damage, IRect};
-use super::input::{opacity, press_flips_underline, Effect, Ev, HitTable, Interaction, Source};
+use super::input::{opacity, press_flips_underline, Area, Button, Effect, Ev, HitTable, Interaction, Source};
+use crate::items::tray::{TrayChange, TrayEntry, TrayEvent};
+use crate::tray::ctl::TrayClick;
+
+/// What a panel asks the application to do after an input event (the application owns the bus).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelAction {
+    /// a click on digit `n` of the workspace strip (1-based)
+    SwitchDesktop(u32),
+}
 
 /// Who a panel is: the connector name of its output (if known) and the role derived from it.
 pub struct Identity {
@@ -76,11 +85,13 @@ struct Draw {
     commits: u64,
     /// Step 1.5: hover / press / underline state of every input source on this panel (built with the scene)
     interaction: Option<Interaction>,
+    /// Step 3.5: the strip's cells may have moved (scene rebuilt, output named): the app publishes `digits.<output>.json` again
+    strip_dirty: bool,
 }
 
 impl Draw {
     fn new() -> Draw {
-        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0, interaction: None }
+        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0, interaction: None, strip_dirty: false }
     }
 }
 
@@ -239,6 +250,13 @@ impl Panel {
             return false;
         };
         scene.set_fire_visible(self.draw.visible);
+        // step 3.5: the strip looks its desktop up by this panel's real output name (the replayed facts were applied before it was known)
+        scene.set_output(self.output_name.as_deref());
+        scene.repaint_static(env.inputs.text.as_mut());
+        self.draw.strip_dirty = true;
+        for entry in env.tray_entries {
+            scene.tray_apply(TrayEvent::Added(entry.clone()));
+        }
         // the new layout: hover is derived again from the pointer positions, the popup underline is carried by item key, and the fresh
         // scene is brought to that state before its first picture
         let table: HitTable = scene.hit_table().clone();
@@ -275,7 +293,13 @@ impl Panel {
                 ("rects", &scene.describe()),
             ],
         );
-        // the mouse areas in logical panel px (the bench aims its fake pointer at them): `key=x,y,w,h`
+        self.log_hit_table();
+    }
+
+    /// The mouse areas in logical panel px (the bench aims its fake pointer at them): `key=x,y,w,h`. Logged with every scene and when the
+    /// table changes without one (the tray chevron appears and goes with the icons).
+    fn log_hit_table(&self) {
+        let Some(scene) = &self.draw.scene else { return };
         let areas: Vec<String> =
             scene.hit_table().areas.iter().map(|a| format!("{}={:.2},{:.2},{:.2},{:.2}", a.key, a.rect.x, a.rect.y, a.rect.w, a.rect.h)).collect();
         log::info("hit-table", &[("surface", &self.surface.id().protocol_id().to_string()), ("output", self.label()), ("areas", &areas.join(" "))]);
@@ -369,6 +393,7 @@ impl Panel {
     pub fn feed(&mut self, feed: &Feed, now_ms: i64, env: &mut DrawEnv<'_>) {
         let Some(scene) = self.draw.scene.as_mut() else { return };
         let damage = scene.feed(feed, now_ms);
+        let damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
         if scene.needs_relayout(&env.inputs.live) {
             self.draw.built_for = None;
             self.present(env);
@@ -436,36 +461,120 @@ impl Panel {
     }
 
     /// One event of one input source over this panel (step 1.5): the model decides, the effects are logged and drawn.
-    pub fn input(&mut self, src: Source, ev: Ev, env: &mut DrawEnv<'_>) {
-        let Some(i) = self.draw.interaction.as_mut() else { return };
+    pub fn input(&mut self, src: Source, ev: Ev, env: &mut DrawEnv<'_>) -> (Vec<Effect>, Vec<PanelAction>, Option<TrayClick>) {
+        let Some(i) = self.draw.interaction.as_mut() else { return (Vec::new(), Vec::new(), None) };
         let fx = i.handle(src, ev);
-        self.apply_input(&fx, env);
+        let actions = self.apply_input(&fx, env);
+        // step 4.1: a left click on the chevron; `open` is the underline after the press (the original's optimistic press)
+        let click = self.draw.interaction.as_ref().and_then(|i| {
+            fx.iter().find_map(|e| match e {
+                Effect::Click { area, button: Button::Left, .. } => i.table().areas.get(*area).filter(|a| a.key == "tray").map(|a| TrayClick { open: i.underline() == Some(*area), slot: a.rect }),
+                _ => None,
+            })
+        });
+        (fx, actions, click)
+    }
+
+    /// The mouse areas of this panel (indices as in [`Effect`]); empty before the first scene.
+    pub fn areas(&self) -> &[Area] {
+        self.draw.interaction.as_ref().map_or(&[], |i| i.table().areas.as_slice())
+    }
+
+    /// Logical height of the surface (the last `configure`), 47 on the owner's panel.
+    pub fn logical_height(&self) -> Option<u32> {
+        self.logical.map(|l| l.1)
     }
 
     /// A source is gone (capability or tool removed): its hover and held button end.
     pub fn input_reset(&mut self, src: Source, env: &mut DrawEnv<'_>) {
         let Some(i) = self.draw.interaction.as_mut() else { return };
         let fx = i.reset(src);
-        self.apply_input(&fx, env);
+        let _ = self.apply_input(&fx, env);
+    }
+
+    /// The layer surface the tray's popup hangs from.
+    pub fn layer(&self) -> &ZwlrLayerSurfaceV1 {
+        &self.layer
+    }
+
+    /// Step 4.1: a fact of the SNI host for this panel's chevron; the hit table follows (an empty tray has no area).
+    pub fn tray_event(&mut self, event: TrayEvent, env: &mut DrawEnv<'_>) -> TrayChange {
+        let Some(scene) = self.draw.scene.as_mut() else { return TrayChange::default() };
+        let (change, table_changed) = scene.tray_apply(event);
+        if table_changed {
+            let table = scene.hit_table().clone();
+            self.log_hit_table();
+            if let Some(i) = self.draw.interaction.as_mut() {
+                let fx = i.replace_table(table);
+                self.apply_input(&fx, env);
+            }
+        }
+        if let Some(d) = change.damage {
+            self.commit_damage(d, false, env);
+        }
+        change
     }
 
     /// popupd says the popup of this panel's underlined item starts closing (seam of step 2.4b).
     pub fn popup_closed(&mut self, env: &mut DrawEnv<'_>) {
         let Some(i) = self.draw.interaction.as_mut() else { return };
         let fx = i.popup_closed();
-        self.apply_input(&fx, env);
+        let _ = self.apply_input(&fx, env);
     }
 
-    fn apply_input(&mut self, fx: &[Effect], env: &mut DrawEnv<'_>) {
-        let (Some(i), Some(scene)) = (self.draw.interaction.as_ref(), self.draw.scene.as_mut()) else { return };
+    fn apply_input(&mut self, fx: &[Effect], env: &mut DrawEnv<'_>) -> Vec<PanelAction> {
+        let (Some(i), Some(scene)) = (self.draw.interaction.as_ref(), self.draw.scene.as_mut()) else { return Vec::new() };
         let mut damage = None;
+        let mut actions = Vec::new();
         for e in fx {
             log_effect(i, e);
             damage = merge(damage, visual(scene, e));
+            // step 3.5: a click on a digit asks for that desktop (`QueueSwitch(<this output>, n)`, IND:714)
+            if let Effect::Click { area, button: Button::Left, .. } = e
+                && let Some(a) = i.table().areas.get(*area)
+                && a.kind == "cell"
+                && let Some(n) = a.key.strip_prefix("cell-").and_then(|n| n.parse::<u32>().ok())
+            {
+                actions.push(PanelAction::SwitchDesktop(n));
+            }
         }
+        damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
         if let Some(d) = damage {
             self.commit_damage(d, false, env);
         }
+        actions
+    }
+
+    /// Step 3.5: the compositor named (or renamed) this panel's output: the strip looks its desktop up again.
+    pub fn output_named(&mut self, env: &mut DrawEnv<'_>) {
+        self.draw.strip_dirty = true;
+        let Some(scene) = self.draw.scene.as_mut() else { return };
+        let damage = scene.set_output(self.output_name.as_deref());
+        let damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
+        if let Some(d) = damage {
+            self.commit_damage(d, false, env);
+        }
+    }
+
+    /// Step 3.5: the output's geometry may have changed: publish the strip again.
+    pub fn mark_strip_dirty(&mut self) {
+        self.draw.strip_dirty = true;
+    }
+
+    /// Step 3.5: the cells of the strip if the panel is drawn (a panel without a scene is invisible: nothing to publish), and whether
+    /// they need publishing; asking clears the flag.
+    pub fn take_strip(&mut self) -> Option<Vec<crate::layout::Rect>> {
+        if !self.draw.strip_dirty {
+            return None;
+        }
+        let scene = self.draw.scene.as_ref()?;
+        self.draw.strip_dirty = false;
+        scene.strip_cells()
+    }
+
+    /// The panel's device pixel ratio (the fractional scale of its surface).
+    pub fn dpr(&self) -> f64 {
+        f64::from(self.scale120) / f64::from(geometry::SCALE_DENOMINATOR)
     }
 
     /// Which timers this panel needs right now: (fire, clock). Hidden panels need none.
@@ -589,6 +698,8 @@ pub struct DrawEnv<'a> {
     pub pool: &'a mut SlotPool,
     pub inputs: &'a mut SceneInputs,
     pub qh: &'a QueueHandle<App>,
+    /// Step 4.1: the icons the hidden tray holds now (a scene built for a new size or scale starts from them)
+    pub tray_entries: &'a [TrayEntry],
 }
 
 /// The shadow edge picture shared by every panel surface (the original shares one `wl_buffer` between its panels too).

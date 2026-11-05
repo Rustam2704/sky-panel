@@ -152,6 +152,9 @@ impl PointerHandler for App {
                 PointerEventKind::Motion { .. } => self.deliver(&e.surface, src, Ev::Motion(pos)),
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     let down = matches!(e.kind, PointerEventKind::Press { .. });
+                    if let PointerEventKind::Press { serial, .. } = e.kind {
+                        self.tray_serial(serial);
+                    }
                     if let Some(button) = Button::from_pointer(button) {
                         self.deliver(&e.surface, src, Ev::Button { button, down, pos });
                     }
@@ -168,10 +171,11 @@ impl PointerHandler for App {
 }
 
 impl TouchHandler for App {
-    fn down(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: u32, _: u32, surface: WlSurface, id: i32, position: (f64, f64)) {
+    fn down(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, serial: u32, _: u32, surface: WlSurface, id: i32, position: (f64, f64)) {
         if self.seat.primary.is_some() {
             return;
         }
+        self.tray_serial(serial);
         self.seat.primary = Some(TouchPoint { id, surface: surface.clone(), pos: position });
         self.deliver(&surface, Source::Touch, Ev::Motion(position));
         self.deliver(&surface, Source::Touch, Ev::Button { button: Button::Left, down: true, pos: position });

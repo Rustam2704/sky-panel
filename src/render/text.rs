@@ -143,22 +143,25 @@ impl TextEngine {
     /// Shape one line of text the way Qt's Text item does it: glyph ids from the shaper, advances from the FreeType engine (26.6
     /// logical px, design or hinted by the hint style), item size = ascent + descent (+ the rich-text margins).
     pub fn shape(&mut self, text: &str, style: &TextStyle) -> Run {
-        let ids = self.shape_ids(text, style);
+        let shaped = self.shape_ids(text, style);
         let Some(font) = self.face_index(style) else {
             return Run { width: 0.0, baseline: 0.0, height: 0.0, glyphs: Vec::new(), font: usize::MAX };
         };
         let face = &self.faces[font].1;
         let mut pen = 0i64;
-        let mut glyphs = Vec::with_capacity(ids.len());
-        for id in ids {
+        let mut glyphs = Vec::with_capacity(shaped.len());
+        let upem = face.units_per_em() as f64;
+        for (id, w) in shaped {
             glyphs.push(PlacedGlyph { id, x: pen });
-            pen += face.advance(id);
+            // the pair adjustment HarfBuzz applied (GPOS `kern`): the shaper's advance in font units minus the plain one
+            let kern_units = (f64::from(w) * upem / f64::from(style.size_px)).round() as i64 - face.units_advance(id);
+            pen += face.advance(id, face.scale_units(kern_units, f64::from(style.size_px)));
         }
         let (ascent, descent) = (face.ascent(), face.descent());
-        Run { width: pen as f64 / 64.0, baseline: ascent, height: ascent + descent, glyphs, font }
+        Run { width: pen as f64 / 64.0, baseline: ascent, height: (ascent + descent).ceil(), glyphs, font }
     }
 
-    fn shape_ids(&mut self, text: &str, style: &TextStyle) -> Vec<u32> {
+    fn shape_ids(&mut self, text: &str, style: &TextStyle) -> Vec<(u32, f32)> {
         let size = style.size_px;
         let mut buffer = Buffer::new(&mut self.fs, Metrics::new(size, size));
         buffer.set_size(None, None);
@@ -172,7 +175,7 @@ impl TextEngine {
         let mut ids = Vec::new();
         for run in buffer.layout_runs() {
             for g in run.glyphs {
-                ids.push(u32::from(g.glyph_id));
+                ids.push((u32::from(g.glyph_id), g.w));
             }
         }
         ids

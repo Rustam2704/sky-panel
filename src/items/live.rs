@@ -7,13 +7,19 @@
 //!   and the natural pictures the layout needs. A `Live::default()` has no resources: every Stage 2 item is then a placeholder, which
 //!   is what the layout/hit-table unit tests want.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
+use super::apple::{self, AppleItem};
 use super::audio::{AudioColors, AudioItem, AudioStyle, MuteMark};
 use super::battery::{BatteryItem, BatteryTheme};
 use super::clock::{ClockItem, Placed};
+use super::command::{self, CommandItem, CommandText, Natural};
+use super::gap::GapItem;
+use super::launcher::{self, LauncherItem};
+use super::power::{self, PowerItem};
 use super::cpu::CpuItem;
 use super::date::{DateItem, DateStyle};
 use super::gpu::{self, GpuArt, GpuColors, GpuItem, GpuMask};
@@ -25,13 +31,16 @@ use super::weather::{self, Colors as WeatherColors, Look as WeatherLook, Weather
 use super::wifi::{self, WifiItem};
 use super::{Item, placeholder_picture};
 use crate::data::clock::{self as dclock, Civil};
+use crate::data::command::{Done, Hub, Spec};
 use crate::data::date;
 use crate::data::netq::{Art, Frame, NetColors};
 use crate::data::proc::Sample;
 use crate::data::pulse::AudioState;
 use crate::data::sysfs::{NoBattery, Reading as BatteryReading};
 use crate::data::weather::Snapshot;
-use crate::layout::Picture;
+use crate::layout::{Picture, Rect as LRect};
+use crate::render::frame::IRect;
+use crate::render::icons::IconThemes;
 use crate::render::glyphs::Glyphs;
 use crate::render::text::{TextEngine, TextStyle};
 use crate::settings::pyvalue::{self, Value};
@@ -49,6 +58,12 @@ pub enum Feed {
     Net(Box<Frame>),
     /// `layoutsList[layout].shortName` of KWin's keyboard service; the layout item's input
     Layout(Option<String>),
+    /// the result of a run of an own `command` item that differs from the last one (`data::command::Hub`)
+    Command(Box<Done>),
+    /// step 3.5: property `Json` of `org.sky.WindowMemory /org/sky/Genmon/desktops` (`None` = `desktopState === null`); the strip's input
+    Desktops(crate::data::desktops::Feed),
+    /// step 3.5 + 3.1: what the window model says about the desktops (cell count, occupied, urgent, current)
+    StripWindows(crate::items::strip::StripWindows),
 }
 
 /// The last fact of every source.
@@ -61,6 +76,10 @@ struct Last {
     weather: Option<Snapshot>,
     net: Option<Frame>,
     short_name: Option<Option<String>>,
+    /// by item key
+    commands: BTreeMap<String, Done>,
+    desktops: Option<crate::data::desktops::Feed>,
+    strip_windows: Option<crate::items::strip::StripWindows>,
 }
 
 /// The inputs of the layout that change with the data (a change lays the panel out again): the wifi picture exists (the phone has
@@ -69,6 +88,8 @@ struct Last {
 pub struct Dynamic {
     pub wifi_has_picture: bool,
     pub layout_answered: bool,
+    /// cells of the workspace strip (`min(6, desktops)`); 6 until the window model answered
+    pub strip_cells: usize,
 }
 
 #[derive(Default)]
@@ -90,7 +111,29 @@ pub struct Live {
     weather_art: Option<Rc<WeatherArt>>,
     date_style: Option<DateStyle>,
     clock_natural: Option<Picture>,
+    /// step 2.1a: the theme SVGs of apple and power, the icon theme chain of the launchers, the own command items
+    apple_svg: Option<String>,
+    power_svg: Option<String>,
+    icon_chain: Vec<String>,
+    icon_themes: Option<RefCell<IconThemes>>,
+    command_text: Option<Rc<CommandText>>,
+    command_hub: Option<Hub>,
+    command_specs: Vec<Spec>,
     last: Last,
+}
+
+/// `PanelLive.sync`: one spec per visible `command` item of `panel.json` that has an `exec` (the original indexed it directly and
+/// `panel_settings` validates it; a row without one is skipped here, M-2.1a-5).
+fn command_specs(cfg: &Config) -> Vec<Spec> {
+    cfg.items
+        .iter()
+        .filter(|i| i.kind == settings::Kind::Command && i.visible)
+        .filter_map(|i| {
+            let key = settings::safe_key(i.id.as_deref().unwrap_or(""));
+            let exec = i.exec.clone()?;
+            (!key.is_empty()).then(|| Spec { key, exec, period_ms: i.period.unwrap_or(1000).clamp(i64::from(crate::data::command::MIN_PERIOD_MS), i64::from(crate::data::command::MAX_PERIOD_MS)) as u32 })
+        })
+        .collect()
 }
 
 /// The process environment (a function pointer so that `Live` stays `Default`).
@@ -162,6 +205,19 @@ impl Live {
         })();
         live.date_style = DateStyle::load_system(&env, &SystemFcMatch).ok();
         live.clock_natural = super::clock::ClockStyle::load_system(&env, &SystemFcMatch).and_then(|s| super::clock::natural_picture(&s)).ok();
+        live.apple_svg = std::fs::read_to_string(apple::SVG_FILE).map_err(|e| warn("apple-svg", &e.to_string())).ok();
+        live.power_svg = std::fs::read_to_string(power::SVG_FILE).map_err(|e| warn("power-svg", &e.to_string())).ok();
+        live.icon_chain = launcher::theme_chain(env);
+        live.icon_themes = Some(RefCell::new(IconThemes::from_env(env)));
+        live.command_specs = command_specs(&cfg);
+        if !live.command_specs.is_empty() {
+            live.command_text = (|| {
+                let engine = super::scene::load_text_engine(&env).map_err(|e| warn("command-text", &e)).ok()?;
+                let light = live.theme.as_ref()?.get("light")?.as_str()?;
+                let crate::theme::Rgb(r, g, b) = crate::theme::parse_hex(light).ok()?;
+                Some(Rc::new(CommandText { engine: RefCell::new(engine), colour: [r, g, b, 255] }))
+            })();
+        }
         live.cfg = Some(cfg);
         live
     }
@@ -176,6 +232,11 @@ impl Live {
             Feed::Weather(w) => self.last.weather = Some(w.clone()),
             Feed::Net(f) => self.last.net = Some((**f).clone()),
             Feed::Layout(n) => self.last.short_name = Some(n.clone()),
+            Feed::Command(d) => {
+                self.last.commands.insert(d.key.clone(), (**d).clone());
+            }
+            Feed::Desktops(d) => self.last.desktops = Some(d.clone()),
+            Feed::StripWindows(w) => self.last.strip_windows = Some(w.clone()),
         }
     }
 
@@ -190,13 +251,16 @@ impl Live {
         out.extend(l.weather.clone().map(Feed::Weather));
         out.extend(l.net.clone().map(|f| Feed::Net(Box::new(f))));
         out.extend(l.short_name.clone().map(Feed::Layout));
+        out.extend(l.commands.values().cloned().map(|d| Feed::Command(Box::new(d))));
+        out.extend(l.desktops.clone().map(Feed::Desktops));
+        out.extend(l.strip_windows.clone().map(Feed::StripWindows));
         out
     }
 
     /// The layout inputs that follow the data.
     pub fn dynamic(&self) -> Dynamic {
         let phone = matches!(self.last.net.as_ref().map(|f| &f.art), Some(Art::Phone));
-        Dynamic { wifi_has_picture: !phone, layout_answered: self.last.short_name.is_some() }
+        Dynamic { wifi_has_picture: !phone, layout_answered: self.last.short_name.is_some(), strip_cells: self.last.strip_windows.as_ref().map_or(6, |w| w.count) }
     }
 
     fn wall_day(&self, now: f64) -> Option<Civil> {
@@ -241,6 +305,10 @@ impl Live {
                 "layout" => {
                     out.insert(key, self.badges.as_ref().filter(|_| dynamic.layout_answered).map(|b| b.natural_picture()));
                 }
+                "command" => {
+                    let natural = Natural::of(self.last.commands.get(&key), self.command_text.as_deref(), 1.0);
+                    out.insert(key, if let Natural::Picture(p) = natural { Some(p) } else { None });
+                }
                 _ => {}
             }
         }
@@ -275,6 +343,58 @@ impl Live {
         }
         let Some(engine) = text.as_mut() else { return 0.0 };
         engine.shape(&crate::data::netq::TETHER.to_string(), &Live::fallback_style(dpr, [0, 0, 0, 255])).width
+    }
+
+    /// The visible own command items of `panel.json` (`PanelLive.sync`'s wanted set).
+    pub fn command_specs(&self) -> Vec<Spec> {
+        self.command_specs.clone()
+    }
+
+    /// The runner of the command items (started by `wayland::sources` with its channel); items made afterwards tick and poll it.
+    pub fn set_command_hub(&mut self, hub: Hub) {
+        self.command_hub = Some(hub);
+    }
+
+    pub fn command_hub(&self) -> Option<&Hub> {
+        self.command_hub.as_ref()
+    }
+
+    /// `Text.implicitWidth` of the fallback text of every command item that shows text (logical px, the layout's `fallback_width`).
+    pub fn command_widths(&self, items: &[EffItem], dpr: f64) -> HashMap<String, f64> {
+        let mut out = HashMap::new();
+        for item in items.iter().filter(|i| i.kind == "command") {
+            if let Natural::Text(w) = Natural::of(self.last.commands.get(&item.key), self.command_text.as_deref(), dpr) {
+                out.insert(item.key.clone(), w);
+            }
+        }
+        out
+    }
+
+    /// The items of step 2.1a (apple, power, gap, launcher, command): `placed` is the layout's glyph / picture rectangle, else the slot's
+    /// own; `slot` the slot rectangle. `None` before `load` or for another kind.
+    pub fn make_own_item(&self, eff: &EffItem, placed: Placed, slot: &LRect, dpr: f64) -> Option<Box<dyn Item>> {
+        if !self.loaded {
+            return None;
+        }
+        let item: Box<dyn Item> = match eff.kind.as_str() {
+            "apple" => Box::new(AppleItem::new(placed, dpr, self.apple_svg.as_deref())),
+            "power" => Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref())),
+            "gap" => Box::new(GapItem::new(IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr))),
+            "launcher" => {
+                let icon = self.icon_themes.as_ref().and_then(|t| launcher::icon_picture(&mut t.borrow_mut(), &self.icon_chain, eff.icon.as_deref().unwrap_or(""), &placed, dpr));
+                Box::new(LauncherItem::new(placed, dpr, icon, eff.app.as_deref().unwrap_or("")))
+            }
+            "command" => {
+                let laid_out = Natural::of(self.last.commands.get(&eff.key), self.command_text.as_deref(), dpr);
+                // `(effectiveGap - trayComp) / (2 * 1.4)` of the fallback text (a command item has no tray slot)
+                let effective_gap = (eff.gap - 7).max(0) as f64;
+                let centre_off = (effective_gap - eff.tray.unwrap_or(0) as f64) / (2.0 * crate::layout::REF);
+                let setup = command::Setup { key: eff.key.clone(), period_ms: eff.period.unwrap_or(1000).clamp(i64::from(crate::data::command::MIN_PERIOD_MS), i64::from(crate::data::command::MAX_PERIOD_MS)) as u32, click: eff.click.clone().unwrap_or_default(), centre_off };
+                Box::new(CommandItem::new(setup, placed, *slot, dpr, self.command_text.clone(), self.command_hub.clone(), laid_out))
+            }
+            _ => return None,
+        };
+        Some(item)
     }
 
     /// Build the real item of `kind` for a slot, `None` when this kind has no Stage 2 item or its resources are missing (the scene

@@ -1,6 +1,11 @@
 //! `sky-panel`: window class `sky-panel`, namespace `dock`. Steps 1.1/1.2/1.8: panel surfaces on every output with a plain background, roles, start state.
+//! `sky-panel set <args>` (step 4.3) is the settings writer (port of `sky-panel-set`), no Wayland.
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("set") {
+        std::process::exit(sky_panel::cli::set_main(&args[2..]));
+    }
     if let Err(e) = sky_panel::wayland::app::run() {
         sky_panel::log::error("fatal", &[("error", &e.to_string())]);
         std::process::exit(1);

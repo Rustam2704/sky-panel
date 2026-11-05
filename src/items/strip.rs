@@ -2,8 +2,16 @@
 //! active digit as the dynamic layer, the 60 ms fire tick with damage of the sprites only (M6).
 //!
 //! Placement and sizes are the QML expressions of `indicator main.qml:657-713` (reference px, `itemScale`, `sheetScale`, /1.4).
-//! What the strip is told by others (the current desktop, occupied/urgent flags: `org.sky.WindowMemory`, step 3.5) is
-//! [`StripModel`]; today it is a placeholder with desktop 1 active.
+//! What the strip is told by others is [`StripModel`] (step 3.5):
+//!
+//! * `active` per cell: `current[<this panel's REAL output name>]` of `org.sky.WindowMemory /org/sky/Genmon/desktops` `Json`
+//!   (`data::desktops`, P50: the applet's `Screen.name` was `Virtual-0` for every panel; the name here comes from the panel's
+//!   own `wl_output`), fed by `Feed::Desktops`;
+//! * `lit` per cell: the `HoverHandler` of each cell (`opacity: active || hovered ? 1 : 0.62`), fed by the input model (`set_lit_cell`);
+//! * `occupied` / `urgent` per cell: NOT in that Json. In the original they come from a `TaskManager.TasksModel` over every window
+//!   (`main.qml:377-429`, `windowItems` delegates: `VirtualDesktops`, `IsDemandingAttention`), and the cell count (`min(6, desktopIds.length)`)
+//!   and the fallback current desktop from `TaskManager.VirtualDesktopInfo`. Those are the window model of step 3.1: NAMED SEAM
+//!   (`StripModel::occupied/urgent` stay false, every layout cell is shown, desktop 1 is the fallback current: `data::desktops::FALLBACK_CURRENT`).
 //!
 //! No glyph is rasterised per tick: the digits live in the scene's static layer and the sprite frames are cut and scaled to
 //! device size once when the fire index, the active digit or the output scale changes. `static_paints` counts the former so the
@@ -12,7 +20,8 @@
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use super::scene::FireAssets;
-use super::{Item, StaticCx};
+use super::{Feed, Item, StaticCx};
+use crate::data::desktops::{self, Feed as DesktopsFeed};
 use crate::data::fire::{self, SpriteSheet};
 use crate::layout::{js_round, Rect as LRect, REF};
 use crate::render::frame::{blit_over, merge, IRect};
@@ -20,19 +29,32 @@ use crate::render::text::{Raster, TextStyle};
 use crate::theme::{Palette, Rgb};
 
 /// The facts the strip draws besides time: which desktops exist, which is current on this output, which have windows or
-/// want attention. Step 3.5 feeds it from `org.sky.WindowMemory`; until then [`StripModel::placeholder`].
+/// want attention. Step 3.5 feeds `active` from `org.sky.WindowMemory`; `occupied`/`urgent` stay the placeholder until step 3.1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StripModel {
     pub active: Option<usize>,
     pub occupied: Vec<bool>,
     pub urgent: Vec<bool>,
+    /// the pointer is over the cell (`HoverHandler`)
+    pub lit: Vec<bool>,
 }
 
 impl StripModel {
     /// Desktop 1 current, nothing occupied, nothing urgent (the bench has one desktop and no windows).
     pub fn placeholder(cells: usize) -> StripModel {
-        StripModel { active: (cells > 0).then_some(0), occupied: vec![false; cells], urgent: vec![false; cells] }
+        StripModel { active: (cells > 0).then_some(0), occupied: vec![false; cells], urgent: vec![false; cells], lit: vec![false; cells] }
     }
+}
+
+/// What the window model says about the desktops (`TaskManager.VirtualDesktopInfo` + the `TasksModel` of the workspace models, IND:377-429):
+/// the cell count `min(6, desktopIds.length)`, per desktop whether a window is on it and whether one of them wants attention, and the
+/// global current desktop (1-based), which is `active` when the helper's Json has no entry for the output.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StripWindows {
+    pub count: usize,
+    pub occupied: Vec<bool>,
+    pub urgent: Vec<bool>,
+    pub current: Option<usize>,
 }
 
 /// `frameWidth x frameHeight` frames of one sheet, already at device size.
@@ -72,6 +94,16 @@ pub struct StripItem {
     tick: u32,
     /// how many times the digits were drawn (not per tick)
     pub static_paints: u32,
+    /// the connector name of this panel's output (`None` until the compositor says it); the lookup key into the desktops Json
+    output: Option<String>,
+    /// the last `Json` of the helper (`None` = `desktopState === null`)
+    desktops: DesktopsFeed,
+    /// `VirtualDesktopInfo.currentDesktop` as a cell index: the active cell while the Json has no entry for this output
+    fallback_current: usize,
+    /// the fire directory the sprites are cut from (kept so a new active digit can load its sheet)
+    assets: Option<FireAssets>,
+    /// cells whose digit looks different now and is not yet redrawn into the static layer (`repaint_static`)
+    dirty: Vec<usize>,
 }
 
 impl StripItem {
@@ -94,6 +126,11 @@ impl StripItem {
             visible: true,
             tick: 0,
             static_paints: 0,
+            output: None,
+            desktops: None,
+            fallback_current: desktops::FALLBACK_CURRENT,
+            assets: None,
+            dirty: Vec::new(),
         }
     }
 
@@ -127,7 +164,8 @@ impl StripItem {
             tabular_figures: true,
             bold: active || urgent,
             dpr: self.dpr,
-            opacity: if active { 1.0 } else { 0.62 },
+            // IND:661: `opacity: cell.active || cellHover.hovered ? 1 : 0.62`
+            opacity: if active || self.model.lit.get(i).copied().unwrap_or(false) { 1.0 } else { 0.62 },
         }
     }
 
@@ -171,6 +209,83 @@ impl StripItem {
             }
         }
         self.sprites = Some(Sprites { fire: fire_frames, fire_at, spin, spin_at, union: union.clip_to(self.size) });
+    }
+
+    /// Device rectangle of one cell (clipped to the picture).
+    fn cell_rect(&self, i: usize) -> Option<IRect> {
+        self.cells.get(i).map(|c| IRect::covering(c.x, c.y, c.w, c.h, self.dpr).clip_to(self.size))
+    }
+
+    fn mark_dirty(&mut self, i: usize) {
+        if i < self.cells.len() && !self.dirty.contains(&i) {
+            self.dirty.push(i);
+        }
+    }
+
+    /// `active` of every cell from the helper's Json and this panel's real output name; a change redraws the two digits and moves the
+    /// fire (a new sheet for the new active digit). Answers with the device rectangle that looks different now.
+    fn recompute_active(&mut self) -> Option<IRect> {
+        let name = self.output.as_deref().unwrap_or("");
+        let now = desktops::active_cell(&self.desktops, name, self.cells.len(), Some(self.fallback_current));
+        if now == self.model.active {
+            return None;
+        }
+        let before = self.animation_rect();
+        let old = self.model.active;
+        self.model.active = now;
+        let mut damage = None;
+        for cell in [old, now].into_iter().flatten() {
+            self.mark_dirty(cell);
+            damage = merge(damage, self.cell_rect(cell));
+        }
+        if let Some(assets) = self.assets.clone() {
+            self.load_sprites(&assets);
+        }
+        merge(merge(damage, before), self.animation_rect())
+    }
+
+    /// The window model's facts arrived (cell count is the layout's: a different count rebuilds the scene): occupied, urgent, the global
+    /// current desktop. Answers with the device rectangle of the digits that look different.
+    pub fn set_windows(&mut self, w: &StripWindows) -> Option<IRect> {
+        let n = self.cells.len();
+        let fit = |v: &[bool]| (0..n).map(|i| v.get(i).copied().unwrap_or(false)).collect::<Vec<_>>();
+        let (occupied, urgent) = (fit(&w.occupied), fit(&w.urgent));
+        let mut damage = None;
+        for i in 0..n {
+            if self.model.occupied[i] != occupied[i] || self.model.urgent[i] != urgent[i] {
+                self.mark_dirty(i);
+                damage = merge(damage, self.cell_rect(i));
+            }
+        }
+        self.model.occupied = occupied;
+        self.model.urgent = urgent;
+        let current = w.current.and_then(|c| c.checked_sub(1)).unwrap_or(desktops::FALLBACK_CURRENT);
+        if current != self.fallback_current {
+            self.fallback_current = current;
+            damage = merge(damage, self.recompute_active());
+        }
+        damage
+    }
+
+    /// The helper's Json arrived (`setDesktops`).
+    pub fn set_desktops(&mut self, desktops: &DesktopsFeed) -> Option<IRect> {
+        if &self.desktops == desktops {
+            return None;
+        }
+        self.desktops.clone_from(desktops);
+        self.recompute_active()
+    }
+
+    /// Draw digit `i` into `layer` (the font and the style of the model now).
+    fn paint_digit(&self, i: usize, cx: &mut StaticCx<'_>) {
+        let Some(text) = cx.text.as_deref_mut() else { return };
+        let Some(cell) = self.cells.get(i) else { return };
+        let style = self.style_of(i);
+        let run = text.shape(&(i + 1).to_string(), &style);
+        let lx = js_round(32.0 * self.scale) / REF - run.width / 2.0;
+        let ly = js_round(cell.h / 2.0) - js_round(run.height / 2.0);
+        let origin_x = f64::from(cell.x as f32) + f64::from(lx as f32);
+        text.draw(cx.layer, &run, &style, origin_x, cell.y + ly, Raster::Freetype);
     }
 
     /// The damage of one tick: the rectangle the animation touches.
@@ -228,15 +343,73 @@ impl Item for StripItem {
     /// fire (z 0), Diablo 22.5 pt with `tnum`, bold when active or urgent. Positions go through f32 like the scene graph's matrices.
     fn paint_static(&mut self, cx: &mut StaticCx<'_>) {
         self.static_paints += 1;
-        let Some(text) = cx.text.as_deref_mut() else { return };
-        for (i, cell) in self.cells.iter().enumerate() {
-            let style = self.style_of(i);
-            let run = text.shape(&(i + 1).to_string(), &style);
-            let lx = js_round(32.0 * self.scale) / REF - run.width / 2.0;
-            let ly = js_round(cell.h / 2.0) - js_round(run.height / 2.0);
-            let origin_x = f64::from(cell.x as f32) + f64::from(lx as f32);
-            text.draw(cx.layer, &run, &style, origin_x, cell.y + ly, Raster::Freetype);
+        self.dirty.clear();
+        for i in 0..self.cells.len() {
+            self.paint_digit(i, cx);
         }
+    }
+
+    /// The digits whose look changed (active moved, the pointer entered or left): background over the cell, then the digit again.
+    fn repaint_static(&mut self, cx: &mut StaticCx<'_>) -> Option<IRect> {
+        if self.dirty.is_empty() {
+            return None;
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let mut damage = None;
+        let bg = self.palette.background;
+        for i in dirty {
+            let Some(rect) = self.cell_rect(i) else { continue };
+            if rect.is_empty() {
+                continue;
+            }
+            let Rgb(r, g, b) = bg;
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color_rgba8(r, g, b, 255);
+            if let Some(fill) = tiny_skia::Rect::from_ltrb(rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32) {
+                // the cell clears with the SOURCE operator: the layer is opaque, the background replaces what the old digit left
+                paint.blend_mode = tiny_skia::BlendMode::Source;
+                cx.layer.fill_rect(fill, &paint, Transform::identity(), None);
+            }
+            self.paint_digit(i, cx);
+            damage = merge(damage, Some(rect));
+        }
+        self.static_paints += 1;
+        damage
+    }
+
+    fn set_lit_cell(&mut self, cell: usize, lit: bool) -> Option<IRect> {
+        let slot = self.model.lit.get_mut(cell)?;
+        if *slot == lit {
+            return None;
+        }
+        *slot = lit;
+        // the digit's opacity changes only when the cell is not the active one (active is always 1)
+        if self.model.active == Some(cell) {
+            return None;
+        }
+        self.mark_dirty(cell);
+        self.cell_rect(cell)
+    }
+
+    /// The panel's real output name (`Screen.name` of the original, but the right one: P50). Answers with the changed rectangle.
+    fn set_output(&mut self, name: Option<&str>) -> Option<IRect> {
+        if self.output.as_deref() == name {
+            return None;
+        }
+        self.output = name.map(str::to_string);
+        self.recompute_active()
+    }
+
+    fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
+        match feed {
+            Feed::Desktops(d) => self.set_desktops(d),
+            Feed::StripWindows(w) => self.set_windows(w),
+            _ => None,
+        }
+    }
+
+    fn cells(&self) -> Option<&[LRect]> {
+        Some(&self.cells)
     }
 
     fn rects(&self) -> Vec<(&'static str, IRect)> {
@@ -284,6 +457,7 @@ impl Item for StripItem {
 
     fn set_fire(&mut self, assets: &FireAssets, _dpr: f64) -> Option<IRect> {
         let before = self.animation_rect();
+        self.assets = Some(assets.clone());
         self.load_sprites(assets);
         merge(before, self.animation_rect())
     }
@@ -321,13 +495,14 @@ mod tests {
             *px = tiny_skia::PremultipliedColorU8::from_rgba(k + 1, 0, 0, 255).expect("px");
         }
         sheet.save_png(dir.0.join("flame1-digit1.png")).expect("png");
+        sheet.save_png(dir.0.join("flame3-digit3.png")).expect("png");
         if spin {
             let mut sp = Pixmap::new(26, 26 * 8).expect("spin");
             sp.fill(tiny_skia::Color::from_rgba8(0, 200, 0, 255));
             sp.save_png(dir.0.join("spin.png")).expect("png");
         }
         let index = FireIndex::parse(
-            r#"{"frames":15,"spin":{"size":26},"sheets":{"flame1-digit1.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28}}}"#,
+            r#"{"frames":15,"spin":{"size":26},"sheets":{"flame1-digit1.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28},"flame3-digit3.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28}}}"#,
         );
         let assets = FireAssets { dir: dir.0.clone(), index };
         (dir, assets)
@@ -448,5 +623,123 @@ mod tests {
         s.set_fire(&assets, 1.0);
         let f = &s.sprites.as_ref().expect("sprites").fire.frames[0];
         assert_eq!((f.width(), f.height()), (25, 44), "35/1.4 x 61/1.4 logical px at dpr 1");
+    }
+
+    fn engine() -> crate::render::text::TextEngine {
+        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
+        let (d, c) = (format!("{fonts}/Diablo.ttf"), format!("{fonts}/DiabloCyr.ttf"));
+        crate::render::text::TextEngine::new(&[std::path::Path::new(&d), std::path::Path::new(&c)]).expect("fonts")
+    }
+
+    fn json(text: &str) -> DesktopsFeed {
+        desktops::Desktops::parse(text)
+    }
+
+    // parity: STR-008
+    #[test]
+    fn the_window_models_facts_colour_the_digits_and_move_the_fallback_current() {
+        let mut s = strip(1.4);
+        let facts = StripWindows { count: 6, occupied: vec![true, false, true, false, false, false], urgent: vec![false, false, true, false, false, false], current: Some(4) };
+        let damage = s.set_windows(&facts).expect("digits 1 and 3 look different, the fallback current moved to 4");
+        assert_eq!((s.model.occupied[0], s.model.occupied[2], s.model.urgent[2]), (true, true, true));
+        assert_eq!(s.model.active, Some(3), "no Json entry for the output: VirtualDesktopInfo.currentDesktop decides");
+        for cell in [0usize, 2, 3] {
+            assert!(damage.contains(&s.cell_rect(cell).expect("rect")), "damage covers cell {cell}");
+        }
+        assert_eq!(s.set_windows(&facts), None, "the same facts again: nothing");
+        // the helper's Json wins over the fallback
+        s.set_output(Some("Virtual-0"));
+        s.set_desktops(&json(r#"{"current":{"Virtual-0":2}}"#));
+        assert_eq!(s.model.active, Some(1));
+    }
+
+    // parity: STR-005 parity: STR-006 parity: STR-010
+    #[test]
+    fn the_json_of_the_helper_moves_the_active_digit_and_the_fire_by_the_real_output_name() {
+        let (_d, assets) = fire_dir(true);
+        let mut s = strip(1.4);
+        s.set_fire(&assets, 1.4);
+        let first = s.sprites.as_ref().map(|p| p.fire_at).expect("sprites on digit 1");
+        // before the output is named and before any document: the fallback (desktop 1)
+        assert_eq!(s.model.active, Some(0));
+        assert_eq!(s.set_output(Some("Virtual-0")), None, "the fallback is unchanged: nothing to redraw");
+        let doc = json(r#"{"active":"Virtual-0","current":{"Virtual-0":3,"Virtual-1":2}}"#);
+        let damage = s.set_desktops(&doc).expect("desktop 3 is now active on Virtual-0");
+        assert_eq!(s.model.active, Some(2));
+        let moved = s.sprites.as_ref().map(|p| p.fire_at).expect("sprites on digit 3");
+        assert!(moved.0 > first.0, "the flame follows the digit: {first:?} -> {moved:?}");
+        for cell in [0usize, 2] {
+            assert!(damage.contains(&s.cell_rect(cell).expect("rect")), "damage covers cell {cell}");
+        }
+        assert!(damage.contains(&s.animation_rect().expect("fire")));
+        assert_eq!(s.dirty, vec![0, 2], "the old and the new active digit are drawn again");
+        // the same document again: nothing
+        assert_eq!(s.set_desktops(&doc), None);
+        // another panel (output) of the same Json shows its own desktop
+        let mut other = strip(1.4);
+        other.set_fire(&assets, 1.4);
+        other.set_output(Some("Virtual-1"));
+        other.set_desktops(&doc);
+        assert_eq!(other.model.active, Some(1));
+        assert!(!other.fire_running() || other.sprites.is_none(), "digit 2 has no sheet in the fixture: no fire there");
+        // an unknown output falls back to the seam, `null` document too
+        let mut third = strip(1.4);
+        third.set_output(Some("DP-9"));
+        third.set_desktops(&doc);
+        assert_eq!(third.model.active, Some(0));
+        s.set_desktops(&None);
+        assert_eq!(s.model.active, Some(0), "no document: the fallback branch again");
+    }
+
+    // parity: STR-004 parity: INP-026
+    #[test]
+    fn redrawing_only_the_changed_digits_gives_the_picture_of_a_full_paint() {
+        let mut text = engine();
+        let size = ((2057.0f64 * 1.4).ceil() as u32, (47.0f64 * 1.4).ceil() as u32);
+        let bg = Rgb(0, 0, 0);
+        let fresh = |s: &mut StripItem, text: &mut crate::render::text::TextEngine| {
+            let mut layer = Pixmap::new(size.0, size.1).expect("layer");
+            layer.fill(tiny_skia::Color::from_rgba8(bg.0, bg.1, bg.2, 255));
+            s.paint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(text) });
+            layer
+        };
+        let mut s = strip(1.4);
+        s.set_output(Some("Virtual-0"));
+        let mut layer = fresh(&mut s, &mut text);
+        let paints = s.static_paints;
+        // desktop 4 becomes current, then the pointer enters cell 2 (lit) and leaves it
+        s.set_desktops(&json(r#"{"current":{"Virtual-0":4}}"#));
+        assert_eq!(s.set_lit_cell(1, true), s.cell_rect(1));
+        let damage = s.repaint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(&mut text) }).expect("redrawn");
+        let mut reference = strip(1.4);
+        reference.set_output(Some("Virtual-0"));
+        reference.set_desktops(&json(r#"{"current":{"Virtual-0":4}}"#));
+        reference.set_lit_cell(1, true);
+        let expected = fresh(&mut reference, &mut text);
+        assert_eq!(layer.data(), expected.data(), "incremental repaint == full paint");
+        for cell in [0usize, 1, 3] {
+            assert!(damage.contains(&s.cell_rect(cell).expect("rect")), "cell {cell} in the damage {damage:?}");
+        }
+        assert_eq!(s.static_paints, paints + 1, "one repaint pass, not a rasterisation per cell and tick");
+        // the pointer leaves: back to dim, still equal to a full paint of that state
+        assert_eq!(s.set_lit_cell(1, false), s.cell_rect(1));
+        s.repaint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(&mut text) });
+        reference.set_lit_cell(1, false);
+        assert_eq!(layer.data(), fresh(&mut reference, &mut text).data());
+        // nothing dirty: nothing drawn
+        assert_eq!(s.repaint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(&mut text) }), None);
+    }
+
+    // parity: INP-026
+    #[test]
+    fn the_active_digit_is_always_lit_and_the_others_light_with_the_pointer() {
+        let mut s = strip(1.4);
+        assert_eq!(s.style_of(0).opacity, 1.0, "active");
+        assert_eq!(s.style_of(1).opacity, 0.62);
+        assert_eq!(s.set_lit_cell(0, true), None, "the active cell is at 1 already: nothing changes");
+        assert!(s.set_lit_cell(1, true).is_some());
+        assert_eq!(s.style_of(1).opacity, 1.0);
+        assert_eq!(s.set_lit_cell(1, true), None, "same light: nothing");
+        assert_eq!(s.set_lit_cell(9, true), None, "no such cell");
     }
 }

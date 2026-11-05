@@ -9,7 +9,8 @@ use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::OutputState;
 use calloop::channel::{self, Channel};
 use calloop::signals::{Signal, Signals};
-use calloop::EventLoop;
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::SeatState;
@@ -27,9 +28,12 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
-use super::input::{Ev, Source};
+use super::input::{Effect, Ev, Source};
 use super::layer::{make_shadow_buffer, DrawEnv, Identity, Panel};
+use super::plasma_window::{WindowsClient, WindowsHost};
 use super::seat::SeatDevices;
 use super::sources::{self, Sources};
 use super::output::{log_roster, Role, Roster};
@@ -39,14 +43,21 @@ use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
 use super::protocols::slide::client::org_kde_kwin_slide_manager::OrgKdeKwinSlideManager;
+use crate::actions::{Actions, Click, PanelAnchors};
 use crate::data::fire;
 use crate::data::screen::{Change, ScreenPower};
 use crate::data::state::{FireGate, Input, PanelView, StateModel};
-use crate::dbus::genmon_state;
+use crate::data::windows as winmodel;
+use crate::data::strip_files::{self, PanelScreen, Publisher};
+use crate::dbus::{genmon_state, kglobalaccel, windowmemory};
+use super::layer::PanelAction;
 use crate::log;
+use crate::items::strip::StripWindows;
 use crate::items::{scene, Feed, FireAssets, Live, SceneInputs};
 use crate::render::frameloop::{Ticks, Timers};
 use crate::start::{Hooks, Start};
+use crate::tray::ctl::TrayCtl;
+use crate::tray::popup::WmBaseData;
 
 /// Protocol globals the panel binds. The versions equal what the original negotiates in the bench (R5 section 1): layer
 /// shell 5, viewporter 1, fractional scale 1, background effect 1, shadow 2, slide 1, cursor shape 1. Step 1.7 adds one the
@@ -62,6 +73,10 @@ pub struct Globals {
     pub dpms: Option<OrgKdeKwinDpmsManager>,
     /// Step 1.5: tablet-v2 (the pen). Version 1 only: the events of later versions (pad dial) are not used.
     pub tablet: Option<ZwpTabletManagerV2>,
+    /// Step 4.1: the popups of the hidden tray area are `xdg_popup`s (optional: without it the chevron cannot open anything)
+    pub wm_base: Option<XdgWmBase>,
+    /// Step 4.1: activation tokens for `ProvideXdgActivationToken` (optional: the item is then activated without a token)
+    pub activation: Option<XdgActivationV1>,
 }
 
 impl Globals {
@@ -95,7 +110,11 @@ impl Globals {
         }
         let tablet = globals.bind::<ZwpTabletManagerV2, _, _>(qh, 1..=1, Plain).ok();
         optional("zwp_tablet_manager_v2", tablet.is_some());
-        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms, tablet })
+        let wm_base = globals.bind::<XdgWmBase, _, _>(qh, 1..=6, WmBaseData).ok();
+        optional("xdg_wm_base", wm_base.is_some());
+        let activation = globals.bind::<XdgActivationV1, _, _>(qh, 1..=1, Plain).ok();
+        optional("xdg_activation_v1", activation.is_some());
+        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms, tablet, wm_base, activation })
     }
 }
 
@@ -127,7 +146,7 @@ pub struct App {
     pub(crate) shadow_buffer: Option<Buffer>,
     /// Step 1.4: what the scenes of all panels are built from (items of `panel.json`, colours, fonts, the fire, test hooks).
     pub(crate) inputs: SceneInputs,
-    qh: QueueHandle<App>,
+    pub(crate) qh: QueueHandle<App>,
     /// The loop's timers (set in `run`); registered only while a panel needs them.
     timers: Option<Timers<App>>,
     /// Test hooks of this run (step 1.8); read by the steps that own the hooked inputs.
@@ -144,6 +163,23 @@ pub struct App {
     pub(crate) seat: SeatDevices,
     /// Stage 2: the state of the data sources that is not in the items (started in `run`)
     pub(crate) sources: Sources,
+    /// Step 2.1b/2.4a/2.6: what clicks, the audio wheel and the panel's own shortcuts do.
+    actions: Actions,
+    /// The panel's own global shortcuts (Meta+Ctrl+Alt+F1/F2/F3); dropping it sets them inactive.
+    shortcuts: Option<kglobalaccel::Shortcuts>,
+    /// Step 3.1: the window model (`org_kde_plasma_window_management` + virtual desktops on the panel's own connection); `None` when the
+    /// compositor has no window management.
+    pub(crate) windows: Option<WindowsClient>,
+    /// The loop, for the one-shot timer of the earliest startup row (set in `run`).
+    loop_handle: Option<LoopHandle<'static, App>>,
+    startup_timer: Option<RegistrationToken>,
+    /// the last strip facts fed from the model (a feed only when they changed)
+    strip_facts: Option<StripWindows>,
+    /// Step 3.5: the click end of `org.sky.WindowMemory` (set in `run`) and the single writer of `digits.<output>.json` / `panel-screen.json`
+    memory: Option<windowmemory::Client>,
+    strip_files: Publisher,
+    /// Step 4.1: the hidden tray area (SNI host, popups)
+    pub(crate) tray: TrayCtl,
     pub(crate) exit: bool,
 }
 
@@ -163,6 +199,7 @@ impl App {
                 None
             }
         };
+        let start_dirs = start.dirs.clone();
         let inputs = SceneInputs {
             items: scene::load_items(&env, &start.theme_text),
             palette: start.palette,
@@ -171,6 +208,7 @@ impl App {
             fixed_time: start.hooks.fixed_time,
             live: Live::load(crate::data::clock::process_env, &start.theme_text),
         };
+        let actions = Actions::new(&inputs.items, std::env::var_os("XDG_RUNTIME_DIR"));
         Ok(App {
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
@@ -192,6 +230,15 @@ impl App {
             next_panel_id: 1,
             seat: SeatDevices::default(),
             sources: Sources::new(&env),
+            actions,
+            shortcuts: None,
+            windows: None,
+            loop_handle: None,
+            startup_timer: None,
+            strip_facts: None,
+            memory: None,
+            strip_files: Publisher::new(&start_dirs),
+            tray: TrayCtl::new(&start.theme_text),
             exit: false,
         })
     }
@@ -232,17 +279,26 @@ impl App {
         self.refresh_fire();
     }
 
-    /// `update_output`: the name may arrive after the announcement on a server without wl_output v4.
+    /// `update_output`: the name may arrive after the announcement on a server without wl_output v4; any other change of the output (its
+    /// position, its logical size) makes the strip's published files stale (step 3.5).
     pub(crate) fn refresh_name(&mut self, output: &wl_output::WlOutput) {
         let name = self.output_name(output);
         let Some(panel) = self.panels.iter_mut().find(|p| &p.output == output) else { return };
+        panel.mark_strip_dirty();
         if panel.output_name == name || name.is_none() {
+            self.sync_timers();
             return;
         }
         let role = name.as_deref().map_or(Role::Copy, |n| Role::of(n, &self.hooks.internal_outputs));
         log::info("panel-named", &[("panel", &panel.id.to_string()), ("output", name.as_deref().unwrap_or("?")), ("role", role.as_str())]);
+        // the old name's digits file is the helper's to delete; the memory of what was written under it is not ours to keep
+        if let Some(old) = panel.output_name.as_deref() {
+            self.strip_files.forget(old);
+        }
         panel.output_name = name;
         panel.role = role;
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        panel.output_named(&mut env);
         log_roster(&self.roster());
         // the fullscreen list names outputs: a late name can change the verdict
         self.refresh_fire();
@@ -259,6 +315,10 @@ impl App {
         if let Some(i) = self.panels.iter().position(|p| p.id == id) {
             let panel = self.panels.remove(i);
             log::info("panel-remove", &[("panel", &id.to_string()), ("output", panel.label()), ("role", panel.role.as_str()), ("reason", reason)]);
+            // the helper deletes the digits file of an output that went away; a returning output writes its file again
+            if let Some(name) = panel.output_name.as_deref() {
+                self.strip_files.forget(name);
+            }
             panel.destroy(&self.globals);
             if let Some(i) = self.dpms.iter().position(|(k, _)| *k == id) {
                 self.dpms.remove(i).1.release();
@@ -286,7 +346,7 @@ impl App {
             .collect();
         let panels: Vec<PanelView<'_>> = views.iter().map(|(key, output, screen_off)| PanelView { key: *key, output, screen_off: *screen_off }).collect();
         let changes = self.gate.refresh(&self.state, &panels);
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         for (key, paused) in changes {
             let Some(p) = self.panels.iter_mut().find(|p| p.id == key) else { continue };
             log::info(
@@ -300,6 +360,8 @@ impl App {
 
     /// The timers follow what the panels need (idempotent; the only place that registers or removes them).
     fn sync_timers(&mut self) {
+        // every fact that can move the strip (configure, scale, a new layout, an output named) ends here
+        self.publish_strips();
         let (fire, clock) = self.panels.iter().map(Panel::wants).fold((false, false), |a, w| (a.0 || w.0, a.1 || w.1));
         let items = self.panels.iter().filter_map(Panel::item_period).min();
         if let Some(timers) = self.timers.as_mut()
@@ -320,7 +382,7 @@ impl App {
 
     /// Run `f` on every panel with a drawing environment.
     fn each_panel(&mut self, mut f: impl FnMut(&mut Panel, &mut DrawEnv<'_>)) {
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         for p in &mut self.panels {
             f(p, &mut env);
         }
@@ -328,9 +390,128 @@ impl App {
 
     /// Step 1.5: one input event of `src` over the surface `surface` (a panel's, else ignored).
     pub(crate) fn deliver(&mut self, surface: &wl_surface::WlSurface, src: Source, ev: Ev) {
-        let Some(panel) = self.panels.iter_mut().find(|p| p.surface() == surface) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
-        panel.input(src, ev, &mut env);
+        // step 4.1: the popups of the hidden tray area are surfaces of their own
+        if self.tray_owns(surface) {
+            self.tray_input(surface, src, ev);
+            return;
+        }
+        let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
+        let id = self.panels[at].id;
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
+        self.act(at, &effects);
+        let output = self.panels[at].output_name.clone();
+        for action in actions {
+            match action {
+                PanelAction::SwitchDesktop(n) => self.switch_desktop(output.as_deref(), n),
+            }
+        }
+        if let Some(click) = click {
+            self.tray_click(id, click);
+        }
+    }
+
+    /// Global logical position of a panel's output (`xdg_output`); (0, 0) while the compositor has not said.
+    fn origin_of(&self, panel: &Panel) -> (i32, i32) {
+        self.output_state.info(&panel.output).and_then(|i| i.logical_position).unwrap_or((0, 0))
+    }
+
+    /// Step 2.1b/2.4a/M-int-5: the clicks and wheel notches of one input event do what the table says (`actions.rs`).
+    fn act(&self, at: usize, effects: &[Effect]) {
+        let panel = &self.panels[at];
+        let (origin, height) = (self.origin_of(panel), f64::from(panel.logical_height().unwrap_or(crate::geometry::HEIGHT)));
+        for e in effects {
+            match e {
+                Effect::Click { area, button, .. } => {
+                    if let Some(a) = panel.areas().get(*area) {
+                        self.actions.click(&Click { key: &a.key, kind: &a.kind, button: *button, anchor_x: a.anchor_x, origin, height });
+                    }
+                }
+                Effect::Wheel { area, steps } => {
+                    if let Some(a) = panel.areas().get(*area) {
+                        self.actions.wheel(&a.kind, *steps);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Step 2.6: one of the panel's own keys was pressed.
+    pub(crate) fn shortcut(&self, binding: &'static kglobalaccel::Binding) {
+        let views: Vec<PanelAnchors<'_>> = self
+            .panels
+            .iter()
+            .map(|p| PanelAnchors {
+                main: p.role == Role::Main,
+                origin: self.origin_of(p),
+                height: f64::from(p.logical_height().unwrap_or(crate::geometry::HEIGHT)),
+                areas: p.areas(),
+            })
+            .collect();
+        self.actions.shortcut(binding, &views);
+    }
+
+    /// A click on digit `n`: `org.sky.WindowMemory.QueueSwitch(<this panel's real output name>, n)` (`main.qml:714`; P50: the original
+    /// sent the applet's `Screen.name`, which was the same for every panel).
+    fn switch_desktop(&mut self, output: Option<&str>, n: u32) {
+        let (Some(output), Some(client)) = (output, self.memory.as_ref()) else {
+            log::warn("queue-switch-skipped", &[("desktop", &n.to_string()), ("reason", if output.is_none() { "output-unnamed" } else { "no-bus-client" })]);
+            return;
+        };
+        log::info("queue-switch", &[("output", output), ("desktop", &n.to_string())]);
+        if let Err(e) = client.queue_switch(output, n) {
+            // `console.warn("Sky workspace switch unavailable:", error)` (main.qml:714)
+            log::warn("workspace-switch-failed", &[("error", &e.to_string())]);
+        }
+    }
+
+    /// One fact from `org.sky.WindowMemory` (the worker of `dbus::windowmemory`).
+    pub(crate) fn window_memory(&mut self, event: windowmemory::Event) {
+        match event {
+            windowmemory::Event::Owner(present) => log::info("window-memory-owner", &[("present", &present.to_string())]),
+            windowmemory::Event::Desktops(text) => self.feed(Feed::Desktops(crate::data::desktops::Desktops::parse(&text))),
+        }
+    }
+
+    /// Step 3.5: publish `digits.<output>.json` (every panel) and `panel-screen.json` (the main one) for the panels whose strip may have
+    /// moved. A panel without a drawn scene publishes nothing (the original skips while the strip is invisible); an unnamed output waits for
+    /// its name. The publisher writes a file only when its text changed.
+    fn publish_strips(&mut self) {
+        let mut jobs = Vec::new();
+        for p in &mut self.panels {
+            if let Some(cells) = p.take_strip() {
+                jobs.push((p.id, p.output.clone(), p.output_name.clone(), p.role, p.dpr(), cells));
+            }
+        }
+        for (id, output, name, role, dpr, cells) in jobs {
+            let Some(name) = name else {
+                // `Screen.name` empty: the QML writes `digits.screen.json`; here the name arrives with `update_output` and re-marks the strip
+                if let Some(p) = self.panels.iter_mut().find(|p| p.id == id) {
+                    p.mark_strip_dirty();
+                }
+                continue;
+            };
+            let Some(info) = self.output_state.info(&output) else { continue };
+            let (Some(origin), Some(size)) = (info.logical_position.or(Some(info.location)), info.logical_size) else {
+                log::warn("strip-publish-skipped", &[("output", &name), ("reason", "output geometry unknown")]);
+                continue;
+            };
+            let rows = strip_files::rows(&cells, origin);
+            match self.strip_files.publish_digits(&name, &rows) {
+                Ok(strip_files::Wrote::Yes) => log::info("digits", &[("output", &name), ("cells", &rows.len().to_string()), ("x", &rows.first().map_or(0, |r| r.x).to_string())]),
+                Ok(_) => {}
+                Err(e) => log::error("digits-failed", &[("output", &name), ("error", &e.to_string())]),
+            }
+            if role == Role::Main {
+                let screen = PanelScreen { name: name.clone(), x: origin.0, y: origin.1, width: size.0, height: size.1, scale: dpr };
+                match self.strip_files.publish_panel_screen(&screen) {
+                    Ok(strip_files::Wrote::Yes) => log::info("panel-screen", &[("output", &name), ("x", &origin.0.to_string()), ("y", &origin.1.to_string()), ("width", &size.0.to_string()), ("height", &size.1.to_string())]),
+                    Ok(_) => {}
+                    Err(e) => log::error("panel-screen-failed", &[("error", &e.to_string())]),
+                }
+            }
+        }
     }
 
     /// Step 1.5: a source is gone (its device, capability or tool was removed): hover and held buttons end on every panel.
@@ -381,7 +562,7 @@ impl App {
         if c.woke() {
             // `screen_on()`: every item runs again: the whole picture is drawn and committed once
             let Some(panel) = self.panels.iter_mut().find(|p| p.id == c.key) else { return };
-            let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+            let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
             panel.redraw(&mut env);
             // the items read their sources again and tick once (the original re-ran every item at `screen_on`)
             self.sources_woke();
@@ -391,14 +572,14 @@ impl App {
 
     fn panel_configure(&mut self, id: u32, serial: u32, w: u32, h: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         panel.configure(serial, w, h, &mut env);
         self.sync_timers();
     }
 
     fn panel_scale(&mut self, id: u32, scale120: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         panel.set_scale(scale120, &mut env);
         self.sync_timers();
     }
@@ -406,7 +587,7 @@ impl App {
     /// A frame callback: the previous animation commit was shown, deferred damage may go.
     fn frame_done(&mut self, id: u32, wait: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         panel.frame_done(wait, &mut env);
     }
 }
@@ -509,6 +690,63 @@ impl ProvidesRegistryState for App {
 delegate_registry!(App);
 smithay_client_toolkit::delegate_dispatch2!(App);
 
+impl WindowsHost for App {
+    fn windows(&mut self) -> Option<&mut WindowsClient> {
+        self.windows.as_mut()
+    }
+
+    /// Every enabled output with its logical geometry (`xdg_output`); an output that has not announced it yet is left out.
+    fn screens(&self) -> Vec<winmodel::Screen> {
+        self.output_state
+            .outputs()
+            .filter_map(|o| {
+                let info = self.output_state.info(&o)?;
+                let (x, y) = info.logical_position?;
+                let (w, h) = info.logical_size?;
+                Some(winmodel::Screen { name: info.name.filter(|n| !n.is_empty())?, rect: winmodel::Rect::new(x, y, w, h) })
+            })
+            .collect()
+    }
+
+    /// After a batch of changes: one timer for the earliest startup row (events, not polls); nothing is armed while there are none.
+    fn windows_changed(&mut self, _changes: &[winmodel::Change]) {
+        // the workspace strip: cell count, occupied, urgent, current (the facts the dock plasmoid's TasksModel / VirtualDesktopInfo gave)
+        if let Some(client) = self.windows.as_ref() {
+            let (count, occupied, urgent, current) = client.model.strip_facts(&self.screens());
+            let facts = StripWindows { count, occupied, urgent, current };
+            if self.strip_facts.as_ref() != Some(&facts) {
+                self.strip_facts = Some(facts.clone());
+                let bits = |v: &[bool]| v.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>();
+                log::info(
+                    "strip-facts",
+                    &[("count", &facts.count.to_string()), ("occupied", &bits(&facts.occupied)), ("urgent", &bits(&facts.urgent)), ("current", &facts.current.map_or("-".to_string(), |c| c.to_string()))],
+                );
+                self.feed(Feed::StripWindows(facts));
+            }
+        }
+        let (Some(handle), Some(client)) = (self.loop_handle.clone(), self.windows.as_ref()) else { return };
+        if let Some(token) = self.startup_timer.take() {
+            handle.remove(token);
+        }
+        let Some(deadline) = client.model.next_startup_deadline() else { return };
+        let wait = std::time::Duration::from_millis(deadline.saturating_sub(client.now_ms()));
+        match handle.insert_source(Timer::from_duration(wait), |_, _, app: &mut App| {
+            app.startup_timer = None;
+            let screens = app.screens();
+            if let Some(client) = app.windows.as_mut() {
+                let changes = client.expire_startups(&screens);
+                if !changes.is_empty() {
+                    app.windows_changed(&changes);
+                }
+            }
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.startup_timer = Some(token),
+            Err(e) => log::error("timer-failed", &[("error", &e.to_string())]),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- run
 
 /// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout unless a visible panel has a
@@ -531,6 +769,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
     app.timers = Some(Timers::new(handle.clone()));
+    app.loop_handle = Some(handle.clone());
+    // step 3.1: the window model; the compositor without window management is a log line, not a failure
+    match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok()) {
+        Ok(client) => app.windows = Some(client),
+        Err(e) => log::warn("windows-unavailable", &[("error", &e)]),
+    }
     WaylandSource::new(conn, event_queue)
         .insert(handle.clone())
         .map_err(|e| format!("wayland source: {e}"))?;
@@ -549,7 +793,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })) {
         log::error("dbus-worker-failed", &[("worker", "genmon-state"), ("error", &e.to_string())]);
     }
+    // step 3.5: the helper's desktops and the click end of QueueSwitch; one more worker, one more channel
+    let (tx, rx): (_, Channel<windowmemory::Event>) = channel::channel();
+    handle
+        .insert_source(rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(event) = event {
+                app.window_memory(event);
+            }
+        })
+        .map_err(|e| format!("window-memory channel: {e}"))?;
+    match windowmemory::spawn(Box::new(move |event| {
+        let _ = tx.send(event);
+    })) {
+        Ok((client, _worker)) => app.memory = Some(client),
+        Err(e) => log::error("dbus-worker-failed", &[("worker", "window-memory"), ("error", &e.to_string())]),
+    }
     sources::start(&handle, &mut app, &|k| std::env::var(k).ok());
+    // the panel's own global shortcuts: the service's key presses come over the bus on a worker thread
+    let (tx, rx): (_, Channel<&'static kglobalaccel::Binding>) = channel::channel();
+    handle
+        .insert_source(rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(binding) = event {
+                app.shortcut(binding);
+            }
+        })
+        .map_err(|e| format!("shortcut channel: {e}"))?;
+    match kglobalaccel::spawn(Box::new(move |binding| {
+        let _ = tx.send(binding);
+    })) {
+        Ok(s) => app.shortcuts = Some(s),
+        Err(e) => log::error("dbus-worker-failed", &[("worker", "global-shortcuts"), ("error", &e.to_string())]),
+    }
+    app.tray_start(&handle);
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
     handle
         .insert_source(signals, |_, _, app: &mut App| app.exit = true)

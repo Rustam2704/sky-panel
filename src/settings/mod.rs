@@ -55,6 +55,48 @@ fn default_row(kind: &str) -> Option<&'static (&'static str, i64, Option<i64>, b
     DEFAULTS.iter().find(|d| d.0 == kind)
 }
 
+/// `copy.deepcopy(DEFAULT_ITEMS)`: the Python dicts exactly as the literal writes them (key order kind, visible, gap,
+/// [tray], scale, color, font, [fixed]; `Item::to_value` gives the order `validate()` builds, with `tray` after `font`).
+/// `load()` hands these out for a missing/corrupt file and `reset` stores them, so the text of `sky-panel-set get` differs
+/// between the two paths in the original and has to here (step 4.3).
+pub fn default_items_raw() -> Vec<Value> {
+    DEFAULTS
+        .iter()
+        .map(|&(kind, gap, tray, fixed)| {
+            let mut o: Vec<(String, Value)> =
+                vec![("kind".into(), Value::Str(kind.into())), ("visible".into(), Value::Bool(true)), ("gap".into(), Value::Int(gap))];
+            if let Some(t) = tray {
+                o.push(("tray".into(), Value::Int(t)));
+            }
+            o.push(("scale".into(), Value::Float(1.0)));
+            o.push(("color".into(), Value::Null));
+            o.push(("font".into(), Value::Null));
+            if fixed {
+                o.push(("fixed".into(), Value::Bool(true)));
+            }
+            Value::Object(o)
+        })
+        .collect()
+}
+
+/// `dict(DEFAULT_LOOK)` in the literal's key order (font, text_scale, accent, light, muted, text, gap_scale).
+pub fn default_look_raw() -> Value {
+    Value::Object(vec![
+        ("font".into(), Value::Null),
+        ("text_scale".into(), Value::Float(1.0)),
+        ("accent".into(), Value::Null),
+        ("light".into(), Value::Null),
+        ("muted".into(), Value::Null),
+        ("text".into(), Value::Null),
+        ("gap_scale".into(), Value::Float(1.0)),
+    ])
+}
+
+/// What `load()` returns for a missing or corrupt file, as the raw dict: `{"items": DEFAULT_ITEMS, "look": DEFAULT_LOOK}`.
+pub fn default_doc_raw() -> Value {
+    Value::Object(vec![("items".into(), Value::List(default_items_raw())), ("look".into(), default_look_raw())])
+}
+
 /// A resolved font: `{"family", "file"}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Font {
@@ -386,7 +428,7 @@ fn validate_color(val: &Value) -> Result<Option<String>, SettingsError> {
 }
 
 /// `re.match(r"^#[0-9a-fA-F]{6}$", s)`: `$` also matches before one trailing newline.
-fn is_hex_colour(s: &str) -> bool {
+pub fn is_hex_colour(s: &str) -> bool {
     let body = s.strip_suffix('\n').unwrap_or(s);
     body.len() == 7 && body.starts_with('#') && body[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -721,6 +763,23 @@ pub fn load_text(text: Option<&str>, env: &Env) -> Config {
         return Config::defaults();
     }
     validate(&raw, false, env).unwrap_or_else(|_| Config::defaults())
+}
+
+/// `load(path)` on text already read, as the Python dict the original returns: the validated dict (key order of
+/// `validate()`), or for a missing/corrupt document the raw `DEFAULT_ITEMS`/`DEFAULT_LOOK` literal whose key order differs
+/// (`tray` before `scale`; look keys in literal order). The text of `sky-panel-set get` shows the difference (step 4.3).
+pub fn load_value_text(text: Option<&str>, env: &Env) -> Value {
+    let Some(text) = text else { return default_doc_raw() };
+    match pyvalue::parse(text) {
+        Ok(raw) if raw.is_object() => validate(&raw, false, env).map_or_else(|_| default_doc_raw(), |c| c.to_value()),
+        _ => default_doc_raw(),
+    }
+}
+
+/// [`load_value_text`] on a file: a missing, unreadable or non-UTF-8 file is the raw defaults.
+pub fn load_value_file(path: &Path, env: &Env) -> Value {
+    let text = std::fs::read(path).ok().and_then(|b| String::from_utf8(b).ok());
+    load_value_text(text.as_deref(), env)
 }
 
 /// `load(path)`: a missing, unreadable (or not UTF-8) file is the built-in panel.

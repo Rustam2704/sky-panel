@@ -1,0 +1,104 @@
+{
+ "generator": "tests/fixtures/launchers-gen.py",
+ "python": "3.14.9",
+ "cases": [
+  {
+   "name": "owner",
+   "via": "sky-genmond sync_shared_launchers (seed path)",
+   "list": [
+    "applications:io.github.fanatic.DemonWatcher.desktop",
+    "applications:firefox-developer-edition.desktop",
+    "applications:sublime_text.desktop",
+    "applications:org.kde.dolphin.desktop",
+    "applications:light-year.desktop",
+    "applications:rustdesk.desktop",
+    "applications:Zoom.desktop",
+    "applications:kitty.desktop"
+   ],
+   "file": "[\"applications:io.github.fanatic.DemonWatcher.desktop\",\"applications:firefox-developer-edition.desktop\",\"applications:sublime_text.desktop\",\"applications:org.kde.dolphin.desktop\",\"applications:light-year.desktop\",\"applications:rustdesk.desktop\",\"applications:Zoom.desktop\",\"applications:kitty.desktop\"]\n"
+  },
+  {
+   "name": "empty",
+   "via": "sky-genmond sync_shared_launchers (seed path)",
+   "list": [],
+   "file": "[]\n"
+  },
+  {
+   "name": "single",
+   "via": "sky-genmond sync_shared_launchers (seed path)",
+   "list": [
+    "applications:kitty.desktop"
+   ],
+   "file": "[\"applications:kitty.desktop\"]\n"
+  },
+  {
+   "name": "non-ascii",
+   "via": "sky-genmond sync_shared_launchers (seed path)",
+   "list": [
+    "applications:\u041f\u0440\u0438\u0432\u0456\u0442.desktop",
+    "applications:\u65e5\u672c\u8a9e.desktop",
+    "applications:\u00e9.desktop"
+   ],
+   "file": "[\"applications:\\u041f\\u0440\\u0438\\u0432\\u0456\\u0442.desktop\",\"applications:\\u65e5\\u672c\\u8a9e.desktop\",\"applications:\\u00e9.desktop\"]\n"
+  },
+  {
+   "name": "quote-backslash",
+   "via": "sky-genmond sync_shared_launchers (seed path)",
+   "list": [
+    "applications:a\"b.desktop",
+    "applications:c\\d.desktop"
+   ],
+   "file": "[\"applications:a\\\"b.desktop\",\"applications:c\\\\d.desktop\"]\n"
+  },
+  {
+   "name": "url-chars",
+   "via": "sky-genmond sync_shared_launchers (seed path)",
+   "list": [
+    "file:///usr/share/applications/a b.desktop",
+    "preferred://browser",
+    "applications:x&y<z>'q'.desktop"
+   ],
+   "file": "[\"file:///usr/share/applications/a b.desktop\",\"preferred://browser\",\"applications:x&y<z>'q'.desktop\"]\n"
+  },
+  {
+   "name": "activity-prefix-newline",
+   "via": "genmond:1026-1028 statements (json.dump + newline)",
+   "list": [
+    "[11111111-2222-3333-4444-555555555555,66666666-7777-8888-9999-aaaaaaaaaaaa]\napplications:a.desktop",
+    "applications:b.desktop"
+   ],
+   "file": "[\"[11111111-2222-3333-4444-555555555555,66666666-7777-8888-9999-aaaaaaaaaaaa]\\napplications:a.desktop\",\"applications:b.desktop\"]\n"
+  },
+  {
+   "name": "astral",
+   "via": "genmond:1026-1028 statements (json.dump + newline)",
+   "list": [
+    "applications:\ud83d\ude00.desktop"
+   ],
+   "file": "[\"applications:\\ud83d\\ude00.desktop\"]\n"
+  },
+  {
+   "name": "controls",
+   "via": "genmond:1026-1028 statements (json.dump + newline)",
+   "list": [
+    "a\tb",
+    "a\rb",
+    "a\bb",
+    "a\fb",
+    "a\u0000b",
+    "a\u001fb",
+    "a\u007fb"
+   ],
+   "file": "[\"a\\tb\",\"a\\rb\",\"a\\bb\",\"a\\fb\",\"a\\u0000b\",\"a\\u001fb\",\"a\\u007fb\"]\n"
+  },
+  {
+   "name": "duplicates-kept",
+   "via": "genmond:1026-1028 statements (json.dump + newline)",
+   "list": [
+    "applications:a.desktop",
+    "applications:a.desktop"
+   ],
+   "file": "[\"applications:a.desktop\",\"applications:a.desktop\"]\n"
+  }
+ ]
+}

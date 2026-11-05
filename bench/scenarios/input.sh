@@ -12,7 +12,7 @@
 #   sky-panel: event=click item=<id> button=<left|middle|right> source=<pointer|touch|pen>
 # and the matrix is asserted on those lines:
 #   every Sky indicator: Left and Middle click, Right does not (event=unaccepted: goes to the stock context menu, step 2.5b);
-#   telegram: Left and Right click, Middle does not; the workspace strip, the spacer and any blank point: no area (no event at all);
+#   telegram: Left and Right click, Middle does not; the workspace strip's digits (step 3.5): Left only; the spacer and any blank point: no area (no event at all);
 #   a touch tap (down+up) = ONE Left click with source=touch; hover lights the item under the pointer (light opacity=1.00) and dims it when
 #   the device goes (0.62); a press on a popup kind flips the underline (event=underline); the wheel over audio is `event=wheel`.
 # Pen (zwp_tablet_tool_v2): not injectable here (scenarios/pen.sh: «готового не нашёл», P57); the pen path is proven by CARGO (input.rs
@@ -24,7 +24,8 @@ run_scenario() {
     local rc=0 n k x y out=Virtual-0 pause="${PANEL_RUST_INPUT_PAUSE:-0.4}"
     sleep "${PANEL_RUST_COST_SETTLE:-3}"
     grep -a 'event=hit-table' "$PANEL_LOG" | sed 's/^/START /'
-    local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out") || { echo "FAIL: no hit-table line"; return 1; }
+    # the strip's digits (`cell-<n>`, step 3.5) are mouse areas of their own: Left only, tested below; the matrix is the indicators'
+    local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out" | grep -v '^cell-') || { echo "FAIL: no hit-table line"; return 1; }
     [[ $(wc -l <<<"$aim") -ge 8 ]] || { echo "FAIL: too few mouse areas: $aim"; return 1; }
     echo "AREAS: $(tr '\n' ';' <<<"$aim")"
     # --- the matrix ---------------------------------------------------------------------------------------------------------------
@@ -46,8 +47,18 @@ run_scenario() {
     # --- no area: strip, blank ----------------------------------------------------------------------------------------------------
     local strip blank
     strip=$(python3 "$here/lib/hitaim.py" strip "$PANEL_LOG" "$out") && blank=$(python3 "$here/lib/hitaim.py" blank "$PANEL_LOG" "$out") || { echo 'FAIL: no strip/blank aim'; return 1; }
-    echo "NO_AREA strip=($strip) blank=($blank)"
-    for pt in "$strip" "$blank"; do
+    echo "STRIP_CELL1=($strip) NO_AREA blank=($blank)"
+    # --- the strip's digit 1 (step 3.5: `MouseArea { anchors.fill: parent }` per cell, IND:714): Left clicks, Middle and Right are not accepted ---
+    read -r x y <<<"$strip"
+    n=$(log_n); finput left "$x" "$y"; sleep "$pause"
+    expect_ev "$n" 'event=click item=cell-1 button=left source=pointer( |$)' 1 'strip digit 1: left click' || rc=1
+    n=$(log_n); finput middle "$x" "$y"; sleep "$pause"
+    expect_ev "$n" 'event=click item=cell-1 ' 0 'strip digit 1: middle is not a click' || rc=1
+    n=$(log_n); finput right "$x" "$y"; sleep "$pause"
+    expect_ev "$n" 'event=click item=cell-1 ' 0 'strip digit 1: right is not a click' || rc=1
+    n=$(log_n); finput tap "$x" "$y" 120; sleep "$pause"
+    expect_ev "$n" 'event=click item=cell-1 button=left source=touch( |$)' 1 'strip digit 1: touch tap = left click' || rc=1
+    for pt in "$blank"; do
         read -r x y <<<"$pt"
         # the bench KWin keeps its pointer where the last gesture left it, and a new fake device enters there: park the pointer on the
         # aim first, so the enter/exit of the item it was on before is not counted (it is not an event of this point)

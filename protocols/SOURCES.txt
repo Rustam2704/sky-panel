@@ -33,3 +33,21 @@ dpms.xml          org_kde_kwin_dpms_manager v1, org_kde_kwin_dpms v1 (step 1.7: 
     KWin 6.8.2 still ships the server side: src/wayland/dpms.cpp, global version 1, listed in the bench's global table
     (oracle R5-raw/outputs-tables/globals.md: org_kde_kwin_dpms_manager 1, "not bound" by the original).
 948b8249aad3bd7929d5442f48cf9d0105a37689756fe1f388052361cd9e0463  protocols/dpms.xml
+
+plasma-window-management.xml          org_kde_plasma_window_management v21, org_kde_plasma_window v21, org_kde_plasma_activation_feedback v1,
+                                      org_kde_plasma_activation v1, org_kde_plasma_stacking_order v21   (step 3.1)
+org-kde-plasma-virtual-desktop.xml    org_kde_plasma_virtual_desktop_management v4, org_kde_plasma_virtual_desktop v4                    (step 3.1)
+    Source: plasma-wayland-protocols v1.23.0, src/protocols/ (https://invent.kde.org/libraries/plasma-wayland-protocols/-/tree/v1.23.0),
+    the tag KWin 6.8.2 builds against (kwin CMakeLists.txt:230 `find_package(PlasmaWaylandProtocols 1.23.0 CONFIG)`; plasma-workspace
+    CMakeLists.txt:215 requires 1.22.0). Byte-for-byte, licence LGPL-2.1-or-later in each file (SPDX header). Fetched 2026-11-05 with curl.
+    The package is not installed here (`pacman -Q plasma-wayland-protocols`: not found) and KWin's tree does not carry the files.
+    "Ready-made crate covers vN only": wayland-protocols-plasma 0.3.12 (the version in ~/.cargo/registry and Cargo.lock; whether crates.io has a newer one: не проверено) ships
+    org_kde_plasma_window_management v18 (no `mapped` event, since 21) and org_kde_plasma_virtual_desktop_management v2 /
+    org_kde_plasma_virtual_desktop v1 (no `position` since 3, no `output_entered`/`request_enter_output` since 4 = the per-output desktops
+    of `PerOutputVirtualDesktops=true`). KWin 6.8.2 serves window_management 21 (src/wayland/plasmawindowmanagement.cpp:30
+    `s_version = 21`), virtual_desktop_management 4 and activation_feedback 1 (R5 globals table). So the XML is copied and bound here as
+    protocols.rs does for layer-shell v5. xdg_activation_v1 comes from the wayland-protocols crate (feature `staging`).
+    KWin 6.8.2 restricts these globals only for SANDBOXED clients (src/wayland_server.cpp:122-166 `allowInterface`: `client->isSandboxed()`),
+    so the unsandboxed panel needs no `X-KDE-Wayland-Interfaces` desktop-file entry (plasmashell.desktop has one).
+febe9d3170d430f2dd81f6e821fb655d5e9eb0cdfb912f07592ecb5478e6f14e  protocols/plasma-window-management.xml
+8551063295644bceaaaca2757aa5f99f3855c6ef50c7200eb74462faab9f3fa9  protocols/org-kde-plasma-virtual-desktop.xml

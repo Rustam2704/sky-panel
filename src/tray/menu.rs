@@ -1,0 +1,743 @@
+//! `com.canonical.dbusmenu` client and the menu list the panel draws (step 4.1; decisions D4: «our own menu style»).
+//!
+//! Original: `PlasmaDBusMenuImporter` (a `DBusMenuImporter` of dbusmenu-qt) builds a `QMenu` out of the item's menu and Plasma shows it
+//! (`StatusNotifierItemSource::contextMenu` -> `updateMenu`). The protocol part is translated from that importer:
+//!
+//! * `AboutToShow(id)` before a menu is shown, then `GetLayout(parentId, recursionDepth = -1, propertyNames = [])` whose reply is
+//!   `(u revision, (i id, a{sv} properties, av children))`, every child again `(ia{sv}av)`;
+//! * properties read: `label` (underscore = mnemonic mark, `__` a literal underscore), `enabled` (default true), `visible` (default
+//!   true), `type` (`separator`), `toggle-type` (`checkmark` / `radio`) with `toggle-state` (1 = on), `children-display`
+//!   (`submenu`), `icon-name`;
+//! * a click is `Event(id, "clicked", variant 0, timestamp)` (`sendClickedEvent`), after `ProvideXdgActivationToken` (`actionActivated`);
+//! * `LayoutUpdated` / `ItemsPropertiesUpdated` of the item make the open menu ask again.
+//!
+//! The list is drawn by the panel itself with the same row geometry and text engine as the dock window list
+//! (`DockInteractions.qml:212-262`: pad 6, rows 34 high every 36, radius 4, hover = accent at 0.22, text 14 px, left margin 10, right
+//! margin 6). A submenu is entered inside the same list (a "back" row on top), which is touch-friendly and needs no second surface
+//! per level (deviation M-4.1-4: Plasma opens a cascaded QMenu).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect as SkRect, Stroke, Transform};
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedValue, Value};
+
+use super::grid::Look;
+use crate::render::text::{Raster, TextEngine, TextStyle};
+use crate::settings::{FcMatch, SystemFcMatch};
+
+const IFACE: &str = "com.canonical.dbusmenu";
+
+/// Row geometry, logical px (the dock list's `ListRow`, DockInteractions.qml:212-262).
+pub const PAD: f64 = 6.0;
+pub const ROW_H: f64 = 34.0;
+pub const ROW_STEP: f64 = 36.0;
+/// A separator takes this much of the list (a 1 px line in the middle of a short row).
+pub const SEP_H: f64 = 9.0;
+pub const RADIUS: f64 = 4.0;
+pub const TEXT_PX: f32 = 14.0;
+pub const LEFT: f64 = 10.0;
+pub const RIGHT: f64 = 6.0;
+/// The mark column (check / radio) and the submenu arrow column.
+const MARK_W: f64 = 18.0;
+const ARROW_W: f64 = 16.0;
+pub const MIN_W: f64 = 160.0;
+pub const MAX_W: f64 = 360.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Toggle {
+    #[default]
+    None,
+    Check(bool),
+    Radio(bool),
+}
+
+/// One node of a dbusmenu layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuItem {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub visible: bool,
+    pub separator: bool,
+    pub toggle: Toggle,
+    pub icon_name: String,
+    pub submenu: bool,
+    pub children: Vec<MenuItem>,
+}
+
+/// What the host tells the loop about a menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuEvent {
+    /// `GetLayout(parent)` answered: the node `parent` with its subtree.
+    Layout { parent: i32, layout: MenuItem },
+    Failed(String),
+    /// `LayoutUpdated` / `ItemsPropertiesUpdated`: the open menu asks again.
+    Changed,
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// protocol
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `_File` -> `File`, `Save__As` -> `Save_As` (the dbusmenu spec's mnemonic marker).
+pub fn strip_mnemonic(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if chars.peek() == Some(&'_') {
+                out.push('_');
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub(super) fn unwrap_variant<'a, 'b>(v: &'b Value<'a>) -> &'b Value<'a> {
+    match v {
+        Value::Value(inner) => unwrap_variant(inner),
+        other => other,
+    }
+}
+
+fn props_of(v: &Value<'_>) -> HashMap<String, Value<'static>> {
+    let mut out = HashMap::new();
+    if let Value::Dict(d) = unwrap_variant(v) {
+        for (k, val) in d.iter() {
+            if let Value::Str(key) = unwrap_variant(k)
+                && let Ok(owned) = OwnedValue::try_from(unwrap_variant(val))
+            {
+                out.insert(key.to_string(), Value::from(owned));
+            }
+        }
+    }
+    out
+}
+
+fn item_from(id: i32, props: &HashMap<String, Value<'static>>, children: Vec<MenuItem>) -> MenuItem {
+    let text = |k: &str| match props.get(k) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let flag = |k: &str, default: bool| match props.get(k) {
+        Some(Value::Bool(b)) => *b,
+        _ => default,
+    };
+    let state = matches!(props.get("toggle-state"), Some(Value::I32(1)));
+    let toggle = match text("toggle-type").as_str() {
+        "checkmark" => Toggle::Check(state),
+        "radio" => Toggle::Radio(state),
+        _ => Toggle::None,
+    };
+    MenuItem {
+        id,
+        label: strip_mnemonic(&text("label")),
+        enabled: flag("enabled", true),
+        visible: flag("visible", true),
+        separator: text("type") == "separator",
+        toggle,
+        icon_name: text("icon-name"),
+        submenu: text("children-display") == "submenu" || (!children.is_empty() && id != 0),
+        children,
+    }
+}
+
+/// A node of the `av` children list (or the structure itself): `(ia{sv}av)`.
+pub fn node_from_value(v: &Value<'_>) -> Option<MenuItem> {
+    let Value::Structure(s) = unwrap_variant(v) else { return None };
+    let f = s.fields();
+    let Some(Value::I32(id)) = f.first().map(unwrap_variant) else { return None };
+    let props = props_of(f.get(1)?);
+    let mut children = Vec::new();
+    if let Some(Value::Array(a)) = f.get(2).map(unwrap_variant) {
+        for c in a.iter() {
+            if let Some(n) = node_from_value(c) {
+                children.push(n);
+            }
+        }
+    }
+    Some(item_from(*id, &props, children))
+}
+
+/// The reply of `GetLayout`: `(u, (ia{sv}av))`.
+pub fn layout_from_body(body: &zbus::message::Body) -> Option<MenuItem> {
+    let (_revision, node): (u32, OwnedValue) = body.deserialize().ok()?;
+    node_from_value(&node)
+}
+
+/// `AboutToShow(parent)` then `GetLayout(parent, -1, [])`.
+pub fn fetch(conn: &Connection, service: &str, path: &str, parent: i32) -> zbus::Result<MenuItem> {
+    // the answer says whether the menu changed; the layout is asked for in any case (dbusmenu-qt does the same on `updateMenu`)
+    let _ = conn.call_method(Some(service), path, Some(IFACE), "AboutToShow", &(parent,));
+    let names: Vec<&str> = Vec::new();
+    let reply = conn.call_method(Some(service), path, Some(IFACE), "GetLayout", &(parent, -1i32, names))?;
+    let body = reply.body();
+    layout_from_body(&body).ok_or_else(|| zbus::Error::Failure("GetLayout: a reply this host does not understand".into()))
+}
+
+/// `sendClickedEvent(id)`: `Event(id, "clicked", variant(0), timestamp)`.
+pub fn click(conn: &Connection, service: &str, path: &str, id: i32) -> zbus::Result<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+    conn.call_method(Some(service), path, Some(IFACE), "Event", &(id, "clicked", Value::from(0i32), now))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the list the panel draws
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One drawn row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Row {
+    /// the first row inside a submenu: its title and a way out
+    Back(String),
+    Item(MenuItem),
+    Separator,
+}
+
+/// What activating a row does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Nothing,
+    /// send `Event(id, "clicked")` and close the menu
+    Click(i32),
+    /// open the submenu `id` (ask for it first: `AboutToShow` + `GetLayout(id)`)
+    Enter(i32),
+    Back,
+}
+
+/// The state of an open menu list: the layout, where in it we are, which row the pointer is over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuView {
+    root: MenuItem,
+    /// ids of the submenus entered, outermost first
+    stack: Vec<i32>,
+    hover: Option<usize>,
+}
+
+impl MenuView {
+    pub fn new(root: MenuItem) -> MenuView {
+        MenuView { root, stack: Vec::new(), hover: None }
+    }
+
+    fn node<'a>(root: &'a MenuItem, stack: &[i32]) -> &'a MenuItem {
+        let mut cur = root;
+        for id in stack {
+            match cur.children.iter().find(|c| c.id == *id) {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        cur
+    }
+
+    fn node_mut<'a>(root: &'a mut MenuItem, id: i32) -> Option<&'a mut MenuItem> {
+        if root.id == id {
+            return Some(root);
+        }
+        root.children.iter_mut().find_map(|c| Self::node_mut(c, id))
+    }
+
+    /// The node the list shows now.
+    pub fn current(&self) -> &MenuItem {
+        Self::node(&self.root, &self.stack)
+    }
+
+    /// A `GetLayout(parent)` answer: replaces that node's subtree (the whole menu when `parent` is the root). A menu that changed under
+    /// the open list keeps the submenu the user is in while it still exists.
+    pub fn apply(&mut self, parent: i32, layout: MenuItem) {
+        if parent == self.root.id {
+            self.root = layout;
+        } else if let Some(n) = Self::node_mut(&mut self.root, parent) {
+            let submenu = n.submenu;
+            *n = layout;
+            n.submenu = submenu || !n.children.is_empty();
+        }
+        // leave submenus that are gone
+        while !self.stack.is_empty() && Self::node(&self.root, &self.stack).id != *self.stack.last().unwrap_or(&0) {
+            self.stack.pop();
+        }
+        if self.hover.is_some_and(|h| h >= self.rows().len()) {
+            self.hover = None;
+        }
+    }
+
+    pub fn rows(&self) -> Vec<Row> {
+        let cur = self.current();
+        let mut rows = Vec::new();
+        if !self.stack.is_empty() {
+            rows.push(Row::Back(cur.label.clone()));
+        }
+        let mut last_sep = true; // no separator first, none twice in a row (QMenu hides them as well)
+        for c in cur.children.iter().filter(|c| c.visible) {
+            if c.separator {
+                if !last_sep {
+                    rows.push(Row::Separator);
+                    last_sep = true;
+                }
+            } else {
+                rows.push(Row::Item(c.clone()));
+                last_sep = false;
+            }
+        }
+        if matches!(rows.last(), Some(Row::Separator)) {
+            rows.pop();
+        }
+        rows
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows().is_empty()
+    }
+
+    /// Rows with their top edge and height, logical px inside the list (below the top pad).
+    pub fn row_boxes(rows: &[Row]) -> Vec<(f64, f64)> {
+        let mut y = PAD;
+        rows.iter()
+            .map(|r| {
+                let h = if matches!(r, Row::Separator) { SEP_H } else { ROW_H };
+                let b = (y, h);
+                y += h + (ROW_STEP - ROW_H);
+                b
+            })
+            .collect()
+    }
+
+    /// The height of the list for `rows`.
+    pub fn height(rows: &[Row]) -> f64 {
+        match Self::row_boxes(rows).last() {
+            Some((y, h)) => y + h + PAD,
+            None => 2.0 * PAD + ROW_H,
+        }
+    }
+
+    pub fn row_at(&self, y: f64) -> Option<usize> {
+        let rows = self.rows();
+        Self::row_boxes(&rows).iter().position(|(top, h)| y >= *top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
+    }
+
+    pub fn hover(&self) -> Option<usize> {
+        self.hover
+    }
+
+    /// Returns true when the highlighted row changed.
+    pub fn set_hover(&mut self, hover: Option<usize>) -> bool {
+        let rows = self.rows();
+        let hover = hover.filter(|i| matches!(rows.get(*i), Some(Row::Item(m)) if m.enabled) || matches!(rows.get(*i), Some(Row::Back(_))));
+        if self.hover == hover {
+            return false;
+        }
+        self.hover = hover;
+        true
+    }
+
+    /// Activate row `i` (a tap / click on it).
+    pub fn pick(&mut self, i: usize) -> Pick {
+        let rows = self.rows();
+        match rows.get(i) {
+            Some(Row::Back(_)) => {
+                self.stack.pop();
+                self.hover = None;
+                Pick::Back
+            }
+            Some(Row::Item(m)) if m.enabled && m.submenu => {
+                self.stack.push(m.id);
+                self.hover = None;
+                Pick::Enter(m.id)
+            }
+            Some(Row::Item(m)) if m.enabled => Pick::Click(m.id),
+            _ => Pick::Nothing,
+        }
+    }
+
+    /// Width of the list: the widest label plus the columns, clamped.
+    pub fn width(&self, fonts: Option<&mut Fonts>) -> f64 {
+        let rows = self.rows();
+        let mut widest = 0.0f64;
+        if let Some(f) = fonts {
+            for r in &rows {
+                let label = match r {
+                    Row::Back(t) => format!("‹  {t}"),
+                    Row::Item(m) => m.label.clone(),
+                    Row::Separator => continue,
+                };
+                widest = widest.max(f.measure(&label));
+            }
+        }
+        (2.0 * PAD + LEFT + MARK_W + widest + ARROW_W + RIGHT).clamp(MIN_W, MAX_W)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// text
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The font of the lists: the application font of the session (`kdeglobals [General] font=`, Inter 10 pt on the owner's machine,
+/// which is what a QML `Text` without a family uses), loaded from the file fontconfig names.
+pub struct Fonts {
+    engine: TextEngine,
+    family: String,
+}
+
+impl Fonts {
+    /// `$SKY_TRAY_FONT` (a font file), else the family of `kdeglobals` through fontconfig, else `sans`.
+    pub fn load(env: &dyn Fn(&str) -> Option<String>) -> Result<Fonts, String> {
+        let file = match env("SKY_TRAY_FONT").filter(|f| !f.is_empty()) {
+            Some(f) => PathBuf::from(f),
+            None => {
+                let home = env("HOME").unwrap_or_default();
+                let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
+                let text = std::fs::read_to_string(std::path::Path::new(&config).join("kdeglobals")).unwrap_or_default();
+                let family = font_family_of_kdeglobals(&text).unwrap_or_else(|| "sans".to_string());
+                let path = SystemFcMatch.file_of(&family).map_err(|e| format!("fc-match {family}: {e:?}"))?;
+                PathBuf::from(path)
+            }
+        };
+        let engine = TextEngine::new(&[file.as_path()]).map_err(|e| format!("{}: {e}", file.display()))?;
+        let family = engine.families().into_iter().next().ok_or_else(|| format!("{}: no family", file.display()))?;
+        Ok(Fonts { engine, family })
+    }
+
+    fn style(&self, colour: [u8; 4], dpr: f64, opacity: f64) -> TextStyle {
+        TextStyle { family: self.family.clone(), size_px: TEXT_PX, colour, tabular_figures: false, bold: false, dpr, opacity }
+    }
+
+    /// Logical width of a line.
+    pub fn measure(&mut self, text: &str) -> f64 {
+        let style = self.style([0, 0, 0, 255], 1.0, 1.0);
+        self.engine.shape(text, &style).width
+    }
+
+    /// Elide to `max` logical px with an ellipsis (`Text.ElideRight`).
+    pub fn elide(&mut self, text: &str, max: f64) -> String {
+        if self.measure(text) <= max {
+            return text.to_string();
+        }
+        let mut chars: Vec<char> = text.chars().collect();
+        while !chars.is_empty() {
+            chars.pop();
+            let candidate: String = chars.iter().collect::<String>() + "…";
+            if self.measure(&candidate) <= max {
+                return candidate;
+            }
+        }
+        "…".to_string()
+    }
+
+    /// Draw one line with its top-left at the logical position (x, y), vertically centred in a row of `row_h`.
+    pub fn draw_centered(&mut self, pm: &mut Pixmap, text: &str, colour: [u8; 4], dpr: f64, x: f64, row_top: f64, row_h: f64, opacity: f64) {
+        let style = self.style(colour, dpr, opacity);
+        let run = self.engine.shape(text, &style);
+        let y = row_top + (row_h - run.height) / 2.0;
+        self.engine.draw(pm, &run, &style, x, y, Raster::Freetype);
+    }
+}
+
+/// The family of `[General] font=Inter,10,-1,5,50,0,0,0,0,0`.
+pub fn font_family_of_kdeglobals(text: &str) -> Option<String> {
+    let mut in_general = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_general = line == "[General]";
+        } else if in_general && let Some(v) = line.strip_prefix("font=") {
+            let family = v.split(',').next()?.trim();
+            return (!family.is_empty()).then(|| family.to_string());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// painting
+// ---------------------------------------------------------------------------------------------------------------
+
+fn fill_rect(pm: &mut Pixmap, x: f64, y: f64, w: f64, h: f64, rgb: (u8, u8, u8), alpha: f32) {
+    let Some(rect) = SkRect::from_xywh(x as f32, y as f32, w as f32, h as f32) else { return };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, (alpha * 255.0).round() as u8));
+    paint.anti_alias = false;
+    pm.fill_rect(rect, &paint, Transform::identity(), None);
+}
+
+/// A rounded rectangle (device px) filled with `rgb` at `alpha`.
+pub fn fill_round(pm: &mut Pixmap, x: f64, y: f64, w: f64, h: f64, r: f64, rgb: (u8, u8, u8), alpha: f32) {
+    let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+    let r = (r as f32).min(w / 2.0).min(h / 2.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, (alpha * 255.0).round() as u8));
+    paint.anti_alias = true;
+    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+}
+
+fn stroke_path(pm: &mut Pixmap, path: &tiny_skia::Path, rgb: (u8, u8, u8), alpha: f32, width: f32) {
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, (alpha * 255.0).round() as u8));
+    paint.anti_alias = true;
+    let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+    pm.stroke_path(path, &paint, &stroke, Transform::identity(), None);
+}
+
+impl MenuView {
+    /// Paint the whole list into `pm` (device px; `size` is the logical size the popup has). Background, 1 device px border, rows.
+    pub fn paint(&self, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, fonts: Option<&mut Fonts>) {
+        look.paint_frame(pm);
+        let rows = self.rows();
+        let boxes = Self::row_boxes(&rows);
+        let mut fonts = fonts;
+        let d = |v: f64| v * dpr;
+        let text = [look.text.0, look.text.1, look.text.2, 255];
+        let light = (look.light.0, look.light.1, look.light.2);
+        let ink = (look.text.0, look.text.1, look.text.2);
+        let inner_w = size.0 - 2.0 * PAD;
+        if rows.is_empty() {
+            return;
+        }
+        for (i, (row, (top, h))) in rows.iter().zip(boxes).enumerate() {
+            let hovered = self.hover == Some(i);
+            match row {
+                Row::Separator => {
+                    fill_rect(pm, d(PAD + 2.0), d(top + (h - 1.0) / 2.0).round(), d(inner_w - 4.0), (dpr).round().max(1.0), (look.border.0, look.border.1, look.border.2), 1.0);
+                }
+                Row::Back(title) => {
+                    if hovered {
+                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, 0.22);
+                    }
+                    let mut p = PathBuilder::new();
+                    let (cx, cy) = (d(PAD + LEFT + 4.0), d(top + h / 2.0));
+                    p.move_to(cx as f32 + d(3.0) as f32, cy as f32 - d(5.0) as f32);
+                    p.line_to(cx as f32 - d(2.0) as f32, cy as f32);
+                    p.line_to(cx as f32 + d(3.0) as f32, cy as f32 + d(5.0) as f32);
+                    if let Some(path) = p.finish() {
+                        stroke_path(pm, &path, ink, 0.8, (1.6 * dpr) as f32);
+                    }
+                    if let Some(f) = fonts.as_deref_mut() {
+                        let label = f.elide(title, inner_w - LEFT - MARK_W - RIGHT);
+                        f.draw_centered(pm, &label, text, dpr, PAD + LEFT + MARK_W, top, h, 0.8);
+                    }
+                }
+                Row::Item(m) => {
+                    if hovered {
+                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, 0.22);
+                    }
+                    let alpha = if m.enabled { 1.0 } else { 0.4 };
+                    let (cx, cy) = (d(PAD + LEFT + MARK_W / 2.0 - 2.0), d(top + h / 2.0));
+                    match m.toggle {
+                        Toggle::Check(true) => {
+                            let mut p = PathBuilder::new();
+                            p.move_to(cx as f32 - d(4.5) as f32, cy as f32);
+                            p.line_to(cx as f32 - d(1.5) as f32, cy as f32 + d(3.5) as f32);
+                            p.line_to(cx as f32 + d(5.0) as f32, cy as f32 - d(4.0) as f32);
+                            if let Some(path) = p.finish() {
+                                stroke_path(pm, &path, ink, alpha, (1.8 * dpr) as f32);
+                            }
+                        }
+                        Toggle::Radio(true) => {
+                            if let Some(c) = tiny_skia::PathBuilder::from_circle(cx as f32, cy as f32, d(3.5) as f32) {
+                                let mut paint = Paint::default();
+                                paint.set_color(Color::from_rgba8(ink.0, ink.1, ink.2, (alpha * 255.0) as u8));
+                                paint.anti_alias = true;
+                                pm.fill_path(&c, &paint, FillRule::Winding, Transform::identity(), None);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(f) = fonts.as_deref_mut() {
+                        let room = inner_w - LEFT - MARK_W - RIGHT - if m.submenu { ARROW_W } else { 0.0 };
+                        let label = f.elide(&m.label, room);
+                        f.draw_centered(pm, &label, text, dpr, PAD + LEFT + MARK_W, top, h, f64::from(alpha));
+                    }
+                    if m.submenu {
+                        let (ax, ay) = (d(PAD + inner_w - RIGHT - 6.0), d(top + h / 2.0));
+                        let mut p = PathBuilder::new();
+                        p.move_to(ax as f32 - d(2.0) as f32, ay as f32 - d(5.0) as f32);
+                        p.line_to(ax as f32 + d(3.0) as f32, ay as f32);
+                        p.line_to(ax as f32 - d(2.0) as f32, ay as f32 + d(5.0) as f32);
+                        if let Some(path) = p.finish() {
+                            stroke_path(pm, &path, ink, 0.8 * alpha, (1.6 * dpr) as f32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::zvariant::Structure;
+
+    fn leaf(id: i32, label: &str) -> MenuItem {
+        MenuItem { id, label: label.into(), enabled: true, visible: true, ..MenuItem::default() }
+    }
+
+    fn sep(id: i32) -> MenuItem {
+        MenuItem { id, separator: true, enabled: true, visible: true, ..MenuItem::default() }
+    }
+
+    fn sample() -> MenuItem {
+        let sub = MenuItem { id: 10, label: "More".into(), enabled: true, visible: true, submenu: true, children: vec![leaf(11, "Inner A"), leaf(12, "Inner B")], ..MenuItem::default() };
+        MenuItem { id: 0, enabled: true, visible: true, children: vec![sep(1), leaf(2, "Open"), sep(3), sep(4), sub, leaf(5, "Quit"), sep(6)], ..MenuItem::default() }
+    }
+
+    #[test]
+    fn mnemonics_are_stripped_and_double_underscore_is_literal() {
+        assert_eq!(strip_mnemonic("_File"), "File");
+        assert_eq!(strip_mnemonic("Save__As"), "Save_As");
+        assert_eq!(strip_mnemonic("Plain"), "Plain");
+        assert_eq!(strip_mnemonic("a_b_c"), "abc");
+    }
+
+    #[test]
+    fn rows_hide_invisible_items_and_stray_separators() {
+        let mut m = sample();
+        m.children[1].visible = false; // Open
+        let v = MenuView::new(m);
+        let kinds: Vec<String> = v
+            .rows()
+            .iter()
+            .map(|r| match r {
+                Row::Item(i) => i.label.clone(),
+                Row::Separator => "-".into(),
+                Row::Back(_) => "<".into(),
+            })
+            .collect();
+        // leading separator dropped, the two in a row collapse, the trailing one dropped
+        assert_eq!(kinds, ["More", "Quit"]);
+        let v = MenuView::new(sample());
+        let kinds: Vec<String> = v.rows().iter().map(|r| if let Row::Item(i) = r { i.label.clone() } else { "-".into() }).collect();
+        assert_eq!(kinds, ["Open", "-", "More", "Quit"]);
+    }
+
+    #[test]
+    fn picks_click_enter_back_and_ignore_disabled() {
+        let mut v = MenuView::new(sample());
+        assert_eq!(v.pick(0), Pick::Click(2));
+        assert_eq!(v.pick(1), Pick::Nothing, "a separator");
+        assert_eq!(v.pick(2), Pick::Enter(10));
+        assert_eq!(v.depth(), 1);
+        let labels: Vec<String> = v.rows().iter().map(|r| match r { Row::Back(t) => format!("<{t}"), Row::Item(i) => i.label.clone(), Row::Separator => "-".into() }).collect();
+        assert_eq!(labels, ["<More", "Inner A", "Inner B"]);
+        assert_eq!(v.pick(2), Pick::Click(12));
+        assert_eq!(v.pick(0), Pick::Back);
+        assert_eq!(v.depth(), 0);
+        let mut m = sample();
+        m.children[1].enabled = false;
+        let mut v = MenuView::new(m);
+        assert_eq!(v.pick(0), Pick::Nothing, "disabled");
+        assert!(!v.set_hover(Some(0)), "a disabled row does not light");
+        assert!(v.set_hover(Some(2)));
+        assert!(!v.set_hover(Some(2)));
+        assert!(v.set_hover(None));
+    }
+
+    #[test]
+    fn geometry_follows_the_dock_list_rows() {
+        let rows = MenuView::new(sample()).rows();
+        let boxes = MenuView::row_boxes(&rows);
+        assert_eq!(boxes[0], (6.0, 34.0));
+        assert_eq!(boxes[1], (42.0, 9.0), "a separator after a 36 px step");
+        assert_eq!(boxes[2], (42.0 + 9.0 + 2.0, 34.0));
+        // two item rows: 6 + 34 + 2 + 34 + 6 = 82 = the dock list's `max(34, 36 * n - 2) + 2 * pad`
+        let two = vec![Row::Item(leaf(1, "a")), Row::Item(leaf(2, "b"))];
+        assert_eq!(MenuView::height(&two), 82.0);
+        let v = MenuView::new(sample());
+        assert_eq!(v.row_at(20.0), Some(0));
+        assert_eq!(v.row_at(46.0), None, "the separator is not a target");
+        assert_eq!(v.row_at(2.0), None, "the top pad");
+    }
+
+    #[test]
+    fn a_layout_answer_replaces_its_subtree_and_leaves_submenus_that_vanished() {
+        let mut v = MenuView::new(sample());
+        v.pick(2); // enter More
+        v.apply(10, MenuItem { id: 10, label: "More".into(), enabled: true, visible: true, children: vec![leaf(13, "Only")], ..MenuItem::default() });
+        assert_eq!(v.depth(), 1, "still inside More");
+        assert!(v.rows().iter().any(|r| matches!(r, Row::Item(i) if i.label == "Only")));
+        v.apply(0, MenuItem { id: 0, enabled: true, visible: true, children: vec![leaf(2, "Open")], ..MenuItem::default() });
+        assert_eq!(v.depth(), 0, "the submenu is gone: back to the top");
+    }
+
+    fn dict(entries: Vec<(&str, Value<'static>)>) -> Value<'static> {
+        let mut d = zbus::zvariant::Dict::new(&zbus::zvariant::Signature::Str, &zbus::zvariant::Signature::Variant);
+        for (k, v) in entries {
+            d.append(Value::from(k.to_string()), Value::Value(Box::new(v))).expect("dict");
+        }
+        Value::Dict(d)
+    }
+
+    fn node(id: i32, props: Vec<(&str, Value<'static>)>, children: Vec<Value<'static>>) -> Value<'static> {
+        let kids: Vec<Value<'static>> = children.into_iter().map(|c| Value::Value(Box::new(c))).collect();
+        let arr = zbus::zvariant::Array::from(kids);
+        Value::Structure(Structure::from((id, dict(props), Value::Array(arr))))
+    }
+
+    #[test]
+    fn the_wire_node_is_read_with_its_properties() {
+        let tree = node(
+            0,
+            vec![],
+            vec![
+                node(1, vec![("label", Value::from("_Open".to_string()))], vec![]),
+                node(2, vec![("type", Value::from("separator".to_string()))], vec![]),
+                node(3, vec![("label", Value::from("Mute".to_string())), ("toggle-type", Value::from("checkmark".to_string())), ("toggle-state", Value::from(1i32)), ("enabled", Value::from(false))], vec![]),
+                node(4, vec![("label", Value::from("Sub".to_string())), ("children-display", Value::from("submenu".to_string()))], vec![node(5, vec![("label", Value::from("Deep".to_string()))], vec![])]),
+            ],
+        );
+        let m = node_from_value(&tree).expect("tree");
+        assert_eq!(m.children.len(), 4);
+        assert_eq!(m.children[0].label, "Open");
+        assert!(m.children[1].separator);
+        assert_eq!((m.children[2].toggle, m.children[2].enabled), (Toggle::Check(true), false));
+        assert!(m.children[3].submenu);
+        assert_eq!(m.children[3].children[0].label, "Deep");
+        assert!(m.children[0].visible && m.children[0].enabled, "defaults: visible and enabled");
+    }
+
+    #[test]
+    fn kdeglobals_font_family() {
+        assert_eq!(font_family_of_kdeglobals("[General]\nfont=Inter,10,-1,5,50,0,0,0,0,0\n[x]\nfont=No\n").as_deref(), Some("Inter"));
+        assert_eq!(font_family_of_kdeglobals("[x]\nfont=No\n"), None);
+    }
+
+    #[test]
+    fn painting_draws_rows_and_the_hover_light() {
+        let mut fonts = Fonts::load(&|k| std::env::var(k).ok()).ok();
+        let look = Look::default();
+        let mut v = MenuView::new(sample());
+        let rows = v.rows();
+        let size = (v.width(fonts.as_mut()), MenuView::height(&rows));
+        let dpr = 1.4;
+        let mut pm = Pixmap::new((size.0 * dpr).ceil() as u32, (size.1 * dpr).ceil() as u32).expect("pixmap");
+        v.paint(&mut pm, dpr, size, &look, fonts.as_mut());
+        let plain: Vec<u8> = pm.data().to_vec();
+        v.set_hover(Some(0));
+        v.paint(&mut pm, dpr, size, &look, fonts.as_mut());
+        assert_ne!(plain, pm.data(), "the hovered row is lit");
+        // a row's centre inside the lit row is no longer the surface colour
+        let at = pm.pixel((12.0 * dpr) as u32, (23.0 * dpr) as u32).expect("pixel");
+        assert!(at.blue() > 0x1a, "lit with the accent: {at:?}");
+    }
+}

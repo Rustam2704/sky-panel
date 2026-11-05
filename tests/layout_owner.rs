@@ -70,6 +70,7 @@ fn run_at(window: f64) -> layout::Layout {
         dock_row_width: 308.0,
         picture: &pic,
         fallback_width: &fb,
+        strip_cells: 6,
     };
     layout::layout(&owner_items(), &params)
 }
@@ -232,7 +233,7 @@ fn own_item_widths_follow_the_indicator_expressions() {
     };
     let none = |_: &str| None;
     let fb = |_: &str| 0.0;
-    let params = Params { window_width: 800.0, trays: TrayWidths::default(), no_trays: true, dock_row_width: 0.0, picture: &none, fallback_width: &fb };
+    let params = Params { window_width: 800.0, trays: TrayWidths::default(), no_trays: true, dock_row_width: 0.0, picture: &none, fallback_width: &fb, strip_cells: 6 };
     let lay = layout::layout(&[item("gap", "g", 0, 1.0, Some(30)), item("launcher", "l", 12, 1.0, None), item("launcher", "m", 12, 1.5, None)], &params);
     assert_eq!(lay.slots[0].hint, 30.0 / 1.4);
     // launcher: px(44)/1.4 + (12 - 7)/1.4, the icon px(40)/1.4 centred (+ the gap term)
