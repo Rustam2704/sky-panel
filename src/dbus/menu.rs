@@ -5,6 +5,10 @@
 //! `y` = the bottom of the panel, both in global logical px, rounded to integers (`popupAnchor`, IND:298-301). A second call with the
 //! same name closes the menu, another name switches: the daemon toggles, the panel only calls.
 //!
+//! Every call is `asyncCall`: sent at once through [`Calls`], never waited for; only `ToggleAt`'s error (any: an error reply, the
+//! libdbus 25 s no-reply, no bus) has a reaction, the fifo fallback below; `Close`'s reply is ignored (IND:217-220). A peer that never
+//! answers therefore delays nothing (review R-11).
+//!
 //! Fifo fallback (D-13, IND:251-255): when `ToggleAt` fails the indicator ran `sky-menu <name> <x> <y>` (a shell script):
 //!
 //! ```sh
@@ -27,9 +31,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
-use zbus::blocking::Connection;
-
+use super::calls::{Calls, Reply};
 use crate::log;
 
 pub const NAME: &str = "org.sky.Menu";
@@ -38,22 +42,11 @@ pub const IFACE: &str = "org.sky.Menu";
 pub const FIFO_NAME: &str = "sky-menu.fifo";
 pub const SERVICE: &str = "sky-menud.service";
 
-/// `ToggleAt(name, x, y)`; the reply is awaited.
-pub fn toggle_at(conn: &Connection, name: &str, x: f64, y: f64) -> zbus::Result<()> {
-    conn.call_method(Some(NAME), PATH, Some(IFACE), "ToggleAt", &(name, x, y))?;
-    Ok(())
-}
-
-/// `Toggle(name, x)` (no `y`: the menu module's default panel height); the panel's own clicks use `ToggleAt`.
-pub fn toggle(conn: &Connection, name: &str, x: f64) -> zbus::Result<()> {
-    conn.call_method(Some(NAME), PATH, Some(IFACE), "Toggle", &(name, x))?;
-    Ok(())
-}
-
-/// `closeOwnMenu()` (IND:217-220): `Close()`; an error is the caller's to ignore.
-pub fn close(conn: &Connection) -> zbus::Result<()> {
-    conn.call_method(Some(NAME), PATH, Some(IFACE), "Close", &())?;
-    Ok(())
+/// `closeOwnMenu()` (IND:217-220): `Close()` is sent and its reply ignored (`() => {}, () => {}`).
+pub fn close(calls: &Calls) {
+    if let Err(e) = calls.call(NAME, PATH, IFACE, "Close", &(), None) {
+        log::warn("dbus-call-failed", &[("call", "menu-close"), ("error", &e.to_string())]);
+    }
 }
 
 /// `${XDG_RUNTIME_DIR:-/tmp}/sky-menu.fifo` (`sky-menu`).
@@ -94,17 +87,42 @@ pub fn fifo_fallback(fifo: &Path, name: &str, x: f64, y: f64, start: &dyn Fn() -
     write_line(fifo, &fifo_line(name, x, y))
 }
 
-/// A click that opens a menu: `ToggleAt`, and when it fails the fifo (IND:251-255). Returns `Ok` also after a fallback: the job has
-/// handled its error.
-pub fn toggle_at_or_fifo(conn: &Connection, fifo: &Path, name: &str, x: f64, y: f64) -> zbus::Result<()> {
-    let Err(e) = toggle_at(conn, name, x, y) else { return Ok(()) };
-    log::warn("menu-toggle-failed", &[("menu", name), ("error", &e.to_string()), ("fallback", "fifo")]);
-    if let Err(io) = fifo_fallback(fifo, name, x, y, &start_daemon) {
-        log::warn("menu-fifo-failed", &[("menu", name), ("fifo", &fifo.display().to_string()), ("error", &io.to_string())]);
-    } else {
-        log::info("menu-fifo", &[("menu", name), ("x", &x.to_string()), ("y", &y.to_string())]);
+/// What the error callback of `ownMenu` does (IND:254, `run(bin + "/sky-menu " + name + " " + x + " " + y)`): the fifo, reported in the
+/// log. A live fifo is written at once (non-blocking). A missing one needs `systemctl --user start` first, which waits, so that branch
+/// has its own short thread (the original ran a separate process): the hub's coordinator never waits.
+fn fallback(fifo: PathBuf, name: String, x: f64, y: f64) {
+    fn report(fifo: &Path, name: &str, x: f64, y: f64, r: io::Result<()>) {
+        match r {
+            Ok(()) => log::info("menu-fifo", &[("menu", name), ("x", &x.to_string()), ("y", &y.to_string())]),
+            Err(e) => log::warn("menu-fifo-failed", &[("menu", name), ("fifo", &fifo.display().to_string()), ("error", &e.to_string())]),
+        }
     }
-    Ok(())
+    if is_fifo(&fifo) {
+        let r = write_line(&fifo, &fifo_line(&name, x, y));
+        report(&fifo, &name, x, y, r);
+        return;
+    }
+    let started = thread::Builder::new().name("menu-fifo".into()).spawn(move || {
+        let r = fifo_fallback(&fifo, &name, x, y, &start_daemon);
+        report(&fifo, &name, x, y, r);
+    });
+    if let Err(e) = started {
+        log::warn("menu-fifo-failed", &[("error", &e.to_string())]);
+    }
+}
+
+/// A click that opens a menu: `ToggleAt(name, x, y)` is sent at once and nobody waits; when it ends as an error (an error reply, no
+/// reply within the hub's timeout, the bus unreachable) the fifo fallback runs, once (IND:251-255). The reply of a good call is ignored.
+pub fn toggle_at_or_fifo(calls: &Calls, fifo: &Path, name: &'static str, x: f64, y: f64) {
+    let fifo = fifo.to_path_buf();
+    let on_reply: Reply = Box::new(move |outcome| {
+        let Err(e) = outcome else { return };
+        log::warn("menu-toggle-failed", &[("menu", name), ("error", &e.to_string()), ("fallback", "fifo")]);
+        fallback(fifo, name.to_string(), x, y);
+    });
+    if let Err(e) = calls.call(NAME, PATH, IFACE, "ToggleAt", &(name, x, y), Some(on_reply)) {
+        log::warn("dbus-call-failed", &[("call", "menu-toggle-at"), ("menu", name), ("error", &e.to_string())]);
+    }
 }
 
 #[cfg(test)]

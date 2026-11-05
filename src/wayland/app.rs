@@ -55,6 +55,7 @@ use crate::dbus::{genmon_state, kglobalaccel, popupstate, windowmemory};
 use super::layer::PanelAction;
 use crate::log;
 use crate::items::strip::StripWindows;
+use crate::items::telegram::{self, TelegramFacts, TelegramState};
 use crate::items::{scene, Feed, FireAssets, Live, SceneInputs};
 use crate::render::frameloop::{Ticks, Timers};
 use crate::start::{Hooks, Start};
@@ -181,6 +182,10 @@ pub struct App {
     startup_timer: Option<RegistrationToken>,
     /// the last strip facts fed from the model (a feed only when they changed)
     strip_facts: Option<StripWindows>,
+    /// Step 2.2g-presence: the telegram item's facts (unread count, the process, the window rows) and the last state fed
+    pub(crate) telegram: TelegramFacts,
+    /// step 3.2: the dock's models (one per panel) and the launcher list
+    pub(crate) dock: super::dock_host::DockHost,
     /// Step 3.5: the click end of `org.sky.WindowMemory` (set in `run`) and the single writer of `digits.<output>.json` / `panel-screen.json`
     memory: Option<windowmemory::Client>,
     strip_files: Publisher,
@@ -218,6 +223,7 @@ impl App {
             fire: FireAssets::default(),
             fixed_time: start.hooks.fixed_time,
             live: Live::load(crate::data::clock::process_env, &start.theme_text),
+            build_output: None,
         };
         let actions = Actions::new(&inputs.items, std::env::var_os("XDG_RUNTIME_DIR"));
         Ok(App {
@@ -247,6 +253,8 @@ impl App {
             loop_handle: None,
             startup_timer: None,
             strip_facts: None,
+            telegram: TelegramFacts::default(),
+            dock: super::dock_host::DockHost::new(&|k| std::env::var(k).ok()),
             memory: None,
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text),
@@ -284,6 +292,7 @@ impl App {
         self.panels.push(panel);
         if let Some(n) = self.panels[self.panels.len() - 1].output_name.clone() {
             self.kickoff_output_added(&n);
+            self.dock_changed();
         }
         if let Some(manager) = &self.globals.dpms {
             // the compositor answers with `supported`, `mode`, `done`: the start state of this screen, no probe
@@ -319,6 +328,7 @@ impl App {
             self.kickoff_output_added(n);
         }
         log_roster(&self.roster());
+        self.dock_changed();
         // the fullscreen list names outputs: a late name can change the verdict
         self.refresh_fire();
     }
@@ -349,6 +359,7 @@ impl App {
             self.power.forget(id);
             self.gate.forget(id);
             log_roster(&self.roster());
+            self.dock_changed();
             self.sync_timers();
         }
     }
@@ -391,6 +402,29 @@ impl App {
             && let Err(e) = timers.sync(fire, clock, items)
         {
             log::error("timer-failed", &[("error", &e)]);
+        }
+    }
+
+    /// Step 3.2: the window model, the launcher list or the set of panels changed: every panel's dock model is recomputed and the rows
+    /// that differ go to the dock items.
+    pub(crate) fn dock_changed(&mut self) {
+        let screens = self.screens();
+        let panels: Vec<super::dock_host::PanelRef> = self
+            .panels
+            .iter()
+            .filter_map(|p| p.output_name.clone().map(|output| super::dock_host::PanelRef { output, copy: p.role != Role::Main }))
+            .collect();
+        let empty = winmodel::Model::default();
+        let model = self.windows.as_ref().map_or(&empty, |c| &c.model);
+        if let Some(feed) = self.dock.update(model, &screens, &panels) {
+            self.feed(Feed::Dock(Box::new(feed)));
+        }
+    }
+
+    /// `launchers.json` was read or edited by somebody else (step 3.6): the dock's launcher rows follow.
+    pub(crate) fn launchers_changed(&mut self, state: &crate::data::launchers::State) {
+        if self.dock.set_launchers(state) {
+            self.dock_changed();
         }
     }
 
@@ -753,6 +787,19 @@ impl ProvidesRegistryState for App {
 delegate_registry!(App);
 smithay_client_toolkit::delegate_dispatch2!(App);
 
+impl App {
+    /// Step 2.2g-presence: a new state of the telegram item (from the Unity worker or the window model), fed once per real change.
+    pub(crate) fn telegram_fed(&mut self, state: Option<TelegramState>) {
+        let Some(state) = state else { return };
+        let tri = |v: Option<bool>| v.map_or("unknown", |b| if b { "yes" } else { "no" });
+        log::info(
+            "telegram",
+            &[("count", &state.count.to_string()), ("running", &format!("{:?}", state.running).to_lowercase()), ("windows", tri(self.telegram.windows())), ("process", tri(self.telegram.client())), ("art", &format!("{:?}", state.art()))],
+        );
+        self.feed(Feed::Telegram(state));
+    }
+}
+
 impl WindowsHost for App {
     fn windows(&mut self) -> Option<&mut WindowsClient> {
         self.windows.as_mut()
@@ -773,6 +820,7 @@ impl WindowsHost for App {
 
     /// After a batch of changes: one timer for the earliest startup row (events, not polls); nothing is armed while there are none.
     fn windows_changed(&mut self, _changes: &[winmodel::Change]) {
+        self.dock_changed();
         // the workspace strip: cell count, occupied, urgent, current (the facts the dock plasmoid's TasksModel / VirtualDesktopInfo gave)
         if let Some(client) = self.windows.as_ref() {
             let (count, occupied, urgent, current) = client.model.strip_facts(&self.screens());
@@ -786,6 +834,12 @@ impl WindowsHost for App {
                 );
                 self.feed(Feed::StripWindows(facts));
             }
+        }
+        // telegram (2.2g-presence): is there a Telegram window row? (no timer, no poll: the model changed)
+        if let Some(client) = self.windows.as_ref() {
+            let running = telegram::windows_running(&client.model, &self.screens());
+            let fed = self.telegram.set_windows(running);
+            self.telegram_fed(fed);
         }
         let (Some(handle), Some(client)) = (self.loop_handle.clone(), self.windows.as_ref()) else { return };
         if let Some(token) = self.startup_timer.take() {

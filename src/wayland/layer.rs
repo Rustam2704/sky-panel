@@ -250,6 +250,8 @@ impl Panel {
     /// New canvas and scene for a new size or scale (all shm buffers of the old size go with the old canvas).
     fn rebuild(&mut self, placement: &Placement, size: (u32, u32), env: &mut DrawEnv<'_>) -> bool {
         let dpr = f64::from(placement.scale120) / f64::from(geometry::SCALE_DENOMINATOR);
+        // step 3.2: the dock's model is per output: the scene is laid out with this panel's rows
+        env.inputs.build_output.clone_from(&self.output_name);
         let (Some(canvas), Some(mut scene)) = (Canvas::new(size), Scene::build(env.inputs, placement.logical, size, dpr)) else {
             log::error("paint-failed", &[("output", self.label()), ("size", &format!("{}x{}", size.0, size.1))]);
             return false;
@@ -362,7 +364,12 @@ impl Panel {
 
     /// Record damage and commit it; an animation commit waits for the frame callback of the previous one.
     fn commit_damage(&mut self, damage: IRect, animation: bool, env: &mut DrawEnv<'_>) {
-        self.draw.pending.add(damage);
+        self.commit_damages(&Damage::of(damage), animation, env);
+    }
+
+    /// The same for a set of rectangles (kept apart, not merged into their bounding box).
+    fn commit_damages(&mut self, damage: &Damage, animation: bool, env: &mut DrawEnv<'_>) {
+        self.draw.pending.add_all(damage);
         if animation && self.draw.frame_wait.is_some() {
             return;
         }
@@ -396,8 +403,8 @@ impl Panel {
         if !self.draw.visible {
             return;
         }
-        if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.on_tick(now_ms)) {
-            self.commit_damage(d, false, env);
+        if let Some(d) = self.draw.scene.as_mut().map(|s| s.on_tick(now_ms)).filter(|d| !d.is_empty()) {
+            self.commit_damages(&d, false, env);
         }
     }
 
@@ -406,18 +413,20 @@ impl Panel {
     /// panel is laid out again and drawn whole.
     pub fn feed(&mut self, feed: &Feed, now_ms: i64, env: &mut DrawEnv<'_>) {
         let Some(scene) = self.draw.scene.as_mut() else { return };
-        let damage = scene.feed(feed, now_ms);
-        let damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
+        let mut damage = scene.feed(feed, now_ms);
+        if let Some(r) = scene.repaint_static(env.inputs.text.as_mut()) {
+            damage.add(r);
+        }
         if scene.needs_relayout(&env.inputs.live) {
             self.draw.built_for = None;
             self.present(env);
             return;
         }
-        if let Some(d) = damage {
+        if !damage.is_empty() {
             if self.draw.visible {
-                self.commit_damage(d, false, env);
+                self.commit_damages(&damage, false, env);
             } else {
-                self.draw.pending.add(d);
+                self.draw.pending.add_all(&damage);
             }
         }
     }

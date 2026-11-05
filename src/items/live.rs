@@ -67,6 +67,8 @@ pub enum Feed {
     Desktops(crate::data::desktops::Feed),
     /// step 3.5 + 3.1: what the window model says about the desktops (cell count, occupied, urgent, current)
     StripWindows(crate::items::strip::StripWindows),
+    /// step 3.2: the rows of every panel's dock model (`TasksModel` of the dock plasmoid), by output name
+    Dock(Box<super::dock::DockFeed>),
 }
 
 /// The last fact of every source.
@@ -84,7 +86,11 @@ struct Last {
     commands: BTreeMap<String, Done>,
     desktops: Option<crate::data::desktops::Feed>,
     strip_windows: Option<crate::items::strip::StripWindows>,
+    dock: Option<super::dock::DockFeed>,
 }
+
+/// `row.width` of the dock before its model answered: seven slots, the value of the 0.5 oracle (`geom-owner`).
+pub const DOCK_ROW_PLACEHOLDER: f64 = 308.0;
 
 /// The inputs of the layout that change with the data (a change lays the panel out again): the wifi picture exists (the phone has
 /// none) and the layout badge has been measured (KWin answered).
@@ -124,6 +130,8 @@ pub struct Live {
     command_text: Option<Rc<CommandText>>,
     command_hub: Option<Hub>,
     command_specs: Vec<Spec>,
+    /// step 3.2: icon lookup and colours of the dock
+    dock_res: Option<Rc<super::dock::DockResources>>,
     last: Last,
 }
 
@@ -223,6 +231,7 @@ impl Live {
         live.power_svg = std::fs::read_to_string(power::SVG_FILE).map_err(|e| warn("power-svg", &e.to_string())).ok();
         live.icon_chain = launcher::theme_chain(env);
         live.icon_themes = Some(RefCell::new(IconThemes::from_env(env)));
+        live.dock_res = Some(Rc::new(super::dock::DockResources::new(IconThemes::from_env(env), live.icon_chain.clone(), super::dock::DockColours::from_theme(theme_text))));
         live.command_specs = command_specs(&cfg);
         if !live.command_specs.is_empty() {
             live.command_text = (|| {
@@ -252,6 +261,7 @@ impl Live {
             }
             Feed::Desktops(d) => self.last.desktops = Some(d.clone()),
             Feed::StripWindows(w) => self.last.strip_windows = Some(w.clone()),
+            Feed::Dock(d) => self.last.dock = Some((**d).clone()),
         }
     }
 
@@ -270,7 +280,30 @@ impl Live {
         out.extend(l.commands.values().cloned().map(|d| Feed::Command(Box::new(d))));
         out.extend(l.desktops.clone().map(Feed::Desktops));
         out.extend(l.strip_windows.clone().map(Feed::StripWindows));
+        out.extend(l.dock.clone().map(|d| Feed::Dock(Box::new(d))));
         out
+    }
+
+    /// Step 3.2: the dock's `row.width` for the panel of `output`: the shown slots x `px(44)` once the dock model has answered, else the 0.5
+    /// oracle's seven slots (`DOCK_ROW_PLACEHOLDER`).
+    pub fn dock_row_width(&self, output: Option<&str>, item_scale: f64) -> f64 {
+        let settings = super::dock::Settings::new(item_scale);
+        match (self.last.dock.as_ref(), output) {
+            (Some(feed), Some(o)) => feed.views.get(o).map_or(0.0, |rows| super::dock::shown_count(rows, &settings) as f64 * settings.px(44.0)),
+            _ => DOCK_ROW_PLACEHOLDER,
+        }
+    }
+
+    /// Step 3.2: the dock item of a laid-out dock slot (`None` before `load`). `laid_out` = how many slots the layout reserved.
+    pub fn make_dock(&self, slot: &LRect, item_scale: f64, view: crate::render::vector::gpu::View, dpr: f64, size: (u32, u32), output: Option<&str>) -> Option<Box<dyn Item>> {
+        let res = self.dock_res.clone()?;
+        let settings = super::dock::Settings::new(item_scale);
+        let laid_out = (self.dock_row_width(output, item_scale) / settings.px(44.0)).round().max(0.0) as usize;
+        let mut item = super::dock::DockItem::new(super::dock::Geometry { dock: *slot, view, dpr, size }, settings, res, output.map(String::from), laid_out);
+        if let Some(feed) = self.last.dock.as_ref() {
+            item.feed(&Feed::Dock(Box::new(feed.clone())), 0);
+        }
+        Some(Box::new(item))
     }
 
     /// The layout inputs that follow the data.

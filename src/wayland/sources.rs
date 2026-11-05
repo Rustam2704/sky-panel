@@ -26,7 +26,7 @@ use calloop::{Interest, LoopHandle, Mode, PostAction};
 use super::app::App;
 use crate::data::{self, command, gpu, launchers, netq, proc, pulse, sysfs, unity, upower, weather};
 use crate::dbus::{keyboard, plasmashell, popupstate};
-use crate::items::telegram::{TelegramState, UnknownPresence};
+use crate::items::telegram::TelegramState;
 use crate::items::Feed;
 use crate::log;
 
@@ -163,6 +163,8 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     };
     insert_channel(handle, rx, "launchers", move |app, update| {
         launchers::log_update(&update);
+        // step 3.2: the dock's launcher rows follow the file
+        app.launchers_changed(&update.state);
         if update.origin == launchers::Origin::Start
             && let (Some(ops), Some(h)) = (pending_ops.take(), app.sources.launchers.as_ref())
         {
@@ -189,16 +191,19 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         app.inputs.live.set_command_hub(hub);
     }
 
-    // telegram (2.2g-logic): the unread count from the Unity launcher signal, cleared at once when its sender leaves the bus (M3);
-    // "is Telegram running" is the constant Unknown until 2.2g-presence. The start state is explicit: count 0, nothing from a file
+    // telegram (2.2g-logic + 2.2g-presence): the unread count from the Unity launcher signal, cleared at once when its sender leaves the bus
+    // (M3), and the PROCESS by the bus name `org.telegram.desktop` (the original's `pgrep -x Telegram`); the window rows join in
+    // `App::windows_changed` (`App::telegram`). The start state is explicit: count 0, nothing from a file
     let (tx, rx): (_, Channel<unity::Event>) = channel::channel();
     let mut unity_state = unity::State::new();
     app.feed(Feed::Telegram(TelegramState::START));
     insert_channel(handle, rx, "unity", move |app, event| {
-        if unity_state.apply(event) {
+        let count_changed = unity_state.apply(event);
+        if count_changed {
             log::info("telegram-count", &[("count", &unity_state.count().to_string())]);
-            app.feed(Feed::Telegram(TelegramState::of(unity_state.count(), &UnknownPresence)));
         }
+        let fed = app.telegram.set_unity(unity_state.count(), unity_state.client());
+        app.telegram_fed(fed);
     });
     if let Err(e) = unity::spawn(Box::new(move |ev| {
         let _ = tx.send(ev);

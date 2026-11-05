@@ -57,7 +57,8 @@ const PILL_H: f64 = 18.0;
 
 // ------------------------------------------------------------------------------------------------------------- the state
 
-/// Is Telegram running? The window presence feed of step 2.2g-presence answers this; until it lands the answer is [`Running::Unknown`].
+/// Is Telegram running? [`TelegramFacts`] answers this from the process (bus name) and the window model; [`Running::Unknown`] while a
+/// source has not answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Running {
     Unknown,
@@ -65,9 +66,78 @@ pub enum Running {
     No,
 }
 
-/// The seam of step 2.2g-presence (`pgrep -x Telegram` of the original -> the window of the `TasksModel`, `data::windows::Presence`).
+/// The seam: `pgrep -x Telegram` of the original -> [`TelegramFacts`] (process by bus name + window rows).
 pub trait Presence {
     fn running(&self) -> Running;
+}
+
+/// "Is Telegram running", from the two event sources that replace the original's `pgrep -x Telegram` (sky-telegram-watch:25-27; the rule
+/// is a PROCESS test, so a Telegram that sits in the tray without a window is running):
+/// * the PROCESS: Telegram Desktop owns `org.telegram.desktop` on the session bus while it runs (`data::unity::Event::Client`);
+/// * a WINDOW row of the panel's window model whose app id contains "telegram" (`data::windows`, rows as the original's own `TasksModel`:
+///   minimized and other-desktop windows count, skip-taskbar windows are not rows), which is what the plan's mechanism M3 names.
+///
+/// Running when either says so; not running when both answered "no"; unknown while one is missing and the other says "no". The unread
+/// count is the third fact. `fed` is the last state handed out, so a fact that changes nothing feeds nothing.
+#[derive(Clone, Debug)]
+pub struct TelegramFacts {
+    count: i64,
+    windows: Option<bool>,
+    client: Option<bool>,
+    fed: TelegramState,
+}
+
+impl Default for TelegramFacts {
+    fn default() -> TelegramFacts {
+        TelegramFacts { count: 0, windows: None, client: None, fed: TelegramState::START }
+    }
+}
+
+impl Presence for TelegramFacts {
+    fn running(&self) -> Running {
+        match (self.windows, self.client) {
+            (Some(true), _) | (_, Some(true)) => Running::Yes,
+            (Some(false), Some(false)) => Running::No,
+            _ => Running::Unknown,
+        }
+    }
+}
+
+impl TelegramFacts {
+    fn moved(&mut self) -> Option<TelegramState> {
+        let now = TelegramState::of(self.count, &*self);
+        (now != self.fed).then(|| {
+            self.fed = now;
+            now
+        })
+    }
+
+    /// The Unity side changed: the unread count and the process (`None` = the worker has not answered yet).
+    pub fn set_unity(&mut self, count: i64, client: Option<bool>) -> Option<TelegramState> {
+        self.count = count;
+        self.client = client;
+        self.moved()
+    }
+
+    /// The window model changed: is there a Telegram window row ([`windows_running`])?
+    pub fn set_windows(&mut self, running: bool) -> Option<TelegramState> {
+        self.windows = Some(running);
+        self.moved()
+    }
+
+    pub fn windows(&self) -> Option<bool> {
+        self.windows
+    }
+
+    pub fn client(&self) -> Option<bool> {
+        self.client
+    }
+}
+
+/// Is there a Telegram window in the model? `windows::presence` over the window rows of a `TasksModel` without a desktop, activity or
+/// screen filter (main.qml:136-142): `chooseSlot` finds a row, hence `telegramBackend.item.slot != null`.
+pub fn windows_running(model: &crate::data::windows::Model, screens: &[crate::data::windows::Screen]) -> bool {
+    crate::data::windows::presence(model, screens, &crate::data::windows::telegram_window).running()
 }
 
 /// The constant answer until 2.2g-presence: nothing is known. Deviation M-2273: an unknown presence counts as "not running" for the
@@ -668,7 +738,7 @@ mod tests {
 
     // the seam: a presence that is not known yet
     #[test]
-    fn the_presence_seam_is_constant_unknown_until_2_2g_presence() {
+    fn the_unknown_presence_is_the_start_state() {
         assert_eq!(TelegramState::of(0, &UnknownPresence), TelegramState::START);
         struct Fixed(Running);
         impl Presence for Fixed {
@@ -798,5 +868,96 @@ mod tests {
             assert!(max <= 6 && n <= 45, "{file}: differing px {n} max {max}");
         }
         eprintln!("{}", report.join("\n"));
+    }
+
+    // ---- 2.2g-presence: the presence rule over a scripted window model and the process fact -------------------------------------------
+
+    use crate::data::windows::{Event as WEvent, Model, Rect, Screen, WindowEvent, state};
+
+    fn screens() -> Vec<Screen> {
+        vec![Screen { name: "Virtual-0".into(), rect: Rect::new(0, 0, 1440, 900) }]
+    }
+
+    fn open(m: &mut Model, uuid: &str, app: &str, flags: u32) {
+        m.apply(WEvent::Created { uuid: uuid.into() }, 0);
+        for e in [WindowEvent::AppId(app.into()), WindowEvent::Title("t".into()), WindowEvent::State(flags), WindowEvent::Geometry(Rect::new(10, 10, 100, 100)), WindowEvent::InitialState] {
+            m.apply(WEvent::Window { uuid: uuid.into(), event: e }, 0);
+        }
+    }
+
+    fn ev(m: &mut Model, uuid: &str, e: WindowEvent) {
+        m.apply(WEvent::Window { uuid: uuid.into(), event: e }, 0);
+    }
+
+    // parity: G2-045, TGM-001, TGM-002 (a Telegram row of the unfiltered model = running; other apps are not Telegram)
+    #[test]
+    fn a_telegram_window_appears_and_disappears() {
+        let mut m = Model::new();
+        let sc = screens();
+        assert!(!windows_running(&m, &sc));
+        open(&mut m, "{x}", "org.kde.dolphin", 0);
+        assert!(!windows_running(&m, &sc), "another program's window");
+        open(&mut m, "{t}", "org.telegram.desktop", state::CLOSEABLE);
+        assert!(windows_running(&m, &sc));
+        open(&mut m, "{t2}", "TelegramDesktop", 0);
+        ev(&mut m, "{t}", WindowEvent::Unmapped);
+        assert!(windows_running(&m, &sc), "the second Telegram window keeps it running (case-insensitive id)");
+        ev(&mut m, "{t2}", WindowEvent::Unmapped);
+        assert!(!windows_running(&m, &sc));
+    }
+
+    // TGM-001: no desktop / activity / screen filter, minimized rows stay; skip-taskbar windows are not rows
+    #[test]
+    fn minimized_and_other_desktop_windows_count_a_tray_window_does_not() {
+        let sc = screens();
+        let mut m = Model::new();
+        open(&mut m, "{t}", "org.telegram.desktop", state::MINIMIZED);
+        assert!(windows_running(&m, &sc), "minimized");
+        let mut m = Model::new();
+        open(&mut m, "{t}", "org.telegram.desktop", 0);
+        ev(&mut m, "{t}", WindowEvent::DesktopEntered("{desktop-3}".into()));
+        assert!(windows_running(&m, &sc), "on a desktop that is not the current one (filterByVirtualDesktop false)");
+        let mut m = Model::new();
+        open(&mut m, "{t}", "org.telegram.desktop", 0);
+        ev(&mut m, "{t}", WindowEvent::ActivityEntered("{some-activity}".into()));
+        assert!(windows_running(&m, &sc), "on another activity (filterByActivity false)");
+        let mut m = Model::new();
+        open(&mut m, "{t}", "org.telegram.desktop", state::SKIPTASKBAR);
+        assert!(!windows_running(&m, &sc), "skip-taskbar: no row; the process fact covers the tray");
+    }
+
+    // G2-045 mechanism: the union of the window rows and the process; the process alone keeps the logo lit (Telegram in the tray)
+    #[test]
+    fn running_is_the_union_of_the_window_and_the_process() {
+        let mut f = TelegramFacts::default();
+        assert_eq!(f.running(), Running::Unknown);
+        assert_eq!(f.set_windows(false), None, "the start state is Unknown; windows alone answering no is still Unknown (the off art is unchanged)");
+        assert_eq!(f.running(), Running::Unknown);
+        // the process answers: no -> No (the art is the same, so nothing is fed)
+        assert_eq!(f.set_unity(0, Some(false)), Some(TelegramState { count: 0, running: Running::No }));
+        // a window appears
+        assert_eq!(f.set_windows(true), Some(TelegramState { count: 0, running: Running::Yes }));
+        assert_eq!(f.set_windows(true), None, "no change, no feed");
+        // the window closes to the tray: the process stays
+        assert_eq!(f.set_unity(0, Some(true)), None, "still Yes");
+        assert_eq!(f.set_windows(false), None, "tray: the process keeps it running");
+        assert_eq!(f.running(), Running::Yes);
+        // the process exits
+        assert_eq!(f.set_unity(0, Some(false)), Some(TelegramState { count: 0, running: Running::No }));
+        assert_eq!(f.running(), Running::No);
+    }
+
+    // the count is the third fact: `running() or count > 0`
+    #[test]
+    fn a_count_without_any_window_is_a_badge() {
+        let mut f = TelegramFacts::default();
+        f.set_windows(false);
+        f.set_unity(0, Some(false));
+        let s = f.set_unity(3, Some(false)).expect("count changed");
+        assert_eq!(s.art(), Art::Badge("3".into()), "count > 0 proves a client");
+        let s = f.set_unity(0, Some(false)).expect("count cleared");
+        assert_eq!(s.art(), Art::Off);
+        f.set_windows(true);
+        assert_eq!(f.set_unity(5, Some(false)).map(|s| s.art()), Some(Art::Badge("5".into())));
     }
 }

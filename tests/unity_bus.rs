@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use sky_panel::data::unity::{self, Event, State};
-use sky_panel::items::telegram::{Art, Hint, Presence, Running, TelegramArt, TelegramItem, TelegramState};
+use sky_panel::items::telegram::{Art, Hint, Presence, Running, TelegramArt, TelegramFacts, TelegramItem, TelegramState};
 use sky_panel::items::{Feed, Item};
 use sky_panel::theme::Rgb;
 use zbus::blocking::Connection;
@@ -57,7 +57,15 @@ macro_rules! daemon_or_skip {
     };
 }
 
+/// The worker as the panel starts it. Its first fact is always the process answer (2.2g-presence); the helper returns the channel after
+/// that answer, which is `Client { present: false }` while nobody owns `org.telegram.desktop`.
 fn worker(d: &Daemon) -> Receiver<Event> {
+    let rx = worker_raw(d);
+    assert_eq!(next(&rx, "the process answer at start"), Event::Client { present: false });
+    rx
+}
+
+fn worker_raw(d: &Daemon) -> Receiver<Event> {
     let (tx, rx) = mpsc::channel();
     let address = d.address.clone();
     unity::spawn_with(move || sky_panel::dbus::connect(&address.parse()?), Box::new(move |e| {
@@ -205,4 +213,40 @@ fn a_sender_that_exits_before_the_rule_is_in_place_is_still_noticed() {
     drop(c);
     assert_eq!(next(&rx, "update"), Event::Update { sender: name.clone(), count: 5 });
     assert_eq!(next(&rx, "gone"), Event::SenderGone { sender: name });
+}
+
+// parity: G2-045 (mechanism M3, 2.2g-presence): the Telegram PROCESS is its bus name `org.telegram.desktop`; gone at once when it exits
+#[test]
+fn the_process_is_reported_by_its_bus_name_and_gone_at_once() {
+    let d = daemon_or_skip!();
+    let rx = worker(&d);
+    let tg = d.client();
+    tg.request_name(unity::CLIENT_NAME).expect("name");
+    assert_eq!(next(&rx, "the name appeared"), Event::Client { present: true });
+    let t = std::time::Instant::now();
+    drop(tg);
+    assert_eq!(next(&rx, "the name vanished"), Event::Client { present: false });
+    assert!(t.elapsed() < Duration::from_secs(1), "an event, not the 5 s pgrep timer: {:?}", t.elapsed());
+}
+
+// a Telegram that runs BEFORE the panel starts (the usual case after a panel restart): the first fact says so (subscribe, then ask)
+#[test]
+fn a_telegram_that_runs_before_the_panel_is_found_at_start() {
+    let d = daemon_or_skip!();
+    let tg = d.client();
+    tg.request_name(unity::CLIENT_NAME).expect("name");
+    let rx = worker_raw(&d);
+    assert_eq!(next(&rx, "the answer at start"), Event::Client { present: true });
+    let mut model = State::new();
+    model.apply(Event::Client { present: true });
+    // no window, no Unity update: the process alone keeps the logo lit (Telegram in the tray)
+    let mut facts = TelegramFacts::default();
+    facts.set_windows(false);
+    let fed = facts.set_unity(model.count(), model.client()).expect("a new state");
+    assert_eq!(fed, TelegramState { count: 0, running: Running::Yes });
+    assert_eq!(fed.art(), Art::Normal);
+    drop(tg);
+    assert_eq!(next(&rx, "gone"), Event::Client { present: false });
+    model.apply(Event::Client { present: false });
+    assert_eq!(facts.set_unity(model.count(), model.client()).map(|s| s.art()), Some(Art::Off));
 }

@@ -18,6 +18,7 @@ pub mod clock;
 pub mod command;
 pub mod cpu;
 pub mod date;
+pub mod dock;
 pub mod gap;
 pub mod gpu;
 pub mod launcher;

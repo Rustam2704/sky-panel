@@ -1,5 +1,6 @@
 //! Data the panel consumes (inputs of the items). Step 1.7: the state inputs of the workspace strip's fire.
 
+pub mod appdata;
 pub mod clock;
 pub mod command;
 pub mod date;
@@ -14,6 +15,7 @@ pub mod ping;
 pub mod proc;
 pub mod pulse;
 pub mod sysfs;
+pub mod tasks;
 pub mod unity;
 pub mod upower;
 pub mod windows;

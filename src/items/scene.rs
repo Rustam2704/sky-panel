@@ -16,7 +16,7 @@ use super::live::{Dynamic, Feed, Live};
 use super::{Item, Placeholder, StaticCx};
 use crate::data::fire::FireIndex;
 use crate::layout::{self, Params, Slot, SlotKind, TrayWidths};
-use crate::render::frame::{copy_rect, merge, IRect};
+use crate::render::frame::{copy_rect, merge, Damage, IRect};
 use crate::render::text::TextEngine;
 use crate::settings::pyvalue::{self, Value};
 use crate::settings::{self, Config, DesktopDirs, EffItem, Env, SystemFcMatch};
@@ -46,6 +46,8 @@ pub struct SceneInputs {
     pub fixed_time: Option<f64>,
     /// Stage 2: the resources of the data items and the last fact of every data source
     pub live: Live,
+    /// Step 3.2: the connector name of the output the scene about to be built is for (the dock's model is per output); set by the caller
+    pub build_output: Option<String>,
 }
 
 impl SceneInputs {
@@ -166,8 +168,8 @@ impl Scene {
             window_width: f64::from(logical.0),
             trays: TrayWidths::default(),
             no_trays: false,
-            // the dock's icon row (`row.width`): 7 icons x 44, the value of the 0.5 oracle; the dock itself is step 2.x
-            dock_row_width: 308.0,
+            // the dock's icon row (`row.width`): the shown slots of this output's dock model x px(44); 7 x 44 (the 0.5 oracle) before it answered
+            dock_row_width: inputs.live.dock_row_width(inputs.build_output.as_deref(), inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale)),
             picture: &pic,
             fallback_width: &no_text,
             strip_cells: inputs.live.dynamic().strip_cells,
@@ -192,6 +194,10 @@ impl Scene {
                     Box::new(TrayItem(button))
                 }
                 // step 2.1a: apple, power, launcher (the glyph rectangle), command (picture or the slot for its text) and gap
+                ("dock", ..) => {
+                    let made = inputs.live.make_dock(&slot.rect, scale, View::window(logical, size), dpr, size, inputs.build_output.as_deref());
+                    made.unwrap_or_else(|| Box::new(Placeholder::new("dock", slot_bounds(slot, dpr, size))))
+                }
                 (k @ ("apple" | "power" | "launcher" | "command" | "gap"), picture, _) => {
                     let rect = picture.or(slot.glyph).unwrap_or(slot.rect);
                     let eff = inputs.items.iter().find(|i| i.key == slot.key);
@@ -407,9 +413,16 @@ impl Scene {
         damage
     }
 
-    /// A fact from a data source: the rectangle that changed in any item.
-    pub fn feed(&mut self, feed: &Feed, now_ms: i64) -> Option<IRect> {
-        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.feed(feed, now_ms)))
+    /// A fact from a data source: the rectangles that changed in the items. A set, not their bounding box: one event that changes
+    /// two far-apart items (net: wifi and ping; proc: cpu and memory) must not damage everything between them (P93).
+    pub fn feed(&mut self, feed: &Feed, now_ms: i64) -> Damage {
+        let mut damage = Damage::new();
+        for item in &mut self.items {
+            if let Some(r) = item.feed(feed, now_ms) {
+                damage.add(r);
+            }
+        }
+        damage
     }
 
     /// The smallest period (ms) any item wants its own tick at; `None` = no item wants one.
@@ -417,9 +430,15 @@ impl Scene {
         self.items.iter().filter_map(|i| i.tick_period_ms()).min()
     }
 
-    /// The items' own tick (`now_ms` = displayed wall clock): the rectangle that changed.
-    pub fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
-        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.on_tick(now_ms)))
+    /// The items' own tick (`now_ms` = displayed wall clock): the rectangles that changed (a set, see [`Scene::feed`]).
+    pub fn on_tick(&mut self, now_ms: i64) -> Damage {
+        let mut damage = Damage::new();
+        for item in &mut self.items {
+            if let Some(r) = item.on_tick(now_ms) {
+                damage.add(r);
+            }
+        }
+        damage
     }
 
     /// The panel must be laid out again: an item's natural picture changed (the date's width), or the data-driven layout inputs
@@ -465,7 +484,6 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::frame::Damage;
     use crate::settings::Config;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -492,7 +510,7 @@ mod tests {
         let cfg = Config::defaults();
         let items = settings::effective(&cfg, &theme, &DesktopDirs { dirs: vec![] }).expect("effective");
         let palette = crate::theme::palette_from_json(&text).expect("palette");
-        SceneInputs { items, palette, text: None, fire, fixed_time: None, live: Live::default() }
+        SceneInputs { items, palette, text: None, fire, fixed_time: None, live: Live::default(), build_output: None }
     }
 
     fn fire_dir() -> (Scratch, FireAssets) {
@@ -558,6 +576,43 @@ mod tests {
             let all = i64::from(scene.size().0) * i64::from(scene.size().1);
             assert!(damage_total.area() * 10 < all, "damage {damage_total:?} is not a small part of {:?}", scene.size());
         }
+    }
+
+    /// An item that changes its rectangle on every fact and every tick.
+    struct Changer(IRect);
+    impl Item for Changer {
+        fn kind(&self) -> &str {
+            "changer"
+        }
+        fn bounds(&self) -> IRect {
+            self.0
+        }
+        fn feed(&mut self, _feed: &Feed, _now_ms: i64) -> Option<IRect> {
+            Some(self.0)
+        }
+        fn on_tick(&mut self, _now_ms: i64) -> Option<IRect> {
+            Some(self.0)
+        }
+    }
+
+    /// P93: ONE event (or one tick) that changes two far-apart items damages two small rectangles, not the box between them.
+    #[test]
+    fn one_feed_or_tick_that_changes_two_far_apart_items_gives_two_rectangles() {
+        let (_d, fire) = fire_dir();
+        let (mut scene, _) = build(1.4, fire);
+        let (left, right) = (IRect::new(100, 8, 140, 40), IRect::new(1500, 8, 1540, 40));
+        scene.items = vec![Box::new(Changer(left)), Box::new(Changer(right))];
+        let bounds_area = i64::from(left.union(right).width()) * i64::from(left.union(right).height());
+        let fed = scene.feed(&Feed::Layout(None), 0);
+        let ticked = scene.on_tick(0);
+        for (what, damage) in [("feed", fed), ("tick", ticked)] {
+            assert_eq!(damage.rects().len(), 2, "{what}: {:?}", damage.rects());
+            assert_eq!(damage.rects(), &[left, right], "{what}");
+            assert!(damage.area() * 10 < bounds_area, "{what}: the union is {} px, the box {bounds_area} px", damage.area());
+        }
+        // two neighbours still become one rectangle (the set merges what touches)
+        scene.items = vec![Box::new(Changer(left)), Box::new(Changer(IRect::new(140, 8, 180, 40)))];
+        assert_eq!(scene.feed(&Feed::Layout(None), 0).rects().len(), 1);
     }
 
     // parity: LIF-007

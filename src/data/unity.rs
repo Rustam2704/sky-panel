@@ -14,6 +14,12 @@
 //! connection: the badge clears at once), and the window presence feed (2.2g-presence, `items::telegram::Presence`). Mechanism, not
 //! behaviour: the original also cleared when the process was gone but the bus name stayed (impossible for a client of the session bus).
 //!
+//! "Is Telegram running" (2.2g-presence). The original's rule is NOT a window: `running()` = `pgrep -x Telegram` (sky-telegram-watch:25-27,
+//! evaluated at start, on every Update and every 5 s), i.e. the PROCESS exists, also while it sits in the tray with no window. The same
+//! worker therefore reports the process by its bus name: Telegram Desktop owns `org.telegram.desktop` on the session bus for as long as it
+//! runs (live: `busctl --user list` shows the name owned by the `Telegram` process); `Event::Client` carries "the name has an owner" (the
+//! rule is added first, then `NameHasOwner` asks once: no gap), the window presence (`items::telegram`) is the other half of the union.
+//!
 //! The worker owns one blocking connection and reads one ordered stream. The `NameOwnerChanged` match rule is added for the current
 //! sender only (`arg0=<unique name>`), then `NameHasOwner` asks once whether it is still there (subscribe, then ask: no gap in which
 //! its exit is lost).
@@ -32,6 +38,8 @@ pub const IFACE: &str = "com.canonical.Unity.LauncherEntry";
 pub const MEMBER: &str = "Update";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
+/// The well-known name of the Telegram Desktop process (its single-instance / activation name).
+pub const CLIENT_NAME: &str = "org.telegram.desktop";
 
 /// A fact, in the order the bus delivered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +48,9 @@ pub enum Event {
     Update { sender: String, count: i64 },
     /// The unique name `sender` left the bus.
     SenderGone { sender: String },
+    /// `org.telegram.desktop` got (`present`) or lost its owner: the Telegram process runs / is gone (`pgrep -x Telegram`). Sent once at
+    /// the worker's start with the answer of that moment.
+    Client { present: bool },
 }
 
 /// `"telegram" in launcher.lower()` (Python `str.lower`: Unicode lower-casing).
@@ -103,6 +114,8 @@ pub fn count_of(launcher: &str, values: &HashMap<String, Value<'_>>) -> Option<i
 pub struct State {
     count: i64,
     sender: Option<String>,
+    /// the process: `None` until the worker answered the first time
+    client: Option<bool>,
 }
 
 impl State {
@@ -119,10 +132,17 @@ impl State {
         self.sender.as_deref()
     }
 
-    /// Apply one fact; `true` when the count changed.
+    /// Does the Telegram process own its bus name? `None` before the first answer.
+    pub fn client(&self) -> Option<bool> {
+        self.client
+    }
+
+    /// Apply one fact; `true` when the count changed (a `Client` fact never changes the count: the badge is cleared by the exit of the
+    /// SENDER, which is the same process only in the normal case).
     pub fn apply(&mut self, event: Event) -> bool {
         let before = self.count;
         match event {
+            Event::Client { present } => self.client = Some(present),
             Event::Update { sender, count } => {
                 self.sender = Some(sender);
                 self.count = count;
@@ -159,11 +179,18 @@ fn owner_rule(sender: &str) -> zbus::Result<MatchRule<'static>> {
     Ok(MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(sender)?.build().to_owned())
 }
 
+fn client_rule() -> zbus::Result<MatchRule<'static>> {
+    owner_rule(CLIENT_NAME)
+}
+
 fn run(conn: &Connection, emit: &dyn Fn(Event)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(conn)?;
     let update = MatchRule::builder().msg_type(Type::Signal).interface(IFACE)?.member(MEMBER)?.build().to_owned();
     dbus.add_match_rule(update)?;
+    dbus.add_match_rule(client_rule()?)?;
     let stream = MessageIterator::from(conn);
+    // subscribed, now ask: the process that started or ended before the rule existed is not lost
+    emit(Event::Client { present: dbus.name_has_owner(zbus::names::BusName::try_from(CLIENT_NAME)?)? });
     // the unique name whose exit is being watched (the sender of the last matching Update) and its rule
     let mut watched: Option<(String, MatchRule<'static>)> = None;
     for msg in stream {
@@ -200,6 +227,10 @@ fn run(conn: &Connection, emit: &dyn Fn(Event)) -> zbus::Result<()> {
             }
             Some("NameOwnerChanged") => {
                 let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>() else { continue };
+                if name == CLIENT_NAME {
+                    emit(Event::Client { present: !new.is_empty() });
+                    continue;
+                }
                 if new.is_empty() && watched.as_ref().is_some_and(|w| w.0 == name) {
                     if let Some((_, old)) = watched.take()
                         && let Err(e) = dbus.remove_match_rule(old)
@@ -286,5 +317,17 @@ mod tests {
         s.apply(Event::Update { sender: ":1.12".into(), count: 4 });
         assert!(!s.apply(Event::SenderGone { sender: ":1.5".into() }));
         assert_eq!(s.count(), 4);
+    }
+
+    // 2.2g-presence: the process by its bus name; it never touches the count
+    #[test]
+    fn the_client_fact_is_kept_apart_from_the_count() {
+        let mut s = State::new();
+        assert_eq!(s.client(), None, "unknown until the worker answered");
+        s.apply(Event::Update { sender: ":1.5".into(), count: 3 });
+        assert!(!s.apply(Event::Client { present: true }));
+        assert_eq!((s.client(), s.count()), (Some(true), 3));
+        assert!(!s.apply(Event::Client { present: false }));
+        assert_eq!((s.client(), s.count()), (Some(false), 3), "the badge is cleared by the sender's exit, not by the name");
     }
 }

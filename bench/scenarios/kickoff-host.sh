@@ -9,15 +9,18 @@
 #   (visibility) the host draws nothing on the desktop: the wallpaper around it is pixel-equal with and without it
 #   5 the panel restarts: nothing is added twice; a kickoff that lives in a STOCK PANEL containment of the screen counts as present and the
 #     panel containment is not changed
-# Outputs: PANEL_BENCH_OUT (default oracle/kickoff-host/run): popups.txt, host-log.txt, counts.txt
+# Outputs: PANEL_BENCH_OUT (must be under /tmp: /home is read-only in the bench, P81; default: evidence/ in the run dir, which run.sh removes after
+#   a PASS, so set PANEL_BENCH_OUT=/tmp/<name> to keep): popups.txt, host-log.txt, counts.txt, host-visible.png, host-gone.png
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_NEEDS_PLASMASHELL=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
-# The owner's sky plasma theme (it has no widgets/background: a desktop applet would get the stock frame) plus the transparent widgets/background.svg
-# that the launcher host needs (work/2026-11-04-panel-rust/50-done-5-4-assets/): the popup position is only exact with this theme (STRUT_TOP).
+# The owner's sky plasma theme AS IT IS IN THE REPO, copied into the private XDG_DATA_HOME (never ~/.local/share): it carries the transparent
+# widgets/background.svg (step 5.4-close, owner Q5) that the launcher host needs: without it a desktop kickoff is drawn with the stock frame and
+# the popup lands 3 px low (P59; STRUT_TOP in src/dbus/plasmashell.rs is measured against this theme). No private copy of the svg any more.
 scenario_prepare() {
+    local theme=$repo/desktop-hosts/spectre/share/plasma/desktoptheme/sky
+    [[ -f $theme/widgets/background.svg ]] || { echo "FAIL: $theme/widgets/background.svg is missing from the repo theme (step 5.4-close)" >&2; exit 2; }
     mkdir -p "$XDG_DATA_HOME/plasma/desktoptheme"
-    cp -a "$repo/desktop-hosts/spectre/share/plasma/desktoptheme/sky" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
+    cp -a "$theme" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
     printf '[Theme]\nname=sky\n' >"$XDG_CONFIG_HOME/plasmarc"
-    cp "$repo/work/2026-11-04-panel-rust/50-done-5-4-assets/sky-widgets-background.svg" "$XDG_DATA_HOME/plasma/desktoptheme/sky/widgets/background.svg"
 }
 kh_outputs() {   # name x y w h scale
     local name sc g
@@ -56,7 +59,7 @@ kh_popups() { python3 "$here/lib/popuppos.py" "$PANEL_BENCH_DIR/plasmashell.log"
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"
-    local out=${PANEL_BENCH_OUT:-$repo/work/2026-11-04-panel-rust/oracle/kickoff-host/run} rc=0 c
+    local out=${PANEL_BENCH_OUT:-$PANEL_BENCH_DIR/evidence} rc=0 c
     mkdir -p "$out"
     sleep 6
     kh_outputs | tee "$out/outputs-logical.txt"

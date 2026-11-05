@@ -18,8 +18,8 @@
 //! | cpu / memory | spawn `kitty --class btop-float -e btop` | INP-015, M12 |
 //! | gpu | nothing (`run("")`) | INP-013 |
 //!
-//! Every action is queued and returns at once: the D-Bus calls run on two threads (`menu-calls`: our menu service and the apple's
-//! Close + launcher in that order; `shortcut-calls`: the volume), processes are spawned detached. The event loop never waits.
+//! Every action returns at once: a D-Bus call is `asyncCall` (sent at once through one hub, never waited for: a peer that does not
+//! answer delays no other call, R-11; see `dbus/calls.rs`), processes are spawned detached. The event loop never waits.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 
-use crate::dbus::calls::CallThread;
+use crate::dbus::calls::{Calls, log_failure};
 use crate::dbus::{connect_session, kglobalaccel, keyboard, menu};
 use crate::layout::js_round;
 use crate::log;
@@ -246,39 +246,53 @@ impl<S: Sink> Actions<S> {
 // the real sink
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// Two call threads and the process spawner.
+/// One call hub (one session-bus connection, `asyncCall` semantics: every call is sent at once, nobody waits for a reply, the sends keep
+/// the order of the clicks) and the process spawner.
 pub struct Bus {
-    menu_calls: CallThread,
-    shortcut_calls: CallThread,
+    calls: Calls,
     fifo: PathBuf,
 }
 
 impl Bus {
     pub fn start(runtime_dir: Option<OsString>) -> Bus {
-        Bus {
-            menu_calls: CallThread::start("menu-calls", connect_session),
-            shortcut_calls: CallThread::start("shortcut-calls", connect_session),
-            fifo: menu::fifo_path(runtime_dir.as_deref()),
+        Bus::with_calls(Calls::start("panel-calls", connect_session), runtime_dir)
+    }
+
+    /// The same on another hub (tests: a private bus, a short reply timeout).
+    pub fn with_calls(calls: Calls, runtime_dir: Option<OsString>) -> Bus {
+        Bus { calls, fifo: menu::fifo_path(runtime_dir.as_deref()) }
+    }
+
+    /// `DBus.SessionBus.asyncCall` with a console warning on error (`openLauncher`, `switchLayout`, the wheel).
+    fn warn_call<B: serde::Serialize + zbus::zvariant::DynamicType>(&self, what: &'static str, dest: &str, path: &str, iface: &str, member: &str, body: &B) {
+        if let Err(e) = self.calls.call(dest, path, iface, member, body, Some(log_failure("panel-calls", what))) {
+            log::warn("dbus-call-failed", &[("call", what), ("error", &e.to_string())]);
         }
     }
 }
 
 impl Sink for Bus {
     fn menu(&self, name: &'static str, at: Anchor) {
-        let fifo = self.fifo.clone();
-        self.menu_calls.send(Box::new(move |c| menu::toggle_at_or_fifo(c, &fifo, name, at.x, at.y)));
+        menu::toggle_at_or_fifo(&self.calls, &self.fifo, name, at.x, at.y);
     }
 
     fn launcher(&self) {
-        // `closeOwnMenu()` (errors ignored) and then the launcher: one thread, so the Close is on the bus first
-        self.menu_calls.send(Box::new(|c| {
-            let _ = menu::close(c);
-            kglobalaccel::open_launcher(c)
-        }));
+        // `closeOwnMenu()` (reply ignored) and `invokeShortcut`: both are SENT now, Close first (IND:244-250); neither waits for the other
+        menu::close(&self.calls);
+        self.warn_call(
+            "launcher",
+            kglobalaccel::NAME,
+            kglobalaccel::PLASMASHELL_PATH,
+            kglobalaccel::COMPONENT_IFACE,
+            "invokeShortcut",
+            &(kglobalaccel::LAUNCHER_ACTION,),
+        );
     }
 
     fn volume(&self, steps: f64) {
-        self.shortcut_calls.send(Box::new(move |c| kglobalaccel::volume_wheel(c, steps)));
+        if let Some(action) = kglobalaccel::volume_shortcut(steps) {
+            self.warn_call("volume", kglobalaccel::NAME, kglobalaccel::KMIX_PATH, kglobalaccel::COMPONENT_IFACE, "invokeShortcut", &(action,));
+        }
     }
 
     fn spawn(&self, argv: Vec<String>) {
@@ -286,7 +300,7 @@ impl Sink for Bus {
     }
 
     fn switch_layout(&self) {
-        keyboard::switch_to_next_layout();
+        self.warn_call("layout-switch", keyboard::NAME, keyboard::PATH, keyboard::IFACE, "switchToNextLayout", &());
     }
 }
 

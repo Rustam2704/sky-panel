@@ -16,7 +16,11 @@
 # Table (actions.rs): apple = Close() then invokeShortcut("activate application launcher") IN THAT ORDER; launcher = `gtk-launch <app>`;
 # command = `sh -c <click>`; layout = switchToNextLayout; wifi->wifi, ping->info, weather->weather, clock->time, date->calendar, power->session,
 # battery->power, audio->audio (ToggleAt name x y: x = the item's centre, y = 47); cpu/memory = `kitty --class btop-float -e btop`;
-# gpu = nothing. The wheel over audio = kmix increase_volume / decrease_volume (one call per event). A right click does nothing here.
+# gpu = nothing. R-11 (every call is `asyncCall`: sent at once, nobody waits): with the menu service STOPPED (SIGSTOP: it owns the name and never
+# answers) a wifi click and then the apple click: the launcher invocation reaches the kglobalaccel recorder client in < 1 s (asserted on the
+# RECEIVER side, accel.log, never on the panel's own `event=action` line) and ToggleAt/Close are on the wire (dbus-monitor); the menu service
+# gone (kill -9): the ToggleAt error runs the fifo fallback, once per click (a fifo reader of the bench = the receiver), and the apple's
+# launcher still arrives. The wheel over audio = kmix increase_volume / decrease_volume (one call per event). A right click does nothing here.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/fakes.sh"
 scenario_prepare() { scene_fakes; }
@@ -39,6 +43,8 @@ PY
     # org.kde.keyboard is served by the bench KWin itself (owner :1.0): no stand-in; the call is observed on the bus
     local i; bus_has org.kde.keyboard || { echo 'FAIL: the bench KWin does not serve org.kde.keyboard'; return 1; }
     dbus-monitor --session "type='method_call',interface='org.kde.KeyboardLayouts',member='switchToNextLayout'" >>"$PANEL_BENCH_DIR/keyboard.log" 2>&1 & keyboard_pid=$!
+    : >"$PANEL_BENCH_DIR/menumon.log"
+    dbus-monitor --session "type='method_call',interface='org.sky.Menu'" >>"$PANEL_BENCH_DIR/menumon.log" 2>&1 & menumon_pid=$!
     start_menud || return 1
     bus_has org.kde.kglobalaccel || { echo 'FAIL: the bench KWin does not host org.kde.kglobalaccel'; return 1; }
     python3 "$here/lib/fake-accel-clients.py" >>"$PANEL_BENCH_DIR/accel.log" 2>&1 & accel_pid=$!
@@ -115,13 +121,44 @@ PY
     fexpect "$A" '^pressed kmix increase_volume$' "$ma" 1 'audio wheel up: kmix increase_volume' || rc=1
     ma=$(wc -l <"$A"); finput scroll "$x" "$y" 1; sleep "$pause"
     fexpect "$A" '^pressed kmix decrease_volume$' "$ma" 1 'audio wheel down: kmix decrease_volume' || rc=1
-    # the menu service gone: a click is logged, nothing hangs (the panel keeps answering the next click)
+    # R-11 (review B1): the menu service hangs (SIGSTOP: owns org.sky.Menu, answers nothing). Wifi click (ToggleAt, never answered), then the
+    # apple (Close, never answered + invokeShortcut): the launcher invocation must reach the RECEIVER (the kglobalaccel recorder) in < 1 s.
+    local MM="$PANEL_BENCH_DIR/menumon.log" t0 t1 ms
+    kill -STOP "$menud_pid"; sleep 0.3
+    mm=$(wc -l <"$MM"); ma=$(wc -l <"$A"); n=$(log_n)
+    read -r k x y <<<"$(grep '^wifi ' <<<"$aim")"; finput left "$x" "$y"; sleep 0.3
+    read -r k x y <<<"$(grep '^apple ' <<<"$aim")"; t0=$(date +%s%N); finput left "$x" "$y"
+    for ((i=0; i<20; ++i)); do [[ $(fcount "$A" '^pressed plasmashell activate application launcher$' "$ma") -ge 1 ]] && break; sleep .05; done
+    t1=$(date +%s%N); ms=$(( (t1 - t0) / 1000000 ))
+    if [[ $(fcount "$A" '^pressed plasmashell activate application launcher$' "$ma") == 1 && $ms -lt 1000 ]]; then
+        echo "OK   hung menu service: the apple's launcher reached the receiver (kglobalaccel client) in $ms ms (< 1000, wifi click before it, nothing answered)"
+    else echo "FAIL: hung menu service: the launcher invocation did not reach the receiver in < 1 s (waited $ms ms, got $(fcount "$A" '^pressed plasmashell activate application launcher$' "$ma"))"; rc=1; fi
+    fexpect "$MM" 'member=ToggleAt' "$mm" 1 'hung menu service: ToggleAt wifi was sent (on the wire, never answered)' || rc=1
+    fexpect "$MM" 'member=Close' "$mm" 1 'hung menu service: Close was sent (on the wire, never answered)' || rc=1
+    # a third click on another item is answered at once too: the layout switch (KWin's keyboard service answers)
+    mk=$(wc -l <"$K"); read -r k x y <<<"$(grep '^layout ' <<<"$aim")"; finput left "$x" "$y"
+    fexpect "$K" 'member=switchToNextLayout' "$mk" 1 'hung menu service: the layout switch reaches KWin' || rc=1
+    kill -CONT "$menud_pid"; sleep 0.5
+    # the menu service gone (kill -9): a click is an action, its ToggleAt ends as an error (ServiceUnknown) and the fifo fallback writes ONE line
+    # per click into the fifo (the receiver: a reader the scenario holds open); the apple's launcher still arrives
     kill -9 "$menud_pid" 2>/dev/null; wait "$menud_pid" 2>/dev/null
+    local fifo="$XDG_RUNTIME_DIR/sky-menu.fifo"
+    rm -f "$fifo"; mkfifo "$fifo"; : >"$PANEL_BENCH_DIR/fifo.log"
+    # the reader stays open across writers (fd 7 is read-write, so `cat` never sees EOF between two clicks), as the menu daemon's reader thread does
+    exec 7<>"$fifo"
+    timeout 30 cat <&7 >>"$PANEL_BENCH_DIR/fifo.log" 2>&1 & local cat_pid=$!
+    exec 7<&-
+    sleep 0.3
     read -r k x y <<<"$(grep '^clock ' <<<"$aim")"
     n=$(log_n); finput left "$x" "$y"; sleep 1.5
     expect_ev "$n" 'event=action item=clock button=left do=menu menu=time' 1 'service gone: the click is still an action' || rc=1
+    fexpect "$PANEL_BENCH_DIR/fifo.log" '^menu time [0-9]+ 47$' 0 1 'service gone: the fallback wrote its line into the fifo (receiver side)' || rc=1
     n=$(log_n); finput left "$x" "$y"; sleep 1.5
     expect_ev "$n" 'event=action item=clock button=left do=menu menu=time' 1 'service gone: the second click is answered too (no hang)' || rc=1
+    fexpect "$PANEL_BENCH_DIR/fifo.log" '^menu time [0-9]+ 47$' 0 2 'service gone: one fallback line per click (2 clicks, 2 lines)' || rc=1
+    ma=$(wc -l <"$A"); read -r k x y <<<"$(grep '^apple ' <<<"$aim")"; finput left "$x" "$y"
+    fexpect "$A" '^pressed plasmashell activate application launcher$' "$ma" 1 'service gone: the apple still reaches the launcher (receiver side)' || rc=1
+    kill "$cat_pid" "${menumon_pid:-0}" 2>/dev/null || :
     kill "${keyboard_pid:-0}" "${accel_pid:-0}" 2>/dev/null || :
     panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"

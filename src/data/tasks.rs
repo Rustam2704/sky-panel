@@ -1,0 +1,1080 @@
+//! The dock's `TaskManager.TasksModel` (step 3.2): the model chain of `libtaskmanager` (plasma-workspace v6.8.2) configured the way
+//! `org.sky.panel.dock main.qml:58-76` configures it, translated to plain Rust.
+//!
+//! ```text
+//! WaylandTasksModel + WaylandStartupTasksModel + LauncherTasksModel     (data::windows::Model, launchers.json: `Source::rows`)
+//!   -> ConcatenateTasksProxyModel          the three lists end to end: windows, startup rows, launchers
+//!   -> TaskFilterProxyModel                skip-taskbar windows, the screen filter of a copy panel, launchers hidden while an app runs
+//!   -> TaskGroupingProxyModel              windows of one application become the children of one group row
+//!   -> TasksModel (QSortFilterProxyModel)  startup rows that already have a window are dropped; the manual sort map orders the rows
+//! ```
+//!
+//! The dock's settings (`main.qml:58-76`): `SortManual`, `GroupApplications`, `groupInline: false`, `groupingWindowTasksThreshold: -1`,
+//! `separateLaunchers: true`, `launchInPlace: true`, `hideActivatedLaunchers: true`, `filterByActivity: true` (inert: the dock never sets
+//! `activity:`, `taskfilterproxymodel.cpp:486`), `filterByVirtualDesktop/CurrentVirtualDesktop: false`, `filterByScreen: isCopy`.
+//! Only the branches these settings reach are translated; the others (`!separateLaunchers`, inline grouping, the other sort modes,
+//! region filter) are not, and the code says so where the original has them (`separateLaunchers = false` keeps `sortRowInsertQueue`).
+//!
+//! **Rows are keys.** The original keeps integer row numbers (`sortedPreFilterRows` holds rows of the concatenation) and patches them on
+//! every insertion and removal; here a row is its key (`w:<uuid>`, `s:<seq>`, `l:<url>`) and the sort map is a list of keys. The same
+//! operations are done on the keys: the new row is appended to the map (`rowsAboutToBeInserted`), a removed one leaves it, the map is
+//! sorted by the launcher rule after an insertion (`updateManualSortMap`), a group's members are made contiguous after its first member
+//! (`consolidateManualSortMapForGroup`), a drag moves one entry (`move`).
+//!
+//! **Events are a diff.** The window model delivers its changes to the panel as one batch; [`TasksModel::apply`] gets the whole new
+//! concatenation and replays what the proxies would have seen: rows that left, rows that entered (in concatenation order), rows whose
+//! `IsDemandingAttention` went false. The grouping state (`TaskGroupingProxyModel::rowMap`) is kept between calls because group
+//! formation depends on the history (the first member is the group's parent; a demanding window stays outside its group).
+//!
+//! Deviations (deviations.md M-3.2-*): the visible order is recomputed from the sort map on every [`TasksModel::view`] (the original
+//! re-sorts only when its `QSortFilterProxyModel` is told to or a row arrives: a map change without a re-sort stays invisible until the next
+//! one); `localeAwareCompare` (only the first sort of an empty map uses it) is a case-insensitive comparison here.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Value};
+
+use crate::data::appdata::{app_data_from_url, proc_info, window_url_from_metadata, without_query, AppData, ProcInfo, ServiceDb};
+use crate::data::launchers::Entry;
+use crate::data::windows::{state, Model, Rect, Screen, Startup, Window};
+
+pub type Key = String;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Window,
+    Startup,
+    Launcher,
+}
+
+/// One row of the concatenated source model with the roles the dock reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub key: Key,
+    pub kind: Kind,
+    /// `AppId`: the desktop-entry name when the window's application is known, else the window's own app id
+    pub app_id: String,
+    /// `AppName`
+    pub app_name: String,
+    /// `LauncherUrlWithoutIcon`
+    pub launcher_url: String,
+    /// `Qt::DisplayRole`
+    pub title: String,
+    /// `Qt::DecorationRole`: a theme icon name or an absolute path; `None` = a null `QIcon`
+    pub icon: Option<String>,
+    pub active: bool,
+    pub minimized: bool,
+    pub demanding: bool,
+    /// `SkipTaskbar`
+    pub skip_taskbar: bool,
+    /// `VirtualDesktops`
+    pub desktops: Vec<String>,
+    /// `ScreenGeometry` (the screen of the window centre); `None` = an invalid rectangle
+    pub screen: Option<Rect>,
+    /// `WinIdList`: the window's uuid
+    pub uuid: String,
+    /// launcher rows: the entry as `launcherList()` stores it (`[a,b]\n<url>` or the plain url)
+    pub serialised: String,
+}
+
+impl Row {
+    fn blank(key: String, kind: Kind) -> Row {
+        Row {
+            key,
+            kind,
+            app_id: String::new(),
+            app_name: String::new(),
+            launcher_url: String::new(),
+            title: String::new(),
+            icon: None,
+            active: false,
+            minimized: false,
+            demanding: false,
+            skip_taskbar: false,
+            desktops: Vec::new(),
+            screen: None,
+            uuid: String::new(),
+            serialised: String::new(),
+        }
+    }
+}
+
+/// `appsMatch` (`tasktools.cpp:439-455`): the same non-empty app id, or the same non-empty launcher URL.
+pub fn apps_match(a: &Row, b: &Row) -> bool {
+    if !a.app_id.is_empty() && a.app_id == b.app_id {
+        return true;
+    }
+    !a.launcher_url.is_empty() && a.launcher_url == b.launcher_url
+}
+
+/// A child of a group row (a window the application has).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Child {
+    pub key: Key,
+    pub uuid: String,
+    pub title: String,
+    pub icon: Option<String>,
+    pub active: bool,
+    pub minimized: bool,
+    pub demanding: bool,
+    pub desktops: Vec<String>,
+}
+
+/// A top-level row of the `TasksModel` as the dock's delegate reads it (`main.qml:109-131`, `DockInteractions.qml`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopRow {
+    /// `index` of the delegate: the row number in the sorted model
+    pub index: usize,
+    /// key of the first source row (the group's parent stands for it): the identity that survives a re-sort
+    pub key: Key,
+    pub app_id: String,
+    pub app_name: String,
+    pub launcher_url: String,
+    pub is_window: bool,
+    pub is_launcher: bool,
+    pub is_startup: bool,
+    pub is_group_parent: bool,
+    pub demanding: bool,
+    pub active: bool,
+    pub minimized: bool,
+    /// `model.display`: the title; a group's is the application name
+    pub title: String,
+    pub icon: Option<String>,
+    pub desktops: Vec<String>,
+    pub child_count: usize,
+    pub children: Vec<Child>,
+    /// `WinIdList` of a window row (empty for the others)
+    pub uuid: String,
+    /// `tasks.launcherPosition(LauncherUrlWithoutIcon) >= 0`: the application is pinned
+    pub pinned: bool,
+}
+
+impl TopRow {
+    /// The role values of the delegate's `roleSignature` (`main.qml:119-120`): any change calls `interaction.changed()`.
+    pub fn signature(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.index, self.app_id, self.launcher_url, self.is_window, self.is_group_parent, self.demanding, self.active, self.minimized, self.title, self.desktops.join(",")
+        )
+    }
+}
+
+fn child_of(r: &Row) -> Child {
+    Child { key: r.key.clone(), uuid: r.uuid.clone(), title: r.title.clone(), icon: r.icon.clone(), active: r.active, minimized: r.minimized, demanding: r.demanding, desktops: r.desktops.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The source: window model + launchers -> rows
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Builds the concatenated rows (`ConcatenateTasksProxyModel`: windows, startup rows, launchers) from the window model, with the
+/// application data (`AppId`, `AppName`, `LauncherUrlWithoutIcon`, `DecorationRole`) the three source models derive from `.desktop` files.
+pub struct Source {
+    db: ServiceDb,
+    proc: Box<ProcInfo>,
+    windows: HashMap<(String, u32, String), AppData>,
+    launchers: HashMap<String, AppData>,
+}
+
+impl Source {
+    pub fn new(db: ServiceDb) -> Source {
+        Source { db, proc: Box::new(proc_info), windows: HashMap::new(), launchers: HashMap::new() }
+    }
+
+    /// Tests: a process table instead of `/proc`.
+    pub fn with_proc(db: ServiceDb, proc: Box<ProcInfo>) -> Source {
+        Source { db, proc, windows: HashMap::new(), launchers: HashMap::new() }
+    }
+
+    pub fn db(&self) -> &ServiceDb {
+        &self.db
+    }
+
+    /// The `.desktop` database changed (`KSycoca::databaseChanged`): the cached application data is dropped.
+    pub fn reload(&mut self, db: ServiceDb) {
+        self.db = db;
+        self.windows.clear();
+        self.launchers.clear();
+    }
+
+    fn window_app(&mut self, w: &Window) -> AppData {
+        let key = (w.app_id.clone(), w.pid, w.resource_name.clone());
+        if let Some(d) = self.windows.get(&key) {
+            return d.clone();
+        }
+        let url = window_url_from_metadata(&self.db, &w.app_id, w.pid, &w.resource_name, &*self.proc);
+        let data = app_data_from_url(&self.db, &url, None);
+        self.windows.insert(key, data.clone());
+        data
+    }
+
+    fn launcher_app(&mut self, url: &str) -> AppData {
+        if let Some(d) = self.launchers.get(url) {
+            return d.clone();
+        }
+        let data = app_data_from_url(&self.db, url, Some("unknown"));
+        self.launchers.insert(url.to_string(), data.clone());
+        data
+    }
+
+    /// `WaylandTasksModel::data` for every window, `WaylandStartupTasksModel::data` for every activation, `LauncherTasksModel::data`
+    /// for every launcher, in that order.
+    pub fn rows(&mut self, model: &Model, screens: &[Screen], launchers: &[Entry]) -> Vec<Row> {
+        let mut out = Vec::new();
+        for w in model.windows() {
+            let app = self.window_app(w);
+            let mut r = Row::blank(format!("w:{}", w.uuid), Kind::Window);
+            // `AppId`: the app data id, else the window's app id
+            r.app_id = if app.id.is_empty() { w.app_id.clone() } else { app.id.clone() };
+            r.app_name = app.name.clone();
+            r.launcher_url = app.url.clone();
+            r.title = w.title.clone();
+            // `Private::icon`: the app data icon, else the window's own
+            r.icon = app.icon.clone().or_else(|| (!w.themed_icon.is_empty()).then(|| w.themed_icon.clone()));
+            r.active = model.is_active(&w.uuid);
+            r.minimized = w.state & state::MINIMIZED != 0;
+            r.demanding = model.demands_attention(w);
+            r.skip_taskbar = model.skip_taskbar(w);
+            r.desktops = w.desktops.clone();
+            r.screen = model.screen_of(w, screens).map(|s| s.rect).filter(Rect::is_valid);
+            r.uuid = w.uuid.clone();
+            out.push(r);
+        }
+        for s in model.startups() {
+            if let Some(r) = self.startup_row(s) {
+                out.push(r);
+            }
+        }
+        for e in launchers {
+            let app = self.launcher_app(&e.url);
+            let mut r = Row::blank(format!("l:{}", e.url), Kind::Launcher);
+            r.app_id = app.id.clone();
+            r.app_name = app.name.clone();
+            r.title = app.name.clone();
+            // `LauncherUrlWithoutIcon`: the resolved URL without its `iconData` query item
+            r.launcher_url = remove_icon_data(&app.url);
+            r.icon = app.icon.clone();
+            r.serialised = e.serialise();
+            out.push(r);
+        }
+        out
+    }
+
+    /// `WaylandStartupTasksModel::addActivation` (`:130-163`): a row only when the application's `.desktop` file is found.
+    fn startup_row(&mut self, s: &Startup) -> Option<Row> {
+        let file = format!("{}.desktop", s.app_id);
+        let path = self.db.locate(&file)?;
+        let app = app_data_from_url(&self.db, &crate::data::appdata::file_url(&path), None);
+        let mut r = Row::blank(format!("s:{}", s.seq), Kind::Startup);
+        r.app_id = s.app_id.clone();
+        r.app_name = app.name.clone();
+        r.title = app.name;
+        r.launcher_url = format!("applications:{file}");
+        r.icon = app.icon;
+        Some(r)
+    }
+}
+
+/// `query.removeQueryItem("iconData")` of `LauncherTasksModel::data(LauncherUrlWithoutIcon)`.
+fn remove_icon_data(url: &str) -> String {
+    let Some((base, rest)) = url.split_once('?') else { return url.to_string() };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let kept: Vec<&str> = query.split('&').filter(|item| item.split('=').next() != Some("iconData")).collect();
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The model
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct TasksModel {
+    /// the concatenation as the last [`TasksModel::apply`] gave it
+    rows: Vec<Row>,
+    /// `sortedPreFilterRows`
+    sort_map: Vec<Key>,
+    /// the rows the filter proxy lets through, in concatenation order
+    filtered: Vec<Key>,
+    /// `TaskGroupingProxyModel::rowMap`: every inner list is a group (size > 1) or a plain row (size 1)
+    groups: Vec<Vec<Key>>,
+    /// startup rows `TasksModel::filterAcceptsRow` dropped
+    startup_hidden: HashSet<Key>,
+    /// `launcherSortingDirty`
+    launcher_sorting_dirty: bool,
+}
+
+impl TasksModel {
+    pub fn new() -> TasksModel {
+        TasksModel::default()
+    }
+
+    fn row(&self, key: &str) -> Option<&Row> {
+        self.rows.iter().find(|r| r.key == key)
+    }
+
+    fn concat_index(&self, key: &str) -> usize {
+        self.rows.iter().position(|r| r.key == key).unwrap_or(usize::MAX)
+    }
+
+    fn map_pos(&self, key: &str) -> Option<usize> {
+        self.sort_map.iter().position(|k| k == key)
+    }
+
+    /// `launcherTasksModel->launcherPosition(url)`: the first launcher whose resolved URL equals `url` (query ignored).
+    pub fn launcher_position(&self, url: &str) -> Option<usize> {
+        if url.is_empty() {
+            return None;
+        }
+        let want = without_query(url);
+        self.rows.iter().filter(|r| r.kind == Kind::Launcher).position(|r| without_query(&r.launcher_url) == want)
+    }
+
+    pub fn launcher_count(&self) -> usize {
+        self.rows.iter().filter(|r| r.kind == Kind::Launcher).count()
+    }
+
+    /// `TaskFilterProxyModel::acceptsRow` for the dock's settings, without the launcher rule.
+    fn base_accepts(&self, r: &Row, by_screen: Option<Rect>) -> bool {
+        // filterSkipTaskbar is on by default
+        if r.skip_taskbar {
+            return false;
+        }
+        if let Some(want) = by_screen
+            && want.is_valid()
+            && let Some(have) = r.screen
+            && have.is_valid()
+            && have != want
+        {
+            return false;
+        }
+        true
+    }
+
+    fn accepts(&self, r: &Row, by_screen: Option<Rect>) -> bool {
+        if !self.base_accepts(r, by_screen) {
+            return false;
+        }
+        // hideActivatedLaunchers: a launcher is hidden while a window or startup row of its application is accepted
+        if r.kind == Kind::Launcher {
+            for t in &self.rows {
+                if t.kind == Kind::Launcher || !self.base_accepts(t, by_screen) {
+                    continue;
+                }
+                if apps_match(r, t) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // ----------------------------------------------------------------------------------------- the sort map
+
+    /// `TasksModel::Private::lessThan(left, right, sortOnlyLaunchers)` for `separateLaunchers = true`.
+    fn less(&self, l: &Row, r: &Row, only_launchers: bool) -> bool {
+        let (l_launcher, r_launcher) = (l.kind == Kind::Launcher, r.kind == Kind::Launcher);
+        if l_launcher && r_launcher {
+            return self.concat_index(&l.key) < self.concat_index(&r.key);
+        }
+        let pos = |row: &Row| self.launcher_position(&row.launcher_url).map_or(-1_i64, |p| p as i64);
+        let (lp, rp) = (pos(l), pos(r));
+        // launchInPlace
+        if l_launcher && !r_launcher {
+            if rp != -1 {
+                return lp < rp;
+            }
+            return true;
+        }
+        if !l_launcher && r_launcher {
+            if lp != -1 {
+                return lp < rp;
+            }
+            return false;
+        }
+        if lp != -1 && rp != -1 {
+            return lp < rp;
+        } else if lp != -1 && rp == -1 {
+            return true;
+        } else if lp == -1 && rp != -1 {
+            return false;
+        }
+        if only_launchers && !self.sort_map.is_empty() {
+            return self.map_pos(&l.key) < self.map_pos(&r.key);
+        }
+        // the `default:` of the switch (SortManual has no case of its own): alphabetical by AppName, else the title; ties by source order
+        let name = |row: &Row| if row.app_name.is_empty() { row.title.to_lowercase() } else { row.app_name.to_lowercase() };
+        let (ln, rn) = (name(l), name(r));
+        if ln == rn {
+            return self.concat_index(&l.key) < self.concat_index(&r.key);
+        }
+        ln < rn
+    }
+
+    fn stable_sort_map(&mut self, only_launchers: bool) {
+        let keys = std::mem::take(&mut self.sort_map);
+        // the comparator reads the map of the moment (`sortedPreFilterRows.indexOf`): keep it in place while sorting
+        self.sort_map = keys.clone();
+        let mut sorted = keys;
+        let me = &*self;
+        sorted.sort_by(|a, b| {
+            let (Some(ra), Some(rb)) = (me.row(a), me.row(b)) else { return std::cmp::Ordering::Equal };
+            if me.less(ra, rb, only_launchers) {
+                std::cmp::Ordering::Less
+            } else if me.less(rb, ra, only_launchers) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+        self.sort_map = sorted;
+    }
+
+    /// `updateManualSortMap` (`tasksmodel.cpp:350-480`), the `separateLaunchers` branch.
+    fn update_manual_sort_map(&mut self) {
+        if self.sort_map.is_empty() {
+            self.sort_map = self.rows.iter().map(|r| r.key.clone()).collect();
+            self.stable_sort_map(false);
+            // consolidate the map entries of the groups
+            let groups: Vec<Vec<Key>> = self.groups.iter().filter(|g| g.len() > 1).cloned().collect();
+            for g in groups {
+                self.consolidate(&g);
+            }
+            return;
+        }
+        self.stable_sort_map(true);
+    }
+
+    /// `consolidateManualSortMapForGroup`: the trailing members move to sit right after the first one, in the grouping order.
+    fn consolidate(&mut self, group: &[Key]) {
+        let Some(leader) = group.first() else { return };
+        for (i, child) in group.iter().enumerate().skip(1) {
+            let (Some(leader_pos), Some(child_pos)) = (self.map_pos(leader), self.map_pos(child)) else { continue };
+            let want = leader_pos + i;
+            let insert = if want > child_pos { want - 1 } else { want };
+            let k = self.sort_map.remove(child_pos);
+            self.sort_map.insert(insert.min(self.sort_map.len()), k);
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- grouping
+
+    fn group_remove(&mut self, key: &str) {
+        for j in 0..self.groups.len() {
+            if let Some(p) = self.groups[j].iter().position(|k| k == key) {
+                if self.groups[j].len() == 1 {
+                    self.groups.remove(j);
+                } else {
+                    self.groups[j].remove(p);
+                }
+                return;
+            }
+        }
+    }
+
+    /// `tryToGroup`: add the row to the first group (or plain window row) of the same application. A demanding window stays out
+    /// (`groupDemandingAttention` is false). Answers the index of the group it joined.
+    fn try_to_group(&mut self, key: &str) -> Option<usize> {
+        let row = self.row(key)?.clone();
+        if row.kind != Kind::Window || row.demanding {
+            return None;
+        }
+        for i in 0..self.groups.len() {
+            let rep_key = self.groups[i][0].clone();
+            if rep_key == key {
+                continue;
+            }
+            let Some(rep) = self.row(&rep_key) else { continue };
+            if rep.kind != Kind::Window {
+                continue;
+            }
+            if apps_match(&row, rep) {
+                self.groups[i].push(key.to_string());
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// `checkGrouping`: every plain row is offered to the groups again, from the back.
+    fn check_grouping(&mut self, joined: &mut Vec<Key>) {
+        for i in (0..self.groups.len()).rev() {
+            if self.groups[i].len() > 1 {
+                continue;
+            }
+            let first = self.groups[i][0].clone();
+            if let Some(g) = self.try_to_group(&first) {
+                let rep = self.groups[g][0].clone();
+                joined.push(rep);
+                self.groups.remove(i);
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- apply
+
+    /// The window model or the launcher list changed: `rows` is the whole concatenation now. `by_screen` = `screenGeometry` of a
+    /// copy panel (`filterByScreen: isCopy`), `None` for the main one.
+    pub fn apply(&mut self, rows: Vec<Row>, by_screen: Option<Rect>) {
+        let old = std::mem::replace(&mut self.rows, rows);
+        let old_keys: HashSet<&Key> = old.iter().map(|r| &r.key).collect();
+        let new_keys: HashSet<Key> = self.rows.iter().map(|r| r.key.clone()).collect();
+        let old_launchers: Vec<Key> = old.iter().filter(|r| r.kind == Kind::Launcher).map(|r| r.key.clone()).collect();
+        let new_launchers: Vec<Key> = self.rows.iter().filter(|r| r.kind == Kind::Launcher).map(|r| r.key.clone()).collect();
+
+        // `setLauncherList`: the same launchers in another order are MOVED (the map is not touched); any other change removes every
+        // launcher row and inserts the new list
+        let mut forced: HashSet<Key> = HashSet::new();
+        let mut reorder = false;
+        if old_launchers != new_launchers {
+            let same_set = old_launchers.len() == new_launchers.len() && new_launchers.iter().all(|k| old_launchers.contains(k));
+            if same_set {
+                reorder = true;
+            } else {
+                forced.extend(old_launchers.iter().cloned());
+                forced.extend(new_launchers.iter().cloned());
+            }
+        }
+        let removed: Vec<Key> = old.iter().map(|r| r.key.clone()).filter(|k| !new_keys.contains(k) || forced.contains(k)).collect();
+        let inserted: Vec<Key> = self.rows.iter().map(|r| r.key.clone()).filter(|k| !old_keys.contains(k) || forced.contains(k)).collect();
+
+        // 1. the sort map (`rowsAboutToBeInserted` / `rowsRemoved` of the concatenation)
+        self.sort_map.retain(|k| !removed.contains(k));
+        for k in &inserted {
+            self.sort_map.push(k.clone());
+        }
+        if reorder {
+            // the launcher rows keep their numbers, their content moves: the k-th launcher slot of the map now shows the k-th new launcher
+            let slots: Vec<usize> = self.sort_map.iter().enumerate().filter(|(_, k)| new_launchers.contains(k)).map(|(i, _)| i).collect();
+            for (slot, key) in slots.into_iter().zip(&new_launchers) {
+                self.sort_map[slot] = key.clone();
+            }
+        }
+        if !inserted.is_empty() {
+            self.update_manual_sort_map();
+        }
+
+        // 2. the filter proxy
+        let old_filtered = std::mem::take(&mut self.filtered);
+        let new_filtered: Vec<Key> = self.rows.iter().filter(|r| self.accepts(r, by_screen)).map(|r| r.key.clone()).collect();
+        let old_set: HashSet<&Key> = old_filtered.iter().collect();
+        let new_set: HashSet<&Key> = new_filtered.iter().collect();
+
+        // 3. the grouping proxy: rows that left, rows whose demanding flag went false, rows that entered
+        for k in &old_filtered {
+            if !new_set.contains(k) || forced.contains(k) {
+                self.group_remove(k);
+            }
+        }
+        let mut joined: Vec<Key> = Vec::new();
+        for k in &new_filtered {
+            if !old_set.contains(k) || forced.contains(k) {
+                continue;
+            }
+            let was = old.iter().find(|r| &r.key == k).is_some_and(|r| r.demanding);
+            let now = self.row(k).is_some_and(|r| r.demanding);
+            // `sourceDataChanged`: a top-level row that no longer demands attention is grouped now
+            let top_level = self.groups.iter().any(|g| g.len() == 1 && &g[0] == k);
+            if was && !now && top_level
+                && let Some(g) = self.try_to_group(k)
+            {
+                joined.push(self.groups[g][0].clone());
+                if let Some(p) = self.groups.iter().position(|g| g.len() == 1 && &g[0] == k) {
+                    self.groups.remove(p);
+                }
+            }
+        }
+        let mut top_level_insert = false;
+        let entering: Vec<Key> = new_filtered.iter().filter(|k| !old_set.contains(k) || forced.contains(*k)).cloned().collect();
+        for k in &entering {
+            match self.try_to_group(k) {
+                Some(g) => joined.push(self.groups[g][0].clone()),
+                None => {
+                    self.groups.push(vec![k.clone()]);
+                    top_level_insert = true;
+                }
+            }
+        }
+        if !entering.is_empty() || old_filtered.len() != new_filtered.len() {
+            self.check_grouping(&mut joined);
+        }
+        self.filtered = new_filtered;
+
+        // 4. the sort map follows the groups that gained members (`rowsInserted` with a valid parent)
+        for rep in joined {
+            if let Some(g) = self.groups.iter().find(|g| g.first() == Some(&rep)).cloned() {
+                self.consolidate(&g);
+            }
+        }
+
+        // 5. TasksModel::filterAcceptsRow: startup rows that already have a window; re-evaluated when a top-level row was inserted
+        // (`invalidateFilter`), else only for the rows that arrived
+        let live: HashSet<&Key> = self.rows.iter().filter(|r| r.kind == Kind::Startup).map(|r| &r.key).collect();
+        self.startup_hidden.retain(|k| live.contains(k));
+        let windows: Vec<&Row> = self.filtered.iter().filter_map(|k| self.row(k)).filter(|r| r.kind == Kind::Window).collect();
+        let hides = |s: &Row| windows.iter().any(|w| (!s.app_id.is_empty() && s.app_id == w.app_id) || (!s.app_name.is_empty() && s.app_name == w.app_name));
+        let mut hidden = self.startup_hidden.clone();
+        for s in self.rows.iter().filter(|r| r.kind == Kind::Startup) {
+            let fresh = entering.contains(&s.key);
+            if top_level_insert || fresh {
+                if hides(s) {
+                    hidden.insert(s.key.clone());
+                } else {
+                    hidden.remove(&s.key);
+                }
+            }
+        }
+        self.startup_hidden = hidden;
+    }
+
+    // ----------------------------------------------------------------------------------------- the sorted view
+
+    /// The top-level rows in display order: the groups, sorted by the map position of their first row; hidden startup rows dropped.
+    pub fn view(&self) -> Vec<TopRow> {
+        let mut tops: Vec<(usize, &Vec<Key>)> = self.groups.iter().filter(|g| !self.startup_hidden.contains(&g[0])).map(|g| (self.map_pos(&g[0]).unwrap_or(usize::MAX), g)).collect();
+        tops.sort_by_key(|(p, _)| *p);
+        tops.into_iter().enumerate().filter_map(|(index, (_, g))| self.top_row(index, g)).collect()
+    }
+
+    fn top_row(&self, index: usize, group: &[Key]) -> Option<TopRow> {
+        let first = self.row(group.first()?)?;
+        let members: Vec<&Row> = group.iter().filter_map(|k| self.row(k)).collect();
+        let is_group = group.len() > 1;
+        let (mut desktops, mut title) = (first.desktops.clone(), first.title.clone());
+        let (mut active, mut minimized, mut demanding) = (first.active, first.minimized, first.demanding);
+        if is_group {
+            // `TaskGroupingProxyModel::data` for a group parent
+            title = if first.app_name.is_empty() { first.app_id.clone() } else { first.app_name.clone() };
+            active = members.iter().any(|m| m.active);
+            minimized = members.iter().all(|m| m.minimized);
+            demanding = members.iter().any(|m| m.demanding);
+            desktops = Vec::new();
+            for m in &members {
+                for d in &m.desktops {
+                    if !desktops.contains(d) {
+                        desktops.push(d.clone());
+                    }
+                }
+            }
+        }
+        Some(TopRow {
+            index,
+            key: first.key.clone(),
+            app_id: first.app_id.clone(),
+            app_name: first.app_name.clone(),
+            launcher_url: first.launcher_url.clone(),
+            is_window: first.kind == Kind::Window,
+            is_launcher: first.kind == Kind::Launcher,
+            is_startup: first.kind == Kind::Startup,
+            is_group_parent: is_group,
+            demanding,
+            active,
+            minimized,
+            title,
+            icon: first.icon.clone(),
+            desktops,
+            child_count: if is_group { group.len() } else { 0 },
+            children: if is_group { members.iter().map(|m| child_of(m)).collect() } else { Vec::new() },
+            uuid: if is_group { String::new() } else { first.uuid.clone() },
+            pinned: self.launcher_position(&first.launcher_url).is_some(),
+        })
+    }
+
+    /// The group (list of keys) a top-level row stands for.
+    pub fn group_of(&self, key: &str) -> Option<&[Key]> {
+        self.groups.iter().find(|g| g.first().map(String::as_str) == Some(key)).map(Vec::as_slice)
+    }
+
+    // ----------------------------------------------------------------------------------------- move and syncLaunchers
+
+    /// `TasksModel::move(row, newPos)` for a top-level row (`tasksmodel.cpp:1617-1790`), `separateLaunchers`, no inline grouping.
+    /// `tasks.move(root.dragSlot.index, target.index)` of the dock. False when the model refuses.
+    pub fn move_row(&mut self, row: usize, new_pos: usize) -> bool {
+        let view = self.view();
+        if row == new_pos || new_pos >= view.len() || row >= view.len() {
+            return false;
+        }
+        let idx = &view[row];
+        // a launcher, or (launchInPlace) a window that has a launcher, moves among the launchers
+        let is_launcher_move = idx.is_launcher || (idx.is_window && self.launcher_position(&idx.launcher_url).is_some());
+        // rowCountForActivity("") = every launcher row, hidden ones included
+        let first_task = self.launcher_count();
+        if is_launcher_move && new_pos >= first_task {
+            return false;
+        }
+        if !is_launcher_move && new_pos < first_task {
+            return false;
+        }
+        let adjacent = if new_pos > row && row + 1 < view.len() {
+            Some(view[row + 1].key.clone())
+        } else if new_pos < row && row >= 1 {
+            Some(view[row - 1].key.clone())
+        } else {
+            None
+        };
+        let (Some(from), Some(to)) = (self.map_pos(&view[row].key), self.map_pos(&view[new_pos].key)) else { return false };
+        let k = self.sort_map.remove(from);
+        self.sort_map.insert(to, k);
+        // a moved group parent: its children follow
+        if let Some(g) = self.group_of(&view[row].key).filter(|g| g.len() > 1).map(<[Key]>::to_vec) {
+            self.consolidate(&g);
+        }
+        // the adjacent group parent too
+        if let Some(g) = adjacent.and_then(|a| self.group_of(&a).filter(|g| g.len() > 1).map(<[Key]>::to_vec)) {
+            self.consolidate(&g);
+        }
+        self.launcher_sorting_dirty = is_launcher_move;
+        true
+    }
+
+    /// `TasksModel::syncLaunchers`: the launcher order the display shows, as the new `launcherList` (None when nothing was moved).
+    /// The launchers shown first in display order, the ones without a row after them in their old order.
+    pub fn sync_launchers(&mut self) -> Option<Vec<String>> {
+        if !self.launcher_sorting_dirty {
+            return None;
+        }
+        let view = self.view();
+        let launchers: Vec<Row> = self.rows.iter().filter(|r| r.kind == Kind::Launcher).cloned().collect();
+        let mut shown: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+        let mut hidden: Vec<String> = Vec::new();
+        for l in &launchers {
+            let want = without_query(&l.launcher_url);
+            match view.iter().position(|v| !v.launcher_url.is_empty() && without_query(&v.launcher_url) == want) {
+                Some(row) => {
+                    shown.insert(row, l.serialised.clone());
+                }
+                None => hidden.push(l.serialised.clone()),
+            }
+        }
+        let new_list: Vec<String> = shown.into_values().chain(hidden).collect();
+        // the slots the launcher rows hold in the map are handed out in order to the launchers of the new list (the rows keep their
+        // numbers, `setLauncherList` moves their content)
+        let new_keys: Vec<Key> = new_list.iter().map(|s| format!("l:{}", Entry::parse(s).url)).collect();
+        let mut slots: Vec<usize> = self.sort_map.iter().enumerate().filter(|(_, k)| k.starts_with("l:")).map(|(i, _)| i).collect();
+        slots.sort_unstable();
+        for (slot, key) in slots.into_iter().zip(new_keys) {
+            self.sort_map[slot] = key;
+        }
+        self.launcher_sorting_dirty = false;
+        Some(new_list)
+    }
+
+    /// The sort map as keys (tests, dump).
+    pub fn sort_map(&self) -> &[Key] {
+        &self.sort_map
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dump (the bench compares it with the compositor's window list)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One panel's top-level rows as JSON (`SKY_DUMP_DOCK`).
+pub fn dump_rows(output: &str, rows: &[TopRow]) -> Value {
+    json!({
+        "output": output,
+        "rows": rows.iter().map(|r| json!({
+            "index": r.index,
+            "app_id": r.app_id,
+            "launcher_url": r.launcher_url,
+            "title": r.title,
+            "window": r.is_window,
+            "launcher": r.is_launcher,
+            "startup": r.is_startup,
+            "group": r.is_group_parent,
+            "children": r.child_count,
+            "active": r.active,
+            "minimized": r.minimized,
+            "demanding": r.demanding,
+            "icon": r.icon,
+            "windows": if r.is_group_parent { r.children.iter().map(|c| c.uuid.clone()).collect::<Vec<_>>() } else if r.is_window { vec![r.uuid.clone()] } else { Vec::new() },
+            "titles": if r.is_group_parent { r.children.iter().map(|c| c.title.clone()).collect::<Vec<_>>() } else if r.is_window { vec![r.title.clone()] } else { Vec::new() },
+            "children_minimized": r.children.iter().map(|c| c.minimized).collect::<Vec<_>>(),
+            "children_demanding": r.children.iter().map(|c| c.demanding).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(n: u32, app: &str, url: &str) -> Row {
+        let mut r = Row::blank(format!("w:{n}"), Kind::Window);
+        r.app_id = app.into();
+        r.app_name = app.into();
+        r.launcher_url = url.into();
+        r.title = format!("{app} {n}");
+        r.uuid = format!("{n}");
+        r.icon = Some(app.into());
+        r
+    }
+
+    fn launcher(app: &str) -> Row {
+        let url = format!("applications:{app}.desktop");
+        let mut r = Row::blank(format!("l:{url}"), Kind::Launcher);
+        r.app_id = app.into();
+        r.app_name = app.into();
+        r.title = app.into();
+        r.serialised = url.clone();
+        r.launcher_url = url;
+        r
+    }
+
+    fn startup(seq: u32, app: &str) -> Row {
+        let mut r = Row::blank(format!("s:{seq}"), Kind::Startup);
+        r.app_id = app.into();
+        r.app_name = app.into();
+        r.launcher_url = format!("applications:{app}.desktop");
+        r
+    }
+
+    fn url(app: &str) -> String {
+        format!("applications:{app}.desktop")
+    }
+
+    /// Windows, then startups, then launchers: what the concatenation delivers.
+    fn rows(windows: Vec<Row>, startups: Vec<Row>, launchers: &[&str]) -> Vec<Row> {
+        windows.into_iter().chain(startups).chain(launchers.iter().map(|l| launcher(l))).collect()
+    }
+
+    fn names(m: &TasksModel) -> Vec<String> {
+        m.view()
+            .iter()
+            .map(|r| {
+                let tag = if r.is_launcher { "L" } else if r.is_startup { "S" } else if r.is_group_parent { "G" } else { "W" };
+                format!("{tag}:{}", if r.is_group_parent || r.is_launcher || r.is_startup { r.app_id.clone() } else { r.title.clone() })
+            })
+            .collect()
+    }
+
+    const PINNED: [&str; 3] = ["kitty", "firefox", "dolphin"];
+
+    // parity: DCK-001
+    #[test]
+    fn the_pinned_launchers_are_the_rows_in_list_order() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin"]);
+    }
+
+    // parity: DCK-001 DCK-006: launchInPlace + hideActivatedLaunchers
+    #[test]
+    fn a_window_of_a_pinned_app_takes_the_place_of_its_launcher() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        m.apply(rows(vec![win(1, "firefox", &url("firefox"))], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin"]);
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin"], "closing the window brings the launcher back where it was");
+    }
+
+    // parity: DCK-006: the startup row replaces the launcher until the window replaces it
+    #[test]
+    fn a_startup_row_stands_in_for_its_pinned_launcher_until_the_window_comes() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        m.apply(rows(vec![], vec![startup(1, "firefox")], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "S:firefox", "L:dolphin"]);
+        m.apply(rows(vec![win(1, "firefox", &url("firefox"))], vec![startup(1, "firefox")], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin"], "a startup row that already has a window is dropped");
+        m.apply(rows(vec![win(1, "firefox", &url("firefox"))], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin"]);
+    }
+
+    // parity: DCK-006: an unpinned app's startup row is a row of the model; the dock hides it (shown = ... pinnedStartup)
+    #[test]
+    fn an_unpinned_startup_row_is_after_the_launchers() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![], vec![startup(1, "gimp")], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin", "S:gimp"]);
+    }
+
+    #[test]
+    fn unpinned_windows_come_after_the_launchers_in_the_order_they_arrived() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        m.apply(rows(vec![win(1, "gimp", &url("gimp"))], vec![], &PINNED), None);
+        m.apply(rows(vec![win(1, "gimp", &url("gimp")), win(2, "okular", &url("okular"))], vec![], &PINNED), None);
+        m.apply(rows(vec![win(1, "gimp", &url("gimp")), win(2, "okular", &url("okular")), win(3, "blender", &url("blender"))], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin", "W:gimp 1", "W:okular 2", "W:blender 3"], "arrival order, not the alphabet");
+    }
+
+    // parity: DCK-001: GroupApplications
+    #[test]
+    fn windows_of_one_application_form_a_group_where_the_first_one_is() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        let kitty = |n| win(n, "kitty", &url("kitty"));
+        m.apply(rows(vec![kitty(1)], vec![], &PINNED), None);
+        m.apply(rows(vec![kitty(1), win(2, "gimp", &url("gimp"))], vec![], &PINNED), None);
+        m.apply(rows(vec![kitty(1), win(2, "gimp", &url("gimp")), kitty(3)], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["G:kitty", "L:firefox", "L:dolphin", "W:gimp 2"]);
+        let v = m.view();
+        assert_eq!((v[0].child_count, v[0].is_window, v[0].title.as_str()), (2, true, "kitty"), "a group parent: ChildCount, IsWindow from the first child, the app name as title");
+        assert_eq!(v[0].children.iter().map(|c| c.uuid.as_str()).collect::<Vec<_>>(), ["1", "3"]);
+        // the second window closes: the group dissolves into the plain row
+        m.apply(rows(vec![kitty(1), win(2, "gimp", &url("gimp"))], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["W:kitty 1", "L:firefox", "L:dolphin", "W:gimp 2"]);
+    }
+
+    // parity: DIX-004: Plasma 6.8 leaves an urgent window outside its group
+    #[test]
+    fn a_window_that_demands_attention_stays_outside_the_group_until_it_stops() {
+        let mut m = TasksModel::new();
+        let (a, b) = (win(1, "kitty", &url("kitty")), win(2, "kitty", &url("kitty")));
+        m.apply(rows(vec![a.clone(), b.clone()], vec![], &PINNED), None);
+        assert_eq!(names(&m)[0], "G:kitty");
+        // the existing group does not lose a member that becomes urgent
+        let mut b_urgent = b.clone();
+        b_urgent.demanding = true;
+        m.apply(rows(vec![a.clone(), b_urgent.clone()], vec![], &PINNED), None);
+        assert_eq!(names(&m)[0], "G:kitty");
+        assert!(m.view()[0].demanding, "the group's IsDemandingAttention is any()");
+        // a NEW window that is urgent from the start stays a row of its own
+        let mut c = win(3, "kitty", &url("kitty"));
+        c.demanding = true;
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![a.clone(), b.clone()], vec![], &PINNED), None);
+        m.apply(rows(vec![a.clone(), b.clone(), c.clone()], vec![], &PINNED), None);
+        assert_eq!(m.view().iter().filter(|r| r.app_id == "kitty").count(), 2, "group + the urgent window");
+        // when it stops being urgent it is grouped (sourceDataChanged)
+        let mut c_calm = c.clone();
+        c_calm.demanding = false;
+        m.apply(rows(vec![a, b, c_calm], vec![], &PINNED), None);
+        let v = m.view();
+        assert_eq!(v.iter().filter(|r| r.app_id == "kitty").count(), 1);
+        assert_eq!(v[0].child_count, 3);
+    }
+
+    // parity: DCK-001: a skip-taskbar window has no row
+    #[test]
+    fn skip_taskbar_windows_are_filtered_out() {
+        let mut m = TasksModel::new();
+        let mut dialog = win(2, "kitty", &url("kitty"));
+        dialog.skip_taskbar = true;
+        m.apply(rows(vec![dialog], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin"], "no window row, so the launcher stays");
+    }
+
+    // parity: DCK-001: filterByScreen: isCopy
+    #[test]
+    fn a_copy_panel_lists_only_the_windows_of_its_own_screen() {
+        let (s0, s1) = (Rect::new(0, 0, 1440, 900), Rect::new(1440, 0, 1440, 900));
+        let mut a = win(1, "gimp", &url("gimp"));
+        a.screen = Some(s0);
+        let mut b = win(2, "okular", &url("okular"));
+        b.screen = Some(s1);
+        let mut main = TasksModel::new();
+        main.apply(rows(vec![a.clone(), b.clone()], vec![], &PINNED), None);
+        assert_eq!(names(&main).len(), 5, "the main dock lists the windows of every output");
+        let mut copy = TasksModel::new();
+        copy.apply(rows(vec![a, b], vec![], &PINNED), Some(s1));
+        assert_eq!(names(&copy), ["L:kitty", "L:firefox", "L:dolphin", "W:okular 2"]);
+    }
+
+    // parity: DCK-001: a launcher of an app whose only window is on the other screen stays visible on this one
+    #[test]
+    fn a_copy_panel_keeps_the_launcher_of_an_app_that_runs_on_the_other_screen() {
+        let (s0, s1) = (Rect::new(0, 0, 1440, 900), Rect::new(1440, 0, 1440, 900));
+        let mut ff = win(1, "firefox", &url("firefox"));
+        ff.screen = Some(s0);
+        let mut copy = TasksModel::new();
+        copy.apply(rows(vec![ff], vec![], &PINNED), Some(s1));
+        assert_eq!(names(&copy), ["L:kitty", "L:firefox", "L:dolphin"]);
+    }
+
+    // parity: DCK-002: the launcher list changed
+    #[test]
+    fn a_new_launcher_list_puts_the_running_apps_on_their_new_places() {
+        let mut m = TasksModel::new();
+        let ff = win(1, "firefox", &url("firefox"));
+        m.apply(rows(vec![ff.clone(), win(2, "gimp", &url("gimp"))], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin", "W:gimp 2"]);
+        // a launcher is added at the end
+        m.apply(rows(vec![ff.clone(), win(2, "gimp", &url("gimp"))], vec![], &["kitty", "firefox", "dolphin", "gimp"]), None);
+        assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin", "W:gimp 2"], "gimp is pinned now: its window stands at the launcher's place");
+        // one is removed
+        m.apply(rows(vec![ff, win(2, "gimp", &url("gimp"))], vec![], &["kitty", "firefox", "gimp"]), None);
+        assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "W:gimp 2"]);
+    }
+
+    // parity: DCK-002: the same launchers in another order are moved
+    #[test]
+    fn the_same_launchers_in_another_order_are_reordered() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        m.apply(rows(vec![], vec![], &["dolphin", "kitty", "firefox"]), None);
+        assert_eq!(names(&m), ["L:dolphin", "L:kitty", "L:firefox"]);
+    }
+
+    // parity: DCK-013 / the drag: TasksModel.move
+    #[test]
+    fn a_launcher_moves_among_the_launchers_and_not_past_them() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![win(1, "gimp", &url("gimp"))], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin", "W:gimp 1"]);
+        assert!(!m.move_row(0, 3), "a launcher cannot be moved past the last launcher");
+        assert!(!m.move_row(3, 1), "a task cannot be moved into the launchers");
+        assert!(!m.move_row(1, 1) && !m.move_row(0, 9));
+        assert!(m.move_row(0, 2));
+        assert_eq!(names(&m), ["L:firefox", "L:dolphin", "L:kitty", "W:gimp 1"]);
+        assert_eq!(m.sync_launchers(), Some(vec![url("firefox"), url("dolphin"), url("kitty")]));
+        assert_eq!(m.sync_launchers(), None, "synced once");
+    }
+
+    // parity: DCK-013: a running pinned app is dragged by its window
+    #[test]
+    fn a_running_pinned_app_moves_like_a_launcher() {
+        let mut m = TasksModel::new();
+        let ff = win(1, "firefox", &url("firefox"));
+        m.apply(rows(vec![ff.clone()], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin"]);
+        assert!(m.move_row(1, 2));
+        assert_eq!(names(&m), ["L:kitty", "L:dolphin", "W:firefox 1"]);
+        // the shown launchers by display order, the hidden (running) one by its window's place
+        let list = m.sync_launchers().expect("moved");
+        assert_eq!(list, vec![url("kitty"), url("dolphin"), url("firefox")]);
+        // the launcher list the file now holds is fed back: nothing changes on screen
+        m.apply(rows(vec![ff], vec![], &["kitty", "dolphin", "firefox"]), None);
+        assert_eq!(names(&m), ["L:kitty", "L:dolphin", "W:firefox 1"]);
+    }
+
+    // parity: DCK-013: a group moves as one
+    #[test]
+    fn dragging_a_group_keeps_its_windows_together() {
+        let mut m = TasksModel::new();
+        let kitty = |n| win(n, "kitty", &url("kitty"));
+        m.apply(rows(vec![kitty(1), win(2, "gimp", &url("gimp")), win(3, "okular", &url("okular")), kitty(4)], vec![], &["firefox"]), None);
+        assert_eq!(names(&m), ["L:firefox", "G:kitty", "W:gimp 2", "W:okular 3"]);
+        assert!(m.move_row(1, 3));
+        assert_eq!(names(&m), ["L:firefox", "W:gimp 2", "W:okular 3", "G:kitty"]);
+        assert_eq!(m.view()[3].child_count, 2);
+    }
+
+    #[test]
+    fn the_icon_data_query_item_is_removed_from_the_launcher_url() {
+        assert_eq!(remove_icon_data("applications:a.desktop?iconData=abc&x=1"), "applications:a.desktop?x=1");
+        assert_eq!(remove_icon_data("applications:a.desktop?iconData=abc"), "applications:a.desktop");
+        assert_eq!(remove_icon_data("applications:a.desktop"), "applications:a.desktop");
+    }
+
+    #[test]
+    fn the_first_batch_with_many_rows_is_sorted_by_the_launcher_rule() {
+        // the window of a pinned app arrives together with the launchers (a panel that starts while apps run)
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![win(1, "gimp", &url("gimp")), win(2, "dolphin", &url("dolphin"))], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "W:dolphin 2", "W:gimp 1"]);
+    }
+}
