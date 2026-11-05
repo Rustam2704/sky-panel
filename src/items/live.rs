@@ -100,6 +100,9 @@ pub struct Dynamic {
     pub layout_answered: bool,
     /// cells of the workspace strip (`min(6, desktops)`); 6 until the window model answered
     pub strip_cells: usize,
+    /// the machine has a battery: the stock battery tray then shows its icon (a slot of 26 like network and volume), else it is the
+    /// empty tray of 4 (what the bench without UPower measured in 0.5). True until the first reading says otherwise.
+    pub battery_present: bool,
 }
 
 #[derive(Default)]
@@ -331,7 +334,7 @@ impl Live {
     /// The layout inputs that follow the data.
     pub fn dynamic(&self) -> Dynamic {
         let phone = matches!(self.last.net.as_ref().map(|f| &f.art), Some(Art::Phone));
-        Dynamic { wifi_has_picture: !phone, layout_answered: self.last.short_name.is_some(), strip_cells: self.last.strip_windows.as_ref().map_or(6, |w| w.count) }
+        Dynamic { wifi_has_picture: !phone, layout_answered: self.last.short_name.is_some(), strip_cells: self.last.strip_windows.as_ref().map_or(6, |w| w.count), battery_present: !matches!(self.last.battery, Some(Err(_))) }
     }
 
     fn wall_day(&self, now: f64) -> Option<Civil> {

@@ -164,9 +164,15 @@ impl Scene {
         // the own command items that show text: the text's implicit width
         let command_widths = inputs.live.command_widths(&inputs.items, dpr);
         let no_text = |key: &str| if key == "wifi" { phone_width } else { command_widths.get(key).copied().unwrap_or(0.0) };
+        // the stock battery tray is as wide as the other two when it has its icon (a battery exists); TrayWidths::default() is the
+        // machine without one
+        let mut trays = TrayWidths::default();
+        if inputs.live.dynamic().battery_present {
+            trays.battery = trays.network;
+        }
         let params = Params {
             window_width: f64::from(logical.0),
-            trays: TrayWidths::default(),
+            trays,
             no_trays: false,
             // the dock's icon row (`row.width`): the shown slots of this output's dock model x px(44); 7 x 44 (the 0.5 oracle) before it answered
             dock_row_width: inputs.live.dock_row_width(inputs.build_output.as_deref(), inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale)),
@@ -637,8 +643,8 @@ mod tests {
         let fire_rect = scene.on_fire_tick().expect("fire");
         let clock_rect = scene.on_second(5.0).expect("clock");
         assert!(fire_rect.intersect(clock_rect).is_empty());
-        // strip cell 1 of the owner panel starts at logical 927
-        assert!(fire_rect.x0 >= (927.0f64 * 1.4) as i32 - 12 && fire_rect.x1 <= ((927.0f64 + 82.0 / 1.4) * 1.4) as i32 + 12, "{fire_rect:?}");
+        // strip cell 1 of the owner panel starts at logical 927 in the 0.5 oracle (battery tray 4); with a battery the tray is 26, so 905
+        assert!(fire_rect.x0 >= (905.0f64 * 1.4) as i32 - 12 && fire_rect.x1 <= ((905.0f64 + 82.0 / 1.4) * 1.4) as i32 + 12, "{fire_rect:?}");
     }
 
     // parity: STR-012 (no glyph is rasterised per tick: the digits are drawn once into the static layer)
