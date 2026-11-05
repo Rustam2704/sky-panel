@@ -44,6 +44,11 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     [[ $SCENARIO_ORIGINAL_PANEL != 1 ]] || export PANEL_BENCH_NEEDS_PLASMASHELL=1
     export XDG_RUNTIME_DIR=$run_dir/runtime XDG_CONFIG_HOME=$run_dir/config XDG_DATA_HOME=$run_dir/data XDG_CACHE_HOME=$run_dir/cache
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$run_dir/bin"
+    # the telegram indicator's left click starts `sky-telegram-toggle` when Telegram has no window: in EVERY scenario that is a
+    # stand-in that only logs the call (the bench never starts the owner's real script)
+    printf '#!/bin/sh\necho "sky-telegram-toggle $*" >>"%s/spawn.log"\n' "$run_dir" >"$run_dir/bin/fake-telegram-toggle"
+    chmod +x "$run_dir/bin/fake-telegram-toggle"
+    export SKY_TELEGRAM_TOGGLE=$run_dir/bin/fake-telegram-toggle
     panel_bin=${PANEL_RUST_BIN:-$repo/rust/target/debug/sky-panel}
     if [[ -x $panel_bin ]]; then cp "$panel_bin" "$run_dir/bin/sky-panel"
     elif [[ ${PANEL_RUST_REQUIRE_BIN:-} == 1 ]]; then echo "panel-rust bench: no built sky-panel at $panel_bin (PANEL_RUST_REQUIRE_BIN=1)" >&2; exit 2
