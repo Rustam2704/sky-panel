@@ -5,15 +5,17 @@
 # Receivers: lib/fake-sink.py owns org.sky.WallpaperState and logs every Set; org.sky.PopupState is owned by the panel itself since step 2.4b, so
 # the sink only WATCHES the sky-popups reports (bus monitor) and logs them; the consumers
 # sky-popupd / sky-genmond are not started (their class handling is unit-tested in tests/test_spectre_f1.py PanelIdentityTest).
-# Controls: the pre-5.1 scripts (git HEAD / the installed copy) DO report the panel as a row and DO miss its rect; a second dock window of
+# Controls: the pre-5.1 scripts (frozen copies under oracle/identity) DO report the panel as a row and DO miss its rect; a second dock window of
 # another class (a renamed copy of the binary) IS reported as a row by the new script (rows work at all).
 # Needs the star-time checkout next to the repo (../star-time) for the new wallpaper-state script.
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 POPUPS_REL=desktop-hosts/spectre/share/kwin/scripts/sky-popups/contents/code/main.js
+# The pre-5.1 scripts of the negative controls are FROZEN files of the bench (REGISTER P95): oracle/identity/sky-popups-pre-5.1.js is the
+# repo's sky-popups main.js at 61b03d06^ (sha256 483db70f…), oracle/identity/sky-wallpaper-state-pre-5.1.js is star-time's
+# kwin/sky-wallpaper-state.js at 1d67b89^ (sha256 548b69f4…). Not git HEAD and not the installed copy: both become the new script.
 scenario_prepare() {   # outside the bench: the pre-5.1 scripts for the negative controls
-    local real; real=$(dirname "$(readlink -f "$repo/tools")")   # the repo may be a symlinked scratch copy
-    git -C "$real" show "HEAD:$POPUPS_REL" >"$PANEL_BENCH_DIR/old-popups.js" 2>/dev/null || rm -f "$PANEL_BENCH_DIR/old-popups.js"
-    cp "$HOME/.local/share/sky-desktop/sky-wallpaper-state.js" "$PANEL_BENCH_DIR/old-wallpaper-state.js" 2>/dev/null || :
+    cp "$here/oracle/identity/sky-popups-pre-5.1.js" "$PANEL_BENCH_DIR/old-popups.js"
+    cp "$here/oracle/identity/sky-wallpaper-state-pre-5.1.js" "$PANEL_BENCH_DIR/old-wallpaper-state.js"
 }
 # sink_n: number of lines in the sink; sink_last <kind> <after-n>: the last payload of that kind after line n, as JSON ('' if none)
 sink_n() { wc -l <"$PANEL_BENCH_DIR/sink.jsonl" 2>/dev/null || echo 0; }
@@ -98,7 +100,7 @@ PY
         rows=$(sink_last popup "$n"); echo "POPUPS_OLD (control) rows: $rows"
         if grep -q '"sky-panel"' <<<"$rows"; then echo 'OK   control: the pre-5.1 script DOES report the panel as a row'; else echo 'FAIL: control did not show the old behaviour'; rc=1; fi
         unload_script sky-popups-id-old
-    else echo 'NOTE no git HEAD copy of the old sky-popups: negative control skipped'; fi
+    else echo 'FAIL: the frozen pre-5.1 sky-popups (oracle/identity) is missing: no negative control'; rc=1; fi
     # positive control: a dock window of another class IS a row
     cp "$PANEL_BENCH_DIR/bin/sky-panel" "$PANEL_BENCH_DIR/bin/bench-dock"
     WAYLAND_DEBUG=0 "$PANEL_BENCH_DIR/bin/bench-dock" >"$PANEL_BENCH_DIR/bench-dock.log" 2>&1 &
@@ -124,7 +126,7 @@ PY
         fresh=$(sink_last wallpaper "$n"); echo "WALLPAPER_OLD (control): $fresh"
         wallpaper_verdict "$fresh" "$layout" old || rc=1
         unload_script sky-wallpaper-id-old
-    else echo 'NOTE no installed copy of the old wallpaper-state script: negative control skipped'; fi
+    else echo 'FAIL: the frozen pre-5.1 wallpaper-state script (oracle/identity) is missing: no negative control'; rc=1; fi
     kill "$sink_pid" 2>/dev/null
     panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"
