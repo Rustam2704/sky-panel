@@ -157,6 +157,10 @@ pub trait Sink {
     fn switch_layout(&self);
 }
 
+fn targets_of(items: &[EffItem]) -> HashMap<String, Target> {
+    items.iter().map(|i| (i.key.clone(), Target { app: i.app.clone(), command: i.click.clone() })).collect()
+}
+
 /// The actions of a panel process.
 pub struct Actions<S: Sink = Bus> {
     targets: HashMap<String, Target>,
@@ -172,8 +176,17 @@ impl Actions<Bus> {
 
 impl<S: Sink> Actions<S> {
     pub fn with_sink(items: &[EffItem], sink: S) -> Actions<S> {
-        let targets = items.iter().map(|i| (i.key.clone(), Target { app: i.app.clone(), command: i.click.clone() })).collect();
-        Actions { targets, sink }
+        Actions { targets: targets_of(items), sink }
+    }
+
+    /// F5a: the click targets of a changed `panel.json` (every row of the new effective list); the sink and its threads stay.
+    pub fn retarget(&mut self, items: &[EffItem]) {
+        self.targets = targets_of(items);
+    }
+
+    /// F5a: the target of an item key (what a click on it would resolve against); `None` for a key the panel does not have.
+    pub fn target_of(&self, key: &str) -> Option<&Target> {
+        self.targets.get(key)
     }
 
     /// `onClicked` (IND:620-622) for an accepted button.
@@ -435,6 +448,20 @@ mod tests {
     fn actions(rec: &Rec) -> Actions<&Rec> {
         let items = [item("wifi", "wifi", None, None), item("files", "launcher", Some("org.kde.dolphin"), None), item("note", "command", None, Some("touch /tmp/x"))];
         Actions::with_sink(&items, rec)
+    }
+
+    // F5a: a changed panel.json moves the click targets; the sink stays
+    #[test]
+    fn retarget_replaces_the_click_targets() {
+        let rec = Rec::default();
+        let mut a = actions(&rec);
+        assert_eq!(a.target_of("note").and_then(|t| t.command.as_deref()), Some("touch /tmp/x"));
+        a.retarget(&[item("note", "command", None, Some("true")), item("mail", "launcher", Some("org.kde.kmail2"), None)]);
+        assert_eq!(a.target_of("note").and_then(|t| t.command.as_deref()), Some("true"));
+        assert_eq!(a.target_of("mail").and_then(|t| t.app.as_deref()), Some("org.kde.kmail2"));
+        assert_eq!(a.target_of("files"), None, "a row that is gone has no target");
+        assert_eq!(a.click(&click("note", "command", L)), Do::Shell("true".into()));
+        assert_eq!(*rec.0.borrow(), ["spawn sh|-c|true"]);
     }
 
     fn click<'a>(key: &'a str, kind: &'a str, button: Button) -> Click<'a> {
