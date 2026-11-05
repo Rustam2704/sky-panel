@@ -25,7 +25,9 @@
 //! the restore (`systemctl --user stop plasma-plasmashell.service`, copy, `start`; the repo's own rule is
 //! `tools/restart-map.txt:120`: plasmashell is restarted through its unit, never `plasmashell --replace`, and plasmashell writes
 //! `appletsrc` itself while it runs and at its exit, so a restore under a running plasmashell would be overwritten); then, in reverse order
-//! of the list, `enable --now` the stopped units and restart the switch readers. The restored files are byte-equal to the backup.
+//! of the list, `enable --now` the stopped units and restart the switch readers. The restored files are byte-equal to the backup at the moment
+//! of the restore (plasmashell rewrites `plasmashellrc` itself at its start: it drops `[PlasmaViews]` entries of panels that do not exist); the backup
+//! is used once: a second rollback does not restore it again over later changes.
 //!
 //! Seams (the bench has no access to the live manager and no kwin of its own to reload): `SKY_PANEL_SYSTEMCTL` replaces the `systemctl`
 //! program, `SKY_PANEL_RELOAD_KWIN` the command of a `reload-kwin` row, `SKY_DESKTOP_SHARE` / `XDG_DATA_HOME` say where the stop list is,
@@ -521,8 +523,13 @@ impl Run {
     }
 
     fn restore_config(&self) -> StepResult {
-        let Some(State { backup, .. }) = self.read_state()? else {
-            return Ok(Done::Skipped("no backup recorded (migrate never ran here): the files are left as they are".to_string()));
+        let backup = match self.read_state()? {
+            None => return Ok(Done::Skipped("no backup recorded (migrate never ran here): the files are left as they are".to_string())),
+            // the backup was consumed: later changes of the files are the user's (or plasmashell's own rewrite at its start), not to be undone
+            Some(State { status: Status::RolledBack, backup }) => {
+                return Ok(Done::Skipped(format!("the backup {} was restored by an earlier rollback; the files are left as they are (a new `sky-panel migrate` takes a new backup)", backup.display())));
+            }
+            Some(State { backup, .. }) => backup,
         };
         let manifest = fs::read_to_string(backup.join("manifest.tsv")).map_err(|e| format!("{}: {e}", backup.join("manifest.tsv").display()))?;
         let mut wanted: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
@@ -839,6 +846,10 @@ mod tests {
         assert!(matches!(run.restore_config().unwrap(), Done::Skipped(_)), "idempotent: equal files need no plasmashell restart");
         assert!(matches!(run.mark_rolled_back().unwrap(), Done::Did(_)));
         assert!(matches!(run.mark_rolled_back().unwrap(), Done::Skipped(_)));
+        // a consumed backup is never restored again over later changes
+        fs::write(config.join(FILES[0]), b"edited later").unwrap();
+        assert!(matches!(run.restore_config().unwrap(), Done::Skipped(_)));
+        assert_eq!(fs::read(config.join(FILES[0])).unwrap(), b"edited later");
         // after a rollback the next migrate takes a fresh backup
         assert!(matches!(run.backup().unwrap(), Done::Did(_)));
         let _ = fs::remove_dir_all(&root);

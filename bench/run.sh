@@ -171,6 +171,7 @@ else echo "SCREENSHOT_FAILED=$PANEL_BENCH_DIR/screenshot.log"; fi
 if [[ -n $panel_pid ]]; then
     if kill -0 "$panel_pid" 2>/dev/null; then echo 'SKY_PANEL_ALIVE=yes'; else echo 'SKY_PANEL_ALIVE=no'; scenario_status=1; fi
 fi
+[[ ! -s $PANEL_BENCH_DIR/shell.pid ]] || shell_pid=$(cat "$PANEL_BENCH_DIR/shell.pid")   # migrate/rollback scenarios restart the bench plasmashell (5.7)
 [[ -z $shell_pid ]] || { kill -0 "$shell_pid" 2>/dev/null && echo 'PLASMASHELL_ALIVE=yes' || { echo 'PLASMASHELL_ALIVE=no'; scenario_status=1; }; }
 echo "LOG_PANEL=$PANEL_BENCH_DIR/panel.wl.log LOG_PLASMASHELL=$PANEL_BENCH_DIR/plasmashell.log"
 if [[ $scenario_status == 0 ]]; then verdict=PASS
