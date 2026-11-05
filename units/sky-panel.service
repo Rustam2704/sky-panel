@@ -1,0 +1,25 @@
+[Unit]
+Description=sky-panel: the owner's top panel in Rust, one layer-shell surface per output (setup/lab)
+PartOf=graphical-session.target
+# After KWin is up (plasma-core.target is after plasma-kwin_wayland.service) and the session settings are applied; nothing visual waits for it
+After=plasma-core.target sky-session-prep.service
+# A crash loop must stop, not flap the 47 px work area: the 6th start within 30 s is refused and the unit stays failed
+StartLimitIntervalSec=30
+StartLimitBurst=5
+# measured 05.11 (systemd 262, BENCH unit): OnFailure= fires at EVERY crash of the panel (also the ones Restart= repairs), not only when the limit is hit
+OnFailure=desk-notify@%n.service
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/sky-panel
+# any exit is restarted (the panel has no reason to end by itself); the short delay keeps the work-area flap of a crash short (D-15)
+Restart=always
+RestartSec=200ms
+SyslogIdentifier=sky-panel
+Slice=session.slice
+# no watchdog and no cleanup unit: the panel resets the files it publishes itself at every start (step 1.8)
+TimeoutStopSec=5
+
+# Installed as a file, enabled by step 5.6 only: units.txt carries the row as a comment until then
+[Install]
+WantedBy=graphical-session.target
