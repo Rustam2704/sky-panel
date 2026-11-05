@@ -38,6 +38,8 @@ pub struct Sources {
     power_root: PathBuf,
     net: Option<netq::System>,
     net_state: PathBuf,
+    /// the error the last `netq.json` write ended with (R-10: the log gets a line when this CHANGES, not every second)
+    net_state_error: Option<String>,
     weather: Option<weather::Handle>,
     /// `launchers.json`: the single writer and its inotify watcher (step 3.6); the dock (3.2) writes through it
     pub(crate) launchers: Option<launchers::Handle>,
@@ -66,6 +68,7 @@ impl Sources {
             power_root: env("SKY_FAKE_POWER_SUPPLY").filter(|s| !s.is_empty()).map_or_else(|| PathBuf::from(sysfs::POWER_SUPPLY), PathBuf::from),
             net,
             net_state: netq::state_path(env),
+            net_state_error: None,
             weather: None,
             launchers: None,
             _pulse: None,
@@ -142,8 +145,13 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     // `refresh_name`; the worker waits for plasmashell on the bus, no timer
     match plasmashell::spawn(plasmashell::Config::from_env(env)) {
         Ok((h, _)) => {
-            for name in app.panels.iter().filter_map(|p| p.output_name.as_deref()) {
-                h.output_added(name);
+            for panel in &app.panels {
+                if let Some(name) = panel.output_name.as_deref() {
+                    h.output_added(name);
+                    if let Some(rect) = app.output_rect(&panel.output) {
+                        h.output_geometry(name, rect);
+                    }
+                }
             }
             app.sources.kickoff = Some(h);
         }
@@ -309,8 +317,11 @@ impl App {
         let Some(net) = self.sources.net.as_mut() else { return };
         let frame = net.iterate(data::ping::mono());
         // `netq.json` has ONE writer: this loop (readers: netmenu, OSD, sky-menud until the menus block)
-        if let Err(e) = netq::write_state(&self.sources.net_state, &frame.json) {
-            log::error("netq-state", &[("error", &e.to_string())]);
+        let written = netq::write_state(&self.sources.net_state, &frame.json).map(drop).map_err(|e| e.to_string());
+        match write_note(&mut self.sources.net_state_error, written) {
+            Some(WriteNote::Failed(error)) => log::error("netq-state", &[("error", &error)]),
+            Some(WriteNote::Recovered) => log::info("netq-state-ok", &[]),
+            None => {}
         }
         self.feed(Feed::Net(Box::new(frame)));
     }
@@ -319,6 +330,13 @@ impl App {
     pub(crate) fn kickoff_output_added(&self, name: &str) {
         if let Some(h) = &self.sources.kickoff {
             h.output_added(name);
+        }
+    }
+
+    /// Step 5.4 / review R-14: an output is (now) at this logical rect; the host de-duplicates by (name, rect).
+    pub(crate) fn kickoff_output_geometry(&self, name: &str, rect: [i32; 4]) {
+        if let Some(h) = &self.sources.kickoff {
+            h.output_geometry(name, rect);
         }
     }
 
@@ -335,5 +353,46 @@ impl App {
         if let Some(w) = &self.sources.weather {
             w.nudge();
         }
+    }
+}
+
+/// What the log hears of one write pass (R-10).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WriteNote {
+    /// the write failed with an error that differs from the last pass's (or the first failure)
+    Failed(String),
+    /// the write works again after a failure
+    Recovered,
+}
+
+/// `last` is the error of the previous pass; a line only when the state changes: ok -> failed, failed -> another error, failed -> ok.
+pub(crate) fn write_note(last: &mut Option<String>, result: Result<(), String>) -> Option<WriteNote> {
+    match result {
+        Ok(()) => last.take().map(|_| WriteNote::Recovered),
+        Err(e) if last.as_deref() == Some(e.as_str()) => None,
+        Err(e) => {
+            *last = Some(e.clone());
+            Some(WriteNote::Failed(e))
+        }
+    }
+}
+
+#[cfg(test)]
+mod write_note_tests {
+    use super::*;
+
+    // R-10: B5 of the stage-1/2 review wrote 6 identical lines in 6 s while netq.json could not be written
+    #[test]
+    fn the_same_failure_is_one_line_a_change_is_another() {
+        let mut last = None;
+        assert_eq!(write_note(&mut last, Ok(())), None);
+        assert_eq!(write_note(&mut last, Err("is a directory".into())), Some(WriteNote::Failed("is a directory".into())));
+        for _ in 0..6 {
+            assert_eq!(write_note(&mut last, Err("is a directory".into())), None);
+        }
+        assert_eq!(write_note(&mut last, Err("no space".into())), Some(WriteNote::Failed("no space".into())));
+        assert_eq!(write_note(&mut last, Ok(())), Some(WriteNote::Recovered));
+        assert_eq!(write_note(&mut last, Ok(())), None);
+        assert_eq!(write_note(&mut last, Err("no space".into())), Some(WriteNote::Failed("no space".into())));
     }
 }

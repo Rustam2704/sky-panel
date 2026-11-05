@@ -179,7 +179,8 @@ pub struct App {
     pub(crate) windows: Option<WindowsClient>,
     /// The loop, for the one-shot timer of the earliest startup row (set in `run`).
     loop_handle: Option<LoopHandle<'static, App>>,
-    startup_timer: Option<RegistrationToken>,
+    /// the calloop timer of the earliest startup-row deadline and the deadline (ms) it was armed for (R-30: re-armed only on a change)
+    startup_timer: Option<(RegistrationToken, u64)>,
     /// the last strip facts fed from the model (a feed only when they changed)
     strip_facts: Option<StripWindows>,
     /// Step 2.2g-presence: the telegram item's facts (unread count, the process, the window rows) and the last state fed
@@ -292,6 +293,8 @@ impl App {
         self.panels.push(panel);
         if let Some(n) = self.panels[self.panels.len() - 1].output_name.clone() {
             self.kickoff_output_added(&n);
+            let out = self.panels[self.panels.len() - 1].output.clone();
+            self.kickoff_output_rect(&n, &out);
             self.dock_changed();
         }
         if let Some(manager) = &self.globals.dpms {
@@ -304,16 +307,36 @@ impl App {
         self.refresh_fire();
     }
 
+    /// The logical geometry of an output (`xdg_output`: global x, y, width, height); `None` until the compositor has said both.
+    pub(crate) fn output_rect(&self, output: &wl_output::WlOutput) -> Option<[i32; 4]> {
+        let info = self.output_state.info(output)?;
+        let (x, y) = info.logical_position?;
+        let (w, h) = info.logical_size?;
+        Some([x, y, w, h])
+    }
+
+    /// Tell the kickoff host where an output is now (it de-duplicates by name and rect, review R-14).
+    pub(crate) fn kickoff_output_rect(&self, name: &str, output: &wl_output::WlOutput) {
+        if let Some(rect) = self.output_rect(output) {
+            self.kickoff_output_geometry(name, rect);
+        }
+    }
+
     /// `update_output`: the name may arrive after the announcement on a server without wl_output v4; any other change of the output (its
-    /// position, its logical size) makes the strip's published files stale (step 3.5).
+    /// position, its logical size) makes the strip's published files stale (step 3.5) and moves the available rect the kickoff host
+    /// declared to plasmashell (R-14).
     pub(crate) fn refresh_name(&mut self, output: &wl_output::WlOutput) {
         let name = self.output_name(output);
         let Some(panel) = self.panels.iter_mut().find(|p| &p.output == output) else { return };
         panel.mark_strip_dirty();
         if panel.output_name == name || name.is_none() {
+            if let Some(known) = panel.output_name.clone() {
+                self.kickoff_output_rect(&known, output);
+            }
             self.sync_timers();
             return;
         }
+        let old_name = panel.output_name.clone();
         let role = name.as_deref().map_or(Role::Copy, |n| Role::of(n, &self.hooks.internal_outputs));
         log::info("panel-named", &[("panel", &panel.id.to_string()), ("output", name.as_deref().unwrap_or("?")), ("role", role.as_str())]);
         // the old name's digits file is the helper's to delete; the memory of what was written under it is not ours to keep
@@ -324,8 +347,13 @@ impl App {
         panel.role = role;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         panel.output_named(&mut env);
+        // R-28: a renamed output leaves the host under its old name before it is added under the new one
+        if let Some(old) = &old_name {
+            self.kickoff_output_removed(old);
+        }
         if let Some(n) = &name {
             self.kickoff_output_added(n);
+            self.kickoff_output_rect(n, output);
         }
         log_roster(&self.roster());
         self.dock_changed();
@@ -843,10 +871,15 @@ impl WindowsHost for App {
             self.telegram_fed(fed);
         }
         let (Some(handle), Some(client)) = (self.loop_handle.clone(), self.windows.as_ref()) else { return };
-        if let Some(token) = self.startup_timer.take() {
+        let next = client.model.next_startup_deadline();
+        // one model event per frame during a window drag: the timer already waits for this very deadline (R-30), nothing to do
+        if next == self.startup_timer.as_ref().map(|(_, armed)| *armed) {
+            return;
+        }
+        if let Some((token, _)) = self.startup_timer.take() {
             handle.remove(token);
         }
-        let Some(deadline) = client.model.next_startup_deadline() else { return };
+        let Some(deadline) = next else { return };
         let wait = std::time::Duration::from_millis(deadline.saturating_sub(client.now_ms()));
         match handle.insert_source(Timer::from_duration(wait), |_, _, app: &mut App| {
             app.startup_timer = None;
@@ -859,7 +892,7 @@ impl WindowsHost for App {
             }
             TimeoutAction::Drop
         }) {
-            Ok(token) => self.startup_timer = Some(token),
+            Ok(token) => self.startup_timer = Some((token, deadline)),
             Err(e) => log::error("timer-failed", &[("error", &e.to_string())]),
         }
     }

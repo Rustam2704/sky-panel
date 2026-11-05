@@ -48,39 +48,81 @@ pub fn finish(out: &str) -> String {
 }
 
 /// `subprocess.Popen(["sh", "-c", exec], stdout=PIPE, stderr=DEVNULL, env=ENV, text=True, errors="replace")` + `communicate(timeout=10)`:
-/// the exit code and the standard output, `None` when the shell could not start or did not finish in time (it is killed then).
-/// `ENV` is the daemon's environment with `LC_ALL=C` (G1-010). Same shape as [`super::nm::run_with_timeout`], which cannot set the
-/// environment.
+/// the exit code and the standard output, `None` when the shell could not start or did not finish in time (its process group is killed
+/// then). `ENV` is the daemon's environment with `LC_ALL=C` (G1-010). Same contract as [`super::nm::run_with_timeout`], which cannot
+/// set the environment.
+///
+/// `communicate(timeout)` reads until EOF AND waits for the exit, both inside the one deadline: so does this, on the calling thread
+/// (`poll` on the pipe, then on a pidfd), with NO reader thread. The original kills only `sh` on the timeout and then calls
+/// `communicate()` again, which blocks while a grandchild keeps the pipe open (inventory G1-068, review R-23); here the shell runs in
+/// its own process group, the whole group is killed, and a grandchild that left the group (`setsid`) still cannot hold a thread:
+/// the pipe is simply dropped.
 fn run_shell(exec: &str, timeout: Duration) -> Option<(i32, String)> {
-    use std::sync::mpsc;
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+
     let mut child = std::process::Command::new("sh")
         .args(["-c", exec])
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut bytes);
-        let _ = tx.send(bytes);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(bytes) => {
-            let code = child.wait().ok()?.code().unwrap_or(-1);
-            let _ = reader.join();
-            Some((code, String::from_utf8_lossy(&bytes).into_owned()))
+    let pid = Pid::from_child(&child);
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = child.wait();
+        return None;
+    };
+    let deadline = Instant::now() + timeout;
+    // the time left as a poll timeout (`None` when it has run out)
+    let left = || {
+        let wait = deadline.checked_duration_since(Instant::now())?;
+        Some(rustix::time::Timespec { tv_sec: wait.as_secs() as _, tv_nsec: wait.subsec_nanos() as _ })
+    };
+    let give_up = |mut child: std::process::Child| {
+        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = child.wait();
+        None
+    };
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let Some(wait) = left() else { return give_up(child) };
+        let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+        match poll(&mut fds, Some(&wait)) {
+            Ok(0) => return give_up(child),
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return give_up(child),
         }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            // the reader ends when the pipe closes; a grandchild that keeps it open is not waited for (G1-068 blocked there)
-            None
+        // readable (data, or the end of the pipe): one read does not block
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return give_up(child),
         }
     }
+    // the end of the output; the exit has to come inside the same deadline
+    let Ok(pidfd) = pidfd_open(pid, PidfdFlags::empty()) else { return give_up(child) };
+    loop {
+        let Some(wait) = left() else { return give_up(child) };
+        let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+        match poll(&mut fds, Some(&wait)) {
+            Ok(0) => return give_up(child),
+            Ok(_) => break,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return give_up(child),
+        }
+    }
+    let code = child.wait().ok()?.code().unwrap_or(-1);
+    Some((code, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// One run of `["sh", "-c", exec]` (`CommandPanel.command`, `Panel.work`): the markup it printed, or [`EMPTY`].

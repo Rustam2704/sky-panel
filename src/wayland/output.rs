@@ -104,8 +104,9 @@ impl OutputHandler for App {
         self.add_panel(qh, output);
     }
 
-    /// Mode/scale/geometry changes need nothing here (the logical size comes with `configure`, the scale with
-    /// `preferred_scale`) except a name that was not known when the output was announced.
+    /// Mode/scale/geometry changes need nothing here for the panel itself (the logical size comes with `configure`, the scale with
+    /// `preferred_scale`) except a name that was not known when the output was announced; the kickoff host is told the new logical
+    /// rect (a moved or rescaled output moves the available rect declared to plasmashell, review R-14).
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.refresh_name(&output);
         // 2.4b: a moved output changes the range check of the popup underline

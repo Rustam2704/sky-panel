@@ -20,14 +20,15 @@
 //! # When it runs
 //! At panel start (every output the compositor announced) and when an output is added (`add_panel`/`refresh_name` of the app), plus
 //! when plasmashell itself appears on the bus (it may start after the panel; this is the same "start" seen from the other side). No
-//! timer: the worker thread sleeps on a channel; the second thread sleeps on `NameOwnerChanged`.
+//! timer: the worker thread sleeps on a channel; the second thread sleeps on `NameOwnerChanged`. The available rect follows the output:
+//! every change of its logical geometry (move, rescale, mode) re-declares it (review R-14), de-duplicated by (name, rect).
 //!
 //! # What it never does
 //! It reads `panels()` (to see a kickoff that still lives in a Sky panel containment during the migration) and writes to
 //! `desktops()` only: `addWidget` into the desktop containment of the output. It never removes anything, never touches a panel
 //! containment, never duplicates a kickoff (any kickoff in any containment of that screen counts).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
@@ -208,11 +209,17 @@ pub fn parse_outcome(reply: &str) -> Option<Outcome> {
 // the decision: which outputs get an `ensure`, when
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// A rect in global logical px: x, y, width, height.
+pub type Rect = [i32; 4];
+
 /// What the worker is told.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// the panel has an output of this connector name (start, hotplug, a late name)
     OutputAdded(String),
+    /// the logical geometry of an output the panel already announced (xdg_output: start, move, rescale, mode change); told again with
+    /// the same rect it is not news
+    OutputGeometry(String, Rect),
     /// the output went away; the host stays in its desktop containment (plasmashell keeps the containment for the screen)
     OutputRemoved(String),
     /// `org.kde.plasmashell` has an owner on the bus
@@ -223,15 +230,30 @@ pub enum Event {
 /// What the worker must do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    Ensure(String),
+    /// run the script for this output; the rect (when the panel knows it) is what the available rect is built from, else the
+    /// geometry plasmashell reports
+    Ensure(String, Option<Rect>),
+    /// plasmashell knows the screen: only the available rect changes (no script)
+    Declare(String, Rect),
 }
 
-/// The state behind the decision: which outputs the panel knows and whether plasmashell answers. Pure; the worker only executes
-/// the actions.
+/// One output as the host knows it.
+#[derive(Debug, Default)]
+struct Slot {
+    /// the logical geometry the panel last reported
+    rect: Option<Rect>,
+    /// the screen rect the available rect was last successfully built from, in this plasmashell session
+    declared: Option<Rect>,
+    /// the last `ensure` found the screen in plasmashell (status other than `no-screen`)
+    screen_known: bool,
+}
+
+/// The state behind the decision: which outputs the panel knows, where they are, and what plasmashell was told. Pure; the worker only
+/// executes the actions and reports their results through [`Host::ensured`] / [`Host::declared`].
 #[derive(Debug, Default)]
 pub struct Host {
     shell_up: bool,
-    outputs: BTreeSet<String>,
+    outputs: BTreeMap<String, Slot>,
 }
 
 impl Host {
@@ -243,10 +265,22 @@ impl Host {
         match event {
             Event::OutputAdded(name) => {
                 // told twice (start replay + panel-add): the second is not news
-                if !self.outputs.insert(name.clone()) {
+                if self.outputs.contains_key(&name) {
                     return Vec::new();
                 }
-                if self.shell_up { vec![Action::Ensure(name)] } else { Vec::new() }
+                self.outputs.insert(name.clone(), Slot::default());
+                if self.shell_up { vec![Action::Ensure(name, None)] } else { Vec::new() }
+            }
+            Event::OutputGeometry(name, rect) => {
+                let Some(slot) = self.outputs.get_mut(&name) else { return Vec::new() };
+                slot.rect = Some(rect);
+                // a move or rescale: the strut of the old geometry is stale (R-14). Only when plasmashell has the screen; an output it does
+                // not know yet gets its rect from the `ensure` that finds it (R-13 is open: no event says when that is)
+                if self.shell_up && slot.screen_known && slot.declared != Some(rect) {
+                    vec![Action::Declare(name, rect)]
+                } else {
+                    Vec::new()
+                }
             }
             Event::OutputRemoved(name) => {
                 self.outputs.remove(&name);
@@ -254,12 +288,36 @@ impl Host {
             }
             Event::ShellUp => {
                 self.shell_up = true;
-                self.outputs.iter().cloned().map(Action::Ensure).collect()
+                self.forget_declarations();
+                self.outputs.iter().map(|(n, s)| Action::Ensure(n.clone(), s.rect)).collect()
             }
             Event::ShellDown => {
                 self.shell_up = false;
+                self.forget_declarations();
                 Vec::new()
             }
+        }
+    }
+
+    /// A plasmashell session forgets what the old one was told (the strut belongs to the session).
+    fn forget_declarations(&mut self) {
+        for slot in self.outputs.values_mut() {
+            slot.declared = None;
+            slot.screen_known = false;
+        }
+    }
+
+    /// The result of an [`Action::Ensure`]: `None` when the call failed. A failed call changes nothing.
+    pub fn ensured(&mut self, name: &str, result: Option<&Ensured>) {
+        let (Some(result), Some(slot)) = (result, self.outputs.get_mut(name)) else { return };
+        slot.screen_known = result.outcome.status != Status::NoScreen;
+        slot.declared = result.declared;
+    }
+
+    /// The result of an [`Action::Declare`]; a failed declaration is asked again by the next geometry event.
+    pub fn declared(&mut self, name: &str, rect: Rect, ok: bool) {
+        if let Some(slot) = self.outputs.get_mut(name) {
+            slot.declared = ok.then_some(rect);
         }
     }
 }
@@ -300,22 +358,33 @@ pub fn available_rect(screen: [i32; 4]) -> [i32; 4] {
     [screen[0], screen[1] + STRUT_TOP, screen[2], (screen[3] - STRUT_TOP).max(0)]
 }
 
-/// Run one `ensure` and log the result (one line per call, the journal is the record).
-pub fn ensure(shell: &mut dyn Shell, config: &Config, screen: &str) -> Option<Outcome> {
+/// What one `ensure` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ensured {
+    pub outcome: Outcome,
+    /// the screen rect the available rect was declared from; `None` when nothing was declared (unknown screen, or the call failed)
+    pub declared: Option<Rect>,
+}
+
+/// Run one `ensure` and log the result (one line per call, the journal is the record). `rect` is the output's geometry as the panel
+/// knows it: the available rect is built from it (it is current, and plasmashell intersects it with its own rect when it is used,
+/// `strutmanager.cpp:41-50`); without it, from the geometry plasmashell printed.
+pub fn ensure(shell: &mut dyn Shell, config: &Config, screen: &str, rect: Option<Rect>) -> Option<Ensured> {
     match shell.evaluate(&ensure_kickoff_script(screen, &config.icon)) {
         Ok(reply) => match parse_outcome(&reply) {
             Some(outcome) => {
                 // the screen is known to plasmashell: declare the bar (for every status, a plasmashell restart forgets it)
-                let strut = if outcome.status == Status::NoScreen {
-                    "-".to_string()
+                let from = rect.unwrap_or(outcome.screen);
+                let (strut, declared) = if outcome.status == Status::NoScreen {
+                    ("-".to_string(), None)
                 } else {
-                    match shell.set_available_rect(screen, available_rect(outcome.screen)) {
-                        Ok(()) => "set".to_string(),
-                        Err(e) => format!("failed:{e}"),
+                    match shell.set_available_rect(screen, available_rect(from)) {
+                        Ok(()) => ("set".to_string(), Some(from)),
+                        Err(e) => (format!("failed:{e}"), None),
                     }
                 };
                 log::info("kickoff-host", &[("output", screen), ("status", outcome.status.as_str()), ("strut", &strut)]);
-                Some(outcome)
+                Some(Ensured { outcome, declared })
             }
             None => {
                 log::error("kickoff-host-failed", &[("output", screen), ("error", &format!("unexpected reply {reply:?}"))]);
@@ -329,12 +398,33 @@ pub fn ensure(shell: &mut dyn Shell, config: &Config, screen: &str) -> Option<Ou
     }
 }
 
+/// Re-declare the available rect of an output plasmashell already has, after its geometry changed (R-14). True when plasmashell took it.
+pub fn declare(shell: &mut dyn Shell, screen: &str, rect: Rect) -> bool {
+    let result = shell.set_available_rect(screen, available_rect(rect));
+    let strut = match &result {
+        Ok(()) => "set".to_string(),
+        Err(e) => format!("failed:{e}"),
+    };
+    let geometry = format!("{},{},{},{}", rect[0], rect[1], rect[2], rect[3]);
+    log::info("kickoff-host-strut", &[("output", screen), ("geometry", &geometry), ("strut", &strut)]);
+    result.is_ok()
+}
+
 /// The worker loop: one event at a time until every sender is gone.
 pub fn run_loop(rx: &Receiver<Event>, shell: &mut dyn Shell, config: &Config) {
     let mut host = Host::new();
     while let Ok(event) = rx.recv() {
-        for Action::Ensure(screen) in host.apply(event) {
-            ensure(shell, config, &screen);
+        for action in host.apply(event) {
+            match action {
+                Action::Ensure(screen, rect) => {
+                    let result = ensure(shell, config, &screen, rect);
+                    host.ensured(&screen, result.as_ref());
+                }
+                Action::Declare(screen, rect) => {
+                    let ok = declare(shell, &screen, rect);
+                    host.declared(&screen, rect, ok);
+                }
+            }
         }
     }
 }
@@ -348,6 +438,10 @@ pub struct Handle {
 impl Handle {
     pub fn output_added(&self, name: &str) {
         let _ = self.tx.send(Event::OutputAdded(name.to_string()));
+    }
+
+    pub fn output_geometry(&self, name: &str, rect: Rect) {
+        let _ = self.tx.send(Event::OutputGeometry(name.to_string(), rect));
     }
 
     pub fn output_removed(&self, name: &str) {
@@ -470,8 +564,15 @@ mod tests {
         assert_eq!(parse_outcome(""), None);
     }
 
+    /// the names of the `Ensure` actions (a `Declare` shows up as `declare:<name>`)
     fn ensure_of(actions: Vec<Action>) -> Vec<String> {
-        actions.into_iter().map(|Action::Ensure(n)| n).collect()
+        actions
+            .into_iter()
+            .map(|a| match a {
+                Action::Ensure(n, _) => n,
+                Action::Declare(n, _) => format!("declare:{n}"),
+            })
+            .collect()
     }
 
     #[test]
@@ -502,31 +603,47 @@ mod tests {
 
     struct Fake {
         scripts: Vec<String>,
-        reply: Result<String, String>,
+        /// the answers of `evaluate`, in order; the last one repeats
+        replies: Vec<Result<String, String>>,
         rects: Vec<(String, [i32; 4])>,
+        rect_error: Option<String>,
+    }
+
+    impl Fake {
+        fn new(reply: Result<String, String>) -> Fake {
+            Fake { scripts: Vec::new(), replies: vec![reply], rects: Vec::new(), rect_error: None }
+        }
     }
 
     impl Shell for Fake {
         fn evaluate(&mut self, script: &str) -> Result<String, String> {
             self.scripts.push(script.to_string());
-            self.reply.clone()
+            let i = (self.scripts.len() - 1).min(self.replies.len() - 1);
+            self.replies[i].clone()
         }
 
         fn set_available_rect(&mut self, screen: &str, rect: [i32; 4]) -> Result<(), String> {
+            if let Some(e) = &self.rect_error {
+                return Err(e.clone());
+            }
             self.rects.push((screen.to_string(), rect));
             Ok(())
         }
     }
 
-    #[test]
-    fn the_loop_asks_plasmashell_per_ensure_and_survives_errors() {
+    fn run(events: Vec<Event>, fake: &mut Fake) {
         let (tx, rx) = mpsc::channel();
-        for e in [Event::OutputAdded("Virtual-0".into()), Event::ShellUp, Event::OutputAdded("Virtual-1".into())] {
+        for e in events {
             tx.send(e).unwrap_or_else(|_| panic!("send"));
         }
         drop(tx);
-        let mut fake = Fake { scripts: Vec::new(), reply: Err("no bus".into()), rects: Vec::new() };
-        run_loop(&rx, &mut fake, &Config { icon: "/i/blank.svg".into() });
+        run_loop(&rx, fake, &Config { icon: "/i/blank.svg".into() });
+    }
+
+    #[test]
+    fn the_loop_asks_plasmashell_per_ensure_and_survives_errors() {
+        let mut fake = Fake::new(Err("no bus".into()));
+        run(vec![Event::OutputAdded("Virtual-0".into()), Event::ShellUp, Event::OutputAdded("Virtual-1".into())], &mut fake);
         assert_eq!(fake.scripts.len(), 2);
         assert!(fake.scripts[0].contains("skyEnsureKickoff(\"Virtual-0\""));
         assert!(fake.scripts[0].contains("\"/i/blank.svg\""));
@@ -546,16 +663,125 @@ mod tests {
     #[test]
     fn ensure_reports_the_outcome() {
         let cfg = Config { icon: "/i/blank.svg".into() };
-        let mut fake = Fake { scripts: Vec::new(), reply: Ok("added 2880,0,2057,1286\n".into()), rects: Vec::new() };
-        assert_eq!(ensure(&mut fake, &cfg, "Virtual-1").map(|o| o.status), Some(Status::Added));
+        let mut fake = Fake::new(Ok("added 2880,0,2057,1286\n".into()));
+        let got = ensure(&mut fake, &cfg, "Virtual-1", None);
+        assert_eq!(got.map(|e| e.outcome.status), Some(Status::Added));
+        assert_eq!(got.and_then(|e| e.declared), Some([2880, 0, 2057, 1286]));
         assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 43, 2057, 1243])]);
-        fake.reply = Ok("present 0,0,2880,1800".into());
-        ensure(&mut fake, &cfg, "Virtual-0");
+        fake.replies = vec![Ok("present 0,0,2880,1800".into())];
+        ensure(&mut fake, &cfg, "Virtual-0", None);
         assert_eq!(fake.rects.len(), 2);
-        fake.reply = Ok("no-screen 0,0,0,0".into());
-        ensure(&mut fake, &cfg, "Virtual-9");
+        fake.replies = vec![Ok("no-screen 0,0,0,0".into())];
+        let got = ensure(&mut fake, &cfg, "Virtual-9", None);
         assert_eq!(fake.rects.len(), 2, "an unknown screen declares nothing");
-        fake.reply = Ok("garbage".into());
-        assert_eq!(ensure(&mut fake, &cfg, "Virtual-0"), None);
+        assert_eq!(got.and_then(|e| e.declared), None);
+        fake.replies = vec![Ok("garbage".into())];
+        assert_eq!(ensure(&mut fake, &cfg, "Virtual-0", None), None);
+    }
+
+    #[test]
+    fn ensure_builds_the_rect_from_the_panels_geometry_when_it_has_one() {
+        // plasmashell may not have caught up with a move yet; the panel's own rect is current, and the strut is intersected with
+        // plasmashell's rect only when it is used
+        let cfg = Config { icon: "/i/blank.svg".into() };
+        let mut fake = Fake::new(Ok("present 2880,0,2057,1286".into()));
+        let got = ensure(&mut fake, &cfg, "Virtual-1", Some([2880, 300, 2057, 1286]));
+        assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 343, 2057, 1243])]);
+        assert_eq!(got.and_then(|e| e.declared), Some([2880, 300, 2057, 1286]));
+    }
+
+    /// review R-14: a move or a rescale re-declares the rect, once per (name, rect)
+    #[test]
+    fn a_move_or_rescale_redeclares_and_the_same_rect_does_not() {
+        let mut fake = Fake::new(Ok("present 2880,0,2057,1286".into()));
+        let moved = [2880, 300, 2057, 1286];
+        let rescaled = [2880, 300, 1440, 900];
+        run(
+            vec![
+                Event::ShellUp,
+                Event::OutputAdded("Virtual-1".into()),
+                Event::OutputGeometry("Virtual-1".into(), [2880, 0, 2057, 1286]), // what plasmashell said: nothing new
+                Event::OutputGeometry("Virtual-1".into(), moved),
+                Event::OutputGeometry("Virtual-1".into(), moved), // told again: not news
+                Event::OutputGeometry("Virtual-1".into(), rescaled),
+                Event::OutputGeometry("Virtual-1".into(), [2880, 0, 2057, 1286]), // moved back: declared again
+            ],
+            &mut fake,
+        );
+        assert_eq!(fake.scripts.len(), 1, "a geometry change needs no script");
+        assert_eq!(
+            fake.rects,
+            [
+                ("Virtual-1".to_string(), [2880, 43, 2057, 1243]),
+                ("Virtual-1".to_string(), [2880, 343, 2057, 1243]),
+                ("Virtual-1".to_string(), [2880, 343, 1440, 857]),
+                ("Virtual-1".to_string(), [2880, 43, 2057, 1243]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_declaration_is_asked_again_by_the_next_event_of_the_same_rect() {
+        let mut host = Host::new();
+        host.apply(Event::ShellUp);
+        host.apply(Event::OutputAdded("A".into()));
+        host.ensured("A", Some(&Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None }));
+        let rect = [0, 10, 100, 100];
+        assert_eq!(ensure_of(host.apply(Event::OutputGeometry("A".into(), rect))), ["declare:A"]);
+        host.declared("A", rect, false);
+        // the same rect again: it was not stored, so it is asked again (no stuck state)
+        assert_eq!(ensure_of(host.apply(Event::OutputGeometry("A".into(), [0, 10, 100, 100]))), ["declare:A"]);
+        host.declared("A", rect, true);
+        assert!(host.apply(Event::OutputGeometry("A".into(), rect)).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_screen_is_not_declared_to_and_nothing_retries_it_on_a_geometry_event() {
+        // R-13 stays open: no event says plasmashell now has the screen, so a geometry event does not stand in for one
+        let mut h = Host::new();
+        h.apply(Event::ShellUp);
+        assert_eq!(ensure_of(h.apply(Event::OutputAdded("DP-3".into()))), ["DP-3"]);
+        h.ensured("DP-3", Some(&Ensured { outcome: Outcome { status: Status::NoScreen, screen: [0; 4] }, declared: None }));
+        assert!(h.apply(Event::OutputGeometry("DP-3".into(), [0, 0, 1920, 1080])).is_empty());
+        // once an ensure finds the screen, its rect is the panel's
+        assert_eq!(ensure_of(h.apply(Event::ShellDown)), Vec::<String>::new());
+        let acts = h.apply(Event::ShellUp);
+        assert_eq!(acts, [Action::Ensure("DP-3".into(), Some([0, 0, 1920, 1080]))]);
+    }
+
+    #[test]
+    fn a_plasmashell_restart_forgets_the_declarations() {
+        let mut fake = Fake::new(Ok("present 0,0,100,100".into()));
+        run(
+            vec![
+                Event::ShellUp,
+                Event::OutputAdded("A".into()),
+                Event::OutputGeometry("A".into(), [0, 0, 100, 100]),
+                Event::ShellDown,
+                Event::ShellUp, // new plasmashell: ask and declare again, from the panel's rect
+            ],
+            &mut fake,
+        );
+        assert_eq!(fake.scripts.len(), 2);
+        assert_eq!(fake.rects.len(), 2);
+    }
+
+    #[test]
+    fn a_geometry_for_an_output_not_announced_is_ignored() {
+        let mut h = Host::new();
+        h.apply(Event::ShellUp);
+        assert!(h.apply(Event::OutputGeometry("ghost".into(), [0, 0, 1, 1])).is_empty());
+        assert!(h.apply(Event::ShellUp).is_empty());
+    }
+
+    /// review R-28: a renamed output is removed under the old name before it is added under the new one; the host forgets the old one
+    #[test]
+    fn a_renamed_output_is_forgotten_under_the_old_name() {
+        let mut h = Host::new();
+        h.apply(Event::ShellUp);
+        h.apply(Event::OutputAdded("DP-1".into()));
+        h.apply(Event::OutputRemoved("DP-1".into()));
+        assert_eq!(ensure_of(h.apply(Event::OutputAdded("DP-2".into()))), ["DP-2"]);
+        assert_eq!(ensure_of(h.apply(Event::ShellUp)), ["DP-2"], "only the new name is asked about after a restart");
     }
 }

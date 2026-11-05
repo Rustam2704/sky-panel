@@ -13,9 +13,17 @@
 //! do). It registers exactly as `desktop-hosts/spectre/bin/sky-shortcuts-register` and `KGlobalAccel` (KF6, `kglobalaccel.cpp`
 //! `doRegister`, `updateGlobalShortcut`, `getComponent(remember)`) do:
 //! 1. `org.kde.KGlobalAccel` `/kglobalaccel` `doRegister(as [component, action, component friendly, action friendly])`;
-//! 2. `setShortcutKeys(actionId, a(ai) keys, u flags)` with `SetPresent | NoAutoloading` (= 2 | 4). Without `NoAutoloading` the service
-//!    keeps the keys it already holds for the action and drops the new list (the 01.11 lesson recorded in the register script: Print was
-//!    lost). The reply is the keys the service really gave; a different list (a key held by another owner) is a `shortcut-conflict` line;
+//! 2. `setShortcutKeys(actionId, a(ai) keys, u flags)` twice, in the order of `KGlobalAccelPrivate::updateGlobalShortcut`
+//!    (`kglobalaccel.cpp:299-359`, reached through `setGlobalShortcut` -> `setShortcutWithDefault`, 685-699): the ACTIVE keys with
+//!    `SetPresent` (= 2, autoloading), then the DEFAULT keys with `IsDefault` (= 8). The service (`kglobalacceld.cpp:496-545`) keeps the
+//!    keys it already holds for an action that is not fresh and drops the new list (`isAutoloading && !isFresh`), so a rebinding the
+//!    owner made in System Settings survives the next start; a fresh action gets the list given. This is what libplasma does with
+//!    the keys of an applet: it stores what KGlobalAccel reports (`applet.cpp:745-748`, `applet_p.cpp:295-304`) and applies THAT at
+//!    the start (`applet.cpp:143`) - here the service (`kglobalshortcutsrc`) is the store, there is no config of our own to keep in step.
+//!    The old registration (`SetPresent | NoAutoloading`, 01.11, Print lost in the register script) wrote the hard-coded keys over
+//!    the owner's choice at every start (review R-22). The reply is the keys the service really holds: the default, the owner's own
+//!    (`shortcut-registered` carries `key=` the held one and, when it is not the default, `default=`), or none (a key held by another
+//!    owner or cleared by the owner: a `shortcut-conflict` line);
 //! 3. `getComponent(component)` gives the object path (`/component/` + the name with every non `[A-Za-z0-9_]` char replaced by `_`,
 //!    kglobalacceld `component.cpp:142-159`); its signal `globalShortcutPressed(component, action, timestamp)` is the key press.
 //!
@@ -88,7 +96,13 @@ const ALT: i32 = 0x0800_0000;
 const KEY_F1: i32 = 0x0100_0030;
 /// `SetShortcutFlag` of kglobalaccel_p.h.
 const SET_PRESENT: u32 = 2;
+/// Not used by the registration any more (R-22: the stored keys win); kept to name what the old flags were.
+#[cfg(test)]
 const NO_AUTOLOADING: u32 = 4;
+const IS_DEFAULT: u32 = 8;
+/// The flags of the two `setShortcutKeys` calls of one action (`updateGlobalShortcut`: active then default).
+pub const ACTIVE_FLAGS: u32 = SET_PRESENT;
+pub const DEFAULT_FLAGS: u32 = IS_DEFAULT;
 
 /// The component's unique name (the key of its group in `kglobalshortcutsrc`) and its friendly name.
 pub const COMPONENT: &str = "sky-panel";
@@ -134,20 +148,41 @@ pub fn binding_for(component: &str, action: &str) -> Option<&'static Binding> {
     BINDINGS.iter().find(|b| b.action == action)
 }
 
-/// `doRegister` + `setShortcutKeys` of every binding, then `getComponent`: the whole registration over `conn`.
+/// What the service holds for an action after the registration, against the default of the binding.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Held {
+    /// the default key (a fresh action, or the owner never rebound it)
+    Default,
+    /// another first key: the owner's rebinding (kept, R-22)
+    Other(i32),
+    /// no key: held by another owner, or cleared by the owner
+    None,
+}
+
+/// The first non-zero key of the reply, compared with the binding's default.
+pub fn classify(b: &Binding, given: &[(Vec<i32>,)]) -> Held {
+    match given.iter().filter_map(|s| s.0.first().copied()).find(|k| *k != 0) {
+        Some(k) if k == b.key => Held::Default,
+        Some(k) => Held::Other(k),
+        None => Held::None,
+    }
+}
+
+/// `doRegister` + the two `setShortcutKeys` of every binding, then `getComponent`: the whole registration over `conn`.
 pub fn register_all(conn: &Connection) -> zbus::Result<()> {
     for b in &BINDINGS {
         let id = action_id(b);
         conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "doRegister", &(&id,))?;
-        let reply = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setShortcutKeys", &(&id, key_sequences(b), SET_PRESENT | NO_AUTOLOADING))?;
+        let reply = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setShortcutKeys", &(&id, key_sequences(b), ACTIVE_FLAGS))?;
         let given: Vec<(Vec<i32>,)> = reply.body().deserialize()?;
-        let given_keys: Vec<i32> = given.iter().filter_map(|s| s.0.first().copied()).filter(|k| *k != 0).collect();
-        let (key, got) = (format!("{:#x}", b.key), given_keys.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>().join(","));
-        if given_keys == [b.key] {
-            log::info("shortcut-registered", &[("action", b.action), ("key", &key)]);
-        } else {
-            // a key another owner holds: the service keeps the other owner's binding (the stock applets until they are gone)
-            log::warn("shortcut-conflict", &[("action", b.action), ("wanted", &key), ("given", if got.is_empty() { "none" } else { &got })]);
+        // the default is set after the active keys, as the library does (its reply carries nothing)
+        conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setShortcutKeys", &(&id, key_sequences(b), DEFAULT_FLAGS))?;
+        let default = format!("{:#x}", b.key);
+        match classify(b, &given) {
+            Held::Default => log::info("shortcut-registered", &[("action", b.action), ("key", &default)]),
+            Held::Other(k) => log::info("shortcut-registered", &[("action", b.action), ("key", &format!("{k:#x}")), ("default", &default)]),
+            // a key another owner holds (the stock applets until they are gone), or an action the owner cleared
+            Held::None => log::warn("shortcut-conflict", &[("action", b.action), ("wanted", &default), ("given", "none")]),
         }
     }
     let reply = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "getComponent", &(COMPONENT,))?;
@@ -265,13 +300,26 @@ mod tests {
         assert_eq!(BINDINGS.iter().map(|b| (b.menu, b.item)).collect::<Vec<_>>(), [("wifi", "wifi"), ("audio", "audio"), ("power", "battery")]);
     }
 
-    // parity: LIF-009 (the registration arguments are the register script's: the 4-string action id, [key,0,0,0], flags 2|4)
+    // parity: LIF-009 (the 4-string action id, [key,0,0,0]); R-22: the active call autoloads (the stored keys win), the default call is
+    // IsDefault (kglobalaccel.cpp updateGlobalShortcut: SetPresent for the active keys, IsDefault for the default keys; kglobalacceld.h:38-41)
     #[test]
-    fn the_registration_arguments_are_the_register_scripts() {
+    fn the_registration_arguments_let_the_stored_keys_win() {
         let b = &BINDINGS[0];
         assert_eq!(action_id(b), ["sky-panel", "wifi-menu", "Sky Panel", "Open the Wi-Fi menu"]);
         assert_eq!(key_sequences(b), vec![(vec![0x1d00_0030, 0, 0, 0],)]);
-        assert_eq!(SET_PRESENT | NO_AUTOLOADING, 6);
+        assert_eq!(ACTIVE_FLAGS, 2);
+        assert_eq!(ACTIVE_FLAGS & NO_AUTOLOADING, 0, "NoAutoloading would overwrite the owner's rebinding at every start (R-22)");
+        assert_eq!(DEFAULT_FLAGS, 8);
+    }
+
+    // R-22: what the service answers decides the log line: the default, the owner's own key, none
+    #[test]
+    fn the_held_key_is_the_default_the_owners_or_none() {
+        let b = &BINDINGS[0];
+        assert_eq!(classify(b, &[(vec![b.key, 0, 0, 0],)]), Held::Default);
+        assert_eq!(classify(b, &[(vec![0x1d00_0034, 0, 0, 0],)]), Held::Other(0x1d00_0034));
+        assert_eq!(classify(b, &[(vec![0, 0, 0, 0],)]), Held::None);
+        assert_eq!(classify(b, &[]), Held::None);
     }
 
     // parity: LIF-009 (kglobalacceld component.cpp:142-159)

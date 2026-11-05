@@ -47,5 +47,24 @@ PY
     n=$(log_n); kill -TERM "$panel_pid"; wait "$panel_pid" 2>/dev/null; sleep 1
     expect_ev "$n" 'event=shortcut-inactive-failed' 0 'SIGTERM: setInactive without an error' || rc=1
     panel_pid=''
+    # R-22: the owner rebinds wifi-menu in System Settings (= setShortcutKeys with NoAutoloading on the BENCH's own kglobalaccel, on the
+    # private bus only); a restarted panel keeps that key (libplasma applies the key KGlobalAccel reports, applet.cpp:143) and the other
+    # two keep their defaults
+    local moved=486539316 moved_hex=0x1d000034 # Meta+Ctrl+Alt+F5
+    local bus=${DBUS_SESSION_BUS_ADDRESS:-}
+    [[ $bus == unix:path=/tmp/* ]] || { echo "FAIL: refusing to rebind: the session bus ($bus) is not the bench's"; return 1; }
+    busctl --address="$bus" call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel setShortcutKeys 'asa(ai)u' \
+        4 sky-panel wifi-menu 'Sky Panel' 'Open the Wi-Fi menu' 1 4 "$moved" 0 0 0 6 >"$PANEL_BENCH_DIR/rebind.out" 2>&1
+    echo "REBIND_REPLY=$(cat "$PANEL_BENCH_DIR/rebind.out")"
+    start_panel "$PANEL_BENCH_DIR/panel-run2.wl.log" || return 1
+    sleep "${PANEL_RUST_COST_SETTLE:-3}"
+    expect_ev 0 "event=shortcut-registered action=wifi-menu key=$moved_hex default=" 1 'wifi-menu: the owner key survives the restart' || rc=1
+    expect_ev 0 'event=shortcut-registered action=audio-menu key=0x1d000031$' 1 'audio-menu: default' || rc=1
+    expect_ev 0 'event=shortcut-registered action=power-menu key=0x1d000032$' 1 'power-menu: default' || rc=1
+    expect_ev 0 'event=(shortcut-conflict|shortcut-register-failed)' 0 'no conflict after the restart' || rc=1
+    local held; held=$(busctl --address="$bus" call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel shortcutKeys 'as' 4 sky-panel wifi-menu '' '' 2>&1)
+    echo "SERVICE_HOLDS_AFTER_RESTART=$held"
+    grep -q "$moved" <<<"$held" && echo "OK   the service holds the moved key $moved" || { echo "FAIL: the service does not hold $moved"; rc=1; }
+    kill -TERM "$panel_pid"; wait "$panel_pid" 2>/dev/null; panel_pid=''
     return "$rc"
 }

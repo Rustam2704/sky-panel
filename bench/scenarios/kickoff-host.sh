@@ -6,6 +6,9 @@
 #     with the original's (oracle/kickoff-place/outputs2/popups.txt: panel host = origin + (0,47), 655x522)
 #   3 hotplug Virtual-1 off/on: no second kickoff (status=present); with its kickoff removed first (a fresh output) it is added once
 #   4 which kickoff does Meta pick: the kickoff of the second output removed, pointer on it -> where does the popup open
+#   3c (review R-14) Virtual-1 moves (kscreen-doctor position 2880,300) and is rescaled (scale 1), then put back: after each change the panel
+#     re-declares the available rect (a `kickoff-host-strut` line with the new geometry) and the popup opens at origin + (0,47) +-1 (before the
+#     fix it opened 43 px too high after the move). The rows are labelled host-moved / host-rescaled / host-restored in popups.txt.
 #   (visibility) the host draws nothing on the desktop: the wallpaper around it is pixel-equal with and without it
 #   5 the panel restarts: nothing is added twice; a kickoff that lives in a STOCK PANEL containment of the screen counts as present and the
 #     panel containment is not changed
@@ -55,6 +58,18 @@ kh_open_all() {  # kh_open_all <prefix>
     local name x y w h sc
     while read -r name x y w h sc; do kh_open "$1 $name scale=$sc origin=$x,$y logical=${w}x${h}" $((x + w / 2)) $((y + h / 2)); done < <(kh_outputs)
 }
+# kh_geom <connector>: "x,y,w,h" of the screen as plasmashell has it
+kh_geom() { kh_outputs | awk -v n="$1" '$1 == n { print $2 "," $3 "," $4 "," $5 }'; }
+# kh_wait_strut <connector> <x,y,w,h>: the panel logged a re-declaration for exactly that geometry (an event of the panel's log, not a poll
+# of plasmashell); bounded at 15 s
+kh_wait_strut() {
+    local i
+    for i in $(seq 30); do
+        grep -aq "event=kickoff-host-strut output=$1 geometry=$2 strut=set" "$PANEL_BENCH_DIR/panel.wl.log" && return 0
+        sleep .5
+    done
+    return 1
+}
 kh_popups() { python3 "$here/lib/popuppos.py" "$PANEL_BENCH_DIR/plasmashell.log" "$PANEL_BENCH_DIR/marks.txt"; }
 run_scenario() {
     need_panel || return $?
@@ -89,6 +104,27 @@ run_scenario() {
     [[ $c != *'desk=2'* && $c != *'desk=0'* ]] || { echo 'FAIL: fresh output did not get exactly one kickoff'; rc=1; }
     kh_hostlog | tail -3
     kh_open_all 'host-after-fresh'
+    # 3c R-14: Virtual-1 moves, is rescaled, is put back; each time the strut follows and the popup stays at origin + (0, 47)
+    local g
+    mark 'output moved'
+    kscreen-doctor 'output.Virtual-1.position.2880,300' >/dev/null 2>&1 || { echo 'FAIL: kscreen-doctor could not move Virtual-1'; return 1; }
+    sleep 3; g=$(kh_geom Virtual-1); echo "GEOM moved: $g" | tee -a "$out/counts.txt"
+    [[ $g == 2880,300,* ]] || { echo "FAIL: Virtual-1 did not move (geometry $g)"; rc=1; }
+    kh_wait_strut Virtual-1 "$g" || { echo "FAIL: no kickoff-host-strut line for the moved Virtual-1 ($g)"; rc=1; }
+    kh_open_all 'host-moved'
+    mark 'output rescaled'
+    kscreen-doctor 'output.Virtual-1.scale.1' >/dev/null 2>&1 || { echo 'FAIL: kscreen-doctor could not rescale Virtual-1'; return 1; }
+    sleep 3; g=$(kh_geom Virtual-1); echo "GEOM rescaled: $g" | tee -a "$out/counts.txt"
+    [[ $g == 2880,300,2880,1800 ]] || { echo "FAIL: Virtual-1 was not rescaled to 1.0 (geometry $g)"; rc=1; }
+    kh_wait_strut Virtual-1 "$g" || { echo "FAIL: no kickoff-host-strut line for the rescaled Virtual-1 ($g)"; rc=1; }
+    kh_open_all 'host-rescaled'
+    mark 'output restored'
+    kscreen-doctor 'output.Virtual-1.position.2880,0' 'output.Virtual-1.scale.1.4' >/dev/null 2>&1 || { echo 'FAIL: kscreen-doctor could not restore Virtual-1'; return 1; }
+    sleep 3; g=$(kh_geom Virtual-1); echo "GEOM restored: $g" | tee -a "$out/counts.txt"
+    [[ $g == 2880,0,2057,1286 ]] || { echo "FAIL: Virtual-1 was not restored (geometry $g)"; rc=1; }
+    kh_wait_strut Virtual-1 "$g" || { echo "FAIL: no kickoff-host-strut line for the restored Virtual-1 ($g)"; rc=1; }
+    kh_open_all 'host-restored'
+    kh_hostlog | tail -4
     # the host draws nothing: Virtual-0 (scale 1.0) around the applet with it and without it
     finput move 1440 900; sleep 1
     shotm host-visible; cp "$PANEL_BENCH_DIR/host-visible.png" "$out/"
@@ -148,7 +184,7 @@ for line in open(sys.argv[1]):
     print(f"PARITY {m[1]} {m[2]} dx={dx} dy={dy} {'ok' if good else 'FAIL'}")
     ok += good; bad += not good
 print(f"PARITY_ROWS ok={ok} bad={bad}")
-sys.exit(0 if ok >= 6 and bad == 0 else 1)
+sys.exit(0 if ok >= 12 and bad == 0 else 1)   # 6 rows before the R-14 step + 6 of host-moved/-rescaled/-restored (2 outputs each)
 PY
     panel_alive || rc=1
     return "$rc"
