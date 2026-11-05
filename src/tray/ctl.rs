@@ -107,13 +107,39 @@ struct MenuPopup {
     surface: PopupSurface,
     view: MenuView,
     held: Held,
-    cell: usize,
+    /// the panel the menu belongs to (`remove_panel` closes it with the panel)
+    panel: u32,
+    anchor: MenuAnchor,
+}
+
+/// What the menu's anchor rectangle is: a cell of the open grid, or (the grid already closed) the fixed place under the chevron.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAnchor {
+    Cell(usize),
+    Place(Place),
+}
+
+/// What a menu asked for hangs from, decided when it is asked for.
+#[derive(Clone, Debug)]
+enum MenuParent {
+    /// a child of the grid popup, next to a cell
+    Cell(usize),
+    /// a child of the panel's layer surface under the chevron: the grid is gone (an `Activate` that failed after the click closed it)
+    Panel { layer: ZwlrLayerSurfaceV1, scale120: u32, place: Place },
 }
 
 /// A menu asked for and not yet answered: opened when its layout arrives.
 struct PendingMenu {
     key: String,
-    cell: usize,
+    panel: u32,
+    parent: MenuParent,
+}
+
+/// The panel and the grid's place of the latest click on a cell: where the context menu goes when that click's `Activate` fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub panel: u32,
+    place: Place,
 }
 
 /// The wayland pieces a controller call needs (borrowed from `App` for the call).
@@ -152,6 +178,9 @@ pub struct TrayCtl {
     grid: Option<GridPopup>,
     menu: Option<MenuPopup>,
     pending_menu: Option<PendingMenu>,
+    last_origin: Option<Origin>,
+    /// an item's picture changed (a new icon, another status) since the grid was last repainted
+    dirty: bool,
     tokens: HashMap<u32, Then>,
     next_id: u32,
     /// the serial of the last press / touch down: what `xdg_popup.grab` and the activation token are given
@@ -171,6 +200,8 @@ impl TrayCtl {
             grid: None,
             menu: None,
             pending_menu: None,
+            last_origin: None,
+            dirty: false,
             tokens: HashMap::new(),
             next_id: 1,
             serial: 0,
@@ -184,6 +215,11 @@ impl TrayCtl {
 
     pub fn is_open(&self) -> bool {
         self.grid.is_some()
+    }
+
+    /// The panel and place of the latest click on a cell.
+    pub fn last_origin(&self) -> Option<Origin> {
+        self.last_origin
     }
 
     pub fn owns(&self, surface: &WlSurface) -> bool {
@@ -234,6 +270,10 @@ impl TrayCtl {
                 };
                 log::info("tray-item", &[("state", state), ("id", &entry.id), ("key", &key), ("title", &entry.title), ("icon", &data.icon.name)]);
                 let event = if known { TrayEvent::Changed(entry) } else { TrayEvent::Added(entry) };
+                // R-20: the open grid draws `shown_icon()`; a new icon, attention icon or status is a change on screen even though no cell moves
+                if self.items.get(&key).is_some_and(|old| old.icon != data.icon || old.attention != data.attention || old.status != data.status) {
+                    self.dirty = true;
+                }
                 self.model.apply(event.clone());
                 self.cache.invalidate(&key);
                 if hidden {
@@ -250,8 +290,8 @@ impl TrayCtl {
                 self.model.apply(TrayEvent::Removed(key.clone()));
                 Some(TrayEvent::Removed(key))
             }
-            // a dbusmenu fact is not a model fact: `App::tray_host_event` routes it to `menu_event`
-            HostEvent::Menu { .. } => None,
+            // a dbusmenu fact and a failed `Activate` are not model facts: `App::tray_host_event` routes them
+            HostEvent::Menu { .. } | HostEvent::ActivateFailed { .. } => None,
         }
     }
 
@@ -270,6 +310,9 @@ impl TrayCtl {
             log::warn("tray-popup-unavailable", &[("reason", "no xdg_wm_base")]);
             return false;
         };
+        // a menu left from a failed activation hangs from the panel: it goes before the grid opens (one popup at a time)
+        self.close_menu("grid-opened");
+        self.pending_menu = None;
         let grid = Grid::open(&keys);
         let (w, h) = grid.size();
         let size = (w.ceil() as u32, h.ceil() as u32);
@@ -296,6 +339,24 @@ impl TrayCtl {
         let panel = g.panel;
         g.surface.destroy();
         Outcome { closed_panel: Some(panel) }
+    }
+
+    /// R-16: the panel (its output) is going away: the grid and the menu hung from its layer surface go first, the child before the
+    /// parent (the protocol destroys the topmost popup first). `surfaces_panel_gone` does the same for the tooltip and the menu.
+    pub fn panel_gone(&mut self, panel: u32) -> Outcome {
+        if self.last_origin.is_some_and(|o| o.panel == panel) {
+            self.last_origin = None;
+        }
+        if self.pending_menu.as_ref().is_some_and(|p| p.panel == panel) {
+            self.pending_menu = None;
+        }
+        if self.menu.as_ref().is_some_and(|m| m.panel == panel) {
+            self.close_menu("panel-gone");
+        }
+        if self.grid.as_ref().is_some_and(|g| g.panel == panel) {
+            return self.close_grid("panel-gone");
+        }
+        Outcome::default()
     }
 
     fn close_menu(&mut self, reason: &str) {
@@ -360,6 +421,7 @@ impl TrayCtl {
     /// The model changed while the grid is open: follow it.
     pub fn follow_model(&mut self, env: &mut Env<'_>) -> Outcome {
         let keys = self.keys();
+        let dirty = std::mem::take(&mut self.dirty);
         if self.grid.is_none() {
             return Outcome::default();
         }
@@ -367,10 +429,10 @@ impl TrayCtl {
             return self.close_grid("empty");
         }
         let mut grew = false;
-        let mut changed = false;
+        let mut changed = dirty;
         if let Some(g) = self.grid.as_mut() {
             let (c, shape) = g.grid.sync(&keys);
-            changed = c;
+            changed |= c;
             grew = shape == Shape::Grown;
         }
         if grew {
@@ -420,14 +482,9 @@ impl TrayCtl {
                 }
             }
             Ev::Cancel => g.held.cancel(),
-            Ev::Wheel { steps, pos } => {
-                if let (Some(c), Some(host)) = (cell(g, pos), self.host.as_ref())
-                    && let Some(key) = g.grid.key_at(c)
-                {
-                    log::info("tray-scroll", &[("key", key), ("steps", &steps.to_string())]);
-                    host.scroll(key, (steps * 120.0).round() as i32, "vertical");
-                }
-            }
+            // `StatusNotifierItem.qml:77-85`: both axes, each only when its `angleDelta` is not 0
+            Ev::Wheel { steps, pos } => scroll_cell(g, self.host.as_ref(), pos, steps, "vertical"),
+            Ev::WheelX { steps, pos } => scroll_cell(g, self.host.as_ref(), pos, steps, "horizontal"),
             Ev::Button { button, down: true, pos } => {
                 let c = cell(g, pos);
                 g.held.press(button, c);
@@ -460,7 +517,7 @@ impl TrayCtl {
         if wants_menu && let Some(path) = menu_path {
             // the popup stays open until the menu closes; the layout arrives as a host event
             if let Some(host) = self.host.as_ref() {
-                self.pending_menu = Some(PendingMenu { key: key.clone(), cell });
+                self.pending_menu = Some(PendingMenu { key: key.clone(), panel: g.panel, parent: MenuParent::Cell(cell) });
                 host.fetch_menu(&key, &path, 0);
             }
             return Outcome::default();
@@ -471,12 +528,15 @@ impl TrayCtl {
             _ => Action::Activate,
         };
         let surface = g.surface.surface().clone();
-        self.request_token(env, Then::Act { key, action, x: cx, y: cy }, &surface);
+        if action == Action::Activate {
+            self.last_origin = Some(Origin { panel: g.panel, place: g.place });
+        }
+        self.request_token(env, Then::Act { key, action, x: cx, y: cy }, Some(&surface));
         self.close_grid("activated")
     }
 
     /// Ask the compositor for an activation token for `then`; without the protocol the action goes out without one.
-    fn request_token(&mut self, env: &mut Env<'_>, then: Then, surface: &WlSurface) {
+    fn request_token(&mut self, env: &mut Env<'_>, then: Then, surface: Option<&WlSurface>) {
         let (Some(activation), Some(seat)) = (env.activation, env.seat.as_ref()) else {
             log::warn("tray-token", &[("state", "unavailable")]);
             self.run(then, None);
@@ -485,7 +545,9 @@ impl TrayCtl {
         let request = self.next_id();
         let token = activation.get_activation_token(env.qh, TokenData { request });
         token.set_serial(self.serial, seat);
-        token.set_surface(surface);
+        if let Some(surface) = surface {
+            token.set_surface(surface);
+        }
         token.commit();
         log::info("tray-token", &[("state", "requested"), ("request", &request.to_string())]);
         self.tokens.insert(request, then);
@@ -558,22 +620,50 @@ impl TrayCtl {
             return;
         }
         let size = self.menu_size(&view);
-        let (Some(g), Some(globals)) = (self.grid.as_ref(), env.globals()) else { return };
+        let Some(globals) = env.globals() else { return };
         let Some(path) = self.items.get(&pending.key).and_then(|i| i.menu.clone()) else { return };
-        let (cx, cy, cw, ch) = g.grid.cell_rect(pending.cell);
-        let place = Place {
-            anchor_rect: (cx as i32, cy as i32, cw as i32, ch as i32),
-            anchor: Anchor::TopRight,
-            gravity: Gravity::BottomRight,
-            adjust: default_adjust(),
-        };
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_id();
         let grab = env.seat.as_ref().map(|s| (s, self.serial));
-        let scale120 = g.surface.dpr() * 120.0;
-        let surface = PopupSurface::create(&globals, env.qh, id, Parent::Popup(g.surface.xdg()), size, &place, scale120.round() as u32, grab);
+        let (surface, anchor) = match &pending.parent {
+            MenuParent::Cell(cell) => {
+                let Some(g) = self.grid.as_ref() else { return };
+                let place = cell_place(&g.grid, *cell);
+                let scale120 = (g.surface.dpr() * 120.0).round() as u32;
+                (PopupSurface::create(&globals, env.qh, id, Parent::Popup(g.surface.xdg()), size, &place, scale120, grab), MenuAnchor::Cell(*cell))
+            }
+            MenuParent::Panel { layer, scale120, place } => {
+                if self.grid.is_some() {
+                    // the grid was opened again while the layout was on its way: that popup wins
+                    return;
+                }
+                (PopupSurface::create(&globals, env.qh, id, Parent::Layer(layer), size, place, *scale120, grab), MenuAnchor::Place(*place))
+            }
+        };
         log::info("tray-menu", &[("state", "open"), ("key", &pending.key), ("rows", &view.rows().len().to_string()), ("size", &format!("{}x{}", size.0, size.1))]);
-        self.menu = Some(MenuPopup { key: pending.key, path, surface, view, held: Held::default(), cell: pending.cell });
+        self.menu = Some(MenuPopup { key: pending.key, path, surface, view, held: Held::default(), panel: pending.panel, anchor });
+    }
+
+    /// `SystemTray::openContextMenu`: the item's dbusmenu when it has one (`StatusNotifierItemSource::contextMenu` -> `updateMenu`), else
+    /// `ContextMenu(x, y)` with a token (`systemtray.cpp:553-581`).
+    fn open_context_menu(&mut self, env: &mut Env<'_>, key: &str, x: i32, y: i32, panel: u32, parent: MenuParent) {
+        let Some(item) = self.items.get(key) else { return };
+        match (item.menu.clone(), self.host.as_ref()) {
+            (Some(path), Some(host)) => {
+                self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent });
+                host.fetch_menu(key, &path, 0);
+            }
+            // the stock tray passes no window (`xdgActivationToken(nullptr, {})`): no surface goes with the request
+            _ => self.request_token(env, Then::Act { key: key.to_string(), action: Action::ContextMenu, x, y }, None),
+        }
+    }
+
+    /// `Activate` of the latest click was answered with an error: "on error try to invoke the context menu, a workaround primarily for
+    /// apps using libappindicator" (`systemtray.cpp` `activate`, the single-shot `activateResult` connection). The grid closed with the
+    /// click, so the menu hangs from the panel under the chevron, where the grid was (deviation M-RV-F2-1).
+    pub fn activate_failed(&mut self, env: &mut Env<'_>, key: &str, x: i32, y: i32, layer: &ZwlrLayerSurfaceV1, scale120: u32) {
+        let Some(origin) = self.last_origin else { return };
+        log::info("tray-activate-failed", &[("key", key)]);
+        self.open_context_menu(env, key, x, y, origin.panel, MenuParent::Panel { layer: layer.clone(), scale120, place: origin.place });
     }
 
     /// The list changed (a layout answer, a submenu entered or left): new size when the rows differ, then repaint.
@@ -581,10 +671,15 @@ impl TrayCtl {
         let Some(view) = self.menu.as_ref().map(|m| m.view.clone()) else { return };
         let size = self.menu_size(&view);
         let Some(globals) = env.globals() else { return };
-        let (Some(g), Some(m)) = (self.grid.as_ref(), self.menu.as_mut()) else { return };
+        let Some(m) = self.menu.as_mut() else { return };
         if m.surface.size() != size {
-            let (cx, cy, cw, ch) = g.grid.cell_rect(m.cell);
-            let place = Place { anchor_rect: (cx as i32, cy as i32, cw as i32, ch as i32), anchor: Anchor::TopRight, gravity: Gravity::BottomRight, adjust: default_adjust() };
+            let place = match m.anchor {
+                MenuAnchor::Cell(cell) => {
+                    let Some(g) = self.grid.as_ref() else { return };
+                    cell_place(&g.grid, cell)
+                }
+                MenuAnchor::Place(place) => place,
+            };
             m.surface.resize(&globals, env.qh, size, &place, 1);
         }
         self.draw_menu(env);
@@ -605,7 +700,7 @@ impl TrayCtl {
                 }
             }
             Ev::Cancel => m.held.cancel(),
-            Ev::Wheel { .. } => {}
+            Ev::Wheel { .. } | Ev::WheelX { .. } => {}
             Ev::Button { button, down: true, pos } => {
                 let row = m.view.row_at(pos.1);
                 m.held.press(button, row);
@@ -620,7 +715,7 @@ impl TrayCtl {
                     Pick::Nothing => {}
                     Pick::Click(id) => {
                         let (key, path, surface) = (m.key.clone(), m.path.clone(), m.surface.surface().clone());
-                        self.request_token(env, Then::MenuClick { key, path, id }, &surface);
+                        self.request_token(env, Then::MenuClick { key, path, id }, Some(&surface));
                         // the menu is done: both popups go, and the chevron's underline with the grid (the caller sees `closed_panel`)
                         return self.close_grid("menu-clicked");
                     }
@@ -636,6 +731,28 @@ impl TrayCtl {
             }
         }
         Outcome::default()
+    }
+}
+
+/// The menu next to a cell: its top-right corner, growing down and to the right.
+fn cell_place(grid: &Grid, cell: usize) -> Place {
+    let (cx, cy, cw, ch) = grid.cell_rect(cell);
+    Place { anchor_rect: (cx as i32, cy as i32, cw as i32, ch as i32), anchor: Anchor::TopRight, gravity: Gravity::BottomRight, adjust: default_adjust() }
+}
+
+/// `angleDelta` of a wheel event of `steps` notches (one notch = 120), or `None` when it rounds to 0.
+fn scroll_delta(steps: f64) -> Option<i32> {
+    let delta = (steps * 120.0).round() as i32;
+    (delta != 0).then_some(delta)
+}
+
+fn scroll_cell(g: &GridPopup, host: Option<&Host>, pos: (f64, f64), steps: f64, orientation: &str) {
+    let (Some(delta), Some(host)) = (scroll_delta(steps), host) else { return };
+    if let Some(c) = g.grid.cell_at(pos.0, pos.1)
+        && let Some(key) = g.grid.key_at(c)
+    {
+        log::info("tray-scroll", &[("key", key), ("steps", &steps.to_string()), ("orientation", orientation)]);
+        host.scroll(key, delta, orientation);
     }
 }
 
@@ -712,6 +829,12 @@ impl App {
             self.tray_with_env(|t, env| t.menu_event(env, &key, event));
             return;
         }
+        if let HostEvent::ActivateFailed { key, x, y } = event {
+            let Some(origin) = self.tray.last_origin() else { return };
+            let Some((layer, scale120)) = self.panels.iter().find(|p| p.id == origin.panel).and_then(|p| Some((p.layer().clone(), p.placement()?.scale120))) else { return };
+            self.tray_with_env(|t, env| t.activate_failed(env, &key, x, y, &layer, scale120));
+            return;
+        }
         let Some(tev) = self.tray.host_event(event) else { return };
         let mut closed = None;
         {
@@ -749,6 +872,11 @@ impl App {
             // nothing to show (the last icon left between the press and the release): the underline goes out again
             self.tray_outcome(Outcome { closed_panel: Some(panel) });
         }
+    }
+
+    /// R-16: a panel is being removed (its output went): the tray's popups hung from it close first. Called by `remove_panel`.
+    pub(crate) fn tray_panel_gone(&mut self, panel: u32) {
+        let _ = self.tray.panel_gone(panel);
     }
 
     pub(crate) fn tray_owns(&self, surface: &WlSurface) -> bool {
@@ -822,6 +950,43 @@ mod tests {
         assert!(matches!(t.host_event(HostEvent::Gone(":1.1/SNI".into())), Some(TrayEvent::Removed(_))));
         assert!(t.entries_ref().is_empty());
         assert_eq!(t.host_event(HostEvent::Watcher { present: true }), None);
+    }
+
+    // R-19: the delta of a wheel event is angleDelta (120 per notch); an event that rounds to 0 sends nothing
+    #[test]
+    fn a_wheel_delta_of_zero_is_not_a_scroll() {
+        assert_eq!(scroll_delta(1.0), Some(120));
+        assert_eq!(scroll_delta(-2.0), Some(-240));
+        assert_eq!(scroll_delta(0.5), Some(60));
+        assert_eq!(scroll_delta(0.0), None);
+        assert_eq!(scroll_delta(0.003), None, "rounds to 0: `wheel.angleDelta.y !== 0` is false");
+    }
+
+    // R-20: a new icon, attention icon or status of a known item marks the open grid for a repaint; an identical record does not
+    #[test]
+    fn a_changed_picture_marks_the_grid_dirty_and_a_same_record_does_not() {
+        let mut t = TrayCtl::new("{}");
+        t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI")));
+        assert!(!t.dirty, "a new item is a model change (a cell), not a repaint of a known one");
+        t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI")));
+        assert!(!t.dirty, "the same record again");
+        let mut d = data("Steam", ":1.1/SNI");
+        d.icon.name = "steam-new".into();
+        t.host_event(HostEvent::Item(d));
+        assert!(t.dirty, "NewIcon: another icon name");
+        t.dirty = false;
+        let mut d = data("Steam", ":1.1/SNI");
+        d.icon.name = "steam-new".into();
+        d.status = super::super::Status::NeedsAttention;
+        t.host_event(HostEvent::Item(d));
+        assert!(t.dirty, "NewStatus");
+        t.dirty = false;
+        let mut d = data("Steam", ":1.1/SNI");
+        d.icon.name = "steam-new".into();
+        d.status = super::super::Status::NeedsAttention;
+        d.title = "another title".into();
+        t.host_event(HostEvent::Item(d));
+        assert!(!t.dirty, "a title is not on the grid");
     }
 
     #[test]

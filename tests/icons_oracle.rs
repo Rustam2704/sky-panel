@@ -5,13 +5,12 @@
 use std::path::Path;
 
 use serde_json::Value as J;
-use sky_panel::render::icons::{IconThemes, FALLBACK_ICON, kirigami_icon_file};
+use sky_panel::render::icons::{IconThemes, FALLBACK_ICON};
 use sky_panel::render::ninepatch::{NinePatch, substitute_tokens};
 use sky_panel::settings::DesktopDirs;
 use sky_panel::settings::pyvalue;
 
 mod common;
-use common::{diff, load};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
@@ -92,30 +91,29 @@ fn apple_and_power_pictures_are_byte_equal_to_the_qtsvg_references() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// The launcher is a `Kirigami.Icon` (QIcon pixmap + its own texture scaling), a Qt pipeline the vector module does not translate
-/// (50-done-2-R.md "not covered"): resvg against the Qt references with the re-measured ceilings of the 0.6 method (step 2.1a).
+/// The launcher is a `Kirigami.Icon`: its pictures are compared with the original panel's, byte for byte, in tests/launcher_oracle.rs (step
+/// 2.R2; the resvg ceilings that stood here are gone). What this file pins is the FILE choice of the KDE loader (kiconthemes 6.31.0, not the
+/// freedesktop lookup `IconThemes::lookup` of the dock): at 1.0 the `22x22` directory, at 1.4 the scaled `22x22@2x` one (a scaled directory of
+/// exactly the requested size is searched first), `.png` before `.svg` inside one theme, a name's last `-word` cut off in every theme before
+/// the next theme is looked at.
 #[test]
-fn the_launcher_picture_is_within_the_remeasured_ceiling() {
-    let manifest = json(MANIFEST);
-    let (mut n, mut worst) = (0, (0.0f64, 0.0f64, 0.0f64));
-    for p in manifest["pictures"].as_array().expect("pictures") {
-        if p["item"] != "launcher" {
-            continue;
-        }
-        let Some(file) = p["system_file"].as_str() else { continue };
-        for (scale, entry) in p["scales"].as_object().expect("scales") {
-            let want = load(entry["file"].as_str().expect("file").trim_start_matches("./"));
-            let dpr: f64 = scale.parse().expect("dpr");
-            // Kirigami.Icon with the file as its source: px(40)/1.4 logical box, rounded icon size, centred
-            let got = kirigami_icon_file(Path::new(file), 40.0 / 1.4, dpr).unwrap_or_else(|| panic!("{file} did not render"));
-            let d = diff(&got, &want, true).unwrap_or_else(|| panic!("launcher {scale}: size"));
-            worst = (worst.0.max(d.mae), worst.1.max(f64::from(d.max)), worst.2.max(d.bad));
-            n += 1;
-        }
-    }
-    println!("RESVG-REMEASURE launcher: {n} comparisons, worst blur mae {:.3} max {} bad {:.4}", worst.0, worst.1, worst.2);
-    assert!(n >= 2, "{n} comparisons");
-    assert!(worst.0 <= 0.53 && worst.1 <= 14.0 && worst.2 <= 0.001, "launcher: {worst:?}");
+fn the_kde_loader_picks_the_file_kirigami_draws() {
+    let mut themes = IconThemes::from_env(env);
+    let loader = themes.kde_loader(&["Sky-Dark-Icons"]);
+    assert_eq!(loader.chain(), ["Sky-Dark-Icons", "Papirus-Dark", "breeze-dark", "breeze", "hicolor"]);
+    let pick = |name: &str, scale: f64| loader.icon_file(name, 22, scale).map(|(p, unknown)| (p.to_string_lossy().into_owned(), unknown));
+    let (f1, _) = pick("firefox-developer-edition", 1.0).expect("found");
+    let (f14, _) = pick("firefox-developer-edition", 1.4).expect("found");
+    assert!(f1.ends_with("Papirus-Dark/22x22/apps/firefox-developer-edition.svg"), "{f1}");
+    assert!(f14.ends_with("Papirus-Dark/22x22@2x/apps/firefox-developer-edition.svg"), "{f14}");
+    let (x14, _) = pick("application-x-executable", 1.4).expect("found");
+    assert!(x14.ends_with("Papirus-Dark/22x22@2x/mimetypes/application-x-executable.svg"), "{x14}");
+    // a name that exists nowhere is the `unknown` icon (Kirigami.Icon's default fallback), flagged (a hyphenated name is cut word by word first: `no-such-icon` finds `no.svg`)
+    let (u, unknown) = pick("nosuchiconxyzr2", 1.0).expect("unknown icon");
+    assert!(unknown && u.ends_with("/unknown.svg"), "{u}");
+    // the user's PNG launcher icons (hicolor, `.png` extension first): at 1.4 the 32x32 directory (22 * 1.4 = 30 asked), at 1.0 the closest
+    let (p14, _) = pick("light-year", 1.4).expect("found");
+    assert!(p14.ends_with("hicolor/32x32/apps/light-year.png"), "{p14}");
 }
 
 #[test]

@@ -58,3 +58,12 @@ needle = "        id: compact\n"
 assert src.count(needle) == 1, "indicator QML changed: compact anchor"
 src = src.replace(needle, needle + "        readonly property Item benchImage: art\n", 1)
 ind.write_text(src)
+
+# step 2.R2: a `launcher` indicator keeps the clock picture of the applet's DEFAULT kind (`kind` is `clock` until the configuration is
+# applied; `setMarkup` does not run for an empty `genmonName`, so the first protocol stays: REGISTER candidate). The stray picture covers the
+# Kirigami.Icon under test; the private copy does not show the art of a launcher indicator (the Icon item itself is untouched). The
+# `power` indicator has the same stale picture (no genmon script for its kind): it hung 86 px wide over the last launcher.
+src = ind.read_text()
+needle = "            visible: compact.hasArt\n"
+assert src.count(needle) == 1, "indicator QML changed: art visible anchor"
+ind.write_text(src.replace(needle, '            visible: compact.hasArt && root.kind !== "launcher" && root.kind !== "power"\n', 1))

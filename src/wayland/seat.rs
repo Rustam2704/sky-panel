@@ -168,10 +168,15 @@ impl PointerHandler for App {
                         self.deliver(&e.surface, src, Ev::Button { button, down, pos });
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
+                PointerEventKind::Axis { horizontal, vertical, .. } => {
                     let steps = wheel_steps(vertical.value120, vertical.discrete, vertical.absolute);
                     if steps != 0.0 {
                         self.deliver(&e.surface, src, Ev::Wheel { steps, pos });
+                    }
+                    // the same sign rule as the vertical axis (Qt flips both wayland axes); the vertical event goes first, as in `StatusNotifierItem.qml:77-85`
+                    let steps = wheel_steps(horizontal.value120, horizontal.discrete, horizontal.absolute);
+                    if steps != 0.0 {
+                        self.deliver(&e.surface, src, Ev::WheelX { steps, pos });
                     }
                 }
             }

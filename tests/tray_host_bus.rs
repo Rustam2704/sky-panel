@@ -1,0 +1,642 @@
+//! Fix F2 (code review R-12, R-17..R-19, R-21 and the "Worker has no test" gap) on a real (private) D-Bus daemon: the StatusNotifier host of
+//! `tray` (`spawn_with`) against a stand-in watcher and stand-in items (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`).
+//! What is proven here, with the receiver's own record of what arrived (never the host's log):
+//!
+//! * R-12: an item that answers `ProvideXdgActivationToken` with an error still gets `Activate` / `SecondaryActivate` / `ContextMenu` / the
+//!   dbusmenu `Event` (`statusnotifieritemsource.cpp:615-620`, `systemtray.cpp:528-532`);
+//! * R-17: an `Activate` answered with an error comes back as `HostEvent::ActivateFailed` (the controller then opens the context menu);
+//! * R-18: dbusmenu signals are attributed by sender AND menu path (two items on one connection);
+//! * R-19: `Scroll` with a delta of 0 is never sent; a call to an item that never answers delays nobody and makes no thread;
+//! * R-21: an item string the bus refuses does not end the worker; the watcher leaving and returning; an owner leaving without unregistering;
+//! * the menu fetch (`AboutToShow` -> `GetLayout`) with no waiting, even when `AboutToShow` fails.
+//!
+//! `dbus-daemon` runs on a private socket; the tests skip when it is missing.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sky_panel::tray::menu::MenuEvent;
+use sky_panel::tray::{Action, Emit, Host, HostEvent};
+use zbus::blocking::Connection;
+use zbus::blocking::connection::Builder;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Structure, Value};
+
+const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+const ITEM_IFACE: &str = "org.kde.StatusNotifierItem";
+const MENU_IFACE: &str = "com.canonical.dbusmenu";
+
+struct Daemon {
+    child: Child,
+    address: String,
+}
+
+impl Daemon {
+    fn start() -> Option<Daemon> {
+        let mut child = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let mut line = String::new();
+        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
+        Some(Daemon { child, address: line.trim().to_string() })
+    }
+
+    fn builder(&self) -> Builder<'_> {
+        Builder::address(self.address.as_str()).unwrap()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+macro_rules! daemon_or_skip {
+    () => {
+        match Daemon::start() {
+            Some(d) => d,
+            None => {
+                eprintln!("SKIP: dbus-daemon is not available");
+                return;
+            }
+        }
+    };
+}
+
+/// What an item (or a menu) received, one line per call: `Activate 5 6`, `ProvideXdgActivationToken tok`, `Event 3 clicked`.
+type Calls = Arc<Mutex<Vec<String>>>;
+
+fn calls_of(c: &Calls) -> Vec<String> {
+    c.lock().unwrap().clone()
+}
+
+/// Wait until the record satisfies `done`.
+fn wait_calls(c: &Calls, what: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = calls_of(c);
+        if done(&now) {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}; calls so far = {now:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the stand-in watcher
+
+struct Watcher {
+    items: Vec<String>,
+    hosts: Calls,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl Watcher {
+    #[zbus(name = "RegisterStatusNotifierHost")]
+    fn register_host(&self, service: &str) {
+        self.hosts.lock().unwrap().push(service.to_string());
+    }
+
+    #[zbus(name = "RegisterStatusNotifierItem")]
+    fn register_item(&mut self, service: &str) {
+        self.items.push(service.to_string());
+    }
+
+    #[zbus(property, name = "RegisteredStatusNotifierItems")]
+    fn registered(&self) -> Vec<String> {
+        self.items.clone()
+    }
+}
+
+struct WatcherSide {
+    conn: Connection,
+    hosts: Calls,
+}
+
+impl WatcherSide {
+    fn start(d: &Daemon, items: &[&str]) -> WatcherSide {
+        let hosts: Calls = Arc::default();
+        let conn = d.builder().name(WATCHER).unwrap().serve_at(WATCHER_PATH, Watcher { items: items.iter().map(|s| s.to_string()).collect(), hosts: hosts.clone() }).unwrap().build().expect("watcher");
+        WatcherSide { conn, hosts }
+    }
+
+    fn registered(&self, key: &str) {
+        self.conn.object_server().interface::<_, Watcher>(WATCHER_PATH).unwrap().get_mut().items.push(key.to_string());
+        self.conn.emit_signal(None::<&str>, WATCHER_PATH, WATCHER, "StatusNotifierItemRegistered", &(key,)).unwrap();
+    }
+
+    fn unregistered(&self, key: &str) {
+        self.conn.emit_signal(None::<&str>, WATCHER_PATH, WATCHER, "StatusNotifierItemUnregistered", &(key,)).unwrap();
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the stand-in items
+
+/// `org.kde.StatusNotifierItem` at one object path.
+struct Item {
+    id: String,
+    menu: String,
+    calls: Calls,
+    /// false: `ProvideXdgActivationToken` answers `UnknownMethod`, as an SNI without that Plasma extension does
+    token_method: bool,
+    /// true: `Activate` answers an error (libappindicator items)
+    activate_fails: bool,
+    /// `Activate` waits on this lock: an item that never answers while the test holds it
+    hang: Option<Arc<Mutex<()>>>,
+}
+
+#[zbus::interface(name = "org.kde.StatusNotifierItem")]
+impl Item {
+    fn activate(&self, x: i32, y: i32) -> zbus::fdo::Result<()> {
+        self.calls.lock().unwrap().push(format!("Activate {x} {y}"));
+        if let Some(h) = &self.hang {
+            drop(h.lock().unwrap());
+        }
+        if self.activate_fails { Err(zbus::fdo::Error::Failed("no Activate".into())) } else { Ok(()) }
+    }
+
+    fn secondary_activate(&self, x: i32, y: i32) {
+        self.calls.lock().unwrap().push(format!("SecondaryActivate {x} {y}"));
+    }
+
+    fn context_menu(&self, x: i32, y: i32) {
+        self.calls.lock().unwrap().push(format!("ContextMenu {x} {y}"));
+    }
+
+    fn scroll(&self, delta: i32, orientation: &str) {
+        self.calls.lock().unwrap().push(format!("Scroll {delta} {orientation}"));
+    }
+
+    fn provide_xdg_activation_token(&self, token: &str) -> zbus::fdo::Result<()> {
+        self.calls.lock().unwrap().push(format!("ProvideXdgActivationToken {token}"));
+        if self.token_method { Ok(()) } else { Err(zbus::fdo::Error::UnknownMethod("no ProvideXdgActivationToken".into())) }
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    #[zbus(property)]
+    fn title(&self) -> String {
+        format!("title of {}", self.id)
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> String {
+        "Active".into()
+    }
+
+    #[zbus(property)]
+    fn category(&self) -> String {
+        "ApplicationStatus".into()
+    }
+
+    #[zbus(property)]
+    fn icon_name(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn icon_theme_path(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn item_is_menu(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn menu(&self) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(self.menu.as_str()).unwrap()
+    }
+}
+
+type WireNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+/// `com.canonical.dbusmenu` at one object path: a root with two rows.
+struct Menu {
+    calls: Calls,
+    about_to_show_fails: bool,
+}
+
+#[zbus::interface(name = "com.canonical.dbusmenu")]
+impl Menu {
+    fn about_to_show(&self, id: i32) -> zbus::fdo::Result<bool> {
+        self.calls.lock().unwrap().push(format!("AboutToShow {id}"));
+        if self.about_to_show_fails { Err(zbus::fdo::Error::UnknownMethod("no AboutToShow".into())) } else { Ok(false) }
+    }
+
+    fn get_layout(&self, parent: i32, depth: i32, names: Vec<String>) -> (u32, WireNode) {
+        self.calls.lock().unwrap().push(format!("GetLayout {parent} {depth} {}", names.len()));
+        let row = |id: i32, label: &str| {
+            let mut props: HashMap<String, OwnedValue> = HashMap::new();
+            props.insert("label".into(), OwnedValue::try_from(Value::from(label)).unwrap());
+            OwnedValue::try_from(Value::Structure(Structure::from((id, props, Vec::<OwnedValue>::new())))).unwrap()
+        };
+        (1, (parent, HashMap::new(), vec![row(1, "Open"), row(2, "Quit")]))
+    }
+
+    fn event(&self, id: i32, kind: &str, _data: OwnedValue, _timestamp: u32) {
+        self.calls.lock().unwrap().push(format!("Event {id} {kind}"));
+    }
+}
+
+/// One connection owning `name` (or only its unique name) and serving items at `paths`, each with its own menu at `<path>Menu`.
+struct App {
+    conn: Connection,
+    /// the key the watcher announces for item `i`
+    keys: Vec<String>,
+    item_calls: Vec<Calls>,
+    menu_calls: Vec<Calls>,
+}
+
+struct Spec {
+    id: &'static str,
+    token_method: bool,
+    activate_fails: bool,
+    about_to_show_fails: bool,
+    hang: Option<Arc<Mutex<()>>>,
+}
+
+impl Spec {
+    fn new(id: &'static str) -> Spec {
+        Spec { id, token_method: true, activate_fails: false, about_to_show_fails: false, hang: None }
+    }
+}
+
+impl App {
+    fn start(d: &Daemon, name: Option<&str>, specs: Vec<Spec>) -> App {
+        let mut b = d.builder();
+        if let Some(n) = name {
+            b = b.name(n).unwrap();
+        }
+        let (mut item_calls, mut menu_calls, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, s) in specs.into_iter().enumerate() {
+            let (ic, mc): (Calls, Calls) = (Arc::default(), Arc::default());
+            let (path, menu) = (format!("/Item{i}"), format!("/Item{i}Menu"));
+            b = b
+                .serve_at(path.clone(), Item { id: s.id.into(), menu: menu.clone(), calls: ic.clone(), token_method: s.token_method, activate_fails: s.activate_fails, hang: s.hang })
+                .unwrap()
+                .serve_at(menu.clone(), Menu { calls: mc.clone(), about_to_show_fails: s.about_to_show_fails })
+                .unwrap();
+            item_calls.push(ic);
+            menu_calls.push(mc);
+            paths.push(path);
+        }
+        let conn = b.build().expect("app");
+        let service = name.map_or_else(|| conn.unique_name().unwrap().to_string(), str::to_string);
+        let keys = paths.iter().map(|p| format!("{service}{p}")).collect();
+        App { conn, keys, item_calls, menu_calls }
+    }
+
+    fn signal(&self, path: &str, iface: &str, member: &str) {
+        match iface {
+            MENU_IFACE => self.conn.emit_signal(None::<&str>, path, iface, member, &(1u32, 0i32)).unwrap(),
+            _ => self.conn.emit_signal(None::<&str>, path, iface, member, &()).unwrap(),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the host under test
+
+struct Rig {
+    host: Host,
+    rx: Receiver<HostEvent>,
+}
+
+fn host(d: &Daemon, name: &str) -> Rig {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |e| {
+        let _ = tx.lock().unwrap().send(e);
+    });
+    let address = d.address.clone();
+    let host = sky_panel::tray::spawn_with(move || sky_panel::dbus::connect(&address.parse()?), emit, name.to_string()).expect("spawn");
+    Rig { host, rx }
+}
+
+impl Rig {
+    /// The next event satisfying `pick`, others dropped.
+    fn wait<T>(&self, what: &str, pick: impl Fn(&HostEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(e) => {
+                    if let Some(t) = pick(&e) {
+                        return t;
+                    }
+                }
+                Err(_) => panic!("timed out waiting for: {what}"),
+            }
+        }
+    }
+
+    /// The item with this key is on the host (its `GetAll` came back).
+    fn item(&self, key: &str) {
+        self.wait(&format!("item {key}"), |e| matches!(e, HostEvent::Item(d) if d.key == key).then_some(()));
+    }
+
+    /// Nothing that `pick` selects arrives within `ms`.
+    fn never<T>(&self, ms: u64, pick: impl Fn(&HostEvent) -> Option<T>) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(e) => {
+                    if pick(&e).is_some() {
+                        return false;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ R-12
+
+// R-12: a failing ProvideXdgActivationToken never drops the action that follows it
+#[test]
+fn an_item_without_the_token_method_still_gets_every_action() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let mut spec = Spec::new("plain");
+    spec.token_method = false;
+    let app = App::start(&d, None, vec![spec]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-r12");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    let key = app.keys[0].clone();
+
+    rig.host.act(&key, Action::Activate, 5, 6, Some("tok".into()));
+    rig.host.act(&key, Action::Secondary, 7, 8, Some("tok".into()));
+    rig.host.act(&key, Action::ContextMenu, 9, 10, Some("tok".into()));
+    let got = wait_calls(&app.item_calls[0], "three actions after three failing tokens", |c| c.iter().filter(|l| !l.starts_with("Provide")).count() == 3);
+    assert_eq!(got.iter().filter(|l| l.starts_with("ProvideXdgActivationToken tok")).count(), 3, "the token goes first each time: {got:?}");
+    for want in ["Activate 5 6", "SecondaryActivate 7 8", "ContextMenu 9 10"] {
+        assert!(got.iter().any(|l| l == want), "{want} missing in {got:?}");
+    }
+    // each action is preceded by its token call (the order the stock tray uses)
+    for (i, l) in got.iter().enumerate() {
+        if !l.starts_with("Provide") {
+            assert!(got[i - 1].starts_with("ProvideXdgActivationToken"), "{got:?}");
+        }
+    }
+    // the dbusmenu Event too
+    rig.host.click_menu(&key, "/Item0Menu", 2, Some("tok2".into()));
+    let ev = wait_calls(&app.menu_calls[0], "menu Event", |c| c.iter().any(|l| l.starts_with("Event")));
+    assert!(ev.contains(&"Event 2 clicked".to_string()), "{ev:?}");
+    assert!(calls_of(&app.item_calls[0]).contains(&"ProvideXdgActivationToken tok2".to_string()));
+    // no token (no xdg_activation): the action alone
+    rig.host.act(&key, Action::Activate, 1, 2, None);
+    wait_calls(&app.item_calls[0], "tokenless Activate", |c| c.contains(&"Activate 1 2".to_string()));
+}
+
+// ------------------------------------------------------------------------------------------------ R-17
+
+// R-17: an Activate answered with an error is reported (the controller opens the context menu); a good one is not
+#[test]
+fn a_failed_activate_is_reported_and_a_good_one_is_not() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let mut bad = Spec::new("appindicator");
+    bad.activate_fails = true;
+    let app = App::start(&d, None, vec![bad, Spec::new("good")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-r17");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    for k in &app.keys {
+        w.registered(k);
+        rig.item(k);
+    }
+    rig.host.act(&app.keys[1], Action::Activate, 1, 1, Some("t".into()));
+    wait_calls(&app.item_calls[1], "good Activate", |c| c.contains(&"Activate 1 1".to_string()));
+    assert!(rig.never(300, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())), "a successful Activate is not a failure");
+    rig.host.act(&app.keys[0], Action::Activate, 11, 12, Some("t".into()));
+    let (key, x, y) = rig.wait("ActivateFailed", |e| match e {
+        HostEvent::ActivateFailed { key, x, y } => Some((key.clone(), *x, *y)),
+        _ => None,
+    });
+    assert_eq!((key.as_str(), x, y), (app.keys[0].as_str(), 11, 12));
+    // SecondaryActivate / ContextMenu are not watched: no failure event from them
+    rig.host.act(&app.keys[0], Action::Secondary, 1, 1, None);
+    assert!(rig.never(300, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())));
+}
+
+// ------------------------------------------------------------------------------------------------ the menu fetch
+
+// the fetch is two sends chained by the worker; an AboutToShow that errors still gets its GetLayout
+#[test]
+fn a_menu_is_fetched_even_when_about_to_show_fails() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let mut spec = Spec::new("menu");
+    spec.about_to_show_fails = true;
+    let app = App::start(&d, None, vec![spec, Spec::new("menu-ok")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-menu");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    for k in &app.keys {
+        w.registered(k);
+        rig.item(k);
+    }
+    for (i, k) in app.keys.iter().enumerate() {
+        rig.host.fetch_menu(k, &format!("/Item{i}Menu"), 0);
+        let layout = rig.wait("layout", |e| match e {
+            HostEvent::Menu { key, event: MenuEvent::Layout { parent: 0, layout } } if key == k => Some(layout.clone()),
+            _ => None,
+        });
+        assert_eq!(layout.children.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Open", "Quit"]);
+        let got = calls_of(&app.menu_calls[i]);
+        assert_eq!(got, ["AboutToShow 0", "GetLayout 0 -1 0"], "AboutToShow, then GetLayout, in this order");
+    }
+    // a menu path that does not exist: a failed fact, not a hang
+    rig.host.fetch_menu(&app.keys[0], "/NoSuchMenu", 0);
+    rig.wait("failed", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed(_), .. }).then_some(()));
+}
+
+// ------------------------------------------------------------------------------------------------ R-18
+
+// R-18: two items on one connection: a dbusmenu signal belongs to the item whose menu path sent it
+#[test]
+fn dbusmenu_signals_are_attributed_by_sender_and_menu_path() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    // a well-known name: the host resolves its owner first (`GetNameOwner`), then matches signals by the unique name
+    let app = App::start(&d, Some("org.kde.StatusNotifierItem-4242-1"), vec![Spec::new("first"), Spec::new("second")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-r18");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    for k in &app.keys {
+        w.registered(k);
+        rig.item(k);
+    }
+    app.signal("/Item1Menu", MENU_IFACE, "LayoutUpdated");
+    let who = rig.wait("Changed", |e| match e {
+        HostEvent::Menu { key, event: MenuEvent::Changed } => Some(key.clone()),
+        _ => None,
+    });
+    assert_eq!(who, app.keys[1], "the second item's menu changed, not the first's");
+    assert!(rig.never(300, |e| matches!(e, HostEvent::Menu { .. }).then_some(())), "exactly one fact");
+    app.signal("/Item0Menu", MENU_IFACE, "LayoutUpdated");
+    let who = rig.wait("Changed", |e| match e {
+        HostEvent::Menu { key, event: MenuEvent::Changed } => Some(key.clone()),
+        _ => None,
+    });
+    assert_eq!(who, app.keys[0]);
+    // a menu signal from a path that is no item's menu belongs to nobody
+    app.signal("/Elsewhere", MENU_IFACE, "LayoutUpdated");
+    assert!(rig.never(300, |e| matches!(e, HostEvent::Menu { .. }).then_some(())));
+    // an item signal is matched by the item's own path as before: only the first item is read again
+    app.signal("/Item0", ITEM_IFACE, "NewIcon");
+    let who = rig.wait("Item after NewIcon", |e| match e {
+        HostEvent::Item(d) => Some(d.key.clone()),
+        _ => None,
+    });
+    assert_eq!(who, app.keys[0]);
+}
+
+// ------------------------------------------------------------------------------------------------ R-19
+
+// R-19: no Scroll(0, ...); both axes carry their delta
+#[test]
+fn a_scroll_of_zero_is_never_sent() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let app = App::start(&d, None, vec![Spec::new("kmix")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-r19a");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    rig.host.scroll(&app.keys[0], 0, "vertical");
+    rig.host.scroll(&app.keys[0], 0, "horizontal");
+    rig.host.scroll(&app.keys[0], -120, "vertical");
+    rig.host.scroll(&app.keys[0], 240, "horizontal");
+    // the later calls travel on the same connection in send order: when they are in, a (wrongly) sent zero would be too
+    let got = wait_calls(&app.item_calls[0], "two scrolls", |c| c.len() >= 2);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(calls_of(&app.item_calls[0]), ["Scroll -120 vertical", "Scroll 240 horizontal"], "{got:?}");
+}
+
+/// Threads of this process whose name starts with `sni-` other than the host worker itself (the thread per call of the old design).
+fn call_threads() -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let name = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim().to_string();
+        if name.starts_with("sni-") && name != "sni-host" {
+            out.push(name);
+        }
+    }
+    out
+}
+
+// R-19 / R-12 / F1's rule: an item that never answers delays nobody, and a wheel burst on it makes no thread
+#[test]
+fn an_item_that_never_answers_delays_no_other_item_and_costs_no_thread() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let lock = Arc::new(Mutex::new(()));
+    let mut stuck = Spec::new("stuck");
+    stuck.hang = Some(lock.clone());
+    let hung = App::start(&d, None, vec![stuck]);
+    let other = App::start(&d, None, vec![Spec::new("other")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-r19b");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    for k in hung.keys.iter().chain(&other.keys) {
+        w.registered(k);
+        rig.item(k);
+    }
+    let held = lock.lock().unwrap();
+    // Activate on the hung item blocks its connection for as long as the test holds the lock
+    rig.host.act(&hung.keys[0], Action::Activate, 1, 1, Some("t".into()));
+    wait_calls(&hung.item_calls[0], "the hung item received Activate", |c| c.contains(&"Activate 1 1".to_string()));
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        rig.host.scroll(&hung.keys[0], 120, "vertical");
+    }
+    rig.host.act(&other.keys[0], Action::Activate, 3, 4, Some("t".into()));
+    wait_calls(&other.item_calls[0], "the other item's Activate", |c| c.contains(&"Activate 3 4".to_string()));
+    assert!(t0.elapsed() < Duration::from_millis(500), "the other item waited {:?} behind a hung one", t0.elapsed());
+    assert_eq!(call_threads(), Vec::<String>::new(), "no thread per call");
+    // nothing of the hung item's was answered, and no failure was invented for it
+    assert!(rig.never(200, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())));
+    drop(held);
+    // released: the hung item's connection answers again (the ProvideXdgActivationToken before it had already been served)
+    wait_calls(&hung.item_calls[0], "the queued scrolls arrive once the item lives again", |c| c.iter().filter(|l| l.starts_with("Scroll")).count() == 100);
+}
+
+// ------------------------------------------------------------------------------------------------ R-21 and the Worker
+
+// R-21: an item string the bus refuses is ONE bad item
+#[test]
+fn a_bad_item_string_does_not_end_the_worker() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let app = App::start(&d, None, vec![Spec::new("good")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-r21");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    // not a name the bus accepts; no slash at all; a service that is not on the bus; a path that is not an object path
+    for bad in ["bad name/x", "noslash", "org.example.Absent/Item", ":1.9999/a b"] {
+        w.registered(bad);
+    }
+    // the worker is alive: a good item after the bad ones enters
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    // and still answers clicks
+    rig.host.act(&app.keys[0], Action::Activate, 1, 2, None);
+    wait_calls(&app.item_calls[0], "Activate after the bad items", |c| c.contains(&"Activate 1 2".to_string()));
+}
+
+// the host registers itself, reads the watcher's list, and follows its loss and return; an owner that leaves removes its items
+#[test]
+fn the_watcher_the_list_and_owners_leaving() {
+    let d = daemon_or_skip!();
+    let app = App::start(&d, None, vec![Spec::new("early")]);
+    let w = WatcherSide::start(&d, &[app.keys[0].as_str()]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-w");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    // the initial list is read
+    rig.item(&app.keys[0]);
+    wait_calls(&w.hosts, "RegisterStatusNotifierHost", |c| c.contains(&"org.kde.StatusNotifierHost-test-w".to_string()));
+    // the watcher goes: every item goes with it
+    drop(w);
+    rig.wait("Gone", |e| matches!(e, HostEvent::Gone(k) if *k == app.keys[0]).then_some(()));
+    rig.wait("watcher lost", |e| matches!(e, HostEvent::Watcher { present: false }).then_some(()));
+    // it returns with the list: the host registers again and reads it
+    let w2 = WatcherSide::start(&d, &[app.keys[0].as_str()]);
+    rig.wait("watcher back", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    rig.item(&app.keys[0]);
+    wait_calls(&w2.hosts, "RegisterStatusNotifierHost again", |c| !c.is_empty());
+    // an unregistered item goes
+    w2.unregistered(&app.keys[0]);
+    rig.wait("Gone after Unregistered", |e| matches!(e, HostEvent::Gone(k) if *k == app.keys[0]).then_some(()));
+    // an owner that leaves the bus without unregistering
+    let app2 = App::start(&d, None, vec![Spec::new("leaver")]);
+    w2.registered(&app2.keys[0]);
+    rig.item(&app2.keys[0]);
+    let key2 = app2.keys[0].clone();
+    drop(app2);
+    rig.wait("Gone after the owner left", |e| matches!(e, HostEvent::Gone(k) if *k == key2).then_some(()));
+}
+
+// a property change reaches the host as a whole new record (what R-20's repaint starts from)
+#[test]
+fn a_new_icon_signal_reads_the_item_again() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let app = App::start(&d, None, vec![Spec::new("changing")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-icon");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    for member in ["NewIcon", "NewStatus"] {
+        app.signal("/Item0", ITEM_IFACE, member);
+        rig.item(&app.keys[0]);
+    }
+}

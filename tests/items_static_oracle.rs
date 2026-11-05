@@ -6,8 +6,7 @@
 //!   dpr (700x100 logical -> 700x100 / 980x140 device) and the picture sits at the window origin: the GPU model of P64 then has the
 //!   software model's phase. NOT COVERED: apple/power have no `oracle/gpu` entry (the original-panel crops of P64 exist for nine other
 //!   items only), so the fractional node origin of a real panel slot is not proven for them by any picture.
-//! * launcher: `launcher::icon_picture` against `oracle/pictures/dpr*/launcher/*` with the `launcher` ceiling of `thresholds.json`
-//!   (generous placeholder) and the re-measured ceiling of `icons_oracle.rs`.
+//! * launcher: `launcher::icon_picture` against the original panel's launcher pictures `oracle/launchers/` (step 2.R2, byte for byte).
 //! * command: `items::command::render_text` at origin (1, 1) against `oracle/pictures/dpr*/command/*`, and the data layer replayed from
 //!   `fixtures/genmond.json` / `fixtures/genmond-panel.json` against `data::command`.
 #![allow(clippy::too_many_lines)]
@@ -22,7 +21,6 @@ use sky_panel::data::command::{self, Done, Hub, Markup, Spec};
 use sky_panel::items::apple::AppleItem;
 use sky_panel::items::clock::Placed;
 use sky_panel::items::command::{CommandText, Natural};
-use sky_panel::items::launcher;
 use sky_panel::items::power::PowerItem;
 use sky_panel::items::Item;
 use sky_panel::layout::Rect as LRect;
@@ -33,14 +31,14 @@ use sky_panel::render::vector::gpu::View;
 use tiny_skia::Pixmap;
 
 mod common;
-use common::{diff, load, PICS, RAW};
+mod launcher_cases;
+use common::{load, PICS, RAW};
 
 type R = Result<(), Box<dyn Error>>;
 /// (what, bytes that differ, bytes compared, worst byte delta, lit)
 type Compared = (String, usize, usize, u8, bool);
 
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
-const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
@@ -229,64 +227,35 @@ fn apple_idle_picture_is_the_gpu_fade_of_the_qt_lit_picture() -> R {
 // launcher
 // ================================================================================================================
 
-/// `launcher::icon_picture` (theme chain Papirus-Dark, as the oracle) against the Qt picture `state`, both dpr, with the `launcher`
-/// ceiling of `thresholds.json` (generous placeholder) and the re-measured ceiling of `icons_oracle.rs` (resvg path).
-fn launcher_state(state: &str) -> R {
-    let manifest = json(MANIFEST)?;
-    let th = json(THRESHOLDS)?;
-    let t = at(at(at(&th, "items")?, "launcher")?, "threshold")?;
-    let (t_mae, t_max, t_bad) = (num(t, "mae")?, num(t, "max_delta")?, num(t, "bad_fraction_gt32")?);
-    let (r_mae, r_max, r_bad) = (0.53, 14.0, 0.001);
-    let env = |k: &str| std::env::var(k).ok();
-    let mut themes = IconThemes::from_env(env);
-    let chain = vec!["Papirus-Dark".to_string()];
-    let p = list(&manifest, "pictures")?.iter().find(|p| p["item"] == "launcher" && p["state"] == state).ok_or_else(|| format!("no launcher picture {state}"))?;
-    // "default-icon-application-x-executable" -> the empty name (the fallback icon); "named-icon-firefox" -> "firefox"
-    let name = state.strip_prefix("named-icon-").unwrap_or("");
-    let mut failures = Vec::new();
-    for scale in ["1.0", "1.4"] {
-        let dpr: f64 = scale.parse()?;
-        let entry = at(at(p, "scales")?, scale)?;
-        let want = load(text(entry, "file")?.trim_start_matches("./"));
-        // the layout's glyph rectangle: px(40) / 1.4 logical square at the window origin
-        let rect = LRect { x: 0.0, y: 0.0, w: 40.0 / 1.4, h: 40.0 / 1.4 };
-        let placed = Placed::in_slot(&rect, rect, View::window((700, 100), ((700.0 * dpr).round() as u32, (100.0 * dpr).round() as u32)));
-        let (bounds, got) = launcher::icon_picture(&mut themes, &chain, name, &placed, dpr).ok_or_else(|| format!("{state} @{scale}: no icon"))?;
-        assert_eq!((got.width(), got.height()), (want.width(), want.height()), "{state} @{scale}: picture size");
-        assert_eq!((bounds.width() as u32, bounds.height() as u32), (want.width(), want.height()), "{state} @{scale}: rectangle size");
-        let d = diff(&got, &want, true).ok_or("size")?;
-        // which file the item drew (rounded icon size 22) and which one the Qt reference was drawn from
-        let drawn = themes.launcher_icon(&["Papirus-Dark"], name, 22, 1).map(|p| p.display().to_string()).unwrap_or_default();
-        println!("LAUNCHER {state} @{scale}: blur mae {:.3} max {} bad {:.5}; item file {drawn}; Qt reference file {}", d.mae, d.max, d.bad, text(p, "system_file")?);
-        if !(d.mae <= t_mae && f64::from(d.max) <= t_max && d.bad <= t_bad) {
-            failures.push(format!("{state} @{scale}: mae {:.3} max {} bad {:.5} over thresholds.json ({t_mae}, {t_max}, {t_bad}); item file {drawn}", d.mae, d.max, d.bad));
-        }
-        if !(d.mae <= r_mae && f64::from(d.max) <= r_max && d.bad <= r_bad) {
-            println!("LAUNCHER {state} @{scale}: above the re-measured ceiling of icons_oracle.rs ({r_mae}, {r_max}, {r_bad}) - informational, thresholds.json is the criterion");
-        }
+/// `launcher::icon_picture` against the ORIGINAL panel's pictures of one launcher at both scales (`oracle/launchers/`, step 2.R2: the
+/// Kirigami.Icon path, byte for byte; no threshold).
+fn launcher_state(app: &str) -> R {
+    let all: Vec<_> = launcher_cases::cases().into_iter().filter(|c| c.app == app).collect();
+    assert_eq!(all.len(), 2, "{app}: one case per scale");
+    let mut themes = IconThemes::from_env(|k| std::env::var(k).ok());
+    for c in &all {
+        let (rect, got) = launcher_cases::item_crop(&mut themes, c).ok_or_else(|| format!("{app} @{}: no icon", c.dpr))?;
+        let (n, bb) = launcher_cases::compare(c, &got);
+        println!("LAUNCHER {app} @{}: Icon={:?} covers {rect:?}, {n} bytes differ {bb:?}", c.dpr, c.icon);
+        assert_eq!(n, 0, "{app} @{}: {n} bytes differ in {bb:?}", c.dpr);
     }
-    assert!(failures.is_empty(), "{failures:?}");
     Ok(())
 }
 
+/// A named icon (`firefox-developer-edition`): the file KIconLoader picks at 22 px and the window's scale (Papirus-Dark `22x22` at 1.0,
+/// `22x22@2x` at 1.4), at the node's snapped quad.
 #[test]
-#[ignore = "OPEN PARITY QUESTION (integration 2-int-2): the item draws Papirus 22x22 art, the Qt references were drawn from the 48x48 file; which file Kirigami picks in the real panel is decided by no oracle picture. Run with --ignored to see the numbers."]
-fn launcher_named_icon_picture_is_within_the_thresholds() -> R {
-    launcher_state("named-icon-firefox")
+fn launcher_named_icon_picture_is_byte_equal_to_the_original() -> R {
+    launcher_state("firefox-developer-edition")
 }
 
-/// The item looks the fallback icon up at the Kirigami rounded size (22 px: `22x22/mimetypes/application-x-executable.svg`); the Qt
-/// reference was drawn from `48x48/mimetypes/application-x-executable.svg` (the oracle pinned the file, the icons_oracle default-icon test
-/// resolves 40 px). Different Papirus art: this fails at 1.4 with the numbers printed. Which file Kirigami really draws in the panel is
-/// not decided by any picture of the original panel.
+/// No desktop file: `Icon=` empty, the item shows `application-x-executable` (critique #19).
 #[test]
-#[ignore = "OPEN PARITY QUESTION (integration 2-int-2): the item draws Papirus 22x22 art, the Qt references were drawn from the 48x48 file; which file Kirigami picks in the real panel is decided by no oracle picture. Run with --ignored to see the numbers."]
-fn launcher_default_icon_picture_is_within_the_thresholds() -> R {
-    launcher_state("default-icon-application-x-executable")
+fn launcher_default_icon_picture_is_byte_equal_to_the_original() -> R {
+    launcher_state("r2-no-such-app")
 }
 
-// NOT COVERED: the launcher through `LauncherItem` (opacity 0.62 / lit repaint) - the manifest has no launcher picture with an opacity;
-// the owner's seven launchers beyond firefox/fallback (icons_oracle.rs resolves their files but no Qt picture exists for them).
+// NOT COVERED: the launcher through `LauncherItem` (opacity 0.62 / lit repaint): the oracle's launchers are drawn at full opacity.
 
 // ================================================================================================================
 // command: text

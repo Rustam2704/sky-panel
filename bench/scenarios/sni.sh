@@ -22,7 +22,7 @@ fcount() { tail -n +"$(( ${3:-0} + 1 ))" "$1" | grep -aEc -- "$2" || :; }
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"; source "$here/lib/popup.sh"
-    local rc=0 n k x y pause="${PANEL_RUST_INPUT_PAUSE:-0.8}" L="$PANEL_BENCH_DIR/sni.log"
+    local rc=0 n k x y gn px py pw ph mx my mw mh pause="${PANEL_RUST_INPUT_PAUSE:-0.8}" L="$PANEL_BENCH_DIR/sni.log"
     sleep "${PANEL_RUST_COST_SETTLE:-3}"
     grep -aq '^watcher host org.kde.StatusNotifierHost-' "$L" && echo 'OK   the host registered itself on the watcher' || { echo 'FAIL: no RegisterStatusNotifierHost'; rc=1; }
     expect_ev 0 'event=tray-host name=org.kde.StatusNotifierHost-' 1 'host name owned' || rc=1
@@ -60,6 +60,81 @@ run_scenario() {
     sl=$(wc -l <"$L"); n=$(log_n); finput middle "$cx" "$cy"; sleep 1.5
     calls=$(tail -n +"$((sl + 1))" "$L" | grep -a '^item2 ' | awk '{ print $2 }' | tr '\n' ' ')
     [[ $calls == 'ProvideXdgActivationToken SecondaryActivate ' ]] && echo "OK   middle click: token, then SecondaryActivate ($calls)" || { echo "NOTE: middle click calls: [$calls] (popup state may have changed after the first activation)"; }
+    # --- F2 (R-12, R-16..R-20): items 4-6 on top of item 2 ---------------------------------------------------------------------------------
+    # 4 `notoken` = no ProvideXdgActivationToken; 5 `failact menu` = libappindicator-like (Activate errors); 6 `menu` = a plain dbusmenu item
+    grid_open_now() { [[ $(( $(fcount "$PANEL_LOG" 'event=tray-popup state=open' 0) - $(fcount "$PANEL_LOG" 'event=tray-popup state=closed' 0) )) -gt 0 ]]; }
+    close_all() { finput left 700 500; sleep "$pause"; }
+    open_grid() {
+        grid_open_now && close_all
+        read -r x y <<<"$(tray_area)"; gn=$(log_n); finput left "$x" "$y"; sleep "$pause"
+        wait_ev "$gn" 'event=tray-popup-placed popup=grid' 1 5 || true
+        read -r px py pw ph <<<"$(ev_since "$gn" | grep -a 'tray-popup-placed popup=grid' | tail -1 | sed -E 's/.* x=(-?[0-9]+) y=(-?[0-9]+) w=([0-9]+) h=([0-9]+).*/\1 \2 \3 \4/')"
+    }
+    cell_y() { echo $(( py + 6 + 22 )); }
+    cell_x() { echo $(( px + 6 + 44 * $1 + 22 )); }
+    popup_commits() { # <first line> <mark0> <mark1>: wl_surface.commit of the first xdg_popup created after that line, between two marks
+        python3 - "$here/lib" "$PANEL_LOG" "$1" "$(mark_time "$2")" "$(mark_time "$3")" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import wlparse
+objs, events = wlparse.parse(sys.argv[2])
+first, a, b = int(sys.argv[3]), wlparse.to_log_clock(float(sys.argv[4])), wlparse.to_log_clock(float(sys.argv[5]))
+target = next((o.surface for i, (t, d, o, m, args, q, disc) in enumerate(events) if wlparse.LINENOS[i] > first and d == '->' and o.iface == 'xdg_surface' and m == 'get_popup'), None)
+print('NOPOPUP' if target is None else sum(1 for (t, d, o, m, args, q, disc) in events if d == '->' and o is target and m == 'commit' and a <= t < b))
+PY
+    }
+    close_all
+    n=$(log_n)
+    sni_cmd add 4 bench-notoken notoken; sleep "$pause"; sni_cmd add 5 bench-failact failact menu; sleep "$pause"; sni_cmd add 6 bench-menu menu; sleep "$pause"
+    expect_ev "$n" 'event=tray-item state=added id=bench-(notoken|failact|menu)' 3 'F2 items 4, 5, 6 entered' || rc=1
+    open_grid
+    expect_ev "$gn" 'event=tray-popup state=open panel=[0-9]+ cells=4 ' 1 'the grid opens with four icons' || rc=1
+    # R-20: an open grid repaints when an icon changes (no key changes); commits of the grid surface: none while idle, >= 1 after NewIcon
+    local gline=$gn; mark r20a; sleep 1.5; mark r20b
+    k=$(popup_commits "$gline" r20a r20b); [[ $k == 0 ]] && echo 'OK   R-20 an idle grid commits nothing (1.5 s)' || { echo "FAIL: R-20 idle grid commits: $k"; rc=1; }
+    sni_cmd icon 2; sleep 1; mark r20c
+    k=$(popup_commits "$gline" r20b r20c); [[ $k =~ ^[0-9]+$ && $k -ge 1 ]] && echo "OK   R-20 NewIcon repaints the open grid (commits=$k)" || { echo "FAIL: R-20 no commit after NewIcon: $k"; rc=1; }
+    # R-19: a wheel notch over a cell = Scroll(+-120, vertical), a horizontal one = Scroll(+-120, horizontal); never delta 0
+    sl=$(wc -l <"$L"); finput scroll "$(cell_x 0)" "$(cell_y)" 1; sleep "$pause"; finput hscroll "$(cell_x 0)" "$(cell_y)" 1; sleep "$pause"
+    calls=$(tail -n +"$((sl + 1))" "$L" | grep -a '^item2 Scroll' | tr '\n' '|')
+    [[ $calls =~ ^item2\ Scroll\ -?120\ vertical\|item2\ Scroll\ -?120\ horizontal\|$ ]] && echo "OK   R-19 wheel: one vertical and one horizontal Scroll, none of delta 0 ($calls)" || { echo "FAIL: R-19 scroll calls [$calls]"; rc=1; }
+    # R-12: cell 1 = item 4 whose ProvideXdgActivationToken fails: the Activate still arrives (token call first)
+    sl=$(wc -l <"$L"); n=$(log_n); finput left "$(cell_x 1)" "$(cell_y)"; sleep 1.5
+    expect_ev "$n" 'event=tray-click item=bench-notoken ' 1 'R-12 click on the item without the token extension' || rc=1
+    calls=$(tail -n +"$((sl + 1))" "$L" | grep -a '^item4 ' | awk '{ print $2 }' | tr '\n' ' ')
+    [[ $calls == 'ProvideXdgActivationToken Activate ' ]] && echo "OK   R-12 the failing token call does not drop the click ($calls)" || { echo "FAIL: R-12 item4 calls [$calls]"; rc=1; }
+    # R-17: cell 2 = item 5, Activate errors -> the context menu opens (hung from the panel, the grid is closed by the click)
+    open_grid
+    sl=$(wc -l <"$L"); n=$(log_n); finput left "$(cell_x 2)" "$(cell_y)"; sleep 2
+    expect_ev "$n" 'event=tray-click item=bench-failact ' 1 'R-17 click on the item whose Activate errors' || rc=1
+    expect_ev "$n" 'event=tray-activate-failed ' 1 'R-17 the failed Activate is noticed' || rc=1
+    calls=$(tail -n +"$((sl + 1))" "$L" | grep -aE '^(item5|menu5) ' | awk '{ print $1 ":" $2 }' | tr '\n' ' ')
+    [[ $calls == *'item5:Activate'*'menu5:AboutToShow'*'menu5:GetLayout'* ]] && echo "OK   R-17 Activate failed, then the dbusmenu was fetched ($calls)" || { echo "FAIL: R-17 calls [$calls]"; rc=1; }
+    expect_ev "$n" 'event=tray-menu state=open key=[^ ]+ rows=2 ' 1 'R-17 the fallback menu opened with two rows' || rc=1
+    expect_ev "$n" 'event=tray-popup-placed popup=menu' 1 'R-17 the compositor placed the fallback menu' || rc=1
+    n=$(log_n); close_all
+    expect_ev "$n" 'event=tray-menu state=closed ' 1 'a click outside closes the menu' || rc=1
+    # right click on cell 3 = item 6 (a dbusmenu): the menu hangs from the grid; a row click = token, then Event(clicked)
+    open_grid
+    sl=$(wc -l <"$L"); n=$(log_n); finput right "$(cell_x 3)" "$(cell_y)"; sleep 2
+    expect_ev "$n" 'event=tray-menu state=open key=[^ ]+ rows=2 ' 1 'right click: the dbusmenu of item 6 opens' || rc=1
+    read -r mx my mw mh <<<"$(ev_since "$n" | grep -a 'tray-popup-placed popup=menu' | tail -1 | sed -E 's/.* x=(-?[0-9]+) y=(-?[0-9]+) w=([0-9]+) h=([0-9]+).*/\1 \2 \3 \4/')"
+    echo "MENU_PLACED x=$mx y=$my w=$mw h=$mh"
+    # a nested popup is placed relative to its parent (the grid): first row centre = grid origin + menu origin + PAD 6 + ROW_H/2 17
+    sl=$(wc -l <"$L"); n=$(log_n); finput left $((px + mx + 30)) $((py + my + 6 + 17)); sleep 1.5
+    calls=$(tail -n +"$((sl + 1))" "$L" | grep -aE '^(item6|menu6) ' | awk '{ print $1 ":" $2 }' | tr '\n' ' ')
+    [[ $calls == 'item6:ProvideXdgActivationToken menu6:Event ' ]] && echo "OK   a menu row: token, then Event ($calls)" || { echo "NOTE/FAIL: row click calls [$calls] (M-RV-F2-2 wants the token first)"; rc=1; }
+    # R-16 (two outputs only): the grid is open on the output that is switched off
+    if [[ ${KWIN_BENCH_OUTPUT_COUNT:-1} == 2 ]]; then
+        open_grid
+        n=$(log_n); output_cmd disable Virtual-0 || rc=1; sleep "${PANEL_RUST_OUTPUT_SETTLE:-3}"
+        expect_ev "$n" 'event=tray-popup state=closed ' 1 'R-16 the grid closed with its output' || rc=1
+        panel_alive && echo 'OK   R-16 the panel survived' || { echo 'FAIL: R-16 panel dead'; rc=1; return 1; }
+        output_cmd enable Virtual-0 || rc=1; sleep "${PANEL_RUST_OUTPUT_SETTLE:-3}"
+    else echo 'NOTE R-16 not driven (needs --outputs 2)'; fi
+    close_all
+    n=$(log_n); sni_cmd remove 4; sni_cmd remove 5; sni_cmd remove 6; sleep "$pause"
+    expect_ev "$n" 'event=tray-item state=removed id=bench-(notoken|failact|menu)' 3 'F2 items 4, 5, 6 left' || rc=1
     # --- the item leaves --------------------------------------------------------------------------------------------------------------------
     n=$(log_n); sni_cmd remove 2; sleep "$pause"
     expect_ev "$n" 'event=tray-item state=removed id=bench-visible' 1 'the item left: removed' || rc=1

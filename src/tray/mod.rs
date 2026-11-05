@@ -22,8 +22,12 @@
 //! tray-ICON side, not a host), `dbusmenu-zbus` 0.1.0 (interface definitions only). None covers the host duties above, so the host
 //! is written here on the panel's own zbus connection pattern (`dbus::keyboard`: one worker thread, one ordered message stream).
 //!
-//! Events, not polls: the worker sleeps in the message iterator; a click's calls run on their own short thread so the event loop
-//! never waits for a bus. The result of everything is a [`HostEvent`] handed to the loop.
+//! Events, not polls: the worker sleeps in the message iterator. Every call the host makes (a click, a wheel notch, a menu
+//! fetch) is SENT at once from the caller's thread and never waited for, as the original's `QDBusConnection::asyncCall` /
+//! `call(QDBus::NoBlock, ...)` are (`statusnotifieritemsource.cpp:567-613`); a reply is consumed by the worker's own stream through
+//! the table of calls in flight ([`Shared::pending`]). No thread per call: an item that never answers costs one table row, which
+//! the bus itself ends with a `NoReply` error after its reply timeout (dbus-daemon `reply_timeout`, 5 min by default) or when the
+//! item's owner leaves (`remove_item` drops the rows of a gone item). The result of everything is a [`HostEvent`] handed to the loop.
 
 #![allow(clippy::too_many_arguments, clippy::chunks_exact_to_as_chunks, clippy::needless_lifetimes)]
 
@@ -35,7 +39,7 @@ pub mod popup;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 
 use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
@@ -139,6 +143,9 @@ pub enum HostEvent {
     Gone(String),
     /// A dbusmenu fact of one item.
     Menu { key: String, event: menu::MenuEvent },
+    /// `Activate(x, y)` was answered with an error (or not answered at all and the bus ended the call): the stock tray then opens the
+    /// item's context menu (`systemtray.cpp` `activate`, the `activateResult(false)` connection, "primarily for apps using libappindicator").
+    ActivateFailed { key: String, x: i32, y: i32 },
 }
 
 /// Where the worker hands its facts: in the panel a calloop channel sender, in tests a std channel.
@@ -217,7 +224,7 @@ pub fn parse_props(key: &str, props: &HashMap<String, OwnedValue>) -> ItemData {
 // the worker
 // ---------------------------------------------------------------------------------------------------------------
 
-/// What a call of the worker waits for.
+/// What a call in flight waits for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Pending {
     HasOwner,
@@ -225,6 +232,23 @@ enum Pending {
     Registered,
     Owner(String),
     Props(String),
+    /// `Activate(x, y)` of a click: an error reply is `activateResult(false)`
+    Activate { key: String, x: i32, y: i32 },
+    /// `AboutToShow(parent)` of a menu fetch: any answer lets `GetLayout` follow
+    AboutToShow { key: String, path: String, parent: i32 },
+    /// `GetLayout(parent, -1, [])`
+    Layout { key: String, parent: i32 },
+}
+
+impl Pending {
+    /// The item a call belongs to (the rows of a gone item are dropped with it).
+    fn key(&self) -> Option<&str> {
+        match self {
+            Pending::HasOwner | Pending::RegisterHost | Pending::Registered => None,
+            Pending::Owner(k) | Pending::Props(k) => Some(k),
+            Pending::Activate { key, .. } | Pending::AboutToShow { key, .. } | Pending::Layout { key, .. } => Some(key),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -233,12 +257,42 @@ struct Slot {
     path: String,
     /// the unique name that owns `service` (equal to it for a unique name); known after `GetNameOwner`
     owner: Option<String>,
+    /// the object path of the item's dbusmenu (`Menu`), known after the first `GetAll`: a dbusmenu signal belongs to the item whose
+    /// connection AND menu path it came from (`DBusMenuImporter` connects with service and path)
+    menu: Option<String>,
 }
 
-/// The handle the loop keeps: it starts the click calls. The connection is the worker's (set once the worker is connected).
+/// What the worker and every sender share: the connection and the calls in flight.
+struct Shared {
+    conn: OnceLock<Connection>,
+    pending: Mutex<HashMap<NonZeroU32, Pending>>,
+}
+
+impl Shared {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<NonZeroU32, Pending>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Send one method call without waiting. `what` is registered BEFORE the send: the reply cannot overtake its row.
+    fn send(&self, what: Option<Pending>, dest: &str, path: &str, iface: &str, member: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) -> zbus::Result<()> {
+        let conn = self.conn.get().ok_or_else(|| zbus::Error::Failure("not connected".into()))?;
+        let msg = Message::method_call(path, member)?.destination(BusName::try_from(dest)?)?.interface(iface)?.build(body)?;
+        let serial = msg.primary_header().serial_num();
+        if let Some(what) = what {
+            self.pending().insert(serial, what);
+        }
+        let sent = conn.send(&msg);
+        if sent.is_err() {
+            self.pending().remove(&serial);
+        }
+        sent
+    }
+}
+
+/// The handle the loop keeps: it sends the click calls. The connection is the worker's (set once the worker is connected).
 #[derive(Clone)]
 pub struct Host {
-    conn: Arc<OnceLock<Connection>>,
+    shared: Arc<Shared>,
     emit: Emit,
     name: String,
 }
@@ -250,12 +304,12 @@ pub fn spawn(emit: Emit) -> std::io::Result<Host> {
 
 /// Start the host on the connection `connect` makes (inside the thread: connecting waits for the bus), owning `host_name`.
 pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit, host_name: String) -> std::io::Result<Host> {
-    let conn = Arc::new(OnceLock::new());
-    let host = Host { conn: Arc::clone(&conn), emit: Arc::clone(&emit), name: host_name.clone() };
+    let shared = Arc::new(Shared { conn: OnceLock::new(), pending: Mutex::new(HashMap::new()) });
+    let host = Host { shared: Arc::clone(&shared), emit: Arc::clone(&emit), name: host_name.clone() };
     thread::Builder::new().name("sni-host".into()).spawn(move || {
         let run = connect().and_then(|c| {
-            let _ = conn.set(c.clone());
-            run(c, &*emit, &host_name)
+            let _ = shared.conn.set(c.clone());
+            run(c, &shared, &*emit, &host_name)
         });
         if let Err(e) = run {
             log::error("dbus-worker-ended", &[("worker", "sni-host"), ("error", &e.to_string())]);
@@ -269,9 +323,8 @@ fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
 }
 
 struct Worker<'a> {
-    conn: Connection,
+    shared: &'a Shared,
     host_name: &'a str,
-    pending: HashMap<NonZeroU32, Pending>,
     items: HashMap<String, Slot>,
     watcher_present: bool,
     emit: &'a dyn Fn(HostEvent),
@@ -279,10 +332,7 @@ struct Worker<'a> {
 
 impl Worker<'_> {
     fn ask<B: serde::Serialize + zbus::zvariant::DynamicType>(&mut self, what: Pending, dest: &str, path: &str, iface: &str, member: &str, body: &B) -> zbus::Result<()> {
-        let msg = Message::method_call(path, member)?.destination(BusName::try_from(dest)?)?.interface(iface)?.build(body)?;
-        self.conn.send(&msg)?;
-        self.pending.insert(msg.primary_header().serial_num(), what);
-        Ok(())
+        self.shared.send(Some(what), dest, path, iface, member, body)
     }
 
     /// `registerWatcher`: tell the watcher this host exists and ask for the items it has.
@@ -302,28 +352,36 @@ impl Worker<'_> {
         self.watcher_present = false;
         let keys: Vec<String> = self.items.keys().cloned().collect();
         self.items.clear();
+        self.shared.pending().retain(|_, p| p.key().is_none());
         for key in keys {
             (self.emit)(HostEvent::Gone(key));
         }
         (self.emit)(HostEvent::Watcher { present: false });
     }
 
-    /// `addSNIService`: a known key is not added twice (the initial list can race the signal).
-    fn add_item(&mut self, key: &str) -> zbus::Result<()> {
+    /// `addSNIService`: a known key is not added twice (the initial list can race the signal). A string the bus refuses (no valid
+    /// name or path) is ONE bad item, as `StatusNotifierItemSource` marks one source `m_valid = false`: it is logged and dropped, the
+    /// worker goes on with the next (R-21).
+    fn add_item(&mut self, key: &str) {
         if self.items.contains_key(key) {
-            return Ok(());
+            return;
         }
         let Some((service, path)) = split_key(key) else {
             log::warn("sni-invalid-id", &[("item", key)]);
-            return Ok(());
+            return;
         };
         let unique = service.starts_with(':');
-        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()) });
-        if unique {
-            self.refresh(key)
-        } else {
-            self.ask(Pending::Owner(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(service,))
+        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None });
+        let started = if unique { self.refresh(key) } else { self.ask(Pending::Owner(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(service,)) };
+        if let Err(e) = started {
+            self.drop_bad(key, &e);
         }
+    }
+
+    /// One item whose calls cannot even be made: it never enters, the others are untouched.
+    fn drop_bad(&mut self, key: &str, e: &zbus::Error) {
+        log::warn("sni-item-failed", &[("item", key), ("error", &e.to_string())]);
+        self.remove_item(key);
     }
 
     fn refresh(&mut self, key: &str) -> zbus::Result<()> {
@@ -334,16 +392,19 @@ impl Worker<'_> {
 
     fn remove_item(&mut self, key: &str) {
         if self.items.remove(key).is_some() {
+            self.shared.pending().retain(|_, p| p.key() != Some(key));
             (self.emit)(HostEvent::Gone(key.to_string()));
         }
     }
 
     fn reply(&mut self, msg: &Message) -> zbus::Result<()> {
         let header = msg.header();
-        let Some(what) = header.reply_serial().and_then(|s| self.pending.remove(&s)) else { return Ok(()) };
+        let what = header.reply_serial().and_then(|s| self.shared.pending().remove(&s));
+        let Some(what) = what else { return Ok(()) };
         let failed = header.message_type() == Type::Error;
+        let error = header.error_name().map_or("?".to_string(), |e| e.as_str().to_string());
         if failed {
-            log::warn("dbus-call-failed", &[("what", &format!("{what:?}")), ("error", header.error_name().map_or("?", |e| e.as_str()))]);
+            log::warn("dbus-call-failed", &[("what", &format!("{what:?}")), ("error", &error)]);
         }
         match what {
             Pending::HasOwner => {
@@ -358,7 +419,7 @@ impl Worker<'_> {
                 }
                 let listed = msg.body().deserialize::<OwnedValue>().ok().and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default();
                 for key in listed {
-                    self.add_item(&key)?;
+                    self.add_item(&key);
                 }
             }
             Pending::Owner(key) => {
@@ -369,7 +430,9 @@ impl Worker<'_> {
                 }
                 if let (Some(slot), Ok(owner)) = (self.items.get_mut(&key), msg.body().deserialize::<String>()) {
                     slot.owner = Some(owner);
-                    self.refresh(&key)?;
+                    if let Err(e) = self.refresh(&key) {
+                        self.drop_bad(&key, &e);
+                    }
                 }
             }
             Pending::Props(key) => {
@@ -382,8 +445,37 @@ impl Worker<'_> {
                 }
                 let Ok(props) = msg.body().deserialize::<HashMap<String, OwnedValue>>() else { return Ok(()) };
                 let mut data = parse_props(&key, &props);
+                if let Some(slot) = self.items.get_mut(&key) {
+                    slot.menu = data.menu.clone();
+                }
                 icon::resolve(&mut data);
                 (self.emit)(HostEvent::Item(Box::new(data)));
+            }
+            Pending::Activate { key, x, y } => {
+                // `activateResult(!reply.isError())`: any error reply is a failed activation
+                if failed {
+                    (self.emit)(HostEvent::ActivateFailed { key, x, y });
+                }
+            }
+            Pending::AboutToShow { key, path, parent } => {
+                // the answer (whether the menu changed, or an error: the item may not implement it) does not matter, the layout is asked for in
+                // any case (`DBusMenuImporter::updateMenu` -> `slotAboutToShowDBusCallFinished` -> `sendGetLayoutDBusCall`)
+                let Some((service, _)) = split_key(&key) else { return Ok(()) };
+                let names: Vec<&str> = Vec::new();
+                if let Err(e) = self.ask(Pending::Layout { key: key.clone(), parent }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names)) {
+                    (self.emit)(HostEvent::Menu { key, event: menu::MenuEvent::Failed(e.to_string()) });
+                }
+            }
+            Pending::Layout { key, parent } => {
+                let event = if failed {
+                    menu::MenuEvent::Failed(error)
+                } else {
+                    match menu::layout_from_body(&msg.body()) {
+                        Some(layout) => menu::MenuEvent::Layout { parent, layout },
+                        None => menu::MenuEvent::Failed("GetLayout: a reply this host does not understand".into()),
+                    }
+                };
+                (self.emit)(HostEvent::Menu { key, event });
             }
         }
         Ok(())
@@ -417,7 +509,7 @@ impl Worker<'_> {
             }
             (WATCHER, "StatusNotifierItemRegistered") => {
                 if let Ok(key) = msg.body().deserialize::<String>() {
-                    self.add_item(&key)?;
+                    self.add_item(&key);
                 }
             }
             (WATCHER, "StatusNotifierItemUnregistered") => {
@@ -426,8 +518,10 @@ impl Worker<'_> {
                 }
             }
             (ITEM_IFACE, "NewTitle" | "NewIcon" | "NewAttentionIcon" | "NewOverlayIcon" | "NewToolTip" | "NewStatus" | "NewMenu") => {
-                if let Some(key) = self.item_of_signal(&header) {
-                    self.refresh(&key)?;
+                if let Some(key) = self.item_of_signal(&header)
+                    && let Err(e) = self.refresh(&key)
+                {
+                    self.drop_bad(&key, &e);
                 }
             }
             (MENU_IFACE, "LayoutUpdated" | "ItemsPropertiesUpdated") => {
@@ -440,14 +534,17 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// The dbusmenu lives at the item's `Menu` path, not at the item's path: match on the owner only (one menu per item).
+    /// The dbusmenu lives at the item's `Menu` path, not at the item's path: its signals belong to the item whose CONNECTION and MENU
+    /// PATH they came from. KStatusNotifierItem puts several items of one process on one connection (`DBusMenuImporter` is made with a
+    /// service and a path and connects its signals to that pair).
     fn item_of_signal_menu(&self, header: &zbus::message::Header<'_>) -> Option<String> {
         let sender = header.sender()?.as_str();
-        self.items.iter().find(|(_, s)| s.owner.as_deref() == Some(sender)).map(|(k, _)| k.clone())
+        let path = header.path()?.as_str();
+        self.items.iter().find(|(_, s)| s.owner.as_deref() == Some(sender) && s.menu.as_deref() == Some(path)).map(|(k, _)| k.clone())
     }
 }
 
-fn run(conn: Connection, emit: &dyn Fn(HostEvent), host_name: &str) -> zbus::Result<()> {
+fn run(conn: Connection, shared: &Shared, emit: &dyn Fn(HostEvent), host_name: &str) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, ask second: nothing that happens between the two is lost
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?))?;
@@ -459,14 +556,26 @@ fn run(conn: Connection, emit: &dyn Fn(HostEvent), host_name: &str) -> zbus::Res
     if let Err(e) = conn.request_name(host_name) {
         log::warn("sni-host-name", &[("name", host_name), ("error", &e.to_string())]);
     }
-    let mut w = Worker { conn, host_name, pending: HashMap::new(), items: HashMap::new(), watcher_present: false, emit };
+    let mut w = Worker { shared, host_name, items: HashMap::new(), watcher_present: false, emit };
     w.ask(Pending::HasOwner, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(WATCHER,))?;
     for msg in stream {
-        let msg = msg?;
-        match msg.header().message_type() {
-            Type::MethodReturn | Type::Error => w.reply(&msg)?,
-            Type::Signal => w.signal(&msg)?,
-            Type::MethodCall => {}
+        // R-21: one message that cannot be handled is that message's failure, never the end of the host for the session. Only a dead
+        // connection ends the worker.
+        let msg = match msg {
+            Ok(msg) => msg,
+            Err(e @ zbus::Error::InputOutput(_)) => return Err(e),
+            Err(e) => {
+                log::warn("sni-message-failed", &[("error", &e.to_string())]);
+                continue;
+            }
+        };
+        let handled = match msg.header().message_type() {
+            Type::MethodReturn | Type::Error => w.reply(&msg),
+            Type::Signal => w.signal(&msg),
+            Type::MethodCall => Ok(()),
+        };
+        if let Err(e) = handled {
+            log::warn("sni-message-failed", &[("error", &e.to_string())]);
         }
     }
     Ok(())
@@ -497,81 +606,60 @@ impl Action {
     }
 }
 
-/// `ProvideXdgActivationToken(token)` then `method(x, y)`: the order of `SystemTray::activate` (the item may raise its window with
-/// the token while handling the action).
-pub fn act_on(conn: &Connection, key: &str, action: Action, x: i32, y: i32, token: Option<&str>) -> zbus::Result<()> {
-    let Some((service, path)) = split_key(key) else { return Ok(()) };
-    if let Some(token) = token.filter(|t| !t.is_empty()) {
-        conn.call_method(Some(service), path, Some(ITEM_IFACE), "ProvideXdgActivationToken", &(token,))?;
-    }
-    conn.call_method(Some(service), path, Some(ITEM_IFACE), action.method(), &(x, y))?;
-    Ok(())
-}
-
-/// `Scroll(delta, orientation)`, no token (`SystemTray::scroll`).
-pub fn scroll_on(conn: &Connection, key: &str, delta: i32, orientation: &str) -> zbus::Result<()> {
-    let Some((service, path)) = split_key(key) else { return Ok(()) };
-    conn.call_method(Some(service), path, Some(ITEM_IFACE), "Scroll", &(delta, orientation))?;
-    Ok(())
-}
-
 impl Host {
     /// The host name the watcher was told.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    fn run_call(&self, what: &'static str, f: impl FnOnce(&Connection, &Emit) -> zbus::Result<()> + Send + 'static) {
-        let (conn, emit) = (Arc::clone(&self.conn), Arc::clone(&self.emit));
-        let started = thread::Builder::new().name(format!("sni-{what}")).spawn(move || {
-            let Some(conn) = conn.get() else {
-                log::warn("sni-call-failed", &[("call", what), ("error", "not connected")]);
-                return;
-            };
-            if let Err(e) = f(conn, &emit) {
-                log::warn("sni-call-failed", &[("call", what), ("error", &e.to_string())]);
-            }
-        });
-        if let Err(e) = started {
+    /// One call, sent and not waited for; a failure to SEND is logged and is all that can fail here.
+    fn fire(&self, what: &str, tracked: Option<Pending>, service: &str, path: &str, iface: &str, member: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) {
+        if let Err(e) = self.shared.send(tracked, service, path, iface, member, body) {
             log::warn("sni-call-failed", &[("call", what), ("error", &e.to_string())]);
         }
     }
 
-    /// A click on a cell: the call runs on its own short thread (a click is human rate; the loop never waits).
+    /// `ProvideXdgActivationToken(token)` and THEN the action, always both: the token call is fire-and-forget, its answer (an item
+    /// without that Plasma extension answers `UnknownMethod`) changes nothing (`SystemTray::activate` runs `source->provideXdgActivationToken(token);
+    /// source->activate(x, y)` from the token future, `statusnotifieritemsource.cpp:615-620`). Only `Activate` has its reply watched
+    /// (`activateResult`); `SecondaryActivate`, `ContextMenu` and `Scroll` are `QDBus::NoBlock` calls.
     pub fn act(&self, key: &str, action: Action, x: i32, y: i32, token: Option<String>) {
-        let key = key.to_string();
-        self.run_call(action.method(), move |conn, _| act_on(conn, &key, action, x, y, token.as_deref()));
+        let Some((service, path)) = split_key(key) else { return };
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            self.fire("ProvideXdgActivationToken", None, service, path, ITEM_IFACE, "ProvideXdgActivationToken", &(token,));
+        }
+        let tracked = (action == Action::Activate).then(|| Pending::Activate { key: key.to_string(), x, y });
+        self.fire(action.method(), tracked, service, path, ITEM_IFACE, action.method(), &(x, y));
     }
 
+    /// `Scroll(delta, orientation)`, no token (`SystemTray::scroll`). A delta of 0 is never sent: "some clients seem to break (kmix)"
+    /// (`StatusNotifierItem.qml:77-80`).
     pub fn scroll(&self, key: &str, delta: i32, orientation: &str) {
-        let (key, orientation) = (key.to_string(), orientation.to_string());
-        self.run_call("Scroll", move |conn, _| scroll_on(conn, &key, delta, &orientation));
+        if delta == 0 {
+            return;
+        }
+        let Some((service, path)) = split_key(key) else { return };
+        self.fire("Scroll", None, service, path, ITEM_IFACE, "Scroll", &(delta, orientation));
     }
 
-    /// `AboutToShow(parent)` then `GetLayout(parent, -1)` of the item's menu; the layout comes back as a [`HostEvent::Menu`].
+    /// `AboutToShow(parent)` then `GetLayout(parent, -1)` of the item's menu; the layout comes back as a [`HostEvent::Menu`]. The
+    /// second call is sent by the worker when the first is answered: nobody waits.
     pub fn fetch_menu(&self, key: &str, menu_path: &str, parent: i32) {
-        let (key, menu_path) = (key.to_string(), menu_path.to_string());
-        self.run_call("GetLayout", move |conn, emit| {
-            let Some((service, _)) = split_key(&key) else { return Ok(()) };
-            let event = match menu::fetch(conn, service, &menu_path, parent) {
-                Ok(layout) => menu::MenuEvent::Layout { parent, layout },
-                Err(e) => menu::MenuEvent::Failed(e.to_string()),
-            };
-            emit(HostEvent::Menu { key, event });
-            Ok(())
-        });
+        let Some((service, _)) = split_key(key) else { return };
+        let tracked = Pending::AboutToShow { key: key.to_string(), path: menu_path.to_string(), parent };
+        if let Err(e) = self.shared.send(Some(tracked), service, menu_path, MENU_IFACE, "AboutToShow", &(parent,)) {
+            (self.emit)(HostEvent::Menu { key: key.to_string(), event: menu::MenuEvent::Failed(e.to_string()) });
+        }
     }
 
-    /// A click on a menu row: `ProvideXdgActivationToken` then `Event(id, "clicked", 0, timestamp)` (`actionActivated`).
+    /// A click on a menu row: `ProvideXdgActivationToken` then `Event(id, "clicked", 0, timestamp)` (`actionActivated`, `sendClickedEvent`).
     pub fn click_menu(&self, key: &str, menu_path: &str, id: i32, token: Option<String>) {
-        let (key, menu_path) = (key.to_string(), menu_path.to_string());
-        self.run_call("Event", move |conn, _| {
-            let Some((service, path)) = split_key(&key) else { return Ok(()) };
-            if let Some(token) = token.filter(|t| !t.is_empty()) {
-                conn.call_method(Some(service), path, Some(ITEM_IFACE), "ProvideXdgActivationToken", &(token,))?;
-            }
-            menu::click(conn, service, &menu_path, id)
-        });
+        let Some((service, path)) = split_key(key) else { return };
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            self.fire("ProvideXdgActivationToken", None, service, path, ITEM_IFACE, "ProvideXdgActivationToken", &(token,));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
+        self.fire("Event", None, service, menu_path, MENU_IFACE, "Event", &(id, "clicked", Value::from(0i32), now));
     }
 }
 

@@ -3,6 +3,7 @@
  *   fake-input move X Y                  absolute pointer motion (logical global px)
  *   fake-input left|right|middle X Y     motion + click
  *   fake-input scroll X Y STEPS          motion + vertical wheel (STEPS * 15.0, negative = up)
+ *   fake-input hscroll X Y STEPS         motion + horizontal wheel (axis 1; STEPS * 15.0)
  *   fake-input tap X Y [HOLD_MS]         touch down + up (touch_* requests need fake_input v2+)
  *   fake-input swipe X0 Y0 X1 Y1 [MS]    one touch point, 10 motion steps
  *   fake-input hold X Y MS               motion, then keep the fake device (and its seat capabilities) alive for MS ms
@@ -27,7 +28,7 @@ static const struct wl_registry_listener listener = { global, remove_ };
 static struct wl_display *display;
 static void flush(unsigned ms) { wl_display_roundtrip(display); usleep(ms * 1000); }
 static int usage(void) {
-    fprintf(stderr, "usage: fake-input move X Y | left|right|middle X Y | scroll X Y STEPS | hold X Y MS | tap X Y [HOLD_MS] | swipe X0 Y0 X1 Y1 [MS]\n");
+    fprintf(stderr, "usage: fake-input move X Y | left|right|middle X Y | scroll X Y STEPS | hscroll X Y STEPS | hold X Y MS | tap X Y [HOLD_MS] | swipe X0 Y0 X1 Y1 [MS]\n");
     return 2;
 }
 
@@ -74,6 +75,10 @@ int main(int argc, char **argv) {
         } else if (!strcmp(cmd, "scroll")) {
             if (argc < 5) return usage();
             org_kde_kwin_fake_input_axis(fake, 0, wl_fixed_from_double(15.0 * atof(argv[4])));
+            flush(0);
+        } else if (!strcmp(cmd, "hscroll")) {
+            if (argc < 5) return usage();
+            org_kde_kwin_fake_input_axis(fake, 1, wl_fixed_from_double(15.0 * atof(argv[4])));
             flush(0);
         } else if (strcmp(cmd, "move")) {
             unsigned button = !strcmp(cmd, "right") ? 0x111 : !strcmp(cmd, "middle") ? 0x112 : !strcmp(cmd, "left") ? 0x110 : 0;

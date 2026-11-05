@@ -13,8 +13,22 @@ use std::path::{Path, PathBuf};
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
+pub mod kicontheme;
+pub mod kirigami;
+pub mod pngdec;
+pub mod qpng;
+
+use self::kicontheme::{DataDirs, KIconLoader};
+use crate::render::vector::gpu::View;
+
 /// Fallback of a launcher whose `.desktop` file has no usable `Icon=`.
 pub const FALLBACK_ICON: &str = "application-x-executable";
+
+/// `QCoreApplication::applicationName()` of the process that owns the original panel: `KIconLoader::global()` looks for
+/// `<datadir>/plasmashell/icons/hicolor` additions under it.
+const KDE_APP: &str = "plasmashell";
+/// `QPlatformTheme::SystemIconFallbackThemeName` answered by plasma-integration (khintssettings.cpp:91).
+const KDE_FALLBACK_THEME: &str = "hicolor";
 
 /// One directory of a theme (`[48x48/apps]` section of `index.theme`).
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +103,9 @@ pub struct IconThemes {
     bases: Vec<PathBuf>,
     pixmaps: Vec<PathBuf>,
     cache: HashMap<String, Option<Theme>>,
+    /// the KDE lookup of step 2.R2 (`kicontheme.rs`): data directories and the loaders made so far, one per current theme name
+    kde_dirs: DataDirs,
+    kde: HashMap<String, KIconLoader>,
 }
 
 impl IconThemes {
@@ -99,12 +116,14 @@ impl IconThemes {
         let data_dirs = env("XDG_DATA_DIRS").filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         let mut bases = vec![PathBuf::from(format!("{home}/.icons")), PathBuf::from(&data_home).join("icons")];
         bases.extend(data_dirs.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("icons")));
-        Self { bases, pixmaps: vec![PathBuf::from("/usr/share/pixmaps")], cache: HashMap::new() }
+        let kde_dirs = DataDirs::from_env(&env);
+        Self { bases, pixmaps: vec![PathBuf::from("/usr/share/pixmaps")], cache: HashMap::new(), kde_dirs, kde: HashMap::new() }
     }
 
     /// An explicit set of base directories (tests).
     pub fn with_bases(bases: Vec<PathBuf>) -> Self {
-        Self { bases, pixmaps: Vec::new(), cache: HashMap::new() }
+        let kde_dirs = DataDirs::with_icon_dirs(bases.clone());
+        Self { bases, pixmaps: Vec::new(), cache: HashMap::new(), kde_dirs, kde: HashMap::new() }
     }
 
     fn theme(&mut self, name: &str) -> Option<Theme> {
@@ -175,6 +194,28 @@ impl IconThemes {
             }
         }
         None
+    }
+
+    /// The KDE icon loader (`KIconLoader::global()` of plasmashell) for the current theme `chain[0]` (`KIconTheme::current()`: the
+    /// `kdeglobals` theme, `breeze` without one), made once per theme name.
+    pub fn kde_loader(&mut self, chain: &[&str]) -> &KIconLoader {
+        let current = chain.first().copied().filter(|t| !t.is_empty()).unwrap_or("breeze");
+        if !self.kde.contains_key(current) {
+            let loader = KIconLoader::new(current, KDE_APP, KDE_FALLBACK_THEME, &self.kde_dirs);
+            self.kde.insert(current.to_string(), loader);
+        }
+        &self.kde[current]
+    }
+
+    /// `Kirigami.Icon { source: name }` of `item` size (logical px) whose scene graph node sits at `origin` in the panel window `view`
+    /// at `dpr`, as plasmashell draws it on the GPU scene graph (`kirigami::draw_icon`): the covered device rectangle and its pixels at
+    /// opacity 1. An icon the loader cannot find is drawn as Kirigami's `unknown` fallback icon.
+    ///
+    /// # Errors
+    /// The icon file is of a kind the port does not translate (see `kirigami::icon_image`).
+    pub fn kirigami_icon_at(&mut self, chain: &[&str], name: &str, item: (f64, f64), origin: (f64, f64), dpr: f64, view: &View) -> Result<(kirigami::DeviceRect, Pixmap), String> {
+        let loader = self.kde_loader(chain);
+        kirigami::draw_icon(loader, name, item, origin, dpr, view)
     }
 
     /// The icon of a launcher: `Icon=` through the chain, else [`FALLBACK_ICON`].

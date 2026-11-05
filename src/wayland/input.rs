@@ -189,6 +189,8 @@ pub enum Ev {
     Cancel,
     /// `angleDelta.y / 120` of one wheel event (positive = away from the user = up).
     Wheel { steps: f64, pos: (f64, f64) },
+    /// `angleDelta.x / 120` of one wheel event (horizontal axis; the tray's icons take it, `StatusNotifierItem.qml:82-84`).
+    WheelX { steps: f64, pos: (f64, f64) },
 }
 
 /// What a model change asks the panel to do. Indices are areas of the table.
@@ -306,6 +308,8 @@ impl Interaction {
                 self.pressed[i] = None;
                 self.rehover(src, &mut fx);
             }
+            // the panel's own items take no horizontal wheel (`onWheel` reads `angleDelta.y` only, IND:626-633)
+            Ev::WheelX { pos, .. } => self.pos[i] = Some(pos),
             Ev::Wheel { steps, pos } => {
                 self.pos[i] = Some(pos);
                 if let Some(a) = self.table.at(pos)

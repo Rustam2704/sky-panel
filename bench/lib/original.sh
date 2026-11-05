@@ -29,6 +29,8 @@ original_prepare() {
         # the owner's user-level .desktop files (dock launchers) stay readable
         export XDG_DATA_DIRS="$XDG_DATA_HOME:$HOME/.local/share:/usr/local/share:/usr/share"
     fi
+    # a scenario may change the private profile (after the owner files are copied): step 2.R2 launchers + icon theme
+    ! declare -F scenario_config >/dev/null || scenario_config
     export QT_FORCE_STDERR_LOGGING=1   # console.log of the hooks must reach plasmashell.log (otherwise it goes to the journal)
     python3 "$here/lib/original-hooks.py" "$XDG_DATA_HOME" "${PANEL_BENCH_TREE_DELAY_MS:-15000}"
 }

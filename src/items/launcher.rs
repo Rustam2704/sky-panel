@@ -3,10 +3,9 @@
 //! `<app>.desktop` (`settings::effective` resolves it and falls back to `application-x-executable`, critique #19); the click runs
 //! `gtk-launch <app>` (INP-006, step 2.4a).
 //!
-//! The picture is NOT the 2.R path: `Kirigami.Icon` is a different Qt pipeline (QIcon pixmap at `roundedIconSize`, its own texture scaling),
-//! which `render::vector` does not translate (50-done-2-R.md "Not covered"). Until step 2.R2 this uses the existing lookup and
-//! `resvg` (`render/icons.rs`: freedesktop lookup through the active theme, `kirigami_icon`) and keeps the thresholds `tests/icons_oracle.rs`
-//! measured for it (mae <= 0.53, max <= 14, bad <= 0.001 against the Qt references, blurred).
+//! The picture is the `Kirigami.Icon` path (step 2.R2, `render/icons/{kicontheme,kirigami}.rs`): KIconLoader lookup at the rounded logical
+//! size and the window's scale, the QIcon pixmap at `size * dpr`, Kirigami's own scene graph node with the snapping vertex shader of
+//! `icon.vert`; byte-equal to the original panel's pictures (tests/launcher_oracle.rs, bench `pixels`).
 
 use std::path::PathBuf;
 
@@ -41,15 +40,21 @@ pub fn icons_theme(text: &str) -> Option<String> {
     None
 }
 
-/// `Kirigami.Icon { source: name || "application-x-executable" }` at the logical box of `placed`, as a pixmap and where it sits.
+/// `Kirigami.Icon { source: name || "application-x-executable" }` at the logical box of `placed`, as a pixmap and where it sits (the
+/// device rectangle its snapped quad covers). `None` when the icon is of a kind the port does not translate (`render::icons::kirigami`).
 pub fn icon_picture(themes: &mut IconThemes, chain: &[String], name: &str, placed: &Placed, dpr: f64) -> Option<(IRect, Pixmap)> {
     let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
     let name = if name.is_empty() { FALLBACK_ICON } else { name };
-    let pixmap = themes.kirigami_icon(&chain, name, placed.picture.w, dpr)?;
-    // the icon box sits where the Qt Quick item sits on the device grid; its size is the Kirigami one (`kirigami_icon_geometry`)
-    let (at, _) = picture_box(*placed, dpr);
-    let bounds = IRect::new(at.x0, at.y0, at.x0 + pixmap.width() as i32, at.y0 + pixmap.height() as i32);
-    Some((bounds, pixmap))
+    let view = placed.view_at(dpr);
+    let ((x0, y0, x1, y1), pixmap) = match themes.kirigami_icon_at(&chain, name, (placed.picture.w, placed.picture.h), placed.node, dpr, &view) {
+        Ok(drawn) => drawn,
+        Err(why) => {
+            // nothing is drawn for this launcher (an icon file of a kind the port does not translate): say so, never silently
+            crate::log::warn("launcher-icon-not-drawn", &[("icon", name), ("reason", &why)]);
+            return None;
+        }
+    };
+    Some((IRect::new(x0, y0, x1, y1), pixmap))
 }
 
 pub struct LauncherItem {

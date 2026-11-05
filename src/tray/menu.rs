@@ -20,14 +20,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect as SkRect, Stroke, Transform};
-use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
 use super::grid::Look;
 use crate::render::text::{Raster, TextEngine, TextStyle};
 use crate::settings::{FcMatch, SystemFcMatch};
-
-const IFACE: &str = "com.canonical.dbusmenu";
 
 /// Row geometry, logical px (the dock list's `ListRow`, DockInteractions.qml:212-262).
 pub const PAD: f64 = 6.0;
@@ -164,27 +161,16 @@ pub fn node_from_value(v: &Value<'_>) -> Option<MenuItem> {
     Some(item_from(*id, &props, children))
 }
 
-/// The reply of `GetLayout`: `(u, (ia{sv}av))`.
+/// The node of a `GetLayout` reply, `(ia{sv}av)`, with its children still dynamic.
+type WireNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+/// The reply of `GetLayout`: `(u(ia{sv}av))`, a revision and the root node. (The node is a plain structure on the wire, not a variant:
+/// reading it as a `Value` fails the signature check, so the top level is typed and only the children, an `av`, are dynamic.)
 pub fn layout_from_body(body: &zbus::message::Body) -> Option<MenuItem> {
-    let (_revision, node): (u32, OwnedValue) = body.deserialize().ok()?;
-    node_from_value(&node)
-}
-
-/// `AboutToShow(parent)` then `GetLayout(parent, -1, [])`.
-pub fn fetch(conn: &Connection, service: &str, path: &str, parent: i32) -> zbus::Result<MenuItem> {
-    // the answer says whether the menu changed; the layout is asked for in any case (dbusmenu-qt does the same on `updateMenu`)
-    let _ = conn.call_method(Some(service), path, Some(IFACE), "AboutToShow", &(parent,));
-    let names: Vec<&str> = Vec::new();
-    let reply = conn.call_method(Some(service), path, Some(IFACE), "GetLayout", &(parent, -1i32, names))?;
-    let body = reply.body();
-    layout_from_body(&body).ok_or_else(|| zbus::Error::Failure("GetLayout: a reply this host does not understand".into()))
-}
-
-/// `sendClickedEvent(id)`: `Event(id, "clicked", variant(0), timestamp)`.
-pub fn click(conn: &Connection, service: &str, path: &str, id: i32) -> zbus::Result<()> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
-    conn.call_method(Some(service), path, Some(IFACE), "Event", &(id, "clicked", Value::from(0i32), now))?;
-    Ok(())
+    let (_revision, (id, props, children)): (u32, WireNode) = body.deserialize().ok()?;
+    let props: HashMap<String, Value<'static>> = props.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+    let children = children.iter().filter_map(|c| node_from_value(c)).collect();
+    Some(item_from(id, &props, children))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -600,6 +586,21 @@ mod tests {
     fn sample() -> MenuItem {
         let sub = MenuItem { id: 10, label: "More".into(), enabled: true, visible: true, submenu: true, children: vec![leaf(11, "Inner A"), leaf(12, "Inner B")], ..MenuItem::default() };
         MenuItem { id: 0, enabled: true, visible: true, children: vec![sep(1), leaf(2, "Open"), sep(3), sep(4), sub, leaf(5, "Quit"), sep(6)], ..MenuItem::default() }
+    }
+
+    /// The wire form of a `GetLayout` reply, `(u(ia{sv}av))`, as dbusmenu-qt and libdbusmenu send it.
+    #[test]
+    fn a_get_layout_reply_of_the_wire_becomes_the_tree() {
+        let child = |id: i32, label: &str| {
+            let mut props: HashMap<String, OwnedValue> = HashMap::new();
+            props.insert("label".into(), OwnedValue::try_from(Value::from(label)).expect("label"));
+            OwnedValue::try_from(Value::Structure(Structure::from((id, props, Vec::<OwnedValue>::new())))).expect("child")
+        };
+        let body = (7u32, (0i32, HashMap::<String, OwnedValue>::new(), vec![child(1, "_Open"), child(2, "Quit")]));
+        let msg = zbus::Message::signal("/Menu", "com.canonical.dbusmenu", "X").expect("signal").build(&body).expect("message");
+        let tree = layout_from_body(&msg.body()).expect("understood");
+        assert_eq!(tree.id, 0);
+        assert_eq!(tree.children.iter().map(|c| (c.id, c.label.as_str())).collect::<Vec<_>>(), [(1, "Open"), (2, "Quit")]);
     }
 
     #[test]

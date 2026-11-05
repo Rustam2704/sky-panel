@@ -343,6 +343,7 @@ impl App {
     fn remove_panel(&mut self, id: u32, reason: &str) {
         if let Some(i) = self.panels.iter().position(|p| p.id == id) {
             self.surfaces_panel_gone(id);
+            self.tray_panel_gone(id);
             let panel = self.panels.remove(i);
             log::info("panel-remove", &[("panel", &id.to_string()), ("output", panel.label()), ("role", panel.role.as_str()), ("reason", reason)]);
             // the helper deletes the digits file of an output that went away; a returning output writes its file again

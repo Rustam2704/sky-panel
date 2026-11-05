@@ -183,6 +183,25 @@ fn client_rule() -> zbus::Result<MatchRule<'static>> {
     owner_rule(CLIENT_NAME)
 }
 
+/// End the watch of the current sender: its `NameOwnerChanged` rule is removed from the daemon.
+fn forget(dbus: &DBusProxy<'_>, watched: &mut Option<(String, MatchRule<'static>)>) {
+    if let Some((_, old)) = watched.take()
+        && let Err(e) = dbus.remove_match_rule(old)
+    {
+        log::warn("unity-rule", &[("error", &e.to_string())]);
+    }
+}
+
+fn watch(dbus: &DBusProxy<'_>, sender: &str) -> zbus::Result<MatchRule<'static>> {
+    let rule = owner_rule(sender)?;
+    dbus.add_match_rule(rule.clone())?;
+    Ok(rule)
+}
+
+fn sender_is_here(dbus: &DBusProxy<'_>, sender: &str) -> zbus::Result<bool> {
+    Ok(dbus.name_has_owner(zbus::names::BusName::try_from(sender)?)?)
+}
+
 fn run(conn: &Connection, emit: &dyn Fn(Event)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(conn)?;
     let update = MatchRule::builder().msg_type(Type::Signal).interface(IFACE)?.member(MEMBER)?.build().to_owned();
@@ -206,20 +225,24 @@ fn run(conn: &Connection, emit: &dyn Fn(Event)) -> zbus::Result<()> {
                 let Some(count) = count_of(&launcher, &values) else { continue };
                 let Some(sender) = header.sender().map(|s| s.to_string()) else { continue };
                 if watched.as_ref().map(|w| w.0.as_str()) != Some(sender.as_str()) {
-                    if let Some((_, old)) = watched.take()
-                        && let Err(e) = dbus.remove_match_rule(old)
-                    {
-                        log::warn("unity-rule", &[("error", &e.to_string())]);
+                    forget(&dbus, &mut watched);
+                    // R-21: a rule or a name query that fails costs the exit watch of this one sender, never the worker
+                    match watch(&dbus, &sender) {
+                        Ok(rule) => watched = Some((sender.clone(), rule)),
+                        Err(e) => log::warn("unity-rule", &[("error", &e.to_string())]),
                     }
-                    let rule = owner_rule(&sender)?;
-                    dbus.add_match_rule(rule.clone())?;
-                    watched = Some((sender.clone(), rule));
                     emit(Event::Update { sender: sender.clone(), count });
-                    // subscribed, now ask: an exit between the signal and the rule is not lost
-                    let here = dbus.name_has_owner(zbus::names::BusName::try_from(sender.as_str())?)?;
-                    if !here {
-                        emit(Event::SenderGone { sender });
-                        watched = None;
+                    if watched.is_some() {
+                        // subscribed, now ask: an exit between the signal and the rule is not lost
+                        match sender_is_here(&dbus, &sender) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                emit(Event::SenderGone { sender });
+                                // the sender is gone: its `NameOwnerChanged` rule goes too (it was leaked here before)
+                                forget(&dbus, &mut watched);
+                            }
+                            Err(e) => log::warn("unity-rule", &[("error", &e.to_string())]),
+                        }
                     }
                 } else {
                     emit(Event::Update { sender, count });
@@ -232,11 +255,7 @@ fn run(conn: &Connection, emit: &dyn Fn(Event)) -> zbus::Result<()> {
                     continue;
                 }
                 if new.is_empty() && watched.as_ref().is_some_and(|w| w.0 == name) {
-                    if let Some((_, old)) = watched.take()
-                        && let Err(e) = dbus.remove_match_rule(old)
-                    {
-                        log::warn("unity-rule", &[("error", &e.to_string())]);
-                    }
+                    forget(&dbus, &mut watched);
                     emit(Event::SenderGone { sender: name });
                 }
             }
