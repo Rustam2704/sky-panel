@@ -16,10 +16,9 @@ use tiny_skia::Pixmap;
 
 use super::{Feed, Item};
 use crate::data::sysfs::{NoBattery, Reading};
-use crate::layout::Rect as LRect;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
-use super::clock::Raster;
+use super::clock::{picture_box, Placed, Raster};
 
 /// Case, segments and bolt are drawn on this 44 px canvas (`HEIGHT`); `UNIT` scales the font-sized 30-unit case onto it.
 const HEIGHT: f64 = 44.0;
@@ -333,11 +332,10 @@ pub struct BatteryItem {
 
 impl BatteryItem {
     /// `picture`: the logical rectangle of the picture in the panel (layout `Slot.picture`). `dpi` = Xft.dpi (144).
-    pub fn new(picture: LRect, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
-        let size = ((picture.w * dpr).round().max(1.0) as u32, (picture.h * dpr).round().max(1.0) as u32);
-        let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
-        let bounds = IRect::new(x, y, x + size.0 as i32, y + size.1 as i32);
-        BatteryItem { bounds, raster_of: Raster::new(&picture, dpr), theme, glyphs, dpi, rendered: None, pictures: None, pick: Pick::Steady, shown: None, lit: false }
+    pub fn new(picture: impl Into<Placed>, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
+        let art: Placed = picture.into();
+        let (bounds, _) = picture_box(art, dpr);
+        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, rendered: None, pictures: None, pick: Pick::Steady, shown: None, lit: false }
     }
 
     /// A new look at the power supplies (an event of `data::upower`, or the start). `now_ms` is the displayed wall clock. Answers with
@@ -475,6 +473,7 @@ impl Item for BatteryItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Rect as LRect;
 
     #[test]
     fn python_g_format() {
@@ -534,7 +533,7 @@ mod tests {
     #[test]
     fn the_picture_is_painted_at_its_rectangle_inside_the_clip_with_the_item_opacity() {
         let mut it = item();
-        assert_eq!(it.bounds(), IRect::new(140, 11, 226, 55), "86 x 44 device px at round(100 * 1.4), round(8 * 1.4)");
+        assert_eq!(it.bounds(), IRect::new(140, 11, 226, 55), "a node at x = 100 covers 140..226 (centres inside, GPU scene graph)");
         assert_eq!(it.set_reading(Ok(reading(80, false)), 1_700_000_000_000), Some(it.bounds()));
         let mut canvas = Pixmap::new(300, 70).expect("pixmap");
         it.paint_dynamic(&mut canvas, IRect::new(0, 0, 300, 70));

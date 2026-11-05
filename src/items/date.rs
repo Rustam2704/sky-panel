@@ -13,10 +13,10 @@
 use tiny_skia::Pixmap;
 
 use super::Item;
-use super::clock::{faded, picture_box, Raster};
+use super::clock::{faded, picture_box, Placed, Raster};
 use crate::data::clock::{self, Civil, Local, Look};
 use crate::data::date::{self, Strings};
-use crate::layout::{Picture, Rect as LRect};
+use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
 use crate::theme::Rgb;
@@ -227,7 +227,7 @@ pub struct DateItem {
 
 impl DateItem {
     /// `picture`: the logical rectangle of the date's picture (layout `Slot.picture`). Style and fonts are this system's.
-    pub fn new(picture: LRect, dpr: f64, _colour: Rgb) -> DateItem {
+    pub fn new(picture: impl Into<Placed>, dpr: f64, _colour: Rgb) -> DateItem {
         let style = DateStyle::load_system(&clock::process_env, &crate::settings::SystemFcMatch);
         let rendering = style.and_then(|s| DateRenderer::new(&s).map(|r| (r, Strings::new(&s.strings))));
         if let Err(e) = &rendering {
@@ -236,9 +236,10 @@ impl DateItem {
         DateItem::with_renderer(picture, dpr, rendering.ok(), Box::new(clock::process_env))
     }
 
-    pub fn with_renderer(picture: LRect, dpr: f64, rendering: Option<(DateRenderer, Strings)>, env: EnvFn) -> DateItem {
-        let (bounds, _) = picture_box(picture, dpr);
-        DateItem { bounds, raster_of: Raster::new(&picture, dpr), rendering, env, key: None, checked: None, raster: None, tooltip: String::new(), natural: None, laid_out: None, ready: None, lit: false, renders: 0, paints: 0 }
+    pub fn with_renderer(picture: impl Into<Placed>, dpr: f64, rendering: Option<(DateRenderer, Strings)>, env: EnvFn) -> DateItem {
+        let art: Placed = picture.into();
+        let (bounds, _) = picture_box(art, dpr);
+        DateItem { bounds, raster_of: Raster::new(&art, dpr), rendering, env, key: None, checked: None, raster: None, tooltip: String::new(), natural: None, laid_out: None, ready: None, lit: false, renders: 0, paints: 0 }
     }
 
     /// The tooltip text (`panel-date.tool`): the full date in the language; empty until the first picture.
@@ -353,6 +354,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::layout::Rect as LRect;
 
     const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
     const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
@@ -502,7 +504,7 @@ mod tests {
             assert!(pm.pixels().iter().enumerate().all(|(i, p)| p.alpha() == 0 || b.contains(&IRect::new((i % 3000) as i32, (i / 3000) as i32, (i % 3000) as i32 + 1, (i / 3000) as i32 + 1))));
             pm.pixels().iter().map(|p| p.alpha()).max().unwrap_or(0)
         };
-        assert_eq!(alpha(&mut item), 157, "Qt's intOpacity 158: BYTE_MUL(255, 157)");
+        assert_eq!(alpha(&mut item), 158, "GPU scene graph: round(255 * 0.62), mul_opacity");
         assert_eq!(item.set_lit(true), Some(item.bounds()));
         assert_eq!(item.set_lit(true), None);
         assert_eq!(alpha(&mut item), 255);

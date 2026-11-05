@@ -22,10 +22,11 @@ use std::rc::Rc;
 use tiny_skia::Pixmap;
 
 use super::{Feed, Item};
-use crate::layout::{Picture, Rect as LRect};
+use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::Glyphs;
-use crate::render::vector::{fade, item_picture};
+use crate::render::vector::fade;
+use super::clock::{picture_box, Placed, Raster};
 
 /// `BADGE_CANVAS`: the height of every panel picture.
 pub const BADGE_CANVAS: f64 = 44.0;
@@ -159,11 +160,11 @@ pub struct LayoutItem {
 impl LayoutItem {
     /// `picture`: the logical rectangle of the picture in the panel (layout `Slot.picture`). The badges are rasterised here, once, at
     /// `round(logical * dpr)` (the `sourceSize` rule of the indicator), and the item shows none until [`Self::set_short_name`].
-    pub fn new(picture: LRect, dpr: f64, badges: &Rc<Badges>) -> LayoutItem {
-        let (w, h) = ((picture.w * dpr).round().max(1.0) as u32, (picture.h * dpr).round().max(1.0) as u32);
-        let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
-        let bounds = IRect::new(x, y, x + w as i32, y + h as i32);
-        let pictures = NAMES.map(|n| badges.svg(n).and_then(|svg| item_picture(svg, (picture.w, picture.h), dpr)));
+    pub fn new(picture: impl Into<Placed>, dpr: f64, badges: &Rc<Badges>) -> LayoutItem {
+        let art: Placed = picture.into();
+        let (bounds, _) = picture_box(art, dpr);
+        let raster = Raster::new(&art, dpr);
+        let pictures = NAMES.map(|n| badges.svg(n).and_then(|svg| raster.svg(svg)));
         LayoutItem { bounds, pictures, code: None, lit: false, shown: None }
     }
 
@@ -233,6 +234,7 @@ impl Item for LayoutItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Rect as LRect;
 
     const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
     const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");

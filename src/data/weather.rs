@@ -657,7 +657,10 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
                 due = Some(last_attempt + ATTEMPT_GAP_SECS);
             } else {
                 last_attempt = t;
-                if !matches!(fetch_now(&paths, http.as_ref(), &*now, false), Ok(Fetched::Busy)) {
+                let result = fetch_now(&paths, http.as_ref(), &*now, false);
+                let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
+                crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
+                if !matches!(result, Ok(Fetched::Busy)) {
                     continue;
                 }
             }

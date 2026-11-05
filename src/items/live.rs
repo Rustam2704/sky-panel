@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use super::audio::{AudioColors, AudioItem, AudioStyle, MuteMark};
 use super::battery::{BatteryItem, BatteryTheme};
-use super::clock::ClockItem;
+use super::clock::{ClockItem, Placed};
 use super::cpu::CpuItem;
 use super::date::{DateItem, DateStyle};
 use super::gpu::{self, GpuArt, GpuColors, GpuItem, GpuMask};
@@ -31,7 +31,7 @@ use crate::data::proc::Sample;
 use crate::data::pulse::AudioState;
 use crate::data::sysfs::{NoBattery, Reading as BatteryReading};
 use crate::data::weather::Snapshot;
-use crate::layout::{Picture, Rect as LRect};
+use crate::layout::Picture;
 use crate::render::glyphs::Glyphs;
 use crate::render::text::{TextEngine, TextStyle};
 use crate::settings::pyvalue::{self, Value};
@@ -279,34 +279,35 @@ impl Live {
 
     /// Build the real item of `kind` for a slot, `None` when this kind has no Stage 2 item or its resources are missing (the scene
     /// keeps a placeholder). `picture` is the layout's picture rectangle, else the slot rectangle (the phone fallback).
-    pub fn make_item(&self, kind: &str, picture: LRect, dpr: f64, scale: f64) -> Option<Box<dyn Item>> {
+    pub fn make_item(&self, kind: &str, placed: Placed, dpr: f64, scale: f64) -> Option<Box<dyn Item>> {
         if !self.loaded {
             return None;
         }
         let env = self.env?;
+        let picture = placed.picture;
         let fonts = || {
             let (d, c) = self.fonts.as_ref()?;
             Glyphs::diablo(d, c).ok()
         };
         let look = |name: &str| self.theme.as_ref().zip(self.cfg.as_ref()).and_then(|(t, c)| settings::look(LookOf::Name(name), c, t).ok());
         let item: Box<dyn Item> = match kind {
-            "clock" => Box::new(ClockItem::new(picture, dpr, crate::theme::Rgb(0, 0, 0))),
-            "date" => Box::new(DateItem::new(picture, dpr, crate::theme::Rgb(0, 0, 0))),
-            "battery" => Box::new(BatteryItem::new(picture, dpr, self.battery_theme.clone()?, fonts()?, self.dpi)),
+            "clock" => Box::new(ClockItem::new(placed, dpr, crate::theme::Rgb(0, 0, 0))),
+            "date" => Box::new(DateItem::new(placed, dpr, crate::theme::Rgb(0, 0, 0))),
+            "battery" => Box::new(BatteryItem::new(placed, dpr, self.battery_theme.clone()?, fonts()?, self.dpi)),
             "gpu" => Box::new(GpuItem::new(picture, dpr, scale, self.gpu_art.clone())),
             "cpu" | "memory" => {
                 let icons = self.sys_icons.as_ref()?;
                 let colors = SysColors::from_look(&look(kind)?)?;
-                if kind == "cpu" { Box::new(CpuItem::new(icons, &colors, picture, dpr)) } else { Box::new(MemoryItem::new(icons, &colors, picture, dpr)) }
+                if kind == "cpu" { Box::new(CpuItem::new(icons, &colors, placed, dpr)) } else { Box::new(MemoryItem::new(icons, &colors, placed, dpr)) }
             }
-            "audio" => Box::new(AudioItem::new(picture, dpr, self.audio_style.clone()?)),
-            "layout" => Box::new(LayoutItem::new(picture, dpr, self.badges.as_ref()?)),
-            "weather" => Box::new(WeatherItem::new(picture, dpr, self.weather_art.clone())),
-            "wifi" => Box::new(WifiItem::new(picture, dpr, self.net_colors.clone()?, self.ethernet.clone())),
+            "audio" => Box::new(AudioItem::new(placed, dpr, self.audio_style.clone()?)),
+            "layout" => Box::new(LayoutItem::new(placed, dpr, self.badges.as_ref()?)),
+            "weather" => Box::new(WeatherItem::new(placed, dpr, self.weather_art.clone())),
+            "wifi" => Box::new(WifiItem::new(placed, dpr, self.net_colors.clone()?, self.ethernet.clone())),
             "ping" => {
                 let panel_font = serde_json::from_str::<serde_json::Value>(&self.theme_text).ok()?.get("panel_font")?.as_str()?.to_string();
                 let art = PingArt::new(fonts()?, self.net_colors.clone()?, &panel_font, self.dpi)?;
-                Box::new(PingItem::new(art, picture, dpr))
+                Box::new(PingItem::new(art, placed, dpr))
             }
             _ => return None,
         };

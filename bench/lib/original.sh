@@ -9,8 +9,18 @@ original_prepare() {
     cp -a "$repo"/.build/desktop/share/plasma/plasmoids/org.sky.panel.* "$XDG_DATA_HOME/plasma/plasmoids/"
     cp -a "$repo/.build/desktop/share/sky-desktop/." "$XDG_DATA_HOME/sky-desktop/"
     cp -a "$repo/.build/desktop/bin/." "$run_dir/bin/"
+    if [[ ${SCENARIO_SKY_THEME:-0} == 1 ]]; then   # the owner's panel background (flat black bar of the sky theme), as the Rust panel draws it
+        mkdir -p "$XDG_DATA_HOME/plasma/desktoptheme"
+        cp -a "$repo/.build/desktop/share/plasma/desktoptheme/sky" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
+        printf '[Theme]\nname=sky\n' >"$XDG_CONFIG_HOME/plasmarc"
+        # the 0.5 layout oracle was measured with the stock theme's margins (the drop area is inset by 8, `INSET`); the owner's sky theme
+        # has none (inset 5, REGISTER P65). Same flat black bar, stock margins: only then the original and the Rust layout are the same.
+        sed -i 's|id="hint-left-margin" width="0" height="0"|id="hint-left-margin" width="4" height="4"|; s|id="hint-right-margin" width="0" height="0"|id="hint-right-margin" width="4" height="4"|' \
+            "$XDG_DATA_HOME/plasma/desktoptheme/sky/widgets/panel-background.svg"
+    fi
     ln -s "$HOME/.local/share/fonts" "$XDG_DATA_HOME/fonts"   # glyphs.py: <share>/../fonts/Diablo.ttf (read-only home)
     chmod u+x "$run_dir"/bin/* 2>/dev/null || :
+    [[ ${SCENARIO_FAKE_DATA:-0} != 1 ]] || python3 "$here/lib/orig-fakes.py" "$run_dir/bin" || exit 2   # the original reads the scene fakes (lib/fakes.sh)
     if [[ ${PANEL_BENCH_OWNER_CONFIG:-0} == 1 ]]; then
         # read-only copies of the owner's files; the bench never writes back (the live home is ro-bound inside kwin-bench)
         for f in panel.json launchers.json; do
@@ -22,14 +32,15 @@ original_prepare() {
     export QT_FORCE_STDERR_LOGGING=1   # console.log of the hooks must reach plasmashell.log (otherwise it goes to the journal)
     python3 "$here/lib/original-hooks.py" "$XDG_DATA_HOME" "${PANEL_BENCH_TREE_DELAY_MS:-15000}"
 }
+orig_pids=()
 original_apply() {
     export SKY_PANEL_BIN="$PANEL_BENCH_DIR/bin" SKY_DESKTOP_SHARE="$XDG_DATA_HOME/sky-desktop"
-    sky-genmond >"$PANEL_BENCH_DIR/genmond.log" 2>&1 & echo "BENCH_GENMOND_PID=$!"
-    sky-popupd >"$PANEL_BENCH_DIR/popupd.log" 2>&1 & echo "BENCH_POPUPD_PID=$!"
-    sysqd >"$PANEL_BENCH_DIR/sysqd.log" 2>&1 & echo "BENCH_SYSQD_PID=$!"
+    sky-genmond >"$PANEL_BENCH_DIR/genmond.log" 2>&1 & orig_pids+=($!); echo "BENCH_GENMOND_PID=$!"
+    sky-popupd >"$PANEL_BENCH_DIR/popupd.log" 2>&1 & orig_pids+=($!); echo "BENCH_POPUPD_PID=$!"
+    sysqd >"$PANEL_BENCH_DIR/sysqd.log" 2>&1 & orig_pids+=($!); echo "BENCH_SYSQD_PID=$!"
     # wifi/ping pictures come from netqd, the layout badge from sky-layout-badges (live: user services); both write into the private runtime dir
-    netqd >"$PANEL_BENCH_DIR/netqd.log" 2>&1 & echo "BENCH_NETQD_PID=$!"
-    sky-layout-badges >"$PANEL_BENCH_DIR/layout-badges.log" 2>&1 & echo "BENCH_LAYOUT_BADGES_PID=$!"
+    netqd >"$PANEL_BENCH_DIR/netqd.log" 2>&1 & orig_pids+=($!); echo "BENCH_NETQD_PID=$!"
+    sky-layout-badges >"$PANEL_BENCH_DIR/layout-badges.log" 2>&1 & orig_pids+=($!); echo "BENCH_LAYOUT_BADGES_PID=$!"
     local panel_js="$XDG_DATA_HOME/sky-desktop/plasma/sky-panel.js" screens panel launchers='' prefix
     screens=$(kscreen-doctor -j | python3 -c 'import json,sys; print(json.dumps([{"name":o["name"]} for o in json.load(sys.stdin)["outputs"] if o.get("enabled")],separators=(",",":")))')
     panel=$(sky-panel-effective 2>"$PANEL_BENCH_DIR/panel-effective.err") || panel=''

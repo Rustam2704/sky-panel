@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss scene idle input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
+SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss scene pixels idle memgrow input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
@@ -77,6 +77,12 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     echo "KWIN_BENCH_UNITS_ACTIVE_NOW=$(systemctl --user list-units --all --no-legend 'kwin-bench*' 2>/dev/null | grep -c . || :)"
     [[ $before == "$after" ]] || { echo 'LIVE_PLASMASHELL_CHANGED: FAIL'; result=3; }
     [[ $unit_state == gone ]] || { echo 'KWIN_BENCH_UNIT_LEFT: FAIL'; result=3; }
+    # /tmp is tmpfs (RAM): the driver owns its run dir — removed after a PASS, kept after a FAIL/SKIP for evidence
+    # (REGISTER P74; 198 leftover dirs = 13 GB on 05.11). PANEL_RUST_KEEP_RUN=1 keeps it always.
+    if [[ $result == 0 && ${PANEL_RUST_KEEP_RUN:-0} != 1 ]] && grep -q "^RESULT=$scenario PASS" "$run_dir/result.txt" 2>/dev/null; then
+        rm -rf --one-file-system "$run_dir" 2>/dev/null || :
+        [[ -d $run_dir ]] && echo "RUN_DIR_LEFT=$run_dir (root-owned bwrap stubs)" || echo "RUN_DIR_REMOVED=$run_dir (PANEL_RUST_KEEP_RUN=1 keeps it)"
+    fi
     exit "$result"
 fi
 
@@ -167,7 +173,8 @@ if [[ -n $panel_pid ]]; then
 fi
 [[ -z $shell_pid ]] || { kill -0 "$shell_pid" 2>/dev/null && echo 'PLASMASHELL_ALIVE=yes' || { echo 'PLASMASHELL_ALIVE=no'; scenario_status=1; }; }
 echo "LOG_PANEL=$PANEL_BENCH_DIR/panel.wl.log LOG_PLASMASHELL=$PANEL_BENCH_DIR/plasmashell.log"
-if [[ $scenario_status == 0 ]]; then echo "RESULT=$scenario PASS"
-elif [[ $scenario_status == 77 ]]; then echo "RESULT=$scenario SKIP"; scenario_status=0
-else echo "RESULT=$scenario FAIL"; fi
+if [[ $scenario_status == 0 ]]; then verdict=PASS
+elif [[ $scenario_status == 77 ]]; then verdict=SKIP; scenario_status=0
+else verdict=FAIL; fi
+echo "RESULT=$scenario $verdict" | tee "$PANEL_BENCH_DIR/result.txt"
 exit "$scenario_status"

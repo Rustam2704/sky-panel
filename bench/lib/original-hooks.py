@@ -24,6 +24,7 @@ hook = """        Timer {
                     const g = it.mapToItem(win.contentItem, 0, 0)
                     let extra = ""
                     if (it.sourceSize !== undefined && it.paintedWidth !== undefined) extra = " src=" + it.source + " sourceSize=" + it.sourceSize.width + "x" + it.sourceSize.height + " painted=" + it.paintedWidth + "x" + it.paintedHeight + " smooth=" + it.smooth
+                    console.log("S1POS screen=" + Screen.name + " d=" + depth + " cls=" + cls + " x=" + it.x + " y=" + it.y + " scale=" + it.scale + " rot=" + it.rotation + " tr=" + it.transform.length)
                     console.log("S1TREE screen=" + Screen.name + " d=" + depth + " cls=" + cls + " obj=" + it.objectName + " vis=" + it.visible + " op=" + it.opacity + " lx=" + g.x + " ly=" + g.y + " w=" + it.width + " h=" + it.height + extra)
                     for (let i = 0; i < it.children.length; ++i) walk(it.children[i], depth + 1)
                 }

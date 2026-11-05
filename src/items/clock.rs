@@ -19,6 +19,7 @@ use tiny_skia::Pixmap;
 use super::Item;
 use crate::data::clock::{self, Look};
 use crate::layout::{Picture, Rect as LRect};
+use crate::render::vector::gpu::View;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::OutlineFont;
 use crate::settings::{FcMatch, SystemFcMatch};
@@ -158,9 +159,44 @@ pub(crate) fn device(logical: f64, dpr: f64) -> u32 {
     (logical * dpr).round().max(1.0) as u32
 }
 
-/// Where a picture of the logical rectangle `picture` lands on the device grid: the size the `Image { sourceSize }` asks for
-/// (`device(width)`, `device(height)`) at the rounded device position of its top-left corner.
-pub(crate) fn picture_box(picture: LRect, dpr: f64) -> (IRect, (u32, u32)) {
+/// The picture of an item: its logical rectangle in the panel and the translation of its Qt Quick scene graph node (what the
+/// nearest-neighbour phase and the rounding of the device rectangle depend on, P64: `render::vector::node_origin`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    pub picture: LRect,
+    pub node: (f64, f64),
+    /// the panel window the picture is drawn into (`None`: one factor `dpr`, tests)
+    pub view: Option<View>,
+}
+
+/// A bare rectangle: the node sits at the rectangle's own position (tests, items outside a layout).
+impl From<LRect> for Placed {
+    fn from(picture: LRect) -> Placed {
+        Placed { picture, node: (picture.x, picture.y), view: None }
+    }
+}
+
+impl Placed {
+    /// The picture of a laid-out slot: `slot` is the window-local rectangle of the applet container (integer position), the picture's
+    /// own position inside it is what Qt narrows to `float` (`anchors.centerIn`).
+    pub fn in_slot(slot: &LRect, picture: LRect, view: View) -> Placed {
+        Placed { picture, node: crate::render::vector::node_origin((slot.x, slot.y), (picture.x - slot.x, picture.y - slot.y)), view: Some(view) }
+    }
+
+    pub(crate) fn view_at(&self, dpr: f64) -> View {
+        self.view.unwrap_or(View::Uniform(dpr))
+    }
+}
+
+/// Where the picture of `art` lands on the device grid: the rectangle the Qt Quick `Image` paints at its real node origin
+/// (`render::vector::picture_rect`) and its size. Only when nothing would be drawn the plain `round(size * dpr)` box at the rounded
+/// position stands in.
+pub(crate) fn picture_box(art: impl Into<Placed>, dpr: f64) -> (IRect, (u32, u32)) {
+    let art: Placed = art.into();
+    let picture = art.picture;
+    if let Some((x0, y0, x1, y1)) = crate::render::vector::picture_rect((picture.w, picture.h), art.node, &art.view_at(dpr)) {
+        return (IRect::new(x0, y0, x1, y1), ((x1 - x0) as u32, (y1 - y0) as u32));
+    }
     let size = (device(picture.w, dpr), device(picture.h, dpr));
     let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
     (IRect::new(x, y, x + size.0 as i32, y + size.1 as i32), size)
@@ -175,16 +211,19 @@ pub(crate) fn faded(src: &Pixmap, opacity: f64) -> Pixmap {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Raster {
     logical: (f64, f64),
+    origin: (f64, f64),
     dpr: f64,
+    view: View,
 }
 
 impl Raster {
-    pub(crate) fn new(picture: &LRect, dpr: f64) -> Raster {
-        Raster { logical: (picture.w, picture.h), dpr }
+    pub(crate) fn new(art: &Placed, dpr: f64) -> Raster {
+        Raster { logical: (art.picture.w, art.picture.h), origin: art.node, dpr, view: art.view_at(dpr) }
     }
 
+    /// The pixmap of exactly [`picture_box`]'s rectangle.
     pub(crate) fn svg(&self, svg: &str) -> Option<Pixmap> {
-        crate::render::vector::item_picture(svg, self.logical, self.dpr)
+        crate::render::vector::item_picture_at(svg, self.logical, self.origin, self.dpr, &self.view)
     }
 }
 
@@ -212,7 +251,7 @@ impl ClockItem {
     /// system's (`ClockStyle::load_system`); the colour argument is not used any more (the drawing takes its colours from the theme
     /// like the renderer did). A system whose theme or font cannot be read gets an item that keeps its slot and draws nothing, with
     /// one error line.
-    pub fn new(picture: LRect, dpr: f64, _colour: Rgb) -> ClockItem {
+    pub fn new(picture: impl Into<Placed>, dpr: f64, _colour: Rgb) -> ClockItem {
         let face = ClockStyle::load_system(&clock::process_env, &SystemFcMatch).and_then(|s| ClockFace::load(&s));
         if let Err(e) = &face {
             crate::log::error("clock-face", &[("error", e)]);
@@ -220,9 +259,10 @@ impl ClockItem {
         ClockItem::with_face(picture, dpr, face.ok())
     }
 
-    pub fn with_face(picture: LRect, dpr: f64, face: Option<ClockFace>) -> ClockItem {
-        let (bounds, _) = picture_box(picture, dpr);
-        ClockItem { bounds, raster_of: Raster::new(&picture, dpr), face, shown: None, faces: [None, None], raster_for: None, ready: None, paints: 0, rasterised: 0, lit: false }
+    pub fn with_face(picture: impl Into<Placed>, dpr: f64, face: Option<ClockFace>) -> ClockItem {
+        let art: Placed = picture.into();
+        let (bounds, _) = picture_box(art, dpr);
+        ClockItem { bounds, raster_of: Raster::new(&art, dpr), face, shown: None, faces: [None, None], raster_for: None, ready: None, paints: 0, rasterised: 0, lit: false }
     }
 
     /// What the clock shows at `unix_secs` (the displayed time): the colon phase of the epoch second and the local `HHMM`.
@@ -373,12 +413,12 @@ mod tests {
         };
         let mut c = item();
         c.on_second(10.0);
-        assert_eq!(alpha(&mut c), 157, "0.62 of a full digit pixel the Qt way: BYTE_MUL(255, (158 * 255) >> 8)");
+        assert_eq!(alpha(&mut c), 158, "0.62 of a full digit pixel on the GPU scene graph: round(255 * 0.62)");
         assert_eq!(c.set_lit(true), Some(c.bounds()));
         assert_eq!(c.set_lit(true), None, "no change, no damage");
         assert_eq!(alpha(&mut c), 255, "1.0");
         assert_eq!(c.set_lit(false), Some(c.bounds()));
-        assert_eq!(alpha(&mut c), 157);
+        assert_eq!(alpha(&mut c), 158);
     }
 
     // parity: ITM-017

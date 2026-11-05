@@ -5,6 +5,7 @@ pub mod bounds;
 pub mod color;
 pub mod cosmetic;
 pub mod engine;
+pub mod gpu;
 pub mod gradient;
 pub mod image;
 pub mod gray;
@@ -46,38 +47,57 @@ pub fn render_picture(svg: &[u8], source_size: (i32, i32), logical: (f64, f64), 
     image::to_pixmap(&img).ok_or_else(|| "empty size".to_string())
 }
 
-/// The picture of a panel item as the original's Qt Quick `Image` shows it at full opacity: `logical` is the item's width and
-/// height (the layout's picture rectangle), the `sourceSize` is `PanelScale.device` = `round(logical * dpr)` (main.qml:548-584).
-/// `None` when the SVG cannot be drawn exactly (never a different drawing, see [`render_svg`]).
+/// The device rectangle `(x0, y0, x1, y1)` (exclusive end) the Qt Quick `Image` of a panel item covers on the GPU scene graph
+/// (`gpu::covered`): `size` is the item's logical width and height, `origin` the translation of its scene graph node in the window
+/// (logical px, see [`node_origin`]), `view` the window.
+#[must_use]
+pub fn picture_rect(size: (f64, f64), origin: (f64, f64), view: &gpu::View) -> Option<(i32, i32, i32, i32)> {
+    gpu::covered(origin, size, view)
+}
+
+/// The translation of the scene graph node of an `Image` in the panel window, as Qt accumulates it: every ancestor item with a
+/// position has a transform node whose `QMatrix4x4` holds `float` translations (`QQuickWindowPrivate::updateDirtyNode`) and the
+/// nodes' matrices are multiplied in float (`QSGNodeUpdater`). `ancestors` is the window-local position of the applet container
+/// (integers: the layout's pixel positions plus the drop area), `local` the image's own position inside it (`anchors.centerIn`: a
+/// fractional double that Qt narrows to `float`, which moves exact ties of the later scaling).
+#[must_use]
+pub fn node_origin(ancestors: (f64, f64), local: (f64, f64)) -> (f64, f64) {
+    (f64::from(ancestors.0 as f32 + local.0 as f32), f64::from(ancestors.1 as f32 + local.1 as f32))
+}
+
+/// The Qt Quick `Image` of a panel item at full opacity as the GPU scene graph draws it, cut to [`picture_rect`]: the pixmap is
+/// exactly that rectangle. `source_size` is `PanelScale.device` = `round(logical * dpr)` (main.qml:548-584). `None` when the SVG
+/// cannot be drawn exactly (never a different drawing, see [`render_svg`]) or nothing is drawn.
+#[must_use]
+pub fn item_picture_at(svg: &str, size: (f64, f64), origin: (f64, f64), dpr: f64, view: &gpu::View) -> Option<Pixmap> {
+    let source = ((size.0 * dpr).round() as i32, (size.1 * dpr).round() as i32);
+    let (cut, unsupported) = gpu::render(svg.as_bytes(), source, size, origin, dpr, view, 1.0).ok()?;
+    if !unsupported.is_empty() {
+        return None;
+    }
+    image::to_pixmap(&cut?.1)
+}
+
+/// The picture of a panel item as the SOFTWARE scene graph shows it at the window origin (the 2.R oracle's setting; the panel
+/// itself runs on the GPU path, see `gpu`). `None` when the SVG cannot be drawn exactly (never a different drawing, see [`render_svg`]).
 #[must_use]
 pub fn item_picture(svg: &str, logical: (f64, f64), dpr: f64) -> Option<Pixmap> {
     let source = ((logical.0 * dpr).round() as i32, (logical.1 * dpr).round() as i32);
     render_picture(svg.as_bytes(), source, logical, dpr, 1.0).ok()
 }
 
-/// `src` (a picture drawn at opacity 1.0) shown at item opacity `opacity`: byte for byte what [`render_picture`] gives for that
-/// opacity. Qt scales the pixmap first and blends it afterwards, with `intOpacity = int(opacity * 256)` and, over the transparent
-/// destination, `BYTE_MUL(pixel, (intOpacity * 255) >> 8)` (qt_scale_image_argb32_on_argb32), so the faded picture is a function of
-/// the opaque one (proved by `fading_the_opaque_picture_equals_drawing_at_that_opacity`).
+/// `src` (a picture drawn at opacity 1.0) shown at item opacity `opacity`: byte for byte what [`gpu::render`] gives for that opacity
+/// (the fragment is `texture * qt_Opacity`, a per-channel function of the opaque picture: [`gpu::mul_opacity`]).
 #[must_use]
 pub fn fade(src: &Pixmap, opacity: f64) -> Pixmap {
     let mut out = src.clone();
-    let int_opacity = (f64::from(opacity as f32) * 256.0) as i32;
-    if int_opacity >= 256 {
+    if opacity >= 1.0 {
         return out;
     }
-    let m_alpha = ((int_opacity.max(0) as u32) * 255) >> 8;
     for px in out.data_mut().as_chunks_mut::<4>().0 {
-        let s = u32::from_le_bytes([px[2], px[1], px[0], px[3]]);
-        let v = if m_alpha == 255 {
-            s
-        } else if s != 0 {
-            color::byte_mul(s, m_alpha)
-        } else {
-            0
-        };
-        let b = v.to_le_bytes();
-        *px = [b[2], b[1], b[0], b[3]];
+        for c in px.iter_mut() {
+            *c = gpu::mul_opacity(*c, opacity);
+        }
     }
     out
 }
@@ -90,14 +110,15 @@ mod tests {
 
     #[test]
     fn fading_the_opaque_picture_equals_drawing_at_that_opacity() {
-        for dpr in [1.0f64, 1.4] {
-            let logical: (f64, f64) = (86.0 / 1.4, 44.0 / 1.4);
-            let source = ((logical.0 * dpr).round() as i32, (logical.1 * dpr).round() as i32);
-            let full = item_picture(SVG, logical, dpr).expect("renders");
-            for opacity in [0.62, 0.5, 0.9, 1.0] {
-                let direct = render_picture(SVG.as_bytes(), source, logical, dpr, opacity).expect("renders");
-                assert_eq!(fade(&full, opacity).data(), direct.data(), "dpr {dpr} opacity {opacity}");
-            }
+        let view = gpu::View::window((2057, 47), (2880, 66));
+        let size: (f64, f64) = (86.0 / 1.4, 44.0 / 1.4);
+        let source = (86, 44);
+        let origin = node_origin((1900.0, 1.0), (3.785_714_285_714_285_6, 7.0));
+        let full = item_picture_at(SVG, size, origin, 1.4, &view).expect("renders");
+        for opacity in [0.62, 0.5, 0.9, 1.0] {
+            let (cut, _) = gpu::render(SVG.as_bytes(), source, size, origin, 1.4, &view, opacity).expect("renders");
+            let direct = image::to_pixmap(&cut.expect("drawn").1).expect("pixmap");
+            assert_eq!(fade(&full, opacity).data(), direct.data(), "opacity {opacity}");
         }
     }
 }

@@ -28,9 +28,8 @@ use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 use zbus::blocking::Connection;
 
 use super::{Feed, Item};
-use super::clock::Raster;
+use super::clock::{picture_box, Placed, Raster};
 use crate::data::pulse::AudioState;
-use crate::layout::Rect as LRect;
 use crate::log;
 use crate::render::frame::IRect;
 use crate::render::glyphs::Glyphs;
@@ -208,11 +207,10 @@ pub struct AudioItem {
 
 impl AudioItem {
     /// `picture`: the logical rectangle of the picture in the panel (layout `Slot.picture`).
-    pub fn new(picture: LRect, dpr: f64, style: Rc<AudioStyle>) -> AudioItem {
-        let size = ((picture.w * dpr).round().max(1.0) as u32, (picture.h * dpr).round().max(1.0) as u32);
-        let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
-        let bounds = IRect::new(x, y, x + size.0 as i32, y + size.1 as i32);
-        AudioItem { bounds, raster_of: Raster::new(&picture, dpr), style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false }
+    pub fn new(picture: impl Into<Placed>, dpr: f64, style: Rc<AudioStyle>) -> AudioItem {
+        let art: Placed = picture.into();
+        let (bounds, _) = picture_box(art, dpr);
+        AudioItem { bounds, raster_of: Raster::new(&art, dpr), style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false }
     }
 
     /// A new state from `data::pulse` (or the start). Answers with the device rectangle that looks different now.
@@ -290,7 +288,9 @@ impl Item for AudioItem {
         let Some(pm) = self.picture() else { return };
         let local = IntRect::from_xywh(area.x0 - self.bounds.x0, area.y0 - self.bounds.y0, area.width() as u32, area.height() as u32);
         let Some(part) = local.and_then(|r| pm.clone_rect(r)) else { return };
-        let paint = PixmapPaint { opacity: crate::wayland::input::opacity(self.lit) as f32, ..PixmapPaint::default() };
+        // the GPU scene graph multiplies the texel by qt_Opacity per 8-bit channel (`vector::fade`), tiny-skia's opacity rounds otherwise
+        let part = crate::render::vector::fade(&part, crate::wayland::input::opacity(self.lit));
+        let paint = PixmapPaint::default();
         canvas.draw_pixmap(area.x0, area.y0, part.as_ref(), &paint, Transform::identity(), None);
     }
 }
@@ -364,6 +364,7 @@ impl VolumeKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Rect as LRect;
     use crate::settings::pyvalue;
 
     fn theme() -> Value {
@@ -444,7 +445,7 @@ mod tests {
     #[test]
     fn the_picture_is_painted_at_its_rectangle_with_the_item_opacity() {
         let mut it = item();
-        assert_eq!(it.bounds(), IRect::new(140, 11, 226, 49));
+        assert_eq!(it.bounds(), IRect::new(140, 11, 226, 49), "a node at x = 100 covers 140..226 (centres inside, GPU scene graph)");
         let mut empty = Pixmap::new(300, 70).expect("pixmap");
         it.paint_dynamic(&mut empty, IRect::new(0, 0, 300, 70));
         assert!(empty.data().iter().all(|b| *b == 0), "nothing before the first state");

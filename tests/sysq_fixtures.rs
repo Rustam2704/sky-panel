@@ -284,7 +284,7 @@ fn the_cpu_item_damages_the_picture_when_the_band_count_changes_and_not_for_a_to
     let picture = Rect { x: 100.0, y: 10.0, w: 36.0 / 1.4, h: 44.0 / 1.4 };
     let mut item = CpuItem::new(&icons, &colors, picture, 1.4);
     let bounds = item.bounds();
-    assert_eq!((bounds.width(), bounds.height()), (36, 44));
+    assert_eq!((bounds.width(), bounds.height()), (36, 44), "the quad covers the pixels whose centres lie inside it (GPU scene graph, P64)");
     assert_eq!(item.level(), 1);
     assert_eq!(item.apply(0), None);
     assert_eq!(item.apply(25), None, "still band 1: only the tooltip changes");
@@ -292,7 +292,7 @@ fn the_cpu_item_damages_the_picture_when_the_band_count_changes_and_not_for_a_to
     assert_eq!(item.apply(26), Some(bounds));
     assert_eq!(item.apply(100), Some(bounds));
     assert_eq!(item.apply(100), None);
-    let want = sky_panel::render::vector::item_picture(&icons.svg(Kind::Cpu, 100.0, &colors), (36.0 / 1.4, 44.0 / 1.4), 1.4).expect("renders");
+    let want = sky_panel::render::vector::item_picture_at(&icons.svg(Kind::Cpu, 100.0, &colors), (36.0 / 1.4, 44.0 / 1.4), (100.0, 10.0), 1.4, &sky_panel::render::vector::gpu::View::Uniform(1.4)).expect("renders");
     assert_eq!(pixels(item.drawn().expect("picture")), pixels(&want));
     assert_eq!(item.set_lit(true), Some(bounds));
     assert_eq!(item.set_lit(true), None);

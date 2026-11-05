@@ -6,8 +6,8 @@
 use tiny_skia::Pixmap;
 
 use super::{Feed, Item};
+use super::clock::Placed;
 use super::sysicons::{BandIcon, Kind, SysColors, SysIcons};
-use crate::layout::Rect as LRect;
 use crate::render::frame::IRect;
 
 pub use super::sysicons::CLICK_COMMAND;
@@ -19,7 +19,7 @@ pub struct CpuItem {
 
 impl CpuItem {
     /// `picture`: the logical rectangle of the picture (layout `Slot.picture`, natural size [`Kind::natural`] = 36 x 44).
-    pub fn new(icons: &SysIcons, colors: &SysColors, picture: LRect, dpr: f64) -> CpuItem {
+    pub fn new(icons: &SysIcons, colors: &SysColors, picture: impl Into<Placed>, dpr: f64) -> CpuItem {
         CpuItem { icon: BandIcon::new(Kind::Cpu, icons, colors, picture, dpr), pct: None }
     }
 

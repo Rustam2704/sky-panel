@@ -440,7 +440,9 @@ impl Item for GpuItem {
         }
         let local = IntRect::from_xywh(area.x0 - self.shown_at.x0, area.y0 - self.shown_at.y0, area.width() as u32, area.height() as u32);
         let Some(part) = local.and_then(|r| pm.clone_rect(r)) else { return };
-        let paint = PixmapPaint { opacity: crate::wayland::input::opacity(self.lit) as f32, ..PixmapPaint::default() };
+        // the GPU scene graph multiplies the texel by qt_Opacity per 8-bit channel (`vector::fade`), tiny-skia's opacity rounds otherwise
+        let part = crate::render::vector::fade(&part, crate::wayland::input::opacity(self.lit));
+        let paint = PixmapPaint::default();
         canvas.draw_pixmap(area.x0, area.y0, part.as_ref(), &paint, Transform::identity(), None);
     }
 }

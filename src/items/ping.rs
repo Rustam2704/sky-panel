@@ -9,9 +9,9 @@
 use tiny_skia::Pixmap;
 
 use super::{Feed, Item};
-use super::clock::{faded, picture_box, Raster};
+use super::clock::{faded, picture_box, Placed, Raster};
 use crate::data::netq::{Frame, NetColors, PingView, Tone, colour, fmt};
-use crate::layout::{Picture, Rect as LRect};
+use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, TabularAt};
 
@@ -116,9 +116,10 @@ pub struct PingItem {
 
 impl PingItem {
     /// `picture`: the logical rectangle of the picture (layout `Slot.picture`; natural size [`PingArt::natural`], 47 x 44 at 144 dpi).
-    pub fn new(art: PingArt, picture: LRect, dpr: f64) -> PingItem {
-        let (bounds, _) = picture_box(picture, dpr);
-        PingItem { art, bounds, raster_of: Raster::new(&picture, dpr), svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, renders: 0 }
+    pub fn new(art: PingArt, picture: impl Into<Placed>, dpr: f64) -> PingItem {
+        let node: Placed = picture.into();
+        let (bounds, _) = picture_box(node, dpr);
+        PingItem { art, bounds, raster_of: Raster::new(&node, dpr), svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, renders: 0 }
     }
 
     /// A new pass of the loop: the device rectangle that looks different now (`None` when the SVG text is the same).

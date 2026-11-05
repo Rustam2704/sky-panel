@@ -157,7 +157,7 @@ impl Panel {
 
     /// The pixels the original would show for `svg` at the item's size.
     fn raster(&self, svg: &str) -> tiny_skia::Pixmap {
-        sky_panel::render::vector::item_picture(svg, (86.0 / 1.4, 44.0 / 1.4), 1.4).unwrap()
+        sky_panel::render::vector::item_picture_at(svg, (86.0 / 1.4, 44.0 / 1.4), (1700.0, 8.0), 1.4, &sky_panel::render::vector::gpu::View::Uniform(1.4)).unwrap()
     }
 
     fn rendered_now(&mut self) -> Option<sky_panel::items::battery::Rendered> {

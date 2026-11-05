@@ -13,7 +13,8 @@ use std::path::Path;
 
 use tiny_skia::Pixmap;
 
-use crate::layout::{Picture, Rect as LRect};
+use super::clock::{picture_box, Placed, Raster};
+use crate::layout::Picture;
 use crate::render::frame::IRect;
 use crate::render::glyphs::{OutlineFont, PathCmd, bounds, svg_path_commands_with};
 use crate::settings::pyvalue::Value;
@@ -225,11 +226,12 @@ pub struct BandIcon {
 impl BandIcon {
     /// `picture`: the logical rectangle of the picture in the panel (layout `Slot.picture`); the picture is stretched to
     /// `round(logical * dpr)` device px (`sourceSize`, `fillMode: Stretch`, the 0.6 rule). The first level shown is 1 (`level(0)`).
-    pub fn new(kind: Kind, icons: &SysIcons, colors: &SysColors, picture: LRect, dpr: f64) -> BandIcon {
-        let (w, h) = (((picture.w * dpr).round() as i32).max(1), ((picture.h * dpr).round() as i32).max(1));
-        let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
-        let pictures = (1..=4u32).map(|n| crate::render::vector::item_picture(&icons.svg(kind, f64::from(n * 25), colors), (picture.w, picture.h), dpr)).collect();
-        BandIcon { bounds: IRect::new(x, y, x + w, y + h), pictures, level: 1, lit: false }
+    pub fn new(kind: Kind, icons: &SysIcons, colors: &SysColors, picture: impl Into<Placed>, dpr: f64) -> BandIcon {
+        let art: Placed = picture.into();
+        let (bounds, _) = picture_box(art, dpr);
+        let raster = Raster::new(&art, dpr);
+        let pictures = (1..=4u32).map(|n| raster.svg(&icons.svg(kind, f64::from(n * 25), colors))).collect();
+        BandIcon { bounds, pictures, level: 1, lit: false }
     }
 
     pub fn bounds(&self) -> IRect {

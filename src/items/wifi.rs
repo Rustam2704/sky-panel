@@ -14,7 +14,7 @@
 use tiny_skia::Pixmap;
 
 use super::{Feed, Item, StaticCx};
-use super::clock::{faded, picture_box, Raster};
+use super::clock::{faded, picture_box, Placed, Raster};
 use crate::data::netq::{Art, Frame, NetColors, TETHER, TETHER_FAMILY, TETHER_SIZE, Tone};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
@@ -178,9 +178,11 @@ pub struct WifiItem {
 impl WifiItem {
     /// `picture`: the logical rectangle of the picture (layout `Slot.picture`; natural size [`natural_picture`] = 52 x 30).
     /// `ethernet_source`: the content of `ethernet.svg` (`None`: the cable is not drawn).
-    pub fn new(picture: LRect, dpr: f64, colors: NetColors, ethernet_source: Option<String>) -> WifiItem {
-        let (bounds, _) = picture_box(picture, dpr);
-        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&picture, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, renders: 0 }
+    pub fn new(picture: impl Into<Placed>, dpr: f64, colors: NetColors, ethernet_source: Option<String>) -> WifiItem {
+        let art: Placed = picture.into();
+        let picture = art.picture;
+        let (bounds, _) = picture_box(art, dpr);
+        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, renders: 0 }
     }
 
     /// A new pass of the loop: the device rectangle that looks different now (`None` when the picture is the same: the original

@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use tiny_skia::{Color, Paint, Pixmap, Transform};
 
-use super::clock::ClockItem;
+use super::clock::{ClockItem, Placed};
+use crate::render::vector::gpu::View;
 use super::strip::{StripItem, StripModel};
 use super::tray::{TrayButton, TrayChange, TrayEvent};
 use super::live::{Dynamic, Feed, Live};
@@ -190,7 +191,7 @@ impl Scene {
                 (k, picture, _) => {
                     // an item without a picture draws nothing, except the wifi item in the phone state (its glyph is text)
                     let rect = picture.or_else(|| (k == "wifi").then_some(slot.rect));
-                    let made = rect.and_then(|r| inputs.live.make_item(k, r, dpr, scale));
+                    let made = rect.and_then(|r| inputs.live.make_item(k, Placed::in_slot(&slot.rect, r, View::window(logical, size)), dpr, scale));
                     match (made, k, picture) {
                         (Some(i), ..) => i,
                         // a bare scene (no resources loaded, unit tests) still has the step 1.4 clock

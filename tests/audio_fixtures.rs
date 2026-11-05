@@ -259,12 +259,12 @@ fn the_item_paints_what_the_oracle_picture_is() {
         let mut it = AudioItem::new(Rect { x: 10.0, y: 4.0, w: 86.0 / 1.4, h: 38.0 / 1.4 }, dpr, style.clone());
         assert!(it.apply(s).is_some());
         let b = it.bounds();
-        let want = sky_panel::render::vector::item_picture(&svg_for_state(&style, &s), (86.0 / 1.4, 38.0 / 1.4), dpr).expect("pixmap");
+        let want = sky_panel::render::vector::item_picture_at(&svg_for_state(&style, &s), (86.0 / 1.4, 38.0 / 1.4), (10.0, 4.0), dpr, &sky_panel::render::vector::gpu::View::Uniform(dpr)).expect("pixmap");
         let mut canvas = tiny_skia::Pixmap::new(200, 80).expect("canvas");
         it.set_lit(true);
         it.paint_dynamic(&mut canvas, IRect::new(0, 0, 200, 80));
         let got = canvas.clone_rect(tiny_skia::IntRect::from_xywh(b.x0, b.y0, want.width(), want.height()).expect("rect")).expect("part");
         assert_eq!(got.data(), want.data(), "dpr {dpr}: lit item = the rasterised picture");
-        assert_eq!((want.width(), want.height()), if dpr == 1.4 { (86, 38) } else { (61, 27) });
+        assert_eq!((want.width(), want.height()), if dpr == 1.4 { (86, 38) } else { (61, 27) }, "the quad covers the pixels whose centres lie inside it (GPU scene graph, P64)");
     }
 }

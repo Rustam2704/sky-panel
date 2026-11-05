@@ -25,10 +25,12 @@ use std::rc::Rc;
 
 use tiny_skia::{Color, FillRule, IntRect, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
+use super::clock::Placed;
 use super::{Feed, Item};
 use crate::data::date::Strings;
 use crate::data::weather::{Snapshot, icon_file, tooltip};
-use crate::layout::{Picture, Rect as LRect};
+use crate::layout::Picture;
+use crate::render::vector::gpu::View;
 use crate::render::frame::IRect;
 use crate::render::glyphs::{OutlineFont, PathCmd, bounds};
 use crate::settings::pyvalue::{Value, round_half_even};
@@ -545,17 +547,23 @@ fn load_size(orig: (u32, u32), req: (u32, u32)) -> Option<(u32, u32)> {
 /// What Qt Quick does with the weather PNG at output scale `dpr` (indicator main.qml:540-586: `Image { width: naturalWidth / 1.4;
 /// height: naturalHeight / 1.4; sourceSize: round(logical * dpr); smooth: true; fillMode: Stretch }`), two stages, each from the Qt
 /// source: (1) the pixmap reader loads the PNG at `loadSize(...)` with `QImage::scaled(IgnoreAspectRatio, SmoothTransformation)`
-/// (qimagereader.cpp:1239-1241 -> [`qtscale`]) when the request is smaller than the file; (2) the scene graph draws that texture into
-/// the item's FRACTIONAL device rectangle (`picture * dpr`, e.g. 65.714 x 40 at DPR 1.0) with bilinear filtering. At DPR 1.4 the
-/// request equals the file (92 x 56) and the rectangle is whole: the file is drawn 1:1. A probe of both stages against the 0.6 oracle
-/// pictures at DPR 1.0 (4 sizes, 15 pictures): at most 3 grey levels apart (the bilinear sampler of tiny-skia vs Qt's).
+/// (qimagereader.cpp:1239-1241 -> [`qtscale`]) when the request is smaller than the file (the texture); (2) the GPU scene graph draws
+/// the texture as one quad with bilinear filtering (`vector::gpu::draw_texture`, called by the item with the node's real origin).
+pub fn texture(src: &Pixmap, logical_w: f64, logical_h: f64, dpr: f64) -> Option<Pixmap> {
+    let (dw, dh) = (((logical_w * dpr).round() as u32).max(1), ((logical_h * dpr).round() as u32).max(1));
+    Some(match load_size((src.width(), src.height()), (dw, dh)) {
+        Some(s) if s != (src.width(), src.height()) => qtscale::scale(src, s.0, s.1)?,
+        _ => src.clone(),
+    })
+}
+
+/// The same two stages on the SOFTWARE scene graph at the window origin (the 0.6 oracle's setting, kept for `tests/weather_fixtures.rs`):
+/// the quad of `texture` is drawn into the item's FRACTIONAL device rectangle with tiny-skia's bilinear sampler. A probe against the 0.6
+/// oracle pictures at DPR 1.0 (4 sizes, 15 pictures): at most 3 grey levels apart. The panel itself runs on the GPU path (`WeatherItem`).
 pub fn device_picture(src: &Pixmap, logical_w: f64, logical_h: f64, dpr: f64) -> Option<Pixmap> {
     let (fw, fh) = (logical_w * dpr, logical_h * dpr);
     let (dw, dh) = ((fw.round() as u32).max(1), (fh.round() as u32).max(1));
-    let texture = match load_size((src.width(), src.height()), (dw, dh)) {
-        Some(s) if s != (src.width(), src.height()) => qtscale::scale(src, s.0, s.1)?,
-        _ => src.clone(),
-    };
+    let texture = texture(src, logical_w, logical_h, dpr)?;
     let (sx, sy) = (fw / f64::from(texture.width()), fh / f64::from(texture.height()));
     if (texture.width(), texture.height()) == (dw, dh) && (sx - 1.0).abs() < 1e-3 && (sy - 1.0).abs() < 1e-3 {
         return Some(texture);
@@ -572,6 +580,9 @@ pub struct WeatherItem {
     dpr: f64,
     /// logical size of the picture (layout `Slot.picture`)
     logical: (f64, f64),
+    /// the node of the picture in the panel window and the window (`vector::gpu`)
+    origin: (f64, f64),
+    view: View,
     /// device rectangle of the drawn picture
     shown_at: IRect,
     bounds: IRect,
@@ -585,16 +596,22 @@ pub struct WeatherItem {
 impl WeatherItem {
     /// `picture`: the logical rectangle of the picture in the panel (layout `Slot.picture`: the PNG size / 1.4); `art`: `None` when the
     /// icons or the font could not be loaded (the original then draws nothing).
-    pub fn new(picture: LRect, dpr: f64, art: Option<Rc<WeatherArt>>) -> WeatherItem {
-        let bounds = IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr);
-        let (dw, dh) = (((picture.w * dpr).round() as i32).max(1), ((picture.h * dpr).round() as i32).max(1));
-        let (x0, y0) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
+    pub fn new(picture: impl Into<Placed>, dpr: f64, art: Option<Rc<WeatherArt>>) -> WeatherItem {
+        let placed: Placed = picture.into();
+        let picture = placed.picture;
+        let (view, origin) = (placed.view_at(dpr), placed.node);
+        let (x0, y0, x1, y1) = crate::render::vector::picture_rect((picture.w, picture.h), origin, &view).unwrap_or_else(|| {
+            let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
+            (x, y, x + ((picture.w * dpr).round() as i32).max(1), y + ((picture.h * dpr).round() as i32).max(1))
+        });
         let mut item = WeatherItem {
             art,
             dpr,
             logical: (picture.w, picture.h),
-            shown_at: IRect::new(x0, y0, x0 + dw, y0 + dh),
-            bounds,
+            origin,
+            view,
+            shown_at: IRect::new(x0, y0, x1, y1),
+            bounds: IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr).union(IRect::new(x0, y0, x1, y1)),
             snapshot: Snapshot::EMPTY,
             shown: Shown::NO_DATA,
             drawn: None,
@@ -608,7 +625,9 @@ impl WeatherItem {
     fn make_picture(&self) -> Option<Pixmap> {
         let art = self.art.as_ref()?;
         let src = art.render(&self.shown)?;
-        device_picture(&src, self.logical.0, self.logical.1, self.dpr)
+        let tex = texture(&src, self.logical.0, self.logical.1, self.dpr)?;
+        let (_, pm) = crate::render::vector::gpu::draw_texture(&tex, self.logical, self.origin, &self.view, crate::render::vector::gpu::Filter::Linear)?;
+        Some(pm)
     }
 
     pub fn dpr(&self) -> f64 {
@@ -680,7 +699,8 @@ impl Item for WeatherItem {
         }
         let local = IntRect::from_xywh(area.x0 - self.shown_at.x0, area.y0 - self.shown_at.y0, area.width() as u32, area.height() as u32);
         let Some(part) = local.and_then(|r| pm.clone_rect(r)) else { return };
-        let paint = PixmapPaint { opacity: crate::wayland::input::opacity(self.lit) as f32, ..PixmapPaint::default() };
+        let part = crate::render::vector::fade(&part, crate::wayland::input::opacity(self.lit));
+        let paint = PixmapPaint::default();
         canvas.draw_pixmap(area.x0, area.y0, part.as_ref(), &paint, Transform::identity(), None);
     }
 }
