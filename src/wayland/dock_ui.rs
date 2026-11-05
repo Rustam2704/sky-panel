@@ -1,0 +1,991 @@
+//! The dock's interactions on the Wayland side (steps 3.3 and 3.4): what the effects of the input model (`input.rs`) of a dock slot or of the
+//! Telegram indicator do, translated from `DockInteractions.qml` and the dock plasmoid's mouse area (`org.sky.panel.dock main.qml:173-204`).
+//! The decisions are pure and live in `items/dock_click.rs` (clicks, menu entries), `items/dock_list.rs` (the window list's state machine) and
+//! `items/dock_drag.rs` (reorder); this file executes them against the window model, the launcher store, processes and the compositor, and owns the
+//! windows (`dock_win.rs`) and the timers.
+//!
+//! Where the QML objects are: one `DockInteractions` instance per panel's dock and one for the Telegram indicator -> [`TargetId`], each with a
+//! [`ListModel`] (the instance's `selectedSlot`, `hoverSlot`, list state); the rows an instance reads are `DockHost::rows_of(target)`. The popup
+//! windows exist once (a pointer is in one place): the list is shown for one target at a time.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{LoopHandle, RegistrationToken};
+use wayland_client::protocol::wl_surface::WlSurface;
+
+use super::app::App;
+use super::dock_win::{self, Env, ListLook, MenuLayout, Placement, Spec, Which, Win};
+use super::input::{Button, Effect, Ev};
+use super::surfaces::{ShadowSet, Ui};
+use crate::data::launchers::{self, State};
+use crate::data::runapp;
+use crate::data::tasks::{Key, TopRow};
+use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
+use crate::items::dock_click::{click_slot, menu_entries, menu_request, MenuEntry, MenuId, Request, TargetId};
+use crate::items::dock_drag::{self, Drag, Motion};
+use crate::items::dock_list::{self as list, Act, ListModel, HIDE_DELAY_MS, SHOW_DELAY_MS};
+use crate::log;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimerKind {
+    Show,
+    Hide,
+}
+
+/// The open list window and what the pointer does on it.
+struct ListWin {
+    target: TargetId,
+    win: Win,
+    /// the dialog's position in global logical px
+    global: (i32, i32),
+    dpr: f64,
+    pointer: Option<(f64, f64)>,
+    /// the row and whether the close button is hovered (what the picture shows)
+    hover: Option<(usize, bool)>,
+    /// a press on a row: the tap on release decides (`TapHandler`)
+    pressed: Option<(usize, Button)>,
+    /// a `frame` callback is outstanding
+    frame_pending: bool,
+}
+
+/// The menu of a slot or of a row: entries, layout, the pointer.
+struct MenuWin {
+    target: TargetId,
+    /// the slot (the menu of a row: the list's anchor) and, for a row's menu, the window's uuid and the row's number
+    slot: Key,
+    row: Option<(String, usize)>,
+    entries: Vec<MenuEntry>,
+    lay: MenuLayout,
+    win: Win,
+    dpr: f64,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+}
+
+/// What the interactions remember between events (the properties of the QML root objects) and the windows they own.
+pub struct DockUi {
+    ui: Option<Ui>,
+    accent: [u8; 3],
+    handle: Option<LoopHandle<'static, App>>,
+    start: Instant,
+    lists: HashMap<TargetId, ListModel>,
+    timers: HashMap<(TargetId, TimerKind), RegistrationToken>,
+    list: Option<ListWin>,
+    /// `menu` (`Which::Menu`) and `windowMenu` (`Which::WindowMenu`)
+    menu: Option<MenuWin>,
+    wmenu: Option<MenuWin>,
+    /// `menuAnchor` (the slot whose menu is open)
+    menu_anchor: Option<(TargetId, Key)>,
+    drag: Drag,
+    drag_target: Option<TargetId>,
+    menu_shadow: Option<ShadowSet>,
+    shadows_built: bool,
+    generation: u32,
+}
+
+impl Default for DockUi {
+    fn default() -> Self {
+        DockUi {
+            ui: None,
+            accent: DockColours::from_theme("{}").light,
+            handle: None,
+            start: Instant::now(),
+            lists: HashMap::new(),
+            timers: HashMap::new(),
+            list: None,
+            menu: None,
+            wmenu: None,
+            menu_anchor: None,
+            drag: Drag::default(),
+            drag_target: None,
+            menu_shadow: None,
+            shadows_built: false,
+            generation: 0,
+        }
+    }
+}
+
+impl DockUi {
+    /// Fonts, frame and icons of the dock's windows (the same loader as the tooltip and the panel menu) and the accent (`@COLOUR_LIGHT@`).
+    pub fn load(&mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str) {
+        self.ui = Ui::load(env, theme_text);
+        self.accent = DockColours::from_theme(theme_text).light;
+        if self.ui.is_none() {
+            log::warn("dock-ui-no-ui", &[("effect", "no hover list and no dock menu (font or theme not loadable)")]);
+        }
+    }
+
+    pub fn set_loop(&mut self, handle: LoopHandle<'static, App>) {
+        self.handle = Some(handle);
+    }
+
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn model(&mut self, target: &TargetId) -> &mut ListModel {
+        self.lists.entry(target.clone()).or_default()
+    }
+
+    pub fn selected(&self, target: &TargetId) -> Option<Key> {
+        self.lists.get(target).and_then(|m| m.selected.clone())
+    }
+
+    /// The slots that look lit because of what the interactions hold open (`listAnchor === slot && listVisible`, `menuAnchor === slot &&
+    /// menuVisible`, `dragSlot === slot && dragMoved`): output -> row key. Telegram has no dock slot.
+    pub fn open_map(&self) -> BTreeMap<String, Key> {
+        let mut out = BTreeMap::new();
+        let mut put = |target: &TargetId, key: &Key| {
+            if let TargetId::Dock(output) = target {
+                out.insert(output.clone(), key.clone());
+            }
+        };
+        for (target, m) in &self.lists {
+            if m.visible
+                && let Some(k) = &m.anchor
+            {
+                put(target, k);
+            }
+        }
+        if let Some((t, k)) = &self.menu_anchor {
+            put(t, k);
+        }
+        if let (Some(t), Some(k)) = (&self.drag_target, self.drag.dragged()) {
+            put(t, k);
+        }
+        out
+    }
+
+    fn arm(&mut self, target: &TargetId, kind: TimerKind) {
+        self.cancel(target, kind);
+        let Some(handle) = &self.handle else { return };
+        let ms = match kind {
+            TimerKind::Show => SHOW_DELAY_MS,
+            TimerKind::Hide => HIDE_DELAY_MS,
+        };
+        let who = target.clone();
+        match handle.insert_source(Timer::from_duration(Duration::from_millis(u64::from(ms))), move |_, _, app: &mut App| {
+            app.dock_timer(&who, kind);
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => {
+                self.timers.insert((target.clone(), kind), token);
+            }
+            Err(e) => log::error("timer-failed", &[("timer", "dock-list"), ("error", &e.to_string())]),
+        }
+    }
+
+    fn cancel(&mut self, target: &TargetId, kind: TimerKind) {
+        if let (Some(token), Some(handle)) = (self.timers.remove(&(target.clone(), kind)), &self.handle) {
+            handle.remove(token);
+        }
+    }
+
+    fn next_generation(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+}
+
+/// What the list's picture is made of: the windows, the hovered row (and close button), the row a menu is open for, the drop offset.
+type LookParts = (Vec<WinRef>, Option<(usize, bool)>, Option<usize>, f64);
+
+/// Panel geometry in global logical px.
+struct Geo {
+    window: dock_win::IRect4,
+    screen: dock_win::IRect4,
+    dpr: f64,
+}
+
+impl App {
+    /// The dock's `Settings` of this scene (`itemScale` of the dock item).
+    fn dock_settings(&self) -> Settings {
+        Settings::new(self.inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale))
+    }
+
+    /// The rows of the shown slots of the dock of `output`, left to right (the hit areas' order; model index 0 is the rightmost slot).
+    fn dock_shown_left_to_right(&self, output: &str) -> Vec<usize> {
+        let rows = self.dock.rows_of(&TargetId::Dock(output.to_string()));
+        let mut shown: Vec<usize> = slot_states(rows, &self.dock_settings()).iter().filter(|s| s.shown).map(|s| s.row).collect();
+        shown.reverse();
+        shown
+    }
+
+    /// The row of the `n`-th shown slot from the left of the dock of `output`.
+    pub(crate) fn dock_slot_key(&self, output: &str, n: usize) -> Option<Key> {
+        let row = *self.dock_shown_left_to_right(output).get(n)?;
+        self.dock.rows_of(&TargetId::Dock(output.to_string())).iter().find(|r| r.index == row).map(|r| r.key.clone())
+    }
+
+    fn dock_ids(&self) -> Vec<String> {
+        self.windows.as_ref().map(|c| c.model.desktops.ids().iter().map(|s| s.to_string()).collect()).unwrap_or_default()
+    }
+
+    fn dock_geo(&self, at: usize) -> Option<Geo> {
+        let panel = self.panels.get(at)?;
+        let placement = panel.placement()?;
+        let info = self.output_state.info(&panel.output)?;
+        let (x, y) = info.logical_position?;
+        let (sw, sh) = info.logical_size?;
+        Some(Geo { window: (x, y, placement.logical.0 as i32, placement.logical.1 as i32), screen: (x, y, sw, sh), dpr: f64::from(placement.scale120) / 120.0 })
+    }
+
+    /// The panel (index) and the rectangle of a slot's visual item in the panel's logical px: a cell of the dock, or the Telegram item.
+    fn dock_slot_rect(&self, target: &TargetId, key: &Key) -> Option<(usize, crate::layout::Rect)> {
+        match target {
+            TargetId::Dock(output) => {
+                let at = self.panels.iter().position(|p| p.output_name.as_deref() == Some(output))?;
+                let rows = self.dock.rows_of(target);
+                let row = rows.iter().find(|r| &r.key == key)?.index;
+                let n = self.dock_shown_left_to_right(output).iter().position(|r| *r == row)?;
+                let area = self.panels[at].areas().iter().find(|a| a.kind == "dock-slot" && a.key == format!("dock-{}", n + 1))?;
+                Some((at, area.rect))
+            }
+            TargetId::Telegram => self.panels.iter().enumerate().find_map(|(at, p)| p.areas().iter().find(|a| a.kind == "telegram").map(|a| (at, a.slot))),
+        }
+    }
+
+    /// An area of panel `at` as a `DockInteractions` instance and its slot (`None` for the Telegram indicator without a window row);
+    /// `None` when the area is not one of theirs.
+    fn dock_area(&self, at: usize, area: usize) -> Option<(TargetId, Option<Key>)> {
+        let panel = self.panels.get(at)?;
+        let a = panel.areas().get(area)?;
+        match a.kind.as_str() {
+            "telegram" => Some((TargetId::Telegram, self.dock.telegram_key())),
+            "dock-slot" => {
+                let output = panel.output_name.clone()?;
+                let n = a.key.rsplit('-').next()?.parse::<usize>().ok()?.checked_sub(1)?;
+                let slot = self.dock_slot_key(&output, n)?;
+                Some((TargetId::Dock(output), Some(slot)))
+            }
+            _ => None,
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- the input model's effects
+
+    /// The effects of one input event of panel `at`: the ones on a dock slot or on the Telegram indicator are the `MouseArea` handlers of the
+    /// QML (`onEntered`, `onExited`, `onPressed`, `onReleased`, `onClicked`); the raw event carries the pointer's motion for the drag.
+    pub(crate) fn dock_effects(&mut self, at: usize, effects: &[Effect], ev: Ev) {
+        // `onPositionChanged` / `onReleased` / `onCanceled`: raw events, they do not depend on the area under the pointer
+        match ev {
+            Ev::Motion((x, _)) => self.dock_motion(at, x),
+            Ev::Button { button: Button::Left, down: false, .. } => self.dock_released(),
+            Ev::Cancel => self.dock_end_drag(),
+            _ => {}
+        }
+        for e in effects {
+            match e {
+                Effect::Hover { area, enter, .. } => {
+                    let Some((target, slot)) = self.dock_area(at, *area) else { continue };
+                    if *enter {
+                        // `onEntered: if (root.interaction && !root.dragSlot) root.interaction.enter(slot)`
+                        if !self.dock.ui.drag.active() {
+                            let acts = self.dock.ui.model(&target).enter(slot);
+                            self.dock_apply(&target, acts);
+                        }
+                    } else {
+                        let acts = self.dock.ui.model(&target).exit(slot.as_ref());
+                        self.dock_apply(&target, acts);
+                    }
+                }
+                Effect::Press { area, button: Button::Left, .. } => {
+                    // `onPressed` (left): `pressAt`, `dragSlot = slot`, `dragMoved = false`; only the dock's slots drag
+                    if let (Some((target @ TargetId::Dock(_), Some(slot))), Ev::Button { pos, .. }) = (self.dock_area(at, *area), ev) {
+                        self.dock.ui.drag.press(slot, pos.0);
+                        self.dock.ui.drag_target = Some(target);
+                    }
+                }
+                Effect::Click { area, button, .. } => {
+                    let Some((target, slot)) = self.dock_area(at, *area) else { continue };
+                    // `onClicked`: the click that ends a drag does nothing
+                    let dragged = self.dock.ui.drag.clicked(*button == Button::Left);
+                    if !dragged {
+                        self.dock_click(at, &target, slot, *button);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `click(slot, button, modifiers)` (`DockInteractions.qml:171-175`). The modifiers are always none: the panel takes no keyboard focus
+    /// (`geometry::KEYBOARD_INTERACTIVITY` 0), so Qt never learns the keyboard modifiers and `modifiers & (Control | Shift)` is 0 in the
+    /// original as well.
+    fn dock_click(&mut self, at: usize, target: &TargetId, slot: Option<Key>, button: Button) {
+        // `showTimer.stop(); hideList(true)`
+        let now = self.dock.ui.now();
+        let acts = self.dock.ui.model(target).click_began(now);
+        self.dock_apply(target, acts);
+        match button {
+            // `else if (button === Qt.LeftButton) clickSlot(slot, modifiers & (Control | Shift))`
+            Button::Left => {
+                let rows: Vec<TopRow> = self.dock.rows_of(target).to_vec();
+                let ids = self.dock_ids();
+                let mut selected = self.dock.ui.selected(target);
+                let request = click_slot(&rows, &ids, &mut selected, slot.as_ref(), false, *target == TargetId::Telegram);
+                self.dock.ui.model(target).selected = selected;
+                if let Some(r) = request {
+                    self.dock_request(at, r);
+                }
+            }
+            // `if (button === Qt.RightButton) openMenu(slot)`
+            Button::Right => {
+                if let Some(slot) = slot {
+                    self.dock_open_menu(target, &slot);
+                }
+            }
+            // middle click: nothing (owner decision, `main.qml:177`)
+            Button::Middle => {}
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- requests
+
+    /// Execute what an interaction asked for. `at`: the panel whose click it was (the activation token's surface).
+    pub(crate) fn dock_request(&mut self, at: usize, request: Request) {
+        match request {
+            Request::Activate { uuid } => {
+                log::info("dock-request", &[("action", "activate"), ("window", &uuid)]);
+                if let Some(c) = self.windows.as_ref() {
+                    c.activate(&uuid);
+                }
+            }
+            Request::Minimize { uuid } => {
+                log::info("dock-request", &[("action", "minimize"), ("window", &uuid)]);
+                if let Some(c) = self.windows.as_ref() {
+                    c.toggle_minimized(&uuid);
+                }
+            }
+            Request::Close { uuids } => {
+                log::info("dock-request", &[("action", "close"), ("windows", &uuids.join("|"))]);
+                if let Some(c) = self.windows.as_ref() {
+                    for u in &uuids {
+                        c.close(u);
+                    }
+                }
+            }
+            Request::NewInstance { url } => {
+                log::info("dock-request", &[("action", "new-instance"), ("url", &url)]);
+                self.dock_new_instance(at, &url);
+            }
+            Request::StartWithoutWindow => {
+                // `run(root.bin + "/sky-telegram-toggle")`, `bin` = `plasmoid.configuration.binPath || $HOME/.local/bin` (indicator main.qml:119)
+                // test seam: `SKY_TELEGRAM_TOGGLE` names the program (the bench must never start the owner's real script)
+                let program = std::env::var("SKY_TELEGRAM_TOGGLE").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| format!("{}/.local/bin/sky-telegram-toggle", std::env::var("HOME").unwrap_or_default()));
+                log::info("dock-request", &[("action", "telegram-toggle"), ("program", &program)]);
+                crate::actions::spawn_detached(&[program]);
+            }
+            Request::Pin { url } => self.dock_launcher_write("pin", &url, true),
+            Request::Unpin { url } => self.dock_launcher_write("unpin", &url, false),
+        }
+    }
+
+    /// `tasks.requestAddLauncher(url)` / `requestRemoveLauncher(url)` through the launcher store (step 3.6, the single writer); the dock's
+    /// launcher rows follow the list the store holds afterwards (a write by us is not reported by the file watcher).
+    fn dock_launcher_write(&mut self, op: &str, url: &str, add: bool) {
+        let Some(handle) = self.sources.launchers.as_ref() else {
+            log::warn("dock-launcher-write-skipped", &[("op", op), ("reason", "no launcher store")]);
+            return;
+        };
+        let result = if add { handle.add(url, &[]) } else { handle.remove(url, &[]) };
+        launchers::log_write(op, &result);
+        if let Ok(committed) = result {
+            self.launchers_changed(&State::List(committed.list));
+        }
+    }
+
+    /// `runApp(appData)`: start the application of a launcher URL with the activation token of the click (`press_serial` of the seat, the
+    /// panel's surface), as KIO's `ApplicationLauncherJob` does.
+    fn dock_new_instance(&mut self, at: usize, url: &str) {
+        let Some(plan) = runapp::plan(self.dock.db(), url) else { return };
+        let surface = self.panels.get(at).map(|p| p.surface().clone());
+        let seat = self.seat.pointer_seat().cloned();
+        let serial = self.seat.press_serial;
+        let app_id = plan.app_id.clone();
+        match self.windows.as_mut() {
+            Some(client) => client.launch_token(&self.qh, Some(&app_id), seat.as_ref().map(|s| (serial, s)), surface.as_ref(), Box::new(move |token| runapp::spawn(&plan, token.as_deref()))),
+            None => runapp::spawn(&plan, None),
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- the list: acts, timers, window
+
+    /// Execute the acts of a list model.
+    fn dock_apply(&mut self, target: &TargetId, acts: Vec<Act>) {
+        let mut open_changed = false;
+        for act in acts {
+            match act {
+                Act::ArmShow => self.dock.ui.arm(target, TimerKind::Show),
+                Act::CancelShow => self.dock.ui.cancel(target, TimerKind::Show),
+                Act::ArmHide => self.dock.ui.arm(target, TimerKind::Hide),
+                Act::CancelHide => self.dock.ui.cancel(target, TimerKind::Hide),
+                Act::Map => {
+                    self.dock_list_map(target);
+                    open_changed = true;
+                }
+                Act::Unmap => {
+                    self.dock_list_unmap(target);
+                    open_changed = true;
+                }
+                Act::Redraw => self.dock_list_draw(target),
+                Act::Resize => self.dock_list_resize(target),
+                Act::Animate => self.dock_list_animate(target),
+            }
+        }
+        if open_changed {
+            self.dock_changed();
+        }
+    }
+
+    /// A show or hide timer of the loop fired.
+    pub(crate) fn dock_timer(&mut self, target: &TargetId, kind: TimerKind) {
+        self.dock.ui.timers.remove(&(target.clone(), kind));
+        let now = self.dock.ui.now();
+        let rows: Vec<TopRow> = self.dock.rows_of(target).to_vec();
+        let ids = self.dock_ids();
+        let acts = match kind {
+            TimerKind::Show => self.dock.ui.model(target).show_fired(&rows, &ids, now),
+            TimerKind::Hide => self.dock.ui.model(target).hide_fired(now),
+        };
+        self.dock_apply(target, acts);
+    }
+
+    /// What the list looks like now.
+    fn dock_list_look(&mut self, target: &TargetId) -> Option<LookParts> {
+        let now = self.dock.ui.now();
+        let m = self.dock.ui.lists.get(target)?;
+        let hover = self.dock.ui.list.as_ref().and_then(|l| l.hover);
+        let menu_row = self.dock.ui.wmenu.as_ref().and_then(|w| w.row.as_ref().map(|r| r.1)).filter(|_| m.window_menu_open);
+        Some((m.wins.clone(), hover, menu_row, m.offset_at(now)))
+    }
+
+    fn dock_list_map(&mut self, target: &TargetId) {
+        // one list at a time: another instance's list goes (its model is reset, the window destroyed)
+        if let Some(other) = self.dock.ui.list.as_ref().map(|l| l.target.clone()).filter(|t| t != target) {
+            let now = self.dock.ui.now();
+            let acts = self.dock.ui.model(&other).hide(true, now);
+            self.dock_apply(&other, acts);
+        }
+        let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
+        let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };
+        let Some(geo) = self.dock_geo(at) else { return };
+        let Some((wins, hover, menu_row, offset)) = self.dock_list_look(target) else { return };
+        let size = list::size(wins.len());
+        let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);
+        let global = dock_win::list_position(slot_global, size, geo.screen);
+        let anchor_local = (global.0 - geo.window.0, global.1 - geo.window.1);
+        self.dock.ui.generation = self.dock.ui.generation.wrapping_add(1);
+        let generation = self.dock.ui.generation;
+        let layer = self.panels[at].layer().clone();
+        let accent = self.dock.ui.accent;
+        let App { dock, globals, compositor, pool, qh, .. } = self;
+        let mut env = Env { globals, compositor, pool, qh };
+        let spec = Spec { which: Which::List, generation, layer: &layer, anchor: anchor_local, size, grab: None, plasma_at: Some(global), shadow: None };
+        let Some(mut win) = Win::open(&mut env, &spec) else {
+            log::warn("dock-win", &[("window", "List"), ("state", "open-failed")]);
+            return;
+        };
+        if let Some(ui) = dock.ui.ui.as_mut()
+            && let Some(pm) = dock_win::paint_list(ui, &ListLook { wins: &wins, hover, menu_row, accent, offset }, geo.dpr)
+        {
+            win.set_content(&mut env, pm);
+        }
+        log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string())]);
+        dock.ui.list = Some(ListWin { target: target.clone(), win, global, dpr: geo.dpr, pointer: None, hover: None, pressed: None, frame_pending: false });
+    }
+
+    fn dock_list_unmap(&mut self, target: &TargetId) {
+        if self.dock.ui.list.as_ref().is_some_and(|l| &l.target == target)
+            && let Some(l) = self.dock.ui.list.take()
+        {
+            l.win.close();
+            log::info("dock-win", &[("window", "List"), ("state", "closed")]);
+        }
+    }
+
+    /// Paint the list again (rows, hover, drop offset) into its window.
+    fn dock_list_draw(&mut self, target: &TargetId) {
+        let Some((wins, hover, menu_row, offset)) = self.dock_list_look(target) else { return };
+        let accent = self.dock.ui.accent;
+        let App { dock, globals, compositor, pool, qh, .. } = self;
+        let (Some(l), Some(ui)) = (dock.ui.list.as_mut(), dock.ui.ui.as_mut()) else { return };
+        if &l.target != target {
+            return;
+        }
+        let mut env = Env { globals, compositor, pool, qh };
+        if let Some(pm) = dock_win::paint_list(ui, &ListLook { wins: &wins, hover, menu_row, accent, offset }, l.dpr) {
+            l.win.set_content(&mut env, pm);
+        }
+    }
+
+    /// The number of rows changed under an open list: the window is repositioned with its new size, centred on the slot again.
+    fn dock_list_resize(&mut self, target: &TargetId) {
+        let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
+        let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };
+        let Some(geo) = self.dock_geo(at) else { return };
+        let n = self.dock.ui.lists.get(target).map_or(0, |m| m.wins.len());
+        let size = list::size(n);
+        let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);
+        let global = dock_win::list_position(slot_global, size, geo.screen);
+        let anchor_local = (global.0 - geo.window.0, global.1 - geo.window.1);
+        let App { dock, globals, compositor, pool, qh, .. } = self;
+        let mut env = Env { globals, compositor, pool, qh };
+        if let Some(l) = dock.ui.list.as_mut().filter(|l| &l.target == target) {
+            l.global = global;
+            l.win.resize(&mut env, anchor_local, size, Some(global));
+        }
+        self.dock_list_draw(target);
+    }
+
+    /// A drop animation started: draw now and ask for the next frame (`NumberAnimation` runs on the vsync clock).
+    fn dock_list_animate(&mut self, target: &TargetId) {
+        self.dock_list_draw(target);
+        self.dock_list_request_frame(target);
+    }
+
+    fn dock_list_request_frame(&mut self, target: &TargetId) {
+        let App { dock, qh, .. } = self;
+        if let Some(l) = dock.ui.list.as_mut().filter(|l| &l.target == target && !l.frame_pending) {
+            l.frame_pending = true;
+            l.win.request_frame(qh);
+        }
+    }
+
+    /// `wl_surface.frame` of the list: advance the animation.
+    pub(crate) fn dock_win_frame(&mut self, generation: u32) {
+        let Some(target) = self.dock.ui.list.as_mut().filter(|l| l.win.generation == generation).map(|l| {
+            l.frame_pending = false;
+            l.target.clone()
+        }) else {
+            return;
+        };
+        let now = self.dock.ui.now();
+        let acts = self.dock.ui.model(&target).tick(now);
+        self.dock_apply(&target, acts);
+        // the acts of the tick drew this frame; the next one is asked for while the animation runs
+        if self.dock.ui.lists.get(&target).is_some_and(ListModel::animating) {
+            self.dock_list_request_frame(&target);
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- menus
+
+    /// `openMenu(slot)` (`DockInteractions.qml:165-171`): the entries by what the slot is, hanging below the slot, left edges aligned.
+    fn dock_open_menu(&mut self, target: &TargetId, slot: &Key) {
+        let Some(row) = self.dock.rows_of(target).iter().find(|r| &r.key == slot).cloned() else { return };
+        let entries = menu_entries(&row, *target != TargetId::Telegram);
+        let Some((slot_at, rect)) = self.dock_slot_rect(target, slot) else { return };
+        let Some(geo) = self.dock_geo(slot_at) else { return };
+        let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);
+        self.dock_close_menus(false);
+        self.dock_open_menu_window(slot_at, target, slot, None, entries, slot_global, Placement::BottomLeft);
+    }
+
+    /// Open a menu window of `entries` at `slot_global`. `row`: for the menu of a list row, its window and number.
+    #[allow(clippy::too_many_arguments)]
+    fn dock_open_menu_window(&mut self, panel_at: usize, target: &TargetId, slot: &Key, row: Option<(String, usize)>, entries: Vec<MenuEntry>, slot_global: dock_win::IRect4, placement: Placement) {
+        let Some(geo) = self.dock_geo(panel_at) else { return };
+        let Some(seat) = self.seat.pointer_seat().cloned() else { return };
+        let serial = self.seat.press_serial;
+        let layer = self.panels[panel_at].layer().clone();
+        let accent = self.dock.ui.accent;
+        let which = if row.is_some() { Which::WindowMenu } else { Which::Menu };
+        let generation = self.dock.ui.next_generation();
+        let App { dock, globals, compositor, pool, qh, .. } = self;
+        let DockUi { ui, menu_shadow, shadows_built, .. } = &mut dock.ui;
+        let Some(ui) = ui.as_mut() else { return };
+        if !*shadows_built {
+            *shadows_built = true;
+            *menu_shadow = ShadowSet::new(pool, dock_win::MENU_SHADOW, 0.4);
+        }
+        let lay = dock_win::menu_layout(ui, &entries, geo.dpr);
+        let pos = dock_win::menu_position(placement, slot_global, lay.size, geo.screen);
+        let anchor = (pos.0 - geo.window.0, pos.1 - geo.window.1);
+        let mut env = Env { globals, compositor, pool, qh };
+        let spec = Spec { which, generation, layer: &layer, anchor, size: lay.size, grab: Some((&seat, serial)), plasma_at: None, shadow: menu_shadow.as_ref() };
+        let Some(mut win) = Win::open(&mut env, &spec) else { return };
+        if let Some(pm) = dock_win::paint_menu(ui, &entries, &lay, None, accent, geo.dpr) {
+            win.set_content(&mut env, pm);
+        }
+        log::info("dock-win", &[("window", &format!("{which:?}")), ("state", "open"), ("anchor", &format!("{},{}", anchor.0, anchor.1)), ("size", &format!("{}x{}", lay.size.0, lay.size.1)), ("entries", &entries.iter().map(|e| e.label).collect::<Vec<_>>().join("|"))]);
+        let m = MenuWin { target: target.clone(), slot: slot.clone(), row, entries, lay, win, dpr: geo.dpr, hover: None, pressed: None };
+        if which == Which::Menu {
+            dock.ui.menu = Some(m);
+            dock.ui.menu_anchor = Some((target.clone(), slot.clone()));
+            self.dock_changed();
+        } else {
+            dock.ui.wmenu = Some(m);
+        }
+    }
+
+    /// Close the slot's menu and the row's menu. `notify`: tell the list that the row menu ended (`onStatusChanged: Closed -> windowMenuEnded`).
+    fn dock_close_menus(&mut self, notify: bool) {
+        let had_menu = self.dock.ui.menu.is_some();
+        if let Some(m) = self.dock.ui.menu.take() {
+            m.win.close();
+            log::info("dock-win", &[("window", "Menu"), ("state", "closed")]);
+        }
+        self.dock.ui.menu_anchor = None;
+        self.dock_close_window_menu(notify);
+        if had_menu {
+            self.dock_changed();
+        }
+    }
+
+    fn dock_close_window_menu(&mut self, notify: bool) {
+        let Some(m) = self.dock.ui.wmenu.take() else { return };
+        let target = m.target.clone();
+        m.win.close();
+        log::info("dock-win", &[("window", "WindowMenu"), ("state", "closed")]);
+        if notify {
+            let now = self.dock.ui.now();
+            let acts = self.dock.ui.model(&target).window_menu_ended(now);
+            self.dock_apply(&target, acts);
+        }
+    }
+
+    /// `xdg_surface.configure` of one of the dock's windows: the picture goes out.
+    pub(crate) fn dock_win_configured(&mut self, which: Which) {
+        let App { dock, globals, compositor, pool, qh, .. } = self;
+        let mut env = Env { globals, compositor, pool, qh };
+        match which {
+            Which::List => {
+                if let Some(l) = dock.ui.list.as_mut() {
+                    l.win.configured(&mut env);
+                }
+            }
+            Which::Menu => {
+                if let Some(m) = dock.ui.menu.as_mut() {
+                    m.win.configured(&mut env);
+                }
+            }
+            Which::WindowMenu => {
+                if let Some(m) = dock.ui.wmenu.as_mut() {
+                    m.win.configured(&mut env);
+                }
+            }
+        }
+    }
+
+    /// `xdg_popup.popup_done`: the grab of a menu ended (a click elsewhere); a late event of an older window is ignored.
+    pub(crate) fn dock_win_done(&mut self, which: Which, generation: u32) {
+        match which {
+            Which::Menu if self.dock.ui.menu.as_ref().is_some_and(|m| m.win.generation == generation) => {
+                log::info("dock-win", &[("window", "Menu"), ("state", "done")]);
+                self.dock_close_menus(true);
+            }
+            Which::WindowMenu if self.dock.ui.wmenu.as_ref().is_some_and(|m| m.win.generation == generation) => {
+                log::info("dock-win", &[("window", "WindowMenu"), ("state", "done")]);
+                self.dock_close_window_menu(true);
+            }
+            Which::List if self.dock.ui.list.as_ref().is_some_and(|l| l.win.generation == generation) => {
+                // the compositor dismissed the list (no grab, so only when its parent goes): the model follows
+                if let Some(target) = self.dock.ui.list.as_ref().map(|l| l.target.clone()) {
+                    let now = self.dock.ui.now();
+                    let acts = self.dock.ui.model(&target).hide(true, now);
+                    self.dock_apply(&target, acts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- pointer events on the windows
+
+    /// Is `surface` one of the dock's windows?
+    pub(crate) fn dock_owns(&self, surface: &WlSurface) -> bool {
+        self.dock.ui.list.as_ref().is_some_and(|l| l.win.surface() == surface) || self.dock.ui.menu.as_ref().is_some_and(|m| m.win.surface() == surface) || self.dock.ui.wmenu.as_ref().is_some_and(|m| m.win.surface() == surface)
+    }
+
+    pub(crate) fn dock_surface_input(&mut self, surface: &WlSurface, ev: Ev) {
+        if self.dock.ui.list.as_ref().is_some_and(|l| l.win.surface() == surface) {
+            self.dock_list_input(ev);
+        } else if self.dock.ui.menu.as_ref().is_some_and(|m| m.win.surface() == surface) {
+            self.dock_menu_input(Which::Menu, ev);
+        } else if self.dock.ui.wmenu.as_ref().is_some_and(|m| m.win.surface() == surface) {
+            self.dock_menu_input(Which::WindowMenu, ev);
+        }
+    }
+
+    /// The pointer on the list: `listHover` (`HoverHandler`), the rows' hover and their `TapHandler`s (`ListRow`, `:244-253`).
+    fn dock_list_input(&mut self, ev: Ev) {
+        let Some(target) = self.dock.ui.list.as_ref().map(|l| l.target.clone()) else { return };
+        let n = self.dock.ui.lists.get(&target).map_or(0, |m| m.wins.len());
+        let now = self.dock.ui.now();
+        let mut acts: Vec<Act> = Vec::new();
+        let mut tapped: Option<(usize, Button, (f64, f64))> = None;
+        {
+            let Some(l) = self.dock.ui.list.as_mut() else { return };
+            match ev {
+                Ev::Enter(p) | Ev::Motion(p) => {
+                    l.pointer = Some(p);
+                    let new = list::row_at(n, p).map(|r| (r, list::on_close_button(r, p)));
+                    if l.hover != new {
+                        l.hover = new;
+                        acts.push(Act::Redraw);
+                    }
+                }
+                Ev::Leave | Ev::Cancel => {
+                    l.pointer = None;
+                    l.pressed = None;
+                    if l.hover.take().is_some() {
+                        acts.push(Act::Redraw);
+                    }
+                }
+                Ev::Button { button, down: true, pos } => {
+                    l.pointer = Some(pos);
+                    l.pressed = list::row_at(n, pos).map(|r| (r, button));
+                }
+                Ev::Button { button, down: false, pos } => {
+                    if let Some((row, b)) = l.pressed.take()
+                        && b == button
+                        && list::row_at(n, pos) == Some(row)
+                    {
+                        tapped = Some((row, button, pos));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hovered = !matches!(ev, Ev::Leave | Ev::Cancel);
+        let mut model_acts = self.dock.ui.model(&target).list_hover(hovered);
+        model_acts.extend(acts);
+        self.dock_apply(&target, model_acts);
+        if let Some((row, button, pos)) = tapped {
+            self.dock_row_tapped(&target, row, button, pos, now);
+        }
+    }
+
+    /// `TapHandler.onTapped` of a row (`:244-252`): right = the row's menu; left on the close button = `requestWindow("close")`; left elsewhere =
+    /// `requestWindow("activate")` and `hideList(true)`.
+    fn dock_row_tapped(&mut self, target: &TargetId, row: usize, button: Button, pos: (f64, f64), now: f64) {
+        let Some(win) = self.dock.ui.lists.get(target).and_then(|m| m.wins.get(row).cloned()) else { return };
+        let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
+        let Some((at, _)) = self.dock_slot_rect(target, &anchor) else { return };
+        match button {
+            Button::Right => {
+                // `openWindowMenu(rowItem)`: the menu hangs right of the row, tops aligned (`RightPosedTopAlignedPopup`)
+                let Some(global) = self.dock.ui.list.as_ref().map(|l| l.global) else { return };
+                let acts = self.dock.ui.model(target).window_menu_opened();
+                self.dock_apply(target, acts);
+                let r = list::row_rect(row);
+                let row_global = (global.0 + r.0.round() as i32, global.1 + r.1.round() as i32, r.2.round() as i32, r.3.round() as i32);
+                let entries = vec![MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" }];
+                self.dock_close_window_menu(false);
+                self.dock_open_menu_window(at, target, &anchor, Some((win.uuid.clone(), row)), entries, row_global, Placement::RightTop);
+                self.dock_list_draw(target);
+            }
+            Button::Left => {
+                if list::on_close_button(row, pos) {
+                    self.dock_request(at, Request::Close { uuids: vec![win.uuid.clone()] });
+                } else {
+                    self.dock_request(at, Request::Activate { uuid: win.uuid.clone() });
+                    let acts = self.dock.ui.model(target).click_began(now);
+                    self.dock_apply(target, acts);
+                }
+            }
+            Button::Middle => {}
+        }
+    }
+
+    /// The pointer on a menu: a press and a release on the same entry activate it (Qt `MenuItem`); the highlight follows the pointer.
+    fn dock_menu_input(&mut self, which: Which, ev: Ev) {
+        let accent = self.dock.ui.accent;
+        let mut activate: Option<MenuId> = None;
+        {
+            let App { dock, globals, compositor, pool, qh, .. } = self;
+            let DockUi { ui, menu, wmenu, .. } = &mut dock.ui;
+            let slot = if which == Which::Menu { menu } else { wmenu };
+            let (Some(m), Some(ui)) = (slot.as_mut(), ui.as_mut()) else { return };
+            let at = |p: (f64, f64)| dock_win::menu_row_at(&m.lay, p);
+            let mut redraw = false;
+            match ev {
+                Ev::Enter(p) | Ev::Motion(p) => {
+                    let new = at(p);
+                    if m.hover != new {
+                        m.hover = new;
+                        redraw = true;
+                    }
+                }
+                Ev::Leave | Ev::Cancel => {
+                    m.pressed = None;
+                    if m.hover.take().is_some() {
+                        redraw = true;
+                    }
+                }
+                Ev::Button { button: Button::Left, down: true, pos } => m.pressed = at(pos),
+                Ev::Button { button: Button::Left, down: false, pos } => {
+                    let started = m.pressed.take();
+                    if let (Some(a), Some(b)) = (started, at(pos))
+                        && a == b
+                    {
+                        activate = m.entries.get(a).map(|e| e.id);
+                    }
+                }
+                _ => {}
+            }
+            if redraw {
+                let mut env = Env { globals, compositor, pool, qh };
+                if let Some(pm) = dock_win::paint_menu(ui, &m.entries, &m.lay, m.hover, accent, m.dpr) {
+                    m.win.set_content(&mut env, pm);
+                }
+            }
+        }
+        if let Some(id) = activate {
+            self.dock_menu_activated(which, id);
+        }
+    }
+
+    /// An entry of a menu was chosen: its request runs, the menu closes (`onClicked` of the `PlasmaExtras.MenuItem`s, `:318-336`, `:307`).
+    fn dock_menu_activated(&mut self, which: Which, id: MenuId) {
+        let (target, slot, row) = match (which, self.dock.ui.menu.as_ref(), self.dock.ui.wmenu.as_ref()) {
+            (Which::Menu, Some(m), _) | (Which::WindowMenu, _, Some(m)) => (m.target.clone(), m.slot.clone(), m.row.clone()),
+            _ => return,
+        };
+        let at = self.dock_slot_rect(&target, &slot).map_or(0, |r| r.0);
+        match which {
+            Which::WindowMenu => {
+                // `requestWindow("close", windowMenu.slot, windowMenu.win); windowMenuEnded()`
+                if let Some((uuid, _)) = row {
+                    self.dock_request(at, Request::Close { uuids: vec![uuid] });
+                }
+                self.dock_close_window_menu(true);
+            }
+            _ => {
+                let request = self.dock.rows_of(&target).iter().find(|r| r.key == slot).and_then(|r| menu_request(id, r));
+                self.dock_close_menus(true);
+                if let Some(r) = request {
+                    self.dock_request(at, r);
+                }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- drag
+
+    /// `onPositionChanged` (`main.qml:188-197`) and `dragTo` (`:43-47`).
+    fn dock_motion(&mut self, at: usize, x: f64) {
+        let motion = self.dock.ui.drag.motion(x, true);
+        let slot = match &motion {
+            Motion::Nothing => return,
+            Motion::Started { slot } | Motion::Over { slot } => slot.clone(),
+        };
+        let Some(target) = self.dock.ui.drag_target.clone() else { return };
+        if matches!(motion, Motion::Started { .. }) {
+            // `root.interaction.dragStarted()`
+            let now = self.dock.ui.now();
+            let acts = self.dock.ui.model(&target).drag_started(now);
+            self.dock_apply(&target, acts);
+            self.dock_changed();
+        }
+        let TargetId::Dock(output) = &target else { return };
+        // `row.childAt(x, row.height / 2)`: the shown slot under the pointer; its row number
+        let order = self.dock_shown_left_to_right(output);
+        let cells: Vec<(f64, f64, usize)> = self.panels.get(at).map_or_else(Vec::new, |p| {
+            p.areas().iter().filter(|a| a.kind == "dock-slot").zip(order.iter()).map(|(a, row)| (a.rect.x, a.rect.w, *row)).collect()
+        });
+        let target_row = dock_drag::target_at(&cells, x);
+        let from = self.dock.rows_of(&target).iter().find(|r| r.key == slot).map(|r| r.index);
+        let Some((from, to)) = dock_drag::move_to(from, target_row) else { return };
+        // `tasks.move(root.dragSlot.index, target.index)`
+        let moved = self.dock.model_mut(output).is_some_and(|m| m.move_row(from, to));
+        log::info("dock-drag", &[("output", output), ("from", &from.to_string()), ("to", &to.to_string()), ("moved", &moved.to_string())]);
+        if moved {
+            self.dock_changed();
+        }
+    }
+
+    /// `onReleased` of the left button (`main.qml:198`).
+    fn dock_released(&mut self) {
+        if self.dock.ui.drag.released() {
+            self.dock_sync_launchers();
+        }
+    }
+
+    /// `onCanceled: root.endDrag()` (`main.qml:199`).
+    fn dock_end_drag(&mut self) {
+        if self.dock.ui.drag.end() {
+            self.dock_sync_launchers();
+        }
+    }
+
+    /// `tasks.syncLaunchers()`: the launcher order the dock shows becomes the launcher list, written through the launcher store (step 3.6); the
+    /// write is refused when the file changed behind the dock's back (the newer list is taken instead).
+    fn dock_sync_launchers(&mut self) {
+        let Some(TargetId::Dock(output)) = self.dock.ui.drag_target.clone() else { return };
+        let Some(list) = self.dock.model_mut(&output).and_then(|m| m.sync_launchers()) else {
+            self.dock_changed();
+            return;
+        };
+        let Some(handle) = self.sources.launchers.as_ref() else {
+            log::warn("dock-launcher-write-skipped", &[("op", "reorder"), ("reason", "no launcher store")]);
+            return;
+        };
+        let result = handle.store().set_if_unchanged(&list);
+        launchers::log_write("reorder", &result);
+        match result {
+            Ok(committed) => self.launchers_changed(&State::List(committed.list)),
+            Err(launchers::WriteError::Conflict(newer)) => self.launchers_changed(&newer),
+            Err(_) => {}
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- the model changed
+
+    /// The window model, the launcher list or the panels changed (`changed()` of the QML, `slotGone` of the delegates that left): every
+    /// instance drops what pointed at a row that is gone and the open list follows its rows.
+    pub(crate) fn dock_refresh(&mut self) {
+        let now = self.dock.ui.now();
+        let ids = self.dock_ids();
+        let targets: Vec<TargetId> = self.dock.ui.lists.keys().cloned().collect();
+        for target in targets {
+            let rows: Vec<TopRow> = self.dock.rows_of(&target).to_vec();
+            let alive = |k: &Key| rows.iter().any(|r| &r.key == k);
+            let gone: Vec<Key> = self.dock.ui.lists.get(&target).map_or_else(Vec::new, |m| [m.hover.clone(), m.selected.clone(), m.anchor.clone()].into_iter().flatten().filter(|k| !alive(k)).collect());
+            let mut acts = Vec::new();
+            for key in &gone {
+                acts.extend(self.dock.ui.model(&target).slot_gone(key, now));
+            }
+            acts.extend(self.dock.ui.model(&target).refresh(&rows, &ids, now));
+            self.dock_apply_quiet(&target, acts);
+        }
+        // `if (menuAnchor === slot) { menu.close(); menuAnchor = null }`
+        let menu_gone = self.dock.ui.menu_anchor.clone().filter(|(t, k)| !self.dock.rows_of(t).iter().any(|r| &r.key == k));
+        if menu_gone.is_some() {
+            self.dock_close_menus(true);
+        }
+        // `if (windowMenu.slot === slot || windowMenu.win === slot) windowMenu.close()`
+        let wmenu_gone = self.dock.ui.wmenu.as_ref().is_some_and(|m| !self.dock.rows_of(&m.target).iter().any(|r| r.key == m.slot));
+        if wmenu_gone {
+            self.dock_close_window_menu(true);
+        }
+        // a dragged slot that left the model ends the drag (explicit state reset; the QML keeps a reference to a destroyed delegate)
+        let drag_gone = match (&self.dock.ui.drag_target, self.dock.ui.drag.dragged()) {
+            (Some(t), Some(k)) => !self.dock.rows_of(t).iter().any(|r| &r.key == k),
+            _ => false,
+        };
+        if drag_gone {
+            self.dock.ui.drag.end();
+        }
+    }
+
+    /// [`App::dock_apply`] without the final `dock_changed` (the caller is inside it).
+    fn dock_apply_quiet(&mut self, target: &TargetId, acts: Vec<Act>) {
+        for act in acts {
+            match act {
+                Act::ArmShow => self.dock.ui.arm(target, TimerKind::Show),
+                Act::CancelShow => self.dock.ui.cancel(target, TimerKind::Show),
+                Act::ArmHide => self.dock.ui.arm(target, TimerKind::Hide),
+                Act::CancelHide => self.dock.ui.cancel(target, TimerKind::Hide),
+                Act::Map => self.dock_list_map(target),
+                Act::Unmap => self.dock_list_unmap(target),
+                Act::Redraw => self.dock_list_draw(target),
+                Act::Resize => self.dock_list_resize(target),
+                Act::Animate => self.dock_list_animate(target),
+            }
+        }
+    }
+}

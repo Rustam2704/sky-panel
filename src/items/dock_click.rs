@@ -1,0 +1,321 @@
+//! The click state machine of `DockInteractions.qml` (step 3.3), pure: what a click on a slot asks for, and what the right-click menu offers.
+//! One instance of the QML object serves a task model: the dock's (one per panel) or the Telegram indicator's (`allowPin: false`,
+//! `startWithoutWindow = sky-telegram-toggle`). Here the instance is a [`TargetId`] plus the rows of its model; the decision functions read
+//! rows and answer with a [`Request`] that the application executes against the window model, the launcher store or a process.
+//!
+//! Translated: `clickSlot` (`DockInteractions.qml:134-153`), `click` (`:171-175`), the entries of `menu` (`:313-337`), the targets of
+//! `requestWindow` (`:84-90`) as the uuids a close / minimise / activate reaches.
+//!
+//! `Qt.callLater` in `clickSlot` (`:135-139`) re-calls the click once the group's children are ready (the `DelegateModel`'s `rootIndex`
+//! follows `selectedSlot`). A row here carries its children, so the same call runs at once with `selected` already set.
+
+use super::dock::windows_of;
+use crate::data::tasks::{Key, TopRow};
+
+/// Which `DockInteractions` instance: the dock of one panel (by output name) or the Telegram indicator.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TargetId {
+    Dock(String),
+    Telegram,
+}
+
+/// What the interaction asks the rest of the panel to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// `tasks.requestActivate(idx)` of a window (`requestWindow("activate")`, `:84-90`).
+    Activate { uuid: String },
+    /// `tasks.requestToggleMinimized(idx)`.
+    Minimize { uuid: String },
+    /// `tasks.requestClose(idx)`: the windows it reaches (a group closes every child, `taskgroupingproxymodel.cpp:967-985`).
+    Close { uuids: Vec<String> },
+    /// `tasks.requestNewInstance(idx)`: run the application of the row (`runApp(appData)`, `tasktools.cpp:553-577`).
+    NewInstance { url: String },
+    /// `startWithoutWindow()` (`:136`): the Telegram indicator runs `sky-telegram-toggle`.
+    StartWithoutWindow,
+    /// `tasks.requestAddLauncher(url)` (`:327-329`).
+    Pin { url: String },
+    /// `tasks.requestRemoveLauncher(url)`.
+    Unpin { url: String },
+}
+
+/// `clickSlot(slot, forceNew)` (`DockInteractions.qml:134-153`). `slot` is the row's key (`None` = the Telegram indicator without a
+/// window). `selected` is `selectedSlot`; it is set to the slot (`:140`). `start_without_window` = the instance has a `startWithoutWindow`.
+pub fn click_slot(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, slot: Option<&Key>, force_new: bool, start_without_window: bool) -> Option<Request> {
+    // `if (!slot) { if (startWithoutWindow) startWithoutWindow(); return }` (:135)
+    let Some(key) = slot else { return start_without_window.then_some(Request::StartWithoutWindow) };
+    let row = rows.iter().find(|r| &r.key == key)?;
+    // `selectedSlot = slot` (:140); a group parent that was not selected is the callLater branch (:136-139), run at once
+    *selected = Some(key.clone());
+    let wins = windows_of(rows, row.index, Some(row.index), desktop_ids);
+    // `if (forceNew || (slot.isLauncher && !wins.length)) requestNewInstance` (:142-144)
+    if force_new || (row.is_launcher && wins.is_empty()) {
+        return Some(Request::NewInstance { url: row.launcher_url.clone() });
+    }
+    // `else if (!wins.length) return` (:145)
+    if wins.is_empty() {
+        return None;
+    }
+    // `else if (!wins.some(w => w.active)) activate(wins.find(w => !w.minimized) || wins[0])` (:146-147)
+    if !wins.iter().any(|w| w.active) {
+        let w = wins.iter().find(|w| !w.minimized).unwrap_or(&wins[0]);
+        return Some(Request::Activate { uuid: w.uuid.clone() });
+    }
+    // `else if (wins.length > 1 && wins.some(w => !w.active && !w.minimized))` activate the next one after the active one (:148-150)
+    if wins.len() > 1 && wins.iter().any(|w| !w.active && !w.minimized) {
+        let at = wins.iter().position(|w| w.active).unwrap_or(0);
+        return Some(Request::Activate { uuid: wins[(at + 1) % wins.len()].uuid.clone() });
+    }
+    // `else requestWindow("minimize", slot, wins.find(w => w.active) || wins[0])` (:151)
+    let w = wins.iter().find(|w| w.active).unwrap_or(&wins[0]);
+    Some(Request::Minimize { uuid: w.uuid.clone() })
+}
+
+/// The windows `requestClose(indexOf(slot))` reaches: a window row closes itself; a group closes its children from the last to the second,
+/// then the first one's window (`taskgroupingproxymodel.cpp:973-984`); a launcher or a startup row has no window.
+pub fn close_targets(row: &TopRow) -> Vec<String> {
+    if row.is_group_parent {
+        let mut out: Vec<String> = row.children.iter().skip(1).rev().map(|c| c.uuid.clone()).collect();
+        out.extend(row.children.first().map(|c| c.uuid.clone()));
+        out
+    } else if row.is_window && !row.uuid.is_empty() {
+        vec![row.uuid.clone()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// One line of the menu of a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuId {
+    NewWindow,
+    Pin,
+    Unpin,
+    Separator,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub id: MenuId,
+    pub label: &'static str,
+    pub icon: &'static str,
+}
+
+/// The entries of the slot's menu (`PlasmaExtras.Menu { id: menu }`, `DockInteractions.qml:313-337`): "New window"; "Pin to panel" /
+/// "Unpin from panel" only when the instance `allowPin` (`menu.pinned = allowPin && launcherPosition(url) >= 0`); and, for a slot that is not a
+/// launcher (`menu.running = !slot.isLauncher`), a separator and "Close".
+pub fn menu_entries(row: &TopRow, allow_pin: bool) -> Vec<MenuEntry> {
+    let mut out = vec![MenuEntry { id: MenuId::NewWindow, label: "New window", icon: "window-new" }];
+    if allow_pin {
+        if row.pinned {
+            out.push(MenuEntry { id: MenuId::Unpin, label: "Unpin from panel", icon: "window-unpin" });
+        } else {
+            out.push(MenuEntry { id: MenuId::Pin, label: "Pin to panel", icon: "window-pin" });
+        }
+    }
+    if !row.is_launcher {
+        out.push(MenuEntry { id: MenuId::Separator, label: "", icon: "" });
+        out.push(MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" });
+    }
+    out
+}
+
+/// What an entry of the slot's menu does (`onClicked` of the items, `:318-336`).
+pub fn menu_request(id: MenuId, row: &TopRow) -> Option<Request> {
+    match id {
+        MenuId::NewWindow => Some(Request::NewInstance { url: row.launcher_url.clone() }),
+        MenuId::Pin => Some(Request::Pin { url: row.launcher_url.clone() }),
+        MenuId::Unpin => Some(Request::Unpin { url: row.launcher_url.clone() }),
+        MenuId::Close => Some(Request::Close { uuids: close_targets(row) }),
+        MenuId::Separator => None,
+    }
+}
+
+/// `chooseSlot` of the Telegram indicator (`indicator main.qml:143-149`): the first row whose `appId + " " + launcherUrl` contains
+/// "telegram" (any case), a later one replacing it only when the chosen one demands attention and the later one does not.
+pub fn telegram_slot(rows: &[TopRow]) -> Option<&TopRow> {
+    let mut chosen: Option<&TopRow> = None;
+    for row in rows {
+        let is_telegram = format!("{} {}", row.app_id, row.launcher_url).to_lowercase().contains("telegram");
+        if is_telegram && chosen.is_none_or(|c| c.demanding && !row.demanding) {
+            chosen = Some(row);
+        }
+    }
+    chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::tasks::Child;
+
+    fn win(i: usize, app: &str, active: bool, minimized: bool) -> TopRow {
+        TopRow {
+            index: i,
+            key: format!("w:{i}"),
+            app_id: app.into(),
+            app_name: app.into(),
+            launcher_url: format!("applications:{app}.desktop"),
+            is_window: true,
+            is_launcher: false,
+            is_startup: false,
+            is_group_parent: false,
+            demanding: false,
+            active,
+            minimized,
+            title: format!("{app} {i}"),
+            icon: None,
+            desktops: Vec::new(),
+            child_count: 0,
+            children: Vec::new(),
+            uuid: format!("{{{i}}}"),
+            pinned: false,
+        }
+    }
+
+    fn launcher(i: usize, app: &str) -> TopRow {
+        TopRow { key: format!("l:{i}"), is_window: false, is_launcher: true, uuid: String::new(), ..win(i, app, false, false) }
+    }
+
+    fn group(i: usize, app: &str, members: &[(bool, bool)]) -> TopRow {
+        let children = members
+            .iter()
+            .enumerate()
+            .map(|(c, (active, minimized))| Child { key: format!("c{i}.{c}"), uuid: format!("{{{i}.{c}}}"), title: format!("t{c}"), icon: None, active: *active, minimized: *minimized, demanding: false, desktops: vec![] })
+            .collect();
+        TopRow { is_group_parent: true, child_count: members.len(), children, uuid: String::new(), active: members.iter().any(|m| m.0), minimized: members.iter().all(|m| m.1), ..win(i, app, false, false) }
+    }
+
+    fn click(rows: &[TopRow], at: usize, force: bool) -> Option<Request> {
+        let mut selected = None;
+        click_slot(rows, &[], &mut selected, Some(&rows[at].key), force, false)
+    }
+
+    // DIX clickSlot: a launcher without windows starts the application
+    #[test]
+    fn a_launcher_without_windows_starts_the_app() {
+        let rows = vec![launcher(0, "kitty")];
+        assert_eq!(click(&rows, 0, false), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
+    }
+
+    #[test]
+    fn force_new_starts_another_instance_whatever_the_row_is() {
+        let rows = vec![win(0, "kitty", true, false)];
+        assert_eq!(click(&rows, 0, true), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
+    }
+
+    #[test]
+    fn a_window_that_is_not_active_is_activated_and_the_active_one_is_minimised() {
+        let rows = vec![win(0, "kitty", false, false)];
+        assert_eq!(click(&rows, 0, false), Some(Request::Activate { uuid: "{0}".into() }));
+        let rows = vec![win(0, "kitty", true, false)];
+        assert_eq!(click(&rows, 0, false), Some(Request::Minimize { uuid: "{0}".into() }));
+    }
+
+    #[test]
+    fn a_minimised_window_is_activated_too() {
+        let rows = vec![win(0, "kitty", false, true)];
+        assert_eq!(click(&rows, 0, false), Some(Request::Activate { uuid: "{0}".into() }));
+    }
+
+    #[test]
+    fn a_group_activates_the_first_unminimised_window_when_none_is_active() {
+        let rows = vec![group(0, "kitty", &[(false, true), (false, false), (false, false)])];
+        assert_eq!(click(&rows, 0, false), Some(Request::Activate { uuid: "{0.1}".into() }));
+        // all minimised: the first one
+        let rows = vec![group(0, "kitty", &[(false, true), (false, true)])];
+        assert_eq!(click(&rows, 0, false), Some(Request::Activate { uuid: "{0.0}".into() }));
+    }
+
+    #[test]
+    fn a_group_cycles_to_the_next_window_after_the_active_one_and_minimises_when_no_other_is_unminimised() {
+        let rows = vec![group(0, "kitty", &[(false, false), (true, false), (false, false)])];
+        assert_eq!(click(&rows, 0, false), Some(Request::Activate { uuid: "{0.2}".into() }));
+        // the active one is the last: wraps to the first
+        let rows = vec![group(0, "kitty", &[(false, false), (false, false), (true, false)])];
+        assert_eq!(click(&rows, 0, false), Some(Request::Activate { uuid: "{0.0}".into() }));
+        // the others are minimised: the active one is minimised
+        let rows = vec![group(0, "kitty", &[(true, false), (false, true)])];
+        assert_eq!(click(&rows, 0, false), Some(Request::Minimize { uuid: "{0.0}".into() }));
+    }
+
+    #[test]
+    fn a_click_selects_the_slot_and_a_missing_slot_asks_for_the_telegram_start_only_when_the_instance_has_one() {
+        let rows = vec![group(0, "kitty", &[(false, false), (false, false)])];
+        let mut selected = None;
+        click_slot(&rows, &[], &mut selected, Some(&rows[0].key), false, false);
+        assert_eq!(selected.as_deref(), Some("w:0"));
+        assert_eq!(click_slot(&rows, &[], &mut selected, None, false, true), Some(Request::StartWithoutWindow));
+        assert_eq!(click_slot(&rows, &[], &mut selected, None, false, false), None);
+    }
+
+    #[test]
+    fn a_startup_row_and_a_gone_slot_do_nothing() {
+        let mut s = win(0, "kitty", false, false);
+        s.is_window = false;
+        s.is_startup = true;
+        assert_eq!(click(&[s], 0, false), None);
+        let rows = vec![win(0, "kitty", false, false)];
+        let mut selected = None;
+        assert_eq!(click_slot(&rows, &[], &mut selected, Some(&"gone".to_string()), false, false), None);
+    }
+
+    #[test]
+    fn the_windows_are_ordered_by_desktop_then_index() {
+        let g = TopRow {
+            is_group_parent: true,
+            is_window: true,
+            child_count: 2,
+            children: vec![
+                Child { key: "a".into(), uuid: "{a}".into(), title: "a".into(), icon: None, active: false, minimized: false, demanding: false, desktops: vec!["d2".into()] },
+                Child { key: "b".into(), uuid: "{b}".into(), title: "b".into(), icon: None, active: false, minimized: false, demanding: false, desktops: vec!["d1".into()] },
+            ],
+            uuid: String::new(),
+            ..win(0, "kitty", false, false)
+        };
+        let ids = vec!["d1".to_string(), "d2".to_string()];
+        let mut selected = None;
+        let req = click_slot(std::slice::from_ref(&g), &ids, &mut selected, Some(&g.key), false, false);
+        assert_eq!(req, Some(Request::Activate { uuid: "{b}".into() }), "the window on the first desktop comes first");
+    }
+
+    #[test]
+    fn the_menu_lists_new_window_pin_and_close_by_what_the_slot_is() {
+        let mut running = win(0, "kitty", false, false);
+        let ids = |r: &TopRow, pin| menu_entries(r, pin).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Pin, MenuId::Separator, MenuId::Close]);
+        running.pinned = true;
+        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Unpin, MenuId::Separator, MenuId::Close]);
+        assert_eq!(ids(&running, false), [MenuId::NewWindow, MenuId::Separator, MenuId::Close], "Telegram: no pin");
+        let mut l = launcher(1, "gimp");
+        l.pinned = true;
+        assert_eq!(ids(&l, true), [MenuId::NewWindow, MenuId::Unpin], "a launcher has no Close and no separator");
+        let labels: Vec<_> = menu_entries(&running, true).iter().map(|e| (e.label, e.icon)).collect();
+        assert_eq!(labels, [("New window", "window-new"), ("Unpin from panel", "window-unpin"), ("", ""), ("Close", "window-close")]);
+    }
+
+    #[test]
+    fn a_menu_entry_asks_for_what_the_qml_item_does() {
+        let g = group(2, "kitty", &[(false, false), (false, false), (false, false)]);
+        assert_eq!(menu_request(MenuId::NewWindow, &g), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
+        assert_eq!(menu_request(MenuId::Pin, &g), Some(Request::Pin { url: "applications:kitty.desktop".into() }));
+        assert_eq!(menu_request(MenuId::Unpin, &g), Some(Request::Unpin { url: "applications:kitty.desktop".into() }));
+        assert_eq!(menu_request(MenuId::Close, &g), Some(Request::Close { uuids: vec!["{2.2}".into(), "{2.1}".into(), "{2.0}".into()] }), "children from the last to the second, then the first");
+        assert_eq!(menu_request(MenuId::Separator, &g), None);
+    }
+
+    #[test]
+    fn telegram_picks_the_first_matching_row_and_prefers_a_calm_one_over_an_urgent_one() {
+        let rows = vec![win(0, "kitty", false, false), win(1, "org.telegram.desktop", false, false), win(2, "telegram", false, false)];
+        assert_eq!(telegram_slot(&rows).map(|r| r.index), Some(1));
+        let mut urgent = win(1, "org.telegram.desktop", false, false);
+        urgent.demanding = true;
+        let rows = vec![urgent, win(2, "telegram", false, false)];
+        assert_eq!(telegram_slot(&rows).map(|r| r.index), Some(2), "a later calm row replaces an urgent chosen one");
+        assert!(telegram_slot(&[win(0, "kitty", false, false)]).is_none());
+        // the launcher URL counts too, case-insensitively
+        let mut by_url = win(0, "x", false, false);
+        by_url.launcher_url = "applications:Telegram.desktop".into();
+        assert_eq!(telegram_slot(&[by_url]).map(|r| r.index), Some(0));
+    }
+}

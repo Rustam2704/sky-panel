@@ -13,6 +13,7 @@ pub mod netq;
 pub mod nm;
 pub mod ping;
 pub mod proc;
+pub mod runapp;
 pub mod pulse;
 pub mod sysfs;
 pub mod tasks;

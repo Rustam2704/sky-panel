@@ -5,6 +5,8 @@ pub mod input;
 pub mod layer;
 pub mod output;
 pub mod dock_host;
+pub mod dock_ui;
+pub mod dock_win;
 pub mod plasma_window;
 pub mod popup;
 pub mod protocols;

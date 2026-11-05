@@ -97,7 +97,8 @@ pub fn accepts(kind: &str, button: Button) -> bool {
     if kind == "cell" {
         return button == Button::Left;
     }
-    if kind == "telegram" { matches!(button, Button::Left | Button::Right) } else { matches!(button, Button::Left | Button::Middle) }
+    // a dock slot (3.3, `main.qml:176`) accepts Left + Right like the telegram; middle click does nothing (owner decision, QML comment)
+    if kind == "telegram" || kind == "dock-slot" { matches!(button, Button::Left | Button::Right) } else { matches!(button, Button::Left | Button::Middle) }
 }
 
 /// `hasPopup` (IND:36).
@@ -160,7 +161,14 @@ impl HitTable {
                 }
                 continue;
             }
-            if matches!(kind.as_str(), "kickoff" | "spacer" | "dock" | "gap") {
+            // step 3.3: each shown slot of the dock is its own mouse area (`MouseArea { anchors.fill: parent }` in the delegate, dock main.qml:173-204)
+            if kind == "dock" {
+                for (n, cell) in slot.cells.iter().enumerate() {
+                    areas.push(Area { key: format!("dock-{}", n + 1), kind: "dock-slot".to_string(), item: index, rect: *cell, slot: *cell, underline: None, anchor_x: None });
+                }
+                continue;
+            }
+            if matches!(kind.as_str(), "kickoff" | "spacer" | "gap") {
                 continue;
             }
             let Some(rect) = slot.hit else { continue };
