@@ -1,0 +1,561 @@
+//! The launcher host (plan step 5.4, decision V2; inventory LIF-008, WIN-011, ITM-002): keeps one stock `org.kde.plasma.kickoff` applet
+//! in the DESKTOP containment of every output, so that the Meta key and the apple click keep opening the launcher after the panel
+//! containments (which held the kickoff in the original) are gone. Only the public scripting interface of plasmashell is used,
+//! `org.kde.PlasmaShell.evaluateScript` (no private API, no config-file edits).
+//!
+//! # Why a host at all
+//! `ShellCorona::activateLauncherMenu(screen)` (plasma-workspace `shell/shellcorona.cpp:2958-2985`, tag v6.8.2) walks the containments of
+//! plasmashell and activates the first applet whose plugin says `X-Plasma-Provides=org.kde.plasma.launchermenu`. KGlobalAccel's action
+//! `activate application launcher` (Meta, Alt+F1) ends there; so does `invokeShortcut` from the apple (`dbus::kglobalaccel`).
+//! The popup is the applet's own, so it needs an applet that lives in some containment of plasmashell.
+//!
+//! # Does every output need a host? (source + bench `kickoff-host`, work/2026-11-04-panel-rust/50-done-5-4.md)
+//! Sorting rule (`shellcorona.cpp:2967-2979`): containments of the active output first, panels before desktops, then by id. With one
+//! host only, Meta on the other output still opens the launcher, but on the host's output (the active output has no applet, the loop
+//! falls through to the next containment). The popup follows its applet, so the popup appears under the apple of the WRONG
+//! output. One host per output is what makes the popup appear on the output the pointer is on, as the original did. The comparator
+//! is not a strict weak ordering when containments of other outputs are present (off-screen vs on-screen desktops fall to the id
+//! comparison): the bench measured the pick with one host per output, see the done file.
+//!
+//! # When it runs
+//! At panel start (every output the compositor announced) and when an output is added (`add_panel`/`refresh_name` of the app), plus
+//! when plasmashell itself appears on the bus (it may start after the panel; this is the same "start" seen from the other side). No
+//! timer: the worker thread sleeps on a channel; the second thread sleeps on `NameOwnerChanged`.
+//!
+//! # What it never does
+//! It reads `panels()` (to see a kickoff that still lives in a Sky panel containment during the migration) and writes to
+//! `desktops()` only: `addWidget` into the desktop containment of the output. It never removes anything, never touches a panel
+//! containment, never duplicates a kickoff (any kickoff in any containment of that screen counts).
+
+use std::collections::BTreeSet;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::message::Type;
+use zbus::MatchRule;
+
+use crate::log;
+
+pub const SERVICE: &str = "org.kde.plasmashell";
+pub const PATH: &str = "/PlasmaShell";
+pub const IFACE: &str = "org.kde.PlasmaShell";
+pub const KICKOFF_PLUGIN: &str = "org.kde.plasma.kickoff";
+const DBUS_NAME: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+
+/// Request of `Containment.addWidget(plugin, x, y, w, h)` (containment-item px = logical px of the output). The desktop layout puts the
+/// applet CONTAINER at `16 * round(y / 16)` (cell grid, `GridLayoutManager::cellBasedGeometry`, cell = `iconSizes.small` = 16) below the
+/// top of its layout area; the applet item (the popup's anchor) lies `p` px lower inside the container (top margin of the theme's
+/// `widgets/background`; 0 with the transparent one of the sky theme, see below). `LEVER_Y = 512` is the row 32 of that grid.
+pub const LEVER_X: i32 = 14;
+pub const LEVER_Y: i32 = 512;
+pub const LEVER_W: i32 = 39;
+pub const LEVER_H: i32 = 39;
+
+/// P59 (launcher popup +3 px): the top of the available screen rect the panel declares to plasmashell for each output, in px below the
+/// top of the output. The popup of an applet in a desktop containment sits ABOVE the applet (`CompactApplet.qml:183-199`,
+/// `Plasmoid.location` = Floating), its bottom edge on the applet's top (`popupplasmawindow.cpp:135-184`, margin 0). So
+/// `popup top = STRUT_TOP + 16 * row + p - H`, H = height of the popup window (content 487 + the dialog theme's margins). Parity needs
+/// `top = 47` (the original's popup under the panel). Measured in the bench (`kickoff-lever`, `kickoff-look2`):
+/// * stock theme (p = 14, H = 523): `STRUT_TOP = 47` (the bar's own zone, [`crate::geometry::EXCLUSIVE_ZONE`]) gives tops 34, 50, 66: +3 px
+///   (P59); `STRUT_TOP = 44` gives 47 exactly on both outputs (scales 1.0 and 1.4);
+/// * sky theme + the transparent `widgets/background.svg` of `work/2026-11-04-panel-rust/50-done-5-4-assets/` (p = 0, H = 508): 43.
+///
+/// The value is therefore a measured alignment constant of the owner's theme, not a law: it is `47 + H - p` modulo the 16 px grid. The bench
+/// scenario `kickoff-host` asserts the popup position (origin + (0, 47) +-1) with the sky theme, so a theme change that moves H or p fails
+/// there instead of silently moving the popup. The rect is declared through plasmashell's public `/StrutManager` (`strutmanager.cpp`,
+/// intersected with plasmashell's own rect, so it can only shrink the area); it also makes desktop widgets avoid the Rust bar, which the
+/// original got from its panel containment. The declaration belongs to the panel's bus connection: plasmashell drops it when the panel
+/// exits (`QDBusServiceWatcher`, strutmanager.cpp:29-38).
+pub const STRUT_TOP: i32 = 43;
+pub const STRUT_PATH: &str = "/StrutManager";
+pub const STRUT_IFACE: &str = "org.kde.PlasmaShell.StrutManager";
+
+/// What the host is made of besides the constants: the blank icon the original kickoff had (`General/icon` of the panel applet in
+/// `plasma-org.kde.plasma.desktop-appletsrc`), so that the applet draws nothing on the desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// absolute path of `blank.svg`
+    pub icon: String,
+}
+
+impl Config {
+    /// `$SKY_DESKTOP_SHARE/plasma/blank.svg`, else the installed copy `~/.local/share/sky-desktop/plasma/blank.svg` (as every item finds its files).
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Config {
+        let share = match env("SKY_DESKTOP_SHARE").filter(|s| !s.is_empty()) {
+            Some(s) => s,
+            None => format!("{}/.local/share/sky-desktop", env("HOME").unwrap_or_default()),
+        };
+        Config { icon: format!("{share}/plasma/blank.svg") }
+    }
+}
+
+/// The script fragment shared with the migration (step 5.6, `desktop-hosts/spectre/bin/sky-panel-migrate`): defines
+/// `skyEnsureKickoff(name, x, y, w, h, icon)` and prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
+/// (global logical px) as plasmashell has it and `<status>` is
+/// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
+/// * `no-desktop` the screen exists, but it has no desktop containment (yet): nothing was done;
+/// * `present`    a kickoff already lives in a containment (desktop OR panel) of that screen: nothing was done;
+/// * `added`      a kickoff was added to the desktop containment of that screen and given the blank `icon` (a desktop applet draws its
+///   icon: the default one would show on the wallpaper; the frame is the theme's business, see [`STRUT_TOP`]).
+///
+/// Idempotent by construction (the `present` test comes first); it reads `panels()` and never writes to them. The migration (5.6) copies
+/// this text and appends `skyEnsureKickoff("<connector>", LEVER_X, LEVER_Y, LEVER_W, LEVER_H, "<blank.svg>");` per output (the numbers are the constants
+/// above; the panel must declare [`STRUT_TOP`] for the placement to be exact). The text is the single source: the panel sends exactly
+/// [`ensure_kickoff_script`], and the 5.6 script must not carry a second copy that can drift.
+pub const ENSURE_KICKOFF_JS: &str = r#"
+function skyEnsureKickoff(name, x, y, w, h, icon) {
+    var idx = screenForConnector(name);
+    if (idx < 0) { print("no-screen 0,0,0,0"); return; }
+    var g = screenGeometry(idx);
+    var geom = g.x + "," + g.y + "," + g.width + "," + g.height;
+    var all = desktops().concat(panels());
+    var desktop = null;
+    var have = 0;
+    for (var i = 0; i < all.length; ++i) {
+        var c = all[i];
+        if (c.screen !== idx) { continue; }
+        have += c.widgets("org.kde.plasma.kickoff").length;
+    }
+    var ds = desktops();
+    for (var j = 0; j < ds.length; ++j) {
+        if (ds[j].screen === idx) { desktop = ds[j]; break; }
+    }
+    if (have > 0) { print("present " + geom); return; }
+    if (desktop === null) { print("no-desktop " + geom); return; }
+    var kickoff = desktop.addWidget("org.kde.plasma.kickoff", x, y, w, h);
+    kickoff.currentConfigGroup = ["General"];
+    kickoff.writeConfig("icon", icon);
+    kickoff.reloadConfig();
+    print("added " + geom);
+}
+"#;
+
+/// The whole script for one output: the fragment and the call. `screen` and `icon` are quoted for JS string literals.
+pub fn ensure_kickoff_script(screen: &str, icon: &str) -> String {
+    format!("{ENSURE_KICKOFF_JS}\nskyEnsureKickoff({}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {});\n", js_string(screen), js_string(icon))
+}
+
+/// A JS double-quoted string literal of `s` (backslash, quote, control characters and the two line separators escaped).
+pub fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    NoScreen,
+    NoDesktop,
+    Present,
+    Added,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::NoScreen => "no-screen",
+            Status::NoDesktop => "no-desktop",
+            Status::Present => "present",
+            Status::Added => "added",
+        }
+    }
+}
+
+/// The one line [`ENSURE_KICKOFF_JS`] prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub status: Status,
+    /// screen geometry, global logical px: x, y, width, height
+    pub screen: [i32; 4],
+}
+
+/// Parse the script's reply; `None` for anything that is not exactly the documented line.
+pub fn parse_outcome(reply: &str) -> Option<Outcome> {
+    let line = reply.trim();
+    let (word, geom) = line.split_once(' ')?;
+    let status = match word {
+        "no-screen" => Status::NoScreen,
+        "no-desktop" => Status::NoDesktop,
+        "present" => Status::Present,
+        "added" => Status::Added,
+        _ => return None,
+    };
+    let mut it = geom.split(',').map(|n| n.parse::<f64>().ok().map(|v| v.round() as i32));
+    let screen = [it.next()??, it.next()??, it.next()??, it.next()??];
+    if it.next().is_some() {
+        return None;
+    }
+    Some(Outcome { status, screen })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the decision: which outputs get an `ensure`, when
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What the worker is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// the panel has an output of this connector name (start, hotplug, a late name)
+    OutputAdded(String),
+    /// the output went away; the host stays in its desktop containment (plasmashell keeps the containment for the screen)
+    OutputRemoved(String),
+    /// `org.kde.plasmashell` has an owner on the bus
+    ShellUp,
+    ShellDown,
+}
+
+/// What the worker must do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Ensure(String),
+}
+
+/// The state behind the decision: which outputs the panel knows and whether plasmashell answers. Pure; the worker only executes
+/// the actions.
+#[derive(Debug, Default)]
+pub struct Host {
+    shell_up: bool,
+    outputs: BTreeSet<String>,
+}
+
+impl Host {
+    pub fn new() -> Host {
+        Host::default()
+    }
+
+    pub fn apply(&mut self, event: Event) -> Vec<Action> {
+        match event {
+            Event::OutputAdded(name) => {
+                // told twice (start replay + panel-add): the second is not news
+                if !self.outputs.insert(name.clone()) {
+                    return Vec::new();
+                }
+                if self.shell_up { vec![Action::Ensure(name)] } else { Vec::new() }
+            }
+            Event::OutputRemoved(name) => {
+                self.outputs.remove(&name);
+                Vec::new()
+            }
+            Event::ShellUp => {
+                self.shell_up = true;
+                self.outputs.iter().cloned().map(Action::Ensure).collect()
+            }
+            Event::ShellDown => {
+                self.shell_up = false;
+                Vec::new()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the bus
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What the worker needs from plasmashell; a fake in the tests.
+pub trait Shell {
+    /// `org.kde.PlasmaShell.evaluateScript(script)` -> the script's printed text.
+    fn evaluate(&mut self, script: &str) -> Result<String, String>;
+    /// `StrutManager.setAvailableScreenRect(<own bus name>, screen, rect)`, rect = x, y, width, height in global logical px.
+    fn set_available_rect(&mut self, screen: &str, rect: [i32; 4]) -> Result<(), String>;
+}
+
+struct BusShell {
+    conn: Connection,
+}
+
+impl Shell for BusShell {
+    fn evaluate(&mut self, script: &str) -> Result<String, String> {
+        let reply = self.conn.call_method(Some(SERVICE), PATH, Some(IFACE), "evaluateScript", &(script,)).map_err(|e| e.to_string())?;
+        reply.body().deserialize::<String>().map_err(|e| e.to_string())
+    }
+
+    fn set_available_rect(&mut self, screen: &str, rect: [i32; 4]) -> Result<(), String> {
+        let me = self.conn.unique_name().map(|n| n.to_string()).ok_or("no unique name")?;
+        self.conn
+            .call_method(Some(SERVICE), STRUT_PATH, Some(STRUT_IFACE), "setAvailableScreenRect", &(me, screen, (rect[0], rect[1], rect[2], rect[3])))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// The rect to declare for an output whose geometry plasmashell reported: the screen minus [`STRUT_TOP`] at the top.
+pub fn available_rect(screen: [i32; 4]) -> [i32; 4] {
+    [screen[0], screen[1] + STRUT_TOP, screen[2], (screen[3] - STRUT_TOP).max(0)]
+}
+
+/// Run one `ensure` and log the result (one line per call, the journal is the record).
+pub fn ensure(shell: &mut dyn Shell, config: &Config, screen: &str) -> Option<Outcome> {
+    match shell.evaluate(&ensure_kickoff_script(screen, &config.icon)) {
+        Ok(reply) => match parse_outcome(&reply) {
+            Some(outcome) => {
+                // the screen is known to plasmashell: declare the bar (for every status, a plasmashell restart forgets it)
+                let strut = if outcome.status == Status::NoScreen {
+                    "-".to_string()
+                } else {
+                    match shell.set_available_rect(screen, available_rect(outcome.screen)) {
+                        Ok(()) => "set".to_string(),
+                        Err(e) => format!("failed:{e}"),
+                    }
+                };
+                log::info("kickoff-host", &[("output", screen), ("status", outcome.status.as_str()), ("strut", &strut)]);
+                Some(outcome)
+            }
+            None => {
+                log::error("kickoff-host-failed", &[("output", screen), ("error", &format!("unexpected reply {reply:?}"))]);
+                None
+            }
+        },
+        Err(e) => {
+            log::error("kickoff-host-failed", &[("output", screen), ("error", &e)]);
+            None
+        }
+    }
+}
+
+/// The worker loop: one event at a time until every sender is gone.
+pub fn run_loop(rx: &Receiver<Event>, shell: &mut dyn Shell, config: &Config) {
+    let mut host = Host::new();
+    while let Ok(event) = rx.recv() {
+        for Action::Ensure(screen) in host.apply(event) {
+            ensure(shell, config, &screen);
+        }
+    }
+}
+
+/// The panel's end: tell the worker what happens to the outputs. Cheap and never blocks (an unbounded channel).
+#[derive(Clone)]
+pub struct Handle {
+    tx: Sender<Event>,
+}
+
+impl Handle {
+    pub fn output_added(&self, name: &str) {
+        let _ = self.tx.send(Event::OutputAdded(name.to_string()));
+    }
+
+    pub fn output_removed(&self, name: &str) {
+        let _ = self.tx.send(Event::OutputRemoved(name.to_string()));
+    }
+}
+
+/// Start the worker on the session bus. `Handle` is usable at once; events sent before plasmashell is on the bus wait in the worker.
+pub fn spawn(config: Config) -> std::io::Result<(Handle, JoinHandle<()>)> {
+    spawn_with(config, super::connect_session)
+}
+
+pub fn spawn_with(config: Config, connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static) -> std::io::Result<(Handle, JoinHandle<()>)> {
+    let (tx, rx) = mpsc::channel::<Event>();
+    let watcher_tx = tx.clone();
+    let join = thread::Builder::new().name("kickoff-host".into()).spawn(move || {
+        let conn = match connect() {
+            Ok(c) => c,
+            Err(e) => {
+                log::error("dbus-worker-ended", &[("worker", "kickoff-host"), ("error", &e.to_string())]);
+                return;
+            }
+        };
+        if let Err(e) = watch_shell(&conn, watcher_tx) {
+            log::error("dbus-worker-ended", &[("worker", "kickoff-host-watch"), ("error", &e.to_string())]);
+            return;
+        }
+        run_loop(&rx, &mut BusShell { conn }, &config);
+    })?;
+    Ok((Handle { tx }, join))
+}
+
+/// A second thread turns the presence of `org.kde.plasmashell` into [`Event::ShellUp`] / [`Event::ShellDown`]: the match rule is
+/// installed first, then `NameHasOwner` is asked, so an owner that appears between the two is not missed.
+fn watch_shell(conn: &Connection, tx: Sender<Event>) -> zbus::Result<()> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(DBUS_NAME)?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .path(DBUS_PATH)?
+        .arg(0, SERVICE)?
+        .build();
+    let stream = MessageIterator::for_match_rule(rule, conn, None)?;
+    let bus = DBusProxy::new(conn)?;
+    let has_owner = bus.name_has_owner(SERVICE.try_into()?)?;
+    if has_owner {
+        let _ = tx.send(Event::ShellUp);
+    }
+    thread::Builder::new().name("kickoff-host-names".into()).spawn(move || {
+        for message in stream {
+            let Ok(message) = message else { continue };
+            let Ok((_name, _old, new)) = message.body().deserialize::<(String, String, String)>() else { continue };
+            let event = if new.is_empty() { Event::ShellDown } else { Event::ShellUp };
+            if tx.send(event).is_err() {
+                return;
+            }
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_string_escapes_what_breaks_a_literal() {
+        assert_eq!(js_string("Virtual-1"), "\"Virtual-1\"");
+        assert_eq!(js_string("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+        assert_eq!(js_string("x\u{2028}y"), "\"x\\u2028y\"");
+        assert_eq!(js_string("\u{1}"), "\"\\u0001\"");
+    }
+
+    #[test]
+    fn script_calls_the_fragment_once_with_the_lever() {
+        let s = ensure_kickoff_script("DP-3", "/share/plasma/blank.svg");
+        assert!(s.contains("function skyEnsureKickoff("));
+        assert!(s.trim_end().ends_with(&format!("skyEnsureKickoff(\"DP-3\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/share/plasma/blank.svg\");")));
+        assert_eq!(s.matches("skyEnsureKickoff(").count(), 2); // the definition and the one call
+    }
+
+    #[test]
+    fn script_only_adds_to_desktops_and_never_removes() {
+        // the structural promise of the module doc: the only write is `desktop.addWidget`, no `remove`, no panel write
+        let js = ENSURE_KICKOFF_JS;
+        assert_eq!(js.matches("addWidget(").count(), 1);
+        assert!(js.contains("desktop.addWidget("));
+        for forbidden in [".remove(", "location", "height =", "hiding", "new Panel", "destroy"] {
+            assert!(!js.contains(forbidden), "{forbidden} must not appear");
+        }
+        // the only config write is the blank icon of the applet it has just added
+        assert_eq!(js.matches("writeConfig(").count(), 1);
+        assert!(js.find("addWidget(") < js.find("writeConfig("));
+    }
+
+    #[test]
+    fn the_blank_icon_follows_the_share_like_every_item() {
+        let env = |k: &str| match k {
+            "SKY_DESKTOP_SHARE" => Some("/run/share".to_string()),
+            "HOME" => Some("/home/o".to_string()),
+            _ => None,
+        };
+        assert_eq!(Config::from_env(&env).icon, "/run/share/plasma/blank.svg");
+        let env = |k: &str| (k == "HOME").then(|| "/home/o".to_string());
+        assert_eq!(Config::from_env(&env).icon, "/home/o/.local/share/sky-desktop/plasma/blank.svg");
+    }
+
+    #[test]
+    fn outcome_lines_parse() {
+        let o = parse_outcome("added 2880,0,2057,1286\n").unwrap_or_else(|| panic!("parse"));
+        assert_eq!(o, Outcome { status: Status::Added, screen: [2880, 0, 2057, 1286] });
+        assert_eq!(parse_outcome("present 0,0,2880,1800").map(|o| o.status), Some(Status::Present));
+        assert_eq!(parse_outcome("no-screen 0,0,0,0").map(|o| o.status), Some(Status::NoScreen));
+        assert_eq!(parse_outcome("no-desktop 0,0,10,10").map(|o| o.status), Some(Status::NoDesktop));
+        assert_eq!(parse_outcome("0,0,10,10"), None);
+        assert_eq!(parse_outcome("added 1,2,3"), None);
+        assert_eq!(parse_outcome("added 1,2,3,4,5"), None);
+        assert_eq!(parse_outcome("surprise 1,2,3,4"), None);
+        assert_eq!(parse_outcome(""), None);
+    }
+
+    fn ensure_of(actions: Vec<Action>) -> Vec<String> {
+        actions.into_iter().map(|Action::Ensure(n)| n).collect()
+    }
+
+    #[test]
+    fn nothing_happens_before_plasmashell_is_there_and_everything_when_it_comes() {
+        let mut h = Host::new();
+        assert!(h.apply(Event::OutputAdded("Virtual-1".into())).is_empty());
+        assert!(h.apply(Event::OutputAdded("Virtual-0".into())).is_empty());
+        assert_eq!(ensure_of(h.apply(Event::ShellUp)), ["Virtual-0", "Virtual-1"]);
+    }
+
+    #[test]
+    fn a_new_output_is_ensured_once_and_a_removed_one_is_forgotten() {
+        let mut h = Host::new();
+        h.apply(Event::ShellUp);
+        assert_eq!(ensure_of(h.apply(Event::OutputAdded("DP-3".into()))), ["DP-3"]);
+        assert!(h.apply(Event::OutputRemoved("DP-3".into())).is_empty());
+        // plasmashell restarts: the removed output is not asked about again, the live one is
+        h.apply(Event::OutputAdded("eDP-1".into()));
+        h.apply(Event::ShellDown);
+        assert!(h.apply(Event::OutputAdded("DP-4".into())).is_empty());
+        assert_eq!(ensure_of(h.apply(Event::ShellUp)), ["DP-4", "eDP-1"]);
+        // told twice: asked once
+        assert!(h.apply(Event::OutputAdded("eDP-1".into())).is_empty());
+        // the same connector plugged again is a new output-added: asked again (the script is idempotent)
+        h.apply(Event::OutputRemoved("DP-4".into()));
+        assert_eq!(ensure_of(h.apply(Event::OutputAdded("DP-4".into()))), ["DP-4"]);
+    }
+
+    struct Fake {
+        scripts: Vec<String>,
+        reply: Result<String, String>,
+        rects: Vec<(String, [i32; 4])>,
+    }
+
+    impl Shell for Fake {
+        fn evaluate(&mut self, script: &str) -> Result<String, String> {
+            self.scripts.push(script.to_string());
+            self.reply.clone()
+        }
+
+        fn set_available_rect(&mut self, screen: &str, rect: [i32; 4]) -> Result<(), String> {
+            self.rects.push((screen.to_string(), rect));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_loop_asks_plasmashell_per_ensure_and_survives_errors() {
+        let (tx, rx) = mpsc::channel();
+        for e in [Event::OutputAdded("Virtual-0".into()), Event::ShellUp, Event::OutputAdded("Virtual-1".into())] {
+            tx.send(e).unwrap_or_else(|_| panic!("send"));
+        }
+        drop(tx);
+        let mut fake = Fake { scripts: Vec::new(), reply: Err("no bus".into()), rects: Vec::new() };
+        run_loop(&rx, &mut fake, &Config { icon: "/i/blank.svg".into() });
+        assert_eq!(fake.scripts.len(), 2);
+        assert!(fake.scripts[0].contains("skyEnsureKickoff(\"Virtual-0\""));
+        assert!(fake.scripts[0].contains("\"/i/blank.svg\""));
+        assert!(fake.scripts[1].contains("skyEnsureKickoff(\"Virtual-1\""));
+    }
+
+    #[test]
+    fn the_declared_rect_leaves_the_bar_minus_three_pixels() {
+        assert_eq!(STRUT_TOP, 43);
+        assert_eq!(available_rect([0, 0, 2880, 1800]), [0, 43, 2880, 1757]);
+        // the lever arithmetic of the doc comment: popup top = STRUT_TOP + row + p - H; sky theme with the transparent background (p 0, H 508)
+        assert_eq!(STRUT_TOP + 16 * (LEVER_Y / 16) - 508, 47);
+        // the stock theme (p 14, H 523) needs 44: the same formula
+        assert_eq!(44 + 16 * (LEVER_Y / 16) + 14 - 523, 47);
+    }
+
+    #[test]
+    fn ensure_reports_the_outcome() {
+        let cfg = Config { icon: "/i/blank.svg".into() };
+        let mut fake = Fake { scripts: Vec::new(), reply: Ok("added 2880,0,2057,1286\n".into()), rects: Vec::new() };
+        assert_eq!(ensure(&mut fake, &cfg, "Virtual-1").map(|o| o.status), Some(Status::Added));
+        assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 43, 2057, 1243])]);
+        fake.reply = Ok("present 0,0,2880,1800".into());
+        ensure(&mut fake, &cfg, "Virtual-0");
+        assert_eq!(fake.rects.len(), 2);
+        fake.reply = Ok("no-screen 0,0,0,0".into());
+        ensure(&mut fake, &cfg, "Virtual-9");
+        assert_eq!(fake.rects.len(), 2, "an unknown screen declares nothing");
+        fake.reply = Ok("garbage".into());
+        assert_eq!(ensure(&mut fake, &cfg, "Virtual-0"), None);
+    }
+}

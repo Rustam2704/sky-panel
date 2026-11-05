@@ -187,8 +187,28 @@ fn dseg7_outlines_equal_the_original() {
     }
 }
 
+/// A font without digit glyphs takes `CAP = OS/2 sCapHeight`, `BASE = 0` (glyphs.py `elif "OS/2" in _f and sCapHeight`);
+/// reference run of the original: `glyphs_ref.py NotoRashiHebrew-Regular.ttf 1.0` -> EM 1000, BASE 0, CAP 714.
+#[test]
+fn font_override_without_digits_takes_the_os2_cap_height() {
+    const RASHI: &str = "/usr/share/fonts/noto/NotoRashiHebrew-Regular.ttf";
+    // Diablo as the panel loads it keeps its constants
+    let d = glyphs();
+    assert_eq!((d.em(), d.base(), d.cap()), (960, 64.0, 544.0));
+    // Diablo as a font override: the digit ink bounds (original: EM 960, BASE 32, CAP 576, oracle/parity-runs/1P/glyphs-override.txt)
+    let o = Glyphs::with_override(Path::new(DIABLO), 1.0).expect("diablo override");
+    assert_eq!((o.em(), o.base(), o.cap()), (960, 32.0, 576.0));
+    if !Path::new(RASHI).is_file() {
+        eprintln!("SKIPPED: {RASHI} is absent, the OS/2 sCapHeight branch is not checked on this machine");
+        return;
+    }
+    let r = Glyphs::with_override(Path::new(RASHI), 1.0).expect("rashi override");
+    assert_eq!((r.em(), r.base(), r.cap()), (1000, 0.0, 714.0));
+}
+
 // ---- parity ids proven by this file (step 1.3a/1.6; the reviewer greps `parity: <ID>`) ----
 // parity: G2-218
+// parity: G2-223
 // parity: G2-219
 // parity: G2-225
 // parity: G2-226

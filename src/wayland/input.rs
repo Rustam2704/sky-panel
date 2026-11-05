@@ -124,6 +124,8 @@ pub struct Area {
     pub item: usize,
     /// The area in panel-window logical px (layout `Slot.hit`: the slot plus the hidden tray slot in front, INP-002).
     pub rect: Rect,
+    /// The item's own rectangle (the applet the tooltip hangs under: `rect` without the tray slot the shared MouseArea spans, INP-002).
+    pub slot: Rect,
     /// What the open-popup underline spans (`underlineItem`: the picture or the glyph; popup kinds only), logical px.
     pub underline: Option<Rect>,
     /// Where a menu of this item hangs (`popupAnchor().x` before rounding, panel-local logical px; `Slot::anchor_x`).
@@ -154,7 +156,7 @@ impl HitTable {
             // step 3.5: each cell of the workspace strip is its own mouse area (`MouseArea { anchors.fill: parent }` in the cell, IND:714)
             if kind == "workspace" {
                 for (n, cell) in slot.cells.iter().enumerate() {
-                    areas.push(Area { key: format!("cell-{}", n + 1), kind: "cell".to_string(), item: index, rect: *cell, underline: None, anchor_x: None });
+                    areas.push(Area { key: format!("cell-{}", n + 1), kind: "cell".to_string(), item: index, rect: *cell, slot: *cell, underline: None, anchor_x: None });
                 }
                 continue;
             }
@@ -163,7 +165,7 @@ impl HitTable {
             }
             let Some(rect) = slot.hit else { continue };
             let underline = has_popup(kind).then(|| slot.picture.or(slot.glyph).unwrap_or(slot.rect));
-            areas.push(Area { key: slot.key.clone(), kind: kind.clone(), item: index, rect, underline, anchor_x: slot.anchor_x });
+            areas.push(Area { key: slot.key.clone(), kind: kind.clone(), item: index, rect, slot: slot.rect, underline, anchor_x: slot.anchor_x });
         }
         HitTable { areas }
     }
@@ -365,15 +367,27 @@ impl Interaction {
         }
     }
 
-    /// popupd says the popup starts closing (or is gone): the underline goes (step 2.4b feeds this; until then only a press flips it).
+    /// popupd says the popup starts closing (or is gone): the underline goes (the same as [`Interaction::popup_state`] with no target).
     pub fn popup_closed(&mut self) -> Vec<Effect> {
+        self.popup_state(None)
+    }
+
+    /// Step 2.4b: the published popup state reached this panel (`PopupClicks.setJson`: the authoritative value replaces the optimistic
+    /// one of a press, `pending = false`). `target` is the area whose underline span holds the published centre on this output
+    /// (`dbus::popupstate::underline_target`), `None` = no popup here. The underline moves there; the light follows it.
+    pub fn popup_state(&mut self, target: Option<usize>) -> Vec<Effect> {
         let before = self.lit();
+        let underline_before = self.underline;
+        self.underline = target.filter(|a| *a < self.table.areas.len());
         let mut fx = Vec::new();
-        if let Some(a) = self.underline.take() {
-            fx.push(Effect::Underline { area: a, on: false });
-        }
+        self.underline_changes(underline_before, &mut fx);
         self.light_changes(&before, &mut fx);
         fx
+    }
+
+    /// The underline rectangle of every area (`None` = the kind has no popup), in table order: the spans `popupstate::underline_target` reads.
+    pub fn underline_spans(&self) -> Vec<Option<crate::layout::Rect>> {
+        self.table.areas.iter().map(|a| a.underline).collect()
     }
 
     /// A source is gone (capability removed, tool removed): its hover and its held button end, no click.
@@ -540,7 +554,7 @@ mod tests {
 
     fn area(key: &str, kind: &str, item: usize, x: f64, w: f64) -> Area {
         let underline = has_popup(kind).then(|| rect(x + 2.0, w - 4.0));
-        Area { key: key.into(), kind: kind.into(), item, rect: rect(x, w), underline, anchor_x: None }
+        Area { key: key.into(), kind: kind.into(), item, rect: rect(x, w), slot: rect(x, w), underline, anchor_x: None }
     }
 
     /// apple 0..60, wifi 100..160, telegram 200..260, audio 300..360, cpu 400..440
@@ -714,6 +728,46 @@ mod tests {
         assert_eq!(fx, vec![Effect::Underline { area: 1, on: false }, Effect::Lit { area: 1, on: false }]);
         assert_eq!(i.underline(), None);
         assert!(i.popup_closed().is_empty(), "idempotent");
+    }
+
+    // parity: INP-029 (setJson: the authoritative value replaces the optimistic one; pending = false), IND-008..IND-011 through the real range
+    #[test]
+    fn the_published_popup_state_replaces_the_optimistic_underline() {
+        use crate::dbus::popupstate::{underline_target, Active, Input, OwnFile, PanelGeometry, State};
+        let geometry = PanelGeometry { origin: (0.0, 0.0), output_y: 0.0, output_height: 900.0 };
+        let mut i = Interaction::new(table());
+        let spans = i.underline_spans();
+        assert_eq!(spans.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, true, true, true, false], "popup kinds only");
+        let mut model = State::new();
+        model.apply(Input::MenuOwner { present: true, initial: true });
+        model.apply(Input::Own(OwnFile::Missing));
+        // press on audio (area 3): optimistic underline at once
+        click(&mut i, Source::Pointer, 3, Button::Left);
+        assert_eq!(i.underline(), Some(3));
+        // sky-menud writes `"<x> <y>"` with x = the item centre: the verdict says the same, nothing moves
+        let out = model.apply(Input::Own(OwnFile::Text("330.0 47.0".into())));
+        assert!(out.published.is_some());
+        let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
+        assert!(fx.is_empty(), "the optimistic value was right: {fx:?}");
+        assert_eq!(i.underline(), Some(3));
+        // the pointer leaves (the menu is open: the item stays lit by the underline); the menu is closed from elsewhere (Escape): the
+        // file goes, the underline goes with it, the item dims
+        i.handle(Source::Pointer, Ev::Leave);
+        model.apply(Input::Own(OwnFile::Missing));
+        assert_eq!(model.active(), Active::NONE);
+        let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
+        assert_eq!(fx, vec![Effect::Underline { area: 3, on: false }, Effect::Lit { area: 3, on: false }]);
+        // a shortcut opens the wifi menu without any press: the underline comes from the verdict alone, and lights the item
+        model.apply(Input::Own(OwnFile::Text("130.0 47.0".into())));
+        let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
+        assert_eq!(fx, vec![Effect::Underline { area: 1, on: true }, Effect::Lit { area: 1, on: true }]);
+        // a menu on the other output (y outside this output's range) lights nothing here
+        model.apply(Input::Own(OwnFile::Text("330.0 1000.0".into())));
+        let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
+        assert_eq!(fx, vec![Effect::Underline { area: 1, on: false }, Effect::Lit { area: 1, on: false }]);
+        // an area that does not exist (a stale index) is no underline
+        assert!(i.popup_state(Some(99)).is_empty());
+        assert_eq!(i.underline(), None);
     }
 
     // parity: INP-004
@@ -914,7 +968,7 @@ mod tests {
     // parity: INP-025 parity: INP-026 parity: INP-027
     #[test]
     fn a_cell_takes_the_left_button_only_lights_alone_and_clicks_by_its_number() {
-        let cell = |n: usize, x: f64| Area { key: format!("cell-{n}"), kind: "cell".into(), item: 3, rect: rect(x, 58.0), underline: None, anchor_x: None };
+        let cell = |n: usize, x: f64| Area { key: format!("cell-{n}"), kind: "cell".into(), item: 3, rect: rect(x, 58.0), slot: rect(x, 58.0), underline: None, anchor_x: None };
         let table = HitTable { areas: vec![cell(1, 100.0), cell(2, 158.0), cell(3, 216.0)] };
         let at = |n: usize| (100.0 + 58.0 * (n as f64 - 1.0) + 29.0, 20.0);
         let press = |i: &mut Interaction, src: Source, n: usize, b: Button| {

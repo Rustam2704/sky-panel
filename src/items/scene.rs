@@ -241,7 +241,7 @@ impl Scene {
             && let Some(hit) = t.button.borrow().hit()
         {
             let at = table.areas.iter().position(|a| a.item > t.item).unwrap_or(table.areas.len());
-            table.areas.insert(at, Area { key: hit.id.to_string(), kind: "tray".to_string(), item: t.item, rect: hit.rect, underline: None, anchor_x: None });
+            table.areas.insert(at, Area { key: hit.id.to_string(), kind: "tray".to_string(), item: t.item, rect: hit.rect, slot: hit.rect, underline: None, anchor_x: None });
         }
         table
     }
@@ -373,6 +373,12 @@ impl Scene {
     /// Step 3.5: the cells of the workspace strip (panel-window logical px), if the scene has one.
     pub fn strip_cells(&self) -> Option<Vec<layout::Rect>> {
         self.items.iter().find_map(|i| i.cells()).map(<[layout::Rect]>::to_vec)
+    }
+
+    /// The `<tool>` text of the item of an area (step 2.5a); `None` = no tooltip.
+    pub fn tooltip_of(&self, area: usize, now: f64) -> Option<String> {
+        let item = self.hits.areas.get(area)?.item;
+        self.items.get(item)?.tooltip(now)
     }
 
     /// The item whose popup underline is shown (an area of the hit table).

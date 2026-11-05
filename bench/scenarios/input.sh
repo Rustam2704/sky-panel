@@ -119,10 +119,16 @@ run_scenario() {
         n=$(log_n); finput scroll "$x" "$y" -1; sleep "$pause"
         expect_ev "$n" 'event=wheel' 0 'the first item is not audio: the wheel is not accepted' || rc=1
     else echo 'NOTE: no audio item in this panel'; fi
-    # wire facts: a click never creates a popup (INP-033: `fullRepresentation: Item {}`), the cursor is the default shape (INP-024), the tablet
-    # seat was requested (the pen path is live; no tablet device exists in the bench)
+    # wire facts: a left or middle click, a tap or a pen never creates a popup (INP-033: `fullRepresentation: Item {}`); since step 2.5b the
+    # RIGHT press opens the context menu (an xdg_popup, rclick scenario), so every get_popup must follow a right button press (BTN_RIGHT 273,
+    # state 1) directly; the cursor is the default shape (INP-024), the tablet seat was requested (the pen path is live; no tablet device
+    # exists in the bench)
     local wl="$PANEL_BENCH_DIR/panel.wl.log"
-    [[ $(grep -ac 'get_popup' "$wl" || :) == 0 ]] && echo 'OK   no xdg_popup was created by any click' || { echo 'FAIL: a popup was created'; rc=1; }
+    local stray
+    stray=$(awk '/wl_pointer@[0-9]+\.button, \(/ { last = $0; sub(/.*\.button, \(/, "", last); split(last, f, ", "); lastbtn = f[3]; laststate = f[4]; sub(/\).*/, "", laststate) }
+                 /zwlr_layer_surface_v1@[0-9]+\.get_popup/ { n++; if (lastbtn != 273 || laststate != 1) bad++ }
+                 END { print bad + 0, n + 0 }' "$wl")
+    [[ ${stray% *} == 0 ]] && echo "OK   no xdg_popup was created by a left or middle click, tap or pen (${stray#* } popups, each right after a right press)" || { echo "FAIL: a popup was created by something other than a right press ($stray)"; rc=1; }
     [[ $(grep -ac 'wp_cursor_shape_device_v1@[0-9]*\.set_shape([0-9]*, 1)' "$wl" || :) -ge 1 ]] && echo "OK   cursor shape default on enter ($(grep -ac 'set_shape(' "$wl") requests)" || { echo 'FAIL: no set_shape'; rc=1; }
     [[ $(grep -ac 'zwp_tablet_manager_v2@[0-9]*\.get_tablet_seat' "$wl" || :) -ge 1 ]] && echo 'OK   tablet seat requested' || { echo 'FAIL: no get_tablet_seat'; rc=1; }
     ev_since 0 | grep -aE 'event=(click|unaccepted)' | awk '{ print $3, $4, $5 }' | sort | uniq -c | sed 's/^/MATRIX /'

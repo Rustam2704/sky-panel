@@ -45,6 +45,11 @@ impl MemoryItem {
 }
 
 impl Item for MemoryItem {
+    fn tooltip(&self, now: f64) -> Option<String> {
+        let _ = now;
+        Some(self.tooltip()).filter(|t| !t.is_empty())
+    }
+
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Proc(sample) => self.apply(sample.memory),

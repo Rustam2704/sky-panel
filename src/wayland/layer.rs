@@ -26,7 +26,9 @@ use super::app::{FrameData, PanelData, Plain};
 use crate::geometry::{self, Placement};
 use crate::items::{Feed, FireAssets, Scene, SceneInputs};
 use crate::log;
+use crate::dbus::popupstate;
 use crate::render::frame::{merge, BufferError, Canvas, Damage, IRect};
+use super::surfaces::{AreaInfo, AreaRef};
 use super::input::{opacity, press_flips_underline, Area, Button, Effect, Ev, HitTable, Interaction, Source};
 use crate::items::tray::{TrayChange, TrayEntry, TrayEvent};
 use crate::tray::ctl::TrayClick;
@@ -85,13 +87,16 @@ struct Draw {
     commits: u64,
     /// Step 1.5: hover / press / underline state of every input source on this panel (built with the scene)
     interaction: Option<Interaction>,
+    /// Step 2.4b: the published popup state and where this panel sits (set by `Panel::popup`); the underline is derived from it again
+    /// whenever the layout changes (the original's `popupOpen` binding follows the item geometry)
+    popup: Option<(popupstate::Active, popupstate::PanelGeometry)>,
     /// Step 3.5: the strip's cells may have moved (scene rebuilt, output named): the app publishes `digits.<output>.json` again
     strip_dirty: bool,
 }
 
 impl Draw {
     fn new() -> Draw {
-        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0, interaction: None, strip_dirty: false }
+        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0, interaction: None, popup: None, strip_dirty: false }
     }
 }
 
@@ -269,6 +274,15 @@ impl Panel {
         };
         for e in &restore {
             visual(&mut scene, e);
+        }
+        // 2.4b: the span of an item moved with the new layout: the published popup is looked at again
+        if let (Some((active, geometry)), Some(i)) = (self.draw.popup, self.draw.interaction.as_mut()) {
+            let target = popupstate::underline_target(active, &geometry, &i.underline_spans());
+            for e in &i.popup_state(target) {
+                // a real change of the underline (the layout moved the item under a published centre): logged like any other
+                log_effect(i, e);
+                visual(&mut scene, e);
+            }
         }
         self.draw.canvas = Some(canvas);
         self.draw.scene = Some(scene);
@@ -485,10 +499,34 @@ impl Panel {
         self.logical.map(|l| l.1)
     }
 
-    /// A source is gone (capability or tool removed): its hover and held button end.
-    pub fn input_reset(&mut self, src: Source, env: &mut DrawEnv<'_>) {
-        let Some(i) = self.draw.interaction.as_mut() else { return };
+    /// Step 2.5: what the own windows ask of an area: its key, the item's rectangle and its `<tool>` text (by index of the hit table or by key).
+    pub fn area_info(&self, which: AreaRef<'_>, now: f64) -> Option<AreaInfo> {
+        let (i, scene) = (self.draw.interaction.as_ref()?, self.draw.scene.as_ref()?);
+        let table = i.table();
+        let index = match which {
+            AreaRef::Index(n) => n,
+            AreaRef::Key(k) => table.areas.iter().position(|a| a.key == k)?,
+        };
+        let a = table.areas.get(index)?;
+        Some(AreaInfo { key: a.key.clone(), kind: a.kind.clone(), slot: a.slot, tooltip: scene.tooltip_of(index, now) })
+    }
+
+    /// A source is gone (capability or tool removed): its hover and held button end. The effects go back to the caller (the tooltip
+    /// model must hear a hover that ended with the device).
+    pub fn input_reset(&mut self, src: Source, env: &mut DrawEnv<'_>) -> Vec<Effect> {
+        let Some(i) = self.draw.interaction.as_mut() else { return Vec::new() };
         let fx = i.reset(src);
+        let _ = self.apply_input(&fx, env);
+        fx
+    }
+
+    /// Step 2.4b: the published popup state (`PopupClicks.setJson`): the underline goes to the item whose span holds the centre on this
+    /// panel's output, or off.
+    pub fn popup(&mut self, active: popupstate::Active, geometry: popupstate::PanelGeometry, env: &mut DrawEnv<'_>) {
+        self.draw.popup = Some((active, geometry));
+        let Some(i) = self.draw.interaction.as_mut() else { return };
+        let target = popupstate::underline_target(active, &geometry, &i.underline_spans());
+        let fx = i.popup_state(target);
         let _ = self.apply_input(&fx, env);
     }
 

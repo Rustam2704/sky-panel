@@ -480,7 +480,7 @@ mod tests {
     }
 
     fn area(kind: &str, anchor_x: Option<f64>) -> Area {
-        Area { key: kind.into(), kind: kind.into(), item: 0, rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, underline: None, anchor_x }
+        Area { key: kind.into(), kind: kind.into(), item: 0, rect: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, slot: Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, underline: None, anchor_x }
     }
 
     // parity: LIF-009 (the keys open the menu at the item of the MAIN panel; else the first panel; no such item = nothing)

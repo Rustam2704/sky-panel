@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks shortcuts windows strip sni identity session-prep pixels idle memgrow input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place'
+SCENARIOS='smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks shortcuts windows strip sni identity session-prep pixels popup menud-loss idle memgrow input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip kickoff-place kickoff-host'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope

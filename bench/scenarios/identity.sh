@@ -2,7 +2,8 @@
 # identity (plan step 5.1, decision D3): the scripts that recognise the panel by its window class accept BOTH classes. With the Rust panel
 # running (KWin derives its class `sky-panel` from the executable: dock_layers prints it), the REAL sky-popups KWin script of the repo must
 # not report it as a popup row, and the REAL star-time sky-wallpaper-state.js must pick the panel's output and its covering rect.
-# Receivers are stand-ins (lib/fake-sink.py owns org.sky.PopupState and org.sky.WallpaperState and logs every Set); the consumers
+# Receivers: lib/fake-sink.py owns org.sky.WallpaperState and logs every Set; org.sky.PopupState is owned by the panel itself since step 2.4b, so
+# the sink only WATCHES the sky-popups reports (bus monitor) and logs them; the consumers
 # sky-popupd / sky-genmond are not started (their class handling is unit-tested in tests/test_spectre_f1.py PanelIdentityTest).
 # Controls: the pre-5.1 scripts (git HEAD / the installed copy) DO report the panel as a row and DO miss its rect; a second dock window of
 # another class (a renamed copy of the binary) IS reported as a row by the new script (rows work at all).
@@ -71,7 +72,7 @@ run_scenario() {
     python3 "$here/lib/fake-sink.py" "$PANEL_BENCH_DIR/sink.jsonl" >>"$PANEL_BENCH_DIR/sink.log" 2>&1 &
     sink_pid=$!
     local i; for ((i=0; i<50; ++i)); do bus_has org.sky.PopupState && bus_has org.sky.WallpaperState && break; sleep .2; done
-    bus_has org.sky.PopupState && bus_has org.sky.WallpaperState || { echo 'FAIL: the sink did not take its names'; return 1; }
+    bus_has org.sky.PopupState && bus_has org.sky.WallpaperState || { echo 'FAIL: org.sky.PopupState (the panel) or org.sky.WallpaperState (the sink) is not on the bus'; return 1; }
     : >"$PANEL_BENCH_DIR/sink.jsonl"
     sleep 2
     out=$(dock_layers id-docks); echo "DOCKS: $out"

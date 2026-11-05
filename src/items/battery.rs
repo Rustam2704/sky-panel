@@ -427,6 +427,11 @@ impl BatteryItem {
 }
 
 impl Item for BatteryItem {
+    fn tooltip(&self, now: f64) -> Option<String> {
+        let _ = now;
+        Some(self.tooltip().to_string()).filter(|t| !t.is_empty())
+    }
+
     fn feed(&mut self, feed: &Feed, now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Battery(reading) => self.set_reading(reading.clone(), now_ms),

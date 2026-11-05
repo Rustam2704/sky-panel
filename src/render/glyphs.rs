@@ -41,6 +41,8 @@ pub struct OutlineFont {
     fs: FontSystem,
     cache: SwashCache,
     units_per_em: u16,
+    /// `OS/2` `sCapHeight` in font units; 0 when the table is absent or older than version 2 (fontTools reads 0 there too).
+    cap_height: i16,
 }
 
 impl OutlineFont {
@@ -54,8 +56,16 @@ impl OutlineFont {
         let font = fs
             .get_font(id, cosmic_text::Weight::NORMAL)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "face not loadable"))?;
-        let units_per_em = font.as_swash().metrics(&[]).units_per_em;
-        Ok(Self { fs, cache: SwashCache::new(), units_per_em })
+        let metrics = font.as_swash().metrics(&[]);
+        let units_per_em = metrics.units_per_em;
+        // swash copies `OS/2` sCapHeight unscaled into `cap_height` (0 for a table version < 2 or no table)
+        let cap_height = metrics.cap_height.round() as i16;
+        Ok(Self { fs, cache: SwashCache::new(), units_per_em, cap_height })
+    }
+
+    /// `OS/2` `sCapHeight` in font units (0 = absent: the original's `and _f["OS/2"].sCapHeight` is falsy then).
+    pub fn cap_height(&self) -> i16 {
+        self.cap_height
     }
 
     pub fn units_per_em(&self) -> u16 {
@@ -314,7 +324,8 @@ impl Glyphs {
     }
 
     /// A font override of `panel.json` (`look.font` / item font): the same file serves as the Cyrillic companion; `EM`, `BASE`
-    /// and `CAP` come from the font (digit ink bounds, else `OS/2` cap height is not read here: Diablo defaults stay).
+    /// and `CAP` come from the font: the digit ink bounds, else (no digit glyph with an outline) `CAP = OS/2 sCapHeight` and
+    /// `BASE = 0` when that is non-zero, else the Diablo defaults stay (the three branches of `glyphs.py`).
     pub fn with_override(font: &Path, text_scale: f64) -> std::io::Result<Self> {
         let mut primary = OutlineFont::open(font)?;
         let em = i32::from(primary.units_per_em());
@@ -325,7 +336,10 @@ impl Glyphs {
             }
         }
         let (base, cap) = if ys.is_empty() {
-            (DIABLO_BASE, DIABLO_CAP)
+            match primary.cap_height() {
+                0 => (DIABLO_BASE, DIABLO_CAP),
+                c => (0.0, f64::from(c)),
+            }
         } else {
             let base = ys.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
             let top = ys.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max);

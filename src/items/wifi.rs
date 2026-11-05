@@ -249,6 +249,11 @@ pub fn natural_picture() -> Picture {
 }
 
 impl Item for WifiItem {
+    fn tooltip(&self, now: f64) -> Option<String> {
+        let _ = now;
+        Some(self.tooltip().to_string()).filter(|t| !t.is_empty())
+    }
+
     /// The phone state has no picture: the indicator's fallback `Text` (U+F011C of the Nerd Font at 140 % of the panel font, accent) is
     /// drawn into the static layer, vertically centred in the item band. The scene is built again whenever the state changes between
     /// the fan and the phone, so the static layer is always the right one. (Deviation M-int-3: it keeps its 0.62 opacity under the pointer.)

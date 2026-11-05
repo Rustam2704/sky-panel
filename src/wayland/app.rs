@@ -35,6 +35,8 @@ use super::input::{Effect, Ev, Source};
 use super::layer::{make_shadow_buffer, DrawEnv, Identity, Panel};
 use super::plasma_window::{WindowsClient, WindowsHost};
 use super::seat::SeatDevices;
+use super::surfaces::Surfaces;
+use super::protocols::plasma_shell::client::org_kde_plasma_shell::OrgKdePlasmaShell;
 use super::sources::{self, Sources};
 use super::output::{log_roster, Role, Roster};
 use super::protocols::dpms::client::org_kde_kwin_dpms::{self, OrgKdeKwinDpms};
@@ -49,7 +51,7 @@ use crate::data::screen::{Change, ScreenPower};
 use crate::data::state::{FireGate, Input, PanelView, StateModel};
 use crate::data::windows as winmodel;
 use crate::data::strip_files::{self, PanelScreen, Publisher};
-use crate::dbus::{genmon_state, kglobalaccel, windowmemory};
+use crate::dbus::{genmon_state, kglobalaccel, popupstate, windowmemory};
 use super::layer::PanelAction;
 use crate::log;
 use crate::items::strip::StripWindows;
@@ -77,6 +79,8 @@ pub struct Globals {
     pub wm_base: Option<XdgWmBase>,
     /// Step 4.1: activation tokens for `ProvideXdgActivationToken` (optional: the item is then activated without a token)
     pub activation: Option<XdgActivationV1>,
+    /// Step 2.5: `org_kde_plasma_shell` (the tooltip's role 5 and position); the tooltip and the right-click menu use `wm_base` above.
+    pub plasma_shell: Option<OrgKdePlasmaShell>,
 }
 
 impl Globals {
@@ -114,7 +118,9 @@ impl Globals {
         optional("xdg_wm_base", wm_base.is_some());
         let activation = globals.bind::<XdgActivationV1, _, _>(qh, 1..=1, Plain).ok();
         optional("xdg_activation_v1", activation.is_some());
-        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms, tablet, wm_base, activation })
+        let plasma_shell = globals.bind::<OrgKdePlasmaShell, _, _>(qh, 1..=8, Plain).ok();
+        optional("org_kde_plasma_shell", plasma_shell.is_some());
+        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms, tablet, wm_base, activation, plasma_shell })
     }
 }
 
@@ -180,6 +186,10 @@ pub struct App {
     strip_files: Publisher,
     /// Step 4.1: the hidden tray area (SNI host, popups)
     pub(crate) tray: TrayCtl,
+    /// Step 2.5: the tooltip and the right-click menu
+    pub(crate) surfaces: Surfaces,
+    /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
+    popup_active: popupstate::Active,
     pub(crate) exit: bool,
 }
 
@@ -200,6 +210,7 @@ impl App {
             }
         };
         let start_dirs = start.dirs.clone();
+        let theme_text = start.theme_text.clone();
         let inputs = SceneInputs {
             items: scene::load_items(&env, &start.theme_text),
             palette: start.palette,
@@ -239,6 +250,8 @@ impl App {
             memory: None,
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text),
+            surfaces: Surfaces::new(&env, &theme_text),
+            popup_active: popupstate::Active::NONE,
             exit: false,
         })
     }
@@ -269,6 +282,9 @@ impl App {
             &[("panel", &id.to_string()), ("output", panel.label()), ("role", role.as_str()), ("wl_output", &panel.output.id().protocol_id().to_string())],
         );
         self.panels.push(panel);
+        if let Some(n) = self.panels[self.panels.len() - 1].output_name.clone() {
+            self.kickoff_output_added(&n);
+        }
         if let Some(manager) = &self.globals.dpms {
             // the compositor answers with `supported`, `mode`, `done`: the start state of this screen, no probe
             let object = manager.get(&self.panels[self.panels.len() - 1].output, qh, PanelData { id });
@@ -295,10 +311,13 @@ impl App {
         if let Some(old) = panel.output_name.as_deref() {
             self.strip_files.forget(old);
         }
-        panel.output_name = name;
+        panel.output_name = name.clone();
         panel.role = role;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         panel.output_named(&mut env);
+        if let Some(n) = &name {
+            self.kickoff_output_added(n);
+        }
         log_roster(&self.roster());
         // the fullscreen list names outputs: a late name can change the verdict
         self.refresh_fire();
@@ -313,11 +332,15 @@ impl App {
 
     fn remove_panel(&mut self, id: u32, reason: &str) {
         if let Some(i) = self.panels.iter().position(|p| p.id == id) {
+            self.surfaces_panel_gone(id);
             let panel = self.panels.remove(i);
             log::info("panel-remove", &[("panel", &id.to_string()), ("output", panel.label()), ("role", panel.role.as_str()), ("reason", reason)]);
             // the helper deletes the digits file of an output that went away; a returning output writes its file again
             if let Some(name) = panel.output_name.as_deref() {
                 self.strip_files.forget(name);
+            }
+            if let Some(n) = &panel.output_name {
+                self.kickoff_output_removed(n);
             }
             panel.destroy(&self.globals);
             if let Some(i) = self.dpms.iter().position(|(k, _)| *k == id) {
@@ -380,6 +403,34 @@ impl App {
         self.sync_timers();
     }
 
+    /// 2.4b: popupd's verdict changed (`PopupClicks.setJson` on every `PropertiesChanged`): every panel looks at it on its own output.
+    pub(crate) fn popup_changed(&mut self, active: popupstate::Active) {
+        self.popup_active = active;
+        self.popup_resync();
+    }
+
+    /// 2.4b: give every panel the current verdict with the position of its output (a panel that was configured after the verdict came,
+    /// an output that moved: `Screen.virtualY` / `Screen.height` are bindings in the original). Idempotent: an unchanged verdict moves nothing.
+    pub(crate) fn popup_resync(&mut self) {
+        let active = self.popup_active;
+        let geometries: Vec<_> = self
+            .panels
+            .iter()
+            .map(|p| {
+                let info = self.output_state.info(&p.output);
+                let position = info.as_ref().and_then(|i| i.logical_position).unwrap_or((0, 0));
+                let height = info.as_ref().and_then(|i| i.logical_size).map_or(f64::INFINITY, |s| f64::from(s.1));
+                (p.id, popupstate::PanelGeometry { origin: (f64::from(position.0), f64::from(position.1)), output_y: f64::from(position.1), output_height: height })
+            })
+            .collect();
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        for (id, geometry) in geometries {
+            if let Some(p) = self.panels.iter_mut().find(|p| p.id == id) {
+                p.popup(active, geometry, &mut env);
+            }
+        }
+    }
+
     /// Run `f` on every panel with a drawing environment.
     fn each_panel(&mut self, mut f: impl FnMut(&mut Panel, &mut DrawEnv<'_>)) {
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
@@ -395,11 +446,17 @@ impl App {
             self.tray_input(surface, src, ev);
             return;
         }
+        // step 2.5: the right-click menu is a surface of its own, too
+        if self.surfaces.menu_surface() == Some(surface) {
+            self.menu_input(ev);
+            return;
+        }
         let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
         let id = self.panels[at].id;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
         self.act(at, &effects);
+        self.surfaces_effects(id, &effects, ev);
         let output = self.panels[at].output_name.clone();
         for action in actions {
             match action {
@@ -516,7 +573,12 @@ impl App {
 
     /// Step 1.5: a source is gone (its device, capability or tool was removed): hover and held buttons end on every panel.
     pub(crate) fn reset_source(&mut self, src: Source) {
-        self.each_panel(|p, env| p.input_reset(src, env));
+        let mut ended = Vec::new();
+        self.each_panel(|p, env| ended.push((p.id, p.input_reset(src, env))));
+        // the hover that ended with the device is a leave for the tooltip too (`hoverLeaveEvent` cancels its show timer)
+        for (id, fx) in ended {
+            self.surfaces_effects(id, &fx, Ev::Cancel);
+        }
     }
 
     /// One fact from the session bus.
@@ -575,6 +637,7 @@ impl App {
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         panel.configure(serial, w, h, &mut env);
         self.sync_timers();
+        self.popup_resync();
     }
 
     fn panel_scale(&mut self, id: u32, scale120: u32) {
@@ -769,6 +832,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
     app.timers = Some(Timers::new(handle.clone()));
+    app.surfaces.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok()) {

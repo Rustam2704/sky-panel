@@ -28,6 +28,7 @@ pub mod power;
 pub mod scene;
 pub mod strip;
 pub mod sysicons;
+pub mod telegram;
 pub mod tray;
 pub mod weather;
 pub mod wifi;
@@ -137,6 +138,12 @@ pub trait Item {
 
     /// One tick of the item's own timer (`now_ms` = displayed wall clock).
     fn on_tick(&mut self, _now_ms: i64) -> Option<IRect> {
+        None
+    }
+
+    /// The item's `<tool>` text for the tooltip (step 2.5a, `toolTipMainText: tag("tool")`); `None` or empty = no tooltip. `now` is the
+    /// displayed wall clock (epoch seconds).
+    fn tooltip(&self, _now: f64) -> Option<String> {
         None
     }
 

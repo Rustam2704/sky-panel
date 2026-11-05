@@ -152,6 +152,11 @@ impl PingItem {
 }
 
 impl Item for PingItem {
+    fn tooltip(&self, now: f64) -> Option<String> {
+        let _ = now;
+        Some(self.tooltip().to_string()).filter(|t| !t.is_empty())
+    }
+
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Net(frame) => self.apply(frame),

@@ -299,6 +299,11 @@ impl ClockItem {
 }
 
 impl Item for ClockItem {
+    fn tooltip(&self, now: f64) -> Option<String> {
+        let _ = now;
+        crate::data::clock::clock_tooltip(now.floor() as i64)
+    }
+
     fn kind(&self) -> &str {
         "clock"
     }

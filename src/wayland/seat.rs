@@ -25,6 +25,7 @@ const CONTINUOUS: f64 = 8.0;
 struct PointerState {
     pointer: wl_pointer::WlPointer,
     shape: Option<WpCursorShapeDeviceV1>,
+    seat: wl_seat::WlSeat,
 }
 
 /// The first touch point (Qt synthesises mouse events from it; other fingers are ignored while it is down).
@@ -41,6 +42,8 @@ pub struct SeatDevices {
     touch: Option<WlTouch>,
     primary: Option<TouchPoint>,
     pub tablet: TabletDevices,
+    /// Step 2.5b: the serial of the last button press (the menu's `xdg_popup.grab` needs it)
+    pub press_serial: u32,
 }
 
 impl SeatDevices {
@@ -50,6 +53,11 @@ impl SeatDevices {
 
     pub fn has_touch(&self) -> bool {
         self.touch.is_some()
+    }
+
+    /// The seat of the pointer, for `xdg_popup.grab`.
+    pub fn pointer_seat(&self) -> Option<&wl_seat::WlSeat> {
+        self.pointer.as_ref().map(|p| &p.seat)
     }
 }
 
@@ -92,7 +100,7 @@ impl SeatHandler for App {
             Capability::Pointer if self.seat.pointer.is_none() => {
                 let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) else { return };
                 let shape = self.globals.cursor_shape.as_ref().map(|m| m.get_pointer(&pointer, qh, Plain));
-                self.seat.pointer = Some(PointerState { pointer, shape });
+                self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone() });
             }
             Capability::Touch if self.seat.touch.is_none() => {
                 if let Ok(touch) = self.seat_state.get_touch(qh, &seat) {
@@ -153,6 +161,7 @@ impl PointerHandler for App {
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     let down = matches!(e.kind, PointerEventKind::Press { .. });
                     if let PointerEventKind::Press { serial, .. } = e.kind {
+                        self.seat.press_serial = serial;
                         self.tray_serial(serial);
                     }
                     if let Some(button) = Button::from_pointer(button) {

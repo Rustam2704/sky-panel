@@ -1,0 +1,152 @@
+# parity: WIN-011
+# parity: LIF-008
+# kickoff-host (plan step 5.4, decision V2): the Rust panel's launcher host (src/dbus/plasmashell.rs) on a private plasmashell WITHOUT panels.
+#   1 start: every output's desktop containment gets exactly one stock kickoff, from the panel's own log line (status=added)
+#   2 invokeShortcut "activate application launcher" with the pointer on each output: the popup opens on that output; its position is compared
+#     with the original's (oracle/kickoff-place/outputs2/popups.txt: panel host = origin + (0,47), 655x522)
+#   3 hotplug Virtual-1 off/on: no second kickoff (status=present); with its kickoff removed first (a fresh output) it is added once
+#   4 which kickoff does Meta pick: the kickoff of the second output removed, pointer on it -> where does the popup open
+#   (visibility) the host draws nothing on the desktop: the wallpaper around it is pixel-equal with and without it
+#   5 the panel restarts: nothing is added twice; a kickoff that lives in a STOCK PANEL containment of the screen counts as present and the
+#     panel containment is not changed
+# Outputs: PANEL_BENCH_OUT (default oracle/kickoff-host/run): popups.txt, host-log.txt, counts.txt
+SCENARIO_OUTPUTS=2 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_NEEDS_PLASMASHELL=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
+# The owner's sky plasma theme (it has no widgets/background: a desktop applet would get the stock frame) plus the transparent widgets/background.svg
+# that the launcher host needs (work/2026-11-04-panel-rust/50-done-5-4-assets/): the popup position is only exact with this theme (STRUT_TOP).
+scenario_prepare() {
+    mkdir -p "$XDG_DATA_HOME/plasma/desktoptheme"
+    cp -a "$repo/desktop-hosts/spectre/share/plasma/desktoptheme/sky" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
+    printf '[Theme]\nname=sky\n' >"$XDG_CONFIG_HOME/plasmarc"
+    cp "$repo/work/2026-11-04-panel-rust/50-done-5-4-assets/sky-widgets-background.svg" "$XDG_DATA_HOME/plasma/desktoptheme/sky/widgets/background.svg"
+}
+kh_outputs() {   # name x y w h scale
+    local name sc g
+    while read -r name sc; do
+        g=$(evaluate 'var i=screenForConnector("'"$name"'"); if (i < 0) { print("") } else { var g=screenGeometry(i); print(g.x+" "+g.y+" "+g.width+" "+g.height) }' 2>/dev/null)
+        [[ -n $g ]] && echo "$name $g $sc"
+    done < <(kscreen-doctor -j | python3 -c '
+import json, sys
+for o in json.load(sys.stdin)["outputs"]:
+    if o.get("enabled") and o.get("connected"):
+        print(o["name"], o["scale"])')
+}
+# kh_count <connector>: number of kickoff applets in desktop containments / panel containments of that screen, "desk=N panel=M"
+kh_count() {
+    evaluate 'var i=screenForConnector("'"$1"'"); var d=0, p=0; desktops().forEach(function(c){ if (c.screen===i) d+=c.widgets("org.kde.plasma.kickoff").length }); panels().forEach(function(c){ if (c.screen===i) p+=c.widgets("org.kde.plasma.kickoff").length }); print("desk="+d+" panel="+p)'
+}
+kh_counts() { local n x y w h sc out=''; while read -r n x y w h sc; do out+="$n:$(kh_count "$n") "; done < <(kh_outputs); echo "${out% }"; }
+kh_hostlog() { grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel.wl.log" | sed 's/^[^s]*sky-panel: //'; }
+kh_open() {  # kh_open <label> <pointer x> <pointer y>
+    local active
+    finput move 20 20; sleep .5
+    finput move "$2" "$3"; sleep 1.2
+    active=$(qdbus6 org.kde.KWin /KWin org.kde.KWin.activeOutputName 2>&1)
+    mark "OPEN $1 active=$active"
+    qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut "activate application launcher" 2>&1
+    sleep 3.5
+    mark "CLOSE $1"
+    qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut "activate application launcher" 2>&1
+    sleep 2.5
+}
+kh_open_all() {  # kh_open_all <prefix>
+    local name x y w h sc
+    while read -r name x y w h sc; do kh_open "$1 $name scale=$sc origin=$x,$y logical=${w}x${h}" $((x + w / 2)) $((y + h / 2)); done < <(kh_outputs)
+}
+kh_popups() { python3 "$here/lib/popuppos.py" "$PANEL_BENCH_DIR/plasmashell.log" "$PANEL_BENCH_DIR/marks.txt"; }
+run_scenario() {
+    need_panel || return $?
+    source "$here/lib/outputs.sh"
+    local out=${PANEL_BENCH_OUT:-$repo/work/2026-11-04-panel-rust/oracle/kickoff-host/run} rc=0 c
+    mkdir -p "$out"
+    sleep 6
+    kh_outputs | tee "$out/outputs-logical.txt"
+    qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.shortcutNames 2>&1 | grep -i launcher >/dev/null || { echo 'KICKOFF_SHORTCUT_NOT_REGISTERED'; return 1; }
+    # 1 start
+    c=$(kh_counts); echo "COUNTS start: $c" | tee -a "$out/counts.txt"
+    [[ $c == 'Virtual-1:desk=1 panel=0 Virtual-0:desk=1 panel=0' || $c == 'Virtual-0:desk=1 panel=0 Virtual-1:desk=1 panel=0' ]] || { echo 'FAIL: not exactly one kickoff per desktop at start'; rc=1; }
+    [[ $(kh_hostlog | grep -c 'status=added') == 2 ]] || { echo 'FAIL: expected two status=added lines at start'; rc=1; }
+    kh_hostlog | tee "$out/host-log.txt"
+    # 2 the popup per output
+    kh_open_all 'host'
+    # 3 hotplug: Virtual-1 off/on with its kickoff in place
+    mark 'hotplug present'
+    output_cmd disable Virtual-1 || return 1; sleep 4
+    output_cmd enable Virtual-1 || return 1; sleep 8
+    c=$(kh_counts); echo "COUNTS after replug (kickoff kept): $c" | tee -a "$out/counts.txt"
+    [[ $(grep -c . <<<"$c") == 1 && $c != *'desk=2'* && $c != *'desk=0'* ]] || { echo 'FAIL: replug changed the number of kickoffs'; rc=1; }
+    kh_hostlog | tail -3
+    kh_open_all 'host-after-replug'
+    # 3b a fresh output: its kickoff is gone, the replug brings exactly one back
+    mark 'hotplug fresh'
+    evaluate 'var i=screenForConnector("Virtual-1"); desktops().forEach(function(c){ if (c.screen===i) c.widgets("org.kde.plasma.kickoff").forEach(function(w){ w.remove() }) }); print("removed")' >/dev/null
+    sleep 1; echo "COUNTS before fresh replug: $(kh_counts)" | tee -a "$out/counts.txt"
+    output_cmd disable Virtual-1 || return 1; sleep 4
+    output_cmd enable Virtual-1 || return 1; sleep 8
+    c=$(kh_counts); echo "COUNTS after replug (kickoff removed): $c" | tee -a "$out/counts.txt"
+    [[ $c != *'desk=2'* && $c != *'desk=0'* ]] || { echo 'FAIL: fresh output did not get exactly one kickoff'; rc=1; }
+    kh_hostlog | tail -3
+    kh_open_all 'host-after-fresh'
+    # the host draws nothing: Virtual-0 (scale 1.0) around the applet with it and without it
+    finput move 1440 900; sleep 1
+    shotm host-visible; cp "$PANEL_BENCH_DIR/host-visible.png" "$out/"
+    # 4 Meta with only one host: remove Virtual-0's kickoff, pointer on Virtual-0
+    mark 'only one host'
+    evaluate 'var i=screenForConnector("Virtual-0"); desktops().forEach(function(c){ if (c.screen===i) c.widgets("org.kde.plasma.kickoff").forEach(function(w){ w.remove() }) }); print("removed")' >/dev/null
+    sleep 2; echo "COUNTS one host: $(kh_counts)" | tee -a "$out/counts.txt"
+    finput move 1440 900; sleep 1
+    shotm host-gone; cp "$PANEL_BENCH_DIR/host-gone.png" "$out/"
+    python3 - "$PANEL_BENCH_DIR/host-visible.png" "$PANEL_BENCH_DIR/host-gone.png" <<'PY' | tee -a "$out/counts.txt" || { echo 'FAIL: the host is visible on the desktop'; rc=1; }
+import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(p).convert('RGB') for p in sys.argv[1:3])
+box = (0, 470, 200, 680)   # around the applet (x 16.., y 555.., 64 px) of Virtual-0 at scale 1.0
+d = ImageChops.difference(a.crop(box), b.crop(box)).getbbox()
+print(f"VISIBLE_DIFF size={a.size} box={box} diff_bbox={d}")
+sys.exit(0 if d is None else 1)
+PY
+    kh_open_all 'single-host'
+    # 5 panel restart: restores Virtual-0 once and adds nothing twice
+    mark 'panel restart'
+    kill "$panel_pid" 2>/dev/null; wait "$panel_pid" 2>/dev/null
+    start_panel "$PANEL_BENCH_DIR/panel2.wl.log" || return 1
+    sleep 4
+    c=$(kh_counts); echo "COUNTS after panel restart: $c" | tee -a "$out/counts.txt"
+    [[ $c != *'desk=2'* && $c != *'desk=0'* ]] || { echo 'FAIL: restart left a number of kickoffs other than one per desktop'; rc=1; }
+    grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel2.wl.log" | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt"
+    # 5b a kickoff in a stock panel containment counts as present; the panel is not modified
+    mark 'stock panel holds the kickoff'
+    local pj
+    pj=$(evaluate 'var i=screenForConnector("Virtual-0"); desktops().forEach(function(c){ if (c.screen===i) c.widgets("org.kde.plasma.kickoff").forEach(function(w){ w.remove() }) }); var p=new Panel; p.location="top"; p.height=47; p.screen=i; p.alignment="left"; p.length=60; p.addWidget("org.kde.plasma.kickoff"); print("panel#"+p.id)')
+    echo "STOCK_PANEL $pj"
+    sleep 3
+    local before after
+    before=$(evaluate 'var o=[]; panels().forEach(function(p){ o.push("panel#"+p.id+" screen="+p.screen+" loc="+p.location+" h="+p.height+" w="+p.widgetIds.join("+")) }); print(o.join(" | "))')
+    kill "$panel_pid" 2>/dev/null; wait "$panel_pid" 2>/dev/null
+    start_panel "$PANEL_BENCH_DIR/panel3.wl.log" || return 1
+    sleep 4
+    after=$(evaluate 'var o=[]; panels().forEach(function(p){ o.push("panel#"+p.id+" screen="+p.screen+" loc="+p.location+" h="+p.height+" w="+p.widgetIds.join("+")) }); print(o.join(" | "))')
+    echo "PANELS before=[$before] after=[$after]" | tee -a "$out/counts.txt"
+    [[ $before == "$after" ]] || { echo 'FAIL: a panel containment changed'; rc=1; }
+    c=$(kh_counts); echo "COUNTS stock panel host: $c" | tee -a "$out/counts.txt"
+    [[ $c == *'Virtual-0:desk=0 panel=1'* ]] || { echo 'FAIL: kickoff in the stock panel was not recognised (duplicate added or removed)'; rc=1; }
+    grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel3.wl.log" | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt"
+    mark end
+    kh_popups | tee "$out/popups.txt"
+    # parity with the original (oracle/kickoff-place/outputs2/popups.txt: origin + (0, 47)), +-1 px; size is a recorded difference (D-6)
+    python3 - "$out/popups.txt" <<'PY' || { echo 'FAIL: popup position differs from the original by more than 1 px'; rc=1; }
+import re, sys
+bad = ok = 0
+for line in open(sys.argv[1]):
+    m = re.match(r'POPUP (host\S*) (\S+) scale=\S+ origin=(-?\d+),(-?\d+) .*pos=\((-?\d+), (-?\d+)\)', line)
+    if not m:
+        continue
+    dx, dy = int(m[5]) - int(m[3]), int(m[6]) - int(m[4]) - 47
+    good = abs(dx) <= 1 and abs(dy) <= 1
+    print(f"PARITY {m[1]} {m[2]} dx={dx} dy={dy} {'ok' if good else 'FAIL'}")
+    ok += good; bad += not good
+print(f"PARITY_ROWS ok={ok} bad={bad}")
+sys.exit(0 if ok >= 6 and bad == 0 else 1)
+PY
+    panel_alive || rc=1
+    return "$rc"
+}

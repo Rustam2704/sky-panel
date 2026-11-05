@@ -663,6 +663,15 @@ impl WeatherItem {
 }
 
 impl Item for WeatherItem {
+    fn tooltip(&self, now: f64) -> Option<String> {
+        // `weather.tip.*` of the installed strings in the language of `~/.config/sky-desktop/lang` (the original's `strings.t`)
+        let env = crate::data::clock::process_env;
+        let dir = crate::data::clock::share_dir(&env)?.join("strings");
+        let lang = crate::data::date::lang_of(crate::data::date::read_lang(&env).as_deref());
+        let mut strings = Strings::new(&dir);
+        Some(self.tooltip(&mut strings, lang, now))
+    }
+
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Weather(snapshot) => self.apply(snapshot.clone()),

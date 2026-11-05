@@ -108,6 +108,8 @@ impl OutputHandler for App {
     /// `preferred_scale`) except a name that was not known when the output was announced.
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.refresh_name(&output);
+        // 2.4b: a moved output changes the range check of the popup underline
+        self.popup_resync();
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {

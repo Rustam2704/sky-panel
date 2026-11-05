@@ -6,6 +6,8 @@ pub mod genmon_state;
 pub mod keyboard;
 pub mod kglobalaccel;
 pub mod menu;
+pub mod plasmashell;
+pub mod popupstate;
 pub mod windowmemory;
 
 use std::os::unix::net::UnixStream;

@@ -27,6 +27,7 @@ use super::layout::{BadgeTheme, Badges, LayoutItem};
 use super::memory::MemoryItem;
 use super::ping::{PingArt, PingItem};
 use super::sysicons::{self, SysColors, SysIcons};
+use super::telegram::{self, TelegramArt, TelegramItem};
 use super::weather::{self, Colors as WeatherColors, Look as WeatherLook, WeatherArt, WeatherItem};
 use super::wifi::{self, WifiItem};
 use super::{Item, placeholder_picture};
@@ -58,6 +59,8 @@ pub enum Feed {
     Net(Box<Frame>),
     /// `layoutsList[layout].shortName` of KWin's keyboard service; the layout item's input
     Layout(Option<String>),
+    /// the telegram item's input: the unread count and whether Telegram runs (2.2g)
+    Telegram(super::telegram::TelegramState),
     /// the result of a run of an own `command` item that differs from the last one (`data::command::Hub`)
     Command(Box<Done>),
     /// step 3.5: property `Json` of `org.sky.WindowMemory /org/sky/Genmon/desktops` (`None` = `desktopState === null`); the strip's input
@@ -76,6 +79,7 @@ struct Last {
     weather: Option<Snapshot>,
     net: Option<Frame>,
     short_name: Option<Option<String>>,
+    telegram: Option<super::telegram::TelegramState>,
     /// by item key
     commands: BTreeMap<String, Done>,
     desktops: Option<crate::data::desktops::Feed>,
@@ -109,6 +113,7 @@ pub struct Live {
     audio_style: Option<Rc<AudioStyle>>,
     badges: Option<Rc<Badges>>,
     weather_art: Option<Rc<WeatherArt>>,
+    telegram_art: Option<Rc<TelegramArt>>,
     date_style: Option<DateStyle>,
     clock_natural: Option<Picture>,
     /// step 2.1a: the theme SVGs of apple and power, the icon theme chain of the launchers, the own command items
@@ -203,6 +208,15 @@ impl Live {
             let gap_inner = serde_json::from_str::<serde_json::Value>(theme_text).ok()?.get("panel_gap_inner")?.as_i64()?;
             WeatherArt::new(&WeatherLook::from_look(&look), WeatherColors::from_look(&look)?, gap_inner, &weather::icons_dir(&env)?, &weather::number_font(&env)?).map(Rc::new)
         })();
+        live.telegram_art = (|| {
+            // telegram_panel.py: THEME["accent"] (sky-telegram-watch runs without SKY_PANEL_KIND: the theme file's own value), font "Consolas" bold
+            let accent = crate::theme::parse_hex(serde_json::from_str::<serde_json::Value>(theme_text).ok()?.get("accent")?.as_str()?).ok()?;
+            let fc = crate::render::text::fc::FontSettings::query(&crate::render::text::fc::FcConfig::current(), "Consolas", 11.0, None);
+            TelegramArt::load(&telegram::icons_dir(&env)?, accent, telegram::bold_font(&env)?, telegram::Hint::from_fc(fc.hinting, fc.hint_style)).map(Rc::new)
+        })();
+        if live.telegram_art.is_none() {
+            warn("telegram", "icons, font or accent");
+        }
         live.date_style = DateStyle::load_system(&env, &SystemFcMatch).ok();
         live.clock_natural = super::clock::ClockStyle::load_system(&env, &SystemFcMatch).and_then(|s| super::clock::natural_picture(&s)).ok();
         live.apple_svg = std::fs::read_to_string(apple::SVG_FILE).map_err(|e| warn("apple-svg", &e.to_string())).ok();
@@ -232,6 +246,7 @@ impl Live {
             Feed::Weather(w) => self.last.weather = Some(w.clone()),
             Feed::Net(f) => self.last.net = Some((**f).clone()),
             Feed::Layout(n) => self.last.short_name = Some(n.clone()),
+            Feed::Telegram(t) => self.last.telegram = Some(*t),
             Feed::Command(d) => {
                 self.last.commands.insert(d.key.clone(), (**d).clone());
             }
@@ -251,6 +266,7 @@ impl Live {
         out.extend(l.weather.clone().map(Feed::Weather));
         out.extend(l.net.clone().map(|f| Feed::Net(Box::new(f))));
         out.extend(l.short_name.clone().map(Feed::Layout));
+        out.extend(l.telegram.map(Feed::Telegram));
         out.extend(l.commands.values().cloned().map(|d| Feed::Command(Box::new(d))));
         out.extend(l.desktops.clone().map(Feed::Desktops));
         out.extend(l.strip_windows.clone().map(Feed::StripWindows));
@@ -423,6 +439,7 @@ impl Live {
             "audio" => Box::new(AudioItem::new(placed, dpr, self.audio_style.clone()?)),
             "layout" => Box::new(LayoutItem::new(placed, dpr, self.badges.as_ref()?)),
             "weather" => Box::new(WeatherItem::new(placed, dpr, self.weather_art.clone())),
+            "telegram" => Box::new(TelegramItem::new(placed, dpr, self.telegram_art.clone())),
             "wifi" => Box::new(WifiItem::new(placed, dpr, self.net_colors.clone()?, self.ethernet.clone())),
             "ping" => {
                 let panel_font = serde_json::from_str::<serde_json::Value>(&self.theme_text).ok()?.get("panel_font")?.as_str()?.to_string();

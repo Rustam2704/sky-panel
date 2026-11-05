@@ -24,8 +24,9 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, LoopHandle, Mode, PostAction};
 
 use super::app::App;
-use crate::data::{self, command, gpu, launchers, netq, proc, pulse, sysfs, upower, weather};
-use crate::dbus::keyboard;
+use crate::data::{self, command, gpu, launchers, netq, proc, pulse, sysfs, unity, upower, weather};
+use crate::dbus::{keyboard, plasmashell, popupstate};
+use crate::items::telegram::{TelegramState, UnknownPresence};
 use crate::items::Feed;
 use crate::log;
 
@@ -42,6 +43,10 @@ pub struct Sources {
     pub(crate) launchers: Option<launchers::Handle>,
     /// the audio worker lives as long as the process
     _pulse: Option<pulse::Handle>,
+    /// 2.4b: the popup-state service (`org.sky.PopupState`) and its last verdict
+    popup: Option<popupstate::Handle>,
+    /// step 5.4: the kickoff host (a desktop-hosted kickoff applet per output, the available screen rect); lives as long as the process
+    kickoff: Option<plasmashell::Handle>,
 }
 
 impl Sources {
@@ -64,6 +69,8 @@ impl Sources {
             weather: None,
             launchers: None,
             _pulse: None,
+            popup: None,
+            kickoff: None,
         }
     }
 }
@@ -131,6 +138,18 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         Err(e) => log::error("source-failed", &[("source", "weather"), ("error", &e.to_string())]),
     }
 
+    // the kickoff host (step 5.4, decision V2): every output the compositor announced so far, later ones through `add_panel` /
+    // `refresh_name`; the worker waits for plasmashell on the bus, no timer
+    match plasmashell::spawn(plasmashell::Config::from_env(env)) {
+        Ok((h, _)) => {
+            for name in app.panels.iter().filter_map(|p| p.output_name.as_deref()) {
+                h.output_added(name);
+            }
+            app.sources.kickoff = Some(h);
+        }
+        Err(e) => log::error("source-failed", &[("source", "kickoff-host"), ("error", &e.to_string())]),
+    }
+
     // launchers.json (step 3.6): import at start (read-only), then every edit by somebody else; the model is the dock's (3.2). The bench
     // seam SKY_BENCH_LAUNCHERS_OPS makes the panel write once, right after the import was reported.
     let (tx, rx): (_, Channel<launchers::Update>) = channel::channel();
@@ -168,6 +187,58 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         }));
         hub.sync(&specs, (app.inputs.now() * 1000.0) as i64);
         app.inputs.live.set_command_hub(hub);
+    }
+
+    // telegram (2.2g-logic): the unread count from the Unity launcher signal, cleared at once when its sender leaves the bus (M3);
+    // "is Telegram running" is the constant Unknown until 2.2g-presence. The start state is explicit: count 0, nothing from a file
+    let (tx, rx): (_, Channel<unity::Event>) = channel::channel();
+    let mut unity_state = unity::State::new();
+    app.feed(Feed::Telegram(TelegramState::START));
+    insert_channel(handle, rx, "unity", move |app, event| {
+        if unity_state.apply(event) {
+            log::info("telegram-count", &[("count", &unity_state.count().to_string())]);
+            app.feed(Feed::Telegram(TelegramState::of(unity_state.count(), &UnknownPresence)));
+        }
+    });
+    if let Err(e) = unity::spawn(Box::new(move |ev| {
+        let _ = tx.send(ev);
+    })) {
+        log::error("source-failed", &[("source", "unity"), ("error", &e.to_string())]);
+    }
+
+    // popup state (2.4b): `org.sky.PopupState`, the open-menu file and the menu service's presence; the model lives in the loop
+    let (tx, rx): (_, Channel<popupstate::Input>) = channel::channel();
+    let tx = std::sync::Mutex::new(tx);
+    match popupstate::spawn(popupstate::Config::from_env(env), std::sync::Arc::new(move |input| {
+        if let Ok(tx) = tx.lock() {
+            let _ = tx.send(input);
+        }
+    })) {
+        Ok(h) => {
+            app.sources.popup = Some(h.clone());
+            let mut model = popupstate::State::new();
+            insert_channel(handle, rx, "popup", move |app, input| {
+                let is_set = matches!(input, popupstate::Input::Set(_));
+                let out = model.apply(input);
+                if let Some(e) = &out.error {
+                    log::warn("popup-set-rejected", &[("error", &e.to_string())]);
+                }
+                if is_set && out.error.is_none() {
+                    // the applet popup the KWin script reported (the last matching row), or none
+                    log::info("popup-set", &[("native", &model.native().map_or_else(|| "none".to_string(), |n| format!("{} {}", n.centre, n.y.dumps())))]);
+                }
+                if out.close_own_menu {
+                    log::info("popup-close-own-menu", &[]);
+                    h.close_own_menu();
+                }
+                if let Some(published) = &out.published {
+                    h.publish(published);
+                    log::info("popup-state", &[("json", &published.text())]);
+                    app.popup_changed(model.active());
+                }
+            });
+        }
+        Err(e) => log::error("source-failed", &[("source", "popup"), ("error", &e.to_string())]),
     }
 
     // keyboard layout, only when the panel has a layout item (the original loads `KeyboardLayout` only for that kind)
@@ -237,6 +308,20 @@ impl App {
             log::error("netq-state", &[("error", &e.to_string())]);
         }
         self.feed(Feed::Net(Box::new(frame)));
+    }
+
+    /// Step 5.4: an output got its connector name (the host ignores a name told twice).
+    pub(crate) fn kickoff_output_added(&self, name: &str) {
+        if let Some(h) = &self.sources.kickoff {
+            h.output_added(name);
+        }
+    }
+
+    /// Step 5.4: an output went away.
+    pub(crate) fn kickoff_output_removed(&self, name: &str) {
+        if let Some(h) = &self.sources.kickoff {
+            h.output_removed(name);
+        }
     }
 
     /// The screen came back: everything is read again (the original re-ran every item at `screen_on`).

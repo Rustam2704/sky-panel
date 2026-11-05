@@ -296,6 +296,11 @@ impl DateItem {
 }
 
 impl Item for DateItem {
+    fn tooltip(&self, now: f64) -> Option<String> {
+        let _ = now;
+        Some(self.tooltip().to_string()).filter(|t| !t.is_empty())
+    }
+
     fn needs_relayout(&self) -> bool {
         DateItem::needs_relayout(self)
     }

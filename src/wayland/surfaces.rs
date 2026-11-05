@@ -1,0 +1,915 @@
+//! The panel's own small windows (plan 2.5a tooltip, 2.5b right-click menu): the shared pieces and the glue to the application.
+//!
+//! * [`Ui`]: the font the original's Qt text uses (`kdeglobals [General] font=`, else Noto Sans 10 pt, the Qt default of the bench), the
+//!   colours of the Sky theme (`theme.json`: `surface`, `border`, `foreground`; the frame is the theme's `dialogs/background.svg`
+//!   nine-patch with the installer's token substitution) and the icon theme chain (`kdeglobals [Icons] Theme=`, default `breeze`).
+//! * [`ShadowSet`]: the eight `org_kde_kwin_shadow` pictures of a window (blurred, generated here: the original's come from the Plasma
+//!   theme's shadow code, `KSvg` `FrameSvg::shadowMargins` / `Plasma::DialogShadows`, which has no counterpart without Qt).
+//! * [`Surfaces`]: the state of both windows and the loop timers (the tooltip's 700 ms and 200 ms), driven by the effects of the input
+//!   model (`Panel::input`): `Hover` -> tooltip, a press of any button -> tooltip dismiss, a right press on a button the area does not
+//!   accept -> the menu. The `impl App` blocks at the end are the protocol dispatchers (xdg_surface configure,
+//!   xdg_popup configure / popup_done; the xdg_wm_base ping is answered by the tray's `WmBaseData`, the one binding of the global).
+
+use std::ffi::{CStr, CString, c_char, c_int, c_uchar, c_void};
+use std::path::PathBuf;
+
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{LoopHandle, RegistrationToken};
+use smithay_client_toolkit::compositor::CompositorState;
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
+use tiny_skia::Pixmap;
+use wayland_client::protocol::{wl_seat::WlSeat, wl_shm, wl_surface::WlSurface};
+use wayland_client::{Connection, QueueHandle};
+use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
+use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+
+use super::app::{App, Globals, Plain};
+use super::popup::{self, Menu};
+use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
+use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
+use super::tooltip::{self, Act, IRectQ, Owner, TipModel, TipWindow};
+use crate::layout::Rect;
+use crate::log;
+use crate::render::icons::IconThemes;
+use crate::render::ninepatch::{self, NinePatch};
+use crate::render::text::{Run, TextEngine, TextStyle};
+use crate::settings::pyvalue;
+
+/// Which own window an xdg object belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Tooltip,
+    Menu,
+}
+
+/// User data of the `xdg_surface` of a tooltip or a menu.
+pub struct SurfaceData {
+    pub kind: Kind,
+}
+
+impl Dispatch2<XdgSurface, App> for SurfaceData {
+    fn event(&self, app: &mut App, proxy: &XdgSurface, event: xdg_surface::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            proxy.ack_configure(serial);
+            app.own_surface_configured(self.kind);
+        }
+    }
+}
+
+/// User data of the `xdg_popup` of the menu: which opening it belongs to (a late event of a closed menu is ignored).
+pub struct PopupData {
+    pub generation: u32,
+}
+
+impl Dispatch2<XdgPopup, App> for PopupData {
+    fn event(&self, app: &mut App, _: &XdgPopup, event: xdg_popup::Event, _: &Connection, _: &QueueHandle<App>) {
+        match event {
+            xdg_popup::Event::Configure { x, y, width, height } => app.menu_popup_configure(self.generation, (x, y, width, height)),
+            xdg_popup::Event::PopupDone => app.menu_popup_done(self.generation),
+            xdg_popup::Event::Repositioned { .. } => {}
+            _ => {}
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------
+// fonts, colours, frame
+
+/// The font Qt's default font is: `kdeglobals [General] font=Family,pointSize,...`; without the file Qt on KDE falls back to Noto Sans 10.
+pub fn font_from_kdeglobals(text: &str) -> (String, f64) {
+    let mut in_general = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_general = line == "[General]";
+            continue;
+        }
+        if in_general && let Some(v) = line.strip_prefix("font=") {
+            let mut parts = v.split(',');
+            let family = parts.next().unwrap_or("").trim();
+            let size = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(10.0);
+            if !family.is_empty() {
+                return (family.to_string(), size);
+            }
+        }
+    }
+    ("Noto Sans".to_string(), 10.0)
+}
+
+/// `kdeglobals [Icons] Theme=`; the KDE default is `breeze`.
+pub fn icon_theme_from_kdeglobals(text: &str) -> String {
+    let mut in_icons = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_icons = line == "[Icons]";
+            continue;
+        }
+        if in_icons && let Some(v) = line.strip_prefix("Theme=") {
+            return v.trim().to_string();
+        }
+    }
+    "breeze".to_string()
+}
+
+/// The pixel size Qt gives a font set by point size: `QFontDatabasePrivate::load` (`qfontdatabase.cpp:2867`) turns `pointSize * dpi / 72`
+/// (logical dpi 96) into a whole number of pixels (`std::floor(x * 100 + 0.5) / 100`, then `qRound`), so 11.5 pt is 15 px and 10 pt is 13 px,
+/// not 15.33 and 13.33.
+pub fn qt_pixel_size(point_size: f64) -> f64 {
+    let px = (point_size * 96.0 / 72.0 * 100.0 + 0.5).floor() / 100.0;
+    px.round()
+}
+
+type FcBool = c_int;
+
+#[link(name = "fontconfig")]
+unsafe extern "C" {
+    fn FcPatternCreate() -> *mut c_void;
+    fn FcPatternDestroy(p: *mut c_void);
+    fn FcPatternAddString(p: *mut c_void, object: *const c_char, s: *const c_uchar) -> FcBool;
+    fn FcPatternGetString(p: *const c_void, object: *const c_char, n: c_int, s: *mut *mut c_uchar) -> c_int;
+    fn FcConfigSubstitute(config: *mut c_void, p: *mut c_void, kind: c_int) -> FcBool;
+    fn FcDefaultSubstitute(p: *mut c_void);
+    fn FcFontMatch(config: *mut c_void, p: *mut c_void, result: *mut c_int) -> *mut c_void;
+}
+
+/// The file fontconfig matches for `family` (what Qt's font database resolves the default font to).
+pub fn font_file(family: &str) -> Option<PathBuf> {
+    let name = CString::new(family).ok()?;
+    // SAFETY: plain fontconfig calls on a pattern created here and destroyed here; the file string is copied before the pattern goes.
+    unsafe {
+        let pattern = FcPatternCreate();
+        if pattern.is_null() {
+            return None;
+        }
+        FcPatternAddString(pattern, c"family".as_ptr(), name.as_ptr().cast());
+        FcConfigSubstitute(std::ptr::null_mut(), pattern, 0);
+        FcDefaultSubstitute(pattern);
+        let mut result = 0;
+        let found = FcFontMatch(std::ptr::null_mut(), pattern, &mut result);
+        let mut file = None;
+        if !found.is_null() {
+            let mut s: *mut c_uchar = std::ptr::null_mut();
+            if FcPatternGetString(found, c"file".as_ptr(), 0, &mut s) == 0 && !s.is_null() {
+                file = Some(PathBuf::from(CStr::from_ptr(s.cast()).to_string_lossy().into_owned()));
+            }
+            FcPatternDestroy(found);
+        }
+        FcPatternDestroy(pattern);
+        file
+    }
+}
+
+/// `dialogs/background.svg` of the Sky Plasma theme (tokens `@COLOUR_SURFACE@`, `@COLOUR_BORDER@`); the installer substitutes them from
+/// `theme.json`, here they are substituted the same way from the text the panel already read.
+const FRAME_SVG: &str = include_str!("../../../../desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");
+
+/// Fonts, colours, frame and icons of the own windows.
+pub struct Ui {
+    pub engine: TextEngine,
+    family: String,
+    pt: f64,
+    pub fg: [u8; 4],
+    frame: NinePatch,
+    icons: IconThemes,
+    icon_theme: String,
+}
+
+impl Ui {
+    /// `None` when no font can be loaded or the theme text is not a theme (the windows are then not shown; the log says why).
+    pub fn load(env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> Option<Ui> {
+        let home = env("HOME").unwrap_or_default();
+        let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
+        let kdeglobals = std::fs::read_to_string(PathBuf::from(config).join("kdeglobals")).unwrap_or_default();
+        let (family, pt) = font_from_kdeglobals(&kdeglobals);
+        let file = font_file(&family)?;
+        let engine = TextEngine::new(&[file.as_path()]).ok()?;
+        let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&family)).or_else(|| engine.families().into_iter().next())?;
+        let theme = pyvalue::Value::from_serde(&serde_json::from_str::<serde_json::Value>(theme_text).ok()?);
+        let fg = theme.get("foreground").and_then(pyvalue::Value::as_str).and_then(|h| crate::theme::parse_hex(h).ok()).map_or([223, 232, 238, 255], |c| [c.0, c.1, c.2, 255]);
+        let frame = NinePatch::from_svg(&ninepatch::substitute_tokens(FRAME_SVG, &theme))?;
+        Some(Ui { engine, family, pt, fg, frame, icons: IconThemes::from_env(env), icon_theme: icon_theme_from_kdeglobals(&kdeglobals) })
+    }
+
+    /// The text style of a line of `factor` times the default font (the tooltip heading is 1.15, the menu 1.0) at `dpr`.
+    pub fn style(&self, factor: f64, dpr: f64) -> TextStyle {
+        TextStyle {
+            family: self.family.clone(),
+            size_px: qt_pixel_size(self.pt * factor) as f32,
+            colour: self.fg,
+            tabular_figures: false,
+            bold: false,
+            dpr,
+            opacity: 1.0,
+        }
+    }
+
+    pub fn shape(&mut self, text: &str, style: &TextStyle) -> Run {
+        self.engine.shape(text, style)
+    }
+
+    /// Greedy wrap of one paragraph at `max` logical px (Qt `Text.Wrap`: at spaces, anywhere when one word is wider than the line).
+    pub fn wrap(&mut self, paragraph: &str, style: &TextStyle, max: f64) -> Vec<String> {
+        if paragraph.is_empty() {
+            return vec![String::new()];
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+        for word in paragraph.split(' ') {
+            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if self.engine.shape(&candidate, style).width <= max {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            // the word alone: break it anywhere when it does not fit
+            let mut piece = String::new();
+            for ch in word.chars() {
+                let mut next = piece.clone();
+                next.push(ch);
+                if !piece.is_empty() && self.engine.shape(&next, style).width > max {
+                    lines.push(std::mem::take(&mut piece));
+                }
+                piece.push(ch);
+            }
+            line = piece;
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// The dialog frame at `w` x `h` device px.
+    pub fn frame(&self, w: u32, h: u32, dpr: f64) -> Option<Pixmap> {
+        self.frame.render(w, h, dpr as f32)
+    }
+
+    /// The icon `name` of the current theme at `box_logical` x `box_logical` logical px.
+    pub fn icon(&mut self, name: &str, box_logical: u32, dpr: f64) -> Option<Pixmap> {
+        let chain = [self.icon_theme.as_str(), "breeze"];
+        let path = self.icons.lookup(&chain, name, box_logical as i32, 1)?;
+        let px = (f64::from(box_logical) * dpr).round() as u32;
+        if path.extension().and_then(|e| e.to_str()) == Some("svg") {
+            // Qt recolours a symbolic icon with the palette's text colour (`.ColorScheme-Text { color:#232629 }` of the Breeze files)
+            let text = std::fs::read_to_string(&path).ok()?;
+            let hex = format!("#{:02x}{:02x}{:02x}", self.fg[0], self.fg[1], self.fg[2]);
+            let svg = text.replace("#232629", &hex).replace("#dfdfdf", &hex);
+            return crate::render::icons::rasterize_svg(svg.as_bytes(), px, px);
+        }
+        crate::render::icons::icon_pixmap(&path, px, px)
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------
+// shadows and buffers
+
+/// Premultiplied RGBA of a pixmap as wl_shm ARGB8888 (little endian: B, G, R, A).
+fn argb_bytes(pm: &Pixmap) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pm.data().len());
+    for px in pm.pixels() {
+        out.extend_from_slice(&[px.blue(), px.green(), px.red(), px.alpha()]);
+    }
+    out
+}
+
+/// A wl_shm buffer holding `pm`.
+pub fn buffer_of(pool: &mut SlotPool, pm: &Pixmap) -> Option<Buffer> {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).ok()?;
+    // the pool may hand out a slot rounded up to its alignment: the picture fills the first `w * h * 4` bytes
+    let bytes = argb_bytes(pm);
+    canvas.get_mut(..bytes.len())?.copy_from_slice(&bytes);
+    Some(buffer)
+}
+
+/// One blurred shadow: the eight pieces of `org_kde_kwin_shadow` for the offsets `(left, top, right, bottom)`.
+pub struct ShadowSet {
+    pub offsets: (u32, u32, u32, u32),
+    /// left, top-left, top, top-right, right, bottom-right, bottom, bottom-left
+    pieces: Vec<Buffer>,
+}
+
+/// A box blur of the alpha channel in two directions (three passes approximate a Gaussian).
+fn blur_alpha(alpha: &mut [f32], w: usize, h: usize, radius: usize) {
+    if radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0.0f32; alpha.len()];
+    for _ in 0..3 {
+        for y in 0..h {
+            for x in 0..w {
+                let (a, b) = (x.saturating_sub(radius), (x + radius).min(w - 1));
+                let sum: f32 = (a..=b).map(|i| alpha[y * w + i]).sum();
+                tmp[y * w + x] = sum / (2 * radius + 1) as f32;
+            }
+        }
+        for x in 0..w {
+            for y in 0..h {
+                let (a, b) = (y.saturating_sub(radius), (y + radius).min(h - 1));
+                let sum: f32 = (a..=b).map(|i| tmp[i * w + x]).sum();
+                alpha[y * w + x] = sum / (2 * radius + 1) as f32;
+            }
+        }
+    }
+}
+
+/// The picture of the shadow of a body: `strength` is the peak alpha of a black shadow, the body is a `core` px square in the middle.
+pub fn shadow_picture(offsets: (u32, u32, u32, u32), strength: f32) -> (Pixmap, u32) {
+    let core = 6u32;
+    let (l, t, r, b) = offsets;
+    let (w, h) = ((l + core + r) as usize, (t + core + b) as usize);
+    let mut alpha = vec![0.0f32; w * h];
+    // the body starts half the offset in from the window edge: the shadow is dense under the window and fades to its outer edge
+    for y in (t as usize)..(t + core) as usize {
+        for x in (l as usize)..(l + core) as usize {
+            alpha[y * w + x] = strength;
+        }
+    }
+    let radius = ((l.max(r).max(t).max(b)) as usize / 3).max(1);
+    blur_alpha(&mut alpha, w, h, radius);
+    let mut pm = Pixmap::new(w as u32, h as u32).unwrap_or_else(unreachable_pixmap);
+    for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
+        let a = (alpha[i] * 255.0).round().clamp(0.0, 255.0) as u8;
+        *px = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, a).unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+    }
+    (pm, core)
+}
+
+/// A 1 x 1 picture for the case `Pixmap::new` failed (out of memory); the shadow is then one transparent pixel.
+fn unreachable_pixmap() -> Pixmap {
+    Pixmap::new(1, 1).unwrap_or_else(|| std::process::abort())
+}
+
+impl ShadowSet {
+    pub fn new(pool: &mut SlotPool, offsets: (u32, u32, u32, u32), strength: f32) -> Option<ShadowSet> {
+        let (l, t, r, b) = offsets;
+        let (pic, core) = shadow_picture(offsets, strength);
+        let mut sub = |x: u32, y: u32, w: u32, h: u32| -> Option<Buffer> {
+            let rect = tiny_skia::IntRect::from_xywh(x as i32, y as i32, w.max(1), h.max(1))?;
+            let part = pic.clone_rect(rect)?;
+            buffer_of(pool, &part)
+        };
+        let pieces = vec![
+            sub(0, t, l, core)?,
+            sub(0, 0, l, t)?,
+            sub(l, 0, core, t)?,
+            sub(l + core, 0, r, t)?,
+            sub(l + core, t, r, core)?,
+            sub(l + core, t + core, r, b)?,
+            sub(l, t + core, core, b)?,
+            sub(0, t + core, l, b)?,
+        ];
+        Some(ShadowSet { offsets, pieces })
+    }
+
+    /// Attach the pieces to a new `org_kde_kwin_shadow` of `surface` (`attach_*`, the four offsets, `commit`).
+    pub fn attach_to(&self, manager: &OrgKdeKwinShadowManager, surface: &WlSurface, qh: &QueueHandle<App>) -> OrgKdeKwinShadow {
+        let s = manager.create(surface, qh, Plain);
+        let p = &self.pieces;
+        s.attach_left(p[0].wl_buffer());
+        s.attach_top_left(p[1].wl_buffer());
+        s.attach_top(p[2].wl_buffer());
+        s.attach_top_right(p[3].wl_buffer());
+        s.attach_right(p[4].wl_buffer());
+        s.attach_bottom_right(p[5].wl_buffer());
+        s.attach_bottom(p[6].wl_buffer());
+        s.attach_bottom_left(p[7].wl_buffer());
+        let (l, t, r, b) = self.offsets;
+        s.set_left_offset(f64::from(l));
+        s.set_top_offset(f64::from(t));
+        s.set_right_offset(f64::from(r));
+        s.set_bottom_offset(f64::from(b));
+        s.commit();
+        s
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------
+// the glue
+
+/// What the windows need from the application for one call.
+pub struct Env<'a> {
+    pub globals: &'a Globals,
+    pub compositor: &'a CompositorState,
+    pub pool: &'a mut SlotPool,
+    pub qh: &'a QueueHandle<App>,
+    pub tip_shadow: Option<&'a ShadowSet>,
+    pub menu_shadow: Option<&'a ShadowSet>,
+}
+
+/// What a panel tells about one of its areas (built by `Panel::area_info`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AreaInfo {
+    pub key: String,
+    pub kind: String,
+    /// the item's rectangle in the panel window, logical px
+    pub slot: Rect,
+    /// the `<tool>` text; `None` or empty = no tooltip
+    pub tooltip: Option<String>,
+}
+
+/// Where a panel is, in global logical px (from the output's xdg_output) and how it is scaled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelGeom {
+    pub window: IRectQ,
+    pub screen: IRectQ,
+    pub scale120: u32,
+}
+
+impl PanelGeom {
+    pub fn dpr(&self) -> f64 {
+        f64::from(self.scale120) / 120.0
+    }
+}
+
+/// What the loop timers call back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerKind {
+    Show,
+    Hide,
+}
+
+pub struct Surfaces {
+    ui: Option<Ui>,
+    handle: Option<LoopHandle<'static, App>>,
+    model: TipModel,
+    tip: TipWindow,
+    pub(crate) menu: Menu,
+    tip_shadow: Option<ShadowSet>,
+    menu_shadow: Option<ShadowSet>,
+    shadows_built: bool,
+    show_timer: Option<RegistrationToken>,
+    hide_timer: Option<RegistrationToken>,
+    /// the area the pointer is on (the show timer shows this one's tooltip)
+    hover: Option<Owner>,
+}
+
+impl Surfaces {
+    pub fn new(env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> Surfaces {
+        let ui = Ui::load(env, theme_text);
+        if ui.is_none() {
+            log::warn("surfaces-no-ui", &[("effect", "no tooltips and no right-click menu (font or theme not loadable)")]);
+        }
+        let delay = tooltip_delay(env);
+        Surfaces {
+            ui,
+            handle: None,
+            model: TipModel::new(delay),
+            tip: TipWindow::new(),
+            menu: Menu::default(),
+            tip_shadow: None,
+            menu_shadow: None,
+            shadows_built: false,
+            show_timer: None,
+            hide_timer: None,
+            hover: None,
+        }
+    }
+
+    /// The loop handle the one-shot timers are registered on.
+    pub fn set_loop(&mut self, handle: LoopHandle<'static, App>) {
+        self.handle = Some(handle);
+    }
+
+    pub fn menu_surface(&self) -> Option<&WlSurface> {
+        self.menu.surface()
+    }
+
+    pub fn tooltip_surface(&self) -> Option<&WlSurface> {
+        self.tip.surface()
+    }
+
+    fn arm(&mut self, kind: TimerKind, ms: u32) {
+        self.cancel(kind);
+        let Some(handle) = &self.handle else { return };
+        let token = handle.insert_source(Timer::from_duration(std::time::Duration::from_millis(u64::from(ms))), move |_, _, app: &mut App| {
+            app.tooltip_timer(kind);
+            TimeoutAction::Drop
+        });
+        match (token, kind) {
+            (Ok(t), TimerKind::Show) => self.show_timer = Some(t),
+            (Ok(t), TimerKind::Hide) => self.hide_timer = Some(t),
+            (Err(e), _) => log::error("timer-failed", &[("timer", "tooltip"), ("error", &e.to_string())]),
+        }
+    }
+
+    fn cancel(&mut self, kind: TimerKind) {
+        let slot = match kind {
+            TimerKind::Show => &mut self.show_timer,
+            TimerKind::Hide => &mut self.hide_timer,
+        };
+        if let (Some(token), Some(handle)) = (slot.take(), &self.handle) {
+            handle.remove(token);
+        }
+    }
+
+    /// A timer fired: its token is spent.
+    fn spent(&mut self, kind: TimerKind) {
+        match kind {
+            TimerKind::Show => self.show_timer = None,
+            TimerKind::Hide => self.hide_timer = None,
+        }
+    }
+
+    fn build_shadows(&mut self, pool: &mut SlotPool) {
+        if self.shadows_built {
+            return;
+        }
+        self.shadows_built = true;
+        self.tip_shadow = ShadowSet::new(pool, tooltip::SHADOW, 0.35);
+        self.menu_shadow = ShadowSet::new(pool, popup::SHADOW, 0.4);
+    }
+
+    /// Execute what the model decided.
+    fn run(&mut self, acts: Vec<Act>, cx: &mut Cx<'_, '_>) {
+        for act in acts {
+            match act {
+                Act::ArmShow(ms) => self.arm(TimerKind::Show, ms),
+                Act::CancelShow => self.cancel(TimerKind::Show),
+                Act::ArmHide(ms) => self.arm(TimerKind::Hide, ms),
+                Act::CancelHide => self.cancel(TimerKind::Hide),
+                Act::Show(owner) => self.show(&owner, cx),
+                Act::Hide => {
+                    if self.tip.is_mapped() {
+                        log::info("tooltip", &[("state", "hide")]);
+                    }
+                    self.tip.hide();
+                }
+            }
+        }
+    }
+
+    fn show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) {
+        let Some(info) = cx.area_info(owner) else { return };
+        let text = info.tooltip.clone().unwrap_or_default();
+        if text.is_empty() {
+            // the text went away: `setMainText("")` of the owner hides at once
+            let acts = self.model.text_emptied(owner);
+            self.run(acts, cx);
+            return;
+        }
+        let Some(geom) = cx.geom(owner.panel) else { return };
+        let Some(ui) = self.ui.as_mut() else { return };
+        let dpr = geom.dpr();
+        let lay = tooltip::layout(ui, &text, dpr);
+        let Some(pm) = tooltip::paint(ui, &lay, dpr) else { return };
+        let (x, y) = tooltip::place((info.slot.x, info.slot.y, info.slot.w, info.slot.h), geom.window, geom.screen, lay.size);
+        self.build_shadows(cx.env.pool);
+        let mut env = Env {
+            globals: cx.env.globals,
+            compositor: cx.env.compositor,
+            pool: &mut *cx.env.pool,
+            qh: cx.env.qh,
+            tip_shadow: self.tip_shadow.as_ref(),
+            menu_shadow: self.menu_shadow.as_ref(),
+        };
+        log::info("tooltip", &[("state", "show"), ("item", &owner.key), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{}x{}", lay.size.0, lay.size.1))]);
+        self.tip.show(&mut env, owner.clone(), &text, (pm, lay.size), (x, y));
+        self.model.shown();
+    }
+
+    /// One effect of the input model of a panel.
+    pub fn effect(&mut self, panel: u32, effect: &super::input::Effect, cx: &mut Cx<'_, '_>) {
+        use super::input::{Button, Effect};
+        match effect {
+            Effect::Hover { area, enter, .. } => {
+                let Some(info) = cx.area_at(panel, *area) else { return };
+                let who = Owner { panel, key: info.key.clone() };
+                if *enter {
+                    self.hover = Some(who.clone());
+                    let has_text = info.tooltip.as_deref().is_some_and(|t| !t.is_empty());
+                    let acts = self.model.enter(who, has_text);
+                    self.run(acts, cx);
+                } else {
+                    if self.hover.as_ref() == Some(&who) {
+                        self.hover = None;
+                    }
+                    let acts = self.model.leave(&who);
+                    self.run(acts, cx);
+                }
+            }
+            Effect::Press { .. } => {
+                let acts = self.model.press();
+                self.run(acts, cx);
+            }
+            Effect::Unaccepted { button, .. } => {
+                let acts = self.model.press();
+                self.run(acts, cx);
+                if *button == Button::Right {
+                    cx.open_menu = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The panel went away: its tooltip and menu go with it.
+    pub fn panel_gone(&mut self, panel: u32, cx: &mut Cx<'_, '_>) {
+        let acts = self.model.panel_gone(panel);
+        self.run(acts, cx);
+        if self.hover.as_ref().is_some_and(|h| h.panel == panel) {
+            self.hover = None;
+        }
+        self.menu.close_if_panel(panel);
+    }
+
+    pub fn timer_fired(&mut self, kind: TimerKind, cx: &mut Cx<'_, '_>) {
+        self.spent(kind);
+        match kind {
+            TimerKind::Show => {
+                let Some(who) = self.hover.clone() else { return };
+                let acts = self.model.show_fired(who);
+                self.run(acts, cx);
+            }
+            TimerKind::Hide => {
+                let acts = self.model.hide_fired();
+                self.run(acts, cx);
+            }
+        }
+    }
+
+    /// `xdg_surface.configure` of the tooltip: the picture goes out.
+    pub fn tooltip_configured(&mut self, env: &mut Env<'_>) {
+        self.tip.configured(env);
+    }
+
+    /// Open the menu of an item (right click).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_menu(&mut self, panel: u32, layer: &super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, pos: (f64, f64), geom: PanelGeom, seat: &WlSeat, serial: u32, cx: &mut Cx<'_, '_>) {
+        if self.ui.is_none() {
+            return;
+        }
+        self.build_shadows(cx.env.pool);
+        let mut env = Env {
+            globals: cx.env.globals,
+            compositor: cx.env.compositor,
+            pool: &mut *cx.env.pool,
+            qh: cx.env.qh,
+            tip_shadow: self.tip_shadow.as_ref(),
+            menu_shadow: self.menu_shadow.as_ref(),
+        };
+        if let Some(ui) = self.ui.as_mut() {
+            self.menu.open(&mut env, ui, panel, layer, pos, geom, seat, serial);
+        }
+    }
+
+    pub fn menu_mut(&mut self) -> (&mut Menu, Option<&mut Ui>) {
+        (&mut self.menu, self.ui.as_mut())
+    }
+}
+
+/// `plasmarc [PlasmaToolTips] Delay` (ms), default 700, 0 = off.
+pub fn tooltip_delay(env: &dyn Fn(&str) -> Option<String>) -> u32 {
+    let home = env("HOME").unwrap_or_default();
+    let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
+    let text = std::fs::read_to_string(PathBuf::from(config).join("plasmarc")).unwrap_or_default();
+    delay_from_plasmarc(&text)
+}
+
+pub fn delay_from_plasmarc(text: &str) -> u32 {
+    let mut in_group = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_group = line == "[PlasmaToolTips]";
+            continue;
+        }
+        if in_group && let Some(v) = line.strip_prefix("Delay=") {
+            // `cfg.readEntry("Delay", 700)`: an int; a negative value disables like 0 (`m_interval > 0`)
+            return v.trim().parse::<i64>().map_or(tooltip::DELAY_MS, |d| u32::try_from(d.max(0)).unwrap_or(0));
+        }
+    }
+    tooltip::DELAY_MS
+}
+
+/// The application's side of one call: the borrowed environment and the lookups into the panels.
+pub struct Cx<'a, 'b> {
+    pub env: &'a mut Env<'b>,
+    /// the panels' answers, filled by the application before the call
+    pub areas: &'a dyn Fn(u32, AreaRef<'_>) -> Option<AreaInfo>,
+    pub geoms: &'a dyn Fn(u32) -> Option<PanelGeom>,
+    pub open_menu: bool,
+}
+
+/// Which area of a panel: by index of the hit table or by item key.
+#[derive(Clone, Copy)]
+pub enum AreaRef<'a> {
+    Index(usize),
+    Key(&'a str),
+}
+
+impl Cx<'_, '_> {
+    fn area_at(&self, panel: u32, area: usize) -> Option<AreaInfo> {
+        (self.areas)(panel, AreaRef::Index(area))
+    }
+
+    fn area_info(&self, owner: &Owner) -> Option<AreaInfo> {
+        (self.areas)(owner.panel, AreaRef::Key(&owner.key))
+    }
+
+    fn geom(&self, panel: u32) -> Option<PanelGeom> {
+        (self.geoms)(panel)
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------
+// the application's side
+
+impl App {
+    /// Global geometry of a panel: its window (the output's logical position, the layer surface's size) and the output.
+    fn panel_geom(&self, id: u32) -> Option<PanelGeom> {
+        let panel = self.panels.iter().find(|p| p.id == id)?;
+        let placement = panel.placement()?;
+        let info = self.output_state.info(&panel.output)?;
+        let (x, y) = info.logical_position?;
+        let (sw, sh) = info.logical_size?;
+        let (w, h) = placement.logical;
+        Some(PanelGeom {
+            window: IRectQ { x, y, w: w as i32, h: h as i32 },
+            screen: IRectQ { x, y, w: sw, h: sh },
+            scale120: placement.scale120,
+        })
+    }
+
+    /// The effects of one input event of panel `id` reach the tooltip and the menu.
+    pub(crate) fn surfaces_effects(&mut self, id: u32, fx: &[super::input::Effect], ev: super::input::Ev) {
+        use super::input::Effect;
+        if fx.iter().all(|e| !matches!(e, Effect::Hover { .. } | Effect::Press { .. } | Effect::Unaccepted { .. })) {
+            return;
+        }
+        let now = self.inputs.now();
+        let mut open_menu = false;
+        {
+            let panels = &self.panels;
+            let areas = |p: u32, r: AreaRef<'_>| panels.iter().find(|x| x.id == p).and_then(|x| x.area_info(r, now));
+            let geoms: Vec<(u32, Option<PanelGeom>)> = self.panels.iter().map(|p| (p.id, self.panel_geom(p.id))).collect();
+            let geom_of = |p: u32| geoms.iter().find(|(k, _)| *k == p).and_then(|(_, g)| *g);
+            let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+            let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geom_of, open_menu: false };
+            for e in fx {
+                self.surfaces.effect(id, e, &mut cx);
+            }
+            open_menu |= cx.open_menu;
+        }
+        if open_menu {
+            self.open_menu_at(id, ev);
+        }
+    }
+
+    fn open_menu_at(&mut self, id: u32, ev: super::input::Ev) {
+        let super::input::Ev::Button { pos, .. } = ev else { return };
+        let Some(geom) = self.panel_geom(id) else { return };
+        let Some(seat) = self.seat.pointer_seat().cloned() else { return };
+        let serial = self.seat.press_serial;
+        let Some(panel) = self.panels.iter().find(|p| p.id == id) else { return };
+        let layer = panel.layer().clone();
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let panels = &self.panels;
+        let areas = |_: u32, _: AreaRef<'_>| -> Option<AreaInfo> { None };
+        let geoms = |_: u32| -> Option<PanelGeom> { None };
+        let _ = panels;
+        let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geoms, open_menu: false };
+        self.surfaces.open_menu(id, &layer, pos, geom, &seat, serial, &mut cx);
+    }
+
+    /// A pointer event on the menu surface.
+    pub(crate) fn menu_input(&mut self, ev: super::input::Ev) {
+        if let popup::Outcome::Activate(i) = self.surfaces.menu.input(ev) {
+            let Some(entry) = popup::ENTRIES.get(i) else { return };
+            // the action of "Configure Sky Panel…" is the settings window of step 4.2; until then it is the event the bench asserts
+            log::info("settings-open", &[("source", "context-menu"), ("entry", entry.id)]);
+            log::info("menu", &[("state", "closed"), ("reason", "entry")]);
+            self.surfaces.menu.close();
+        }
+    }
+
+    pub(crate) fn surfaces_panel_gone(&mut self, id: u32) {
+        let areas = |_: u32, _: AreaRef<'_>| -> Option<AreaInfo> { None };
+        let geoms = |_: u32| -> Option<PanelGeom> { None };
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geoms, open_menu: false };
+        self.surfaces.panel_gone(id, &mut cx);
+    }
+
+    /// `xdg_surface.configure` (acknowledged) of a tooltip or the menu: the contents go out.
+    pub(crate) fn own_surface_configured(&mut self, kind: Kind) {
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        match kind {
+            Kind::Tooltip => self.surfaces.tooltip_configured(&mut env),
+            Kind::Menu => self.surfaces.menu.configured(&mut env),
+        }
+    }
+
+    pub(crate) fn menu_popup_configure(&mut self, generation: u32, rect: (i32, i32, i32, i32)) {
+        self.surfaces.menu.popup_configure(generation, rect);
+    }
+
+    pub(crate) fn menu_popup_done(&mut self, generation: u32) {
+        self.surfaces.menu.popup_done(generation);
+    }
+
+    /// A tooltip timer of the loop fired (the show delay or the 200 ms hide).
+    pub(crate) fn tooltip_timer(&mut self, kind: TimerKind) {
+        let now = self.inputs.now();
+        let panels = &self.panels;
+        let areas = |p: u32, r: AreaRef<'_>| panels.iter().find(|x| x.id == p).and_then(|x| x.area_info(r, now));
+        let geoms: Vec<(u32, Option<PanelGeom>)> = self.panels.iter().map(|p| (p.id, self.panel_geom(p.id))).collect();
+        let geom_of = |p: u32| geoms.iter().find(|(k, _)| *k == p).and_then(|(_, g)| *g);
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geom_of, open_menu: false };
+        self.surfaces.timer_fired(kind, &mut cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+
+    fn ui() -> Ui {
+        // no HOME: no kdeglobals, so Qt's default font on KDE (Noto Sans 10) and the breeze icons, like the bench's private profile
+        Ui::load(&|_| None, THEME).expect("a font and a theme")
+    }
+
+    // The widths Qt 6.12 measures (QML `Text.contentWidth`, `qml6` offscreen, Noto Sans, `pixelSize` as Qt rounds it): kerning included.
+    #[test]
+    fn the_text_widths_equal_qts_to_the_26_6_unit() {
+        let mut ui = ui();
+        for (text, factor, width) in [
+            ("Wednesday 04 November 2026", 1.15, 218.703125),
+            ("76-100 %  red", 1.15, 95.40625),
+            ("51-75 %  amber", 1.15, 109.546875),
+            ("Configure Sky Panel…", 1.0, 131.90625),
+        ] {
+            let style = ui.style(factor, 1.0);
+            assert_eq!(ui.shape(text, &style).width, width, "{text}");
+        }
+        // Qt rounds the pixel size of a point size: 11.5 pt -> 15 px, 10 pt -> 13 px
+        assert_eq!(qt_pixel_size(11.5), 15.0);
+        assert_eq!(qt_pixel_size(10.0), 13.0);
+        assert_eq!(qt_pixel_size(9.0), 12.0);
+    }
+
+    // `QFontEngine::ascent() / descent()` of Qt 6.12 = the font's hhea / OS/2 values, line height = their sum rounded up (QML FontMetrics
+    // and `Text.contentHeight` of Noto Sans, offscreen): 13 px -> 13.890625 + 3.796875, content 18; 15 px -> 16.03125 + 4.390625, 21.
+    #[test]
+    fn the_line_metrics_are_the_fonts_tables_not_freetypes_rounding() {
+        let mut ui = ui();
+        for (size, ascent, height) in [(1.0, 13.890625, 18.0), (1.15, 16.03125, 21.0)] {
+            let style = ui.style(size, 1.0);
+            let run = ui.shape("Wednesday", &style);
+            assert_eq!((run.baseline, run.height), (ascent, height));
+        }
+    }
+
+    #[test]
+    fn kdeglobals_fonts_and_the_icon_theme_are_read_like_qt_reads_them() {
+        let text = "[General]\nfont=Inter,10,-1,5,50,0,0,0,0,0\nfixed=JetBrainsMono Nerd Font,10\n[Icons]\nTheme=Sky-Dark-Icons\n[Other]\nfont=Wrong,9";
+        assert_eq!(font_from_kdeglobals(text), ("Inter".to_string(), 10.0));
+        assert_eq!(font_from_kdeglobals(""), ("Noto Sans".to_string(), 10.0));
+        assert_eq!(icon_theme_from_kdeglobals(text), "Sky-Dark-Icons");
+        assert_eq!(icon_theme_from_kdeglobals(""), "breeze");
+    }
+
+    // parity: TIP-001 (plasmarc Delay, tooltiparea.cpp loadSettings)
+    #[test]
+    fn the_delay_is_plasmarcs_or_700_and_zero_turns_tooltips_off() {
+        assert_eq!(delay_from_plasmarc(""), 700);
+        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=300\n"), 300);
+        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=0\n"), 0);
+        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=-1\n"), 0);
+        assert_eq!(delay_from_plasmarc("[Other]\nDelay=5\n"), 700);
+    }
+
+    // parity: TIP-002 (S1 section 3 / probes/tooltip: clock 243x45, gpu 134x129 at scale 1.0)
+    #[test]
+    fn the_tooltip_sizes_equal_the_originals() {
+        let mut ui = ui();
+        let clock = tooltip::layout(&mut ui, "Wednesday 04 November 2026", 1.0);
+        assert_eq!(clock.size, (243, 45), "{clock:?}");
+        let gpu = tooltip::layout(&mut ui, "GPU 87 %\n1-25 %  cyan\n26-50 %  green\n51-75 %  amber\n76-100 %  red", 1.0);
+        assert_eq!(gpu.size, (134, 129), "{gpu:?}");
+    }
+
+    // parity: CTX-002 (S1 section 4: the locked menu 192x37)
+    #[test]
+    fn the_locked_menu_is_192_by_37() {
+        let mut ui = ui();
+        let lay = popup::layout(&mut ui, 1.0);
+        assert_eq!(lay.size, (192, 37), "{lay:?}");
+    }
+
+    #[test]
+    fn a_long_tooltip_wraps_at_360_px() {
+        let mut ui = ui();
+        let text = "Router (192.168.1.254): now 0 ms, median 1 ms, loss 0% (last 30 s) and then some more words to make it long";
+        let lay = tooltip::layout(&mut ui, text, 1.0);
+        assert!(lay.lines.len() >= 2, "{lay:?}");
+        assert!(lay.size.0 <= 360 + 24, "{lay:?}");
+    }
+}

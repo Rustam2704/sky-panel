@@ -14,6 +14,7 @@ pub mod ping;
 pub mod proc;
 pub mod pulse;
 pub mod sysfs;
+pub mod unity;
 pub mod upower;
 pub mod windows;
 pub mod weather;
