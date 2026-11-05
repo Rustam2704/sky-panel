@@ -254,7 +254,7 @@ impl App {
             startup_timer: None,
             strip_facts: None,
             telegram: TelegramFacts::default(),
-            dock: super::dock_host::DockHost::new(&|k| std::env::var(k).ok()),
+            dock: super::dock_host::DockHost::new(&|k| std::env::var(k).ok()).with_theme(&|k| std::env::var(k).ok(), &theme_text),
             memory: None,
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text),
@@ -420,6 +420,8 @@ impl App {
         if let Some(feed) = self.dock.update(model, &screens, &panels) {
             self.feed(Feed::Dock(Box::new(feed)));
         }
+        // steps 3.3 / 3.4: the open list, menus and drag follow the rows (`changed()` / `slotGone` of DockInteractions)
+        self.dock_refresh();
     }
 
     /// `launchers.json` was read or edited by somebody else (step 3.6): the dock's launcher rows follow.
@@ -486,11 +488,17 @@ impl App {
             self.menu_input(ev);
             return;
         }
+        // steps 3.3 / 3.4: the dock's hover list and menus are surfaces of their own, too
+        if self.dock_owns(surface) {
+            self.dock_surface_input(surface, ev);
+            return;
+        }
         let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
         let id = self.panels[at].id;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
         self.act(at, &effects);
+        self.dock_effects(at, &effects, ev);
         self.surfaces_effects(id, &effects, ev);
         let output = self.panels[at].output_name.clone();
         for action in actions {
@@ -888,6 +896,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let handle = event_loop.handle();
     app.timers = Some(Timers::new(handle.clone()));
     app.surfaces.set_loop(handle.clone());
+    app.dock.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok()) {

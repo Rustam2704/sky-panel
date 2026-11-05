@@ -352,8 +352,8 @@ impl Scene {
         let a = self.hits.areas.get(area)?;
         let item = a.item;
         // a cell of the workspace strip lights alone (`HoverHandler` per cell, step 3.5): its key is `cell-<n>`
-        if a.kind == "cell" {
-            let cell = a.key.strip_prefix("cell-").and_then(|n| n.parse::<usize>().ok())?.checked_sub(1)?;
+        if a.kind == "cell" || a.kind == "dock-slot" {
+            let cell = a.key.rsplit('-').next().and_then(|n| n.parse::<usize>().ok())?.checked_sub(1)?;
             return self.items.get_mut(item)?.set_lit_cell(cell, on);
         }
         self.items.get_mut(item)?.set_lit(on)
@@ -685,8 +685,12 @@ mod tests {
         for k in ["workspace", "gap", "kickoff", "spacer", "dock"] {
             assert!(!kinds.contains(&k), "{k} has no mouse area");
         }
+        // step 3.3: the dock's shown slots are mouse areas of their own (`dock-slot`, 44 x 44 at y = 2), not one for the dock
+        for a in scene.hit_table().areas.iter().filter(|a| a.kind == "dock-slot") {
+            assert!(a.rect.y == 2.0 && a.rect.h == 44.0 && a.rect.w == 44.0, "{a:?}");
+        }
         // every area lies inside the 47 px panel's slot band and inside the window
-        for a in &scene.hit_table().areas {
+        for a in scene.hit_table().areas.iter().filter(|a| a.kind != "dock-slot") {
             assert!(a.rect.y == 4.0 && a.rect.h == 39.0 && a.rect.x >= 0.0 && a.rect.right() <= 2057.0, "{a:?}");
         }
     }

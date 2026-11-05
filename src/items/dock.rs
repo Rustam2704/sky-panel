@@ -202,6 +202,9 @@ pub fn shown_count(rows: &[TopRow], settings: &Settings) -> usize {
 pub struct DockFeed {
     /// keyed by the connector name of the panel's output
     pub views: BTreeMap<String, Vec<TopRow>>,
+    /// step 3.3: the slot of each output whose list or menu is open or that is dragged (`listAnchor === slot && listVisible`, `menuAnchor`,
+    /// `dragSlot`): it is lit (opacity 1.0) like a hovered one
+    pub open: BTreeMap<String, Key>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -350,16 +353,15 @@ impl DockItem {
 
     fn select(&mut self) -> bool {
         let rows = self.output.as_ref().and_then(|o| self.feed.views.get(o)).cloned().unwrap_or_default();
-        if rows == self.rows {
+        let open = self.output.as_ref().and_then(|o| self.feed.open.get(o)).cloned();
+        if rows == self.rows && open == self.open {
             return false;
         }
         self.states = slot_states(&rows, &self.settings);
         self.rows = rows;
         // a lit slot that is gone: `slotGone` clears the hover and the open state
         let alive = |k: &Option<Key>, rows: &[TopRow]| k.as_ref().is_none_or(|k| rows.iter().any(|r| &r.key == k));
-        if !alive(&self.open, &self.rows) {
-            self.open = None;
-        }
+        self.open = open.filter(|k| self.rows.iter().any(|r| &r.key == k));
         if !alive(&self.hover, &self.rows) {
             self.hover = None;
         }
