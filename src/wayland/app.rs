@@ -171,14 +171,14 @@ pub struct App {
     /// Stage 2: the state of the data sources that is not in the items (started in `run`)
     pub(crate) sources: Sources,
     /// Step 2.1b/2.4a/2.6: what clicks, the audio wheel and the panel's own shortcuts do.
-    actions: Actions,
+    pub(crate) actions: Actions,
     /// The panel's own global shortcuts (Meta+Ctrl+Alt+F1/F2/F3); dropping it sets them inactive.
     shortcuts: Option<kglobalaccel::Shortcuts>,
     /// Step 3.1: the window model (`org_kde_plasma_window_management` + virtual desktops on the panel's own connection); `None` when the
     /// compositor has no window management.
     pub(crate) windows: Option<WindowsClient>,
     /// The loop, for the one-shot timer of the earliest startup row (set in `run`).
-    loop_handle: Option<LoopHandle<'static, App>>,
+    pub(crate) loop_handle: Option<LoopHandle<'static, App>>,
     /// the calloop timer of the earliest startup-row deadline and the deadline (ms) it was armed for (R-30: re-armed only on a change)
     startup_timer: Option<(RegistrationToken, u64)>,
     /// the last strip facts fed from the model (a feed only when they changed)
@@ -422,7 +422,7 @@ impl App {
     }
 
     /// The timers follow what the panels need (idempotent; the only place that registers or removes them).
-    fn sync_timers(&mut self) {
+    pub(crate) fn sync_timers(&mut self) {
         // every fact that can move the strip (configure, scale, a new layout, an output named) ends here
         self.publish_strips();
         let (fire, clock) = self.panels.iter().map(Panel::wants).fold((false, false), |a, w| (a.0 || w.0, a.1 || w.1));
@@ -495,7 +495,7 @@ impl App {
     }
 
     /// Run `f` on every panel with a drawing environment.
-    fn each_panel(&mut self, mut f: impl FnMut(&mut Panel, &mut DrawEnv<'_>)) {
+    pub(crate) fn each_panel(&mut self, mut f: impl FnMut(&mut Panel, &mut DrawEnv<'_>)) {
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
         for p in &mut self.panels {
             f(p, &mut env);

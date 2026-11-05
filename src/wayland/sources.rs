@@ -49,6 +49,10 @@ pub struct Sources {
     popup: Option<popupstate::Handle>,
     /// step 5.4: the kickoff host (a desktop-hosted kickoff applet per output, the available screen rect); lives as long as the process
     kickoff: Option<plasmashell::Handle>,
+    /// the keyboard layout worker runs (started when the first visible layout item exists)
+    keyboard_started: bool,
+    /// F5a: the `panel.json` watch (its debounce timer)
+    pub(crate) settings: crate::settings::watch::Debounce,
 }
 
 impl Sources {
@@ -74,6 +78,8 @@ impl Sources {
             _pulse: None,
             popup: None,
             kickoff: None,
+            keyboard_started: false,
+            settings: crate::settings::watch::Debounce::default(),
         }
     }
 }
@@ -187,17 +193,8 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     }
 
     // own command items (step 2.1a, G1-180..G1-191): the hub runs `sh -c` on worker threads, the first run at once; the items' tick asks it
-    // again when due. Only when `panel.json` has a visible command item.
-    let specs = app.inputs.live.command_specs();
-    if !specs.is_empty() {
-        let (tx, rx): (_, Channel<command::Done>) = channel::channel();
-        insert_channel(handle, rx, "command", |app, done| app.feed(Feed::Command(Box::new(done))));
-        let hub = command::Hub::new(std::sync::Arc::new(move |done| {
-            let _ = tx.send(done);
-        }));
-        hub.sync(&specs, (app.inputs.now() * 1000.0) as i64);
-        app.inputs.live.set_command_hub(hub);
-    }
+    // again when due. Only when `panel.json` has a visible command item (F5a: or when a later change of the file brings one).
+    sync_commands(handle, app);
 
     // telegram (2.2g-logic + 2.2g-presence): the unread count from the Unity launcher signal, cleared at once when its sender leaves the bus
     // (M3), and the PROCESS by the bus name `org.telegram.desktop` (the original's `pgrep -x Telegram`); the window rows join in
@@ -255,19 +252,50 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     }
 
     // keyboard layout, only when the panel has a layout item (the original loads `KeyboardLayout` only for that kind)
-    if app.inputs.items.iter().any(|i| i.kind == "layout" && i.visible) {
-        let (tx, rx): (_, Channel<keyboard::Event>) = channel::channel();
-        let mut model = keyboard::State::default();
-        insert_channel(handle, rx, "keyboard", move |app, event| {
-            // an answer (also an empty one after an error) is KWin having answered; the layout item keeps its width from then on
-            model.apply(event);
-            app.feed(Feed::Layout(model.short_name().map(str::to_string)));
-        });
-        if let Err(e) = keyboard::spawn(Box::new(move |ev| {
-            let _ = tx.send(ev);
-        })) {
-            log::error("source-failed", &[("source", "keyboard"), ("error", &e.to_string())]);
+    ensure_keyboard(handle, app);
+    // F5a: `panel.json` is watched from here on
+    super::settings_live::start(handle, env);
+}
+
+/// `PanelLive.sync` (sky-genmond:912-926): the command hub follows the visible command items of the effective `panel.json`. The hub (its
+/// channel and its source in the loop) is made when the first command item exists, at start or after a change of the file (F5a); the
+/// facts of an item that is gone are forgotten. Called at start and after every change of the settings.
+pub(crate) fn sync_commands(handle: &LoopHandle<'static, App>, app: &mut App) {
+    let specs = app.inputs.live.command_specs();
+    if app.inputs.live.command_hub().is_none() {
+        if specs.is_empty() {
+            return;
         }
+        let (tx, rx): (_, Channel<command::Done>) = channel::channel();
+        insert_channel(handle, rx, "command", |app, done| app.feed(Feed::Command(Box::new(done))));
+        let hub = command::Hub::new(std::sync::Arc::new(move |done| {
+            let _ = tx.send(done);
+        }));
+        app.inputs.live.set_command_hub(hub);
+    }
+    let now_ms = (app.inputs.now() * 1000.0) as i64;
+    let Some(hub) = app.inputs.live.command_hub() else { return };
+    let removed = hub.sync(&specs, now_ms);
+    app.inputs.live.forget_commands(&removed);
+}
+
+/// The keyboard layout worker, started once, when the panel first has a visible layout item (at start or after a change of the file).
+pub(crate) fn ensure_keyboard(handle: &LoopHandle<'static, App>, app: &mut App) {
+    if app.sources.keyboard_started || !app.inputs.items.iter().any(|i| i.kind == "layout" && i.visible) {
+        return;
+    }
+    app.sources.keyboard_started = true;
+    let (tx, rx): (_, Channel<keyboard::Event>) = channel::channel();
+    let mut model = keyboard::State::default();
+    insert_channel(handle, rx, "keyboard", move |app, event| {
+        // an answer (also an empty one after an error) is KWin having answered; the layout item keeps its width from then on
+        model.apply(event);
+        app.feed(Feed::Layout(model.short_name().map(str::to_string)));
+    });
+    if let Err(e) = keyboard::spawn(Box::new(move |ev| {
+        let _ = tx.send(ev);
+    })) {
+        log::error("source-failed", &[("source", "keyboard"), ("error", &e.to_string())]);
     }
 }
 

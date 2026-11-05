@@ -10,6 +10,7 @@ pub mod popup;
 pub mod protocols;
 pub mod seat;
 pub mod seat_tablet;
+pub mod settings_live;
 pub mod sources;
 pub mod surfaces;
 pub mod tooltip;

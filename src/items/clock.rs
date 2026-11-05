@@ -71,6 +71,13 @@ impl ClockStyle {
         let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
         ClockStyle::from_look(&look, dpi, fc)
     }
+
+    /// F5a: the style with the `panel.json` already read (`Some` only when the file exists).
+    pub fn load_system_with(env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch, cfg: Option<&crate::settings::Config>) -> Result<ClockStyle, String> {
+        let look = Look::load_system_with("clock", env, cfg)?;
+        let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
+        ClockStyle::from_look(&look, dpi, fc)
+    }
 }
 
 struct FaceGlyph {

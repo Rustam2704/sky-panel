@@ -109,6 +109,8 @@ pub struct Live {
     theme_text: String,
     theme: Option<Value>,
     cfg: Option<Config>,
+    /// `panel.json` existed when `cfg` was read (F5a)
+    cfg_present: bool,
     dpi: f64,
     fonts: Option<(std::path::PathBuf, std::path::PathBuf)>,
     battery_theme: Option<BatteryTheme>,
@@ -162,28 +164,12 @@ impl Live {
     pub fn load(env: Env2, theme_text: &str) -> Live {
         let mut live = Live { loaded: true, env: Some(env), theme_text: theme_text.to_string(), ..Live::default() };
         let loader = Env { fc: &SystemFcMatch, cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()) };
-        let cfg = settings::load_file(&settings::default_config_path(env), &loader);
+        let panel = settings::default_config_path(env);
+        let cfg = settings::load_file(&panel, &loader);
         live.theme = pyvalue::parse(theme_text).ok();
         live.dpi = dclock::system_dpi(&env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
         live.fonts = dclock::font_dir(&env).map(|d| (d.join("Diablo.ttf"), d.join("DiabloCyr.ttf")));
-        let look = |name: &str, theme: &Option<Value>| theme.as_ref().and_then(|t| settings::look(LookOf::Name(name), &cfg, t).ok());
-        let theme = &live.theme;
-
-        let item_light = |name: &str| look(name, theme).and_then(|l| l.get("color").filter(|c| c.truthy()).and_then(Value::as_str).map(str::to_string));
-        live.battery_theme = match BatteryTheme::from_json(theme_text) {
-            Ok(t) => Some(t.with_light(item_light("battery").as_deref())),
-            Err(e) => {
-                warn("battery-theme", &e);
-                None
-            }
-        };
-        live.gpu_art = (|| {
-            let mask = GpuMask::load(&gpu::mask_path(env)?)?;
-            Some(Rc::new(GpuArt::new(mask, GpuColors::from_look(&look("gpu", theme)?)?)))
-        })();
-        if live.gpu_art.is_none() {
-            warn("gpu", "mask or colours");
-        }
+        live.apply_config(cfg, panel.is_file());
         live.sys_icons = match SysIcons::from_theme(Path::new(sysicons::FONT), theme_text) {
             Ok(i) => Some(i),
             Err(e) => {
@@ -199,22 +185,11 @@ impl Live {
             }
         };
         live.ethernet = wifi::ethernet_path(env).and_then(|p| std::fs::read_to_string(p).ok());
-        live.audio_style = (|| {
-            let (d, c) = live.fonts.as_ref()?;
-            let mut glyphs = Glyphs::diablo(d, c).ok()?;
-            let colors = AudioColors::from_look(&look("audio", theme)?)?;
-            Some(Rc::new(AudioStyle::new(colors, MuteMark::Letter, &mut glyphs)))
-        })();
         live.badges = (|| {
             let (d, c) = live.fonts.as_ref()?;
             let mut glyphs = Glyphs::diablo(d, c).ok()?;
             let badge_theme = BadgeTheme::from_json(theme_text).ok()?;
             Some(Rc::new(Badges::render(&badge_theme, &mut glyphs, live.dpi)))
-        })();
-        live.weather_art = (|| {
-            let look = look("weather", theme)?;
-            let gap_inner = serde_json::from_str::<serde_json::Value>(theme_text).ok()?.get("panel_gap_inner")?.as_i64()?;
-            WeatherArt::new(&WeatherLook::from_look(&look), WeatherColors::from_look(&look)?, gap_inner, &weather::icons_dir(&env)?, &weather::number_font(&env)?).map(Rc::new)
         })();
         live.telegram_art = (|| {
             // telegram_panel.py: THEME["accent"] (sky-telegram-watch runs without SKY_PANEL_KIND: the theme file's own value), font "Consolas" bold
@@ -225,24 +200,71 @@ impl Live {
         if live.telegram_art.is_none() {
             warn("telegram", "icons, font or accent");
         }
-        live.date_style = DateStyle::load_system(&env, &SystemFcMatch).ok();
-        live.clock_natural = super::clock::ClockStyle::load_system(&env, &SystemFcMatch).and_then(|s| super::clock::natural_picture(&s)).ok();
         live.apple_svg = std::fs::read_to_string(apple::SVG_FILE).map_err(|e| warn("apple-svg", &e.to_string())).ok();
         live.power_svg = std::fs::read_to_string(power::SVG_FILE).map_err(|e| warn("power-svg", &e.to_string())).ok();
         live.icon_chain = launcher::theme_chain(env);
         live.icon_themes = Some(RefCell::new(IconThemes::from_env(env)));
         live.dock_res = Some(Rc::new(super::dock::DockResources::new(IconThemes::from_env(env), live.icon_chain.clone(), super::dock::DockColours::from_theme(theme_text))));
-        live.command_specs = command_specs(&cfg);
-        if !live.command_specs.is_empty() {
-            live.command_text = (|| {
+        live
+    }
+
+    /// The part of the load that depends on `panel.json` (looks, colours, the own command items): at start, and again at every change
+    /// of the file (F5a; one path for both). `present` = the file exists (the date and clock styles take its look only then, as the
+    /// original's renderers did). Facts, the command hub and the theme-only resources are untouched.
+    pub fn apply_config(&mut self, cfg: Config, present: bool) {
+        let Some(env) = self.env else {
+            // a bare `Live` (unit tests) has no resources to rebuild: the settings are still remembered
+            self.command_specs = command_specs(&cfg);
+            self.cfg = Some(cfg);
+            self.cfg_present = present;
+            return;
+        };
+        let theme_text = self.theme_text.clone();
+        let theme_text = theme_text.as_str();
+        let look = |name: &str, theme: &Option<Value>| theme.as_ref().and_then(|t| settings::look(LookOf::Name(name), &cfg, t).ok());
+        let theme = &self.theme;
+
+        let item_light = |name: &str| look(name, theme).and_then(|l| l.get("color").filter(|c| c.truthy()).and_then(Value::as_str).map(str::to_string));
+        self.battery_theme = match BatteryTheme::from_json(theme_text) {
+            Ok(t) => Some(t.with_light(item_light("battery").as_deref())),
+            Err(e) => {
+                warn("battery-theme", &e);
+                None
+            }
+        };
+        self.gpu_art = (|| {
+            let mask = GpuMask::load(&gpu::mask_path(env)?)?;
+            Some(Rc::new(GpuArt::new(mask, GpuColors::from_look(&look("gpu", theme)?)?)))
+        })();
+        if self.gpu_art.is_none() {
+            warn("gpu", "mask or colours");
+        }
+        self.audio_style = (|| {
+            let (d, c) = self.fonts.as_ref()?;
+            let mut glyphs = Glyphs::diablo(d, c).ok()?;
+            let colors = AudioColors::from_look(&look("audio", theme)?)?;
+            Some(Rc::new(AudioStyle::new(colors, MuteMark::Letter, &mut glyphs)))
+        })();
+        self.weather_art = (|| {
+            let look = look("weather", theme)?;
+            let gap_inner = serde_json::from_str::<serde_json::Value>(theme_text).ok()?.get("panel_gap_inner")?.as_i64()?;
+            WeatherArt::new(&WeatherLook::from_look(&look), WeatherColors::from_look(&look)?, gap_inner, &weather::icons_dir(&env)?, &weather::number_font(&env)?).map(Rc::new)
+        })();
+        let file_cfg = present.then_some(&cfg);
+        self.date_style = DateStyle::load_system_with(&env, file_cfg).ok();
+        self.clock_natural = super::clock::ClockStyle::load_system_with(&env, &SystemFcMatch, file_cfg).and_then(|s| super::clock::natural_picture(&s)).ok();
+        self.command_specs = command_specs(&cfg);
+        // the text engine is made once, when the first command item shows up (at start or by a later change of the file)
+        if !self.command_specs.is_empty() && self.command_text.is_none() {
+            self.command_text = (|| {
                 let engine = super::scene::load_text_engine(&env).map_err(|e| warn("command-text", &e)).ok()?;
-                let light = live.theme.as_ref()?.get("light")?.as_str()?;
+                let light = self.theme.as_ref()?.get("light")?.as_str()?;
                 let crate::theme::Rgb(r, g, b) = crate::theme::parse_hex(light).ok()?;
                 Some(Rc::new(CommandText { engine: RefCell::new(engine), colour: [r, g, b, 255] }))
             })();
         }
-        live.cfg = Some(cfg);
-        live
+        self.cfg = Some(cfg);
+        self.cfg_present = present;
     }
 
     /// Remember a fact; a scene built later replays it.
@@ -392,6 +414,27 @@ impl Live {
         }
         let Some(engine) = text.as_mut() else { return 0.0 };
         engine.shape(&crate::data::netq::TETHER.to_string(), &Live::fallback_style(dpr, [0, 0, 0, 255])).width
+    }
+
+    /// F5a: the configuration in use and whether its file existed.
+    pub fn config(&self) -> Option<&Config> {
+        self.cfg.as_ref()
+    }
+
+    pub fn config_present(&self) -> bool {
+        self.cfg_present
+    }
+
+    /// F5a: the theme of this run (the input of `settings::effective`); `None` for a bare `Live`.
+    pub fn theme(&self) -> Option<&Value> {
+        self.theme.as_ref()
+    }
+
+    /// F5a: the last result of the command items that are gone (`PanelLive.sync` stopped their panels).
+    pub fn forget_commands(&mut self, keys: &[String]) {
+        for key in keys {
+            self.last.commands.remove(key);
+        }
     }
 
     /// The visible own command items of `panel.json` (`PanelLive.sync`'s wanted set).
