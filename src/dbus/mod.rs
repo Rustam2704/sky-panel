@@ -2,6 +2,7 @@
 //! loop through a calloop channel, so the loop never blocks on the bus and never polls it.
 
 pub mod calls;
+pub mod desktopready;
 pub mod genmon_state;
 pub mod keyboard;
 pub mod kglobalaccel;
