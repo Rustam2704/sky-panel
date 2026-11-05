@@ -10,6 +10,7 @@
 //! to the default of that field, and any `TypeError`/`ValueError` anywhere in `load()` returning the built-in panel.
 
 pub mod pyvalue;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
 

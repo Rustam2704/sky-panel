@@ -1,0 +1,383 @@
+//! F5a (review R-2): the running panel follows `panel.json`.
+//!
+//! The original: `sky-genmond` watched `PANEL_JSON` with a GIO file monitor on the directory (sky-genmond:1093-1119) and on `CHANGES_DONE_HINT`
+//! / `CREATED` / `MOVED_IN` / `RENAMED` (an atomic replace) re-rendered everything and called `PanelLive.changed()`, which restarts a 300 ms
+//! timer (sky-genmond:907-910) whose firing re-reads the file once (`PanelLive.sync`, sky-genmond:912-926: the own command items, the
+//! signature of the declared panel). A `DELETED` of the file was the way back to the built-in panel (sky-genmond:1096-1109).
+//!
+//! Here: ONE inotify watch on the directory of the file (so a rename over it is seen; an event, not a poll) is a source of the calloop loop;
+//! every event that concerns the file name restarts the one 300 ms timer; its firing reads the file once ([`read`]) and the caller applies the
+//! result through ONE path ([`apply`]): the effective item list, every look, the command set, the action targets, then the scenes are laid
+//! out again. A file that fails to read, parse or validate changes nothing: the last good state stays and the rejection is logged (the
+//! original's `load()` would have shown the built-in panel; the owner's launch rule for this step keeps the last good one). A missing file
+//! is the built-in panel, as in the original.
+//!
+//! The pieces that need the Wayland state are in `wayland::settings_live`; everything here works on plain values so that it is tested
+//! without a compositor.
+
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+use std::time::Duration;
+
+use calloop::generic::Generic;
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use rustix::fs::inotify;
+
+use super::pyvalue::{self, Value};
+use super::{Config, DesktopDirs, EffItem, Env};
+use crate::items::scene::SceneInputs;
+use crate::log;
+
+/// `GLib.timeout_add(300, self.fire)` of `PanelLive.changed` (sky-genmond:910).
+pub const DEBOUNCE_MS: u64 = 300;
+
+/// What one reading of `panel.json` gives: the validated configuration, whether the file exists, the effective rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loaded {
+    pub cfg: Config,
+    pub present: bool,
+    pub items: Vec<EffItem>,
+}
+
+/// Read `path` once. A missing file is the built-in panel (`present = false`); anything else that is wrong (unreadable, not UTF-8, not JSON,
+/// not an object, a rule of `validate()`, a theme without a token the looks need) is an `Err` with the reason: the caller keeps what it has.
+pub fn read(path: &Path, theme: &Value, desktop: &DesktopDirs, env: &Env) -> Result<Loaded, String> {
+    let (cfg, present) = match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
+            let raw = pyvalue::parse(&text).map_err(|e| e.0)?;
+            if !raw.is_object() {
+                return Err("not a JSON object".to_string());
+            }
+            (super::validate(&raw, false, env).map_err(|e| e.to_string())?, true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Config::defaults(), false),
+        Err(e) => return Err(e.to_string()),
+    };
+    let items = super::effective(&cfg, theme, desktop).map_err(|e| e.to_string())?;
+    Ok(Loaded { cfg, present, items })
+}
+
+/// What [`apply`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Applied {
+    /// the effective rows (order, visibility, gaps, scales, ids, targets) differ from the ones in use
+    pub items_changed: bool,
+    /// the looks (colours, fonts, text scale) or the file's presence differ
+    pub looks_changed: bool,
+}
+
+impl Applied {
+    pub fn any(self) -> bool {
+        self.items_changed || self.looks_changed
+    }
+}
+
+/// The one path of a settings change into the scene inputs: the item list and every resource that is made from the looks. Facts, the
+/// command hub and the theme-only resources stay. Nothing is changed when `loaded` equals what is in use.
+pub fn apply(inputs: &mut SceneInputs, loaded: Loaded) -> Applied {
+    let items_changed = inputs.items != loaded.items;
+    let looks_changed = inputs.live.config() != Some(&loaded.cfg) || inputs.live.config_present() != loaded.present;
+    if items_changed {
+        inputs.items = loaded.items;
+    }
+    if looks_changed || items_changed {
+        inputs.live.apply_config(loaded.cfg, loaded.present);
+    }
+    Applied { items_changed, looks_changed }
+}
+
+/// The restartable timer of the loop's data type `D` (a field of it; see `wayland::sources::Sources`).
+#[derive(Default)]
+pub struct Debounce {
+    pending: Option<RegistrationToken>,
+}
+
+/// The inotify descriptor of the directory, registered with the loop; only the events of `name` count.
+struct DirWatch {
+    fd: OwnedFd,
+    name: String,
+}
+
+impl AsFd for DirWatch {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl DirWatch {
+    /// The watch is on the DIRECTORY: `sky-panel set` (and any editor) replaces the file by a rename, which a watch on the file's inode
+    /// would not follow. The events are the ones of the original's monitor: a finished write, a creation, a rename into the directory,
+    /// a deletion.
+    fn open(path: &Path) -> io::Result<DirWatch> {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the settings path has no file name"))?.to_string();
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+        inotify::add_watch(&fd, dir, inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE)?;
+        Ok(DirWatch { fd, name })
+    }
+
+    /// Read everything queued; true when an event concerned the file.
+    fn drain(&self) -> bool {
+        let mut hit = false;
+        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&self.fd, &mut buf);
+        while let Ok(ev) = reader.next() {
+            if ev.file_name().and_then(|n| n.to_str().ok()).is_some_and(|n| n == self.name) {
+                hit = true;
+            }
+        }
+        hit
+    }
+}
+
+/// Watch `path` in the loop: every event of the file restarts the [`DEBOUNCE_MS`] timer (`debounce` finds it in the loop data) and its
+/// firing calls `fire`. Errors only when the directory cannot be watched or the source cannot be inserted.
+pub fn watch<D: 'static>(handle: &LoopHandle<'static, D>, path: &Path, debounce: fn(&mut D) -> &mut Debounce, fire: fn(&mut D)) -> io::Result<()> {
+    let watch = DirWatch::open(path)?;
+    let timers = handle.clone();
+    handle
+        .insert_source(Generic::new(watch, Interest::READ, Mode::Level), move |_, watch, data: &mut D| {
+            if watch.drain() {
+                restart(&timers, debounce, fire, data);
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(())
+}
+
+/// `PanelLive.changed`: `GLib.source_remove(timer)` then `timeout_add(300, fire)`.
+fn restart<D: 'static>(handle: &LoopHandle<'static, D>, debounce: fn(&mut D) -> &mut Debounce, fire: fn(&mut D), data: &mut D) {
+    if let Some(old) = debounce(data).pending.take() {
+        handle.remove(old);
+    }
+    let token = handle.insert_source(Timer::from_duration(Duration::from_millis(DEBOUNCE_MS)), move |_, _, data: &mut D| {
+        debounce(data).pending = None;
+        fire(data);
+        TimeoutAction::Drop
+    });
+    match token {
+        Ok(t) => debounce(data).pending = Some(t),
+        Err(e) => log::error("source-failed", &[("source", "settings-debounce"), ("error", &e.to_string())]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::SystemFcMatch;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new() -> Scratch {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!("sky-panel-watch-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).expect("dir");
+            Scratch(dir)
+        }
+        fn file(&self) -> std::path::PathBuf {
+            self.0.join("panel.json")
+        }
+        /// what `sky-panel set` does: a temporary file in the directory, then a rename over the file
+        fn replace(&self, text: &str) {
+            let tmp = self.0.join("panel.json.tmp");
+            std::fs::write(&tmp, text).expect("write");
+            std::fs::rename(&tmp, self.file()).expect("rename");
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn theme() -> Value {
+        pyvalue::parse(&std::fs::read_to_string(THEME).expect("theme")).expect("theme json")
+    }
+
+    fn load(path: &Path) -> Result<Loaded, String> {
+        read(path, &theme(), &DesktopDirs { dirs: vec![] }, &Env { fc: &SystemFcMatch, cwd: "/".into() })
+    }
+
+    fn kinds(l: &Loaded) -> Vec<(&str, bool)> {
+        l.items.iter().map(|i| (i.kind.as_str(), i.visible)).collect()
+    }
+
+    #[test]
+    fn a_missing_file_is_the_built_in_panel() {
+        let dir = Scratch::new();
+        let l = load(&dir.file()).expect("defaults");
+        assert!(!l.present);
+        assert_eq!(l.cfg, Config::defaults());
+        assert!(l.items.iter().any(|i| i.kind == "clock" && i.visible));
+    }
+
+    #[test]
+    fn a_bad_file_is_rejected_with_a_reason() {
+        let dir = Scratch::new();
+        for (text, what) in [("{", "broken json"), ("[1]", "not an object"), (r#"{"look": {"text_scale": "wide"}}"#, "a rule of validate()")] {
+            std::fs::write(dir.file(), text).expect("write");
+            assert!(load(&dir.file()).is_err(), "{what}");
+        }
+        std::fs::write(dir.file(), [0xff, 0xfe, 0x00]).expect("write");
+        assert_eq!(load(&dir.file()), Err("not UTF-8".to_string()));
+    }
+
+    #[test]
+    fn a_change_of_the_file_changes_the_effective_rows() {
+        let dir = Scratch::new();
+        let base = load(&dir.file()).expect("defaults");
+        // hide the clock
+        let at = base.cfg.items.iter().position(|i| i.kind.name() == "clock").expect("clock");
+        assert!(base.cfg.items[at].visible);
+        let mut hidden = base.cfg.clone();
+        hidden.items[at].visible = false;
+        dir.replace(&hidden.to_value().dumps());
+        let changed = load(&dir.file()).expect("valid");
+        assert!(changed.present);
+        assert!(kinds(&changed).contains(&("clock", false)), "{:?}", kinds(&changed));
+        assert_ne!(kinds(&base), kinds(&changed));
+    }
+
+    // ---- one rebuild path: settings change -> items, looks, command set, scene -----------------------------------------------------
+
+    fn inputs() -> SceneInputs {
+        let text = std::fs::read_to_string(THEME).expect("theme");
+        let items = super::super::effective(&Config::defaults(), &theme(), &DesktopDirs { dirs: vec![] }).expect("effective");
+        let palette = crate::theme::palette_from_json(&text).expect("palette");
+        SceneInputs { items, palette, text: None, fire: Default::default(), fixed_time: None, live: crate::items::live::Live::default(), build_output: None }
+    }
+
+    fn scene_kinds(inputs: &mut SceneInputs) -> Vec<String> {
+        let scene = crate::items::scene::Scene::build(inputs, (2057, 47), (2057, 47), 1.0).expect("scene");
+        let mut kinds: Vec<String> = scene.hit_table().areas.iter().map(|a| a.key.clone()).collect();
+        kinds.dedup();
+        kinds
+    }
+
+    fn doc(items: &str, look: &str) -> String {
+        format!(r#"{{"items": [{items}], "look": {look}}}"#)
+    }
+
+    #[test]
+    fn a_settings_change_gives_a_new_item_list_layout_and_command_set() {
+        let dir = Scratch::new();
+        let mut inp = inputs();
+        let first = load(&dir.file()).expect("defaults");
+        assert!(apply(&mut inp, first).any(), "the first reading replaces the empty config");
+        let before = scene_kinds(&mut inp);
+        assert!(before.contains(&"clock".to_string()) && before.contains(&"wifi".to_string()), "{before:?}");
+        assert!(inp.live.command_specs().is_empty());
+
+        // hide the clock, move wifi in front of the apple, add an own command item
+        let text = doc(
+            r#"{"kind":"wifi"},{"kind":"apple"},{"kind":"clock","visible":false},{"kind":"command","id":"up time","exec":"echo hi","period":2000,"click":"true"}"#,
+            "{}",
+        );
+        dir.replace(&text);
+        let loaded = load(&dir.file()).expect("valid");
+        let applied = apply(&mut inp, loaded);
+        assert!(applied.items_changed && applied.looks_changed, "{applied:?}");
+        let after = scene_kinds(&mut inp);
+        assert!(!after.contains(&"clock".to_string()), "hidden: {after:?}");
+        let (w, a) = (after.iter().position(|k| k == "wifi"), after.iter().position(|k| k == "apple"));
+        assert!(w.is_some() && a.is_some() && w < a, "reordered: {after:?}");
+        assert!(after.contains(&"up_time".to_string()), "the command item has its own area: {after:?}");
+        let specs = inp.live.command_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!((specs[0].key.as_str(), specs[0].exec.as_str(), specs[0].period_ms), ("up_time", "echo hi", 2000));
+        let row = inp.items.iter().find(|i| i.key == "up_time").expect("row");
+        assert_eq!(row.click.as_deref(), Some("true"), "the click target of the actions comes from this row");
+    }
+
+    #[test]
+    fn a_look_change_alone_is_a_looks_change_and_the_same_file_changes_nothing() {
+        let dir = Scratch::new();
+        let mut inp = inputs();
+        dir.replace(&doc(r#"{"kind":"clock"},{"kind":"apple"}"#, "{}"));
+        assert!(apply(&mut inp, load(&dir.file()).expect("valid")).any());
+        assert_eq!(apply(&mut inp, load(&dir.file()).expect("valid")), Applied { items_changed: false, looks_changed: false });
+        dir.replace(&doc(r#"{"kind":"clock"},{"kind":"apple"}"#, r##"{"text_scale": 1.25, "accent": "#ff0000"}"##));
+        let applied = apply(&mut inp, load(&dir.file()).expect("valid"));
+        assert!(applied.looks_changed && !applied.items_changed, "{applied:?}");
+        assert_eq!(inp.live.config().map(|c| c.look.text_scale), Some(1.25));
+        assert_eq!(inp.live.config().and_then(|c| c.look.accent.clone()).as_deref(), Some("#ff0000"));
+    }
+
+    #[test]
+    fn an_invalid_file_is_rejected_and_the_state_in_use_is_untouched() {
+        let dir = Scratch::new();
+        let mut inp = inputs();
+        dir.replace(&doc(r#"{"kind":"clock"},{"kind":"apple"},{"kind":"command","id":"a","exec":"echo a"}"#, "{}"));
+        apply(&mut inp, load(&dir.file()).expect("valid"));
+        let (items, specs, cfg) = (inp.items.clone(), inp.live.command_specs(), inp.live.config().cloned());
+        // the caller applies only an Ok reading (`App::settings_changed`): an Err changes nothing
+        for bad in ["{", "[]", "", r#"{"look": {"text_scale": "wide"}}"#] {
+            dir.replace(bad);
+            assert!(load(&dir.file()).is_err(), "{bad}");
+        }
+        assert_eq!((inp.items, inp.live.command_specs(), inp.live.config().cloned()), (items, specs, cfg));
+    }
+
+    /// The loop data of the watch tests: how many times the timer fired.
+    #[derive(Default)]
+    struct Probe {
+        debounce: Debounce,
+        fired: u32,
+    }
+
+    fn run_for(event_loop: &mut calloop::EventLoop<'static, Probe>, probe: &mut Probe, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            event_loop.dispatch(Some(Duration::from_millis(20)), probe).expect("dispatch");
+        }
+    }
+
+    #[test]
+    fn a_rename_over_the_file_fires_once_after_the_debounce() {
+        let dir = Scratch::new();
+        dir.replace("{}");
+        let mut event_loop: calloop::EventLoop<'static, Probe> = calloop::EventLoop::try_new().expect("loop");
+        watch(&event_loop.handle(), &dir.file(), |p| &mut p.debounce, |p| p.fired += 1).expect("watch");
+        let mut probe = Probe::default();
+        // a burst of three replacements inside the window is ONE firing, and not before the window has passed
+        for _ in 0..3 {
+            dir.replace("{}");
+            run_for(&mut event_loop, &mut probe, 50);
+        }
+        assert_eq!(probe.fired, 0, "the timer restarts with every event");
+        run_for(&mut event_loop, &mut probe, DEBOUNCE_MS + 400);
+        assert_eq!(probe.fired, 1);
+        // a deletion is an event too (the way back to the built-in panel)
+        std::fs::remove_file(dir.file()).expect("rm");
+        run_for(&mut event_loop, &mut probe, DEBOUNCE_MS + 400);
+        assert_eq!(probe.fired, 2);
+    }
+
+    #[test]
+    fn other_files_of_the_directory_do_not_fire() {
+        let dir = Scratch::new();
+        let mut event_loop: calloop::EventLoop<'static, Probe> = calloop::EventLoop::try_new().expect("loop");
+        watch(&event_loop.handle(), &dir.file(), |p| &mut p.debounce, |p| p.fired += 1).expect("watch");
+        let mut probe = Probe::default();
+        std::fs::write(dir.0.join("panel.seq"), "1").expect("write");
+        std::fs::write(dir.0.join("launchers.json"), "[]").expect("write");
+        run_for(&mut event_loop, &mut probe, DEBOUNCE_MS + 300);
+        assert_eq!(probe.fired, 0);
+    }
+
+    #[test]
+    fn a_directory_that_is_not_there_is_an_error_not_a_panic() {
+        let dir = Scratch::new();
+        let event_loop: calloop::EventLoop<'static, Probe> = calloop::EventLoop::try_new().expect("loop");
+        assert!(watch(&event_loop.handle(), &dir.0.join("nope/panel.json"), |p| &mut p.debounce, |p| p.fired += 1).is_err());
+    }
+}

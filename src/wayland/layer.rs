@@ -439,6 +439,13 @@ impl Panel {
         }
     }
 
+    /// F5a: `panel.json` changed (the caller has already replaced `env.inputs.items` and the looks): the scene is laid out and built again
+    /// for the same layer surface (the surface, its size and its scale stay) and drawn whole.
+    pub fn settings_changed(&mut self, env: &mut DrawEnv<'_>) {
+        self.draw.built_for = None;
+        self.present(env);
+    }
+
     /// The compositor says the frame was shown: deferred animation damage goes out now.
     pub fn frame_done(&mut self, wait: u32, env: &mut DrawEnv<'_>) {
         if self.draw.frame_wait != Some(wait) {
