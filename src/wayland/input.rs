@@ -236,11 +236,23 @@ pub struct Interaction {
     pressed: [Option<Pressed>; 3],
     /// the item whose popup underline is shown (`popupOpen`)
     underline: Option<usize>,
+    /// Hover that moved because the TABLE changed under a still source (review R-15): what QtQuick sends as hover leave / enter when
+    /// the item under the pointer changes. Kept by item key (the indices of the old table are gone); the application takes it after
+    /// the event that replaced the table.
+    rehover: Vec<HoverMove>,
+}
+
+/// One source's hover moved with a new table: the item it left (by key) and the area of the new table it entered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverMove {
+    pub left: Option<String>,
+    pub entered: Option<usize>,
+    pub source: Source,
 }
 
 impl Interaction {
     pub fn new(table: HitTable) -> Interaction {
-        Interaction { table, pos: [None; 3], hover: [None; 3], pressed: [None; 3], underline: None }
+        Interaction { table, pos: [None; 3], hover: [None; 3], pressed: [None; 3], underline: None, rehover: Vec::new() }
     }
 
     pub fn table(&self) -> &HitTable {
@@ -249,6 +261,11 @@ impl Interaction {
 
     pub fn underline(&self) -> Option<usize> {
         self.underline
+    }
+
+    /// The hover moves of the table replacements since the last call (see [`HoverMove`]).
+    pub fn take_rehover(&mut self) -> Vec<HoverMove> {
+        std::mem::take(&mut self.rehover)
     }
 
     pub fn hovered(&self, source: Source) -> Option<usize> {
@@ -421,6 +438,7 @@ impl Interaction {
         let keys: Vec<String> = self.table.areas.iter().map(|a| a.key.clone()).collect();
         let carry = |old: Option<usize>| old.and_then(|o| keys.get(o)).and_then(|k| table.areas.iter().position(|a| &a.key == k));
         let underline = carry(self.underline);
+        let hovered_before: Vec<Option<String>> = self.hover.iter().map(|h| h.and_then(|o| keys.get(o).cloned())).collect();
         self.table = table;
         self.underline = underline;
         self.pressed = [None; 3];
@@ -428,6 +446,11 @@ impl Interaction {
         let mut ignored = Vec::new();
         for src in Source::ALL {
             self.rehover(src, &mut ignored);
+            let entered = self.hover[src.index()];
+            let left = hovered_before[src.index()].clone();
+            if left.as_deref() != entered.map(|a| self.table.areas[a].key.as_str()) {
+                self.rehover.push(HoverMove { left, entered, source: src });
+            }
         }
         let mut fx: Vec<Effect> = Vec::new();
         if let Some(a) = self.underline {
@@ -918,6 +941,9 @@ mod tests {
         assert_eq!(i.underline(), Some(1));
         assert!(fx.contains(&Effect::Underline { area: 1, on: true }) && fx.contains(&Effect::Lit { area: 1, on: true }), "{fx:?}");
         assert_eq!(i.hovered(Source::Pointer), None);
+        // R-15: the hover that ended with the layout is reported by key, once
+        assert_eq!(i.take_rehover(), vec![HoverMove { left: Some("audio".to_string()), entered: None, source: Source::Pointer }]);
+        assert!(i.take_rehover().is_empty());
         // an underline whose item is gone is dropped
         let fx = i.replace_table(HitTable { areas: vec![area("apple", "apple", 0, 0.0, 60.0)] });
         assert!(fx.is_empty() && i.underline().is_none());

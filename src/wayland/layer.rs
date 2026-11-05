@@ -527,6 +527,11 @@ impl Panel {
         Some(AreaInfo { key: a.key.clone(), kind: a.kind.clone(), slot: a.slot, tooltip: scene.tooltip_of(index, now) })
     }
 
+    /// The hover moves of this panel's table replacements since the last call (review R-15).
+    pub fn take_rehover(&mut self) -> Vec<super::input::HoverMove> {
+        self.draw.interaction.as_mut().map(Interaction::take_rehover).unwrap_or_default()
+    }
+
     /// A source is gone (capability or tool removed): its hover and held button end. The effects go back to the caller (the tooltip
     /// model must hear a hover that ended with the device).
     pub fn input_reset(&mut self, src: Source, env: &mut DrawEnv<'_>) -> Vec<Effect> {

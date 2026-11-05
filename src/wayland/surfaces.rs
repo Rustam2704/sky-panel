@@ -572,6 +572,16 @@ impl Surfaces {
         self.model.shown();
     }
 
+    /// The item under a still pointer changed with a new layout (review R-15): the leave is known by the item's key only.
+    pub fn hover_left(&mut self, panel: u32, key: &str, cx: &mut Cx<'_, '_>) {
+        let who = Owner { panel, key: key.to_string() };
+        if self.hover.as_ref() == Some(&who) {
+            self.hover = None;
+        }
+        let acts = self.model.leave(&who);
+        self.run(acts, cx);
+    }
+
     /// One effect of the input model of a panel.
     pub fn effect(&mut self, panel: u32, effect: &super::input::Effect, cx: &mut Cx<'_, '_>) {
         use super::input::{Button, Effect};
@@ -757,6 +767,33 @@ impl App {
         }
         if open_menu {
             self.open_menu_at(id, ev);
+        }
+    }
+
+    /// After an event that replaced a panel's hit table: the hover that moved with it reaches the tooltip model (review R-15).
+    pub(crate) fn deliver_rehover(&mut self) {
+        use super::input::Effect;
+        let moves: Vec<(u32, Vec<super::input::HoverMove>)> =
+            self.panels.iter_mut().map(|p| (p.id, p.take_rehover())).filter(|(_, m)| !m.is_empty()).collect();
+        if moves.is_empty() {
+            return;
+        }
+        let now = self.inputs.now();
+        let panels = &self.panels;
+        let areas = |p: u32, r: AreaRef<'_>| panels.iter().find(|x| x.id == p).and_then(|x| x.area_info(r, now));
+        let geoms: Vec<(u32, Option<PanelGeom>)> = self.panels.iter().map(|p| (p.id, self.panel_geom(p.id))).collect();
+        let geom_of = |p: u32| geoms.iter().find(|(k, _)| *k == p).and_then(|(_, g)| *g);
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geom_of, open_menu: false };
+        for (id, list) in moves {
+            for m in list {
+                if let Some(key) = &m.left {
+                    self.surfaces.hover_left(id, key, &mut cx);
+                }
+                if let Some(area) = m.entered {
+                    self.surfaces.effect(id, &Effect::Hover { area, enter: true, source: m.source }, &mut cx);
+                }
+            }
         }
     }
 

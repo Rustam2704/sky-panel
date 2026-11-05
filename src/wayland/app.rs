@@ -995,6 +995,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     while !app.exit {
         event_loop.dispatch(None, &mut app).map_err(|e| format!("event loop: {e}"))?;
+        // a layout that changed under a still pointer in this dispatch: its hover leave / enter reach the tooltip now
+        app.deliver_rehover();
     }
     for panel in std::mem::take(&mut app.panels) {
         panel.destroy(&app.globals);
