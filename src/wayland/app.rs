@@ -673,6 +673,8 @@ impl App {
         panel.configure(serial, w, h, &mut env);
         self.sync_timers();
         self.popup_resync();
+        // step 5.6: the unit is Type=notify; READY=1 goes out once every panel has its size, i.e. its zone is in force (src/notify.rs)
+        crate::notify::ready_once(self.panels.iter().all(|p| p.placement().is_some()));
     }
 
     fn panel_scale(&mut self, id: u32, scale120: u32) {

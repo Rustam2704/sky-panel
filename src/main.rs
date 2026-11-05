@@ -6,6 +6,12 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("set") {
         std::process::exit(sky_panel::cli::set_main(&args[2..]));
     }
+    // step 5.6: the one-command switch to this panel and back (src/migrate.rs)
+    match args.get(1).map(String::as_str) {
+        Some("migrate") => std::process::exit(sky_panel::migrate::main(&args[2..], sky_panel::migrate::Mode::Migrate)),
+        Some("rollback") => std::process::exit(sky_panel::migrate::main(&args[2..], sky_panel::migrate::Mode::Rollback)),
+        _ => {}
+    }
     if let Err(e) = sky_panel::wayland::app::run() {
         sky_panel::log::error("fatal", &[("error", &e.to_string())]);
         std::process::exit(1);

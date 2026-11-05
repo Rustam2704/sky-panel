@@ -11,6 +11,8 @@ pub mod geometry;
 pub mod items;
 pub mod layout;
 pub mod log;
+pub mod migrate;
+pub mod notify;
 pub mod render;
 pub mod settings;
 pub mod start;

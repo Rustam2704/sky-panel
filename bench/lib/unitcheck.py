@@ -30,7 +30,7 @@ import sys
 import time
 
 ALLOWED = {"show", "cat", "start", "stop", "reset-failed", "daemon-reload", "is-system-running", "is-active", "status", "list-units",
-           "kill", "restart"}
+           "kill", "restart", "enable", "disable", "is-enabled", "is-failed", "list-unit-files"}
 
 
 class Stop(Exception):
