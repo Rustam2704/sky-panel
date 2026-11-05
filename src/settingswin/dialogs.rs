@@ -1,0 +1,267 @@
+//! The modal dialogs of the settings window: the colour chooser (`KQuickControls.ColorButton`'s dialog, no alpha channel) and the font
+//! chooser (`QtQuick.Dialogs.FontDialog`, family only: the pages take `selectedFont.family`). Both are drawn over a dimmed window.
+
+use super::geom::Rect;
+use super::input::{Ev, Key};
+use super::kit::{Align, Gui, T, with_alpha};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogOut {
+    None,
+    Accept,
+    Cancel,
+}
+
+/// `"#rrggbb"` of a colour (lower case, two digits per channel: `SkyColorField.hex`, QML:20).
+pub fn hex_of(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// A typed colour: `#rrggbb` or `rrggbb`.
+pub fn parse_hex_input(s: &str) -> Option<[u8; 3]> {
+    let t = s.trim();
+    let t = t.strip_prefix('#').unwrap_or(t);
+    if t.len() != 6 || !t.is_ascii() {
+        return None;
+    }
+    let ch = |i: usize| u8::from_str_radix(&t[i..i + 2], 16).ok();
+    Some([ch(0)?, ch(2)?, ch(4)?])
+}
+
+/// The family names of `fc-list : family` (`Family A,Family B` per line: the first name, sorted, without repeats).
+pub fn parse_fc_families(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = text.lines().filter_map(|l| l.split(',').next()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    v.sort_by_key(|s| s.to_lowercase());
+    v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    v
+}
+
+/// The installed font families (fontconfig, the same database the panel's `fc-match` calls read).
+pub fn installed_families() -> Vec<String> {
+    match std::process::Command::new("fc-list").args([":", "family"]).output() {
+        Ok(o) if o.status.success() => parse_fc_families(&String::from_utf8_lossy(&o.stdout)),
+        Ok(o) => {
+            crate::log::warn("settings-fonts", &[("error", &format!("fc-list exited with {}", o.status))]);
+            Vec::new()
+        }
+        Err(e) => {
+            crate::log::warn("settings-fonts", &[("error", &e.to_string())]);
+            Vec::new()
+        }
+    }
+}
+
+impl Gui<'_> {
+    /// Dims the window, draws the dialog frame of `size` centred in `win` with its title; returns the frame.
+    pub fn dialog_frame(&mut self, win: Rect, size: (f64, f64), title: &str) -> Rect {
+        self.fill(win, 0.0, [0, 0, 0, 150]);
+        let w = size.0.min(win.w - 24.0);
+        let h = size.1.min(win.h - 24.0);
+        let f = Rect::new(win.x + ((win.w - w) / 2.0).trunc(), win.y + ((win.h - h) / 2.0).trunc(), w, h);
+        self.fill(f.inset(-3.0), 8.0, [0, 0, 0, 90]);
+        self.fill(f, 6.0, self.pal.window);
+        self.stroke(f, 6.0, self.pal.border, 1.0);
+        self.text_in(Rect::new(f.x + 16.0, f.y + 10.0, f.w - 32.0, 26.0), title, T::BOLD, Align::Left);
+        self.fill(Rect::new(f.x, f.y + 40.0, f.w, 1.0), 0.0, self.pal.border);
+        f
+    }
+
+    /// OK / Cancel at the bottom of a dialog frame. Enter accepts and Escape cancels when no field took the key.
+    pub fn dialog_buttons(&mut self, f: Rect, ok_enabled: bool) -> DialogOut {
+        let y = f.bottom() - 42.0;
+        let cancel = self.button("dlg.cancel", Rect::new(f.right() - 16.0 - 96.0, y, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
+        let ok = self.button("dlg.ok", Rect::new(f.right() - 16.0 - 96.0 - 8.0 - 96.0, y, 96.0, 30.0), Some("dialog-ok"), "OK", ok_enabled);
+        if ok {
+            return DialogOut::Accept;
+        }
+        if cancel {
+            return DialogOut::Cancel;
+        }
+        DialogOut::None
+    }
+
+    /// Escape / Enter of a dialog, to call after its widgets.
+    pub fn dialog_keys(&mut self, ok_enabled: bool) -> DialogOut {
+        if self.consumed_already() {
+            return DialogOut::None;
+        }
+        match self.ev {
+            Some(Ev::Key(Key::Escape, _)) => {
+                self.consume();
+                DialogOut::Cancel
+            }
+            Some(Ev::Key(Key::Enter, _)) if ok_enabled => {
+                self.consume();
+                DialogOut::Accept
+            }
+            _ => DialogOut::None,
+        }
+    }
+}
+
+/// The colour chooser.
+pub struct ColourDialog {
+    pub title: String,
+    pub rgb: [u8; 3],
+    pub hex: String,
+}
+
+impl ColourDialog {
+    /// `initial`: `#rrggbb` (the colour set, or the default colour that is shown dimmed).
+    pub fn new(title: &str, initial: &str) -> ColourDialog {
+        let rgb = parse_hex_input(initial).unwrap_or([0x80, 0x80, 0x80]);
+        ColourDialog { title: title.to_string(), rgb, hex: hex_of(rgb) }
+    }
+
+    pub fn result(&self) -> String {
+        hex_of(self.rgb)
+    }
+
+    pub fn frame(&mut self, g: &mut Gui, win: Rect) -> DialogOut {
+        let f = g.dialog_frame(win, (380.0, 290.0), &self.title);
+        let x = f.x + 16.0;
+        let swatch = Rect::new(f.right() - 16.0 - 72.0, f.y + 56.0, 72.0, 72.0);
+        g.fill(swatch, 4.0, [self.rgb[0], self.rgb[1], self.rgb[2], 255]);
+        g.stroke(swatch, 4.0, g.pal.border, 1.0);
+        let names = ["Red", "Green", "Blue"];
+        for (i, name) in names.iter().enumerate() {
+            let y = f.y + 52.0 + i as f64 * 28.0;
+            g.label(Rect::new(x, y, 50.0, 24.0), name, T::NORMAL);
+            if let Some(v) = g.slider(&format!("dlg.colour.{i}"), Rect::new(x + 52.0, y, 150.0, 24.0), f64::from(self.rgb[i]), 0.0, 255.0, 1.0) {
+                self.rgb[i] = v.round().clamp(0.0, 255.0) as u8;
+                self.hex = hex_of(self.rgb);
+            }
+            g.text_in(Rect::new(x + 206.0, y, 30.0, 24.0), &self.rgb[i].to_string(), T::NORMAL, Align::Right);
+        }
+        let y = f.y + 52.0 + 3.0 * 28.0 + 12.0;
+        g.label(Rect::new(x, y, 50.0, 28.0), "Hex", T::NORMAL);
+        let out = g.text_field("dlg.colour.hex", Rect::new(x + 52.0, y, 110.0, 28.0), &mut self.hex, "#rrggbb", true);
+        if out.changed
+            && let Some(c) = parse_hex_input(&self.hex)
+        {
+            self.rgb = c;
+        }
+        if out.finished {
+            self.hex = hex_of(self.rgb);
+        }
+        match g.dialog_buttons(f, true) {
+            DialogOut::None => g.dialog_keys(true),
+            o => o,
+        }
+    }
+}
+
+/// The font chooser.
+pub struct FontDialog {
+    pub title: String,
+    pub families: Vec<String>,
+    pub filter: String,
+    pub selected: String,
+}
+
+impl FontDialog {
+    /// `current`: the family shown selected (the current font, or the application's default font family).
+    pub fn new(title: &str, families: Vec<String>, current: &str) -> FontDialog {
+        FontDialog { title: title.to_string(), families, filter: String::new(), selected: current.to_string() }
+    }
+
+    fn shown(&self) -> Vec<&String> {
+        let n = self.filter.to_lowercase();
+        self.families.iter().filter(|f| n.is_empty() || f.to_lowercase().contains(&n)).collect()
+    }
+
+    pub fn frame(&mut self, g: &mut Gui, win: Rect) -> DialogOut {
+        let f = g.dialog_frame(win, (460.0, 460.0), &self.title);
+        let x = f.x + 16.0;
+        g.text_field("dlg.font.filter", Rect::new(x, f.y + 52.0, f.w - 32.0, 28.0), &mut self.filter, "Search", true);
+        let list = Rect::new(x, f.y + 90.0, f.w - 32.0, f.h - 90.0 - 56.0);
+        let shown: Vec<String> = self.shown().into_iter().cloned().collect();
+        let row_h = 26.0;
+        let id = g.id("dlg.font.list");
+        g.focusable(id, true);
+        let off = g.scroll_offset(id ^ 0x11, list, row_h * shown.len() as f64);
+        match g.ev.clone() {
+            Some(Ev::Down(_, y)) if g.hit(list) => {
+                g.consume();
+                g.st.focus = Some(id);
+                let i = ((y - list.y + off) / row_h).floor();
+                if i >= 0.0 && (i as usize) < shown.len() {
+                    self.selected = shown[i as usize].clone();
+                }
+            }
+            Some(Ev::Key(k @ (Key::Up | Key::Down), _)) if g.focused(id) => {
+                g.consume();
+                let at = shown.iter().position(|s| *s == self.selected);
+                let to = match (k, at) {
+                    (Key::Up, Some(i)) => i.saturating_sub(1),
+                    (Key::Down, Some(i)) => (i + 1).min(shown.len().saturating_sub(1)),
+                    _ => 0,
+                };
+                if let Some(s) = shown.get(to) {
+                    self.selected = s.clone();
+                    // keep the row visible
+                    let top = to as f64 * row_h;
+                    let cur = g.st.scroll.get(&(id ^ 0x11)).copied().unwrap_or(0.0);
+                    if top < cur {
+                        g.st.scroll.insert(id ^ 0x11, top);
+                    } else if top + row_h > cur + list.h {
+                        g.st.scroll.insert(id ^ 0x11, top + row_h - list.h);
+                    }
+                }
+            }
+            _ => {}
+        }
+        g.fill(list, 3.0, g.pal.field);
+        g.stroke(list, 3.0, if g.focused(id) { g.pal.accent } else { g.pal.border }, 1.0);
+        let hover = g.hit(list).then(|| ((g.st.pointer.1 - list.y + off) / row_h).floor());
+        let selected = self.selected.clone();
+        g.clipped(list.inset(1.0), |g| {
+            for (i, s) in shown.iter().enumerate() {
+                let y = list.y + 1.0 + i as f64 * row_h - off;
+                if y + row_h < list.y || y > list.bottom() {
+                    continue;
+                }
+                let row = Rect::new(list.x + 1.0, y, list.w - 2.0, row_h);
+                if *s == selected {
+                    g.fill(row, 0.0, with_alpha(g.pal.accent, 0.6));
+                } else if hover == Some(i as f64) {
+                    g.fill(row, 0.0, with_alpha(g.pal.accent, 0.2));
+                }
+                g.text_in(Rect::new(row.x + 8.0, row.y, row.w - 16.0, row.h), s, T::NORMAL, Align::Left);
+            }
+        });
+        match g.dialog_buttons(f, !self.selected.is_empty()) {
+            DialogOut::None => g.dialog_keys(!self.selected.is_empty()),
+            o => o,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trip() {
+        assert_eq!(hex_of([0x0d, 0x8e, 0xcb]), "#0d8ecb");
+        assert_eq!(parse_hex_input("#0D8ECB"), Some([0x0d, 0x8e, 0xcb]));
+        assert_eq!(parse_hex_input(" 0d8ecb "), Some([0x0d, 0x8e, 0xcb]));
+        assert_eq!(parse_hex_input("#0d8ec"), None);
+        assert_eq!(parse_hex_input("#0d8ecg"), None);
+        assert_eq!(parse_hex_input("#0d8ecé"), None);
+    }
+
+    #[test]
+    fn families_come_sorted_and_unique() {
+        let text = "Noto Sans,Noto Sans Regular\nDejaVu Sans\nnoto sans\n\nAdobe Source,Source\n";
+        assert_eq!(parse_fc_families(text), vec!["Adobe Source", "DejaVu Sans", "Noto Sans"]);
+    }
+
+    #[test]
+    fn colour_dialog_starts_from_the_given_colour() {
+        let d = ColourDialog::new("Accent colour", "#0d8ecb");
+        assert_eq!(d.result(), "#0d8ecb");
+        let d = ColourDialog::new("x", "");
+        assert_eq!(d.result(), "#808080");
+    }
+}

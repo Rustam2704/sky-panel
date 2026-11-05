@@ -1,0 +1,327 @@
+//! End-to-end tests of the window without a compositor: the real `Shell`, `Gui` and widgets run on a pixmap, events are fed the way
+//! `wl.rs` feeds them (one logic pass per event, one painting pass after), and the result is read from the `panel.json` the pages write
+//! through `cli::run_set`. Coordinates are those of the 900 x 700 window at scale 1 (see `pages.rs` and `shell.rs` for the layout).
+
+use serde_json::Value;
+use tiny_skia::Pixmap;
+
+use super::input::{Ev, Key, Mods};
+use super::kit::{Gui, GuiState, Pal, Pass};
+use super::session::tests::temp_factory;
+use super::shell::Shell;
+use crate::settingswin::geom::Rect;
+use crate::wayland::surfaces::Ui;
+
+const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
+
+struct H {
+    ui: Ui,
+    pal: Pal,
+    gst: GuiState,
+    pm: Pixmap,
+    shell: Shell,
+    dir: std::path::PathBuf,
+}
+
+impl H {
+    fn new() -> H {
+        let (factory, dir) = temp_factory(None);
+        let env = |_: &str| None;
+        let ui = Ui::load(&env, THEME).expect("a font and the theme");
+        let mut h = H { ui, pal: Pal::from_theme(THEME), gst: GuiState::default(), pm: Pixmap::new(900, 700).expect("pixmap"), shell: Shell::new(factory), dir };
+        h.pass(None, true);
+        h
+    }
+
+    fn pass(&mut self, ev: Option<Ev>, paint: bool) {
+        let mut g = Gui::new(&mut self.ui, &mut self.pm, &mut self.gst, &self.pal, Pass { dpr: 1.0, ev, mods: NO, paint });
+        self.shell.frame(&mut g, Rect::new(0.0, 0.0, 900.0, 700.0));
+        g.finish();
+    }
+
+    fn send(&mut self, ev: Ev) {
+        self.pass(Some(ev), false);
+        self.pass(None, true);
+    }
+
+    fn click(&mut self, x: f64, y: f64) {
+        self.send(Ev::Move(x, y));
+        self.send(Ev::Down(x, y));
+        self.send(Ev::Up(x, y));
+    }
+
+    fn type_text(&mut self, s: &str) {
+        self.send(Ev::Text(s.to_string()));
+    }
+
+    fn key(&mut self, k: Key) {
+        self.send(Ev::Key(k, NO));
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.dir.join("sky-desktop/panel.json")).unwrap_or_default()).unwrap_or(Value::Null)
+    }
+}
+
+impl Drop for H {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).unwrap_or_default();
+    }
+}
+
+// the Look page: the category (0, 56..112), Text size row at y 54, spin x 333..465 (minus 333..359, field 359..439, plus 439..465)
+const LOOK_CAT: (f64, f64) = (85.0, 84.0);
+const TEXT_PLUS: (f64, f64) = (452.0, 69.0);
+const TEXT_FIELD: (f64, f64) = (400.0, 69.0);
+
+#[test]
+fn a_click_on_plus_changes_panel_json_through_the_set_path() {
+    let mut h = H::new();
+    assert_eq!(h.shell.current(), super::shell::PageId::Icons);
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    assert_eq!(h.shell.current(), super::shell::PageId::Look);
+    assert!(!h.shell.apply_enabled);
+    h.click(TEXT_PLUS.0, TEXT_PLUS.1);
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.05));
+    assert!(h.shell.apply_enabled);
+}
+
+#[test]
+fn typing_in_a_spin_box_commits_on_enter() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    h.click(TEXT_FIELD.0, TEXT_FIELD.1);
+    // the focus selects the whole text, typing replaces it
+    h.type_text("115");
+    h.key(Key::Enter);
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.15));
+    // beyond the range: clamped to 150
+    h.click(TEXT_FIELD.0, TEXT_FIELD.1);
+    h.send(Ev::Key(Key::Char('a'), Mods { ctrl: true, ..NO }));
+    h.type_text("400");
+    h.key(Key::Enter);
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.5));
+}
+
+#[test]
+fn cancel_with_changes_asks_and_discard_restores_the_panel() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    h.click(TEXT_PLUS.0, TEXT_PLUS.1);
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.05));
+    // Cancel at the bottom right: the prompt opens, the window stays
+    h.click(900.0 - 16.0 - 48.0, 700.0 - 52.0 + 26.0);
+    assert!(!h.shell.quit);
+    // Discard: second button of the prompt (frame 440 x 190 centred: x 230..670, y 255..445; buttons at y 403)
+    h.click(670.0 - 16.0 - 96.0 - 8.0 - 50.0, 403.0 + 15.0);
+    assert!(h.shell.quit);
+    h.shell.shutdown();
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.0));
+}
+
+#[test]
+fn ok_keeps_the_changes_and_closes() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    h.click(TEXT_PLUS.0, TEXT_PLUS.1);
+    // OK = the leftmost of the three buttons: x 900-16-96-8-96-8-96 .. +96
+    h.click(900.0 - 16.0 - 96.0 - 8.0 - 96.0 - 8.0 - 48.0, 700.0 - 52.0 + 26.0);
+    assert!(h.shell.quit);
+    h.shell.shutdown();
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.05));
+}
+
+#[test]
+fn escape_closes_a_clean_window_and_prompts_a_changed_one() {
+    let mut h = H::new();
+    h.key(Key::Escape);
+    assert!(h.shell.quit);
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    h.click(TEXT_PLUS.0, TEXT_PLUS.1);
+    h.key(Key::Escape);
+    assert!(!h.shell.quit);
+    // Escape again cancels the prompt, Return then is OK
+    h.key(Key::Escape);
+    h.key(Key::Enter);
+    assert!(h.shell.quit);
+}
+
+#[test]
+fn switching_the_category_with_changes_asks_first() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    h.click(TEXT_PLUS.0, TEXT_PLUS.1);
+    // back to Icons: the prompt opens and the page stays
+    h.click(85.0, 28.0);
+    assert_eq!(h.shell.current(), super::shell::PageId::Look);
+    // Apply (leftmost of the prompt's three buttons) applies and opens Icons
+    h.click(670.0 - 16.0 - 96.0 - 8.0 - 100.0 - 8.0 - 48.0, 403.0 + 15.0);
+    assert_eq!(h.shell.current(), super::shell::PageId::Icons);
+    assert!(!h.shell.apply_enabled);
+    h.shell.shutdown();
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.05));
+}
+
+#[test]
+fn dragging_a_row_moves_the_item_around_the_hidden_kickoff() {
+    let mut h = H::new();
+    // rows: apple, spacer (fixed), dock, workspace ...; kickoff is not a row. Row height 46.8, handle x 171..201.
+    let (x, y0, y1) = (185.0, 2.0 * 46.8 + 20.0, 3.0 * 46.8 + 20.0);
+    h.send(Ev::Move(x, y0));
+    h.send(Ev::Down(x, y0));
+    h.send(Ev::Move(x, y1));
+    h.send(Ev::Up(x, y1));
+    let kinds: Vec<String> = h.json()["items"].as_array().map(|a| a.iter().map(|i| i["kind"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+    assert_eq!(&kinds[..5], ["apple", "kickoff", "spacer", "workspace", "dock"]);
+}
+
+#[test]
+fn a_fixed_row_cannot_be_dragged_and_nothing_crosses_it() {
+    let mut h = H::new();
+    let x = 185.0;
+    // drag the spacer (row 1, fixed)
+    h.send(Ev::Move(x, 46.8 + 20.0));
+    h.send(Ev::Down(x, 46.8 + 20.0));
+    h.send(Ev::Move(x, 3.0 * 46.8 + 20.0));
+    h.send(Ev::Up(x, 3.0 * 46.8 + 20.0));
+    // drag dock (row 2) up over the spacer: refused
+    h.send(Ev::Move(x, 2.0 * 46.8 + 20.0));
+    h.send(Ev::Down(x, 2.0 * 46.8 + 20.0));
+    h.send(Ev::Move(x, 20.0));
+    h.send(Ev::Up(x, 20.0));
+    let doc = h.json();
+    let kinds: Vec<&str> = doc["items"].as_array().map(|a| a.iter().map(|i| i["kind"].as_str().unwrap_or("")).collect()).unwrap_or_default();
+    // no `move` was made: either the file does not exist yet or the order is the default one
+    assert!(kinds.is_empty() || kinds[..4] == ["apple", "kickoff", "spacer", "dock"]);
+}
+
+#[test]
+fn the_add_dialog_makes_a_command_item_and_selects_it() {
+    let mut h = H::new();
+    // Add… (area.x + 8 .. +100, y = 648 - 40)
+    h.click(171.0 + 8.0 + 50.0, 648.0 - 40.0 + 15.0);
+    // the dialog (560 x 300 centred: x 170..730, y 200..500); OK is disabled while the command is empty
+    h.click(514.0 + 48.0, 458.0 + 15.0);
+    assert!(h.json()["items"].as_array().is_none_or(|a| a.iter().all(|i| i["kind"] != "command")));
+    // the command field (x 312.., y 300..330)
+    h.click(400.0, 315.0);
+    h.type_text("date +%T");
+    h.click(514.0 + 48.0, 458.0 + 15.0);
+    let doc = h.json();
+    let cmd = doc["items"].as_array().and_then(|a| a.iter().find(|i| i["kind"] == "command")).cloned();
+    let cmd = cmd.expect("the command item was added");
+    assert_eq!(cmd["exec"], serde_json::json!("date +%T"));
+    assert_eq!(cmd["period"], serde_json::json!(5000));
+    // it is selected: its fields are loaded
+    assert_eq!(h.shell.current(), super::shell::PageId::Icons);
+    assert!(h.shell.apply_enabled);
+}
+
+#[test]
+fn tab_walks_the_widgets_and_space_activates_a_button() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    // the category has the focus; the next widgets in call order: the font button, then the spin box's minus and plus buttons
+    h.key(Key::Tab);
+    h.key(Key::Tab);
+    h.key(Key::Tab);
+    h.key(Key::Space);
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.05));
+    // Shift+Tab goes back to the minus button: Space steps down again
+    h.send(Ev::Key(Key::ShiftTab, NO));
+    h.key(Key::Space);
+    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.0));
+}
+
+fn painted_pixels(h: &H) -> usize {
+    let bg = h.pal.window;
+    h.pm.pixels().iter().filter(|p| (p.red(), p.green(), p.blue()) != (bg[0], bg[1], bg[2])).count()
+}
+
+#[test]
+fn both_pages_paint_something() {
+    let mut h = H::new();
+    let icons = painted_pixels(&h);
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    let look = painted_pixels(&h);
+    assert!(icons > 20_000, "icons page painted {icons} px");
+    assert!(look > 5_000, "look page painted {look} px");
+}
+
+// the accent row of the Look page: y 144; swatch x 333..381, text, Default button x 487..579
+#[test]
+fn the_colour_chooser_sets_and_the_default_button_resets() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    h.click(350.0, 159.0);
+    // the dialog (380 x 290 centred: x 260..640, y 205..495): the hex field at x 328.., y 353..381
+    h.click(360.0, 367.0);
+    h.send(Ev::Key(Key::Char('a'), Mods { ctrl: true, ..NO }));
+    h.type_text("#112233");
+    // OK
+    h.click(472.0, 468.0);
+    assert_eq!(h.json()["look"]["accent"], serde_json::json!("#112233"));
+    // Default
+    h.click(487.0 + 46.0, 159.0);
+    assert_eq!(h.json()["look"]["accent"], Value::Null);
+}
+
+#[test]
+fn cancel_in_the_colour_chooser_changes_nothing() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    h.click(350.0, 159.0);
+    h.key(Key::Escape);
+    assert!(!h.shell.quit);
+    assert!(!h.shell.apply_enabled);
+    assert!(h.json()["look"]["accent"].is_null());
+}
+
+#[test]
+fn an_added_launcher_takes_the_typed_application() {
+    let mut h = H::new();
+    h.click(171.0 + 8.0 + 50.0, 648.0 - 40.0 + 15.0);
+    // the second type button, then the application combo (x 312.., y 300..330)
+    h.click(170.0 + 16.0 + 126.0 + 122.0 + 59.0, 252.0 + 15.0);
+    h.click(400.0, 315.0);
+    h.type_text("myapp-zz");
+    h.click(514.0 + 48.0, 458.0 + 15.0);
+    let doc = h.json();
+    let item = doc["items"].as_array().and_then(|a| a.iter().find(|i| i["kind"] == "launcher")).cloned().expect("launcher added");
+    assert_eq!(item["app"], serde_json::json!("myapp-zz"));
+}
+
+#[test]
+fn the_exec_field_of_the_selected_command_commits_on_enter() {
+    let mut h = H::new();
+    h.click(171.0 + 8.0 + 50.0, 648.0 - 40.0 + 15.0);
+    h.click(400.0, 315.0);
+    h.type_text("date");
+    h.click(514.0 + 48.0, 458.0 + 15.0);
+    // the new command is selected; its exec field is the first row of the own-fields block (y 454..484)
+    h.click(500.0, 469.0);
+    h.type_text(" -u");
+    h.key(Key::Enter);
+    let doc = h.json();
+    let item = doc["items"].as_array().and_then(|a| a.iter().find(|i| i["kind"] == "command")).cloned().expect("command added");
+    assert_eq!(item["exec"], serde_json::json!("date -u"));
+    // Remove (second button under the list) deletes it again
+    h.click(171.0 + 8.0 + 108.0 + 55.0, 608.0 + 15.0);
+    let doc = h.json();
+    assert!(doc["items"].as_array().is_some_and(|a| a.iter().all(|i| i["kind"] != "command")));
+}
+
+#[test]
+fn the_font_chooser_sets_a_family() {
+    let mut h = H::new();
+    h.click(LOOK_CAT.0, LOOK_CAT.1);
+    // the family button (x 333..531, y 16..46); the dialog (460 x 460 centred: x 220..680, y 120..580), first row of the list at y 211
+    h.click(400.0, 31.0);
+    h.click(300.0, 224.0);
+    h.click(512.0, 553.0);
+    let doc = h.json();
+    let family = doc["look"]["font"]["family"].as_str().unwrap_or("");
+    assert!(!family.is_empty(), "look.font = {}", doc["look"]["font"]);
+}

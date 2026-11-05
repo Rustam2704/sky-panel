@@ -13,6 +13,7 @@ pub mod layout;
 pub mod log;
 pub mod render;
 pub mod settings;
+pub mod settingswin;
 pub mod start;
 pub mod theme;
 pub mod tray;
