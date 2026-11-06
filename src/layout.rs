@@ -27,7 +27,7 @@
 
 use crate::settings::EffItem;
 
-mod qgrid;
+pub mod qgrid;
 use qgrid::{SizeHints, arrange_row, q_round};
 
 /// `Sky.PanelScale.referencePxPerLogicalPx`.
