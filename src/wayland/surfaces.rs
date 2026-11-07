@@ -76,7 +76,7 @@ impl Dispatch2<XdgPopup, App> for PopupData {
 // ----------------------------------------------------------------------------------------------------------------------------------
 // fonts, colours, frame
 
-pub use crate::data::sessionconfig::{delay_from_plasmarc, font_from_kdeglobals, icon_theme_from_kdeglobals};
+pub use crate::data::sessionconfig::{SessionConfig, delay_from_plasmarc, font_from_kdeglobals, icon_theme_from_kdeglobals};
 
 /// The pixel size Qt gives a font set by point size: `QFontDatabasePrivate::load` (`qfontdatabase.cpp:2867`) turns `pointSize * dpi / 72`
 /// (logical dpi 96) into a whole number of pixels (`std::floor(x * 100 + 0.5) / 100`, then `qRound`), so 11.5 pt is 15 px and 10 pt is 13 px,
@@ -143,18 +143,16 @@ pub struct Ui {
 
 impl Ui {
     /// `None` when no font can be loaded or the theme text is not a theme (the windows are then not shown; the log says why).
-    pub fn load(env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> Option<Ui> {
-        let home = env("HOME").unwrap_or_default();
-        let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
-        let kdeglobals = std::fs::read_to_string(PathBuf::from(config).join("kdeglobals")).unwrap_or_default();
-        let (family, pt) = font_from_kdeglobals(&kdeglobals);
-        let file = font_file(&family)?;
+    pub fn load(env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) -> Option<Ui> {
+        let family = &session.font_family;
+        let pt = session.font_pt;
+        let file = font_file(family)?;
         let engine = TextEngine::new(&[file.as_path()]).ok()?;
-        let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&family)).or_else(|| engine.families().into_iter().next())?;
+        let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(family)).or_else(|| engine.families().into_iter().next())?;
         let theme = pyvalue::Value::from_serde(&serde_json::from_str::<serde_json::Value>(theme_text).ok()?);
         let fg = theme.get("foreground").and_then(pyvalue::Value::as_str).and_then(|h| crate::theme::parse_hex(h).ok()).map_or([223, 232, 238, 255], |c| [c.0, c.1, c.2, 255]);
         let frame = NinePatch::from_svg(&ninepatch::substitute_tokens(FRAME_SVG, &theme))?;
-        Some(Ui { engine, family, pt, fg, frame, icons: IconThemes::from_env(env), icon_theme: icon_theme_from_kdeglobals(&kdeglobals) })
+        Some(Ui { engine, family, pt, fg, frame, icons: IconThemes::from_env(env), icon_theme: session.icon_theme.clone() })
     }
 
     /// The text style of a line of `factor` times the default font (the tooltip heading is 1.15, the menu 1.0) at `dpr`.
@@ -414,15 +412,15 @@ pub struct Surfaces {
 }
 
 impl Surfaces {
-    pub fn new(env: &dyn Fn(&str) -> Option<String>, theme_text: &str, tooltip_delay_ms: u32) -> Surfaces {
-        let ui = Ui::load(env, theme_text);
+    pub fn new(env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) -> Surfaces {
+        let ui = Ui::load(env, theme_text, session);
         if ui.is_none() {
             log::warn("surfaces-no-ui", &[("effect", "no tooltips and no right-click menu (font or theme not loadable)")]);
         }
         Surfaces {
             ui,
             handle: None,
-            model: TipModel::new(tooltip_delay_ms),
+            model: TipModel::new(session.tooltip_delay_ms),
             tip: TipWindow::new(),
             menu: Menu::default(),
             tip_shadow: None,
@@ -431,6 +429,13 @@ impl Surfaces {
             show_timer: None,
             hide_timer: None,
             hover: None,
+        }
+    }
+
+    pub fn reload_ui(&mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) {
+        self.ui = Ui::load(env, theme_text, session);
+        if self.ui.is_none() {
+            log::warn("surfaces-no-ui", &[("effect", "no tooltips and no right-click menu (font or theme not loadable)")]);
         }
     }
 
@@ -815,8 +820,14 @@ mod tests {
     const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
 
     fn ui() -> Ui {
-        // no HOME: no kdeglobals, so Qt's default font on KDE (Noto Sans 10) and the breeze icons, like the bench's private profile
-        Ui::load(&|_| None, THEME).expect("a font and a theme")
+        let session = SessionConfig {
+            font_family: "Noto Sans".to_string(),
+            font_pt: 10.0,
+            icon_theme: "breeze".to_string(),
+            tooltip_delay_ms: 700,
+            startup: Default::default(),
+        };
+        Ui::load(&|_| None, THEME, &session).expect("a font and a theme")
     }
 
     // The widths Qt 6.12 measures (QML `Text.contentWidth`, `qml6` offscreen, Noto Sans, `pixelSize` as Qt rounds it): kerning included.

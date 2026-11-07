@@ -7,8 +7,6 @@
 //! size and the window's scale, the QIcon pixmap at `size * dpr`, Kirigami's own scene graph node with the snapping vertex shader of
 //! `icon.vert`; byte-equal to the original panel's pictures (tests/launcher_oracle.rs, bench `pixels`).
 
-use std::path::PathBuf;
-
 use tiny_skia::Pixmap;
 
 use super::apple::GlyphPicture;
@@ -16,19 +14,6 @@ use super::clock::{picture_box, Placed};
 use super::Item;
 use crate::render::frame::IRect;
 use crate::render::icons::{IconThemes, FALLBACK_ICON};
-
-/// The icon theme chain Kirigami uses: `kdeglobals [Icons] Theme=` (the owner's is `Sky-Dark-Icons`, which inherits Papirus-Dark and
-/// hicolor), else KDE's default `breeze`. `config_home` is `$XDG_CONFIG_HOME` or `~/.config`.
-pub fn theme_chain(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".config")));
-    let theme = config.and_then(|c| std::fs::read_to_string(c.join("kdeglobals")).ok()).map(|text| icons_theme(&text));
-    vec![theme.unwrap_or_else(|| "breeze".to_string())]
-}
-
-/// `[Icons]` `Theme=` of a `kdeglobals` text.
-pub fn icons_theme(text: &str) -> String {
-    crate::data::sessionconfig::icon_theme_from_kdeglobals(text)
-}
 
 /// `Kirigami.Icon { source: name || "application-x-executable" }` at the logical box of `placed`, as a pixmap and where it sits (the
 /// device rectangle its snapped quad covers). `None` when the icon is of a kind the port does not translate (`render::icons::kirigami`).

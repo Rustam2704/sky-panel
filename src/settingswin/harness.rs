@@ -28,7 +28,8 @@ impl H {
     fn new() -> H {
         let (factory, dir) = temp_factory(None);
         let env = |_: &str| None;
-        let ui = Ui::load(&env, THEME).expect("a font and the theme");
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let ui = Ui::load(&env, THEME, &session).expect("a font and the theme");
         let mut h = H { ui, pal: Pal::from_theme(THEME), gst: GuiState::default(), pm: Pixmap::new(900, 700).expect("pixmap"), shell: Shell::new(factory), dir };
         h.pass(None, true);
         h

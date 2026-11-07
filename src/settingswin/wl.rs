@@ -141,7 +141,8 @@ pub fn theme_text() -> String {
 pub fn run() -> Result<(), Box<dyn Error>> {
     let theme = theme_text();
     let env = |k: &str| std::env::var(k).ok();
-    let ui = Ui::load(&env, &theme).ok_or("no usable font or theme.json for the window")?;
+    let session = crate::data::sessionconfig::SessionConfig::read(&env);
+    let ui = Ui::load(&env, &theme, &session).ok_or("no usable font or theme.json for the window")?;
     let pal = Pal::from_theme(&theme);
 
     let conn = Connection::connect_to_env()?;

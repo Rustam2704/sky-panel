@@ -164,7 +164,7 @@ fn warn(what: &str, error: &str) {
 impl Live {
     /// Load every resource the Stage 2 items need. A resource that fails is logged once and its items stay placeholders (the original's
     /// renderer raised and the indicator showed nothing).
-    pub fn load(env: Env2, theme_text: &str) -> Live {
+    pub fn load(env: Env2, theme_text: &str, icon_theme: &str) -> Live {
         let mut live = Live { loaded: true, env: Some(env), theme_text: theme_text.to_string(), ..Live::default() };
         let loader = Env { fc: &SystemFcMatch, cwd: std::env::current_dir().unwrap_or_else(|_| "/".into()) };
         let panel = settings::default_config_path(env);
@@ -205,10 +205,23 @@ impl Live {
         }
         live.apple_svg = std::fs::read_to_string(apple::SVG_FILE).map_err(|e| warn("apple-svg", &e.to_string())).ok();
         live.power_svg = std::fs::read_to_string(power::SVG_FILE).map_err(|e| warn("power-svg", &e.to_string())).ok();
-        live.icon_chain = launcher::theme_chain(env);
-        live.icon_themes = Some(RefCell::new(IconThemes::from_env(env)));
-        live.dock_res = Some(Rc::new(super::dock::DockResources::new(IconThemes::from_env(env), live.icon_chain.clone(), super::dock::DockColours::from_theme(theme_text))));
+        live.set_icon_theme(icon_theme);
         live
+    }
+
+    pub fn set_icon_theme(&mut self, icon_theme: &str) {
+        let Some(env) = self.env else { return; };
+        self.icon_chain = vec![icon_theme.to_string()];
+        self.icon_themes = Some(RefCell::new(IconThemes::from_env(env)));
+        self.dock_res = Some(Rc::new(super::dock::DockResources::new(
+            IconThemes::from_env(env),
+            self.icon_chain.clone(),
+            super::dock::DockColours::from_theme(&self.theme_text),
+        )));
+    }
+
+    pub fn theme_text(&self) -> &str {
+        &self.theme_text
     }
 
     /// The part of the load that depends on `panel.json` (looks, colours, the own command items): at start, and again at every change
@@ -529,5 +542,19 @@ impl Live {
         };
         let _ = env;
         Some(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_set_icon_theme_rebuilds_chain() {
+        let env: Env2 = |_| None;
+        let mut live = Live::load(env, "{}", "breeze");
+        assert_eq!(live.icon_chain, vec!["breeze".to_string()]);
+        live.set_icon_theme("hicolor");
+        assert_eq!(live.icon_chain, vec!["hicolor".to_string()]);
     }
 }

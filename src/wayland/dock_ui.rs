@@ -19,6 +19,7 @@ use super::app::App;
 use super::dock_win::{self, Env, ListLook, MenuLayout, Placement, Spec, Which, Win};
 use super::input::{Button, Effect, Ev};
 use super::surfaces::{ShadowSet, Ui};
+use crate::data::sessionconfig::SessionConfig;
 use crate::data::launchers::{self, State};
 use crate::data::runapp;
 use crate::data::tasks::{Key, TopRow};
@@ -109,8 +110,8 @@ impl Default for DockUi {
 
 impl DockUi {
     /// Fonts, frame and icons of the dock's windows (the same loader as the tooltip and the panel menu) and the accent (`@COLOUR_LIGHT@`).
-    pub fn load(&mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str) {
-        self.ui = Ui::load(env, theme_text);
+    pub fn load(&mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) {
+        self.ui = Ui::load(env, theme_text, session);
         self.accent = DockColours::from_theme(theme_text).light;
         if self.ui.is_none() {
             log::warn("dock-ui-no-ui", &[("effect", "no hover list and no dock menu (font or theme not loadable)")]);

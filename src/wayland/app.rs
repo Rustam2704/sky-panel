@@ -225,7 +225,7 @@ impl App {
             text,
             fire: FireAssets::default(),
             fixed_time: start.hooks.fixed_time,
-            live: Live::load(crate::data::clock::process_env, &start.theme_text),
+            live: Live::load(crate::data::clock::process_env, &start.theme_text, &start.session.icon_theme),
             build_output: None,
         };
         let actions = Actions::new(&inputs.items, std::env::var_os("XDG_RUNTIME_DIR"));
@@ -257,11 +257,11 @@ impl App {
             startup_timer: None,
             strip_facts: None,
             telegram: TelegramFacts::default(),
-            dock: super::dock_host::DockHost::new(&|k| std::env::var(k).ok()).with_theme(&|k| std::env::var(k).ok(), &theme_text),
+            dock: super::dock_host::DockHost::new(&|k| std::env::var(k).ok()).with_theme(&|k| std::env::var(k).ok(), &theme_text, &start.session),
             memory: None,
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text),
-            surfaces: Surfaces::new(&env, &theme_text, start.session.tooltip_delay_ms),
+            surfaces: Surfaces::new(&env, &theme_text, &start.session),
             popup_active: popupstate::Active::NONE,
             exit: false,
             session: start.session,
@@ -488,6 +488,23 @@ impl App {
             &[("file", ev.file.name()), ("groups", &ev.groups.join(",")), ("changed", &changed.join(","))],
         );
         self.session = new;
+        if changed.iter().any(|c| *c == "font" || *c == "icon_theme") {
+            self.session_looks_changed();
+        }
+    }
+
+    /// `KIconLoader::iconChanged` / the font change of the platform theme: every resource made from the session's font or icon theme
+    /// is made again and every panel's scene is rebuilt (the same tail as a `panel.json` change, `apply_settings`).
+    pub(crate) fn session_looks_changed(&mut self) {
+        let env = |k: &str| std::env::var(k).ok();
+        let theme_text = self.inputs.live.theme_text().to_string();
+        self.surfaces.reload_ui(&env, &theme_text, &self.session);
+        self.dock.reload_ui(&env, &theme_text, &self.session);
+        self.inputs.live.set_icon_theme(&self.session.icon_theme);
+        self.each_panel(|p, env| p.settings_changed(env));
+        self.sync_timers();
+        self.dock_changed();
+        log::info("session-looks-applied", &[("font", &format!("{} {}", self.session.font_family, self.session.font_pt)), ("icon_theme", &self.session.icon_theme)]);
     }
 
     /// `KSycoca::databaseChanged` after the 100 ms timer: the `.desktop` directories are scanned again, the cached application data is

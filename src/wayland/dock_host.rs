@@ -16,6 +16,7 @@ use serde_json::json;
 
 use crate::data::appdata::ServiceDb;
 use crate::data::launchers::{self, Entry, State};
+use crate::data::sessionconfig::SessionConfig;
 use crate::data::tasks::{dump_rows, Source, TasksModel, TopRow};
 use crate::items::dock_click::{telegram_slot, TargetId};
 use crate::data::windows::{Model, Rect, Screen};
@@ -114,9 +115,13 @@ impl DockHost {
     }
 
     /// Fonts, frame and icons of the dock's windows and the accent (read once, at start).
-    pub fn with_theme(mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> DockHost {
-        self.ui.load(env, theme_text);
+    pub fn with_theme(mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) -> DockHost {
+        self.ui.load(env, theme_text, session);
         self
+    }
+
+    pub fn reload_ui(&mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) {
+        self.ui.load(env, theme_text, session);
     }
 
     /// The loop the list's timers are registered on.
