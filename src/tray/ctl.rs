@@ -299,7 +299,11 @@ impl TrayCtl {
                     (true, false) => "changed",
                     (false, false) => "added",
                 };
-                log::info("tray-item", &[("state", state), ("id", &entry.id), ("key", &key), ("title", &entry.title), ("icon", &data.icon.name)]);
+                // a `GetAll` that returned the same properties (an item re-announcing itself) is no change on screen: no line
+                let same = self.items.get(&key).is_some_and(|old| *old == *data);
+                if !same {
+                    log::info("tray-item", &[("state", state), ("id", &entry.id), ("key", &key), ("title", &entry.title), ("icon", &data.icon.name)]);
+                }
                 let event = if known { TrayEvent::Changed(entry) } else { TrayEvent::Added(entry) };
                 // R-20: the open grid draws `shown_icon()`; a new icon, attention icon or status is a change on screen even though no cell moves
                 if self.items.get(&key).is_some_and(|old| old.icon != data.icon || old.attention != data.attention || old.status != data.status) {

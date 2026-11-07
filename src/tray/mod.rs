@@ -260,6 +260,10 @@ struct Slot {
     /// the object path of the item's dbusmenu (`Menu`), known after the first `GetAll`: a dbusmenu signal belongs to the item whose
     /// connection AND menu path it came from (`DBusMenuImporter` connects with service and path)
     menu: Option<String>,
+    /// a `GetAll` is in flight (`StatusNotifierItemSource::m_refreshing`): the next refresh request only sets `rerefresh`
+    refreshing: bool,
+    /// a refresh was asked while one was in flight (`m_needsReRefreshing`): one more `GetAll` follows the reply
+    rerefresh: bool,
 }
 
 /// What the worker and every sender share: the connection and the calls in flight.
@@ -376,7 +380,7 @@ impl Worker<'_> {
             return;
         };
         let unique = service.starts_with(':');
-        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None });
+        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None, refreshing: false, rerefresh: false });
         let started = if unique { self.refresh(key) } else { self.ask(Pending::Owner(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(service,)) };
         if let Err(e) = started {
             self.drop_bad(key, &e);
@@ -389,8 +393,17 @@ impl Worker<'_> {
         self.remove_item(key);
     }
 
+    /// `StatusNotifierItemSource::refresh` + `performRefresh`: one `GetAll` in flight per item. A burst of signals (an item that
+    /// emits `NewIcon`, `NewAttentionIcon` and `NewToolTip` together) costs one call now and one after its reply, never one per
+    /// signal; the original's 10 ms single-shot timer in front of it is not translated (events, no timers): the in-flight guard
+    /// alone collapses the burst to two calls.
     fn refresh(&mut self, key: &str) -> zbus::Result<()> {
-        let Some(slot) = self.items.get(key) else { return Ok(()) };
+        let Some(slot) = self.items.get_mut(key) else { return Ok(()) };
+        if slot.refreshing {
+            slot.rerefresh = true;
+            return Ok(());
+        }
+        slot.refreshing = true;
         let (service, path) = (slot.service.clone(), slot.path.clone());
         self.ask(Pending::Props(key.to_string()), &service, &path, PROPS, "GetAll", &(ITEM_IFACE,))
     }
@@ -445,7 +458,13 @@ impl Worker<'_> {
                     self.remove_item(&key);
                     return Ok(());
                 }
-                if !self.items.contains_key(&key) {
+                let Some(slot) = self.items.get_mut(&key) else { return Ok(()) };
+                // `refreshCallback`: the call is over; a refresh asked meanwhile runs now (`m_needsReRefreshing`)
+                slot.refreshing = false;
+                if std::mem::take(&mut slot.rerefresh)
+                    && let Err(e) = self.refresh(&key)
+                {
+                    self.drop_bad(&key, &e);
                     return Ok(());
                 }
                 let Ok(props) = msg.body().deserialize::<HashMap<String, OwnedValue>>() else { return Ok(()) };

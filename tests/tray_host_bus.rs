@@ -502,6 +502,29 @@ fn dbusmenu_signals_are_attributed_by_sender_and_menu_path() {
     assert_eq!(who, app.keys[0]);
 }
 
+// ------------------------------------------------------------------------------------------------ P117
+
+// P117: `StatusNotifierItemSource::refresh` keeps one `GetAll` in flight per item (`m_refreshing` / `m_needsReRefreshing`): an item
+// that emits NewIcon + NewAttentionIcon + NewToolTip together is read at most twice (once now, once after the reply), never per signal.
+#[test]
+fn a_burst_of_item_signals_is_read_at_most_twice() {
+    let d = daemon_or_skip!();
+    let w = WatcherSide::start(&d, &[]);
+    let app = App::start(&d, None, vec![Spec::new("dw")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-p117");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    for member in ["NewIcon", "NewAttentionIcon", "NewToolTip", "NewTitle", "NewStatus"] {
+        app.signal("/Item0", ITEM_IFACE, member);
+    }
+    let item = |e: &HostEvent| matches!(e, HostEvent::Item(d) if d.key == app.keys[0]).then_some(());
+    rig.wait("first read of the burst", item);
+    // the signals queued during the first call collapse into ONE more read; a third never comes
+    let _second_came = !rig.never(500, item);
+    assert!(rig.never(400, item), "a third GetAll answer: the burst was not coalesced");
+}
+
 // ------------------------------------------------------------------------------------------------ R-19
 
 // R-19: no Scroll(0, ...); both axes carry their delta
