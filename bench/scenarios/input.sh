@@ -128,6 +128,10 @@ run_scenario() {
     stray=$(awk '/wl_pointer@[0-9]+\.button, \(/ { last = $0; sub(/.*\.button, \(/, "", last); split(last, f, ", "); lastbtn = f[3]; laststate = f[4]; sub(/\).*/, "", laststate) }
                  /zwlr_layer_surface_v1@[0-9]+\.get_popup/ { n++; if (lastbtn != 273 || laststate != 1) bad++ }
                  END { print bad + 0, n + 0 }' "$wl")
+    # since steps 3.3/3.4 the dock hover list is an xdg_popup too (dock_win.rs), opened by a pointer move, not a press: every such opening
+    # (`event=dock-win window=List state=open`) accounts for one popup that no right press precedes
+    local lists; lists=$(grep -ac 'event=dock-win window=List state=open' "$wl" || :)
+    stray="$(( ${stray% *} - lists )) ${stray#* }"; (( ${stray% *} < 0 )) && stray="0 ${stray#* }"
     [[ ${stray% *} == 0 ]] && echo "OK   no xdg_popup was created by a left or middle click, tap or pen (${stray#* } popups, each right after a right press)" || { echo "FAIL: a popup was created by something other than a right press ($stray)"; rc=1; }
     [[ $(grep -ac 'wp_cursor_shape_device_v1@[0-9]*\.set_shape([0-9]*, 1)' "$wl" || :) -ge 1 ]] && echo "OK   cursor shape default on enter ($(grep -ac 'set_shape(' "$wl") requests)" || { echo 'FAIL: no set_shape'; rc=1; }
     [[ $(grep -ac 'zwp_tablet_manager_v2@[0-9]*\.get_tablet_seat' "$wl" || :) -ge 1 ]] && echo 'OK   tablet seat requested' || { echo 'FAIL: no get_tablet_seat'; rc=1; }

@@ -81,6 +81,13 @@ run_scenario() {
                 else expect_ev "$n" 'event=action item=telegram button=left do=nothing' 1 'telegram left: no table action (dock interaction)' || rc=1; fi
                 continue
             fi
+            # dock slots: since steps 3.3/3.4 (DockInteractions.qml) a left click starts the launcher or activates/minimizes the window and a
+            # middle click is ignored like the original (main.qml acceptedButtons Left | Right): no action-table line
+            if [[ $k == dock-* ]]; then
+                if [[ $button == left ]]; then expect_ev "$n" "event=(run-app app=|dock-request action=|action item=$k button=left do=)" 1 "$k left: dock click (run-app / dock-request)" || rc=1
+                else expect_ev "$n" "event=action item=$k button=middle" 0 "$k middle: ignored like the original" || rc=1; fi
+                continue
+            fi
             expect_ev "$n" "event=action item=$k button=$button do=" 1 "$k $button: one action line" || rc=1
             case $k in
                 apple)

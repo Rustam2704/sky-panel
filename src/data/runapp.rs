@@ -6,7 +6,15 @@
 //! Not translated (did not find them needed for the owner's applications; the log names them when met): `preferred:` URLs
 //! (`defaultApplication`, mimeapps), `Terminal=true` entries (KIO wraps them in the configured terminal emulator), D-Bus activation
 //! (`DBusActivatable=true`: KIO calls `org.freedesktop.Application.Activate`; the `Exec` line is run instead), `KActivities` notification
-//! (`notifyAccessed`), the systemd scope KIO starts the process in.
+//! (`notifyAccessed`).
+//!
+//! How the process is started is `KProcessRunner::makeInstance` (`kprocessrunner.cpp:64-78`, `systemdprocessrunner.cpp:26-55`): the mode is
+//! decided once from `org.freedesktop.systemd1.Manager.Version` on the session bus — systemd >= 250 starts every application as its own
+//! transient `app-<desktop id>@<uuid>.service` in `app.slice` (`SystemdProcessRunner::startProcess`), so the application outlives and never
+//! shares the cgroup of the one that launched it (07.11, P110: dock-launched programs died with the panel's `systemctl restart`); no
+//! systemd on the bus falls back to the plain fork (`ForkingProcessRunner`). `ScopedProcessRunner` (systemd < 250) is not translated: that
+//! case logs and forks. KIO's watch of the unit (`UnitNew` → properties → `Unref` at exit, feeding its `error` signal and the end of the
+//! X11 startup notification) is not translated either, so `AddRef` is not asked for and systemd collects the unit itself when it ends.
 
 use std::path::PathBuf;
 
@@ -20,6 +28,12 @@ pub struct Plan {
     pub cwd: Option<PathBuf>,
     /// the desktop-file id the token is asked for (`KWindowSystem::requestXdgActivationToken(.., desktopFileName)`)
     pub app_id: String,
+    /// `resolveServiceAlias()`: `X-KDE-AliasFor`, else `menuId()` without `.desktop`, else the entry name — the stem of the unit name
+    pub unit_name: String,
+    /// `m_description`: `Name`, with ` - GenericName` when there is one
+    pub description: String,
+    /// `m_desktopFilePath` (`SourcePath=` of the unit)
+    pub entry_path: PathBuf,
 }
 
 fn local_path(url: &str) -> Option<PathBuf> {
@@ -135,11 +149,136 @@ pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
         return None;
     }
     let cwd = entry_key(&text, "Path").filter(|p| !p.is_empty()).map(PathBuf::from);
-    Some(Plan { argv, cwd, app_id: service.entry_name.clone() })
+    let menu_stem = service.menu_id.strip_suffix(".desktop").unwrap_or(&service.menu_id);
+    let unit_name = entry_key(&text, "X-KDE-AliasFor")
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| if menu_stem.is_empty() { service.entry_name.clone() } else { menu_stem.to_string() });
+    let description = if service.generic_name.is_empty() { service.name.clone() } else { format!("{} - {}", service.name, service.generic_name) };
+    let entry_path = std::fs::canonicalize(&service.entry_path).unwrap_or_else(|_| service.entry_path.clone());
+    Some(Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path })
 }
 
-/// Start it, detached. `token` goes to `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`.
-pub fn spawn(plan: &Plan, token: Option<&str>) {
+/// `KProcessRunner::LaunchMode`, decided once (`SystemdProcessRunner::modeAvailable`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchMode {
+    Forking,
+    SystemdAsService,
+}
+
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+
+/// The session bus connection the launches share (opened on the first launch; a bus that cannot be reached is forking mode).
+fn session() -> Option<&'static zbus::blocking::Connection> {
+    static BUS: std::sync::OnceLock<Option<zbus::blocking::Connection>> = std::sync::OnceLock::new();
+    BUS.get_or_init(|| match zbus::blocking::Connection::session() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log::warn("run-app-bus", &[("error", &e.to_string())]);
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// `calculateLaunchMode` (`systemdprocessrunner.cpp:26-55`): the manager's `Version`; none → forking, < 250 → (scope, not translated:
+/// forking), else service.
+fn launch_mode() -> LaunchMode {
+    static MODE: std::sync::OnceLock<LaunchMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let version = session().and_then(|bus| {
+            let reply = bus.call_method(Some(SYSTEMD), SYSTEMD_PATH, Some("org.freedesktop.DBus.Properties"), "Get", &(MANAGER, "Version")).ok()?;
+            let value: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+            let text: String = value.try_into().ok()?;
+            text.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok())
+        });
+        let mode = match version {
+            None => {
+                log::warn("run-app-mode", &[("mode", "forking"), ("reason", "failed to determine systemd version")]);
+                LaunchMode::Forking
+            }
+            Some(v) if v < 250 => {
+                log::warn("run-app-mode", &[("mode", "forking"), ("reason", "systemd < 250 would be scope mode, not translated")]);
+                LaunchMode::Forking
+            }
+            Some(_) => LaunchMode::SystemdAsService,
+        };
+        log::info("run-app-mode", &[("mode", if mode == LaunchMode::Forking { "forking" } else { "systemd-service" })]);
+        mode
+    })
+}
+
+/// `KProcessRunner::escapeUnitName`: only alphanumerics, `:`, `_` and `.` stay; every other byte becomes `\xNN`.
+pub fn escape_unit_name(input: &str) -> String {
+    let mut res = String::with_capacity(input.len());
+    for &c in input.as_bytes() {
+        if c.is_ascii_alphanumeric() || c == b':' || c == b'_' || c == b'.' {
+            res.push(c as char);
+        } else {
+            res.push_str(&format!("\\x{c:02x}"));
+        }
+    }
+    res
+}
+
+/// `QUuid::createUuid().toString(QUuid::Id128)`: 32 hex digits of a random uuid (kernel randomness; the clock as the last resort).
+fn uuid_id128() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_err() {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        bytes = t.to_ne_bytes();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `prepareEnvironment`: the inherited environment plus the launch variables, less every name systemd would refuse (empty, leading digit,
+/// a character outside `[A-Za-z0-9_]`), as `KEY=value` strings.
+fn unit_environment(extra: &[(&str, String)]) -> Vec<String> {
+    let allowed = |k: &str| !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !extra.iter().any(|(e, _)| e == k)).collect();
+    vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    vars.into_iter()
+        .filter(|(k, _)| {
+            let ok = allowed(k);
+            if !ok {
+                log::warn("run-app-env-dropped", &[("variable", k)]);
+            }
+            ok
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
+/// `SystemdProcessRunner::startProcess`: `StartTransientUnit("app-<id>@<uuid>.service", "fail", {Type, ExitType, Slice, Description,
+/// SourcePath, Environment, WorkingDirectory, ExecStart}, [])`. Arguments have `$` doubled (`escapeArguments`: systemd would substitute).
+fn start_transient_service(bus: &zbus::blocking::Connection, plan: &Plan, env: Vec<String>) -> zbus::Result<String> {
+    use zbus::zvariant::Value;
+    let Some((program, _)) = plan.argv.split_first() else { return Err(zbus::Error::Failure("empty argv".into())) };
+    let unit = format!("app-{}@{}.service", escape_unit_name(&plan.unit_name), uuid_id128());
+    let argv: Vec<String> = plan.argv.iter().map(|a| a.replace('$', "$$")).collect();
+    let cwd = plan.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let exec: Vec<(String, Vec<String>, bool)> = vec![(program.clone(), argv, false)];
+    let props: Vec<(&str, Value)> = vec![
+        ("Type", Value::from("simple")),
+        ("ExitType", Value::from("cgroup")),
+        ("Slice", Value::from("app.slice")),
+        ("Description", Value::from(plan.description.as_str())),
+        ("SourcePath", Value::from(plan.entry_path.to_string_lossy().into_owned())),
+        ("Environment", Value::from(env)),
+        ("WorkingDirectory", Value::from(cwd)),
+        ("ExecStart", Value::from(exec)),
+    ];
+    let aux: Vec<(String, Vec<(String, Value)>)> = Vec::new();
+    bus.call_method(Some(SYSTEMD), SYSTEMD_PATH, Some(MANAGER), "StartTransientUnit", &(unit.as_str(), "fail", props, aux))?;
+    Ok(unit)
+}
+
+/// `ForkingProcessRunner`: a detached child, reaped by a thread that sleeps in `waitpid`.
+fn fork_detached(plan: &Plan, env: &[(&str, String)]) {
     use std::process::{Command, Stdio};
     let Some((program, args)) = plan.argv.split_first() else { return };
     let mut cmd = Command::new(program);
@@ -147,14 +286,12 @@ pub fn spawn(plan: &Plan, token: Option<&str>) {
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }
-    if let Some(t) = token.filter(|t| !t.is_empty()) {
-        for (k, v) in crate::wayland::plasma_window::launch_env(t) {
-            cmd.env(k, v);
-        }
+    for (k, v) in env {
+        cmd.env(k, v);
     }
     match cmd.spawn() {
         Ok(mut child) => {
-            log::info("run-app", &[("app", &plan.app_id), ("program", program), ("token", if token.is_some_and(|t| !t.is_empty()) { "yes" } else { "no" })]);
+            log::info("run-app", &[("app", &plan.app_id), ("program", program), ("mode", "forking"), ("token", if env.is_empty() { "no" } else { "yes" })]);
             let reaper = std::thread::Builder::new().name("reap".into()).spawn(move || {
                 let _ = child.wait();
             });
@@ -163,6 +300,29 @@ pub fn spawn(plan: &Plan, token: Option<&str>) {
             }
         }
         Err(e) => log::warn("spawn-failed", &[("program", program), ("error", &e.to_string())]),
+    }
+}
+
+/// Start it, detached: as a transient systemd service when the session has systemd, else forked. `token` goes to `XDG_ACTIVATION_TOKEN`
+/// and `DESKTOP_STARTUP_ID`. The bus round trip runs on its own thread (the original's call is asynchronous): the event loop never waits.
+pub fn spawn(plan: &Plan, token: Option<&str>) {
+    let env: Vec<(&'static str, String)> = token.filter(|t| !t.is_empty()).map(|t| crate::wayland::plasma_window::launch_env(t).to_vec()).unwrap_or_default();
+    if launch_mode() == LaunchMode::Forking {
+        fork_detached(plan, &env);
+        return;
+    }
+    let own = plan.clone();
+    let started = std::thread::Builder::new().name("run-app".into()).spawn(move || {
+        let Some(bus) = session() else { return fork_detached(&own, &env) };
+        let unit_env = unit_environment(&env);
+        match start_transient_service(bus, &own, unit_env) {
+            Ok(unit) => log::info("run-app", &[("app", &own.app_id), ("unit", &unit), ("mode", "systemd-service"), ("token", if env.is_empty() { "no" } else { "yes" })]),
+            // KIO: `systemdError` — the launch is reported failed, nothing else is tried
+            Err(e) => log::warn("run-app-systemd-failed", &[("app", &own.app_id), ("error", &e.to_string())]),
+        }
+    });
+    if let Err(e) = started {
+        log::warn("run-app-thread-failed", &[("app", &plan.app_id), ("error", &e.to_string())]);
     }
 }
 
@@ -230,5 +390,20 @@ mod tests {
         let by_file = plan(&db, &format!("file://{}", apps.join("kitty.desktop").display())).expect("file url");
         assert_eq!(by_file.argv[0], "kitty");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unit_name_escape_matches_kio() {
+        assert_eq!(escape_unit_name("firefox-developer-edition"), "firefox\\x2ddeveloper\\x2dedition");
+        assert_eq!(escape_unit_name("org.kde.dolphin"), "org.kde.dolphin");
+        assert_eq!(escape_unit_name("a b/é"), "a\\x20b\\x2f\\xc3\\xa9");
+    }
+
+    #[test]
+    fn unit_environment_drops_illegal_names() {
+        let env = unit_environment(&[("XDG_ACTIVATION_TOKEN", "t".into())]);
+        assert!(env.iter().any(|e| e == "XDG_ACTIVATION_TOKEN=t"));
+        assert!(env.iter().all(|e| { let k = e.split_once('=').map(|(k, _)| k).unwrap_or(""); !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') }));
+        assert_eq!(uuid_id128().len(), 32);
     }
 }

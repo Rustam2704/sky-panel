@@ -16,6 +16,16 @@ fn main() {
         Some("rollback") => std::process::exit(sky_panel::migrate::main(&args[2..], sky_panel::migrate::Mode::Rollback)),
         _ => {}
     }
+    // Any other word is a mistake, not a panel start: a second live panel over the running one is never what was meant
+    // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
+    if let Some(word) = args.get(1) {
+        let help = matches!(word.as_str(), "--help" | "-h" | "help");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <path=value>...    write settings (no Wayland)\n       sky-panel settings               open the settings window\n       sky-panel migrate | rollback     switch the Plasma panel to this one and back");
+        if !help {
+            eprintln!("sky-panel: unknown argument {word:?}");
+        }
+        std::process::exit(if help { 0 } else { 2 });
+    }
     if let Err(e) = sky_panel::wayland::app::run() {
         sky_panel::log::error("fatal", &[("error", &e.to_string())]);
         std::process::exit(1);
