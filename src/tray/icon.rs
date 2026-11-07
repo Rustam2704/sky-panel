@@ -88,7 +88,7 @@ pub fn resolve(data: &mut ItemData, icon_theme: &str) {
         let themes = slot.get_or_insert_with(|| IconThemes::from_env(env));
         let chain = [icon_theme];
         let theme_path = data.theme_path.clone();
-        for set in [&mut data.icon, &mut data.attention] {
+        for set in [&mut data.icon, &mut data.attention, &mut data.overlay] {
             set.file = find_file(themes, &chain, &theme_path, &set.name);
         }
     });
@@ -131,6 +131,35 @@ pub fn render(set: &IconSet, px: u32) -> Option<Pixmap> {
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
     out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
     Some(out)
+}
+
+/// The icon at `px` x `px` device pixels with the overlay drawn over it.
+pub fn render_with_overlay(set: &IconSet, overlay: &IconSet, px: u32, dpr: f64) -> Option<Pixmap> {
+    let mut base = render(set, px)?;
+    if !overlay.is_empty() {
+        let (overlay_size, margin) = if overlay.file.is_some() {
+            let s = if px < 32 {
+                8
+            } else if px <= 48 {
+                16
+            } else if px <= 96 {
+                22
+            } else if px < 256 {
+                32
+            } else {
+                64
+            };
+            (s, (dpr * 0.05 * px as f64) as i32)
+        } else {
+            (((px as f64) * 16.0 / 48.0).round() as u32, 0)
+        };
+        if let Some(src) = render(overlay, overlay_size) {
+            let x = base.width() as i32 - src.width() as i32 - margin;
+            let y = base.height() as i32 - src.height() as i32 - margin;
+            base.draw_pixmap(x, y, src.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+    }
+    Some(base)
 }
 
 #[cfg(test)]
@@ -194,5 +223,36 @@ mod tests {
         let out = render(&set, 3).expect("render");
         // 3 px wanted: the 4 px image, scaled down; red channel of the centre is the big one's 200
         assert!(out.pixel(1, 1).is_some_and(|p| p.red() > 150));
+    }
+
+    #[test]
+    fn overlay_draws_in_the_bottom_right_corner() {
+        let base_img = Argb { w: 48, h: 48, data: [255u8, 0, 0, 255].repeat(48 * 48) };
+        let base = IconSet { name: String::new(), file: None, pixmaps: vec![base_img] };
+        let overlay_img = Argb { w: 8, h: 8, data: [255u8, 255, 0, 0].repeat(8 * 8) };
+        let overlay = IconSet { name: String::new(), file: None, pixmaps: vec![overlay_img] };
+        let out = render_with_overlay(&base, &overlay, 48, 1.0).expect("rendered");
+
+        // Pixmap overlay side = round(48 * 16 / 48) = 16, placed bottom-right at (48 - 16, 48 - 16) = (32, 32).
+        // Bottom-right corner (47, 47) is overlay red
+        let p_br = out.pixel(47, 47).expect("pixel 47,47");
+        assert_eq!((p_br.red(), p_br.green(), p_br.blue()), (255, 0, 0));
+
+        // Top-left corner (0, 0) is base blue
+        let p_tl = out.pixel(0, 0).expect("pixel 0,0");
+        assert_eq!((p_tl.red(), p_tl.green(), p_tl.blue()), (0, 0, 255));
+
+        // Outside the 16 px square: (47 - 16, 47 - 16 + 1) = (31, 32) is blue
+        let p_out = out.pixel(47 - 16, 47 - 16 + 1).expect("pixel 31,32");
+        assert_eq!((p_out.red(), p_out.green(), p_out.blue()), (0, 0, 255));
+
+        // Inside the 16 px square: (47 - 16 + 1, 47 - 16 + 1) = (32, 32) is red
+        let p_in = out.pixel(47 - 16 + 1, 47 - 16 + 1).expect("pixel 32,32");
+        assert_eq!((p_in.red(), p_in.green(), p_in.blue()), (255, 0, 0));
+
+        // Empty overlay leaves icon untouched
+        let out_no_overlay = render_with_overlay(&base, &IconSet::default(), 48, 1.0).expect("rendered");
+        let p_clean = out_no_overlay.pixel(47, 47).expect("pixel 47,47");
+        assert_eq!((p_clean.red(), p_clean.green(), p_clean.blue()), (0, 0, 255));
     }
 }

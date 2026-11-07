@@ -112,6 +112,7 @@ pub struct ItemData {
     pub status: Status,
     pub icon: IconSet,
     pub attention: IconSet,
+    pub overlay: IconSet,
     pub theme_path: String,
     pub tooltip_title: String,
     pub tooltip_text: String,
@@ -212,6 +213,7 @@ pub fn parse_props(key: &str, props: &HashMap<String, OwnedValue>) -> ItemData {
         status: Status::parse(&string_of(get("Status"))),
         icon: IconSet { name: string_of(get("IconName")), file: None, pixmaps: pixmaps_of(get("IconPixmap")) },
         attention: IconSet { name: string_of(get("AttentionIconName")), file: None, pixmaps: pixmaps_of(get("AttentionIconPixmap")) },
+        overlay: IconSet { name: string_of(get("OverlayIconName")), file: None, pixmaps: pixmaps_of(get("OverlayIconPixmap")) },
         theme_path: string_of(get("IconThemePath")),
         tooltip_title,
         tooltip_text,
@@ -733,6 +735,7 @@ mod tests {
         p.insert("IconName".into(), ov("steam_tray"));
         p.insert("IconThemePath".into(), ov("/opt/steam/icons"));
         p.insert("AttentionIconName".into(), ov(""));
+        p.insert("OverlayIconName".into(), ov("steam_overlay"));
         p.insert("ItemIsMenu".into(), ov(true));
         p.insert("Menu".into(), ov(ObjectPath::try_from("/MenuBar").expect("path")));
         p.insert("IconPixmap".into(), ov(Value::Array(vec![pixmap(2, 2, 0xff), pixmap(1, 1, 0x10)].into())));
@@ -742,6 +745,7 @@ mod tests {
         assert_eq!(d.title, "Steam", "an empty Title takes the tooltip title");
         assert_eq!((d.tooltip_title.as_str(), d.tooltip_text.as_str()), ("Steam", "3 friends online"));
         assert_eq!(d.icon.name, "steam_tray");
+        assert_eq!(d.overlay.name, "steam_overlay");
         assert_eq!(d.icon.pixmaps.len(), 2);
         assert_eq!(d.icon.pixmaps[0], Argb { w: 2, h: 2, data: vec![0xff; 16] });
         assert_eq!(d.theme_path, "/opt/steam/icons");

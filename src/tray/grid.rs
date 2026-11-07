@@ -75,8 +75,8 @@ pub struct IconCache {
 }
 
 impl IconCache {
-    pub fn get(&mut self, item: &ItemData, px: u32) -> Option<&Pixmap> {
-        self.map.entry((item.key.clone(), px)).or_insert_with(|| icon::render(item.shown_icon(), px)).as_ref()
+    pub fn get(&mut self, item: &ItemData, px: u32, dpr: f64) -> Option<&Pixmap> {
+        self.map.entry((item.key.clone(), px)).or_insert_with(|| icon::render_with_overlay(item.shown_icon(), &item.overlay, px, dpr)).as_ref()
     }
 
     /// The item changed (a new icon): its pictures are made again.
@@ -217,7 +217,7 @@ impl Grid {
                 fill_round(pm, px(x), px(y), px(x + w) - px(x), px(y + h) - px(y), RADIUS * dpr, (look.light.0, look.light.1, look.light.2), 0.22);
             }
             let Some(item) = items.get(key) else { continue };
-            if let Some(img) = cache.get(item, icon_px) {
+            if let Some(img) = cache.get(item, icon_px, dpr) {
                 let (ix, iy) = (px(x + (CELL - ICON) / 2.0) as i32, px(y + (CELL - ICON) / 2.0) as i32);
                 pm.draw_pixmap(ix, iy, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             } else {

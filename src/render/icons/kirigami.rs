@@ -5,7 +5,8 @@
 //!    parameter: 28.57 -> 28 -> 22) and the window's scale (`kicontheme.rs`);
 //! 2. the pixmap: `QIcon::pixmap(QSize(22, 22), dpr)` -> `KIconEngine::createPixmap` -> `KIconLoader::loadScaledIcon` ->
 //!    `QImageReader` with `setScaledSize(finalSize)`, `finalSize` = the document's default size scaled KEEPING THE ASPECT RATIO into
-//!    `QSize(22, 22) * dpr` (each side `qRound`ed: 22 at 1.4 -> 31); an SVG goes through the 2.R `QSvgIOHandler` port;
+//!    `QSize(22, 22) * dpr` (each side `qRound`ed: 22 at 1.4 -> 31); an SVG goes through the 2.R `QSvgIOHandler` port; non-square
+//!    pixmaps are centred in the transparent square with a smooth bilinear draw as `KIconEngine::createPixmap` does;
 //! 3. the node: Kirigami draws its own scene graph node, not a Qt `Image`: `updatePaintedGeometry` gives the painted size
 //!    (`round(roundedIconSize * dpr) / dpr`, square for a square icon), `calculateNodeRect` centres it in the item
 //!    (`(width - painted) / 2`), `ShaderNode::update` writes the four vertices as `float`, the texture is filtered `Linear`
@@ -15,7 +16,7 @@
 //!    as large as the texture, else a bilinear resample. The ancestors' translations are narrowed to `float` and summed like the Qt
 //!    Quick `Image` of `render::vector::gpu` (P64).
 
-use tiny_skia::Pixmap;
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use super::kicontheme::KIconLoader;
 use super::{pngdec, qpng};
@@ -74,14 +75,12 @@ pub fn icon_image(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64) 
             let default = doc.size();
             // `finalSize.isNull()` (no usable default size): nothing to scale, `wantedSize`
             let final_size = if default.0 <= 0 || default.1 <= 0 { wanted } else { scale_keep_aspect(default, wanted) };
-            if final_size != wanted {
-                return Err(format!("{}: default size {default:?} is not square: KIconEngine centres a smaller pixmap with a smooth scaled draw (not translated)", path.display()));
-            }
             let (img, unsupported) = doc.render_scaled(final_size.0, final_size.1);
             if !unsupported.is_empty() {
                 return Err(format!("{}: unsupported Qt behaviour: {}", path.display(), unsupported.join(", ")));
             }
-            to_pixmap(&img).ok_or_else(|| "empty icon".to_string())
+            let pm = to_pixmap(&img).ok_or_else(|| "empty icon".to_string())?;
+            centre_in_square(pm, wanted)
         }
         Some("png") => {
             let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -89,15 +88,16 @@ pub fn icon_image(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64) 
             // `KIconEngine` hands `QImageReader` the final size (the file's size scaled keeping the aspect into `wanted`); `qpng` is
             // `QPngHandler` without a scaled size followed by `QImage::scaled(Smooth)` and `QPixmap::fromImage`
             let final_size = scale_keep_aspect((png.width, png.height), wanted);
-            match qpng::read_scaled(png.width, png.height, png.has_alpha, &png.rgba, final_size) {
-                Ok(read) => qpng_pixmap(&read),
+            let pix = match qpng::read_scaled(png.width, png.height, png.has_alpha, &png.rgba, final_size) {
+                Ok(read) => qpng_pixmap(&read)?,
                 Err(why) => {
-                    // Qt's scaler is only modelled exactly for the SSE4.1 + AVX2 code paths (other CPUs run other code): draw the file
-                    // unscaled and let the quad's bilinear sampling resize it. Not byte-equal to Qt, never nothing.
+                    // Qt's scaler is only modelled exactly for the SSE4.1 + AVX2 code paths (other CPUs run other code): scale keeping
+                    // aspect into wanted with bilinear draw_pixmap, then centre. Not byte-equal to Qt, never nothing.
                     log::warn("icon-png-approximate", &[("file", &path.display().to_string()), ("reason", &why)]);
-                    premultiplied_pixmap(&png)
+                    scale_to_fit(premultiplied_pixmap(&png)?, wanted)?
                 }
-            }
+            };
+            centre_in_square(pix, wanted)
         }
         _ => Err(format!("{}: only SVG and PNG icon files are translated", path.display())),
     }
@@ -121,6 +121,41 @@ fn premultiplied_pixmap(png: &pngdec::Decoded) -> Result<Pixmap, String> {
         *dst = [m(src[0]), m(src[1]), m(src[2]), a as u8];
     }
     Ok(pm)
+}
+
+/// Centres `pix` inside a transparent `wanted` square, matching `KIconEngine::createPixmap`
+/// (kiconthemes `kiconengine.cpp`):
+/// ```text
+/// QPixmap pix2(logicalSize * scale); pix2.fill(transparent);
+/// painter.setRenderHint(SmoothPixmapTransform);
+/// targetSize = pix.size().scaled(logicalSize, KeepAspectRatio);        // logical units
+/// targetRect = QRectF({0,0}, targetSize); targetRect.moveCenter(QRectF(pix2.rect()).center() / scale);
+/// painter.drawPixmap(targetRect, pix, pix.rect());
+/// ```
+fn centre_in_square(pix: Pixmap, wanted: (i32, i32)) -> Result<Pixmap, String> {
+    if pix.width() as i32 == wanted.0 && pix.height() as i32 == wanted.1 {
+        return Ok(pix);
+    }
+    let mut out = Pixmap::new(wanted.0.max(1) as u32, wanted.1.max(1) as u32).ok_or_else(|| "empty icon".to_string())?;
+    let dx = (wanted.0 as f32 - pix.width() as f32) / 2.0;
+    let dy = (wanted.1 as f32 - pix.height() as f32) / 2.0;
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+    out.draw_pixmap(0, 0, pix.as_ref(), &paint, Transform::from_translate(dx, dy), None);
+    Ok(out)
+}
+
+/// Scales `pix` keeping aspect ratio into `wanted` with a bilinear `draw_pixmap` using `Transform::from_scale`.
+fn scale_to_fit(pix: Pixmap, wanted: (i32, i32)) -> Result<Pixmap, String> {
+    let final_size = scale_keep_aspect((pix.width() as i32, pix.height() as i32), wanted);
+    if (pix.width() as i32, pix.height() as i32) == final_size {
+        return Ok(pix);
+    }
+    let mut out = Pixmap::new(final_size.0.max(1) as u32, final_size.1.max(1) as u32).ok_or_else(|| "empty icon".to_string())?;
+    let sx = final_size.0 as f32 / pix.width() as f32;
+    let sy = final_size.1 as f32 / pix.height() as f32;
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+    out.draw_pixmap(0, 0, pix.as_ref(), &paint, Transform::from_scale(sx, sy), None);
+    Ok(out)
 }
 
 /// `x` of a vertex of the quad in window pixels: the vertex shader of `icon.vert` for one coordinate. `origin` is the node's translation
@@ -260,5 +295,60 @@ mod tests {
         }
         let out = sample(&tex, (10, 5, 13, 7)).expect("sampled");
         assert_eq!(out.data(), tex.data());
+    }
+
+    #[test]
+    fn centre_in_square_centres_wide_pixmap() {
+        let mut src = Pixmap::new(10, 4).expect("pixmap");
+        for chunk in src.data_mut().as_chunks_mut::<4>().0 {
+            *chunk = [255, 0, 0, 255];
+        }
+        let res = centre_in_square(src, (10, 10)).expect("centred");
+        assert_eq!((res.width(), res.height()), (10, 10));
+        let data = res.data();
+        for y in [0, 1, 8, 9] {
+            for x in 0..10 {
+                let idx = (y * 10 + x) * 4;
+                assert_eq!(&data[idx..idx + 4], &[0, 0, 0, 0], "expected transparent at ({x}, {y})");
+            }
+        }
+        for y in [4, 5] {
+            for x in 0..10 {
+                let idx = (y * 10 + x) * 4;
+                assert_eq!(&data[idx..idx + 4], &[255, 0, 0, 255], "expected opaque red at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn centre_in_square_centres_tall_pixmap() {
+        let mut src = Pixmap::new(4, 10).expect("pixmap");
+        for chunk in src.data_mut().as_chunks_mut::<4>().0 {
+            *chunk = [255, 0, 0, 255];
+        }
+        let res = centre_in_square(src, (10, 10)).expect("centred");
+        assert_eq!((res.width(), res.height()), (10, 10));
+        let data = res.data();
+        for y in 0..10 {
+            for x in [0, 1, 8, 9] {
+                let idx = (y * 10 + x) * 4;
+                assert_eq!(&data[idx..idx + 4], &[0, 0, 0, 0], "expected transparent at ({x}, {y})");
+            }
+            for x in [4, 5] {
+                let idx = (y * 10 + x) * 4;
+                assert_eq!(&data[idx..idx + 4], &[255, 0, 0, 255], "expected opaque red at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn centre_in_square_square_input_returned_unchanged() {
+        let mut src = Pixmap::new(10, 10).expect("pixmap");
+        for (i, b) in src.data_mut().iter_mut().enumerate() {
+            *b = (i * 13 % 256) as u8;
+        }
+        let orig = src.data().to_vec();
+        let res = centre_in_square(src, (10, 10)).expect("centred");
+        assert_eq!(res.data(), orig.as_slice());
     }
 }
