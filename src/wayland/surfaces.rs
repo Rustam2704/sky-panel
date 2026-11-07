@@ -78,7 +78,9 @@ impl Dispatch2<XdgPopup, App> for PopupData {
 // ----------------------------------------------------------------------------------------------------------------------------------
 // fonts, colours, frame
 
-pub use crate::data::sessionconfig::{SessionConfig, delay_from_plasmarc, font_from_kdeglobals, icon_theme_from_kdeglobals};
+pub use crate::data::sessionconfig::{
+    SessionConfig, data_dirs, delay_from_plasmarc, font_from_kdeglobals, icon_theme_from_kdeglobals, theme_from_plasmarc,
+};
 
 /// The pixel size Qt gives a font set by point size: `QFontDatabasePrivate::load` (`qfontdatabase.cpp:2867`) turns `pointSize * dpi / 72`
 /// (logical dpi 96) into a whole number of pixels (`std::floor(x * 100 + 0.5) / 100`, then `qRound`), so 11.5 pt is 15 px and 10 pt is 13 px,
@@ -132,6 +134,34 @@ pub fn font_file(family: &str) -> Option<PathBuf> {
 /// `theme.json`, here they are substituted the same way from the text the panel already read.
 const FRAME_SVG: &str = include_str!("../../../../desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");
 
+/// Resolve the dialog frame SVG from installed Plasma themes: `<data dir>/plasma/desktoptheme/<theme_name>/dialogs/background.svg`,
+/// falling back to the `"default"` theme. Returns the path and SVG file contents.
+/// If only a `.svgz` is found for a candidate, logs `frame-svgz-unsupported` and continues.
+fn frame_svg(env: &dyn Fn(&str) -> Option<String>, theme_name: &str) -> Option<(PathBuf, String)> {
+    let dirs = data_dirs(env);
+    let themes: Vec<&str> = if theme_name.is_empty() || theme_name == "default" {
+        vec!["default"]
+    } else {
+        vec![theme_name, "default"]
+    };
+
+    for theme in themes {
+        for dir in &dirs {
+            let base = dir.join("plasma").join("desktoptheme").join(theme).join("dialogs");
+            let svg = base.join("background.svg");
+            let svgz = base.join("background.svgz");
+            if svg.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&svg) {
+                    return Some((svg, text));
+                }
+            } else if svgz.is_file() {
+                log::warn("frame-svgz-unsupported", &[("path", &svgz.display().to_string())]);
+            }
+        }
+    }
+    None
+}
+
 /// Fonts, colours, frame and icons of the own windows.
 pub struct Ui {
     pub engine: TextEngine,
@@ -153,7 +183,25 @@ impl Ui {
         let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(family)).or_else(|| engine.families().into_iter().next())?;
         let theme = pyvalue::Value::from_serde(&serde_json::from_str::<serde_json::Value>(theme_text).ok()?);
         let fg = theme.get("foreground").and_then(pyvalue::Value::as_str).and_then(|h| crate::theme::parse_hex(h).ok()).map_or([223, 232, 238, 255], |c| [c.0, c.1, c.2, 255]);
-        let frame = NinePatch::from_svg(&ninepatch::substitute_tokens(FRAME_SVG, &theme))?;
+        let frame = match frame_svg(env, &session.theme_name) {
+            Some((path, text)) => {
+                let substituted = ninepatch::substitute_tokens(&text, &theme);
+                match NinePatch::from_svg(&substituted) {
+                    Some(f) => {
+                        log::info("frame-source", &[("source", "file"), ("path", &path.display().to_string())]);
+                        f
+                    }
+                    None => {
+                        log::info("frame-source", &[("source", "built-in"), ("reason", "invalid-svg")]);
+                        NinePatch::from_svg(&ninepatch::substitute_tokens(FRAME_SVG, &theme))?
+                    }
+                }
+            }
+            None => {
+                log::info("frame-source", &[("source", "built-in"), ("reason", "not-found")]);
+                NinePatch::from_svg(&ninepatch::substitute_tokens(FRAME_SVG, &theme))?
+            }
+        };
         Some(Ui { engine, family, pt, fg, frame, icons: IconThemes::from_env(env), icon_theme: session.icon_theme.clone() })
     }
 
@@ -522,12 +570,22 @@ impl Surfaces {
         }
     }
 
+    /// `Act::Show`: make (or move) the window; when no window can be made the model is told so (review R-25: `visible` is only
+    /// set by `shown()` after the window exists; a failed show leaves no owner and no armed state behind).
     fn show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) {
+        if !self.try_show(owner, cx) {
+            log::warn("tooltip", &[("state", "show-failed"), ("item", &owner.key)]);
+            self.model.show_failed();
+        }
+    }
+
+    /// `false` = no window could be made (the caller resets the model); the empty-text case is handled by the model inside and is `true`.
+    fn try_show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) -> bool {
         // a tray cell's text and anchor came with its `TipChange`; a panel item's are asked from the panel's hit table
         let (text, cell) = match self.tray_tips.get(owner) {
             Some(tip) => (tip.text.clone(), Some(tip.anchor)),
             None => {
-                let Some(info) = cx.area_info(owner) else { return };
+                let Some(info) = cx.area_info(owner) else { return false };
                 (info.tooltip.clone().unwrap_or_default(), None)
             }
         };
@@ -536,17 +594,17 @@ impl Surfaces {
             // the text went away: `setMainText("")` of the owner hides at once
             let acts = self.model.text_emptied(owner);
             self.run(acts, cx);
-            return;
+            return true;
         }
-        let Some(geom) = cx.geom(owner.panel) else { return };
-        let Some(ui) = self.ui.as_mut() else { return };
+        let Some(geom) = cx.geom(owner.panel) else { return false };
+        let Some(ui) = self.ui.as_mut() else { return false };
         let dpr = geom.dpr();
         let lay = tooltip::layout(ui, &text, dpr);
-        let Some(pm) = tooltip::paint(ui, &lay, dpr) else { return };
+        let Some(pm) = tooltip::paint(ui, &lay, dpr) else { return false };
         let (x, y) = match (cell, slot) {
             (Some(c), _) => tooltip::place_under(IRectQ { x: geom.window.x + c.0, y: geom.window.y + c.1, w: c.2, h: c.3 }, geom.window, geom.screen, lay.size),
             (None, Some(slot)) => tooltip::place(slot, geom.window, geom.screen, lay.size),
-            (None, None) => return,
+            (None, None) => return false,
         };
         self.build_shadows(cx.env.pool);
         let mut env = Env {
@@ -559,7 +617,11 @@ impl Surfaces {
         };
         log::info("tooltip", &[("state", "show"), ("item", &owner.key), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{}x{}", lay.size.0, lay.size.1))]);
         self.tip.show(&mut env, owner.clone(), &text, (pm, lay.size), (x, y));
+        if !self.tip.is_mapped() {
+            return false;
+        }
         self.model.shown();
+        true
     }
 
     /// The item under a still pointer changed with a new layout (review R-15): the leave is known by the item's key only.
@@ -898,6 +960,7 @@ mod tests {
             font_family: "Noto Sans".to_string(),
             font_pt: 10.0,
             icon_theme: "breeze".to_string(),
+            theme_name: "default".to_string(),
             tooltip_delay_ms: 700,
             startup: Default::default(),
         };

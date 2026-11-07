@@ -473,6 +473,9 @@ impl App {
         if new.icon_theme != self.session.icon_theme {
             changed.push("icon_theme");
         }
+        if new.theme_name != self.session.theme_name {
+            changed.push("theme");
+        }
         if new.tooltip_delay_ms != self.session.tooltip_delay_ms {
             changed.push("tooltip_delay");
             self.surfaces.set_tooltip_delay(new.tooltip_delay_ms);
@@ -488,7 +491,7 @@ impl App {
             &[("file", ev.file.name()), ("groups", &ev.groups.join(",")), ("changed", &changed.join(","))],
         );
         self.session = new;
-        if changed.iter().any(|c| *c == "font" || *c == "icon_theme") {
+        if changed.iter().any(|c| matches!(*c, "font" | "icon_theme" | "theme")) {
             self.session_looks_changed();
         }
     }

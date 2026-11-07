@@ -127,8 +127,8 @@ impl TipModel {
     /// The show timer fired for `who` (the area the pointer is on).
     pub fn show_fired(&mut self, who: Owner) -> Vec<Act> {
         self.owner = Some(who.clone());
-        self.visible = true;
-        // `dlg->keepalive()` with `hideTimeout` -1: the hide timer stops
+        // `dlg->keepalive()` with `hideTimeout` -1: the hide timer stops. `visible` is set by `shown()` once the window IS up
+        // (review R-25: a show that fails to make a window must not leave the model believing one is there)
         vec![Act::CancelHide, Act::Show(who)]
     }
 
@@ -150,9 +150,16 @@ impl TipModel {
         Vec::new()
     }
 
-    /// The `Show` of an `enter` while visible was executed (the model already owns it; kept for symmetry with `show_fired`).
+    /// A `Show` was executed: the window is up (`ToolTipDialog::setVisible(true)` happened).
     pub fn shown(&mut self) {
         self.visible = true;
+    }
+
+    /// A `Show` could not make a window (no text, no geometry, no font, no buffer): nobody owns a dialog, nothing is visible, and
+    /// the next hover waits for the full delay again (review R-25).
+    pub fn show_failed(&mut self) {
+        self.owner = None;
+        self.visible = false;
     }
 
     /// The panel of the owner went away: the dialog goes with it.
@@ -514,7 +521,13 @@ mod tests {
         assert_eq!(m.leave(&who("gpu")), vec![Act::CancelShow], "nobody owns the dialog yet: no hide timer");
         assert_eq!(m.enter(who("gpu"), true), vec![Act::ArmShow(700)]);
         assert_eq!(m.show_fired(who("gpu")), vec![Act::CancelHide, Act::Show(who("gpu"))]);
+        assert!(!m.visible(), "not before the window exists");
+        m.shown();
         assert!(m.visible());
+        // R-25: a show that made no window leaves nothing behind: the next enter waits the full delay
+        m.show_failed();
+        assert!(!m.visible() && m.owner().is_none());
+        assert_eq!(m.enter(who("gpu"), true), vec![Act::ArmShow(700)]);
     }
 
     // parity: TIP-001
@@ -522,6 +535,7 @@ mod tests {
     fn leaving_hides_after_200_ms_and_a_quick_second_enter_re_shows_at_once() {
         let mut m = TipModel::new(DELAY_MS);
         m.show_fired(who("gpu"));
+        m.shown();
         assert_eq!(m.leave(&who("gpu")), vec![Act::ArmHide(200), Act::CancelShow]);
         // another item within the 200 ms: keepalive + showToolTip at once, no 700 ms wait
         assert_eq!(m.enter(who("cpu"), true), vec![Act::CancelHide, Act::Show(who("cpu"))]);
@@ -556,9 +570,11 @@ mod tests {
     fn an_emptied_text_of_the_owner_hides_at_once_and_a_gone_panel_takes_the_dialog() {
         let mut m = TipModel::new(DELAY_MS);
         m.show_fired(who("battery"));
+        m.shown();
         assert_eq!(m.text_emptied(&who("cpu")), Vec::<Act>::new());
         assert_eq!(m.text_emptied(&who("battery")), vec![Act::CancelHide, Act::Hide]);
         m.show_fired(who("battery"));
+        m.shown();
         assert_eq!(m.panel_gone(1), vec![Act::CancelShow, Act::CancelHide, Act::Hide]);
         assert!(m.owner().is_none());
     }

@@ -7,6 +7,7 @@ pub struct SessionConfig {
     pub font_family: String,
     pub font_pt: f64,
     pub icon_theme: String,
+    pub theme_name: String,
     pub tooltip_delay_ms: u32,
     pub startup: StartupConfig,
 }
@@ -21,6 +22,7 @@ impl SessionConfig {
 
         let plasmarc = std::fs::read_to_string(dir.join("plasmarc")).unwrap_or_default();
         let tooltip_delay_ms = delay_from_plasmarc(&plasmarc);
+        let theme_name = theme_from_plasmarc(&plasmarc);
 
         let klaunchrc = std::fs::read_to_string(dir.join("klaunchrc")).unwrap_or_default();
         let startup = StartupConfig::parse(&klaunchrc);
@@ -29,6 +31,7 @@ impl SessionConfig {
             font_family,
             font_pt,
             icon_theme,
+            theme_name,
             tooltip_delay_ms,
             startup,
         }
@@ -49,6 +52,39 @@ pub fn config_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
         let home = env("HOME").unwrap_or_default();
         PathBuf::from(home).join(".config")
     }
+}
+
+/// Look up data directories: `$XDG_DATA_HOME` (else `~/.local/share`), then `$XDG_DATA_DIRS` (else `/usr/local/share:/usr/share`).
+/// An env providing neither HOME nor any XDG variable returns an empty list.
+pub fn data_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let xdg_data_home = env("XDG_DATA_HOME").filter(|s| !s.is_empty());
+    let xdg_data_dirs = env("XDG_DATA_DIRS").filter(|s| !s.is_empty());
+    let home = env("HOME").filter(|s| !s.is_empty());
+
+    if xdg_data_home.is_none() && xdg_data_dirs.is_none() && home.is_none() {
+        return Vec::new();
+    }
+
+    let mut dirs = Vec::new();
+    if let Some(h) = xdg_data_home {
+        dirs.push(PathBuf::from(h));
+    } else if let Some(h) = home {
+        dirs.push(PathBuf::from(h).join(".local").join("share"));
+    }
+
+    if let Some(d) = xdg_data_dirs {
+        for part in d.split(':') {
+            let part = part.trim();
+            if !part.is_empty() {
+                dirs.push(PathBuf::from(part));
+            }
+        }
+    } else {
+        dirs.push(PathBuf::from("/usr/local/share"));
+        dirs.push(PathBuf::from("/usr/share"));
+    }
+
+    dirs
 }
 
 /// The font Qt's default font is: `kdeglobals [General] font=Family,pointSize,...`; without the file Qt on KDE falls back to Noto Sans 10.
@@ -105,6 +141,25 @@ pub fn delay_from_plasmarc(text: &str) -> u32 {
     crate::wayland::tooltip::DELAY_MS
 }
 
+/// `plasmarc [Theme] name=`, default `"default"`.
+pub fn theme_from_plasmarc(text: &str) -> String {
+    let mut in_theme = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_theme = line == "[Theme]";
+            continue;
+        }
+        if in_theme && let Some(v) = line.strip_prefix("name=") {
+            let name = v.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    "default".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +184,44 @@ mod tests {
     }
 
     #[test]
+    fn the_theme_name_is_plasmarcs_or_default() {
+        assert_eq!(theme_from_plasmarc(""), "default");
+        assert_eq!(theme_from_plasmarc("[Theme]\nname=sky\n"), "sky");
+        assert_eq!(theme_from_plasmarc("[Theme]\nname=\n"), "default");
+        assert_eq!(theme_from_plasmarc("[Other]\nname=sky\n"), "default");
+    }
+
+    #[test]
+    fn data_dirs_resolution() {
+        let none = |_: &str| None;
+        assert_eq!(data_dirs(&none), Vec::<PathBuf>::new());
+
+        let home_only = |k: &str| (k == "HOME").then(|| "/home/test".to_string());
+        assert_eq!(
+            data_dirs(&home_only),
+            vec![
+                PathBuf::from("/home/test/.local/share"),
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ]
+        );
+
+        let custom = |k: &str| match k {
+            "XDG_DATA_HOME" => Some("/custom/share".to_string()),
+            "XDG_DATA_DIRS" => Some("/opt/share:/other/share".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            data_dirs(&custom),
+            vec![
+                PathBuf::from("/custom/share"),
+                PathBuf::from("/opt/share"),
+                PathBuf::from("/other/share"),
+            ]
+        );
+    }
+
+    #[test]
     fn session_config_read_with_defaults() {
         let none = |_: &str| None;
         let cfg = SessionConfig::read(&none);
@@ -138,6 +231,7 @@ mod tests {
                 font_family: "Noto Sans".to_string(),
                 font_pt: 10.0,
                 icon_theme: "breeze".to_string(),
+                theme_name: "default".to_string(),
                 tooltip_delay_ms: 700,
                 startup: StartupConfig::default(),
             }
@@ -152,7 +246,7 @@ mod tests {
             dir.join("kdeglobals"),
             "[General]\nfont=Inter,11,-1,5,50,0,0,0,0,0\n[Icons]\nTheme=Sky-Dark-Icons\n",
         );
-        let _ = std::fs::write(dir.join("plasmarc"), "[PlasmaToolTips]\nDelay=350\n");
+        let _ = std::fs::write(dir.join("plasmarc"), "[PlasmaToolTips]\nDelay=350\n\n[Theme]\nname=sky\n");
         let _ = std::fs::write(
             dir.join("klaunchrc"),
             "[FeedbackStyle]\nTaskbarButton=false\n\n[TaskbarButtonSettings]\nTimeout=12\n",
@@ -167,6 +261,7 @@ mod tests {
                 font_family: "Inter".to_string(),
                 font_pt: 11.0,
                 icon_theme: "Sky-Dark-Icons".to_string(),
+                theme_name: "sky".to_string(),
                 tooltip_delay_ms: 350,
                 startup: StartupConfig {
                     taskbar_button: false,
