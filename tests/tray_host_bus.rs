@@ -318,7 +318,7 @@ fn host(d: &Daemon, name: &str) -> Rig {
         let _ = tx.lock().unwrap().send(e);
     });
     let address = d.address.clone();
-    let host = sky_panel::tray::spawn_with(move || sky_panel::dbus::connect(&address.parse()?), emit, name.to_string()).expect("spawn");
+    let host = sky_panel::tray::spawn_with(move || sky_panel::dbus::connect(&address.parse()?), emit, name.to_string(), "breeze".to_string()).expect("spawn");
     Rig { host, rx }
 }
 

@@ -28,6 +28,7 @@ use super::grid::{Grid, IconCache, Look, Shape};
 use super::menu::{Fonts, MenuEvent, MenuView, Pick};
 use super::popup::{default_adjust, Parent, Place, PopupGlobals, PopupSurface, TokenData};
 use super::{Action, Host, HostEvent, ItemData};
+use crate::data::sessionconfig::SessionConfig;
 use crate::geometry;
 use crate::items::tray::{TrayEntry, TrayEvent, TrayModel};
 use crate::layout::Rect;
@@ -172,6 +173,8 @@ pub struct TrayCtl {
     model: TrayModel,
     items: HashMap<String, ItemData>,
     look: Look,
+    font_family: String,
+    icon_theme: String,
     fonts: Option<Fonts>,
     fonts_failed: bool,
     cache: IconCache,
@@ -188,12 +191,14 @@ pub struct TrayCtl {
 }
 
 impl TrayCtl {
-    pub fn new(theme_text: &str) -> TrayCtl {
+    pub fn new(theme_text: &str, session: &SessionConfig) -> TrayCtl {
         TrayCtl {
             host: None,
             model: TrayModel::new(),
             items: HashMap::new(),
             look: Look::from_theme_text(theme_text),
+            font_family: session.font_family.clone(),
+            icon_theme: session.icon_theme.clone(),
             fonts: None,
             fonts_failed: false,
             cache: IconCache::default(),
@@ -206,6 +211,32 @@ impl TrayCtl {
             next_id: 1,
             serial: 0,
         }
+    }
+
+    pub fn set_session(&mut self, session: &SessionConfig) {
+        if self.font_family != session.font_family {
+            self.font_family = session.font_family.clone();
+            self.fonts = None;
+            self.fonts_failed = false;
+        }
+        let mut refreshed = 0;
+        if self.icon_theme != session.icon_theme {
+            self.icon_theme = session.icon_theme.clone();
+            if let Some(host) = &self.host {
+                host.set_icon_theme(&self.icon_theme);
+                let keys: Vec<String> = self.entries_ref().iter().map(|e| e.service.clone()).collect();
+                refreshed = keys.len();
+                host.refresh_items(&keys);
+            }
+        }
+        log::info(
+            "tray-session",
+            &[
+                ("font", &self.font_family),
+                ("icon_theme", &self.icon_theme),
+                ("refreshed", &refreshed.to_string()),
+            ],
+        );
     }
 
     /// The items a new scene is told about (a scene rebuilt for a new size or scale starts with an empty chevron).
@@ -240,7 +271,7 @@ impl TrayCtl {
         if self.fonts.is_some() || self.fonts_failed {
             return;
         }
-        match Fonts::load(&|k| std::env::var(k).ok()) {
+        match Fonts::load(&|k| std::env::var(k).ok(), &self.font_family) {
             Ok(f) => self.fonts = Some(f),
             Err(e) => {
                 self.fonts_failed = true;
@@ -796,7 +827,7 @@ impl App {
                 let _ = tx.send(ev);
             }
         });
-        match super::spawn(emit) {
+        match super::spawn(emit, self.tray.icon_theme.clone()) {
             Ok(host) => {
                 log::info("tray-host", &[("name", host.name())]);
                 self.tray.host = Some(host);
@@ -938,7 +969,7 @@ mod tests {
 
     #[test]
     fn host_facts_feed_the_model_and_hidden_ids_never_show() {
-        let mut t = TrayCtl::new("{}");
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
         assert!(matches!(t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI"))), Some(TrayEvent::Added(_))));
         assert!(matches!(t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI"))), Some(TrayEvent::Changed(_))));
         assert_eq!(t.entries_ref().len(), 1);
@@ -965,7 +996,7 @@ mod tests {
     // R-20: a new icon, attention icon or status of a known item marks the open grid for a repaint; an identical record does not
     #[test]
     fn a_changed_picture_marks_the_grid_dirty_and_a_same_record_does_not() {
-        let mut t = TrayCtl::new("{}");
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
         t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI")));
         assert!(!t.dirty, "a new item is a model change (a cell), not a repaint of a known one");
         t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI")));
@@ -991,10 +1022,46 @@ mod tests {
 
     #[test]
     fn first_seen_order_is_the_cell_order() {
-        let mut t = TrayCtl::new("{}");
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
         for (id, k) in [("b", ":1.2/x"), ("a", ":1.1/x"), ("c", ":1.3/x")] {
             t.host_event(HostEvent::Item(data(id, k)));
         }
         assert_eq!(t.keys(), [":1.2/x", ":1.1/x", ":1.3/x"]);
+    }
+
+    #[test]
+    fn tray_set_session_resets_fonts_on_family_change() {
+        let session = SessionConfig {
+            font_family: "Inter".to_string(),
+            icon_theme: "breeze".to_string(),
+            ..Default::default()
+        };
+        let mut t = TrayCtl::new("{}", &session);
+
+        assert_eq!(t.font_family, "Inter");
+        assert_eq!(t.icon_theme, "breeze");
+        assert!(t.fonts.is_none());
+        assert!(!t.fonts_failed);
+
+        // Simulate failed font load
+        t.fonts_failed = true;
+
+        // Same session does not reset fonts_failed
+        t.set_session(&session);
+        assert!(t.fonts_failed);
+
+        // Changing font family resets fonts and fonts_failed
+        let mut session2 = session.clone();
+        session2.font_family = "Noto Sans".to_string();
+        t.set_session(&session2);
+        assert_eq!(t.font_family, "Noto Sans");
+        assert!(!t.fonts_failed);
+        assert!(t.fonts.is_none());
+
+        // Changing icon theme updates icon_theme
+        let mut session3 = session2.clone();
+        session3.icon_theme = "Sky-Dark-Icons".to_string();
+        t.set_session(&session3);
+        assert_eq!(t.icon_theme, "Sky-Dark-Icons");
     }
 }

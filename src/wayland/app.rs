@@ -260,7 +260,7 @@ impl App {
             dock: super::dock_host::DockHost::new(&|k| std::env::var(k).ok()).with_theme(&|k| std::env::var(k).ok(), &theme_text, &start.session),
             memory: None,
             strip_files: Publisher::new(&start_dirs),
-            tray: TrayCtl::new(&start.theme_text),
+            tray: TrayCtl::new(&start.theme_text, &start.session),
             surfaces: Surfaces::new(&env, &theme_text, &start.session),
             popup_active: popupstate::Active::NONE,
             exit: false,
@@ -501,6 +501,7 @@ impl App {
         self.surfaces.reload_ui(&env, &theme_text, &self.session);
         self.dock.reload_ui(&env, &theme_text, &self.session);
         self.inputs.live.set_icon_theme(&self.session.icon_theme);
+        self.tray.set_session(&self.session);
         self.each_panel(|p, env| p.settings_changed(env));
         self.sync_timers();
         self.dock_changed();

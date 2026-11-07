@@ -375,16 +375,12 @@ pub struct Fonts {
 }
 
 impl Fonts {
-    /// `$SKY_TRAY_FONT` (a font file), else the family of `kdeglobals` through fontconfig, else `sans`.
-    pub fn load(env: &dyn Fn(&str) -> Option<String>) -> Result<Fonts, String> {
+    /// `$SKY_TRAY_FONT` (a font file), else `family` through fontconfig.
+    pub fn load(env: &dyn Fn(&str) -> Option<String>, family: &str) -> Result<Fonts, String> {
         let file = match env("SKY_TRAY_FONT").filter(|f| !f.is_empty()) {
             Some(f) => PathBuf::from(f),
             None => {
-                let home = env("HOME").unwrap_or_default();
-                let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
-                let text = std::fs::read_to_string(std::path::Path::new(&config).join("kdeglobals")).unwrap_or_default();
-                let family = font_family_of_kdeglobals(&text).unwrap_or_else(|| "sans".to_string());
-                let path = SystemFcMatch.file_of(&family).map_err(|e| format!("fc-match {family}: {e:?}"))?;
+                let path = SystemFcMatch.file_of(family).map_err(|e| format!("fc-match {family}: {e:?}"))?;
                 PathBuf::from(path)
             }
         };
@@ -428,20 +424,6 @@ impl Fonts {
     }
 }
 
-/// The family of `[General] font=Inter,10,-1,5,50,0,0,0,0,0`.
-pub fn font_family_of_kdeglobals(text: &str) -> Option<String> {
-    let mut in_general = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_general = line == "[General]";
-        } else if in_general && let Some(v) = line.strip_prefix("font=") {
-            let family = v.split(',').next()?.trim();
-            return (!family.is_empty()).then(|| family.to_string());
-        }
-    }
-    None
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // painting
@@ -718,14 +700,8 @@ mod tests {
     }
 
     #[test]
-    fn kdeglobals_font_family() {
-        assert_eq!(font_family_of_kdeglobals("[General]\nfont=Inter,10,-1,5,50,0,0,0,0,0\n[x]\nfont=No\n").as_deref(), Some("Inter"));
-        assert_eq!(font_family_of_kdeglobals("[x]\nfont=No\n"), None);
-    }
-
-    #[test]
     fn painting_draws_rows_and_the_hover_light() {
-        let mut fonts = Fonts::load(&|k| std::env::var(k).ok()).ok();
+        let mut fonts = Fonts::load(&|k| std::env::var(k).ok(), "Noto Sans").ok();
         let look = Look::default();
         let mut v = MenuView::new(sample());
         let rows = v.rows();

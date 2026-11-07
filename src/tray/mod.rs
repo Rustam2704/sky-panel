@@ -266,6 +266,7 @@ struct Slot {
 struct Shared {
     conn: OnceLock<Connection>,
     pending: Mutex<HashMap<NonZeroU32, Pending>>,
+    icon_theme: Mutex<String>,
 }
 
 impl Shared {
@@ -298,13 +299,17 @@ pub struct Host {
 }
 
 /// Start the host on the session bus. The thread lives as long as the process.
-pub fn spawn(emit: Emit) -> std::io::Result<Host> {
-    spawn_with(crate::dbus::connect_session, emit, format!("org.kde.StatusNotifierHost-{}", std::process::id()))
+pub fn spawn(emit: Emit, icon_theme: String) -> std::io::Result<Host> {
+    spawn_with(crate::dbus::connect_session, emit, format!("org.kde.StatusNotifierHost-{}", std::process::id()), icon_theme)
 }
 
 /// Start the host on the connection `connect` makes (inside the thread: connecting waits for the bus), owning `host_name`.
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit, host_name: String) -> std::io::Result<Host> {
-    let shared = Arc::new(Shared { conn: OnceLock::new(), pending: Mutex::new(HashMap::new()) });
+pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit, host_name: String, icon_theme: String) -> std::io::Result<Host> {
+    let shared = Arc::new(Shared {
+        conn: OnceLock::new(),
+        pending: Mutex::new(HashMap::new()),
+        icon_theme: Mutex::new(icon_theme),
+    });
     let host = Host { shared: Arc::clone(&shared), emit: Arc::clone(&emit), name: host_name.clone() };
     thread::Builder::new().name("sni-host".into()).spawn(move || {
         let run = connect().and_then(|c| {
@@ -448,7 +453,8 @@ impl Worker<'_> {
                 if let Some(slot) = self.items.get_mut(&key) {
                     slot.menu = data.menu.clone();
                 }
-                icon::resolve(&mut data);
+                let theme = self.shared.icon_theme.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                icon::resolve(&mut data, &theme);
                 (self.emit)(HostEvent::Item(Box::new(data)));
             }
             Pending::Activate { key, x, y } => {
@@ -660,6 +666,19 @@ impl Host {
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
         self.fire("Event", None, service, menu_path, MENU_IFACE, "Event", &(id, "clicked", Value::from(0i32), now));
+    }
+
+    /// Update the icon theme used to resolve icons.
+    pub fn set_icon_theme(&self, theme: &str) {
+        *self.shared.icon_theme.lock().unwrap_or_else(PoisonError::into_inner) = theme.to_string();
+    }
+
+    /// Re-query all properties of the given items so their icons are re-resolved with the active icon theme.
+    pub fn refresh_items(&self, keys: &[String]) {
+        for key in keys {
+            let Some((service, path)) = split_key(key) else { continue };
+            self.fire("GetAll", Some(Pending::Props(key.clone())), service, path, "org.freedesktop.DBus.Properties", "GetAll", &(ITEM_IFACE,));
+        }
     }
 }
 

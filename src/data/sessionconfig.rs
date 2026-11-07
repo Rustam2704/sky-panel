@@ -17,7 +17,7 @@ impl SessionConfig {
         let dir = config_dir(env);
         let kdeglobals = std::fs::read_to_string(dir.join("kdeglobals")).unwrap_or_default();
         let (font_family, font_pt) = font_from_kdeglobals(&kdeglobals);
-        let icon_theme = icon_theme_from_kdeglobals(&kdeglobals);
+        let icon_theme = env("SKY_ICON_THEME").filter(|s| !s.is_empty()).unwrap_or_else(|| icon_theme_from_kdeglobals(&kdeglobals));
 
         let plasmarc = std::fs::read_to_string(dir.join("plasmarc")).unwrap_or_default();
         let tooltip_delay_ms = delay_from_plasmarc(&plasmarc);
@@ -32,6 +32,12 @@ impl SessionConfig {
             tooltip_delay_ms,
             startup,
         }
+    }
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self::read(&|_| None)
     }
 }
 
@@ -170,5 +176,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sky_icon_theme_env_override() {
+        let env = |k: &str| match k {
+            "SKY_ICON_THEME" => Some("CustomTheme".to_string()),
+            _ => None,
+        };
+        let cfg = SessionConfig::read(&env);
+        assert_eq!(cfg.icon_theme, "CustomTheme");
+
+        let env_empty = |k: &str| match k {
+            "SKY_ICON_THEME" => Some("".to_string()),
+            _ => None,
+        };
+        let cfg_empty = SessionConfig::read(&env_empty);
+        assert_eq!(cfg_empty.icon_theme, "breeze");
     }
 }

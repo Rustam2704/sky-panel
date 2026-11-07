@@ -24,23 +24,6 @@ thread_local! {
     static THEMES: RefCell<Option<IconThemes>> = const { RefCell::new(None) };
 }
 
-/// The theme the owner's session uses: `$SKY_ICON_THEME`, else `[Icons] Theme=` of `kdeglobals`, else breeze (KDE default).
-/// Its parents come from `index.theme`; `hicolor` is the spec's last resort.
-pub fn theme_name(env: &dyn Fn(&str) -> Option<String>) -> String {
-    if let Some(t) = env("SKY_ICON_THEME").filter(|t| !t.is_empty()) {
-        return t;
-    }
-    let home = env("HOME").unwrap_or_default();
-    let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
-    let text = std::fs::read_to_string(Path::new(&config).join("kdeglobals")).unwrap_or_default();
-    theme_from_kdeglobals(&text)
-}
-
-/// `[Icons]` `Theme=` of a kdeglobals text.
-pub fn theme_from_kdeglobals(text: &str) -> String {
-    crate::data::sessionconfig::icon_theme_from_kdeglobals(text)
-}
-
 /// The file of `name` for an item: absolute path, then the item's own theme path, then the session's icon theme.
 pub fn find_file(themes: &mut IconThemes, chain: &[&str], theme_path: &str, name: &str) -> Option<PathBuf> {
     if name.is_empty() {
@@ -98,13 +81,12 @@ fn size_in_path(dir: &Path) -> i32 {
 }
 
 /// Fill the `file` of the item's icons. Runs on the worker thread.
-pub fn resolve(data: &mut ItemData) {
+pub fn resolve(data: &mut ItemData, icon_theme: &str) {
     THEMES.with(|cell| {
         let mut slot = cell.borrow_mut();
         let env = |k: &str| std::env::var(k).ok();
         let themes = slot.get_or_insert_with(|| IconThemes::from_env(env));
-        let theme = theme_name(&env);
-        let chain = [theme.as_str()];
+        let chain = [icon_theme];
         let theme_path = data.theme_path.clone();
         for set in [&mut data.icon, &mut data.attention] {
             set.file = find_file(themes, &chain, &theme_path, &set.name);
@@ -160,13 +142,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("tmp");
         d
-    }
-
-    #[test]
-    fn kdeglobals_theme_is_read_from_the_icons_section_only() {
-        let t = "[General]\nTheme=wrong\n[Icons]\nTheme=Sky-Dark-Icons\n[Other]\nTheme=x\n";
-        assert_eq!(theme_from_kdeglobals(t), "Sky-Dark-Icons");
-        assert_eq!(theme_from_kdeglobals("[General]\nTheme=a\n"), "breeze");
     }
 
     #[test]
