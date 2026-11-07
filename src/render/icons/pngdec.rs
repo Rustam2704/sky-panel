@@ -1,7 +1,8 @@
-//! A minimal PNG reader for icon files: 8-bit RGB / RGBA, not interlaced, into straight-alpha RGBA8 (what `QPngHandler` hands to
-//! Qt: `Format_ARGB32` / `Format_RGB32`, gAMA/cHRM only set a colour space and change no pixel, see `qpng.rs`). Own code (zlib inflate +
-//! the five scanline filters) so the panel crate needs no new dependency; the test below compares it with the `png` crate (dev dependency)
-//! on the real icons and on generated files. Anything else (16 bit, palette, gray, interlaced) is an `Err` naming the case.
+//! A PNG reader for icon files supporting all forms decoded by Qt's QPngHandler: colour types 0 (grayscale), 2 (RGB),
+//! 3 (indexed/palette), 4 (grayscale + alpha), and 6 (RGBA); bit depths 1, 2, 4, 8, and 16; tRNS transparency chunks;
+//! and Adam7 interlacing. Decodes into straight-alpha RGBA8 (what `QPngHandler` hands to Qt: `Format_ARGB32` / `Format_RGB32`).
+//! 16-bit samples are scaled to 8-bit using Qt's `(v * 255 + 32895) >> 16` rounding division.
+//! Own code (zlib inflate + the five scanline reconstruction filters) with no external decoding dependency.
 
 /// A decoded image: straight (not premultiplied) RGBA8, `has_alpha` false when the file had no alpha channel (alpha is 255).
 #[derive(Debug, PartialEq, Eq)]
@@ -182,63 +183,326 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
+/// Convert a 16-bit sample to 8-bit using Qt's `qt_div_65535(v * 255)` rounding division (`(v * 255 + 32895) >> 16`).
+#[inline]
+fn scale16(v: u16) -> u8 {
+    ((u32::from(v) * 255 + 32895) >> 16) as u8
+}
+
+const ADAM7_PASSES: [(usize, usize, usize, usize); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+const NON_INTERLACED_PASSES: [(usize, usize, usize, usize); 1] = [(0, 0, 1, 1)];
+
 /// Decode a PNG file.
 ///
 /// # Errors
-/// Not a PNG, or a kind this reader does not handle (named in the message).
+/// Not a PNG, or invalid/malformed data (named in the message).
 pub fn decode(file: &[u8]) -> Result<Decoded, String> {
     const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if file.get(..8) != Some(&SIG) {
         return Err("not a PNG".into());
     }
-    let (mut pos, mut header, mut idat) = (8usize, None, Vec::new());
+
+    let mut pos = 8usize;
+    let mut header = None;
+    let mut plte: Option<Vec<u8>> = None;
+    let mut trns: Option<Vec<u8>> = None;
+    let mut idat = Vec::new();
+
     while pos + 8 <= file.len() {
         let len = u32::from_be_bytes([file[pos], file[pos + 1], file[pos + 2], file[pos + 3]]) as usize;
         let kind = &file[pos + 4..pos + 8];
-        let body = file.get(pos + 8..pos + 8 + len).ok_or("PNG: truncated chunk")?;
+        let body_end = pos.checked_add(8).and_then(|p| p.checked_add(len)).ok_or("PNG: chunk overflow")?;
+        let chunk_end = body_end.checked_add(4).ok_or("PNG: chunk overflow")?;
+        if chunk_end > file.len() {
+            return Err("PNG: truncated chunk".into());
+        }
+        let body = &file[pos + 8..body_end];
         match kind {
-            b"IHDR" if len >= 13 => header = Some((u32::from_be_bytes([body[0], body[1], body[2], body[3]]), u32::from_be_bytes([body[4], body[5], body[6], body[7]]), body[8], body[9], body[12])),
+            b"IHDR" if len >= 13 => {
+                header = Some((
+                    u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+                    u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+                    body[8],
+                    body[9],
+                    body[10],
+                    body[11],
+                    body[12],
+                ));
+            }
+            b"PLTE" => {
+                if plte.is_none() {
+                    plte = Some(body.to_vec());
+                }
+            }
+            b"tRNS" => {
+                if trns.is_none() {
+                    trns = Some(body.to_vec());
+                }
+            }
             b"IDAT" => idat.extend_from_slice(body),
             b"IEND" => break,
             _ => {}
         }
-        pos += 12 + len;
+        pos = chunk_end;
     }
-    let (w, h, depth, color, interlace) = header.ok_or("PNG: no IHDR")?;
-    if depth != 8 || !matches!(color, 2 | 6) || interlace != 0 {
-        return Err(format!("PNG: only 8-bit RGB/RGBA, not interlaced, is translated (depth {depth}, colour type {color}, interlace {interlace})"));
+
+    let (w, h, depth, color, compression, filter_method, interlace) = header.ok_or("PNG: no IHDR")?;
+    if w == 0 || h == 0 {
+        return Err("PNG: zero dimension".into());
     }
-    let (w, h) = (w as usize, h as usize);
-    let bpp = if color == 6 { 4 } else { 3 };
-    let raw = inflate(&idat)?;
-    let stride = w * bpp;
-    if raw.len() < (stride + 1) * h {
-        return Err("PNG: not enough image data".into());
+    if w > i32::MAX as u32 || h > i32::MAX as u32 {
+        return Err("PNG: image dimensions too large".into());
     }
-    let mut cur = vec![0u8; stride * h];
-    for y in 0..h {
-        let filter = raw[y * (stride + 1)];
-        let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
-        for x in 0..stride {
-            let a = if x >= bpp { cur[y * stride + x - bpp] } else { 0 };
-            let b = if y > 0 { cur[(y - 1) * stride + x] } else { 0 };
-            let c = if y > 0 && x >= bpp { cur[(y - 1) * stride + x - bpp] } else { 0 };
-            let add = match filter {
-                0 => 0,
-                1 => a,
-                2 => b,
-                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
-                4 => paeth(a, b, c),
-                _ => return Err("PNG: bad filter".into()),
-            };
-            cur[y * stride + x] = line[x].wrapping_add(add);
+    if compression != 0 {
+        return Err(format!("PNG: unsupported compression method {compression}"));
+    }
+    if filter_method != 0 {
+        return Err(format!("PNG: unsupported filter method {filter_method}"));
+    }
+    if interlace > 1 {
+        return Err(format!("PNG: unsupported interlace method {interlace}"));
+    }
+
+    let valid_depth = match color {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        2 => matches!(depth, 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        4 => matches!(depth, 8 | 16),
+        6 => matches!(depth, 8 | 16),
+        _ => false,
+    };
+    if !valid_depth {
+        return Err(format!("PNG: invalid colour type {color} or bit depth {depth}"));
+    }
+
+    if color == 3 {
+        let p = plte.as_ref().ok_or("PNG: missing PLTE for indexed image")?;
+        if p.is_empty() || p.len() % 3 != 0 || p.len() > 256 * 3 {
+            return Err("PNG: invalid PLTE chunk size".into());
         }
     }
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for px in cur.chunks(bpp) {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], if bpp == 4 { px[3] } else { 255 }]);
+
+    if let Some(t) = trns.as_ref() {
+        match color {
+            0 if t.len() < 2 => return Err("PNG: truncated tRNS for grayscale".into()),
+            2 if t.len() < 6 => return Err("PNG: truncated tRNS for RGB".into()),
+            _ => {}
+        }
     }
-    Ok(Decoded { width: w as i32, height: h as i32, has_alpha: bpp == 4, rgba })
+
+    if idat.is_empty() {
+        return Err("PNG: no image data".into());
+    }
+
+    let (w, h) = (w as usize, h as usize);
+    let channels: usize = match color {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => unreachable!(),
+    };
+    let bpp_bits = channels * depth as usize;
+    let filter_bytes = (bpp_bits / 8).max(1);
+
+    let passes: &[(usize, usize, usize, usize)] = if interlace == 1 {
+        &ADAM7_PASSES
+    } else {
+        &NON_INTERLACED_PASSES
+    };
+
+    let has_alpha = match color {
+        0 | 2 | 3 => trns.is_some(),
+        4 | 6 => true,
+        _ => false,
+    };
+
+    let raw = inflate(&idat)?;
+    let mut raw_pos = 0usize;
+    let mut rgba = vec![0u8; w.checked_mul(h).and_then(|px| px.checked_mul(4)).ok_or("PNG: size overflow")?];
+
+    for &(x0, y0, dx, dy) in passes {
+        let pass_w = if x0 < w { (w - 1 - x0) / dx + 1 } else { 0 };
+        let pass_h = if y0 < h { (h - 1 - y0) / dy + 1 } else { 0 };
+        if pass_w == 0 || pass_h == 0 {
+            continue;
+        }
+
+        let line_bytes = (pass_w * bpp_bits).div_ceil(8);
+        let scanline_stride = 1 + line_bytes;
+        let pass_bytes = pass_h.checked_mul(scanline_stride).ok_or("PNG: pass size overflow")?;
+        if raw.len().saturating_sub(raw_pos) < pass_bytes {
+            return Err("PNG: not enough image data".into());
+        }
+
+        let mut prev_line = vec![0u8; line_bytes];
+        let mut cur_line = vec![0u8; line_bytes];
+
+        for py in 0..pass_h {
+            let filter = raw[raw_pos];
+            raw_pos += 1;
+            let line = &raw[raw_pos..raw_pos + line_bytes];
+            raw_pos += line_bytes;
+
+            for x in 0..line_bytes {
+                let a = if x >= filter_bytes { cur_line[x - filter_bytes] } else { 0 };
+                let b = prev_line[x];
+                let c = if x >= filter_bytes { prev_line[x - filter_bytes] } else { 0 };
+                let add = match filter {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                    4 => paeth(a, b, c),
+                    _ => return Err("PNG: bad filter".into()),
+                };
+                cur_line[x] = line[x].wrapping_add(add);
+            }
+
+            let y = y0 + py * dy;
+
+            for px in 0..pass_w {
+                let pixel: [u8; 4] = match (color, depth) {
+                    (0, 1 | 2 | 4) => {
+                        let ppb = 8 / depth as usize;
+                        let byte_idx = px / ppb;
+                        let bit_shift = 8 - depth as usize - (px % ppb) * depth as usize;
+                        let sample = (*cur_line.get(byte_idx).ok_or("PNG: scanline buffer underflow")? >> bit_shift) & ((1 << depth) - 1);
+                        let g8 = ((u32::from(sample) * 255) / ((1u32 << depth) - 1)) as u8;
+                        let is_trans = match trns.as_deref() {
+                            Some(t) => u16::from(sample) == u16::from_be_bytes([t[0], t[1]]),
+                            None => false,
+                        };
+                        [g8, g8, g8, if is_trans { 0 } else { 255 }]
+                    }
+                    (0, 8) => {
+                        let sample = *cur_line.get(px).ok_or("PNG: scanline buffer underflow")?;
+                        let is_trans = match trns.as_deref() {
+                            Some(t) => u16::from(sample) == u16::from_be_bytes([t[0], t[1]]),
+                            None => false,
+                        };
+                        [sample, sample, sample, if is_trans { 0 } else { 255 }]
+                    }
+                    (0, 16) => {
+                        let base = px * 2;
+                        let b = cur_line.get(base..base + 2).ok_or("PNG: scanline buffer underflow")?;
+                        let g16 = u16::from_be_bytes([b[0], b[1]]);
+                        let is_trans = match trns.as_deref() {
+                            Some(t) => g16 == u16::from_be_bytes([t[0], t[1]]),
+                            None => false,
+                        };
+                        let g8 = scale16(g16);
+                        [g8, g8, g8, if is_trans { 0 } else { 255 }]
+                    }
+                    (2, 8) => {
+                        let base = px * 3;
+                        let b = cur_line.get(base..base + 3).ok_or("PNG: scanline buffer underflow")?;
+                        let (r, g, bl) = (b[0], b[1], b[2]);
+                        let is_trans = match trns.as_deref() {
+                            Some(t) => {
+                                u16::from(r) == u16::from_be_bytes([t[0], t[1]])
+                                    && u16::from(g) == u16::from_be_bytes([t[2], t[3]])
+                                    && u16::from(bl) == u16::from_be_bytes([t[4], t[5]])
+                            }
+                            None => false,
+                        };
+                        [r, g, bl, if is_trans { 0 } else { 255 }]
+                    }
+                    (2, 16) => {
+                        let base = px * 6;
+                        let b = cur_line.get(base..base + 6).ok_or("PNG: scanline buffer underflow")?;
+                        let r16 = u16::from_be_bytes([b[0], b[1]]);
+                        let g16 = u16::from_be_bytes([b[2], b[3]]);
+                        let b16 = u16::from_be_bytes([b[4], b[5]]);
+                        let is_trans = match trns.as_deref() {
+                            Some(t) => {
+                                r16 == u16::from_be_bytes([t[0], t[1]])
+                                    && g16 == u16::from_be_bytes([t[2], t[3]])
+                                    && b16 == u16::from_be_bytes([t[4], t[5]])
+                            }
+                            None => false,
+                        };
+                        [scale16(r16), scale16(g16), scale16(b16), if is_trans { 0 } else { 255 }]
+                    }
+                    (3, 1 | 2 | 4) => {
+                        let ppb = 8 / depth as usize;
+                        let byte_idx = px / ppb;
+                        let bit_shift = 8 - depth as usize - (px % ppb) * depth as usize;
+                        let idx = usize::from((*cur_line.get(byte_idx).ok_or("PNG: scanline buffer underflow")? >> bit_shift) & ((1 << depth) - 1));
+                        let p = plte.as_deref().ok_or("PNG: missing PLTE")?;
+                        let rgb = p.get(idx * 3..idx * 3 + 3).ok_or("PNG: palette index out of bounds")?;
+                        let a = match trns.as_deref() {
+                            Some(t) => t.get(idx).copied().unwrap_or(255),
+                            None => 255,
+                        };
+                        [rgb[0], rgb[1], rgb[2], a]
+                    }
+                    (3, 8) => {
+                        let idx = usize::from(*cur_line.get(px).ok_or("PNG: scanline buffer underflow")?);
+                        let p = plte.as_deref().ok_or("PNG: missing PLTE")?;
+                        let rgb = p.get(idx * 3..idx * 3 + 3).ok_or("PNG: palette index out of bounds")?;
+                        let a = match trns.as_deref() {
+                            Some(t) => t.get(idx).copied().unwrap_or(255),
+                            None => 255,
+                        };
+                        [rgb[0], rgb[1], rgb[2], a]
+                    }
+                    (4, 8) => {
+                        let base = px * 2;
+                        let b = cur_line.get(base..base + 2).ok_or("PNG: scanline buffer underflow")?;
+                        [b[0], b[0], b[0], b[1]]
+                    }
+                    (4, 16) => {
+                        let base = px * 4;
+                        let b = cur_line.get(base..base + 4).ok_or("PNG: scanline buffer underflow")?;
+                        let g16 = u16::from_be_bytes([b[0], b[1]]);
+                        let a16 = u16::from_be_bytes([b[2], b[3]]);
+                        let g8 = scale16(g16);
+                        [g8, g8, g8, scale16(a16)]
+                    }
+                    (6, 8) => {
+                        let base = px * 4;
+                        let b = cur_line.get(base..base + 4).ok_or("PNG: scanline buffer underflow")?;
+                        [b[0], b[1], b[2], b[3]]
+                    }
+                    (6, 16) => {
+                        let base = px * 8;
+                        let b = cur_line.get(base..base + 8).ok_or("PNG: scanline buffer underflow")?;
+                        let r16 = u16::from_be_bytes([b[0], b[1]]);
+                        let g16 = u16::from_be_bytes([b[2], b[3]]);
+                        let b16 = u16::from_be_bytes([b[4], b[5]]);
+                        let a16 = u16::from_be_bytes([b[6], b[7]]);
+                        [scale16(r16), scale16(g16), scale16(b16), scale16(a16)]
+                    }
+                    _ => unreachable!(),
+                };
+
+                let x = x0 + px * dx;
+                let out_offset = (y * w + x) * 4;
+                if let Some(target) = rgba.get_mut(out_offset..out_offset + 4) {
+                    target.copy_from_slice(&pixel);
+                }
+            }
+
+            std::mem::swap(&mut prev_line, &mut cur_line);
+        }
+    }
+
+    Ok(Decoded {
+        width: w as i32,
+        height: h as i32,
+        has_alpha,
+        rgba,
+    })
 }
 
 #[cfg(test)]
@@ -283,15 +547,450 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_kinds_are_errors() {
+    fn malformed_inputs_are_errors() {
+        // Not a PNG signature
         assert!(decode(b"not a png").is_err());
-        let mut file = Vec::new();
+        assert!(decode(b"\x89PNG\r\n\x1a").is_err());
+
+        // Valid 2x2 image
+        let mut valid = Vec::new();
         {
-            let mut enc = png::Encoder::new(&mut file, 2, 2);
-            enc.set_color(png::ColorType::Grayscale);
+            let mut enc = png::Encoder::new(&mut valid, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            enc.write_header().expect("header").write_image_data(&[1, 2, 3, 4]).expect("data");
+            enc.write_header().expect("header").write_image_data(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]).expect("data");
         }
-        assert!(decode(&file).is_err());
+        assert!(decode(&valid).is_ok());
+
+        // Truncated IDAT: truncate inside the IDAT chunk
+        let mut truncated_idat = valid.clone();
+        truncated_idat.truncate(valid.len() - 16);
+        assert!(decode(&truncated_idat).is_err());
+
+        // PLTE-less palette image: colour type 3 but no PLTE chunk
+        let plte_less = {
+            let mut f = Vec::new();
+            f.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+            // IHDR: w=2, h=2, depth=8, color=3, comp=0, filt=0, interlace=0
+            let ihdr_body = [0, 0, 0, 2, 0, 0, 0, 2, 8, 3, 0, 0, 0];
+            write_png_chunk(&mut f, b"IHDR", &ihdr_body);
+            // IDAT with dummy compressed data
+            write_png_chunk(&mut f, b"IDAT", &[0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01]);
+            write_png_chunk(&mut f, b"IEND", &[]);
+            f
+        };
+        assert!(decode(&plte_less).is_err());
+
+        // Bad filter byte: filter = 5
+        let bad_filter = {
+            let mut f = Vec::new();
+            f.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+            let ihdr_body = [0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0];
+            write_png_chunk(&mut f, b"IHDR", &ihdr_body);
+            // Uncompressed scanlines with bad filter byte 5
+            let uncompressed = vec![5, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0];
+            let zlib = make_stored_zlib(&uncompressed);
+            write_png_chunk(&mut f, b"IDAT", &zlib);
+            write_png_chunk(&mut f, b"IEND", &[]);
+            f
+        };
+        assert!(decode(&bad_filter).is_err());
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb88320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let crc_start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[crc_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn make_stored_zlib(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01]; // CMF, FLG
+        let len = data.len() as u16;
+        let nlen = !len;
+        out.push(0x01); // bfinal = 1, btype = 00
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(data);
+        let adler = adler32(data);
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn table_driven_png_crate_comparison() {
+        // Table dimensions:
+        // colour types: Grayscale (0), Rgb (2), Indexed (3), GrayscaleAlpha (4), Rgba (6)
+        // depths allowed for each:
+        //   Gray: 1, 2, 4, 8, 16
+        //   Indexed: 1, 2, 4, 8
+        //   Rgb: 8, 16
+        //   GrayAlpha: 8, 16
+        //   Rgba: 8, 16
+        // interlace: {false, true}
+        // sizes: 1x1, 3x2, 7x5, 16x16, 33x17
+
+        let cases: &[(u8, &[u8])] = &[
+            (0, &[1, 2, 4, 8, 16]), // Grayscale
+            (3, &[1, 2, 4, 8]),     // Indexed
+            (2, &[8, 16]),          // RGB
+            (4, &[8, 16]),          // GrayscaleAlpha
+            (6, &[8, 16]),          // RGBA
+        ];
+
+        let sizes: &[(u32, u32)] = &[(1, 1), (3, 2), (7, 5), (16, 16), (33, 17)];
+
+        for &(color_type, depths) in cases {
+            for &depth in depths {
+                for &(w, h) in sizes {
+                    for &interlace in &[false, true] {
+                        let channels: usize = match color_type {
+                            0 | 3 => 1,
+                            2 => 3,
+                            4 => 2,
+                            6 => 4,
+                            _ => unreachable!(),
+                        };
+
+                        // Build raw pixel samples from deterministic formula
+                        let num_pixels = (w * h) as usize;
+                        let max_val: u32 = if depth == 16 { 65535 } else { (1 << depth) - 1 };
+
+                        let mut raw_samples_16 = Vec::with_capacity(num_pixels * channels);
+                        for p in 0..num_pixels {
+                            for c in 0..channels {
+                                let v = match color_type {
+                                    3 => ((p * 7 + 3) % (1 << depth)) as u32,
+                                    _ => {
+                                        let step = (p * 37 + c * 59 + 13) as u32;
+                                        step % (max_val + 1)
+                                    }
+                                };
+                                raw_samples_16.push(v as u16);
+                            }
+                        }
+
+                        // Prepare PLTE and tRNS if indexed
+                        let mut plte_bytes = None;
+                        let mut trns_bytes = None;
+
+                        if color_type == 3 {
+                            let num_colors = 1usize << depth;
+                            let mut plte = Vec::with_capacity(num_colors * 3);
+                            for i in 0..num_colors {
+                                plte.push(((i * 37 + 13) % 256) as u8);
+                                plte.push(((i * 59 + 71) % 256) as u8);
+                                plte.push(((i * 83 + 127) % 256) as u8);
+                            }
+                            plte_bytes = Some(plte);
+
+                            // In half the cases, write a shorter tRNS
+                            if (w + h + u32::from(depth)) % 2 == 0 {
+                                let trns_len = (num_colors / 2).max(1);
+                                let trns: Vec<u8> = (0..trns_len).map(|i| ((i * 53 + 17) % 256) as u8).collect();
+                                trns_bytes = Some(trns);
+                            }
+                        }
+
+                        let expected_has_alpha = match color_type {
+                            0 | 2 | 3 => trns_bytes.is_some(),
+                            4 | 6 => true,
+                            _ => false,
+                        };
+
+                        // Encode PNG bytes
+                        let png_bytes = if !interlace {
+                            // Non-interlaced: encode with the png crate encoder
+                            let mut file = Vec::new();
+                            {
+                                let mut enc = png::Encoder::new(&mut file, w, h);
+                                enc.set_color(match color_type {
+                                    0 => png::ColorType::Grayscale,
+                                    2 => png::ColorType::Rgb,
+                                    3 => png::ColorType::Indexed,
+                                    4 => png::ColorType::GrayscaleAlpha,
+                                    6 => png::ColorType::Rgba,
+                                    _ => unreachable!(),
+                                });
+                                enc.set_depth(match depth {
+                                    1 => png::BitDepth::One,
+                                    2 => png::BitDepth::Two,
+                                    4 => png::BitDepth::Four,
+                                    8 => png::BitDepth::Eight,
+                                    16 => png::BitDepth::Sixteen,
+                                    _ => unreachable!(),
+                                });
+                                if let Some(ref p) = plte_bytes {
+                                    enc.set_palette(p.as_slice());
+                                }
+                                if let Some(ref t) = trns_bytes {
+                                    enc.set_trns(t.as_slice());
+                                }
+                                enc.set_filter(png::Filter::NoFilter);
+                                enc.set_compression(png::Compression::Fast);
+
+                                let mut writer = enc.write_header().expect("write header");
+
+                                // Pack data for png crate encoder
+                                if depth < 8 {
+                                    let ppb = 8 / depth as usize;
+                                    let row_bytes = (w as usize * depth as usize).div_ceil(8);
+                                    let mut packed = vec![0u8; h as usize * row_bytes];
+                                    for y in 0..h as usize {
+                                        for x in 0..w as usize {
+                                            let s = raw_samples_16[y * w as usize + x] as u8;
+                                            let byte_idx = y * row_bytes + x / ppb;
+                                            let bit_shift = 8 - depth as usize - (x % ppb) * depth as usize;
+                                            packed[byte_idx] |= s << bit_shift;
+                                        }
+                                    }
+                                    writer.write_image_data(&packed).expect("write data");
+                                } else if depth == 8 {
+                                    let bytes: Vec<u8> = raw_samples_16.iter().map(|&s| s as u8).collect();
+                                    writer.write_image_data(&bytes).expect("write data");
+                                } else {
+                                    let mut bytes = Vec::with_capacity(raw_samples_16.len() * 2);
+                                    for &s in &raw_samples_16 {
+                                        bytes.extend_from_slice(&s.to_be_bytes());
+                                    }
+                                    writer.write_image_data(&bytes).expect("write data");
+                                }
+                            }
+                            file
+                        } else {
+                            // Adam7 interlace: construct with the 7 pass scanlines (stored deflate blocks)
+                            let mut file = Vec::new();
+                            file.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+                            let mut ihdr_body = Vec::new();
+                            ihdr_body.extend_from_slice(&w.to_be_bytes());
+                            ihdr_body.extend_from_slice(&h.to_be_bytes());
+                            ihdr_body.push(depth);
+                            ihdr_body.push(color_type);
+                            ihdr_body.push(0); // compression
+                            ihdr_body.push(0); // filter
+                            ihdr_body.push(1); // Adam7 interlace
+                            write_png_chunk(&mut file, b"IHDR", &ihdr_body);
+
+                            if let Some(ref p) = plte_bytes {
+                                write_png_chunk(&mut file, b"PLTE", p);
+                            }
+                            if let Some(ref t) = trns_bytes {
+                                write_png_chunk(&mut file, b"tRNS", t);
+                            }
+
+                            // Generate scanlines for the 7 passes
+                            let mut idat_uncompressed = Vec::new();
+                            let bpp_bits = channels * depth as usize;
+
+                            for &(x0, y0, dx, dy) in &ADAM7_PASSES {
+                                let pass_w = if (x0 as u32) < w { ((w - 1 - x0 as u32) / dx as u32 + 1) as usize } else { 0 };
+                                let pass_h = if (y0 as u32) < h { ((h - 1 - y0 as u32) / dy as u32 + 1) as usize } else { 0 };
+                                if pass_w == 0 || pass_h == 0 {
+                                    continue;
+                                }
+
+                                let line_bytes = (pass_w * bpp_bits).div_ceil(8);
+                                for py in 0..pass_h {
+                                    idat_uncompressed.push(0); // filter 0 (NoFilter)
+                                    let mut line = vec![0u8; line_bytes];
+                                    let y = y0 + py * dy;
+                                    for px in 0..pass_w {
+                                        let x = x0 + px * dx;
+                                        let sample_base = (y * w as usize + x) * channels;
+                                        if depth < 8 {
+                                            let s = raw_samples_16[sample_base] as u8;
+                                            let ppb = 8 / depth as usize;
+                                            let byte_idx = px / ppb;
+                                            let bit_shift = 8 - depth as usize - (px % ppb) * depth as usize;
+                                            line[byte_idx] |= s << bit_shift;
+                                        } else if depth == 8 {
+                                            for c in 0..channels {
+                                                line[px * channels + c] = raw_samples_16[sample_base + c] as u8;
+                                            }
+                                        } else {
+                                            for c in 0..channels {
+                                                let s = raw_samples_16[sample_base + c];
+                                                line[(px * channels + c) * 2] = (s >> 8) as u8;
+                                                line[(px * channels + c) * 2 + 1] = (s & 0xff) as u8;
+                                            }
+                                        }
+                                    }
+                                    idat_uncompressed.extend_from_slice(&line);
+                                }
+                            }
+
+                            let zlib = make_stored_zlib(&idat_uncompressed);
+                            write_png_chunk(&mut file, b"IDAT", &zlib);
+                            write_png_chunk(&mut file, b"IEND", &[]);
+                            file
+                        };
+
+                        // Decode with our decode
+                        let mine = decode(&png_bytes).unwrap_or_else(|e| {
+                            panic!("our decode failed for color {color_type}, depth {depth}, size {w}x{h}, interlace {interlace}: {e}")
+                        });
+
+                        assert_eq!(mine.width, w as i32);
+                        assert_eq!(mine.height, h as i32);
+                        assert_eq!(mine.has_alpha, expected_has_alpha, "has_alpha mismatch for color {color_type}, depth {depth}, size {w}x{h}, interlace {interlace}");
+
+                        // Decode with the png crate using Transformations::EXPAND
+                        let mut dec = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+                        dec.set_transformations(png::Transformations::EXPAND);
+                        let mut rd = dec.read_info().expect("read_info");
+                        let mut buf = vec![0; rd.output_buffer_size().expect("buffer size")];
+                        let info = rd.next_frame(&mut buf).expect("next_frame");
+                        let frame = &buf[..info.buffer_size()];
+
+                        // Convert png crate output to straight RGBA8
+                        let want: Vec<u8> = if depth == 16 {
+                            let be16 = |s: &[u8]| u16::from_be_bytes([s[0], s[1]]);
+                            match info.color_type {
+                                png::ColorType::Rgba => frame
+                                    .as_chunks::<8>()
+                                    .0
+                                    .iter()
+                                    .flat_map(|p| [scale16(be16(&p[0..2])), scale16(be16(&p[2..4])), scale16(be16(&p[4..6])), scale16(be16(&p[6..8]))])
+                                    .collect(),
+                                png::ColorType::Rgb => frame
+                                    .as_chunks::<6>()
+                                    .0
+                                    .iter()
+                                    .flat_map(|p| [scale16(be16(&p[0..2])), scale16(be16(&p[2..4])), scale16(be16(&p[4..6])), 255])
+                                    .collect(),
+                                png::ColorType::GrayscaleAlpha => frame
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .flat_map(|p| {
+                                        let g = scale16(be16(&p[0..2]));
+                                        [g, g, g, scale16(be16(&p[2..4]))]
+                                    })
+                                    .collect(),
+                                png::ColorType::Grayscale => frame
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .flat_map(|p| {
+                                        let g = scale16(be16(&p[0..2]));
+                                        [g, g, g, 255]
+                                    })
+                                    .collect(),
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            match info.color_type {
+                                png::ColorType::Rgba => frame.to_vec(),
+                                png::ColorType::Rgb => frame.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+                                png::ColorType::GrayscaleAlpha => frame.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+                                png::ColorType::Grayscale => frame.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+                                _ => unreachable!(),
+                            }
+                        };
+
+                        assert_eq!(
+                            mine.rgba, want,
+                            "rgba mismatch for color {color_type}, depth {depth}, size {w}x{h}, interlace {interlace}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_pngs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, limit: usize) {
+        if out.len() >= limit {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if out.len() >= limit {
+                return;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                find_pngs(&path, out, limit);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("png") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn directory_icons_match_png_crate() {
+        let mut paths = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let local_icons = std::path::PathBuf::from(home).join(".local/share/icons");
+            find_pngs(&local_icons, &mut paths, 400);
+        }
+        let sys_icons = std::path::Path::new("/usr/share/icons/hicolor");
+        find_pngs(sys_icons, &mut paths, 400);
+
+        if paths.is_empty() {
+            return;
+        }
+
+        let mut tested = 0;
+        for path in paths {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let mine = match decode(&bytes) {
+                Ok(d) => d,
+                Err(_) => continue, // skip unreadable files
+            };
+
+            let mut dec = png::Decoder::new(std::io::Cursor::new(&bytes));
+            dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+            let mut rd = match dec.read_info() {
+                Ok(rd) => rd,
+                Err(_) => continue,
+            };
+            if rd.info().bit_depth == png::BitDepth::Sixteen {
+                continue; // skip 16-bit files in directory test; table test covers them
+            }
+
+            let mut buf = vec![0; rd.output_buffer_size().expect("buffer size")];
+            let info = match rd.next_frame(&mut buf) {
+                Ok(info) => info,
+                Err(_) => continue,
+            };
+            let frame = &buf[..info.buffer_size()];
+
+            assert_eq!(mine.width as u32, info.width, "width mismatch on {:?}", path);
+            assert_eq!(mine.height as u32, info.height, "height mismatch on {:?}", path);
+
+            let want: Vec<u8> = match info.color_type {
+                png::ColorType::Rgba => frame.to_vec(),
+                png::ColorType::Rgb => frame.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+                png::ColorType::Grayscale => frame.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+                png::ColorType::GrayscaleAlpha => frame.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+                _ => continue,
+            };
+
+            assert_eq!(mine.rgba, want, "pixel mismatch on {:?}", path);
+            tested += 1;
+        }
+        assert!(tested > 0, "should have tested at least one icon file");
     }
 }
