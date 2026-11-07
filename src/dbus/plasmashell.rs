@@ -22,6 +22,8 @@
 //! when plasmashell itself appears on the bus (it may start after the panel; this is the same "start" seen from the other side). No
 //! timer: the worker thread sleeps on a channel; the second thread sleeps on `NameOwnerChanged`. The available rect follows the output:
 //! every change of its logical geometry (move, rescale, mode) re-declares it (review R-14), de-duplicated by (name, rect).
+//! Each ensure probes first, declares the panel's available rect (the strut), and only then adds the kickoff applet when absent.
+//! Declaring the strut before adding the applet ensures a fresh plasmashell lays the applet into a desktop grid that already knows the bar, preventing the popup from opening one 16 px grid row too high (P109).
 //!
 //! # What it never does
 //! It reads `panels()` (to see a kickoff that still lives in a Sky panel containment during the migration) and writes to
@@ -93,11 +95,12 @@ impl Config {
 }
 
 /// The script fragment shared with the migration (step 5.6, `desktop-hosts/spectre/bin/sky-panel-migrate`): defines
-/// `skyEnsureKickoff(name, x, y, w, h, icon)` and prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
+/// `skyEnsureKickoff(name, x, y, w, h, icon, add)` and prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
 /// (global logical px) as plasmashell has it and `<status>` is
 /// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
 /// * `no-desktop` the screen exists, but it has no desktop containment (yet): nothing was done;
 /// * `present`    a kickoff already lives in a containment (desktop OR panel) of that screen: nothing was done;
+/// * `absent`     the screen and its desktop exist, no kickoff yet, nothing added;
 /// * `added`      a kickoff was added to the desktop containment of that screen and given the blank `icon` (a desktop applet draws its
 ///   icon: the default one would show on the wallpaper; the frame is the theme's business, see [`STRUT_TOP`]).
 ///
@@ -106,7 +109,8 @@ impl Config {
 /// above; the panel must declare [`STRUT_TOP`] for the placement to be exact). The text is the single source: the panel sends exactly
 /// [`ensure_kickoff_script`], and the 5.6 script must not carry a second copy that can drift.
 pub const ENSURE_KICKOFF_JS: &str = r#"
-function skyEnsureKickoff(name, x, y, w, h, icon) {
+function skyEnsureKickoff(name, x, y, w, h, icon, add) {
+    if (add === undefined) { add = true; }
     var idx = screenForConnector(name);
     if (idx < 0) { print("no-screen 0,0,0,0"); return; }
     var g = screenGeometry(idx);
@@ -125,6 +129,7 @@ function skyEnsureKickoff(name, x, y, w, h, icon) {
     }
     if (have > 0) { print("present " + geom); return; }
     if (desktop === null) { print("no-desktop " + geom); return; }
+    if (!add) { print("absent " + geom); return; }
     var kickoff = desktop.addWidget("org.kde.plasma.kickoff", x, y, w, h);
     kickoff.currentConfigGroup = ["General"];
     kickoff.writeConfig("icon", icon);
@@ -134,8 +139,8 @@ function skyEnsureKickoff(name, x, y, w, h, icon) {
 "#;
 
 /// The whole script for one output: the fragment and the call. `screen` and `icon` are quoted for JS string literals.
-pub fn ensure_kickoff_script(screen: &str, icon: &str) -> String {
-    format!("{ENSURE_KICKOFF_JS}\nskyEnsureKickoff({}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {});\n", js_string(screen), js_string(icon))
+pub fn ensure_kickoff_script(screen: &str, icon: &str, add: bool) -> String {
+    format!("{ENSURE_KICKOFF_JS}\nskyEnsureKickoff({}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {}, {add});\n", js_string(screen), js_string(icon))
 }
 
 /// A JS double-quoted string literal of `s` (backslash, quote, control characters and the two line separators escaped).
@@ -163,6 +168,7 @@ pub fn js_string(s: &str) -> String {
 pub enum Status {
     NoScreen,
     NoDesktop,
+    Absent,
     Present,
     Added,
 }
@@ -172,6 +178,7 @@ impl Status {
         match self {
             Status::NoScreen => "no-screen",
             Status::NoDesktop => "no-desktop",
+            Status::Absent => "absent",
             Status::Present => "present",
             Status::Added => "added",
         }
@@ -193,6 +200,7 @@ pub fn parse_outcome(reply: &str) -> Option<Outcome> {
     let status = match word {
         "no-screen" => Status::NoScreen,
         "no-desktop" => Status::NoDesktop,
+        "absent" => Status::Absent,
         "present" => Status::Present,
         "added" => Status::Added,
         _ => return None,
@@ -383,32 +391,49 @@ pub struct Ensured {
 /// knows it: the available rect is built from it (it is current, and plasmashell intersects it with its own rect when it is used,
 /// `strutmanager.cpp:41-50`); without it, from the geometry plasmashell printed.
 pub fn ensure(shell: &mut dyn Shell, config: &Config, screen: &str, rect: Option<Rect>) -> Option<Ensured> {
-    match shell.evaluate(&ensure_kickoff_script(screen, &config.icon)) {
-        Ok(reply) => match parse_outcome(&reply) {
-            Some(outcome) => {
-                // the screen is known to plasmashell: declare the bar (for every status, a plasmashell restart forgets it)
-                let from = rect.unwrap_or(outcome.screen);
-                let (strut, declared) = if outcome.status == Status::NoScreen {
-                    ("-".to_string(), None)
-                } else {
-                    match shell.set_available_rect(screen, available_rect(from)) {
-                        Ok(()) => ("set".to_string(), Some(from)),
-                        Err(e) => (format!("failed:{e}"), None),
-                    }
-                };
-                log::info("kickoff-host", &[("output", screen), ("status", outcome.status.as_str()), ("strut", &strut)]);
-                Some(Ensured { outcome, declared })
-            }
-            None => {
-                log::error("kickoff-host-failed", &[("output", screen), ("error", &format!("unexpected reply {reply:?}"))]);
-                None
-            }
-        },
+    let reply = match shell.evaluate(&ensure_kickoff_script(screen, &config.icon, false)) {
+        Ok(r) => r,
         Err(e) => {
             log::error("kickoff-host-failed", &[("output", screen), ("error", &e)]);
-            None
+            return None;
         }
+    };
+    let probe = match parse_outcome(&reply) {
+        Some(o) => o,
+        None => {
+            log::error("kickoff-host-failed", &[("output", screen), ("error", &format!("unexpected reply {reply:?}"))]);
+            return None;
+        }
+    };
+    if probe.status == Status::NoScreen {
+        log::info("kickoff-host", &[("output", screen), ("status", probe.status.as_str()), ("strut", "-")]);
+        return Some(Ensured { outcome: probe, declared: None });
     }
+    let from = rect.unwrap_or(probe.screen);
+    if let Err(e) = shell.set_available_rect(screen, available_rect(from)) {
+        log::info("kickoff-host", &[("output", screen), ("status", probe.status.as_str()), ("strut", &format!("failed:{e}"))]);
+        return Some(Ensured { outcome: probe, declared: None });
+    }
+    let outcome = if probe.status == Status::Absent {
+        let add_reply = match shell.evaluate(&ensure_kickoff_script(screen, &config.icon, true)) {
+            Ok(r) => r,
+            Err(e) => {
+                log::error("kickoff-host-failed", &[("output", screen), ("error", &e)]);
+                return Some(Ensured { outcome: probe, declared: Some(from) });
+            }
+        };
+        match parse_outcome(&add_reply) {
+            Some(o) => o,
+            None => {
+                log::error("kickoff-host-failed", &[("output", screen), ("error", &format!("unexpected reply {add_reply:?}"))]);
+                return Some(Ensured { outcome: probe, declared: Some(from) });
+            }
+        }
+    } else {
+        probe
+    };
+    log::info("kickoff-host", &[("output", screen), ("status", outcome.status.as_str()), ("strut", "set")]);
+    Some(Ensured { outcome, declared: Some(from) })
 }
 
 /// Re-declare the available rect of an output plasmashell already has, after its geometry changed (R-14). True when plasmashell took it.
@@ -546,9 +571,9 @@ mod tests {
 
     #[test]
     fn script_calls_the_fragment_once_with_the_lever() {
-        let s = ensure_kickoff_script("DP-3", "/share/plasma/blank.svg");
+        let s = ensure_kickoff_script("DP-3", "/share/plasma/blank.svg", true);
         assert!(s.contains("function skyEnsureKickoff("));
-        assert!(s.trim_end().ends_with(&format!("skyEnsureKickoff(\"DP-3\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/share/plasma/blank.svg\");")));
+        assert!(s.trim_end().ends_with(&format!("skyEnsureKickoff(\"DP-3\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/share/plasma/blank.svg\", true);")));
         assert_eq!(s.matches("skyEnsureKickoff(").count(), 2); // the definition and the one call
     }
 
@@ -583,6 +608,7 @@ mod tests {
         let o = parse_outcome("added 2880,0,2057,1286\n").unwrap_or_else(|| panic!("parse"));
         assert_eq!(o, Outcome { status: Status::Added, screen: [2880, 0, 2057, 1286] });
         assert_eq!(parse_outcome("present 0,0,2880,1800").map(|o| o.status), Some(Status::Present));
+        assert_eq!(parse_outcome("absent 1,2,3,4").map(|o| o.status), Some(Status::Absent));
         assert_eq!(parse_outcome("no-screen 0,0,0,0").map(|o| o.status), Some(Status::NoScreen));
         assert_eq!(parse_outcome("no-desktop 0,0,10,10").map(|o| o.status), Some(Status::NoDesktop));
         assert_eq!(parse_outcome("0,0,10,10"), None);
@@ -635,22 +661,28 @@ mod tests {
         replies: Vec<Result<String, String>>,
         rects: Vec<(String, [i32; 4])>,
         rect_error: Option<String>,
+        order: Vec<&'static str>,
     }
 
     impl Fake {
         fn new(reply: Result<String, String>) -> Fake {
-            Fake { scripts: Vec::new(), replies: vec![reply], rects: Vec::new(), rect_error: None }
+            Fake { scripts: Vec::new(), replies: vec![reply], rects: Vec::new(), rect_error: None, order: Vec::new() }
         }
     }
 
     impl Shell for Fake {
         fn evaluate(&mut self, script: &str) -> Result<String, String> {
             self.scripts.push(script.to_string());
-            let i = (self.scripts.len() - 1).min(self.replies.len() - 1);
-            self.replies[i].clone()
+            self.order.push("script");
+            if self.replies.len() > 1 {
+                self.replies.remove(0)
+            } else {
+                self.replies.first().cloned().unwrap_or(Err("no replies".into()))
+            }
         }
 
         fn set_available_rect(&mut self, screen: &str, rect: [i32; 4]) -> Result<(), String> {
+            self.order.push("rect");
             if let Some(e) = &self.rect_error {
                 return Err(e.clone());
             }
@@ -691,10 +723,15 @@ mod tests {
     #[test]
     fn ensure_reports_the_outcome() {
         let cfg = Config { icon: "/i/blank.svg".into() };
-        let mut fake = Fake::new(Ok("added 2880,0,2057,1286\n".into()));
+        let mut fake = Fake::new(Ok("absent 2880,0,2057,1286".into()));
+        fake.replies = vec![Ok("absent 2880,0,2057,1286".into()), Ok("added 2880,0,2057,1286\n".into())];
         let got = ensure(&mut fake, &cfg, "Virtual-1", None);
         assert_eq!(got.map(|e| e.outcome.status), Some(Status::Added));
         assert_eq!(got.and_then(|e| e.declared), Some([2880, 0, 2057, 1286]));
+        assert_eq!(fake.scripts.len(), 2);
+        assert!(fake.scripts[0].trim_end().ends_with(", false);"));
+        assert!(fake.scripts[1].trim_end().ends_with(", true);"));
+        assert_eq!(fake.order, ["script", "rect", "script"]);
         assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 43, 2057, 1243])]);
         fake.replies = vec![Ok("present 0,0,2880,1800".into())];
         ensure(&mut fake, &cfg, "Virtual-0", None);
@@ -705,6 +742,30 @@ mod tests {
         assert_eq!(got.and_then(|e| e.declared), None);
         fake.replies = vec![Ok("garbage".into())];
         assert_eq!(ensure(&mut fake, &cfg, "Virtual-0", None), None);
+    }
+
+    #[test]
+    fn ensure_probe_present_declares_without_add() {
+        let cfg = Config { icon: "/i/blank.svg".into() };
+        let mut fake = Fake::new(Ok("present 0,0,2880,1800".into()));
+        let got = ensure(&mut fake, &cfg, "Virtual-0", None);
+        assert_eq!(got.map(|e| e.outcome.status), Some(Status::Present));
+        assert_eq!(fake.scripts.len(), 1);
+        assert_eq!(fake.rects.len(), 1);
+        assert_eq!(fake.order, ["script", "rect"]);
+    }
+
+    #[test]
+    fn ensure_probe_absent_with_rect_error_does_not_add() {
+        let cfg = Config { icon: "/i/blank.svg".into() };
+        let mut fake = Fake::new(Ok("absent 2880,0,2057,1286".into()));
+        fake.rect_error = Some("failed to set strut".into());
+        let got = ensure(&mut fake, &cfg, "Virtual-1", None);
+        assert_eq!(got.map(|e| e.outcome.status), Some(Status::Absent));
+        assert_eq!(got.and_then(|e| e.declared), None);
+        assert_eq!(fake.scripts.len(), 1);
+        assert!(fake.rects.is_empty());
+        assert_eq!(fake.order, ["script", "rect"]);
     }
 
     #[test]

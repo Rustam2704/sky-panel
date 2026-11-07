@@ -512,7 +512,7 @@ impl Run {
         let config = plasmashell::Config::from_env(&|k| std::env::var(k).ok());
         let mut seen = Vec::new();
         for name in &names {
-            let reply = self.evaluate(&plasmashell::ensure_kickoff_script(name, &config.icon))?;
+            let reply = self.evaluate(&plasmashell::ensure_kickoff_script(name, &config.icon, true))?;
             let outcome = plasmashell::parse_outcome(&reply).ok_or_else(|| format!("{name}: unexpected reply {reply:?}"))?;
             match outcome.status {
                 KickoffStatus::Added | KickoffStatus::Present => seen.push(format!("{name}={}", outcome.status.as_str())),

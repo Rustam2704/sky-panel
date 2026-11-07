@@ -94,7 +94,7 @@ fn unknown_screen_and_screen_without_desktop_do_nothing() {
 #[test]
 fn the_generated_call_has_the_shape_the_model_runs() {
     // the exact text the worker sends (fragment + call), run against the model
-    let script = ensure_kickoff_script("Virtual-0", ICON);
+    let script = ensure_kickoff_script("Virtual-0", ICON, true);
     let call = script.lines().rev().find(|l| l.starts_with("skyEnsureKickoff(")).unwrap_or("");
     assert!(call.contains("\"Virtual-0\"") && call.contains(ICON), "{call}");
     let mut full = String::from(MODEL);
