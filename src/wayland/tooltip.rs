@@ -48,8 +48,8 @@ pub const PANEL_HEIGHT: i32 = 47;
 // ----------------------------------------------------------------------------------------------------------------------------------
 // the timing model
 
-/// An area that can own the tooltip: a panel and the key of its item.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An area that can own the tooltip: a panel and the key of its item (a tray cell's key is `tray/<service/path>`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Owner {
     pub panel: u32,
     pub key: String,
@@ -210,6 +210,12 @@ pub fn place(slot: (f64, f64, f64, f64), panel: IRectQ, screen: IRectQ, size: (i
     // the anchor rect: the item's x range, padded to the panel window's height (windowVisibleRect = the whole panel window)
     let local = to_rect(slot.0, 0.0, slot.2, f64::from(panel.h));
     let anchor = IRectQ { x: local.x + panel.x, y: local.y + panel.y, w: local.w, h: local.h };
+    place_under(anchor, panel, screen, size)
+}
+
+/// The same placement for an anchor rectangle given in global px (a cell of the tray's popup: the tooltip hangs under the cell, as
+/// `ToolTipArea`'s dialog hangs under its `visualParent` item of the hidden-items view).
+pub fn place_under(anchor: IRectQ, panel: IRectQ, screen: IRectQ, size: (i32, i32)) -> (i32, i32) {
     // popupPosition(): parentAnchor BottomEdge (x: centre, y: bottom), popupAnchor TopEdge (x: -w/2 centred, y: 0)
     let ax = q_round(f64::from(anchor.x) + f64::from(anchor.w) / 2.0);
     let ay = anchor.y + anchor.h;

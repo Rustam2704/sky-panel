@@ -100,6 +100,8 @@ struct GridPopup {
     /// the layer surface and anchor the popup hangs from (for `reposition`)
     place: Place,
     reposition: u32,
+    /// where the compositor put the popup (`xdg_popup.configure`), in the panel window's logical px: the tooltip anchors need it
+    placed: Option<(i32, i32, i32, i32)>,
 }
 
 struct MenuPopup {
@@ -165,6 +167,21 @@ impl<'a> Env<'a> {
 pub struct Outcome {
     /// the popup of this panel is gone: its chevron underline goes out
     pub closed_panel: Option<u32>,
+    /// tooltip facts of the grid, in order (`wayland::surfaces` shows them with the panel's own tooltip dialog)
+    pub tips: Vec<TipChange>,
+}
+
+/// A tooltip fact of the grid (mockup 0.13 §4: "tooltip per cell = item Title/ToolTip, same tooltip surface as the indicators";
+/// `AbstractItem.qml`'s `PlasmaCore.ToolTipArea` on every item of the hidden-items view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TipChange {
+    /// the pointer is on a cell with an item: `anchor` = the cell's rectangle in the PANEL window's logical px (the popup's configured
+    /// position + the cell), `text` = the lines of the tooltip (`tip_text`), empty for an item without any text
+    Enter { panel: u32, key: String, anchor: (i32, i32, i32, i32), text: String },
+    /// the pointer left that cell (or the grid closed under it)
+    Leave { panel: u32, key: String },
+    /// a press on the grid: `ToolTipArea` hides the dialog on a press
+    Press,
 }
 
 /// The controller: everything the tray remembers.
@@ -361,7 +378,7 @@ impl TrayCtl {
         let grab = env.seat.as_ref().map(|s| (s, self.serial));
         let surface = PopupSurface::create(&globals, env.qh, id, Parent::Layer(layer), size, &place, scale120, grab);
         log::info("tray-popup", &[("state", "open"), ("panel", &panel.to_string()), ("cells", &keys.len().to_string()), ("size", &format!("{}x{}", size.0, size.1)), ("at", &format!("{},{}", place.anchor_rect.0, geometry::HEIGHT))]);
-        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0 });
+        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None });
         true
     }
 
@@ -369,11 +386,34 @@ impl TrayCtl {
     pub fn close_grid(&mut self, reason: &str) -> Outcome {
         self.close_menu("grid-closed");
         self.pending_menu = None;
+        // the cell under the pointer loses its tooltip with the grid
+        let tips = self.tip_changes(self.grid.as_ref().and_then(|g| g.grid.hover()), None);
         let Some(g) = self.grid.take() else { return Outcome::default() };
         log::info("tray-popup", &[("state", "closed"), ("panel", &g.panel.to_string()), ("reason", reason)]);
         let panel = g.panel;
         g.surface.destroy();
-        Outcome { closed_panel: Some(panel) }
+        Outcome { closed_panel: Some(panel), tips }
+    }
+
+    /// The tooltip facts of a hover change from cell `before` to cell `now` (`ToolTipArea`: the old area's leave, the new one's enter).
+    fn tip_changes(&self, before: Option<usize>, now: Option<usize>) -> Vec<TipChange> {
+        let Some(g) = self.grid.as_ref() else { return Vec::new() };
+        if before == now {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(key) = before.and_then(|c| g.grid.key_at(c)) {
+            out.push(TipChange::Leave { panel: g.panel, key: key.to_string() });
+        }
+        if let (Some(c), Some(placed)) = (now, g.placed)
+            && let Some(key) = g.grid.key_at(c)
+        {
+            let (x, y, w, h) = g.grid.cell_rect(c);
+            let anchor = (placed.0 + x.round() as i32, placed.1 + y.round() as i32, w.round() as i32, h.round() as i32);
+            let text = self.items.get(key).map(tip_text).unwrap_or_default();
+            out.push(TipChange::Enter { panel: g.panel, key: key.to_string(), anchor, text });
+        }
+        out
     }
 
     /// R-16: the panel (its output) is going away: the grid and the menu hung from its layer surface go first, the child before the
@@ -437,7 +477,12 @@ impl TrayCtl {
 
     /// `xdg_popup.configure`: where the compositor put it (logged: the bench checks the position).
     pub fn placed(&mut self, id: u32, rect: (i32, i32, i32, i32)) {
-        let what = if self.grid.as_ref().is_some_and(|g| g.surface.id == id) { "grid" } else { "menu" };
+        let what = if let Some(g) = self.grid.as_mut().filter(|g| g.surface.id == id) {
+            g.placed = Some(rect);
+            "grid"
+        } else {
+            "menu"
+        };
         log::info("tray-popup-placed", &[("popup", what), ("x", &rect.0.to_string()), ("y", &rect.1.to_string()), ("w", &rect.2.to_string()), ("h", &rect.3.to_string())]);
     }
 
@@ -507,13 +552,19 @@ impl TrayCtl {
         match ev {
             Ev::Enter(pos) | Ev::Motion(pos) => {
                 let c = cell(g, pos);
+                let before = g.grid.hover();
                 if g.grid.set_hover(c) {
+                    let tips = self.tip_changes(before, c);
                     self.draw_grid(env);
+                    return Outcome { closed_panel: None, tips };
                 }
             }
             Ev::Leave => {
+                let before = g.grid.hover();
                 if g.grid.set_hover(None) {
+                    let tips = self.tip_changes(before, None);
                     self.draw_grid(env);
+                    return Outcome { closed_panel: None, tips };
                 }
             }
             Ev::Cancel => g.held.cancel(),
@@ -523,6 +574,7 @@ impl TrayCtl {
             Ev::Button { button, down: true, pos } => {
                 let c = cell(g, pos);
                 g.held.press(button, c);
+                return Outcome { closed_panel: None, tips: vec![TipChange::Press] };
             }
             Ev::Button { button, down: false, pos } => {
                 let c = cell(g, pos);
@@ -770,6 +822,38 @@ impl TrayCtl {
 }
 
 /// The menu next to a cell: its top-right corner, growing down and to the right.
+/// The tooltip lines of an item (`StatusNotifierItem.qml:19-22`): `text` = `Title`, else `ToolTipTitle`; the dialog's main text is the
+/// `ToolTipTitle` when it differs from `text`, its sub text the `ToolTipSubTitle`. The grid draws no label under the icon (mockup 0.13), so
+/// the tooltip carries `text` as its first line. Markup (`Text.AutoText`) is reduced to its text.
+pub fn tip_text(item: &ItemData) -> String {
+    let text = if item.title.is_empty() { item.tooltip_title.as_str() } else { item.title.as_str() };
+    let mut lines = vec![plain_text(text)];
+    if !item.tooltip_title.is_empty() && item.tooltip_title != text {
+        lines.push(plain_text(&item.tooltip_title));
+    }
+    if !item.tooltip_text.is_empty() {
+        lines.push(plain_text(&item.tooltip_text));
+    }
+    lines.retain(|l| !l.trim().is_empty());
+    lines.join("\n")
+}
+
+/// Rich text to plain text: `<br>` is a line break, other tags go, the common entities are read.
+fn plain_text(s: &str) -> String {
+    let s = s.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n");
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match (ch, in_tag) {
+            ('<', _) => in_tag = true,
+            ('>', true) => in_tag = false,
+            (_, true) => {}
+            (c, false) => out.push(c),
+        }
+    }
+    out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&nbsp;", " ").trim().to_string()
+}
+
 fn cell_place(grid: &Grid, cell: usize) -> Place {
     let (cx, cy, cw, ch) = grid.cell_rect(cell);
     Place { anchor_rect: (cx as i32, cy as i32, cw as i32, ch as i32), anchor: Anchor::TopRight, gravity: Gravity::BottomRight, adjust: default_adjust() }
@@ -850,7 +934,9 @@ impl App {
 
     /// The popup of a panel is gone: the chevron's underline goes out (the interaction model's `popup_closed`).
     fn tray_outcome(&mut self, out: Outcome) {
-        let Some(id) = out.closed_panel else { return };
+        let Outcome { closed_panel, tips } = out;
+        self.surfaces_tray_tips(tips);
+        let Some(id) = closed_panel else { return };
         let App { panels, compositor, pool, inputs, qh, tray, .. } = self;
         let mut env = DrawEnv { compositor, pool, inputs, qh, tray_entries: tray.entries_ref() };
         if let Some(p) = panels.iter_mut().find(|p| p.id == id) {
@@ -885,7 +971,7 @@ impl App {
         let out = self.tray_with_env(|t, env| t.follow_model(env));
         self.tray_outcome(out);
         if let Some(id) = closed {
-            self.tray_outcome(Outcome { closed_panel: Some(id) });
+            self.tray_outcome(Outcome { closed_panel: Some(id), tips: Vec::new() });
         }
     }
 
@@ -905,7 +991,7 @@ impl App {
         let opened = self.tray_with_env(|t, env| t.open_grid(env, panel, &layer, scale120, click.slot));
         if !opened {
             // nothing to show (the last icon left between the press and the release): the underline goes out again
-            self.tray_outcome(Outcome { closed_panel: Some(panel) });
+            self.tray_outcome(Outcome { closed_panel: Some(panel), tips: Vec::new() });
         }
     }
 
@@ -949,6 +1035,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tip_text_follows_the_stock_item_rule() {
+        let mut d = ItemData { key: "k".into(), id: "steam".into(), title: "Steam".into(), ..ItemData::default() };
+        assert_eq!(tip_text(&d), "Steam");
+        d.tooltip_title = "Steam".into();
+        d.tooltip_text = "3 friends &amp; <b>2</b> downloads<br/>paused".into();
+        assert_eq!(tip_text(&d), "Steam\n3 friends & 2 downloads\npaused", "same title once, markup reduced");
+        d.tooltip_title = "Steam - online".into();
+        assert_eq!(tip_text(&d), "Steam\nSteam - online\n3 friends & 2 downloads\npaused");
+        d.title.clear();
+        assert_eq!(tip_text(&d), "Steam - online\n3 friends & 2 downloads\npaused", "no Title: the ToolTipTitle is the text");
+        let empty = ItemData { key: "k".into(), id: "x".into(), ..ItemData::default() };
+        assert_eq!(tip_text(&empty), "", "nothing to say: no tooltip");
+    }
 
     #[test]
     fn a_click_is_the_release_of_the_same_button_over_the_same_cell() {

@@ -10,6 +10,7 @@
 //!   accept -> the menu. The `impl App` blocks at the end are the protocol dispatchers (xdg_surface configure,
 //!   xdg_popup configure / popup_done; the xdg_wm_base ping is answered by the tray's `WmBaseData`, the one binding of the global).
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uchar, c_void};
 use std::path::PathBuf;
 
@@ -35,6 +36,7 @@ use crate::render::icons::IconThemes;
 use crate::render::ninepatch::{self, NinePatch};
 use crate::render::text::{Run, TextEngine, TextStyle};
 use crate::settings::pyvalue;
+use crate::tray::ctl::TipChange;
 
 /// Which own window an xdg object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,6 +411,9 @@ pub struct Surfaces {
     hide_timer: Option<RegistrationToken>,
     /// the area the pointer is on (the show timer shows this one's tooltip)
     hover: Option<Owner>,
+    /// the tray grid's cells under the pointer: anchor (global logical px) and text, by owner (`tray/<key>`); the panels' hit tables
+    /// know nothing of the popup, so these facts come with the grid's `TipChange`s
+    tray_tips: HashMap<Owner, TrayTip>,
 }
 
 impl Surfaces {
@@ -429,6 +434,7 @@ impl Surfaces {
             show_timer: None,
             hide_timer: None,
             hover: None,
+            tray_tips: HashMap::new(),
         }
     }
 
@@ -517,8 +523,15 @@ impl Surfaces {
     }
 
     fn show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) {
-        let Some(info) = cx.area_info(owner) else { return };
-        let text = info.tooltip.clone().unwrap_or_default();
+        // a tray cell's text and anchor came with its `TipChange`; a panel item's are asked from the panel's hit table
+        let (text, cell) = match self.tray_tips.get(owner) {
+            Some(tip) => (tip.text.clone(), Some(tip.anchor)),
+            None => {
+                let Some(info) = cx.area_info(owner) else { return };
+                (info.tooltip.clone().unwrap_or_default(), None)
+            }
+        };
+        let slot = cell.is_none().then(|| cx.area_info(owner).map(|i| (i.slot.x, i.slot.y, i.slot.w, i.slot.h))).flatten();
         if text.is_empty() {
             // the text went away: `setMainText("")` of the owner hides at once
             let acts = self.model.text_emptied(owner);
@@ -530,7 +543,11 @@ impl Surfaces {
         let dpr = geom.dpr();
         let lay = tooltip::layout(ui, &text, dpr);
         let Some(pm) = tooltip::paint(ui, &lay, dpr) else { return };
-        let (x, y) = tooltip::place((info.slot.x, info.slot.y, info.slot.w, info.slot.h), geom.window, geom.screen, lay.size);
+        let (x, y) = match (cell, slot) {
+            (Some(c), _) => tooltip::place_under(IRectQ { x: geom.window.x + c.0, y: geom.window.y + c.1, w: c.2, h: c.3 }, geom.window, geom.screen, lay.size),
+            (None, Some(slot)) => tooltip::place(slot, geom.window, geom.screen, lay.size),
+            (None, None) => return,
+        };
         self.build_shadows(cx.env.pool);
         let mut env = Env {
             globals: cx.env.globals,
@@ -590,6 +607,34 @@ impl Surfaces {
         }
     }
 
+    /// A tooltip fact of the tray grid (`tray::ctl::TipChange`): the cells are tooltip areas like the panel's items, with the same
+    /// model (delay, hide on press, one dialog) — `AbstractItem.qml`'s `ToolTipArea` in the hidden-items view.
+    pub fn tray_tip(&mut self, change: TipChange, cx: &mut Cx<'_, '_>) {
+        match change {
+            TipChange::Enter { panel, key, anchor, text } => {
+                let who = Owner { panel, key: tray_owner_key(&key) };
+                let has_text = !text.is_empty();
+                self.tray_tips.insert(who.clone(), TrayTip { anchor, text });
+                self.hover = Some(who.clone());
+                let acts = self.model.enter(who, has_text);
+                self.run(acts, cx);
+            }
+            TipChange::Leave { panel, key } => {
+                let who = Owner { panel, key: tray_owner_key(&key) };
+                self.tray_tips.remove(&who);
+                if self.hover.as_ref() == Some(&who) {
+                    self.hover = None;
+                }
+                let acts = self.model.leave(&who);
+                self.run(acts, cx);
+            }
+            TipChange::Press => {
+                let acts = self.model.press();
+                self.run(acts, cx);
+            }
+        }
+    }
+
     /// The panel went away: its tooltip and menu go with it.
     pub fn panel_gone(&mut self, panel: u32, cx: &mut Cx<'_, '_>) {
         let acts = self.model.panel_gone(panel);
@@ -597,6 +642,7 @@ impl Surfaces {
         if self.hover.as_ref().is_some_and(|h| h.panel == panel) {
             self.hover = None;
         }
+        self.tray_tips.retain(|o, _| o.panel != panel);
         self.menu.close_if_panel(panel);
     }
 
@@ -653,6 +699,17 @@ pub struct Cx<'a, 'b> {
     pub areas: &'a dyn Fn(u32, AreaRef<'_>) -> Option<AreaInfo>,
     pub geoms: &'a dyn Fn(u32) -> Option<PanelGeom>,
     pub open_menu: bool,
+}
+
+/// What a tray cell's tooltip needs: the cell's rectangle in the panel window's logical px and the lines.
+struct TrayTip {
+    anchor: (i32, i32, i32, i32),
+    text: String,
+}
+
+/// The tooltip owner key of a tray cell: never collides with a panel item's key (those are item names, no `/`).
+fn tray_owner_key(key: &str) -> String {
+    format!("tray/{key}")
 }
 
 /// Which area of a panel: by index of the hit table or by item key.
@@ -744,6 +801,23 @@ impl App {
                     self.surfaces.effect(id, &Effect::Hover { area, enter: true, source: m.source }, &mut cx);
                 }
             }
+        }
+    }
+
+    /// Tooltip facts of the tray grid (a cell entered or left, a press): the same dialog, model and timers as the panel's items.
+    pub(crate) fn surfaces_tray_tips(&mut self, changes: Vec<TipChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        let now = self.inputs.now();
+        let panels = &self.panels;
+        let areas = |p: u32, r: AreaRef<'_>| panels.iter().find(|x| x.id == p).and_then(|x| x.area_info(r, now));
+        let geoms: Vec<(u32, Option<PanelGeom>)> = self.panels.iter().map(|p| (p.id, self.panel_geom(p.id))).collect();
+        let geom_of = |p: u32| geoms.iter().find(|(k, _)| *k == p).and_then(|(_, g)| *g);
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geom_of, open_menu: false };
+        for c in changes {
+            self.surfaces.tray_tip(c, &mut cx);
         }
     }
 
