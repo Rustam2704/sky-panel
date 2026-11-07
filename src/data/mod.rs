@@ -22,4 +22,5 @@ pub mod upower;
 pub mod windows;
 pub mod weather;
 pub mod desktops;
+pub mod sessionconfig;
 pub mod strip_files;

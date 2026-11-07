@@ -198,6 +198,7 @@ pub struct App {
     /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
     popup_active: popupstate::Active,
     pub(crate) exit: bool,
+    pub(crate) session: crate::data::sessionconfig::SessionConfig,
 }
 
 impl App {
@@ -260,9 +261,10 @@ impl App {
             memory: None,
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text),
-            surfaces: Surfaces::new(&env, &theme_text),
+            surfaces: Surfaces::new(&env, &theme_text, start.session.tooltip_delay_ms),
             popup_active: popupstate::Active::NONE,
             exit: false,
+            session: start.session,
         })
     }
 
@@ -458,6 +460,34 @@ impl App {
         if self.dock.set_launchers(state) {
             self.dock_changed();
         }
+    }
+
+    /// `KConfigWatcher::configChanged`: the files are read again through the one owner; what differs is applied here (tooltip delay,
+    /// startup timeout) or by the consumers that step 2b-2 connects (font, icon theme) — the log names every field that changed.
+    pub(crate) fn session_config_changed(&mut self, ev: crate::dbus::kconfig::Changed) {
+        let new = crate::data::sessionconfig::SessionConfig::read(&|k| std::env::var(k).ok());
+        let mut changed = Vec::new();
+        if new.font_family != self.session.font_family || new.font_pt != self.session.font_pt {
+            changed.push("font");
+        }
+        if new.icon_theme != self.session.icon_theme {
+            changed.push("icon_theme");
+        }
+        if new.tooltip_delay_ms != self.session.tooltip_delay_ms {
+            changed.push("tooltip_delay");
+            self.surfaces.set_tooltip_delay(new.tooltip_delay_ms);
+        }
+        if new.startup != self.session.startup {
+            changed.push("startup");
+            if let Some(c) = self.windows.as_mut() {
+                c.model.set_startup_timeout_ms(u64::from(new.startup.timeout_secs) * 1000);
+            }
+        }
+        log::info(
+            "session-config",
+            &[("file", ev.file.name()), ("groups", &ev.groups.join(",")), ("changed", &changed.join(","))],
+        );
+        self.session = new;
     }
 
     /// `KSycoca::databaseChanged` after the 100 ms timer: the `.desktop` directories are scanned again, the cached application data is
@@ -992,7 +1022,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.dock.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
-    match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok()) {
+    match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok(), app.session.startup) {
         Ok(client) => app.windows = Some(client),
         Err(e) => log::warn("windows-unavailable", &[("error", &e)]),
     }
@@ -1028,6 +1058,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })) {
         Ok((client, _worker)) => app.memory = Some(client),
         Err(e) => log::error("dbus-worker-failed", &[("worker", "window-memory"), ("error", &e.to_string())]),
+    }
+    // step 2b-1: session config notifications from KConfigWatcher
+    let (tx, rx): (_, Channel<crate::dbus::kconfig::Changed>) = channel::channel();
+    handle
+        .insert_source(rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(ev) = event {
+                app.session_config_changed(ev);
+            }
+        })
+        .map_err(|e| format!("kconfig channel: {e}"))?;
+    if let Err(e) = crate::dbus::kconfig::spawn(Box::new(move |ev| {
+        let _ = tx.send(ev);
+    })) {
+        log::error("dbus-worker-failed", &[("worker", "kconfig"), ("error", &e.to_string())]);
     }
     sources::start(&handle, &mut app, &|k| std::env::var(k).ok());
     // the panel's own global shortcuts: the service's key presses come over the bus on a worker thread

@@ -76,42 +76,7 @@ impl Dispatch2<XdgPopup, App> for PopupData {
 // ----------------------------------------------------------------------------------------------------------------------------------
 // fonts, colours, frame
 
-/// The font Qt's default font is: `kdeglobals [General] font=Family,pointSize,...`; without the file Qt on KDE falls back to Noto Sans 10.
-pub fn font_from_kdeglobals(text: &str) -> (String, f64) {
-    let mut in_general = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_general = line == "[General]";
-            continue;
-        }
-        if in_general && let Some(v) = line.strip_prefix("font=") {
-            let mut parts = v.split(',');
-            let family = parts.next().unwrap_or("").trim();
-            let size = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(10.0);
-            if !family.is_empty() {
-                return (family.to_string(), size);
-            }
-        }
-    }
-    ("Noto Sans".to_string(), 10.0)
-}
-
-/// `kdeglobals [Icons] Theme=`; the KDE default is `breeze`.
-pub fn icon_theme_from_kdeglobals(text: &str) -> String {
-    let mut in_icons = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_icons = line == "[Icons]";
-            continue;
-        }
-        if in_icons && let Some(v) = line.strip_prefix("Theme=") {
-            return v.trim().to_string();
-        }
-    }
-    "breeze".to_string()
-}
+pub use crate::data::sessionconfig::{delay_from_plasmarc, font_from_kdeglobals, icon_theme_from_kdeglobals};
 
 /// The pixel size Qt gives a font set by point size: `QFontDatabasePrivate::load` (`qfontdatabase.cpp:2867`) turns `pointSize * dpi / 72`
 /// (logical dpi 96) into a whole number of pixels (`std::floor(x * 100 + 0.5) / 100`, then `qRound`), so 11.5 pt is 15 px and 10 pt is 13 px,
@@ -449,16 +414,15 @@ pub struct Surfaces {
 }
 
 impl Surfaces {
-    pub fn new(env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> Surfaces {
+    pub fn new(env: &dyn Fn(&str) -> Option<String>, theme_text: &str, tooltip_delay_ms: u32) -> Surfaces {
         let ui = Ui::load(env, theme_text);
         if ui.is_none() {
             log::warn("surfaces-no-ui", &[("effect", "no tooltips and no right-click menu (font or theme not loadable)")]);
         }
-        let delay = tooltip_delay(env);
         Surfaces {
             ui,
             handle: None,
-            model: TipModel::new(delay),
+            model: TipModel::new(tooltip_delay_ms),
             tip: TipWindow::new(),
             menu: Menu::default(),
             tip_shadow: None,
@@ -468,6 +432,10 @@ impl Surfaces {
             hide_timer: None,
             hover: None,
         }
+    }
+
+    pub fn set_tooltip_delay(&mut self, ms: u32) {
+        self.model.set_delay(ms);
     }
 
     /// The loop handle the one-shot timers are registered on.
@@ -672,29 +640,6 @@ impl Surfaces {
     }
 }
 
-/// `plasmarc [PlasmaToolTips] Delay` (ms), default 700, 0 = off.
-pub fn tooltip_delay(env: &dyn Fn(&str) -> Option<String>) -> u32 {
-    let home = env("HOME").unwrap_or_default();
-    let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
-    let text = std::fs::read_to_string(PathBuf::from(config).join("plasmarc")).unwrap_or_default();
-    delay_from_plasmarc(&text)
-}
-
-pub fn delay_from_plasmarc(text: &str) -> u32 {
-    let mut in_group = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_group = line == "[PlasmaToolTips]";
-            continue;
-        }
-        if in_group && let Some(v) = line.strip_prefix("Delay=") {
-            // `cfg.readEntry("Delay", 700)`: an int; a negative value disables like 0 (`m_interval > 0`)
-            return v.trim().parse::<i64>().map_or(tooltip::DELAY_MS, |d| u32::try_from(d.max(0)).unwrap_or(0));
-        }
-    }
-    tooltip::DELAY_MS
-}
 
 /// The application's side of one call: the borrowed environment and the lookups into the panels.
 pub struct Cx<'a, 'b> {
@@ -905,24 +850,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn kdeglobals_fonts_and_the_icon_theme_are_read_like_qt_reads_them() {
-        let text = "[General]\nfont=Inter,10,-1,5,50,0,0,0,0,0\nfixed=JetBrainsMono Nerd Font,10\n[Icons]\nTheme=Sky-Dark-Icons\n[Other]\nfont=Wrong,9";
-        assert_eq!(font_from_kdeglobals(text), ("Inter".to_string(), 10.0));
-        assert_eq!(font_from_kdeglobals(""), ("Noto Sans".to_string(), 10.0));
-        assert_eq!(icon_theme_from_kdeglobals(text), "Sky-Dark-Icons");
-        assert_eq!(icon_theme_from_kdeglobals(""), "breeze");
-    }
-
-    // parity: TIP-001 (plasmarc Delay, tooltiparea.cpp loadSettings)
-    #[test]
-    fn the_delay_is_plasmarcs_or_700_and_zero_turns_tooltips_off() {
-        assert_eq!(delay_from_plasmarc(""), 700);
-        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=300\n"), 300);
-        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=0\n"), 0);
-        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=-1\n"), 0);
-        assert_eq!(delay_from_plasmarc("[Other]\nDelay=5\n"), 700);
-    }
 
     // parity: TIP-002 (S1 section 3 / probes/tooltip: clock 243x45, gpu 134x129 at scale 1.0)
     #[test]

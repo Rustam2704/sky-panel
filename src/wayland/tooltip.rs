@@ -84,6 +84,10 @@ impl TipModel {
         TipModel { delay_ms, owner: None, visible: false }
     }
 
+    pub fn set_delay(&mut self, ms: u32) {
+        self.delay_ms = ms;
+    }
+
     pub fn visible(&self) -> bool {
         self.visible
     }

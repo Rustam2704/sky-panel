@@ -1,0 +1,174 @@
+use std::path::PathBuf;
+
+use crate::data::windows::StartupConfig;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionConfig {
+    pub font_family: String,
+    pub font_pt: f64,
+    pub icon_theme: String,
+    pub tooltip_delay_ms: u32,
+    pub startup: StartupConfig,
+}
+
+impl SessionConfig {
+    /// Read `$XDG_CONFIG_HOME` (else `~/.config`); kdeglobals, plasmarc, klaunchrc; a missing file = defaults.
+    pub fn read(env: &dyn Fn(&str) -> Option<String>) -> SessionConfig {
+        let dir = config_dir(env);
+        let kdeglobals = std::fs::read_to_string(dir.join("kdeglobals")).unwrap_or_default();
+        let (font_family, font_pt) = font_from_kdeglobals(&kdeglobals);
+        let icon_theme = icon_theme_from_kdeglobals(&kdeglobals);
+
+        let plasmarc = std::fs::read_to_string(dir.join("plasmarc")).unwrap_or_default();
+        let tooltip_delay_ms = delay_from_plasmarc(&plasmarc);
+
+        let klaunchrc = std::fs::read_to_string(dir.join("klaunchrc")).unwrap_or_default();
+        let startup = StartupConfig::parse(&klaunchrc);
+
+        SessionConfig {
+            font_family,
+            font_pt,
+            icon_theme,
+            tooltip_delay_ms,
+            startup,
+        }
+    }
+}
+
+/// The one place that knows where KConfig files live.
+pub fn config_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(xdg) = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        PathBuf::from(xdg)
+    } else {
+        let home = env("HOME").unwrap_or_default();
+        PathBuf::from(home).join(".config")
+    }
+}
+
+/// The font Qt's default font is: `kdeglobals [General] font=Family,pointSize,...`; without the file Qt on KDE falls back to Noto Sans 10.
+pub fn font_from_kdeglobals(text: &str) -> (String, f64) {
+    let mut in_general = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_general = line == "[General]";
+            continue;
+        }
+        if in_general && let Some(v) = line.strip_prefix("font=") {
+            let mut parts = v.split(',');
+            let family = parts.next().unwrap_or("").trim();
+            let size = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(10.0);
+            if !family.is_empty() {
+                return (family.to_string(), size);
+            }
+        }
+    }
+    ("Noto Sans".to_string(), 10.0)
+}
+
+/// `kdeglobals [Icons] Theme=`; the KDE default is `breeze`.
+pub fn icon_theme_from_kdeglobals(text: &str) -> String {
+    let mut in_icons = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_icons = line == "[Icons]";
+            continue;
+        }
+        if in_icons && let Some(v) = line.strip_prefix("Theme=") {
+            return v.trim().to_string();
+        }
+    }
+    "breeze".to_string()
+}
+
+/// `plasmarc [PlasmaToolTips] Delay` (ms), default 700, 0 = off.
+pub fn delay_from_plasmarc(text: &str) -> u32 {
+    let mut in_group = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_group = line == "[PlasmaToolTips]";
+            continue;
+        }
+        if in_group && let Some(v) = line.strip_prefix("Delay=") {
+            // `cfg.readEntry("Delay", 700)`: an int; a negative value disables like 0 (`m_interval > 0`)
+            return v.trim().parse::<i64>().map_or(crate::wayland::tooltip::DELAY_MS, |d| u32::try_from(d.max(0)).unwrap_or(0));
+        }
+    }
+    crate::wayland::tooltip::DELAY_MS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kdeglobals_fonts_and_the_icon_theme_are_read_like_qt_reads_them() {
+        let text = "[General]\nfont=Inter,10,-1,5,50,0,0,0,0,0\nfixed=JetBrainsMono Nerd Font,10\n[Icons]\nTheme=Sky-Dark-Icons\n[Other]\nfont=Wrong,9";
+        assert_eq!(font_from_kdeglobals(text), ("Inter".to_string(), 10.0));
+        assert_eq!(font_from_kdeglobals(""), ("Noto Sans".to_string(), 10.0));
+        assert_eq!(icon_theme_from_kdeglobals(text), "Sky-Dark-Icons");
+        assert_eq!(icon_theme_from_kdeglobals(""), "breeze");
+    }
+
+    // parity: TIP-001 (plasmarc Delay, tooltiparea.cpp loadSettings)
+    #[test]
+    fn the_delay_is_plasmarcs_or_700_and_zero_turns_tooltips_off() {
+        assert_eq!(delay_from_plasmarc(""), 700);
+        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=300\n"), 300);
+        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=0\n"), 0);
+        assert_eq!(delay_from_plasmarc("[PlasmaToolTips]\nDelay=-1\n"), 0);
+        assert_eq!(delay_from_plasmarc("[Other]\nDelay=5\n"), 700);
+    }
+
+    #[test]
+    fn session_config_read_with_defaults() {
+        let none = |_: &str| None;
+        let cfg = SessionConfig::read(&none);
+        assert_eq!(
+            cfg,
+            SessionConfig {
+                font_family: "Noto Sans".to_string(),
+                font_pt: 10.0,
+                icon_theme: "breeze".to_string(),
+                tooltip_delay_ms: 700,
+                startup: StartupConfig::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn session_config_read_from_config_files() {
+        let dir = std::env::temp_dir().join(format!("sky-panel-sessionconfig-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join("kdeglobals"),
+            "[General]\nfont=Inter,11,-1,5,50,0,0,0,0,0\n[Icons]\nTheme=Sky-Dark-Icons\n",
+        );
+        let _ = std::fs::write(dir.join("plasmarc"), "[PlasmaToolTips]\nDelay=350\n");
+        let _ = std::fs::write(
+            dir.join("klaunchrc"),
+            "[FeedbackStyle]\nTaskbarButton=false\n\n[TaskbarButtonSettings]\nTimeout=12\n",
+        );
+
+        let d = dir.display().to_string();
+        let env = move |k: &str| (k == "XDG_CONFIG_HOME").then(|| d.clone());
+        let cfg = SessionConfig::read(&env);
+        assert_eq!(
+            cfg,
+            SessionConfig {
+                font_family: "Inter".to_string(),
+                font_pt: 11.0,
+                icon_theme: "Sky-Dark-Icons".to_string(),
+                tooltip_delay_ms: 350,
+                startup: StartupConfig {
+                    taskbar_button: false,
+                    timeout_secs: 12,
+                },
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -182,6 +182,7 @@ pub struct Start {
     pub theme_text: String,
     pub hooks: Hooks,
     pub dirs: RuntimeDirs,
+    pub session: crate::data::sessionconfig::SessionConfig,
 }
 
 /// What `prepare` did to the leftovers of an earlier run.
@@ -204,7 +205,8 @@ impl Start {
         let background = palette.background;
         let dirs = RuntimeDirs::from_env(env);
         let (removed, failed) = dirs.reset_owned();
-        Ok((Start { background, palette, theme_text: text, hooks, dirs }, ResetReport { removed, failed }))
+        let session = crate::data::sessionconfig::SessionConfig::read(env);
+        Ok((Start { background, palette, theme_text: text, hooks, dirs, session }, ResetReport { removed, failed }))
     }
 
     /// The first frame of a panel of this placement: the bytes of the buffer the first `configure` produces.

@@ -163,7 +163,12 @@ pub struct WindowsClient {
 impl WindowsClient {
     /// Bind the globals (window management is required; the others are optional and logged when missing). `env` is the process
     /// environment (`SKY_DUMP_WINDOWS=<path>`: the test hook that writes the model as JSON after every change).
-    pub fn bind<D: WindowsHost>(globals: &GlobalList, qh: &QueueHandle<D>, env: &dyn Fn(&str) -> Option<String>) -> Result<WindowsClient, String> {
+    pub fn bind<D: WindowsHost>(
+        globals: &GlobalList,
+        qh: &QueueHandle<D>,
+        env: &dyn Fn(&str) -> Option<String>,
+        startup_config: StartupConfig,
+    ) -> Result<WindowsClient, String> {
         let management = globals
             .bind::<OrgKdePlasmaWindowManagement, D, _>(qh, WM_VERSIONS, WmData)
             .map_err(|e| format!("org_kde_plasma_window_management (version 17..=21) is not available: {e}"))?;
@@ -173,7 +178,6 @@ impl WindowsClient {
         if vdm.is_none() {
             log::warn("global-missing", &[("global", "org_kde_plasma_virtual_desktop_management"), ("effect", "no desktop list, windows carry bare ids")]);
         }
-        let startup_config = klaunchrc(env);
         // `TaskbarButton=false` = no startup feedback at all (waylandstartuptasksmodel.cpp:100-108)
         let feedback = if startup_config.taskbar_button {
             let f = globals.bind::<OrgKdePlasmaActivationFeedback, D, _>(qh, 1..=1, FeedbackData).ok();
@@ -430,11 +434,6 @@ pub fn launch_env(token: &str) -> [(&'static str, String); 2] {
     [("XDG_ACTIVATION_TOKEN", token.to_string()), ("DESKTOP_STARTUP_ID", token.to_string())]
 }
 
-/// `klaunchrc` from `$XDG_CONFIG_HOME` (else `~/.config`); a missing or unreadable file gives the defaults.
-fn klaunchrc(env: &dyn Fn(&str) -> Option<String>) -> StartupConfig {
-    let base = env("XDG_CONFIG_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| env("HOME").filter(|p| !p.is_empty()).map(|h| Path::new(&h).join(".config")));
-    base.and_then(|b| std::fs::read_to_string(b.join("klaunchrc")).ok()).map(|t| StartupConfig::parse(&t)).unwrap_or_default()
-}
 
 /// `QStandardPaths::locate(ApplicationsLocation, "<id>.desktop")`: `applications/` under `$XDG_DATA_HOME` and each
 /// `$XDG_DATA_DIRS` entry.
@@ -707,16 +706,5 @@ mod tests {
         assert_eq!(env[1], ("DESKTOP_STARTUP_ID", "tok-1".to_string()));
     }
 
-    #[test]
-    fn klaunchrc_is_read_from_the_config_home() {
-        let dir = std::env::temp_dir().join(format!("sky-panel-klaunchrc-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("klaunchrc"), "[TaskbarButtonSettings]\nTimeout=9\n");
-        let d = dir.display().to_string();
-        let env = move |k: &str| (k == "XDG_CONFIG_HOME").then(|| d.clone());
-        assert_eq!(klaunchrc(&env), StartupConfig { taskbar_button: true, timeout_secs: 9 });
-        let none = |_: &str| None;
-        assert_eq!(klaunchrc(&none), StartupConfig::default());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+
 }

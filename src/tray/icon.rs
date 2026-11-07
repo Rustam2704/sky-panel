@@ -24,8 +24,8 @@ thread_local! {
     static THEMES: RefCell<Option<IconThemes>> = const { RefCell::new(None) };
 }
 
-/// The theme the owner's session uses: `$SKY_ICON_THEME`, else `[Icons] Theme=` of `kdeglobals`, else Papirus-Dark (what the
-/// installed `Sky-Dark-Icons` inherits). Its parents come from `index.theme`; `hicolor` is the spec's last resort.
+/// The theme the owner's session uses: `$SKY_ICON_THEME`, else `[Icons] Theme=` of `kdeglobals`, else breeze (KDE default).
+/// Its parents come from `index.theme`; `hicolor` is the spec's last resort.
 pub fn theme_name(env: &dyn Fn(&str) -> Option<String>) -> String {
     if let Some(t) = env("SKY_ICON_THEME").filter(|t| !t.is_empty()) {
         return t;
@@ -33,22 +33,12 @@ pub fn theme_name(env: &dyn Fn(&str) -> Option<String>) -> String {
     let home = env("HOME").unwrap_or_default();
     let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/.config"));
     let text = std::fs::read_to_string(Path::new(&config).join("kdeglobals")).unwrap_or_default();
-    theme_from_kdeglobals(&text).unwrap_or_else(|| "Papirus-Dark".to_string())
+    theme_from_kdeglobals(&text)
 }
 
 /// `[Icons]` `Theme=` of a kdeglobals text.
-pub fn theme_from_kdeglobals(text: &str) -> Option<String> {
-    let mut in_icons = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_icons = line == "[Icons]";
-        } else if in_icons && let Some(v) = line.strip_prefix("Theme=") {
-            let v = v.trim();
-            return (!v.is_empty()).then(|| v.to_string());
-        }
-    }
-    None
+pub fn theme_from_kdeglobals(text: &str) -> String {
+    crate::data::sessionconfig::icon_theme_from_kdeglobals(text)
 }
 
 /// The file of `name` for an item: absolute path, then the item's own theme path, then the session's icon theme.
@@ -175,8 +165,8 @@ mod tests {
     #[test]
     fn kdeglobals_theme_is_read_from_the_icons_section_only() {
         let t = "[General]\nTheme=wrong\n[Icons]\nTheme=Sky-Dark-Icons\n[Other]\nTheme=x\n";
-        assert_eq!(theme_from_kdeglobals(t).as_deref(), Some("Sky-Dark-Icons"));
-        assert_eq!(theme_from_kdeglobals("[General]\nTheme=a\n"), None);
+        assert_eq!(theme_from_kdeglobals(t), "Sky-Dark-Icons");
+        assert_eq!(theme_from_kdeglobals("[General]\nTheme=a\n"), "breeze");
     }
 
     #[test]

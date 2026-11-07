@@ -21,23 +21,13 @@ use crate::render::icons::{IconThemes, FALLBACK_ICON};
 /// hicolor), else KDE's default `breeze`. `config_home` is `$XDG_CONFIG_HOME` or `~/.config`.
 pub fn theme_chain(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".config")));
-    let theme = config.and_then(|c| std::fs::read_to_string(c.join("kdeglobals")).ok()).and_then(|text| icons_theme(&text));
+    let theme = config.and_then(|c| std::fs::read_to_string(c.join("kdeglobals")).ok()).map(|text| icons_theme(&text));
     vec![theme.unwrap_or_else(|| "breeze".to_string())]
 }
 
 /// `[Icons]` `Theme=` of a `kdeglobals` text.
-pub fn icons_theme(text: &str) -> Option<String> {
-    let mut in_icons = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(group) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            in_icons = group == "Icons";
-        } else if in_icons && let Some(value) = line.strip_prefix("Theme=") {
-            let value = value.trim();
-            return (!value.is_empty()).then(|| value.to_string());
-        }
-    }
-    None
+pub fn icons_theme(text: &str) -> String {
+    crate::data::sessionconfig::icon_theme_from_kdeglobals(text)
 }
 
 /// `Kirigami.Icon { source: name || "application-x-executable" }` at the logical box of `placed`, as a pixmap and where it sits (the

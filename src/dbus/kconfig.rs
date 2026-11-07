@@ -1,0 +1,116 @@
+//! `/kdeglobals`, `/plasmarc`, `/klaunchrc` notifications from `KConfigWatcher` (`org.kde.kconfig.notify.ConfigChanged`).
+//!
+//! One worker thread owns one blocking connection, registers match rules for the three files, and emits
+//! [`Changed`] events with the sorted group names.
+
+use std::collections::HashMap;
+use std::thread::{self, JoinHandle};
+
+use zbus::blocking::{fdo::DBusProxy, Connection, MessageIterator};
+use zbus::message::{Message, Type};
+use zbus::MatchRule;
+
+use crate::log;
+
+pub const NOTIFY_IFACE: &str = "org.kde.kconfig.notify";
+pub const CONFIG_CHANGED: &str = "ConfigChanged";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum File {
+    KdeGlobals,
+    PlasmaRc,
+    KLaunchRc,
+}
+
+impl File {
+    pub fn path(self) -> &'static str {
+        match self {
+            File::KdeGlobals => "/kdeglobals",
+            File::PlasmaRc => "/plasmarc",
+            File::KLaunchRc => "/klaunchrc",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            File::KdeGlobals => "kdeglobals",
+            File::PlasmaRc => "plasmarc",
+            File::KLaunchRc => "klaunchrc",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub file: File,
+    pub groups: Vec<String>,
+}
+
+pub type Emit = Box<dyn Fn(Changed) + Send>;
+
+/// Start the worker on the session bus. The thread lives as long as the process (the handle is for tests).
+pub fn spawn(emit: Emit) -> std::io::Result<JoinHandle<()>> {
+    spawn_with(super::connect_session, emit)
+}
+
+/// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
+pub fn spawn_with(
+    connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static,
+    emit: Emit,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("kconfig".into()).spawn(move || {
+        if let Err(e) = connect().and_then(|conn| run(conn, &*emit)) {
+            log::error("dbus-worker-ended", &[("worker", "kconfig"), ("error", &e.to_string())]);
+        }
+    })
+}
+
+fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
+    builder.build().to_owned()
+}
+
+fn run(conn: Connection, emit: &dyn Fn(Changed)) -> zbus::Result<()> {
+    let dbus = DBusProxy::new(&conn)?;
+    for file in [File::KdeGlobals, File::PlasmaRc, File::KLaunchRc] {
+        dbus.add_match_rule(rule(
+            MatchRule::builder()
+                .msg_type(Type::Signal)
+                .interface(NOTIFY_IFACE)?
+                .member(CONFIG_CHANGED)?
+                .path(file.path())?,
+        ))?;
+    }
+    let stream = MessageIterator::from(&conn);
+    for msg in stream {
+        let msg = msg?;
+        if msg.header().message_type() == Type::Signal {
+            handle_signal(&msg, emit);
+        }
+    }
+    Ok(())
+}
+
+fn handle_signal(msg: &Message, emit: &dyn Fn(Changed)) {
+    let header = msg.header();
+    if header.interface().map(|i| i.as_str()) != Some(NOTIFY_IFACE)
+        || header.member().map(|m| m.as_str()) != Some(CONFIG_CHANGED)
+    {
+        return;
+    }
+    let path = match header.path() {
+        Some(p) => p.as_str(),
+        None => return,
+    };
+    let file = match path {
+        "/kdeglobals" => File::KdeGlobals,
+        "/plasmarc" => File::PlasmaRc,
+        "/klaunchrc" => File::KLaunchRc,
+        _ => return,
+    };
+    let Ok(body) = msg.body().deserialize::<HashMap<String, Vec<Vec<u8>>>>() else {
+        return;
+    };
+    let mut groups: Vec<String> = body.into_keys().collect();
+    groups.sort();
+    emit(Changed { file, groups });
+}

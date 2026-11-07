@@ -4,6 +4,7 @@
 pub mod calls;
 pub mod desktopready;
 pub mod genmon_state;
+pub mod kconfig;
 pub mod keyboard;
 pub mod kglobalaccel;
 pub mod menu;
