@@ -53,6 +53,7 @@ pub struct Sources {
     keyboard_started: bool,
     /// F5a: the `panel.json` watch (its debounce timer)
     pub(crate) settings: crate::settings::watch::Debounce,
+    pub(crate) services: crate::settings::watch::Debounce,
 }
 
 impl Sources {
@@ -80,6 +81,7 @@ impl Sources {
             kickoff: None,
             keyboard_started: false,
             settings: crate::settings::watch::Debounce::default(),
+            services: crate::settings::watch::Debounce::default(),
         }
     }
 }
@@ -255,6 +257,10 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     ensure_keyboard(handle, app);
     // F5a: `panel.json` is watched from here on
     super::settings_live::start(handle, env);
+    let dirs = app.dock.db().dirs().to_vec();
+    if let Err(e) = crate::settings::watch::watch_dirs::<App>(handle, &dirs, ".desktop", 100, |app| &mut app.sources.services, App::services_changed) {
+        log::error("source-failed", &[("source", "services-watch"), ("error", &e.to_string())]);
+    }
 }
 
 /// `PanelLive.sync` (sky-genmond:912-926): the command hub follows the visible command items of the effective `panel.json`. The hub (its

@@ -460,6 +460,15 @@ impl App {
         }
     }
 
+    /// `KSycoca::databaseChanged` after the 100 ms timer: the `.desktop` directories are scanned again, the cached application data is
+    /// dropped and every dock follows (launchertasksmodel.cpp:104, waylandtasksmodel.cpp:510).
+    pub(crate) fn services_changed(&mut self) {
+        let db = crate::data::appdata::ServiceDb::from_env(&|k| std::env::var(k).ok());
+        log::info("services-reloaded", &[("count", &db.services().len().to_string())]);
+        self.dock.reload(db);
+        self.dock_changed();
+    }
+
     /// One fact from a data source: remembered, given to the items of every panel, the damage committed; the timers follow (the
     /// battery's bolt and blink start and stop with the reading).
     pub(crate) fn feed(&mut self, feed: Feed) {

@@ -103,6 +103,12 @@ impl DockHost {
         self.source.db()
     }
 
+    /// `KSycoca::databaseChanged` → `clearCacheAndRefresh`
+    pub fn reload(&mut self, db: ServiceDb) {
+        self.source.reload(db);
+        self.last = DockFeed::default();
+    }
+
     pub fn models(&self) -> &HashMap<String, TasksModel> {
         &self.models
     }

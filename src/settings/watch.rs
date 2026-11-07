@@ -18,7 +18,7 @@
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use calloop::generic::Generic;
@@ -96,10 +96,15 @@ pub struct Debounce {
     pending: Option<RegistrationToken>,
 }
 
-/// The inotify descriptor of the directory, registered with the loop; only the events of `name` count.
+enum Filter {
+    Name(String),
+    Suffix(&'static str),
+}
+
+/// The inotify descriptor of the watched directory / directories, registered with the loop; only events matching `filter` count.
 struct DirWatch {
     fd: OwnedFd,
-    name: String,
+    filter: Filter,
 }
 
 impl AsFd for DirWatch {
@@ -112,37 +117,76 @@ impl DirWatch {
     /// The watch is on the DIRECTORY: `sky-panel set` (and any editor) replaces the file by a rename, which a watch on the file's inode
     /// would not follow. The events are the ones of the original's monitor: a finished write, a creation, a rename into the directory,
     /// a deletion.
-    fn open(path: &Path) -> io::Result<DirWatch> {
+    fn open_file(path: &Path) -> io::Result<DirWatch> {
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the settings path has no file name"))?.to_string();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the settings path has no file name"))?
+            .to_string();
         let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        inotify::add_watch(&fd, dir, inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE)?;
-        Ok(DirWatch { fd, name })
+        inotify::add_watch(
+            &fd,
+            dir,
+            inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE,
+        )?;
+        Ok(DirWatch { fd, filter: Filter::Name(name) })
     }
 
-    /// Read everything queued; true when an event concerned the file.
+    fn open_dirs(dirs: &[PathBuf], suffix: &'static str) -> io::Result<DirWatch> {
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+        let flags = inotify::WatchFlags::CLOSE_WRITE
+            | inotify::WatchFlags::CREATE
+            | inotify::WatchFlags::MOVED_TO
+            | inotify::WatchFlags::MOVED_FROM
+            | inotify::WatchFlags::DELETE;
+        let mut watched = 0;
+        for dir in dirs {
+            if !dir.exists() {
+                log::info("watch-dir-skipped", &[("dir", &dir.display().to_string()), ("reason", "missing")]);
+                continue;
+            }
+            inotify::add_watch(&fd, dir, flags)?;
+            watched += 1;
+        }
+        if watched == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no directories could be watched"));
+        }
+        Ok(DirWatch { fd, filter: Filter::Suffix(suffix) })
+    }
+
+    /// Read everything queued; true when an event concerned a matching file.
     fn drain(&self) -> bool {
         let mut hit = false;
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&self.fd, &mut buf);
         while let Ok(ev) = reader.next() {
-            if ev.file_name().and_then(|n| n.to_str().ok()).is_some_and(|n| n == self.name) {
-                hit = true;
+            if let Some(name) = ev.file_name().and_then(|n| n.to_str().ok()) {
+                let matches = match &self.filter {
+                    Filter::Name(n) => name == n,
+                    Filter::Suffix(s) => name.ends_with(s),
+                };
+                if matches {
+                    hit = true;
+                }
             }
         }
         hit
     }
 }
 
-/// Watch `path` in the loop: every event of the file restarts the [`DEBOUNCE_MS`] timer (`debounce` finds it in the loop data) and its
-/// firing calls `fire`. Errors only when the directory cannot be watched or the source cannot be inserted.
-pub fn watch<D: 'static>(handle: &LoopHandle<'static, D>, path: &Path, debounce: fn(&mut D) -> &mut Debounce, fire: fn(&mut D)) -> io::Result<()> {
-    let watch = DirWatch::open(path)?;
+fn watch_with<D: 'static>(
+    handle: &LoopHandle<'static, D>,
+    watch: DirWatch,
+    debounce_ms: u64,
+    debounce: fn(&mut D) -> &mut Debounce,
+    fire: fn(&mut D),
+) -> io::Result<()> {
     let timers = handle.clone();
     handle
         .insert_source(Generic::new(watch, Interest::READ, Mode::Level), move |_, watch, data: &mut D| {
             if watch.drain() {
-                restart(&timers, debounce, fire, data);
+                restart(&timers, debounce_ms, debounce, fire, data);
             }
             Ok(PostAction::Continue)
         })
@@ -150,12 +194,40 @@ pub fn watch<D: 'static>(handle: &LoopHandle<'static, D>, path: &Path, debounce:
     Ok(())
 }
 
-/// `PanelLive.changed`: `GLib.source_remove(timer)` then `timeout_add(300, fire)`.
-fn restart<D: 'static>(handle: &LoopHandle<'static, D>, debounce: fn(&mut D) -> &mut Debounce, fire: fn(&mut D), data: &mut D) {
+/// Watch `path` in the loop: every event of the file restarts the [`DEBOUNCE_MS`] timer (`debounce` finds it in the loop data) and its
+/// firing calls `fire`. Errors only when the directory cannot be watched or the source cannot be inserted.
+pub fn watch<D: 'static>(
+    handle: &LoopHandle<'static, D>,
+    path: &Path,
+    debounce: fn(&mut D) -> &mut Debounce,
+    fire: fn(&mut D),
+) -> io::Result<()> {
+    watch_with(handle, DirWatch::open_file(path)?, DEBOUNCE_MS, debounce, fire)
+}
+
+pub fn watch_dirs<D: 'static>(
+    handle: &LoopHandle<'static, D>,
+    dirs: &[PathBuf],
+    suffix: &'static str,
+    debounce_ms: u64,
+    debounce: fn(&mut D) -> &mut Debounce,
+    fire: fn(&mut D),
+) -> io::Result<()> {
+    watch_with(handle, DirWatch::open_dirs(dirs, suffix)?, debounce_ms, debounce, fire)
+}
+
+/// `PanelLive.changed`: `GLib.source_remove(timer)` then `timeout_add(debounce_ms, fire)`.
+fn restart<D: 'static>(
+    handle: &LoopHandle<'static, D>,
+    debounce_ms: u64,
+    debounce: fn(&mut D) -> &mut Debounce,
+    fire: fn(&mut D),
+    data: &mut D,
+) {
     if let Some(old) = debounce(data).pending.take() {
         handle.remove(old);
     }
-    let token = handle.insert_source(Timer::from_duration(Duration::from_millis(DEBOUNCE_MS)), move |_, _, data: &mut D| {
+    let token = handle.insert_source(Timer::from_duration(Duration::from_millis(debounce_ms)), move |_, _, data: &mut D| {
         debounce(data).pending = None;
         fire(data);
         TimeoutAction::Drop
@@ -168,6 +240,75 @@ fn restart<D: 'static>(handle: &LoopHandle<'static, D>, debounce: fn(&mut D) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_dirs_watched_and_debounced() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("sky-panel-test-watch-{now}"));
+        std::fs::create_dir_all(&base).unwrap();
+        let _guard = TempDir(base.clone());
+
+        let dir1 = base.join("dir1");
+        let dir2 = base.join("dir2");
+        std::fs::create_dir(&dir1).unwrap();
+        std::fs::create_dir(&dir2).unwrap();
+
+        struct Data {
+            debounce: Debounce,
+            fires: usize,
+        }
+        let mut data = Data { debounce: Debounce::default(), fires: 0 };
+        let mut event_loop = calloop::EventLoop::<Data>::try_new().unwrap();
+        let handle = event_loop.handle();
+
+        watch_dirs(
+            &handle,
+            &[dir1.clone(), dir2.clone()],
+            ".desktop",
+            100,
+            |d| &mut d.debounce,
+            |d| d.fires += 1,
+        )
+        .unwrap();
+
+        // a file named x.txt fires nothing
+        std::fs::write(dir1.join("x.txt"), b"some text").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while std::time::Instant::now() < deadline {
+            event_loop.dispatch(Some(Duration::from_millis(20)), &mut data).unwrap();
+        }
+        assert_eq!(data.fires, 0);
+
+        // a *.desktop created in each within 50 ms
+        std::fs::write(dir1.join("app1.desktop"), b"[Desktop Entry]").unwrap();
+        event_loop.dispatch(Some(Duration::from_millis(10)), &mut data).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir2.join("app2.desktop"), b"[Desktop Entry]").unwrap();
+        event_loop.dispatch(Some(Duration::from_millis(10)), &mut data).unwrap();
+
+        // still within 100 ms debounce after second file: fires is 0
+        assert_eq!(data.fires, 0);
+
+        // fire ONCE after 100 ms
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while data.fires == 0 && std::time::Instant::now() < deadline {
+            event_loop.dispatch(Some(Duration::from_millis(20)), &mut data).unwrap();
+        }
+        assert_eq!(data.fires, 1);
+
+        // verify it does not fire again
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while std::time::Instant::now() < deadline {
+            event_loop.dispatch(Some(Duration::from_millis(20)), &mut data).unwrap();
+        }
+        assert_eq!(data.fires, 1);
+    }
     use super::*;
     use crate::settings::SystemFcMatch;
     use std::sync::atomic::{AtomicU32, Ordering};

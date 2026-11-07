@@ -165,6 +165,10 @@ impl ServiceDb {
         ServiceDb { services: found, locales, dirs }
     }
 
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
+    }
+
     pub fn services(&self) -> &[Service] {
         &self.services
     }
