@@ -119,6 +119,9 @@ impl DirWatch {
     /// a deletion.
     fn open_file(path: &Path) -> io::Result<DirWatch> {
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        // P101(3): a watch on a directory that does not exist yet fails and was never re-armed; the directory is the panel's own
+        // (`sky-panel set` writes the file there), so it is made first — then the watch holds from the first start on
+        std::fs::create_dir_all(dir)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -353,6 +356,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_settings_directory_is_created_so_the_watch_holds() {
+        let base = std::env::temp_dir().join(format!("sky-watch-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("deep").join("panel.json");
+        let w = DirWatch::open_file(&path).expect("the watch is armed on a directory that did not exist");
+        assert!(path.parent().expect("parent").is_dir(), "the directory was made");
+        std::fs::write(&path, "{}").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(w.drain(), "the file appearing in the new directory is an event");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_missing_file_is_the_built_in_panel() {
         let dir = Scratch::new();
         let l = load(&dir.file()).expect("defaults");
@@ -516,9 +532,12 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_is_not_there_is_an_error_not_a_panic() {
+    fn a_directory_that_cannot_be_made_is_an_error_not_a_panic() {
         let dir = Scratch::new();
         let event_loop: calloop::EventLoop<'static, Probe> = calloop::EventLoop::try_new().expect("loop");
-        assert!(watch(&event_loop.handle(), &dir.0.join("nope/panel.json"), |p| &mut p.debounce, |p| p.fired += 1).is_err());
+        // a missing directory is made (P101(3)); a path under a regular FILE cannot be, and that is an error, not a panic
+        std::fs::write(dir.0.join("afile"), b"x").expect("file");
+        assert!(watch(&event_loop.handle(), &dir.0.join("afile/panel.json"), |p| &mut p.debounce, |p| p.fired += 1).is_err());
+        assert!(watch(&event_loop.handle(), &dir.0.join("nope/panel.json"), |p| &mut p.debounce, |p| p.fired += 1).is_ok());
     }
 }
