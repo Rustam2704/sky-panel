@@ -380,7 +380,10 @@ impl App {
                 // test seam: `SKY_TELEGRAM_TOGGLE` names the program (the bench must never start the owner's real script)
                 let program = std::env::var("SKY_TELEGRAM_TOGGLE").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| format!("{}/.local/bin/sky-telegram-toggle", std::env::var("HOME").unwrap_or_default()));
                 log::info("dock-request", &[("action", "telegram-toggle"), ("program", &program)]);
-                crate::actions::spawn_detached(&[program]);
+                // the toggle starts Telegram: its own transient unit, like every process the panel starts (P110)
+                if let Some(plan) = runapp::command(vec![program]) {
+                    self.launch(at, plan);
+                }
             }
             Request::Pin { url } => self.dock_launcher_write("pin", &url, true),
             Request::Unpin { url } => self.dock_launcher_write("unpin", &url, false),
@@ -405,6 +408,11 @@ impl App {
     /// panel's surface), as KIO's `ApplicationLauncherJob` does.
     fn dock_new_instance(&mut self, at: usize, url: &str) {
         let Some(plan) = runapp::plan(self.dock.db(), url) else { return };
+        self.launch(at, plan);
+    }
+
+    /// Launch a `runapp::Plan` with the activation token of the click at panel `at`.
+    pub(crate) fn launch(&mut self, at: usize, plan: runapp::Plan) {
         let surface = self.panels.get(at).map(|p| p.surface().clone());
         let seat = self.seat.pointer_seat().cloned();
         let serial = self.seat.press_serial;

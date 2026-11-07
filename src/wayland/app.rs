@@ -45,8 +45,9 @@ use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
 use super::protocols::slide::client::org_kde_kwin_slide_manager::OrgKdeKwinSlideManager;
-use crate::actions::{Actions, Click, PanelAnchors};
+use crate::actions::{Actions, Click, Do, PanelAnchors};
 use crate::data::fire;
+use crate::data::runapp;
 use crate::data::screen::{Change, ScreenPower};
 use crate::data::state::{FireGate, Input, PanelView, StateModel};
 use crate::data::windows as winmodel;
@@ -545,19 +546,58 @@ impl App {
     }
 
     /// Step 2.1b/2.4a/M-int-5: the clicks and wheel notches of one input event do what the table says (`actions.rs`).
-    fn act(&self, at: usize, effects: &[Effect]) {
-        let panel = &self.panels[at];
-        let (origin, height) = (self.origin_of(panel), f64::from(panel.logical_height().unwrap_or(crate::geometry::HEIGHT)));
-        for e in effects {
-            match e {
-                Effect::Click { area, button, .. } => {
-                    if let Some(a) = panel.areas().get(*area) {
-                        self.actions.click(&Click { key: &a.key, kind: &a.kind, button: *button, anchor_x: a.anchor_x, origin, height });
+    fn act(&mut self, at: usize, effects: &[Effect]) {
+        // Phase 1: collect click descriptors and handle wheel — immutable borrow of panels ends here.
+        struct ClickDesc { key: String, kind: String, button: crate::wayland::input::Button, anchor_x: Option<f64>, origin: (i32, i32), height: f64 }
+        let (clicks, wheels): (Vec<ClickDesc>, Vec<_>) = {
+            let panel = &self.panels[at];
+            let origin = self.origin_of(panel);
+            let height = f64::from(panel.logical_height().unwrap_or(crate::geometry::HEIGHT));
+            let mut clicks = Vec::new();
+            let mut wheels: Vec<(String, f64)> = Vec::new();
+            for e in effects {
+                match e {
+                    Effect::Click { area, button, .. } => {
+                        if let Some(a) = panel.areas().get(*area) {
+                            clicks.push(ClickDesc { key: a.key.clone(), kind: a.kind.clone(), button: *button, anchor_x: a.anchor_x, origin, height });
+                        }
+                    }
+                    Effect::Wheel { area, steps } => {
+                        if let Some(a) = panel.areas().get(*area) {
+                            wheels.push((a.kind.clone(), *steps));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (clicks, wheels)
+        };
+        // Phase 2: wheel — no launch needed, sink handles it.
+        for (kind, steps) in wheels {
+            self.actions.wheel(&kind, steps);
+        }
+        // Phase 3: clicks — resolve Do, then launch if needed.
+        let dos: Vec<Do> = clicks
+            .iter()
+            .map(|c| self.actions.click(&Click { key: &c.key, kind: &c.kind, button: c.button, anchor_x: c.anchor_x, origin: c.origin, height: c.height }))
+            .collect();
+        for d in dos {
+            match d {
+                Do::App(ref id) => {
+                    let key = format!("applications:{id}");
+                    if let Some(plan) = runapp::plan(self.dock.db(), &key) {
+                        self.launch(at, plan);
+                    }
+                    // if None: plan() already logs run-app-skipped for known miss reasons
+                }
+                Do::Spawn(argv) => {
+                    if let Some(plan) = runapp::command(argv) {
+                        self.launch(at, plan);
                     }
                 }
-                Effect::Wheel { area, steps } => {
-                    if let Some(a) = panel.areas().get(*area) {
-                        self.actions.wheel(&a.kind, *steps);
+                Do::Shell(text) => {
+                    if let Some(plan) = runapp::shell(&text) {
+                        self.launch(at, plan);
                     }
                 }
                 _ => {}
@@ -913,6 +953,15 @@ impl WindowsHost for App {
 /// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout unless a visible panel has a
 /// running fire (60 ms) or a clock (wall second): nothing else wakes the loop.
 pub fn run() -> Result<(), Box<dyn Error>> {
+    let _instance = match crate::instance::claim() {
+        Ok(crate::instance::Claim::Ours(g)) => g,
+        Ok(crate::instance::Claim::Taken { pid }) => {
+            log::info("second-instance", &[("name", crate::instance::NAME), ("owner_pid", &pid.map_or("unknown".to_string(), |p| p.to_string()))]);
+            eprintln!("sky-panel: another panel already owns {} (pid {}); nothing started", crate::instance::NAME, pid.map_or("unknown".into(), |p| p.to_string()));
+            return Ok(());
+        }
+        Err(e) => return Err(format!("cannot claim {}: {e}", crate::instance::NAME).into()),
+    };
     let (start, reset) = Start::prepare(&|k| std::env::var(k).ok())?;
     log::info("start", &[("pid", &std::process::id().to_string()), ("hooks", &start.hooks.active().join(","))]);
     for path in &reset.removed {

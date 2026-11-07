@@ -32,8 +32,8 @@ pub struct Plan {
     pub unit_name: String,
     /// `m_description`: `Name`, with ` - GenericName` when there is one
     pub description: String,
-    /// `m_desktopFilePath` (`SourcePath=` of the unit)
-    pub entry_path: PathBuf,
+    /// `m_desktopFilePath` (`SourcePath=` of the unit); `None` for bare commands with no desktop file
+    pub entry_path: Option<PathBuf>,
 }
 
 fn local_path(url: &str) -> Option<PathBuf> {
@@ -155,7 +155,27 @@ pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
         .unwrap_or_else(|| if menu_stem.is_empty() { service.entry_name.clone() } else { menu_stem.to_string() });
     let description = if service.generic_name.is_empty() { service.name.clone() } else { format!("{} - {}", service.name, service.generic_name) };
     let entry_path = std::fs::canonicalize(&service.entry_path).unwrap_or_else(|_| service.entry_path.clone());
-    Some(Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path })
+    Some(Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path) })
+}
+
+/// A plan for a bare argv (no desktop file). `CommandLauncherJob` semantics: the unit stem is the basename of `argv[0]`.
+/// `None` when `argv` is empty or `argv[0]` is empty.
+pub fn command(argv: Vec<String>) -> Option<Plan> {
+    let first = argv.first().filter(|a| !a.is_empty())?;
+    let name = std::path::Path::new(first).file_name()?.to_string_lossy().into_owned();
+    Some(Plan { argv, cwd: None, app_id: name.clone(), unit_name: name.clone(), description: name, entry_path: None })
+}
+
+/// A plan for a shell command (`/bin/sh -c <text>`). `None` for empty or all-whitespace text.
+/// The unit stem is the basename of the first whitespace-separated word of `text`.
+pub fn shell(text: &str) -> Option<Plan> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let first_word = text.split_whitespace().next()?;
+    let name = std::path::Path::new(first_word).file_name()?.to_string_lossy().into_owned();
+    let argv = vec!["/bin/sh".to_string(), "-c".to_string(), text.to_string()];
+    Some(Plan { argv, cwd: None, app_id: name.clone(), unit_name: name.clone(), description: name, entry_path: None })
 }
 
 /// `KProcessRunner::LaunchMode`, decided once (`SystemdProcessRunner::modeAvailable`).
@@ -256,25 +276,37 @@ fn unit_environment(extra: &[(&str, String)]) -> Vec<String> {
 /// `SystemdProcessRunner::startProcess`: `StartTransientUnit("app-<id>@<uuid>.service", "fail", {Type, ExitType, Slice, Description,
 /// SourcePath, Environment, WorkingDirectory, ExecStart}, [])`. Arguments have `$` doubled (`escapeArguments`: systemd would substitute).
 fn start_transient_service(bus: &zbus::blocking::Connection, plan: &Plan, env: Vec<String>) -> zbus::Result<String> {
-    use zbus::zvariant::Value;
-    let Some((program, _)) = plan.argv.split_first() else { return Err(zbus::Error::Failure("empty argv".into())) };
+    if plan.argv.first().is_none_or(String::is_empty) {
+        return Err(zbus::Error::Failure("empty argv".into()));
+    }
     let unit = format!("app-{}@{}.service", escape_unit_name(&plan.unit_name), uuid_id128());
+    let props = unit_properties(plan, env);
+    let aux: Vec<(String, Vec<(String, zbus::zvariant::Value)>)> = Vec::new();
+    bus.call_method(Some(SYSTEMD), SYSTEMD_PATH, Some(MANAGER), "StartTransientUnit", &(unit.as_str(), "fail", props, aux))?;
+    Ok(unit)
+}
+
+/// Build the systemd unit property list for `StartTransientUnit`. Pure (no bus), so it is testable.
+pub fn unit_properties(plan: &Plan, env: Vec<String>) -> Vec<(&'static str, zbus::zvariant::Value<'static>)> {
+    use zbus::zvariant::Value;
     let argv: Vec<String> = plan.argv.iter().map(|a| a.replace('$', "$$")).collect();
+    let Some((program, _)) = argv.split_first() else { return Vec::new() };
+    let program = program.clone();
     let cwd = plan.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let exec: Vec<(String, Vec<String>, bool)> = vec![(program.clone(), argv, false)];
-    let props: Vec<(&str, Value)> = vec![
+    let exec: Vec<(String, Vec<String>, bool)> = vec![(program, argv, false)];
+    let mut props: Vec<(&'static str, Value<'static>)> = vec![
         ("Type", Value::from("simple")),
         ("ExitType", Value::from("cgroup")),
         ("Slice", Value::from("app.slice")),
-        ("Description", Value::from(plan.description.as_str())),
-        ("SourcePath", Value::from(plan.entry_path.to_string_lossy().into_owned())),
+        ("Description", Value::from(plan.description.clone())),
         ("Environment", Value::from(env)),
         ("WorkingDirectory", Value::from(cwd)),
         ("ExecStart", Value::from(exec)),
     ];
-    let aux: Vec<(String, Vec<(String, Value)>)> = Vec::new();
-    bus.call_method(Some(SYSTEMD), SYSTEMD_PATH, Some(MANAGER), "StartTransientUnit", &(unit.as_str(), "fail", props, aux))?;
-    Ok(unit)
+    if let Some(ref path) = plan.entry_path {
+        props.push(("SourcePath", Value::from(path.to_string_lossy().into_owned())));
+    }
+    props
 }
 
 /// `ForkingProcessRunner`: a detached child, reaped by a thread that sleeps in `waitpid`.
@@ -405,5 +437,45 @@ mod tests {
         assert!(env.iter().any(|e| e == "XDG_ACTIVATION_TOKEN=t"));
         assert!(env.iter().all(|e| { let k = e.split_once('=').map(|(k, _)| k).unwrap_or(""); !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') }));
         assert_eq!(uuid_id128().len(), 32);
+    }
+
+    #[test]
+    fn command_plan_uses_basename_of_argv0_as_unit_name() {
+        let p = command(["kitty", "--class", "btop-float", "-e", "btop"].map(String::from).to_vec()).expect("command plan");
+        assert_eq!(p.unit_name, "kitty");
+        assert_eq!(p.app_id, "kitty");
+        assert_eq!(p.argv, ["kitty", "--class", "btop-float", "-e", "btop"]);
+        assert_eq!(p.entry_path, None);
+        assert!(command(vec![]).is_none());
+        assert!(command(vec![String::new()]).is_none());
+    }
+
+    #[test]
+    fn shell_plan_uses_basename_of_first_word_as_unit_name() {
+        let p = shell("notify-send 'a b'").expect("shell plan");
+        assert_eq!(p.argv, ["/bin/sh", "-c", "notify-send 'a b'"]);
+        assert_eq!(p.unit_name, "notify-send");
+        assert_eq!(p.entry_path, None);
+        assert!(shell("   ").is_none());
+        assert!(shell("").is_none());
+    }
+
+    #[test]
+    fn unit_properties_omits_source_path_when_entry_path_is_none() {
+        let p = command(vec!["kitty".to_string()]).expect("plan");
+        let props = unit_properties(&p, vec![]);
+        assert!(props.iter().all(|(k, _)| *k != "SourcePath"), "SourcePath must be absent when entry_path is None");
+
+        // A plan with entry_path: Some should include SourcePath
+        let p2 = Plan {
+            argv: vec!["kitty".to_string()],
+            cwd: None,
+            app_id: "kitty".to_string(),
+            unit_name: "kitty".to_string(),
+            description: "kitty".to_string(),
+            entry_path: Some(PathBuf::from("/usr/share/applications/kitty.desktop")),
+        };
+        let props2 = unit_properties(&p2, vec![]);
+        assert!(props2.iter().any(|(k, _)| *k == "SourcePath"), "SourcePath must be present when entry_path is Some");
     }
 }

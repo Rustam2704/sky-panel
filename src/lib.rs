@@ -8,6 +8,7 @@ pub mod cli;
 pub mod data;
 pub mod dbus;
 pub mod geometry;
+pub mod instance;
 pub mod items;
 pub mod layout;
 pub mod log;

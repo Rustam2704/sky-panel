@@ -9,13 +9,13 @@
 //! | kind | action | original |
 //! |---|---|---|
 //! | apple | close our menu, then `invokeShortcut("activate application launcher")` | IND:244-250, INP-005 |
-//! | launcher | spawn `gtk-launch <appId>` | INP-006, M12 |
-//! | command | `sh -c <clickCommand>`; empty: nothing | INP-007 |
+//! | launcher | `runApp(applications:<appId>.desktop)` via runapp | INP-006, M12 |
+//! | command | `runapp::shell(text)` | INP-007 |
 //! | layout | `org.kde.keyboard` `switchToNextLayout` | INP-008 |
 //! | wifi / ping / weather / clock | menu `wifi` / `info` / `weather` / `time` | INP-013, INP-014 |
 //! | date / power | menu `calendar` / `session` | INP-012 / INP-011 |
 //! | battery / audio | menu `power` / `audio` (D2: was the stock tray popup with Left, our menu with Middle) | INP-010, D-1 |
-//! | cpu / memory | spawn `kitty --class btop-float -e btop` | INP-015, M12 |
+//! | cpu / memory | `runapp::command(btop())` | INP-015, M12 |
 //! | gpu | nothing (`run("")`) | INP-013 |
 //!
 //! Every action returns at once: a D-Bus call is `asyncCall` (sent at once through one hub, never waited for: a peer that does not
@@ -24,8 +24,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::thread;
 
 use crate::dbus::calls::{Calls, log_failure};
 use crate::dbus::{connect_session, kglobalaccel, keyboard, menu};
@@ -44,9 +42,11 @@ pub enum Do {
     /// `org.sky.Menu.ToggleAt(name, x, y)`.
     Menu(&'static str),
     SwitchLayout,
-    /// A process by argv (M12).
+    /// A desktop application by id (`applications:<id>` URL); the caller launches via runapp.
+    App(String),
+    /// A process by argv (M12); the caller launches via runapp.
     Spawn(Vec<String>),
-    /// `sh -c <text>`: the owner's own command items run user text.
+    /// `sh -c <text>`: the owner's own command items run user text; the caller launches via runapp.
     Shell(String),
 }
 
@@ -57,6 +57,7 @@ impl Do {
             Do::Launcher => "launcher",
             Do::Menu(_) => "menu",
             Do::SwitchLayout => "layout",
+            Do::App(_) => "app",
             Do::Spawn(_) => "spawn",
             Do::Shell(_) => "shell",
         }
@@ -80,12 +81,14 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
     let _ = button;
     match kind {
         "apple" => Do::Launcher,
-        // `run("gtk-launch " + appId)`: an empty id ran `gtk-launch ` and failed silently; the argv has no empty word
-        "launcher" => {
-            let mut argv = vec!["gtk-launch".to_string()];
-            argv.extend(target.app.iter().filter(|a| !a.is_empty()).cloned());
-            Do::Spawn(argv)
-        }
+        // `runApp(applications:<appId>.desktop)`: an empty/missing appId does nothing
+        "launcher" => match target.app.as_deref() {
+            Some(id) if !id.is_empty() => {
+                let id = if id.ends_with(".desktop") { id.to_string() } else { format!("{id}.desktop") };
+                Do::App(id)
+            }
+            _ => Do::Nothing,
+        },
         "command" => match target.command.as_deref() {
             Some(c) if !c.is_empty() => Do::Shell(c.to_string()),
             _ => Do::Nothing,
@@ -147,13 +150,12 @@ pub fn shortcut_anchor(panels: &[PanelAnchors<'_>], item: &str) -> Option<Anchor
     Some(Anchor::of(panel.origin, area.anchor_x?, panel.height))
 }
 
-/// The side effects an action has. The real one talks to the bus and starts processes; the tests record.
+/// The side effects an action has. The real one talks to the bus; the tests record.
 pub trait Sink {
     fn menu(&self, name: &'static str, at: Anchor);
     /// `closeOwnMenu()` then the launcher, in that order.
     fn launcher(&self);
     fn volume(&self, steps: f64);
-    fn spawn(&self, argv: Vec<String>);
     fn switch_layout(&self);
 }
 
@@ -213,13 +215,14 @@ impl<S: Sink> Actions<S> {
                 log::info("action", &item);
                 self.sink.switch_layout();
             }
+            Do::App(id) => {
+                log::info("action", &[item[0], item[1], item[2], ("app", id)]);
+            }
             Do::Spawn(argv) => {
                 log::info("action", &[item[0], item[1], item[2], ("argv", &argv.join(" "))]);
-                self.sink.spawn(argv.clone());
             }
             Do::Shell(text) => {
                 log::info("action", &[item[0], item[1], item[2], ("command", text)]);
-                self.sink.spawn(vec!["sh".into(), "-c".into(), text.clone()]);
             }
         }
         what
@@ -308,29 +311,8 @@ impl Sink for Bus {
         }
     }
 
-    fn spawn(&self, argv: Vec<String>) {
-        spawn_detached(&argv);
-    }
-
     fn switch_layout(&self) {
         self.warn_call("layout-switch", keyboard::NAME, keyboard::PATH, keyboard::IFACE, "switchToNextLayout", &());
-    }
-}
-
-/// A process the panel does not wait for (the `executable` engine of the original: fire and forget). The process is reaped by a thread
-/// that sleeps in `waitpid`, no polling; all three standard streams are closed.
-pub fn spawn_detached(argv: &[String]) {
-    let Some((program, args)) = argv.split_first() else { return };
-    match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        Ok(mut child) => {
-            let reaper = thread::Builder::new().name("reap".into()).spawn(move || {
-                let _ = child.wait();
-            });
-            if let Err(e) = reaper {
-                log::warn("spawn-reaper-failed", &[("program", program), ("error", &e.to_string())]);
-            }
-        }
-        Err(e) => log::warn("spawn-failed", &[("program", program), ("error", &e.to_string())]),
     }
 }
 
@@ -342,10 +324,6 @@ mod tests {
 
     const L: Button = Button::Left;
     const M: Button = Button::Middle;
-
-    fn argv(v: &[&str]) -> Do {
-        Do::Spawn(v.iter().map(|s| s.to_string()).collect())
-    }
 
     fn app(id: &str) -> Target {
         Target { app: Some(id.into()), command: None }
@@ -359,8 +337,8 @@ mod tests {
             ("apple", Do::Launcher),
             ("wifi", Do::Menu("wifi")),
             ("ping", Do::Menu("info")),
-            ("cpu", argv(&["kitty", "--class", "btop-float", "-e", "btop"])),
-            ("memory", argv(&["kitty", "--class", "btop-float", "-e", "btop"])),
+            ("cpu", Do::Spawn(btop())),
+            ("memory", Do::Spawn(btop())),
             ("gpu", Do::Nothing),
             ("weather", Do::Menu("weather")),
             ("battery", Do::Menu("power")),
@@ -380,13 +358,14 @@ mod tests {
         assert_eq!(resolve("something-new", L, &none), Do::Nothing);
     }
 
-    // parity: INP-006 (`gtk-launch <appId>`; an empty id is `gtk-launch` alone, no empty word)
+    // parity: INP-006 (launcher resolves to Do::App with .desktop suffix appended; empty/missing appId → Nothing)
     #[test]
-    fn the_launcher_spawns_gtk_launch_with_its_app_id() {
-        assert_eq!(resolve("launcher", L, &app("org.kde.dolphin")), argv(&["gtk-launch", "org.kde.dolphin"]));
-        assert_eq!(resolve("launcher", M, &app("org.kde.dolphin")), argv(&["gtk-launch", "org.kde.dolphin"]));
-        assert_eq!(resolve("launcher", L, &app("")), argv(&["gtk-launch"]));
-        assert_eq!(resolve("launcher", L, &Target::default()), argv(&["gtk-launch"]));
+    fn the_launcher_resolves_to_app_with_desktop_suffix() {
+        assert_eq!(resolve("launcher", L, &app("firefox")), Do::App("firefox.desktop".into()));
+        assert_eq!(resolve("launcher", M, &app("firefox")), Do::App("firefox.desktop".into()));
+        assert_eq!(resolve("launcher", L, &app("firefox.desktop")), Do::App("firefox.desktop".into()));
+        assert_eq!(resolve("launcher", L, &app("")), Do::Nothing);
+        assert_eq!(resolve("launcher", L, &Target::default()), Do::Nothing);
     }
 
     // parity: INP-007 (`run(clickCommand)`: the user's text goes to a shell; empty is ignored)
@@ -420,9 +399,6 @@ mod tests {
         }
         fn volume(&self, steps: f64) {
             self.0.borrow_mut().push(format!("volume {steps}"));
-        }
-        fn spawn(&self, argv: Vec<String>) {
-            self.0.borrow_mut().push(format!("spawn {}", argv.join("|")));
         }
         fn switch_layout(&self) {
             self.0.borrow_mut().push("layout".into());
@@ -461,7 +437,7 @@ mod tests {
         assert_eq!(a.target_of("mail").and_then(|t| t.app.as_deref()), Some("org.kde.kmail2"));
         assert_eq!(a.target_of("files"), None, "a row that is gone has no target");
         assert_eq!(a.click(&click("note", "command", L)), Do::Shell("true".into()));
-        assert_eq!(*rec.0.borrow(), ["spawn sh|-c|true"]);
+        assert!(rec.0.borrow().is_empty(), "click no longer calls sink.spawn");
     }
 
     fn click<'a>(key: &'a str, kind: &'a str, button: Button) -> Click<'a> {
@@ -486,18 +462,19 @@ mod tests {
         assert_eq!(*rec.0.borrow(), ["close+launcher"]);
     }
 
-    // parity: INP-006 INP-007 INP-015 INP-008 (spawns by argv; the user's command through sh -c; the layout call)
+    // parity: INP-006 INP-007 INP-015 INP-008 (click returns the Do; the caller launches; layout and nothing go through the sink)
     #[test]
-    fn spawns_and_the_layout_switch() {
+    fn clicks_return_the_do_and_the_caller_launches() {
         let rec = Rec::default();
         let a = actions(&rec);
-        a.click(&click("files", "launcher", L));
-        a.click(&click("note", "command", M));
-        a.click(&click("cpu", "cpu", L));
-        a.click(&click("layout", "layout", L));
-        a.click(&click("gpu", "gpu", L));
-        a.click(&click("telegram", "telegram", Button::Right));
-        assert_eq!(*rec.0.borrow(), ["spawn gtk-launch|org.kde.dolphin", "spawn sh|-c|touch /tmp/x", "spawn kitty|--class|btop-float|-e|btop", "layout"]);
+        assert_eq!(a.click(&click("files", "launcher", L)), Do::App("org.kde.dolphin.desktop".into()));
+        assert_eq!(a.click(&click("note", "command", M)), Do::Shell("touch /tmp/x".into()));
+        assert_eq!(a.click(&click("cpu", "cpu", L)), Do::Spawn(btop()));
+        assert_eq!(a.click(&click("layout", "layout", L)), Do::SwitchLayout);
+        assert_eq!(a.click(&click("gpu", "gpu", L)), Do::Nothing);
+        assert_eq!(a.click(&click("telegram", "telegram", Button::Right)), Do::Nothing);
+        // only the layout switch goes through the sink; app/spawn/shell do not
+        assert_eq!(*rec.0.borrow(), ["layout"]);
     }
 
     // parity: INP-025 (a menu kind whose slot has no anchor opens nothing instead of a menu at 0,0)
