@@ -455,8 +455,26 @@ impl Store {
     }
 
     /// Read the file again; `Some` when it differs from what the consumer last saw (then it counts as seen).
-    pub fn refresh(&self) -> Option<State> {
-        let state = read_state(&self.paths.file).unwrap_or_else(|e| State::Invalid(format!("read: {e}")));
+    ///
+    /// `writer_done` = the event that woke us was a `CLOSE_WRITE` of the file. A 0-byte file read after any OTHER event is an in-place
+    /// writer caught between its `O_TRUNC` open and its first `write` (P116, strace: 11 µs window after a `MOVED_TO`); its `CLOSE_WRITE`
+    /// follows and brings the content, so that read is not a state of the file and is left to it. A 0-byte file at `CLOSE_WRITE` is what
+    /// the writer meant and is reported (as `Invalid`, like any non-list).
+    pub fn refresh(&self, writer_done: bool) -> Option<State> {
+        let bytes = match fs::read(&self.paths.file) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return self.deliver(State::Invalid(format!("read: {e}"))),
+        };
+        if bytes.as_ref().is_some_and(Vec::is_empty) && !writer_done {
+            return None;
+        }
+        let state = bytes.map_or(State::Absent, |b| loads(&b));
+        self.deliver(state)
+    }
+
+    /// `Some(state)` when it differs from what the consumer last saw (then it counts as seen).
+    fn deliver(&self, state: State) -> Option<State> {
         let mut delivered = lock_ignore_poison(&self.delivered);
         if delivered.as_ref() == Some(&state) {
             return None;
@@ -632,14 +650,26 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Drain the inotify descriptor; true when an event concerned the list file.
-fn drain_inotify(fd: &OwnedFd, name: &str) -> bool {
-    let mut hit = false;
+/// What the drained events said about the list file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Hit {
+    /// an event named the file
+    any: bool,
+    /// one of them was `CLOSE_WRITE`: a writer that had the file open for writing is done with it
+    closed: bool,
+}
+
+/// Drain the inotify descriptor; which events concerned the list file.
+fn drain_inotify(fd: &OwnedFd, name: &str) -> Hit {
+    let mut hit = Hit::default();
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
     let mut reader = inotify::Reader::new(fd, &mut buf);
     while let Ok(ev) = reader.next() {
         if ev.file_name().and_then(|n| n.to_str().ok()).is_some_and(|n| n == name) {
-            hit = true;
+            hit.any = true;
+            if ev.events().contains(inotify::ReadFlags::CLOSE_WRITE) {
+                hit.closed = true;
+            }
         }
     }
     hit
@@ -682,11 +712,11 @@ fn run(store: &Store, notify: Box<dyn Fn(Update) + Send>, ino: &OwnedFd, wake: &
             let mut buf = [0u8; 8];
             let _ = rustix::io::read(wake, &mut buf);
         }
-        if fds[0].revents().contains(PollFlags::IN)
-            && drain_inotify(ino, &name)
-            && let Some(state) = store.refresh()
-        {
-            notify(Update { origin: Origin::External, state });
+        if fds[0].revents().contains(PollFlags::IN) {
+            let hit = drain_inotify(ino, &name);
+            if hit.any && let Some(state) = store.refresh(hit.closed) {
+                notify(Update { origin: Origin::External, state });
+            }
         }
     }
 }
@@ -815,6 +845,21 @@ mod tests {
         assert_eq!(dumps(&s(&["a", "é"])), "[\"a\",\"\\u00e9\"]\n");
         assert_eq!(dumps(&s(&["\u{1F600}"])), "[\"\\ud83d\\ude00\"]\n");
         assert_eq!(dumps(&s(&["a\nb\t\"\\\u{7f}\u{1f}"])), "[\"a\\nb\\t\\\"\\\\\\u007f\\u001f\"]\n");
+    }
+
+    #[test]
+    fn an_empty_file_is_a_writer_in_progress_unless_its_close_write_said_so() {
+        let dir = std::env::temp_dir().join(format!("sky-launchers-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let store = Store::new(Paths { file: dir.join("launchers.json") });
+        fs::write(store.paths().file.as_path(), b"[\"applications:a.desktop\"]\n").expect("seed");
+        assert!(matches!(store.import(), State::List(_)));
+        fs::write(store.paths().file.as_path(), b"").expect("truncate");
+        assert_eq!(store.refresh(false), None, "0 bytes after a MOVED_TO/other event: the writer is still at it");
+        assert!(matches!(store.refresh(true), Some(State::Invalid(_))), "0 bytes at CLOSE_WRITE is what the writer meant");
+        assert_eq!(store.refresh(true), None, "and it was delivered once");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
