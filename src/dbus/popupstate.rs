@@ -471,9 +471,13 @@ impl Config {
 
 #[derive(Debug)]
 enum Event {
-    Publish(String),
+    /// `shared.json` changed: announce it. The text is read when the worker gets to it, so a burst (and everything published before
+    /// the bus was up) collapses to the newest value.
+    Publish,
     CloseOwnMenu,
     Dbus(Message),
+    /// the reader thread lost the connection: the worker ends with the error, as the original's `bus_own_name` loss did
+    BusLost(zbus::Error),
 }
 
 struct Shared {
@@ -495,9 +499,8 @@ impl Handle {
     /// Serve `published` as `Json` and announce the change. Before the bus connection exists only the value is stored (the worker
     /// announces the stored value once when it has registered the objects, `acquired` of the original).
     pub fn publish(&self, published: &Published) {
-        let text = published.text();
-        *locked(&self.shared.json) = text.clone();
-        let _ = self.tx.send(Event::Publish(text));
+        *locked(&self.shared.json) = published.text();
+        let _ = self.tx.send(Event::Publish);
     }
 
     /// `close_own_menu()`: `org.sky.Menu.Close()` with no auto-start, the reply is not awaited (the original's callback was `lambda *_: None`).
@@ -618,7 +621,10 @@ fn run(conn: Connection, rx: Receiver<Event>, tx: Sender<Event>, shared: &Arc<Sh
                             return;
                         }
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        let _ = dbus_tx.send(Event::BusLost(e));
+                        break;
+                    }
                 }
             }
         })
@@ -639,12 +645,14 @@ fn run(conn: Connection, rx: Receiver<Event>, tx: Sender<Event>, shared: &Arc<Sh
     let mut watch = Some(watch);
     for event in rx {
         match event {
-            Event::Publish(text) => {
+            Event::Publish => {
+                let text = locked(&shared.json).clone();
                 if text != last_announced {
                     announce(&conn, &text);
                     last_announced = text;
                 }
             }
+            Event::BusLost(e) => return Err(e),
             Event::CloseOwnMenu => {
                 close_own_menu_on_bus(&conn);
             }
@@ -1061,7 +1069,7 @@ mod tests {
         assert_eq!(*locked(&shared.json), published.text());
 
         let ev = rx.try_recv().expect("publish event");
-        assert!(matches!(ev, Event::Publish(text) if text == published.text()));
+        assert!(matches!(ev, Event::Publish));
 
         handle.close_own_menu();
         let ev = rx.try_recv().expect("close event");
