@@ -84,7 +84,7 @@ impl Dispatch2<XdgPopup, App> for PopupData {
         match event {
             xdg_popup::Event::PopupDone => app.tray_popup_done(self.id),
             xdg_popup::Event::Configure { x, y, width, height } => app.tray_popup_placed(self.id, (x, y, width, height)),
-            xdg_popup::Event::Repositioned { .. } => {}
+            xdg_popup::Event::Repositioned { token } => app.tray_popup_repositioned(self.id, token),
             _ => {}
         }
     }
