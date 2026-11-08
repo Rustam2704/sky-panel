@@ -7,7 +7,6 @@
 //! opens, in first-seen order; an icon that disappears leaves an empty cell; a new icon takes the first empty cell, else a new row
 //! below. Nothing reflows under the pointer.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
@@ -140,10 +139,6 @@ pub struct Grid {
     cells: Vec<Option<String>>,
     hover: Option<usize>,
     pressed: Option<usize>,
-    last_painted_hover: Cell<Option<usize>>,
-    last_painted_pressed: Cell<Option<usize>>,
-    needs_full_paint: Cell<bool>,
-    last_painted_size: Cell<(u32, u32)>,
 }
 
 impl Grid {
@@ -152,15 +147,7 @@ impl Grid {
         let rows = keys.len().div_ceil(COLS).max(1);
         let mut cells: Vec<Option<String>> = keys.iter().cloned().map(Some).collect();
         cells.resize(rows * COLS, None);
-        Grid {
-            cells,
-            hover: None,
-            pressed: None,
-            last_painted_hover: Cell::new(None),
-            last_painted_pressed: Cell::new(None),
-            needs_full_paint: Cell::new(true),
-            last_painted_size: Cell::new((0, 0)),
-        }
+        Grid { cells, hover: None, pressed: None }
     }
 
     pub fn rows(&self) -> usize {
@@ -198,9 +185,6 @@ impl Grid {
         }
         if self.pressed.is_some_and(|p| self.key_at(p).is_none()) {
             self.pressed = None;
-        }
-        if changed {
-            self.needs_full_paint.set(true);
         }
         (changed, shape)
     }
@@ -272,10 +256,6 @@ impl Grid {
         true
     }
 
-    pub fn mark_dirty(&self) {
-        self.needs_full_paint.set(true);
-    }
-
     /// Device rectangle `(x, y, w, h)` of a cell inside the popup.
     pub fn cell_rect_px(&self, cell: usize, dpr: f64) -> (i32, i32, u32, u32) {
         let px = |v: f64| (v * dpr).round() as i32;
@@ -345,38 +325,14 @@ impl Grid {
         }
     }
 
-    /// Paint the popup into `pm` (device px, `dpr` per logical px).
+    /// Paint the popup into `pm` (device px, `dpr` per logical px): the frame and every cell, each time. The icons come from the
+    /// cache (rasterised once per item and size), so a whole paint is one blit per cell; the grid never guesses what the canvas
+    /// shows, and an item whose icon, attention or status changed while the popup is open (`TrayCtl::follow_model`) is drawn as it is.
     pub fn paint(&self, pm: &mut Pixmap, dpr: f64, look: &Look, items: &HashMap<String, ItemData>, cache: &mut IconCache) {
-        let (w, h) = (pm.width(), pm.height());
-        let size_changed = self.last_painted_size.get() != (w, h);
-        if self.needs_full_paint.get() || size_changed {
-            look.paint_frame(pm);
-            self.preload_icons(items, cache, dpr);
-            for i in 0..self.cells.len() {
-                self.paint_cell(pm, i, dpr, look, items, cache);
-            }
-            self.last_painted_hover.set(self.hover);
-            self.last_painted_pressed.set(self.pressed);
-            self.last_painted_size.set((w, h));
-            self.needs_full_paint.set(false);
-        } else {
-            let prev_h = self.last_painted_hover.get();
-            let curr_h = self.hover;
-            let prev_p = self.last_painted_pressed.get();
-            let curr_p = self.pressed;
-            if prev_h != curr_h || prev_p != curr_p {
-                let mut damaged = [prev_h, curr_h, prev_p, curr_p];
-                damaged.sort_unstable();
-                let mut last = None;
-                for cell in damaged.into_iter().flatten() {
-                    if last != Some(cell) && cell < self.cells.len() {
-                        self.paint_cell(pm, cell, dpr, look, items, cache);
-                        last = Some(cell);
-                    }
-                }
-                self.last_painted_hover.set(curr_h);
-                self.last_painted_pressed.set(curr_p);
-            }
+        look.paint_frame(pm);
+        self.preload_icons(items, cache, dpr);
+        for i in 0..self.cells.len() {
+            self.paint_cell(pm, i, dpr, look, items, cache);
         }
     }
 }
