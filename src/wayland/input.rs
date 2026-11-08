@@ -223,6 +223,7 @@ pub enum Effect {
 struct Pressed {
     area: usize,
     button: Button,
+    underline_before: Option<usize>,
 }
 
 /// The state of all sources on one panel.
@@ -310,7 +311,14 @@ impl Interaction {
         let mut fx = Vec::new();
         let i = src.index();
         match ev {
-            Ev::Enter(p) | Ev::Motion(p) => {
+            Ev::Enter(p) => {
+                self.pos[i] = Some(p);
+                if let Some(p) = self.pressed[i].take() {
+                    self.underline = p.underline_before;
+                }
+                self.rehover(src, &mut fx);
+            }
+            Ev::Motion(p) => {
                 self.pos[i] = Some(p);
                 self.rehover(src, &mut fx);
             }
@@ -330,7 +338,9 @@ impl Interaction {
                 }
             }
             Ev::Cancel => {
-                self.pressed[i] = None;
+                if let Some(p) = self.pressed[i].take() {
+                    self.underline = p.underline_before;
+                }
                 self.rehover(src, &mut fx);
             }
             // the panel's own items take no horizontal wheel (`onWheel` reads `angleDelta.y` only, IND:626-633)
@@ -362,7 +372,8 @@ impl Interaction {
         if self.pressed[i].is_some() {
             return;
         }
-        self.pressed[i] = Some(Pressed { area: a, button });
+        let underline_before = self.underline;
+        self.pressed[i] = Some(Pressed { area: a, button, underline_before });
         // mousePressEvent: `setHovered(true)`
         self.rehover(src, fx);
         fx.push(Effect::Press { area: a, button, source: src });
@@ -381,6 +392,8 @@ impl Interaction {
         // `isclick = wasPressed && hovered`: the pointer is still inside the area it pressed
         if self.table.areas[p.area].contains(pos) {
             fx.push(Effect::Click { area: p.area, button, source: src });
+        } else {
+            self.underline = p.underline_before;
         }
         self.rehover(src, fx);
     }
@@ -422,11 +435,15 @@ impl Interaction {
     /// A source is gone (capability removed, tool removed): its hover and its held button end, no click.
     pub fn reset(&mut self, src: Source) -> Vec<Effect> {
         let before = self.lit();
+        let underline_before = self.underline;
         let mut fx = Vec::new();
         let i = src.index();
-        self.pressed[i] = None;
+        if let Some(p) = self.pressed[i].take() {
+            self.underline = p.underline_before;
+        }
         self.pos[i] = None;
         self.rehover(src, &mut fx);
+        self.underline_changes(underline_before, &mut fx);
         self.light_changes(&before, &mut fx);
         fx
     }
@@ -560,9 +577,11 @@ impl<S: Clone + PartialEq> ToolState<S> {
                     if let Some(old) = prev {
                         out.push(ToolOut { surface: old.clone(), ev: Ev::Cancel });
                         out.push(ToolOut { surface: old.clone(), ev: Ev::Leave });
+                        was = Self::held(&now);
+                    } else {
+                        was = [false; 3];
                     }
                     out.push(ToolOut { surface: s.clone(), ev: Ev::Enter(now.pos) });
-                    was = [false; 3];
                 } else if now.pos != self.applied.pos {
                     out.push(ToolOut { surface: s.clone(), ev: Ev::Motion(now.pos) });
                 }
@@ -1141,5 +1160,86 @@ mod tests {
     fn a_frame_without_proximity_and_never_entered_says_nothing() {
         let mut t = Tool::new();
         assert!(t.frame().is_empty());
+    }
+
+    // F-S1-2: Drag-cancelled press on popup reverts optimistic underline
+    #[test]
+    fn drag_cancelled_press_on_popup_reverts_underline() {
+        let mut i = Interaction::new(table());
+        let p = at(1); // wifi (popup kind)
+        let fx_enter = i.handle(Source::Pointer, Ev::Enter(p));
+        assert!(fx_enter.contains(&Effect::Lit { area: 1, on: true }));
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert_eq!(i.underline(), Some(1));
+        assert!(fx.contains(&Effect::Underline { area: 1, on: true }));
+
+        // Drag outside wifi area to audio
+        i.handle(Source::Pointer, Ev::Motion(at(3)));
+        // Release outside
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: at(3) });
+        assert!(clicks(&fx).is_empty(), "release outside is not a click");
+        assert_eq!(i.underline(), None, "underline is reverted to pre-press state");
+        assert!(fx.contains(&Effect::Underline { area: 1, on: false }));
+        assert!(fx.contains(&Effect::Lit { area: 1, on: false }));
+        assert!(!i.lit_of(1), "wifi is no longer lit");
+    }
+
+    // F-S1-3: Pointer enter clears stuck pressed state from unreleased leave
+    #[test]
+    fn pointer_enter_clears_stuck_pressed_state_allowing_subsequent_clicks() {
+        let mut i = Interaction::new(table());
+        let p = at(1);
+        i.handle(Source::Pointer, Ev::Enter(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        // Pointer leaves without a release (e.g. focus loss or release dropped off-surface)
+        i.handle(Source::Pointer, Ev::Leave);
+
+        // Pointer enters again at area 3
+        let q = at(3);
+        i.handle(Source::Pointer, Ev::Enter(q));
+        // Next click on area 3 must not be dropped
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: q });
+        assert!(fx.contains(&Effect::Press { area: 3, button: Button::Left, source: Source::Pointer }));
+        let fx2 = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: q });
+        assert_eq!(clicks(&fx2), vec![(3, Button::Left, Source::Pointer)]);
+    }
+
+    // F-S1-7: Pen crossing surface boundary with tip down emits Enter but no spurious button down
+    #[test]
+    fn pen_crossing_surface_boundary_with_tip_held_does_not_emit_spurious_press() {
+        let mut t = Tool::new();
+        t.pending.surface = Some("a");
+        t.pending.down = true;
+        t.frame();
+
+        // Cross boundary into surface "b" with tip still down
+        t.pending.surface = Some("b");
+        t.pending.pos = (20.0, 20.0);
+        let out = t.frame();
+        assert_eq!(
+            out,
+            vec![
+                ToolOut { surface: "a", ev: Ev::Cancel },
+                ToolOut { surface: "a", ev: Ev::Leave },
+                ToolOut { surface: "b", ev: Ev::Enter((20.0, 20.0)) },
+            ],
+            "no spurious button down on entering surface b"
+        );
+
+        // Lifting the tip on surface "b"
+        t.pending.down = false;
+        let out2 = t.frame();
+        assert_eq!(
+            out2,
+            vec![ToolOut { surface: "b", ev: Ev::Button { button: Button::Left, down: false, pos: (20.0, 20.0) } }]
+        );
+
+        // Feeding into Interaction must not result in a click
+        let mut i = Interaction::new(table());
+        let mut all = Vec::new();
+        for o in out.into_iter().chain(out2) {
+            all.extend(i.handle(Source::Pen, o.ev));
+        }
+        assert!(clicks(&all).is_empty(), "spurious tip contact produced no click");
     }
 }
