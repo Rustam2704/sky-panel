@@ -102,6 +102,8 @@ struct GridPopup {
     reposition: u32,
     /// where the compositor put the popup (`xdg_popup.configure`), in the panel window's logical px: the tooltip anchors need it
     placed: Option<(i32, i32, i32, i32)>,
+    scroll_acc_v: f64,
+    scroll_acc_h: f64,
 }
 
 struct MenuPopup {
@@ -154,11 +156,16 @@ pub struct Env<'a> {
     pub viewporter: &'a WpViewporter,
     pub activation: Option<&'a XdgActivationV1>,
     pub seat: Option<WlSeat>,
+    pub panels: &'a [crate::wayland::layer::Panel],
 }
 
 impl<'a> Env<'a> {
     fn globals(&self) -> Option<PopupGlobals<'_>> {
         Some(PopupGlobals { wm_base: self.wm_base?, viewporter: self.viewporter, compositor: self.compositor })
+    }
+
+    pub fn panel_surface(&self, id: u32) -> Option<&'a WlSurface> {
+        self.panels.iter().find(|p| p.id == id).map(|p| p.surface())
     }
 }
 
@@ -209,7 +216,7 @@ pub struct TrayCtl {
 
 impl TrayCtl {
     pub fn new(theme_text: &str, session: &SessionConfig) -> TrayCtl {
-        TrayCtl {
+        let mut ctl = TrayCtl {
             host: None,
             model: TrayModel::new(),
             items: HashMap::new(),
@@ -227,7 +234,9 @@ impl TrayCtl {
             tokens: HashMap::new(),
             next_id: 1,
             serial: 0,
-        }
+        };
+        ctl.ensure_fonts();
+        ctl
     }
 
     pub fn set_session(&mut self, session: &SessionConfig) {
@@ -235,6 +244,7 @@ impl TrayCtl {
             self.font_family = session.font_family.clone();
             self.fonts = None;
             self.fonts_failed = false;
+            self.ensure_fonts();
         }
         let mut refreshed = 0;
         if self.icon_theme != session.icon_theme {
@@ -378,7 +388,7 @@ impl TrayCtl {
         let grab = env.seat.as_ref().map(|s| (s, self.serial));
         let surface = PopupSurface::create(&globals, env.qh, id, Parent::Layer(layer), size, &place, scale120, grab);
         log::info("tray-popup", &[("state", "open"), ("panel", &panel.to_string()), ("cells", &keys.len().to_string()), ("size", &format!("{}x{}", size.0, size.1)), ("at", &format!("{},{}", place.anchor_rect.0, geometry::HEIGHT))]);
-        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None });
+        self.grid = Some(GridPopup { panel, surface, grid, held: Held::default(), place, reposition: 0, placed: None, scroll_acc_v: 0.0, scroll_acc_h: 0.0 });
         true
     }
 
@@ -486,6 +496,35 @@ impl TrayCtl {
         log::info("tray-popup-placed", &[("popup", what), ("x", &rect.0.to_string()), ("y", &rect.1.to_string()), ("w", &rect.2.to_string()), ("h", &rect.3.to_string())]);
     }
 
+    /// `xdg_popup.repositioned`: update placed size so subsequent tooltip anchors aren't stale.
+    pub fn repositioned(&mut self, id: u32, token: u32) {
+        if let Some(g) = self.grid.as_mut().filter(|g| g.surface.id == id) {
+            let (w, h) = g.surface.size();
+            let rect = match g.placed {
+                Some((x, y, _, _)) => (x, y, w as i32, h as i32),
+                None => (g.place.anchor_rect.0, geometry::HEIGHT as i32, w as i32, h as i32),
+            };
+            g.placed = Some(rect);
+            log::info(
+                "tray-popup-repositioned",
+                &[
+                    ("popup", "grid"),
+                    ("token", &token.to_string()),
+                    ("x", &rect.0.to_string()),
+                    ("y", &rect.1.to_string()),
+                    ("w", &rect.2.to_string()),
+                    ("h", &rect.3.to_string()),
+                ],
+            );
+        } else if let Some(m) = self.menu.as_mut().filter(|m| m.surface.id == id) {
+            let (w, h) = m.surface.size();
+            log::info(
+                "tray-popup-repositioned",
+                &[("popup", "menu"), ("token", &token.to_string()), ("w", &w.to_string()), ("h", &h.to_string())],
+            );
+        }
+    }
+
     /// The compositor dismissed a popup (a click outside, the parent went).
     pub fn done(&mut self, id: u32) -> Outcome {
         if self.menu.as_ref().is_some_and(|m| m.surface.id == id) {
@@ -554,6 +593,10 @@ impl TrayCtl {
                 let c = cell(g, pos);
                 let before = g.grid.hover();
                 if g.grid.set_hover(c) {
+                    if before != c {
+                        g.scroll_acc_v = 0.0;
+                        g.scroll_acc_h = 0.0;
+                    }
                     let tips = self.tip_changes(before, c);
                     self.draw_grid(env);
                     return Outcome { closed_panel: None, tips };
@@ -562,12 +605,18 @@ impl TrayCtl {
             Ev::Leave => {
                 let before = g.grid.hover();
                 if g.grid.set_hover(None) {
+                    g.scroll_acc_v = 0.0;
+                    g.scroll_acc_h = 0.0;
                     let tips = self.tip_changes(before, None);
                     self.draw_grid(env);
                     return Outcome { closed_panel: None, tips };
                 }
             }
-            Ev::Cancel => g.held.cancel(),
+            Ev::Cancel => {
+                g.held.cancel();
+                g.scroll_acc_v = 0.0;
+                g.scroll_acc_h = 0.0;
+            }
             // `StatusNotifierItem.qml:77-85`: both axes, each only when its `angleDelta` is not 0
             Ev::Wheel { steps, pos } => scroll_cell(g, self.host.as_ref(), pos, steps, "vertical"),
             Ev::WheelX { steps, pos } => scroll_cell(g, self.host.as_ref(), pos, steps, "horizontal"),
@@ -614,11 +663,11 @@ impl TrayCtl {
             (_, true) => Action::ContextMenu,
             _ => Action::Activate,
         };
-        let surface = g.surface.surface().clone();
+        let panel_surface = env.panel_surface(g.panel);
         if action == Action::Activate {
             self.last_origin = Some(Origin { panel: g.panel, place: g.place });
         }
-        self.request_token(env, Then::Act { key, action, x: cx, y: cy }, Some(&surface));
+        self.request_token(env, Then::Act { key, action, x: cx, y: cy }, panel_surface);
         self.close_grid("activated")
     }
 
@@ -680,6 +729,13 @@ impl TrayCtl {
                 log::warn("tray-menu", &[("state", "failed"), ("key", key), ("error", &e)]);
                 if self.pending_menu.as_ref().is_some_and(|p| p.key == key) {
                     self.pending_menu = None;
+                }
+                if let Some(m) = self.menu.as_mut().filter(|m| m.key == key)
+                    && m.view.current().children.is_empty()
+                    && m.view.depth() > 0
+                {
+                    m.view.pick(0);
+                    self.refit_menu(env);
                 }
             }
             MenuEvent::Changed => {
@@ -801,17 +857,21 @@ impl TrayCtl {
                 match m.view.pick(clicked) {
                     Pick::Nothing => {}
                     Pick::Click(id) => {
-                        let (key, path, surface) = (m.key.clone(), m.path.clone(), m.surface.surface().clone());
-                        self.request_token(env, Then::MenuClick { key, path, id }, Some(&surface));
+                        let (key, path) = (m.key.clone(), m.path.clone());
+                        let panel_surface = env.panel_surface(m.panel);
+                        self.request_token(env, Then::MenuClick { key, path, id }, panel_surface);
                         // the menu is done: both popups go, and the chevron's underline with the grid (the caller sees `closed_panel`)
                         return self.close_grid("menu-clicked");
                     }
                     Pick::Enter(id) => {
                         let (key, path) = (m.key.clone(), m.path.clone());
+                        let has_children = !m.view.current().children.is_empty();
                         if let Some(host) = self.host.as_ref() {
                             host.fetch_menu(&key, &path, id);
                         }
-                        self.refit_menu(env);
+                        if has_children {
+                            self.refit_menu(env);
+                        }
                     }
                     Pick::Back => self.refit_menu(env),
                 }
@@ -859,14 +919,21 @@ fn cell_place(grid: &Grid, cell: usize) -> Place {
     Place { anchor_rect: (cx as i32, cy as i32, cw as i32, ch as i32), anchor: Anchor::TopRight, gravity: Gravity::BottomRight, adjust: default_adjust() }
 }
 
-/// `angleDelta` of a wheel event of `steps` notches (one notch = 120), or `None` when it rounds to 0.
-fn scroll_delta(steps: f64) -> Option<i32> {
-    let delta = (steps * 120.0).round() as i32;
-    (delta != 0).then_some(delta)
+/// `angleDelta` of a wheel event of `steps` notches (one notch = 120), accumulating fractional remainders in `acc`.
+fn scroll_delta(acc: &mut f64, steps: f64) -> Option<i32> {
+    *acc += steps * 120.0;
+    let delta = acc.round() as i32;
+    if delta != 0 {
+        *acc -= delta as f64;
+        Some(delta)
+    } else {
+        None
+    }
 }
 
-fn scroll_cell(g: &GridPopup, host: Option<&Host>, pos: (f64, f64), steps: f64, orientation: &str) {
-    let (Some(delta), Some(host)) = (scroll_delta(steps), host) else { return };
+fn scroll_cell(g: &mut GridPopup, host: Option<&Host>, pos: (f64, f64), steps: f64, orientation: &str) {
+    let acc = if orientation == "horizontal" { &mut g.scroll_acc_h } else { &mut g.scroll_acc_v };
+    let (Some(delta), Some(host)) = (scroll_delta(acc, steps), host) else { return };
     if let Some(c) = g.grid.cell_at(pos.0, pos.1)
         && let Some(key) = g.grid.key_at(c)
     {
@@ -926,9 +993,18 @@ impl App {
 
     /// Build the wayland environment of a controller call from the application's own fields.
     fn tray_with_env<R>(&mut self, f: impl FnOnce(&mut TrayCtl, &mut Env<'_>) -> R) -> R {
-        let App { tray, compositor, pool, globals, qh, seat_state, .. } = self;
+        let App { tray, compositor, pool, globals, qh, seat_state, panels, .. } = self;
         let seat = seat_state.seats().next();
-        let mut env = Env { qh, compositor, pool, wm_base: globals.wm_base.as_ref(), viewporter: &globals.viewporter, activation: globals.activation.as_ref(), seat };
+        let mut env = Env {
+            qh,
+            compositor,
+            pool,
+            wm_base: globals.wm_base.as_ref(),
+            viewporter: &globals.viewporter,
+            activation: globals.activation.as_ref(),
+            seat,
+            panels,
+        };
         f(tray, &mut env)
     }
 
@@ -1017,6 +1093,10 @@ impl App {
         self.tray.placed(id, rect);
     }
 
+    pub(crate) fn tray_popup_repositioned(&mut self, id: u32, token: u32) {
+        self.tray.repositioned(id, token);
+    }
+
     pub(crate) fn tray_popup_done(&mut self, id: u32) {
         let out = self.tray.done(id);
         self.tray_outcome(out);
@@ -1088,14 +1168,34 @@ mod tests {
         assert_eq!(t.host_event(HostEvent::Watcher { present: true }), None);
     }
 
-    // R-19: the delta of a wheel event is angleDelta (120 per notch); an event that rounds to 0 sends nothing
+    // R-19: the delta of a wheel event is angleDelta (120 per notch); fractional deltas accumulate
     #[test]
-    fn a_wheel_delta_of_zero_is_not_a_scroll() {
-        assert_eq!(scroll_delta(1.0), Some(120));
-        assert_eq!(scroll_delta(-2.0), Some(-240));
-        assert_eq!(scroll_delta(0.5), Some(60));
-        assert_eq!(scroll_delta(0.0), None);
-        assert_eq!(scroll_delta(0.003), None, "rounds to 0: `wheel.angleDelta.y !== 0` is false");
+    fn wheel_delta_accumulates_fractional_steps() {
+        let mut acc = 0.0;
+        assert_eq!(scroll_delta(&mut acc, 1.0), Some(120));
+        assert_eq!(acc, 0.0);
+        assert_eq!(scroll_delta(&mut acc, -2.0), Some(-240));
+        assert_eq!(acc, 0.0);
+        assert_eq!(scroll_delta(&mut acc, 0.5), Some(60));
+        assert_eq!(acc, 0.0);
+        assert_eq!(scroll_delta(&mut acc, 0.0), None);
+        assert_eq!(acc, 0.0);
+        // Small fractional step (e.g. touchpad 0.003 steps = 0.36 delta) accumulates remainder
+        assert_eq!(scroll_delta(&mut acc, 0.003), None);
+        assert!((acc - 0.36).abs() < 1e-6);
+        // Successive fractional steps accumulate until rounding to non-zero delta
+        assert_eq!(scroll_delta(&mut acc, 0.003), Some(1));
+        assert!((acc - (-0.28)).abs() < 1e-6);
+        // Consecutive small steps (F-S3-7 test idea: 10 steps of 0.1) sum to 120
+        acc = 0.0;
+        let mut deltas = Vec::new();
+        for _ in 0..10 {
+            if let Some(d) = scroll_delta(&mut acc, 0.1) {
+                deltas.push(d);
+            }
+        }
+        assert_eq!(deltas.iter().sum::<i32>(), 120);
+        assert_eq!(acc, 0.0);
     }
 
     // R-20: a new icon, attention icon or status of a known item marks the open grid for a repaint; an identical record does not
@@ -1145,28 +1245,35 @@ mod tests {
 
         assert_eq!(t.font_family, "Inter");
         assert_eq!(t.icon_theme, "breeze");
-        assert!(t.fonts.is_none());
-        assert!(!t.fonts_failed);
+        // Fonts preloaded at startup
+        assert!(t.fonts.is_some() || t.fonts_failed);
 
         // Simulate failed font load
+        t.fonts = None;
         t.fonts_failed = true;
 
         // Same session does not reset fonts_failed
         t.set_session(&session);
         assert!(t.fonts_failed);
 
-        // Changing font family resets fonts and fonts_failed
+        // Changing font family resets fonts and reloads
         let mut session2 = session.clone();
         session2.font_family = "Noto Sans".to_string();
         t.set_session(&session2);
         assert_eq!(t.font_family, "Noto Sans");
-        assert!(!t.fonts_failed);
-        assert!(t.fonts.is_none());
+        assert!(t.fonts.is_some() || t.fonts_failed);
 
         // Changing icon theme updates icon_theme
         let mut session3 = session2.clone();
         session3.icon_theme = "Sky-Dark-Icons".to_string();
         t.set_session(&session3);
         assert_eq!(t.icon_theme, "Sky-Dark-Icons");
+    }
+
+    #[test]
+    fn tray_repositioned_unknown_id_is_noop() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        t.repositioned(99, 1);
+        assert!(t.grid.is_none());
     }
 }
