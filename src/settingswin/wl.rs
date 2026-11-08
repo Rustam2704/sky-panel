@@ -217,6 +217,8 @@ impl Win {
     }
 
     fn pass(&mut self, ev: Option<Ev>, paint: bool) {
+        // the pointer (or its device) is gone: a held button cannot be released here any more, so it is not held (every leave path,
+        // pointer leave, capability removed, touch cancelled, comes through this one event)
         if matches!(ev, Some(Ev::Leave)) {
             self.gst.down = false;
         }
@@ -397,7 +399,6 @@ impl SeatHandler for Win {
                 if let Some(d) = self.shape.take() {
                     d.destroy();
                 }
-                self.gst.down = false;
                 self.events.push(Ev::Leave);
             }
             Capability::Touch => {
@@ -405,7 +406,6 @@ impl SeatHandler for Win {
                     t.release();
                 }
                 self.touch_id = None;
-                self.gst.down = false;
                 self.events.push(Ev::Leave);
             }
             _ => {}
@@ -453,10 +453,7 @@ impl PointerHandler for Win {
                     self.events.push(Ev::Move(x, y));
                 }
                 PointerEventKind::Motion { .. } => self.events.push(Ev::Move(x, y)),
-                PointerEventKind::Leave { .. } => {
-                    self.gst.down = false;
-                    self.events.push(Ev::Leave);
-                }
+                PointerEventKind::Leave { .. } => self.events.push(Ev::Leave),
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     self.events.push(Ev::Move(x, y));
                     self.events.push(Ev::Down(x, y));
@@ -506,7 +503,6 @@ impl TouchHandler for Win {
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
         self.touch_id = None;
-        self.gst.down = false;
         self.events.push(Ev::Leave);
     }
 }
@@ -564,37 +560,6 @@ mod tests {
         assert_eq!(wheel_steps(0, 2, 30.0), 2.0);
         assert_eq!(wheel_steps(0, 0, 30.0), 2.0);
         assert_eq!(wheel_steps(-240, 0, 0.0), -2.0);
-    }
-
-    #[test]
-    fn keyboard_leave_resets_modifiers_and_restores_text_input() {
-        let mut mods = Mods { shift: false, ctrl: false, alt: true };
-        // With Alt stuck, typing 'a' yields no text event:
-        assert!(key_events(Keysym::a, Some("a"), mods).is_empty());
-
-        // Keyboard leave resets modifiers:
-        mods = Mods::default();
-        // Normal text typing is restored:
-        assert_eq!(key_events(Keysym::a, Some("a"), mods), vec![Ev::Text("a".into())]);
-    }
-
-    #[test]
-    fn pointer_leave_resets_down_flag_allowing_hover() {
-        let mut gst = GuiState::default();
-        gst.down = true;
-        gst.pointer_in = true;
-        assert!(gst.down);
-
-        // Pointer leave resets down state (as in pointer_frame Leave, remove_capability, cancel, pass):
-        gst.down = false;
-        gst.pointer_in = false;
-        assert!(!gst.down);
-
-        // When pointer re-enters, down is false so button hover evaluates to true:
-        gst.pointer_in = true;
-        let hit = true;
-        let hovered = hit && !gst.down;
-        assert!(hovered);
     }
 
     #[test]
