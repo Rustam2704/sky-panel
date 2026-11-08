@@ -6,8 +6,6 @@
 //! This file has the window objects, the placement rules (`QMenuProxy::openRelative`, `Dialog::popupPosition`) and the pictures; what the windows
 //! mean is `dock_ui.rs`.
 
-use std::cell::RefCell;
-
 use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
@@ -302,7 +300,6 @@ impl Win {
 /// surface: the wire's order). There is no other way to close one, so a window cannot outlive the state that owns it.
 impl Drop for Win {
     fn drop(&mut self) {
-        LIST_CACHE.with(|c| *c.borrow_mut() = None);
         self.popup.destroy();
         self.xdg.destroy();
         self.surface.attach(None, 0, 0);
@@ -509,7 +506,8 @@ pub struct ListLook<'a> {
     pub offset: f64,
 }
 
-struct ListCache {
+/// The list's static picture and what it was drawn from (`DockUi::list_cache` owns one).
+pub struct ListCache {
     wins: Vec<WinRef>,
     hover: Option<(usize, bool)>,
     menu_row: Option<usize>,
@@ -518,10 +516,6 @@ struct ListCache {
     fg: [u8; 4],
     dpr_bits: u64,
     content: Pixmap,
-}
-
-thread_local! {
-    static LIST_CACHE: RefCell<Option<ListCache>> = const { RefCell::new(None) };
 }
 
 fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f64) -> Option<Pixmap> {
@@ -563,38 +557,21 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
 }
 
 /// The list's picture: the `dialogs/background` frame and the rows inside `drop`, shifted by `dropOffset` inside the clipped window.
-pub fn paint_list(ui: &mut Ui, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> {
+pub fn paint_list(ui: &mut Ui, cache: &mut Option<ListCache>, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> {
     let (w, h) = list::size(look.wins.len());
     let (dw, dh) = (device(f64::from(w), dpr), device(f64::from(h), dpr));
     let dpr_bits = dpr.to_bits();
-
-    LIST_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let hit = cache.as_ref().is_some_and(|c| {
-            c.wins == look.wins
-                && c.hover == look.hover
-                && c.menu_row == look.menu_row
-                && c.accent == look.accent
-                && c.fg == ui.fg
-                && c.dpr_bits == dpr_bits
-        });
-        if !hit {
-            let content = paint_list_content(ui, look, dw, dh, dpr)?;
-            *cache = Some(ListCache {
-                wins: look.wins.to_vec(),
-                hover: look.hover,
-                menu_row: look.menu_row,
-                accent: look.accent,
-                fg: ui.fg,
-                dpr_bits,
-                content,
-            });
-        }
-        let c = cache.as_ref()?;
-        let mut out = Pixmap::new(dw, dh)?;
-        out.draw_pixmap(0, (look.offset * dpr).round() as i32, c.content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        Some(out)
-    })
+    let hit = cache.as_ref().is_some_and(|c| {
+        c.wins == look.wins && c.hover == look.hover && c.menu_row == look.menu_row && c.accent == look.accent && c.fg == ui.fg && c.dpr_bits == dpr_bits
+    });
+    if !hit {
+        let content = paint_list_content(ui, look, dw, dh, dpr)?;
+        *cache = Some(ListCache { wins: look.wins.to_vec(), hover: look.hover, menu_row: look.menu_row, accent: look.accent, fg: ui.fg, dpr_bits, content });
+    }
+    let c = cache.as_ref()?;
+    let mut out = Pixmap::new(dw, dh)?;
+    out.draw_pixmap(0, (look.offset * dpr).round() as i32, c.content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -703,15 +680,15 @@ mod tests {
             accent,
             offset: -46.0,
         };
-        let pm1 = paint_list(&mut ui, &look_frame1, dpr).expect("first paint_list frame");
+        let mut cache = None;
+        let pm1 = paint_list(&mut ui, &mut cache, &look_frame1, dpr).expect("first paint_list frame");
 
         // Verify cache is populated
-        let cached_ptr1 = LIST_CACHE.with(|cell| {
-            let cache = cell.borrow();
+        let cached_ptr1 = {
             let c = cache.as_ref().expect("cache populated");
             assert_eq!(c.wins, wins);
             c.content.data().as_ptr()
-        });
+        };
 
         // Frame 2: only offset changes
         let look_frame2 = ListLook {
@@ -721,14 +698,10 @@ mod tests {
             accent,
             offset: 0.0,
         };
-        let pm2 = paint_list(&mut ui, &look_frame2, dpr).expect("second paint_list frame");
+        let pm2 = paint_list(&mut ui, &mut cache, &look_frame2, dpr).expect("second paint_list frame");
 
         // Verify cache hit and same underlying static pixmap was retained
-        let cached_ptr2 = LIST_CACHE.with(|cell| {
-            let cache = cell.borrow();
-            let c = cache.as_ref().expect("cache still populated");
-            c.content.data().as_ptr()
-        });
+        let cached_ptr2 = cache.as_ref().expect("cache still populated").content.data().as_ptr();
         assert_eq!(cached_ptr1, cached_ptr2, "static content pixmap reused across offset frames");
         assert_eq!(pm1.width(), pm2.width());
         assert_eq!(pm1.height(), pm2.height());
@@ -741,12 +714,8 @@ mod tests {
             accent,
             offset: 0.0,
         };
-        let _pm3 = paint_list(&mut ui, &look_hover, dpr).expect("hover paint_list frame");
-        LIST_CACHE.with(|cell| {
-            let cache = cell.borrow();
-            let c = cache.as_ref().expect("cache updated");
-            assert_eq!(c.hover, Some((0, false)));
-        });
+        let _pm3 = paint_list(&mut ui, &mut cache, &look_hover, dpr).expect("hover paint_list frame");
+        assert_eq!(cache.as_ref().expect("cache updated").hover, Some((0, false)));
     }
 
     #[test]

@@ -8,7 +8,6 @@
 //! [`ListModel`] (the instance's `selectedSlot`, `hoverSlot`, list state); the rows an instance reads are `DockHost::rows_of(target)`. The popup
 //! windows exist once (a pointer is in one place): the list is shown for one target at a time.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
@@ -24,7 +23,7 @@ use crate::data::sessionconfig::SessionConfig;
 use crate::data::launchers::{self, State};
 use crate::data::runapp;
 use crate::data::tasks::{Key, TopRow};
-use crate::items::dock::{slot_states, DockColours, Settings, SlotState, WinRef};
+use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
 use crate::items::dock_click::{click_slot, menu_entries, menu_request, MenuEntry, MenuId, Request, TargetId};
 use crate::items::dock_drag::{self, Drag, Motion};
 use crate::items::dock_list::{self as list, Act, ListModel, HIDE_DELAY_MS, SHOW_DELAY_MS};
@@ -85,8 +84,9 @@ pub struct DockUi {
     menu_shadow: Option<ShadowSet>,
     shadows_built: bool,
     generation: u32,
-    shown_cache: RefCell<HashMap<String, Vec<usize>>>,
-    states_cache: RefCell<HashMap<String, Vec<SlotState>>>,
+    /// the list's static picture (rows, hover, menu row at one dpr), reused across the drop animation's offsets; it belongs to the
+    /// `Ui` that drew it and goes with it (`load`) and with the list window
+    list_cache: Option<dock_win::ListCache>,
 }
 
 impl Default for DockUi {
@@ -107,20 +107,16 @@ impl Default for DockUi {
             menu_shadow: None,
             shadows_built: false,
             generation: 0,
-            shown_cache: RefCell::new(HashMap::new()),
-            states_cache: RefCell::new(HashMap::new()),
+            list_cache: None,
         }
     }
 }
 
 impl DockUi {
-    pub fn invalidate_cache(&self) {
-        self.shown_cache.borrow_mut().clear();
-        self.states_cache.borrow_mut().clear();
-    }
     /// Fonts, frame and icons of the dock's windows (the same loader as the tooltip and the panel menu) and the accent (`@COLOUR_LIGHT@`).
     pub fn load(&mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) {
         self.ui = Ui::load(env, theme_text, session);
+        self.list_cache = None;
         self.accent = DockColours::from_theme(theme_text).light;
         if self.ui.is_none() {
             log::warn("dock-ui-no-ui", &[("effect", "no hover list and no dock menu (font or theme not loadable)")]);
@@ -217,15 +213,9 @@ impl App {
 
     /// The rows of the shown slots of the dock of `output`, left to right (the hit areas' order; model index 0 is the rightmost slot).
     fn dock_shown_left_to_right(&self, output: &str) -> Vec<usize> {
-        if let Some(cached) = self.dock.ui.shown_cache.borrow().get(output) {
-            return cached.clone();
-        }
         let rows = self.dock.rows_of(&TargetId::Dock(output.to_string()));
-        let states = slot_states(rows, &self.dock_settings());
-        let mut shown: Vec<usize> = states.iter().filter(|s| s.shown).map(|s| s.row).collect();
+        let mut shown: Vec<usize> = slot_states(rows, &self.dock_settings()).iter().filter(|s| s.shown).map(|s| s.row).collect();
         shown.reverse();
-        self.dock.ui.states_cache.borrow_mut().insert(output.to_string(), states);
-        self.dock.ui.shown_cache.borrow_mut().insert(output.to_string(), shown.clone());
         shown
     }
 
@@ -520,7 +510,7 @@ impl App {
             return;
         };
         if let Some(ui) = dock.ui.ui.as_mut()
-            && let Some(pm) = dock_win::paint_list(ui, &ListLook { wins: &wins, hover, menu_row, accent, offset }, geo.dpr)
+            && let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, geo.dpr)
         {
             win.set_content(&mut env, pm);
         }
@@ -533,6 +523,7 @@ impl App {
             && let Some(l) = self.dock.ui.list.take()
         {
             drop(l);
+            self.dock.ui.list_cache = None;
             log::info("dock-win", &[("window", "List"), ("state", "closed")]);
         }
     }
@@ -547,7 +538,7 @@ impl App {
             return;
         }
         let mut env = Env { globals, compositor, pool, qh };
-        if let Some(pm) = dock_win::paint_list(ui, &ListLook { wins: &wins, hover, menu_row, accent, offset }, l.dpr) {
+        if let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, l.dpr) {
             l.win.set_content(&mut env, pm);
         }
     }
@@ -981,7 +972,6 @@ impl App {
     /// The window model, the launcher list or the panels changed (`changed()` of the QML, `slotGone` of the delegates that left): every
     /// instance drops what pointed at a row that is gone and the open list follows its rows.
     pub(crate) fn dock_refresh(&mut self) {
-        self.dock.ui.invalidate_cache();
         let now = self.dock.ui.now();
         let ids = self.dock_ids();
         let targets: Vec<TargetId> = self.dock.ui.lists.keys().cloned().collect();
@@ -1037,20 +1027,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dock_ui_cache_invalidation() {
-        let ui = DockUi::default();
-        assert!(ui.shown_cache.borrow().is_empty());
-        assert!(ui.states_cache.borrow().is_empty());
-        ui.shown_cache.borrow_mut().insert("DP-1".into(), vec![0, 1]);
-        ui.states_cache.borrow_mut().insert("DP-1".into(), vec![]);
-        assert!(!ui.shown_cache.borrow().is_empty());
-        assert!(!ui.states_cache.borrow().is_empty());
-        ui.invalidate_cache();
-        assert!(ui.shown_cache.borrow().is_empty());
-        assert!(ui.states_cache.borrow().is_empty());
-    }
 
     #[test]
     fn close_button_press_release_disambiguation() {
