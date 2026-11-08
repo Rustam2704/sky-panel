@@ -8,6 +8,7 @@
 //! [`ListModel`] (the instance's `selectedSlot`, `hoverSlot`, list state); the rows an instance reads are `DockHost::rows_of(target)`. The popup
 //! windows exist once (a pointer is in one place): the list is shown for one target at a time.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use crate::data::sessionconfig::SessionConfig;
 use crate::data::launchers::{self, State};
 use crate::data::runapp;
 use crate::data::tasks::{Key, TopRow};
-use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
+use crate::items::dock::{slot_states, DockColours, Settings, SlotState, WinRef};
 use crate::items::dock_click::{click_slot, menu_entries, menu_request, MenuEntry, MenuId, Request, TargetId};
 use crate::items::dock_drag::{self, Drag, Motion};
 use crate::items::dock_list::{self as list, Act, ListModel, HIDE_DELAY_MS, SHOW_DELAY_MS};
@@ -45,8 +46,8 @@ struct ListWin {
     pointer: Option<(f64, f64)>,
     /// the row and whether the close button is hovered (what the picture shows)
     hover: Option<(usize, bool)>,
-    /// a press on a row: the tap on release decides (`TapHandler`)
-    pressed: Option<(usize, Button)>,
+    /// a press on a row: the row, whether close button was pressed, and the button (`TapHandler`)
+    pressed: Option<(usize, bool, Button)>,
     /// a `frame` callback is outstanding
     frame_pending: bool,
 }
@@ -84,6 +85,8 @@ pub struct DockUi {
     menu_shadow: Option<ShadowSet>,
     shadows_built: bool,
     generation: u32,
+    shown_cache: RefCell<HashMap<String, Vec<usize>>>,
+    states_cache: RefCell<HashMap<String, Vec<SlotState>>>,
 }
 
 impl Default for DockUi {
@@ -104,11 +107,17 @@ impl Default for DockUi {
             menu_shadow: None,
             shadows_built: false,
             generation: 0,
+            shown_cache: RefCell::new(HashMap::new()),
+            states_cache: RefCell::new(HashMap::new()),
         }
     }
 }
 
 impl DockUi {
+    pub fn invalidate_cache(&self) {
+        self.shown_cache.borrow_mut().clear();
+        self.states_cache.borrow_mut().clear();
+    }
     /// Fonts, frame and icons of the dock's windows (the same loader as the tooltip and the panel menu) and the accent (`@COLOUR_LIGHT@`).
     pub fn load(&mut self, env: &dyn Fn(&str) -> Option<String>, theme_text: &str, session: &SessionConfig) {
         self.ui = Ui::load(env, theme_text, session);
@@ -208,9 +217,15 @@ impl App {
 
     /// The rows of the shown slots of the dock of `output`, left to right (the hit areas' order; model index 0 is the rightmost slot).
     fn dock_shown_left_to_right(&self, output: &str) -> Vec<usize> {
+        if let Some(cached) = self.dock.ui.shown_cache.borrow().get(output) {
+            return cached.clone();
+        }
         let rows = self.dock.rows_of(&TargetId::Dock(output.to_string()));
-        let mut shown: Vec<usize> = slot_states(rows, &self.dock_settings()).iter().filter(|s| s.shown).map(|s| s.row).collect();
+        let states = slot_states(rows, &self.dock_settings());
+        let mut shown: Vec<usize> = states.iter().filter(|s| s.shown).map(|s| s.row).collect();
         shown.reverse();
+        self.dock.ui.states_cache.borrow_mut().insert(output.to_string(), states);
+        self.dock.ui.shown_cache.borrow_mut().insert(output.to_string(), shown.clone());
         shown
     }
 
@@ -762,14 +777,17 @@ impl App {
                 }
                 Ev::Button { button, down: true, pos } => {
                     l.pointer = Some(pos);
-                    l.pressed = list::row_at(n, pos).map(|r| (r, button));
+                    l.pressed = list::row_at(n, pos).map(|r| (r, list::on_close_button(r, pos), button));
                 }
                 Ev::Button { button, down: false, pos } => {
-                    if let Some((row, b)) = l.pressed.take()
+                    if let Some((row, pressed_close, b)) = l.pressed.take()
                         && b == button
                         && list::row_at(n, pos) == Some(row)
                     {
-                        tapped = Some((row, button, pos));
+                        let released_close = list::on_close_button(row, pos);
+                        if b != Button::Left || pressed_close == released_close {
+                            tapped = Some((row, button, pos));
+                        }
                     }
                 }
                 _ => {}
@@ -963,6 +981,7 @@ impl App {
     /// The window model, the launcher list or the panels changed (`changed()` of the QML, `slotGone` of the delegates that left): every
     /// instance drops what pointed at a row that is gone and the open list follows its rows.
     pub(crate) fn dock_refresh(&mut self) {
+        self.dock.ui.invalidate_cache();
         let now = self.dock.ui.now();
         let ids = self.dock_ids();
         let targets: Vec<TargetId> = self.dock.ui.lists.keys().cloned().collect();
@@ -1012,5 +1031,57 @@ impl App {
                 Act::Animate => self.dock_list_animate(target),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_ui_cache_invalidation() {
+        let ui = DockUi::default();
+        assert!(ui.shown_cache.borrow().is_empty());
+        assert!(ui.states_cache.borrow().is_empty());
+        ui.shown_cache.borrow_mut().insert("DP-1".into(), vec![0, 1]);
+        ui.states_cache.borrow_mut().insert("DP-1".into(), vec![]);
+        assert!(!ui.shown_cache.borrow().is_empty());
+        assert!(!ui.states_cache.borrow().is_empty());
+        ui.invalidate_cache();
+        assert!(ui.shown_cache.borrow().is_empty());
+        assert!(ui.states_cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn close_button_press_release_disambiguation() {
+        let close_pos = (6.0 + 275.0, 6.0 + 17.0);
+        let body_pos = (6.0 + 200.0, 6.0 + 17.0);
+        let n = 1;
+        assert_eq!(list::row_at(n, close_pos), Some(0));
+        assert_eq!(list::row_at(n, body_pos), Some(0));
+        assert!(list::on_close_button(0, close_pos));
+        assert!(!list::on_close_button(0, body_pos));
+
+        // Press on close button, release on close button: accepted as close
+        let pressed = list::row_at(n, close_pos).map(|r| (r, list::on_close_button(r, close_pos), Button::Left));
+        assert_eq!(pressed, Some((0, true, Button::Left)));
+        let (row, pressed_close, b) = pressed.unwrap();
+        let released_close = list::on_close_button(row, close_pos);
+        assert!(b != Button::Left || pressed_close == released_close);
+
+        // Press on close button, drift to row body: cancelled (neither activate nor close)
+        let released_close = list::on_close_button(row, body_pos);
+        assert!(!(b != Button::Left || pressed_close == released_close));
+
+        // Press on row body, drift to close button: cancelled
+        let pressed_body = list::row_at(n, body_pos).map(|r| (r, list::on_close_button(r, body_pos), Button::Left));
+        assert_eq!(pressed_body, Some((0, false, Button::Left)));
+        let (row, pressed_close, b) = pressed_body.unwrap();
+        let released_close = list::on_close_button(row, close_pos);
+        assert!(!(b != Button::Left || pressed_close == released_close));
+
+        // Press on row body, release on row body: accepted as activate
+        let released_close = list::on_close_button(row, body_pos);
+        assert!(b != Button::Left || pressed_close == released_close);
     }
 }
