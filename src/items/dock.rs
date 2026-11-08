@@ -271,17 +271,21 @@ pub struct SlotRect {
 
 /// Geometry of the row: shown slots from the right edge of the applet leftwards, `px(44)` each, vertically centred (`anchors.verticalCenter`,
 /// Qt rounds the centring: `qRound(parent / 2) - qRound(item / 2)`).
-pub fn slot_rects(dock: &LRect, rows: &[TopRow], settings: &Settings) -> Vec<SlotRect> {
+pub fn slot_rects_from_states(dock: &LRect, states: &[SlotState], settings: &Settings) -> Vec<SlotRect> {
     let w = settings.px(44.0);
     let h = settings.icon_size();
     let y = dock.y + js_round(dock.h / 2.0) - js_round(h / 2.0);
     let mut x = dock.x + dock.w;
     let mut out = Vec::new();
-    for s in slot_states(rows, settings).iter().filter(|s| s.shown) {
+    for s in states.iter().filter(|s| s.shown) {
         x -= w;
         out.push(SlotRect { row: s.row, rect: LRect { x, y, w, h } });
     }
     out
+}
+
+pub fn slot_rects(dock: &LRect, rows: &[TopRow], settings: &Settings) -> Vec<SlotRect> {
+    slot_rects_from_states(dock, &slot_states(rows, settings), settings)
 }
 
 /// Where the dock is drawn.
@@ -314,6 +318,8 @@ pub struct DockItem {
     bounds: IRect,
     layer: Option<Pixmap>,
     paints: u32,
+    cells: Vec<LRect>,
+    slot_rects: Vec<SlotRect>,
 }
 
 impl DockItem {
@@ -324,7 +330,7 @@ impl DockItem {
         // the icons overflow their slot by 8 % and the panel window clips them, not the applet
         let pad = 5.0;
         let bounds = IRect::covering(dock.x - pad, dock.y - pad, dock.w + 2.0 * pad, dock.h + 2.0 * pad, dpr).clip_to(size);
-        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, bounds, layer: None, paints: 0 }
+        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, bounds, layer: None, paints: 0, cells: Vec::new(), slot_rects: Vec::new() }
     }
 
     pub fn rows(&self) -> &[TopRow] {
@@ -346,9 +352,7 @@ impl DockItem {
 
     /// The shown slots left to right (the order of the hit areas of step 3.3).
     pub fn slot_rects(&self) -> Vec<SlotRect> {
-        let mut v = slot_rects(&self.dock, &self.rows, &self.settings);
-        v.reverse();
-        v
+        self.slot_rects.clone()
     }
 
     fn select(&mut self) -> bool {
@@ -359,6 +363,10 @@ impl DockItem {
         }
         self.states = slot_states(&rows, &self.settings);
         self.rows = rows;
+        let mut rects = slot_rects_from_states(&self.dock, &self.states, &self.settings);
+        rects.reverse();
+        self.cells = rects.iter().map(|s| s.rect).collect();
+        self.slot_rects = rects;
         // a lit slot that is gone: `slotGone` clears the hover and the open state
         let alive = |k: &Option<Key>, rows: &[TopRow]| k.as_ref().is_none_or(|k| rows.iter().any(|r| &r.key == k));
         self.open = open.filter(|k| self.rows.iter().any(|r| &r.key == k));
@@ -435,7 +443,7 @@ impl DockItem {
         let Some(mut layer) = Pixmap::new(b.width().max(1) as u32, b.height().max(1) as u32) else { return };
         let colours = self.res.colours;
         let isz = self.settings.icon_size();
-        for slot in slot_rects(&self.dock, &self.rows, &self.settings) {
+        for slot in self.slot_rects.iter().rev() {
             let (Some(row), Some(state)) = (self.rows.iter().find(|r| r.index == slot.row), self.states.iter().find(|s| s.row == slot.row)) else { continue };
             let opacity = self.opacity_of(&row.key);
             // the icon: centred in the slot, scaled about its centre
@@ -503,7 +511,7 @@ impl Item for DockItem {
     }
 
     fn set_lit_cell(&mut self, cell: usize, lit: bool) -> Option<IRect> {
-        let key = self.slot_rects().get(cell).and_then(|s| self.rows.iter().find(|r| r.index == s.row)).map(|r| r.key.clone())?;
+        let key = self.slot_rects.get(cell).and_then(|s| self.rows.iter().find(|r| r.index == s.row)).map(|r| r.key.clone())?;
         let new = if lit { Some(key.clone()) } else if self.hover.as_ref() == Some(&key) { None } else { return None };
         if self.hover == new {
             return None;
@@ -514,7 +522,7 @@ impl Item for DockItem {
     }
 
     fn cells(&self) -> Option<&[LRect]> {
-        None
+        Some(&self.cells)
     }
 
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
@@ -716,5 +724,19 @@ mod tests {
         let c = DockColours::from_theme(r##"{"light":"#112233","muted":"#445566"}"##);
         assert_eq!((c.light, c.muted), ([0x11, 0x22, 0x33], [0x44, 0x55, 0x66]));
         assert_eq!(DockColours::from_theme("{}"), DockColours { light: [0x48, 0xda, 0xf9], muted: [0x5b, 0x6b, 0x76] });
+    }
+
+    #[test]
+    fn dock_item_cells_returns_shown_slot_bounds() {
+        let rows = vec![launcher(0, "kitty"), launcher(1, "firefox")];
+        let mut feed = DockFeed::default();
+        feed.views.insert("Virtual-0".into(), rows);
+        let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![]), vec![], DockColours::from_theme("{}")));
+        let mut it = DockItem::new(Geometry { dock: LRect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), 2);
+        it.feed(&Feed::Dock(Box::new(feed)), 0);
+        let cells = it.cells().expect("dock cells present");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0], it.slot_rects()[0].rect);
+        assert_eq!(cells[1], it.slot_rects()[1].rect);
     }
 }
