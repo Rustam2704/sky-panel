@@ -198,6 +198,8 @@ pub struct App {
     /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
     popup_active: popupstate::Active,
     coalesce_armed: bool,
+    /// F5a: the background readings of `panel.json` (`settings_live::start`)
+    pub(crate) settings_reload: Option<super::settings_live::SettingsReload>,
     pub(crate) exit: bool,
     pub(crate) session: crate::data::sessionconfig::SessionConfig,
 }
@@ -267,6 +269,7 @@ impl App {
             surfaces,
             popup_active: popupstate::Active::NONE,
             coalesce_armed: false,
+            settings_reload: None,
             exit: false,
             session: start.session,
         })

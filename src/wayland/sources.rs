@@ -284,7 +284,7 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     // keyboard layout, only when the panel has a layout item (the original loads `KeyboardLayout` only for that kind)
     ensure_keyboard(handle, app);
     // F5a: `panel.json` is watched from here on
-    super::settings_live::start(handle, env);
+    super::settings_live::start(handle, app, env);
     let dirs = app.dock.db().dirs().to_vec();
     if let Err(e) = crate::settings::watch::watch_dirs::<App>(handle, &dirs, ".desktop", 100, |app| &mut app.sources.services, App::services_changed) {
         log::error("source-failed", &[("source", "services-watch"), ("error", &e.to_string())]);

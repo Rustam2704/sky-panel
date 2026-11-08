@@ -4,8 +4,6 @@
 //! out again and draws it whole. The layer surfaces are not touched.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use calloop::channel::{self, Channel, Sender};
 use calloop::LoopHandle;
@@ -16,52 +14,50 @@ use crate::log;
 use crate::settings::watch;
 use crate::settings::{self, DesktopDirs, Env, SystemFcMatch};
 
+/// One reading of `panel.json` made off the loop thread (the file, its validation, the `fc-match` runs of its fonts).
 struct ReloadMsg {
     generation: u64,
     path: PathBuf,
     result: Result<watch::Loaded, String>,
 }
 
-static RELOAD_TX: Mutex<Option<Sender<ReloadMsg>>> = Mutex::new(None);
-static RELOAD_GEN: AtomicU64 = AtomicU64::new(0);
-static APPLIED_GEN: AtomicU64 = AtomicU64::new(0);
+/// The background readings of `panel.json`: owned by `App`, alive as long as its loop. A reading carries the number it was started
+/// with; one that comes back after a newer one was applied is dropped (the file changed twice, the second reading is the truth).
+pub(crate) struct SettingsReload {
+    tx: Sender<ReloadMsg>,
+    started: u64,
+    applied: u64,
+}
 
 /// Watch `panel.json` (the directory of it) in the loop; without the watch the panel keeps working with what it read at start.
-pub fn start(handle: &LoopHandle<'static, App>, env: &dyn Fn(&str) -> Option<String>) {
+pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str) -> Option<String>) {
     let path = settings::default_config_path(env);
-
     let (tx, rx): (_, Channel<ReloadMsg>) = channel::channel();
     match handle.insert_source(rx, |event, _, app: &mut App| {
-        if let channel::Event::Msg(msg) = event
-            && msg.generation >= APPLIED_GEN.load(Ordering::Relaxed)
-        {
-            APPLIED_GEN.store(msg.generation, Ordering::Relaxed);
-            match msg.result {
-                Ok(loaded) => app.apply_settings(loaded, &msg.path),
-                Err(e) => {
-                    log::error("settings-rejected", &[("path", &msg.path.display().to_string()), ("error", &e), ("kept", "last good")]);
-                }
-            }
+        let channel::Event::Msg(msg) = event else { return };
+        let Some(reload) = app.settings_reload.as_mut() else { return };
+        if msg.generation < reload.applied {
+            return;
         }
+        reload.applied = msg.generation;
+        app.apply_reading(msg.result, &msg.path);
     }) {
-        Ok(_) => {
-            if let Ok(mut lock) = RELOAD_TX.lock() {
-                *lock = Some(tx);
-            }
-        }
-        Err(e) => {
-            log::error("source-failed", &[("source", "settings-reload-channel"), ("error", &e.to_string())]);
-        }
+        Ok(_) => app.settings_reload = Some(SettingsReload { tx, started: 0, applied: 0 }),
+        Err(e) => log::error("source-failed", &[("source", "settings-reload-channel"), ("error", &e.to_string())]),
     }
-
     if let Err(e) = watch::watch::<App>(handle, &path, |app| &mut app.sources.settings, App::settings_changed) {
         log::error("source-failed", &[("source", "settings-watch"), ("path", &path.display().to_string()), ("error", &e.to_string())]);
     }
 }
 
+/// Read and validate `panel.json` with the system's `fc-match` (the one reading, wherever it runs).
+fn read(path: &Path, theme: &settings::Value, desktop: &DesktopDirs, cwd: PathBuf) -> Result<watch::Loaded, String> {
+    watch::read(path, theme, desktop, &Env { fc: &SystemFcMatch, cwd })
+}
+
 impl App {
-    /// The 300 ms timer after a change of `panel.json` fired: offload reading, validation,
-    /// and font resolution to a background worker so the UI thread is never frozen by synchronous subprocesses.
+    /// The 300 ms timer after a change of `panel.json` fired: read it once, off the loop thread (the reading runs `fc-match`), and
+    /// apply it when it comes back; or keep what is in use.
     pub(crate) fn settings_changed(&mut self) {
         let env = |k: &str| std::env::var(k).ok();
         let path = settings::default_config_path(env);
@@ -71,43 +67,29 @@ impl App {
         };
         let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
         let desktop = DesktopDirs::from_env(env);
+        let Some(reload) = self.settings_reload.as_mut() else {
+            // no channel into the loop (its source failed at start): the reading happens here
+            let result = read(&path, &theme, &desktop, cwd);
+            return self.apply_reading(result, &path);
+        };
+        reload.started += 1;
+        let generation = reload.started;
+        let tx = reload.tx.clone();
+        let (path_bg, desktop_bg) = (path.clone(), DesktopDirs { dirs: desktop.dirs.clone() });
+        let spawned = std::thread::Builder::new().name("settings-reload".into()).spawn(move || {
+            let result = read(&path_bg, &theme, &desktop_bg, cwd);
+            let _ = tx.send(ReloadMsg { generation, path: path_bg, result });
+        });
+        if let Err(e) = spawned {
+            log::error("source-failed", &[("source", "settings-reload-thread"), ("error", &e.to_string())]);
+        }
+    }
 
-        let tx = RELOAD_TX.lock().ok().and_then(|g| g.clone());
-        if let Some(tx) = tx {
-            let generation = RELOAD_GEN.fetch_add(1, Ordering::Relaxed) + 1;
-            let path_clone = path.clone();
-            let theme_bg = theme.clone();
-            let desktop_bg = DesktopDirs { dirs: desktop.dirs.clone() };
-            let cwd_bg = cwd.clone();
-            let spawned = std::thread::Builder::new()
-                .name("settings-reload".into())
-                .spawn(move || {
-                    let loader = Env { fc: &SystemFcMatch, cwd: cwd_bg };
-                    let result = watch::read(&path_clone, &theme_bg, &desktop_bg, &loader);
-                    let _ = tx.send(ReloadMsg { generation, path: path_clone, result });
-                });
-            if let Err(e) = spawned {
-                log::error("source-failed", &[("source", "settings-reload-thread"), ("error", &e.to_string())]);
-                let loader = Env { fc: &SystemFcMatch, cwd };
-                let loaded = match watch::read(&path, &theme, &desktop, &loader) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        log::error("settings-rejected", &[("path", &path.display().to_string()), ("error", &e), ("kept", "last good")]);
-                        return;
-                    }
-                };
-                self.apply_settings(loaded, &path);
-            }
-        } else {
-            let loader = Env { fc: &SystemFcMatch, cwd };
-            let loaded = match watch::read(&path, &theme, &desktop, &loader) {
-                Ok(l) => l,
-                Err(e) => {
-                    log::error("settings-rejected", &[("path", &path.display().to_string()), ("error", &e), ("kept", "last good")]);
-                    return;
-                }
-            };
-            self.apply_settings(loaded, &path);
+    /// What a reading of `panel.json` ends in: the rebuild for a good one, a log line and the last good state for a bad one.
+    fn apply_reading(&mut self, result: Result<watch::Loaded, String>, path: &Path) {
+        match result {
+            Ok(loaded) => self.apply_settings(loaded, path),
+            Err(e) => log::error("settings-rejected", &[("path", &path.display().to_string()), ("error", &e), ("kept", "last good")]),
         }
     }
 
