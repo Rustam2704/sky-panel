@@ -23,7 +23,6 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
 use zbus::message::{Message, Type};
@@ -62,7 +61,10 @@ enum Pending {
 #[derive(Default)]
 struct ConnectionState {
     conn: Option<Connection>,
-    pending: Vec<(String, u32)>,
+    /// the click made before the bus was up: one wish, the newest (a digit clicked twice is one destination, not two switches)
+    pending: Option<(String, u32)>,
+    /// the worker ended (bus gone): clicks are refused, not buffered
+    ended: bool,
 }
 
 /// State shared between the worker thread and the loop thread.
@@ -82,19 +84,22 @@ impl Shared {
                 Err(p) => p.into_inner(),
             };
             state.conn = Some(conn.clone());
-            std::mem::take(&mut state.pending)
+            state.pending.take()
         };
-        for (output, desktop) in pending {
-            if let Err(e) = send_switch(&conn, &self.switches, &output, desktop) {
-                log::warn("workspace-switch-failed", &[("error", &e.to_string())]);
-            }
+        if let Some((output, desktop)) = pending
+            && let Err(e) = send_switch(&conn, &self.switches, &output, desktop)
+        {
+            log::warn("workspace-switch-failed", &[("error", &e.to_string())]);
         }
     }
 
-    fn disconnected(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.conn = None;
-        }
+    fn ended(&self) {
+        let mut state = match self.state.lock() {
+            Ok(s) => s,
+            Err(p) => p.into_inner(),
+        };
+        state.conn = None;
+        state.ended = true;
     }
 }
 
@@ -142,27 +147,19 @@ fn send_switch(
 
 impl Client {
     /// `QueueSwitch(output, desktop)` (`main.qml:714`): `output` is the real connector name, `desktop` the digit's number (a D-Bus `d`).
-    /// Returns when the message is written to the socket, or buffers the switch if the worker is not yet connected.
+    /// Returns when the message is written to the socket. Before the worker is connected the wish is kept (the newest one) and
+    /// sent the moment the connection is up; after the worker ended it is refused.
     pub fn queue_switch(&self, output: &str, desktop: u32) -> Result<(), SendError> {
         let mut state = match self.shared.state.lock() {
             Ok(s) => s,
             Err(p) => p.into_inner(),
         };
         if let Some(conn) = state.conn.clone() {
-            let pending = std::mem::take(&mut state.pending);
-            for (out, dsk) in pending {
-                if let Err(e) = send_switch(&conn, &self.shared.switches, &out, dsk) {
-                    log::warn("workspace-switch-failed", &[("error", &e.to_string())]);
-                }
-            }
             send_switch(&conn, &self.shared.switches, output, desktop)
+        } else if state.ended {
+            Err(SendError::NotConnected)
         } else {
-            // Buffer pending queue_switch calls when connection is not ready
-            if state.pending.len() < 32 {
-                state.pending.push((output.to_string(), desktop));
-            } else {
-                log::warn("queue-switch-buffer-full", &[("output", output), ("desktop", &desktop.to_string())]);
-            }
+            state.pending = Some((output.to_string(), desktop));
             Ok(())
         }
     }
@@ -177,40 +174,17 @@ pub fn spawn(emit: Emit) -> std::io::Result<(Client, JoinHandle<()>)> {
     spawn_with(super::connect_session, emit)
 }
 
-const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
-const MAX_BACKOFF: Duration = Duration::from_millis(2000);
-
-/// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
-pub fn spawn_with(
-    connect: impl Fn() -> zbus::Result<Connection> + Send + 'static,
-    emit: Emit,
-) -> std::io::Result<(Client, JoinHandle<()>)> {
+/// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus). The helper's presence is
+/// watched on the bus (`NameHasOwner`, `NameOwnerChanged` in `run`); the session bus itself going away ends the worker, like every
+/// other bus worker of the panel: a session without its bus is over, nothing to retry.
+pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<(Client, JoinHandle<()>)> {
     let shared = Arc::new(Shared::default());
-    let weak = Arc::downgrade(&shared);
+    let theirs = Arc::clone(&shared);
     let handle = thread::Builder::new().name("window-memory".into()).spawn(move || {
-        let mut backoff = INITIAL_BACKOFF;
-        loop {
-            let Some(shared) = weak.upgrade() else {
-                break;
-            };
-            match connect() {
-                Ok(conn) => {
-                    backoff = INITIAL_BACKOFF;
-                    if let Err(e) = run(conn, &shared, &*emit) {
-                        log::warn("dbus-worker-disconnected", &[("worker", "window-memory"), ("error", &e.to_string())]);
-                    }
-                    shared.disconnected();
-                }
-                Err(e) => {
-                    log::warn("dbus-connect-failed", &[("worker", "window-memory"), ("error", &e.to_string())]);
-                }
-            }
-            if weak.upgrade().is_none() {
-                break;
-            }
-            thread::sleep(backoff);
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+        if let Err(e) = connect().and_then(|conn| run(conn, &theirs, &*emit)) {
+            log::error("dbus-worker-ended", &[("worker", "window-memory"), ("error", &e.to_string())]);
         }
+        theirs.ended();
     })?;
     Ok((Client { shared }, handle))
 }
@@ -353,73 +327,22 @@ fn variant_string(msg: &Message) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn queue_switch_buffers_before_connect_and_flushes_in_order() {
+    fn a_click_before_the_bus_is_up_is_kept_and_the_newest_wins() {
         let shared = Arc::new(Shared::default());
         let client = Client { shared: Arc::clone(&shared) };
-
-        // Before connection, queue_switch returns Ok(()) and buffers clicks
         assert!(client.queue_switch("Virtual-0", 1).is_ok());
-        assert!(client.queue_switch("Virtual-1", 3).is_ok());
-        assert!(client.queue_switch("DP-2", 5).is_ok());
-
-        // Verify items were queued in FIFO order
+        assert!(client.queue_switch("Virtual-0", 3).is_ok());
         let state = shared.state.lock().expect("lock state");
         assert!(state.conn.is_none());
-        assert_eq!(
-            state.pending,
-            vec![
-                ("Virtual-0".to_string(), 1),
-                ("Virtual-1".to_string(), 3),
-                ("DP-2".to_string(), 5),
-            ]
-        );
+        assert_eq!(state.pending, Some(("Virtual-0".to_string(), 3)), "one wish, the newest");
     }
 
     #[test]
-    fn queue_switch_buffers_up_to_capacity_limit() {
-        let shared = Arc::new(Shared::default());
-        let client = Client { shared: Arc::clone(&shared) };
-
-        for i in 0..50 {
-            assert!(client.queue_switch("Screen", i).is_ok());
-        }
-
-        let state = shared.state.lock().expect("lock state");
-        assert_eq!(state.pending.len(), 32);
-        assert_eq!(state.pending[0], ("Screen".to_string(), 0));
-        assert_eq!(state.pending[31], ("Screen".to_string(), 31));
-    }
-
-    #[test]
-    fn worker_retries_with_backoff_on_connect_failure() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_clone = Arc::clone(&attempts);
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        let (client, handle) = spawn_with(
-            move || {
-                let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
-                if n < 2 {
-                    Err(zbus::Error::Failure("test connect failure".into()))
-                } else {
-                    let _ = tx.send(n);
-                    Err(zbus::Error::Failure("test stop".into()))
-                }
-            },
-            Box::new(|_| {}),
-        )
-        .expect("spawn");
-
-        // The worker should retry across initial errors
-        let reached = rx.recv_timeout(Duration::from_secs(3)).expect("reached retry attempts");
-        assert_eq!(reached, 2);
-
-        // Dropping client signals worker thread to exit cleanly
-        drop(client);
+    fn a_worker_that_cannot_connect_ends_and_clicks_are_refused() {
+        let (client, handle) = spawn_with(|| Err(zbus::Error::Failure("no bus".into())), Box::new(|_| {})).expect("spawn");
         handle.join().expect("join worker thread");
-        assert!(attempts.load(Ordering::SeqCst) >= 3);
+        assert!(matches!(client.queue_switch("Virtual-0", 1), Err(SendError::NotConnected)));
     }
 }
