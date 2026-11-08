@@ -445,10 +445,12 @@ impl App {
     /// that differ go to the dock items.
     pub(crate) fn dock_changed(&mut self) {
         let screens = self.screens();
+        // the dock item's `by_screen` setting (default off, owner 08.11): only when it is on does a copy panel filter by its screen
+        let by_screen = self.inputs.items.iter().find(|i| i.kind == "dock").is_some_and(|i| i.by_screen);
         let panels: Vec<super::dock_host::PanelRef> = self
             .panels
             .iter()
-            .filter_map(|p| p.output_name.clone().map(|output| super::dock_host::PanelRef { output, copy: p.role != Role::Main }))
+            .filter_map(|p| p.output_name.clone().map(|output| super::dock_host::PanelRef { output, by_screen: by_screen && p.role != Role::Main }))
             .collect();
         let empty = winmodel::Model::default();
         let model = self.windows.as_ref().map_or(&empty, |c| &c.model);

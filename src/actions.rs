@@ -444,6 +444,7 @@ mod tests {
             icon: None,
             click: click.map(String::from),
             period: None,
+            by_screen: false,
         }
     }
 

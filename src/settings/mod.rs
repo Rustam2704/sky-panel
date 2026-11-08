@@ -184,6 +184,9 @@ pub struct Item {
     pub click: Option<String>,
     pub app: Option<String>,
     pub width: Option<i64>,
+    /// `by_screen` of the dock item: copy panels list only the windows of their own screen (Plasma's `filterByScreen`).
+    /// Off by default (owner 08.11): every panel shows one and the same list, a click on a running app activates its window.
+    pub by_screen: bool,
 }
 
 impl Item {
@@ -204,6 +207,7 @@ impl Item {
             click: None,
             app: None,
             width: None,
+            by_screen: false,
         })
     }
 
@@ -248,6 +252,9 @@ impl Item {
                 }
                 if self.fixed {
                     o.push(("fixed".into(), Value::Bool(true)));
+                }
+                if self.by_screen {
+                    o.push(("by_screen".into(), Value::Bool(true)));
                 }
             }
         }
@@ -678,6 +685,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 click: None,
                 app: None,
                 width: None,
+                by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
             });
         } else if kind == "command" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -714,6 +722,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 click,
                 app: None,
                 width: None,
+                by_screen: false,
             });
         } else if kind == "launcher" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -744,6 +753,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 click: None,
                 app: Some(app.to_string()),
                 width: None,
+                by_screen: false,
             });
         } else if kind == "gap" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -763,6 +773,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 click: None,
                 app: None,
                 width: Some(width),
+                by_screen: false,
             });
         }
     }
@@ -1025,6 +1036,8 @@ pub struct EffItem {
     pub icon: Option<String>,
     pub click: Option<String>,
     pub period: Option<i64>,
+    /// dock only: filter the copy panels' lists by their own screen (see `Item::by_screen`).
+    pub by_screen: bool,
 }
 
 impl EffItem {
@@ -1054,6 +1067,9 @@ impl EffItem {
         }
         if let Some(p) = self.period {
             o.push(("period".into(), Value::Int(p)));
+        }
+        if self.by_screen {
+            o.push(("by_screen".into(), Value::Bool(true)));
         }
         Value::Object(o)
     }
@@ -1096,6 +1112,7 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             icon: None,
             click: None,
             period: None,
+            by_screen: item.by_screen,
         };
         if matches!(item.kind, Kind::Command | Kind::Launcher | Kind::Gap) {
             row.key = safe_key(item.id.as_deref().unwrap_or(""));

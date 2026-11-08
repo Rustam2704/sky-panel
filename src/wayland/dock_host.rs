@@ -2,7 +2,7 @@
 //! fed from the window model of step 3.1 and the launcher list of step 3.6, publishing what each panel's dock item draws.
 //!
 //! ```text
-//! windows::Model + launchers.json entries --Source::rows--> [Row] --TasksModel::apply (per panel: filterByScreen for a copy)--> view()
+//! windows::Model + launchers.json entries --Source::rows--> [Row] --TasksModel::apply (per panel: filterByScreen when the dock's by_screen setting is on)--> view()
 //!   --> items::Feed::Dock(DockFeed { output name -> [TopRow] })   (remembered by Live, replayed to every scene built later)
 //! ```
 //!
@@ -28,8 +28,9 @@ use crate::log;
 pub struct PanelRef {
     /// connector name of its output
     pub output: String,
-    /// every panel but the main one: `panelCopy` -> `filterByScreen`
-    pub copy: bool,
+    /// `filterByScreen`: this panel lists only the windows of its own screen. Plasma sets it for every copy panel; here it is
+    /// the dock item's `by_screen` setting and the caller (app.rs `dock_changed`) decides, default off.
+    pub by_screen: bool,
 }
 
 pub struct DockHost {
@@ -141,7 +142,7 @@ impl DockHost {
         let mut views = BTreeMap::new();
         for p in panels {
             // `Plasmoid.containment.screenGeometry`: the logical rectangle of the panel's own output
-            let by_screen: Option<Rect> = if p.copy { screens.iter().find(|s| s.name == p.output).map(|s| s.rect) } else { None };
+            let by_screen: Option<Rect> = if p.by_screen { screens.iter().find(|s| s.name == p.output).map(|s| s.rect) } else { None };
             let model = self.models.entry(p.output.clone()).or_default();
             model.apply(rows.clone(), by_screen);
             views.insert(p.output.clone(), model.view());
@@ -213,8 +214,9 @@ mod tests {
         vec![Screen { name: "Virtual-0".into(), rect: Rect::new(0, 0, 1440, 900) }, Screen { name: "Virtual-1".into(), rect: Rect::new(1440, 0, 1440, 900) }]
     }
 
+    /// the main panel and a copy with `by_screen` on (Plasma's behaviour; the default setting is off, see `every_panel_lists_...`)
     fn panels() -> Vec<PanelRef> {
-        vec![PanelRef { output: "Virtual-0".into(), copy: false }, PanelRef { output: "Virtual-1".into(), copy: true }]
+        vec![PanelRef { output: "Virtual-0".into(), by_screen: false }, PanelRef { output: "Virtual-1".into(), by_screen: true }]
     }
 
     fn order(feed: &DockFeed, output: &str) -> Vec<String> {
@@ -244,6 +246,23 @@ mod tests {
         m.apply(Event::Startup(crate::data::windows::StartupEvent::AppId { seq: 1, app_id: "kitty".into() }), 0);
         let feed = host.update(&m, &screens(), &panels()).expect("feed");
         assert_eq!(order(&feed, "Virtual-0")[0], "S:kitty", "the startup row stands where the launcher was");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // owner 08.11: by default (`by_screen` off) the copy panel lists every screen's windows, so a click on a running app
+    // activates it instead of starting a second instance
+    #[test]
+    fn every_panel_lists_every_screens_windows_when_by_screen_is_off() {
+        let (db, root) = desktop_dir();
+        let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
+        assert!(host.set_launchers(&State::List(vec!["applications:kitty.desktop".into(), "applications:firefox.desktop".into()])));
+        let panels = vec![PanelRef { output: "Virtual-0".into(), by_screen: false }, PanelRef { output: "Virtual-1".into(), by_screen: false }];
+        let mut m = Model::new();
+        open(&mut m, "{a}", "firefox", 1500);
+        open(&mut m, "{b}", "gimp", 100);
+        let feed = host.update(&m, &screens(), &panels).expect("feed");
+        assert_eq!(order(&feed, "Virtual-0"), ["L:kitty", "W:firefox", "W:gimp"]);
+        assert_eq!(order(&feed, "Virtual-1"), order(&feed, "Virtual-0"), "the copy panel shows the same list as the main one");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -291,7 +310,7 @@ mod tests {
         m.apply(Event::Window { uuid: "{a}".into(), event: WindowEvent::Unmapped }, 0);
         let feed = host.update(&m, &screens(), &panels()).expect("feed");
         assert_eq!(order(&feed, "Virtual-0"), ["L:kitty"]);
-        let one = vec![PanelRef { output: "Virtual-0".into(), copy: false }];
+        let one = vec![PanelRef { output: "Virtual-0".into(), by_screen: false }];
         let feed = host.update(&m, &screens(), &one).expect("feed");
         assert_eq!(feed.views.len(), 1);
         assert!(host.models().get("Virtual-1").is_none(), "the model of a panel that went away is dropped (one model per surface)");

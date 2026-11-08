@@ -230,6 +230,7 @@ fn own_item_widths_follow_the_indicator_expressions() {
         icon: None,
         click: None,
         period: None,
+        by_screen: false,
     };
     let none = |_: &str| None;
     let fb = |_: &str| 0.0;

@@ -974,7 +974,8 @@ mod tests {
         assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin"], "no window row, so the launcher stays");
     }
 
-    // parity: DCK-001: filterByScreen: isCopy
+    // parity: DCK-001: filterByScreen: isCopy -- the path of the dock's `by_screen` setting = on (default off since 08.11: the
+    // caller in wayland/dock_host.rs passes None for every panel then)
     #[test]
     fn a_copy_panel_lists_only_the_windows_of_its_own_screen() {
         let (s0, s1) = (Rect::new(0, 0, 1440, 900), Rect::new(1440, 0, 1440, 900));
