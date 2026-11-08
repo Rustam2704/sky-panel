@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
 use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
@@ -108,7 +108,7 @@ pub struct GuiState {
     pub active: Option<Id>,
     pub focus: Option<Id>,
     /// focusable widgets of the last finished pass, in call order (Tab walks them)
-    order: Vec<Id>,
+    pub order: Vec<Id>,
     order_now: Vec<Id>,
     pub edits: HashMap<Id, EditState>,
     pub scroll: HashMap<Id, f64>,
@@ -119,6 +119,8 @@ pub struct GuiState {
     pub list: super::list::ListState,
     /// the combo box whose list is open
     pub combo_open: Option<Id>,
+    /// scratch pixmap reused by `clipped` to avoid heap allocations on every paint pass
+    pub scratch: Option<Pixmap>,
 }
 
 /// What a pass is: the scale, the event (`None` = a plain repaint), the modifier state, whether it paints.
@@ -354,7 +356,21 @@ impl<'a> Gui<'a> {
         let saved_clip = self.clip;
         let saved_origin = self.origin;
         self.clip = r.intersect(&saved_clip);
-        let tmp = if self.paint { Pixmap::new(w, h) } else { None };
+        let tmp = if self.paint {
+            let existing = self.st.scratch.take();
+            match existing {
+                Some(mut p) if p.width() == w && p.height() == h => {
+                    p.fill(Color::TRANSPARENT);
+                    Some(p)
+                }
+                other => {
+                    self.st.scratch = other;
+                    Pixmap::new(w, h)
+                }
+            }
+        } else {
+            None
+        };
         let out = if let Some(mut tmp) = tmp {
             self.origin = (r.x, r.y);
             std::mem::swap(self.pm, &mut tmp);
@@ -364,6 +380,10 @@ impl<'a> Gui<'a> {
             let dx = ((r.x - saved_origin.0) * self.dpr).round() as i32;
             let dy = ((r.y - saved_origin.1) * self.dpr).round() as i32;
             self.pm.draw_pixmap(dx, dy, tmp.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            let is_match = self.st.scratch.as_ref().is_some_and(|p| p.width() == w && p.height() == h);
+            if self.st.scratch.is_none() || (!is_match && self.st.scratch.as_ref().is_some_and(|p| tmp.width() * tmp.height() > p.width() * p.height())) {
+                self.st.scratch = Some(tmp);
+            }
             out
         } else {
             f(self)
@@ -623,5 +643,52 @@ mod tests {
     #[test]
     fn mix_is_linear() {
         assert_eq!(mix([0, 0, 0, 255], [100, 200, 50, 255], 0.5), [50, 100, 25, 255]);
+    }
+
+    #[test]
+    fn clipped_scratch_pixmap_is_reused_across_passes() {
+        let text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let pal = Pal::from_theme(text);
+        let mut gst = GuiState::default();
+        let mut pm = Pixmap::new(200, 200).expect("pixmap");
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, text, &session).expect("ui");
+
+        assert!(gst.scratch.is_none());
+
+        // First pass: paints inside a clipped region
+        let r = Rect::new(10.0, 10.0, 50.0, 50.0);
+        {
+            let mut g = Gui::new(&mut ui, &mut pm, &mut gst, &pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: true });
+            g.clipped(r, |g| {
+                g.fill(r, 0.0, [255, 0, 0, 255]);
+            });
+            g.finish();
+        }
+
+        // Scratch pixmap was saved in GuiState
+        assert!(gst.scratch.is_some());
+        let (sw, sh) = {
+            let s = gst.scratch.as_ref().unwrap();
+            (s.width(), s.height())
+        };
+        assert_eq!((sw, sh), (50, 50));
+
+        let ptr_before = gst.scratch.as_ref().unwrap().data().as_ptr();
+
+        // Second pass: paints same clipped region
+        {
+            let mut g = Gui::new(&mut ui, &mut pm, &mut gst, &pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: true });
+            g.clipped(r, |g| {
+                g.fill(r, 0.0, [0, 255, 0, 255]);
+            });
+            g.finish();
+        }
+
+        // Scratch Pixmap buffer was reused without reallocation
+        assert!(gst.scratch.is_some());
+        let ptr_after = gst.scratch.as_ref().unwrap().data().as_ptr();
+        assert_eq!(ptr_before, ptr_after, "scratch Pixmap buffer must be reused without reallocation");
     }
 }
