@@ -89,6 +89,9 @@ impl Sources {
 /// Start every source in the loop. Each failure is one log line and that item simply gets no facts (as the original's daemon not
 /// running); the others go on.
 pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str) -> Option<String>) {
+    // Precompute and cache launch mode (systemd vs forking) in the background so launcher dispatch never waits.
+    crate::data::runapp::precompute_launch_mode();
+
     // battery
     let (tx, rx): (_, Channel<upower::Wake>) = channel::channel();
     insert_channel(handle, rx, "upower", |app, _wake| app.battery_pass());

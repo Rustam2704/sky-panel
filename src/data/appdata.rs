@@ -36,6 +36,10 @@ pub struct Service {
     pub startup_wm_class: String,
     pub exec: String,
     pub no_display: bool,
+    pub terminal: bool,
+    pub path: Option<PathBuf>,
+    pub alias_for: Option<String>,
+    pub canonical_path: PathBuf,
 }
 
 impl Service {
@@ -111,6 +115,7 @@ fn service_from_text(menu_id: &str, path: &Path, text: &str, locales: &[String])
     }
     let get = |k: &str| map.get(k).cloned().unwrap_or_default();
     let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Some(Service {
         menu_id: menu_id.to_string(),
         entry_path: path.to_path_buf(),
@@ -122,6 +127,10 @@ fn service_from_text(menu_id: &str, path: &Path, text: &str, locales: &[String])
         startup_wm_class: get("StartupWMClass"),
         exec: get("Exec"),
         no_display: truthy(&map, "NoDisplay"),
+        terminal: truthy(&map, "Terminal"),
+        path: map.get("Path").filter(|p| !p.is_empty()).map(PathBuf::from),
+        alias_for: map.get("X-KDE-AliasFor").filter(|a| !a.is_empty()).cloned(),
+        canonical_path,
     })
 }
 

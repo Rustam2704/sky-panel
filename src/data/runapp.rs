@@ -116,30 +116,15 @@ pub fn exec_argv(exec: &str, service: &Service) -> Vec<String> {
     words
 }
 
-/// `key=value` of the `[Desktop Entry]` group of a file (the keys `Service` does not carry).
-fn entry_key(text: &str, key: &str) -> Option<String> {
-    let mut in_entry = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if in_entry && let Some((k, v)) = line.split_once('=') && k.trim() == key {
-            return Some(v.trim().to_string());
-        }
-    }
-    None
-}
-
 /// The plan for a launcher URL; `None` (and a log line) when the URL names no application (`runApp` does nothing then).
+/// Desktop file parsing and path canonicalization are pre-cached in `ServiceDb`, avoiding synchronous UI-thread disk I/O.
 pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
+    precompute_launch_mode();
     let Some(service) = service_of(db, url) else {
         log::warn("run-app-skipped", &[("url", url), ("reason", "no service for the url (preferred: urls and missing entries are not resolved)")]);
         return None;
     };
-    let text = std::fs::read_to_string(&service.entry_path).unwrap_or_default();
-    if entry_key(&text, "Terminal").is_some_and(|t| t == "true") {
+    if service.terminal {
         log::warn("run-app-skipped", &[("url", url), ("reason", "Terminal=true is not translated (KIO starts the configured terminal)")]);
         return None;
     }
@@ -148,13 +133,12 @@ pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
         log::warn("run-app-skipped", &[("url", url), ("reason", "empty Exec")]);
         return None;
     }
-    let cwd = entry_key(&text, "Path").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let cwd = service.path.clone();
     let menu_stem = service.menu_id.strip_suffix(".desktop").unwrap_or(&service.menu_id);
-    let unit_name = entry_key(&text, "X-KDE-AliasFor")
-        .filter(|a| !a.is_empty())
+    let unit_name = service.alias_for.clone()
         .unwrap_or_else(|| if menu_stem.is_empty() { service.entry_name.clone() } else { menu_stem.to_string() });
     let description = if service.generic_name.is_empty() { service.name.clone() } else { format!("{} - {}", service.name, service.generic_name) };
-    let entry_path = std::fs::canonicalize(&service.entry_path).unwrap_or_else(|_| service.entry_path.clone());
+    let entry_path = service.canonical_path.clone();
     Some(Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path) })
 }
 
@@ -189,7 +173,17 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
-/// The session bus connection the launches share (opened on the first launch; a bus that cannot be reached is forking mode).
+/// Precompute and cache `LaunchMode` and the session bus in the background so launcher dispatch never waits.
+pub fn precompute_launch_mode() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("runapp-init".into()).spawn(|| {
+            let _ = launch_mode();
+        });
+    });
+}
+
+/// The session bus connection the launches share (opened on the first launch or during background init; a bus that cannot be reached is forking mode).
 fn session() -> Option<&'static zbus::blocking::Connection> {
     static BUS: std::sync::OnceLock<Option<zbus::blocking::Connection>> = std::sync::OnceLock::new();
     BUS.get_or_init(|| match zbus::blocking::Connection::session() {
@@ -336,15 +330,15 @@ fn fork_detached(plan: &Plan, env: &[(&str, String)]) {
 }
 
 /// Start it, detached: as a transient systemd service when the session has systemd, else forked. `token` goes to `XDG_ACTIVATION_TOKEN`
-/// and `DESKTOP_STARTUP_ID`. The bus round trip runs on its own thread (the original's call is asynchronous): the event loop never waits.
+/// and `DESKTOP_STARTUP_ID`. Launch mode checking, D-Bus calls, and process forking run on a background worker thread so the UI event loop never waits.
 pub fn spawn(plan: &Plan, token: Option<&str>) {
     let env: Vec<(&'static str, String)> = token.filter(|t| !t.is_empty()).map(|t| crate::wayland::plasma_window::launch_env(t).to_vec()).unwrap_or_default();
-    if launch_mode() == LaunchMode::Forking {
-        fork_detached(plan, &env);
-        return;
-    }
     let own = plan.clone();
     let started = std::thread::Builder::new().name("run-app".into()).spawn(move || {
+        if launch_mode() == LaunchMode::Forking {
+            fork_detached(&own, &env);
+            return;
+        }
         let Some(bus) = session() else { return fork_detached(&own, &env) };
         let unit_env = unit_environment(&env);
         match start_transient_service(bus, &own, unit_env) {
@@ -375,6 +369,10 @@ mod tests {
             startup_wm_class: String::new(),
             exec: exec.into(),
             no_display: false,
+            terminal: false,
+            path: None,
+            alias_for: None,
+            canonical_path: PathBuf::from("/usr/share/applications/x.desktop"),
         }
     }
 
@@ -477,5 +475,51 @@ mod tests {
         };
         let props2 = unit_properties(&p2, vec![]);
         assert!(props2.iter().any(|(k, _)| *k == "SourcePath"), "SourcePath must be present when entry_path is Some");
+    }
+
+    #[test]
+    fn plan_does_not_read_from_disk_after_scan() {
+        let root = std::env::temp_dir().join(format!("sp33-runapp-nodisk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let apps = root.join("applications");
+        fs::create_dir_all(&apps).expect("mkdir");
+        fs::write(apps.join("app.desktop"), "[Desktop Entry]\nType=Application\nName=App\nExec=app --run\nPath=/custom/cwd\nX-KDE-AliasFor=aliased-app\n").expect("write");
+        fs::write(apps.join("term.desktop"), "[Desktop Entry]\nType=Application\nName=Term\nExec=term\nTerminal=true\n").expect("write");
+
+        let db = ServiceDb::scan(vec![apps.clone()], vec![]);
+
+        // Delete the desktop files from disk to prove plan() does not read them again
+        fs::remove_file(apps.join("app.desktop")).expect("remove app.desktop");
+        fs::remove_file(apps.join("term.desktop")).expect("remove term.desktop");
+
+        // plan() should succeed using the pre-cached metadata from ServiceDb
+        let p = plan(&db, "applications:app.desktop").expect("plan must succeed without file on disk");
+        assert_eq!(p.argv, ["app", "--run"]);
+        assert_eq!(p.cwd, Some(PathBuf::from("/custom/cwd")));
+        assert_eq!(p.unit_name, "aliased-app");
+
+        // Terminal=true must still be detected and refused from pre-cached ServiceDb
+        assert!(plan(&db, "applications:term.desktop").is_none());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn precompute_launch_mode_is_idempotent() {
+        precompute_launch_mode();
+        precompute_launch_mode();
+    }
+
+    #[test]
+    fn spawn_dispatches_asynchronously() {
+        let p = Plan {
+            argv: vec![],
+            cwd: None,
+            app_id: "test".to_string(),
+            unit_name: "test".to_string(),
+            description: "test".to_string(),
+            entry_path: None,
+        };
+        spawn(&p, None);
     }
 }
