@@ -919,12 +919,30 @@ fn cell_place(grid: &Grid, cell: usize) -> Place {
     Place { anchor_rect: (cx as i32, cy as i32, cw as i32, ch as i32), anchor: Anchor::TopRight, gravity: Gravity::BottomRight, adjust: default_adjust() }
 }
 
-/// `angleDelta` of a wheel event of `steps` notches (one notch = 120), accumulating fractional remainders in `acc`.
+/// `angleDelta` of a wheel event of `steps` notches (one notch = 120), accumulating fractional steps in `acc`
+/// and firing discrete step notches (multiples of 120) to prevent uncoalesced D-Bus message storms.
 fn scroll_delta(acc: &mut f64, steps: f64) -> Option<i32> {
+    if steps.is_nan() || !steps.is_finite() || steps == 0.0 {
+        return None;
+    }
+    if acc.is_nan() || !acc.is_finite() {
+        *acc = 0.0;
+    }
     *acc += steps * 120.0;
-    let delta = acc.round() as i32;
-    if delta != 0 {
+    const EPS: f64 = 1e-6;
+    let notches = if *acc >= 120.0 - EPS {
+        ((*acc + EPS) / 120.0).floor() as i32
+    } else if *acc <= -120.0 + EPS {
+        ((*acc - EPS) / 120.0).ceil() as i32
+    } else {
+        0
+    };
+    if notches != 0 {
+        let delta = notches * 120;
         *acc -= delta as f64;
+        if (*acc).abs() < EPS {
+            *acc = 0.0;
+        }
         Some(delta)
     } else {
         None
@@ -1168,7 +1186,7 @@ mod tests {
         assert_eq!(t.host_event(HostEvent::Watcher { present: true }), None);
     }
 
-    // R-19: the delta of a wheel event is angleDelta (120 per notch); fractional deltas accumulate
+    // R-19 / F-S5-6: the delta of a wheel event is angleDelta (120 per notch); fractional steps accumulate and fire discrete notches
     #[test]
     fn wheel_delta_accumulates_fractional_steps() {
         let mut acc = 0.0;
@@ -1176,17 +1194,23 @@ mod tests {
         assert_eq!(acc, 0.0);
         assert_eq!(scroll_delta(&mut acc, -2.0), Some(-240));
         assert_eq!(acc, 0.0);
-        assert_eq!(scroll_delta(&mut acc, 0.5), Some(60));
+        // Half notch accumulates without firing until full notch is reached
+        assert_eq!(scroll_delta(&mut acc, 0.5), None);
+        assert!((acc - 60.0).abs() < 1e-6);
+        assert_eq!(scroll_delta(&mut acc, 0.5), Some(120));
         assert_eq!(acc, 0.0);
         assert_eq!(scroll_delta(&mut acc, 0.0), None);
         assert_eq!(acc, 0.0);
-        // Small fractional step (e.g. touchpad 0.003 steps = 0.36 delta) accumulates remainder
+        assert_eq!(scroll_delta(&mut acc, f64::NAN), None);
+        assert_eq!(scroll_delta(&mut acc, f64::INFINITY), None);
+
+        // Small fractional steps (e.g. touchpad 0.003 steps = 0.36 delta) accumulate remainder without firing sub-notch calls
         assert_eq!(scroll_delta(&mut acc, 0.003), None);
         assert!((acc - 0.36).abs() < 1e-6);
-        // Successive fractional steps accumulate until rounding to non-zero delta
-        assert_eq!(scroll_delta(&mut acc, 0.003), Some(1));
-        assert!((acc - (-0.28)).abs() < 1e-6);
-        // Consecutive small steps (F-S3-7 test idea: 10 steps of 0.1) sum to 120
+        assert_eq!(scroll_delta(&mut acc, 0.003), None);
+        assert!((acc - 0.72).abs() < 1e-6);
+
+        // Consecutive small steps (10 steps of 0.1) coalesce into a single 120-unit notch call instead of 10 uncoalesced calls
         acc = 0.0;
         let mut deltas = Vec::new();
         for _ in 0..10 {
@@ -1194,7 +1218,31 @@ mod tests {
                 deltas.push(d);
             }
         }
-        assert_eq!(deltas.iter().sum::<i32>(), 120);
+        assert_eq!(deltas, vec![120], "10 steps of 0.1 coalesce into a single discrete notch call");
+        assert_eq!(acc, 0.0);
+
+        // Negative smooth scroll coalesces into a single -120 call
+        let mut neg_deltas = Vec::new();
+        for _ in 0..10 {
+            if let Some(d) = scroll_delta(&mut acc, -0.1) {
+                neg_deltas.push(d);
+            }
+        }
+        assert_eq!(neg_deltas, vec![-120], "10 negative steps coalesce into -120");
+        assert_eq!(acc, 0.0);
+
+        // Fast flick with multiple notches preserves fractional remainder
+        assert_eq!(scroll_delta(&mut acc, 2.5), Some(240));
+        assert!((acc - 60.0).abs() < 1e-6);
+        assert_eq!(scroll_delta(&mut acc, 0.5), Some(120));
+        assert_eq!(acc, 0.0);
+
+        // Direction reversal during accumulation cancels remainder before crossing threshold
+        assert_eq!(scroll_delta(&mut acc, 0.5), None);
+        assert!((acc - 60.0).abs() < 1e-6);
+        assert_eq!(scroll_delta(&mut acc, -0.5), None);
+        assert_eq!(acc, 0.0);
+        assert_eq!(scroll_delta(&mut acc, -1.0), Some(-120));
         assert_eq!(acc, 0.0);
     }
 
