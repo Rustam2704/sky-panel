@@ -327,9 +327,8 @@ struct Worker {
 impl Worker {
     fn stop(mut self) {
         let _ = rustix::io::write(&*self.stop, &1u64.to_ne_bytes());
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        // Detach the worker thread; let it terminate asynchronously instead of blocking the UI thread with synchronous join().
+        drop(self.handle.take());
     }
 }
 
@@ -338,6 +337,7 @@ pub type Connect = Box<dyn Fn(Ipv4Addr) -> std::io::Result<Box<dyn Wire>> + Send
 
 /// One probe: `Pinger` of the original.
 pub struct Pinger {
+    window: i64,
     samples: Arc<Mutex<Samples>>,
     target: Option<String>,
     worker: Option<Worker>,
@@ -351,7 +351,7 @@ impl Pinger {
     }
 
     pub fn with_connect(window: i64, connect: Connect) -> Pinger {
-        Pinger { samples: Arc::new(Mutex::new(Samples::new(window))), target: None, worker: None, connect }
+        Pinger { window, samples: Arc::new(Mutex::new(Samples::new(window))), target: None, worker: None, connect }
     }
 
     pub fn target(&self) -> Option<&str> {
@@ -417,9 +417,7 @@ impl Probe for Pinger {
         }
         self.stop();
         self.target = target.map(str::to_string);
-        if let Ok(mut s) = self.samples.lock() {
-            s.clear();
-        }
+        self.samples = Arc::new(Mutex::new(Samples::new(self.window)));
         if let Some(t) = target {
             self.start(t, interval);
         }
@@ -579,5 +577,59 @@ mod tests {
         p.retarget(None, 1, true);
         assert!(!p.alive());
         assert!(p.summary(mono()).is_none(), "retarget clears the samples");
+    }
+
+    #[test]
+    fn retarget_does_not_block_synchronously_on_worker_thread() {
+        struct BlockingWire {
+            in_send: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            pair: UnixDatagram,
+        }
+
+        impl Wire for BlockingWire {
+            fn send(&mut self, _seq: u16) -> std::io::Result<()> {
+                self.in_send.store(true, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_millis(400) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            }
+            fn fd(&self) -> BorrowedFd<'_> {
+                self.pair.as_fd()
+            }
+            fn recv(&mut self) -> std::io::Result<Option<u16>> {
+                Ok(None)
+            }
+        }
+
+        let in_send = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (in_send_c, release_c) = (in_send.clone(), release.clone());
+
+        let connect: Connect = Box::new(move |_| {
+            let (near, _far) = UnixDatagram::pair()?;
+            near.set_nonblocking(true)?;
+            Ok(Box::new(BlockingWire {
+                in_send: in_send_c.clone(),
+                release: release_c.clone(),
+                pair: near,
+            }) as Box<dyn Wire>)
+        });
+
+        let mut p = Pinger::with_connect(10, connect);
+        p.retarget(Some("1.1.1.1"), 1, false);
+
+        while !in_send.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let t0 = Instant::now();
+        p.retarget(None, 1, true);
+        let elapsed = t0.elapsed();
+
+        release.store(true, Ordering::SeqCst);
+        assert!(elapsed < Duration::from_millis(100), "retarget must not synchronously block on worker thread join, took {elapsed:?}");
     }
 }
