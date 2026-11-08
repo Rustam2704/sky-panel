@@ -174,16 +174,17 @@ pub struct Source {
     proc: Box<ProcInfo>,
     windows: HashMap<(String, u32, String), AppData>,
     launchers: HashMap<String, AppData>,
+    startups: HashMap<String, Option<AppData>>,
 }
 
 impl Source {
     pub fn new(db: ServiceDb) -> Source {
-        Source { db, proc: Box::new(proc_info), windows: HashMap::new(), launchers: HashMap::new() }
+        Source { db, proc: Box::new(proc_info), windows: HashMap::new(), launchers: HashMap::new(), startups: HashMap::new() }
     }
 
     /// Tests: a process table instead of `/proc`.
     pub fn with_proc(db: ServiceDb, proc: Box<ProcInfo>) -> Source {
-        Source { db, proc, windows: HashMap::new(), launchers: HashMap::new() }
+        Source { db, proc, windows: HashMap::new(), launchers: HashMap::new(), startups: HashMap::new() }
     }
 
     pub fn db(&self) -> &ServiceDb {
@@ -195,6 +196,7 @@ impl Source {
         self.db = db;
         self.windows.clear();
         self.launchers.clear();
+        self.startups.clear();
     }
 
     fn window_app(&mut self, w: &Window) -> AppData {
@@ -260,16 +262,26 @@ impl Source {
         out
     }
 
+    fn startup_app(&mut self, app_id: &str) -> Option<AppData> {
+        if let Some(cached) = self.startups.get(app_id) {
+            return cached.clone();
+        }
+        let file = format!("{app_id}.desktop");
+        let app = self.db.locate(&file).map(|path| {
+            app_data_from_url(&self.db, &crate::data::appdata::file_url(&path), None)
+        });
+        self.startups.insert(app_id.to_string(), app.clone());
+        app
+    }
+
     /// `WaylandStartupTasksModel::addActivation` (`:130-163`): a row only when the application's `.desktop` file is found.
     fn startup_row(&mut self, s: &Startup) -> Option<Row> {
-        let file = format!("{}.desktop", s.app_id);
-        let path = self.db.locate(&file)?;
-        let app = app_data_from_url(&self.db, &crate::data::appdata::file_url(&path), None);
+        let app = self.startup_app(&s.app_id)?;
         let mut r = Row::blank(format!("s:{}", s.seq), Kind::Startup);
         r.app_id = s.app_id.clone();
         r.app_name = app.name.clone();
         r.title = app.name;
-        r.launcher_url = format!("applications:{file}");
+        r.launcher_url = format!("applications:{}.desktop", s.app_id);
         r.icon = app.icon;
         Some(r)
     }
@@ -707,22 +719,16 @@ impl TasksModel {
         }
         let idx = &view[row];
         // a launcher, or (launchInPlace) a window that has a launcher, moves among the launchers
-        let is_launcher_move = idx.is_launcher || (idx.is_window && self.launcher_position(&idx.launcher_url).is_some());
-        // rowCountForActivity("") = every launcher row, hidden ones included
-        let first_task = self.launcher_count();
+        let is_launcher_move = idx.pinned;
+        // visible pinned items: launchers and running pinned tasks
+        let first_task = view.iter().filter(|r| r.pinned).count();
         if is_launcher_move && new_pos >= first_task {
             return false;
         }
         if !is_launcher_move && new_pos < first_task {
             return false;
         }
-        let adjacent = if new_pos > row && row + 1 < view.len() {
-            Some(view[row + 1].key.clone())
-        } else if new_pos < row && row >= 1 {
-            Some(view[row - 1].key.clone())
-        } else {
-            None
-        };
+        let adjacent = view.get(new_pos).map(|r| r.key.clone());
         let (Some(from), Some(to)) = (self.map_pos(&view[row].key), self.map_pos(&view[new_pos].key)) else { return false };
         let k = self.sort_map.remove(from);
         self.sort_map.insert(to, k);
@@ -1076,5 +1082,66 @@ mod tests {
         let mut m = TasksModel::new();
         m.apply(rows(vec![win(1, "gimp", &url("gimp")), win(2, "dolphin", &url("dolphin"))], vec![], &PINNED), None);
         assert_eq!(names(&m), ["L:kitty", "L:firefox", "W:dolphin 2", "W:gimp 1"]);
+    }
+
+    #[test]
+    fn source_startup_metadata_is_cached_and_reloaded() {
+        let temp_dir = std::env::temp_dir().join(format!("sky-test-startup-{}", std::process::id()));
+        let apps = temp_dir.join("applications");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&apps).unwrap();
+        let desktop_file = apps.join("demo.desktop");
+        std::fs::write(&desktop_file, "[Desktop Entry]\nType=Application\nName=DemoApp\nIcon=demoicon\n").unwrap();
+
+        let db = ServiceDb::scan(vec![apps.clone()], vec![]);
+        let mut src = Source::new(db);
+        let s1 = Startup { seq: 1, app_id: "demo".into(), deadline_ms: 0 };
+        let r1 = src.startup_row(&s1).expect("found row");
+        assert_eq!(r1.app_name, "DemoApp");
+        assert_eq!(r1.icon.as_deref(), Some("demoicon"));
+
+        // Remove the file from disk; subsequent call must serve from cache
+        std::fs::remove_file(&desktop_file).unwrap();
+        let s2 = Startup { seq: 2, app_id: "demo".into(), deadline_ms: 0 };
+        let r2 = src.startup_row(&s2).expect("cached row");
+        assert_eq!(r2.app_name, "DemoApp");
+        assert_eq!(r2.icon.as_deref(), Some("demoicon"));
+
+        // reload drops the cache; now that file is gone, locate fails
+        let db2 = ServiceDb::scan(vec![apps], vec![]);
+        src.reload(db2);
+        assert!(src.startup_row(&s2).is_none());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn moving_launcher_with_an_urgent_pinned_window_succeeds() {
+        let mut m = TasksModel::new();
+        let a = win(1, "firefox", &url("firefox"));
+        let b = win(2, "firefox", &url("firefox"));
+        let mut c = win(3, "firefox", &url("firefox"));
+        c.demanding = true;
+        let gimp = win(4, "gimp", &url("gimp"));
+        m.apply(rows(vec![a.clone(), b.clone()], vec![], &PINNED), None);
+        m.apply(rows(vec![a, b, c, gimp], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "G:firefox", "W:firefox 3", "L:dolphin", "W:gimp 4"]);
+        assert!(m.move_row(0, 3), "moving launcher among pinned items must succeed even when urgent pinned window is present");
+        assert_eq!(names(&m), ["G:firefox", "W:firefox 3", "L:dolphin", "L:kitty", "W:gimp 4"]);
+        assert!(!m.move_row(4, 3), "unpinned task cannot be moved into pinned items");
+    }
+
+    #[test]
+    fn moving_task_across_group_consolidates_destination_group() {
+        let mut m = TasksModel::new();
+        let kitty = |n| win(n, "kitty", &url("kitty"));
+        let gimp = win(1, "gimp", &url("gimp"));
+        let okular = win(2, "okular", &url("okular"));
+        m.apply(rows(vec![gimp, okular, kitty(3), kitty(4)], vec![], &[]), None);
+        assert_eq!(names(&m), ["W:gimp 1", "W:okular 2", "G:kitty"]);
+        assert_eq!(m.sort_map(), &["w:1", "w:2", "w:3", "w:4"]);
+
+        assert!(m.move_row(0, 2));
+        assert_eq!(names(&m), ["W:okular 2", "G:kitty", "W:gimp 1"]);
+        assert_eq!(m.sort_map(), &["w:2", "w:3", "w:4", "w:1"], "group members must remain contiguous in sort_map after move");
     }
 }
