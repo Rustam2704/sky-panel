@@ -119,7 +119,6 @@ pub fn exec_argv(exec: &str, service: &Service) -> Vec<String> {
 /// The plan for a launcher URL; `None` (and a log line) when the URL names no application (`runApp` does nothing then).
 /// Desktop file parsing and path canonicalization are pre-cached in `ServiceDb`, avoiding synchronous UI-thread disk I/O.
 pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
-    precompute_launch_mode();
     let Some(service) = service_of(db, url) else {
         log::warn("run-app-skipped", &[("url", url), ("reason", "no service for the url (preferred: urls and missing entries are not resolved)")]);
         return None;
@@ -173,17 +172,8 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
-/// Precompute and cache `LaunchMode` and the session bus in the background so launcher dispatch never waits.
-pub fn precompute_launch_mode() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("runapp-init".into()).spawn(|| {
-            let _ = launch_mode();
-        });
-    });
-}
-
-/// The session bus connection the launches share (opened on the first launch or during background init; a bus that cannot be reached is forking mode).
+/// The session bus connection the launches share (opened on the first launch, inside the `run-app` thread; a bus that cannot be
+/// reached is forking mode).
 fn session() -> Option<&'static zbus::blocking::Connection> {
     static BUS: std::sync::OnceLock<Option<zbus::blocking::Connection>> = std::sync::OnceLock::new();
     BUS.get_or_init(|| match zbus::blocking::Connection::session() {
@@ -502,24 +492,5 @@ mod tests {
         assert!(plan(&db, "applications:term.desktop").is_none());
 
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn precompute_launch_mode_is_idempotent() {
-        precompute_launch_mode();
-        precompute_launch_mode();
-    }
-
-    #[test]
-    fn spawn_dispatches_asynchronously() {
-        let p = Plan {
-            argv: vec![],
-            cwd: None,
-            app_id: "test".to_string(),
-            unit_name: "test".to_string(),
-            description: "test".to_string(),
-            entry_path: None,
-        };
-        spawn(&p, None);
     }
 }
