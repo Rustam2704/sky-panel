@@ -171,6 +171,7 @@ pub struct Ui {
     frame: NinePatch,
     icons: IconThemes,
     icon_theme: String,
+    icon_cache: HashMap<String, HashMap<(u32, u32), Option<Pixmap>>>,
 }
 
 impl Ui {
@@ -202,7 +203,16 @@ impl Ui {
                 NinePatch::from_svg(&ninepatch::substitute_tokens(FRAME_SVG, &theme))?
             }
         };
-        Some(Ui { engine, family, pt, fg, frame, icons: IconThemes::from_env(env), icon_theme: session.icon_theme.clone() })
+        Some(Ui {
+            engine,
+            family,
+            pt,
+            fg,
+            frame,
+            icons: IconThemes::from_env(env),
+            icon_theme: session.icon_theme.clone(),
+            icon_cache: HashMap::new(),
+        })
     }
 
     /// The text style of a line of `factor` times the default font (the tooltip heading is 1.15, the menu 1.0) at `dpr`.
@@ -263,17 +273,25 @@ impl Ui {
 
     /// The icon `name` of the current theme at `box_logical` x `box_logical` logical px.
     pub fn icon(&mut self, name: &str, box_logical: u32, dpr: f64) -> Option<Pixmap> {
-        let chain = [self.icon_theme.as_str(), "breeze"];
-        let path = self.icons.lookup(&chain, name, box_logical as i32, 1)?;
         let px = (f64::from(box_logical) * dpr).round() as u32;
-        if path.extension().and_then(|e| e.to_str()) == Some("svg") {
-            // Qt recolours a symbolic icon with the palette's text colour (`.ColorScheme-Text { color:#232629 }` of the Breeze files)
-            let text = std::fs::read_to_string(&path).ok()?;
-            let hex = format!("#{:02x}{:02x}{:02x}", self.fg[0], self.fg[1], self.fg[2]);
-            let svg = text.replace("#232629", &hex).replace("#dfdfdf", &hex);
-            return crate::render::icons::rasterize_svg(svg.as_bytes(), px, px);
+        if let Some(cached) = self.icon_cache.get(name).and_then(|sizes| sizes.get(&(box_logical, px))) {
+            return cached.clone();
         }
-        crate::render::icons::icon_pixmap(&path, px, px)
+        let chain = [self.icon_theme.as_str(), "breeze"];
+        let path = self.icons.lookup(&chain, name, box_logical as i32, 1);
+        let result = match path {
+            Some(ref path) if path.extension().and_then(|e| e.to_str()) == Some("svg") => {
+                std::fs::read_to_string(path).ok().and_then(|text| {
+                    let hex = format!("#{:02x}{:02x}{:02x}", self.fg[0], self.fg[1], self.fg[2]);
+                    let svg = text.replace("#232629", &hex).replace("#dfdfdf", &hex);
+                    crate::render::icons::rasterize_svg(svg.as_bytes(), px, px)
+                })
+            }
+            Some(ref path) => crate::render::icons::icon_pixmap(path, px, px),
+            None => None,
+        };
+        self.icon_cache.entry(name.to_string()).or_default().insert((box_logical, px), result.clone());
+        result
     }
 }
 
@@ -542,7 +560,7 @@ impl Surfaces {
         }
     }
 
-    fn build_shadows(&mut self, pool: &mut SlotPool) {
+    pub fn build_shadows(&mut self, pool: &mut SlotPool) {
         if self.shadows_built {
             return;
         }
@@ -1024,5 +1042,43 @@ mod tests {
         let lay = tooltip::layout(&mut ui, text, 1.0);
         assert!(lay.lines.len() >= 2, "{lay:?}");
         assert!(lay.size.0 <= 360 + 24, "{lay:?}");
+    }
+
+    #[test]
+    fn ui_icon_caches_rasterized_icons_and_missing_icons() {
+        let mut ui = ui();
+        assert!(ui.icon_cache.is_empty());
+
+        let icon1 = ui.icon("configure", 16, 1.0);
+        assert!(icon1.is_some());
+        assert!(ui.icon_cache.contains_key("configure"));
+        assert!(ui.icon_cache["configure"].contains_key(&(16, 16)));
+
+        let icon2 = ui.icon("configure", 16, 1.0);
+        assert!(icon2.is_some());
+        assert_eq!(icon1.as_ref().map(|p| p.data()), icon2.as_ref().map(|p| p.data()));
+
+        let missing = ui.icon("no-such-icon-exists-xyz", 16, 1.0);
+        assert!(missing.is_none());
+        assert!(ui.icon_cache.contains_key("no-such-icon-exists-xyz"));
+        assert_eq!(ui.icon_cache["no-such-icon-exists-xyz"].get(&(16, 16)), Some(&None));
+
+        let missing2 = ui.icon("no-such-icon-exists-xyz", 16, 1.0);
+        assert!(missing2.is_none());
+    }
+
+    #[test]
+    fn shadow_pictures_pregenerate_expected_dimensions() {
+        let (tip_pic, tip_core) = shadow_picture(tooltip::SHADOW, 0.35);
+        assert_eq!(tip_core, 6);
+        let (l, t, r, b) = tooltip::SHADOW;
+        assert_eq!(tip_pic.width(), l + tip_core + r);
+        assert_eq!(tip_pic.height(), t + tip_core + b);
+
+        let (menu_pic, menu_core) = shadow_picture(popup::SHADOW, 0.4);
+        assert_eq!(menu_core, 6);
+        let (ml, mt, mr, mb) = popup::SHADOW;
+        assert_eq!(menu_pic.width(), ml + menu_core + mr);
+        assert_eq!(menu_pic.height(), mt + menu_core + mb);
     }
 }
