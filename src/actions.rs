@@ -21,6 +21,7 @@
 //! Every action returns at once: a D-Bus call is `asyncCall` (sent at once through one hub, never waited for: a peer that does not
 //! answer delays no other call, R-11; see `dbus/calls.rs`), processes are spawned detached. The event loop never waits.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -167,6 +168,7 @@ fn targets_of(items: &[EffItem]) -> HashMap<String, Target> {
 pub struct Actions<S: Sink = Bus> {
     targets: HashMap<String, Target>,
     sink: S,
+    wheel_delta: Cell<f64>,
 }
 
 impl Actions<Bus> {
@@ -178,12 +180,13 @@ impl Actions<Bus> {
 
 impl<S: Sink> Actions<S> {
     pub fn with_sink(items: &[EffItem], sink: S) -> Actions<S> {
-        Actions { targets: targets_of(items), sink }
+        Actions { targets: targets_of(items), sink, wheel_delta: Cell::new(0.0) }
     }
 
     /// F5a: the click targets of a changed `panel.json` (every row of the new effective list); the sink and its threads stay.
     pub fn retarget(&mut self, items: &[EffItem]) {
         self.targets = targets_of(items);
+        self.wheel_delta.set(0.0);
     }
 
     /// F5a: the target of an item key (what a click on it would resolve against); `None` for a key the panel does not have.
@@ -228,18 +231,41 @@ impl<S: Sink> Actions<S> {
         what
     }
 
-    /// `onWheel` (IND:626-633): only the audio item takes it (`input.rs` accepts it only there); one call per event.
+    /// `onWheel` (IND:626-633, F-S1-6): only the audio item takes it (`input.rs` accepts it only there).
+    /// Continuous scrolling touchpads and high-resolution wheels send small fractional steps per event.
+    /// Fractional steps are accumulated until the absolute magnitude reaches or exceeds 1.0 step,
+    /// dispatching a volume shortcut and decrementing by 1.0 step per action.
     pub fn wheel(&self, kind: &str, steps: f64) {
-        if kind != "audio" {
+        if kind != "audio" || steps.is_nan() || !steps.is_finite() || steps == 0.0 {
             return;
         }
-        match kglobalaccel::volume_shortcut(steps) {
-            Some(action) => {
-                log::info("action", &[("item", kind), ("do", "volume"), ("shortcut", action)]);
-                self.sink.volume(steps);
-            }
-            None => log::info("action", &[("item", kind), ("do", "nothing"), ("steps", &steps.to_string())]),
+        let mut delta = self.wheel_delta.get();
+        if delta.is_nan() || !delta.is_finite() {
+            delta = 0.0;
         }
+        delta += steps;
+        const EPSILON: f64 = 1e-7;
+        while delta >= 1.0 - EPSILON {
+            delta -= 1.0;
+            if delta.abs() < EPSILON {
+                delta = 0.0;
+            }
+            if let Some(action) = kglobalaccel::volume_shortcut(1.0) {
+                log::info("action", &[("item", kind), ("do", "volume"), ("shortcut", action)]);
+                self.sink.volume(1.0);
+            }
+        }
+        while delta <= -1.0 + EPSILON {
+            delta += 1.0;
+            if delta.abs() < EPSILON {
+                delta = 0.0;
+            }
+            if let Some(action) = kglobalaccel::volume_shortcut(-1.0) {
+                log::info("action", &[("item", kind), ("do", "volume"), ("shortcut", action)]);
+                self.sink.volume(-1.0);
+            }
+        }
+        self.wheel_delta.set(delta);
     }
 
     /// A press of one of the panel's own keys (2.6): the menu opens at the item. No such item on the panel: nothing opens.
@@ -485,16 +511,52 @@ mod tests {
         assert!(rec.0.borrow().is_empty());
     }
 
-    // parity: INP-016 INP-017 (one call per event for audio, by sign; none for 0; other items take no wheel)
+    // parity: INP-016 INP-017 (one call per full step for audio, by sign; none for 0; other items take no wheel)
     #[test]
     fn the_wheel_moves_the_volume_only_over_audio() {
         let rec = Rec::default();
         let a = actions(&rec);
         a.wheel("audio", 1.0);
-        a.wheel("audio", -2.0);
+        a.wheel("audio", -1.0);
         a.wheel("audio", 0.0);
         a.wheel("wifi", 1.0);
-        assert_eq!(*rec.0.borrow(), ["volume 1", "volume -2"]);
+        assert_eq!(*rec.0.borrow(), ["volume 1", "volume -1"]);
+    }
+
+    // F-S1-6: fractional continuous scrolling accumulates until reaching ±1.0 step
+    #[test]
+    fn the_wheel_accumulates_fractional_steps_until_full_step() {
+        let rec = Rec::default();
+        let mut a = actions(&rec);
+        // fractional steps under 1.0 do not fire
+        a.wheel("audio", 0.4);
+        assert!(rec.0.borrow().is_empty());
+        a.wheel("audio", 0.4);
+        assert!(rec.0.borrow().is_empty());
+        // third 0.4 reaches 1.2 -> fires 1.0, leaves 0.2
+        a.wheel("audio", 0.4);
+        assert_eq!(*rec.0.borrow(), ["volume 1"]);
+
+        // reversing cancels accumulated remainder: 0.2 - 0.7 = -0.5
+        a.wheel("audio", -0.7);
+        assert_eq!(*rec.0.borrow(), ["volume 1"]);
+        // -0.5 - 0.5 = -1.0 -> fires -1.0, leaves 0.0
+        a.wheel("audio", -0.5);
+        assert_eq!(*rec.0.borrow(), ["volume 1", "volume -1"]);
+
+        // multi-step event: 2.5 fires twice and leaves 0.5
+        a.wheel("audio", 2.5);
+        assert_eq!(*rec.0.borrow(), ["volume 1", "volume -1", "volume 1", "volume 1"]);
+        // 0.5 + 0.5 = 1.0 fires third step
+        a.wheel("audio", 0.5);
+        assert_eq!(*rec.0.borrow(), ["volume 1", "volume -1", "volume 1", "volume 1", "volume 1"]);
+
+        // retarget resets accumulator
+        a.wheel("audio", 0.8);
+        a.retarget(&[]);
+        a.wheel("audio", 0.5);
+        // accumulator was reset to 0.0, so 0.5 does not reach 1.0
+        assert_eq!(*rec.0.borrow(), ["volume 1", "volume -1", "volume 1", "volume 1", "volume 1"]);
     }
 
     fn area(kind: &str, anchor_x: Option<f64>) -> Area {
