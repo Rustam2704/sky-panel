@@ -652,7 +652,7 @@ mod tests {
         let rect = it.apply(r(2, 30.0)).expect("level 2 draws");
         assert_eq!(rect, it.bounds());
         assert_eq!(it.apply(r(2, 31.0)), None, "only the tooltip moves");
-        assert!(it.tooltip().starts_with("GPU 31 %\n"));
+        assert_eq!(it.tooltip(), "GPU 31 %");
         assert!(it.apply(r(0, 0.0)).is_some());
     }
 
