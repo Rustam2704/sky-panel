@@ -318,7 +318,6 @@ pub struct DockItem {
     bounds: IRect,
     layer: Option<Pixmap>,
     paints: u32,
-    cells: Vec<LRect>,
     slot_rects: Vec<SlotRect>,
 }
 
@@ -330,7 +329,7 @@ impl DockItem {
         // the icons overflow their slot by 8 % and the panel window clips them, not the applet
         let pad = 5.0;
         let bounds = IRect::covering(dock.x - pad, dock.y - pad, dock.w + 2.0 * pad, dock.h + 2.0 * pad, dpr).clip_to(size);
-        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, bounds, layer: None, paints: 0, cells: Vec::new(), slot_rects: Vec::new() }
+        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, bounds, layer: None, paints: 0, slot_rects: Vec::new() }
     }
 
     pub fn rows(&self) -> &[TopRow] {
@@ -365,7 +364,6 @@ impl DockItem {
         self.rows = rows;
         let mut rects = slot_rects_from_states(&self.dock, &self.states, &self.settings);
         rects.reverse();
-        self.cells = rects.iter().map(|s| s.rect).collect();
         self.slot_rects = rects;
         // a lit slot that is gone: `slotGone` clears the hover and the open state
         let alive = |k: &Option<Key>, rows: &[TopRow]| k.as_ref().is_none_or(|k| rows.iter().any(|r| &r.key == k));
@@ -521,8 +519,10 @@ impl Item for DockItem {
         Some(self.bounds)
     }
 
+    /// `None` on purpose: `Scene::strip_cells` publishes the cells of the workspace strip (`digits.screen.json`) and takes the first
+    /// item that has any; the dock's slots light through `Scene::set_lit` by the `dock-slot` kind and need no cells here.
     fn cells(&self) -> Option<&[LRect]> {
-        Some(&self.cells)
+        None
     }
 
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
@@ -727,16 +727,14 @@ mod tests {
     }
 
     #[test]
-    fn dock_item_cells_returns_shown_slot_bounds() {
+    fn dock_item_caches_slot_rects_and_publishes_no_strip_cells() {
         let rows = vec![launcher(0, "kitty"), launcher(1, "firefox")];
         let mut feed = DockFeed::default();
         feed.views.insert("Virtual-0".into(), rows);
         let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![]), vec![], DockColours::from_theme("{}")));
         let mut it = DockItem::new(Geometry { dock: LRect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), 2);
         it.feed(&Feed::Dock(Box::new(feed)), 0);
-        let cells = it.cells().expect("dock cells present");
-        assert_eq!(cells.len(), 2);
-        assert_eq!(cells[0], it.slot_rects()[0].rect);
-        assert_eq!(cells[1], it.slot_rects()[1].rect);
+        assert!(it.cells().is_none(), "the dock has no strip cells: `Scene::strip_cells` must not pick it up");
+        assert_eq!(it.slot_rects().len(), 2, "the slot rectangles are kept from `select`");
     }
 }
