@@ -6,6 +6,8 @@
 //! This file has the window objects, the placement rules (`QMenuProxy::openRelative`, `Dialog::popupPosition`) and the pictures; what the windows
 //! mean is `dock_ui.rs`.
 
+use std::cell::RefCell;
+
 use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
@@ -27,7 +29,7 @@ use crate::items::dock_click::{MenuEntry, MenuId};
 use crate::items::dock_list as list;
 use crate::items::dock::WinRef;
 use crate::log;
-use crate::render::text::{Raster, TextStyle};
+use crate::render::text::{Raster, Run, TextStyle};
 
 /// Which of the dock's windows an xdg object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,6 +67,7 @@ impl Dispatch2<XdgPopup, App> for PopupData {
         match event {
             xdg_popup::Event::Configure { x, y, width, height } => log::info("dock-win", &[("window", &format!("{:?}", self.which)), ("state", "placed"), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{width}x{height}"))]),
             xdg_popup::Event::PopupDone => app.dock_win_done(self.which, self.generation),
+            xdg_popup::Event::Repositioned { token } => log::info("dock-win", &[("window", &format!("{:?}", self.which)), ("state", "repositioned"), ("token", &token.to_string())]),
             _ => {}
         }
     }
@@ -275,13 +278,16 @@ impl Win {
             return false;
         }
         let Some(p) = positioner(env, anchor, size) else { return false };
+        let size_changed = self.size != size;
         self.size = size;
         if let (Some(plasma), Some(at)) = (&self.plasma, plasma_at) {
             plasma.set_position(at.0, at.1);
         }
         self.popup.reposition(&p, 0);
         p.destroy();
-        self.configured = false;
+        if size_changed {
+            self.configured = false;
+        }
         true
     }
 
@@ -296,6 +302,9 @@ impl Win {
 /// surface: the wire's order). There is no other way to close one, so a window cannot outlive the state that owns it.
 impl Drop for Win {
     fn drop(&mut self) {
+        if self.which == Which::List {
+            LIST_CACHE.with(|c| *c.borrow_mut() = None);
+        }
         self.popup.destroy();
         self.xdg.destroy();
         self.surface.attach(None, 0, 0);
@@ -356,14 +365,35 @@ fn elide(ui: &mut Ui, text: &str, style: &TextStyle, max: f64) -> String {
     if ui.shape(text, style).width <= max {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    for n in (0..chars.len()).rev() {
-        let candidate: String = chars[..n].iter().collect::<String>() + "\u{2026}";
+    let indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut low = 0;
+    let mut high = indices.len();
+    let mut best = None;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let prefix = if mid < indices.len() { &text[..indices[mid]] } else { text };
+        let mut candidate = String::with_capacity(prefix.len() + 3);
+        candidate.push_str(prefix);
+        candidate.push('\u{2026}');
         if ui.shape(&candidate, style).width <= max {
-            return candidate;
+            best = Some(mid);
+            low = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            high = mid - 1;
         }
     }
-    "\u{2026}".to_string()
+    if let Some(mid) = best {
+        let prefix = if mid < indices.len() { &text[..indices[mid]] } else { text };
+        let mut result = String::with_capacity(prefix.len() + 3);
+        result.push_str(prefix);
+        result.push('\u{2026}');
+        result
+    } else {
+        "\u{2026}".to_string()
+    }
 }
 
 // ----------------------------------------------------------------------------------------------- the menus (QMenu, Breeze rules)
@@ -384,7 +414,6 @@ const SEPARATOR_H: f64 = 1.0 + 2.0 * ITEM_MARGIN_H;
 /// The menu's shadow offsets (left, top, right, bottom) of the original's `org_kde_kwin_shadow` (probe 0.9 (e)).
 pub const MENU_SHADOW: (u32, u32, u32, u32) = (26, 21, 26, 31);
 
-#[derive(Clone, Debug, PartialEq)]
 pub struct MenuLayout {
     pub size: (i32, i32),
     /// `(entry index, x, y, w, h)` of the rows that are items (separators have none)
@@ -392,16 +421,31 @@ pub struct MenuLayout {
     separators: Vec<(f64, f64, f64)>,
     text_top: f64,
     ascent: f64,
+    runs: Vec<Run>,
+}
+
+impl std::fmt::Debug for MenuLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MenuLayout")
+            .field("size", &self.size)
+            .field("rows", &self.rows)
+            .field("separators", &self.separators)
+            .field("text_top", &self.text_top)
+            .field("ascent", &self.ascent)
+            .finish()
+    }
 }
 
 pub fn menu_layout(ui: &mut Ui, entries: &[MenuEntry], dpr: f64) -> MenuLayout {
     let style = ui.style(1.0, dpr);
     let (mut text_w, mut text_h, mut ascent) = (0.0f64, 0.0f64, 0.0f64);
+    let mut runs = Vec::new();
     for e in entries.iter().filter(|e| e.id != MenuId::Separator) {
         let run = ui.shape(e.label, &style);
         text_w = text_w.max(run.width.ceil());
         text_h = run.height.ceil();
         ascent = run.baseline;
+        runs.push(run);
     }
     let left = ICON_COLUMN + ITEM_SPACING;
     let right = INDICATOR + ITEM_SPACING;
@@ -420,7 +464,7 @@ pub fn menu_layout(ui: &mut Ui, entries: &[MenuEntry], dpr: f64) -> MenuLayout {
         }
     }
     let size = ((row_w + 2.0 * MENU_MARGIN) as i32, (y + MENU_MARGIN) as i32);
-    MenuLayout { size, rows, separators, text_top: ITEM_MARGIN_H + ((inner_h - text_h) / 2.0).trunc(), ascent }
+    MenuLayout { size, rows, separators, text_top: ITEM_MARGIN_H + ((inner_h - text_h) / 2.0).trunc(), ascent, runs }
 }
 
 /// The entry under a point (an index into the entries).
@@ -436,7 +480,7 @@ pub fn paint_menu(ui: &mut Ui, entries: &[MenuEntry], lay: &MenuLayout, hover: O
     let contents_left = MENU_MARGIN + ITEM_MARGIN_W + TEXT_LEFT_MARGIN;
     let icon_x = contents_left + ((ICON_COLUMN - f64::from(ICON_BOX)) / 2.0).trunc();
     let text_x = contents_left + ICON_COLUMN - 1.0 + ITEM_SPACING + 1.0;
-    for &(i, x, y, rw, rh) in &lay.rows {
+    for (&(i, x, y, rw, rh), run) in lay.rows.iter().zip(&lay.runs) {
         let e = &entries[i];
         if hover == Some(i) {
             fill_round(&mut pm, (x, y, rw, rh), 3.0, accent, 0.22, dpr);
@@ -444,8 +488,7 @@ pub fn paint_menu(ui: &mut Ui, entries: &[MenuEntry], lay: &MenuLayout, hover: O
         let contents_h = rh - 2.0 * ITEM_MARGIN_H;
         let icon_y = y + ITEM_MARGIN_H + ((contents_h - ICON_COLUMN) / 2.0).trunc() + ((ICON_COLUMN - f64::from(ICON_BOX)) / 2.0).trunc();
         draw_icon(ui, &mut pm, e.icon, ICON_BOX, (icon_x, icon_y), 1.0, dpr);
-        let run = ui.shape(e.label, &style);
-        ui.engine.draw(&mut pm, &run, &style, text_x, y + lay.text_top + lay.ascent - run.baseline, Raster::Freetype);
+        ui.engine.draw(&mut pm, run, &style, text_x, y + lay.text_top + lay.ascent - run.baseline, Raster::Freetype);
     }
     let sep = [ui.fg[0], ui.fg[1], ui.fg[2]];
     for &(x, y, rw) in &lay.separators {
@@ -468,10 +511,20 @@ pub struct ListLook<'a> {
     pub offset: f64,
 }
 
-/// The list's picture: the `dialogs/background` frame and the rows inside `drop`, shifted by `dropOffset` inside the clipped window.
-pub fn paint_list(ui: &mut Ui, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> {
-    let (w, h) = list::size(look.wins.len());
-    let (dw, dh) = (device(f64::from(w), dpr), device(f64::from(h), dpr));
+struct ListCache {
+    wins: Vec<WinRef>,
+    hover: Option<(usize, bool)>,
+    menu_row: Option<usize>,
+    accent: [u8; 3],
+    dpr_bits: u64,
+    content: Pixmap,
+}
+
+thread_local! {
+    static LIST_CACHE: RefCell<Option<ListCache>> = const { RefCell::new(None) };
+}
+
+fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f64) -> Option<Pixmap> {
     let mut content = ui.frame(dw, dh, dpr)?;
     let mut title = ui.style(1.0, dpr);
     // `font.pixelSize: 14`
@@ -506,10 +559,40 @@ pub fn paint_list(ui: &mut Ui, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> 
         }
         draw_icon(ui, &mut content, "window-close", 16, (cx + (list::CLOSE - 16.0) / 2.0, cy + (list::CLOSE - 16.0) / 2.0), if close_hover { 1.0 } else { 0.55 }, dpr);
     }
-    // `drop` shifted by `y: dropOffset` inside `listWindow { clip: true }`
-    let mut out = Pixmap::new(dw, dh)?;
-    out.draw_pixmap(0, (look.offset * dpr).round() as i32, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    Some(out)
+    Some(content)
+}
+
+/// The list's picture: the `dialogs/background` frame and the rows inside `drop`, shifted by `dropOffset` inside the clipped window.
+pub fn paint_list(ui: &mut Ui, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> {
+    let (w, h) = list::size(look.wins.len());
+    let (dw, dh) = (device(f64::from(w), dpr), device(f64::from(h), dpr));
+    let dpr_bits = dpr.to_bits();
+
+    LIST_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|c| {
+            c.wins == look.wins
+                && c.hover == look.hover
+                && c.menu_row == look.menu_row
+                && c.accent == look.accent
+                && c.dpr_bits == dpr_bits
+        });
+        if !hit {
+            let content = paint_list_content(ui, look, dw, dh, dpr)?;
+            *cache = Some(ListCache {
+                wins: look.wins.to_vec(),
+                hover: look.hover,
+                menu_row: look.menu_row,
+                accent: look.accent,
+                dpr_bits,
+                content,
+            });
+        }
+        let c = cache.as_ref()?;
+        let mut out = Pixmap::new(dw, dh)?;
+        out.draw_pixmap(0, (look.offset * dpr).round() as i32, c.content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        Some(out)
+    })
 }
 
 #[cfg(test)]
@@ -538,5 +621,149 @@ mod tests {
         assert_eq!(list_position((1700, 2, 44, 44), (312, 46), SCREEN), (1700 + (44 - 312) / 2, 45));
         assert_eq!(list_position((10, 2, 44, 44), (312, 46), SCREEN).0, 0, "pushed in at the left edge");
         assert_eq!(list_position((2860, 2, 44, 44), (312, 46), SCREEN).0, 2880 - 312, "and at the right edge");
+    }
+
+    const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+
+    fn test_ui() -> Ui {
+        let session = crate::data::sessionconfig::SessionConfig {
+            font_family: "Noto Sans".to_string(),
+            font_pt: 10.0,
+            icon_theme: "breeze".to_string(),
+            theme_name: "default".to_string(),
+            tooltip_delay_ms: 700,
+            startup: Default::default(),
+        };
+        Ui::load(&|_| None, THEME, &session).expect("a font and a theme")
+    }
+
+    fn linear_elide(ui: &mut Ui, text: &str, style: &TextStyle, max: f64) -> String {
+        if ui.shape(text, style).width <= max {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        for n in (0..chars.len()).rev() {
+            let candidate: String = chars[..n].iter().collect::<String>() + "\u{2026}";
+            if ui.shape(&candidate, style).width <= max {
+                return candidate;
+            }
+        }
+        "\u{2026}".to_string()
+    }
+
+    #[test]
+    fn elide_binary_search_matches_linear_scan() {
+        let mut ui = test_ui();
+        let style = ui.style(1.0, 1.0);
+        let samples = [
+            "",
+            "Short",
+            "This is a longer window title for an application window",
+            "A very long document name that definitely exceeds normal limits — Mozilla Firefox (Private Browsing)",
+            "こんにちは世界！日本語テキストのテストです。",
+        ];
+        let widths = [5.0, 20.0, 50.0, 100.0, 150.0, 200.0, 300.0, 1000.0];
+        for text in samples {
+            for &w in &widths {
+                let binary = elide(&mut ui, text, &style, w);
+                let linear = linear_elide(&mut ui, text, &style, w);
+                assert_eq!(binary, linear, "mismatch on text {:?} at max_w {}", text, w);
+                if text.len() > binary.len() {
+                    assert!(binary.ends_with('\u{2026}'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paint_list_caches_static_content_across_animation_offsets() {
+        let mut ui = test_ui();
+        let win = WinRef {
+            slot: 0,
+            child: None,
+            index: 0,
+            uuid: "test-uuid".to_string(),
+            title: "Test Window Title That Gets Elided When Needed".to_string(),
+            icon: None,
+            active: true,
+            minimized: false,
+            desktops: Vec::new(),
+            key: "test".to_string(),
+        };
+        let wins = vec![win];
+        let accent = [100, 150, 200];
+        let dpr = 1.0;
+
+        let look_frame1 = ListLook {
+            wins: &wins,
+            hover: None,
+            menu_row: None,
+            accent,
+            offset: -46.0,
+        };
+        let pm1 = paint_list(&mut ui, &look_frame1, dpr).expect("first paint_list frame");
+
+        // Verify cache is populated
+        let cached_ptr1 = LIST_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            let c = cache.as_ref().expect("cache populated");
+            assert_eq!(c.wins, wins);
+            c.content.data().as_ptr()
+        });
+
+        // Frame 2: only offset changes
+        let look_frame2 = ListLook {
+            wins: &wins,
+            hover: None,
+            menu_row: None,
+            accent,
+            offset: 0.0,
+        };
+        let pm2 = paint_list(&mut ui, &look_frame2, dpr).expect("second paint_list frame");
+
+        // Verify cache hit and same underlying static pixmap was retained
+        let cached_ptr2 = LIST_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            let c = cache.as_ref().expect("cache still populated");
+            c.content.data().as_ptr()
+        });
+        assert_eq!(cached_ptr1, cached_ptr2, "static content pixmap reused across offset frames");
+        assert_eq!(pm1.width(), pm2.width());
+        assert_eq!(pm1.height(), pm2.height());
+
+        // Frame 3: hover changes -> cache invalidates and updates
+        let look_hover = ListLook {
+            wins: &wins,
+            hover: Some((0, false)),
+            menu_row: None,
+            accent,
+            offset: 0.0,
+        };
+        let _pm3 = paint_list(&mut ui, &look_hover, dpr).expect("hover paint_list frame");
+        LIST_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            let c = cache.as_ref().expect("cache updated");
+            assert_eq!(c.hover, Some((0, false)));
+        });
+    }
+
+    #[test]
+    fn menu_layout_caches_shaped_runs_and_paint_menu_uses_them() {
+        let mut ui = test_ui();
+        let entries = [
+            MenuEntry { id: MenuId::NewWindow, label: "New Window", icon: "window-new" },
+            MenuEntry { id: MenuId::Separator, label: "", icon: "" },
+            MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" },
+        ];
+        let lay = menu_layout(&mut ui, &entries, 1.0);
+        // Non-separator entries (NewWindow, Close) have shaped runs cached in lay
+        assert_eq!(lay.runs.len(), 2);
+        assert_eq!(lay.rows.len(), 2);
+
+        // paint_menu runs without needing to re-shape
+        let pm_default = paint_menu(&mut ui, &entries, &lay, None, [30, 100, 200], 1.0);
+        assert!(pm_default.is_some());
+        let pm_hover = paint_menu(&mut ui, &entries, &lay, Some(0), [30, 100, 200], 1.0);
+        assert!(pm_hover.is_some());
     }
 }
