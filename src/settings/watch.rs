@@ -131,7 +131,11 @@ impl DirWatch {
         inotify::add_watch(
             &fd,
             dir,
-            inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE,
+            inotify::WatchFlags::CLOSE_WRITE
+                | inotify::WatchFlags::CREATE
+                | inotify::WatchFlags::MOVED_TO
+                | inotify::WatchFlags::MOVED_FROM
+                | inotify::WatchFlags::DELETE,
         )?;
         Ok(DirWatch { fd, filter: Filter::Name(name) })
     }
@@ -517,6 +521,23 @@ mod tests {
         std::fs::remove_file(dir.file()).expect("rm");
         run_for(&mut event_loop, &mut probe, DEBOUNCE_MS + 400);
         assert_eq!(probe.fired, 2);
+    }
+
+    #[test]
+    fn moving_the_file_away_fires_after_the_debounce() {
+        let dir = Scratch::new();
+        dir.replace("{}");
+        let mut event_loop: calloop::EventLoop<'static, Probe> = calloop::EventLoop::try_new().expect("loop");
+        watch(&event_loop.handle(), &dir.file(), |p| &mut p.debounce, |p| p.fired += 1).expect("watch");
+        let mut probe = Probe::default();
+        run_for(&mut event_loop, &mut probe, DEBOUNCE_MS + 100);
+        assert_eq!(probe.fired, 0);
+
+        // moving panel.json away (mv panel.json panel.json.bak)
+        let bak = dir.0.join("panel.json.bak");
+        std::fs::rename(dir.file(), &bak).expect("rename away");
+        run_for(&mut event_loop, &mut probe, DEBOUNCE_MS + 400);
+        assert_eq!(probe.fired, 1, "moving the file away must fire an event");
     }
 
     #[test]
