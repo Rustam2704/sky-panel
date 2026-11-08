@@ -197,6 +197,7 @@ pub struct App {
     pub(crate) surfaces: Surfaces,
     /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
     popup_active: popupstate::Active,
+    coalesce_armed: bool,
     pub(crate) exit: bool,
     pub(crate) session: crate::data::sessionconfig::SessionConfig,
 }
@@ -265,6 +266,7 @@ impl App {
             tray: TrayCtl::new(&start.theme_text, &start.session),
             surfaces,
             popup_active: popupstate::Active::NONE,
+            coalesce_armed: false,
             exit: false,
             session: start.session,
         })
@@ -1006,6 +1008,21 @@ impl WindowsHost for App {
         }) {
             Ok(token) => self.startup_timer = Some((token, deadline)),
             Err(e) => log::error("timer-failed", &[("error", &e.to_string())]),
+        }
+    }
+
+    fn schedule_coalesce(&mut self) {
+        if self.coalesce_armed {
+            return;
+        }
+        if let Some(handle) = self.loop_handle.clone() {
+            self.coalesce_armed = true;
+            let _ = handle.insert_idle(|app: &mut App| {
+                app.coalesce_armed = false;
+                super::plasma_window::flush(app);
+            });
+        } else {
+            super::plasma_window::flush(self);
         }
     }
 }

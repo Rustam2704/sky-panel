@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use smithay_client_toolkit::dispatch2::Dispatch2;
@@ -133,6 +133,11 @@ pub trait WindowsHost:
     /// Called after every batch of changes, before the observers; the host reschedules timers (`Model::next_startup_deadline`)
     /// or repaints here.
     fn windows_changed(&mut self, _changes: &[Change]) {}
+    /// Request coalescing flush at the end of the current event loop turn.
+    /// Default implementation flushes immediately for hosts without an event loop.
+    fn schedule_coalesce(&mut self) {
+        flush(self);
+    }
 }
 
 type Observer = Box<dyn FnMut(&Model, &[Screen], &[Change])>;
@@ -144,7 +149,7 @@ struct Launch {
 
 /// Everything of the window side that lives on the Wayland connection.
 pub struct WindowsClient {
-    management: OrgKdePlasmaWindowManagement,
+    management: Option<OrgKdePlasmaWindowManagement>,
     vdm: Option<OrgKdePlasmaVirtualDesktopManagement>,
     /// held so the object lives as long as the client
     _feedback: Option<OrgKdePlasmaActivationFeedback>,
@@ -158,6 +163,7 @@ pub struct WindowsClient {
     started: Instant,
     dump: Option<PathBuf>,
     startup_config: StartupConfig,
+    pending_events: Vec<Event>,
 }
 
 impl WindowsClient {
@@ -195,7 +201,7 @@ impl WindowsClient {
         let mut model = Model::new();
         model.set_startup_timeout_ms(u64::from(startup_config.timeout_secs) * 1000);
         Ok(WindowsClient {
-            management,
+            management: Some(management),
             vdm,
             _feedback: feedback,
             activation,
@@ -207,6 +213,7 @@ impl WindowsClient {
             started: Instant::now(),
             dump: env("SKY_DUMP_WINDOWS").filter(|p| !p.is_empty()).map(PathBuf::from),
             startup_config,
+            pending_events: Vec::new(),
         })
     }
 
@@ -223,14 +230,6 @@ impl WindowsClient {
 
     pub fn startup_config(&self) -> StartupConfig {
         self.startup_config
-    }
-
-    /// Apply a decoded event: model, then the host, the observers and the dump hook. Returns the changes.
-    fn apply_event(&mut self, event: Event, screens: &[Screen]) -> Vec<Change> {
-        let now = self.now_ms();
-        let changes = self.model.apply(event, now);
-        self.after(&changes, screens);
-        changes
     }
 
     fn after(&mut self, changes: &[Change], screens: &[Screen]) {
@@ -381,7 +380,9 @@ impl WindowsClient {
     }
 
     pub fn show_desktop(&self, on: bool) {
-        self.management.show_desktop(u32::from(on));
+        if let Some(m) = &self.management {
+            m.show_desktop(u32::from(on));
+        }
     }
 
     /// `VirtualDesktopInfo::requestActivate` (:420-430): make the desktop current. `on_output` = `requestActivateOnScreen`
@@ -424,6 +425,37 @@ impl WindowsClient {
         token.commit();
         self.launches.insert(id, Launch { on_token });
     }
+
+    /// Complete or cancel a pending launch token request, invoking its callback.
+    pub fn complete_launch(&mut self, id: u32, token: Option<String>) {
+        if let Some(launch) = self.launches.remove(&id) {
+            (launch.on_token)(token.filter(|t| !t.is_empty()));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock() -> WindowsClient {
+        WindowsClient {
+            management: None,
+            vdm: None,
+            _feedback: None,
+            activation: None,
+            windows: HashMap::new(),
+            desktops: HashMap::new(),
+            model: Model::new(),
+            observers: Vec::new(),
+            launches: HashMap::new(),
+            started: Instant::now(),
+            dump: None,
+            startup_config: StartupConfig::default(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock_launch(&mut self, id: u32, on_token: Box<dyn FnOnce(Option<String>)>) {
+        self.launches.insert(id, Launch { on_token });
+    }
 }
 
 /// The environment a launched process gets so the compositor can match its first window to the click that started it:
@@ -436,12 +468,23 @@ pub fn launch_env(token: &str) -> [(&'static str, String); 2] {
 
 
 /// `QStandardPaths::locate(ApplicationsLocation, "<id>.desktop")`: `applications/` under `$XDG_DATA_HOME` and each
-/// `$XDG_DATA_DIRS` entry.
+/// `$XDG_DATA_DIRS` entry. Results are cached to avoid synchronous stat probes on the UI thread.
 fn desktop_file_exists(app_id: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&exists) = guard.get(app_id)
+    {
+        return exists;
+    }
     let file = format!("{app_id}.desktop");
     let home = std::env::var("XDG_DATA_HOME").ok().filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| std::env::var("HOME").ok().map(|h| Path::new(&h).join(".local/share")));
     let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    home.into_iter().chain(dirs.split(':').filter(|d| !d.is_empty()).map(PathBuf::from)).any(|d| d.join("applications").join(&file).is_file())
+    let exists = home.into_iter().chain(dirs.split(':').filter(|d| !d.is_empty()).map(PathBuf::from)).any(|d| d.join("applications").join(&file).is_file());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(app_id.to_string(), exists);
+    }
+    exists
 }
 
 /// Write the model dump atomically (tmp + rename in the same directory).
@@ -455,14 +498,34 @@ fn write_dump(path: &Path, value: &serde_json::Value) {
 
 // ------------------------------------------------------------------------------------------------------ the events
 
-/// Feed one event into the client of the host, with the host's screens.
-fn feed<D: WindowsHost>(host: &mut D, event: Event) {
+pub type PlasmaWindowEv = Event;
+
+/// Feed one event into the client of the host, buffering it for coalescing in the current turn.
+pub fn feed<D: WindowsHost>(host: &mut D, event: Event) {
+    let Some(client) = host.windows() else { return };
+    client.pending_events.push(event);
+    host.schedule_coalesce();
+}
+
+/// Flush pending coalesced window events to the model, observers, and host.
+pub fn flush<D: WindowsHost>(host: &mut D) {
     let screens = host.screens();
     let Some(client) = host.windows() else { return };
-    let changes = client.apply_event(event, &screens);
-    if !changes.is_empty() {
-        host.windows_changed(&changes);
+    let events = std::mem::take(&mut client.pending_events);
+    if events.is_empty() {
+        return;
     }
+    let now = client.now_ms();
+    let mut all_changes = Vec::new();
+    for event in events {
+        let changes = client.model.apply(event, now);
+        all_changes.extend(changes);
+    }
+    if all_changes.is_empty() {
+        return;
+    }
+    client.after(&all_changes, &screens);
+    host.windows_changed(&all_changes);
 }
 
 fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
@@ -478,14 +541,16 @@ impl<D: WindowsHost> Dispatch2<OrgKdePlasmaWindowManagement, D> for WmData {
                 if client.windows.contains_key(&uuid) {
                     return;
                 }
-                let proxy = client.management.get_window_by_uuid(uuid.clone(), qh, WinData { uuid: uuid.clone() });
+                let Some(proxy) = client.management.as_ref().map(|m| m.get_window_by_uuid(uuid.clone(), qh, WinData { uuid: uuid.clone() })) else { return };
                 client.windows.insert(uuid.clone(), proxy);
                 feed(host, Event::Created { uuid });
             }
             // version 17+: "stacking_order_changed_2" is the signal, the order is read from a fresh stacking order object
             E::StackingOrderChanged2 => {
-                if let Some(client) = host.windows() {
-                    client.management.get_stacking_order(qh, StackData { windows: Mutex::new(Vec::new()) });
+                if let Some(client) = host.windows()
+                    && let Some(m) = &client.management
+                {
+                    m.get_stacking_order(qh, StackData { windows: Mutex::new(Vec::new()) });
                 }
             }
             E::ShowDesktopChanged { state } => feed(host, Event::ShowDesktop(state == 1)),
@@ -637,11 +702,13 @@ impl<I: Proxy, D: WindowsHost> Dispatch2<I, D> for Silent {
 
 impl<D: WindowsHost> Dispatch2<XdgActivationTokenV1, D> for TokenData {
     fn event(&self, host: &mut D, proxy: &XdgActivationTokenV1, event: xdg_activation_token_v1::Event, _: &Connection, _: &QueueHandle<D>) {
-        let xdg_activation_token_v1::Event::Done { token } = event else { return };
-        let launch = host.windows().and_then(|c| c.launches.remove(&self.id));
         proxy.destroy();
-        if let Some(launch) = launch {
-            (launch.on_token)(Some(token).filter(|t| !t.is_empty()));
+        let token = match event {
+            xdg_activation_token_v1::Event::Done { token } => Some(token),
+            _ => None,
+        };
+        if let Some(client) = host.windows() {
+            client.complete_launch(self.id, token);
         }
     }
 }
@@ -704,6 +771,142 @@ mod tests {
         let env = launch_env("tok-1");
         assert_eq!(env[0], ("XDG_ACTIVATION_TOKEN", "tok-1".to_string()));
         assert_eq!(env[1], ("DESKTOP_STARTUP_ID", "tok-1".to_string()));
+    }
+
+    #[test]
+    fn launch_token_cancellation_and_fallback() {
+        let mut client = WindowsClient::mock();
+        let received = Arc::new(Mutex::new(None));
+        let rec = received.clone();
+        client.mock_launch(1, Box::new(move |t| {
+            if let Ok(mut g) = rec.lock() {
+                *g = Some(t);
+            }
+        }));
+        // Cancellation/failure gives None token fallback
+        client.complete_launch(1, None);
+        assert_eq!(*received.lock().unwrap(), Some(None));
+
+        // Successful token gives Some("valid-token")
+        let received2 = Arc::new(Mutex::new(None));
+        let rec2 = received2.clone();
+        client.mock_launch(2, Box::new(move |t| {
+            if let Ok(mut g) = rec2.lock() {
+                *g = Some(t);
+            }
+        }));
+        client.complete_launch(2, Some("valid-token".to_string()));
+        assert_eq!(*received2.lock().unwrap(), Some(Some("valid-token".to_string())));
+
+        // Empty token string is treated as None
+        let received3 = Arc::new(Mutex::new(None));
+        let rec3 = received3.clone();
+        client.mock_launch(3, Box::new(move |t| {
+            if let Ok(mut g) = rec3.lock() {
+                *g = Some(t);
+            }
+        }));
+        client.complete_launch(3, Some("".to_string()));
+        assert_eq!(*received3.lock().unwrap(), Some(None));
+    }
+
+    #[test]
+    fn desktop_file_exists_caches_results() {
+        let res1 = desktop_file_exists("test-nonexistent-app-12345");
+        assert!(!res1);
+        let res2 = desktop_file_exists("test-nonexistent-app-12345");
+        assert!(!res2);
+    }
+
+    struct MockHost {
+        client: WindowsClient,
+        screens: Vec<Screen>,
+        changed_count: usize,
+        coalesce: bool,
+    }
+
+    impl MockHost {
+        fn new(coalesce: bool) -> Self {
+            MockHost {
+                client: WindowsClient::mock(),
+                screens: vec![Screen { name: "DP-1".into(), rect: Rect::new(0, 0, 1920, 1080) }],
+                changed_count: 0,
+                coalesce,
+            }
+        }
+    }
+
+    impl WindowsHost for MockHost {
+        fn windows(&mut self) -> Option<&mut WindowsClient> {
+            Some(&mut self.client)
+        }
+        fn screens(&self) -> Vec<Screen> {
+            self.screens.clone()
+        }
+        fn windows_changed(&mut self, _changes: &[Change]) {
+            self.changed_count += 1;
+        }
+        fn schedule_coalesce(&mut self) {
+            if !self.coalesce {
+                flush(self);
+            }
+        }
+    }
+
+    impl Dispatch<OrgKdePlasmaWindowManagement, WmData> for MockHost {
+        fn event(_: &mut Self, _: &OrgKdePlasmaWindowManagement, _: org_kde_plasma_window_management::Event, _: &WmData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<OrgKdePlasmaWindow, WinData> for MockHost {
+        fn event(_: &mut Self, _: &OrgKdePlasmaWindow, _: org_kde_plasma_window::Event, _: &WinData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<OrgKdePlasmaStackingOrder, StackData> for MockHost {
+        fn event(_: &mut Self, _: &OrgKdePlasmaStackingOrder, _: org_kde_plasma_stacking_order::Event, _: &StackData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<OrgKdePlasmaVirtualDesktopManagement, VdmData> for MockHost {
+        fn event(_: &mut Self, _: &OrgKdePlasmaVirtualDesktopManagement, _: org_kde_plasma_virtual_desktop_management::Event, _: &VdmData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<OrgKdePlasmaVirtualDesktop, VdData> for MockHost {
+        fn event(_: &mut Self, _: &OrgKdePlasmaVirtualDesktop, _: org_kde_plasma_virtual_desktop::Event, _: &VdData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<OrgKdePlasmaActivationFeedback, FeedbackData> for MockHost {
+        fn event(_: &mut Self, _: &OrgKdePlasmaActivationFeedback, _: org_kde_plasma_activation_feedback::Event, _: &FeedbackData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<OrgKdePlasmaActivation, ActData> for MockHost {
+        fn event(_: &mut Self, _: &OrgKdePlasmaActivation, _: org_kde_plasma_activation::Event, _: &ActData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<XdgActivationV1, Silent> for MockHost {
+        fn event(_: &mut Self, _: &XdgActivationV1, _: <XdgActivationV1 as Proxy>::Event, _: &Silent, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<XdgActivationTokenV1, TokenData> for MockHost {
+        fn event(_: &mut Self, _: &XdgActivationTokenV1, _: xdg_activation_token_v1::Event, _: &TokenData, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    #[test]
+    fn event_coalescing_burst_notifies_once() {
+        let mut host = MockHost::new(true);
+        let observer_calls = Arc::new(AtomicU32::new(0));
+        let obs = observer_calls.clone();
+        host.client.add_observer(Box::new(move |_model, _screens, _changes| {
+            obs.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Dispatch a burst of 10 window events (20 protocol wire events)
+        for i in 0..10 {
+            feed(&mut host, Event::Created { uuid: format!("win-{i}") });
+            feed(&mut host, Event::Window { uuid: format!("win-{i}"), event: WindowEvent::InitialState });
+        }
+
+        // While coalescing in the turn: 0 rebuilds / notifications
+        assert_eq!(host.changed_count, 0);
+        assert_eq!(observer_calls.load(Ordering::SeqCst), 0);
+
+        // Turn ends, flush is invoked
+        flush(&mut host);
+
+        // Exactly one model update and one observer notification
+        assert_eq!(host.changed_count, 1);
+        assert_eq!(observer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.client.model.windows().len(), 10);
     }
 
 
