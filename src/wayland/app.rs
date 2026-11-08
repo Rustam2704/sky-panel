@@ -229,6 +229,8 @@ impl App {
             build_output: None,
         };
         let actions = Actions::new(&inputs.items, std::env::var_os("XDG_RUNTIME_DIR"));
+        let mut surfaces = Surfaces::new(&env, &theme_text, &start.session);
+        surfaces.build_shadows(&mut pool);
         Ok(App {
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
@@ -261,7 +263,7 @@ impl App {
             memory: None,
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text, &start.session),
-            surfaces: Surfaces::new(&env, &theme_text, &start.session),
+            surfaces,
             popup_active: popupstate::Active::NONE,
             exit: false,
             session: start.session,
