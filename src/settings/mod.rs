@@ -1174,4 +1174,21 @@ mod tests {
         assert_eq!(fc.cached("CustomTestFont"), None);
         assert_eq!(fc.cached("MockFamily"), None);
     }
+
+    /// `session_looks_changed` calls `SystemFcMatch::clear_cache()` before rebuilding `Ui` so that a
+    /// font-family change is freshly resolved rather than served from a stale cache entry.
+    #[test]
+    fn fc_cache_is_empty_after_clear_cache() {
+        SystemFcMatch::clear_cache();
+        let fc = SystemFcMatch;
+        // Populate the cache with an arbitrary entry simulating a previously resolved family.
+        fc.insert_cached("OldFamily", Ok("/usr/share/fonts/old.ttf".to_string()));
+        assert_eq!(fc.cached("OldFamily"), Some(Ok("/usr/share/fonts/old.ttf".to_string())));
+
+        // A look change (font/icon-theme/theme) calls clear_cache before Ui::load.
+        SystemFcMatch::clear_cache();
+
+        // The old entry must be gone so the new family resolution is not short-circuited.
+        assert_eq!(fc.cached("OldFamily"), None, "FC_CACHE must be empty after clear_cache");
+    }
 }

@@ -302,9 +302,7 @@ impl Win {
 /// surface: the wire's order). There is no other way to close one, so a window cannot outlive the state that owns it.
 impl Drop for Win {
     fn drop(&mut self) {
-        if self.which == Which::List {
-            LIST_CACHE.with(|c| *c.borrow_mut() = None);
-        }
+        LIST_CACHE.with(|c| *c.borrow_mut() = None);
         self.popup.destroy();
         self.xdg.destroy();
         self.surface.attach(None, 0, 0);
@@ -516,6 +514,8 @@ struct ListCache {
     hover: Option<(usize, bool)>,
     menu_row: Option<usize>,
     accent: [u8; 3],
+    /// foreground colour used for text and separators; a theme change must miss the cache
+    fg: [u8; 4],
     dpr_bits: u64,
     content: Pixmap,
 }
@@ -575,6 +575,7 @@ pub fn paint_list(ui: &mut Ui, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> 
                 && c.hover == look.hover
                 && c.menu_row == look.menu_row
                 && c.accent == look.accent
+                && c.fg == ui.fg
                 && c.dpr_bits == dpr_bits
         });
         if !hit {
@@ -584,6 +585,7 @@ pub fn paint_list(ui: &mut Ui, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> 
                 hover: look.hover,
                 menu_row: look.menu_row,
                 accent: look.accent,
+                fg: ui.fg,
                 dpr_bits,
                 content,
             });

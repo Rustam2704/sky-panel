@@ -467,11 +467,27 @@ pub fn launch_env(token: &str) -> [(&'static str, String); 2] {
 }
 
 
+/// The module-level cache for [`desktop_file_exists`]: keyed on `app_id`, value is whether a `.desktop` file was found.
+/// Cleared by [`clear_desktop_file_cache`] when `KSycoca::databaseChanged` signals a service rescan.
+static DESKTOP_FILE_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+fn desktop_file_cache() -> &'static Mutex<HashMap<String, bool>> {
+    DESKTOP_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop all entries from the `desktop_file_exists` cache so that a newly installed application is
+/// not stuck as "missing" until restart.  Called from `services_changed` when `KSycoca` signals
+/// that the `.desktop` database has changed.
+pub fn clear_desktop_file_cache() {
+    if let Ok(mut guard) = desktop_file_cache().lock() {
+        guard.clear();
+    }
+}
+
 /// `QStandardPaths::locate(ApplicationsLocation, "<id>.desktop")`: `applications/` under `$XDG_DATA_HOME` and each
 /// `$XDG_DATA_DIRS` entry. Results are cached to avoid synchronous stat probes on the UI thread.
 fn desktop_file_exists(app_id: &str) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = desktop_file_cache();
     if let Ok(guard) = cache.lock()
         && let Some(&exists) = guard.get(app_id)
     {
@@ -816,6 +832,27 @@ mod tests {
         assert!(!res1);
         let res2 = desktop_file_exists("test-nonexistent-app-12345");
         assert!(!res2);
+    }
+
+    /// `services_changed` calls `clear_desktop_file_cache()` so a newly installed application is
+    /// not stuck as "missing" after `KSycoca::databaseChanged`.
+    #[test]
+    fn desktop_file_cache_is_empty_after_clear() {
+        // Seed a known-absent entry so the cache is non-empty.
+        let absent_id = "test-clear-cache-nonexistent-9876";
+        let _ = desktop_file_exists(absent_id);
+        // Verify it was cached.
+        {
+            let guard = desktop_file_cache().lock().expect("lock");
+            assert!(guard.contains_key(absent_id), "entry must be cached before clear");
+        }
+        // Simulate what services_changed calls.
+        clear_desktop_file_cache();
+        // The cache must be empty so the next lookup is a fresh probe.
+        {
+            let guard = desktop_file_cache().lock().expect("lock");
+            assert!(guard.is_empty(), "cache must be empty after clear_desktop_file_cache");
+        }
     }
 
     struct MockHost {

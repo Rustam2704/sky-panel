@@ -503,6 +503,9 @@ impl App {
     /// `KIconLoader::iconChanged` / the font change of the platform theme: every resource made from the session's font or icon theme
     /// is made again and every panel's scene is rebuilt (the same tail as a `panel.json` change, `apply_settings`).
     pub(crate) fn session_looks_changed(&mut self) {
+        // The font family may have changed: drop the fc-match cache so the new family is freshly
+        // resolved and stale paths for the previous family do not persist across theme changes.
+        crate::settings::SystemFcMatch::clear_cache();
         let env = |k: &str| std::env::var(k).ok();
         let theme_text = self.inputs.live.theme_text().to_string();
         self.surfaces.reload_ui(&env, &theme_text, &self.session);
@@ -518,6 +521,9 @@ impl App {
     /// `KSycoca::databaseChanged` after the 100 ms timer: the `.desktop` directories are scanned again, the cached application data is
     /// dropped and every dock follows (launchertasksmodel.cpp:104, waylandtasksmodel.cpp:510).
     pub(crate) fn services_changed(&mut self) {
+        // The .desktop database changed: drop the negative (and stale positive) cache so a newly
+        // installed application is not stuck as "missing" until restart.
+        super::plasma_window::clear_desktop_file_cache();
         let db = crate::data::appdata::ServiceDb::from_env(&|k| std::env::var(k).ok());
         log::info("services-reloaded", &[("count", &db.services().len().to_string())]);
         self.dock.reload(db);
