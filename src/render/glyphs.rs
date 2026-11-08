@@ -6,7 +6,9 @@
 //! off, so coordinates are exact font units). The 0.7 fixture `glyphs.json` (written by running the original) is the oracle:
 //! advances, ink bounds, the SVG path strings (sha256) and the placed paths of `text_paths`/`tabular_paths`.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use cosmic_text::{CacheKey, CacheKeyFlags, Command, FontSystem, SwashCache};
 
@@ -305,14 +307,15 @@ pub struct TabularAt {
 }
 
 /// The outline cache of `glyphs.py`: Diablo plus the Cyrillic companion, or one font override for both.
+#[derive(Clone)]
 pub struct Glyphs {
-    primary: OutlineFont,
-    fallback: Option<OutlineFont>,
+    primary: Rc<RefCell<OutlineFont>>,
+    fallback: Option<Rc<RefCell<OutlineFont>>>,
     em: i32,
     base: f64,
     cap: f64,
     text_scale: f64,
-    cache: std::collections::HashMap<char, Option<Glyph>>,
+    cache: Rc<RefCell<std::collections::HashMap<char, Option<Glyph>>>>,
 }
 
 impl Glyphs {
@@ -320,7 +323,15 @@ impl Glyphs {
     pub fn diablo(diablo: &Path, cyr: &Path) -> std::io::Result<Self> {
         let primary = OutlineFont::open(diablo)?;
         let fallback = OutlineFont::open(cyr).ok();
-        Ok(Self { primary, fallback, em: DIABLO_EM, base: DIABLO_BASE, cap: DIABLO_CAP, text_scale: 1.0, cache: Default::default() })
+        Ok(Self {
+            primary: Rc::new(RefCell::new(primary)),
+            fallback: fallback.map(|f| Rc::new(RefCell::new(f))),
+            em: DIABLO_EM,
+            base: DIABLO_BASE,
+            cap: DIABLO_CAP,
+            text_scale: 1.0,
+            cache: Default::default(),
+        })
     }
 
     /// A font override of `panel.json` (`look.font` / item font): the same file serves as the Cyrillic companion; `EM`, `BASE`
@@ -345,7 +356,15 @@ impl Glyphs {
             let top = ys.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max);
             (base, top - base)
         };
-        Ok(Self { primary, fallback: None, em, base, cap, text_scale, cache: Default::default() })
+        Ok(Self {
+            primary: Rc::new(RefCell::new(primary)),
+            fallback: None,
+            em,
+            base,
+            cap,
+            text_scale,
+            cache: Default::default(),
+        })
     }
 
     pub fn em(&self) -> i32 {
@@ -360,16 +379,15 @@ impl Glyphs {
 
     /// `glyph(ch)`: `(path, advance, xmin, xmax)`; a space or a char without an outline is empty with advance `EM // 4`.
     pub fn glyph(&mut self, ch: char) -> Glyph {
-        let found = if ch == ' ' {
-            None
-        } else if let Some(g) = self.cache.get(&ch) {
-            g.clone()
-        } else {
-            let g = self.primary.glyph(ch).or_else(|| self.fallback.as_mut().and_then(|f| f.glyph(ch)));
-            self.cache.insert(ch, g.clone());
-            g
-        };
-        found.unwrap_or(Glyph { path: Vec::new(), advance: self.em / 4, xmin: 0.0, xmax: 0.0 })
+        if ch == ' ' {
+            return Glyph { path: Vec::new(), advance: self.em / 4, xmin: 0.0, xmax: 0.0 };
+        }
+        if let Some(g) = self.cache.borrow().get(&ch).cloned() {
+            return g.unwrap_or(Glyph { path: Vec::new(), advance: self.em / 4, xmin: 0.0, xmax: 0.0 });
+        }
+        let g = self.primary.borrow_mut().glyph(ch).or_else(|| self.fallback.as_ref().and_then(|f| f.borrow_mut().glyph(ch)));
+        self.cache.borrow_mut().insert(ch, g.clone());
+        g.unwrap_or(Glyph { path: Vec::new(), advance: self.em / 4, xmin: 0.0, xmax: 0.0 })
     }
 
     /// `em_px(dpi)`: pixels per em of "Diablo 18" at the screen DPI.

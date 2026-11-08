@@ -488,12 +488,9 @@ fn pill_mask(x: f64, y: f64, width: f64, height: f64, w: usize, h: usize) -> Vec
     coverage(&poly, w, h)
 }
 
-/// `badge(icons, count)` of `telegram_panel.py` on the in-memory `base` (`telegram-accent.png` as cairo reads it). The picture as Qt gets it
-/// from the PNG (already [`through_png`]).
-pub fn badge(base: &Pixmap, label: &str, accent: Rgb, font_path: &Path, hint: Hint) -> Option<Pixmap> {
+/// `badge` with a pre-loaded [`CairoFont`].
+pub fn badge_with_font(base: &Pixmap, label: &str, accent: Rgb, font: &CairoFont) -> Option<Pixmap> {
     let mut surface = base.clone();
-    let size = if label.chars().count() < 3 { 11.0 } else { 9.0 };
-    let font = CairoFont::open(font_path, size, hint).ok()?;
     let e = font.extents(label)?;
     let width = f64::max(18.0, e.width + 8.0);
     let (x, y, height) = (f64::from(surface.width()) - width - 1.0, 1.0, PILL_H);
@@ -513,6 +510,14 @@ pub fn badge(base: &Pixmap, label: &str, accent: Rgb, font_path: &Path, hint: Hi
     // the number
     font.show_white(&mut surface, label, x + (width - e.width) / 2.0 - e.x_bearing, y + (height - e.height) / 2.0 - e.y_bearing)?;
     Some(through_png(&surface))
+}
+
+/// `badge(icons, count)` of `telegram_panel.py` on the in-memory `base` (`telegram-accent.png` as cairo reads it). The picture as Qt gets it
+/// from the PNG (already [`through_png`]).
+pub fn badge(base: &Pixmap, label: &str, accent: Rgb, font_path: &Path, hint: Hint) -> Option<Pixmap> {
+    let size = if label.chars().count() < 3 { 11.0 } else { 9.0 };
+    let font = CairoFont::open(font_path, size, hint).ok()?;
+    badge_with_font(base, label, accent, &font)
 }
 
 // ------------------------------------------------------------------------------------------------------------- the art
@@ -546,15 +551,25 @@ pub struct TelegramArt {
     normal: Pixmap,
     accent_base: Pixmap,
     accent: Rgb,
-    font: PathBuf,
-    hint: Hint,
+    font_11: CairoFont,
+    font_9: CairoFont,
     badges: RefCell<HashMap<String, Option<Rc<Pixmap>>>>,
 }
 
 impl TelegramArt {
     pub fn load(icons: &Path, accent: Rgb, font: PathBuf, hint: Hint) -> Option<TelegramArt> {
         let load = |name: &str| Pixmap::load_png(icons.join(name)).ok();
-        Some(TelegramArt { off: load("telegram-off.png")?, normal: load("telegram.png")?, accent_base: load("telegram-accent.png")?, accent, font, hint, badges: RefCell::new(HashMap::new()) })
+        let font_11 = CairoFont::open(&font, 11.0, hint).ok()?;
+        let font_9 = CairoFont::open(&font, 9.0, hint).ok()?;
+        Some(TelegramArt {
+            off: load("telegram-off.png")?,
+            normal: load("telegram.png")?,
+            accent_base: load("telegram-accent.png")?,
+            accent,
+            font_11,
+            font_9,
+            badges: RefCell::new(HashMap::new()),
+        })
     }
 
     /// The picture of an art state (reference px, 45 x 37), `None` when a badge could not be made.
@@ -566,7 +581,10 @@ impl TelegramArt {
                 .badges
                 .borrow_mut()
                 .entry(label.clone())
-                .or_insert_with(|| badge(&self.accent_base, label, self.accent, &self.font, self.hint).map(Rc::new))
+                .or_insert_with(|| {
+                    let font = if label.chars().count() < 3 { &self.font_11 } else { &self.font_9 };
+                    badge_with_font(&self.accent_base, label, self.accent, font).map(Rc::new)
+                })
                 .clone(),
         }
     }
@@ -868,6 +886,17 @@ mod tests {
             assert!(max <= 6 && n <= 45, "{file}: differing px {n} max {max}");
         }
         eprintln!("{}", report.join("\n"));
+    }
+
+    #[test]
+    fn telegram_art_reuses_cached_fonts_across_badge_updates() {
+        let a = art();
+        let pm1 = a.picture(&Art::Badge("1".into())).expect("badge 1");
+        let pm42 = a.picture(&Art::Badge("42".into())).expect("badge 42");
+        let pm100 = a.picture(&Art::Badge("99+".into())).expect("badge 99+");
+        assert_eq!((pm1.width(), pm1.height()), CANVAS);
+        assert_eq!((pm42.width(), pm42.height()), CANVAS);
+        assert_eq!((pm100.width(), pm100.height()), CANVAS);
     }
 
     // ---- 2.2g-presence: the presence rule over a scripted window model and the process fact -------------------------------------------

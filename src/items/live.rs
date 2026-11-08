@@ -116,6 +116,7 @@ pub struct Live {
     cfg_present: bool,
     dpi: f64,
     fonts: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    glyphs: Option<Glyphs>,
     battery_theme: Option<BatteryTheme>,
     gpu_art: Option<Rc<GpuArt>>,
     sys_icons: Option<SysIcons>,
@@ -172,6 +173,10 @@ impl Live {
         live.theme = pyvalue::parse(theme_text).ok();
         live.dpi = dclock::system_dpi(&env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
         live.fonts = dclock::font_dir(&env).map(|d| (d.join("Diablo.ttf"), d.join("DiabloCyr.ttf")));
+        live.glyphs = (|| {
+            let (d, c) = live.fonts.as_ref()?;
+            Glyphs::diablo(d, c).ok()
+        })();
         live.apply_config(cfg, panel.is_file());
         live.sys_icons = match SysIcons::from_theme(Path::new(sysicons::FONT), theme_text) {
             Ok(i) => Some(i),
@@ -189,8 +194,7 @@ impl Live {
         };
         live.ethernet = wifi::ethernet_path(env).and_then(|p| std::fs::read_to_string(p).ok());
         live.badges = (|| {
-            let (d, c) = live.fonts.as_ref()?;
-            let mut glyphs = Glyphs::diablo(d, c).ok()?;
+            let mut glyphs = live.glyphs.clone()?;
             let badge_theme = BadgeTheme::from_json(theme_text).ok()?;
             Some(Rc::new(Badges::render(&badge_theme, &mut glyphs, live.dpi)))
         })();
@@ -256,8 +260,7 @@ impl Live {
             warn("gpu", "mask or colours");
         }
         self.audio_style = (|| {
-            let (d, c) = self.fonts.as_ref()?;
-            let mut glyphs = Glyphs::diablo(d, c).ok()?;
+            let mut glyphs = self.glyphs.clone()?;
             let colors = AudioColors::from_look(&look("audio", theme)?)?;
             Some(Rc::new(AudioStyle::new(colors, MuteMark::Letter, &mut glyphs)))
         })();
@@ -513,10 +516,7 @@ impl Live {
         }
         let env = self.env?;
         let picture = placed.picture;
-        let fonts = || {
-            let (d, c) = self.fonts.as_ref()?;
-            Glyphs::diablo(d, c).ok()
-        };
+        let fonts = || self.glyphs.clone();
         let look = |name: &str| self.theme.as_ref().zip(self.cfg.as_ref()).and_then(|(t, c)| settings::look(LookOf::Name(name), c, t).ok());
         let item: Box<dyn Item> = match kind {
             "clock" => Box::new(ClockItem::new(placed, dpr, crate::theme::Rgb(0, 0, 0))),
@@ -556,5 +556,22 @@ mod tests {
         assert_eq!(live.icon_chain, vec!["breeze".to_string()]);
         live.set_icon_theme("hicolor");
         assert_eq!(live.icon_chain, vec!["hicolor".to_string()]);
+    }
+
+    #[test]
+    fn live_make_item_reuses_parsed_glyphs() {
+        let env: Env2 = |k| match k {
+            "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts").into()),
+            _ => None,
+        };
+        let theme_text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let live = Live::load(env, theme_text, "breeze");
+        assert!(live.glyphs.is_some(), "Live must cache parsed Glyphs");
+
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 50.0, h: 30.0 };
+        let placed = Placed::from(rect);
+        let b1 = live.make_item("battery", placed, 1.0, 1.0);
+        let b2 = live.make_item("battery", placed, 1.0, 1.0);
+        assert!(b1.is_some() && b2.is_some());
     }
 }

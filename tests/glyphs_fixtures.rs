@@ -206,6 +206,21 @@ fn font_override_without_digits_takes_the_os2_cap_height() {
     assert_eq!((r.em(), r.base(), r.cap()), (1000, 0.0, 714.0));
 }
 
+#[test]
+fn glyphs_clone_shares_outlines_and_cache() {
+    let mut g1 = Glyphs::diablo(Path::new(DIABLO), Path::new(CYR)).expect("diablo fonts");
+    let mut g2 = g1.clone();
+    let glyph1 = g1.glyph('5');
+    assert!(!glyph1.path.is_empty());
+    // g2 should get '5' from the shared cache
+    let glyph2 = g2.glyph('5');
+    assert_eq!(glyph1, glyph2);
+    // and glyphs resolved in g2 are visible in g1
+    let glyph_a = g2.glyph('A');
+    let glyph_a1 = g1.glyph('A');
+    assert_eq!(glyph_a, glyph_a1);
+}
+
 // ---- parity ids proven by this file (step 1.3a/1.6; the reviewer greps `parity: <ID>`) ----
 // parity: G2-218
 // parity: G2-223
