@@ -289,19 +289,20 @@ impl ClockItem {
         self.face.as_ref().map(ClockFace::picture)
     }
 
-    fn raster(&mut self, colon: bool, hhmm: u32) -> Option<&Pixmap> {
-        if self.raster_for != Some(hhmm) {
-            self.faces = [None, None];
-            self.ready = None;
-            self.raster_for = Some(hhmm);
-            // the renderer writes both pictures of a minute together
-            for lit in [false, true] {
-                let svg = self.face.as_ref()?.svg(&format!("{hhmm:04}"), lit).ok()?;
-                self.rasterised += 1;
-                self.faces[usize::from(lit)] = self.raster_of.svg(&svg);
-            }
+    fn raster(&mut self, hhmm: u32) {
+        if self.raster_for == Some(hhmm) {
+            return;
         }
-        self.faces[usize::from(colon)].as_ref()
+        self.faces = [None, None];
+        self.ready = None;
+        self.raster_for = Some(hhmm);
+        // the renderer writes both pictures of a minute together
+        let Some(face) = self.face.as_ref() else { return };
+        for lit in [false, true] {
+            let Ok(svg) = face.svg(&format!("{hhmm:04}"), lit) else { return };
+            self.rasterised += 1;
+            self.faces[usize::from(lit)] = self.raster_of.svg(&svg);
+        }
     }
 }
 
@@ -341,6 +342,7 @@ impl Item for ClockItem {
             return None;
         }
         self.shown = Some(now);
+        self.raster(now.1);
         Some(self.bounds)
     }
 
@@ -350,7 +352,7 @@ impl Item for ClockItem {
         let key = (colon, self.lit, hhmm);
         if self.ready.as_ref().map(|r| r.0) != Some(key) {
             let opacity = crate::wayland::input::opacity(self.lit);
-            let Some(raster) = self.raster(colon, hhmm) else { return };
+            let Some(raster) = self.faces[usize::from(colon)].as_ref() else { return };
             let pic = faded(raster, opacity);
             self.ready = Some((key, pic));
         }
@@ -460,6 +462,33 @@ mod tests {
         assert_eq!(c.rasterised, 2, "seconds of the same minute draw from the cache");
         draw(&mut c, 1_700_000_000.0 + 60.0);
         assert_eq!(c.rasterised, 4, "a new minute rasterises both faces");
+    }
+
+    #[test]
+    fn minute_rollover_rasterization_occurs_in_on_second_not_paint_dynamic() {
+        let mut c = item();
+        let mut pm = Pixmap::new(2900, 66).expect("pixmap");
+        assert_eq!(c.rasterised, 0);
+
+        // on_second rasterizes both faces on the initial tick / minute rollover
+        c.on_second(1_700_000_000.0);
+        assert_eq!(c.rasterised, 2, "initial tick rasterizes both faces in on_second");
+
+        // paint_dynamic must NOT perform any SVG rasterization
+        c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
+        assert_eq!(c.rasterised, 2, "paint_dynamic performs no rasterization");
+
+        // Subsequent seconds in the same minute
+        c.on_second(1_700_000_001.0);
+        assert_eq!(c.rasterised, 2, "subsequent second uses cache, no rasterization");
+        c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
+        assert_eq!(c.rasterised, 2, "paint_dynamic uses pre-rasterized face");
+
+        // Minute rollover: rasterization happens in on_second
+        c.on_second(1_700_000_000.0 + 60.0);
+        assert_eq!(c.rasterised, 4, "minute rollover rasterizes in on_second");
+        c.paint_dynamic(&mut pm, IRect::full((2900, 66)));
+        assert_eq!(c.rasterised, 4, "paint_dynamic on rollover does no rasterization");
     }
 
     /// The item draws exactly what the rasteriser makes of the SVG at the device size (lit: opacity 1): no second pipeline.
