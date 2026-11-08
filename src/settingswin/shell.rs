@@ -182,12 +182,12 @@ impl Shell {
         // ---- OK / Apply / Cancel (:404-436)
         g.fill(Rect::new(win.x + side_w + 1.0, win.bottom() - foot_h, win.w - side_w - 1.0, 1.0), 0.0, g.pal.border);
         let by = win.bottom() - foot_h + 11.0;
-        let mut x = win.right() - 16.0 - 96.0;
-        let cancel = g.button("foot.cancel", Rect::new(x, by, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
-        x -= 8.0 + 96.0;
-        let apply = g.button("foot.apply", Rect::new(x, by, 96.0, 30.0), Some("dialog-ok-apply"), "Apply", self.apply_enabled);
-        x -= 8.0 + 96.0;
-        let ok = g.button("foot.ok", Rect::new(x, by, 96.0, 30.0), Some("dialog-ok"), "OK", true);
+        let cancel_x = win.right() - 16.0 - 96.0;
+        let apply_x = cancel_x - 8.0 - 96.0;
+        let ok_x = apply_x - 8.0 - 96.0;
+        let ok = g.button("foot.ok", Rect::new(ok_x, by, 96.0, 30.0), Some("dialog-ok"), "OK", true);
+        let apply = g.button("foot.apply", Rect::new(apply_x, by, 96.0, 30.0), Some("dialog-ok-apply"), "Apply", self.apply_enabled);
+        let cancel = g.button("foot.cancel", Rect::new(cancel_x, by, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
         // Keys.onReturnPressed / onEscapePressed (:480-481): only what no widget took
         let mut key_ok = false;
         let mut key_cancel = false;
@@ -238,20 +238,30 @@ impl Shell {
             g.text(f.x + 16.0, f.y + 54.0 + i as f64 * lh, l, T::NORMAL);
         }
         let y = f.bottom() - 42.0;
-        let mut x = f.right() - 16.0 - 96.0;
-        let cancel = g.button("prompt.cancel", Rect::new(x, y, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
-        x -= 8.0 + 100.0;
-        let discard = g.button("prompt.discard", Rect::new(x, y, 100.0, 30.0), Some("dialog-cancel"), "Discard", true);
-        x -= 8.0 + 96.0;
-        let apply = g.button("prompt.apply", Rect::new(x, y, 96.0, 30.0), Some("dialog-ok-apply"), "Apply", true);
+        let cancel_x = f.right() - 16.0 - 96.0;
+        let discard_x = cancel_x - 8.0 - 100.0;
+        let apply_x = discard_x - 8.0 - 96.0;
+        let apply = g.button("prompt.apply", Rect::new(apply_x, y, 96.0, 30.0), Some("dialog-ok-apply"), "Apply", true);
+        let discard = g.button("prompt.discard", Rect::new(discard_x, y, 100.0, 30.0), Some("dialog-cancel"), "Discard", true);
+        let cancel = g.button("prompt.cancel", Rect::new(cancel_x, y, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
+        let mut enter = false;
         let mut esc = false;
-        if !g.consumed_already() && matches!(g.ev, Some(Ev::Key(Key::Escape, _))) {
-            esc = true;
-            g.consume();
+        if !g.consumed_already() {
+            match g.ev {
+                Some(Ev::Key(Key::Enter, _)) => {
+                    enter = true;
+                    g.consume();
+                }
+                Some(Ev::Key(Key::Escape, _)) => {
+                    esc = true;
+                    g.consume();
+                }
+                _ => {}
+            }
         }
         let _ = with_alpha;
         let _ = Align::Left;
-        if apply {
+        if apply || enter {
             // onApplied: applyAction, then discarded()
             self.apply();
             self.discarded(target);
@@ -295,8 +305,12 @@ fn category(g: &mut Gui, id: &str, r: Rect, icon: &str, name: &str, selected: bo
         }
         _ => {}
     }
+    let pressed = g.pressed(sid) && hit;
     if selected {
-        g.fill(r, 0.0, with_alpha(g.pal.accent, 0.45));
+        let alpha = if pressed { 0.55 } else { 0.45 };
+        g.fill(r, 0.0, with_alpha(g.pal.accent, alpha));
+    } else if pressed {
+        g.fill(r, 0.0, with_alpha(g.pal.accent, 0.35));
     } else if hit {
         g.fill(r, 0.0, with_alpha(g.pal.accent, 0.15));
     }
@@ -311,11 +325,144 @@ fn category(g: &mut Gui, id: &str, r: Rect, icon: &str, name: &str, selected: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::session::system_runner;
+    use crate::settingswin::input::{Ev, Key, Mods};
+    use crate::settingswin::kit::{GuiState, Pal, Pass, id_of};
+    use crate::wayland::surfaces::Ui;
+    use tiny_skia::Pixmap;
 
     #[test]
     fn the_window_opens_at_900_by_700_and_fits_small_screens() {
         assert_eq!(size_rule(None), (900, 700));
         assert_eq!(size_rule(Some((2880, 1800))), (900, 700));
         assert_eq!(size_rule(Some((800, 600))), (800, 600));
+    }
+
+    #[test]
+    fn category_pressed_state_differs_from_hover() {
+        let text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let pal = Pal::from_theme(text);
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, text, &session).expect("ui");
+
+        let r = Rect::new(0.0, 0.0, 100.0, 50.0);
+
+        // Hover pass: pointer is inside r, but not down
+        let mut pm_hover = Pixmap::new(100, 50).expect("pm");
+        let mut gst_hover = GuiState::default();
+        {
+            let mut g = Gui::new(&mut ui, &mut pm_hover, &mut gst_hover, &pal, Pass {
+                dpr: 1.0,
+                ev: Some(Ev::Move(50.0, 25.0)),
+                mods: Mods::default(),
+                paint: true,
+            });
+            category(&mut g, "cat.Icons", r, "preferences-desktop-icons", "Icons", false);
+            g.finish();
+        }
+
+        // Pressed pass: pointer down on the category
+        let mut pm_press = Pixmap::new(100, 50).expect("pm");
+        let mut gst_press = GuiState::default();
+        {
+            let mut g = Gui::new(&mut ui, &mut pm_press, &mut gst_press, &pal, Pass {
+                dpr: 1.0,
+                ev: Some(Ev::Down(50.0, 25.0)),
+                mods: Mods::default(),
+                paint: true,
+            });
+            category(&mut g, "cat.Icons", r, "preferences-desktop-icons", "Icons", false);
+            g.finish();
+        }
+
+        assert_ne!(pm_hover.data(), pm_press.data(), "pressed visual feedback must differ from hover");
+    }
+
+    #[test]
+    fn prompt_frame_applies_on_enter_key() {
+        let text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let pal = Pal::from_theme(text);
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, text, &session).expect("ui");
+        let mut pm = Pixmap::new(900, 700).expect("pm");
+        let mut gst = GuiState::default();
+
+        let mut shell = Shell::new(Box::new(system_runner));
+        shell.apply_enabled = true;
+        shell.request_close();
+        assert!(shell.prompt.is_some(), "prompt should be open");
+
+        let win = Rect::new(0.0, 0.0, 900.0, 700.0);
+        let mut g = Gui::new(&mut ui, &mut pm, &mut gst, &pal, Pass {
+            dpr: 1.0,
+            ev: Some(Ev::Key(Key::Enter, Mods::default())),
+            mods: Mods::default(),
+            paint: false,
+        });
+        shell.frame(&mut g, win);
+        g.finish();
+
+        assert!(shell.prompt.is_none(), "prompt should be dismissed on Enter");
+        assert!(shell.quit, "shell should quit after Enter applied prompt");
+    }
+
+    #[test]
+    fn footer_and_prompt_buttons_evaluate_left_to_right_for_tab_order() {
+        let text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let pal = Pal::from_theme(text);
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, text, &session).expect("ui");
+        let mut pm = Pixmap::new(900, 700).expect("pm");
+        let mut gst = GuiState::default();
+
+        let mut shell = Shell::new(Box::new(system_runner));
+        shell.apply_enabled = true;
+
+        let win = Rect::new(0.0, 0.0, 900.0, 700.0);
+        let mut g = Gui::new(&mut ui, &mut pm, &mut gst, &pal, Pass {
+            dpr: 1.0,
+            ev: None,
+            mods: Mods::default(),
+            paint: false,
+        });
+        shell.frame(&mut g, win);
+        g.finish();
+
+        let ok_id = id_of("foot.ok");
+        let apply_id = id_of("foot.apply");
+        let cancel_id = id_of("foot.cancel");
+
+        let pos_ok = gst.order.iter().position(|&id| id == ok_id).expect("foot.ok in order");
+        let pos_apply = gst.order.iter().position(|&id| id == apply_id).expect("foot.apply in order");
+        let pos_cancel = gst.order.iter().position(|&id| id == cancel_id).expect("foot.cancel in order");
+
+        assert!(pos_ok < pos_apply, "foot.ok must precede foot.apply in Tab order");
+        assert!(pos_apply < pos_cancel, "foot.apply must precede foot.cancel in Tab order");
+
+        shell.request_close();
+        assert!(shell.prompt.is_some());
+
+        let mut g2 = Gui::new(&mut ui, &mut pm, &mut gst, &pal, Pass {
+            dpr: 1.0,
+            ev: None,
+            mods: Mods::default(),
+            paint: false,
+        });
+        shell.frame(&mut g2, win);
+        g2.finish();
+
+        let p_apply_id = id_of("prompt.apply");
+        let p_discard_id = id_of("prompt.discard");
+        let p_cancel_id = id_of("prompt.cancel");
+
+        let pos_p_apply = gst.order.iter().position(|&id| id == p_apply_id).expect("prompt.apply in order");
+        let pos_p_discard = gst.order.iter().position(|&id| id == p_discard_id).expect("prompt.discard in order");
+        let pos_p_cancel = gst.order.iter().position(|&id| id == p_cancel_id).expect("prompt.cancel in order");
+
+        assert!(pos_p_apply < pos_p_discard, "prompt.apply must precede prompt.discard in Tab order");
+        assert!(pos_p_discard < pos_p_cancel, "prompt.discard must precede prompt.cancel in Tab order");
     }
 }
