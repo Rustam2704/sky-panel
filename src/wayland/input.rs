@@ -994,6 +994,7 @@ mod tests {
             icon: None,
             click: None,
             period: None,
+            by_screen: false,
         };
         let items: Vec<EffItem> = ["apple", "kickoff", "spacer", "wifi", "gap", "workspace", "clock"].iter().map(|k| item(k)).collect();
         let pic = |k: &str| match k {
