@@ -26,6 +26,8 @@ use crate::theme::Rgb;
 pub const TRAY_HIT_ID: &str = "tray";
 /// Opacity of an indicator at rest (indicator `main.qml:482`).
 pub const IDLE_OPACITY: f32 = 0.62;
+/// Opacity of the chevron when pressed.
+pub const PRESSED_OPACITY: f32 = 0.85;
 /// Underline colour while the popup is open (indicator `main.qml:530`).
 pub const UNDERLINE: Rgb = Rgb(0x39, 0xa3, 0xda);
 /// Underline thickness, device px.
@@ -140,6 +142,7 @@ pub struct TrayButton {
     model: TrayModel,
     open: bool,
     lit: bool,
+    pressed: bool,
     /// device rectangle of the picture box (the chevron cache covers exactly this)
     box_px: IRect,
     bounds: IRect,
@@ -158,7 +161,7 @@ impl TrayButton {
         let bottom = px(slot.y + slot.h);
         let underline = IRect::new(box_px.x0, bottom - UNDERLINE_PX, box_px.x1, bottom);
         let bounds = IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr).union(box_px).union(underline);
-        TrayButton { slot, picture, dpr, colour, model: TrayModel::new(), open: false, lit: false, box_px, bounds, underline, chevron: None, static_paints: 0 }
+        TrayButton { slot, picture, dpr, colour, model: TrayModel::new(), open: false, lit: false, pressed: false, box_px, bounds, underline, chevron: None, static_paints: 0 }
     }
 
     pub fn model(&self) -> &TrayModel {
@@ -167,6 +170,10 @@ impl TrayButton {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn is_pressed(&self) -> bool {
+        self.pressed
     }
 
     /// The glyph is drawn (there is at least one icon).
@@ -179,9 +186,15 @@ impl TrayButton {
         self.is_visible().then_some(TrayHit { id: TRAY_HIT_ID, rect: self.slot })
     }
 
-    /// Opacity the chevron is drawn with (the dim/lit rule: 0.62 at rest, 1.0 under the pointer or with the popup open).
+    /// Opacity the chevron is drawn with (the dim/lit rule: 0.62 at rest, 1.0 under the pointer or with the popup open, 0.85 when pressed).
     pub fn opacity(&self) -> f32 {
-        if self.lit || self.open { 1.0 } else { IDLE_OPACITY }
+        if self.pressed {
+            PRESSED_OPACITY
+        } else if self.lit || self.open {
+            1.0
+        } else {
+            IDLE_OPACITY
+        }
     }
 
     /// A host event. The picture changes only when the tray becomes empty or non-empty.
@@ -190,10 +203,13 @@ impl TrayButton {
         self.model.apply(event);
         let now_visible = self.is_visible();
         let mut close_popup = false;
-        if !now_visible && self.open {
-            // the popup never stays open empty: it closes, the underline goes out with it
-            self.open = false;
-            close_popup = true;
+        if !now_visible {
+            if self.open {
+                // the popup never stays open empty: it closes, the underline goes out with it
+                self.open = false;
+                close_popup = true;
+            }
+            self.pressed = false;
         }
         let changed = was_visible != now_visible;
         TrayChange { damage: changed.then_some(self.bounds), close_popup }
@@ -206,6 +222,9 @@ impl TrayButton {
             return None;
         }
         self.open = open;
+        if !open {
+            self.pressed = false;
+        }
         Some(self.bounds)
     }
 
@@ -215,7 +234,19 @@ impl TrayButton {
             return None;
         }
         self.lit = lit;
+        if !lit {
+            self.pressed = false;
+        }
         self.is_visible().then_some(self.bounds)
+    }
+
+    /// The pointer pressed / released on the button. Ignored while the tray is empty.
+    pub fn set_pressed(&mut self, pressed: bool) -> Option<IRect> {
+        if !self.is_visible() || self.pressed == pressed {
+            return None;
+        }
+        self.pressed = pressed;
+        Some(self.bounds)
     }
 
     /// The chevron in the picture box, full opacity, premultiplied: the 0.13 mockup's shape (centred, 11 x 6 logical, stroke 1.6,
@@ -393,6 +424,32 @@ mod tests {
         assert!(b.set_lit(false).is_some());
         b.set_open(true);
         assert_eq!(b.opacity(), 1.0, "open lights it");
+    }
+
+    #[test]
+    fn pressed_state_modulates_opacity_and_clears_on_leave() {
+        let mut b = button();
+        assert!(!b.is_pressed());
+        assert_eq!(b.set_pressed(true), None, "empty tray cannot be pressed");
+        b.apply(TrayEvent::Added(entry("a", ":1.1")));
+        assert_eq!(b.opacity(), IDLE_OPACITY);
+        assert_eq!(b.set_pressed(true), Some(b.bounds()));
+        assert!(b.is_pressed());
+        assert_eq!(b.opacity(), PRESSED_OPACITY);
+        assert_eq!(b.set_pressed(true), None, "idempotent");
+        assert_eq!(b.set_pressed(false), Some(b.bounds()));
+        assert!(!b.is_pressed());
+        assert_eq!(b.opacity(), IDLE_OPACITY);
+
+        // Lit then pressed
+        b.set_lit(true);
+        assert_eq!(b.opacity(), 1.0);
+        b.set_pressed(true);
+        assert_eq!(b.opacity(), PRESSED_OPACITY);
+        // Leaving clears pressed
+        b.set_lit(false);
+        assert!(!b.is_pressed());
+        assert_eq!(b.opacity(), IDLE_OPACITY);
     }
 
     #[test]
