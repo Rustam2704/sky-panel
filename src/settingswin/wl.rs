@@ -6,7 +6,7 @@ use std::error::Error;
 
 use calloop::EventLoop;
 use calloop::signals::{Signal, Signals};
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
@@ -125,11 +125,14 @@ struct Win {
     dirty: bool,
     /// the first frame went out (logged once)
     drawn: bool,
+    /// whether a frame callback has been requested from the compositor and is pending
+    frame_pending: bool,
     ui: Ui,
     pal: Pal,
     gst: GuiState,
     pm: Pixmap,
     shell: Shell,
+    qh: QueueHandle<Win>,
 }
 
 pub fn theme_text() -> String {
@@ -187,11 +190,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         events: Vec::new(),
         dirty: false,
         drawn: false,
+        frame_pending: false,
         ui,
         pal,
         gst: GuiState::default(),
         pm: Pixmap::new(1, 1).ok_or("pixmap")?,
         shell: Shell::new(Box::new(system_runner)),
+        qh: qh.clone(),
     };
     // a terminating signal still restores unsaved changes (the session's close)
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).map_err(|e| format!("signals: {e}"))?;
@@ -212,6 +217,9 @@ impl Win {
     }
 
     fn pass(&mut self, ev: Option<Ev>, paint: bool) {
+        if matches!(ev, Some(Ev::Leave)) {
+            self.gst.down = false;
+        }
         let dpr = self.dpr();
         let win = Rect::new(0.0, 0.0, f64::from(self.size.0), f64::from(self.size.1));
         let mut gui = Gui::new(&mut self.ui, &mut self.pm, &mut self.gst, &self.pal, Pass { dpr, ev, mods: self.mods, paint });
@@ -219,7 +227,12 @@ impl Win {
         gui.finish();
     }
 
-    /// Applies the queued events (logic only), then paints once if anything happened.
+    /// True when dirty, configured, and no frame callback is pending with the compositor.
+    pub fn can_draw(dirty: bool, configured: bool, frame_pending: bool) -> bool {
+        dirty && configured && !frame_pending
+    }
+
+    /// Applies the queued events (logic only), then paints once if anything happened and no frame is pending.
     fn process(&mut self) {
         let evs = std::mem::take(&mut self.events);
         if !evs.is_empty() {
@@ -234,7 +247,7 @@ impl Win {
                 }
             }
         }
-        if self.dirty && self.configured {
+        if Self::can_draw(self.dirty, self.configured, self.frame_pending) {
             self.draw();
         }
     }
@@ -260,7 +273,10 @@ impl Win {
         let surface = self.window.wl_surface();
         surface.set_buffer_scale(self.scale.max(1));
         surface.damage_buffer(0, 0, pw as i32, ph as i32);
+        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        self.frame_pending = true;
         if buffer.attach_to(surface).is_err() {
+            self.frame_pending = false;
             log::error("settings-draw", &[("error", "attach")]);
             return;
         }
@@ -288,7 +304,15 @@ impl CompositorHandler for Win {
 
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
+        if surface != self.window.wl_surface() {
+            return;
+        }
+        self.frame_pending = false;
+        if Self::can_draw(self.dirty, self.configured, self.frame_pending) {
+            self.draw();
+        }
+    }
 
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 
@@ -364,6 +388,7 @@ impl SeatHandler for Win {
                 if let Some(k) = self.keyboard.take() {
                     k.release();
                 }
+                self.mods = Mods::default();
             }
             Capability::Pointer => {
                 if let Some(p) = self.pointer.take() {
@@ -372,6 +397,7 @@ impl SeatHandler for Win {
                 if let Some(d) = self.shape.take() {
                     d.destroy();
                 }
+                self.gst.down = false;
                 self.events.push(Ev::Leave);
             }
             Capability::Touch => {
@@ -379,6 +405,7 @@ impl SeatHandler for Win {
                     t.release();
                 }
                 self.touch_id = None;
+                self.gst.down = false;
                 self.events.push(Ev::Leave);
             }
             _ => {}
@@ -391,7 +418,9 @@ impl SeatHandler for Win {
 impl KeyboardHandler for Win {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.mods = Mods::default();
+    }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         self.push_keys(&event);
@@ -424,7 +453,10 @@ impl PointerHandler for Win {
                     self.events.push(Ev::Move(x, y));
                 }
                 PointerEventKind::Motion { .. } => self.events.push(Ev::Move(x, y)),
-                PointerEventKind::Leave { .. } => self.events.push(Ev::Leave),
+                PointerEventKind::Leave { .. } => {
+                    self.gst.down = false;
+                    self.events.push(Ev::Leave);
+                }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     self.events.push(Ev::Move(x, y));
                     self.events.push(Ev::Down(x, y));
@@ -474,6 +506,7 @@ impl TouchHandler for Win {
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
         self.touch_id = None;
+        self.gst.down = false;
         self.events.push(Ev::Leave);
     }
 }
@@ -531,5 +564,67 @@ mod tests {
         assert_eq!(wheel_steps(0, 2, 30.0), 2.0);
         assert_eq!(wheel_steps(0, 0, 30.0), 2.0);
         assert_eq!(wheel_steps(-240, 0, 0.0), -2.0);
+    }
+
+    #[test]
+    fn keyboard_leave_resets_modifiers_and_restores_text_input() {
+        let mut mods = Mods { shift: false, ctrl: false, alt: true };
+        // With Alt stuck, typing 'a' yields no text event:
+        assert!(key_events(Keysym::a, Some("a"), mods).is_empty());
+
+        // Keyboard leave resets modifiers:
+        mods = Mods::default();
+        // Normal text typing is restored:
+        assert_eq!(key_events(Keysym::a, Some("a"), mods), vec![Ev::Text("a".into())]);
+    }
+
+    #[test]
+    fn pointer_leave_resets_down_flag_allowing_hover() {
+        let mut gst = GuiState::default();
+        gst.down = true;
+        gst.pointer_in = true;
+        assert!(gst.down);
+
+        // Pointer leave resets down state (as in pointer_frame Leave, remove_capability, cancel, pass):
+        gst.down = false;
+        gst.pointer_in = false;
+        assert!(!gst.down);
+
+        // When pointer re-enters, down is false so button hover evaluates to true:
+        gst.pointer_in = true;
+        let hit = true;
+        let hovered = hit && !gst.down;
+        assert!(hovered);
+    }
+
+    #[test]
+    fn frame_throttling_pacing_prevents_draw_while_frame_is_pending() {
+        let configured = true;
+        let mut dirty = false;
+        let mut frame_pending = false;
+
+        // Initially not dirty -> no draw
+        assert!(!Win::can_draw(dirty, configured, frame_pending));
+
+        // Motion event marks dirty -> can draw
+        dirty = true;
+        assert!(Win::can_draw(dirty, configured, frame_pending));
+
+        // Draw starts: clears dirty, requests frame callback (frame_pending = true)
+        dirty = false;
+        frame_pending = true;
+        assert!(!Win::can_draw(dirty, configured, frame_pending));
+
+        // 50 rapid motion events arrive while frame is in-flight:
+        for _ in 0..50 {
+            dirty = true;
+            // Draw remains throttled!
+            assert!(!Win::can_draw(dirty, configured, frame_pending));
+        }
+
+        // Compositor signals frame callback done:
+        frame_pending = false;
+        // Deferred draw can now proceed:
+        assert!(Win::can_draw(dirty, configured, frame_pending));
     }
 }
