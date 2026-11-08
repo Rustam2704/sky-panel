@@ -17,6 +17,9 @@
 //! device size once when the fire index, the active digit or the output scale changes. `static_paints` counts the former so the
 //! tests can prove it.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use super::scene::FireAssets;
@@ -70,9 +73,9 @@ impl Frames {
 
 /// The sprites of the active digit: where they go (device px) and their frames.
 struct Sprites {
-    fire: Frames,
+    fire: Arc<Frames>,
     fire_at: (i32, i32),
-    spin: Option<Frames>,
+    spin: Option<Arc<Frames>>,
     spin_at: [(i32, i32); 2],
     /// union of every rectangle the animation touches: the damage of one tick
     union: IRect,
@@ -88,6 +91,10 @@ pub struct StripItem {
     cell_bounds: IRect,
     family: String,
     sprites: Option<Sprites>,
+    /// cached pre-scaled device frames per digit (keyed by digit cell index)
+    fire_cache: HashMap<usize, Option<Arc<Frames>>>,
+    /// cached pre-scaled device frames for spin.png (shared across all digits)
+    spin_cache: Option<Option<Arc<Frames>>>,
     /// `fireVisible` of step 1.7
     visible: bool,
     /// `fireTick` (kept while the clock is stopped, like the QML property)
@@ -123,6 +130,8 @@ impl StripItem {
             cell_bounds,
             family: fire::DEFAULT_FAMILY.to_string(),
             sprites: None,
+            fire_cache: HashMap::new(),
+            spin_cache: None,
             visible: true,
             tick: 0,
             static_paints: 0,
@@ -177,7 +186,10 @@ impl StripItem {
         let Some(active) = self.model.active else { return };
         let Some(cell) = self.cells.get(active).copied() else { return };
         let name = fire::sheet_name(active as u32 + 1);
-        let Some(sheet) = assets.index.sheet(&name).copied() else { return };
+        let Some(sheet) = assets.index.sheet(&name).copied() else {
+            self.fire_cache.insert(active, None);
+            return;
+        };
         let (s, ss) = (self.scale, assets.index.scale);
         // fireScale is 1 (IND:649)
         let (wl, hl) = (sheet.width * s / ss / REF, sheet.height * s / ss / REF);
@@ -186,8 +198,18 @@ impl StripItem {
             cell.y + (23.0 * s - s * sheet.above / ss) / REF,
         );
         let dev = |v: f64| (v * self.dpr).round() as i32;
-        let Ok(fire_sheet) = SpriteSheet::load(&assets.dir, &name, assets.index.frames, sheet.width as u32, sheet.height as u32) else { return };
-        let Some(fire_frames) = device_frames(&fire_sheet, dev(wl), dev(hl)) else { return };
+        let fire_frames = match self.fire_cache.get(&active) {
+            Some(cached) => cached.clone(),
+            None => {
+                let loaded = SpriteSheet::load(&assets.dir, &name, assets.index.frames, sheet.width as u32, sheet.height as u32)
+                    .ok()
+                    .and_then(|fire_sheet| device_frames(&fire_sheet, dev(wl), dev(hl)))
+                    .map(Arc::new);
+                self.fire_cache.insert(active, loaded.clone());
+                loaded
+            }
+        };
+        let Some(fire_frames) = fire_frames else { return };
         let fire_at = (dev(xl), dev(yl));
         let mut union = rect_at(fire_at, &fire_frames);
 
@@ -200,9 +222,17 @@ impl StripItem {
             cell.x + (32.0 * s + s * 1.25 * dx / ss) / REF
         };
         let spin_at = [(dev(spin_x(0)), dev(sy)), (dev(spin_x(1)), dev(sy))];
-        let spin = SpriteSheet::load(&assets.dir, "spin.png", fire::SPIN_FRAMES, spin_size as u32, spin_size as u32)
-            .ok()
-            .and_then(|sheet| device_frames(&sheet, dev(dw), dev(dw)));
+        let spin = match &self.spin_cache {
+            Some(cached) => cached.clone(),
+            None => {
+                let loaded = SpriteSheet::load(&assets.dir, "spin.png", fire::SPIN_FRAMES, spin_size as u32, spin_size as u32)
+                    .ok()
+                    .and_then(|sheet| device_frames(&sheet, dev(dw), dev(dw)))
+                    .map(Arc::new);
+                self.spin_cache = Some(loaded.clone());
+                loaded
+            }
+        };
         if let Some(spin) = &spin {
             for at in spin_at {
                 union = union.union(rect_at(at, spin));
@@ -238,8 +268,9 @@ impl StripItem {
             self.mark_dirty(cell);
             damage = merge(damage, self.cell_rect(cell));
         }
-        if let Some(assets) = self.assets.clone() {
+        if let Some(assets) = self.assets.take() {
             self.load_sprites(&assets);
+            self.assets = Some(assets);
         }
         merge(merge(damage, before), self.animation_rect())
     }
@@ -458,6 +489,8 @@ impl Item for StripItem {
     fn set_fire(&mut self, assets: &FireAssets, _dpr: f64) -> Option<IRect> {
         let before = self.animation_rect();
         self.assets = Some(assets.clone());
+        self.fire_cache.clear();
+        self.spin_cache = None;
         self.load_sprites(assets);
         merge(before, self.animation_rect())
     }
@@ -741,5 +774,55 @@ mod tests {
         assert_eq!(s.style_of(1).opacity, 1.0);
         assert_eq!(s.set_lit_cell(1, true), None, "same light: nothing");
         assert_eq!(s.set_lit_cell(9, true), None, "no such cell");
+    }
+
+    #[test]
+    fn switching_workspaces_reuses_cached_device_frames_and_shares_spinners() {
+        let (d, assets) = fire_dir(true);
+        let mut s = strip(1.4);
+        s.set_fire(&assets, 1.4);
+
+        // Digit 1 is initially active. Both flame and spinner frames are loaded.
+        let sp1 = s.sprites.as_ref().expect("sprites on digit 1");
+        let flame1 = Arc::clone(&sp1.fire);
+        let spin1 = Arc::clone(sp1.spin.as_ref().expect("spin on digit 1"));
+
+        // Delete spin.png from disk to prove spinner frames are cached and shared across digits.
+        std::fs::remove_file(d.0.join("spin.png")).expect("remove spin.png");
+
+        // Switch to digit 3 (desktop 3): recompute_active must load flame3 from disk, but
+        // reuse the cached spin.png frames (which no longer exists on disk!).
+        s.set_output(Some("Virtual-0"));
+        let doc3 = json(r#"{"current":{"Virtual-0":3}}"#);
+        s.set_desktops(&doc3);
+        assert_eq!(s.model.active, Some(2));
+
+        let sp3 = s.sprites.as_ref().expect("sprites on digit 3");
+        let flame3 = Arc::clone(&sp3.fire);
+        let spin3 = Arc::clone(sp3.spin.as_ref().expect("spin on digit 3"));
+
+        // Spin frames MUST be the exact same cached Arc allocation.
+        assert!(Arc::ptr_eq(&spin1, &spin3), "spin frames must be shared across digits");
+        assert!(!Arc::ptr_eq(&flame1, &flame3), "flame frames differ per digit");
+
+        // Now delete flame1-digit1.png and flame3-digit3.png from disk.
+        std::fs::remove_file(d.0.join("flame1-digit1.png")).expect("remove flame1");
+        std::fs::remove_file(d.0.join("flame3-digit3.png")).expect("remove flame3");
+
+        // Switch back to digit 1: no PNG files exist on disk, but frames must be cached!
+        let doc1 = json(r#"{"current":{"Virtual-0":1}}"#);
+        s.set_desktops(&doc1);
+        assert_eq!(s.model.active, Some(0));
+
+        let sp1_again = s.sprites.as_ref().expect("sprites on digit 1 from cache");
+        assert!(Arc::ptr_eq(&sp1_again.fire, &flame1), "flame1 must be reused from cache");
+        assert!(Arc::ptr_eq(sp1_again.spin.as_ref().expect("spin1"), &spin1), "spin must be reused from cache");
+
+        // Switch back to digit 3: flame3 must also be reused from cache!
+        s.set_desktops(&doc3);
+        assert_eq!(s.model.active, Some(2));
+        let sp3_again = s.sprites.as_ref().expect("sprites on digit 3 from cache");
+        assert!(Arc::ptr_eq(&sp3_again.fire, &flame3), "flame3 must be reused from cache");
+        assert!(Arc::ptr_eq(sp3_again.spin.as_ref().expect("spin3"), &spin3), "spin must be reused from cache");
     }
 }
