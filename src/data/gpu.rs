@@ -27,7 +27,6 @@ pub const HYSTERESIS: i64 = 3;
 const MIN_SPAN_MS: f64 = 500.0;
 /// a test (or another GPU) can point at its own gt directory (`SKY_GPU_GT`)
 pub const DEFAULT_GT_GLOB: &str = "/sys/class/drm/card*/gt/gt0";
-const LEGEND: &str = "1-25 %  cyan\n26-50 %  green\n51-75 %  amber\n76-100 %  red";
 
 /// `level_for`: 1..4; 0 % still lights band 1; 1-25 -> 1, 26-50 -> 2, 51-75 -> 3, 76-100 -> 4.
 pub fn level_for(percent: f64) -> i64 {
@@ -85,11 +84,10 @@ impl Reading {
         if !self.present {
             return "GPU: n/a".to_string();
         }
-        let head = match self.percent {
+        match self.percent {
             None => "GPU: measuring".to_string(),
             Some(p) => format!("GPU {} %", round_half_even(p) as i64),
-        };
-        format!("{head}\n{LEGEND}")
+        }
     }
 }
 
@@ -444,9 +442,9 @@ mod tests {
     #[test]
     fn tooltip_rounds_half_to_even() {
         let r = |p| Reading { level: 1, percent: Some(p), present: true }.tooltip();
-        assert!(r(38.5).starts_with("GPU 38 %\n"));
-        assert!(r(39.5).starts_with("GPU 40 %\n"));
+        assert_eq!(r(38.5), "GPU 38 %");
+        assert_eq!(r(39.5), "GPU 40 %");
         assert_eq!(Reading::ABSENT.tooltip(), "GPU: n/a");
-        assert!(Reading { level: 0, percent: None, present: true }.tooltip().starts_with("GPU: measuring\n1-25 %  cyan"));
+        assert_eq!(Reading { level: 0, percent: None, present: true }.tooltip(), "GPU: measuring");
     }
 }
