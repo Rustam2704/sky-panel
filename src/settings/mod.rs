@@ -12,7 +12,9 @@
 pub mod pyvalue;
 pub mod watch;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub use pyvalue::{PyErr, Value};
 use pyvalue::{HashKey, round_half_even, round4};
@@ -339,16 +341,54 @@ pub trait FcMatch {
 /// The real thing.
 pub struct SystemFcMatch;
 
+static FC_CACHE: OnceLock<Mutex<HashMap<String, Result<String, FcFailure>>>> = OnceLock::new();
+
+fn fc_cache() -> &'static Mutex<HashMap<String, Result<String, FcFailure>>> {
+    FC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl SystemFcMatch {
+    /// Return a cached font path for `family` if already resolved.
+    pub fn cached(&self, family: &str) -> Option<Result<String, FcFailure>> {
+        let cache = fc_cache().lock().ok()?;
+        cache.get(family).cloned()
+    }
+
+    /// Pre-populate the cache with a known mapping.
+    pub fn insert_cached(&self, family: &str, result: Result<String, FcFailure>) {
+        if let Ok(mut cache) = fc_cache().lock() {
+            cache.insert(family.to_string(), result);
+        }
+    }
+
+    /// Clear the font cache.
+    pub fn clear_cache() {
+        if let Ok(mut cache) = fc_cache().lock() {
+            cache.clear();
+        }
+    }
+}
+
 impl FcMatch for SystemFcMatch {
     fn file_of(&self, family: &str) -> Result<String, FcFailure> {
+        if let Ok(cache) = fc_cache().lock()
+            && let Some(cached) = cache.get(family)
+        {
+            return cached.clone();
+        }
         let out = std::process::Command::new("fc-match")
             .args(["-f", "%{file}", family])
             .output()
             .map_err(|e| FcFailure::Other(e.to_string()))?;
-        if !out.status.success() {
-            return Err(FcFailure::Status(out.status.code().unwrap_or(-1)));
+        let res = if !out.status.success() {
+            Err(FcFailure::Status(out.status.code().unwrap_or(-1)))
+        } else {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        if let Ok(mut cache) = fc_cache().lock() {
+            cache.insert(family.to_string(), res.clone());
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        res
     }
 }
 
@@ -1096,4 +1136,42 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
 /// The stdout line of `sky-panel-effective`: `{"items":[...]}` in `json.dumps(separators=(",", ":"))` form.
 pub fn effective_line(rows: &[EffItem]) -> String {
     Value::Object(vec![("items".into(), Value::List(rows.iter().map(EffItem::to_value).collect()))]).dumps_compact()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_fc_match_cache_and_font_resolution() {
+        SystemFcMatch::clear_cache();
+        let fc = SystemFcMatch;
+        assert_eq!(fc.cached("NonExistentFamilyForTest123"), None);
+
+        // Pre-caching returns the inserted result without calling subprocess
+        fc.insert_cached("CustomTestFont", Ok("/path/to/custom.ttf".to_string()));
+        assert_eq!(fc.cached("CustomTestFont"), Some(Ok("/path/to/custom.ttf".to_string())));
+        assert_eq!(fc.file_of("CustomTestFont"), Ok("/path/to/custom.ttf".to_string()));
+
+        // Error results are also cached
+        fc.insert_cached("BadFont", Err(FcFailure::Status(1)));
+        assert_eq!(fc.file_of("BadFont"), Err(FcFailure::Status(1)));
+
+        // resolve_font uses the cached mapping without calling fc-match
+        let dir = std::env::temp_dir();
+        let font_path = dir.join("test_cached_font.ttf");
+        let _ = std::fs::write(&font_path, b"dummy font");
+        fc.insert_cached("MockFamily", Ok(font_path.to_string_lossy().to_string()));
+        let env = Env { fc: &SystemFcMatch, cwd: PathBuf::from("/") };
+        let res = resolve_font(&Value::Str("MockFamily".into()), &env);
+        let _ = std::fs::remove_file(&font_path);
+
+        let font = res.expect("resolve_font with cached SystemFcMatch");
+        assert_eq!(font.family, "MockFamily");
+        assert_eq!(font.file, font_path.to_string_lossy().to_string());
+
+        SystemFcMatch::clear_cache();
+        assert_eq!(fc.cached("CustomTestFont"), None);
+        assert_eq!(fc.cached("MockFamily"), None);
+    }
 }
