@@ -591,6 +591,8 @@ pub struct WeatherItem {
     drawn: Option<Pixmap>,
     lit: bool,
     pub paints: u32,
+    strings: Option<RefCell<Strings>>,
+    lang: &'static str,
 }
 
 impl WeatherItem {
@@ -603,6 +605,14 @@ impl WeatherItem {
         let (x0, y0, x1, y1) = crate::render::vector::picture_rect((picture.w, picture.h), origin, &view).unwrap_or_else(|| {
             let (x, y) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
             (x, y, x + ((picture.w * dpr).round() as i32).max(1), y + ((picture.h * dpr).round() as i32).max(1))
+        });
+        let env = crate::data::clock::process_env;
+        let lang = crate::data::date::lang_of(crate::data::date::read_lang(&env).as_deref());
+        let strings = crate::data::clock::share_dir(&env).map(|d| {
+            let mut s = Strings::new(&d.join("strings"));
+            let _ = s.t(lang, "weather.tip.credit", &[]);
+            let _ = s.t("en", "weather.tip.credit", &[]);
+            RefCell::new(s)
         });
         let mut item = WeatherItem {
             art,
@@ -617,9 +627,24 @@ impl WeatherItem {
             drawn: None,
             lit: false,
             paints: 0,
+            strings,
+            lang,
         };
         item.drawn = item.make_picture();
         item
+    }
+
+    /// Supply a custom `Strings` instance and language (tests and custom share setups).
+    pub fn with_strings(mut self, mut strings: Strings, lang: &'static str) -> WeatherItem {
+        let _ = strings.t(lang, "weather.tip.credit", &[]);
+        let _ = strings.t("en", "weather.tip.credit", &[]);
+        self.strings = Some(RefCell::new(strings));
+        self.lang = lang;
+        self
+    }
+
+    pub fn lang(&self) -> &'static str {
+        self.lang
     }
 
     fn make_picture(&self) -> Option<Pixmap> {
@@ -643,11 +668,36 @@ impl WeatherItem {
         tooltip(strings, lang, &self.snapshot, now)
     }
 
+    /// The current tooltip using the retained strings and language.
+    pub fn current_tooltip(&self, now: f64) -> Option<String> {
+        let strings = self.strings.as_ref()?;
+        let mut strings = strings.borrow_mut();
+        Some(self.tooltip(&mut strings, self.lang, now))
+    }
+
     /// A new snapshot from the data worker. The device rectangle that looks different now: the picture rectangle when the picture
     /// changed (code, temperature, day/night, dim); a new age, wind or the offline note change only the tooltip.
     pub fn apply(&mut self, snapshot: Snapshot) -> Option<IRect> {
         let shown = Shown::of(&snapshot);
         self.snapshot = snapshot;
+        let env = crate::data::clock::process_env;
+        let lang = crate::data::date::lang_of(crate::data::date::read_lang(&env).as_deref());
+        if lang != self.lang {
+            self.lang = lang;
+            if let Some(s) = &self.strings {
+                let mut strings = s.borrow_mut();
+                let _ = strings.t(lang, "weather.tip.credit", &[]);
+                let _ = strings.t("en", "weather.tip.credit", &[]);
+            }
+        }
+        if self.strings.is_none() {
+            self.strings = crate::data::clock::share_dir(&env).map(|d| {
+                let mut s = Strings::new(&d.join("strings"));
+                let _ = s.t(lang, "weather.tip.credit", &[]);
+                let _ = s.t("en", "weather.tip.credit", &[]);
+                RefCell::new(s)
+            });
+        }
         if shown == self.shown {
             return None;
         }
@@ -664,12 +714,7 @@ impl WeatherItem {
 
 impl Item for WeatherItem {
     fn tooltip(&self, now: f64) -> Option<String> {
-        // `weather.tip.*` of the installed strings in the language of `~/.config/sky-desktop/lang` (the original's `strings.t`)
-        let env = crate::data::clock::process_env;
-        let dir = crate::data::clock::share_dir(&env)?.join("strings");
-        let lang = crate::data::date::lang_of(crate::data::date::read_lang(&env).as_deref());
-        let mut strings = Strings::new(&dir);
-        Some(self.tooltip(&mut strings, lang, now))
+        self.current_tooltip(now)
     }
 
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
@@ -771,5 +816,96 @@ mod tests {
         let p = canvas.pixel(3, 3).expect("pixel");
         assert_eq!((p.red(), p.green(), p.blue()), (100, 50, 200));
         assert_eq!(canvas.pixel(0, 0).map(|p| p.red()), Some(0));
+    }
+
+    #[test]
+    fn weather_item_tooltip_retains_strings_across_hover_calls() {
+        let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp"))
+            .join(format!("weather-strings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let strings_dir = root.join("strings");
+        std::fs::create_dir_all(&strings_dir).expect("strings dir");
+        let en_json = r#"{
+            "weather.tip.credit": "Test Credit",
+            "weather.tip.no_data": "No Weather Data",
+            "weather.tip.just_now": "just now",
+            "weather.tip.minutes": "{0} minutes ago",
+            "weather.tip.hours": "{0} hours ago",
+            "weather.tip.offline": "offline",
+            "weather.wmo.0": "clear sky",
+            "weather.tip.body": "Body: {0}, temp {1}, age {7}{8}"
+        }"#;
+        std::fs::write(strings_dir.join("en.json"), en_json).expect("write en.json");
+
+        let strings = Strings::new(&strings_dir);
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 92.0, h: 56.0 };
+        let item = WeatherItem::new(rect, 1.0, None).with_strings(strings, "en");
+
+        // Remove the translation file from disk: subsequent hover queries MUST use the retained in-memory Strings catalog
+        std::fs::remove_dir_all(&root).expect("remove dir");
+
+        // First hover on empty snapshot
+        let tip1 = Item::tooltip(&item, 1000.0);
+        assert_eq!(tip1, Some("No Weather Data\nTest Credit".to_string()));
+
+        // Second hover query also uses retained strings without failing due to deleted files
+        let tip2 = Item::tooltip(&item, 1050.0);
+        assert_eq!(tip2, Some("No Weather Data\nTest Credit".to_string()));
+    }
+
+    #[test]
+    fn weather_item_tooltip_updates_on_apply_and_calculates_age_dynamically() {
+        let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp"))
+            .join(format!("weather-apply-strings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let strings_dir = root.join("strings");
+        std::fs::create_dir_all(&strings_dir).expect("strings dir");
+        let en_json = r#"{
+            "weather.tip.credit": "Test Credit",
+            "weather.tip.no_data": "No Weather Data",
+            "weather.tip.just_now": "just now",
+            "weather.tip.minutes": "{0} minutes ago",
+            "weather.tip.hours": "{0} hours ago",
+            "weather.tip.offline": "offline",
+            "weather.wmo.0": "clear sky",
+            "weather.tip.body": "Body: {0}, temp {1}, age {7}{8}"
+        }"#;
+        std::fs::write(strings_dir.join("en.json"), en_json).expect("write en.json");
+
+        let strings = Strings::new(&strings_dir);
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 92.0, h: 56.0 };
+        let mut item = WeatherItem::new(rect, 1.0, None).with_strings(strings, "en");
+
+        let snap = Snapshot {
+            reading: Some(crate::data::weather::Reading {
+                code: 0,
+                is_day: true,
+                temp: 20,
+                feels: 20,
+                tmin: 15,
+                tmax: 25,
+                wind: "5".into(),
+                humidity: "50".into(),
+                fetched: 1000.0,
+            }),
+            offline: false,
+            stale: false,
+        };
+        item.apply(snap);
+
+        // Delete the strings directory from disk to prove hovers don't do disk I/O
+        std::fs::remove_dir_all(&root).expect("remove dir");
+
+        // Hover at fetched + 30s -> "just now"
+        let tip_recent = Item::tooltip(&item, 1030.0).expect("tooltip");
+        assert_eq!(tip_recent, "Body: Clear sky, temp +20, age just now\nTest Credit");
+
+        // Hover at fetched + 600s -> "10 minutes ago" computed dynamically from now
+        let tip_10m = Item::tooltip(&item, 1600.0).expect("tooltip");
+        assert_eq!(tip_10m, "Body: Clear sky, temp +20, age 10 minutes ago\nTest Credit");
+
+        // Hover at fetched + 7200s -> "2 hours ago" computed dynamically from now
+        let tip_2h = Item::tooltip(&item, 8200.0).expect("tooltip");
+        assert_eq!(tip_2h, "Body: Clear sky, temp +20, age 2 hours ago\nTest Credit");
     }
 }
