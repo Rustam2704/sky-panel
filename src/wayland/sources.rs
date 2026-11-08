@@ -36,8 +36,10 @@ pub struct Sources {
     sampler: proc::Sampler,
     proc_root: PathBuf,
     power_root: PathBuf,
+    pub(crate) battery_trigger: Option<std::sync::mpsc::Sender<()>>,
     net: Option<netq::System>,
     net_state: PathBuf,
+    pub(crate) net_writer: Option<std::sync::mpsc::Sender<String>>,
     /// the error the last `netq.json` write ended with (R-10: the log gets a line when this CHANGES, not every second)
     net_state_error: Option<String>,
     weather: Option<weather::Handle>,
@@ -71,8 +73,10 @@ impl Sources {
             sampler: proc::Sampler::new(),
             proc_root: proc::root_from_env(env),
             power_root: env("SKY_FAKE_POWER_SUPPLY").filter(|s| !s.is_empty()).map_or_else(|| PathBuf::from(sysfs::POWER_SUPPLY), PathBuf::from),
+            battery_trigger: None,
             net,
             net_state: netq::state_path(env),
+            net_writer: None,
             net_state_error: None,
             weather: None,
             launchers: None,
@@ -93,10 +97,20 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     crate::data::runapp::precompute_launch_mode();
 
     // battery
-    let (tx, rx): (_, Channel<upower::Wake>) = channel::channel();
-    insert_channel(handle, rx, "upower", |app, _wake| app.battery_pass());
-    if let Err(e) = upower::spawn(Box::new(move |w| {
-        let _ = tx.send(w);
+    let (tx, rx): (_, Channel<Result<sysfs::Reading, sysfs::NoBattery>>) = channel::channel();
+    insert_channel(handle, rx, "battery", |app, reading| app.feed(Feed::Battery(reading)));
+    let tx_for_worker = tx.clone();
+    match spawn_battery_worker(app.sources.power_root.clone(), move |reading| {
+        let _ = tx_for_worker.send(reading);
+    }) {
+        Ok(trigger) => app.sources.battery_trigger = Some(trigger),
+        Err(e) => log::error("source-failed", &[("source", "battery"), ("error", &e.to_string())]),
+    }
+    let power_root = app.sources.power_root.clone();
+    let tx_for_upower = tx;
+    if let Err(e) = upower::spawn(Box::new(move |_w| {
+        let reading = sysfs::read_reading(&power_root);
+        let _ = tx_for_upower.send(reading);
     })) {
         log::error("source-failed", &[("source", "upower"), ("error", &e.to_string())]);
     }
@@ -124,6 +138,20 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     timer(handle, "proc", Duration::ZERO, Duration::from_millis(proc::PERIOD_MS), |app| app.proc_pass());
 
     // wifi and ping: one pass BEFORE the first scene so that its first frame already has them
+    let (reply_tx, reply_rx): (_, Channel<Result<(), String>>) = channel::channel();
+    insert_channel(handle, reply_rx, "netq-write", |app, written| {
+        match write_note(&mut app.sources.net_state_error, written) {
+            Some(WriteNote::Failed(error)) => log::error("netq-state", &[("error", &error)]),
+            Some(WriteNote::Recovered) => log::info("netq-state-ok", &[]),
+            None => {}
+        }
+    });
+    match spawn_net_writer(app.sources.net_state.clone(), move |res| {
+        let _ = reply_tx.send(res);
+    }) {
+        Ok(tx) => app.sources.net_writer = Some(tx),
+        Err(e) => log::error("source-failed", &[("source", "netq-writer"), ("error", &e.to_string())]),
+    }
     app.net_pass();
     timer(handle, "netq", Duration::from_millis(netq::PERIOD_MS), Duration::from_millis(netq::PERIOD_MS), |app| app.net_pass());
 
@@ -333,8 +361,12 @@ fn timer(handle: &LoopHandle<'static, App>, name: &'static str, first: Duration,
 impl App {
     /// One look at the power supplies.
     pub(crate) fn battery_pass(&mut self) {
-        let reading = sysfs::read_reading(&self.sources.power_root);
-        self.feed(Feed::Battery(reading));
+        if let Some(tx) = &self.sources.battery_trigger {
+            let _ = tx.send(());
+        } else {
+            let reading = sysfs::read_reading(&self.sources.power_root);
+            self.feed(Feed::Battery(reading));
+        }
     }
 
     fn gpu_pass(&mut self) {
@@ -353,12 +385,16 @@ impl App {
     fn net_pass(&mut self) {
         let Some(net) = self.sources.net.as_mut() else { return };
         let frame = net.iterate(data::ping::mono());
-        // `netq.json` has ONE writer: this loop (readers: netmenu, OSD, sky-menud until the menus block)
-        let written = netq::write_state(&self.sources.net_state, &frame.json).map(drop).map_err(|e| e.to_string());
-        match write_note(&mut self.sources.net_state_error, written) {
-            Some(WriteNote::Failed(error)) => log::error("netq-state", &[("error", &error)]),
-            Some(WriteNote::Recovered) => log::info("netq-state-ok", &[]),
-            None => {}
+        // `netq.json` has ONE writer: background worker (readers: netmenu, OSD, sky-menud until the menus block)
+        if let Some(writer) = &self.sources.net_writer {
+            let _ = writer.send(frame.json.clone());
+        } else {
+            let written = netq::write_state(&self.sources.net_state, &frame.json).map(drop).map_err(|e| e.to_string());
+            match write_note(&mut self.sources.net_state_error, written) {
+                Some(WriteNote::Failed(error)) => log::error("netq-state", &[("error", &error)]),
+                Some(WriteNote::Recovered) => log::info("netq-state-ok", &[]),
+                None => {}
+            }
         }
         self.feed(Feed::Net(Box::new(frame)));
     }
@@ -414,6 +450,41 @@ pub(crate) fn write_note(last: &mut Option<String>, result: Result<(), String>) 
     }
 }
 
+/// Spawn a background worker that reads battery sysfs attributes off the UI thread and sends updates via `emit`.
+pub(crate) fn spawn_battery_worker(
+    power_root: PathBuf,
+    emit: impl Fn(Result<sysfs::Reading, sysfs::NoBattery>) + Send + 'static,
+) -> std::io::Result<std::sync::mpsc::Sender<()>> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new().name("battery".into()).spawn(move || {
+        while let Ok(()) = rx.recv() {
+            while let Ok(()) = rx.try_recv() {}
+            let reading = sysfs::read_reading(&power_root);
+            emit(reading);
+        }
+    })?;
+    Ok(tx)
+}
+
+/// Spawn a background worker that writes `netq.json` off the UI thread and reports results via `reply`.
+pub(crate) fn spawn_net_writer(
+    path: PathBuf,
+    reply: impl Fn(Result<(), String>) + Send + 'static,
+) -> std::io::Result<std::sync::mpsc::Sender<String>> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::Builder::new().name("netq-writer".into()).spawn(move || {
+        while let Ok(json) = rx.recv() {
+            let mut latest = json;
+            while let Ok(newer) = rx.try_recv() {
+                latest = newer;
+            }
+            let written = netq::write_state(&path, &latest).map(drop).map_err(|e| e.to_string());
+            reply(written);
+        }
+    })?;
+    Ok(tx)
+}
+
 #[cfg(test)]
 mod write_note_tests {
     use super::*;
@@ -431,5 +502,52 @@ mod write_note_tests {
         assert_eq!(write_note(&mut last, Ok(())), Some(WriteNote::Recovered));
         assert_eq!(write_note(&mut last, Ok(())), None);
         assert_eq!(write_note(&mut last, Err("no space".into())), Some(WriteNote::Failed("no space".into())));
+    }
+
+    #[test]
+    fn net_writer_offloads_and_coalesces_writes() {
+        let dir = std::env::temp_dir().join(format!("sky-test-net-writer-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("netq.json");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = spawn_net_writer(target.clone(), move |res| {
+            let _ = done_tx.send(res);
+        })
+        .expect("spawn");
+
+        writer.send("{\"first\": 1}".into()).expect("send");
+        writer.send("{\"second\": 2}".into()).expect("send");
+
+        let res = done_rx.recv_timeout(Duration::from_secs(2)).expect("result");
+        assert_eq!(res, Ok(()));
+        let content = std::fs::read_to_string(&target).expect("read");
+        assert!(content == "{\"first\": 1}" || content == "{\"second\": 2}");
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn battery_worker_offloads_sysfs_read_off_calling_thread() {
+        let dir = std::env::temp_dir().join(format!("sky-test-battery-worker-{}", std::process::id()));
+        let bat = dir.join("BAT0");
+        let _ = std::fs::create_dir_all(&bat);
+        std::fs::write(bat.join("status"), "Discharging\n").expect("write");
+        std::fs::write(bat.join("capacity"), "88\n").expect("write");
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let trigger = spawn_battery_worker(dir.clone(), move |reading| {
+            let _ = reply_tx.send(reading);
+        })
+        .expect("spawn");
+
+        trigger.send(()).expect("send trigger");
+        let reading = reply_rx.recv_timeout(Duration::from_secs(2)).expect("reply").expect("reading");
+        assert_eq!(reading.pct, 88);
+        assert_eq!(reading.status, "Discharging");
+        assert!(!reading.plugged);
+
+        drop(trigger);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
