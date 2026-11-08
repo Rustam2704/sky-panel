@@ -223,7 +223,9 @@ pub enum Effect {
 struct Pressed {
     area: usize,
     button: Button,
-    underline_before: Option<usize>,
+    /// The underline before this press while the press is the only word on it (`PopupClicks`: `pending`); `None` once
+    /// `popup_state` published the authoritative value (the original's `pending = false`), after which nothing of the press is undone.
+    optimistic: Option<Option<usize>>,
 }
 
 /// The state of all sources on one panel.
@@ -313,9 +315,9 @@ impl Interaction {
         match ev {
             Ev::Enter(p) => {
                 self.pos[i] = Some(p);
-                if let Some(p) = self.pressed[i].take() {
-                    self.underline = p.underline_before;
-                }
+                // a button still held at a fresh enter: its release went elsewhere with the grab (INP-004 keeps a press across a
+                // plain leave, the release decides); the enter is the first word that it never comes, so the press ends here
+                self.end_press(i);
                 self.rehover(src, &mut fx);
             }
             Ev::Motion(p) => {
@@ -338,9 +340,7 @@ impl Interaction {
                 }
             }
             Ev::Cancel => {
-                if let Some(p) = self.pressed[i].take() {
-                    self.underline = p.underline_before;
-                }
+                self.end_press(i);
                 self.rehover(src, &mut fx);
             }
             // the panel's own items take no horizontal wheel (`onWheel` reads `angleDelta.y` only, IND:626-633)
@@ -372,8 +372,7 @@ impl Interaction {
         if self.pressed[i].is_some() {
             return;
         }
-        let underline_before = self.underline;
-        self.pressed[i] = Some(Pressed { area: a, button, underline_before });
+        self.pressed[i] = Some(Pressed { area: a, button, optimistic: Some(self.underline) });
         // mousePressEvent: `setHovered(true)`
         self.rehover(src, fx);
         fx.push(Effect::Press { area: a, button, source: src });
@@ -392,10 +391,18 @@ impl Interaction {
         // `isclick = wasPressed && hovered`: the pointer is still inside the area it pressed
         if self.table.areas[p.area].contains(pos) {
             fx.push(Effect::Click { area: p.area, button, source: src });
-        } else {
-            self.underline = p.underline_before;
+        } else if let Some(before) = p.optimistic {
+            self.underline = before;
         }
         self.rehover(src, fx);
+    }
+
+    /// A press that ends without a click (cancel, leave, source gone): the underline goes back to what it was before the press,
+    /// unless `popup_state` has spoken since; then its word stands.
+    fn end_press(&mut self, i: usize) {
+        if let Some(Pressed { optimistic: Some(before), .. }) = self.pressed[i].take() {
+            self.underline = before;
+        }
     }
 
     /// Light changes since `before`: the ones that go dim come first, so a log or a frame never shows two lit items for one move.
@@ -421,6 +428,10 @@ impl Interaction {
         let before = self.lit();
         let underline_before = self.underline;
         self.underline = target.filter(|a| *a < self.table.areas.len());
+        // the authoritative value replaces the optimistic one: a press still held has nothing left to undo
+        for p in self.pressed.iter_mut().flatten() {
+            p.optimistic = None;
+        }
         let mut fx = Vec::new();
         self.underline_changes(underline_before, &mut fx);
         self.light_changes(&before, &mut fx);
@@ -438,9 +449,7 @@ impl Interaction {
         let underline_before = self.underline;
         let mut fx = Vec::new();
         let i = src.index();
-        if let Some(p) = self.pressed[i].take() {
-            self.underline = p.underline_before;
-        }
+        self.end_press(i);
         self.pos[i] = None;
         self.rehover(src, &mut fx);
         self.underline_changes(underline_before, &mut fx);
@@ -1184,9 +1193,30 @@ mod tests {
         assert!(!i.lit_of(1), "wifi is no longer lit");
     }
 
-    // F-S1-3: Pointer enter clears stuck pressed state from unreleased leave
+    // the authoritative popup state published between a press and its release outside is not undone by the press's revert
     #[test]
-    fn pointer_enter_clears_stuck_pressed_state_allowing_subsequent_clicks() {
+    fn popup_state_during_a_press_outlives_a_release_outside() {
+        let mut i = Interaction::new(table());
+        let p = at(1);
+        i.handle(Source::Pointer, Ev::Enter(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert_eq!(i.underline(), Some(1), "optimistic");
+        i.popup_state(Some(1));
+        i.handle(Source::Pointer, Ev::Motion(at(3)));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: at(3) });
+        assert_eq!(i.underline(), Some(1), "the published state stands");
+        // and the other way: the press lit it, the bus says nothing is open, the release outside leaves the bus's word
+        i.handle(Source::Pointer, Ev::Motion(p));
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
+        assert_eq!(i.underline(), None, "a press on the underlined item takes the underline off optimistically");
+        i.popup_state(None);
+        i.handle(Source::Pointer, Ev::Cancel);
+        assert_eq!(i.underline(), None);
+    }
+
+    // F-S1-3: a press whose release went with the grab ends at the next enter; the next click counts
+    #[test]
+    fn a_fresh_enter_ends_a_press_whose_release_never_came() {
         let mut i = Interaction::new(table());
         let p = at(1);
         i.handle(Source::Pointer, Ev::Enter(p));
