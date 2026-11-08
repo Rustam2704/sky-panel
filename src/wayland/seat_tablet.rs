@@ -133,10 +133,18 @@ impl Dispatch2<ZwpTabletToolV2, App> for ToolData {
                 }
             }
             ToolEvent::ProximityOut => t.state.pending.surface = None,
-            ToolEvent::Down { .. } => t.state.pending.down = true,
+            ToolEvent::Down { serial } => {
+                app.seat.press_serial = serial;
+                app.tray.serial = serial;
+                t.state.pending.down = true;
+            }
             ToolEvent::Up => t.state.pending.down = false,
             ToolEvent::Motion { x, y } => t.state.pending.pos = (x, y),
-            ToolEvent::Button { button, state: WEnum::Value(state), .. } => {
+            ToolEvent::Button { serial, button, state: WEnum::Value(state), .. } => {
+                if state == ButtonState::Pressed {
+                    app.seat.press_serial = serial;
+                    app.tray.serial = serial;
+                }
                 if let Some(b) = Button::from_tablet(button) {
                     t.state.set_button(b, state == ButtonState::Pressed);
                 }

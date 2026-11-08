@@ -189,6 +189,7 @@ impl TouchHandler for App {
         if self.seat.primary.is_some() {
             return;
         }
+        self.seat.press_serial = serial;
         self.tray_serial(serial);
         self.seat.primary = Some(TouchPoint { id, surface: surface.clone(), pos: position });
         self.deliver(&surface, Source::Touch, Ev::Motion(position));
@@ -237,5 +238,16 @@ mod tests {
         assert_eq!(wheel_steps(0, -1, 0.0), 1.0, "pre-v8 discrete");
         assert_eq!(wheel_steps(0, 0, 0.0), 0.0, "stop event");
         assert_eq!(wheel_steps(0, 0, -15.0), 1.0, "continuous: 15 px = one step");
+    }
+
+    #[test]
+    fn seat_devices_starts_without_pointer_or_touch_and_tracks_serial() {
+        let mut seat = SeatDevices::default();
+        assert!(!seat.has_pointer());
+        assert!(!seat.has_touch());
+        assert_eq!(seat.pointer_seat(), None);
+        assert_eq!(seat.press_serial, 0, "initial press serial must be zero");
+        seat.press_serial = 1234;
+        assert_eq!(seat.press_serial, 1234);
     }
 }
