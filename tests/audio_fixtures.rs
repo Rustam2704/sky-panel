@@ -2,7 +2,7 @@
 //! `AudioEvents.render` of `sky-genmond`) and against the 0.6 pictures.
 //!
 //! * `svg_for_state/*` (29 cases), `mute-mark-cross-variant`, `speaker_svg/menu-variant`: the SVG text equals the original's byte for
-//!   byte, and the `<tool>` text of the markup equals [`tooltip`].
+//!   byte apart from the always visible microphone, and the `<tool>` text uses the current action line.
 //! * `genmond-render/*` (13 cases): the scripted `pactl` answers are turned into the native replies (the same numbers the server
 //!   would give: raw volume, mute flag, client of a source output), through `state_of`, to the SVG and the tooltip of the files the
 //!   original wrote.
@@ -85,6 +85,37 @@ fn case<'a>(all: &'a [J], name: &str) -> &'a J {
     all.iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("{name}"))
 }
 
+/// Apply the owner's two audio rules to an original Python expectation: the mic is always drawn
+/// (foreground when idle, danger while recording even if muted), and the tooltip omits middle click.
+fn current_expectation(original: &str, state: &AudioState, colors: &AudioColors) -> String {
+    if !original.starts_with("<svg ") {
+        return original
+            .strip_suffix(" · middle: mute")
+            .expect("original tooltip action line")
+            .to_owned();
+    }
+
+    let source = if state.recording {
+        original.to_owned()
+    } else {
+        let all = cases();
+        case(&all, "svg_for_state/volume=40,muted=False,recording=True")["expected"]["svg"]
+            .as_str()
+            .expect("recording SVG")
+            .to_owned()
+    };
+    let mic_start = source.find("<g fill=\"none\" stroke=\"").expect("original microphone");
+    let mic_end = mic_start + source[mic_start..].find("</g>").expect("microphone end") + "</g>".len();
+    let mic = &source[mic_start..mic_end];
+    let stroke_start = mic.find("stroke=\"").expect("microphone stroke") + "stroke=\"".len();
+    let stroke_end = stroke_start + mic[stroke_start..].find('"').expect("stroke end");
+    let color = if state.recording { &colors.danger } else { &colors.foreground };
+    let mic = format!("{}{}{}", &mic[..stroke_start], color, &mic[stroke_end..]);
+    let old = if state.recording { original.replacen(&source[mic_start..mic_end], "", 1) } else { original.to_owned() };
+    let (svg_open, rest) = old.split_once('>').expect("SVG opening tag");
+    format!("{svg_open}>{mic}{rest}")
+}
+
 // parity: D2-190..D2-201 D2-203..D2-207 (the picture and the tooltip of every state of the fixture)
 #[test]
 fn svg_for_state_and_markup_equal_the_originals() {
@@ -96,8 +127,8 @@ fn svg_for_state_and_markup_equal_the_originals() {
             continue;
         }
         let s = state_from(&c["input"]["state"]);
-        assert_eq!(svg_for_state(&style, &s), c["expected"]["svg"].as_str().expect("svg"), "{name}");
-        assert_eq!(tooltip(&s), tool_of(c["expected"]["markup"].as_str().expect("markup")), "{name}");
+        assert_eq!(svg_for_state(&style, &s), current_expectation(c["expected"]["svg"].as_str().expect("svg"), &s, style.colors()), "{name}");
+        assert_eq!(tooltip(&s), current_expectation(tool_of(c["expected"]["markup"].as_str().expect("markup")), &s, style.colors()), "{name}");
         n += 1;
     }
     assert_eq!(n, 29);
@@ -110,7 +141,8 @@ fn the_cross_variant_of_the_mute_mark() {
     let c = case(&all, "mute-mark-cross-variant");
     assert_eq!(c["input"]["MUTE_MARK"], "cross");
     let style = style_of(AudioColors::from_look(&theme()).expect("colours"), MuteMark::Cross);
-    assert_eq!(svg_for_state(&style, &state_from(&c["input"]["state"])), c["expected"]["svg"].as_str().expect("svg"));
+    let s = state_from(&c["input"]["state"]);
+    assert_eq!(svg_for_state(&style, &s), current_expectation(c["expected"]["svg"].as_str().expect("svg"), &s, style.colors()));
 }
 
 // parity: D2-202 (the sound menu's speaker shares the body with the panel icon)
@@ -177,8 +209,8 @@ fn genmond_render_cases_give_the_same_picture_and_tooltip() {
             continue;
         }
         let s = state_of(&replies_of(&c["input"]["pactl_answers"]));
-        assert_eq!(svg_for_state(&style, &s), c["expected"]["audio_svg"].as_str().expect("svg"), "{name}");
-        assert_eq!(tooltip(&s), tool_of(c["expected"]["audio_txt"].as_str().expect("txt")), "{name}");
+        assert_eq!(svg_for_state(&style, &s), current_expectation(c["expected"]["audio_svg"].as_str().expect("svg"), &s, style.colors()), "{name}");
+        assert_eq!(tooltip(&s), current_expectation(tool_of(c["expected"]["audio_txt"].as_str().expect("txt")), &s, style.colors()), "{name}");
         n += 1;
     }
     assert_eq!(n, 13);
@@ -200,8 +232,8 @@ fn look_cases_give_the_same_colours() {
             other => other.to_string(),
         };
         let style = style_for_panel_json(Some(&text));
-        assert_eq!(svg_for_state(&style, &quiet), c["expected"]["audio_svg"].as_str().expect("svg"), "{name}");
-        assert_eq!(tooltip(&quiet), tool_of(c["expected"]["audio_txt"].as_str().expect("txt")), "{name}");
+        assert_eq!(svg_for_state(&style, &quiet), current_expectation(c["expected"]["audio_svg"].as_str().expect("svg"), &quiet, style.colors()), "{name}");
+        assert_eq!(tooltip(&quiet), current_expectation(tool_of(c["expected"]["audio_txt"].as_str().expect("txt")), &quiet, style.colors()), "{name}");
         n += 1;
     }
     assert_eq!(n, 4);

@@ -7,7 +7,7 @@
 //! * `oracle/pictures` (0.6): the same SVGs rasterised by resvg at the sourceSize of the reference against the QtSvg PNGs.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value as J;
@@ -129,11 +129,12 @@ fn files_after(files: &mut BTreeMap<String, String>, r: &Rendered, ac_signature:
 
 /// Replay every renderer case. Returns the SVG text of every file after every step keyed by the oracle label
 /// `<case>::steps/<i>/files/<name>`.
-fn replay_renderer() -> HashMap<String, String> {
+fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
     let fx = json(&format!("{FIXTURES}/battery.json"));
     let theme = theme();
     let mut glyphs = glyphs();
     let mut labels = HashMap::new();
+    let mut changed_labels = HashSet::new();
     let mut ran = 0;
     let base = unique_dir();
     for case in fx["cases"].as_array().expect("cases") {
@@ -154,6 +155,7 @@ fn replay_renderer() -> HashMap<String, String> {
                 files.insert("panel-battery.state".into(), junk.to_string());
             }
             let epoch = step["ms"].as_i64().expect("ms") / 1000;
+            let mut changed = false;
             match read_reading(&root) {
                 Err(NoBattery) => {
                     assert_eq!(exp["rc"], 1, "{name} step {i}: the renderer exits 1");
@@ -162,12 +164,55 @@ fn replay_renderer() -> HashMap<String, String> {
                 Ok(reading) => {
                     assert_eq!(exp["rc"], 0, "{name} step {i}");
                     let rendered = render(&reading, &theme, &mut glyphs, dpi);
+                    // The Python oracle stopped the bolt at 60% and forced "Full" or plugged >=97% to 100%.
+                    // The owner's rule fills while plugged below 100% and shows full only at 100%.
+                    let old_full = reading.status == "Full" || (reading.plugged && reading.pct >= 97);
+                    let new_full = reading.pct >= 100;
+                    let old_fill = reading.plugged && !old_full && reading.pct < 60;
+                    let new_fill = reading.plugged && !new_full;
+                    changed = old_full != new_full || old_fill != new_fill;
+                    if changed {
+                        let shown = if new_full { 100 } else { reading.pct };
+                        let health = reading.health.map_or(String::new(), |h| format!("\nHealth: {h}% of design capacity"));
+                        assert_eq!(rendered.tooltip, format!("Battery: {shown}% ({}){health}", reading.status), "{name} step {i}");
+                        if new_fill {
+                            assert_eq!(rendered.mode, Mode::Fill, "{name} step {i}");
+                            let bolt = rendered.bolt.as_ref().expect("owner's bolt frames");
+                            assert_eq!(bolt.len(), 5, "{name} step {i}");
+                            assert_eq!(rendered.steady, bolt[4], "{name} step {i}: complete bolt frame composition");
+                            for a in 0..5 {
+                                for b in a + 1..5 {
+                                    assert_ne!(bolt[a], bolt[b], "{name} step {i}: frames {a} and {b}");
+                                }
+                            }
+                        } else {
+                            assert_eq!(rendered.mode, Mode::Steady, "{name} step {i}");
+                            assert!(rendered.bolt.is_none(), "{name} step {i}");
+                            let control = sky_panel::data::sysfs::Reading {
+                                pct: reading.pct, status: "Discharging".into(), plugged: false,
+                                health: reading.health, ac_signature: reading.ac_signature.clone(),
+                            };
+                            assert_eq!(rendered.steady, render(&control, &theme, &mut glyphs, dpi).steady, "{name} step {i}: percentage picture");
+                        }
+                    }
                     files_after(&mut files, &rendered, &reading.ac_signature, &root, epoch);
                 }
             }
             let expected = exp["files"].as_object().expect("files");
-            assert_eq!(files.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>(), "{name} step {i}: the set of files");
+            let mut expected_names: Vec<String> = expected.keys().cloned().collect();
+            if changed && files.contains_key("panel-battery-bolt-0.svg") {
+                expected_names.extend((0..5).map(|n| format!("panel-battery-bolt-{n}.svg")));
+                expected_names.sort();
+                expected_names.dedup();
+            }
+            assert_eq!(files.keys().cloned().collect::<Vec<_>>(), expected_names, "{name} step {i}: the set of files");
             for (file, text) in expected {
+                if changed && (file == "panel-battery.svg" || file == "panel-battery.state") {
+                    if file.ends_with(".svg") {
+                        changed_labels.insert(format!("{name}::steps/{i}/files/{file}"));
+                    }
+                    continue;
+                }
                 match text {
                     // full text, or (the multi-step case) the digest of it
                     J::String(t) => {
@@ -184,14 +229,15 @@ fn replay_renderer() -> HashMap<String, String> {
     }
     assert!(ran >= 70, "{ran} renderer steps");
     let _ = std::fs::remove_dir_all(&base);
-    labels
+    (labels, changed_labels)
 }
 
 // parity: D2-018..D2-058 ITM-013 ITX-007 G2-166..G2-175
 #[test]
 fn every_renderer_case_gives_the_original_files_byte_for_byte() {
-    let n = replay_renderer().len();
-    println!("renderer fixtures: {n} SVG files equal as strings");
+    let (labels, changed) = replay_renderer();
+    let n = labels.len();
+    println!("renderer fixtures: {n} SVG files equal as strings, {} owner-rule exceptions checked by bolt composition", changed.len());
     assert!(n >= 100);
 }
 
@@ -251,15 +297,17 @@ fn bolt_frames_and_the_blink_picture_differ_where_the_original_differs() {
     let off = low.off.as_ref().expect("off picture");
     assert!(low.steady.contains("transform=\"translate(") && !off.contains("transform=\"translate("), "digits only in the steady picture");
     assert_eq!(render(&reading(15, false), &theme, &mut g, 144.0).mode, Mode::Steady, "blink is < 15 %");
-    assert_eq!(render(&reading(60, true), &theme, &mut g, 144.0).mode, Mode::Steady, "the bolt fills below 60 %");
+    assert_eq!(render(&reading(60, true), &theme, &mut g, 144.0).mode, Mode::Fill, "the bolt fills below 100 %");
     assert_eq!(render(&reading(59, true), &theme, &mut g, 144.0).mode, Mode::Fill);
+    assert_eq!(render(&reading(99, true), &theme, &mut g, 144.0).mode, Mode::Fill);
+    assert_eq!(render(&reading(100, true), &theme, &mut g, 144.0).mode, Mode::Steady);
     assert_eq!(low.tooltip, "Battery: 14% (Discharging)\nHealth: 90% of design capacity");
 }
 
 // parity: ITM-013 ORACLE (0.6 pictures, QtSvg references): byte-equal to Qt, no threshold (step 2.R + integration)
 #[test]
 fn pictures_are_byte_equal_to_the_qtsvg_references() {
-    let labels = replay_renderer();
+    let (labels, changed) = replay_renderer();
     let manifest = json(MANIFEST);
     let (mut n, mut bad) = (0, Vec::new());
     for p in manifest["pictures"].as_array().expect("pictures") {
@@ -267,6 +315,9 @@ fn pictures_are_byte_equal_to_the_qtsvg_references() {
             continue;
         }
         let label = p["labels"][0].as_str().expect("label");
+        if changed.contains(label) {
+            continue; // The original Qt picture has no bolt reference at this level.
+        }
         let svg = labels.get(label).unwrap_or_else(|| panic!("no replayed file for {label}"));
         for scale in ["1.0", "1.4"] {
             let d = qt_diff(p, scale, svg);

@@ -61,7 +61,6 @@ struct Held {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonKey {
     Left,
-    Middle,
     Right,
 }
 
@@ -69,7 +68,6 @@ impl ButtonKey {
     fn of(b: Button) -> ButtonKey {
         match b {
             Button::Left => ButtonKey::Left,
-            Button::Middle => ButtonKey::Middle,
             Button::Right => ButtonKey::Right,
         }
     }
@@ -659,7 +657,6 @@ impl TrayCtl {
             return Outcome::default();
         }
         let action = match (button, wants_menu) {
-            (Button::Middle, _) => Action::Secondary,
             (_, true) => Action::ContextMenu,
             _ => Action::Activate,
         };
@@ -1161,9 +1158,9 @@ mod tests {
         assert_eq!(h.release(Button::Left, Some(1)), None, "another button");
         h.press(Button::Left, None);
         assert_eq!(h.release(Button::Left, None), None, "a press on nothing is nothing");
-        h.press(Button::Middle, Some(0));
+        h.press(Button::Right, Some(0));
         h.cancel();
-        assert_eq!(h.release(Button::Middle, Some(0)), None, "a cancelled sequence");
+        assert_eq!(h.release(Button::Right, Some(0)), None, "a cancelled sequence");
     }
 
     fn data(id: &str, key: &str) -> Box<ItemData> {

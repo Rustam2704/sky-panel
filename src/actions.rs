@@ -3,7 +3,7 @@
 //! `popupAnchor()`, `run()` and the audio `onWheel` (IND:626-633), with the owner's decisions D2/D-1 (every panel click opens OUR menu)
 //! and D-2 (Meta+Ctrl+Alt+F1/F2/F3 open our menus). `input.rs` decides WHICH item and button were clicked; this file decides what that means.
 //!
-//! The table (item kind x button; Left and Middle are the accepted buttons, the Right one never reaches it except on the telegram, whose
+//! The table (item kind x button; Left is accepted, Right reaches only the telegram, whose
 //! clicks belong to `DockInteractions` - step 2.2g - and are no action here):
 //!
 //! | kind | action | original |
@@ -14,9 +14,8 @@
 //! | layout | `org.kde.keyboard` `switchToNextLayout` | INP-008 |
 //! | wifi / ping / weather / clock | menu `wifi` / `info` / `weather` / `time` | INP-013, INP-014 |
 //! | date / power | menu `calendar` / `session` | INP-012 / INP-011 |
-//! | battery / audio | menu `power` / `audio` (D2: was the stock tray popup with Left, our menu with Middle) | INP-010, D-1 |
-//! | cpu / memory | `runapp::command(btop())` | INP-015, M12 |
-//! | gpu | nothing (`run("")`) | INP-013 |
+//! | battery / audio | menu `power` / `audio` | INP-010, D-1 |
+//! | cpu / memory / gpu | `runapp::command(btop())` | INP-015, M12 |
 //!
 //! Every action returns at once: a D-Bus call is `asyncCall` (sent at once through one hub, never waited for: a peer that does not
 //! answer delays no other call, R-11; see `dbus/calls.rs`), processes are spawned detached. The event loop never waits.
@@ -36,7 +35,7 @@ use crate::wayland::input::{Area, Button};
 /// What a click on an item does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Do {
-    /// No action here (gpu: `run("")`; telegram: `DockInteractions`; an item kind without a click).
+    /// No action here (telegram: `DockInteractions`; an item kind without a click).
     Nothing,
     /// `closeOwnMenu()` then the stock launcher shortcut.
     Launcher,
@@ -77,7 +76,7 @@ pub fn btop() -> Vec<String> {
     ["kitty", "--class", "btop-float", "-e", "btop"].map(String::from).to_vec()
 }
 
-/// The click table. `button` is an ACCEPTED button (Left or Middle; both do the same); the table has no use for Right.
+/// The click table. Only Left reaches panel items; the table has no use for Right.
 pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
     let _ = button;
     match kind {
@@ -103,8 +102,8 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
         "power" => Do::Menu("session"),
         "battery" => Do::Menu("power"),
         "audio" => Do::Menu("audio"),
-        "cpu" | "memory" => Do::Spawn(btop()),
-        // gpu has no click string; telegram is DockInteractions' (2.2g); tray is the SNI host's
+        "cpu" | "memory" | "gpu" => Do::Spawn(btop()),
+        // telegram is DockInteractions' (2.2g); tray is the SNI host's
         _ => Do::Nothing,
     }
 }
@@ -349,15 +348,14 @@ mod tests {
     use std::cell::RefCell;
 
     const L: Button = Button::Left;
-    const M: Button = Button::Middle;
 
     fn app(id: &str) -> Target {
         Target { app: Some(id.into()), command: None }
     }
 
-    // parity: INP-005 INP-006 INP-007 INP-008 INP-010 INP-011 INP-012 INP-013 INP-014 INP-015 (the whole table, both accepted buttons)
+    // parity: INP-005 INP-006 INP-007 INP-008 INP-010 INP-011 INP-012 INP-013 INP-014 INP-015 (the whole left-click table)
     #[test]
-    fn the_click_table_has_a_row_for_every_item_kind_and_both_buttons() {
+    fn the_click_table_has_a_row_for_every_item_kind() {
         let none = Target::default();
         let rows: [(&str, Do); 14] = [
             ("apple", Do::Launcher),
@@ -365,7 +363,7 @@ mod tests {
             ("ping", Do::Menu("info")),
             ("cpu", Do::Spawn(btop())),
             ("memory", Do::Spawn(btop())),
-            ("gpu", Do::Nothing),
+            ("gpu", Do::Spawn(btop())),
             ("weather", Do::Menu("weather")),
             ("battery", Do::Menu("power")),
             ("audio", Do::Menu("audio")),
@@ -376,9 +374,7 @@ mod tests {
             ("telegram", Do::Nothing),
         ];
         for (kind, want) in rows {
-            for button in [L, M] {
-                assert_eq!(resolve(kind, button, &none), want, "{kind} {button:?}");
-            }
+            assert_eq!(resolve(kind, L, &none), want, "{kind}");
         }
         assert_eq!(resolve("tray", L, &none), Do::Nothing, "the hidden tray button is the SNI host's");
         assert_eq!(resolve("something-new", L, &none), Do::Nothing);
@@ -388,7 +384,6 @@ mod tests {
     #[test]
     fn the_launcher_resolves_to_app_with_desktop_suffix() {
         assert_eq!(resolve("launcher", L, &app("firefox")), Do::App("firefox.desktop".into()));
-        assert_eq!(resolve("launcher", M, &app("firefox")), Do::App("firefox.desktop".into()));
         assert_eq!(resolve("launcher", L, &app("firefox.desktop")), Do::App("firefox.desktop".into()));
         assert_eq!(resolve("launcher", L, &app("")), Do::Nothing);
         assert_eq!(resolve("launcher", L, &Target::default()), Do::Nothing);
@@ -477,7 +472,7 @@ mod tests {
         let rec = Rec::default();
         let a = actions(&rec);
         assert_eq!(a.click(&click("wifi", "wifi", L)), Do::Menu("wifi"));
-        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("wifi", "wifi", M) }), Do::Menu("wifi"));
+        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("wifi", "wifi", L) }), Do::Menu("wifi"));
         assert_eq!(*rec.0.borrow(), ["menu wifi 1234 47", "menu wifi 3291 47"]);
     }
 
@@ -495,10 +490,10 @@ mod tests {
         let rec = Rec::default();
         let a = actions(&rec);
         assert_eq!(a.click(&click("files", "launcher", L)), Do::App("org.kde.dolphin.desktop".into()));
-        assert_eq!(a.click(&click("note", "command", M)), Do::Shell("touch /tmp/x".into()));
+        assert_eq!(a.click(&click("note", "command", L)), Do::Shell("touch /tmp/x".into()));
         assert_eq!(a.click(&click("cpu", "cpu", L)), Do::Spawn(btop()));
         assert_eq!(a.click(&click("layout", "layout", L)), Do::SwitchLayout);
-        assert_eq!(a.click(&click("gpu", "gpu", L)), Do::Nothing);
+        assert_eq!(a.click(&click("gpu", "gpu", L)), Do::Spawn(btop()));
         assert_eq!(a.click(&click("telegram", "telegram", Button::Right)), Do::Nothing);
         // only the layout switch goes through the sink; app/spawn/shell do not
         assert_eq!(*rec.0.borrow(), ["layout"]);

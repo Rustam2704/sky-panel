@@ -562,7 +562,7 @@ impl TelegramArt {
         let font_11 = CairoFont::open(&font, 11.0, hint).ok()?;
         let font_9 = CairoFont::open(&font, 9.0, hint).ok()?;
         Some(TelegramArt {
-            off: load("telegram-off.png")?,
+            off: crate::render::vector::fade(&load("telegram-off.png")?, 0.50),
             normal: load("telegram.png")?,
             accent_base: load("telegram-accent.png")?,
             accent,
@@ -767,7 +767,7 @@ mod tests {
         assert_eq!(TelegramState::of(2, &Fixed(Running::Yes)), TelegramState { count: 2, running: Running::Yes });
     }
 
-    // parity: G2-259 (off / plain pictures are the PNG files as Qt loads them)
+    // The off PNG is faded at load time; the running picture keeps its original pixels.
     #[test]
     fn the_plain_states_are_the_png_files() {
         let a = art();
@@ -776,6 +776,8 @@ mod tests {
         assert_eq!((off.width(), off.height()), CANVAS);
         assert_eq!((normal.width(), normal.height()), CANVAS);
         assert_ne!(off.data(), normal.data());
+        let original = Pixmap::load_png(icons().join("telegram-off.png")).expect("off PNG");
+        assert_eq!(off.data(), crate::render::vector::fade(&original, 0.50).data());
     }
 
     fn fixture(name: &str) -> Vec<u8> {
@@ -819,7 +821,9 @@ mod tests {
         let mut it = item(Some(a));
         // start: nothing known, off
         assert_eq!(it.shown(), &Art::Off);
-        let (n, max, _) = compare(&it.drawn().unwrap().data()[..36 * 45 * 4], &oracle("art-off")[..36 * 45 * 4]);
+        let original = Pixmap::load_png(icons().join("telegram-off.png")).expect("off PNG");
+        let faded = crate::render::vector::fade(&original, 0.50);
+        let (n, max, _) = compare(&it.drawn().unwrap().data()[..36 * 45 * 4], &faded.data()[..36 * 45 * 4]);
         assert!(n <= 3 && max <= 2, "off: {n} px, max {max}");
         assert!(it.apply(TelegramState { count: 0, running: Running::Yes }).is_some());
         let (n, max, _) = compare(&it.drawn().unwrap().data()[..36 * 45 * 4], &oracle("art-normal")[..36 * 45 * 4]);

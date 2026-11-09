@@ -6,7 +6,7 @@
 //! `qquickmousearea.cpp` (clone at `src-qt/`):
 //! * `enabled: kind != gap && kind != workspace` (gap and strip have no area here; the strip's per-cell handlers are step 3.5), the stock
 //!   kickoff slot is not ours either (its stock applet owns it, step 5.4): no [`Area`].
-//! * `acceptedButtons` = Left + Middle, telegram Left + Right (INP-001). A press of another button is not accepted: it falls through to
+//! * `acceptedButtons` = Left, telegram Left + Right (INP-001). A press of another button is not accepted: it falls through to
 //!   the stock applet's context menu (CTX rows, step 2.5b): [`Effect::Unaccepted`].
 //! * `hoverEnabled: true`, `containsMouse` drives the light: `opacity = 1` for the item under the pointer (or with an open popup), else
 //!   0.62 (IND:482, LAY-012). A press sets `hovered` (mousePressEvent:641); while a button is held `hovered = contains(pos)`
@@ -56,7 +56,6 @@ impl Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
-    Middle,
     Right,
 }
 
@@ -64,26 +63,23 @@ impl Button {
     pub fn as_str(self) -> &'static str {
         match self {
             Button::Left => "left",
-            Button::Middle => "middle",
             Button::Right => "right",
         }
     }
 
-    /// `BTN_LEFT/RIGHT/MIDDLE` of `wl_pointer.button`; the other buttons (side, extra, ...) are not Qt mouse buttons the area accepts.
+    /// `BTN_LEFT/RIGHT` of `wl_pointer.button`; middle and other buttons do nothing.
     pub fn from_pointer(code: u32) -> Option<Button> {
         match code {
             0x110 => Some(Button::Left),
             0x111 => Some(Button::Right),
-            0x112 => Some(Button::Middle),
             _ => None,
         }
     }
 
-    /// Qt's `mouseButtonFromTablet` (qwaylandtabletv2.cpp:500-508): `BTN_LEFT`, `BTN_STYLUS` -> Middle, `BTN_STYLUS2` -> Right.
+    /// Tablet tip and secondary barrel button map to Left and Right; the primary barrel button does nothing.
     pub fn from_tablet(code: u32) -> Option<Button> {
         match code {
             0x110 => Some(Button::Left),
-            0x14b => Some(Button::Middle),
             0x14c => Some(Button::Right),
             _ => None,
         }
@@ -97,8 +93,7 @@ pub fn accepts(kind: &str, button: Button) -> bool {
     if kind == "cell" {
         return button == Button::Left;
     }
-    // a dock slot (3.3, `main.qml:176`) accepts Left + Right like the telegram; middle click does nothing (owner decision, QML comment)
-    if kind == "telegram" || kind == "dock-slot" { matches!(button, Button::Left | Button::Right) } else { matches!(button, Button::Left | Button::Middle) }
+    if kind == "telegram" || kind == "dock-slot" { matches!(button, Button::Left | Button::Right) } else { button == Button::Left }
 }
 
 /// `hasPopup` (IND:36).
@@ -514,13 +509,13 @@ pub struct ToolWire<S> {
     pub pos: (f64, f64),
     /// the tip touches (`down` / `up`)
     pub down: bool,
-    /// barrel buttons: middle (`BTN_STYLUS`), right (`BTN_STYLUS2`), left (`BTN_LEFT`, rare)
-    pub buttons: [bool; 3],
+    /// Right barrel button and Left (rare); primary barrel button is ignored.
+    pub buttons: [bool; 2],
 }
 
 impl<S> Default for ToolWire<S> {
     fn default() -> Self {
-        ToolWire { surface: None, pos: (0.0, 0.0), down: false, buttons: [false; 3] }
+        ToolWire { surface: None, pos: (0.0, 0.0), down: false, buttons: [false; 2] }
     }
 }
 
@@ -546,15 +541,14 @@ impl<S: Clone + PartialEq> ToolState<S> {
     pub fn set_button(&mut self, button: Button, down: bool) {
         let i = match button {
             Button::Left => 0,
-            Button::Middle => 1,
-            Button::Right => 2,
+            Button::Right => 1,
         };
         self.pending.buttons[i] = down;
     }
 
     /// `buttons` of the tablet event: the barrel buttons plus Left while the tip touches (`m_pending.buttons | down ? Left`).
-    fn held(w: &ToolWire<S>) -> [bool; 3] {
-        [w.buttons[0] || w.down, w.buttons[1], w.buttons[2]]
+    fn held(w: &ToolWire<S>) -> [bool; 2] {
+        [w.buttons[0] || w.down, w.buttons[1]]
     }
 
     /// `zwp_tablet_tool_v2.frame`: turn the pending state into pointer-like events. Leaving proximity delivers the releases of the same
@@ -566,7 +560,7 @@ impl<S: Clone + PartialEq> ToolState<S> {
             (None, None) => {}
             (None, Some(old)) => {
                 let (was, is) = (Self::held(&self.applied), Self::held(&now));
-                for (i, b) in [Button::Left, Button::Middle, Button::Right].into_iter().enumerate() {
+                for (i, b) in [Button::Left, Button::Right].into_iter().enumerate() {
                     if was[i] && !is[i] {
                         out.push(ToolOut { surface: old.clone(), ev: Ev::Button { button: b, down: false, pos: self.applied.pos } });
                     }
@@ -588,14 +582,14 @@ impl<S: Clone + PartialEq> ToolState<S> {
                         out.push(ToolOut { surface: old.clone(), ev: Ev::Leave });
                         was = Self::held(&now);
                     } else {
-                        was = [false; 3];
+                        was = [false; 2];
                     }
                     out.push(ToolOut { surface: s.clone(), ev: Ev::Enter(now.pos) });
                 } else if now.pos != self.applied.pos {
                     out.push(ToolOut { surface: s.clone(), ev: Ev::Motion(now.pos) });
                 }
                 let is = Self::held(&now);
-                for (i, b) in [Button::Left, Button::Middle, Button::Right].into_iter().enumerate() {
+                for (i, b) in [Button::Left, Button::Right].into_iter().enumerate() {
                     if was[i] != is[i] {
                         out.push(ToolOut { surface: s.clone(), ev: Ev::Button { button: b, down: is[i], pos: now.pos } });
                     }
@@ -653,13 +647,11 @@ mod tests {
     // parity: INP-001
     #[test]
     fn buttons_per_item_follow_the_r1_matrix() {
-        // every popup-less and popup kind: Left and Middle click, Right does not; telegram: Left and Right, not Middle
+        // every ordinary item accepts Left; telegram accepts Left and Right
         for (a, kind) in [(0usize, "apple"), (1, "wifi"), (3, "audio"), (4, "cpu")] {
             for src in Source::ALL {
                 let mut i = Interaction::new(table());
                 assert_eq!(clicks(&click(&mut i, src, a, Button::Left)), vec![(a, Button::Left, src)], "{kind} left {src:?}");
-                let mut i = Interaction::new(table());
-                assert_eq!(clicks(&click(&mut i, src, a, Button::Middle)), vec![(a, Button::Middle, src)], "{kind} middle");
                 let mut i = Interaction::new(table());
                 let fx = click(&mut i, src, a, Button::Right);
                 assert!(clicks(&fx).is_empty(), "{kind} right is not accepted");
@@ -670,9 +662,8 @@ mod tests {
         assert_eq!(clicks(&click(&mut i, Source::Pointer, 2, Button::Left)), vec![(2, Button::Left, Source::Pointer)]);
         let mut i = Interaction::new(table());
         assert_eq!(clicks(&click(&mut i, Source::Pointer, 2, Button::Right)), vec![(2, Button::Right, Source::Pointer)]);
-        let mut i = Interaction::new(table());
-        let fx = click(&mut i, Source::Pointer, 2, Button::Middle);
-        assert!(clicks(&fx).is_empty() && fx.contains(&Effect::Unaccepted { area: 2, button: Button::Middle, source: Source::Pointer }));
+        assert_eq!(Button::from_pointer(0x112), None, "middle pointer button does nothing");
+        assert_eq!(Button::from_tablet(0x14b), None, "primary barrel button does nothing");
     }
 
     // parity: INP-001
@@ -757,8 +748,8 @@ mod tests {
         let q = at(3);
         i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
         i.handle(Source::Pointer, Ev::Motion(q));
-        i.handle(Source::Pointer, Ev::Button { button: Button::Middle, down: true, pos: q });
-        assert_eq!(i.underline(), Some(3), "middle presses too (acceptedButtons)");
+        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: q });
+        assert_eq!(i.underline(), Some(3), "left press underlines the new popup");
         // a kind without popup (apple, cpu) never underlines
         let mut j = Interaction::new(table());
         click(&mut j, Source::Pointer, 0, Button::Left);
@@ -874,9 +865,9 @@ mod tests {
         let p = at(1);
         i.handle(Source::Pointer, Ev::Enter(p));
         i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
-        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Middle, down: true, pos: p });
-        assert!(fx.is_empty());
-        assert!(clicks(&i.handle(Source::Pointer, Ev::Button { button: Button::Middle, down: false, pos: p })).is_empty());
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Right, down: true, pos: p });
+        assert!(clicks(&fx).is_empty(), "right press cannot start another click");
+        assert!(clicks(&i.handle(Source::Pointer, Ev::Button { button: Button::Right, down: false, pos: p })).is_empty());
         assert_eq!(clicks(&i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p })).len(), 1);
     }
 
@@ -1048,12 +1039,10 @@ mod tests {
         // Left: a click on the cell under the pointer
         let fx = press(&mut i, Source::Pointer, 1, Button::Left);
         assert_eq!(clicks(&fx), vec![(0, Button::Left, Source::Pointer)]);
-        // Right and Middle are not accepted (INP-027: the right button goes to the stock context menu), no click
-        for b in [Button::Right, Button::Middle] {
-            let fx = press(&mut i, Source::Pointer, 2, b);
-            assert!(clicks(&fx).is_empty(), "{b:?}");
-            assert!(fx.iter().any(|e| matches!(e, Effect::Unaccepted { area: 1, .. })), "{b:?}: {fx:?}");
-        }
+        // Right is not accepted (INP-027: it goes to the stock context menu), no click
+        let fx = press(&mut i, Source::Pointer, 2, Button::Right);
+        assert!(clicks(&fx).is_empty(), "Right");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Unaccepted { area: 1, .. })), "Right: {fx:?}");
         // a tap is a Left click (the QML MouseArea takes touch)
         let mut i = Interaction::new(table.clone());
         let fx = i.handle(Source::Touch, Ev::Button { button: Button::Left, down: true, pos: at(3) });
@@ -1067,7 +1056,7 @@ mod tests {
         let fx = i.handle(Source::Pointer, Ev::Motion(at(2)));
         let lit: Vec<(usize, bool)> = fx.iter().filter_map(|e| if let Effect::Lit { area, on } = e { Some((*area, *on)) } else { None }).collect();
         assert_eq!(lit, vec![(0, false), (1, true)], "the old cell goes dim before the new one lights");
-        assert!(!accepts("cell", Button::Right) && !accepts("cell", Button::Middle) && accepts("cell", Button::Left) && !has_popup("cell"));
+        assert!(!accepts("cell", Button::Right) && accepts("cell", Button::Left) && !has_popup("cell"));
     }
 
     // ---------------------------------------------------------------- pen frames
@@ -1106,8 +1095,8 @@ mod tests {
     }
 
     #[test]
-    fn barrel_buttons_map_like_qt_stylus_middle_stylus2_right() {
-        assert_eq!(Button::from_tablet(0x14b), Some(Button::Middle));
+    fn tablet_buttons_map_tip_and_secondary_barrel() {
+        assert_eq!(Button::from_tablet(0x14b), None);
         assert_eq!(Button::from_tablet(0x14c), Some(Button::Right));
         assert_eq!(Button::from_tablet(0x110), Some(Button::Left));
         assert_eq!(Button::from_tablet(0x149), None);

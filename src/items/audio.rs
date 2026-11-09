@@ -1,5 +1,5 @@
 //! The audio item (step 2.2d, inventory ITM-014, D2-190..D2-209, INP-016): the speaker with three arcs, the red mute mark, the
-//! microphone while something records, the tooltip, and the wheel that moves the volume. A translation of
+//! always visible microphone, the tooltip, and the wheel that moves the volume. A translation of
 //! `desktop/share/sky-desktop/osd/audio.py` (`svg_for_state`, `speaker_body`, `_mute_mark`, `render_markup`; the file stays Python for
 //! the OSD and the menus, D-16), of the look override of `AudioEvents.render` (GM:460-471) and of the indicator's audio wheel branch
 //! (IND:626-633).
@@ -16,8 +16,7 @@
 //! * Wheel: [`VolumeKeys`] owns one session-bus connection on its own thread; one call `org.kde.kglobalaccel /component/kmix
 //!   org.kde.kglobalaccel.Component.invokeShortcut("increase_volume" | "decrease_volume")` per wheel EVENT (`steps = angleDelta.y /
 //!   120`, the number of notches is not used, 0 = nothing); a failure is a log line (the indicator's `console.warn`).
-//! * The tooltip's last line `Click: sound menu · scroll: volume · middle: mute` is copied as it is (P42: the middle click opens the
-//!   menu; recorded in REGISTER, not fixed here).
+//! * The tooltip advertises the sound menu and volume wheel.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -48,7 +47,7 @@ pub enum MuteMark {
 }
 
 /// The theme tokens the picture uses (`sky_theme.THEME` as `AudioEvents.render` leaves it).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AudioColors {
     pub foreground: String,
     pub muted: String,
@@ -70,7 +69,7 @@ impl AudioColors {
 }
 
 /// The colours plus the mute mark: everything the SVG text needs besides the state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AudioStyle {
     colors: AudioColors,
     mark: String,
@@ -140,16 +139,12 @@ pub fn lit_arcs(volume: u32, muted: bool, available: bool) -> usize {
 pub fn svg_for_state(style: &AudioStyle, s: &AudioState) -> String {
     let c = &style.colors;
     let body = style.speaker_body(lit_arcs(s.volume, s.muted, s.available), s.available, s.muted);
-    let mic = if s.recording {
-        let colour = if s.mic_muted { &c.muted } else { &c.danger };
-        format!(
+    let colour = if s.recording { &c.danger } else { &c.foreground };
+    let mic = format!(
             "<g fill=\"none\" stroke=\"{colour}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\">\
              <rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/>\
              <path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g>"
-        )
-    } else {
-        String::new()
-    };
+        );
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\">{mic}<g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\">{body}</g></svg>"
     )
@@ -167,7 +162,7 @@ pub fn tooltip(s: &AudioState) -> String {
     if s.recording {
         tip.push_str("\nRecording now");
     }
-    tip.push_str("\nClick: sound menu \u{b7} scroll: volume \u{b7} middle: mute");
+    tip.push_str("\nClick: sound menu \u{b7} scroll: volume");
     tip
 }
 
@@ -185,12 +180,10 @@ struct Key {
     available: bool,
     muted: bool,
     recording: bool,
-    /// the microphone's grey shows only while something records
-    mic_muted: bool,
 }
 
 fn key_of(s: &AudioState) -> Key {
-    Key { lit: lit_arcs(s.volume, s.muted, s.available), available: s.available, muted: s.muted, recording: s.recording, mic_muted: s.recording && s.mic_muted }
+    Key { lit: lit_arcs(s.volume, s.muted, s.available), available: s.available, muted: s.muted, recording: s.recording }
 }
 
 pub struct AudioItem {
@@ -198,9 +191,9 @@ pub struct AudioItem {
     raster_of: Raster,
     style: Rc<AudioStyle>,
     state: Option<AudioState>,
-    shown_key: Option<Key>,
-    /// rasterised pictures, at most 2 x 2 x 2 x 4 x 2
-    cache: HashMap<Key, Option<Pixmap>>,
+    shown_key: Option<(Key, Rc<AudioStyle>)>,
+    /// Rasterised pictures are keyed by both state and the colours used to paint them.
+    cache: HashMap<(Key, Rc<AudioStyle>), Option<Pixmap>>,
     tooltip: String,
     lit: bool,
 }
@@ -220,11 +213,11 @@ impl AudioItem {
         }
         self.state = Some(state);
         self.tooltip = tooltip(&state);
-        let key = key_of(&state);
-        if self.shown_key == Some(key) {
+        let key = (key_of(&state), Rc::clone(&self.style));
+        if self.shown_key.as_ref() == Some(&key) {
             return None;
         }
-        self.shown_key = Some(key);
+        self.shown_key = Some(key.clone());
         if !self.cache.contains_key(&key) {
             let svg = svg_for_state(&self.style, &state);
             self.cache.insert(key, self.raster_of.svg(&svg));
@@ -248,7 +241,7 @@ impl AudioItem {
 
     /// The pixels on screen now at full opacity.
     pub fn picture(&self) -> Option<&Pixmap> {
-        self.shown_key.and_then(|k| self.cache.get(&k)).and_then(Option::as_ref)
+        self.shown_key.as_ref().and_then(|k| self.cache.get(k)).and_then(Option::as_ref)
     }
 }
 
@@ -401,10 +394,10 @@ mod tests {
         assert_eq!(lit_arcs(80, false, false), 0);
     }
 
-    // parity: D2-203..D2-206 (the four tooltip lines; the stale "middle: mute" is copied, P42)
+    // parity: D2-203..D2-206 (the tooltip describes available actions)
     #[test]
     fn the_tooltip_has_the_four_lines() {
-        let tail = "Click: sound menu \u{b7} scroll: volume \u{b7} middle: mute";
+        let tail = "Click: sound menu \u{b7} scroll: volume";
         assert_eq!(tooltip(&state(65, false)), format!("Volume: 65%\nMicrophone: 50%\n{tail}"));
         assert_eq!(tooltip(&AudioState { mic_muted: true, muted: true, recording: true, ..state(65, true) }), format!("Volume: muted\nMicrophone: muted\nRecording now\n{tail}"));
         assert_eq!(tooltip(&AudioState::unavailable()), format!("Audio unavailable\n{tail}"));
@@ -442,6 +435,22 @@ mod tests {
         assert!(b.contains("#ff00ff") && !b.contains("#48daf9"));
     }
 
+    #[test]
+    fn microphone_is_always_visible_and_changes_colour_only_with_recording() {
+        let style = style();
+        let idle = svg_for_state(&style, &state(50, false));
+        let active = svg_for_state(&style, &AudioState { recording: true, ..state(50, false) });
+        let muted = svg_for_state(&style, &AudioState { recording: true, mic_muted: true, ..state(50, false) });
+        assert!(idle.contains(&format!("stroke=\"{}\"", style.colors().foreground)));
+        assert!(active.contains(&format!("stroke=\"{}\"", style.colors().danger)));
+        assert_eq!(active, muted);
+        let mut item = item();
+        item.apply(state(50, false));
+        let width = item.bounds().width();
+        item.apply(AudioState { recording: true, ..state(50, false) });
+        assert_eq!(item.bounds().width(), width);
+    }
+
     fn item() -> AudioItem {
         AudioItem::new(LRect { x: 100.0, y: 8.0, w: 86.0 / 1.4, h: 38.0 / 1.4 }, 1.4, style())
     }
@@ -470,7 +479,7 @@ mod tests {
         assert!(half.data().chunks(4).enumerate().all(|(i, p)| p[3] == 0 || (i % 300) >= 183));
     }
 
-    // parity: G1-106 D2-195 (no repaint for a state that draws the same: a tooltip alone, the volume inside one arc bucket, mic mute without recording)
+    // parity: G1-106 D2-195 (no repaint for a state that draws the same: tooltip alone, volume inside one arc bucket, mic mute)
     #[test]
     fn only_a_visible_change_is_damage() {
         let mut it = item();
@@ -478,11 +487,11 @@ mod tests {
         assert_eq!(it.apply(state(40, false)), None, "same state");
         assert_eq!(it.apply(state(50, false)), None, "34..66: still two arcs; the number is in the tooltip only");
         assert!(it.tooltip().contains("Volume: 50%"));
-        assert_eq!(it.apply(AudioState { mic_muted: true, ..state(50, false) }), None, "the mic is not drawn while nothing records");
+        assert_eq!(it.apply(AudioState { mic_muted: true, ..state(50, false) }), None, "mic mute changes only the tooltip");
         assert!(it.apply(state(70, false)).is_some(), "third arc");
         assert!(it.apply(state(70, true)).is_some(), "mute mark");
         assert!(it.apply(AudioState { recording: true, ..state(70, true) }).is_some(), "microphone");
-        assert!(it.apply(AudioState { recording: true, mic_muted: true, ..state(70, true) }).is_some(), "grey microphone");
+        assert_eq!(it.apply(AudioState { recording: true, mic_muted: true, ..state(70, true) }), None, "recording stays red when muted");
         assert!(it.apply(AudioState::unavailable()).is_some());
         assert_eq!(it.state(), Some(AudioState::unavailable()));
     }

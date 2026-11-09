@@ -79,7 +79,7 @@ impl BatteryTheme {
 /// Which of the rendered pictures is on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// charging below 60 %: the bolt's five frames
+    /// charging below 100 %: the bolt's five frames
     Fill,
     /// under 15 % on battery: the digits blink
     Blink,
@@ -259,11 +259,11 @@ impl Pen<'_> {
 /// `render(pct, status, plugged, health, ac_state)` of the renderer, as values instead of files. `dpi` is `sky_text.dpi()` (144 on the
 /// owner's machine: Xft.dpi of `~/.Xresources`, M13).
 pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> Rendered {
-    let full = reading.status == "Full" || (reading.plugged && reading.pct >= 97);
+    let full = reading.pct >= 100;
     let shown = if full { 100 } else { reading.pct };
     let digits = if shown >= 100 { "00".to_string() } else { shown.to_string() };
     let blink = shown < 15 && !reading.plugged;
-    let filling = reading.plugged && shown < 60;
+    let filling = reading.plugged && shown < 100;
 
     let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(0.0);
     let scale = em_px / f64::from(glyphs.em());
@@ -532,6 +532,22 @@ mod tests {
 
     fn reading(pct: i64, plugged: bool) -> Reading {
         Reading { pct, status: if plugged { "Charging" } else { "Discharging" }.into(), plugged, health: None, ac_signature: String::new() }
+    }
+
+    #[test]
+    fn charging_bolt_runs_through_99_percent_and_stops_at_100() {
+        let theme = BatteryTheme::from_json(include_str!("../../../../desktop/share/sky-desktop/theme.json")).expect("theme");
+        let mut glyphs = Glyphs::diablo(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf")),
+        )
+        .expect("fonts");
+        for pct in [1, 59, 60, 80, 96, 97, 99] {
+            let rendered = render(&reading(pct, true), &theme, &mut glyphs, 144.0);
+            assert_eq!(rendered.mode, Mode::Fill, "{pct}%");
+            assert_eq!(rendered.tooltip, format!("Battery: {pct}% (Charging)"));
+        }
+        assert_eq!(render(&reading(100, true), &theme, &mut glyphs, 144.0).mode, Mode::Steady);
     }
 
     // parity: ITM-013 LAY-012 (the picture sits at its layout rectangle; compact opacity 0.62, lit 1.0)

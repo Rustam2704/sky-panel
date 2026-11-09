@@ -1,7 +1,8 @@
-//! The launcher host (plan step 5.4, decision V2; inventory LIF-008, WIN-011, ITM-002): keeps one stock `org.kde.plasma.kickoff` applet
+//! The stock applet host (plan step 5.4, decision V2; inventory LIF-008, WIN-011, ITM-002): keeps one stock `org.kde.plasma.kickoff` applet
 //! in the DESKTOP containment of every output, so that the Meta key and the apple click keep opening the launcher after the panel
 //! containments (which held the kickoff in the original) are gone. Only the public scripting interface of plasmashell is used,
 //! `org.kde.PlasmaShell.evaluateScript` (no private API, no config-file edits).
+//! It also keeps one notifications and one clipboard applet across the session, regardless of which containment holds them.
 //!
 //! # Why a host at all
 //! `ShellCorona::activateLauncherMenu(screen)` (plasma-workspace `shell/shellcorona.cpp:2958-2985`, tag v6.8.2) walks the containments of
@@ -22,13 +23,13 @@
 //! when plasmashell itself appears on the bus (it may start after the panel; this is the same "start" seen from the other side). No
 //! timer: the worker thread sleeps on a channel; the second thread sleeps on `NameOwnerChanged`. The available rect follows the output:
 //! every change of its logical geometry (move, rescale, mode) re-declares it (review R-14), de-duplicated by (name, rect).
-//! Each ensure probes first, declares the panel's available rect (the strut), and only then adds the kickoff applet when absent.
+//! Each applet is probed before an add. For kickoff, the host declares the panel's available rect (the strut) before adding it.
 //! Declaring the strut before adding the applet ensures a fresh plasmashell lays the applet into a desktop grid that already knows the bar, preventing the popup from opening one 16 px grid row too high (P109).
 //!
 //! # What it never does
 //! It reads `panels()` (to see a kickoff that still lives in a Sky panel containment during the migration) and writes to
 //! `desktops()` only: `addWidget` into the desktop containment of the output. It never removes anything, never touches a panel
-//! containment, never duplicates a kickoff (any kickoff in any containment of that screen counts).
+//! containment, and never adds an applet already present in its scope.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -44,8 +45,37 @@ pub const SERVICE: &str = "org.kde.plasmashell";
 pub const PATH: &str = "/PlasmaShell";
 pub const IFACE: &str = "org.kde.PlasmaShell";
 pub const KICKOFF_PLUGIN: &str = "org.kde.plasma.kickoff";
+const NOTIFICATIONS_PLUGIN: &str = "org.kde.plasma.notifications";
+const CLIPBOARD_PLUGIN: &str = "org.kde.plasma.clipboard";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    PerOutput,
+    Session,
+}
+
+impl Scope {
+    fn as_js(self) -> &'static str {
+        match self {
+            Scope::PerOutput => "per-output",
+            Scope::Session => "session",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Applet {
+    plugin: &'static str,
+    scope: Scope,
+}
+
+const APPLETS: [Applet; 3] = [
+    Applet { plugin: KICKOFF_PLUGIN, scope: Scope::PerOutput },
+    Applet { plugin: NOTIFICATIONS_PLUGIN, scope: Scope::Session },
+    Applet { plugin: CLIPBOARD_PLUGIN, scope: Scope::Session },
+];
 
 /// Request of `Containment.addWidget(plugin, x, y, w, h)` (containment-item px = logical px of the output). The desktop layout puts the
 /// applet CONTAINER at `16 * round(y / 16)` (cell grid, `GridLayoutManager::cellBasedGeometry`, cell = `iconSizes.small` = 16) below the
@@ -95,7 +125,8 @@ impl Config {
 }
 
 /// The script fragment shared with the migration (step 5.6, `desktop-hosts/spectre/bin/sky-panel-migrate`): defines
-/// `skyEnsureKickoff(name, x, y, w, h, icon, add)` and prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
+/// `skyEnsureKickoff(name, x, y, w, h, icon, add)` as a compatibility wrapper around `skyEnsureApplet`.
+/// Each call prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
 /// (global logical px) as plasmashell has it and `<status>` is
 /// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
 /// * `no-desktop` the screen exists, but it has no desktop containment (yet): nothing was done;
@@ -104,13 +135,18 @@ impl Config {
 /// * `added`      a kickoff was added to the desktop containment of that screen and given the blank `icon` (a desktop applet draws its
 ///   icon: the default one would show on the wallpaper; the frame is the theme's business, see [`STRUT_TOP`]).
 ///
-/// Idempotent by construction (the `present` test comes first); it reads `panels()` and never writes to them. The migration (5.6) copies
+/// Idempotent by construction (the `present` test comes first); it reads `panels()` and never writes to them. Session applets count
+/// as present in any screen's containment; kickoff counts as present only on the named output. The migration (5.6) copies
 /// this text and appends `skyEnsureKickoff("<connector>", LEVER_X, LEVER_Y, LEVER_W, LEVER_H, "<blank.svg>");` per output (the numbers are the constants
-/// above; the panel must declare [`STRUT_TOP`] for the placement to be exact). The text is the single source: the panel sends exactly
-/// [`ensure_kickoff_script`], and the 5.6 script must not carry a second copy that can drift.
+/// above; the panel must declare [`STRUT_TOP`] for the placement to be exact). The fragment is the single source for the worker's
+/// [`ensure_applet_script`] and the migration's [`ensure_kickoff_script`].
 pub const ENSURE_KICKOFF_JS: &str = r#"
 function skyEnsureKickoff(name, x, y, w, h, icon, add) {
     if (add === undefined) { add = true; }
+    skyEnsureApplet(name, "org.kde.plasma.kickoff", "per-output", x, y, w, h, icon, add);
+}
+
+function skyEnsureApplet(name, plugin, scope, x, y, w, h, icon, add) {
     var idx = screenForConnector(name);
     if (idx < 0) { print("no-screen 0,0,0,0"); return; }
     var g = screenGeometry(idx);
@@ -120,8 +156,8 @@ function skyEnsureKickoff(name, x, y, w, h, icon, add) {
     var have = 0;
     for (var i = 0; i < all.length; ++i) {
         var c = all[i];
-        if (c.screen !== idx) { continue; }
-        have += c.widgets("org.kde.plasma.kickoff").length;
+        if (scope === "per-output" && c.screen !== idx) { continue; }
+        have += c.widgets(plugin).length;
     }
     var ds = desktops();
     for (var j = 0; j < ds.length; ++j) {
@@ -130,10 +166,12 @@ function skyEnsureKickoff(name, x, y, w, h, icon, add) {
     if (have > 0) { print("present " + geom); return; }
     if (desktop === null) { print("no-desktop " + geom); return; }
     if (!add) { print("absent " + geom); return; }
-    var kickoff = desktop.addWidget("org.kde.plasma.kickoff", x, y, w, h);
-    kickoff.currentConfigGroup = ["General"];
-    kickoff.writeConfig("icon", icon);
-    kickoff.reloadConfig();
+    var widget = scope === "per-output" ? desktop.addWidget(plugin, x, y, w, h) : desktop.addWidget(plugin);
+    if (plugin === "org.kde.plasma.kickoff") {
+        widget.currentConfigGroup = ["General"];
+        widget.writeConfig("icon", icon);
+        widget.reloadConfig();
+    }
     print("added " + geom);
 }
 "#;
@@ -141,6 +179,13 @@ function skyEnsureKickoff(name, x, y, w, h, icon, add) {
 /// The whole script for one output: the fragment and the call. `screen` and `icon` are quoted for JS string literals.
 pub fn ensure_kickoff_script(screen: &str, icon: &str, add: bool) -> String {
     format!("{ENSURE_KICKOFF_JS}\nskyEnsureKickoff({}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {}, {add});\n", js_string(screen), js_string(icon))
+}
+
+fn ensure_applet_script(applet: Applet, screen: &str, icon: &str, add: bool) -> String {
+    format!(
+        "{ENSURE_KICKOFF_JS}\nskyEnsureApplet({}, {}, {}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {}, {add});\n",
+        js_string(screen), js_string(applet.plugin), js_string(applet.scope.as_js()), js_string(icon)
+    )
 }
 
 /// A JS double-quoted string literal of `s` (backslash, quote, control characters and the two line separators escaped).
@@ -259,6 +304,8 @@ struct Slot {
     screen_known: bool,
     /// the last `ensure` ended in `present` / `added`: the output has its host (`no-screen`, `no-desktop` and a failed call do not)
     ensured: bool,
+    /// each session applet was present or added on the last attempt for this output
+    session_ensured: [bool; 2],
 }
 
 /// The state behind the decision: which outputs the panel knows, where they are, and what plasmashell was told. Pure; the worker only
@@ -299,10 +346,12 @@ impl Host {
                 self.outputs.remove(&name);
                 Vec::new()
             }
-            // the desktop window of an output appeared (R-13): an output that has no host yet is asked again; an ensured one is not (idempotent);
+            // the desktop window of an output appeared (R-13): an output missing any applet is asked again; an ensured one is not (idempotent);
             // an unknown name is not ours; without plasmashell on the bus the `ShellUp` that comes ensures every output anyway
             Event::DesktopReady(name) => match self.outputs.get(&name) {
-                Some(slot) if self.shell_up && !slot.ensured => vec![Action::Ensure(name, slot.rect)],
+                Some(slot) if self.shell_up && (!slot.ensured || !slot.session_ensured.iter().all(|ensured| *ensured)) => {
+                    vec![Action::Ensure(name, slot.rect)]
+                }
                 _ => Vec::new(),
             },
             Event::ShellUp => {
@@ -324,6 +373,7 @@ impl Host {
             slot.declared = None;
             slot.screen_known = false;
             slot.ensured = false;
+            slot.session_ensured = [false; 2];
         }
     }
 
@@ -333,6 +383,12 @@ impl Host {
         slot.screen_known = result.outcome.status != Status::NoScreen;
         slot.ensured = matches!(result.outcome.status, Status::Present | Status::Added);
         slot.declared = result.declared;
+    }
+
+    fn session_ensured(&mut self, name: &str, index: usize, result: Option<&Ensured>) {
+        if let Some(slot) = self.outputs.get_mut(name) {
+            slot.session_ensured[index] = result.is_some_and(|r| matches!(r.outcome.status, Status::Present | Status::Added));
+        }
     }
 
     /// The result of an [`Action::Declare`]; a failed declaration is asked again by the next geometry event.
@@ -391,49 +447,66 @@ pub struct Ensured {
 /// knows it: the available rect is built from it (it is current, and plasmashell intersects it with its own rect when it is used,
 /// `strutmanager.cpp:41-50`); without it, from the geometry plasmashell printed.
 pub fn ensure(shell: &mut dyn Shell, config: &Config, screen: &str, rect: Option<Rect>) -> Option<Ensured> {
-    let reply = match shell.evaluate(&ensure_kickoff_script(screen, &config.icon, false)) {
+    ensure_applet(shell, config, APPLETS[0], screen, rect)
+}
+
+fn ensure_applet(shell: &mut dyn Shell, config: &Config, applet: Applet, screen: &str, rect: Option<Rect>) -> Option<Ensured> {
+    let event = if applet.scope == Scope::PerOutput { "kickoff-host" } else { "stock-applet-host" };
+    let failed_event = if applet.scope == Scope::PerOutput { "kickoff-host-failed" } else { "stock-applet-host-failed" };
+    let fields = |status: &str, strut: &str| {
+        log::info(event, &[("output", screen), ("plugin", applet.plugin), ("status", status), ("strut", strut)]);
+    };
+    let error = |message: &str| {
+        log::error(failed_event, &[("output", screen), ("plugin", applet.plugin), ("error", message)]);
+    };
+    let reply = match shell.evaluate(&ensure_applet_script(applet, screen, &config.icon, false)) {
         Ok(r) => r,
         Err(e) => {
-            log::error("kickoff-host-failed", &[("output", screen), ("error", &e)]);
+            error(&e);
             return None;
         }
     };
     let probe = match parse_outcome(&reply) {
         Some(o) => o,
         None => {
-            log::error("kickoff-host-failed", &[("output", screen), ("error", &format!("unexpected reply {reply:?}"))]);
+            error(&format!("unexpected reply {reply:?}"));
             return None;
         }
     };
     if probe.status == Status::NoScreen {
-        log::info("kickoff-host", &[("output", screen), ("status", probe.status.as_str()), ("strut", "-")]);
+        fields(probe.status.as_str(), "-");
         return Some(Ensured { outcome: probe, declared: None });
     }
-    let from = rect.unwrap_or(probe.screen);
-    if let Err(e) = shell.set_available_rect(screen, available_rect(from)) {
-        log::info("kickoff-host", &[("output", screen), ("status", probe.status.as_str()), ("strut", &format!("failed:{e}"))]);
-        return Some(Ensured { outcome: probe, declared: None });
-    }
+    let declared = if applet.scope == Scope::PerOutput {
+        let from = rect.unwrap_or(probe.screen);
+        if let Err(e) = shell.set_available_rect(screen, available_rect(from)) {
+            fields(probe.status.as_str(), &format!("failed:{e}"));
+            return Some(Ensured { outcome: probe, declared: None });
+        }
+        Some(from)
+    } else {
+        None
+    };
     let outcome = if probe.status == Status::Absent {
-        let add_reply = match shell.evaluate(&ensure_kickoff_script(screen, &config.icon, true)) {
+        let add_reply = match shell.evaluate(&ensure_applet_script(applet, screen, &config.icon, true)) {
             Ok(r) => r,
             Err(e) => {
-                log::error("kickoff-host-failed", &[("output", screen), ("error", &e)]);
-                return Some(Ensured { outcome: probe, declared: Some(from) });
+                error(&e);
+                return Some(Ensured { outcome: probe, declared });
             }
         };
         match parse_outcome(&add_reply) {
             Some(o) => o,
             None => {
-                log::error("kickoff-host-failed", &[("output", screen), ("error", &format!("unexpected reply {add_reply:?}"))]);
-                return Some(Ensured { outcome: probe, declared: Some(from) });
+                error(&format!("unexpected reply {add_reply:?}"));
+                return Some(Ensured { outcome: probe, declared });
             }
         }
     } else {
         probe
     };
-    log::info("kickoff-host", &[("output", screen), ("status", outcome.status.as_str()), ("strut", "set")]);
-    Some(Ensured { outcome, declared: Some(from) })
+    fields(outcome.status.as_str(), if declared.is_some() { "set" } else { "-" });
+    Some(Ensured { outcome, declared })
 }
 
 /// Re-declare the available rect of an output plasmashell already has, after its geometry changed (R-14). True when plasmashell took it.
@@ -458,8 +531,17 @@ pub fn run_loop(rx: &Receiver<Event>, shell: &mut dyn Shell, config: &Config) {
         for action in host.apply(event) {
             match action {
                 Action::Ensure(screen, rect) => {
-                    let result = ensure(shell, config, &screen, rect);
-                    host.ensured(&screen, result.as_ref());
+                    for (index, applet) in APPLETS.into_iter().enumerate() {
+                        let result = ensure_applet(shell, config, applet, &screen, rect);
+                        if applet.scope == Scope::PerOutput {
+                            host.ensured(&screen, result.as_ref());
+                        } else {
+                            host.session_ensured(&screen, index - 1, result.as_ref());
+                        }
+                        if result.is_none_or(|r| matches!(r.outcome.status, Status::NoScreen | Status::NoDesktop)) {
+                            break;
+                        }
+                    }
                 }
                 Action::Declare(screen, rect) => {
                     let ok = declare(shell, &screen, rect);
@@ -579,10 +661,13 @@ mod tests {
 
     #[test]
     fn script_only_adds_to_desktops_and_never_removes() {
-        // the structural promise of the module doc: the only write is `desktop.addWidget`, no `remove`, no panel write
+        // both applet scopes write only to a desktop; neither removes nor writes to panels
         let js = ENSURE_KICKOFF_JS;
-        assert_eq!(js.matches("addWidget(").count(), 1);
-        assert!(js.contains("desktop.addWidget("));
+        assert_eq!(js.matches("addWidget(").count(), 2);
+        assert!(js.contains("desktop.addWidget(plugin, x, y, w, h)"));
+        assert!(js.contains("desktop.addWidget(plugin)"));
+        assert!(js.contains("scope === \"per-output\" && c.screen !== idx"));
+        assert!(js.contains("c.widgets(plugin).length"));
         for forbidden in [".remove(", "location", "height =", "hiding", "new Panel", "destroy"] {
             assert!(!js.contains(forbidden), "{forbidden} must not appear");
         }
@@ -705,9 +790,9 @@ mod tests {
         let mut fake = Fake::new(Err("no bus".into()));
         run(vec![Event::OutputAdded("Virtual-0".into()), Event::ShellUp, Event::OutputAdded("Virtual-1".into())], &mut fake);
         assert_eq!(fake.scripts.len(), 2);
-        assert!(fake.scripts[0].contains("skyEnsureKickoff(\"Virtual-0\""));
+        assert!(fake.scripts[0].contains("skyEnsureApplet(\"Virtual-0\", \"org.kde.plasma.kickoff\", \"per-output\""));
         assert!(fake.scripts[0].contains("\"/i/blank.svg\""));
-        assert!(fake.scripts[1].contains("skyEnsureKickoff(\"Virtual-1\""));
+        assert!(fake.scripts[1].contains("skyEnsureApplet(\"Virtual-1\", \"org.kde.plasma.kickoff\", \"per-output\""));
     }
 
     #[test]
@@ -756,6 +841,70 @@ mod tests {
     }
 
     #[test]
+    fn session_applet_present_is_only_probed() {
+        for applet in &APPLETS[1..] {
+            let mut fake = Fake::new(Ok("present 0,0,1920,1080".into()));
+            let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into() }, *applet, "A", None);
+            assert_eq!(got.map(|r| r.outcome.status), Some(Status::Present));
+            assert_eq!(fake.scripts.len(), 1);
+            assert!(fake.scripts[0].trim_end().ends_with(&format!(
+                "skyEnsureApplet(\"A\", \"{}\", \"session\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/i/blank.svg\", false);",
+                applet.plugin
+            )));
+            assert!(fake.rects.is_empty());
+        }
+    }
+
+    #[test]
+    fn absent_session_applet_is_added_once() {
+        for applet in &APPLETS[1..] {
+            let mut fake = Fake::new(Ok("absent 0,0,1920,1080".into()));
+            fake.replies = vec![Ok("absent 0,0,1920,1080".into()), Ok("added 0,0,1920,1080".into())];
+            let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into() }, *applet, "A", None);
+            assert_eq!(got.map(|r| r.outcome.status), Some(Status::Added));
+            assert_eq!(fake.scripts.len(), 2);
+            assert!(fake.scripts[0].trim_end().ends_with("false);"));
+            assert!(fake.scripts[1].trim_end().ends_with("true);"));
+            assert!(fake.rects.is_empty());
+        }
+    }
+
+    fn session_adds(fake: &Fake, plugin: &str) -> usize {
+        fake.scripts
+            .iter()
+            .filter(|script| script.trim_end().ends_with(&format!(
+                "\"{plugin}\", \"session\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/i/blank.svg\", true);"
+            )))
+            .count()
+    }
+
+    #[test]
+    fn two_outputs_still_add_each_session_applet_once() {
+        let mut fake = Fake::new(Ok("present 0,0,1920,1080".into()));
+        fake.replies = ["present", "absent", "added", "absent", "added", "present", "present", "present"]
+            .into_iter()
+            .map(|status| Ok(format!("{status} 0,0,1920,1080")))
+            .collect();
+        run(vec![Event::ShellUp, Event::OutputAdded("A".into()), Event::OutputAdded("B".into())], &mut fake);
+        assert_eq!(fake.scripts.len(), 8);
+        assert_eq!(session_adds(&fake, NOTIFICATIONS_PLUGIN), 1);
+        assert_eq!(session_adds(&fake, CLIPBOARD_PLUGIN), 1);
+    }
+
+    #[test]
+    fn plasmashell_restart_reensures_session_applets() {
+        let mut fake = Fake::new(Ok("present 0,0,1920,1080".into()));
+        fake.replies = ["present", "absent", "added", "absent", "added", "present", "absent", "added", "absent", "added"]
+            .into_iter()
+            .map(|status| Ok(format!("{status} 0,0,1920,1080")))
+            .collect();
+        run(vec![Event::ShellUp, Event::OutputAdded("A".into()), Event::ShellDown, Event::ShellUp], &mut fake);
+        assert_eq!(fake.scripts.len(), 10);
+        assert_eq!(session_adds(&fake, NOTIFICATIONS_PLUGIN), 2);
+        assert_eq!(session_adds(&fake, CLIPBOARD_PLUGIN), 2);
+    }
+
+    #[test]
     fn ensure_probe_absent_with_rect_error_does_not_add() {
         let cfg = Config { icon: "/i/blank.svg".into() };
         let mut fake = Fake::new(Ok("absent 2880,0,2057,1286".into()));
@@ -797,7 +946,7 @@ mod tests {
             ],
             &mut fake,
         );
-        assert_eq!(fake.scripts.len(), 1, "a geometry change needs no script");
+        assert_eq!(fake.scripts.len(), 3, "a geometry change needs no further script");
         assert_eq!(
             fake.rects,
             [
@@ -851,7 +1000,7 @@ mod tests {
             ],
             &mut fake,
         );
-        assert_eq!(fake.scripts.len(), 2);
+        assert_eq!(fake.scripts.len(), 6);
         assert_eq!(fake.rects.len(), 2);
     }
 
@@ -866,7 +1015,10 @@ mod tests {
     #[test]
     fn a_desktop_report_asks_again_an_output_that_has_no_host_and_nothing_else() {
         let mut fake = Fake::new(Ok("no-screen 0,0,0,0".into()));
-        fake.replies = vec![Ok("no-screen 0,0,0,0".into()), Ok("added 0,0,1920,1080".into())];
+        fake.replies = ["no-screen", "absent", "added", "absent", "added", "absent", "added"]
+            .into_iter()
+            .map(|status| Ok(format!("{status} 0,0,1920,1080")))
+            .collect();
         run(
             vec![
                 Event::ShellUp,
@@ -876,7 +1028,7 @@ mod tests {
             ],
             &mut fake,
         );
-        assert_eq!(fake.scripts.len(), 2, "no-screen, then added");
+        assert_eq!(fake.scripts.len(), 7, "no-screen, then all three applets added");
         assert_eq!(fake.rects, [("DP-3".to_string(), [0, 43, 1920, 1037])]);
     }
 
@@ -886,6 +1038,9 @@ mod tests {
         h.apply(Event::ShellUp);
         h.apply(Event::OutputAdded("A".into()));
         h.ensured("A", Some(&Ensured { outcome: Outcome { status: Status::Added, screen: [0, 0, 100, 100] }, declared: None }));
+        let present = Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None };
+        h.session_ensured("A", 0, Some(&present));
+        h.session_ensured("A", 1, Some(&present));
         assert!(h.apply(Event::DesktopReady("A".into())).is_empty(), "ensured: idempotent");
         assert!(h.apply(Event::DesktopReady("ghost".into())).is_empty(), "unknown output");
         // `present` counts as ensured too; `no-desktop` and a failed call do not
@@ -893,10 +1048,26 @@ mod tests {
         h.ensured("B", Some(&Ensured { outcome: Outcome { status: Status::NoDesktop, screen: [0, 0, 100, 100] }, declared: None }));
         assert_eq!(ensure_of(h.apply(Event::DesktopReady("B".into()))), ["B"]);
         h.ensured("B", Some(&Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None }));
+        h.session_ensured("B", 0, Some(&present));
+        h.session_ensured("B", 1, Some(&present));
         assert!(h.apply(Event::DesktopReady("B".into())).is_empty());
         h.apply(Event::OutputAdded("C".into()));
         h.ensured("C", None);
         assert_eq!(ensure_of(h.apply(Event::DesktopReady("C".into()))), ["C"]);
+    }
+
+    #[test]
+    fn desktop_ready_retries_session_applet_missing_while_kickoff_is_present() {
+        let mut h = Host::new();
+        h.apply(Event::ShellUp);
+        h.apply(Event::OutputAdded("A".into()));
+        let present = Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None };
+        h.ensured("A", Some(&present));
+        h.session_ensured("A", 0, Some(&Ensured { outcome: Outcome { status: Status::NoDesktop, screen: [0, 0, 100, 100] }, declared: None }));
+        h.session_ensured("A", 1, Some(&present));
+        assert_eq!(ensure_of(h.apply(Event::DesktopReady("A".into()))), ["A"]);
+        h.session_ensured("A", 0, Some(&present));
+        assert!(h.apply(Event::DesktopReady("A".into())).is_empty());
     }
 
     #[test]
