@@ -69,6 +69,7 @@ pub enum Feed {
     StripWindows(crate::items::strip::StripWindows),
     /// step 3.2: the rows of every panel's dock model (`TasksModel` of the dock plasmoid), by output name
     Dock(Box<super::dock::DockFeed>),
+    Unity(Box<crate::data::unity::State>),
 }
 
 /// The last fact of every source.
@@ -87,6 +88,7 @@ struct Last {
     desktops: Option<crate::data::desktops::Feed>,
     strip_windows: Option<crate::items::strip::StripWindows>,
     dock: Option<super::dock::DockFeed>,
+    unity: Option<crate::data::unity::State>,
 }
 
 /// `row.width` of the dock before its model answered: seven slots, the value of the 0.5 oracle (`geom-owner`).
@@ -221,6 +223,7 @@ impl Live {
             IconThemes::from_env(env),
             self.icon_chain.clone(),
             super::dock::DockColours::from_theme(&self.theme_text),
+            self.telegram_art.clone(),
         )));
     }
 
@@ -303,6 +306,7 @@ impl Live {
             Feed::Desktops(d) => self.last.desktops = Some(d.clone()),
             Feed::StripWindows(w) => self.last.strip_windows = Some(w.clone()),
             Feed::Dock(d) => self.last.dock = Some((**d).clone()),
+            Feed::Unity(u) => self.last.unity = Some((**u).clone()),
         }
     }
 
@@ -322,6 +326,7 @@ impl Live {
         out.extend(l.desktops.clone().map(Feed::Desktops));
         out.extend(l.strip_windows.clone().map(Feed::StripWindows));
         out.extend(l.dock.clone().map(|d| Feed::Dock(Box::new(d))));
+        out.extend(l.unity.clone().map(|u| Feed::Unity(Box::new(u))));
         out
     }
 
@@ -343,6 +348,9 @@ impl Live {
         let mut item = super::dock::DockItem::new(super::dock::Geometry { dock: *slot, view, dpr, size }, settings, res, output.map(String::from), laid_out);
         if let Some(feed) = self.last.dock.as_ref() {
             item.feed(&Feed::Dock(Box::new(feed.clone())), 0);
+        }
+        if let Some(unity) = self.last.unity.as_ref() {
+            item.feed(&Feed::Unity(Box::new(unity.clone())), 0);
         }
         Some(Box::new(item))
     }

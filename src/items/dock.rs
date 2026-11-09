@@ -29,6 +29,7 @@ use tiny_skia::{FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Pa
 
 use super::{Feed, Item, StaticCx};
 use crate::data::tasks::{Child, Key, TopRow};
+use crate::data::unity::{LauncherState, State as UnityState};
 use crate::layout::{js_round, Rect as LRect};
 use crate::render::frame::{blit_over, IRect};
 use crate::render::icons::IconThemes;
@@ -216,6 +217,7 @@ pub struct DockFeed {
 pub struct DockColours {
     pub light: [u8; 3],
     pub muted: [u8; 3],
+    pub accent: [u8; 3],
 }
 
 impl DockColours {
@@ -223,7 +225,7 @@ impl DockColours {
     pub fn from_theme(text: &str) -> DockColours {
         let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
         let pick = |k: &str, d: [u8; 3]| v.get(k).and_then(|x| x.as_str()).and_then(|s| crate::theme::parse_hex(s).ok()).map_or(d, |c| [c.0, c.1, c.2]);
-        DockColours { light: pick("light", [0x48, 0xda, 0xf9]), muted: pick("muted", [0x5b, 0x6b, 0x76]) }
+        DockColours { light: pick("light", [0x48, 0xda, 0xf9]), muted: pick("muted", [0x5b, 0x6b, 0x76]), accent: pick("accent", [0x0d, 0x8e, 0xcb]) }
     }
 }
 
@@ -236,11 +238,12 @@ pub struct DockResources {
     chain: Vec<String>,
     cache: RefCell<HashMap<IconKey, Option<Rc<Pixmap>>>>,
     pub colours: DockColours,
+    badge_art: Option<Rc<super::telegram::TelegramArt>>,
 }
 
 impl DockResources {
-    pub fn new(themes: IconThemes, chain: Vec<String>, colours: DockColours) -> DockResources {
-        DockResources { themes: RefCell::new(themes), chain, cache: RefCell::new(HashMap::new()), colours }
+    pub fn new(themes: IconThemes, chain: Vec<String>, colours: DockColours, badge_art: Option<Rc<super::telegram::TelegramArt>>) -> DockResources {
+        DockResources { themes: RefCell::new(themes), chain, cache: RefCell::new(HashMap::new()), colours, badge_art }
     }
 
     /// `Kirigami.Icon { source: name; width: height: box_logical }` at `dpr`: THE ONE CALL into `render/icons.rs`. A null icon (`None`)
@@ -288,6 +291,26 @@ pub fn slot_rects(dock: &LRect, rows: &[TopRow], settings: &Settings) -> Vec<Slo
     slot_rects_from_states(dock, &slot_states(rows, settings), settings)
 }
 
+/// TasksModel supplies the desktop file in launcher_url; app_id is the fallback for window rows.
+pub fn launcher_state<'a>(row: &TopRow, unity: &'a UnityState) -> Option<&'a LauncherState> {
+    let url = row.launcher_url.split('?').next().unwrap_or("");
+    let id = url.strip_prefix("applications:").or_else(|| url.strip_prefix("application://"));
+    id.and_then(|id| unity.app(id)).or_else(|| {
+        (!row.app_id.is_empty()).then(|| format!("{}.desktop", row.app_id.trim_end_matches(".desktop")))
+            .and_then(|id| unity.app(&id))
+    })
+}
+
+pub fn progress_rect(icon_x: f64, icon_y: f64, icon_size: f64, fraction: f64) -> (LRect, LRect) {
+    let track = LRect { x: icon_x, y: icon_y + icon_size - 3.0, w: icon_size, h: 3.0 };
+    let fill = LRect { w: icon_size * fraction.clamp(0.0, 1.0), ..track };
+    (track, fill)
+}
+
+pub fn badge_label(count: i64) -> String {
+    if count > 999 { "999+".to_owned() } else { count.to_string() }
+}
+
 /// Where the dock is drawn.
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
@@ -308,6 +331,7 @@ pub struct DockItem {
     res: Rc<DockResources>,
     output: Option<String>,
     feed: DockFeed,
+    unity: UnityState,
     rows: Vec<TopRow>,
     states: Vec<SlotState>,
     /// the row count the layout was made for (`row.width`): a change asks for a new layout
@@ -329,7 +353,7 @@ impl DockItem {
         // the icons overflow their slot by 8 % and the panel window clips them, not the applet
         let pad = 5.0;
         let bounds = IRect::covering(dock.x - pad, dock.y - pad, dock.w + 2.0 * pad, dock.h + 2.0 * pad, dpr).clip_to(size);
-        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, bounds, layer: None, paints: 0, slot_rects: Vec::new() }
+        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), unity: UnityState::new(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, bounds, layer: None, paints: 0, slot_rects: Vec::new() }
     }
 
     pub fn rows(&self) -> &[TopRow] {
@@ -471,6 +495,21 @@ impl DockItem {
                 let mark = LRect { x: slot.rect.x + js_round(slot.rect.w / 2.0) - js_round(mw / 2.0), y: slot.rect.y + isz - 5.0 - mh, w: mw, h: mh };
                 self.fill_rect(&mut layer, b, &mark, colours.light, opacity);
             }
+            if let Some(unity) = launcher_state(row, &self.unity) {
+                if let Some(fraction) = unity.progress_bar() {
+                    let (track, fill) = progress_rect(icon_x, slot.rect.y, isz, fraction);
+                    self.fill_rect(&mut layer, b, &track, colours.muted, 1.0);
+                    if fill.w > 0.0 { self.fill_rect(&mut layer, b, &fill, colours.accent, 1.0); }
+                }
+                if let (Some(count), Some(art)) = (unity.badge(), self.res.badge_art.as_ref()) {
+                    let label = badge_label(count);
+                    if let Some(pill) = art.pill(&label) {
+                        let (x0, x1, y0, y1) = self.dev(icon_x + isz - f64::from(pill.width()), slot.rect.y + 1.0, f64::from(pill.width()), f64::from(pill.height()));
+                        let t = Transform::from_translate((x0 - f64::from(b.x0)) as f32, (y0 - f64::from(b.y0)) as f32).pre_scale(((x1 - x0) / f64::from(pill.width())) as f32, ((y1 - y0) / f64::from(pill.height())) as f32);
+                        layer.draw_pixmap(0, 0, pill.as_ref().as_ref(), &PixmapPaint::default(), t, None);
+                    }
+                }
+            }
         }
         self.layer = Some(layer);
     }
@@ -526,9 +565,24 @@ impl Item for DockItem {
     }
 
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
-        let Feed::Dock(f) = feed else { return None };
-        self.feed = (**f).clone();
-        self.select().then_some(self.bounds)
+        match feed {
+            Feed::Dock(f) => {
+                self.feed = (**f).clone();
+                self.select().then_some(self.bounds)
+            }
+            Feed::Unity(next) => {
+                let damage = self.slot_rects.iter().filter_map(|slot| {
+                    let row = self.rows.iter().find(|row| row.index == slot.row)?;
+                    (launcher_state(row, &self.unity) != launcher_state(row, next)).then(|| {
+                        IRect::covering(slot.rect.x, slot.rect.y, slot.rect.w, slot.rect.h, self.dpr)
+                    })
+                }).reduce(IRect::union);
+                self.unity = (**next).clone();
+                if damage.is_some() { self.layer = None; }
+                damage
+            }
+            _ => None,
+        }
     }
 
     fn needs_relayout(&self) -> bool {
@@ -539,6 +593,7 @@ impl Item for DockItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::unity::{Event as UnityEvent, Properties as UnityProperties};
 
     fn row(i: usize, app: &str) -> TopRow {
         TopRow {
@@ -641,6 +696,27 @@ mod tests {
         assert!(!none.is_hidden("anything", "applications:x.desktop"), "an empty entry never matches");
     }
 
+    #[test]
+    fn a_telegram_slot_uses_the_same_desktop_id_rule_when_shown() {
+        let mut settings = Settings::new(1.0);
+        settings.hidden.clear();
+        let telegram = launcher(0, "org.telegram.desktop");
+        assert!(slot_states(std::slice::from_ref(&telegram), &settings)[0].shown);
+        let mut unity = UnityState::new();
+        unity.apply(UnityEvent::Update {
+            desktop_id: "org.telegram.desktop.desktop".into(), sender: ":1.8".into(),
+            properties: UnityProperties { count: Some(4), count_visible: Some(true), ..UnityProperties::default() },
+        });
+        assert_eq!(launcher_state(&telegram, &unity).and_then(LauncherState::badge), Some(4));
+        assert_eq!(unity.count(), 4, "the dedicated Telegram item reads that same entry");
+    }
+
+    #[test]
+    fn dock_badge_caps_at_999_plus() {
+        assert_eq!(badge_label(999), "999");
+        assert_eq!(badge_label(1000), "999+");
+    }
+
     // parity: DCK-005 DCK-006 DCK-007
     #[test]
     fn a_slot_is_shown_unless_hidden_folded_or_an_unpinned_startup() {
@@ -721,9 +797,9 @@ mod tests {
 
     #[test]
     fn the_theme_colours_come_from_light_and_muted() {
-        let c = DockColours::from_theme(r##"{"light":"#112233","muted":"#445566"}"##);
-        assert_eq!((c.light, c.muted), ([0x11, 0x22, 0x33], [0x44, 0x55, 0x66]));
-        assert_eq!(DockColours::from_theme("{}"), DockColours { light: [0x48, 0xda, 0xf9], muted: [0x5b, 0x6b, 0x76] });
+        let c = DockColours::from_theme(r##"{"light":"#112233","muted":"#445566","accent":"#778899"}"##);
+        assert_eq!((c.light, c.muted, c.accent), ([0x11, 0x22, 0x33], [0x44, 0x55, 0x66], [0x77, 0x88, 0x99]));
+        assert_eq!(DockColours::from_theme("{}"), DockColours { light: [0x48, 0xda, 0xf9], muted: [0x5b, 0x6b, 0x76], accent: [0x0d, 0x8e, 0xcb] });
     }
 
     #[test]
@@ -731,7 +807,7 @@ mod tests {
         let rows = vec![launcher(0, "kitty"), launcher(1, "firefox")];
         let mut feed = DockFeed::default();
         feed.views.insert("Virtual-0".into(), rows);
-        let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![]), vec![], DockColours::from_theme("{}")));
+        let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![]), vec![], DockColours::from_theme("{}"), None));
         let mut it = DockItem::new(Geometry { dock: LRect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), 2);
         it.feed(&Feed::Dock(Box::new(feed)), 0);
         assert!(it.cells().is_none(), "the dock has no strip cells: `Scene::strip_cells` must not pick it up");

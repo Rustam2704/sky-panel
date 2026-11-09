@@ -554,6 +554,7 @@ pub struct TelegramArt {
     font_11: CairoFont,
     font_9: CairoFont,
     badges: RefCell<HashMap<String, Option<Rc<Pixmap>>>>,
+    pills: RefCell<HashMap<String, Option<Rc<Pixmap>>>>,
 }
 
 impl TelegramArt {
@@ -569,6 +570,7 @@ impl TelegramArt {
             font_11,
             font_9,
             badges: RefCell::new(HashMap::new()),
+            pills: RefCell::new(HashMap::new()),
         })
     }
 
@@ -587,6 +589,15 @@ impl TelegramArt {
                 })
                 .clone(),
         }
+    }
+
+    /// The same pill drawing used on Telegram's own picture, on a transparent base for dock icons.
+    pub fn pill(&self, label: &str) -> Option<Rc<Pixmap>> {
+        self.pills.borrow_mut().entry(label.to_owned()).or_insert_with(|| {
+            let font = if label.chars().count() < 3 { &self.font_11 } else { &self.font_9 };
+            let width = f64::max(18.0, font.extents(label)?.width + 8.0).ceil() as u32 + 1;
+            badge_with_font(&Pixmap::new(width, 20)?, label, self.accent, font).map(Rc::new)
+        }).clone()
     }
 }
 

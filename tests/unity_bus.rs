@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use sky_panel::data::unity::{self, Event, State};
+use sky_panel::data::unity::{self, Event, Properties, State};
 use sky_panel::items::telegram::{Art, Hint, Presence, Running, TelegramArt, TelegramFacts, TelegramItem, TelegramState};
 use sky_panel::items::{Feed, Item};
 use sky_panel::theme::Rgb;
@@ -85,6 +85,10 @@ fn update(c: &Connection, launcher: &str, visible: bool, count: i64) {
 
 const TG: &str = "application://org.telegram.desktop.desktop";
 
+fn expected(sender: &str, id: &str, count: i64, visible: bool) -> Event {
+    Event::Update { desktop_id: id.into(), sender: sender.into(), properties: Properties { count: Some(count), count_visible: Some(visible), ..Properties::default() } }
+}
+
 fn next(rx: &Receiver<Event>, what: &str) -> Event {
     rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("timed out waiting for: {what}"))
 }
@@ -122,23 +126,23 @@ fn art() -> Option<Rc<TelegramArt>> {
     TelegramArt::load(&root.join("desktop/share/panel-icons"), Rgb(0x0d, 0x8e, 0xcb), root.join("desktop/share/fonts/consolab.ttf"), Hint::Light).map(Rc::new)
 }
 
-// parity: G2-047..G2-050, G2-055 (any sender, Telegram only, count-visible, count)
+// Any desktop launcher reaches the model with its own count and visibility.
 #[test]
-fn only_telegram_updates_reach_the_model_with_their_count() {
+fn every_launcher_update_reaches_the_model_with_its_count() {
     let d = daemon_or_skip!();
     let rx = worker(&d);
     let tg = d.client();
     let sender = tg.unique_name().unwrap().to_string();
-    assert_eq!(first_update(&tg, &rx, 3), Event::Update { sender: sender.clone(), count: 3 });
+    assert_eq!(first_update(&tg, &rx, 3), expected(&sender, "org.telegram.desktop.desktop", 3, true));
     quiet(&rx);
-    // another launcher: nothing
+    // Another desktop id is delivered too.
     update(&tg, "application://org.mozilla.firefox.desktop", true, 9);
-    assert!(quiet(&rx).is_empty(), "P30: Telegram only");
-    // visible = false -> 0
+    assert_eq!(next(&rx, "firefox"), expected(&sender, "org.mozilla.firefox.desktop", 9, true));
+    // Visibility stays a separate property in the state.
     update(&tg, TG, false, 7);
-    assert_eq!(next(&rx, "hidden"), Event::Update { sender: sender.clone(), count: 0 });
+    assert_eq!(next(&rx, "hidden"), expected(&sender, "org.telegram.desktop.desktop", 7, false));
     update(&tg, TG, true, 12);
-    assert_eq!(next(&rx, "12"), Event::Update { sender, count: 12 });
+    assert_eq!(next(&rx, "12"), expected(&sender, "org.telegram.desktop.desktop", 12, true));
 }
 
 // BENCH telegram-loss (unit level): count 3 shows a badge; the sender exits; the badge is gone at once and the item went back to its art
@@ -155,7 +159,7 @@ fn the_badge_clears_at_once_when_the_sender_leaves_the_bus() {
     assert_eq!(item.shown(), &Art::Normal);
     let tg = d.client();
     let e = first_update(&tg, &rx, 3);
-    assert!(model.apply(e));
+    assert!(!model.apply(e).is_empty());
     assert!(show(&model, &mut item).is_some());
     assert_eq!(item.shown(), &Art::Badge("3".into()));
     // Telegram exits (kill -9 is a closed socket)
@@ -164,7 +168,7 @@ fn the_badge_clears_at_once_when_the_sender_leaves_the_bus() {
     let gone = next(&rx, "the sender left");
     assert!(matches!(gone, Event::SenderGone { .. }));
     assert!(t.elapsed() < Duration::from_secs(1), "an event, not a 5 s timer: {:?}", t.elapsed());
-    assert!(model.apply(gone));
+    assert!(!model.apply(gone).is_empty());
     assert_eq!(model.count(), 0);
     assert!(show(&model, &mut item).is_some(), "the picture changed");
     assert_eq!(item.shown(), &Art::Normal);
@@ -187,10 +191,10 @@ fn a_new_sender_takes_over_and_an_old_exit_changes_nothing() {
     let b = d.client();
     let b_name = b.unique_name().unwrap().to_string();
     update(&b, TG, true, 4);
-    assert_eq!(next(&rx, "b"), Event::Update { sender: b_name, count: 4 });
-    model.apply(Event::Update { sender: b.unique_name().unwrap().to_string(), count: 4 });
+    assert_eq!(next(&rx, "b"), expected(&b_name, "org.telegram.desktop.desktop", 4, true));
+    model.apply(expected(&b_name, "org.telegram.desktop.desktop", 4, true));
     drop(a);
-    assert!(quiet(&rx).is_empty(), "only the LAST sender's exit is watched");
+    assert!(quiet(&rx).iter().any(|e| matches!(e, Event::SenderGone { .. })), "every live sender is watched");
     assert_eq!(model.count(), 4);
     drop(b);
     assert!(matches!(next(&rx, "b gone"), Event::SenderGone { .. }));
@@ -211,7 +215,7 @@ fn a_sender_that_exits_before_the_rule_is_in_place_is_still_noticed() {
     let name = c.unique_name().unwrap().to_string();
     update(&c, TG, true, 5);
     drop(c);
-    assert_eq!(next(&rx, "update"), Event::Update { sender: name.clone(), count: 5 });
+    assert_eq!(next(&rx, "update"), expected(&name, "org.telegram.desktop.desktop", 5, true));
     assert_eq!(next(&rx, "gone"), Event::SenderGone { sender: name });
 }
 

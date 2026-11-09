@@ -233,9 +233,13 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     let mut unity_state = unity::State::new();
     app.feed(Feed::Telegram(TelegramState::START));
     insert_channel(handle, rx, "unity", move |app, event| {
-        let count_changed = unity_state.apply(event);
-        if count_changed {
+        let before_count = unity_state.count();
+        let changed = unity_state.apply(event);
+        if unity_state.count() != before_count {
             log::info("telegram-count", &[("count", &unity_state.count().to_string())]);
+        }
+        if !changed.is_empty() {
+            app.feed(Feed::Unity(Box::new(unity_state.clone())));
         }
         let fed = app.telegram.set_unity(unity_state.count(), unity_state.client());
         app.telegram_fed(fed);

@@ -7,8 +7,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use sky_panel::data::tasks::{Child, TopRow};
+use sky_panel::data::unity::{Event as UnityEvent, Properties as UnityProperties, State as UnityState};
 use sky_panel::items::dock::{DockColours, DockFeed, DockItem, DockResources, Geometry, Settings};
 use sky_panel::items::{Feed, Item};
+use sky_panel::items::telegram::{Hint, TelegramArt};
+use sky_panel::theme::Rgb;
 use sky_panel::layout::Rect;
 use sky_panel::render::frame::IRect;
 use sky_panel::render::icons::IconThemes;
@@ -56,7 +59,7 @@ fn row(index: usize, kind: &str, app: &str) -> TopRow {
 
 fn item(rows: Vec<TopRow>) -> (DockItem, std::path::PathBuf) {
     let dir = theme_dir();
-    let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.clone()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##)));
+    let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.clone()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##), None));
     let shown = rows.len();
     let mut it = DockItem::new(Geometry { dock: Rect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), shown);
     let mut feed = DockFeed::default();
@@ -75,6 +78,39 @@ fn canvas(it: &mut DockItem) -> Pixmap {
 fn px(c: &Pixmap, x: u32, y: u32) -> [u8; 4] {
     let p = c.pixel(x, y).expect("in range");
     [p.red(), p.green(), p.blue(), p.alpha()]
+}
+
+fn unity_update(state: &mut UnityState, id: &str, properties: UnityProperties) {
+    state.apply(UnityEvent::Update { desktop_id: id.into(), sender: ":1.5".into(), properties });
+}
+
+#[test]
+fn firefox_badge_progress_and_sender_exit_damage_only_its_slot() {
+    let dir = theme_dir();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let art = TelegramArt::load(&root.join("desktop/share/panel-icons"), Rgb(0x0d, 0x8e, 0xcb), root.join("desktop/share/fonts/consolab.ttf"), Hint::Light).map(Rc::new).expect("badge art");
+    let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.clone()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##), Some(art)));
+    let mut it = DockItem::new(Geometry { dock: Rect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), 2);
+    let mut dock = DockFeed::default();
+    dock.views.insert("Virtual-0".into(), vec![row(0, "launcher", "kitty"), row(1, "launcher", "firefox")]);
+    it.feed(&Feed::Dock(Box::new(dock)), 0);
+    let base = canvas(&mut it);
+    let mut unity = UnityState::new();
+    unity_update(&mut unity, "firefox.desktop", UnityProperties { count: Some(3), count_visible: Some(true), ..UnityProperties::default() });
+    assert_eq!(it.feed(&Feed::Unity(Box::new(unity.clone())), 0), Some(IRect::covering(312.0, 2.0, 44.0, 44.0, 1.0)));
+    let badge = canvas(&mut it);
+    assert!((312..356).any(|x| (2..20).any(|y| { let p = px(&badge, x, y); p[2] > p[0] + 30 && p != px(&base, x, y) })), "the Firefox slot has a cyan badge");
+    unity_update(&mut unity, "firefox.desktop", UnityProperties { count_visible: Some(false), ..UnityProperties::default() });
+    it.feed(&Feed::Unity(Box::new(unity.clone())), 0);
+    assert_eq!(canvas(&mut it).data(), base.data(), "hidden count removes the pill");
+    unity_update(&mut unity, "firefox.desktop", UnityProperties { progress: Some(0.5), progress_visible: Some(true), ..UnityProperties::default() });
+    it.feed(&Feed::Unity(Box::new(unity.clone())), 0);
+    let half = canvas(&mut it);
+    assert!(px(&half, 322, 44)[1] > px(&half, 344, 44)[1], "left half is accent; right half is dim track");
+    unity.apply(UnityEvent::SenderGone { sender: ":1.5".into() });
+    assert_eq!(it.feed(&Feed::Unity(Box::new(unity)), 0), Some(IRect::covering(312.0, 2.0, 44.0, 44.0, 1.0)));
+    assert_eq!(canvas(&mut it).data(), base.data(), "sender exit clears the progress");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn near(a: u8, want: f64, tol: f64, what: &str) {
