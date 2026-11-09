@@ -177,7 +177,12 @@ fn pictures_of(which: &str) {
         let got = got.unwrap_or_else(|| panic!("{name}: no picture rect"));
         let (wx, wy, ww, wh) = (p["x"].as_f64().expect("x"), p["y"].as_f64().expect("y"), p["w"].as_f64().expect("w"), p["h"].as_f64().expect("h"));
         assert!((got.w - ww).abs() < 1e-9 && (got.h - wh).abs() < 1e-9, "{name}: size {}x{} vs {ww}x{wh}", got.w, got.h);
-        assert!((got.y - wy).abs() < 1e-9, "LAY-008 {which} {name}: y {} vs {wy}", got.y);
+        if name == "apple" {
+            let centre = slot.rect.y + layout::qgrid::q_round(slot.rect.h / 2.0) - layout::qgrid::q_round(got.h / 2.0);
+            assert!((got.y - centre).abs() < 1e-9, "apple box is centred before its visible pixels are aligned");
+        } else {
+            assert!((got.y - wy).abs() < 1e-9, "LAY-008 {which} {name}: y {} vs {wy}", got.y);
+        }
         worst_x = worst_x.max((got.x - wx).abs());
         assert!((got.x - wx).abs() < 1e-9, "LAY-008 {which} {name}: x {} vs {wx}", got.x);
         println!("{name:<10} picture x {:8.3} (oracle {wx:8.3})", got.x);
@@ -193,13 +198,14 @@ fn pictures_of(which: &str) {
 fn strip_cells_and_blank_slots() {
     let (lay, rows) = run("v14");
     let ws = lay.slots.iter().find(|s| s.key == "workspace").expect("workspace");
-    // oracle: the strip's first digit area is (927, 4, 58.57, 39): x = slot x, w = px(82)/1.4
+    // All six areas divide the original 472 ref px strip equally.
     let first = ws.cells[0];
     assert_eq!((first.x, first.y, first.h), (927.0, 4.0, 39.0));
-    assert!((first.w - 82.0 / 1.4).abs() < 1e-9);
+    assert!((first.w - 472.0 / 6.0 / 1.4).abs() < 1e-9);
     assert_eq!(ws.cells.len(), 6);
     let widths: Vec<f64> = ws.cells.iter().map(|c| c.w).collect();
-    assert!((widths[5] - 62.0 / 1.4).abs() < 1e-9);
+    assert!(widths.iter().all(|w| (*w - first.w).abs() < 1e-9));
+    assert!((widths.iter().sum::<f64>() - 472.0 / 1.4).abs() < 1e-9);
     // kickoff blank slot (rule K): 39 x 39 at (57, 4); its hit rect is the slot
     let kick = lay.slots.iter().find(|s| s.key == "kickoff").expect("kickoff");
     assert_eq!((kick.rect.x, kick.rect.w, kick.hit), (57.0, 39.0, Some(kick.rect)));

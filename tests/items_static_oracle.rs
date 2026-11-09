@@ -119,15 +119,15 @@ fn item_vs_raw(p: &J, scale: &str) -> Result<Compared, Box<dyn Error>> {
     let entry = at(at(p, "scales")?, scale)?;
     let (pw, ph) = pair(at(entry, "px")?)?;
     let svg = std::fs::read_to_string(text(p, "system_file")?)?;
-    // the layout's rectangle of the picture: reference px / 1.4, at the window origin
-    let rect = LRect { x: 0.0, y: 0.0, w: num(p, "w")? / 1.4, h: num(p, "h")? / 1.4 };
+    // Keep the picture inside the test canvas so visible-pixel centring can move it vertically.
+    let rect = LRect { x: 0.0, y: 30.0, w: num(p, "w")? / 1.4, h: num(p, "h")? / 1.4 };
     let logical = (700u32, 100u32);
     let size = ((700.0 * dpr).round() as u32, (100.0 * dpr).round() as u32);
     let placed = Placed::in_slot(&rect, rect, View::window(logical, size));
     let opacity = p.get("opacity").and_then(J::as_f64).unwrap_or(1.0);
     let lit = opacity >= 1.0;
     let mut boxed: Box<dyn Item> = match item {
-        "apple" => Box::new(AppleItem::new(placed, dpr, Some(&svg))),
+        "apple" => Box::new(AppleItem::new(placed, &rect, dpr, Some(&svg))),
         "power" => Box::new(PowerItem::new(placed, dpr, Some(&svg))),
         other => return Err(format!("{id}: item {other}").into()),
     };
@@ -204,9 +204,9 @@ fn apple_idle_picture_is_the_gpu_fade_of_the_qt_lit_picture() -> R {
         assert!(!lit, "{name}");
         let dpr: f64 = scale.parse()?;
         let svg = std::fs::read_to_string(text(idle_p, "system_file")?)?;
-        let rect = LRect { x: 0.0, y: 0.0, w: num(idle_p, "w")? / 1.4, h: num(idle_p, "h")? / 1.4 };
+        let rect = LRect { x: 0.0, y: 30.0, w: num(idle_p, "w")? / 1.4, h: num(idle_p, "h")? / 1.4 };
         let size = ((700.0 * dpr).round() as u32, (100.0 * dpr).round() as u32);
-        let mut item = AppleItem::new(Placed::in_slot(&rect, rect, View::window((700, 100), size)), dpr, Some(&svg));
+        let mut item = AppleItem::new(Placed::in_slot(&rect, rect, View::window((700, 100), size)), &rect, dpr, Some(&svg));
         let (_, got) = painted(&mut item, false, size)?;
         // (still Qt's byte order, B G R A: `raw_diff` swaps)
         let want: Vec<u8> = lit_ref.iter().map(|v| gpu_fade(*v)).collect();

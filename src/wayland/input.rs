@@ -1021,7 +1021,7 @@ mod tests {
         // item indices count every Item slot (the scene's order)
         let order: Vec<&str> = laid.slots.iter().filter_map(|s| if let SlotKind::Item(k) = &s.kind { Some(k.as_str()) } else { None }).collect();
         assert_eq!(order[table.areas[8].item], "clock");
-        // the six cells belong to the strip item, in order, 82/82/82/82/82/62 reference px wide, and carry no underline
+        // The six equal cells belong to the strip item and carry no underline.
         let strip_slot = laid.slots.iter().find(|s| s.key == "workspace").expect("workspace slot");
         let cells: Vec<&Area> = table.areas.iter().filter(|a| a.kind == "cell").collect();
         assert_eq!(cells.len(), 6);
@@ -1029,7 +1029,7 @@ mod tests {
             assert_eq!(a.rect, *r);
             assert!(a.underline.is_none() && order[a.item] == "workspace");
         }
-        assert!((cells[0].rect.w - 82.0 / 1.4).abs() < 1e-9 && (cells[5].rect.w - 62.0 / 1.4).abs() < 1e-9);
+        assert!(cells.iter().all(|cell| (cell.rect.w - 472.0 / 6.0 / 1.4).abs() < 1e-9));
     }
 
     // parity: INP-025 parity: INP-026 parity: INP-027

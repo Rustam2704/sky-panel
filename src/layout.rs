@@ -51,8 +51,8 @@ pub const DOCK_PREFERRED: f64 = 600.0;
 pub const SPACER_MIN: f64 = 1.0;
 /// Dock icon box (`iconSize` 44 at scale 1; slots are 44 x 44, y = 2).
 pub const DOCK_ICON: f64 = 44.0;
-/// Workspace strip cells in reference px (`stripCells`).
-pub const STRIP_CELLS: [f64; 6] = [82.0, 82.0, 82.0, 82.0, 82.0, 62.0];
+/// Six equal workspace cells, with the original 472 reference px total.
+pub const STRIP_CELLS: [f64; 6] = [472.0 / 6.0; 6];
 
 /// Axis-aligned rectangle in panel-window logical px.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -231,7 +231,7 @@ impl Metrics {
 
 /// `stripPhysical - reclaimedBlank` in reference px.
 fn workspace_ref_width(m: &Metrics) -> f64 {
-    let strip: f64 = STRIP_CELLS.iter().map(|c| m.px(*c)).sum();
+    let strip = m.px(STRIP_CELLS.iter().sum());
     strip - m.px(18.0)
 }
 
@@ -477,8 +477,8 @@ fn finish_slot(d: &mut Draft, p: &Params) {
         "apple" => {
             let appl_box = m.px(70.0);
             let x = m.px(-10.0) / REF;
-            let y = js_round(-3.0 + (70.0 - appl_box) / 2.0) / REF;
-            d.slot.glyph = Some(Rect { x: r.x + x, y: r.y + y, w: appl_box / REF, h: appl_box / REF });
+            let side = appl_box / REF;
+            d.slot.glyph = Some(Rect { x: r.x + x, y: centre_y(side), w: side, h: side });
             d.slot.hit = Some(r);
         }
         "power" => {
@@ -496,16 +496,12 @@ fn finish_slot(d: &mut Draft, p: &Params) {
         "workspace" => {
             let off = -m.effective_gap.min(m.px(6.0));
             let mut x = r.x + (m.effective_gap + off) / REF;
-            let cells = STRIP_CELLS
-                .iter()
-                .take(p.strip_cells)
-                .map(|c| {
-                    let w = m.px(*c) / REF;
-                    let cell = Rect { x, y: r.y, w, h: SLOT_H };
-                    x += w;
-                    cell
-                })
-                .collect();
+            let w = m.px(STRIP_CELLS.iter().sum()) / STRIP_CELLS.len() as f64 / REF;
+            let cells = STRIP_CELLS.iter().take(p.strip_cells).map(|_| {
+                let cell = Rect { x, y: r.y, w, h: SLOT_H };
+                x += w;
+                cell
+            }).collect();
             d.slot.cells = cells;
         }
         _ => {

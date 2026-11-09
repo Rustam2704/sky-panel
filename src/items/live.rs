@@ -488,7 +488,7 @@ impl Live {
             return None;
         }
         let item: Box<dyn Item> = match eff.kind.as_str() {
-            "apple" => Box::new(AppleItem::new(placed, dpr, self.apple_svg.as_deref())),
+            "apple" => Box::new(AppleItem::new(placed, slot, dpr, self.apple_svg.as_deref())),
             "power" => Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref())),
             "gap" => Box::new(GapItem::new(IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr))),
             "launcher" => {

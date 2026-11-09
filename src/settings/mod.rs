@@ -23,7 +23,7 @@ use pyvalue::{HashKey, round_half_even, round4};
 // Constants (panel_settings.py:14-48)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `BUILTIN_ORDER`: the 18 built-in kinds in their default order.
+/// `BUILTIN_ORDER`: the 18 built-in kinds in their default order. `kickoff` is the hidden-tray chevron immediately after `apple`.
 pub const BUILTIN_ORDER: [&str; 18] = [
     "apple", "kickoff", "spacer", "dock", "workspace", "telegram", "wifi", "ping", "cpu", "memory", "gpu", "weather",
     "battery", "audio", "layout", "date", "clock", "power",

@@ -31,6 +31,18 @@ use crate::render::frame::{blit_over, merge, IRect};
 use crate::render::text::{Raster, TextStyle};
 use crate::theme::{Palette, Rgb};
 
+/// `danger` from the panel theme, also used by the battery's critical state.
+const URGENT_RED: Rgb = Rgb(0xff, 0x5f, 0x57);
+
+fn digit_centre_x(cell: LRect) -> f64 {
+    cell.x + cell.w / 2.0
+}
+
+fn digit_origin_x(cell: LRect, width: f64) -> f64 {
+    let local = digit_centre_x(cell) - cell.x - width / 2.0;
+    f64::from(cell.x as f32) + f64::from(local as f32)
+}
+
 /// The facts the strip draws besides time: which desktops exist, which is current on this output, which have windows or
 /// want attention. Step 3.5 feeds `active` from `org.sky.WindowMemory`; `occupied`/`urgent` stay the placeholder until step 3.1.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,11 +168,11 @@ impl StripItem {
         let active = self.model.active == Some(i);
         let urgent = self.model.urgent.get(i).copied().unwrap_or(false);
         let occupied = self.model.occupied.get(i).copied().unwrap_or(false);
-        // IND:677: active black (the background colour), urgent accent, occupied text, else dim; opacity 1 for the active cell
+        // Active black (the background colour), urgent danger red, occupied text, else dim.
         let Rgb(r, g, b) = if active {
             self.palette.background
         } else if urgent {
-            self.palette.accent
+            URGENT_RED
         } else if occupied {
             self.palette.text
         } else {
@@ -193,8 +205,9 @@ impl StripItem {
         let (s, ss) = (self.scale, assets.index.scale);
         // fireScale is 1 (IND:649)
         let (wl, hl) = (sheet.width * s / ss / REF, sheet.height * s / ss / REF);
+        let digit_x = digit_centre_x(cell);
         let (xl, yl) = (
-            cell.x + (32.0 * s - s * (sheet.digit_width / 2.0 + sheet.hole_x) / ss) / REF,
+            digit_x - s * (sheet.digit_width / 2.0 + sheet.hole_x) / ss / REF,
             cell.y + (23.0 * s - s * sheet.above / ss) / REF,
         );
         let dev = |v: f64| (v * self.dpr).round() as i32;
@@ -219,7 +232,7 @@ impl StripItem {
         let sy = cell.y + (23.0 * s + s * 1.25 * (sheet.digit_height / 2.0 - spin_size / 2.0) / ss) / REF;
         let spin_x = |i: usize| {
             let dx = if i == 0 { -sheet.digit_width / 2.0 - 27.0 } else { sheet.digit_width / 2.0 + 6.0 };
-            cell.x + (32.0 * s + s * 1.25 * dx / ss) / REF
+            digit_x + s * 1.25 * dx / ss / REF
         };
         let spin_at = [(dev(spin_x(0)), dev(sy)), (dev(spin_x(1)), dev(sy))];
         let spin = match &self.spin_cache {
@@ -313,9 +326,8 @@ impl StripItem {
         let Some(cell) = self.cells.get(i) else { return };
         let style = self.style_of(i);
         let run = text.shape(&(i + 1).to_string(), &style);
-        let lx = js_round(32.0 * self.scale) / REF - run.width / 2.0;
         let ly = js_round(cell.h / 2.0) - js_round(run.height / 2.0);
-        let origin_x = f64::from(cell.x as f32) + f64::from(lx as f32);
+        let origin_x = digit_origin_x(*cell, run.width);
         text.draw(cx.layer, &run, &style, origin_x, cell.y + ly, Raster::Freetype);
     }
 
@@ -370,7 +382,7 @@ impl Item for StripItem {
         merge(Some(self.cell_bounds), self.animation_rect()).unwrap_or(self.cell_bounds)
     }
 
-    /// The six digits, each at `x = px(32)/1.4 - implicitWidth/2` of its cell and vertically centred in the 39 px slot, under the
+    /// The six digits, each centred in its cell and vertically centred in the 39 px slot, under the
     /// fire (z 0), Diablo 22.5 pt with `tnum`, bold when active or urgent. Positions go through f32 like the scene graph's matrices.
     fn paint_static(&mut self, cx: &mut StaticCx<'_>) {
         self.static_paints += 1;
@@ -544,7 +556,7 @@ mod tests {
     fn cells() -> Vec<LRect> {
         // owner panel at 2057 px: the strip starts at x = 927
         let mut x = 927.0;
-        [82.0f64, 82.0, 82.0, 82.0, 82.0, 62.0]
+        crate::layout::STRIP_CELLS
             .iter()
             .map(|c| {
                 let r = LRect { x, y: 4.0, w: c / 1.4, h: 39.0 };
@@ -559,6 +571,18 @@ mod tests {
         StripItem::new(cells(), 1.0, dpr, size, Palette { background: Rgb(0, 0, 0), text: Rgb(0xc6, 0xd0, 0xd9), dim: Rgb(0x3f, 0x4a, 0x52), accent: Rgb(0x0d, 0x8e, 0xcb) }, StripModel::placeholder(6))
     }
 
+    #[test]
+    fn every_digit_is_centred_in_its_equal_cell() {
+        let s = strip(1.4);
+        let mut text = engine();
+        for (i, cell) in s.cells.iter().enumerate() {
+            let run = text.shape(&(i + 1).to_string(), &s.style_of(i));
+            let actual = digit_origin_x(*cell, run.width) + run.width / 2.0;
+            assert!((actual - (cell.x + cell.w / 2.0)).abs() < 0.0001, "digit {} at {actual}", i + 1);
+            assert!((cell.w - s.cells[0].w).abs() < 1e-9);
+        }
+    }
+
     // parity: STR-010 parity: STR-012
     #[test]
     fn the_sprites_sit_where_the_qml_expressions_put_them() {
@@ -566,12 +590,12 @@ mod tests {
         let mut s = strip(1.4);
         s.set_fire(&assets, 1.4);
         let sp = s.sprites.as_ref().expect("sprites");
-        // fire: x = (32 - (10/2 + 10)) / 1.4 + cell.x = 17/1.4 + 927 = 939.14 -> 1314.8 device; y = 4 + (23 - 30)/1.4 = -1 -> -1.4 -> -1
-        assert_eq!(sp.fire_at, ((939.142_857_f64 * 1.4).round() as i32, (-1.4f64).round() as i32));
+        let digit_x = digit_centre_x(s.cells[0]);
+        // Fire and both spinners retain their offsets from the centred digit.
+        assert_eq!(sp.fire_at, (((digit_x - 15.0 / 1.4) * 1.4).round() as i32, (-1.4f64).round() as i32));
         assert_eq!((sp.fire.frames[0].width(), sp.fire.frames[0].height()), (35, 61), "1:1 at the reference factor");
-        // spinners: left at 32 + 1.25 * (-5 - 27) = -8 ref px from the cell, right at 32 + 1.25 * 11 = 45.75
-        assert_eq!(sp.spin_at[0].0, ((927.0 + (32.0 + 1.25 * -32.0) / 1.4) * 1.4f64).round() as i32);
-        assert_eq!(sp.spin_at[1].0, ((927.0 + (32.0 + 1.25 * 11.0) / 1.4) * 1.4f64).round() as i32);
+        assert_eq!(sp.spin_at[0].0, ((digit_x + 1.25 * -32.0 / 1.4) * 1.4f64).round() as i32);
+        assert_eq!(sp.spin_at[1].0, ((digit_x + 1.25 * 11.0 / 1.4) * 1.4f64).round() as i32);
         let u = s.animation_rect().expect("union");
         assert!(u.contains(&rect_at(sp.fire_at, &sp.fire).clip_to(s.size)), "the damage covers the (clipped) flame");
         assert!(u.width() < 82, "the animation is far smaller than the panel: {u:?}");
@@ -676,6 +700,8 @@ mod tests {
         let damage = s.set_windows(&facts).expect("digits 1 and 3 look different, the fallback current moved to 4");
         assert_eq!((s.model.occupied[0], s.model.occupied[2], s.model.urgent[2]), (true, true, true));
         assert_eq!(s.model.active, Some(3), "no Json entry for the output: VirtualDesktopInfo.currentDesktop decides");
+        assert_eq!(s.style_of(2).colour, [0xff, 0x5f, 0x57, 255], "urgent uses the theme's danger red");
+        assert_eq!(s.style_of(3).colour, [0, 0, 0, 255], "active styling keeps priority");
         for cell in [0usize, 2, 3] {
             assert!(damage.contains(&s.cell_rect(cell).expect("rect")), "damage covers cell {cell}");
         }
