@@ -428,6 +428,7 @@ mod tests {
 
     fn item(key: &str, kind: &str, app: Option<&str>, click: Option<&str>) -> EffItem {
         EffItem {
+            sni_id: None,
             kind: kind.into(),
             visible: true,
             gap: 12,

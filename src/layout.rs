@@ -309,6 +309,11 @@ pub fn layout(items: &[EffItem], p: &Params) -> Layout {
     let dock_min = (60.0 + js_round(62.0 / REF)).max(p.dock_row_width);
     for item in items.iter().filter(|i| i.visible) {
         let kind = item.kind.as_str();
+        // A pinned SNI has no container until its host record exists. A zero-width
+        // container would still inherit SLOT_H as its minimum width.
+        if kind == "sni" && (p.picture)(&item.key).is_none() {
+            continue;
+        }
         match kind {
             // the stock kickoff applet: Layout.minimumWidth = preferredWidth = panel height, maximum default (measured 0.5/1.3a-fix)
             "kickoff" => {

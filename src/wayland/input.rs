@@ -93,7 +93,7 @@ pub fn accepts(kind: &str, button: Button) -> bool {
     if kind == "cell" {
         return button == Button::Left;
     }
-    if kind == "telegram" || kind == "dock-slot" { matches!(button, Button::Left | Button::Right) } else { button == Button::Left }
+    if matches!(kind, "telegram" | "dock-slot" | "sni") { matches!(button, Button::Left | Button::Right) } else { button == Button::Left }
 }
 
 /// `hasPopup` (IND:36).
@@ -974,6 +974,7 @@ mod tests {
         use crate::layout::{Params, Picture, TrayWidths, layout};
         use crate::settings::EffItem;
         let item = |kind: &str| EffItem {
+            sni_id: None,
             kind: kind.into(),
             visible: true,
             gap: 15,

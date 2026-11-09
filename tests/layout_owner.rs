@@ -225,6 +225,7 @@ fn strip_cells_and_blank_slots() {
 fn own_item_widths_follow_the_indicator_expressions() {
     use sky_panel::settings::EffItem;
     let item = |kind: &str, key: &str, gap: i64, scale: f64, width: Option<i64>| EffItem {
+        sni_id: None,
         kind: kind.into(),
         visible: true,
         gap,

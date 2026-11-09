@@ -355,7 +355,7 @@ impl App {
         }
         panel.output_name = name.clone();
         panel.role = role;
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         panel.output_named(&mut env);
         // R-28: a renamed output leaves the host under its old name before it is added under the new one
         if let Some(old) = &old_name {
@@ -419,7 +419,7 @@ impl App {
             .collect();
         let panels: Vec<PanelView<'_>> = views.iter().map(|(key, output, screen_off)| PanelView { key: *key, output, screen_off: *screen_off }).collect();
         let changes = self.gate.refresh(&self.state, &panels);
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         for (key, paused) in changes {
             let Some(p) = self.panels.iter_mut().find(|p| p.id == key) else { continue };
             log::info(
@@ -564,7 +564,7 @@ impl App {
                 (p.id, popupstate::PanelGeometry { origin: (f64::from(position.0), f64::from(position.1)), output_y: f64::from(position.1), output_height: height })
             })
             .collect();
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         for (id, geometry) in geometries {
             if let Some(p) = self.panels.iter_mut().find(|p| p.id == id) {
                 p.popup(active, geometry, &mut env);
@@ -574,7 +574,7 @@ impl App {
 
     /// Run `f` on every panel with a drawing environment.
     pub(crate) fn each_panel(&mut self, mut f: impl FnMut(&mut Panel, &mut DrawEnv<'_>)) {
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         for p in &mut self.panels {
             f(p, &mut env);
         }
@@ -599,7 +599,7 @@ impl App {
         }
         let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
         let id = self.panels[at].id;
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
         self.act(at, &effects);
         self.dock_effects(at, &effects, ev);
@@ -651,9 +651,19 @@ impl App {
         for (kind, steps) in wheels {
             self.actions.wheel(&kind, steps);
         }
+        for c in clicks.iter().filter(|c| c.kind == "sni") {
+            let Some(id) = self.inputs.items.iter().find(|i| i.key == c.key).and_then(|i| i.sni_id.clone()) else { continue };
+            let panel = &self.panels[at];
+            let Some(placement) = panel.placement() else { continue };
+            let (panel_id, layer) = (panel.id, panel.layer().clone());
+            let slot = panel.areas().iter().find(|a| a.key == c.key).map(|a| a.slot);
+            let Some(slot) = slot else { continue };
+            self.tray_with_env(|tray, env| tray.inline_click(env, &id, panel_id, &layer, placement.scale120, slot, c.button));
+        }
         // Phase 3: clicks — resolve Do, then launch if needed.
         let dos: Vec<Do> = clicks
             .iter()
+            .filter(|c| c.kind != "sni")
             .map(|c| self.actions.click(&Click { key: &c.key, kind: &c.kind, button: c.button, anchor_x: c.anchor_x, origin: c.origin, height: c.height }))
             .collect();
         for d in dos {
@@ -810,7 +820,7 @@ impl App {
         if c.woke() {
             // `screen_on()`: every item runs again: the whole picture is drawn and committed once
             let Some(panel) = self.panels.iter_mut().find(|p| p.id == c.key) else { return };
-            let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+            let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
             panel.redraw(&mut env);
             // the items read their sources again and tick once (the original re-ran every item at `screen_on`)
             self.sources_woke();
@@ -820,7 +830,7 @@ impl App {
 
     fn panel_configure(&mut self, id: u32, serial: u32, w: u32, h: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         panel.configure(serial, w, h, &mut env);
         self.sync_timers();
         self.popup_resync();
@@ -830,7 +840,7 @@ impl App {
 
     fn panel_scale(&mut self, id: u32, scale120: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         panel.set_scale(scale120, &mut env);
         self.sync_timers();
     }
@@ -838,7 +848,7 @@ impl App {
     /// A frame callback: the previous animation commit was shown, deferred damage may go.
     fn frame_done(&mut self, id: u32, wait: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref() };
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         panel.frame_done(wait, &mut env);
     }
 }

@@ -23,9 +23,9 @@ use pyvalue::{HashKey, round_half_even, round4};
 // Constants (panel_settings.py:14-48)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `BUILTIN_ORDER`: the 18 built-in kinds in their default order. `kickoff` is the hidden-tray chevron immediately after `apple`.
-pub const BUILTIN_ORDER: [&str; 18] = [
-    "apple", "kickoff", "spacer", "dock", "workspace", "telegram", "wifi", "ping", "cpu", "memory", "gpu", "weather",
+/// `BUILTIN_ORDER`: the 19 built-in kinds in their default order. `kickoff` is the hidden-tray chevron immediately after `apple`.
+pub const BUILTIN_ORDER: [&str; 19] = [
+    "apple", "kickoff", "spacer", "dock", "workspace", "sni", "telegram", "wifi", "ping", "cpu", "memory", "gpu", "weather",
     "battery", "audio", "layout", "date", "clock", "power",
 ];
 
@@ -33,12 +33,13 @@ pub const BUILTIN_ORDER: [&str; 18] = [
 pub const OWN_KINDS: [&str; 3] = ["command", "launcher", "gap"];
 
 /// (kind, gap, tray, fixed) of `DEFAULT_ITEMS`; every item has visible = true, scale = 1.0, colour/font null.
-const DEFAULTS: [(&str, i64, Option<i64>, bool); 18] = [
+const DEFAULTS: [(&str, i64, Option<i64>, bool); 19] = [
     ("apple", 0, None, false),
     ("kickoff", 0, None, true),
     ("spacer", 0, None, true),
     ("dock", 0, None, false),
     ("workspace", 13, None, false),
+    ("sni", 0, None, false),
     ("telegram", 12, None, false),
     ("wifi", 12, Some(44), false),
     ("ping", 6, None, false),
@@ -68,6 +69,9 @@ pub fn default_items_raw() -> Vec<Value> {
         .map(|&(kind, gap, tray, fixed)| {
             let mut o: Vec<(String, Value)> =
                 vec![("kind".into(), Value::Str(kind.into())), ("visible".into(), Value::Bool(true)), ("gap".into(), Value::Int(gap))];
+            if kind == "sni" {
+                o.push(("id".into(), Value::Str("io.github.fanatic.DemonWatcher".into())));
+            }
             if let Some(t) = tray {
                 o.push(("tray".into(), Value::Int(t)));
             }
@@ -145,7 +149,7 @@ impl LookCfg {
     }
 }
 
-/// What an item is. Built-in kinds are the 18 of `BUILTIN_ORDER`.
+/// What an item is. Built-in kinds are the 19 of `BUILTIN_ORDER`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Builtin(String),
@@ -194,7 +198,7 @@ impl Item {
         let &(k, gap, tray, fixed) = default_row(kind)?;
         Some(Item {
             kind: Kind::Builtin(k.to_string()),
-            id: None,
+            id: (kind == "sni").then(|| "io.github.fanatic.DemonWatcher".to_string()),
             visible: true,
             gap,
             scale: 1.0,
@@ -242,6 +246,9 @@ impl Item {
                 o.push(("font".into(), font));
             }
             Kind::Builtin(_) => {
+                if self.kind.name() == "sni" {
+                    o.push(("id".into(), Value::Str(self.id.clone().unwrap_or_default())));
+                }
                 o.push(("visible".into(), Value::Bool(self.visible)));
                 o.push(("gap".into(), Value::Int(self.gap)));
                 o.push(("scale".into(), Value::Float(self.scale)));
@@ -672,7 +679,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
             };
             items.push(Item {
                 kind: Kind::Builtin(kind.to_string()),
-                id: None,
+                id: (kind == "sni").then(|| obj_get(item, "id").map(Value::py_str).unwrap_or_else(|| "io.github.fanatic.DemonWatcher".to_string())),
                 visible,
                 gap,
                 scale,
@@ -1024,6 +1031,8 @@ impl DesktopDirs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffItem {
     pub kind: String,
+    /// SNI Id selected by a pinned inline item.
+    pub sni_id: Option<String>,
     pub visible: bool,
     /// Gap in reference px after `look.gap_scale` (already rounded half to even).
     pub gap: i64,
@@ -1050,6 +1059,9 @@ impl EffItem {
             ("scale".into(), Value::Float(self.scale)),
             ("key".into(), Value::Str(self.key.clone())),
         ];
+        if let Some(id) = &self.sni_id {
+            o.push(("id".into(), Value::Str(id.clone())));
+        }
         if let Some(t) = self.tray {
             o.push(("tray".into(), Value::Int(t)));
         }
@@ -1102,6 +1114,7 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
         let scale = lk.get("scale").and_then(|s| s.to_float().ok()).unwrap_or(1.0);
         let mut row = EffItem {
             kind: item.kind.name().to_string(),
+            sni_id: (item.kind.name() == "sni").then(|| item.id.clone()).flatten(),
             visible: item.visible,
             gap,
             scale,

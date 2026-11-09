@@ -193,6 +193,7 @@ pub enum TipChange {
 pub struct TrayCtl {
     pub host: Option<Host>,
     model: TrayModel,
+    pinned: Vec<String>,
     items: HashMap<String, ItemData>,
     look: Look,
     font_family: String,
@@ -217,6 +218,7 @@ impl TrayCtl {
         let mut ctl = TrayCtl {
             host: None,
             model: TrayModel::new(),
+            pinned: Vec::new(),
             items: HashMap::new(),
             look: Look::from_theme_text(theme_text),
             font_family: session.font_family.clone(),
@@ -249,7 +251,7 @@ impl TrayCtl {
             self.icon_theme = session.icon_theme.clone();
             if let Some(host) = &self.host {
                 host.set_icon_theme(&self.icon_theme);
-                let keys: Vec<String> = self.entries_ref().iter().map(|e| e.service.clone()).collect();
+                let keys: Vec<String> = self.items.keys().cloned().collect();
                 refreshed = keys.len();
                 host.refresh_items(&keys);
             }
@@ -267,6 +269,18 @@ impl TrayCtl {
     /// The items a new scene is told about (a scene rebuilt for a new size or scale starts with an empty chevron).
     pub fn entries_ref(&self) -> &[TrayEntry] {
         self.model.entries()
+    }
+
+    pub fn items_ref(&self) -> &HashMap<String, ItemData> { &self.items }
+
+    pub fn set_pinned(&mut self, ids: &[String]) {
+        if self.pinned == ids { return; }
+        self.pinned = ids.to_vec();
+        let mut model = TrayModel::new();
+        model.set_pinned(ids);
+        for data in self.items.values() { model.apply(TrayEvent::Added(data.entry())); }
+        self.model = model;
+        self.dirty = true;
     }
 
     pub fn is_open(&self) -> bool {
@@ -331,7 +345,9 @@ impl TrayCtl {
                 }
                 let event = if known { TrayEvent::Changed(entry) } else { TrayEvent::Added(entry) };
                 // R-20: the open grid draws `shown_icon()`; a new icon, attention icon or status is a change on screen even though no cell moves
-                if self.items.get(&key).is_some_and(|old| old.icon != data.icon || old.attention != data.attention || old.status != data.status) {
+                if self.model.entries().iter().any(|e| e.service == key)
+                    && self.items.get(&key).is_some_and(|old| old.icon != data.icon || old.attention != data.attention || old.status != data.status)
+                {
                     self.dirty = true;
                 }
                 self.model.apply(event.clone());
@@ -642,17 +658,22 @@ impl TrayCtl {
             // the item gets the icon's position (the stock tray passes the icon's global position): panel logical px, popup origin + cell centre
             (g.place.anchor_rect.0 + (x + w / 2.0) as i32, geometry::HEIGHT as i32 + (y + h / 2.0) as i32)
         };
-        let Some(item) = self.items.get(&key) else { return Outcome::default() };
-        let id = item.id.clone();
+        let panel = g.panel;
+        let place = g.place;
+        self.click_item(env, &key, button, cx, cy, panel, MenuParent::Cell(cell), place, true)
+    }
+
+    /// The same action path serves a popup cell and an inline SNI view.
+    fn click_item(&mut self, env: &mut Env<'_>, key: &str, button: Button, cx: i32, cy: i32, panel: u32, parent: MenuParent, place: Place, close_grid: bool) -> Outcome {
+        let Some(item) = self.items.get(key) else { return Outcome::default() };
         let menu_path = item.menu.clone();
         let item_is_menu = item.item_is_menu;
-        log::info("tray-click", &[("item", &id), ("key", &key), ("button", button.as_str()), ("cell", &cell.to_string())]);
+        log::info("tray-click", &[("item", &item.id), ("key", key), ("button", button.as_str())]);
         let wants_menu = button == Button::Right || (button == Button::Left && item_is_menu);
         if wants_menu && let Some(path) = menu_path {
-            // the popup stays open until the menu closes; the layout arrives as a host event
             if let Some(host) = self.host.as_ref() {
-                self.pending_menu = Some(PendingMenu { key: key.clone(), panel: g.panel, parent: MenuParent::Cell(cell) });
-                host.fetch_menu(&key, &path, 0);
+                self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent });
+                host.fetch_menu(key, &path, 0);
             }
             return Outcome::default();
         }
@@ -660,12 +681,21 @@ impl TrayCtl {
             (_, true) => Action::ContextMenu,
             _ => Action::Activate,
         };
-        let panel_surface = env.panel_surface(g.panel);
+        let panel_surface = env.panel_surface(panel);
         if action == Action::Activate {
-            self.last_origin = Some(Origin { panel: g.panel, place: g.place });
+            self.last_origin = Some(Origin { panel, place });
         }
-        self.request_token(env, Then::Act { key, action, x: cx, y: cy }, panel_surface);
-        self.close_grid("activated")
+        self.request_token(env, Then::Act { key: key.to_string(), action, x: cx, y: cy }, panel_surface);
+        if close_grid { self.close_grid("activated") } else { Outcome::default() }
+    }
+
+    pub fn inline_click(&mut self, env: &mut Env<'_>, id: &str, panel: u32, layer: &ZwlrLayerSurfaceV1, scale120: u32, slot: Rect, button: Button) {
+        let Some(key) = self.items.values().find(|d| d.id == id).map(|d| d.key.clone()) else { return };
+        let place = Place { anchor_rect: (slot.x.round() as i32, 0, slot.w.round() as i32, geometry::HEIGHT as i32), anchor: Anchor::BottomLeft, gravity: Gravity::BottomRight, adjust: default_adjust() };
+        let parent = MenuParent::Panel { layer: layer.clone(), scale120, place };
+        let x = (slot.x + slot.w / 2.0).round() as i32;
+        let y = (slot.y + slot.h / 2.0).round() as i32;
+        self.click_item(env, &key, button, x, y, panel, parent, place, false);
     }
 
     /// Ask the compositor for an activation token for `then`; without the protocol the action goes out without one.
@@ -1007,7 +1037,7 @@ impl App {
     }
 
     /// Build the wayland environment of a controller call from the application's own fields.
-    fn tray_with_env<R>(&mut self, f: impl FnOnce(&mut TrayCtl, &mut Env<'_>) -> R) -> R {
+    pub(crate) fn tray_with_env<R>(&mut self, f: impl FnOnce(&mut TrayCtl, &mut Env<'_>) -> R) -> R {
         let App { tray, compositor, pool, globals, qh, seat_state, panels, .. } = self;
         let seat = seat_state.seats().next();
         let mut env = Env {
@@ -1029,7 +1059,7 @@ impl App {
         self.surfaces_tray_tips(tips);
         let Some(id) = closed_panel else { return };
         let App { panels, compositor, pool, inputs, qh, tray, .. } = self;
-        let mut env = DrawEnv { compositor, pool, inputs, qh, tray_entries: tray.entries_ref() };
+        let mut env = DrawEnv { compositor, pool, inputs, qh, tray_entries: tray.entries_ref(), tray_items: tray.items_ref() };
         if let Some(p) = panels.iter_mut().find(|p| p.id == id) {
             p.popup_closed(&mut env);
         }
@@ -1047,11 +1077,13 @@ impl App {
             self.tray_with_env(|t, env| t.activate_failed(env, &key, x, y, &layer, scale120));
             return;
         }
+        let pins: Vec<String> = self.inputs.items.iter().filter(|i| i.visible).filter_map(|i| i.sni_id.clone()).collect();
+        self.tray.set_pinned(&pins);
         let Some(tev) = self.tray.host_event(event) else { return };
         let mut closed = None;
         {
             let App { panels, compositor, pool, inputs, qh, tray, .. } = self;
-            let mut env = DrawEnv { compositor, pool, inputs, qh, tray_entries: tray.entries_ref() };
+            let mut env = DrawEnv { compositor, pool, inputs, qh, tray_entries: tray.entries_ref(), tray_items: tray.items_ref() };
             for p in panels.iter_mut() {
                 let change = p.tray_event(tev.clone(), &mut env);
                 if change.close_popup {

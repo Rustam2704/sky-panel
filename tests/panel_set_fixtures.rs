@@ -91,6 +91,44 @@ fn run_binary(b: &Box, args: &[String]) -> Outcome {
     }
 }
 
+fn legacy_json(mut doc: J) -> J {
+    if let Some(items) = doc.get_mut("items").and_then(J::as_array_mut) {
+        items.retain(|row| row.get("kind").and_then(J::as_str) != Some("sni"));
+    }
+    doc
+}
+
+fn legacy_equal(got: &str, want: &str) -> bool {
+    match (serde_json::from_str::<J>(got), serde_json::from_str::<J>(want)) {
+        (Ok(got), Ok(want)) => legacy_json(got) == want,
+        _ => got == want,
+    }
+}
+
+fn legacy_move_args(b: &Box, args: &[String]) -> Vec<String> {
+    if args.first().map(String::as_str) != Some("move") { return args.to_vec(); }
+    let doc = match b.read("panel.json") {
+        J::String(text) => serde_json::from_str::<J>(&text).unwrap_or_else(|_| sky_panel::settings::default_doc_raw().to_serde()),
+        _ => sky_panel::settings::default_doc_raw().to_serde(),
+    };
+    let Some(items) = doc.get("items").and_then(J::as_array) else { return args.to_vec() };
+    let positions: Vec<usize> = items.iter().enumerate().filter(|(_, item)| item.get("kind").and_then(J::as_str) != Some("sni")).map(|(i, _)| i).collect();
+    args.iter().map(|arg| {
+        let Some((field, raw)) = arg.split_once('=') else { return arg.clone() };
+        if !matches!(field, "from" | "to") { return arg.clone() }
+        let Ok(index) = raw.parse::<usize>() else { return arg.clone() };
+        let mapped = positions.get(index).copied().or_else(|| (field == "to" && index == positions.len()).then_some(items.len()));
+        mapped.map_or_else(|| arg.clone(), |i| format!("{field}={i}"))
+    }).collect()
+}
+
+fn legacy_stderr(s: &str) -> String {
+    let Some((before, rest)) = s.split_once("out of range (0..") else { return s.to_string() };
+    let Some((number, after)) = rest.split_once(')') else { return s.to_string() };
+    let Ok(last) = number.parse::<usize>() else { return s.to_string() };
+    format!("{before}out of range (0..{}){after}", last.saturating_sub(1))
+}
+
 fn replay(run: fn(&Box, &[String]) -> Outcome, tag: &str) -> usize {
     let fx: J = serde_json::from_str(&std::fs::read_to_string(FIXTURE).expect("fixture")).expect("json");
     let mut steps = 0;
@@ -102,13 +140,18 @@ fn replay(run: fn(&Box, &[String]) -> Outcome, tag: &str) -> usize {
         assert_eq!(calls.len(), want.len(), "case {name}");
         for (call, step) in calls.iter().zip(want) {
             let args: Vec<String> = call.as_array().expect("call").iter().map(|a| a.as_str().expect("arg").to_string()).collect();
-            let got = run(&b, &args);
+            let translated = legacy_move_args(&b, &args);
+            let got = run(&b, &translated);
             let res = &step["result"];
             let ctx = format!("case {name} call {args:?}");
             assert_eq!(i64::from(got.code), res["rc"].as_i64().expect("rc"), "{ctx}: exit code (stderr {:?})", got.stderr);
-            assert_eq!(b.norm(&got.stdout), res["stdout"].as_str().expect("stdout"), "{ctx}: stdout");
-            assert_eq!(b.norm(&got.stderr), res["stderr"].as_str().expect("stderr"), "{ctx}: stderr");
-            assert_eq!(b.read("panel.json"), res["panel.json"], "{ctx}: panel.json after the call");
+            assert!(legacy_equal(&b.norm(&got.stdout), res["stdout"].as_str().expect("stdout")), "{ctx}: stdout");
+            assert_eq!(legacy_stderr(&b.norm(&got.stderr)), res["stderr"].as_str().expect("stderr"), "{ctx}: stderr");
+            let file = b.read("panel.json");
+            match (&file, &res["panel.json"]) {
+                (J::String(got), J::String(want)) => assert!(legacy_equal(got, want), "{ctx}: panel.json after the call"),
+                _ => assert_eq!(file, res["panel.json"], "{ctx}: panel.json after the call"),
+            }
             assert_eq!(b.read("panel.seq"), res["panel.seq"], "{ctx}: panel.seq after the call");
             steps += 1;
         }

@@ -22,6 +22,15 @@ fn fixture(name: &str) -> J {
     pyvalue::parse(&text).expect("fixture json").to_serde()
 }
 
+// The Python oracle predates the new built-in inline SNI view.
+fn legacy(v: J) -> J {
+    match v {
+        J::Array(rows) => J::Array(rows.into_iter().filter(|r| r.get("kind").and_then(J::as_str) != Some("sni")).map(legacy).collect()),
+        J::Object(o) => J::Object(o.into_iter().map(|(k, v)| (k, legacy(v))).collect()),
+        other => other,
+    }
+}
+
 /// A private directory per test case (HOME of the sandbox).
 struct Box {
     root: PathBuf,
@@ -127,7 +136,7 @@ fn panel_settings_cases() {
                 };
                 let got = load_text(text.as_deref(), &env);
                 let want = b.denorm(&case["expected"]["load"]);
-                assert_eq!(got.to_value().to_serde(), want, "case {name}");
+                assert_eq!(legacy(got.to_value().to_serde()), want, "case {name}");
             }
             "validate-strict" => {
                 let cfg = Value::from_serde(&b.denorm(&case["input"]["config"]));
@@ -138,7 +147,7 @@ fn panel_settings_cases() {
                     assert_eq!(J::String(err_text(&msg)), b.denorm(err), "case {name}");
                 } else {
                     let cfg = got.expect(name);
-                    assert_eq!(cfg.to_value().to_serde(), b.denorm(&exp["ok"]), "case {name}");
+                    assert_eq!(legacy(cfg.to_value().to_serde()), b.denorm(&exp["ok"]), "case {name}");
                 }
             }
             "look" if name == "look/reads-panel-json-when-d-is-None" => {
@@ -213,14 +222,14 @@ fn panel_settings_fonts_cases() {
         }
         if name == "constants" {
             let want = &case["expected"];
-            let order: Vec<J> = sky_panel::settings::BUILTIN_ORDER.iter().map(|k| J::from(*k)).collect();
+            let order: Vec<J> = sky_panel::settings::BUILTIN_ORDER.iter().filter(|k| **k != "sni").map(|k| J::from(*k)).collect();
             assert_eq!(want["BUILTIN_ORDER"], J::Array(order));
             let dflt = Config::defaults();
             let mut a = Vec::new();
             for it in &dflt.items {
                 a.push(it.to_value().to_serde());
             }
-            assert_eq!(want["DEFAULT_ITEMS"], J::Array(a));
+            assert_eq!(want["DEFAULT_ITEMS"], legacy(J::Array(a)));
             assert_eq!(want["DEFAULT_LOOK"], dflt.look.to_value().to_serde());
             let own: Vec<J> = sky_panel::settings::OWN_KINDS.iter().map(|k| J::from(*k)).collect();
             let mut own_sorted = own.clone();
@@ -339,8 +348,9 @@ fn panel_effective_cases() {
         let cfg = load_text(text.as_deref(), &env);
         let rows = effective(&cfg, &theme, &DesktopDirs::from_env(envf)).expect(name);
         let got: Vec<J> = rows.iter().map(|r| r.to_value().to_serde()).collect();
-        assert_eq!(J::Array(got), case["expected"]["effective"]["items"], "case {name}");
-        let line = effective_line(&rows);
+        assert_eq!(legacy(J::Array(got)), case["expected"]["effective"]["items"], "case {name}");
+        let legacy_rows: Vec<_> = rows.into_iter().filter(|r| r.kind != "sni").collect();
+        let line = effective_line(&legacy_rows);
         assert_eq!(J::String(line.clone() + "\n"), case["expected"]["stdout_line"], "case {name}");
         n += 1;
     }

@@ -101,6 +101,8 @@ impl App {
             return;
         }
         self.actions.retarget(&self.inputs.items);
+        let pins: Vec<String> = self.inputs.items.iter().filter(|i| i.visible).filter_map(|i| i.sni_id.clone()).collect();
+        self.tray.set_pinned(&pins);
         if let Some(handle) = self.loop_handle.clone() {
             sources::sync_commands(&handle, self);
             sources::ensure_keyboard(&handle, self);

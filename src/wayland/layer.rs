@@ -252,7 +252,7 @@ impl Panel {
         let dpr = f64::from(placement.scale120) / f64::from(geometry::SCALE_DENOMINATOR);
         // step 3.2: the dock's model is per output: the scene is laid out with this panel's rows
         env.inputs.build_output.clone_from(&self.output_name);
-        let (Some(canvas), Some(mut scene)) = (Canvas::new(size), Scene::build(env.inputs, placement.logical, size, dpr)) else {
+        let (Some(canvas), Some(mut scene)) = (Canvas::new(size), Scene::build_with_sni(env.inputs, placement.logical, size, dpr, env.tray_items)) else {
             log::error("paint-failed", &[("output", self.label()), ("size", &format!("{}x{}", size.0, size.1))]);
             return false;
         };
@@ -558,8 +558,16 @@ impl Panel {
 
     /// Step 4.1: a fact of the SNI host for this panel's chevron; the hit table follows (an empty tray has no area).
     pub fn tray_event(&mut self, event: TrayEvent, env: &mut DrawEnv<'_>) -> TrayChange {
+        let selected = env.inputs.items.iter().find(|i| i.kind == "sni" && i.visible).and_then(|i| i.sni_id.as_deref());
+        let data = selected.and_then(|id| env.tray_items.values().find(|d| d.id == id));
+        if self.draw.scene.as_ref().is_some_and(|scene| scene.sni_present() != data.is_some()) {
+            self.draw.built_for = None;
+            self.present(env);
+            return TrayChange::default();
+        }
         let Some(scene) = self.draw.scene.as_mut() else { return TrayChange::default() };
         let (change, table_changed) = scene.tray_apply(event);
+        let icon_damage = scene.sni_update(data);
         if table_changed {
             let table = scene.hit_table().clone();
             self.log_hit_table();
@@ -569,6 +577,9 @@ impl Panel {
             }
         }
         if let Some(d) = change.damage {
+            self.commit_damage(d, false, env);
+        }
+        if let Some(d) = icon_damage {
             self.commit_damage(d, false, env);
         }
         change
@@ -759,6 +770,7 @@ pub struct DrawEnv<'a> {
     pub qh: &'a QueueHandle<App>,
     /// Step 4.1: the icons the hidden tray holds now (a scene built for a new size or scale starts from them)
     pub tray_entries: &'a [TrayEntry],
+    pub tray_items: &'a std::collections::HashMap<String, crate::tray::ItemData>,
 }
 
 /// The shadow edge picture shared by every panel surface (the original shares one `wl_buffer` between its panels too).

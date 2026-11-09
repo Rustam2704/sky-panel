@@ -21,6 +21,7 @@ use crate::items::{Item, StaticCx};
 use crate::layout::{self, Rect};
 use crate::render::frame::IRect;
 use crate::theme::Rgb;
+use crate::tray::{ItemData, icon};
 
 /// Id of the hit-test entry (`INP`: the table of the input step names entries by id).
 pub const TRAY_HIT_ID: &str = "tray";
@@ -65,6 +66,7 @@ pub enum TrayEvent {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayModel {
     entries: Vec<TrayEntry>,
+    pinned: Vec<String>,
 }
 
 impl TrayModel {
@@ -77,10 +79,16 @@ impl TrayModel {
         HIDDEN_IDS.contains(&id)
     }
 
+    /// Ids displayed by inline SNI views are excluded from the hidden grid.
+    pub fn set_pinned(&mut self, ids: &[String]) {
+        self.pinned = ids.to_vec();
+        self.entries.retain(|e| !self.pinned.contains(&e.id));
+    }
+
     /// Apply one event; `true` when the list a view would draw changed.
     pub fn apply(&mut self, event: TrayEvent) -> bool {
         match event {
-            TrayEvent::Added(e) | TrayEvent::Changed(e) if Self::is_hidden_id(&e.id) => {
+            TrayEvent::Added(e) | TrayEvent::Changed(e) if Self::is_hidden_id(&e.id) || self.pinned.contains(&e.id) => {
                 // an item that renames itself to a hidden id leaves; a hidden one never enters
                 self.remove(&e.service)
             }
@@ -163,6 +171,10 @@ impl TrayButton {
 
     pub fn model(&self) -> &TrayModel {
         &self.model
+    }
+
+    pub fn set_pinned(&mut self, ids: &[String]) {
+        self.model.set_pinned(ids);
     }
 
     pub fn is_open(&self) -> bool {
@@ -310,6 +322,61 @@ impl Item for TrayButton {
     }
 }
 
+/// One inline view of a record owned by the tray host. It never opens a bus connection.
+pub struct InlineSni {
+    id: String,
+    bounds: IRect,
+    dpr: f64,
+    data: Option<ItemData>,
+    image: Option<Pixmap>,
+    lit: bool,
+}
+
+impl InlineSni {
+    pub fn new(id: String, picture: Rect, dpr: f64, data: Option<&ItemData>) -> Self {
+        let bounds = IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr);
+        let mut item = Self { id, bounds, dpr, data: None, image: None, lit: false };
+        item.update(data);
+        item
+    }
+
+    pub fn update(&mut self, data: Option<&ItemData>) -> Option<IRect> {
+        let data = data.filter(|d| d.id == self.id);
+        let changed = self.data.as_ref().map(|d| (d.shown_icon(), &d.overlay)) != data.map(|d| (d.shown_icon(), &d.overlay));
+        if changed {
+            let px = self.bounds.height().max(0) as u32;
+            self.image = data.and_then(|d| icon::render_with_overlay(d.shown_icon(), &d.overlay, px, self.dpr));
+        }
+        self.data = data.cloned();
+        changed.then_some(self.bounds)
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.data.as_ref().map(|d| d.title.clone())
+    }
+}
+
+impl Item for InlineSni {
+    fn kind(&self) -> &str { "sni" }
+    fn bounds(&self) -> IRect { self.bounds }
+    fn rects(&self) -> Vec<(&'static str, IRect)> { vec![("sni", self.bounds)] }
+    fn set_lit(&mut self, lit: bool) -> Option<IRect> {
+        if self.lit == lit { None } else { self.lit = lit; Some(self.bounds) }
+    }
+    fn tooltip(&self, _now: f64) -> Option<String> { self.title() }
+    fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
+        let Some(image) = &self.image else { return };
+        let area = self.bounds.intersect(clip.clip_to((canvas.width(), canvas.height())));
+        if area.is_empty() { return; }
+        let Ok(w) = u32::try_from(area.width()) else { return };
+        let Ok(h) = u32::try_from(area.height()) else { return };
+        let Some(rect) = tiny_skia::IntRect::from_xywh(area.x0 - self.bounds.x0, area.y0 - self.bounds.y0, w, h) else { return };
+        let Some(piece) = image.clone_rect(rect) else { return };
+        let paint = PixmapPaint { opacity: if self.lit { 1.0 } else { IDLE_OPACITY }, ..PixmapPaint::default() };
+        canvas.draw_pixmap(area.x0, area.y0, piece.as_ref(), &paint, Transform::identity(), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +486,31 @@ mod tests {
         b.paint_dynamic(&mut canvas, IRect::full((300, 70)));
         assert!(canvas.pixels().iter().any(|p| p.alpha() > 0));
         assert_eq!(b.static_paints(), 1, "painting a state never rasterises again");
+    }
+
+    #[test]
+    fn pinned_id_is_inline_only_and_does_not_light_the_chevron() {
+        let mut b = button();
+        b.set_pinned(&["io.github.fanatic.DemonWatcher".into()]);
+        b.apply(TrayEvent::Added(entry("io.github.fanatic.DemonWatcher", ":1.2/SNI")));
+        assert!(b.model().is_empty());
+        assert_eq!(b.hit(), None);
+        b.apply(TrayEvent::Added(entry("Steam", ":1.3/SNI")));
+        assert_eq!(b.model().entries().len(), 1);
+        assert_eq!(b.model().entries()[0].id, "Steam");
+    }
+
+    #[test]
+    fn changing_an_inline_icon_damages_only_its_picture() {
+        use crate::tray::IconSet;
+        let picture = Rect { x: 100.0, y: 10.0, w: 37.0 / 1.4, h: 37.0 / 1.4 };
+        let mut first = ItemData { id: "example.pin".into(), title: "Example".into(), ..ItemData::default() };
+        first.icon = IconSet { name: "first".into(), ..IconSet::default() };
+        let mut view = InlineSni::new("example.pin".into(), picture, 1.4, Some(&first));
+        assert_eq!(view.update(Some(&first)), None);
+        let mut second = first.clone();
+        second.icon.name = "second".into();
+        assert_eq!(view.update(Some(&second)), Some(view.bounds()));
+        assert_eq!(view.title().as_deref(), Some("Example"));
     }
 }

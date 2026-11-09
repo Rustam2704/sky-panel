@@ -3,6 +3,7 @@
 //! Invariant (tested): painting only the damage after every tick gives the same picture as painting everything at that moment.
 
 use std::cell::{RefCell, RefMut};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -11,7 +12,8 @@ use tiny_skia::{Color, Paint, Pixmap, Transform};
 use super::clock::{ClockItem, Placed};
 use crate::render::vector::gpu::View;
 use super::strip::{StripItem, StripModel};
-use super::tray::{TrayButton, TrayChange, TrayEvent};
+use super::tray::{InlineSni, TrayButton, TrayChange, TrayEvent};
+use crate::tray::ItemData;
 use super::live::{Dynamic, Feed, Live};
 use super::{Item, Placeholder, StaticCx};
 use crate::data::fire::FireIndex;
@@ -139,6 +141,17 @@ struct TrayHandle {
     item: usize,
 }
 
+struct SniItem(Rc<RefCell<InlineSni>>);
+
+impl Item for SniItem {
+    fn kind(&self) -> &str { "sni" }
+    fn bounds(&self) -> IRect { self.0.borrow().bounds() }
+    fn rects(&self) -> Vec<(&'static str, IRect)> { self.0.borrow().rects() }
+    fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) { self.0.borrow_mut().paint_dynamic(canvas, clip); }
+    fn set_lit(&mut self, lit: bool) -> Option<IRect> { self.0.borrow_mut().set_lit(lit) }
+    fn tooltip(&self, _now: f64) -> Option<String> { self.0.borrow().title() }
+}
+
 pub struct Scene {
     items: Vec<Box<dyn Item>>,
     base: Pixmap,
@@ -150,6 +163,7 @@ pub struct Scene {
     /// the layout's areas without the tray's (it exists only while the tray has icons)
     layout_hits: HitTable,
     tray: Option<TrayHandle>,
+    sni: Option<Rc<RefCell<InlineSni>>>,
     /// the data-driven layout inputs this scene was laid out with (a change of them lays the panel out again)
     dynamic: Dynamic,
 }
@@ -158,8 +172,15 @@ impl Scene {
     /// Lay out the panel for a window of `logical` size drawn at `dpr` into a picture of `size` device px, and draw the static
     /// layer. `None` when the picture cannot be allocated.
     pub fn build(inputs: &mut SceneInputs, logical: (u32, u32), size: (u32, u32), dpr: f64) -> Option<Scene> {
+        Self::build_with_sni(inputs, logical, size, dpr, &HashMap::new())
+    }
+
+    pub fn build_with_sni(inputs: &mut SceneInputs, logical: (u32, u32), size: (u32, u32), dpr: f64, sni_items: &HashMap<String, ItemData>) -> Option<Scene> {
+        let selected = inputs.items.iter().find(|i| i.kind == "sni" && i.visible).and_then(|i| i.sni_id.as_deref());
+        let selected_data = selected.and_then(|id| sni_items.values().find(|d| d.id == id));
+        let active_items: Vec<_> = inputs.items.iter().filter(|i| i.kind != "sni" || selected_data.is_some()).cloned().collect();
         let naturals = inputs.live.naturals(&inputs.items, inputs.now());
-        let pic = |key: &str| Live::picture_of(&naturals, key);
+        let pic = |key: &str| if key == "sni" { Some(layout::Picture { w: super::telegram::NATURAL.h, h: super::telegram::NATURAL.h, svg: false }) } else { Live::picture_of(&naturals, key) };
         let phone_width = inputs.live.fallback_width("wifi", &mut inputs.text, dpr);
         // the own command items that show text: the text's implicit width
         let command_widths = inputs.live.command_widths(&inputs.items, dpr);
@@ -180,9 +201,10 @@ impl Scene {
             fallback_width: &no_text,
             strip_cells: inputs.live.dynamic().strip_cells,
         };
-        let laid = layout::layout(&inputs.items, &params);
+        let laid = layout::layout(&active_items, &params);
         let mut items: Vec<Box<dyn Item>> = Vec::new();
         let mut tray: Option<TrayHandle> = None;
+        let mut sni = None;
         let tray_rects = laid.tray_button();
         for slot in &laid.slots {
             let SlotKind::Item(kind) = &slot.kind else { continue };
@@ -196,8 +218,15 @@ impl Scene {
                 }
                 ("kickoff", _, Some(rects)) => {
                     let button = Rc::new(RefCell::new(TrayButton::new(rects, dpr, inputs.palette.text)));
+                    let pinned: Vec<String> = inputs.items.iter().filter_map(|i| i.sni_id.clone()).collect();
+                    button.borrow_mut().set_pinned(&pinned);
                     tray = Some(TrayHandle { button: Rc::clone(&button), item: items.len() });
                     Box::new(TrayItem(button))
+                }
+                ("sni", Some(picture), _) => {
+                    let view = Rc::new(RefCell::new(InlineSni::new(selected.unwrap_or_default().to_string(), picture, dpr, selected_data)));
+                    sni = Some(Rc::clone(&view));
+                    Box::new(SniItem(view))
                 }
                 // step 2.1a: apple, power, launcher (the glyph rectangle), command (picture or the slot for its text) and gap
                 ("dock", ..) => {
@@ -240,7 +269,7 @@ impl Scene {
         }
         let layout_hits = HitTable::from_layout(&laid.slots);
         let dynamic = inputs.live.dynamic();
-        let mut scene = Scene { items, base, size, dpr, hits: HitTable::default(), underline: None, layout_hits, tray, dynamic };
+        let mut scene = Scene { items, base, size, dpr, hits: HitTable::default(), underline: None, layout_hits, tray, sni, dynamic };
         scene.hits = scene.hits_with_tray();
         Some(scene)
     }
@@ -271,6 +300,12 @@ impl Scene {
         let change = t.button.borrow_mut().apply(event);
         let changed = self.tray_hits_changed();
         (change, changed)
+    }
+
+    pub fn sni_present(&self) -> bool { self.sni.is_some() }
+
+    pub fn sni_update(&mut self, data: Option<&ItemData>) -> Option<IRect> {
+        self.sni.as_ref()?.borrow_mut().update(data)
     }
 
     /// Rebuild the hit table from the tray's present state; the popup underline index is carried by key. True when it changed.
@@ -542,6 +577,25 @@ mod tests {
         let size = ((2057.0 * dpr).ceil() as u32, (47.0 * dpr).ceil() as u32);
         let scene = Scene::build(&mut inp, logical, size, dpr).expect("scene");
         (scene, Pixmap::new(size.0, size.1).expect("canvas"))
+    }
+
+    #[test]
+    fn inline_sni_occupies_a_slot_before_telegram_only_while_present() {
+        let (_d, fire) = fire_dir();
+        let mut inp = inputs(fire);
+        let (logical, size) = ((2057, 47), (2880, 66));
+        let empty = Scene::build_with_sni(&mut inp, logical, size, 1.4, &HashMap::new()).expect("scene");
+        assert!(!empty.sni_present());
+        assert!(!empty.kinds().contains(&"sni"));
+        assert!(empty.hit_table().areas.iter().all(|a| a.kind != "sni"));
+
+        let data = ItemData { key: ":1.2/SNI".into(), id: "io.github.fanatic.DemonWatcher".into(), title: "Demon Watcher".into(), ..ItemData::default() };
+        let records = HashMap::from([(data.key.clone(), data)]);
+        let present = Scene::build_with_sni(&mut inp, logical, size, 1.4, &records).expect("scene");
+        let sni = present.hit_table().areas.iter().find(|a| a.kind == "sni").expect("inline area");
+        let telegram = present.hit_table().areas.iter().find(|a| a.kind == "telegram").expect("telegram");
+        assert!(sni.slot.right() <= telegram.slot.x);
+        assert_eq!(present.tooltip_of(present.hit_table().areas.iter().position(|a| a.kind == "sni").expect("index"), 0.0).as_deref(), Some("Demon Watcher"));
     }
 
     // parity: LIF-007 parity: STR-012 parity: ITM-017
