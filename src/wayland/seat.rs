@@ -5,12 +5,13 @@
 //! touchscreen in tablet mode changes): a capability that appears creates the device, one that goes releases it and ends that source's
 //! hover and held button on every panel (explicit state reset, no click).
 
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shm::slot::Buffer;
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
-use wayland_client::protocol::{wl_pointer, wl_seat, wl_surface::WlSurface, wl_touch::WlTouch};
+use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface::WlSurface, wl_touch::WlTouch};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
@@ -84,6 +85,9 @@ struct TouchPoint {
 #[derive(Default)]
 pub struct SeatDevices {
     pointer: Option<PointerState>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_focused: bool,
+    modifiers: Modifiers,
     touch: Option<WlTouch>,
     primary: Option<TouchPoint>,
     pub tablet: TabletDevices,
@@ -92,6 +96,20 @@ pub struct SeatDevices {
 }
 
 impl SeatDevices {
+    pub fn force_new(&self) -> bool {
+        self.modifiers.ctrl || self.modifiers.shift
+    }
+
+    fn clear_modifiers(&mut self) {
+        self.modifiers = Modifiers::default();
+    }
+
+    pub(crate) fn set_modifiers(&mut self, modifiers: Modifiers) -> bool {
+        let changed = (self.modifiers.ctrl, self.modifiers.shift) != (modifiers.ctrl, modifiers.shift);
+        self.modifiers = modifiers;
+        changed
+    }
+
     pub fn has_pointer(&self) -> bool {
         self.pointer.is_some()
     }
@@ -173,6 +191,11 @@ impl SeatHandler for App {
                 });
                 self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone(), cursor, entered: None });
             }
+            Capability::Keyboard if self.seat.keyboard.is_none() => {
+                if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
+                    self.seat.keyboard = Some(keyboard);
+                }
+            }
             Capability::Touch if self.seat.touch.is_none() => {
                 if let Ok(touch) = self.seat_state.get_touch(qh, &seat) {
                     self.seat.touch = Some(touch);
@@ -185,6 +208,7 @@ impl SeatHandler for App {
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
         match capability {
             Capability::Pointer => {
+                self.seat.clear_modifiers();
                 if let Some(p) = self.seat.pointer.take() {
                     if let Some(cursor) = p.cursor {
                         cursor.viewport.destroy();
@@ -197,6 +221,13 @@ impl SeatHandler for App {
                         p.pointer.release();
                     }
                     self.reset_source(Source::Pointer);
+                }
+            }
+            Capability::Keyboard => {
+                self.seat.clear_modifiers();
+                self.seat.keyboard_focused = false;
+                if let Some(keyboard) = self.seat.keyboard.take() && keyboard.version() >= 3 {
+                    keyboard.release();
                 }
             }
             Capability::Touch => {
@@ -213,6 +244,8 @@ impl SeatHandler for App {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.seat.clear_modifiers();
+        self.seat.keyboard_focused = false;
         self.seat.tablet.remove_seat(&seat);
     }
 }
@@ -229,6 +262,7 @@ impl PointerHandler for App {
                     self.deliver(&e.surface, src, Ev::Enter(pos));
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.seat.clear_modifiers();
                     if let Some(state) = self.seat.pointer.as_mut() {
                         state.entered = None;
                     }
@@ -257,6 +291,30 @@ impl PointerHandler for App {
                     }
                 }
             }
+        }
+    }
+}
+
+impl KeyboardHandler for App {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        self.seat.keyboard_focused = true;
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32) {
+        self.seat.keyboard_focused = false;
+        self.seat.clear_modifiers();
+    }
+
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: RawModifiers, _: u32) {
+        let changed = self.seat.set_modifiers(modifiers);
+        if changed && !self.seat.keyboard_focused {
+            crate::log::info("dock-modifiers", &[("ctrl", if self.seat.modifiers.ctrl { "true" } else { "false" }), ("shift", if self.seat.modifiers.shift { "true" } else { "false" })]);
         }
     }
 }
@@ -326,5 +384,30 @@ mod tests {
         assert_eq!(seat.press_serial, 0, "initial press serial must be zero");
         seat.press_serial = 1234;
         assert_eq!(seat.press_serial, 1234);
+    }
+
+    #[test]
+    fn click_modifiers_clear_when_pointer_or_keyboard_leaves() {
+        let mut seat = SeatDevices::default();
+        seat.modifiers.ctrl = true;
+        assert!(seat.force_new(), "Control asks for a new window");
+        seat.clear_modifiers();
+        assert!(!seat.force_new(), "pointer leave clears Control");
+        seat.modifiers.shift = true;
+        assert!(seat.force_new(), "Shift asks for a new window");
+        seat.clear_modifiers();
+        assert!(!seat.force_new(), "keyboard leave or capability loss clears Shift");
+    }
+
+    #[test]
+    fn modifiers_before_pointer_enter_remain_available_for_click() {
+        let mut seat = SeatDevices::default();
+        let mut modifiers = Modifiers { ctrl: true, ..Modifiers::default() };
+        assert!(seat.pointer.is_none(), "modifier event arrives before pointer enter");
+        assert!(seat.set_modifiers(modifiers));
+        assert!(seat.force_new(), "the modifier is available without pointer focus");
+        modifiers.shift = true;
+        assert!(seat.set_modifiers(modifiers));
+        assert!(!seat.set_modifiers(modifiers), "unchanged Ctrl/Shift produce no diagnostic line");
     }
 }

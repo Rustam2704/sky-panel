@@ -319,7 +319,7 @@ impl App {
                     // `onClicked`: the click that ends a drag does nothing
                     let dragged = self.dock.ui.drag.clicked(*button == Button::Left);
                     if !dragged {
-                        self.dock_click(at, &target, slot, *button);
+                        self.dock_click(at, &target, slot, *button, self.seat.force_new());
                     }
                 }
                 _ => {}
@@ -327,10 +327,8 @@ impl App {
         }
     }
 
-    /// `click(slot, button, modifiers)` (`DockInteractions.qml:171-175`). The modifiers are always none: the panel takes no keyboard focus
-    /// (`geometry::KEYBOARD_INTERACTIVITY` 0), so Qt never learns the keyboard modifiers and `modifiers & (Control | Shift)` is 0 in the
-    /// original as well.
-    fn dock_click(&mut self, at: usize, target: &TargetId, slot: Option<Key>, button: Button) {
+    /// `click(slot, button, modifiers)` (`DockInteractions.qml:171-175`). The seat supplies only modifiers actually delivered by Wayland.
+    fn dock_click(&mut self, at: usize, target: &TargetId, slot: Option<Key>, button: Button, force_new: bool) {
         // `showTimer.stop(); hideList(true)`
         let now = self.dock.ui.now();
         let acts = self.dock.ui.model(target).click_began(now);
@@ -343,7 +341,7 @@ impl App {
                 let mut selected = self.dock.ui.selected(target);
                 let request = match target {
                     TargetId::Application(id) => application_click(&rows, &ids, &mut selected, id, slot.is_some()),
-                    _ => click_slot(&rows, &ids, &mut selected, slot.as_ref(), false, *target == TargetId::Telegram),
+                    _ => click_slot(&rows, &ids, &mut selected, slot.as_ref(), force_new, *target == TargetId::Telegram),
                 };
                 self.dock.ui.model(target).selected = selected;
                 if let Some(r) = request {

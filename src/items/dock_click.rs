@@ -168,6 +168,8 @@ pub fn application_slot<'a>(rows: &'a [TopRow], desktop_id: &str) -> Option<&'a 
 mod tests {
     use super::*;
     use crate::data::tasks::Child;
+    use crate::wayland::seat::SeatDevices;
+    use smithay_client_toolkit::seat::keyboard::Modifiers;
 
     fn win(i: usize, app: &str, active: bool, minimized: bool) -> TopRow {
         TopRow {
@@ -233,6 +235,24 @@ mod tests {
     fn force_new_starts_another_instance_whatever_the_row_is() {
         let rows = vec![win(0, "kitty", true, false)];
         assert_eq!(click(&rows, 0, true), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
+    }
+
+    #[test]
+    fn ctrl_or_shift_left_click_on_a_running_slot_starts_new_instance() {
+        let rows = vec![win(0, "kitty", false, false)];
+        for (ctrl, shift) in [(true, false), (false, true)] {
+            assert_eq!(click(&rows, 0, ctrl || shift), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
+        }
+        assert_eq!(click(&rows, 0, false), Some(Request::Activate { uuid: "{0}".into() }));
+    }
+
+    #[test]
+    fn modifiers_before_pointer_enter_still_launch_on_click() {
+        let rows = vec![win(0, "kitty", false, false)];
+        let mut seat = SeatDevices::default(); // No pointer has entered yet.
+        seat.set_modifiers(Modifiers { ctrl: true, ..Modifiers::default() });
+        // Pointer enter leaves the modifier state alone; the later click reads it.
+        assert_eq!(click(&rows, 0, seat.force_new()), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
     }
 
     #[test]
