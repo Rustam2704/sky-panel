@@ -3,9 +3,8 @@
 //! `<app>.desktop` (`settings::effective` resolves it and falls back to `application-x-executable`, critique #19); the click runs
 //! `gtk-launch <app>` (INP-006, step 2.4a).
 //!
-//! The picture is the `Kirigami.Icon` path (step 2.R2, `render/icons/{kicontheme,kirigami}.rs`): KIconLoader lookup at the rounded logical
-//! size and the window's scale, the QIcon pixmap at `size * dpr`, Kirigami's own scene graph node with the snapping vertex shader of
-//! `icon.vert`; byte-equal to the original panel's pictures (tests/launcher_oracle.rs, bench `pixels`).
+//! The picture uses Kirigami's geometry and sampling, with a launcher-specific lookup at its drawn device size:
+//! SVG first, else the nearest larger bitmap. Oracle tests check the new source and rendered pixels.
 
 use tiny_skia::Pixmap;
 
@@ -21,7 +20,7 @@ pub fn icon_picture(themes: &mut IconThemes, chain: &[String], name: &str, place
     let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
     let name = if name.is_empty() { FALLBACK_ICON } else { name };
     let view = placed.view_at(dpr);
-    let ((x0, y0, x1, y1), pixmap) = match themes.kirigami_icon_at(&chain, name, (placed.picture.w, placed.picture.h), placed.node, dpr, &view) {
+    let ((x0, y0, x1, y1), pixmap) = match themes.launcher_icon_at(&chain, name, (placed.picture.w, placed.picture.h), placed.node, dpr, &view) {
         Ok(drawn) => drawn,
         Err(why) => {
             // nothing is drawn for this launcher (an icon file of a kind the port does not translate): say so, never silently

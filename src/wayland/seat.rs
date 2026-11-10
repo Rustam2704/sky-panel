@@ -8,13 +8,17 @@
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shm::slot::Buffer;
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use wayland_client::protocol::{wl_pointer, wl_seat, wl_surface::WlSurface, wl_touch::WlTouch};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use super::app::{App, Plain};
 use super::input::{Button, Ev, Source};
 use super::seat_tablet::TabletDevices;
+use super::surfaces::buffer_of;
 
 /// `angleDelta` units of one wheel step (Qt: 120).
 const STEP: f64 = 120.0;
@@ -26,6 +30,47 @@ struct PointerState {
     pointer: wl_pointer::WlPointer,
     shape: Option<WpCursorShapeDeviceV1>,
     seat: wl_seat::WlSeat,
+    cursor: Option<CursorSurface>,
+    entered: Option<(WlSurface, u32)>,
+}
+
+struct CursorSurface {
+    surface: WlSurface,
+    viewport: WpViewport,
+    source: Pixmap,
+    buffer: Option<Buffer>,
+    scale120: u32,
+}
+
+impl CursorSurface {
+    // The old deskd image is 1.5x: 54 x 45 device pixels represent 36 x 30 logical pixels.
+    const LOGICAL: (i32, i32) = (36, 30);
+
+    fn show(&mut self, pointer: &wl_pointer::WlPointer, serial: u32, scale120: u32, pool: &mut smithay_client_toolkit::shm::slot::SlotPool) {
+        let scale120 = scale120.max(1);
+        if self.buffer.is_none() || self.scale120 != scale120 {
+            let w = (Self::LOGICAL.0 as u32 * scale120 + 60) / 120;
+            let h = (Self::LOGICAL.1 as u32 * scale120 + 60) / 120;
+            let pixmap = if self.source.width() == w && self.source.height() == h {
+                self.source.clone()
+            } else {
+                let Some(mut scaled) = Pixmap::new(w, h) else { return };
+                let transform = Transform::from_scale(w as f32 / self.source.width() as f32, h as f32 / self.source.height() as f32);
+                let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+                scaled.draw_pixmap(0, 0, self.source.as_ref(), &paint, transform, None);
+                scaled
+            };
+            let Some(buffer) = buffer_of(pool, &pixmap) else { return };
+            self.viewport.set_destination(Self::LOGICAL.0, Self::LOGICAL.1);
+            self.surface.attach(Some(buffer.wl_buffer()), 0, 0);
+            self.surface.damage_buffer(0, 0, w as i32, h as i32);
+            self.surface.commit();
+            self.buffer = Some(buffer);
+            self.scale120 = scale120;
+        }
+        // The old Xcursor's hotspot was the fingertip at (0, 0).
+        pointer.set_cursor(serial, Some(&self.surface), 0, 0);
+    }
 }
 
 /// The first touch point (Qt synthesises mouse events from it; other fingers are ignored while it is down).
@@ -74,6 +119,25 @@ pub fn wheel_steps(value120: i32, discrete: i32, absolute: f64) -> f64 {
 }
 
 impl App {
+    fn pointer_cursor(&mut self, surface: &WlSurface, serial: u32) {
+        let scale120 = self.panels.iter().find(|p| p.surface() == surface).map(|p| (p.dpr() * 120.0).round() as u32);
+        let Some(state) = self.seat.pointer.as_mut() else { return };
+        state.entered = scale120.map(|_| (surface.clone(), serial));
+        if let (Some(cursor), Some(scale120)) = (state.cursor.as_mut(), scale120) {
+            cursor.show(&state.pointer, serial, scale120, &mut self.pool);
+        } else if let Some(shape) = &state.shape {
+            shape.set_shape(serial, Shape::Default);
+        }
+    }
+
+    pub(super) fn pointer_scale_changed(&mut self, surface: &WlSurface, scale120: u32) {
+        let Some(state) = self.seat.pointer.as_mut() else { return };
+        let Some((_, serial)) = state.entered.as_ref().filter(|(entered, _)| entered == surface) else { return };
+        if let Some(cursor) = state.cursor.as_mut() {
+            cursor.show(&state.pointer, *serial, scale120, &mut self.pool);
+        }
+    }
+
     /// Ask the tablet manager for this seat's tablet seat (idempotent per seat).
     fn watch_tablets(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<App>) {
         if let Some(manager) = &self.globals.tablet {
@@ -100,7 +164,14 @@ impl SeatHandler for App {
             Capability::Pointer if self.seat.pointer.is_none() => {
                 let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) else { return };
                 let shape = self.globals.cursor_shape.as_ref().map(|m| m.get_pointer(&pointer, qh, Plain));
-                self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone() });
+                let source = crate::data::clock::share_dir(&crate::data::clock::process_env)
+                    .and_then(|dir| Pixmap::load_png(dir.join("cursor-diablo.png")).ok());
+                let cursor = source.map(|source| {
+                    let surface = self.compositor.create_surface(qh);
+                    let viewport = self.globals.viewporter.get_viewport(&surface, qh, Plain);
+                    CursorSurface { surface, viewport, source, buffer: None, scale120: 0 }
+                });
+                self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone(), cursor, entered: None });
             }
             Capability::Touch if self.seat.touch.is_none() => {
                 if let Ok(touch) = self.seat_state.get_touch(qh, &seat) {
@@ -115,6 +186,10 @@ impl SeatHandler for App {
         match capability {
             Capability::Pointer => {
                 if let Some(p) = self.seat.pointer.take() {
+                    if let Some(cursor) = p.cursor {
+                        cursor.viewport.destroy();
+                        cursor.surface.destroy();
+                    }
                     if let Some(s) = p.shape {
                         s.destroy();
                     }
@@ -143,20 +218,22 @@ impl SeatHandler for App {
 }
 
 impl PointerHandler for App {
-    /// Cursor shape: every point of the panel shows the default cursor (`set_shape(serial, 1)` over every item in the original's wire
-    /// trace, oracle/probes/surface). Everything else is the input model's.
+    /// The glove cursor covers the whole panel; its enter serial sets the seat-owned cursor surface.
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for e in events {
             let src = Source::Pointer;
             let pos = e.position;
             match e.kind {
                 PointerEventKind::Enter { serial } => {
-                    if let Some(PointerState { shape: Some(device), .. }) = &self.seat.pointer {
-                        device.set_shape(serial, Shape::Default);
-                    }
+                    self.pointer_cursor(&e.surface, serial);
                     self.deliver(&e.surface, src, Ev::Enter(pos));
                 }
-                PointerEventKind::Leave { .. } => self.deliver(&e.surface, src, Ev::Leave),
+                PointerEventKind::Leave { .. } => {
+                    if let Some(state) = self.seat.pointer.as_mut() {
+                        state.entered = None;
+                    }
+                    self.deliver(&e.surface, src, Ev::Leave);
+                }
                 PointerEventKind::Motion { .. } => self.deliver(&e.surface, src, Ev::Motion(pos)),
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     let down = matches!(e.kind, PointerEventKind::Press { .. });

@@ -218,6 +218,12 @@ impl IconThemes {
         kirigami::draw_icon(loader, name, item, origin, dpr, view)
     }
 
+    /// Launcher lookup uses the painted device size and a vector or a sufficiently large bitmap.
+    pub fn launcher_icon_at(&mut self, chain: &[&str], name: &str, item: (f64, f64), origin: (f64, f64), dpr: f64, view: &View) -> Result<(kirigami::DeviceRect, Pixmap), String> {
+        let loader = self.kde_loader(chain);
+        kirigami::draw_launcher_icon(loader, name, item, origin, dpr, view)
+    }
+
     /// The icon of a launcher: `Icon=` through the chain, else [`FALLBACK_ICON`].
     pub fn launcher_icon(&mut self, chain: &[&str], icon_name: &str, size: i32, scale: i32) -> Option<PathBuf> {
         let name = if icon_name.is_empty() { FALLBACK_ICON } else { icon_name };

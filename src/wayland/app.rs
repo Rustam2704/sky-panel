@@ -843,8 +843,10 @@ impl App {
 
     fn panel_scale(&mut self, id: u32, scale120: u32) {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
+        let surface = panel.surface().clone();
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         panel.set_scale(scale120, &mut env);
+        self.pointer_scale_changed(&surface, scale120);
         self.sync_timers();
     }
 

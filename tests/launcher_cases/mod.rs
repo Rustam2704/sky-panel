@@ -4,13 +4,13 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sky_panel::items::clock::Placed;
 use sky_panel::items::launcher;
 use sky_panel::layout::Rect as LRect;
-use sky_panel::render::icons::IconThemes;
+use sky_panel::render::icons::{IconThemes, FALLBACK_ICON};
 use sky_panel::render::vector::gpu::View;
 
 pub const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/launchers");
@@ -79,10 +79,21 @@ pub fn cases() -> Vec<Case> {
 /// What the item draws for the case, over the black bar, as RGB of the case's crop rectangle; `None` when the item draws no icon.
 /// Also the rectangle the icon covers.
 pub fn item_crop(themes: &mut IconThemes, c: &Case) -> Option<(Rect4, Vec<u8>)> {
+    crop(themes, c, None)
+}
+
+/// Render the selected source through the original absolute-file path. This keeps the Kirigami
+/// geometry and sampling independent of the launcher's new name-to-file lookup.
+fn crop(themes: &mut IconThemes, c: &Case, source: Option<&Path>) -> Option<(Rect4, Vec<u8>)> {
     let placed = Placed { picture: LRect { x: 0.0, y: 0.0, w: c.size.0, h: c.size.1 }, node: c.origin, view: Some(View::window(c.logical, c.device)) };
     let chain = vec![THEME.to_string()];
-    let name = c.icon.as_str();
-    let (bounds, pixmap) = launcher::icon_picture(themes, &chain, name, &placed, c.dpr)?;
+    let (bounds, pixmap) = if let Some(source) = source {
+        let view = View::window(c.logical, c.device);
+        let ((x0, y0, x1, y1), pixmap) = themes.kirigami_icon_at(&[THEME], source.to_str()?, c.size, c.origin, c.dpr, &view).ok()?;
+        (sky_panel::render::frame::IRect::new(x0, y0, x1, y1), pixmap)
+    } else {
+        launcher::icon_picture(themes, &chain, &c.icon, &placed, c.dpr)?
+    };
     let pixmap = if c.opacity < 1.0 { sky_panel::render::vector::fade(&pixmap, c.opacity) } else { pixmap };
     let (cw, ch) = ((c.crop.2 - c.crop.0) as usize, (c.crop.3 - c.crop.1) as usize);
     let mut rgb = vec![0u8; cw * ch * 3];
@@ -98,6 +109,95 @@ pub fn item_crop(themes: &mut IconThemes, c: &Case) -> Option<(Rect4, Vec<u8>)> 
         }
     }
     Some(((bounds.x0, bounds.y0, bounds.x1, bounds.y1), rgb))
+}
+
+/// P77 changes only the source-file rule. The original screenshot is still the oracle when that
+/// file is unchanged; otherwise compare every pixel with the same Kirigami renderer fed the new
+/// source file directly, and check that this source has enough real pixels.
+pub fn compare_new_source(themes: &mut IconThemes, c: &Case, got: &[u8]) -> Result<(PathBuf, bool), String> {
+    if (c.size.0 - 28.571_428_571_428_573).abs() > 0.001 || c.size.0 != c.size.1 {
+        return Err(format!("{}: unexpected oracle icon box {:?}", c.id, c.size));
+    }
+    let name = if c.icon.is_empty() { FALLBACK_ICON } else { &c.icon };
+    let pixels = (22.0 * c.dpr).round() as i32;
+    let loader = themes.kde_loader(&[THEME]);
+    let source = loader.launcher_file(name, pixels).ok_or_else(|| format!("{}: no sharp source for {name}", c.id))?;
+    let old = loader.icon_file(name, 22, c.dpr).map(|(p, _)| p).ok_or_else(|| format!("{}: no original theme file", c.id))?;
+    let reference = reference_source(&old, pixels)?;
+    if source != reference {
+        return Err(format!("{}: source {} differs from nearest sharp theme file {}", c.id, source.display(), reference.display()));
+    }
+    match source.extension().and_then(|e| e.to_str()) {
+        Some("svg") => {}
+        Some("png") => {
+            let data = std::fs::read(&source).map_err(|e| e.to_string())?;
+            if data.len() < 24 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
+                return Err(format!("{}: invalid PNG source {}", c.id, source.display()));
+            }
+            let w = u32::from_be_bytes(data[16..20].try_into().map_err(|e| format!("{e}"))?);
+            let h = u32::from_be_bytes(data[20..24].try_into().map_err(|e| format!("{e}"))?);
+            if w.min(h) < pixels as u32 {
+                return Err(format!("{}: {} is only {w}x{h} for {pixels} pixels", c.id, source.display()));
+            }
+        }
+        _ => return Err(format!("{}: unsupported source {}", c.id, source.display())),
+    }
+    let (_, expected) = crop(themes, c, Some(&source)).ok_or_else(|| format!("{}: cannot render {}", c.id, source.display()))?;
+    if got != expected {
+        return Err(format!("{}: launcher differs from direct render of {}: {:?}", c.id, source.display(), got.iter().zip(&expected).filter(|(a, b)| a != b).count()));
+    }
+    let changed = old != source;
+    if !changed {
+        let (n, bb) = compare(c, got);
+        if n != 0 {
+            return Err(format!("{}: source unchanged but original differs by {n} bytes in {bb:?}", c.id));
+        }
+    }
+    Ok((source, changed))
+}
+
+/// Select a reference directly from the original file's theme and icon category. This test-side
+/// directory scan is independent of `KIconLoader::launcher_file` and preserves the icon name.
+fn reference_source(original: &Path, pixels: i32) -> Result<PathBuf, String> {
+    let category = original.parent().and_then(Path::file_name).ok_or("original category")?;
+    let theme = original.parent().and_then(Path::parent).and_then(Path::parent).ok_or("original theme")?;
+    let stem = original.file_stem().and_then(|s| s.to_str()).ok_or("original icon name")?;
+    let mut svg = Vec::new();
+    let mut png = Vec::new();
+    for entry in std::fs::read_dir(theme).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let dir = entry.path();
+        let Some(label) = dir.file_name().and_then(|s| s.to_str()) else { continue };
+        let Some((size, scale)) = label.split_once('x') else { continue };
+        let Ok(size) = size.parse::<i32>() else { continue };
+        let (height, scale) = match scale.split_once('@') {
+            Some((h, s)) => (h, s.strip_suffix('x').and_then(|s| s.parse::<i32>().ok()).unwrap_or(1)),
+            None => (scale, 1),
+        };
+        if height.parse::<i32>().ok() != Some(size) { continue; }
+        let nominal = size * scale;
+        let icon_dir = dir.join(category);
+        let vector = icon_dir.join(format!("{stem}.svg"));
+        if vector.is_file() {
+            // At equal device size, the unscaled directory carries the larger artwork grid.
+            svg.push(((nominal < pixels, (nominal - pixels).abs(), scale > 1), vector));
+        }
+        let bitmap = icon_dir.join(format!("{stem}.png"));
+        if bitmap.is_file() {
+            let bytes = std::fs::read(&bitmap).map_err(|e| e.to_string())?;
+            if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+                let w = u32::from_be_bytes(bytes[16..20].try_into().map_err(|e| format!("{e}"))?);
+                let h = u32::from_be_bytes(bytes[20..24].try_into().map_err(|e| format!("{e}"))?);
+                if w.min(h) >= pixels as u32 {
+                    png.push((w.min(h), bitmap));
+                }
+            }
+        }
+    }
+    svg.sort_by_key(|a| a.0);
+    png.sort_by_key(|a| a.0);
+    svg.into_iter().next().map(|(_, p)| p).or_else(|| png.into_iter().next().map(|(_, p)| p))
+        .ok_or_else(|| format!("no sharp file near {}", original.display()))
 }
 
 /// Number of bytes that differ between the item's crop and the original's, and the bounding box of the differing pixels.

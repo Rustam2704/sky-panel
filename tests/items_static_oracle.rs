@@ -227,23 +227,20 @@ fn apple_idle_picture_is_the_gpu_fade_of_the_qt_lit_picture() -> R {
 // launcher
 // ================================================================================================================
 
-/// `launcher::icon_picture` against the ORIGINAL panel's pictures of one launcher at both scales (`oracle/launchers/`, step 2.R2: the
-/// Kirigami.Icon path, byte for byte; no threshold).
+/// The launcher keeps the original geometry and sampling; P77 changes its source-file lookup.
 fn launcher_state(app: &str) -> R {
     let all: Vec<_> = launcher_cases::cases().into_iter().filter(|c| c.app == app).collect();
     assert_eq!(all.len(), 2, "{app}: one case per scale");
     let mut themes = IconThemes::from_env(|k| std::env::var(k).ok());
     for c in &all {
         let (rect, got) = launcher_cases::item_crop(&mut themes, c).ok_or_else(|| format!("{app} @{}: no icon", c.dpr))?;
-        let (n, bb) = launcher_cases::compare(c, &got);
-        println!("LAUNCHER {app} @{}: Icon={:?} covers {rect:?}, {n} bytes differ {bb:?}", c.dpr, c.icon);
-        assert_eq!(n, 0, "{app} @{}: {n} bytes differ in {bb:?}", c.dpr);
+        let (source, changed) = launcher_cases::compare_new_source(&mut themes, c, &got)?;
+        println!("LAUNCHER {app} @{}: Icon={:?} covers {rect:?}, source={} changed={changed}", c.dpr, c.icon, source.display());
     }
     Ok(())
 }
 
-/// A named icon (`firefox-developer-edition`): the file KIconLoader picks at 22 px and the window's scale (Papirus-Dark `22x22` at 1.0,
-/// `22x22@2x` at 1.4), at the node's snapped quad.
+/// A named icon uses the P77 source at 22 or 31 device pixels, at the original snapped quad.
 #[test]
 fn launcher_named_icon_picture_is_byte_equal_to_the_original() -> R {
     launcher_state("firefox-developer-edition")

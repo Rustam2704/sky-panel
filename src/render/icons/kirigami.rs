@@ -56,6 +56,10 @@ pub type DeviceRect = (i32, i32, i32, i32);
 /// # Errors
 /// The icon file is of a kind the port does not translate (the message names it): never a different picture.
 pub fn icon_image(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64) -> Result<Pixmap, String> {
+    icon_image_mode(loader, name, size, dpr, false)
+}
+
+fn icon_image_mode(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64, launcher: bool) -> Result<Pixmap, String> {
     // `iconSizeHint()` -> `QIcon::actualSize`: with an application dpr above 1 `actualSize(size * dpr) / pixmapDevicePixelRatio`, which
     // returns the requested size back for a size the engine accepts unchanged (KIconEngine::actualSize is the default: the size itself)
     let hint = rounded_icon_size(size.0.min(size.1) as i32);
@@ -66,8 +70,13 @@ pub fn icon_image(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64) 
         hint
     };
     let scale = dpr.max(1.0);
-    let Some((path, _unknown)) = loader.icon_file(name, logical, scale) else { return Err(format!("no icon {name:?} and no `unknown` icon in the theme chain")) };
     let wanted = (q_round(f64::from(logical) * scale), q_round(f64::from(logical) * scale));
+    let path = if launcher {
+        loader.launcher_file(name, wanted.0)
+    } else {
+        loader.icon_file(name, logical, scale).map(|(path, _)| path)
+    };
+    let Some(path) = path else { return Err(format!("no suitable icon {name:?} in the theme chain")) };
     match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("svg") => {
             let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -232,7 +241,15 @@ fn sample(tex: &Pixmap, quad: (i32, i32, i32, i32)) -> Option<Pixmap> {
 /// # Errors
 /// See [`icon_image`].
 pub fn draw_icon(loader: &KIconLoader, name: &str, item: (f64, f64), origin: (f64, f64), dpr: f64, view: &View) -> Result<(DeviceRect, Pixmap), String> {
-    let tex = icon_image(loader, name, item, dpr)?;
+    draw_icon_mode(loader, name, item, origin, dpr, view, false)
+}
+
+pub fn draw_launcher_icon(loader: &KIconLoader, name: &str, item: (f64, f64), origin: (f64, f64), dpr: f64, view: &View) -> Result<(DeviceRect, Pixmap), String> {
+    draw_icon_mode(loader, name, item, origin, dpr, view, true)
+}
+
+fn draw_icon_mode(loader: &KIconLoader, name: &str, item: (f64, f64), origin: (f64, f64), dpr: f64, view: &View, launcher: bool) -> Result<(DeviceRect, Pixmap), String> {
+    let tex = icon_image_mode(loader, name, item, dpr, launcher)?;
     // `updatePaintedGeometry` (roundToIconSize): the rounded size at the window's dpr, centred by `calculateNodeRect`
     let rounded = f64::from(rounded_icon_size(item.0.min(item.1) as i32));
     let rounded = (rounded * dpr).round() / dpr;

@@ -321,6 +321,67 @@ pub struct KIconLoader {
 }
 
 impl KIconLoader {
+    /// Launcher-only lookup at the number of pixels actually painted. A vector wins; raster files
+    /// must have enough real pixels in both dimensions, and the closest larger one wins.
+    pub fn launcher_file(&self, name: &str, pixels: i32) -> Option<PathBuf> {
+        if name.starts_with('/') {
+            let path = PathBuf::from(name);
+            return sharp_source(&path, pixels).then_some(path);
+        }
+        let name = remove_extension(name);
+        let mut candidates = vec![name.to_string()];
+        if let Some(generic) = self.generic.of(name) {
+            candidates.push(generic.to_string());
+        }
+        let mut shorter = name;
+        while let Some((prefix, _)) = shorter.rsplit_once('-') {
+            candidates.push(prefix.to_string());
+            shorter = prefix;
+        }
+        candidates.push("unknown".to_string());
+        for candidate in candidates {
+            // Icon themes can ship different artwork for 16, 22, 32 and 48 px SVGs.
+            // Pick the nearest nominal size that does not need enlargement, then render
+            // the vector at the exact device size. Keep theme precedence intact.
+            for theme in &self.links {
+                let mut best: Option<((bool, i32, bool), PathBuf)> = None;
+                for dir in theme.dirs.iter().chain(&theme.scaled_dirs) {
+                    let path = dir.path.join(format!("{candidate}.svg"));
+                    if path.is_file() {
+                        let nominal = dir.size.saturating_mul(dir.scale);
+                        let key = (nominal < pixels, (nominal - pixels).abs(), dir.scale > 1);
+                        if best.as_ref().is_none_or(|(previous, _)| key < *previous) {
+                            best = Some((key, path));
+                        }
+                    }
+                }
+                if let Some((_, path)) = best {
+                    return Some(path);
+                }
+            }
+            let mut best: Option<(i32, PathBuf)> = None;
+            for theme in &self.links {
+                for dir in theme.dirs.iter().chain(&theme.scaled_dirs) {
+                    let path = dir.path.join(format!("{candidate}.png"));
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(size) = png_smaller_dimension(&path) else { continue };
+                    if size < pixels {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|(previous, _)| size < *previous) {
+                        best = Some((size, path));
+                    }
+                }
+            }
+            if let Some((_, path)) = best {
+                return Some(path);
+            }
+        }
+        None
+    }
+
     /// `KIconLoader::global()` of an application called `app` (`plasmashell`) whose current theme is `current` (`KIconTheme::current()`:
     /// `kdeglobals [Icons] Theme=` through the platform theme, else `breeze`) and whose Qt fallback theme is `fallback_theme`
     /// (plasma-integration answers `hicolor`).
@@ -425,6 +486,26 @@ impl KIconLoader {
     pub fn has_icon(&self, name: &str) -> bool {
         name.starts_with('/') || self.find_with_generic_fallbacks(remove_extension(name), 32, 1.0).is_some()
     }
+}
+
+fn sharp_source(path: &std::path::Path, pixels: i32) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("svg") => path.is_file(),
+        Some("png") => png_smaller_dimension(path).is_some_and(|n| n >= pixels),
+        _ => false,
+    }
+}
+
+fn png_smaller_dimension(path: &std::path::Path) -> Option<i32> {
+    use std::io::Read;
+    let mut header = [0u8; 24];
+    std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    if &header[..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    i32::try_from(width.min(height)).ok()
 }
 
 fn remove_extension(name: &str) -> &str {
