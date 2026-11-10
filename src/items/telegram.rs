@@ -38,7 +38,6 @@ use freetype::{Face, Library, RenderMode, face::LoadFlag};
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 
 use super::clock::Placed;
-use super::weather;
 use super::{Feed, Item};
 use crate::layout::Picture;
 use crate::render::frame::IRect;
@@ -175,7 +174,7 @@ impl TelegramState {
 }
 
 /// The three art states (`telegram_panel.render`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Art {
     Off,
     Normal,
@@ -490,10 +489,14 @@ fn pill_mask(x: f64, y: f64, width: f64, height: f64, w: usize, h: usize) -> Vec
 
 /// `badge` with a pre-loaded [`CairoFont`].
 pub fn badge_with_font(base: &Pixmap, label: &str, accent: Rgb, font: &CairoFont) -> Option<Pixmap> {
+    badge_with_font_scaled(base, label, accent, font, 1.0, 1.0)
+}
+
+fn badge_with_font_scaled(base: &Pixmap, label: &str, accent: Rgb, font: &CairoFont, sx: f64, sy: f64) -> Option<Pixmap> {
     let mut surface = base.clone();
     let e = font.extents(label)?;
-    let width = f64::max(18.0, e.width + 8.0);
-    let (x, y, height) = (f64::from(surface.width()) - width - 1.0, 1.0, PILL_H);
+    let width = f64::max(18.0 * sx, e.width + 8.0 * sx);
+    let (x, y, height) = (f64::from(surface.width()) - width - sx, sy, PILL_H * sy);
     // the pill
     let mask = pill_mask(x, y, width, height, surface.width() as usize, surface.height() as usize);
     let Rgb(r, g, b) = accent;
@@ -546,7 +549,12 @@ pub fn bold_font(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 /// The three pictures (as Qt gets them from the PNG files) and the maker of badges, with the per-label cache of `panel-telegram-<label>.png`.
+type DeviceArtCache = HashMap<(Art, u32, u32), Option<Rc<Pixmap>>>;
+
 pub struct TelegramArt {
+    icons: PathBuf,
+    font_path: PathBuf,
+    hint: Hint,
     off: Pixmap,
     normal: Pixmap,
     accent_base: Pixmap,
@@ -555,6 +563,7 @@ pub struct TelegramArt {
     font_9: CairoFont,
     badges: RefCell<HashMap<String, Option<Rc<Pixmap>>>>,
     pills: RefCell<HashMap<String, Option<Rc<Pixmap>>>>,
+    device: RefCell<DeviceArtCache>,
 }
 
 impl TelegramArt {
@@ -563,6 +572,9 @@ impl TelegramArt {
         let font_11 = CairoFont::open(&font, 11.0, hint).ok()?;
         let font_9 = CairoFont::open(&font, 9.0, hint).ok()?;
         Some(TelegramArt {
+            icons: icons.to_path_buf(),
+            font_path: font,
+            hint,
             off: crate::render::vector::fade(&load("telegram-off.png")?, 0.50),
             normal: load("telegram.png")?,
             accent_base: load("telegram-accent.png")?,
@@ -571,6 +583,7 @@ impl TelegramArt {
             font_9,
             badges: RefCell::new(HashMap::new()),
             pills: RefCell::new(HashMap::new()),
+            device: RefCell::new(HashMap::new()),
         })
     }
 
@@ -589,6 +602,32 @@ impl TelegramArt {
                 })
                 .clone(),
         }
+    }
+
+    /// Compose at the output size; the cache keeps both outputs' sizes side by side.
+    pub fn picture_at(&self, art: &Art, size: (u32, u32)) -> Option<Rc<Pixmap>> {
+        if size == CANVAS {
+            return self.picture(art);
+        }
+        let key = (art.clone(), size.0, size.1);
+        if let Some(pm) = self.device.borrow().get(&key) {
+            return pm.clone();
+        }
+        let load = |name: &str| crate::render::icons::load_png_scaled(&self.icons.join(name), size.0, size.1);
+        let made = match art {
+            Art::Off => Some(crate::render::vector::fade(&load("telegram-off.png")?, 0.50)),
+            Art::Normal => load("telegram.png"),
+            Art::Badge(label) => {
+                let sx = f64::from(size.0) / f64::from(CANVAS.0);
+                let sy = f64::from(size.1) / f64::from(CANVAS.1);
+                let font_size = if label.chars().count() < 3 { 11.0 } else { 9.0 };
+                let font = CairoFont::open(&self.font_path, font_size * sy, self.hint).ok()?;
+                badge_with_font_scaled(&load("telegram-accent.png")?, label, self.accent, &font, sx, sy)
+            }
+        };
+        let made = made.map(Rc::new);
+        self.device.borrow_mut().insert(key, made.clone());
+        made
     }
 
     /// The same pill drawing used on Telegram's own picture, on a transparent base for dock icons.
@@ -647,8 +686,8 @@ impl TelegramItem {
     }
 
     fn make_picture(&self) -> Option<Pixmap> {
-        let src = self.art.as_ref()?.picture(&self.shown)?;
-        let tex = weather::texture(&src, self.logical.0, self.logical.1, self.dpr)?;
+        let size = crate::render::icons::picture_device_size(self.logical, self.dpr);
+        let tex = self.art.as_ref()?.picture_at(&self.shown, size)?;
         gpu::draw_texture(&tex, self.logical, self.origin, &self.view, Filter::Nearest).map(|(_, pm)| pm)
     }
 
@@ -724,6 +763,24 @@ impl Item for TelegramItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telegram_badge_is_composed_and_cached_at_each_output_size() {
+        let art = Rc::new(art());
+        let logical = (45.0 / 1.4, 37.0 / 1.4);
+        let badge = Art::Badge("42".into());
+        let mut sizes = Vec::new();
+        for dpr in [1.0, 1.5, 2.0] {
+            let size = crate::render::icons::picture_device_size(logical, dpr);
+            let pm = art.picture_at(&badge, size).expect("badge");
+            assert_eq!((pm.width(), pm.height()), size);
+            sizes.push(size);
+        }
+        let first = art.picture_at(&badge, sizes[0]).unwrap();
+        let second = art.picture_at(&badge, sizes[1]).unwrap();
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert!(Rc::ptr_eq(&first, &art.picture_at(&badge, sizes[0]).unwrap()));
+    }
 
     fn repo() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")

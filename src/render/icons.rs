@@ -323,15 +323,55 @@ pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
     Some(pm)
 }
 
-/// A PNG file stretched to `w` x `h` (bilinear; 1:1 when the size already matches).
+/// The exact device size of a logical picture on one output.
+pub fn picture_device_size(logical: (f64, f64), dpr: f64) -> (u32, u32) {
+    (((logical.0 * dpr).round() as u32).max(1), ((logical.1 * dpr).round() as u32).max(1))
+}
+
+/// Prefer an SVG beside the requested PNG, otherwise the largest numbered PNG variant.
+/// Every call decodes the original file, never a previously resized pixmap.
+pub(crate) fn picture_source(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_str()?;
+    let base = stem.rsplit_once('-').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(stem, |(b, _)| b);
+    for name in [stem, base] {
+        let svg = path.with_file_name(format!("{name}.svg"));
+        if svg.is_file() {
+            return Some(svg);
+        }
+    }
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(path.parent()?).ok()?.flatten() {
+        let candidate = entry.path();
+        if candidate.extension().and_then(|s| s.to_str()) != Some("png") {
+            continue;
+        }
+        let Some(name) = candidate.file_stem().and_then(|s| s.to_str()) else { continue };
+        let variant = name == base || name.strip_prefix(base).and_then(|s| s.strip_prefix('-')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !variant {
+            continue;
+        }
+        let Ok(pm) = Pixmap::load_png(&candidate) else { continue };
+        let area = u64::from(pm.width()) * u64::from(pm.height());
+        if best.as_ref().is_none_or(|(size, _)| area > *size) {
+            best = Some((area, candidate));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// A picture at exactly `w` x `h` device pixels, from the best original source.
 pub fn load_png_scaled(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
-    let src = Pixmap::load_png(path).ok()?;
+    let source = picture_source(path)?;
+    if source.extension().and_then(|s| s.to_str()) == Some("svg") {
+        return rasterize_svg_file(&source, w, h);
+    }
+    let src = Pixmap::load_png(source).ok()?;
     if src.width() == w && src.height() == h {
         return Some(src);
     }
     let mut dst = Pixmap::new(w, h)?;
     let t = Transform::from_scale(w as f32 / src.width() as f32, h as f32 / src.height() as f32);
-    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
     dst.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
     Some(dst)
 }
@@ -398,6 +438,27 @@ pub fn icon_pixmap(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_loader_prefers_vector_then_largest_original() {
+        let dir = std::env::temp_dir().join(format!("sky-picture-source-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let small = dir.join("picture.png");
+        let large = dir.join("picture-64.png");
+        let mut red = Pixmap::new(16, 16).unwrap();
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        red.save_png(&small).unwrap();
+        let mut blue = Pixmap::new(64, 64).unwrap();
+        blue.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        blue.save_png(&large).unwrap();
+        let got = load_png_scaled(&small, 32, 32).unwrap();
+        assert_eq!((got.width(), got.height()), (32, 32));
+        assert_eq!(got.pixel(16, 16).unwrap().blue(), 255);
+        std::fs::write(dir.join("picture.svg"), b"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='#00ff00'/></svg>").unwrap();
+        let got = load_png_scaled(&small, 48, 48).unwrap();
+        assert_eq!(got.pixel(24, 24).unwrap().green(), 255);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn size_distance_rules() {

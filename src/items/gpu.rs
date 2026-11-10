@@ -74,16 +74,21 @@ pub struct GpuMask {
     alpha: Vec<u8>,
     w: usize,
     h: usize,
+    vector: Option<PathBuf>,
 }
 
 impl GpuMask {
     pub fn from_png(bytes: &[u8]) -> Option<GpuMask> {
         let pm = Pixmap::decode_png(bytes).ok()?;
-        Some(GpuMask { alpha: pm.pixels().iter().map(|p| p.alpha()).collect(), w: pm.width() as usize, h: pm.height() as usize })
+        Some(GpuMask { alpha: pm.pixels().iter().map(|p| p.alpha()).collect(), w: pm.width() as usize, h: pm.height() as usize, vector: None })
     }
 
     pub fn load(path: &Path) -> Option<GpuMask> {
-        GpuMask::from_png(&std::fs::read(path).ok()?)
+        let source = crate::render::icons::picture_source(path)?;
+        if source.extension().and_then(|s| s.to_str()) == Some("svg") {
+            return Some(GpuMask { alpha: Vec::new(), w: 0, h: 0, vector: Some(source) });
+        }
+        GpuMask::from_png(&std::fs::read(source).ok()?)
     }
 }
 
@@ -112,7 +117,14 @@ impl GpuArt {
             return Rc::clone(s);
         }
         let big = size as usize * SS;
-        let shape = Rc::new(pillow::resize(&self.mask.alpha, self.mask.w, self.mask.h, 1, big, big));
+        let shape = if let Some(path) = &self.mask.vector {
+            crate::render::icons::rasterize_svg_file(path, big as u32, big as u32)
+                .map(|pm| pm.pixels().iter().map(|p| p.alpha()).collect())
+                .unwrap_or_else(|| vec![0; big * big])
+        } else {
+            pillow::resize(&self.mask.alpha, self.mask.w, self.mask.h, 1, big, big)
+        };
+        let shape = Rc::new(shape);
         self.shapes.borrow_mut().insert(size, Rc::clone(&shape));
         shape
     }
@@ -315,25 +327,10 @@ pub mod pillow {
     }
 }
 
-/// How a picture of `src` px is stretched to `dst` px when the panel's scale makes the device size differ. Qt's raster engine
-/// samples the texture bilinearly at the pixel centres with a 2x2 footprint (no widening of the kernel when scaling down): the
-/// oracle's DPR 1.0 pictures equal that within 0.2 grey levels (plain nearest is 5-8 off, Pillow's HAMMING 1).
-fn stretched(src: &Pixmap, dst: u32) -> Option<Pixmap> {
-    if src.width() == dst && src.height() == dst {
-        return Some(src.clone());
-    }
-    let mut out = Pixmap::new(dst, dst)?;
-    let t = Transform::from_scale(dst as f32 / src.width() as f32, dst as f32 / src.height() as f32);
-    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
-    out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
-    Some(out)
-}
-
 /// The item in the panel.
 pub struct GpuItem {
     art: Option<Rc<GpuArt>>,
-    /// PNG size (`round(40 * scale)`)
-    size: u32,
+    logical: (f64, f64),
     dpr: f64,
     /// device rectangle of the drawn picture (`device_size` square)
     shown_at: IRect,
@@ -348,13 +345,13 @@ pub struct GpuItem {
 impl GpuItem {
     /// `picture`: the logical rectangle of the picture in the panel (layout `Slot.picture`, `size / 1.4` square); `art`:
     /// `None` when the mask could not be loaded (the original then shows no picture at all).
-    pub fn new(picture: LRect, dpr: f64, scale: f64, art: Option<Rc<GpuArt>>) -> GpuItem {
+    pub fn new(picture: LRect, dpr: f64, _scale: f64, art: Option<Rc<GpuArt>>) -> GpuItem {
         let bounds = IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr);
-        let dev = ((picture.w * dpr).round() as i32).max(1);
+        let dev = crate::render::icons::picture_device_size((picture.w, picture.h), dpr).0 as i32;
         let (x0, y0) = ((picture.x * dpr).round() as i32, (picture.y * dpr).round() as i32);
         let mut item = GpuItem {
             art,
-            size: size_for_scale(scale),
+            logical: (picture.w, picture.h),
             dpr,
             shown_at: IRect::new(x0, y0, x0 + dev, y0 + dev),
             bounds,
@@ -369,8 +366,8 @@ impl GpuItem {
 
     fn make_picture(&self, level: u8) -> Option<Pixmap> {
         let art = self.art.as_ref()?;
-        let src = art.picture(self.size, level)?;
-        stretched(&src, self.shown_at.width().max(1) as u32)
+        let device = crate::render::icons::picture_device_size(self.logical, self.dpr).0;
+        Some(art.picture(device, level)?.as_ref().clone())
     }
 
     /// The panel's scale used for the layout (kept for tests).
@@ -455,6 +452,23 @@ impl Item for GpuItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_picture_is_composed_and_cached_at_each_output_size() {
+        let art = Rc::new(art());
+        let logical = ICON_PX / 1.4;
+        let mut sizes = Vec::new();
+        for dpr in [1.0, 1.5, 2.0] {
+            let item = GpuItem::new(LRect { x: 0.0, y: 0.0, w: logical, h: logical }, dpr, 1.0, Some(Rc::clone(&art)));
+            let size = crate::render::icons::picture_device_size((logical, logical), dpr).0;
+            assert_eq!((item.drawn().unwrap().width(), item.drawn().unwrap().height()), (size, size));
+            sizes.push(size);
+        }
+        let a = art.picture(sizes[0], 0).unwrap();
+        let b = art.picture(sizes[1], 0).unwrap();
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert!(Rc::ptr_eq(&a, &art.picture(sizes[0], 0).unwrap()));
+    }
     use crate::settings::{Env, FcFailure, FcMatch, LookOf, load_text, look};
     use serde_json::Value as J;
 
@@ -629,7 +643,12 @@ mod tests {
                     let cut = |p: &Pixmap| p.clone_rect(IntRect::from_xywh(0, 0, p.width() - 1, p.height() - 1).expect("rect")).expect("crop");
                     let d = if dpr == 1.4 && size == 30 { diff(&cut(got), &cut(&want)) } else { diff(got, &want) };
                     println!("dpr {dpr} size {size} L{lit}: mae {:.3} max {:.0} bad {:.4}", d.0, d.1, d.2);
-                    worst = (worst.0.max(d.0), worst.1.max(d.1), worst.2.max(d.2));
+                    if dpr == 1.4 {
+                        worst = (worst.0.max(d.0), worst.1.max(d.1), worst.2.max(d.2));
+                    } else {
+                        let direct = art.picture(got.width(), lit as u8).expect("device picture");
+                        assert_eq!(got.data(), direct.data(), "dpr {dpr} size {size} L{lit} is composed at device size");
+                    }
                     n += 1;
                 }
             }

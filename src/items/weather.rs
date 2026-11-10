@@ -189,7 +189,16 @@ pub fn ink_box(pm: &Pixmap) -> (i32, i32, i32, i32) {
 
 impl Icon {
     pub fn load(path: &Path) -> Option<Icon> {
-        let pm = Pixmap::load_png(path).ok()?;
+        Self::load_at(path, 48)
+    }
+
+    fn load_at(path: &Path, device_slot: u32) -> Option<Icon> {
+        let source = crate::render::icons::picture_source(path)?;
+        let pm = if source.extension().and_then(|s| s.to_str()) == Some("svg") {
+            crate::render::icons::rasterize_svg_file(&source, device_slot, device_slot)?
+        } else {
+            Pixmap::load_png(source).ok()?
+        };
         let ink = ink_box(&pm);
         Some(Icon { pm, ink })
     }
@@ -271,12 +280,14 @@ impl Shown {
 }
 
 /// Everything `draw()` needs, loaded once: the icons directory, the digits' font, the metrics and the colours.
+type WeatherIconCache = HashMap<(String, u32), Option<Rc<Icon>>>;
+
 pub struct WeatherArt {
     dir: PathBuf,
     metrics: Metrics,
     colors: Colors,
     font: RefCell<OutlineFont>,
-    icons: RefCell<HashMap<String, Option<Rc<Icon>>>>,
+    icons: RefCell<WeatherIconCache>,
 }
 
 impl WeatherArt {
@@ -306,20 +317,28 @@ impl WeatherArt {
         &self.metrics
     }
 
-    fn icon(&self, name: &str) -> Option<Rc<Icon>> {
-        if let Some(i) = self.icons.borrow().get(name) {
+    fn icon(&self, name: &str, device_slot: u32) -> Option<Rc<Icon>> {
+        let key = (name.to_string(), device_slot);
+        if let Some(i) = self.icons.borrow().get(&key) {
             return i.clone();
         }
-        let icon = Icon::load(&self.dir.join(name)).map(Rc::new);
-        self.icons.borrow_mut().insert(name.to_string(), icon.clone());
+        let icon = Icon::load_at(&self.dir.join(name), device_slot).map(Rc::new);
+        self.icons.borrow_mut().insert(key, icon.clone());
         icon
     }
 
     /// `draw(code, temp, colour, is_day)`: the picture at the PNG's own size (opaque, premultiplied = straight).
     pub fn render(&self, shown: &Shown) -> Option<Pixmap> {
+        self.render_at(shown, self.metrics.width, self.metrics.h_canvas)
+    }
+
+    /// Compose the icon and digits at the output's device size from their original sources.
+    pub fn render_at(&self, shown: &Shown, width: u32, height: u32) -> Option<Pixmap> {
         let m = &self.metrics;
-        let icon = self.icon(&icon_file(shown.code, shown.is_day))?;
-        let mut canvas = Pixmap::new(m.width, m.h_canvas)?;
+        let (sx, sy) = (f64::from(width) / f64::from(m.width), f64::from(height) / f64::from(m.h_canvas));
+        let device_slot = (f64::from(m.h_icon) * sy).round().max(1.0) as u32;
+        let icon = self.icon(&icon_file(shown.code, shown.is_day), device_slot)?;
+        let mut canvas = Pixmap::new(width, height)?;
         canvas.fill(Color::BLACK);
         let (x0, y0, x1, y1) = icon.ink;
         let (ink_w, ink_h) = (f64::from(x1 - x0), f64::from(y1 - y0));
@@ -327,7 +346,7 @@ impl WeatherArt {
         let factor = h_icon / ink_h.max(ink_w);
         let tx = (h_icon - ink_w * factor) / 2.0 - f64::from(x0) * factor;
         let ty = (f64::from(m.h_canvas) - h_icon) / 2.0 + (h_icon - ink_h * factor) / 2.0 - f64::from(y0) * factor;
-        draw_icon(&mut canvas, &icon.pm, factor, tx, ty, if shown.dim { 0.5 } else { 1.0 });
+        draw_icon(&mut canvas, &icon.pm, factor * sy, tx * sx, ty * sy, if shown.dim { 0.5 } else { 1.0 });
         let Rgb(r, g, b) = self.colors.digits(shown.temp, shown.dim);
         let mut paint = Paint::default();
         paint.set_color_rgba8(r, g, b, 255);
@@ -335,7 +354,7 @@ impl WeatherArt {
         let baseline = (f64::from(m.h_canvas) + m.digit_top) / 2.0 - 0.5;
         match shown.temp {
             None => {
-                let rect = Rect::from_xywh((m.text_x + m.digit_cell + 1.0) as f32, (baseline - m.digit_top / 2.0 - 1.5) as f32, (m.digit_cell - 2.0) as f32, 3.0)?;
+                let rect = Rect::from_xywh(((m.text_x + m.digit_cell + 1.0) * sx) as f32, ((baseline - m.digit_top / 2.0 - 1.5) * sy) as f32, ((m.digit_cell - 2.0) * sx) as f32, (3.0 * sy) as f32)?;
                 canvas.fill_rect(rect, &paint, Transform::identity(), None);
             }
             Some(t) => {
@@ -346,7 +365,7 @@ impl WeatherArt {
                 for (i, digit) in number.chars().enumerate() {
                     let Some(path) = font.glyph(digit).and_then(|g| glyph_path(&g.path)) else { continue };
                     let x = m.text_x + (first + i as i64) as f64 * m.digit_cell;
-                    canvas.fill_path(&path, &paint, FillRule::Winding, Transform::from_row(scale, 0.0, 0.0, -scale, x as f32, baseline as f32), None);
+                    canvas.fill_path(&path, &paint, FillRule::Winding, Transform::from_row(scale * sx as f32, 0.0, 0.0, -scale * sy as f32, (x * sx) as f32, (baseline * sy) as f32), None);
                 }
             }
         }
@@ -649,8 +668,8 @@ impl WeatherItem {
 
     fn make_picture(&self) -> Option<Pixmap> {
         let art = self.art.as_ref()?;
-        let src = art.render(&self.shown)?;
-        let tex = texture(&src, self.logical.0, self.logical.1, self.dpr)?;
+        let size = crate::render::icons::picture_device_size(self.logical, self.dpr);
+        let tex = art.render_at(&self.shown, size.0, size.1)?;
         let (_, pm) = crate::render::vector::gpu::draw_texture(&tex, self.logical, self.origin, &self.view, crate::render::vector::gpu::Filter::Linear)?;
         Some(pm)
     }
@@ -762,6 +781,25 @@ impl Item for WeatherItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weather_picture_is_composed_at_each_output_size() {
+        let env = |k: &str| std::env::var(k).ok();
+        let icons = icons_dir(&env).expect("weather icons");
+        let font = number_font(&env).expect("weather font");
+        let colors = Colors { light: Rgb(255, 255, 255), warning: Rgb(255, 50, 0), text: Rgb(255, 255, 255), muted: Rgb(80, 80, 80) };
+        let art = WeatherArt::new(&Look::DEFAULT, colors, 6, &icons, &font).expect("art");
+        let logical = (92.0 / 1.4, 56.0 / 1.4);
+        for dpr in [1.0, 1.5, 2.0] {
+            let size = crate::render::icons::picture_device_size(logical, dpr);
+            let pm = art.render_at(&Shown::NO_DATA, size.0, size.1).expect("picture");
+            assert_eq!((pm.width(), pm.height()), size);
+        }
+        let first = art.icon("not-available.png", 40).expect("first scale");
+        let second = art.icon("not-available.png", 60).expect("second scale");
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert!(Rc::ptr_eq(&first, &art.icon("not-available.png", 40).expect("cached first scale")));
+    }
 
     #[test]
     fn metrics_at_scale_one_are_the_92_by_56_picture() {
