@@ -24,7 +24,7 @@ use crate::data::launchers::{self, State};
 use crate::data::runapp;
 use crate::data::tasks::{Key, TopRow};
 use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
-use crate::items::dock_click::{click_slot, menu_entries, menu_request, MenuEntry, MenuId, Request, TargetId};
+use crate::items::dock_click::{application_click, click_slot, menu_entries, menu_request, MenuEntry, MenuId, Request, TargetId};
 use crate::items::dock_drag::{self, Drag, Motion};
 use crate::items::dock_list::{self as list, Act, ListModel, HIDE_DELAY_MS, SHOW_DELAY_MS};
 use crate::log;
@@ -208,7 +208,7 @@ struct Geo {
 impl App {
     /// The dock's `Settings` of this scene (`itemScale` of the dock item).
     fn dock_settings(&self) -> Settings {
-        Settings::new(self.inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale))
+        Settings::for_items(self.inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale), &self.inputs.items)
     }
 
     /// The rows of the shown slots of the dock of `output`, left to right (the hit areas' order; model index 0 is the rightmost slot).
@@ -250,6 +250,9 @@ impl App {
                 Some((at, area.rect))
             }
             TargetId::Telegram => self.panels.iter().enumerate().find_map(|(at, p)| p.areas().iter().find(|a| a.kind == "telegram").map(|a| (at, a.slot))),
+            TargetId::Application(id) => self.panels.iter().enumerate().find_map(|(at, p)| {
+                p.areas().iter().find(|a| a.kind == "sni" && self.inputs.items.iter().any(|i| i.key == a.key && i.app.as_deref() == Some(id))).map(|a| (at, a.slot))
+            }),
         }
     }
 
@@ -260,6 +263,13 @@ impl App {
         let a = panel.areas().get(area)?;
         match a.kind.as_str() {
             "telegram" => Some((TargetId::Telegram, self.dock.telegram_key())),
+            "sni" => {
+                let item = self.inputs.items.iter().find(|i| i.key == a.key)?;
+                let id = item.app.clone()?;
+                let running = item.sni_id.as_deref().is_some_and(|sni_id| self.tray.items_ref().values().any(|d| d.id == sni_id));
+                let key = running.then(|| self.dock.application_key(&id)).flatten();
+                Some((TargetId::Application(id), key))
+            }
             "dock-slot" => {
                 let output = panel.output_name.clone()?;
                 let n = a.key.rsplit('-').next()?.parse::<usize>().ok()?.checked_sub(1)?;
@@ -331,7 +341,10 @@ impl App {
                 let rows: Vec<TopRow> = self.dock.rows_of(target).to_vec();
                 let ids = self.dock_ids();
                 let mut selected = self.dock.ui.selected(target);
-                let request = click_slot(&rows, &ids, &mut selected, slot.as_ref(), false, *target == TargetId::Telegram);
+                let request = match target {
+                    TargetId::Application(id) => application_click(&rows, &ids, &mut selected, id, slot.is_some()),
+                    _ => click_slot(&rows, &ids, &mut selected, slot.as_ref(), false, *target == TargetId::Telegram),
+                };
                 self.dock.ui.model(target).selected = selected;
                 if let Some(r) = request {
                     self.dock_request(at, r);
@@ -339,7 +352,7 @@ impl App {
             }
             // `if (button === Qt.RightButton) openMenu(slot)`
             Button::Right => {
-                if let Some(slot) = slot {
+                if !matches!(target, TargetId::Application(_)) && let Some(slot) = slot {
                     self.dock_open_menu(target, &slot);
                 }
             }
@@ -601,7 +614,7 @@ impl App {
     /// `openMenu(slot)` (`DockInteractions.qml:165-171`): the entries by what the slot is, hanging below the slot, left edges aligned.
     fn dock_open_menu(&mut self, target: &TargetId, slot: &Key) {
         let Some(row) = self.dock.rows_of(target).iter().find(|r| &r.key == slot).cloned() else { return };
-        let entries = menu_entries(&row, *target != TargetId::Telegram);
+        let entries = menu_entries(&row, matches!(target, TargetId::Dock(_)));
         let Some((slot_at, rect)) = self.dock_slot_rect(target, slot) else { return };
         let Some(geo) = self.dock_geo(slot_at) else { return };
         let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);

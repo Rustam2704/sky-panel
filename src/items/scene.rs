@@ -178,7 +178,7 @@ impl Scene {
     pub fn build_with_sni(inputs: &mut SceneInputs, logical: (u32, u32), size: (u32, u32), dpr: f64, sni_items: &HashMap<String, ItemData>) -> Option<Scene> {
         let selected = inputs.items.iter().find(|i| i.kind == "sni" && i.visible).and_then(|i| i.sni_id.as_deref());
         let selected_data = selected.and_then(|id| sni_items.values().find(|d| d.id == id));
-        let active_items: Vec<_> = inputs.items.iter().filter(|i| i.kind != "sni" || selected_data.is_some()).cloned().collect();
+        let active_items: Vec<_> = inputs.items.iter().filter(|i| i.kind != "sni" || i.app.is_some() || selected_data.is_some()).cloned().collect();
         let naturals = inputs.live.naturals(&inputs.items, inputs.now());
         let pic = |key: &str| if key == "sni" { Some(layout::Picture { w: super::telegram::NATURAL.h, h: super::telegram::NATURAL.h, svg: false }) } else { Live::picture_of(&naturals, key) };
         let phone_width = inputs.live.fallback_width("wifi", &mut inputs.text, dpr);
@@ -196,7 +196,7 @@ impl Scene {
             trays,
             no_trays: false,
             // the dock's icon row (`row.width`): the shown slots of this output's dock model x px(44); 7 x 44 (the 0.5 oracle) before it answered
-            dock_row_width: inputs.live.dock_row_width(inputs.build_output.as_deref(), inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale)),
+            dock_row_width: inputs.live.dock_row_width(inputs.build_output.as_deref(), inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale), &inputs.items),
             picture: &pic,
             fallback_width: &no_text,
             strip_cells: inputs.live.dynamic().strip_cells,
@@ -224,13 +224,18 @@ impl Scene {
                     Box::new(TrayItem(button))
                 }
                 ("sni", Some(picture), _) => {
-                    let view = Rc::new(RefCell::new(InlineSni::new(selected.unwrap_or_default().to_string(), picture, dpr, selected_data)));
+                    let entry = inputs.items.iter().find(|i| i.key == slot.key);
+                    let off = entry.and_then(|i| i.icon.as_deref().or(i.app.as_deref()))
+                        .and_then(|name| inputs.live.application_icon(name, (picture.h * dpr).round() as u32))
+                        .map(|icon| crate::render::vector::fade(&icon, 0.50));
+                    let view = Rc::new(RefCell::new(InlineSni::new(selected.unwrap_or_default().to_string(), picture, dpr, selected_data, off)));
                     sni = Some(Rc::clone(&view));
                     Box::new(SniItem(view))
                 }
                 // step 2.1a: apple, power, launcher (the glyph rectangle), command (picture or the slot for its text) and gap
                 ("dock", ..) => {
-                    let made = inputs.live.make_dock(&slot.rect, scale, View::window(logical, size), dpr, size, inputs.build_output.as_deref());
+                    let settings = super::dock::Settings::for_items(scale, &inputs.items);
+                    let made = inputs.live.make_dock(&slot.rect, settings, View::window(logical, size), dpr, size, inputs.build_output.as_deref());
                     made.unwrap_or_else(|| Box::new(Placeholder::new("dock", slot_bounds(slot, dpr, size))))
                 }
                 (k @ ("apple" | "power" | "launcher" | "command" | "gap"), picture, _) => {
@@ -580,22 +585,30 @@ mod tests {
     }
 
     #[test]
-    fn inline_sni_occupies_a_slot_before_telegram_only_while_present() {
+    fn application_sni_keeps_its_slot_and_telegram_picture_height() {
         let (_d, fire) = fire_dir();
         let mut inp = inputs(fire);
         let (logical, size) = ((2057, 47), (2880, 66));
         let empty = Scene::build_with_sni(&mut inp, logical, size, 1.4, &HashMap::new()).expect("scene");
-        assert!(!empty.sni_present());
-        assert!(!empty.kinds().contains(&"sni"));
-        assert!(empty.hit_table().areas.iter().all(|a| a.kind != "sni"));
+        assert!(empty.sni_present());
+        let empty_sni = empty.hit_table().areas.iter().find(|a| a.kind == "sni").expect("pinned area");
+        let empty_telegram = empty.hit_table().areas.iter().find(|a| a.kind == "telegram").expect("telegram");
+        assert_eq!(empty_sni.rect.h, empty_telegram.rect.h);
 
         let data = ItemData { key: ":1.2/SNI".into(), id: "io.github.fanatic.DemonWatcher".into(), title: "Demon Watcher".into(), ..ItemData::default() };
         let records = HashMap::from([(data.key.clone(), data)]);
         let present = Scene::build_with_sni(&mut inp, logical, size, 1.4, &records).expect("scene");
         let sni = present.hit_table().areas.iter().find(|a| a.kind == "sni").expect("inline area");
         let telegram = present.hit_table().areas.iter().find(|a| a.kind == "telegram").expect("telegram");
+        assert_eq!(sni.slot.w, empty_sni.slot.w);
+        assert_eq!(sni.rect.h, telegram.rect.h);
+        assert_eq!(sni.rect.y, telegram.rect.y);
         assert!(sni.slot.right() <= telegram.slot.x);
         assert_eq!(present.tooltip_of(present.hit_table().areas.iter().position(|a| a.kind == "sni").expect("index"), 0.0).as_deref(), Some("Demon Watcher"));
+
+        inp.items.iter_mut().find(|i| i.kind == "sni").expect("sni").app = None;
+        let unbound = Scene::build_with_sni(&mut inp, logical, size, 1.4, &HashMap::new()).expect("scene");
+        assert!(!unbound.sni_present());
     }
 
     // parity: LIF-007 parity: STR-012 parity: ITM-017

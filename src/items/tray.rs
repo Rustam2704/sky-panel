@@ -329,13 +329,14 @@ pub struct InlineSni {
     dpr: f64,
     data: Option<ItemData>,
     image: Option<Pixmap>,
+    off: Option<Pixmap>,
     lit: bool,
 }
 
 impl InlineSni {
-    pub fn new(id: String, picture: Rect, dpr: f64, data: Option<&ItemData>) -> Self {
+    pub fn new(id: String, picture: Rect, dpr: f64, data: Option<&ItemData>, off: Option<Pixmap>) -> Self {
         let bounds = IRect::covering(picture.x, picture.y, picture.w, picture.h, dpr);
-        let mut item = Self { id, bounds, dpr, data: None, image: None, lit: false };
+        let mut item = Self { id, bounds, dpr, data: None, image: None, off, lit: false };
         item.update(data);
         item
     }
@@ -354,6 +355,8 @@ impl InlineSni {
     pub fn title(&self) -> Option<String> {
         self.data.as_ref().map(|d| d.title.clone())
     }
+
+    pub fn running(&self) -> bool { self.data.is_some() }
 }
 
 impl Item for InlineSni {
@@ -365,7 +368,7 @@ impl Item for InlineSni {
     }
     fn tooltip(&self, _now: f64) -> Option<String> { self.title() }
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
-        let Some(image) = &self.image else { return };
+        let Some(image) = self.image.as_ref().or(self.off.as_ref()) else { return };
         let area = self.bounds.intersect(clip.clip_to((canvas.width(), canvas.height())));
         if area.is_empty() { return; }
         let Ok(w) = u32::try_from(area.width()) else { return };
@@ -506,11 +509,34 @@ mod tests {
         let picture = Rect { x: 100.0, y: 10.0, w: 37.0 / 1.4, h: 37.0 / 1.4 };
         let mut first = ItemData { id: "example.pin".into(), title: "Example".into(), ..ItemData::default() };
         first.icon = IconSet { name: "first".into(), ..IconSet::default() };
-        let mut view = InlineSni::new("example.pin".into(), picture, 1.4, Some(&first));
+        let mut view = InlineSni::new("example.pin".into(), picture, 1.4, Some(&first), None);
         assert_eq!(view.update(Some(&first)), None);
         let mut second = first.clone();
         second.icon.name = "second".into();
         assert_eq!(view.update(Some(&second)), Some(view.bounds()));
         assert_eq!(view.title().as_deref(), Some("Example"));
+    }
+
+    #[test]
+    fn application_indicator_fades_theme_art_until_its_live_sni_icon_arrives() {
+        use crate::tray::{Argb, IconSet};
+        let picture = Rect { x: 100.0, y: 10.0, w: 37.0, h: 37.0 };
+        let mut theme = Pixmap::new(37, 37).expect("theme icon");
+        theme.fill(Color::from_rgba8(20, 100, 220, 255));
+        let off = crate::render::vector::fade(&theme, 0.50);
+        let mut view = InlineSni::new("example.pin".into(), picture, 1.0, None, Some(off.clone()));
+        assert!(!view.running());
+        assert_eq!(view.bounds.height(), 37);
+        assert_eq!(view.off.as_ref().expect("off art").data(), off.data());
+        let live = ItemData {
+            id: "example.pin".into(),
+            icon: IconSet { pixmaps: vec![Argb { w: 1, h: 1, data: vec![255, 255, 0, 0] }], ..IconSet::default() },
+            ..ItemData::default()
+        };
+        assert_eq!(view.update(Some(&live)), Some(view.bounds()));
+        assert!(view.running());
+        assert!(view.image.is_some());
+        assert_eq!(view.update(None), Some(view.bounds()));
+        assert!(!view.running());
     }
 }

@@ -227,6 +227,13 @@ impl Live {
         )));
     }
 
+    /// Theme art for an application indicator while its SNI record is absent.
+    pub fn application_icon(&self, desktop_id: &str, px: u32) -> Option<tiny_skia::Pixmap> {
+        let chain: Vec<&str> = self.icon_chain.iter().map(String::as_str).collect();
+        let path = self.icon_themes.as_ref()?.borrow_mut().launcher_icon(&chain, desktop_id, px as i32, 1)?;
+        crate::render::icons::icon_pixmap(&path, px, px)
+    }
+
     pub fn theme_text(&self) -> &str {
         &self.theme_text
     }
@@ -332,19 +339,22 @@ impl Live {
 
     /// Step 3.2: the dock's `row.width` for the panel of `output`: the shown slots x `px(44)` once the dock model has answered, else the 0.5
     /// oracle's seven slots (`DOCK_ROW_PLACEHOLDER`).
-    pub fn dock_row_width(&self, output: Option<&str>, item_scale: f64) -> f64 {
-        let settings = super::dock::Settings::new(item_scale);
+    pub fn dock_row_width(&self, output: Option<&str>, item_scale: f64, items: &[EffItem]) -> f64 {
+        let settings = super::dock::Settings::for_items(item_scale, items);
+        self.dock_row_width_for(output, &settings)
+    }
+
+    fn dock_row_width_for(&self, output: Option<&str>, settings: &super::dock::Settings) -> f64 {
         match (self.last.dock.as_ref(), output) {
-            (Some(feed), Some(o)) => feed.views.get(o).map_or(0.0, |rows| super::dock::shown_count(rows, &settings) as f64 * settings.px(44.0)),
+            (Some(feed), Some(o)) => feed.views.get(o).map_or(0.0, |rows| super::dock::shown_count(rows, settings) as f64 * settings.px(44.0)),
             _ => DOCK_ROW_PLACEHOLDER,
         }
     }
 
     /// Step 3.2: the dock item of a laid-out dock slot (`None` before `load`). `laid_out` = how many slots the layout reserved.
-    pub fn make_dock(&self, slot: &LRect, item_scale: f64, view: crate::render::vector::gpu::View, dpr: f64, size: (u32, u32), output: Option<&str>) -> Option<Box<dyn Item>> {
+    pub fn make_dock(&self, slot: &LRect, settings: super::dock::Settings, view: crate::render::vector::gpu::View, dpr: f64, size: (u32, u32), output: Option<&str>) -> Option<Box<dyn Item>> {
         let res = self.dock_res.clone()?;
-        let settings = super::dock::Settings::new(item_scale);
-        let laid_out = (self.dock_row_width(output, item_scale) / settings.px(44.0)).round().max(0.0) as usize;
+        let laid_out = (self.dock_row_width_for(output, &settings) / settings.px(44.0)).round().max(0.0) as usize;
         let mut item = super::dock::DockItem::new(super::dock::Geometry { dock: *slot, view, dpr, size }, settings, res, output.map(String::from), laid_out);
         if let Some(feed) = self.last.dock.as_ref() {
             item.feed(&Feed::Dock(Box::new(feed.clone())), 0);

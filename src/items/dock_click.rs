@@ -17,6 +17,7 @@ use crate::data::tasks::{Key, TopRow};
 pub enum TargetId {
     Dock(String),
     Telegram,
+    Application(String),
 }
 
 /// What the interaction asks the rest of the panel to do.
@@ -68,6 +69,17 @@ pub fn click_slot(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option
     // `else requestWindow("minimize", slot, wins.find(w => w.active) || wins[0])` (:151)
     let w = wins.iter().find(|w| w.active).unwrap_or(&wins[0]);
     Some(Request::Minimize { uuid: w.uuid.clone() })
+}
+
+/// An application indicator uses the dock decision for a live window and the dock launcher for an absent SNI.
+pub fn application_click(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, desktop_id: &str, running: bool) -> Option<Request> {
+    let key = running.then(|| application_slot(rows, desktop_id)).flatten().map(|row| &row.key);
+    if let Some(key) = key {
+        click_slot(rows, desktop_ids, selected, Some(key), false, false)
+    } else {
+        let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
+        Some(Request::NewInstance { url: format!("applications:{id}.desktop") })
+    }
 }
 
 /// The windows `requestClose(indexOf(slot))` reaches: a window row closes itself; a group closes its children from the last to the second,
@@ -134,10 +146,18 @@ pub fn menu_request(id: MenuId, row: &TopRow) -> Option<Request> {
 /// `chooseSlot` of the Telegram indicator (`indicator main.qml:143-149`): the first row whose `appId + " " + launcherUrl` contains
 /// "telegram" (any case), a later one replacing it only when the chosen one demands attention and the later one does not.
 pub fn telegram_slot(rows: &[TopRow]) -> Option<&TopRow> {
+    application_slot(rows, "telegram")
+}
+
+/// Choose an application's window using the same attention preference as the Telegram indicator.
+pub fn application_slot<'a>(rows: &'a [TopRow], desktop_id: &str) -> Option<&'a TopRow> {
     let mut chosen: Option<&TopRow> = None;
+    let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id).to_ascii_lowercase();
     for row in rows {
-        let is_telegram = format!("{} {}", row.app_id, row.launcher_url).to_lowercase().contains("telegram");
-        if is_telegram && chosen.is_none_or(|c| c.demanding && !row.demanding) {
+        let app_id = row.app_id.to_ascii_lowercase();
+        let launcher = row.launcher_url.to_ascii_lowercase();
+        let matches = app_id == id || launcher == format!("applications:{id}.desktop") || (id == "telegram" && (app_id.contains(&id) || launcher.contains(&id)));
+        if matches && chosen.is_none_or(|c| c.demanding && !row.demanding) {
             chosen = Some(row);
         }
     }
@@ -189,6 +209,17 @@ mod tests {
     fn click(rows: &[TopRow], at: usize, force: bool) -> Option<Request> {
         let mut selected = None;
         click_slot(rows, &[], &mut selected, Some(&rows[at].key), force, false)
+    }
+
+    #[test]
+    fn application_indicator_launches_when_absent_and_uses_window_toggle_when_running() {
+        let id = "io.github.fanatic.DemonWatcher";
+        let rows = vec![win(0, id, false, false)];
+        let mut selected = None;
+        assert_eq!(application_click(&rows, &[], &mut selected, id, false), Some(Request::NewInstance { url: format!("applications:{id}.desktop") }));
+        assert_eq!(application_click(&rows, &[], &mut selected, id, true), Some(Request::Activate { uuid: "{0}".into() }));
+        let active = vec![win(0, id, true, false)];
+        assert_eq!(application_click(&active, &[], &mut selected, id, true), Some(Request::Minimize { uuid: "{0}".into() }));
     }
 
     // DIX clickSlot: a launcher without windows starts the application

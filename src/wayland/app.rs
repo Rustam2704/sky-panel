@@ -652,7 +652,10 @@ impl App {
             self.actions.wheel(&kind, steps);
         }
         for c in clicks.iter().filter(|c| c.kind == "sni") {
-            let Some(id) = self.inputs.items.iter().find(|i| i.key == c.key).and_then(|i| i.sni_id.clone()) else { continue };
+            let Some(item) = self.inputs.items.iter().find(|i| i.key == c.key) else { continue };
+            if item.app.is_some() && c.button == crate::wayland::input::Button::Left { continue; }
+            let Some(id) = item.sni_id.clone() else { continue };
+            if !self.tray.items_ref().values().any(|d| d.id == id) { continue; }
             let panel = &self.panels[at];
             let Some(placement) = panel.placement() else { continue };
             let (panel_id, layer) = (panel.id, panel.layer().clone());

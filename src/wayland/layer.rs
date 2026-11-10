@@ -560,7 +560,8 @@ impl Panel {
     pub fn tray_event(&mut self, event: TrayEvent, env: &mut DrawEnv<'_>) -> TrayChange {
         let selected = env.inputs.items.iter().find(|i| i.kind == "sni" && i.visible).and_then(|i| i.sni_id.as_deref());
         let data = selected.and_then(|id| env.tray_items.values().find(|d| d.id == id));
-        if self.draw.scene.as_ref().is_some_and(|scene| scene.sni_present() != data.is_some()) {
+        let has_slot = env.inputs.items.iter().any(|i| i.kind == "sni" && i.visible && i.app.is_some()) || data.is_some();
+        if self.draw.scene.as_ref().is_some_and(|scene| scene.sni_present() != has_slot) {
             self.draw.built_for = None;
             self.present(env);
             return TrayChange::default();

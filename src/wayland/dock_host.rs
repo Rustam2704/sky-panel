@@ -18,7 +18,7 @@ use crate::data::appdata::ServiceDb;
 use crate::data::launchers::{self, Entry, State};
 use crate::data::sessionconfig::SessionConfig;
 use crate::data::tasks::{dump_rows, Source, TasksModel, TopRow};
-use crate::items::dock_click::{telegram_slot, TargetId};
+use crate::items::dock_click::{application_slot, telegram_slot, TargetId};
 use crate::data::windows::{Model, Rect, Screen};
 use crate::items::dock::DockFeed;
 use crate::log;
@@ -92,12 +92,17 @@ impl DockHost {
         match target {
             TargetId::Dock(output) => self.last.views.get(output).map_or(&[], Vec::as_slice),
             TargetId::Telegram => &self.telegram_rows,
+            TargetId::Application(_) => &self.telegram_rows,
         }
     }
 
     /// The Telegram indicator's slot (`chooseSlot`): the key of its row, if there is one.
     pub fn telegram_key(&self) -> Option<crate::data::tasks::Key> {
         telegram_slot(&self.telegram_rows).map(|r| r.key.clone())
+    }
+
+    pub fn application_key(&self, desktop_id: &str) -> Option<crate::data::tasks::Key> {
+        application_slot(&self.telegram_rows, desktop_id).map(|r| r.key.clone())
     }
 
     /// The application database (to resolve a launcher URL when an app is started).

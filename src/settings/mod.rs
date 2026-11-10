@@ -39,7 +39,7 @@ const DEFAULTS: [(&str, i64, Option<i64>, bool); 19] = [
     ("spacer", 0, None, true),
     ("dock", 0, None, false),
     ("workspace", 13, None, false),
-    ("sni", 0, None, false),
+    ("sni", 12, None, false),
     ("telegram", 12, None, false),
     ("wifi", 12, Some(44), false),
     ("ping", 6, None, false),
@@ -71,6 +71,7 @@ pub fn default_items_raw() -> Vec<Value> {
                 vec![("kind".into(), Value::Str(kind.into())), ("visible".into(), Value::Bool(true)), ("gap".into(), Value::Int(gap))];
             if kind == "sni" {
                 o.push(("id".into(), Value::Str("io.github.fanatic.DemonWatcher".into())));
+                o.push(("desktop_id".into(), Value::Str("io.github.fanatic.DemonWatcher".into())));
             }
             if let Some(t) = tray {
                 o.push(("tray".into(), Value::Int(t)));
@@ -209,7 +210,7 @@ impl Item {
             exec: None,
             period: None,
             click: None,
-            app: None,
+            app: (kind == "sni").then(|| "io.github.fanatic.DemonWatcher".to_string()),
             width: None,
             by_screen: false,
         })
@@ -248,6 +249,9 @@ impl Item {
             Kind::Builtin(_) => {
                 if self.kind.name() == "sni" {
                     o.push(("id".into(), Value::Str(self.id.clone().unwrap_or_default())));
+                    if let Some(desktop_id) = &self.app {
+                        o.push(("desktop_id".into(), Value::Str(desktop_id.clone())));
+                    }
                 }
                 o.push(("visible".into(), Value::Bool(self.visible)));
                 o.push(("gap".into(), Value::Int(self.gap)));
@@ -690,7 +694,12 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 exec: None,
                 period: None,
                 click: None,
-                app: None,
+                app: (kind == "sni").then(|| {
+                    obj_get(item, "desktop_id").map(Value::py_str).or_else(|| {
+                        (obj_get(item, "id").is_none_or(|id| id.as_str() == Some("io.github.fanatic.DemonWatcher")))
+                            .then(|| "io.github.fanatic.DemonWatcher".to_string())
+                    })
+                }).flatten(),
                 width: None,
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
             });
@@ -1107,10 +1116,13 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
     for item in &cfg.items {
         let item_v = item.to_value();
         let lk = look(LookOf::Item(&item_v), cfg, theme)?;
-        let gap = match lk.get("gap") {
+        let mut gap = match lk.get("gap") {
             Some(Value::Int(g)) => *g,
             _ => 0,
         };
+        if item.kind.name() == "sni" && item.app.is_some() && gap == 0 {
+            gap = 12; // the original inline entry used zero; match the next application indicator
+        }
         let scale = lk.get("scale").and_then(|s| s.to_float().ok()).unwrap_or(1.0);
         let mut row = EffItem {
             kind: item.kind.name().to_string(),
@@ -1121,7 +1133,7 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             key: String::new(),
             tray: None,
             width: None,
-            app: None,
+            app: (item.kind.name() == "sni").then(|| item.app.clone()).flatten(),
             icon: None,
             click: None,
             period: None,
@@ -1156,7 +1168,12 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
                 row.click = Some(item.click.clone().unwrap_or_default());
                 row.period = item.period;
             }
-            Kind::Builtin(_) => {}
+            Kind::Builtin(_) => {
+                if item.kind.name() == "sni" && let Some(id) = row.app.as_deref() {
+                    let icon = desktop.icon_of(&strip_desktop_suffix(id));
+                    row.icon = Some(if icon.is_empty() { id.to_string() } else { icon });
+                }
+            }
         }
         out.push(row);
     }

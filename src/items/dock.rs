@@ -56,6 +56,12 @@ impl Settings {
         Settings { hidden: vec!["telegram".into(), "telegram".into()], scale: if scale > 0.0 { scale } else { 1.0 } }
     }
 
+    pub fn for_items(scale: f64, items: &[crate::settings::EffItem]) -> Settings {
+        let mut settings = Self::new(scale);
+        settings.hidden.extend(items.iter().filter(|i| i.kind == "sni" && i.visible).filter_map(|i| i.app.as_ref()).map(|id| id.to_ascii_lowercase()));
+        settings
+    }
+
     /// `px(v)`: `Math.round(v * itemScale)` (JS rounding).
     pub fn px(&self, v: f64) -> f64 {
         js_round(v * self.scale)
