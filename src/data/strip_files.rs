@@ -18,16 +18,16 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::layout::{js_round, Rect, REF};
+use crate::layout::{Rect, REF};
 
 /// One digit's rectangle in global logical px.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DigitRow {
     pub n: u32,
-    pub x: i64,
-    pub y: i64,
-    pub w: i64,
-    pub h: i64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 /// The rows of a strip whose cells are `cells` (panel-window logical px) in a window whose top-left corner is `origin` in the global
@@ -40,10 +40,10 @@ pub fn rows(cells: &[Rect], origin: (i32, i32)) -> Vec<DigitRow> {
         .enumerate()
         .map(|(i, c)| DigitRow {
             n: i as u32 + 1,
-            x: js_round(f64::from(origin.0) + c.x) as i64,
-            y: js_round(f64::from(origin.1) + c.y) as i64,
-            w: js_round(c.w) as i64,
-            h: js_round(c.h) as i64,
+            x: f64::from(origin.0) + c.x,
+            y: f64::from(origin.1) + c.y,
+            w: c.w,
+            h: c.h,
         })
         .collect()
 }
@@ -192,18 +192,17 @@ mod tests {
 
     // parity: STR-013
     #[test]
-    fn rows_are_global_rounded_and_numbered_from_one() {
+    fn rows_preserve_the_exact_areas_and_are_numbered_from_one() {
         let r = rows(&cells(), (2057, 0));
         assert_eq!(r.len(), 6);
-        assert_eq!(r[0], DigitRow { n: 1, x: 2984, y: 4, w: 59, h: 39 });
-        // 927 + 82/1.4 = 985.571... -> + 2057 = 3042.57 -> 3043; width 58.57 -> 59
-        assert_eq!(r[1], DigitRow { n: 2, x: 3043, y: 4, w: 59, h: 39 });
+        assert_eq!(r[0], DigitRow { n: 1, x: 2984.0, y: 4.0, w: 82.0 / 1.4, h: 39.0 });
+        assert_eq!(r[1].x, 2057.0 + 927.0 + 82.0 / 1.4);
         assert_eq!(r[5].n, 6);
-        assert_eq!(r[5].w, 44, "the last cell is 62 ref px");
-        // JS Math.round: halves go up, also for negative origins
+        assert_eq!(r[5].w, 62.0 / 1.4, "the last cell is 62 ref px");
+        // Half coordinates are kept, including with negative origins.
         let half = [Rect { x: 0.5, y: -0.5, w: 1.5, h: 2.5 }];
-        assert_eq!(rows(&half, (0, 0))[0], DigitRow { n: 1, x: 1, y: 0, w: 2, h: 3 });
-        assert_eq!(rows(&half, (-3, 0))[0].x, -2);
+        assert_eq!(rows(&half, (0, 0))[0], DigitRow { n: 1, x: 0.5, y: -0.5, w: 1.5, h: 2.5 });
+        assert_eq!(rows(&half, (-3, 0))[0].x, -2.5);
         // never more than six
         let many: Vec<Rect> = (0..9).map(|i| Rect { x: f64::from(i) * 10.0, y: 0.0, w: 10.0, h: 10.0 }).collect();
         assert_eq!(rows(&many, (0, 0)).len(), 6);
@@ -212,7 +211,7 @@ mod tests {
     // parity: STR-013
     #[test]
     fn digits_json_is_json_stringify_of_the_rows() {
-        let r = vec![DigitRow { n: 1, x: 927, y: 4, w: 59, h: 39 }, DigitRow { n: 2, x: -5, y: 0, w: 1, h: 2 }];
+        let r = vec![DigitRow { n: 1, x: 927.0, y: 4.0, w: 59.0, h: 39.0 }, DigitRow { n: 2, x: -5.0, y: 0.0, w: 1.0, h: 2.0 }];
         let text = digits_json(&r);
         assert_eq!(text, r#"[{"n":1,"x":927,"y":4,"w":59,"h":39},{"n":2,"x":-5,"y":0,"w":1,"h":2}]"#);
         // what memory-helper.py read_digits() accepts: numbers in all five keys

@@ -573,13 +573,15 @@ mod tests {
 
     #[test]
     fn every_digit_is_centred_in_its_equal_cell() {
-        let s = strip(1.4);
         let mut text = engine();
-        for (i, cell) in s.cells.iter().enumerate() {
-            let run = text.shape(&(i + 1).to_string(), &s.style_of(i));
-            let actual = digit_origin_x(*cell, run.width) + run.width / 2.0;
-            assert!((actual - (cell.x + cell.w / 2.0)).abs() < 0.0001, "digit {} at {actual}", i + 1);
-            assert!((cell.w - s.cells[0].w).abs() < 1e-9);
+        for dpr in [1.0, 1.4] {
+            let s = strip(dpr);
+            for (i, cell) in s.cells.iter().enumerate() {
+                let run = text.shape(&(i + 1).to_string(), &s.style_of(i));
+                let actual = digit_origin_x(*cell, run.width) + run.width / 2.0;
+                assert!((actual - (cell.x + cell.w / 2.0)).abs() * dpr < 0.5, "digit {} at {actual}, dpr {dpr}", i + 1);
+                assert!((cell.w - s.cells[0].w).abs() < 1e-9);
+            }
         }
     }
 

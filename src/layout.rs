@@ -229,10 +229,19 @@ impl Metrics {
     }
 }
 
-/// `stripPhysical - reclaimedBlank` in reference px.
+/// The strip's six visible areas occupy their full reference width.
 fn workspace_ref_width(m: &Metrics) -> f64 {
-    let strip = m.px(STRIP_CELLS.iter().sum());
-    strip - m.px(18.0)
+    m.px(STRIP_CELLS.iter().sum())
+}
+
+/// Single source of the strip's digit, pointer, and exported drop-target areas.
+fn workspace_areas(slot: Rect, m: &Metrics, count: usize) -> Vec<Rect> {
+    let total = workspace_ref_width(m) / REF;
+    let width = total / STRIP_CELLS.len() as f64;
+    let left = slot.x + (slot.w - total) / 2.0;
+    (0..count.min(STRIP_CELLS.len()))
+        .map(|i| Rect { x: left + i as f64 * width, y: slot.y, w: width, h: slot.h })
+        .collect()
 }
 
 /// The art slot width of an indicator (`artWidth` / fallback), logical px, and the picture it draws.
@@ -499,15 +508,7 @@ fn finish_slot(d: &mut Draft, p: &Params) {
         }
         "gap" => {}
         "workspace" => {
-            let off = -m.effective_gap.min(m.px(6.0));
-            let mut x = r.x + (m.effective_gap + off) / REF;
-            let w = m.px(STRIP_CELLS.iter().sum()) / STRIP_CELLS.len() as f64 / REF;
-            let cells = STRIP_CELLS.iter().take(p.strip_cells).map(|_| {
-                let cell = Rect { x, y: r.y, w, h: SLOT_H };
-                x += w;
-                cell
-            }).collect();
-            d.slot.cells = cells;
+            d.slot.cells = workspace_areas(r, m, p.strip_cells);
         }
         _ => {
             if let Some(pic) = d.pic {

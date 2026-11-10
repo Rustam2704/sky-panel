@@ -697,8 +697,8 @@ mod tests {
         let fire_rect = scene.on_fire_tick().expect("fire");
         let clock_rect = scene.on_second(5.0).expect("clock");
         assert!(fire_rect.intersect(clock_rect).is_empty());
-        // strip cell 1 of the owner panel starts at logical 927 in the 0.5 oracle (battery tray 4); with a battery the tray is 26, so 905
-        assert!(fire_rect.x0 >= (905.0f64 * 1.4) as i32 - 12 && fire_rect.x1 <= ((905.0f64 + 82.0 / 1.4) * 1.4) as i32 + 12, "{fire_rect:?}");
+        let cell = scene.strip_cells().expect("strip")[0];
+        assert!(fire_rect.x0 >= (cell.x * 1.4) as i32 - 12 && fire_rect.x1 <= (cell.right() * 1.4) as i32 + 12, "{fire_rect:?}");
     }
 
     // parity: STR-012 (no glyph is rasterised per tick: the digits are drawn once into the static layer)

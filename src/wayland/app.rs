@@ -752,7 +752,7 @@ impl App {
             };
             let rows = strip_files::rows(&cells, origin);
             match self.strip_files.publish_digits(&name, &rows) {
-                Ok(strip_files::Wrote::Yes) => log::info("digits", &[("output", &name), ("cells", &rows.len().to_string()), ("x", &rows.first().map_or(0, |r| r.x).to_string())]),
+                Ok(strip_files::Wrote::Yes) => log::info("digits", &[("output", &name), ("cells", &rows.len().to_string()), ("x", &rows.first().map_or(0.0, |r| r.x).to_string())]),
                 Ok(_) => {}
                 Err(e) => log::error("digits-failed", &[("output", &name), ("error", &e.to_string())]),
             }

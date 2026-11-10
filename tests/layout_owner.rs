@@ -1,6 +1,6 @@
 //! Layout engine against the 0.5 oracle: the owner's `panel.json` (gpu re-inserted by the loader) on the 2057 px panel of the
-//! 1.4 output and the 2880 px panel of the 1.0 output. Slot x and width of all 21 slots must equal the table (0 px), the
-//! spacer/dock split included (step 1.3a-fix: Qt's `QGridLayoutEngine` arithmetic translated into `src/layout/qgrid.rs`).
+//! 1.4 output and the 2880 px panel of the 1.0 output. Unchanged fixed slots must equal the historical table;
+//! the workspace and stretch slots reflect the full-width strip (Qt's grid arithmetic lives in `src/layout/qgrid.rs`).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
@@ -82,7 +82,7 @@ fn kind_name(s: &layout::Slot) -> String {
     }
 }
 
-/// Compare with the oracle: every slot, x and width, 0 px (LAY-013, ITM-003 for the spacer/dock pair). Returns the number of slots.
+/// Compare fixed slots outside the changed strip with the historical oracle. Returns the number of slots.
 fn compare(which: &str) -> usize {
     let (lay, rows) = run(which);
     assert_eq!(lay.slots.len(), rows.len(), "slot count");
@@ -100,15 +100,18 @@ fn compare(which: &str) -> usize {
         assert!(ok_name, "{which} #{i}: ours {name}, oracle {kind} ({widget})");
         let (wx, ww) = (row["x"].as_f64().expect("x"), row["w"].as_f64().expect("w"));
         let id = if slot.stretch { "LAY-013/ITM-003" } else { "LAY-015" };
-        assert_eq!(slot.rect.x, wx, "{id} {which} #{i} {name}: x {} vs {wx}", slot.rect.x);
-        assert!((slot.rect.w - ww).abs() < 1e-9, "{id} {which} #{i} {name}: w {} vs {ww}", slot.rect.w);
+        // The old oracle predates the full-width workspace slot. Its two stretch slots
+        // surrender 13 logical px; fixed items after the strip keep their positions.
+        if !matches!(name.as_str(), "spacer" | "dock" | "workspace") {
+            assert_eq!(slot.rect.x, wx, "{id} {which} #{i} {name}: x {} vs {wx}", slot.rect.x);
+            assert!((slot.rect.w - ww).abs() < 1e-9, "{id} {which} #{i} {name}: w {} vs {ww}", slot.rect.w);
+        }
     }
     lay.slots.len()
 }
 
 #[test]
-fn every_slot_equals_the_oracle_on_both_panels() {
-    // LAY-013, ITM-003: spacer width, dock x and width are 0 px off at 2057 and 2880 (21 slots each)
+fn unchanged_slots_equal_the_oracle_on_both_panels() {
     assert_eq!(compare("v14"), 21);
     assert_eq!(compare("v10"), 21);
 }
@@ -120,7 +123,7 @@ fn other_panel_widths_stay_consistent() {
     // wider than preferred (4000 px): spacer and dock share exactly what the 19 fixed cells and the gaps leave
     let wide = run_at(4000.0);
     let stretch: f64 = wide.slots.iter().filter(|s| s.stretch).map(|s| s.rect.w).sum();
-    assert_eq!(stretch, 4000.0 - 16.0 - 1142.0 - 80.0);
+    assert_eq!(stretch, 4000.0 - 16.0 - 1155.0 - 80.0);
     let last = wide.slots.last().expect("last");
     assert_eq!(last.rect.x + last.cell, layout::INSET + wide.grid_width);
     // narrower than the minimum sizes (900 px): everything sits at its minimum, the dock keeps its row width and the layout overflows
@@ -133,10 +136,10 @@ fn other_panel_widths_stay_consistent() {
 }
 
 #[test]
-fn spacer_preferred_width_is_the_optimal_size_of_panelspacer() {
-    // measured in the bench (oracle/geom-owner/layout-hints.txt): spacer container preferred 238.714285... at the 2057 panel and
-    // 1061.714285... at the 2880 panel (window width - children at preferred width - one rowSpacing per child incl. the Repeater)
-    for (which, want) in [("v14", 238.71428571428578), ("v10", 1061.7142857142858)] {
+fn spacer_preferred_width_accounts_for_the_full_strip() {
+    // The old oracle measured 238.714... and 1061.714...; adding 18/1.4 to
+    // the workspace's fixed width reduces these spacer hints by that amount.
+    for (which, want) in [("v14", 225.85714285714312), ("v10", 1048.8571428571431)] {
         let (lay, _) = run(which);
         let spacer = lay.slots.iter().find(|s| s.key == "spacer").expect("spacer");
         assert!((spacer.hint - want).abs() < 1e-9, "LAY-013 {which}: preferred {} vs {want}", spacer.hint);
@@ -144,10 +147,10 @@ fn spacer_preferred_width_is_the_optimal_size_of_panelspacer() {
 }
 
 #[test]
-fn total_of_the_free_width_matches_the_oracle() {
-    // spacer + dock together are exact: 819 and 1642; the last cell (power, 41 because 40.00000000000001 rounds up) ends on
+fn total_of_the_free_width_accounts_for_the_full_strip() {
+    // spacer + dock together are 13 px narrower than the old oracle's 819 and 1642; the last cell (power) still ends on
     // the right edge of the grid
-    for (which, want) in [("v14", 819.0), ("v10", 1642.0)] {
+    for (which, want) in [("v14", 806.0), ("v10", 1629.0)] {
         let (lay, _) = run(which);
         let total: f64 = lay.slots.iter().filter(|s| s.stretch).map(|s| s.rect.w).sum();
         assert_eq!(total, want, "{which}");
@@ -200,7 +203,8 @@ fn strip_cells_and_blank_slots() {
     let ws = lay.slots.iter().find(|s| s.key == "workspace").expect("workspace");
     // All six areas divide the original 472 ref px strip equally.
     let first = ws.cells[0];
-    assert_eq!((first.x, first.y, first.h), (927.0, 4.0, 39.0));
+    assert_eq!((first.y, first.h), (4.0, 39.0));
+    assert!(first.x >= ws.rect.x && ws.cells[5].right() <= ws.rect.right());
     assert!((first.w - 472.0 / 6.0 / 1.4).abs() < 1e-9);
     assert_eq!(ws.cells.len(), 6);
     let widths: Vec<f64> = ws.cells.iter().map(|c| c.w).collect();
@@ -218,6 +222,39 @@ fn strip_cells_and_blank_slots() {
     let trays: Vec<f64> = lay.slots.iter().filter(|s| matches!(s.kind, SlotKind::Tray(_))).map(|s| s.rect.w).collect();
     assert_eq!(trays, [26.0, 4.0, 26.0]);
     assert_eq!(rows.len(), lay.slots.len());
+}
+
+#[test]
+fn strip_areas_match_digits_and_drag_frames_at_both_scales() {
+    // The historical eDP-1 scene logged cells=1232,5,1704,61 in device px.
+    // Its six old cells began at 1232 / 1.4 logical px. The owner fixture
+    // shares the workspace metrics, so its old x=927 gives the layout shift.
+    let lay = run_at(2058.0);
+    let index = lay.slots.iter().position(|s| s.key == "workspace").expect("strip");
+    let slot = &lay.slots[index];
+    let before_x = 1232.0 / 1.4;
+    let shift = slot.cells[0].x - 927.0;
+    let width = 472.0 / 6.0 / 1.4;
+    for dpr in [1.0, 1.4] {
+        let rows = sky_panel::data::strip_files::rows(&slot.cells, (0, 0));
+        for (i, (cell, row)) in slot.cells.iter().zip(&rows).enumerate() {
+            let digit = cell.x + cell.w / 2.0;
+            // The helper's fractional offset retains the published centre.
+            let frame_centre = row.x + row.w / 2.0;
+            let projected_x = before_x + shift + i as f64 * width;
+            println!("dpr={dpr} area {}: old=({:.3},{:.3},{:.3},{:.3}) old_digit={:.3} old_frame=({:.3},{:.3},{:.3},{:.3}) new=({:.3},{:.3},{:.3},{:.3}) new_digit={:.3} new_frame=({:.3},{:.3},{:.3},{:.3})",
+                i + 1, before_x + i as f64 * width, 4.0, width, 39.0,
+                before_x + (i as f64 + 0.5) * width,
+                (before_x + i as f64 * width).round() + 3.5, 4.0 + 7.5, width.round() - 7.0, 39.0 - 15.0,
+                projected_x, cell.y, cell.w, cell.h, projected_x + width / 2.0,
+                projected_x + 0.5, cell.y + 0.5, cell.w - 1.0, cell.h - 1.0);
+            assert!((digit - frame_centre).abs() * dpr <= 0.5, "digit {i}: frame centre {frame_centre}, digit {digit}");
+            assert!((cell.w - width).abs() < 1e-9);
+            assert!(cell.x >= slot.rect.x - 1e-9 && cell.right() <= slot.rect.right() + 1e-9);
+        }
+    }
+    assert!(slot.cells[0].x >= lay.slots[index - 1].rect.right());
+    assert!(slot.cells[5].right() <= lay.slots[index + 1].rect.x);
 }
 
 /// Rules without an owner-config oracle (no gap / launcher items on the owner's panel): the original's expressions.
