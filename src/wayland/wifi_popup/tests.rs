@@ -1,5 +1,6 @@
 use super::scene::{Draw, build, listed};
 use super::*;
+use crate::data::bluetooth_menu::BtSnapshot;
 use crate::data::wifi_menu::{HotspotRow, WifiRow};
 
 fn row(name: &str) -> WifiRow {
@@ -35,7 +36,19 @@ fn on(rows: Vec<WifiRow>) -> WifiSnapshot {
 
 fn scene_of(snapshot: &WifiSnapshot, expanded: Option<&Expanded>, edit: &Edit) -> Scene {
     let order: Vec<WifiRowKey> = snapshot.rows.iter().map(|r| r.key.clone()).collect();
-    build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0 }, &Strings::english())
+    build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default() }, &Strings::english())
+}
+
+fn bt_scene(bluetooth: &BtSnapshot, pin: &Edit) -> Scene {
+    build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth, pin }, &Strings::english())
+}
+
+fn bt_device(name: &str, icon: &str, paired: bool, connected: bool) -> crate::data::bluetooth_menu::BtDevice {
+    crate::data::bluetooth_menu::BtDevice { path: format!("/dev/{name}"), name: name.into(), icon: icon.into(), paired, connected }
+}
+
+fn bt_on(devices: Vec<crate::data::bluetooth_menu::BtDevice>) -> BtSnapshot {
+    BtSnapshot { available: true, adapter: true, powered: true, devices, ..BtSnapshot::default() }
 }
 
 fn centre(scene: &Scene, hit: &Hit) -> (f64, f64) {
@@ -112,6 +125,40 @@ fn only_networks_in_range_or_in_use_are_listed_and_off_shows_turn_on() {
     assert_eq!(scene.hit(centre(&scene, &Hit::TurnOn)), Some(Hit::TurnOn));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::Rescan)), "no rescan while the radio is off");
     assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Wi-Fi is off")));
+}
+
+#[test]
+fn the_bluetooth_page_has_the_python_tabs_controls() {
+    use crate::data::bluetooth_menu::{BtPrompt, BtStatus};
+    let devices = vec![bt_device("Headphones", "audio-headset", true, true), bt_device("Mouse", "input-mouse", false, false)];
+    let scene = bt_scene(&bt_on(devices), &Edit::default());
+    for hit in [Hit::Tab(Tab::Wifi), Hit::Gear, Hit::BtSwitch, Hit::BtRefresh, Hit::BtDevice("/dev/Headphones".into()), Hit::BtForget("/dev/Headphones".into()), Hit::BtDevice("/dev/Mouse".into())] {
+        assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()), "{hit:?}");
+    }
+    assert!(scene.rows.iter().all(|i| i.hit != Some(Hit::BtForget("/dev/Mouse".into()))), "only a paired device can be forgotten");
+    let texts: Vec<&str> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, .. } => Some(name.as_str()), _ => None }).collect();
+    assert_eq!(texts, ["Headphones  ·  Connected", "Mouse  ·  New"]);
+    // off: the status says so, nothing to scan, no rows
+    let off = BtSnapshot { powered: false, ..bt_on(vec![bt_device("x", "phone", true, false)]) };
+    let scene = bt_scene(&off, &Edit::default());
+    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Bluetooth is off")));
+    assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtRefresh)) && scene.rows.is_empty());
+    // no service: "Start service"
+    let scene = bt_scene(&BtSnapshot::default(), &Edit::default());
+    assert_eq!(scene.hit(centre(&scene, &Hit::BtStart)), Some(Hit::BtStart));
+    assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtSwitch)));
+    // the agent's question: a PIN is typed in the line; a passkey to compare has Confirm / Cancel only
+    let asking = BtSnapshot { prompt: Some(BtPrompt::EnterPin), status: BtStatus::None, ..bt_on(Vec::new()) };
+    let scene = bt_scene(&asking, &Edit { value: "0000".into(), cursor: 4, show: true });
+    for hit in [Hit::BtPin, Hit::BtConfirm, Hit::BtCancel] {
+        assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()), "{hit:?}");
+    }
+    let confirm = BtSnapshot { prompt: Some(BtPrompt::Confirm(7)), ..bt_on(Vec::new()) };
+    let scene = bt_scene(&confirm, &Edit::default());
+    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Confirm passkey 000007")));
+    assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtPin)));
+    let shown = BtSnapshot { prompt: Some(BtPrompt::Passkey(123456)), ..bt_on(Vec::new()) };
+    assert!(bt_scene(&shown, &Edit::default()).fixed.iter().all(|i| !matches!(i.hit, Some(Hit::BtConfirm | Hit::BtCancel))));
 }
 
 #[test]
@@ -195,6 +242,27 @@ fn pictures() {
             }
             let pm = paint::render(&mut ui, &scene, hover.as_ref(), dpr).expect("picture");
             pm.save_png(root.join(format!("{name}@{dpr}.png"))).expect("save png");
+        }
+    }
+    {
+        use crate::data::bluetooth_menu::{BtBus, BtPrompt, BtStatus, SystemBluez};
+        let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Compact Keyboard", "input-keyboard", true, false), bt_device("Travel Mouse", "input-mouse", false, false)];
+        let cases = [
+            ("bluetooth", bt_on(devices.clone()), Edit::default()),
+            ("bluetooth-scanning", BtSnapshot { status: BtStatus::Scanning, ..bt_on(devices.clone()) }, Edit::default()),
+            ("bluetooth-pin", BtSnapshot { prompt: Some(BtPrompt::EnterPin), ..bt_on(devices.clone()) }, Edit { value: "0000".into(), cursor: 4, show: true }),
+            ("bluetooth-confirm", BtSnapshot { prompt: Some(BtPrompt::Confirm(123456)), ..bt_on(devices.clone()) }, Edit::default()),
+            ("bluetooth-off", BtSnapshot { powered: false, ..bt_on(Vec::new()) }, Edit::default()),
+            ("bluetooth-no-service", BtSnapshot::default(), Edit::default()),
+        ];
+        for (name, snapshot, pin) in &cases {
+            paint::render(&mut ui, &bt_scene(snapshot, pin), None, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+        }
+        if let Ok(bus) = SystemBluez::connect() {
+            let mut data = bus.read();
+            crate::data::bluetooth_menu::sort_devices(&mut data.devices);
+            let live = BtSnapshot { available: data.available, adapter: data.adapter.is_some(), powered: data.powered, devices: data.devices, ..BtSnapshot::default() };
+            paint::render(&mut ui, &bt_scene(&live, &Edit::default()), None, 1.4).expect("picture").save_png(root.join("bluetooth-live@1.4.png")).expect("save png");
         }
     }
     let live = SystemNmBus::read_once().unwrap_or_else(|error| WifiSnapshot { error: Some(error), ..on(Vec::new()) });

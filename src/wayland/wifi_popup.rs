@@ -25,6 +25,7 @@ use super::input::{Button, Ev};
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
+use crate::data::bluetooth_menu::{BtCommand, BtHandle, BtSnapshot, SystemBluez};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
 use crate::geometry;
@@ -148,6 +149,10 @@ pub enum After {
 pub struct WifiPopup {
     handle: Option<WifiHandle>,
     snapshot: WifiSnapshot,
+    bluetooth: Option<BtHandle>,
+    bt_snapshot: BtSnapshot,
+    /// The PIN / passkey typed for the pairing agent (shown as typed).
+    pin: Edit,
     strings: Strings,
     open: Option<Open>,
     generation: u32,
@@ -179,7 +184,7 @@ struct Open {
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { handle: None, snapshot: WifiSnapshot::default(), strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), scroll: 0.0 }
+        Self { handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), scroll: 0.0 }
     }
 }
 
@@ -219,6 +224,18 @@ impl WifiPopup {
             log::error("wifi-menu", &[("state", "wake-failed"), ("error", &e.to_string())]);
             return;
         }
+        match SystemBluez::connect() {
+            Ok(bus) => {
+                let wake = tx.clone();
+                self.bluetooth = Some(BtHandle::new(
+                    Arc::new(bus),
+                    Box::new(move || {
+                        let _ = wake.send(());
+                    }),
+                ));
+            }
+            Err(e) => log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &e)]),
+        }
         match SystemNmBus::connect() {
             Ok(bus) => {
                 self.handle = Some(WifiHandle::new(
@@ -240,6 +257,12 @@ impl WifiPopup {
         if let Some(h) = &self.handle {
             self.snapshot = h.snapshot();
         }
+        if let Some(h) = &self.bluetooth {
+            self.bt_snapshot = h.snapshot();
+        }
+        if !self.bt_snapshot.prompt.as_ref().is_some_and(|p| p.typed()) {
+            self.pin = Edit { show: true, ..Edit::default() };
+        }
         let model: Vec<WifiRowKey> = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
         let held = self.open.as_ref().is_some_and(|o| o.over_list) || matches!(self.expanded, Some(Expanded::Password(_)));
         self.order = next_order(&self.order, &model, held);
@@ -260,6 +283,19 @@ impl WifiPopup {
         if let Some(h) = &self.handle {
             h.command(c);
         }
+    }
+
+    fn bt_command(&self, c: BtCommand) {
+        if let Some(h) = &self.bluetooth {
+            h.command(c);
+        }
+    }
+
+    /// Confirm of the agent's line, with what was typed (`_reply(True)`).
+    fn confirm_pin(&mut self) {
+        let text = std::mem::take(&mut self.pin.value);
+        self.pin.cursor = 0;
+        self.bt_command(BtCommand::Reply { accepted: true, text });
     }
 
     fn collapse(&mut self) {
@@ -349,6 +385,14 @@ impl WifiPopup {
                 }
             }
             Hit::Other => return After::Run(["kitty", "--class", "nmtui", "-e", "nmtui-connect"].map(String::from).to_vec()),
+            Hit::BtSwitch => self.bt_command(BtCommand::SetPower(!self.bt_snapshot.powered)),
+            Hit::BtRefresh => self.bt_command(BtCommand::Scan),
+            Hit::BtStart => self.bt_command(BtCommand::StartService),
+            Hit::BtDevice(path) => self.bt_command(BtCommand::Device(path)),
+            Hit::BtForget(path) => self.bt_command(BtCommand::Forget(path)),
+            Hit::BtPin => {}
+            Hit::BtConfirm => self.confirm_pin(),
+            Hit::BtCancel => self.bt_command(BtCommand::Reply { accepted: false, text: String::new() }),
         }
         After::Nothing
     }
@@ -400,8 +444,19 @@ impl WifiPopup {
         (false, After::Nothing)
     }
 
-    /// A key while the menu is open: only the key line takes text.
+    /// A key while the menu is open: only the line being typed takes text — the key of a network, or the agent's PIN.
     fn key(&mut self, key: Key, text: &str) -> bool {
+        if self.tab == Tab::Bluetooth {
+            if !self.bt_snapshot.prompt.as_ref().is_some_and(|p| p.typed()) {
+                return false;
+            }
+            if key == Key::Enter {
+                self.confirm_pin();
+            } else {
+                self.pin.key(key, text);
+            }
+            return true;
+        }
         if !matches!(self.expanded, Some(Expanded::Password(_))) {
             return false;
         }
@@ -414,7 +469,7 @@ impl WifiPopup {
     }
 
     fn scene(&self) -> Scene {
-        scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll }, &self.strings)
+        scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll, bluetooth: &self.bt_snapshot, pin: &self.pin }, &self.strings)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -455,6 +510,9 @@ impl WifiPopup {
         if let Some(h) = &self.handle {
             h.set_visible(true);
         }
+        if let Some(h) = &self.bluetooth {
+            h.set_visible(true);
+        }
         log::info("wifi-menu", &[("state", "open"), ("panel", &panel.to_string()), ("x", &x.to_string())]);
         true
     }
@@ -463,6 +521,9 @@ impl WifiPopup {
         let o = self.open.take()?;
         self.collapse();
         if let Some(h) = &self.handle {
+            h.set_visible(false);
+        }
+        if let Some(h) = &self.bluetooth {
             h.set_visible(false);
         }
         self.scroll = 0.0;

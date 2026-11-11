@@ -1,0 +1,260 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Which actions fail, and with what.
+type Failing = Option<(fn(&BtAction) -> bool, String)>;
+
+struct Fake {
+    data: Mutex<BtData>,
+    actions: Mutex<Vec<BtAction>>,
+    events: Mutex<Option<mpsc::Sender<BtEvent>>>,
+    reads: AtomicUsize,
+    /// The error every action of this kind answers with.
+    fail: Mutex<Failing>,
+}
+
+impl Fake {
+    fn new(data: BtData) -> Arc<Fake> {
+        Arc::new(Fake { data: Mutex::new(data), actions: Mutex::new(Vec::new()), events: Mutex::new(None), reads: AtomicUsize::new(0), fail: Mutex::new(None) })
+    }
+    fn actions(&self) -> Vec<BtAction> {
+        self.actions.lock().unwrap().clone()
+    }
+    fn send(&self, event: BtEvent) {
+        for _ in 0..200 {
+            if let Some(tx) = self.events.lock().unwrap().as_ref() {
+                tx.send(event).unwrap();
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the worker never subscribed");
+    }
+    fn change(&self, data: BtData) {
+        *self.data.lock().unwrap() = data;
+        self.send(BtEvent::Changed);
+    }
+}
+
+impl BtBus for Fake {
+    fn read(&self) -> BtData {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.data.lock().unwrap().clone()
+    }
+    fn action(&self, action: BtAction) -> Result<(), String> {
+        let failed = self.fail.lock().unwrap().as_ref().filter(|(matches, _)| matches(&action)).map(|(_, error)| error.clone());
+        self.actions.lock().unwrap().push(action);
+        failed.map_or(Ok(()), Err)
+    }
+    fn subscribe(&self, events: mpsc::Sender<BtEvent>) -> Result<(), String> {
+        *self.events.lock().unwrap() = Some(events);
+        Ok(())
+    }
+}
+
+fn device(name: &str, paired: bool, connected: bool) -> BtDevice {
+    BtDevice { path: format!("/org/bluez/hci0/{name}"), name: name.into(), icon: "audio-headset".into(), paired, connected }
+}
+
+fn fixture() -> BtData {
+    BtData { available: true, adapter: Some("/org/bluez/hci0".into()), powered: true, discovering: false, devices: vec![device("Mouse", false, false), device("keyboard", true, false), device("Headphones", true, true), device("Zed", true, true)] }
+}
+
+fn open(data: BtData) -> (Arc<Fake>, BtHandle) {
+    let fake = Fake::new(data);
+    let handle = BtHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    (fake, handle)
+}
+
+fn wait_for(handle: &BtHandle, predicate: impl Fn(&BtSnapshot) -> bool) -> BtSnapshot {
+    for _ in 0..200 {
+        let s = handle.snapshot();
+        if predicate(&s) {
+            return s;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the snapshot never came: {:?}", handle.snapshot());
+}
+
+fn wait_actions(fake: &Fake, count: usize) -> Vec<BtAction> {
+    for _ in 0..200 {
+        let a = fake.actions();
+        if a.len() >= count {
+            return a;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("only {:?}", fake.actions());
+}
+
+/// `device_rows`: connected, paired, discovered; by name without regard to case.
+#[test]
+fn devices_are_sorted_as_the_python_menu_sorts_them() {
+    let (_fake, handle) = open(fixture());
+    let names: Vec<String> = wait_for(&handle, |s| s.devices.len() == 4).devices.into_iter().map(|d| d.name).collect();
+    assert_eq!(names, ["Headphones", "Zed", "keyboard", "Mouse"]);
+    assert_eq!(device_method(&device("a", true, true)), DeviceMethod::Disconnect);
+    assert_eq!(device_method(&device("a", true, false)), DeviceMethod::Connect);
+    assert_eq!(device_method(&device("a", false, false)), DeviceMethod::Pair);
+}
+
+/// `_toggle_power`: rfkill is unblocked before the adapter is powered; the switch shows the wish until BlueZ confirms it.
+#[test]
+fn power_on_unblocks_first_and_the_switch_keeps_the_wish() {
+    let mut off = fixture();
+    off.powered = false;
+    let (fake, handle) = open(off.clone());
+    wait_for(&handle, |s| s.adapter && !s.powered);
+    handle.command(BtCommand::SetPower(true));
+    assert_eq!(wait_actions(&fake, 2), [BtAction::Unblock, BtAction::SetPower { adapter: "/org/bluez/hci0".into(), on: true }]);
+    assert!(wait_for(&handle, |s| s.powered).devices.is_empty(), "the wish is shown; the devices come with BlueZ's own state");
+    fake.change(fixture());
+    wait_for(&handle, |s| s.powered && s.devices.len() == 4);
+    // off needs no unblock
+    handle.command(BtCommand::SetPower(false));
+    assert_eq!(wait_actions(&fake, 3)[2], BtAction::SetPower { adapter: "/org/bluez/hci0".into(), on: false });
+}
+
+#[test]
+fn a_blocked_adapter_says_so_and_the_switch_goes_back() {
+    let mut off = fixture();
+    off.powered = false;
+    let (fake, handle) = open(off);
+    wait_for(&handle, |s| s.adapter);
+    *fake.fail.lock().unwrap() = Some((|a| *a == BtAction::Unblock, BLOCKED.to_string()));
+    handle.command(BtCommand::SetPower(true));
+    let s = wait_for(&handle, |s| s.status == BtStatus::Blocked);
+    assert!(!s.powered);
+    assert_eq!(fake.actions(), [BtAction::Unblock], "the adapter is not powered when rfkill would not unblock");
+}
+
+/// `connect()`: Pair needs the agent; a device the user paired or connected is trusted; a connected one is disconnected.
+#[test]
+fn a_click_on_a_device_pairs_connects_or_disconnects() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |s| s.devices.len() == 4);
+    let path = |n: &str| format!("/org/bluez/hci0/{n}");
+    handle.command(BtCommand::Device(path("Mouse")));
+    assert_eq!(wait_for(&handle, |s| s.status == BtStatus::AgentUnavailable).status, BtStatus::AgentUnavailable);
+    assert!(fake.actions().is_empty());
+    fake.send(BtEvent::Agent(true));
+    thread::sleep(Duration::from_millis(40)); // the event comes through the subscription's thread, the command directly
+    handle.command(BtCommand::Device(path("Mouse")));
+    assert_eq!(wait_actions(&fake, 2), [BtAction::Device { path: path("Mouse"), method: DeviceMethod::Pair }, BtAction::Trust { path: path("Mouse") }]);
+    handle.command(BtCommand::Device(path("keyboard")));
+    assert_eq!(wait_actions(&fake, 4)[2..], [BtAction::Device { path: path("keyboard"), method: DeviceMethod::Connect }, BtAction::Trust { path: path("keyboard") }]);
+    handle.command(BtCommand::Device(path("Headphones")));
+    assert_eq!(wait_actions(&fake, 5)[4], BtAction::Device { path: path("Headphones"), method: DeviceMethod::Disconnect });
+    handle.command(BtCommand::Forget(path("Zed")));
+    assert_eq!(wait_actions(&fake, 6)[5], BtAction::Forget { adapter: "/org/bluez/hci0".into(), path: path("Zed") });
+}
+
+/// `_scan` / `_done`: Refresh starts a discovery; a second one while it runs is not an error.
+#[test]
+fn refresh_scans_and_in_progress_is_not_an_error() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |s| s.devices.len() == 4);
+    *fake.fail.lock().unwrap() = Some((|a| matches!(a, BtAction::StartDiscovery { .. }), "org.bluez.Error.InProgress: Operation already in progress".to_string()));
+    handle.command(BtCommand::Scan);
+    assert_eq!(wait_actions(&fake, 1), [BtAction::StartDiscovery { adapter: "/org/bluez/hci0".into() }]);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(handle.snapshot().status, BtStatus::Scanning);
+    // closing the menu ends a running discovery
+    let mut scanning = fixture();
+    scanning.discovering = true;
+    fake.change(scanning);
+    thread::sleep(Duration::from_millis(30));
+    handle.set_visible(false);
+    assert_eq!(wait_actions(&fake, 2)[1], BtAction::StopDiscovery { adapter: "/org/bluez/hci0".into() });
+    wait_for(&handle, |s| s.status == BtStatus::None);
+}
+
+/// `show_prompt` / `_reply`: the agent's question is answered from the menu; a newer question tells the older it was replaced.
+#[test]
+fn the_agents_question_is_answered_in_the_menu() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |s| s.devices.len() == 4);
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let reply = |tag: &'static str| -> Option<ReplyFn> {
+        let answers = Arc::clone(&answers);
+        Some(Box::new(move |a| answers.lock().unwrap().push((tag, a))))
+    };
+    fake.send(BtEvent::Prompt(BtPrompt::Confirm(123456), reply("first")));
+    wait_for(&handle, |s| s.prompt == Some(BtPrompt::Confirm(123456)));
+    fake.send(BtEvent::Prompt(BtPrompt::EnterPin, reply("second")));
+    wait_for(&handle, |s| s.prompt == Some(BtPrompt::EnterPin));
+    handle.command(BtCommand::Reply { accepted: true, text: "0000".into() });
+    wait_for(&handle, |s| s.prompt.is_none());
+    assert_eq!(*answers.lock().unwrap(), [("first", Answer::Replaced), ("second", Answer::Accept("0000".into()))]);
+    fake.send(BtEvent::Prompt(BtPrompt::Allow, reply("third")));
+    wait_for(&handle, |s| s.prompt == Some(BtPrompt::Allow));
+    handle.command(BtCommand::Reply { accepted: false, text: String::new() });
+    wait_for(&handle, |s| s.prompt.is_none());
+    assert_eq!(answers.lock().unwrap()[2], ("third", Answer::Reject));
+    // `Cancel` from BlueZ takes the line away
+    fake.send(BtEvent::Prompt(BtPrompt::Passkey(42), None));
+    wait_for(&handle, |s| s.prompt == Some(BtPrompt::Passkey(42)));
+    fake.send(BtEvent::PromptGone);
+    wait_for(&handle, |s| s.prompt.is_none());
+}
+
+#[test]
+fn no_service_offers_to_start_it_and_a_closed_menu_does_not_read() {
+    let fake = Fake::new(BtData::default());
+    let handle = BtHandle::new(fake.clone(), Box::new(|| {}));
+    for _ in 0..10 {
+        fake.send(BtEvent::Changed);
+    }
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 0, "closed: BlueZ's signals are only remembered");
+    handle.set_visible(true);
+    wait_for(&handle, |_| fake.reads.load(Ordering::SeqCst) == 1);
+    assert!(!handle.snapshot().available);
+    *fake.fail.lock().unwrap() = Some((|a| *a == BtAction::StartService, "sudo: a password is required".to_string()));
+    handle.command(BtCommand::StartService);
+    wait_for(&handle, |s| s.status == BtStatus::RunStart);
+    *fake.fail.lock().unwrap() = None;
+    handle.command(BtCommand::StartService);
+    wait_for(&handle, |s| s.status == BtStatus::Waiting);
+    fake.change(fixture());
+    wait_for(&handle, |s| s.available && s.status == BtStatus::None);
+}
+
+#[test]
+fn the_answer_channel_wakes_its_waiter_and_a_dropped_sender_is_none() {
+    struct Flag(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let flag = Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    let (tx, mut rx) = answer_channel::<u32>();
+    assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
+    tx.send(7);
+    assert!(flag.0.load(Ordering::SeqCst), "sending wakes the waiting method");
+    assert_eq!(Pin::new(&mut rx).poll(&mut cx), Poll::Ready(Some(7)));
+    let (tx, mut rx) = answer_channel::<u32>();
+    drop(tx);
+    assert_eq!(Pin::new(&mut rx).poll(&mut cx), Poll::Ready(None));
+}
+
+/// Read-only look at the live BlueZ (`cargo test -p sky-panel --lib bluetooth_menu::tests::live -- --ignored --nocapture`).
+#[test]
+#[ignore = "read-only live system bus check"]
+fn live_read_only() {
+    match SystemBluez::connect() {
+        Ok(bus) => {
+            let data = bus.read();
+            println!("available={} adapter={:?} powered={} devices={}", data.available, data.adapter, data.powered, data.devices.len());
+            for d in data.devices.iter().take(6) {
+                println!("{} [{}] paired={} connected={}", d.name, d.icon, d.paired, d.connected);
+            }
+        }
+        Err(e) => println!("no system bus: {e}"),
+    }
+}

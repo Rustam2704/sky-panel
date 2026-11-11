@@ -8,6 +8,7 @@
 
 use super::kit::{R, inside};
 use super::{Edit, Expanded};
+use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState};
 
@@ -49,6 +50,14 @@ pub enum Hit {
     Airplane,
     Hotspot,
     Other,
+    BtSwitch,
+    BtRefresh,
+    BtStart,
+    BtDevice(String),
+    BtForget(String),
+    BtPin,
+    BtConfirm,
+    BtCancel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +81,8 @@ pub enum Draw {
     /// A network: the mark of the one in use, its name, and on the right what it is doing or its signal, and the lock.
     Net { name: String, active: bool, right: String, tone: Tone, lock: bool },
     Entry { shown: String, placeholder: String, caret: usize },
+    /// A theme icon (the kind of a Bluetooth device).
+    Icon { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,6 +142,9 @@ pub struct View<'a> {
     pub expanded: Option<&'a Expanded>,
     pub edit: &'a Edit,
     pub scroll: f64,
+    pub bluetooth: &'a BtSnapshot,
+    /// The PIN / passkey being typed for the pairing agent.
+    pub pin: &'a Edit,
 }
 
 /// Is this network one the list shows: in range, or doing something.
@@ -182,8 +196,9 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         scene.fixed.push(Item { rect: (MARGIN + i as f64 * (tab_w + GAP), MARGIN, tab_w, TAB_H), draw: Draw::Tab { label: name.to_string(), checked: view.tab == tab }, hit: Some(Hit::Tab(tab)) });
     }
     scene.fixed.push(Item { rect: (MARGIN + INNER - TAB_H, MARGIN, TAB_H, TAB_H), draw: Draw::Gear, hit: Some(Hit::Gear) });
-    if view.tab == Tab::Wifi {
-        wifi_page(view, s, &mut scene);
+    match view.tab {
+        Tab::Wifi => wifi_page(view, s, &mut scene),
+        Tab::Bluetooth => bluetooth_page(view, s, &mut scene),
     }
     scene.scroll = scene.scroll.clamp(0.0, scene.max_scroll());
     scene
@@ -271,6 +286,101 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
     };
     if let Some(text) = note {
         scene.rows.push(Item { rect: (0.0, y, INNER, 24.0), draw: Draw::Label { text: text.to_string(), tone: Tone::Normal, small: false }, hit: None });
+        y += 24.0 + ROW_GAP;
+    }
+    scene.content = (y - ROW_GAP).max(0.0);
+}
+
+/// The agent's line in words (`_agent_call`).
+pub fn prompt_text(prompt: &BtPrompt, s: &Strings) -> String {
+    match prompt {
+        BtPrompt::Passkey(n) => format!("Passkey: {n:06}"),
+        BtPrompt::Pin(pin) => format!("PIN: {pin}"),
+        BtPrompt::Confirm(n) => format!("Confirm passkey {n:06}"),
+        BtPrompt::Allow => "Allow pairing?".to_string(),
+        BtPrompt::EnterPin => s.t("net.bt.enter_pin").to_string(),
+        BtPrompt::EnterPasskey => s.t("net.bt.enter_passkey").to_string(),
+    }
+}
+
+/// `BluetoothTab.update`: the status line under the switch.
+fn bluetooth_status(bt: &BtSnapshot, s: &Strings) -> String {
+    if !bt.available {
+        return s.t(if bt.status == BtStatus::Waiting { "net.bt.waiting" } else { "net.bt.run_start" }).to_string();
+    }
+    if !bt.adapter {
+        return s.t("net.bt.no_adapter").to_string();
+    }
+    match &bt.status {
+        BtStatus::Error(error) => error.clone(),
+        BtStatus::Blocked => s.t("net.bt.blocked").to_string(),
+        BtStatus::AgentUnavailable => s.t("net.bt.agent_unavailable").to_string(),
+        _ if !bt.powered => s.t("net.bt.off").to_string(),
+        BtStatus::Scanning => s.t("net.scanning").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `BluetoothTab`: the switch and Refresh, the status line, "Start service" without BlueZ, the devices (a click pairs,
+/// connects or disconnects; a paired one can be forgotten), and the pairing agent's line at the bottom.
+fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
+    let bt = view.bluetooth;
+    let (refresh_w, button_h) = (76.0, 38.0);
+    let ready = bt.available && bt.adapter;
+    scene.fixed.push(label(s.t("net.bt.title"), (MARGIN, PAGE_TOP, INNER - SWITCH.0 - refresh_w - 2.0 * GAP, LINE_H)));
+    let mut power = switch_at(PAGE_TOP, bt.powered && ready, ready, Hit::BtSwitch);
+    power.rect.0 -= refresh_w + GAP;
+    scene.fixed.push(power);
+    let can_scan = ready && bt.powered;
+    scene.fixed.push(Item { rect: (MARGIN + INNER - refresh_w, PAGE_TOP + (LINE_H - button_h) / 2.0, refresh_w, button_h), draw: Draw::Button { label: s.t("net.refresh").to_string(), raised: true, icon: None, enabled: can_scan }, hit: can_scan.then_some(Hit::BtRefresh) });
+    let mut top = PAGE_TOP + LINE_H + GAP;
+    scene.fixed.push(Item { rect: (MARGIN, top, INNER, 20.0), draw: Draw::Label { text: bluetooth_status(bt, s), tone: Tone::Normal, small: false }, hit: None });
+    top += 20.0 + GAP;
+    if !bt.available {
+        let start_w = 140.0;
+        scene.fixed.push(label(s.t("net.bt.service_off"), (MARGIN, top, INNER - start_w - GAP, ROW_H)));
+        scene.fixed.push(Item { rect: (MARGIN + INNER - start_w, top, start_w, ROW_H), draw: Draw::Button { label: s.t("net.bt.start").to_string(), raised: true, icon: None, enabled: true }, hit: Some(Hit::BtStart) });
+        top += ROW_H + GAP;
+    }
+    let mut bottom = PAGE_BOTTOM;
+    if let Some(prompt) = &bt.prompt {
+        let y = bottom - ROW_H;
+        let (confirm_w, cancel_w, pin_w) = (92.0, 80.0, 96.0);
+        let mut right = MARGIN + INNER;
+        if prompt.asks() {
+            right -= cancel_w;
+            scene.fixed.push(Item { rect: (right, y, cancel_w, ROW_H), draw: Draw::Button { label: s.t("net.cancel").to_string(), raised: true, icon: None, enabled: true }, hit: Some(Hit::BtCancel) });
+            right -= confirm_w + 6.0;
+            scene.fixed.push(Item { rect: (right, y, confirm_w, ROW_H), draw: Draw::Button { label: s.t("net.bt.confirm").to_string(), raised: true, icon: None, enabled: true }, hit: Some(Hit::BtConfirm) });
+            right -= 6.0;
+        }
+        if prompt.typed() {
+            right -= pin_w;
+            scene.fixed.push(Item { rect: (right, y, pin_w, ROW_H), draw: Draw::Entry { shown: view.pin.value.clone(), placeholder: String::new(), caret: view.pin.cursor }, hit: Some(Hit::BtPin) });
+            right -= 6.0;
+        }
+        scene.fixed.push(label(&prompt_text(prompt, s), (MARGIN, y, (right - MARGIN).max(0.0), ROW_H)));
+        bottom = y - GAP;
+    }
+    scene.list = (MARGIN, top, INNER, (bottom - top).max(0.0));
+    if !(ready && bt.powered) {
+        return;
+    }
+    let (icon_w, forget_w, gap) = (16.0, 76.0, 6.0);
+    let mut y = 0.0;
+    for device in &bt.devices {
+        let state = s.t(if device.connected { "net.bt.connected" } else if device.paired { "net.bt.paired" } else { "net.bt.new" });
+        let name = if device.name.is_empty() { s.t("net.bt.unknown_device") } else { device.name.as_str() };
+        let button_w = INNER - icon_w - gap - if device.paired { forget_w + gap } else { 0.0 };
+        scene.rows.push(Item { rect: (0.0, y, icon_w, ROW_H), draw: Draw::Icon { name: device.icon.clone() }, hit: None });
+        scene.rows.push(Item { rect: (icon_w + gap, y, button_w, ROW_H), draw: Draw::Net { name: format!("{name}  ·  {state}"), active: false, right: String::new(), tone: Tone::Normal, lock: false }, hit: Some(Hit::BtDevice(device.path.clone())) });
+        if device.paired {
+            scene.rows.push(Item { rect: (INNER - forget_w, y, forget_w, ROW_H), draw: Draw::Button { label: s.t("net.bt.forget").to_string(), raised: false, icon: None, enabled: true }, hit: Some(Hit::BtForget(device.path.clone())) });
+        }
+        y += ROW_H + ROW_GAP;
+    }
+    if bt.devices.is_empty() {
+        scene.rows.push(Item { rect: (0.0, y, INNER, 24.0), draw: Draw::Label { text: s.t("net.bt.no_devices").to_string(), tone: Tone::Normal, small: false }, hit: None });
         y += 24.0 + ROW_GAP;
     }
     scene.content = (y - ROW_GAP).max(0.0);
