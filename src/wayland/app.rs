@@ -713,7 +713,21 @@ impl App {
     }
 
     /// Step 2.6: one of the panel's own keys was pressed.
-    pub(crate) fn shortcut(&self, binding: &'static kglobalaccel::Binding) {
+    pub(crate) fn shortcut(&mut self, binding: &'static kglobalaccel::Binding) {
+        // the network menu is the panel's own window: the key toggles it at the item, like a click (no call to the menu service)
+        if binding.menu == "wifi" {
+            let at = self.panels.iter().position(|p| p.role == Role::Main).or(if self.panels.is_empty() { None } else { Some(0) });
+            let anchor = at.and_then(|at| self.panels[at].areas().iter().find(|a| a.kind == binding.item).and_then(|a| a.anchor_x));
+            match (at, anchor) {
+                (Some(at), Some(anchor)) => {
+                    log::info("action", &[("shortcut", binding.action), ("do", "wifi-menu")]);
+                    self.wifi_open_at_press = false;
+                    self.toggle_wifi(at, anchor.round() as i32);
+                }
+                _ => log::warn("shortcut-no-item", &[("action", binding.action), ("item", binding.item)]),
+            }
+            return;
+        }
         let views: Vec<PanelAnchors<'_>> = self
             .panels
             .iter()

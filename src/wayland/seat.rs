@@ -86,6 +86,8 @@ struct TouchPoint {
 pub struct SeatDevices {
     pointer: Option<PointerState>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// the seat of the keyboard: a menu opened by a key (no pointer press) is grabbed on it
+    keyboard_seat: Option<wl_seat::WlSeat>,
     keyboard_focused: bool,
     modifiers: Modifiers,
     touch: Option<WlTouch>,
@@ -125,7 +127,7 @@ impl SeatDevices {
     }
 
     pub fn grab_seat(&self) -> Option<&wl_seat::WlSeat> {
-        self.pointer_seat().or(self.touch_seat.as_ref())
+        self.pointer_seat().or(self.touch_seat.as_ref()).or(self.keyboard_seat.as_ref())
     }
 }
 
@@ -197,6 +199,7 @@ impl SeatHandler for App {
                 self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone(), cursor, entered: None });
             }
             Capability::Keyboard if self.seat.keyboard.is_none() => {
+                self.seat.keyboard_seat = Some(seat.clone());
                 if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
                     self.seat.keyboard = Some(keyboard);
                 }
@@ -231,6 +234,7 @@ impl SeatHandler for App {
             }
             Capability::Keyboard => {
                 self.seat.clear_modifiers();
+                self.seat.keyboard_seat = None;
                 self.seat.keyboard_focused = false;
                 if let Some(keyboard) = self.seat.keyboard.take() && keyboard.version() >= 3 {
                     keyboard.release();

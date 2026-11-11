@@ -30,10 +30,21 @@ run_scenario() {
     for k in wifi-menu audio-menu power-menu; do
         local menu=${ITEM[$k]%%:*} item=${ITEM[$k]##*:}
         x=$(centre_of "$item"); [[ -n $x ]] || { echo "FAIL: no area for $item"; rc=1; continue; }
+        # the bench has a seat only while a fake device is alive (the panel's own menu is grabbed on a seat): `hold` keeps one
+        [[ $k != wifi-menu ]] || { "$BENCH_FAKE" hold 900 900 4000 >>"$PANEL_BENCH_DIR/fake-input.log" 2>&1 & sleep 1; }
         mm=$(wc -l <"$M"); n=$(log_n)
         qdbus6 org.kde.kglobalaccel "$comp" org.kde.kglobalaccel.Component.invokeShortcut "$k" >/dev/null 2>&1 || echo "NOTE: invokeShortcut $k returned an error"
         sleep "$pause"
         expect_ev "$n" "event=shortcut-pressed action=$k" 1 "$k: pressed" || rc=1
+        if [[ $k == wifi-menu ]]; then
+            # the network menu is the panel's own window since 11.11 (scenario wifi-menu): the key opens it, a second press closes it
+            expect_ev "$n" 'event=action shortcut=wifi-menu do=wifi-menu' 1 'wifi-menu: the key toggles the panel own menu' || rc=1
+            expect_ev "$n" 'event=wifi-menu state=open' 1 'wifi-menu: open' || rc=1
+            [[ $(tail -n +"$((mm + 1))" "$M" | grep -ac '^toggle wifi') == 0 ]] && echo 'OK   wifi-menu: no call to the menu service' || { echo 'FAIL: wifi-menu called the menu service'; rc=1; }
+            n=$(log_n); qdbus6 org.kde.kglobalaccel "$comp" org.kde.kglobalaccel.Component.invokeShortcut "$k" >/dev/null 2>&1; sleep "$pause"
+            expect_ev "$n" 'event=wifi-menu state=closed' 1 'wifi-menu: the second press closes it' || rc=1
+            continue
+        fi
         expect_ev "$n" "event=action shortcut=$k do=menu menu=$menu " 1 "$k: the menu action" || rc=1
         local at; at=$(tail -n +"$((mm + 1))" "$M" | grep -a "^toggle $menu -> open at " | tail -1 | awk '{ print $6, $7 }')
         python3 - "$at" "$x" <<'PY' && echo "OK   $k: ToggleAt($menu) at ($at) = centre of $item ($x), y 47" || { echo "FAIL: $k: anchor ($at) vs centre $x of $item"; rc=1; }

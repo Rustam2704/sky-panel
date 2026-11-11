@@ -305,7 +305,7 @@ pub struct Outcome {
     pub close_own_menu: bool,
     /// the published text changed: serve it, emit `PropertiesChanged`
     pub published: Option<Published>,
-    /// the `Set` was rejected (the caller logs it, the reply was sent at once); the state is as `popupd` leaves it
+    /// the `Set` was rejected (the caller logs it, the reply was sent at once); the state is unchanged
     pub error: Option<SetError>,
     /// the panel's own menu is open and a native popup just opened: the panel closes its menu (as `close_own_menu` for the service's)
     pub close_panel_menu: bool,
@@ -390,11 +390,14 @@ impl State {
     pub fn apply(&mut self, input: Input) -> Outcome {
         match input {
             Input::Set(rows) => {
-                let was = self.native.take();
-                if let Err(e) = scan_rows(&rows, &mut self.native) {
-                    // the original raised here: no publish, no reply, `native` as the loop left it
+                // parsed first, taken over only when the whole text is good: a bad `Set` changes nothing. (The original cleared `native`
+                // and then raised, so the model said "no popup" under a published underline and the next good `Set` looked like a
+                // popup opening and closed the owner's menu. Owner 11.11: fixed here, not carried over.)
+                let mut native = None;
+                if let Err(e) = scan_rows(&rows, &mut native) {
                     return Outcome { error: Some(e), ..Outcome::default() };
                 }
+                let was = std::mem::replace(&mut self.native, native);
                 let opened = self.native.is_some() && was.is_none();
                 let close_own_menu = opened && self.own_file_exists();
                 // `close_own_menu()` runs BEFORE `publish()`: the file is still there, this publish still shows the own menu
@@ -843,19 +846,27 @@ mod tests {
         assert_eq!(n, None);
     }
 
-    // parity: G2-026 (the Python handler raised: `native` already cleared, nothing published)
+    // G2-026, deliberately NOT parity (owner 11.11): the Python handler cleared `native` and then raised; here a bad `Set` changes nothing
     #[test]
-    fn a_bad_set_clears_native_and_publishes_nothing() {
+    fn a_bad_set_changes_nothing() {
         let mut s = State::new();
         s.apply(Input::Set(rows(&[&popup_row(100.0, 47, 200.0)])));
         assert_eq!(s.active().centre, 200.0);
+        let before = s.native();
+        assert!(before.is_some());
         let out = s.apply(Input::Set("not json".into()));
         assert!(matches!(out.error, Some(SetError::Json(_))));
         assert_eq!(out.published, None);
-        assert_eq!(s.native(), None, "native was cleared first");
+        assert!(!out.close_own_menu);
+        assert_eq!(s.native(), before, "the model still holds the popup that is published");
         assert_eq!(s.active().centre, 200.0, "the published text is the old one");
         let out = s.apply(Input::Set(r#"[["org.kde.plasmashell","x","18","a",1,2,3]]"#.into()));
         assert!(out.error.is_some());
+        assert_eq!(s.native(), before, "a bad row leaves it too");
+        // the same popup reported again by a good Set is not a popup that just opened: the owner's menu is not closed
+        let out = s.apply(Input::Set(rows(&[&popup_row(100.0, 47, 200.0)])));
+        assert!(out.error.is_none());
+        assert!(!out.close_own_menu, "nothing opened: the popup was there all along");
     }
 
     // parity: G2-018, G2-019, G2-021 (the file wins; native fills in both values; nothing = nulls; unchanged text = no signal)

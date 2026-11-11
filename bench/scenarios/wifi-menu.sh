@@ -67,6 +67,15 @@ run_scenario() {
     expect_ev "$n" 'event=wifi-menu state=closed' 1 'a click on the item closes the open menu' || rc=1
     expect_ev "$n" 'event=wifi-menu state=open' 0 'and that click does not open it again' || rc=1
     open_menu fourth || return 1
+    # --- the key (kglobalaccel: no click, no fresh input serial): the menu opens, and still gets the keyboard ---------------------------
+    # (the bench has a seat only while a fake device is alive: `hold` keeps one, as a real machine always has)
+    mark 'shortcut'; finput key 1; sleep "$pause"; "$BENCH_FAKE" hold 900 900 6000 >>"$PANEL_BENCH_DIR/fake-input.log" 2>&1 & local holder=$!; sleep 1; n=$(log_n)
+    qdbus6 org.kde.kglobalaccel /component/sky_panel org.kde.kglobalaccel.Component.invokeShortcut wifi-menu >/dev/null 2>&1 || echo 'NOTE: invokeShortcut returned an error'
+    wait_ev "$n" 'event=wifi-menu state=placed' 1 5 && echo 'OK   the key opens the menu' || { echo 'FAIL the key did not open the menu'; rc=1; }
+    sleep "$pause"; n=$(log_n); finput key 1; sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu state=closed' 1 'a menu opened by the key gets the keyboard (Escape closes it)' || rc=1
+    wait "$holder" 2>/dev/null; sleep "$pause"
+    open_menu fifth || return 1
     # --- the Bluetooth tab (no BlueZ on the private bus: the page offers to start the service) ------------------------------------------
     mark 'bluetooth tab'; n=$(log_n)
     finput left $(( px + 16 + 187 + 90 )) $(( py + 16 + 18 )); sleep "$pause"
