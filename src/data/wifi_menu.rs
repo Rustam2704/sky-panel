@@ -8,8 +8,10 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zbus::zvariant::{OwnedValue, Value};
 
+pub mod hotspot;
 mod live;
 mod worker;
+pub use hotspot::HotspotConfig;
 pub use live::SystemNmBus;
 pub use worker::WifiHandle;
 #[cfg(test)]
@@ -121,6 +123,12 @@ pub enum WifiCommand {
 pub struct NmData {
     pub wireless_enabled: bool,
     pub hardware_enabled: bool,
+    /// NetworkManager's `Version` (the hotspot row needs 1.16 or newer, as Plasma's).
+    pub version: String,
+    /// BlueZ: is an adapter powered; `None` without the service or an adapter. Airplane mode is "Wi-Fi off and Bluetooth off".
+    pub bluetooth_powered: Option<bool>,
+    /// `[General]` of `~/.config/plasma-nm`, read with the rest.
+    pub hotspot_config: HotspotConfig,
     pub devices: Vec<NmDevice>,
     pub profiles: Vec<NmProfile>,
     pub actives: Vec<NmActive>,
@@ -134,6 +142,8 @@ pub struct NmDevice {
     pub reason: u32,
     /// Milliseconds since NM's LastScan; -1 means unknown.
     pub last_scan_ms: i64,
+    /// `Device.Wireless.WirelessCapabilities` (bit 6: access-point mode).
+    pub wifi_capabilities: u32,
     pub available_connections: Vec<String>,
     pub aps: Vec<NmAp>,
     pub interface: String,
@@ -169,6 +179,8 @@ pub struct NmProfile {
     pub security: SecurityType,
     pub timestamp: u64,
     pub is_slave: bool,
+    /// `802-11-wireless.mode` (`ap` = a hotspot profile: never a row of the list).
+    pub mode: String,
 }
 
 /// `networkmodel.cpp:346-402,762-799`: current active connection.
@@ -179,6 +191,9 @@ pub struct NmActive {
     pub device_path: String,
     pub state: u32,
     pub reason: u32,
+    /// `Connection.Active.Id` and `.Type` (the running hotspot is found by them).
+    pub id: String,
+    pub kind: String,
 }
 
 /// `handler.cpp:207,459,479,600,734`: exact bus calls, mockable without live actions.
@@ -201,6 +216,23 @@ pub enum NmAction {
     RequestScan {
         device: String,
     },
+    /// `AddAndActivateConnection2(settings, device, "/", {"persist": "volatile"})` (the hotspot of `Handler::createHotspot`).
+    AddAndActivateVolatile {
+        settings: Settings,
+        device: String,
+    },
+    /// `DeactivateConnection(active)`.
+    Deactivate {
+        active: String,
+    },
+    /// `WwanEnabled` (airplane mode: `nmcli radio all off`).
+    SetWwan(bool),
+    /// BlueZ `Adapter1.Powered` of every adapter (airplane mode).
+    SetBluetooth(bool),
+    /// Our keys of `[General]` in `~/.config/plasma-nm`, with KConfig's change notification.
+    WriteHotspotConfig {
+        changes: Vec<(String, String)>,
+    },
 }
 
 /// `networkmodel.cpp:228-345`: a signal means the read-only model must refresh.
@@ -213,8 +245,9 @@ pub enum NmEvent {
 pub trait NmBus: Send + Sync + 'static {
     /// `networkmodel.cpp:202-228`: read a consistent-enough current NM picture.
     fn read(&self) -> Result<NmData, String>;
-    /// `handler.cpp:207-751`: call only the specific method selected by the handler.
-    fn action(&self, action: NmAction) -> Result<(), String>;
+    /// `handler.cpp:207-751`: call only the specific method selected by the handler. The answer is the active connection's path
+    /// for the calls that start one, empty for the others.
+    fn action(&self, action: NmAction) -> Result<String, String>;
     /// `networkmodel.cpp:228-345`: publish NM signal notifications, without polling.
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String>;
 }
@@ -322,6 +355,10 @@ fn build_rows(
             if profile.id.is_empty() || profile.uuid.is_empty() {
                 continue;
             }
+            // a hotspot profile is the hotspot row's, not a network to join
+            if profile.mode == "ap" {
+                continue;
+            }
             let ap = if profile.bssid.is_empty() {
                 networks.get(&profile.ssid).copied()
             } else {
@@ -424,6 +461,18 @@ fn build_rows(
             .then_with(|| a.key.ap_path.cmp(&b.key.ap_path))
     });
     rows
+}
+
+/// The state NetworkManager failed an activation with, kept as `reason:<NM_DEVICE_STATE_REASON>`; the menu has the words
+/// (`net.reason.*` of the owner's strings).
+pub fn reason_code(reason: u32) -> String {
+    format!("reason:{reason}")
+}
+
+/// Is an activation that ended with this `NM_DEVICE_STATE_REASON` a failure to show: not when the user or the system ended it
+/// on purpose (none 0, now-managed 2, removed 36, sleeping 37, connection-removed 38, user-requested 39, new-activation 60).
+pub fn is_failure(reason: u32) -> bool {
+    !matches!(reason, 0 | 2 | 36 | 37 | 38 | 39 | 60)
 }
 
 /// `networkmodel.cpp:346-402,785-799`: NM active state to row state.
@@ -560,6 +609,6 @@ fn new_uuid() -> String {
 }
 
 /// `handler.cpp:293-371`: wrap a D-Bus variant value.
-fn value<T: Into<Value<'static>>>(v: T) -> OwnedValue {
+pub(crate) fn value<T: Into<Value<'static>>>(v: T) -> OwnedValue {
     OwnedValue::try_from(v.into()).unwrap_or(OwnedValue::from(false))
 }

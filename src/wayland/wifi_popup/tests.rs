@@ -72,12 +72,14 @@ fn a_row_says_what_its_network_is_doing() {
     let mut connecting = saved("Office");
     connecting.state = WifiState::Connecting;
     let mut failed = saved("Broken");
-    failed.state = WifiState::Failed("Wrong password".into());
+    failed.state = WifiState::Failed("reason:53".into());
     let snapshot = on(vec![connected, connecting, failed, row("Open")]);
     let scene = scene_of(&snapshot, None, &Edit::default());
     let nets: Vec<_> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, active, right, .. } => Some((name.as_str(), *active, right.as_str())), _ => None }).collect();
     assert_eq!(nets, [("Home", true, "70%"), ("Office", false, "Connecting…"), ("Broken", false, "Failed"), ("Open", false, "70%")]);
-    assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Wrong password")), "the reason of a failure is under its row");
+    assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "The network is out of range")), "the reason of a failure is under its row, in words");
+    assert_eq!(super::scene::failure_text("reason:999", &Strings::english()), "Could not connect (NetworkManager reason 999)");
+    assert_eq!(super::scene::failure_text("org.freedesktop.DBus.Error.NoReply", &Strings::english()), "org.freedesktop.DBus.Error.NoReply");
 }
 
 #[test]
@@ -169,7 +171,7 @@ fn pictures() {
     let mut connecting = guest.clone();
     connecting.state = WifiState::Connecting;
     let mut failed = office.clone();
-    failed.state = WifiState::Failed("Wrong password".into());
+    failed.state = WifiState::Failed("reason:11".into());
     let hotspot = Some(HotspotRow { active: false, sensitive: true, client: true, name: "spectre-hotspot".into(), password: "0123456789ABCDEF".into() });
     let base = WifiSnapshot { hotspot: hotspot.clone(), ..on(vec![home.clone(), guest.clone(), office.clone()]) };
     let typed = Edit { value: "secret-key".into(), cursor: 10, show: false };

@@ -11,9 +11,11 @@ use super::{Edit, Expanded};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState};
 
-/// The menu's size (`stack.set_size_request(410, 390)` + the tabs + the grid's margins of `popmenu.py`).
+/// The menu's size: the width of `popmenu.py`'s (`stack.set_size_request(410, 390)` + the grid's margins); the height is 66 px
+/// more than the Python menu's, so the list holds five networks with the hotspot row shown (it held three) — deviation D-1,
+/// the owner's "decide yourself" of 11.11.
 pub const WIDTH: i32 = 442;
-pub const HEIGHT: i32 = 472;
+pub const HEIGHT: i32 = 538;
 const MARGIN: f64 = 16.0;
 const INNER: f64 = WIDTH as f64 - 2.0 * MARGIN;
 const TAB_H: f64 = 36.0;
@@ -140,6 +142,15 @@ pub fn needs_key(row: &WifiRow) -> bool {
     row.saved_connection_path.is_none() && matches!(row.security, SecurityType::Wep | SecurityType::WpaPsk | SecurityType::Sae)
 }
 
+/// The words of a failure: NetworkManager's reason (`reason:<n>` of the model) in the owner's strings, anything else (a bus
+/// error) as it came.
+pub fn failure_text(reason: &str, s: &Strings) -> String {
+    let Some(code) = reason.strip_prefix("reason:") else { return reason.to_string() };
+    let key = format!("net.reason.{code}");
+    let known = s.t(&key);
+    if known == key { s.t1("net.reason.other", code) } else { known.to_string() }
+}
+
 fn label(text: &str, rect: R) -> Item {
     Item { rect, draw: Draw::Label { text: text.to_string(), tone: Tone::Normal, small: false }, hit: None }
 }
@@ -240,7 +251,7 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
             _ => {}
         }
         let note = match &row.state {
-            WifiState::Failed(reason) if !reason.is_empty() => Some(reason.clone()),
+            WifiState::Failed(reason) if !reason.is_empty() => Some(failure_text(reason, s)),
             _ if row.security == SecurityType::Enterprise && row.saved_connection_path.is_none() && matches!(view.expanded, Some(Expanded::Note(k)) if k == key) => Some(s.t("net.enterprise").to_string()),
             _ => None,
         };

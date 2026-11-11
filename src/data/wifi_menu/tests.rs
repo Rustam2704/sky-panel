@@ -2,6 +2,7 @@ use super::*;
 use std::sync::{Arc, Condvar, Mutex};
 
 struct Fake {
+    reads: std::sync::atomic::AtomicUsize,
     data: Mutex<NmData>,
     actions: Mutex<Vec<NmAction>>,
     event: Mutex<Option<mpsc::Sender<NmEvent>>>,
@@ -14,6 +15,7 @@ impl Fake {
     /// `networkmodel.cpp:202-228`: seed the fake read-only model.
     fn new(data: NmData) -> Self {
         Self {
+            reads: std::sync::atomic::AtomicUsize::new(0),
             data: Mutex::new(data),
             actions: Mutex::new(Vec::new()),
             event: Mutex::new(None),
@@ -30,7 +32,11 @@ impl Fake {
     }
     /// `handler.cpp:207-751`: inspect only fake actions.
     fn actions(&self) -> Vec<NmAction> {
-        self.actions.lock().unwrap().clone()
+        // the open menu scans on its own; the scans are counted apart from what a test asked for
+        self.actions.lock().unwrap().iter().filter(|a| !matches!(a, NmAction::RequestScan { .. })).cloned().collect()
+    }
+    fn scans(&self) -> usize {
+        self.actions.lock().unwrap().iter().filter(|a| matches!(a, NmAction::RequestScan { .. })).count()
     }
     /// `networkmodel.cpp:228-345`: emit a fake NM change signal.
     fn change(&self, data: NmData) {
@@ -50,13 +56,15 @@ impl Fake {
 impl NmBus for Fake {
     /// `networkmodel.cpp:202-228`: clone fake state.
     fn read(&self) -> Result<NmData, String> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.data.lock().unwrap().clone())
     }
     /// `handler.cpp:207-751`: record a fake action.
-    fn action(&self, action: NmAction) -> Result<(), String> {
+    fn action(&self, action: NmAction) -> Result<String, String> {
         let mut actions = self.actions.lock().unwrap();
+        let scan = matches!(action, NmAction::RequestScan { .. });
         actions.push(action);
-        let first = actions.len() == 1;
+        let first = !scan && actions.iter().filter(|a| !matches!(a, NmAction::RequestScan { .. })).count() == 1;
         drop(actions);
         if self.block_first && first {
             let mut ready = self.gate.0.lock().unwrap();
@@ -65,7 +73,7 @@ impl NmBus for Fake {
             }
             return Err("old reply".into());
         }
-        Ok(())
+        Ok(String::from("/A/new"))
     }
     /// `networkmodel.cpp:228-345`: register fake event delivery.
     fn subscribe(&self, tx: mpsc::Sender<NmEvent>) -> Result<(), String> {
@@ -129,6 +137,8 @@ fn fixture() -> NmData {
             },
         ],
         actives: vec![],
+        version: "1.58.1".into(),
+        ..NmData::default()
     }
 }
 
@@ -197,6 +207,7 @@ fn profile_name_is_not_ssid() {
 fn activate_exact_objects() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
     let row = wait_for(&handle, |s| s.rows.len() == 3).rows.remove(0);
     handle.command(WifiCommand::Activate { key: row.key });
     assert!(
@@ -275,6 +286,7 @@ fn deactivate_device() {
     });
     let fake = Arc::new(Fake::new(raw));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
     let row = wait_for(&handle, |s| s.rows.iter().any(|r| r.is_active))
         .rows
         .remove(0);
@@ -289,6 +301,7 @@ fn deactivate_device() {
 fn second_activate_wins() {
     let fake = Arc::new(Fake::blocked(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
     let rows = wait_for(&handle, |s| s.rows.len() == 3).rows;
     handle.command(WifiCommand::Activate {
         key: rows[0].key.clone(),
@@ -331,6 +344,7 @@ fn ap_removed_visible() {
 fn wireless_off() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
     wait_for(&handle, |s| s.rows.len() == 3);
     handle.command(WifiCommand::SetWireless(false));
     assert!(matches!(
@@ -358,7 +372,7 @@ fn editing_defers_updates() {
     fake.change(raw);
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(handle.snapshot().rows.len(), 3);
-    assert!(fake.actions().is_empty());
+    assert_eq!(fake.scans(), 0, "no scan while a key is typed");
     handle.set_editing(false);
     wait_for(&handle, |s| s.rows.len() == 2);
 }
@@ -375,10 +389,171 @@ fn live_snapshot_read_only() {
                 s.hardware_enabled,
                 s.rows.len()
             );
+            println!("airplane={:?} hotspot={:?}", s.airplane, s.hotspot.as_ref().map(|h| (h.active, h.sensitive, h.client, &h.name, h.password.len())));
             for row in s.rows.iter().take(5) {
                 println!("{} {}% {:?}", row.ssid, row.signal, row.state);
             }
         }
         Err(e) => println!("live snapshot unavailable: {e}"),
     }
+}
+
+fn hotspot_fixture() -> NmData {
+    let mut raw = fixture();
+    raw.devices[0].wifi_capabilities = 0x40;
+    raw.hotspot_config = HotspotConfig { name: "spectre-hotspot".into(), password: "0123456789ABCDEF0123456789".into(), connection_path: String::new() };
+    raw
+}
+
+/// `read_plasma_hotspot_config` / `write_plasma_hotspot_config`: our keys only, the rest of Plasma's file verbatim.
+#[test]
+fn hotspot_config_is_read_and_updated_in_place() {
+    let text = "[Other]\nHotspotName=not-this\n\n[General]\nHotspotName=spectre-hotspot\nUnrelated=1\n\n[Tail]\nX=2\n";
+    let config = hotspot::parse_config(text, "fanatic");
+    assert_eq!((config.name.as_str(), config.password.as_str()), ("spectre-hotspot", ""));
+    assert_eq!(hotspot::parse_config("", "fanatic").name, "fanatic-hotspot");
+    let out = hotspot::update_config(text, &[("HotspotPassword".into(), "ABC".into()), ("HotspotName".into(), "new".into()), ("Foreign".into(), "no".into())]);
+    assert_eq!(out, "[Other]\nHotspotName=not-this\n\n[General]\nHotspotName=new\nUnrelated=1\n\nHotspotPassword=ABC\n[Tail]\nX=2\n");
+    assert_eq!(hotspot::update_config("[A]\nk=v", &[("HotspotConnectionPath".into(), "/x".into())]), "[A]\nk=v\n[General]\nHotspotConnectionPath=/x\n");
+    assert_eq!(hotspot::new_password().unwrap().len(), 26);
+}
+
+/// `hotspot_row`: shown for an AP-capable device, usable with the radio on, and it says when it would drop the current network.
+#[test]
+fn hotspot_row_follows_the_device_and_the_radio() {
+    assert_eq!(hotspot::row(&fixture()), None, "no AP-capable device: no row");
+    let raw = hotspot_fixture();
+    let row = hotspot::row(&raw).unwrap();
+    assert!(row.sensitive && row.client && !row.active, "{row:?}");
+    let mut off = hotspot_fixture();
+    off.wireless_enabled = false;
+    assert!(!hotspot::row(&off).unwrap().sensitive);
+    let mut running = hotspot_fixture();
+    running.wireless_enabled = false;
+    running.profiles.push(NmProfile { path: "/C/hot".into(), uuid: "h".into(), id: "spectre-hotspot".into(), mode: "ap".into(), ..NmProfile::default() });
+    running.actives.push(NmActive { path: "/A/hot".into(), connection_path: "/C/hot".into(), device_path: "/D/1".into(), state: 2, id: "spectre-hotspot".into(), kind: "802-11-wireless".into(), ..NmActive::default() });
+    let row = hotspot::row(&running).unwrap();
+    assert!(row.active && row.sensitive && !row.client, "a running hotspot can always be switched off: {row:?}");
+    // the hotspot's own profile is not a network of the list
+    running.devices[0].available_connections.push("/C/hot".into());
+    assert!(!build_rows(&running, "", &HashMap::new(), &HashSet::new()).iter().any(|r| r.name == "spectre-hotspot"));
+}
+
+/// `nm_hotspot_set`: the saved hotspot is activated on the device, a first one is created volatile; the answer's path goes to
+/// Plasma's file; off deactivates the running one and empties the path.
+#[test]
+fn hotspot_switch_uses_plasmas_lifecycle() {
+    let fake = Arc::new(Fake::new(hotspot_fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.hotspot.is_some());
+    handle.command(WifiCommand::SetHotspot(true));
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[0], NmAction::AddAndActivateVolatile { settings, device } if device == "/D/1" && setting(&settings["802-11-wireless"], "mode") == "ap" && setting(&settings["ipv4"], "method") == "shared" && setting(&settings["802-11-wireless-security"], "psk") == "0123456789ABCDEF0123456789"), "{:?}", actions[0]);
+    assert!(matches!(&actions[1], NmAction::WriteHotspotConfig { changes } if changes == &[("HotspotConnectionPath".to_string(), "/A/new".to_string())]), "{:?}", actions[1]);
+
+    let mut saved = hotspot_fixture();
+    saved.hotspot_config.password.clear();
+    saved.profiles.push(NmProfile { path: "/C/hot".into(), uuid: "h".into(), id: "spectre-hotspot".into(), mode: "ap".into(), ..NmProfile::default() });
+    let steps = hotspot::plan(&saved, true, || Ok("FRESH".into())).unwrap();
+    assert!(matches!(&steps[0], hotspot::Step::KeepPassword(p) if p == "FRESH"), "a first use keeps a generated password");
+    assert!(matches!(&steps[1], hotspot::Step::Start(NmAction::Activate { connection, device, ap }) if connection == "/C/hot" && device == "/D/1" && ap == "/"));
+
+    saved.actives.push(NmActive { path: "/A/hot".into(), connection_path: "/C/hot".into(), device_path: "/D/1".into(), state: 2, id: "spectre-hotspot".into(), kind: "802-11-wireless".into(), ..NmActive::default() });
+    assert!(hotspot::plan(&saved, true, || Err("unused".into())).unwrap().is_empty(), "already running");
+    assert!(matches!(&hotspot::plan(&saved, false, || Err("unused".into())).unwrap()[..], [hotspot::Step::Stop(p)] if p == "/A/hot"));
+    assert!(hotspot::plan(&fixture(), true, || Ok("x".into())).is_err(), "no AP-capable device");
+}
+
+/// `build_airplane_commands` / `parse_airplane_state`: on = every radio and Bluetooth off; off = Wi-Fi on and Bluetooth back
+/// only if it was on; the state is "Wi-Fi off and Bluetooth off".
+#[test]
+fn airplane_mode_switches_radios_and_remembers_bluetooth() {
+    let mut raw = fixture();
+    raw.bluetooth_powered = Some(true);
+    let fake = Arc::new(Fake::new(raw.clone()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    assert_eq!(wait_for(&handle, |s| s.rows.len() == 3).airplane, Some(false));
+    handle.command(WifiCommand::SetAirplane(true));
+    let actions = wait_actions(&fake, 3);
+    assert!(matches!(actions[..3], [NmAction::SetWireless(false), NmAction::SetWwan(false), NmAction::SetBluetooth(false)]), "{actions:?}");
+    raw.wireless_enabled = false;
+    raw.bluetooth_powered = Some(false);
+    raw.devices.clear();
+    fake.change(raw.clone());
+    wait_for(&handle, |s| s.airplane == Some(true));
+    handle.command(WifiCommand::SetAirplane(false));
+    let actions = wait_actions(&fake, 5);
+    assert!(matches!(actions[3..5], [NmAction::SetWireless(true), NmAction::SetBluetooth(true)]), "{actions:?}");
+    // Wi-Fi off alone is not airplane mode
+    raw.bluetooth_powered = Some(true);
+    fake.change(raw);
+    wait_for(&handle, |s| s.airplane == Some(false) && !s.wireless_enabled);
+}
+
+/// A failure stays on its row until the user starts something else; closing the menu forgets it.
+#[test]
+fn a_failed_activation_keeps_its_reason_on_the_row() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.rows.len() == 3);
+    let mut trying = fixture();
+    trying.devices[0].state = 50;
+    trying.actives.push(NmActive { path: "/A/1".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    fake.change(trying);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    let mut failed = fixture();
+    failed.devices[0].state = 30;
+    failed.devices[0].reason = 7;
+    fake.change(failed.clone());
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(s.rows.iter().find(|r| r.name == "Alpha").unwrap().state, WifiState::Failed("reason:7".into()));
+    // more signals with the device long back to idle: the row still says why
+    failed.devices[0].reason = 0;
+    fake.change(failed);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(handle.snapshot().rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    handle.set_visible(false);
+    wait_for(&handle, |s| !s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+}
+
+/// A closed menu does not read NetworkManager on its signals; opening it reads once.
+#[test]
+fn a_closed_menu_does_not_read_network_manager() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    wait_for(&handle, |s| s.rows.len() == 3);
+    let reads = || fake.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let at_start = reads();
+    for _ in 0..20 {
+        fake.change(fixture());
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(reads(), at_start, "signals while closed are only remembered");
+    let mut raw = fixture();
+    raw.devices[0].aps.retain(|a| a.path != "/AP/3");
+    fake.change(raw);
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.rows.len() == 2);
+    assert!(reads() <= at_start + 2, "one read answers what changed while closed (and the scan's answer at most one more): {}", reads() - at_start);
+}
+
+/// "Scanning" lasts from the request until the device reports a scan newer than the request.
+#[test]
+fn scanning_lasts_until_the_device_reports_a_newer_scan() {
+    let mut raw = fixture();
+    raw.devices[0].last_scan_ms = 60_000;
+    let fake = Arc::new(Fake::new(raw.clone()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.scanning);
+    assert_eq!(fake.scans(), 1);
+    fake.change(raw.clone());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(handle.snapshot().scanning, "the old scan's age says nothing new");
+    raw.devices[0].last_scan_ms = 0;
+    fake.change(raw);
+    wait_for(&handle, |s| !s.scanning);
 }

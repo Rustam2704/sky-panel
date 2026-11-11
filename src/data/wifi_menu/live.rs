@@ -12,6 +12,10 @@ const AP: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
 const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const BLUEZ: &str = "org.bluez";
+const ADAPTER: &str = "org.bluez.Adapter1";
+type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: socket-first system bus.
 pub struct SystemNmBus {
@@ -34,15 +38,54 @@ impl SystemNmBus {
     pub fn read_once() -> Result<WifiSnapshot, String> {
         let bus = Self::connect()?;
         let raw = bus.read()?;
-        Ok(WifiSnapshot {
-            wireless_enabled: raw.wireless_enabled,
-            hardware_enabled: raw.hardware_enabled,
-            airplane: None,
-            rows: build_rows(&raw, "", &HashMap::new(), &HashSet::new()),
-            scanning: false,
-            error: None,
-            hotspot: None,
-        })
+        Ok(worker::snapshot_of(&raw, "", &HashMap::new(), &HashSet::new(), false, &None))
+    }
+
+    /// BlueZ's adapters and whether each is powered (`GetManagedObjects`); empty without the service.
+    fn adapters(&self) -> Vec<(String, bool)> {
+        let Ok(manager) = Proxy::new(&self.connection, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager") else { return Vec::new() };
+        let objects: Managed = manager.call("GetManagedObjects", &()).unwrap_or_default();
+        let mut found: Vec<(String, bool)> = objects
+            .into_iter()
+            .filter_map(|(path, interfaces)| interfaces.get(ADAPTER).map(|props| (path.to_string(), props.get("Powered").and_then(|v| v.try_clone().ok()).and_then(|v| bool::try_from(v).ok()).unwrap_or(false))))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// `~/.config/plasma-nm` (`plasma_config_path`).
+    fn hotspot_file() -> std::path::PathBuf {
+        let config = std::env::var("XDG_CONFIG_HOME").ok().filter(|s| !s.is_empty()).map_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"), std::path::PathBuf::from);
+        config.join("plasma-nm")
+    }
+
+    fn hotspot_config() -> HotspotConfig {
+        let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
+        hotspot::parse_config(&std::fs::read_to_string(Self::hotspot_file()).unwrap_or_default(), &user)
+    }
+
+    /// `write_plasma_hotspot_config` + `notify_plasma_hotspot_config`: our keys change in place (a temporary file renamed over
+    /// the original, its mode kept, 0600 for a new one), then KConfig's `ConfigChanged` tells Plasma's watchers to read it again.
+    fn write_hotspot_config(changes: &[(String, String)]) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = Self::hotspot_file();
+        let text = hotspot::update_config(&std::fs::read_to_string(&path).unwrap_or_default(), changes);
+        let mode = std::fs::metadata(&path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(err)?;
+        }
+        let tmp = path.with_file_name(format!(".plasma-nm-{}", std::process::id()));
+        std::fs::write(&tmp, text).and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        // the file is the truth; without a session bus Plasma reads it at its next start
+        if let Ok(session) = crate::dbus::connect_session() {
+            let keys: Vec<Vec<u8>> = changes.iter().map(|(k, _)| k.clone().into_bytes()).collect();
+            let body: HashMap<&str, Vec<Vec<u8>>> = HashMap::from([("General", keys)]);
+            let _ = session.emit_signal(None::<zbus::names::BusName<'_>>, "/plasma_nm", "org.kde.kconfig.notify", "ConfigChanged", &(body,));
+        }
+        Ok(())
     }
 
     /// `networkmodel.cpp:202-228`: proxy for a concrete NM object.
@@ -83,6 +126,7 @@ impl SystemNmBus {
             security,
             timestamp: setting_u64(c, "timestamp"),
             is_slave: !setting_string(c, "master").is_empty(),
+            mode: setting_string(w, "mode"),
         }))
     }
 
@@ -151,6 +195,7 @@ impl SystemNmBus {
             state: p.get_property("State").map_err(err)?,
             reason: state_reason.1,
             last_scan_ms: scan_age,
+            wifi_capabilities: w.get_property("WirelessCapabilities").unwrap_or(0),
             available_connections: available.into_iter().map(|p| p.to_string()).collect(),
             aps,
             interface: p.get_property("Interface").unwrap_or_default(),
@@ -175,6 +220,8 @@ impl SystemNmBus {
                 .map_or_else(String::new, ToString::to_string),
             state: p.get_property("State").map_err(err)?,
             reason: 0,
+            id: p.get_property("Id").unwrap_or_default(),
+            kind: p.get_property("Type").unwrap_or_default(),
         })
     }
 }
@@ -209,6 +256,9 @@ impl NmBus for SystemNmBus {
         let mut data = NmData {
             wireless_enabled: root.get_property("WirelessEnabled").map_err(err)?,
             hardware_enabled: root.get_property("WirelessHardwareEnabled").map_err(err)?,
+            version: root.get_property("Version").unwrap_or_default(),
+            bluetooth_powered: Some(self.adapters()).filter(|a| !a.is_empty()).map(|a| a.iter().any(|(_, on)| *on)),
+            hotspot_config: Self::hotspot_config(),
             ..NmData::default()
         };
         let devices: Vec<OwnedObjectPath> = root.call("GetDevices", &()).map_err(err)?;
@@ -234,7 +284,8 @@ impl NmBus for SystemNmBus {
     }
 
     /// `handler.cpp:207,459,479,600,734`: explicit owner command only.
-    fn action(&self, action: NmAction) -> Result<(), String> {
+    fn action(&self, action: NmAction) -> Result<String, String> {
+        let mut started = String::new();
         match action {
             NmAction::Activate {
                 connection,
@@ -242,12 +293,13 @@ impl NmBus for SystemNmBus {
                 ap,
             } => {
                 let p = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let _: OwnedObjectPath = p
+                let active: OwnedObjectPath = p
                     .call(
                         "ActivateConnection",
                         &(path(&connection)?, path(&device)?, path(&ap)?),
                     )
                     .map_err(err)?;
+                started = active.to_string();
             }
             NmAction::AddAndActivate {
                 settings,
@@ -255,12 +307,13 @@ impl NmBus for SystemNmBus {
                 ap,
             } => {
                 let p = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let _: (OwnedObjectPath, OwnedObjectPath) = p
+                let (_, active): (OwnedObjectPath, OwnedObjectPath) = p
                     .call(
                         "AddAndActivateConnection",
                         &(settings, path(&device)?, path(&ap)?),
                     )
                     .map_err(err)?;
+                started = active.to_string();
             }
             NmAction::Disconnect { device } => {
                 let p = self.proxy(&device, DEVICE)?;
@@ -278,12 +331,45 @@ impl NmBus for SystemNmBus {
                     .call("RequestScan", &(HashMap::<String, OwnedValue>::new(),))
                     .map_err(err)?;
             }
+            NmAction::AddAndActivateVolatile { settings, device } => {
+                let p = self.proxy(ROOT_PATH, NM_IFACE)?;
+                let options: HashMap<&str, Value<'_>> = HashMap::from([("persist", Value::from("volatile"))]);
+                let (_, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) = p.call("AddAndActivateConnection2", &(settings, path(&device)?, path("/")?, options)).map_err(err)?;
+                started = active.to_string();
+            }
+            NmAction::Deactivate { active } => {
+                let p = self.proxy(ROOT_PATH, NM_IFACE)?;
+                let _: () = p.call("DeactivateConnection", &(path(&active)?,)).map_err(err)?;
+            }
+            NmAction::SetWwan(enabled) => {
+                let p = self.proxy(ROOT_PATH, PROPERTIES)?;
+                let _: () = p.call("Set", &(NM_IFACE, "WwanEnabled", Value::from(enabled))).map_err(err)?;
+            }
+            NmAction::SetBluetooth(powered) => {
+                for (adapter, _) in self.adapters() {
+                    let p = Proxy::new(&self.connection, BLUEZ, adapter.as_str(), PROPERTIES).map_err(err)?;
+                    let _: () = p.call("Set", &(ADAPTER, "Powered", Value::from(powered))).map_err(err)?;
+                }
+            }
+            NmAction::WriteHotspotConfig { changes } => Self::write_hotspot_config(&changes)?,
         }
-        Ok(())
+        Ok(started)
     }
 
     /// `networkmodel.cpp:228-345`: NM signal stream triggers read-only refresh.
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String> {
+        // BlueZ's adapters too: airplane mode is "Wi-Fi off and Bluetooth off", whoever switches Bluetooth
+        let bluez = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(BLUEZ).map_err(err)?.build();
+        let (connection, bluez_events) = (self.connection.clone(), events.clone());
+        std::thread::spawn(move || {
+            if let Ok(stream) = MessageIterator::for_match_rule(bluez, &connection, Some(64)) {
+                for message in stream {
+                    if message.is_err() || bluez_events.send(NmEvent::Changed).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(NM)
