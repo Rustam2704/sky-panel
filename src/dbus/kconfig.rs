@@ -6,11 +6,9 @@
 use std::collections::HashMap;
 use std::thread::{self, JoinHandle};
 
-use zbus::blocking::{fdo::DBusProxy, Connection, MessageIterator};
+use zbus::blocking::{fdo::DBusProxy, Connection};
 use zbus::message::{Message, Type};
 use zbus::MatchRule;
-
-use crate::log;
 
 pub const NOTIFY_IFACE: &str = "org.kde.kconfig.notify";
 pub const CONFIG_CHANGED: &str = "ConfigChanged";
@@ -55,13 +53,17 @@ pub fn spawn(emit: Emit) -> std::io::Result<JoinHandle<()>> {
 
 /// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
 pub fn spawn_with(
-    connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static,
+    connect: impl Fn() -> zbus::Result<Connection> + Send + 'static,
     emit: Emit,
 ) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("kconfig".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(conn, &*emit)) {
-            log::error("dbus-worker-ended", &[("worker", "kconfig"), ("error", &e.to_string())]);
-        }
+        super::listen(
+            "kconfig",
+            connect,
+            |conn, live| run(conn, live, &*emit),
+            // nothing to show: a change notice is an event, there is no state of the source that the owner could mark as unknown
+            |_| {},
+        );
     })
 }
 
@@ -69,7 +71,7 @@ fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
     builder.build().to_owned()
 }
 
-fn run(conn: Connection, emit: &dyn Fn(Changed)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(Changed)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     for file in [File::KdeGlobals, File::PlasmaRc, File::KLaunchRc] {
         dbus.add_match_rule(rule(
@@ -80,9 +82,7 @@ fn run(conn: Connection, emit: &dyn Fn(Changed)) -> zbus::Result<()> {
                 .path(file.path())?,
         ))?;
     }
-    let stream = MessageIterator::from(&conn);
-    for msg in stream {
-        let msg = msg?;
+    for msg in live.messages(&conn) {
         if msg.header().message_type() == Type::Signal {
             handle_signal(&msg, emit);
         }

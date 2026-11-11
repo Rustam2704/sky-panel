@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::thread::{self, JoinHandle};
 
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::{Message, Type};
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value};
@@ -62,11 +62,18 @@ pub fn spawn(emit: Emit) -> std::io::Result<JoinHandle<()>> {
 }
 
 /// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("genmon-state".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(conn, &*emit)) {
-            log::error("dbus-worker-ended", &[("worker", "genmon-state"), ("error", &e.to_string())]);
-        }
+        super::listen(
+            "genmon-state",
+            connect,
+            |conn, live| run(conn, live, &*emit),
+            // the bus is gone, so neither producer is reachable: the model's "no owner" for both (a new session asks again)
+            |_| {
+                emit(Input::GenmonOwner(false));
+                emit(Input::ScreenSaverOwner(false));
+            },
+        );
     })
 }
 
@@ -191,7 +198,7 @@ fn json_input(which: Json, text: String) -> Input {
     }
 }
 
-fn run(conn: Connection, emit: &dyn Fn(Input)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(Input)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, ask second: nothing that happens between the two is lost
     dbus.add_match_rule(rule(
@@ -208,14 +215,13 @@ fn run(conn: Connection, emit: &dyn Fn(Input)) -> zbus::Result<()> {
             MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(name)?,
         ))?;
     }
-    let stream = MessageIterator::from(&conn);
+    let messages = live.messages(&conn);
     let mut w = Worker { conn, pending: HashMap::new(), emit };
     // the start state: who is on the bus now
     for (owner, name) in [(Owner::Genmond, GENMON_NAME), (Owner::Saver, SAVER_NAME)] {
         w.ask(Pending::HasOwner(owner), DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(name,))?;
     }
-    for msg in stream {
-        let msg = msg?;
+    for msg in messages {
         match msg.header().message_type() {
             Type::MethodReturn | Type::Error => w.reply(&msg)?,
             Type::Signal => w.signal(&msg)?,

@@ -37,6 +37,102 @@ pub fn ask_kwin_script(conn: &Connection, action: &str) {
     }
 }
 
+/// One live session of a listener: counts the messages it has taken and hands out their stream.
+pub struct Live {
+    worker: &'static str,
+    seen: std::cell::Cell<u64>,
+    /// the session got as far as listening (`messages` was called): the connection was made and the subscriptions were accepted
+    open: std::cell::Cell<bool>,
+}
+
+impl Live {
+    fn new(worker: &'static str) -> Live {
+        Live { worker, seen: std::cell::Cell::new(0), open: std::cell::Cell::new(false) }
+    }
+
+    /// The messages of `conn`, from the moment of this call (call it BEFORE the first question is sent, so no reply can be missed).
+    /// An error that is not the end of the connection (a message that did not parse) is a `dbus-message-skipped` line and the next
+    /// item; `zbus::Error::InputOutput(_)` and the end of the stream end the iterator.
+    pub fn messages<'a>(&'a self, conn: &Connection) -> impl Iterator<Item = zbus::Message> + use<'a> {
+        let mut stream = zbus::blocking::MessageIterator::from(conn);
+        self.open.set(true);
+        std::iter::from_fn(move || {
+            loop {
+                match stream.next()? {
+                    Ok(msg) => {
+                        self.seen.set(self.seen.get() + 1);
+                        return Some(msg);
+                    }
+                    Err(zbus::Error::InputOutput(_)) => return None,
+                    Err(e) => crate::log::warn("dbus-message-skipped", &[("worker", self.worker), ("error", &e.to_string())]),
+                }
+            }
+        })
+    }
+
+    /// A test stands in for a session that listened and took `n` messages.
+    #[cfg(test)]
+    fn count_for_test(&self, n: u64) {
+        self.open.set(true);
+        self.seen.set(self.seen.get() + n);
+    }
+}
+
+/// Two sessions in a row that lived shorter than this mean there is no bus to hold on to.
+const SHORT_SESSION: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The ONE rule for a thread that listens to a bus:
+/// 1. a session = `connect()` + `session(conn, &live)` (subscribe, read the start state, loop over `live.messages(&conn)`);
+/// 2. the end of a session (an error or the end of the stream) is an event for the owner, `lost(reason)`, and a `dbus-worker-ended`
+///    line with the number of messages taken;
+/// 3. if the session got as far as listening (connected, subscribed, `live.messages` called), the connection was real and was
+///    taken from us alone (dbus-broker drops a client that exceeds its quota): a new connection and a session from the start at
+///    once, the source comes back by itself (`dbus-worker-restarted`). Not "took at least one message": a listener of rare
+///    signals (settings changes) is silent for hours on a healthy connection;
+/// 4. if it never got to listen (no connection, no subscription, no bus) or two sessions in a row lived under two seconds, there
+///    is no bus: the thread ends (`dbus-worker-stopped`) and the owner keeps what `lost` told it. No timers, no polling.
+pub fn listen(
+    worker: &'static str,
+    connect: impl Fn() -> zbus::Result<Connection>,
+    session: impl FnMut(Connection, &Live) -> zbus::Result<()>,
+    lost: impl FnMut(&str),
+) {
+    listen_with(worker, SHORT_SESSION, connect, session, lost);
+}
+
+fn listen_with<C>(
+    worker: &'static str,
+    short: std::time::Duration,
+    connect: impl Fn() -> zbus::Result<C>,
+    mut session: impl FnMut(C, &Live) -> zbus::Result<()>,
+    mut lost: impl FnMut(&str),
+) {
+    use crate::log;
+    let mut short_in_a_row = 0u32;
+    loop {
+        let live = Live::new(worker);
+        let started = std::time::Instant::now();
+        let outcome = connect().and_then(|conn| session(conn, &live));
+        let seen = live.seen.get();
+        let reason = match outcome {
+            Ok(()) => "the message stream ended".to_string(),
+            Err(e) => e.to_string(),
+        };
+        lost(&reason);
+        log::error("dbus-worker-ended", &[("worker", worker), ("error", &reason), ("messages", &seen.to_string())]);
+        if !live.open.get() {
+            log::error("dbus-worker-stopped", &[("worker", worker), ("why", "the session never got to listen")]);
+            return;
+        }
+        short_in_a_row = if started.elapsed() < short { short_in_a_row + 1 } else { 0 };
+        if short_in_a_row >= 2 {
+            log::error("dbus-worker-stopped", &[("worker", worker), ("why", "two short sessions in a row")]);
+            return;
+        }
+        log::warn("dbus-worker-restarted", &[("worker", worker)]);
+    }
+}
+
 /// A blocking connection to the session bus.
 ///
 /// Why not `Connection::session()`: zbus 5.19 opens the socket inside `blocking::unblock` (address/transport/mod.rs:103), which
@@ -87,5 +183,50 @@ fn open(address: &Address, timeout: Option<std::time::Duration>) -> zbus::Result
         Some(stream) => with_timeout(Builder::async_io_unix_stream(stream), timeout).build(),
         // another transport (tcp, launchd...) is not how a bus is reached here; the library's own path still serves it
         None => with_timeout(Builder::address(address.clone())?, timeout).build(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    fn no_bus() -> zbus::Result<()> {
+        Err(zbus::Error::Failure("no bus".into()))
+    }
+
+    #[test]
+    fn a_listener_that_cannot_connect_tells_its_owner_once_and_ends() {
+        let (sessions, losts) = (Cell::new(0), Cell::new(0));
+        listen_with("t", SHORT_SESSION, no_bus, |_, _| { sessions.set(sessions.get() + 1); Ok(()) }, |_| losts.set(losts.get() + 1));
+        assert_eq!((sessions.get(), losts.get()), (0, 1));
+    }
+
+    #[test]
+    fn a_session_that_took_messages_is_followed_by_a_new_one_and_a_dead_bus_ends_it() {
+        let (sessions, losts, connects) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        listen_with(
+            "t",
+            Duration::ZERO,
+            || { connects.set(connects.get() + 1); if connects.get() == 1 { Ok(()) } else { no_bus() } },
+            |_, live| { sessions.set(sessions.get() + 1); live.count_for_test(3); Ok(()) },
+            |_| losts.set(losts.get() + 1),
+        );
+        assert_eq!((sessions.get(), losts.get(), connects.get()), (1, 2, 2));
+    }
+
+    #[test]
+    fn sessions_that_took_nothing_are_not_restarted() {
+        let (sessions, losts) = (Cell::new(0), Cell::new(0));
+        listen_with("t", Duration::ZERO, || Ok(()), |_, _| { sessions.set(sessions.get() + 1); Ok(()) }, |_| losts.set(losts.get() + 1));
+        assert_eq!((sessions.get(), losts.get()), (1, 1));
+    }
+
+    #[test]
+    fn two_short_sessions_in_a_row_end_the_listener() {
+        let (sessions, losts) = (Cell::new(0), Cell::new(0));
+        listen_with("t", Duration::from_secs(3600), || Ok(()), |_, live| { sessions.set(sessions.get() + 1); live.count_for_test(1); Ok(()) }, |_| losts.set(losts.get() + 1));
+        assert_eq!((sessions.get(), losts.get()), (2, 2));
     }
 }

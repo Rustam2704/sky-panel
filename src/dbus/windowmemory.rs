@@ -24,7 +24,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::{Message, Type};
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value};
@@ -84,6 +84,8 @@ impl Shared {
                 Err(p) => p.into_inner(),
             };
             state.conn = Some(conn.clone());
+            // a new session after a lost one: clicks go again
+            state.ended = false;
             state.pending.take()
         };
         if let Some((output, desktop)) = pending
@@ -176,15 +178,22 @@ pub fn spawn(emit: Emit) -> std::io::Result<(Client, JoinHandle<()>)> {
 
 /// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus). The helper's presence is
 /// watched on the bus (`NameHasOwner`, `NameOwnerChanged` in `run`); the session bus itself going away ends the worker, like every
-/// other bus worker of the panel: a session without its bus is over, nothing to retry.
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<(Client, JoinHandle<()>)> {
+/// other bus worker of the panel: `super::listen` starts a new session only when the lost one had taken messages (the connection was
+/// real), and ends the thread when there is no bus.
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<(Client, JoinHandle<()>)> {
     let shared = Arc::new(Shared::default());
     let theirs = Arc::clone(&shared);
     let handle = thread::Builder::new().name("window-memory".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(conn, &theirs, &*emit)) {
-            log::error("dbus-worker-ended", &[("worker", "window-memory"), ("error", &e.to_string())]);
-        }
-        theirs.ended();
+        super::listen(
+            "window-memory",
+            connect,
+            |conn, live| run(conn, live, &theirs, &*emit),
+            |_| {
+                // clicks are refused until a new session connects; the helper is out of reach, so "gone" (only logged by the loop)
+                theirs.ended();
+                emit(Event::Owner(false));
+            },
+        );
     })?;
     Ok((Client { shared }, handle))
 }
@@ -284,7 +293,7 @@ impl Worker<'_> {
     }
 }
 
-fn run(conn: Connection, shared: &Shared, emit: &dyn Fn(Event)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &super::Live, shared: &Shared, emit: &dyn Fn(Event)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, ask second: nothing that happens between the two is lost
     dbus.add_match_rule(rule(
@@ -293,8 +302,8 @@ fn run(conn: Connection, shared: &Shared, emit: &dyn Fn(Event)) -> zbus::Result<
     dbus.add_match_rule(rule(
         MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(NAME)?,
     ))?;
-    let stream = MessageIterator::from(&conn);
-    // clicks may go from now on (replies come back through `stream`)
+    let messages = live.messages(&conn);
+    // clicks may go from now on (replies come back through `messages`)
     shared.connected(conn.clone());
     let mut w = Worker { conn, shared, pending: HashMap::new(), emit };
     // the start state, like the QML's `Get` at load: it also starts the helper when nobody owns the name
@@ -304,8 +313,7 @@ fn run(conn: Connection, shared: &Shared, emit: &dyn Fn(Event)) -> zbus::Result<
     if let Err(e) = w.get_desktops() {
         log::warn("dbus-call-failed", &[("what", "Get"), ("error", &e.to_string())]);
     }
-    for msg in stream {
-        let msg = msg?;
+    for msg in messages {
         match msg.header().message_type() {
             Type::MethodReturn | Type::Error => w.reply(&msg)?,
             Type::Signal => w.signal(&msg)?,

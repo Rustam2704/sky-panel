@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::thread::{self, JoinHandle};
 
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::{Message, Type};
 use zbus::names::BusName;
 use zbus::MatchRule;
@@ -94,11 +94,15 @@ pub fn spawn(emit: Emit) -> std::io::Result<JoinHandle<()>> {
 }
 
 /// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("keyboard-layouts".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(conn, &*emit)) {
-            log::error("dbus-worker-ended", &[("worker", "keyboard-layouts"), ("error", &e.to_string())]);
-        }
+        super::listen(
+            "keyboard-layouts",
+            connect,
+            |conn, live| run(conn, live, &*emit),
+            // no layout service reachable: the model's "no data" (an empty list, as an error reply gives); a new session asks again
+            |_| emit(Event::List(Vec::new())),
+        );
     })
 }
 
@@ -175,19 +179,18 @@ impl Worker<'_> {
     }
 }
 
-fn run(conn: Connection, emit: &dyn Fn(Event)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(Event)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, ask second: nothing that happens between the two is lost
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(NAME)?.interface(IFACE)?.path(PATH)?))?;
     dbus.add_match_rule(rule(
         MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(NAME)?,
     ))?;
-    let stream = MessageIterator::from(&conn);
+    let messages = live.messages(&conn);
     let mut w = Worker { conn, pending: HashMap::new(), emit };
     // construction: connect only when the service is on the bus
     w.ask(Pending::HasOwner, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(NAME,))?;
-    for msg in stream {
-        let msg = msg?;
+    for msg in messages {
         match msg.header().message_type() {
             Type::MethodReturn | Type::Error => w.reply(&msg)?,
             Type::Signal => w.signal(&msg)?,

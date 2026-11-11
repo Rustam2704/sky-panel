@@ -35,7 +35,7 @@
 
 use std::thread::{self, JoinHandle};
 
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::Type;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::MatchRule;
@@ -229,9 +229,13 @@ pub fn spawn(emit: Emit) -> std::io::Result<Shortcuts> {
 
 pub fn spawn_with(connect: fn() -> zbus::Result<Connection>, emit: Emit) -> std::io::Result<Shortcuts> {
     let thread = thread::Builder::new().name("global-shortcuts".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(conn, &*emit)) {
-            log::error("dbus-worker-ended", &[("worker", "global-shortcuts"), ("error", &e.to_string())]);
-        }
+        super::listen(
+            "global-shortcuts",
+            connect,
+            |conn, live| run(conn, live, &*emit),
+            // nothing to show: a key press is an event, and a new session registers the shortcuts again
+            |_| {},
+        );
     })?;
     Ok(Shortcuts { _thread: thread, connect })
 }
@@ -240,7 +244,7 @@ fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
     builder.build().to_owned()
 }
 
-fn run(conn: Connection, emit: &dyn Fn(&'static Binding)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(&'static Binding)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, register second: a press between the two is not lost
     dbus.add_match_rule(rule(
@@ -249,13 +253,12 @@ fn run(conn: Connection, emit: &dyn Fn(&'static Binding)) -> zbus::Result<()> {
     dbus.add_match_rule(rule(
         MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(NAME)?,
     ))?;
-    let stream = MessageIterator::from(&conn);
+    let messages = live.messages(&conn);
     // the service is in `kwin_wayland`: normally already there; when not, its arrival is the event
     if dbus.name_has_owner(NAME.try_into()?)? {
         register_or_report(&conn);
     }
-    for msg in stream {
-        let msg = msg?;
+    for msg in messages {
         if msg.header().message_type() != Type::Signal {
             continue;
         }
