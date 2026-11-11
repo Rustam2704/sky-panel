@@ -83,11 +83,19 @@ const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 
 const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-fn codes(b: &mut Bits<'_>, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman) -> Result<(), String> {
+/// Largest side of a picture this decoder accepts (the biggest picture the panel draws is 1485 px).
+pub const MAX_SIDE: usize = 8192;
+
+fn codes(b: &mut Bits<'_>, out: &mut Vec<u8>, limit: usize, lit: &Huffman, dist: &Huffman) -> Result<(), String> {
     loop {
         let sym = lit.decode(b)?;
         match sym {
-            0..=255 => out.push(sym as u8),
+            0..=255 => {
+                if out.len() >= limit {
+                    return Ok(());
+                }
+                out.push(sym as u8);
+            }
             256 => return Ok(()),
             _ => {
                 let i = usize::from(sym - 257);
@@ -103,16 +111,21 @@ fn codes(b: &mut Bits<'_>, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman) -> 
                 if distance > out.len() {
                     return Err("inflate: distance too far back".into());
                 }
-                for _ in 0..len {
+                for _ in 0..len.min(limit - out.len().min(limit)) {
                     out.push(out[out.len() - distance]);
+                }
+                if out.len() >= limit {
+                    return Ok(());
                 }
             }
         }
     }
 }
 
-/// zlib stream (2 byte header, deflate blocks, adler32 ignored) -> bytes.
-fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+/// zlib stream (2 byte header, deflate blocks, adler32 ignored) -> bytes, at most `limit` of them: the decoding stops at the size
+/// the caller needs. What a stream holds beyond that is not read - libpng (so Qt) reads the rows it needs and only warns about
+/// "too much image data", so a picture with a padded IDAT still draws, and a stream that would unpack to gigabytes costs `limit`.
+fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if data.len() < 2 || data[0] & 0x0f != 8 {
         return Err("zlib: not deflate".into());
     }
@@ -129,14 +142,15 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                 let h = data.get(b.pos..b.pos + 4).ok_or("inflate: stored header")?;
                 let len = usize::from(h[0]) | usize::from(h[1]) << 8;
                 b.pos += 4;
-                out.extend_from_slice(data.get(b.pos..b.pos + len).ok_or("inflate: stored data")?);
+                let stored = data.get(b.pos..b.pos + len).ok_or("inflate: stored data")?;
+                out.extend_from_slice(&stored[..len.min(limit - out.len().min(limit))]);
                 b.pos += len;
             }
             1 => {
                 let mut l = [8u8; 288];
                 l[144..256].fill(9);
                 l[256..280].fill(7);
-                codes(&mut b, &mut out, &Huffman::new(&l), &Huffman::new(&[5u8; 30]))?;
+                codes(&mut b, &mut out, limit, &Huffman::new(&l), &Huffman::new(&[5u8; 30]))?;
             }
             2 => {
                 let (nlen, ndist, ncode) = (b.take(5)? as usize + 257, b.take(5)? as usize + 1, b.take(4)? as usize + 4);
@@ -166,11 +180,11 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                         i += rep;
                     }
                 }
-                codes(&mut b, &mut out, &Huffman::new(&lengths[..nlen]), &Huffman::new(&lengths[nlen..]))?;
+                codes(&mut b, &mut out, limit, &Huffman::new(&lengths[..nlen]), &Huffman::new(&lengths[nlen..]))?;
             }
             _ => return Err("inflate: bad block type".into()),
         }
-        if last == 1 {
+        if last == 1 || out.len() >= limit {
             return Ok(out);
         }
     }
@@ -259,7 +273,7 @@ pub fn decode(file: &[u8]) -> Result<Decoded, String> {
     if w == 0 || h == 0 {
         return Err("PNG: zero dimension".into());
     }
-    if w > i32::MAX as u32 || h > i32::MAX as u32 {
+    if w as usize > MAX_SIDE || h as usize > MAX_SIDE {
         return Err("PNG: image dimensions too large".into());
     }
     if compression != 0 {
@@ -326,7 +340,23 @@ pub fn decode(file: &[u8]) -> Result<Decoded, String> {
         _ => false,
     };
 
-    let raw = inflate(&idat)?;
+    // the decompressed size the header promises, summed over the passes: it bounds the inflate and must be there before the
+    // picture buffer is allocated
+    let mut expected = 0usize;
+    for &(x0, y0, dx, dy) in passes {
+        let pass_w = if x0 < w { (w - 1 - x0) / dx + 1 } else { 0 };
+        let pass_h = if y0 < h { (h - 1 - y0) / dy + 1 } else { 0 };
+        if pass_w == 0 || pass_h == 0 {
+            continue;
+        }
+        let line_bytes = pass_w.checked_mul(bpp_bits).map(|b| b.div_ceil(8)).ok_or("PNG: pass size overflow")?;
+        let pass_bytes = pass_h.checked_mul(1 + line_bytes).ok_or("PNG: pass size overflow")?;
+        expected = expected.checked_add(pass_bytes).ok_or("PNG: size overflow")?;
+    }
+    let raw = inflate(&idat, expected)?;
+    if raw.len() < expected {
+        return Err("PNG: not enough image data".into());
+    }
     let mut raw_pos = 0usize;
     let mut rgba = vec![0u8; w.checked_mul(h).and_then(|px| px.checked_mul(4)).ok_or("PNG: size overflow")?];
 
@@ -508,6 +538,67 @@ pub fn decode(file: &[u8]) -> Result<Decoded, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = (body.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v.extend_from_slice(&[0, 0, 0, 0]); // the decoder does not check the CRC
+        v
+    }
+
+    fn png_with(w: u32, h: u32, idat: &[u8]) -> Vec<u8> {
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend(chunk(b"IHDR", &ihdr));
+        v.extend(chunk(b"IDAT", idat));
+        v.extend(chunk(b"IEND", &[]));
+        v
+    }
+
+    #[test]
+    fn p9_1_huge_header_with_two_bytes_of_data_is_refused_before_any_allocation() {
+        let png = png_with(65535, 65535, &[0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff]);
+        assert!(decode(&png).is_err());
+        let png = png_with(i32::MAX as u32, i32::MAX as u32, &[0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff]);
+        assert!(decode(&png).is_err());
+        // inside the side limit but with too little data: refused without building the picture
+        let png = png_with(8000, 8000, &[0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff]);
+        assert!(decode(&png).is_err());
+    }
+
+    #[test]
+    fn p9_3_zlib_bomb_is_unpacked_only_to_the_size_the_header_allows() {
+        // a fixed-Huffman deflate stream: one literal 0, then back-references of 258 bytes at distance 1, far past 2x2 RGBA (2*(1+8)=18)
+        // fixed Huffman block: BFINAL=1, BTYPE=01; literal 0 = 8 bits 00110000; length 258 = symbol 285 (8 bits 11000101), distance 1 = 5 bits 00000
+        let mut bits: Vec<bool> = vec![true, true, false];
+        let push = |code: u32, n: u32, v: &mut Vec<bool>| {
+            for i in (0..n).rev() {
+                v.push((code >> i) & 1 == 1);
+            }
+        };
+        push(0b0011_0000, 8, &mut bits);
+        for _ in 0..4000 {
+            push(0b1100_0101, 8, &mut bits);
+            push(0, 5, &mut bits);
+        }
+        push(0, 7, &mut bits); // end of block
+        let mut deflate = vec![0u8; bits.len().div_ceil(8)];
+        for (i, bit) in bits.iter().enumerate() {
+            if *bit {
+                deflate[i / 8] |= 1 << (i % 8);
+            }
+        }
+        let mut idat = vec![0x78, 0x01];
+        idat.extend(deflate);
+        let png = png_with(2, 2, &idat);
+        // the stream would unpack to a megabyte; the 2x2 header needs 18 bytes and that is all that is unpacked
+        assert_eq!(inflate(&idat, 18).map(|v| v.len()), Ok(18));
+        assert_eq!(decode(&png).map(|d| (d.width, d.height)), Ok((2, 2)), "bytes beyond the picture are not an error (libpng: a warning)");
+        assert_eq!(inflate(&idat, 10_000_000).map(|v| v.len()), Ok(1 + 4000 * 258));
+    }
 
     #[test]
     fn real_icons_decode_like_the_png_crate() {

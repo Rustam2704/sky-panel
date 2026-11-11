@@ -130,6 +130,12 @@ fn parse_hex_colour(s: &str) -> Option<[u8; 4]> {
     Some([c(0)?, c(2)?, c(4)?, 255])
 }
 
+/// The six digits of a theme colour string: exactly `#` and six ASCII hexadecimal digits, anything else is not a colour.
+fn colour_digits(s: &str) -> Option<&str> {
+    let h = s.strip_prefix('#')?;
+    (h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(h)
+}
+
 /// `sky_theme.tokens()` + the colour tokens of `sky_theme.substitute`: every `#rrggbb` string of the theme (nested keys joined
 /// with `_`, keys starting with `_` skipped) becomes `@COLOUR_<KEY>@`, `@HEX_<KEY>@` (no `#`) and `@RGB_<KEY>@` ("r, g, b").
 pub fn substitute_tokens(text: &str, theme: &Value) -> String {
@@ -138,7 +144,7 @@ pub fn substitute_tokens(text: &str, theme: &Value) -> String {
     let mut out = text.to_string();
     for (key, value) in pairs {
         let up = key.to_uppercase();
-        let hex = value.trim_start_matches('#');
+        let Some(hex) = colour_digits(&value) else { continue };
         let rgb = (0..3).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_or_else(|_| "0".to_string(), |v| v.to_string())).collect::<Vec<_>>().join(", ");
         out = out.replace(&format!("@COLOUR_{up}@"), &value).replace(&format!("@HEX_{up}@"), hex).replace(&format!("@RGB_{up}@"), &rgb);
     }
@@ -153,7 +159,7 @@ fn collect(v: &Value, prefix: &str, out: &mut Vec<(String, String)>) {
             }
             let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}_{k}") };
             match val {
-                Value::Str(s) if s.starts_with('#') && s.chars().count() == 7 => out.push((key, s.clone())),
+                Value::Str(s) if colour_digits(s).is_some() => out.push((key, s.clone())),
                 Value::Object(_) => collect(val, &key, out),
                 _ => {}
             }
@@ -207,6 +213,14 @@ mod tests {
         let theme = crate::settings::pyvalue::parse(r##"{"border":"#1e262c","_x":"#000000","layouts":{"EN":"#3b7ddd"},"font":"Consolas"}"##).expect("theme");
         let out = substitute_tokens("@COLOUR_BORDER@ @HEX_BORDER@ @RGB_BORDER@ @COLOUR_LAYOUTS_EN@ @COLOUR__X@", &theme);
         assert_eq!(out, "#1e262c 1e262c 30, 38, 44 #3b7ddd @COLOUR__X@");
+    }
+
+    #[test]
+    fn p9_2_a_theme_string_that_is_not_a_colour_is_left_alone_without_a_panic() {
+        let theme = crate::settings::pyvalue::parse(r####"{"a":"###2171a","b":"#12é45","c":"##12171","d":"#zzzzzz","e":"#12171a"}"####).expect("theme");
+        let text = "@COLOUR_A@ @HEX_A@ @RGB_A@ @COLOUR_B@ @RGB_B@ @RGB_C@ @RGB_D@ @RGB_E@";
+        let out = substitute_tokens(text, &theme);
+        assert_eq!(out, "@COLOUR_A@ @HEX_A@ @RGB_A@ @COLOUR_B@ @RGB_B@ @RGB_C@ @RGB_D@ 18, 23, 26");
     }
 }
 

@@ -727,6 +727,8 @@ pub struct SvgDocument {
     /// `mask` elements by id
     masks: HashMap<String, SvgNode>,
     unsupported: Vec<String>,
+    /// A mask uses itself: the drawing would never end, so [`SvgDocument::render_scaled`] does not start it (the reason is in `unsupported`)
+    masks_loop: bool,
 }
 
 struct ParseCtx {
@@ -991,7 +993,10 @@ fn parse_style(a: &Attrs<'_>, current_color: &mut Color, ctx: &ParseCtx) -> Styl
         if family.is_some() || size.is_some() || weight.is_some() || anchor.is_some() || italic.is_some() {
             let family = family.filter(|f| *f != "inherit").map(|f| {
                 let f = f.trim();
-                let f = if f.starts_with('\'') || f.starts_with('"') { &f[1..f.len().saturating_sub(1).max(1)] } else { f };
+                let f = match f.strip_prefix('\'').or_else(|| f.strip_prefix('"')) {
+                    Some(inner) => inner.strip_suffix('\'').or_else(|| inner.strip_suffix('"')).unwrap_or(inner),
+                    None => f,
+                };
                 f.to_string()
             });
             style.font = Some(FontStyle { family, size, weight, italic, anchor });
@@ -1315,6 +1320,47 @@ fn collect_masks(n: &SvgNode, out: &mut HashMap<String, SvgNode>) {
     }
 }
 
+/// Ids of the masks used by `n` and the nodes below it that `draw_node` reaches (`Defs`, `Mask` and `display:none` nodes are not drawn).
+fn mask_refs<'a>(n: &'a SvgNode, out: &mut Vec<&'a str>) {
+    if n.display_none || matches!(n.kind, Kind::Defs | Kind::Mask(_)) {
+        return;
+    }
+    if let Some(id) = n.mask_id.as_deref() {
+        out.push(id);
+    }
+    for c in &n.children {
+        mask_refs(c, out);
+    }
+}
+
+/// True when drawing some mask would draw that mask again (a cycle in "mask -> masks used by its content"), or when a chain of
+/// masks is deeper than the depth the parser accepts; either one is a file the painter cannot finish.
+fn masks_reach_themselves(masks: &HashMap<String, SvgNode>) -> bool {
+    fn visit<'a>(id: &'a str, depth: usize, masks: &'a HashMap<String, SvgNode>, state: &mut HashMap<&'a str, bool>) -> bool {
+        match state.get(id) {
+            Some(true) => return false,
+            Some(false) => return true,
+            None => {}
+        }
+        if depth > xml::MAX_DEPTH {
+            return true;
+        }
+        let Some(mask) = masks.get(id) else { return false };
+        state.insert(id, false);
+        let mut refs = Vec::new();
+        for c in &mask.children {
+            mask_refs(c, &mut refs);
+        }
+        if refs.into_iter().any(|r| visit(r, depth + 1, masks, state)) {
+            return true;
+        }
+        state.insert(id, true);
+        false
+    }
+    let mut state = HashMap::new();
+    masks.keys().any(|id| visit(id, 0, masks, &mut state))
+}
+
 impl SvgDocument {
     /// `QSvgRenderer::load(QByteArray)`.
     ///
@@ -1363,7 +1409,12 @@ impl SvgDocument {
         let node = build_node(&root, true, Color::rgb(0, 0, 0), &mut ctx, view_box, 0).ok_or("bad root")?;
         let mut masks = HashMap::new();
         collect_masks(&node, &mut masks);
-        Ok(SvgDocument { root: node, width: size_w, height: size_h, width_set: w_set, height_set: h_set, view_box, paint_servers: ctx.paint_servers, masks, unsupported: ctx.unsupported })
+        let masks_loop = masks_reach_themselves(&masks);
+        if masks_loop {
+            // a mask whose own content uses it (directly or through other masks) cannot be drawn: the picture is not supported
+            ctx.unsupported.push("mask that uses itself".into());
+        }
+        Ok(SvgDocument { root: node, width: size_w, height: size_h, width_set: w_set, height_set: h_set, view_box, paint_servers: ctx.paint_servers, masks, unsupported: ctx.unsupported, masks_loop })
     }
 
     /// `QSvgDocument::size()` (integer default size).
@@ -1686,8 +1737,11 @@ impl SvgDocument {
     }
 
     /// `QSvgNode::drawIntoBuffer(p, states, boundsRect)`
-    fn draw_into_buffer(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States, x: i32, y: i32, w: i32, h: i32) -> Image {
-        let mut proxy = Image::new(w, h);
+    fn draw_into_buffer(&self, node: &SvgNode, p: &mut Painter<'_>, st: &mut States, x: i32, y: i32, w: i32, h: i32) -> Option<Image> {
+        let Some(mut proxy) = Image::try_new(w, h) else {
+            p.unsupported.push("group buffer larger than the picture can address".into());
+            return None;
+        };
         let t = p.world_transform();
         let mut pp = Painter::new(&mut proxy);
         pp.set_pen(p.pen().clone());
@@ -1701,7 +1755,16 @@ impl SvgDocument {
             self.draw_command(node, &mut pp, st);
         }
         p.unsupported.append(&mut pp.unsupported);
-        proxy
+        Some(proxy)
+    }
+
+    /// The part of the aligned rectangle `[xmin, xmax) x [ymin, ymax)` (device pixels) that lies inside the target picture, as
+    /// `(x, y, w, h)`; `None` when it is empty. Content outside the picture is never seen, so an intermediate buffer never needs
+    /// more than this, whatever coordinates the file holds.
+    fn visible_part(p: &Painter<'_>, xmin: i32, xmax: i32, ymin: i32, ymax: i32) -> Option<(i32, i32, i32, i32)> {
+        let (x0, y0) = (xmin.max(0), ymin.max(0));
+        let (x1, y1) = (xmax.min(p.image.width), ymax.min(p.image.height));
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
     }
 
     /// The group rendering branch of `QSvgNode::draw` (qsvgnode.cpp 88-107): the node is drawn into a buffer and composed with
@@ -1725,10 +1788,12 @@ impl SvgDocument {
         let xmax = (b.x + b.w).ceil() as i32;
         let ymin = b.y.floor() as i32;
         let ymax = (b.y + b.h).ceil() as i32;
-        if xmax <= xmin || ymax <= ymin {
+        let Some((xmin, ymin, bw, bh)) = Self::visible_part(p, xmin, xmax, ymin, ymax) else {
             return;
-        }
-        let proxy = self.draw_into_buffer(node, p, st, xmin, ymin, xmax - xmin, ymax - ymin);
+        };
+        let Some(proxy) = self.draw_into_buffer(node, p, st, xmin, ymin, bw, bh) else {
+            return;
+        };
         // applyBufferToCanvas
         let xf = p.world_transform();
         p.reset_transform();
@@ -1766,11 +1831,13 @@ impl SvgDocument {
         let xmax = (global.x + global.w).ceil() as i32;
         let ymin = global.y.floor() as i32;
         let ymax = (global.y + global.h).ceil() as i32;
-        let (bw, bh) = (xmax - xmin, ymax - ymin);
-        if bw <= 0 || bh <= 0 {
+        let Some((xmin, ymin, bw, bh)) = Self::visible_part(p, xmin, xmax, ymin, ymax) else {
             return;
-        }
-        let mut mask_img = Image::new(bw, bh);
+        };
+        let Some(mut mask_img) = Image::try_new(bw, bh) else {
+            p.unsupported.push("mask buffer larger than the picture can address".into());
+            return;
+        };
         {
             let mut mp = Painter::new(&mut mask_img);
             mp.set_pen(Pen::svg_default());
@@ -1834,7 +1901,9 @@ impl SvgDocument {
             p.unsupported.append(&mut mp.unsupported);
         }
         // drawWithMask(p, states, mask, boundsRect.toRect()) -> drawIntoBuffer
-        let mut proxy = self.draw_into_buffer(node, p, st, xmin, ymin, bw, bh);
+        let Some(mut proxy) = self.draw_into_buffer(node, p, st, xmin, ymin, bw, bh) else {
+            return;
+        };
         // applyMaskToBuffer: DestinationOut, drawImage(QRect(0, 0, mask.w, mask.h), mask)
         for (d, m) in proxy.data.iter_mut().zip(mask_img.data.iter()) {
             *d = super::color::byte_mul(*d, 255 - (*m >> 24));
@@ -1949,7 +2018,9 @@ impl SvgDocument {
         let mut unsupported = self.unsupported.clone();
         {
             let mut p = Painter::new(&mut image);
-            self.draw_document(&mut p, bounds);
+            if !self.masks_loop {
+                self.draw_document(&mut p, bounds);
+            }
             unsupported.append(&mut p.unsupported);
         }
         (image, unsupported)
@@ -1995,3 +2066,40 @@ fn rect_eq(a: &RectF, b: &RectF) -> bool {
 
 #[allow(dead_code)]
 fn unused(_: CompositionMode) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(svg: &str) -> (Image, Vec<String>) {
+        SvgDocument::parse(svg.as_bytes()).expect("parse").render_scaled(32, 32)
+    }
+
+    #[test]
+    fn p10_4_font_family_with_a_quote_and_a_multibyte_end_does_not_panic() {
+        for family in ["'Шрифт", "\"Шрифт", "'", "'Ш'", "Шрифт'", "\"\"", "'é"] {
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><text x="1" y="20" font-family="{family}">a</text></svg>"#);
+            let _ = render(&svg);
+        }
+    }
+
+    #[test]
+    fn p10_1_a_mask_used_inside_itself_is_refused_without_overflowing_the_stack() {
+        let own = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><defs><mask id="m"><rect width="32" height="32" fill="#fff" mask="url(#m)"/></mask></defs><rect width="32" height="32" mask="url(#m)"/></svg>"##;
+        let (_, unsupported) = render(own);
+        assert!(!unsupported.is_empty());
+        let two = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><defs><mask id="a"><g><rect width="9" height="9" mask="url(#b)"/></g></mask><mask id="b"><rect width="9" height="9" mask="url(#a)"/></mask></defs><rect width="32" height="32" mask="url(#a)"/></svg>"##;
+        let (_, unsupported) = render(two);
+        assert!(!unsupported.is_empty());
+        // a mask inside another one, without a loop, stays supported
+        let fine = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><defs><mask id="a"><rect width="9" height="9" mask="url(#b)"/></mask><mask id="b"><rect width="9" height="9" fill="#fff"/></mask></defs><rect width="32" height="32" mask="url(#a)"/></svg>"##;
+        assert!(render(fine).1.is_empty());
+    }
+
+    #[test]
+    fn p10_2_a_group_with_opacity_and_huge_coordinates_does_not_allocate_by_the_file() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><g opacity="0.5"><rect x="-1e7" y="0" width="2e7" height="32" fill="#f00"/><rect x="0" y="-1e7" width="32" height="2e7" fill="#00f"/></g><rect x="0" y="0" width="1e100" height="32" fill="#0f0" mask="url(#m)"/><defs><mask id="m"><rect width="32" height="32" fill="#fff"/></mask></defs></svg>"##;
+        let (img, _) = render(svg);
+        assert_eq!((img.width, img.height), (32, 32));
+    }
+}

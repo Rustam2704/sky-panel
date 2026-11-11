@@ -46,8 +46,9 @@ pub struct Png {
 
 /// `BufferSize` of qdrawhelper.cpp.
 const BUFFER_SIZE: usize = 2048;
-/// Largest side accepted (Qt's `QImage` and the raster engine work on `int`; keep every product far from overflow).
-const MAX_SIDE: i32 = 1 << 14;
+/// Largest side accepted (Qt's `QImage` and the raster engine work on `int`; keep every product far from overflow): the side
+/// limit of the decoder that feeds this module.
+const MAX_SIDE: i32 = super::pngdec::MAX_SIDE as i32;
 
 /// `QRgba64` as `[red, green, blue, alpha]`, 16 bits each (memory order of `QRgba64` on little endian).
 type Rgba64 = [u16; 4];

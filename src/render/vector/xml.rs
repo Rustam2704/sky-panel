@@ -106,6 +106,10 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Deepest element nesting the parser builds (the depth `svg::build_node` keeps); a deeper file is an error, so the tree it builds
+/// is never deep enough for the recursive `Drop` of `Element -> Vec<Node> -> Element` to run out of stack.
+pub const MAX_DEPTH: usize = 256;
+
 /// Parse a document and return its root element.
 ///
 /// # Errors
@@ -203,6 +207,9 @@ pub fn parse(text: &str) -> Result<Element, XmlError> {
                     attrs.push((an, String::new()));
                 }
             }
+            if stack.len() > MAX_DEPTH {
+                return Err(XmlError(format!("elements nested deeper than {MAX_DEPTH}")));
+            }
             let el = Element { name, attrs, children: Vec::new() };
             if self_closing {
                 match stack.last_mut() {
@@ -230,6 +237,15 @@ pub fn parse(text: &str) -> Result<Element, XmlError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn p10_3_a_hundred_thousand_nested_groups_are_a_parse_error() {
+        let n = 100_000;
+        let text = format!("<svg>{}{}</svg>", "<g>".repeat(n), "</g>".repeat(n));
+        assert!(super::parse(&text).is_err());
+        let ok = format!("<svg>{}{}</svg>", "<g>".repeat(200), "</g>".repeat(200));
+        assert!(super::parse(&ok).is_ok());
+    }
+
     use super::*;
 
     #[test]

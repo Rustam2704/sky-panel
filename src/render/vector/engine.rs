@@ -27,6 +27,13 @@ impl Image {
     pub fn new(width: i32, height: i32) -> Image {
         Image { width, height, data: vec![0; (width.max(0) as usize) * (height.max(0) as usize)] }
     }
+
+    /// Like [`Image::new`] for a size that comes from a file: `None` when the pixel count does not fit.
+    #[must_use]
+    pub fn try_new(width: i32, height: i32) -> Option<Image> {
+        let len = (width.max(0) as usize).checked_mul(height.max(0) as usize)?;
+        (len <= isize::MAX as usize / 4).then(|| Image { width, height, data: vec![0; len] })
+    }
 }
 
 #[derive(Clone, Debug)]
