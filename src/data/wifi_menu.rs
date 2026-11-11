@@ -1,0 +1,473 @@
+//! NetworkManager data and actions for the Wi-Fi popup. No UI and no SecretAgent.
+//! Translation of plasma-nm 6.8.2 `libs/models/networkmodel.cpp`,
+//! `networkmodelitem.cpp`, `appletproxymodel.cpp`, and `libs/handler.cpp`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zbus::zvariant::{OwnedValue, Value};
+
+mod live;
+mod worker;
+pub use live::SystemNmBus;
+pub use worker::WifiHandle;
+#[cfg(test)]
+mod tests;
+
+pub type Settings = HashMap<String, HashMap<String, OwnedValue>>;
+const ROOT: &str = "/";
+const SCAN_INTERVAL: Duration = Duration::from_millis(10_200);
+const SCAN_LIMIT: Duration = Duration::from_millis(10_001);
+
+/// `networkmodelitem.cpp:461` adapted to concrete AP and connection object paths.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WifiRowKey {
+    pub ap_path: String,
+    pub connection_path: String,
+}
+
+/// `networkmodelitem.cpp:117,339`: active connection state and failure reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WifiState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+/// `handler.cpp:318-370`: the security branches supported by the inline field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecurityType {
+    #[default]
+    Open,
+    Wep,
+    WpaPsk,
+    Sae,
+    Owe,
+    Enterprise,
+}
+
+/// `networkmodel.cpp:403-639` and `networkmodelitem.cpp:285,461`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiRow {
+    pub key: WifiRowKey,
+    /// Stock NameRole: saved profile ID, or AP SSID for an unsaved network.
+    pub name: String,
+    pub ssid: String,
+    pub signal: u8,
+    pub security: SecurityType,
+    pub saved_connection_path: Option<String>,
+    pub device_path: String,
+    pub ap_path: String,
+    pub state: WifiState,
+    pub is_active: bool,
+    pub last_error: Option<String>,
+    pub last_used: u64,
+    pub is_slave: bool,
+}
+
+/// `appletproxymodel.cpp:27-124`, `handler.cpp:686-751`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiSnapshot {
+    pub wireless_enabled: bool,
+    pub hardware_enabled: bool,
+    /// Stock's airplane switch is KConfig/BlueZ state, not derivable from NM alone.
+    pub airplane: Option<bool>,
+    pub rows: Vec<WifiRow>,
+    pub scanning: bool,
+    pub error: Option<String>,
+}
+
+/// `handler.cpp:106,270,474,600,686`: exact UI-to-handler operations.
+#[derive(Clone, Debug)]
+pub enum WifiCommand {
+    Activate { key: WifiRowKey },
+    AddAndActivate { key: WifiRowKey, psk: String },
+    Deactivate { key: WifiRowKey },
+    SetWireless(bool),
+    RequestScan,
+}
+
+/// `networkmodel.cpp:202-228`: raw read-only NM objects used to reconstruct rows.
+#[derive(Clone, Debug, Default)]
+pub struct NmData {
+    pub wireless_enabled: bool,
+    pub hardware_enabled: bool,
+    pub devices: Vec<NmDevice>,
+    pub profiles: Vec<NmProfile>,
+    pub actives: Vec<NmActive>,
+}
+
+/// `networkmodel.cpp:544,560`: one managed Wi-Fi device and its APs.
+#[derive(Clone, Debug, Default)]
+pub struct NmDevice {
+    pub path: String,
+    pub state: u32,
+    pub reason: u32,
+    /// Milliseconds since NM's LastScan; -1 means unknown.
+    pub last_scan_ms: i64,
+    pub available_connections: Vec<String>,
+    pub aps: Vec<NmAp>,
+}
+
+/// `networkmodel.cpp:560,1260`: AP identity, signal and security capabilities.
+#[derive(Clone, Debug, Default)]
+pub struct NmAp {
+    pub path: String,
+    pub ssid: Vec<u8>,
+    pub signal: u8,
+    pub flags: u32,
+    pub wpa_flags: u32,
+    pub rsn_flags: u32,
+    pub mode: u32,
+    pub bssid: String,
+}
+
+/// `networkmodel.cpp:474-543`: saved Wi-Fi profile metadata, never secrets.
+#[derive(Clone, Debug, Default)]
+pub struct NmProfile {
+    pub path: String,
+    pub uuid: String,
+    pub id: String,
+    pub ssid: Vec<u8>,
+    pub bssid: String,
+    pub security: SecurityType,
+    pub timestamp: u64,
+    pub is_slave: bool,
+}
+
+/// `networkmodel.cpp:346-402,762-799`: current active connection.
+#[derive(Clone, Debug, Default)]
+pub struct NmActive {
+    pub path: String,
+    pub connection_path: String,
+    pub device_path: String,
+    pub state: u32,
+    pub reason: u32,
+}
+
+/// `handler.cpp:207,459,479,600,734`: exact bus calls, mockable without live actions.
+#[derive(Clone, Debug)]
+pub enum NmAction {
+    Activate {
+        connection: String,
+        device: String,
+        ap: String,
+    },
+    AddAndActivate {
+        settings: Settings,
+        device: String,
+        ap: String,
+    },
+    Disconnect {
+        device: String,
+    },
+    SetWireless(bool),
+    RequestScan {
+        device: String,
+    },
+}
+
+/// `networkmodel.cpp:228-345`: a signal means the read-only model must refresh.
+#[derive(Clone, Debug)]
+pub enum NmEvent {
+    Changed,
+}
+
+/// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: bus boundary for fake tests.
+pub trait NmBus: Send + Sync + 'static {
+    /// `networkmodel.cpp:202-228`: read a consistent-enough current NM picture.
+    fn read(&self) -> Result<NmData, String>;
+    /// `handler.cpp:207-751`: call only the specific method selected by the handler.
+    fn action(&self, action: NmAction) -> Result<(), String>;
+    /// `networkmodel.cpp:228-345`: publish NM signal notifications, without polling.
+    fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String>;
+}
+
+/// `networkmodel.cpp:560,1260`: approximate NMQt's best supported AP security.
+pub fn security_from_ap(ap: &NmAp) -> SecurityType {
+    if ap.rsn_flags & 0x800 != 0 {
+        SecurityType::Owe
+    } else if ap.rsn_flags & 0x400 != 0 {
+        SecurityType::Sae
+    } else if (ap.rsn_flags | ap.wpa_flags) & (0x200 | 0x1000) != 0 {
+        SecurityType::Enterprise
+    } else if (ap.rsn_flags | ap.wpa_flags) & 0x100 != 0 {
+        SecurityType::WpaPsk
+    } else if ap.flags & 1 != 0 {
+        SecurityType::Wep
+    } else {
+        SecurityType::Open
+    }
+}
+
+/// `networkmodel.cpp:403-639`: merge an available profile with its Wi-Fi network.
+fn build_rows(
+    raw: &NmData,
+    filter: &str,
+    errors: &HashMap<WifiRowKey, String>,
+    pending: &HashSet<WifiRowKey>,
+) -> Vec<WifiRow> {
+    if !raw.wireless_enabled {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let search = filter.to_lowercase();
+    for device in &raw.devices {
+        let mut networks: HashMap<Vec<u8>, &NmAp> = HashMap::new();
+        for ap in &device.aps {
+            if ap.ssid.is_empty() {
+                continue;
+            }
+            networks
+                .entry(ap.ssid.clone())
+                .and_modify(|old| {
+                    if ap.signal > old.signal {
+                        *old = ap;
+                    }
+                })
+                .or_insert(ap);
+        }
+        let mut merged = HashSet::new();
+        for profile in &raw.profiles {
+            if !device.available_connections.contains(&profile.path) {
+                continue;
+            }
+            if profile.is_slave && search.is_empty() {
+                continue;
+            }
+            if profile.id.is_empty() || profile.uuid.is_empty() {
+                continue;
+            }
+            let ap = if profile.bssid.is_empty() {
+                networks.get(&profile.ssid).copied()
+            } else {
+                device
+                    .aps
+                    .iter()
+                    .filter(|ap| {
+                        ap.ssid == profile.ssid && profile.bssid.eq_ignore_ascii_case(&ap.bssid)
+                    })
+                    .max_by_key(|ap| ap.signal)
+            };
+            if let Some(ap) = ap {
+                merged.insert(ap.ssid.clone());
+            }
+            let ap_path = ap.map_or_else(|| ROOT.to_string(), |ap| ap.path.clone());
+            let key = WifiRowKey {
+                ap_path: ap_path.clone(),
+                connection_path: profile.path.clone(),
+            };
+            let active = raw
+                .actives
+                .iter()
+                .find(|a| a.connection_path == profile.path && a.device_path == device.path);
+            let state = row_state(active, &key, errors, pending);
+            let name = if profile.id.is_empty() {
+                String::from_utf8_lossy(&profile.ssid).into_owned()
+            } else {
+                profile.id.clone()
+            };
+            if !name.to_lowercase().contains(&search) {
+                continue;
+            }
+            rows.push(WifiRow {
+                key: key.clone(),
+                name: name.clone(),
+                ssid: if profile.ssid.is_empty() {
+                    ap.map_or(name, |ap| String::from_utf8_lossy(&ap.ssid).into_owned())
+                } else {
+                    String::from_utf8_lossy(&profile.ssid).into_owned()
+                },
+                signal: ap.map_or(0, |ap| ap.signal),
+                security: ap.map_or(profile.security, security_from_ap),
+                saved_connection_path: Some(profile.path.clone()),
+                device_path: device.path.clone(),
+                ap_path,
+                is_active: active.is_some_and(|a| a.state == 2),
+                state,
+                last_error: errors.get(&key).cloned(),
+                last_used: profile.timestamp,
+                is_slave: profile.is_slave,
+            });
+        }
+        for (ssid, ap) in networks {
+            if merged.contains(&ssid) {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&ssid).into_owned();
+            if !name.to_lowercase().contains(&search) {
+                continue;
+            }
+            let key = WifiRowKey {
+                ap_path: ap.path.clone(),
+                connection_path: ROOT.into(),
+            };
+            rows.push(WifiRow {
+                key: key.clone(),
+                name: name.clone(),
+                ssid: name,
+                signal: ap.signal,
+                security: security_from_ap(ap),
+                saved_connection_path: None,
+                device_path: device.path.clone(),
+                ap_path: ap.path.clone(),
+                state: row_state(None, &key, errors, pending),
+                is_active: false,
+                last_error: errors.get(&key).cloned(),
+                last_used: 0,
+                is_slave: false,
+            });
+        }
+    }
+    // `appletproxymodel.cpp:54-124`, proxy sorted descending.
+    rows.sort_by(|a, b| {
+        state_rank(&b.state)
+            .cmp(&state_rank(&a.state))
+            .then_with(|| {
+                b.saved_connection_path
+                    .is_some()
+                    .cmp(&a.saved_connection_path.is_some())
+            })
+            .then_with(|| b.last_used.cmp(&a.last_used))
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.key.ap_path.cmp(&b.key.ap_path))
+    });
+    rows
+}
+
+/// `networkmodel.cpp:346-402,785-799`: NM active state to row state.
+fn row_state(
+    active: Option<&NmActive>,
+    key: &WifiRowKey,
+    errors: &HashMap<WifiRowKey, String>,
+    pending: &HashSet<WifiRowKey>,
+) -> WifiState {
+    if let Some(error) = errors.get(key) {
+        return WifiState::Failed(error.clone());
+    }
+    if pending.contains(key) {
+        return WifiState::Connecting;
+    }
+    match active.map(|a| a.state) {
+        Some(1) => WifiState::Connecting,
+        Some(2) => WifiState::Connected,
+        Some(4) => WifiState::Failed(format!(
+            "NetworkManager reason {}",
+            active.map_or(0, |a| a.reason)
+        )),
+        _ => WifiState::Disconnected,
+    }
+}
+
+/// `appletproxymodel.cpp:54-124`: descending active-state priority.
+fn state_rank(state: &WifiState) -> u8 {
+    match state {
+        WifiState::Connected => 3,
+        WifiState::Connecting => 2,
+        _ => 0,
+    }
+}
+
+/// `handler.cpp:293-371`: the explicit settings from stock's new AP branch.
+pub fn new_connection_settings(
+    ssid: &[u8],
+    security: SecurityType,
+    mode: u32,
+    psk: &str,
+) -> Result<Settings, String> {
+    if ssid.is_empty() {
+        return Err("Access point has no SSID".into());
+    }
+    match security {
+        SecurityType::Wep if !valid_wep(psk) => return Err("Invalid WEP key".into()),
+        SecurityType::WpaPsk | SecurityType::Sae if !(8..=64).contains(&psk.chars().count()) => {
+            return Err("Passphrase must be 8–64 characters".into());
+        }
+        SecurityType::Enterprise => {
+            return Err("Enterprise network needs a connection editor".into());
+        }
+        _ => {}
+    }
+    let mut settings = Settings::new();
+    let mut connection = HashMap::new();
+    connection.insert(
+        "id".into(),
+        value(String::from_utf8_lossy(ssid).into_owned()),
+    );
+    connection.insert("uuid".into(), value(new_uuid()));
+    connection.insert("type".into(), value("802-11-wireless".to_string()));
+    connection.insert("autoconnect".into(), value(true));
+    settings.insert("connection".into(), connection);
+    let mut wireless = HashMap::new();
+    wireless.insert("ssid".into(), value(ssid.to_vec()));
+    if mode == 1 {
+        wireless.insert("mode".into(), value("adhoc".to_string()));
+    }
+    let mut sec = HashMap::new();
+    match security {
+        SecurityType::Open => {}
+        SecurityType::Wep => {
+            sec.insert("key-mgmt".into(), value("none".to_string()));
+            sec.insert("wep-key0".into(), value(psk.to_string()));
+        }
+        SecurityType::Owe => {
+            sec.insert("key-mgmt".into(), value("owe".to_string()));
+        }
+        SecurityType::Sae => {
+            sec.insert("key-mgmt".into(), value("sae".to_string()));
+            sec.insert("psk".into(), value(psk.to_string()));
+        }
+        SecurityType::WpaPsk => {
+            sec.insert(
+                "key-mgmt".into(),
+                value(if mode == 1 { "wpa-none" } else { "wpa-psk" }.to_string()),
+            );
+            sec.insert("psk".into(), value(psk.to_string()));
+        }
+        SecurityType::Enterprise => unreachable!(),
+    }
+    if !sec.is_empty() {
+        wireless.insert(
+            "security".into(),
+            value("802-11-wireless-security".to_string()),
+        );
+        settings.insert("802-11-wireless-security".into(), sec);
+    }
+    settings.insert("802-11-wireless".into(), wireless);
+    Ok(settings)
+}
+
+/// `handler.cpp:355-370`: stock inline WEP validator's accepted forms.
+fn valid_wep(psk: &str) -> bool {
+    let n = psk.chars().count();
+    n == 5 || n == 13 || ((n == 10 || n == 26) && psk.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// `handler.cpp:295`: create a fresh RFC 4122 version-4-shaped UUID.
+fn new_uuid() -> String {
+    if let Ok(uuid) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") {
+        return uuid.trim().to_string();
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let n = nanos ^ u128::from(NEXT.fetch_add(1, Ordering::Relaxed));
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        n as u32,
+        (n >> 32) as u16,
+        ((n >> 48) as u16) & 0x0fff,
+        (((n >> 64) as u16) & 0x3fff) | 0x8000,
+        (n >> 80) & 0xffffffffffff
+    )
+}
+
+/// `handler.cpp:293-371`: wrap a D-Bus variant value.
+fn value<T: Into<Value<'static>>>(v: T) -> OwnedValue {
+    OwnedValue::try_from(v.into()).unwrap_or(OwnedValue::from(false))
+}

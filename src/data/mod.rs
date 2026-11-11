@@ -11,6 +11,7 @@ pub mod gpu;
 pub mod launchers;
 pub mod netq;
 pub mod nm;
+pub mod wifi_menu;
 pub mod ping;
 pub mod proc;
 pub mod runapp;
