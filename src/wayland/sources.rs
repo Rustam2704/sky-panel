@@ -49,6 +49,8 @@ pub struct Sources {
     _pulse: Option<pulse::Handle>,
     /// 2.4b: the popup-state service (`org.sky.PopupState`) and its last verdict
     popup: Option<popupstate::Handle>,
+    /// the door of the popup-state model for the panel's own menu window (`popupstate::Input::Panel`)
+    popup_input: Option<channel::Sender<popupstate::Input>>,
     /// step 5.4: the kickoff host (a desktop-hosted kickoff applet per output, the available screen rect); lives as long as the process
     kickoff: Option<plasmashell::Handle>,
     /// the keyboard layout worker runs (started when the first visible layout item exists)
@@ -59,6 +61,14 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// The panel's own menu window opened at `(centre, y)` (global logical px) or closed: the popup-state model hears it like
+    /// the other producers, so the item's underline and `org.sky.PopupState` follow.
+    pub(crate) fn panel_menu(&self, open: Option<(f64, f64)>) {
+        if let Some(tx) = &self.popup_input {
+            let _ = tx.send(popupstate::Input::Panel(open));
+        }
+    }
+
     /// Read the environment (the bench seams) and build the sources that need no loop. Nothing runs yet.
     pub fn new(env: &dyn Fn(&str) -> Option<String>) -> Sources {
         let net = match netq::system(env) {
@@ -82,6 +92,7 @@ impl Sources {
             launchers: None,
             _pulse: None,
             popup: None,
+            popup_input: None,
             kickoff: None,
             keyboard_started: false,
             settings: crate::settings::watch::Debounce::default(),
@@ -252,6 +263,8 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
 
     // popup state (2.4b): `org.sky.PopupState`, the open-menu file and the menu service's presence; the model lives in the loop
     let (tx, rx): (_, Channel<popupstate::Input>) = channel::channel();
+    // the panel's own menu window reports itself through the same door as the other producers
+    app.sources.popup_input = Some(tx.clone());
     let tx = std::sync::Mutex::new(tx);
     match popupstate::spawn(popupstate::Config::from_env(env), std::sync::Arc::new(move |input| {
         if let Ok(tx) = tx.lock() {
@@ -274,6 +287,9 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
                 if out.close_own_menu {
                     log::info("popup-close-own-menu", &[]);
                     h.close_own_menu();
+                }
+                if out.close_panel_menu {
+                    app.close_wifi();
                 }
                 if let Some(published) = &out.published {
                     h.publish(published);

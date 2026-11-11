@@ -7,6 +7,7 @@
  *   fake-input tap X Y [HOLD_MS]         touch down + up (touch_* requests need fake_input v2+)
  *   fake-input swipe X0 Y0 X1 Y1 [MS]    one touch point, 10 motion steps
  *   fake-input hold X Y MS               motion, then keep the fake device (and its seat capabilities) alive for MS ms
+ *   fake-input key CODE [CODE...]        press and release each evdev key code in turn (keyboard_key needs fake_input v4)
  * Build: lib/build.sh <outdir>. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@ static struct org_kde_kwin_fake_input *fake;
 static uint32_t fake_version;
 static void global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version) {
     if (!strcmp(iface, "org_kde_kwin_fake_input")) {
-        fake_version = version < 3 ? version : 3;
+        fake_version = version < 4 ? version : 4;
         fake = wl_registry_bind(r, name, &org_kde_kwin_fake_input_interface, fake_version);
     }
 }
@@ -28,14 +29,16 @@ static const struct wl_registry_listener listener = { global, remove_ };
 static struct wl_display *display;
 static void flush(unsigned ms) { wl_display_roundtrip(display); usleep(ms * 1000); }
 static int usage(void) {
-    fprintf(stderr, "usage: fake-input move X Y | left|right|middle X Y | scroll X Y STEPS | hscroll X Y STEPS | hold X Y MS | tap X Y [HOLD_MS] | swipe X0 Y0 X1 Y1 [MS]\n");
+    fprintf(stderr, "usage: fake-input key CODE... | move X Y | left|right|middle X Y | scroll X Y STEPS | hscroll X Y STEPS | hold X Y MS | tap X Y [HOLD_MS] | swipe X0 Y0 X1 Y1 [MS]\n");
     return 2;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) return usage();
+    if (argc < 3) return usage();
     const char *cmd = argv[1];
-    double x = atof(argv[2]), y = atof(argv[3]);
+    int keys = !strcmp(cmd, "key");
+    if (!keys && argc < 4) return usage();
+    double x = keys ? 0 : atof(argv[2]), y = keys ? 0 : atof(argv[3]);
     display = wl_display_connect(NULL);
     if (!display) { fprintf(stderr, "no wayland display\n"); return 1; }
     struct wl_registry *registry = wl_display_get_registry(display);
@@ -46,6 +49,16 @@ int main(int argc, char **argv) {
     /* KWin creates the fake device (pointer+keyboard+touch caps) at bind and removes it at disconnect; clients bind wl_pointer/
      * wl_touch only after the capabilities event, so give them time before the first event or touch_down is lost */
     flush(250);
+    if (keys) {
+        if (fake_version < 4) { fprintf(stderr, "fake_input v%u has no keyboard_key\n", fake_version); return 3; }
+        for (int i = 2; i < argc; ++i) {
+            unsigned code = (unsigned)atoi(argv[i]);
+            org_kde_kwin_fake_input_keyboard_key(fake, code, 1); flush(40);
+            org_kde_kwin_fake_input_keyboard_key(fake, code, 0); flush(40);
+        }
+        wl_display_disconnect(display);
+        return 0;
+    }
     if (!strcmp(cmd, "tap") || !strcmp(cmd, "swipe")) {
         if (fake_version < 2) { fprintf(stderr, "fake_input v%u has no touch requests\n", fake_version); return 3; }
         double x1 = x, y1 = y; unsigned ms = 80;

@@ -68,7 +68,8 @@ run_scenario() {
     # the strip's digits (`cell-<n>`) are mouse areas of the strip scenario, not part of the click table
     local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out" | grep -v '^cell-') || { echo 'FAIL: no hit-table line'; return 1; }
     echo "AREAS: $(tr '\n' ';' <<<"$aim")"
-    declare -A MENU=([wifi]=wifi [ping]=info [weather]=weather [clock]=time [date]=calendar [power]=session [battery]=power [audio]=audio)
+    # wifi is not in this table since 11.11: its menu is the panel's own window (scenario wifi-menu), not a call to the menu service
+    declare -A MENU=([ping]=info [weather]=weather [clock]=time [date]=calendar [power]=session [battery]=power [audio]=audio)
     local button
     for button in left middle; do
         while read -r k x y; do
@@ -100,6 +101,11 @@ run_scenario() {
                     rm -f "$PANEL_BENCH_DIR/cmd-ran" ;;
                 layout) fexpect "$K" 'member=switchToNextLayout' "$mk" 1 "layout $button: switchToNextLayout" || rc=1 ;;
                 cpu|memory) fexpect "$S" '^kitty --class btop-float -e btop$' "$ms" 1 "$k $button: kitty btop-float" || rc=1 ;;
+                wifi)
+                    expect_ev "$n" "event=action item=wifi button=$button do=wifi-menu" 1 "wifi $button: the panel's own menu" || rc=1
+                    fexpect "$M" '^toggle ' "$mm" 0 "wifi $button: no call to the menu service" || rc=1
+                    # the menu closes with a second click on its item (the next item's press would close it too)
+                    finput "$button" "$x" "$y"; sleep "$pause" ;;
                 gpu)
                     expect_ev "$n" "event=action item=gpu button=$button do=nothing" 1 'gpu: do nothing' || rc=1
                     fexpect "$M" '.' "$mm" 0 "gpu $button: no menu call" || rc=1; fexpect "$S" '.' "$ms" 0 "gpu $button: no process" || rc=1 ;;
@@ -128,19 +134,19 @@ PY
     fexpect "$A" '^pressed kmix increase_volume$' "$ma" 1 'audio wheel up: kmix increase_volume' || rc=1
     ma=$(wc -l <"$A"); finput scroll "$x" "$y" 1; sleep "$pause"
     fexpect "$A" '^pressed kmix decrease_volume$' "$ma" 1 'audio wheel down: kmix decrease_volume' || rc=1
-    # R-11 (review B1): the menu service hangs (SIGSTOP: owns org.sky.Menu, answers nothing). Wifi click (ToggleAt, never answered), then the
+    # R-11 (review B1): the menu service hangs (SIGSTOP: owns org.sky.Menu, answers nothing). Weather click (ToggleAt, never answered), then the
     # apple (Close, never answered + invokeShortcut): the launcher invocation must reach the RECEIVER (the kglobalaccel recorder) in < 1 s.
     local MM="$PANEL_BENCH_DIR/menumon.log" t0 t1 ms
     kill -STOP "$menud_pid"; sleep 0.3
     mm=$(wc -l <"$MM"); ma=$(wc -l <"$A"); n=$(log_n)
-    read -r k x y <<<"$(grep '^wifi ' <<<"$aim")"; finput left "$x" "$y"; sleep 0.3
+    read -r k x y <<<"$(grep '^weather ' <<<"$aim")"; finput left "$x" "$y"; sleep 0.3
     read -r k x y <<<"$(grep '^apple ' <<<"$aim")"; t0=$(date +%s%N); finput left "$x" "$y"
     for ((i=0; i<20; ++i)); do [[ $(fcount "$A" '^pressed plasmashell activate application launcher$' "$ma") -ge 1 ]] && break; sleep .05; done
     t1=$(date +%s%N); ms=$(( (t1 - t0) / 1000000 ))
     if [[ $(fcount "$A" '^pressed plasmashell activate application launcher$' "$ma") == 1 && $ms -lt 1000 ]]; then
-        echo "OK   hung menu service: the apple's launcher reached the receiver (kglobalaccel client) in $ms ms (< 1000, wifi click before it, nothing answered)"
+        echo "OK   hung menu service: the apple's launcher reached the receiver (kglobalaccel client) in $ms ms (< 1000, weather click before it, nothing answered)"
     else echo "FAIL: hung menu service: the launcher invocation did not reach the receiver in < 1 s (waited $ms ms, got $(fcount "$A" '^pressed plasmashell activate application launcher$' "$ma"))"; rc=1; fi
-    fexpect "$MM" 'member=ToggleAt' "$mm" 1 'hung menu service: ToggleAt wifi was sent (on the wire, never answered)' || rc=1
+    fexpect "$MM" 'member=ToggleAt' "$mm" 1 'hung menu service: ToggleAt weather was sent (on the wire, never answered)' || rc=1
     fexpect "$MM" 'member=Close' "$mm" 1 'hung menu service: Close was sent (on the wire, never answered)' || rc=1
     # a third click on another item is answered at once too: the layout switch (KWin's keyboard service answers)
     mk=$(wc -l <"$K"); read -r k x y <<<"$(grep '^layout ' <<<"$aim")"; finput left "$x" "$y"

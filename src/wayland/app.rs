@@ -604,8 +604,13 @@ impl App {
             return;
         }
         let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
-        if matches!(ev, Ev::Button { button: super::input::Button::Left, down: true, .. }) {
+        // a press on the panel while the network menu is open closes the menu (the grab belongs to this client, so the
+        // compositor sends no `popup_done` for it); the click on the Wi-Fi item itself then must not open it again
+        if matches!(ev, Ev::Button { down: true, .. }) {
             self.wifi_open_at_press = self.wifi_popup.is_open();
+            if self.wifi_open_at_press {
+                self.close_wifi();
+            }
         }
         let id = self.panels[at].id;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
@@ -628,7 +633,7 @@ impl App {
     }
 
     /// Global logical position of a panel's output (`xdg_output`); (0, 0) while the compositor has not said.
-    fn origin_of(&self, panel: &Panel) -> (i32, i32) {
+    pub(crate) fn origin_of(&self, panel: &Panel) -> (i32, i32) {
         self.output_state.info(&panel.output).and_then(|i| i.logical_position).unwrap_or((0, 0))
     }
 

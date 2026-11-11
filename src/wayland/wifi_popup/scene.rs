@@ -60,6 +60,19 @@ pub enum Hit {
     BtCancel,
 }
 
+impl Hit {
+    /// The control's name for the journal; a network or a device is named by its object path.
+    pub fn name(&self) -> String {
+        match self {
+            Hit::Row(key) | Hit::Disconnect(key) => format!("{}:{}{}", if matches!(self, Hit::Row(_)) { "row" } else { "disconnect" }, key.connection_path, if key.connection_path == "/" { key.ap_path.as_str() } else { "" }),
+            Hit::BtDevice(path) => format!("bt-device:{path}"),
+            Hit::BtForget(path) => format!("bt-forget:{path}"),
+            Hit::Tab(tab) => format!("tab:{tab:?}").to_lowercase(),
+            other => format!("{other:?}").to_lowercase(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Normal,

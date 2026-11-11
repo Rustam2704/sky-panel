@@ -147,6 +147,9 @@ pub enum Input {
     Own(OwnFile),
     /// Who owns `org.sky.Menu`: `present`, and `initial` = the answer to the question asked at start (not a change).
     MenuOwner { present: bool, initial: bool },
+    /// The panel's own menu window (the network menu, `wayland/wifi_popup.rs`): `(centre, y)` while it is open, as the menu
+    /// service writes them for its menus (the item's centre, the panel's bottom; global logical px); `None` when it closed.
+    Panel(Option<(f64, f64)>),
 }
 
 /// The file `$XDG_RUNTIME_DIR/sky-menu-open` as the worker read it.
@@ -304,6 +307,8 @@ pub struct Outcome {
     pub published: Option<Published>,
     /// the `Set` was rejected (the caller logs it, the reply was sent at once); the state is as `popupd` leaves it
     pub error: Option<SetError>,
+    /// the panel's own menu is open and a native popup just opened: the panel closes its menu (as `close_own_menu` for the service's)
+    pub close_panel_menu: bool,
 }
 
 /// `popupd`'s variables: `native`, `last` and the file (`sky-popupd:18-20`).
@@ -312,6 +317,8 @@ pub struct State {
     native: Option<Native>,
     own: OwnFile,
     menu: Menu,
+    /// the panel's own menu window, known first-hand (no file, no service in between)
+    panel: Option<(f64, f64)>,
     last: Option<String>,
     current: Published,
 }
@@ -325,7 +332,7 @@ impl Default for State {
 impl State {
     /// `native = None`, `last = None`, then the initial `publish()` of line 88 (no signal); the file is not yet known.
     pub fn new() -> State {
-        let mut s = State { native: None, own: OwnFile::Missing, menu: Menu::Unknown, last: None, current: Published::NONE };
+        let mut s = State { native: None, own: OwnFile::Missing, menu: Menu::Unknown, panel: None, last: None, current: Published::NONE };
         let _ = s.publish();
         s
     }
@@ -360,7 +367,9 @@ impl State {
     /// `publish()`: the new verdict, `Some` when the text differs from the last one.
     fn publish(&mut self) -> Option<Published> {
         let (own_centre, own_y) = self.own_values();
-        let (centre, y) = match (own_centre, self.native) {
+        let (centre, y) = match (self.panel.map(|p| p.0).or(own_centre), self.native) {
+            // the panel's own window speaks first: it is open on this very click, the file follows a service's menu
+            (Some(c), _) if self.panel.is_some() => (Some(Num::Float(c)), self.panel.map(|p| Num::Float(p.1))),
             (Some(c), _) => (Some(Num::Float(c)), own_y.map(Num::Float)),
             // `centre, y = native`: BOTH values come from the native popup (the file's `y` is dropped with its missing centre)
             (None, Some(n)) => (Some(Num::Float(n.centre)), Some(n.y)),
@@ -386,15 +395,20 @@ impl State {
                     // the original raised here: no publish, no reply, `native` as the loop left it
                     return Outcome { error: Some(e), ..Outcome::default() };
                 }
-                let close_own_menu = self.native.is_some() && was.is_none() && self.own_file_exists();
+                let opened = self.native.is_some() && was.is_none();
+                let close_own_menu = opened && self.own_file_exists();
                 // `close_own_menu()` runs BEFORE `publish()`: the file is still there, this publish still shows the own menu
-                Outcome { close_own_menu, published: self.publish(), error: None }
+                Outcome { close_own_menu, published: self.publish(), error: None, close_panel_menu: opened && self.panel.is_some() }
             }
             Input::Own(file) => {
                 self.own = file;
                 if let Menu::Present { fresh } = &mut self.menu {
                     *fresh = true;
                 }
+                Outcome { published: self.publish(), ..Outcome::default() }
+            }
+            Input::Panel(open) => {
+                self.panel = open;
                 Outcome { published: self.publish(), ..Outcome::default() }
             }
             Input::MenuOwner { present, initial } => {
@@ -858,6 +872,25 @@ mod tests {
         assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 1100.0, "y": 47}"#.to_string()), "closed: the native one is shown");
         let out = s.apply(Input::Set("[]".into()));
         assert_eq!(out.published, Some(Published::NONE));
+    }
+
+    /// The panel's own menu window (the network menu): known first-hand, it needs neither the file nor the menu service;
+    /// a native popup that opens over it closes it; when it closes, what else is open shows again.
+    #[test]
+    fn the_panels_own_menu_is_published_without_file_or_service() {
+        let mut s = State::new();
+        s.apply(Input::MenuOwner { present: false, initial: true });
+        let out = s.apply(Input::Panel(Some((1296.0, 47.0))));
+        assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 1296.0, "y": 47.0}"#.to_string()));
+        assert_eq!(s.active(), Active { centre: 1296.0, y: 47.0 });
+        let out = s.apply(Input::Set(rows(&[&popup_row(1000.0, 47, 200.0)])));
+        assert!(out.close_panel_menu && !out.close_own_menu, "a native popup opened: the panel closes its own menu");
+        assert_eq!(out.published, None, "until it has closed, the panel's menu is what is shown");
+        let out = s.apply(Input::Panel(None));
+        assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 1100.0, "y": 47}"#.to_string()), "closed: the native one is shown");
+        let out = s.apply(Input::Set("[]".into()));
+        assert_eq!(out.published, Some(Published::NONE));
+        assert!(!s.apply(Input::Set(rows(&[&popup_row(1000.0, 47, 200.0)]))).close_panel_menu, "nothing of the panel's is open");
     }
 
     // parity: G2-015, G2-017 (the instant between create and write; an unreadable path: no centre, but the file exists)

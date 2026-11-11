@@ -360,6 +360,8 @@ impl WifiPopup {
 
     fn activate(&mut self, hit: Hit) -> After {
         let on = self.snapshot.wireless_enabled && self.snapshot.hardware_enabled;
+        // every click is in the journal (which control, never what was typed): a menu that "does not listen" can be read back
+        log::info("wifi-menu", &[("click", &hit.name())]);
         match hit {
             Hit::Tab(tab) => {
                 self.collapse();
@@ -591,14 +593,11 @@ impl Dispatch2<XdgPopup, App> for PopupData {
         _: &Connection,
         _: &QueueHandle<App>,
     ) {
-        if let xdg_popup::Event::PopupDone = event
-            && app
-                .wifi_popup
-                .open
-                .as_ref()
-                .is_some_and(|o| o.generation == self.generation)
-        {
-            app.close_wifi();
+        match event {
+            // where KWin put the menu (the layer surface's coordinates): the journal can answer "where was it"
+            xdg_popup::Event::Configure { x, y, width, height } => log::info("wifi-menu", &[("state", "placed"), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{width}x{height}"))]),
+            xdg_popup::Event::PopupDone if app.wifi_popup.open.as_ref().is_some_and(|o| o.generation == self.generation) => app.close_wifi(),
+            _ => {}
         }
     }
 }
@@ -680,6 +679,7 @@ impl App {
             return;
         };
         let serial = self.seat.press_serial;
+        let origin = self.origin_of(panel);
         let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
         let size = (placement.logical.0 as i32, placement.logical.1 as i32);
         if let Some(h) = self.loop_handle.clone() {
@@ -709,12 +709,16 @@ impl App {
         ) {
             layer.set_keyboard_interactivity(interactivity(false));
             surface.commit();
+            return;
         }
+        // the item's underline: the menu is open under its centre, at the panel's bottom
+        self.sources.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + size.1))));
     }
     pub(crate) fn close_wifi(&mut self) {
         let Some(id) = self.wifi_popup.close() else {
             return;
         };
+        self.sources.panel_menu(None);
         if let Some(panel) = self.panels.iter().find(|p| p.id == id) {
             panel
                 .layer()

@@ -24,14 +24,12 @@ pub struct SystemNmBus {
 
 /// `networkmodel.cpp:202-345`: read-only model and explicit NM operations.
 impl SystemNmBus {
-    /// `networkmodel.cpp:202`: socket-first, avoiding `Connection::system()`'s pool timer.
+    /// The system bus (`DBUS_SYSTEM_BUS_ADDRESS`, else the standard socket), opened socket-first as every bus of the panel
+    /// (`dbus::connect`: no pool thread that wakes twice a second). The method timeout is long enough for NetworkManager to
+    /// answer an activation.
     pub fn connect() -> Result<Self, String> {
-        let connection =
-            zbus::blocking::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")
-                .map_err(err)?
-                .build()
-                .map_err(err)?;
-        Ok(Self { connection })
+        let address = zbus::Address::system().map_err(err)?;
+        Ok(Self { connection: crate::dbus::connect_with_timeout(&address, std::time::Duration::from_secs(30)).map_err(err)? })
     }
 
     /// `networkmodel.cpp:202-228`: one-shot read-only diagnostic snapshot.

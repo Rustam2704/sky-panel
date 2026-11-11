@@ -1,0 +1,78 @@
+# wifi-menu: the panel's own network menu (src/wayland/wifi_popup.rs) driven by real pointer and KEYBOARD input in the bench
+# KWin, on a private "system" bus with a stand-in NetworkManager (lib/fake-nm.py) — the owner's network is never touched.
+# Proves what a unit test cannot: a grabbed xdg_popup of the panel's layer surface gets the keyboard (the key of a new
+# network is typed in its row and reaches AddAndActivateConnection), a saved network is activated by its exact objects,
+# Escape and a click elsewhere close the menu, the click that closed it does not reopen it, the next click does.
+SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
+source "$here/lib/fakes.sh"
+scenario_prepare() { scene_fakes; export SKY_FIXED_TIME=1793805726.0; export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$PANEL_BENCH_DIR/system-bus"; }
+scenario_pre_panel() {
+    dbus-daemon --session --address="$DBUS_SYSTEM_BUS_ADDRESS" --nofork >"$PANEL_BENCH_DIR/system-bus.log" 2>&1 &
+    local i; for ((i=0; i<50; ++i)); do [[ -S $PANEL_BENCH_DIR/system-bus ]] && break; sleep .1; done
+    python3 "$here/lib/fake-nm.py" >"$PANEL_BENCH_DIR/fake-nm.log" 2>&1 &
+    for ((i=0; i<50; ++i)); do grep -q 'fake-nm ready' "$PANEL_BENCH_DIR/fake-nm.log" 2>/dev/null && break; sleep .1; done
+    grep -q 'fake-nm ready' "$PANEL_BENCH_DIR/fake-nm.log" || { echo 'FAIL: the NetworkManager stand-in did not start'; cat "$PANEL_BENCH_DIR/fake-nm.log"; return 1; }
+    python3 "$here/lib/fake-keyboard.py" >>"$PANEL_BENCH_DIR/keyboard.log" 2>&1 &
+    for ((i=0; i<50; ++i)); do bus_has org.kde.keyboard && return 0; sleep .2; done
+    echo 'FAIL: the keyboard stand-in did not take its name'; return 1
+}
+nm_count() { grep -c -- "$1" "$PANEL_BENCH_DIR/fake-nm.log" || :; }
+expect_nm() { local got; got=$(nm_count "$1"); if [[ $got == "$2" ]]; then echo "OK   $3 ($got x /$1/)"; else echo "FAIL $3: want $2 x /$1/, got $got"; sed 's/^/     /' "$PANEL_BENCH_DIR/fake-nm.log" | grep -v RequestScan | tail -8; return 1; fi; }
+run_scenario() {
+    need_panel || return $?
+    source "$here/lib/outputs.sh"; source "$here/lib/state.sh"; source "$here/lib/popup.sh"
+    local rc=0 n wx wy px py pause="${PANEL_RUST_INPUT_PAUSE:-0.7}"
+    sleep "${PANEL_RUST_SCENE_SETTLE:-6}"
+    read -r _ wx wy <<<"$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | awk '$1 == "wifi"')"
+    [[ -n ${wx:-} ]] || { echo 'FAIL: no hit-table area for wifi'; return 1; }
+    open_menu() { n=$(log_n); finput left "$wx" "$wy"; wait_ev "$n" 'event=wifi-menu state=placed' 1 5 || { echo "FAIL: the menu did not open ($1)"; return 1; }; sleep "$pause"; }
+    # row <index>: the centre of the list's row (scene.rs: the list starts 16 px in and 112 px down, a row is 37 px, 4 px apart)
+    row() { echo "$(( px + 16 + 205 )) $(( py + 112 + $1 * 41 + 18 ))"; }
+
+    # --- open: placed under the item, 6 px under the panel ---------------------------------------------------------------------------
+    mark 'open'; open_menu first || return 1
+    read -r px py <<<"$(ev_since 0 | sed -n 's/.*event=wifi-menu state=placed x=\([-0-9]*\) y=\([-0-9]*\).*/\1 \2/p' | tail -1)"
+    echo "MENU at $px $py (wifi item at $wx $wy)"
+    [[ $py == 53 ]] && echo 'OK   the menu hangs 6 px under the 47 px panel' || { echo "FAIL the menu's top is $py, want 53"; rc=1; }
+    expect_ev 0 'event=underline item=wifi on=true' 1 'the item is underlined while its menu is open' || rc=1
+    expect_ev 0 'event=underline item=wifi on=false' 0 'and stays underlined' || rc=1
+    shotm wifi-menu-open
+    # --- a saved network: one click, the exact profile, device and access point --------------------------------------------------------
+    mark 'saved network'; n=$(log_n)
+    finput left $(row 0); sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu click=row:/org/freedesktop/NetworkManager/Settings/1' 1 'the click on the saved network is in the journal' || rc=1
+    expect_nm 'ActivateConnection connection=/org/freedesktop/NetworkManager/Settings/1 device=/org/freedesktop/NetworkManager/Devices/1 ap=/org/freedesktop/NetworkManager/AccessPoint/1' 1 'NetworkManager got the exact profile, device and access point' || rc=1
+    # --- a new secured network: its key is typed in its own line and sent with the connection ------------------------------------------
+    mark 'new secured network'; n=$(log_n)
+    finput left $(row 1); sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu click="row:/Bench Cafe' 1 'the click on the new network' || rc=1
+    expect_nm 'AddAndActivateConnection' 0 'nothing is sent before a key is typed' || rc=1
+    finput key 48 18 49 46 35 25 30 31 31 2; sleep "$pause"     # b e n c h p a s s 1
+    shotm wifi-menu-key
+    finput key 28; sleep "$pause"                                # Enter
+    expect_nm 'AddAndActivateConnection ssid=Bench Cafe key-mgmt=wpa-psk psk=benchpass1 device=/org/freedesktop/NetworkManager/Devices/1 ap=/org/freedesktop/NetworkManager/AccessPoint/2' 1 'the typed key reached NetworkManager with the exact device and access point' || rc=1
+    [[ $(ev_since "$n" | grep -ac 'benchpass1') == 0 ]] && echo 'OK   the key is not in the journal' || { echo 'FAIL the key is in the journal'; rc=1; }
+    # --- Escape closes ------------------------------------------------------------------------------------------------------------------
+    mark 'escape'; n=$(log_n)
+    finput key 1; sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu state=closed' 1 'Escape closes the menu' || rc=1
+    expect_ev "$n" 'event=underline item=wifi on=false' 1 'the underline goes with the menu' || rc=1
+    # --- a click elsewhere closes; the keyboard goes back -------------------------------------------------------------------------------
+    mark 'click elsewhere'; open_menu second || return 1
+    n=$(log_n); finput left 300 900; sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu state=closed' 1 'a click elsewhere closes the menu' || rc=1
+    # --- the item toggles: the click that closes does not reopen, the next one opens ----------------------------------------------------
+    mark 'toggle'; open_menu third || return 1
+    n=$(log_n); finput left "$wx" "$wy"; sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu state=closed' 1 'a click on the item closes the open menu' || rc=1
+    expect_ev "$n" 'event=wifi-menu state=open' 0 'and that click does not open it again' || rc=1
+    open_menu fourth || return 1
+    # --- the Bluetooth tab (no BlueZ on the private bus: the page offers to start the service) ------------------------------------------
+    mark 'bluetooth tab'; n=$(log_n)
+    finput left $(( px + 16 + 187 + 90 )) $(( py + 16 + 18 )); sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu click=tab:bluetooth' 1 'the Bluetooth tab is clicked' || rc=1
+    shotm wifi-menu-bluetooth
+    finput key 1; sleep "$pause"
+    [[ $rc == 0 ]] || { echo '--- fake-nm.log'; grep -v RequestScan "$PANEL_BENCH_DIR/fake-nm.log" | tail -12; }
+    return $rc
+}

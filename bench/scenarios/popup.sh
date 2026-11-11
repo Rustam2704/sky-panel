@@ -63,21 +63,22 @@ run_scenario() {
     menu_call Close; sleep "$pause"
     expect_ev "$n" 'event=underline item=audio on=false' 1 'Close(): audio off' || rc=1
     # --- optimistic press: the underline flips with the press, the published state agrees and moves nothing ---------------------------
-    local aim wy; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | awk '$1 == "wifi"'); read -r _ wx wy <<<"$aim"
-    n=$(log_n); mark 'press wifi (the click calls ToggleAt itself: step 2.4a)'
+    local aim wy; local px=$wx; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | awk '$1 == "weather"'); read -r _ wx wy <<<"$aim"   # the press is tried on an item whose menu is the service's (the wifi menu is the panel's own: scenario wifi-menu)
+    n=$(log_n); mark 'press weather (the click calls ToggleAt itself: step 2.4a)'
     finput left "$wx" "$wy"; sleep "$pause"
-    expect_ev "$n" 'event=press item=wifi button=left source=pointer underline=on' 1 'press: underline on at the press' || rc=1
-    expect_ev "$n" 'event=action item=wifi button=left do=menu menu=wifi' 1 'the click calls org.sky.Menu.ToggleAt itself' || rc=1
+    expect_ev "$n" 'event=press item=weather button=left source=pointer underline=on' 1 'press: underline on at the press' || rc=1
+    expect_ev "$n" 'event=action item=weather button=left do=menu menu=weather' 1 'the click calls org.sky.Menu.ToggleAt itself' || rc=1
     expect_ev "$n" 'event=popup-state ' 1 'published after the open' || rc=1
     # the optimistic value comes first, the published one agrees and moves nothing: the press is logged before the state, one underline change
-    tail -n +"$(( n + 1 ))" "$PANEL_LOG" | awk '/event=press item=wifi/ && !p { p = NR } /event=popup-state / && !s { s = NR } END { exit !(p && s && p < s) }' \
+    tail -n +"$(( n + 1 ))" "$PANEL_LOG" | awk '/event=press item=weather/ && !p { p = NR } /event=popup-state / && !s { s = NR } END { exit !(p && s && p < s) }' \
         && echo 'OK   the press (optimistic underline) is logged before the published state' || { echo 'FAIL: the published state came before the press'; rc=1; }
     expect_ev "$n" 'event=underline ' 1 'the published state agrees with the optimistic one: no flicker' || rc=1
-    n=$(log_n); mark 'press wifi again (close)'
+    n=$(log_n); mark 'press weather again (close)'
     finput left "$wx" "$wy"; sleep "$pause"
-    expect_ev "$n" 'event=press item=wifi button=left source=pointer underline=off' 1 'second press: underline off at once' || rc=1
+    expect_ev "$n" 'event=press item=weather button=left source=pointer underline=off' 1 'second press: underline off at once' || rc=1
     expect_ev "$n" "$NULL_STATE" 1 'published null after the close' || rc=1
-    expect_ev "$n" 'event=underline item=wifi on=false' 1 'one underline-off in all' || rc=1
+    expect_ev "$n" 'event=underline item=weather on=false' 1 'one underline-off in all' || rc=1
+    wx=$px
     # --- a native applet popup (real kickoff) closes the open own menu --------------------------------------------------------------------
     mark 'kickoff into the desktop containment'
     evaluate 'var ds=desktops(); for (var i=0;i<ds.length;i++){ ds[i].addWidget("org.kde.plasma.kickoff") } print("ok")' >/dev/null; sleep 4
