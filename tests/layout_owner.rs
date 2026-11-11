@@ -71,6 +71,7 @@ fn run_at(window: f64) -> layout::Layout {
         picture: &pic,
         fallback_width: &fb,
         strip_cells: 6,
+        sni_icon_size: 44.0,
     };
     layout::layout(&owner_items(), &params)
 }
@@ -201,15 +202,19 @@ fn pictures_of(which: &str) {
 fn strip_cells_and_blank_slots() {
     let (lay, rows) = run("v14");
     let ws = lay.slots.iter().find(|s| s.key == "workspace").expect("workspace");
-    // All six areas divide the original 472 ref px strip equally.
+    // The old six-pixel separation is now represented by the cell geometry itself.
     let first = ws.cells[0];
     assert_eq!((first.y, first.h), (4.0, 39.0));
     assert!(first.x >= ws.rect.x && ws.cells[5].right() <= ws.rect.right());
-    assert!((first.w - 472.0 / 6.0 / 1.4).abs() < 1e-9);
+    assert!((first.w - (472.0 / 1.4 - 5.0 * layout::STRIP_CELL_GAP) / 6.0).abs() < 1e-9);
     assert_eq!(ws.cells.len(), 6);
     let widths: Vec<f64> = ws.cells.iter().map(|c| c.w).collect();
     assert!(widths.iter().all(|w| (*w - first.w).abs() < 1e-9));
-    assert!((widths.iter().sum::<f64>() - 472.0 / 1.4).abs() < 1e-9);
+    assert!((widths.iter().sum::<f64>() + 5.0 * layout::STRIP_CELL_GAP - 472.0 / 1.4).abs() < 1e-9);
+    for pair in ws.cells.windows(2) {
+        assert!((pair[1].x - pair[0].right() - layout::STRIP_CELL_GAP).abs() < 1e-9);
+    }
+    assert!((first.x - ws.rect.x - (ws.rect.right() - ws.cells[5].right())).abs() < 1e-9);
     // kickoff blank slot (rule K): 39 x 39 at (57, 4); its hit rect is the slot
     let kick = lay.slots.iter().find(|s| s.key == "kickoff").expect("kickoff");
     assert_eq!((kick.rect.x, kick.rect.w, kick.hit), (57.0, 39.0, Some(kick.rect)));
@@ -226,31 +231,18 @@ fn strip_cells_and_blank_slots() {
 
 #[test]
 fn strip_areas_match_digits_and_drag_frames_at_both_scales() {
-    // The historical eDP-1 scene logged cells=1232,5,1704,61 in device px.
-    // Its six old cells began at 1232 / 1.4 logical px. The owner fixture
-    // shares the workspace metrics, so its old x=927 gives the layout shift.
     let lay = run_at(2058.0);
     let index = lay.slots.iter().position(|s| s.key == "workspace").expect("strip");
     let slot = &lay.slots[index];
-    let before_x = 1232.0 / 1.4;
-    let shift = slot.cells[0].x - 927.0;
-    let width = 472.0 / 6.0 / 1.4;
     for dpr in [1.0, 1.4] {
         let rows = sky_panel::data::strip_files::rows(&slot.cells, (0, 0));
         for (i, (cell, row)) in slot.cells.iter().zip(&rows).enumerate() {
             let digit = cell.x + cell.w / 2.0;
-            // The helper's fractional offset retains the published centre.
             let frame_centre = row.x + row.w / 2.0;
-            let projected_x = before_x + shift + i as f64 * width;
-            println!("dpr={dpr} area {}: old=({:.3},{:.3},{:.3},{:.3}) old_digit={:.3} old_frame=({:.3},{:.3},{:.3},{:.3}) new=({:.3},{:.3},{:.3},{:.3}) new_digit={:.3} new_frame=({:.3},{:.3},{:.3},{:.3})",
-                i + 1, before_x + i as f64 * width, 4.0, width, 39.0,
-                before_x + (i as f64 + 0.5) * width,
-                (before_x + i as f64 * width).round() + 3.5, 4.0 + 7.5, width.round() - 7.0, 39.0 - 15.0,
-                projected_x, cell.y, cell.w, cell.h, projected_x + width / 2.0,
-                projected_x + 0.5, cell.y + 0.5, cell.w - 1.0, cell.h - 1.0);
             assert!((digit - frame_centre).abs() * dpr <= 0.5, "digit {i}: frame centre {frame_centre}, digit {digit}");
-            assert!((cell.w - width).abs() < 1e-9);
+            assert_eq!((row.x, row.y, row.w, row.h), (cell.x, cell.y, cell.w, cell.h));
             assert!(cell.x >= slot.rect.x - 1e-9 && cell.right() <= slot.rect.right() + 1e-9);
+            if i > 0 { assert!((cell.x - slot.cells[i - 1].right() - layout::STRIP_CELL_GAP).abs() < 1e-9); }
         }
     }
     assert!(slot.cells[0].x >= lay.slots[index - 1].rect.right());
@@ -278,7 +270,7 @@ fn own_item_widths_follow_the_indicator_expressions() {
     };
     let none = |_: &str| None;
     let fb = |_: &str| 0.0;
-    let params = Params { window_width: 800.0, trays: TrayWidths::default(), no_trays: true, dock_row_width: 0.0, picture: &none, fallback_width: &fb, strip_cells: 6 };
+    let params = Params { window_width: 800.0, trays: TrayWidths::default(), no_trays: true, dock_row_width: 0.0, picture: &none, fallback_width: &fb, strip_cells: 6, sni_icon_size: 44.0 };
     let lay = layout::layout(&[item("gap", "g", 0, 1.0, Some(30)), item("launcher", "l", 12, 1.0, None), item("launcher", "m", 12, 1.5, None)], &params);
     assert_eq!(lay.slots[0].hint, 30.0 / 1.4);
     // launcher: px(44)/1.4 + (12 - 7)/1.4, the icon px(40)/1.4 centred (+ the gap term)

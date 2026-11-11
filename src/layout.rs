@@ -53,6 +53,8 @@ pub const SPACER_MIN: f64 = 1.0;
 pub const DOCK_ICON: f64 = 44.0;
 /// Six equal workspace cells, with the original 472 reference px total.
 pub const STRIP_CELLS: [f64; 6] = [472.0 / 6.0; 6];
+/// Visible separation of the old drop-target frames (0fe6ba84 removed their 3.5 px side insets).
+pub const STRIP_CELL_GAP: f64 = 6.0;
 
 /// Axis-aligned rectangle in panel-window logical px.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +111,8 @@ pub struct Params<'a> {
     /// Cells the workspace strip shows: `Math.min(6, stripDesktopIds.length)` (IND:644); the slot keeps its full width. 6 until the
     /// window model has said how many desktops there are.
     pub strip_cells: usize,
+    /// Logical size of the pinned application indicator, from the dock's Settings::icon_size.
+    pub sni_icon_size: f64,
 }
 
 /// What a slot is.
@@ -237,10 +241,10 @@ fn workspace_ref_width(m: &Metrics) -> f64 {
 /// Single source of the strip's digit, pointer, and exported drop-target areas.
 fn workspace_areas(slot: Rect, m: &Metrics, count: usize) -> Vec<Rect> {
     let total = workspace_ref_width(m) / REF;
-    let width = total / STRIP_CELLS.len() as f64;
+    let width = (total - (STRIP_CELLS.len() - 1) as f64 * STRIP_CELL_GAP) / STRIP_CELLS.len() as f64;
     let left = slot.x + (slot.w - total) / 2.0;
     (0..count.min(STRIP_CELLS.len()))
-        .map(|i| Rect { x: left + i as f64 * width, y: slot.y, w: width, h: slot.h })
+        .map(|i| Rect { x: left + i as f64 * (width + STRIP_CELL_GAP), y: slot.y, w: width, h: slot.h })
         .collect()
 }
 
@@ -249,6 +253,7 @@ fn art_width(item: &EffItem, m: &Metrics, p: &Params) -> (f64, Option<Picture>) 
     let pic = (p.picture)(&item.key);
     let factor = |pic: &Picture| if pic.svg { m.scale } else { 1.0 };
     match pic {
+        Some(pic) if item.kind == "sni" => (p.sni_icon_size, Some(pic)),
         Some(pic) => (js_round(pic.w * factor(&pic)) / REF, Some(pic)),
         None => {
             // no picture: `useArtSlot` only when the fallback text is empty; width = absentArtWidth (date, battery) or 0
@@ -513,8 +518,7 @@ fn finish_slot(d: &mut Draft, p: &Params) {
         _ => {
             if let Some(pic) = d.pic {
                 let factor = if pic.svg { m.scale } else { 1.0 };
-                let w = js_round(pic.w * factor) / REF;
-                let h = js_round(pic.h * factor) / REF;
+                let (w, h) = if item.kind == "sni" { (p.sni_icon_size, p.sni_icon_size) } else { (js_round(pic.w * factor) / REF, js_round(pic.h * factor) / REF) };
                 d.slot.picture = Some(Rect { x: centre_x(w), y: centre_y(h), w, h });
             }
             // the shared MouseArea spans the tray slot to the left (`width: compact.width + trayComp / 1.4`)

@@ -995,7 +995,7 @@ mod tests {
             _ => None,
         };
         let none = |_: &str| 0.0;
-        let params = Params { window_width: 2057.0, trays: TrayWidths::default(), no_trays: false, dock_row_width: 308.0, picture: &pic, fallback_width: &none, strip_cells: 6 };
+        let params = Params { window_width: 2057.0, trays: TrayWidths::default(), no_trays: false, dock_row_width: 308.0, picture: &pic, fallback_width: &none, strip_cells: 6, sni_icon_size: 44.0 };
         let laid = layout(&items, &params);
         let table = HitTable::from_layout(&laid.slots);
         let keys: Vec<&str> = table.areas.iter().map(|a| a.key.as_str()).collect();
@@ -1021,7 +1021,11 @@ mod tests {
             assert_eq!(a.rect, *r);
             assert!(a.underline.is_none() && order[a.item] == "workspace");
         }
-        assert!(cells.iter().all(|cell| (cell.rect.w - 472.0 / 6.0 / 1.4).abs() < 1e-9));
+        let expected = (472.0 / 1.4 - 5.0 * crate::layout::STRIP_CELL_GAP) / 6.0;
+        assert!(cells.iter().all(|cell| (cell.rect.w - expected).abs() < 1e-9));
+        for pair in cells.windows(2) {
+            assert!((pair[1].rect.x - pair[0].rect.right() - crate::layout::STRIP_CELL_GAP).abs() < 1e-9);
+        }
     }
 
     // parity: INP-025 parity: INP-026 parity: INP-027

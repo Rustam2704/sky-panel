@@ -10,13 +10,16 @@
 
 use std::path::{Path, PathBuf};
 
-use cosmic_text::{Attrs, Buffer, Command, FeatureTag, FontFeatures, FontSystem, Family, Metrics, Shaping, SwashCache};
+use cosmic_text::{
+    Attrs, Buffer, Command, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping,
+    SwashCache,
+};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 pub mod fc;
 pub mod ft;
 use fc::{EngineSettings, FcConfig, FontSettings};
-use ft::{QtFace, blend_pixel, pen_premultiplied};
+use ft::{GlyphBitmap, QtFace, blend_pixel, pen_premultiplied};
 
 /// Which rasteriser draws the glyphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +70,10 @@ impl Run {
     /// Device size of the picture Qt grabs for an item of this run's size (`grabToImage`: the logical size times the DPR,
     /// rounded).
     pub fn device_size(&self, dpr: f64) -> (u32, u32) {
-        ((self.width * dpr).round() as u32, (self.height * dpr).round() as u32)
+        (
+            (self.width * dpr).round() as u32,
+            (self.height * dpr).round() as u32,
+        )
     }
 }
 
@@ -97,16 +103,32 @@ impl TextEngine {
         for f in files {
             let before: Vec<_> = fs.db().faces().map(|x| x.id).collect();
             fs.db_mut().load_font_file(f)?;
-            if let Some((name, _)) = fs.db().faces().find(|x| !before.contains(&x.id)).and_then(|face| face.families.first()) {
+            if let Some((name, _)) = fs
+                .db()
+                .faces()
+                .find(|x| !before.contains(&x.id))
+                .and_then(|face| face.families.first())
+            {
                 named.push((name.clone(), f.to_path_buf()));
             }
         }
-        Ok(Self { fs, swash: SwashCache::new(), files: named, faces: Vec::new(), fc, settings: Vec::new() })
+        Ok(Self {
+            fs,
+            swash: SwashCache::new(),
+            files: named,
+            faces: Vec::new(),
+            fc,
+            settings: Vec::new(),
+        })
     }
 
     /// The family names of the loaded faces (first name of each face).
     pub fn families(&self) -> Vec<String> {
-        self.fs.db().faces().filter_map(|f| f.families.first().map(|(n, _)| n.clone())).collect()
+        self.fs
+            .db()
+            .faces()
+            .filter_map(|f| f.families.first().map(|(n, _)| n.clone()))
+            .collect()
     }
 
     /// What fontconfig says about the font `files[file]` at the logical pixel size `size_px` (`QFontconfigDatabase::setupFontEngine`:
@@ -135,7 +157,13 @@ impl TextEngine {
         if let Some(i) = self.faces.iter().position(|(k, _)| *k == key) {
             return Some(i);
         }
-        let face = QtFace::new(&self.files[file].1, f64::from(style.size_px), engine, style.bold).ok()?;
+        let face = QtFace::new(
+            &self.files[file].1,
+            f64::from(style.size_px),
+            engine,
+            style.bold,
+        )
+        .ok()?;
         self.faces.push((key, face));
         Some(self.faces.len() - 1)
     }
@@ -145,7 +173,13 @@ impl TextEngine {
     pub fn shape(&mut self, text: &str, style: &TextStyle) -> Run {
         let shaped = self.shape_ids(text, style);
         let Some(font) = self.face_index(style) else {
-            return Run { width: 0.0, baseline: 0.0, height: 0.0, glyphs: Vec::new(), font: usize::MAX };
+            return Run {
+                width: 0.0,
+                baseline: 0.0,
+                height: 0.0,
+                glyphs: Vec::new(),
+                font: usize::MAX,
+            };
         };
         let face = &self.faces[font].1;
         let mut pen = 0i64;
@@ -154,11 +188,36 @@ impl TextEngine {
         for (id, w) in shaped {
             glyphs.push(PlacedGlyph { id, x: pen });
             // the pair adjustment HarfBuzz applied (GPOS `kern`): the shaper's advance in font units minus the plain one
-            let kern_units = (f64::from(w) * upem / f64::from(style.size_px)).round() as i64 - face.units_advance(id);
+            let kern_units = (f64::from(w) * upem / f64::from(style.size_px)).round() as i64
+                - face.units_advance(id);
             pen += face.advance(id, face.scale_units(kern_units, f64::from(style.size_px)));
         }
         let (ascent, descent) = (face.ascent(), face.descent());
-        Run { width: pen as f64 / 64.0, baseline: ascent, height: (ascent + descent).ceil(), glyphs, font }
+        Run {
+            width: pen as f64 / 64.0,
+            baseline: ascent,
+            height: (ascent + descent).ceil(),
+            glyphs,
+            font,
+        }
+    }
+
+    /// Ink rectangle of the shaped glyphs, measured from the run's top-left.
+    /// Advances and line metrics include empty space, so neither describes the visible glyph centre.
+    pub fn ink_bounds(&self, run: &Run) -> Option<(f64, f64, f64, f64)> {
+        let face = &self.faces.get(run.font)?.1;
+        let mut bounds: Option<(f64, f64, f64, f64)> = None;
+        for glyph in &run.glyphs {
+            let (left, top, width, height) = face.metrics_box(glyph.id);
+            let x0 = glyph.x as f64 / 64.0 + left as f64;
+            let x1 = x0 + width as f64;
+            let y0 = run.baseline - top as f64;
+            let y1 = y0 + height as f64;
+            bounds = Some(bounds.map_or((x0, y0, x1, y1), |(lx, ty, rx, by)| {
+                (lx.min(x0), ty.min(y0), rx.max(x1), by.max(y1))
+            }));
+        }
+        bounds
     }
 
     fn shape_ids(&mut self, text: &str, style: &TextStyle) -> Vec<(u32, f32)> {
@@ -169,7 +228,9 @@ impl TextEngine {
         if style.tabular_figures {
             features.set(FeatureTag::new(b"tnum"), 1);
         }
-        let attrs = Attrs::new().family(Family::Name(&style.family)).font_features(features);
+        let attrs = Attrs::new()
+            .family(Family::Name(&style.family))
+            .font_features(features);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fs, false);
         let mut ids = Vec::new();
@@ -183,10 +244,74 @@ impl TextEngine {
 
     /// Draw a shaped run with its top-left at the LOGICAL position `(x, y)` onto `pixmap` (device px, premultiplied RGBA,
     /// source-over like Qt's `blend_pixel`).
-    pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64, raster: Raster) {
+    pub fn draw(
+        &mut self,
+        pixmap: &mut Pixmap,
+        run: &Run,
+        style: &TextStyle,
+        x: f64,
+        y: f64,
+        raster: Raster,
+    ) {
         match raster {
             Raster::Freetype => self.draw_freetype(pixmap, run, style, x, y),
             Raster::Outline => self.draw_outline(pixmap, run, style, x, y),
+        }
+    }
+
+    /// Device-pixel ink bounds of the exact FreeType glyphs that `draw_freetype` paints.
+    /// Half-open bounds; zero-coverage bitmap pixels and the glyph-node clip are excluded.
+    pub fn freetype_ink_bounds(
+        &self,
+        run: &Run,
+        style: &TextStyle,
+        x: f64,
+        y: f64,
+    ) -> Option<(i64, i64, i64, i64)> {
+        if run.font == usize::MAX {
+            return None;
+        }
+        let clip = self.node_clip(run, style, x, y);
+        let mut bounds: Option<(i64, i64, i64, i64)> = None;
+        self.for_each_freetype_glyph(run, style, x, y, |bx, by, bmp| {
+            for (index, coverage) in bmp.data.iter().enumerate() {
+                if *coverage == 0 {
+                    continue;
+                }
+                let px = bx + (index % bmp.width) as i64;
+                let py = by + (index / bmp.width) as i64;
+                if px < clip.0 || px >= clip.2 || py < clip.1 || py >= clip.3 {
+                    continue;
+                }
+                bounds = Some(bounds.map_or((px, py, px + 1, py + 1), |(x0, y0, x1, y1)| {
+                    (x0.min(px), y0.min(py), x1.max(px + 1), y1.max(py + 1))
+                }));
+            }
+        });
+        bounds
+    }
+
+    /// The one source of raster positions and bitmaps for drawing and ink measurement.
+    fn for_each_freetype_glyph(
+        &self,
+        run: &Run,
+        style: &TextStyle,
+        x: f64,
+        y: f64,
+        mut visit: impl FnMut(i64, i64, GlyphBitmap),
+    ) {
+        let Some(face) = self.faces.get(run.font).map(|(_, face)| face) else {
+            return;
+        };
+        let fixed_y = ((y + run.baseline) * style.dpr * 64.0) as i64;
+        for g in &run.glyphs {
+            let fixed_x = ((g.x as f64 / 64.0 * style.dpr + x * style.dpr) * 64.0) as i64;
+            let Some(bmp) = face.bitmap(g.id, style.dpr, face.subpixel_for(fixed_x)) else {
+                continue;
+            };
+            let bx = (fixed_x >> 6) + i64::from(bmp.left);
+            let by = (((fixed_y + 32) & !63) >> 6) - i64::from(bmp.top);
+            visit(bx, by, bmp);
         }
     }
 
@@ -194,23 +319,12 @@ impl TextEngine {
         if run.font == usize::MAX {
             return;
         }
-        let face = &self.faces[run.font].1;
         let src = pen_premultiplied(style.colour, style.opacity);
         let src_bgra = [src[2], src[1], src[0], src[3]];
         let (pw, ph) = (pixmap.width() as i64, pixmap.height() as i64);
         let stride = pw as usize * 4;
-        // QPointF position + glyph position -> d->state->transform().map() -> QFixedPoint::fromPointF (truncating (int)(r * 64))
-        let base_y_dev = (y + run.baseline) * style.dpr;
-        let fixed_y = (base_y_dev * 64.0) as i64;
         let clip = self.node_clip(run, style, x, y);
-        for g in &run.glyphs {
-            // QTransform::map: m11 * glyph.x + dx, with dx = (item origin) * dpr
-            let fixed_x = ((g.x as f64 / 64.0 * style.dpr + x * style.dpr) * 64.0) as i64;
-            let sub = face.subpixel_for(fixed_x);
-            let Some(bmp) = face.bitmap(g.id, style.dpr, sub) else { continue };
-            // x = qFloor(position.x) + left; y = qRound(position.y) (QFixed::round) - top
-            let bx = (fixed_x >> 6) + i64::from(bmp.left);
-            let by = (((fixed_y + 32) & !63) >> 6) - i64::from(bmp.top);
+        self.for_each_freetype_glyph(run, style, x, y, |bx, by, bmp| {
             let data = pixmap.data_mut();
             for my in 0..bmp.rows as i64 {
                 let py = by + my;
@@ -219,7 +333,13 @@ impl TextEngine {
                 }
                 for mx in 0..bmp.width as i64 {
                     let px = bx + mx;
-                    if px < 0 || px >= pw || px < clip.0 || px >= clip.2 || py < clip.1 || py >= clip.3 {
+                    if px < 0
+                        || px >= pw
+                        || px < clip.0
+                        || px >= clip.2
+                        || py < clip.1
+                        || py >= clip.3
+                    {
                         continue;
                     }
                     let cov = u32::from(bmp.data[(my * bmp.width as i64 + mx) as usize]);
@@ -236,7 +356,7 @@ impl TextEngine {
                     data[o + 3] = d[3];
                 }
             }
-        }
+        });
     }
 
     /// The clip of the glyph node (`QSGSoftwareRenderableNode`): the glyph run's bounding rectangle (`calculateBoundingRect`: per glyph
@@ -262,8 +382,19 @@ impl TextEngine {
         }
         let (x0, x1) = (x + min_x as f64 / 64.0, x + max_x as f64 / 64.0);
         let (y0, y1) = (y + min_y as f64 / 64.0, y + max_y as f64 / 64.0);
-        let qround = |v: f64| if v >= 0.0 { (v + 0.5).trunc() as i64 } else { (v - 0.5).trunc() as i64 };
-        (qround(x0.floor() * style.dpr), qround(y0.floor() * style.dpr), qround(x1.ceil() * style.dpr), qround(y1.ceil() * style.dpr))
+        let qround = |v: f64| {
+            if v >= 0.0 {
+                (v + 0.5).trunc() as i64
+            } else {
+                (v - 0.5).trunc() as i64
+            }
+        };
+        (
+            qround(x0.floor() * style.dpr),
+            qround(y0.floor() * style.dpr),
+            qround(x1.ceil() * style.dpr),
+            qround(y1.ceil() * style.dpr),
+        )
     }
 
     fn draw_outline(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64) {
@@ -272,11 +403,30 @@ impl TextEngine {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(r, g, b, a));
         paint.anti_alias = true;
-        let Some(face_id) = self.fs.db().faces().find(|f| f.families.iter().any(|(n, _)| *n == style.family)).map(|f| f.id) else { return };
+        let Some(face_id) = self
+            .fs
+            .db()
+            .faces()
+            .find(|f| f.families.iter().any(|(n, _)| *n == style.family))
+            .map(|f| f.id)
+        else {
+            return;
+        };
         for pg in &run.glyphs {
-            let Ok(gid) = u16::try_from(pg.id) else { continue };
-            let (key, _, _) = CacheKey::new(face_id, gid, style.size_px * style.dpr as f32, (0.0, 0.0), cosmic_text::Weight::NORMAL, CacheKeyFlags::DISABLE_HINTING);
-            let Some(cmds) = self.swash.get_outline_commands(&mut self.fs, key) else { continue };
+            let Ok(gid) = u16::try_from(pg.id) else {
+                continue;
+            };
+            let (key, _, _) = CacheKey::new(
+                face_id,
+                gid,
+                style.size_px * style.dpr as f32,
+                (0.0, 0.0),
+                cosmic_text::Weight::NORMAL,
+                CacheKeyFlags::DISABLE_HINTING,
+            );
+            let Some(cmds) = self.swash.get_outline_commands(&mut self.fs, key) else {
+                continue;
+            };
             let mut pb = PathBuilder::new();
             for c in cmds {
                 match *c {
@@ -290,7 +440,13 @@ impl TextEngine {
             if let Some(path) = pb.finish() {
                 let tx = ((x + pg.x as f64 / 64.0) * style.dpr) as f32;
                 let ty = ((y + run.baseline) * style.dpr).round() as f32;
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::from_translate(tx, ty), None);
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::from_translate(tx, ty),
+                    None,
+                );
             }
         }
     }
@@ -301,10 +457,18 @@ impl TextEngine {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// `fixed_digits(text, colour, width, size, outer_features)`: a fixed-width digit cell with transparent zeroes on the left.
-pub fn fixed_digits(text: &str, colour: &str, width: usize, size: &str, outer_features: bool) -> String {
+pub fn fixed_digits(
+    text: &str,
+    colour: &str,
+    width: usize,
+    size: &str,
+    outer_features: bool,
+) -> String {
     let room = "0".repeat(width.saturating_sub(text.chars().count()));
     if outer_features {
-        format!("<span font_features=\"tnum\" foreground=\"{colour}\"><span alpha=\"1\">{room}</span>{text}</span>")
+        format!(
+            "<span font_features=\"tnum\" foreground=\"{colour}\"><span alpha=\"1\">{room}</span>{text}</span>"
+        )
     } else {
         format!("<span{size} foreground=\"{colour}\"><span alpha=\"1\">{room}</span>{text}</span>")
     }
@@ -323,11 +487,18 @@ pub fn write_changed(path: &Path, content: &Content) -> std::io::Result<bool> {
     let old = std::fs::read(path);
     match (&old, content) {
         (Ok(bytes), Content::Bytes(b)) if bytes == b => return Ok(false),
-        (Ok(bytes), Content::Text(t)) if std::str::from_utf8(bytes).is_ok_and(|s| s == *t) => return Ok(false),
-        (Err(e), _) if e.kind() != std::io::ErrorKind::NotFound => return Err(std::io::Error::new(e.kind(), e.to_string())),
+        (Ok(bytes), Content::Text(t)) if std::str::from_utf8(bytes).is_ok_and(|s| s == *t) => {
+            return Ok(false);
+        }
+        (Err(e), _) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::new(e.kind(), e.to_string()));
+        }
         _ => {}
     }
-    let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     match content {
@@ -344,7 +515,9 @@ pub fn dpi_from_xrdb(stdout: &str) -> Option<Result<f64, String>> {
     let line = stdout.lines().find(|l| l.starts_with("Xft.dpi:"))?;
     Some(match line.split_whitespace().nth(1) {
         None => Err("list index out of range".into()),
-        Some(tok) => tok.parse::<f64>().map_err(|_| format!("could not convert string to float: '{tok}'")),
+        Some(tok) => tok
+            .parse::<f64>()
+            .map_err(|_| format!("could not convert string to float: '{tok}'")),
     })
 }
 
@@ -352,7 +525,11 @@ pub fn dpi_from_xrdb(stdout: &str) -> Option<Result<f64, String>> {
 pub fn dpi_from_xresources(text: &str) -> Option<Result<f64, String>> {
     let line = text.lines().find(|l| l.trim().starts_with("Xft.dpi:"))?;
     let value = line.split_once(':').map_or("", |x| x.1).trim();
-    Some(value.parse::<f64>().map_err(|_| format!("could not convert string to float: '{value}'")))
+    Some(
+        value
+            .parse::<f64>()
+            .map_err(|_| format!("could not convert string to float: '{value}'")),
+    )
 }
 
 /// How `xrdb -query` ended (the original catches these separately).
@@ -366,7 +543,12 @@ pub enum XrdbResult {
 
 /// `dpi()` without its cache: ask `xrdb -query`, then `~/.Xresources`, else 96. `log` receives the lines the original prints
 /// (`sky_text: ...`). A failure is not cached by the caller (a display may appear later).
-pub fn dpi(xrdb: &mut dyn FnMut() -> XrdbResult, xresources: &mut dyn FnMut() -> std::io::Result<String>, xresources_path: &str, log: &mut dyn FnMut(&str)) -> f64 {
+pub fn dpi(
+    xrdb: &mut dyn FnMut() -> XrdbResult,
+    xresources: &mut dyn FnMut() -> std::io::Result<String>,
+    xresources_path: &str,
+    log: &mut dyn FnMut(&str),
+) -> f64 {
     match xrdb() {
         XrdbResult::Ran(0, out) => match dpi_from_xrdb(&out) {
             Some(Ok(v)) => return v,
@@ -384,7 +566,9 @@ pub fn dpi(xrdb: &mut dyn FnMut() -> XrdbResult, xresources: &mut dyn FnMut() ->
             None => {}
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            log(&format!("sky_text: Xresources DPI unavailable: [Errno 2] No such file or directory: '{xresources_path}'"));
+            log(&format!(
+                "sky_text: Xresources DPI unavailable: [Errno 2] No such file or directory: '{xresources_path}'"
+            ));
         }
         Err(e) => log(&format!("sky_text: Xresources DPI unavailable: {e}")),
     }
@@ -394,7 +578,11 @@ pub fn dpi(xrdb: &mut dyn FnMut() -> XrdbResult, xresources: &mut dyn FnMut() ->
 /// `panel_font(plugin_id)` fallback rule: the xfconf value when non-empty, else the theme's panel font.
 pub fn panel_font(xfconf_stdout: &str, theme_panel_font: &str) -> String {
     let out = xfconf_stdout.trim();
-    if out.is_empty() { theme_panel_font.to_string() } else { out.to_string() }
+    if out.is_empty() {
+        theme_panel_font.to_string()
+    } else {
+        out.to_string()
+    }
 }
 
 /// Measures Pango markup in Pango units (1/1024 px), for [`pad_to`]. The original asks Pango at the screen DPI; the Rust
@@ -405,7 +593,14 @@ pub trait Measure {
 
 /// `pad_to(markup, target, align, after, before)`: `markup` padded with transparent zeroes to exactly `target` Pango units,
 /// the text against the right edge or centred. A direct translation of the original's arithmetic, branch by branch.
-pub fn pad_to(m: &mut dyn Measure, markup: &str, target: i64, align_center: bool, after: Option<&str>, before: &str) -> String {
+pub fn pad_to(
+    m: &mut dyn Measure,
+    markup: &str,
+    target: i64,
+    align_center: bool,
+    after: Option<&str>,
+    before: &str,
+) -> String {
     let base = m.width(markup);
     if base >= target {
         return markup.to_string();
@@ -424,16 +619,28 @@ pub fn pad_to(m: &mut dyn Measure, markup: &str, target: i64, align_center: bool
         }
         let mut s = String::new();
         if n_r > 0 {
-            s.push_str(&format!("<span alpha=\"1\">{}</span>", "0".repeat(n_r as usize)));
+            s.push_str(&format!(
+                "<span alpha=\"1\">{}</span>",
+                "0".repeat(n_r as usize)
+            ));
         }
         if m_r > 0 {
-            s.push_str(&format!("<span alpha=\"1\" size=\"5%\">{}</span>", "0".repeat(m_r as usize)));
+            s.push_str(&format!(
+                "<span alpha=\"1\" size=\"5%\">{}</span>",
+                "0".repeat(m_r as usize)
+            ));
         }
         s
     };
     let left_budget = |m: &mut dyn Measure, n_r: i64, m_r: i64| -> i64 {
         let r = right_filler(n_r, m_r, right_units);
-        target - base - if r.is_empty() { 0 } else { m.width(&format!("<span font_features=\"tnum\">{r}</span>")) }
+        target
+            - base
+            - if r.is_empty() {
+                0
+            } else {
+                m.width(&format!("<span font_features=\"tnum\">{r}</span>"))
+            }
     };
     let mut left = left_budget(m, n_r, m_r);
     if 0 < left && left < tiny && m_r != 0 {
@@ -441,10 +648,16 @@ pub fn pad_to(m: &mut dyn Measure, markup: &str, target: i64, align_center: bool
         left = left_budget(m, n_r, m_r);
     }
     let n = ((left - tiny).div_euclid(zero)).max(0);
-    let mut part: Option<(i64, i64)> = if left > 0 { Some((n, (left - (n * zero + tiny)).max(0))) } else { None };
+    let mut part: Option<(i64, i64)> = if left > 0 {
+        Some((n, (left - (n * zero + tiny)).max(0)))
+    } else {
+        None
+    };
 
     let left_filler = |part: Option<(i64, i64)>| -> String {
-        let Some((n, spacing)) = part else { return String::new() };
+        let Some((n, spacing)) = part else {
+            return String::new();
+        };
         if n > 0 {
             format!(
                 "<span alpha=\"1\" letter_spacing=\"{spacing}\">0</span><span alpha=\"1\">{}</span><span alpha=\"1\" size=\"5%\">0</span>",
@@ -454,13 +667,24 @@ pub fn pad_to(m: &mut dyn Measure, markup: &str, target: i64, align_center: bool
             format!("<span alpha=\"1\" size=\"5%\" letter_spacing=\"{spacing}\">0</span>")
         }
     };
-    let build = |part: Option<(i64, i64)>| format!("<span font_features=\"tnum\">{}{}{}</span>", left_filler(part), markup, right_filler(n_r, m_r, right_units));
+    let build = |part: Option<(i64, i64)>| {
+        format!(
+            "<span font_features=\"tnum\">{}{}{}</span>",
+            left_filler(part),
+            markup,
+            right_filler(n_r, m_r, right_units)
+        )
+    };
     let mut out = build(part);
     let tail = after.map_or_else(|| "<span alpha=\"1\">0</span>".to_string(), str::to_string);
     for _ in 0..8 {
         let Some((n0, sp0)) = part else { break };
         let whole = m.width(&format!("{before}{out}{tail}"));
-        let before_w = if before.is_empty() { 0 } else { m.width(before) };
+        let before_w = if before.is_empty() {
+            0
+        } else {
+            m.width(before)
+        };
         let tail_w = if tail.is_empty() { 0 } else { m.width(&tail) };
         let off = target - (whole - before_w - tail_w);
         if off == 0 {
@@ -487,7 +711,13 @@ fn py_round_div(a: i64, b: i64) -> i64 {
     match r2.cmp(&b) {
         std::cmp::Ordering::Less => q,
         std::cmp::Ordering::Greater => q + 1,
-        std::cmp::Ordering::Equal => if q % 2 == 0 { q } else { q + 1 },
+        std::cmp::Ordering::Equal => {
+            if q % 2 == 0 {
+                q
+            } else {
+                q + 1
+            }
+        }
     }
 }
 
@@ -497,17 +727,35 @@ mod tests {
 
     #[test]
     fn fixed_digits_shapes() {
-        assert_eq!(fixed_digits("5", "#fff", 2, "", false), "<span foreground=\"#fff\"><span alpha=\"1\">0</span>5</span>");
-        assert_eq!(fixed_digits("123", "#fff", 2, "", false), "<span foreground=\"#fff\"><span alpha=\"1\"></span>123</span>");
+        assert_eq!(
+            fixed_digits("5", "#fff", 2, "", false),
+            "<span foreground=\"#fff\"><span alpha=\"1\">0</span>5</span>"
+        );
+        assert_eq!(
+            fixed_digits("123", "#fff", 2, "", false),
+            "<span foreground=\"#fff\"><span alpha=\"1\"></span>123</span>"
+        );
     }
 
     #[test]
     fn xrdb_parsing() {
-        assert_eq!(dpi_from_xrdb("Xft.antialias:\t1\nXft.dpi:\t144\n"), Some(Ok(144.0)));
-        assert_eq!(dpi_from_xrdb("Xft.dpi:\n"), Some(Err("list index out of range".into())));
-        assert_eq!(dpi_from_xrdb("Xft.dpi: abc\n"), Some(Err("could not convert string to float: 'abc'".into())));
+        assert_eq!(
+            dpi_from_xrdb("Xft.antialias:\t1\nXft.dpi:\t144\n"),
+            Some(Ok(144.0))
+        );
+        assert_eq!(
+            dpi_from_xrdb("Xft.dpi:\n"),
+            Some(Err("list index out of range".into()))
+        );
+        assert_eq!(
+            dpi_from_xrdb("Xft.dpi: abc\n"),
+            Some(Err("could not convert string to float: 'abc'".into()))
+        );
         assert_eq!(dpi_from_xrdb("nothing"), None);
-        assert_eq!(dpi_from_xresources("*foreground: #fff\n  Xft.dpi: 130\n"), Some(Ok(130.0)));
+        assert_eq!(
+            dpi_from_xresources("*foreground: #fff\n  Xft.dpi: 130\n"),
+            Some(Ok(130.0))
+        );
     }
 
     #[test]

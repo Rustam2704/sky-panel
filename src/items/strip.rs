@@ -26,9 +26,9 @@ use super::scene::FireAssets;
 use super::{Feed, Item, StaticCx};
 use crate::data::desktops::{self, Feed as DesktopsFeed};
 use crate::data::fire::{self, SpriteSheet};
-use crate::layout::{js_round, Rect as LRect, REF};
-use crate::render::frame::{blit_over, merge, IRect};
-use crate::render::text::{Raster, TextStyle};
+use crate::layout::{REF, Rect as LRect, js_round};
+use crate::render::frame::{IRect, blit_over, merge};
+use crate::render::text::{Raster, TextEngine, TextStyle};
 use crate::theme::{Palette, Rgb};
 
 /// `danger` from the panel theme, also used by the battery's critical state.
@@ -38,9 +38,13 @@ fn digit_centre_x(cell: LRect) -> f64 {
     cell.x + cell.w / 2.0
 }
 
-fn digit_origin_x(cell: LRect, width: f64) -> f64 {
-    let local = digit_centre_x(cell) - cell.x - width / 2.0;
+fn digit_origin_x(cell: LRect, ink_left: f64, ink_right: f64) -> f64 {
+    let local = digit_centre_x(cell) - cell.x - (ink_left + ink_right) / 2.0;
     f64::from(cell.x as f32) + f64::from(local as f32)
+}
+
+fn digit_origin_y(cell: LRect, ink_top: f64, ink_bottom: f64) -> f64 {
+    cell.y + cell.h / 2.0 - (ink_top + ink_bottom) / 2.0
 }
 
 /// The facts the strip draws besides time: which desktops exist, which is current on this output, which have windows or
@@ -57,7 +61,12 @@ pub struct StripModel {
 impl StripModel {
     /// Desktop 1 current, nothing occupied, nothing urgent (the bench has one desktop and no windows).
     pub fn placeholder(cells: usize) -> StripModel {
-        StripModel { active: (cells > 0).then_some(0), occupied: vec![false; cells], urgent: vec![false; cells], lit: vec![false; cells] }
+        StripModel {
+            active: (cells > 0).then_some(0),
+            occupied: vec![false; cells],
+            urgent: vec![false; cells],
+            lit: vec![false; cells],
+        }
     }
 }
 
@@ -126,7 +135,14 @@ pub struct StripItem {
 }
 
 impl StripItem {
-    pub fn new(cells: Vec<LRect>, item_scale: f64, dpr: f64, size: (u32, u32), palette: Palette, model: StripModel) -> StripItem {
+    pub fn new(
+        cells: Vec<LRect>,
+        item_scale: f64,
+        dpr: f64,
+        size: (u32, u32),
+        palette: Palette,
+        model: StripModel,
+    ) -> StripItem {
         let cell_bounds = cells
             .iter()
             .map(|c| IRect::covering(c.x, c.y, c.w, c.h, dpr))
@@ -186,7 +202,11 @@ impl StripItem {
             bold: active || urgent,
             dpr: self.dpr,
             // IND:661: `opacity: cell.active || cellHover.hovered ? 1 : 0.62`
-            opacity: if active || self.model.lit.get(i).copied().unwrap_or(false) { 1.0 } else { 0.62 },
+            opacity: if active || self.model.lit.get(i).copied().unwrap_or(false) {
+                1.0
+            } else {
+                0.62
+            },
         }
     }
 
@@ -195,8 +215,12 @@ impl StripItem {
     fn load_sprites(&mut self, assets: &FireAssets) {
         self.sprites = None;
         self.family = assets.index.family.clone();
-        let Some(active) = self.model.active else { return };
-        let Some(cell) = self.cells.get(active).copied() else { return };
+        let Some(active) = self.model.active else {
+            return;
+        };
+        let Some(cell) = self.cells.get(active).copied() else {
+            return;
+        };
         let name = fire::sheet_name(active as u32 + 1);
         let Some(sheet) = assets.index.sheet(&name).copied() else {
             self.fire_cache.insert(active, None);
@@ -214,34 +238,53 @@ impl StripItem {
         let fire_frames = match self.fire_cache.get(&active) {
             Some(cached) => cached.clone(),
             None => {
-                let loaded = SpriteSheet::load(&assets.dir, &name, assets.index.frames, sheet.width as u32, sheet.height as u32)
-                    .ok()
-                    .and_then(|fire_sheet| device_frames(&fire_sheet, dev(wl), dev(hl)))
-                    .map(Arc::new);
+                let loaded = SpriteSheet::load(
+                    &assets.dir,
+                    &name,
+                    assets.index.frames,
+                    sheet.width as u32,
+                    sheet.height as u32,
+                )
+                .ok()
+                .and_then(|fire_sheet| device_frames(&fire_sheet, dev(wl), dev(hl)))
+                .map(Arc::new);
                 self.fire_cache.insert(active, loaded.clone());
                 loaded
             }
         };
-        let Some(fire_frames) = fire_frames else { return };
+        let Some(fire_frames) = fire_frames else {
+            return;
+        };
         let fire_at = (dev(xl), dev(yl));
         let mut union = rect_at(fire_at, &fire_frames);
 
         // two spinners (IND:696-713): frame size `spin.size || 21`, drawn size px(size) / sheetScale / 1.4
         let spin_size = assets.index.spin_size;
         let dw = js_round(spin_size * s) / ss / REF;
-        let sy = cell.y + (23.0 * s + s * 1.25 * (sheet.digit_height / 2.0 - spin_size / 2.0) / ss) / REF;
+        let sy = cell.y
+            + (23.0 * s + s * 1.25 * (sheet.digit_height / 2.0 - spin_size / 2.0) / ss) / REF;
         let spin_x = |i: usize| {
-            let dx = if i == 0 { -sheet.digit_width / 2.0 - 27.0 } else { sheet.digit_width / 2.0 + 6.0 };
+            let dx = if i == 0 {
+                -sheet.digit_width / 2.0 - 27.0
+            } else {
+                sheet.digit_width / 2.0 + 6.0
+            };
             digit_x + s * 1.25 * dx / ss / REF
         };
         let spin_at = [(dev(spin_x(0)), dev(sy)), (dev(spin_x(1)), dev(sy))];
         let spin = match &self.spin_cache {
             Some(cached) => cached.clone(),
             None => {
-                let loaded = SpriteSheet::load(&assets.dir, "spin.png", fire::SPIN_FRAMES, spin_size as u32, spin_size as u32)
-                    .ok()
-                    .and_then(|sheet| device_frames(&sheet, dev(dw), dev(dw)))
-                    .map(Arc::new);
+                let loaded = SpriteSheet::load(
+                    &assets.dir,
+                    "spin.png",
+                    fire::SPIN_FRAMES,
+                    spin_size as u32,
+                    spin_size as u32,
+                )
+                .ok()
+                .and_then(|sheet| device_frames(&sheet, dev(dw), dev(dw)))
+                .map(Arc::new);
                 self.spin_cache = Some(loaded.clone());
                 loaded
             }
@@ -251,12 +294,20 @@ impl StripItem {
                 union = union.union(rect_at(at, spin));
             }
         }
-        self.sprites = Some(Sprites { fire: fire_frames, fire_at, spin, spin_at, union: union.clip_to(self.size) });
+        self.sprites = Some(Sprites {
+            fire: fire_frames,
+            fire_at,
+            spin,
+            spin_at,
+            union: union.clip_to(self.size),
+        });
     }
 
     /// Device rectangle of one cell (clipped to the picture).
     fn cell_rect(&self, i: usize) -> Option<IRect> {
-        self.cells.get(i).map(|c| IRect::covering(c.x, c.y, c.w, c.h, self.dpr).clip_to(self.size))
+        self.cells
+            .get(i)
+            .map(|c| IRect::covering(c.x, c.y, c.w, c.h, self.dpr).clip_to(self.size))
     }
 
     fn mark_dirty(&mut self, i: usize) {
@@ -269,7 +320,12 @@ impl StripItem {
     /// fire (a new sheet for the new active digit). Answers with the device rectangle that looks different now.
     fn recompute_active(&mut self) -> Option<IRect> {
         let name = self.output.as_deref().unwrap_or("");
-        let now = desktops::active_cell(&self.desktops, name, self.cells.len(), Some(self.fallback_current));
+        let now = desktops::active_cell(
+            &self.desktops,
+            name,
+            self.cells.len(),
+            Some(self.fallback_current),
+        );
         if now == self.model.active {
             return None;
         }
@@ -292,7 +348,11 @@ impl StripItem {
     /// current desktop. Answers with the device rectangle of the digits that look different.
     pub fn set_windows(&mut self, w: &StripWindows) -> Option<IRect> {
         let n = self.cells.len();
-        let fit = |v: &[bool]| (0..n).map(|i| v.get(i).copied().unwrap_or(false)).collect::<Vec<_>>();
+        let fit = |v: &[bool]| {
+            (0..n)
+                .map(|i| v.get(i).copied().unwrap_or(false))
+                .collect::<Vec<_>>()
+        };
         let (occupied, urgent) = (fit(&w.occupied), fit(&w.urgent));
         let mut damage = None;
         for i in 0..n {
@@ -303,7 +363,10 @@ impl StripItem {
         }
         self.model.occupied = occupied;
         self.model.urgent = urgent;
-        let current = w.current.and_then(|c| c.checked_sub(1)).unwrap_or(desktops::FALLBACK_CURRENT);
+        let current = w
+            .current
+            .and_then(|c| c.checked_sub(1))
+            .unwrap_or(desktops::FALLBACK_CURRENT);
         if current != self.fallback_current {
             self.fallback_current = current;
             damage = merge(damage, self.recompute_active());
@@ -320,20 +383,72 @@ impl StripItem {
         self.recompute_active()
     }
 
-    /// Draw digit `i` into `layer` (the font and the style of the model now).
-    fn paint_digit(&self, i: usize, cx: &mut StaticCx<'_>) {
-        let Some(text) = cx.text.as_deref_mut() else { return };
-        let Some(cell) = self.cells.get(i) else { return };
-        let style = self.style_of(i);
-        let run = text.shape(&(i + 1).to_string(), &style);
-        let ly = js_round(cell.h / 2.0) - js_round(run.height / 2.0);
-        let origin_x = digit_origin_x(*cell, run.width);
-        text.draw(cx.layer, &run, &style, origin_x, cell.y + ly, Raster::Freetype);
+    /// The tallest nominal Diablo numeral is the shared visible height. Synthetic bold
+    /// changes its ink box, but never changes the height chosen by the font's regular digits.
+    fn digit_ink_height(&self, text: &mut TextEngine) -> f64 {
+        let mut style = self.style_of(0);
+        style.size_px = self.digit_px();
+        style.bold = false;
+        (0..=9)
+            .filter_map(|digit| {
+                let run = text.shape(&digit.to_string(), &style);
+                text.ink_bounds(&run)
+                    .map(|(_, top, _, bottom)| bottom - top)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Draw digit `i` into `layer`. Scale the outline by changing the font size, then centre its measured ink.
+    fn paint_digit(&self, i: usize, digit: u8, target_height: f64, cx: &mut StaticCx<'_>) {
+        let Some(text) = cx.text.as_deref_mut() else {
+            return;
+        };
+        let Some(cell) = self.cells.get(i) else {
+            return;
+        };
+        let mut style = self.style_of(i);
+        let label = digit.to_string();
+        let nominal = text.shape(&label, &style);
+        let Some((_, top, _, bottom)) = text.ink_bounds(&nominal) else {
+            return;
+        };
+        let height = bottom - top;
+        if height <= 0.0 {
+            return;
+        }
+        style.size_px *= (target_height / height) as f32;
+        let run = text.shape(&label, &style);
+        let Some((left, top, right, bottom)) = text.ink_bounds(&run) else {
+            return;
+        };
+        let (x, y) = (
+            digit_origin_x(*cell, left, right),
+            digit_origin_y(*cell, top, bottom),
+        );
+        // Place the real FreeType coverage, using the same raster geometry as the draw call.
+        let Some((x0, y0, x1, y1)) = text.freetype_ink_bounds(&run, &style, x, y) else {
+            return;
+        };
+        let centre_x = (x0 + x1) as f64 / 2.0;
+        let centre_y = (y0 + y1) as f64 / 2.0;
+        let dx = ((digit_centre_x(*cell) * self.dpr) - centre_x).round();
+        let dy = (((cell.y + cell.h / 2.0) * self.dpr) - centre_y).round();
+        text.draw(
+            cx.layer,
+            &run,
+            &style,
+            x + dx / self.dpr,
+            y + dy / self.dpr,
+            Raster::Freetype,
+        );
     }
 
     /// The damage of one tick: the rectangle the animation touches.
     pub fn animation_rect(&self) -> Option<IRect> {
-        self.sprites.as_ref().map(|s| s.union).filter(|r| !r.is_empty())
+        self.sprites
+            .as_ref()
+            .map(|s| s.union)
+            .filter(|r| !r.is_empty())
     }
 
     pub fn tick(&self) -> u32 {
@@ -342,13 +457,23 @@ impl StripItem {
 }
 
 fn rect_at(at: (i32, i32), frames: &Frames) -> IRect {
-    frames.frames.first().map_or(IRect::new(0, 0, 0, 0), |f| IRect::new(at.0, at.1, at.0 + f.width() as i32, at.1 + f.height() as i32))
+    frames.frames.first().map_or(IRect::new(0, 0, 0, 0), |f| {
+        IRect::new(
+            at.0,
+            at.1,
+            at.0 + f.width() as i32,
+            at.1 + f.height() as i32,
+        )
+    })
 }
 
 /// Cut every frame out of the sheet and bring it to `target` device size (1:1 where the sizes agree: the reference factor 1.4
 /// output; bilinear where they do not, as the scene graph samples a texture at another device pixel ratio).
 fn device_frames(sheet: &SpriteSheet, tw: i32, th: i32) -> Option<Frames> {
-    let (tw, th) = (u32::try_from(tw).ok().filter(|v| *v > 0)?, u32::try_from(th).ok().filter(|v| *v > 0)?);
+    let (tw, th) = (
+        u32::try_from(tw).ok().filter(|v| *v > 0)?,
+        u32::try_from(th).ok().filter(|v| *v > 0)?,
+    );
     let (fw, fh) = (sheet.frame_width, sheet.frame_height);
     let mut frames = Vec::with_capacity(sheet.frames as usize);
     for k in 0..sheet.frames {
@@ -358,13 +483,17 @@ fn device_frames(sheet: &SpriteSheet, tw: i32, th: i32) -> Option<Frames> {
         let src = sheet.pixmap.data();
         for row in 0..fh as usize {
             let from = (oy as usize + row) * stride + ox as usize * 4;
-            cut.data_mut()[row * fw as usize * 4..(row + 1) * fw as usize * 4].copy_from_slice(&src[from..from + fw as usize * 4]);
+            cut.data_mut()[row * fw as usize * 4..(row + 1) * fw as usize * 4]
+                .copy_from_slice(&src[from..from + fw as usize * 4]);
         }
         if (tw, th) == (fw, fh) {
             frames.push(cut);
         } else {
             let mut scaled = Pixmap::new(tw, th)?;
-            let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+            let paint = PixmapPaint {
+                quality: FilterQuality::Bilinear,
+                ..PixmapPaint::default()
+            };
             let transform = Transform::from_scale(tw as f32 / fw as f32, th as f32 / fh as f32);
             scaled.draw_pixmap(0, 0, cut.as_ref(), &paint, transform, None);
             frames.push(scaled);
@@ -382,13 +511,18 @@ impl Item for StripItem {
         merge(Some(self.cell_bounds), self.animation_rect()).unwrap_or(self.cell_bounds)
     }
 
-    /// The six digits, each centred in its cell and vertically centred in the 39 px slot, under the
-    /// fire (z 0), Diablo 22.5 pt with `tnum`, bold when active or urgent. Positions go through f32 like the scene graph's matrices.
+    /// The six digits, each with the same visible height and centred ink, under the fire (z 0).
+    /// Diablo starts at 22.5 pt with `tnum`; active and urgent digits are bold.
     fn paint_static(&mut self, cx: &mut StaticCx<'_>) {
         self.static_paints += 1;
         self.dirty.clear();
+        let target_height = cx
+            .text
+            .as_deref_mut()
+            .map(|text| self.digit_ink_height(text))
+            .unwrap_or(0.0);
         for i in 0..self.cells.len() {
-            self.paint_digit(i, cx);
+            self.paint_digit(i, (i + 1) as u8, target_height, cx);
         }
     }
 
@@ -398,22 +532,35 @@ impl Item for StripItem {
             return None;
         }
         let dirty = std::mem::take(&mut self.dirty);
+        let target_height = cx
+            .text
+            .as_deref_mut()
+            .map(|text| self.digit_ink_height(text))
+            .unwrap_or(0.0);
         let mut damage = None;
         let bg = self.palette.background;
         for i in dirty {
-            let Some(rect) = self.cell_rect(i) else { continue };
+            let Some(rect) = self.cell_rect(i) else {
+                continue;
+            };
             if rect.is_empty() {
                 continue;
             }
             let Rgb(r, g, b) = bg;
             let mut paint = tiny_skia::Paint::default();
             paint.set_color_rgba8(r, g, b, 255);
-            if let Some(fill) = tiny_skia::Rect::from_ltrb(rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32) {
+            if let Some(fill) = tiny_skia::Rect::from_ltrb(
+                rect.x0 as f32,
+                rect.y0 as f32,
+                rect.x1 as f32,
+                rect.y1 as f32,
+            ) {
                 // the cell clears with the SOURCE operator: the layer is opaque, the background replaces what the old digit left
                 paint.blend_mode = tiny_skia::BlendMode::Source;
-                cx.layer.fill_rect(fill, &paint, Transform::identity(), None);
+                cx.layer
+                    .fill_rect(fill, &paint, Transform::identity(), None);
             }
-            self.paint_digit(i, cx);
+            self.paint_digit(i, (i + 1) as u8, target_height, cx);
             damage = merge(damage, Some(rect));
         }
         self.static_paints += 1;
@@ -519,7 +666,11 @@ mod tests {
     impl Scratch {
         fn new() -> Scratch {
             static N: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!("sky-panel-strip-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            let dir = std::env::temp_dir().join(format!(
+                "sky-panel-strip-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
             std::fs::create_dir_all(&dir).expect("dir");
             Scratch(dir)
         }
@@ -539,8 +690,12 @@ mod tests {
             let k = (i / (35 * 61)) as u8;
             *px = tiny_skia::PremultipliedColorU8::from_rgba(k + 1, 0, 0, 255).expect("px");
         }
-        sheet.save_png(dir.0.join("flame1-digit1.png")).expect("png");
-        sheet.save_png(dir.0.join("flame3-digit3.png")).expect("png");
+        sheet
+            .save_png(dir.0.join("flame1-digit1.png"))
+            .expect("png");
+        sheet
+            .save_png(dir.0.join("flame3-digit3.png"))
+            .expect("png");
         if spin {
             let mut sp = Pixmap::new(26, 26 * 8).expect("spin");
             sp.fill(tiny_skia::Color::from_rgba8(0, 200, 0, 255));
@@ -549,18 +704,26 @@ mod tests {
         let index = FireIndex::parse(
             r#"{"frames":15,"spin":{"size":26},"sheets":{"flame1-digit1.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28},"flame3-digit3.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28}}}"#,
         );
-        let assets = FireAssets { dir: dir.0.clone(), index };
+        let assets = FireAssets {
+            dir: dir.0.clone(),
+            index,
+        };
         (dir, assets)
     }
 
     fn cells() -> Vec<LRect> {
         // owner panel at 2057 px: the strip starts at x = 927
         let mut x = 927.0;
-        crate::layout::STRIP_CELLS
-            .iter()
-            .map(|c| {
-                let r = LRect { x, y: 4.0, w: c / 1.4, h: 39.0 };
-                x += c / 1.4;
+        let width = (472.0 / 1.4 - 5.0 * crate::layout::STRIP_CELL_GAP) / 6.0;
+        (0..6)
+            .map(|_| {
+                let r = LRect {
+                    x,
+                    y: 4.0,
+                    w: width,
+                    h: 39.0,
+                };
+                x += width + crate::layout::STRIP_CELL_GAP;
                 r
             })
             .collect()
@@ -568,19 +731,75 @@ mod tests {
 
     fn strip(dpr: f64) -> StripItem {
         let size = ((2057.0 * dpr).ceil() as u32, (47.0 * dpr).ceil() as u32);
-        StripItem::new(cells(), 1.0, dpr, size, Palette { background: Rgb(0, 0, 0), text: Rgb(0xc6, 0xd0, 0xd9), dim: Rgb(0x3f, 0x4a, 0x52), accent: Rgb(0x0d, 0x8e, 0xcb) }, StripModel::placeholder(6))
+        StripItem::new(
+            cells(),
+            1.0,
+            dpr,
+            size,
+            Palette {
+                background: Rgb(0, 0, 0),
+                text: Rgb(0xc6, 0xd0, 0xd9),
+                dim: Rgb(0x3f, 0x4a, 0x52),
+                accent: Rgb(0x0d, 0x8e, 0xcb),
+            },
+            StripModel::placeholder(6),
+        )
     }
 
     #[test]
-    fn every_digit_is_centred_in_its_equal_cell() {
+    fn every_digit_ink_has_the_shared_height_and_cell_centre() {
         let mut text = engine();
         for dpr in [1.0, 1.4] {
-            let s = strip(dpr);
-            for (i, cell) in s.cells.iter().enumerate() {
-                let run = text.shape(&(i + 1).to_string(), &s.style_of(i));
-                let actual = digit_origin_x(*cell, run.width) + run.width / 2.0;
-                assert!((actual - (cell.x + cell.w / 2.0)).abs() * dpr < 0.5, "digit {} at {actual}, dpr {dpr}", i + 1);
-                assert!((cell.w - s.cells[0].w).abs() < 1e-9);
+            for bold in [false, true] {
+                let mut s = strip(dpr);
+                s.model.active = bold.then_some(0);
+                let cell = s.cells[0];
+                assert!(
+                    s.cells
+                        .iter()
+                        .all(|c| (c.w - cell.w).abs() < 1e-9 && (c.y, c.h) == (cell.y, cell.h))
+                );
+                let height = s.digit_ink_height(&mut text);
+                for digit in 0..=9 {
+                    let mut layer = Pixmap::new(s.size.0, s.size.1).expect("layer");
+                    s.paint_digit(
+                        0,
+                        digit,
+                        height,
+                        &mut StaticCx {
+                            layer: &mut layer,
+                            dpr,
+                            text: Some(&mut text),
+                        },
+                    );
+                    let mut ink = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                    for (index, pixel) in layer.pixels().iter().enumerate() {
+                        if pixel.alpha() == 0 {
+                            continue;
+                        }
+                        let (x, y) = (
+                            (index % s.size.0 as usize) as i32,
+                            (index / s.size.0 as usize) as i32,
+                        );
+                        ink = (ink.0.min(x), ink.1.min(y), ink.2.max(x), ink.3.max(y));
+                    }
+                    assert!(ink.0 != i32::MAX, "digit {digit} produced ink");
+                    let painted_height = f64::from(ink.3 - ink.1 + 1);
+                    let centre = (
+                        f64::from(ink.0 + ink.2 + 1) / 2.0,
+                        f64::from(ink.1 + ink.3 + 1) / 2.0,
+                    );
+                    let want = ((cell.x + cell.w / 2.0) * dpr, (cell.y + cell.h / 2.0) * dpr);
+                    assert!(
+                        (painted_height - height * dpr).abs() <= 1.0,
+                        "digit {digit}, bold {bold}, dpr {dpr}: height {painted_height}, target {}",
+                        height * dpr
+                    );
+                    assert!(
+                        (centre.0 - want.0).abs() <= 0.5 && (centre.1 - want.1).abs() <= 0.5,
+                        "digit {digit}, bold {bold}, dpr {dpr}: centre {centre:?}, target {want:?}"
+                    );
+                }
             }
         }
     }
@@ -594,13 +813,35 @@ mod tests {
         let sp = s.sprites.as_ref().expect("sprites");
         let digit_x = digit_centre_x(s.cells[0]);
         // Fire and both spinners retain their offsets from the centred digit.
-        assert_eq!(sp.fire_at, (((digit_x - 15.0 / 1.4) * 1.4).round() as i32, (-1.4f64).round() as i32));
-        assert_eq!((sp.fire.frames[0].width(), sp.fire.frames[0].height()), (35, 61), "1:1 at the reference factor");
-        assert_eq!(sp.spin_at[0].0, ((digit_x + 1.25 * -32.0 / 1.4) * 1.4f64).round() as i32);
-        assert_eq!(sp.spin_at[1].0, ((digit_x + 1.25 * 11.0 / 1.4) * 1.4f64).round() as i32);
+        assert_eq!(
+            sp.fire_at,
+            (
+                ((digit_x - 15.0 / 1.4) * 1.4).round() as i32,
+                (-1.4f64).round() as i32
+            )
+        );
+        assert_eq!(
+            (sp.fire.frames[0].width(), sp.fire.frames[0].height()),
+            (35, 61),
+            "1:1 at the reference factor"
+        );
+        assert_eq!(
+            sp.spin_at[0].0,
+            ((digit_x + 1.25 * -32.0 / 1.4) * 1.4f64).round() as i32
+        );
+        assert_eq!(
+            sp.spin_at[1].0,
+            ((digit_x + 1.25 * 11.0 / 1.4) * 1.4f64).round() as i32
+        );
         let u = s.animation_rect().expect("union");
-        assert!(u.contains(&rect_at(sp.fire_at, &sp.fire).clip_to(s.size)), "the damage covers the (clipped) flame");
-        assert!(u.width() < 82, "the animation is far smaller than the panel: {u:?}");
+        assert!(
+            u.contains(&rect_at(sp.fire_at, &sp.fire).clip_to(s.size)),
+            "the damage covers the (clipped) flame"
+        );
+        assert!(
+            u.width() < 82,
+            "the animation is far smaller than the panel: {u:?}"
+        );
     }
 
     // parity: STR-012 parity: LIF-007
@@ -611,7 +852,11 @@ mod tests {
         s.set_fire(&assets, 1.4);
         let rect = s.animation_rect().expect("rect");
         for want in 1..=40u32 {
-            assert_eq!(s.on_fire_tick(), Some(rect), "every tick damages the same rectangle");
+            assert_eq!(
+                s.on_fire_tick(),
+                Some(rect),
+                "every tick damages the same rectangle"
+            );
             assert_eq!(s.tick(), want);
         }
         // frame = tick % 15: the fire frame at tick 16 is frame 1 again
@@ -647,7 +892,11 @@ mod tests {
         s.set_fire_visible(false);
         assert!(!s.fire_running());
         assert_eq!(s.on_fire_tick(), None);
-        assert_eq!(s.tick(), 2, "fireTick survives a pause like the QML property");
+        assert_eq!(
+            s.tick(),
+            2,
+            "fireTick survives a pause like the QML property"
+        );
         s.set_fire_visible(true);
         assert!(s.fire_running());
     }
@@ -657,7 +906,13 @@ mod tests {
     fn no_sheet_means_no_animation() {
         let mut s = strip(1.4);
         // the index names no sheet for digit 1
-        s.set_fire(&FireAssets { dir: PathBuf::from("/nonexistent"), index: FireIndex::default() }, 1.4);
+        s.set_fire(
+            &FireAssets {
+                dir: PathBuf::from("/nonexistent"),
+                index: FireIndex::default(),
+            },
+            1.4,
+        );
         assert!(!s.fire_running() && s.animation_rect().is_none());
         // a sheet entry whose png is missing hides the sprite too (IND:680)
         let (d, assets) = fire_dir(false);
@@ -681,13 +936,21 @@ mod tests {
         let mut s = strip(1.0);
         s.set_fire(&assets, 1.0);
         let f = &s.sprites.as_ref().expect("sprites").fire.frames[0];
-        assert_eq!((f.width(), f.height()), (25, 44), "35/1.4 x 61/1.4 logical px at dpr 1");
+        assert_eq!(
+            (f.width(), f.height()),
+            (25, 44),
+            "35/1.4 x 61/1.4 logical px at dpr 1"
+        );
     }
 
     fn engine() -> crate::render::text::TextEngine {
         let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
-        let (d, c) = (format!("{fonts}/Diablo.ttf"), format!("{fonts}/DiabloCyr.ttf"));
-        crate::render::text::TextEngine::new(&[std::path::Path::new(&d), std::path::Path::new(&c)]).expect("fonts")
+        let (d, c) = (
+            format!("{fonts}/Diablo.ttf"),
+            format!("{fonts}/DiabloCyr.ttf"),
+        );
+        crate::render::text::TextEngine::new(&[std::path::Path::new(&d), std::path::Path::new(&c)])
+            .expect("fonts")
     }
 
     fn json(text: &str) -> DesktopsFeed {
@@ -698,14 +961,39 @@ mod tests {
     #[test]
     fn the_window_models_facts_colour_the_digits_and_move_the_fallback_current() {
         let mut s = strip(1.4);
-        let facts = StripWindows { count: 6, occupied: vec![true, false, true, false, false, false], urgent: vec![false, false, true, false, false, false], current: Some(4) };
-        let damage = s.set_windows(&facts).expect("digits 1 and 3 look different, the fallback current moved to 4");
-        assert_eq!((s.model.occupied[0], s.model.occupied[2], s.model.urgent[2]), (true, true, true));
-        assert_eq!(s.model.active, Some(3), "no Json entry for the output: VirtualDesktopInfo.currentDesktop decides");
-        assert_eq!(s.style_of(2).colour, [0xff, 0x5f, 0x57, 255], "urgent uses the theme's danger red");
-        assert_eq!(s.style_of(3).colour, [0, 0, 0, 255], "active styling keeps priority");
+        let facts = StripWindows {
+            count: 6,
+            occupied: vec![true, false, true, false, false, false],
+            urgent: vec![false, false, true, false, false, false],
+            current: Some(4),
+        };
+        let damage = s
+            .set_windows(&facts)
+            .expect("digits 1 and 3 look different, the fallback current moved to 4");
+        assert_eq!(
+            (s.model.occupied[0], s.model.occupied[2], s.model.urgent[2]),
+            (true, true, true)
+        );
+        assert_eq!(
+            s.model.active,
+            Some(3),
+            "no Json entry for the output: VirtualDesktopInfo.currentDesktop decides"
+        );
+        assert_eq!(
+            s.style_of(2).colour,
+            [0xff, 0x5f, 0x57, 255],
+            "urgent uses the theme's danger red"
+        );
+        assert_eq!(
+            s.style_of(3).colour,
+            [0, 0, 0, 255],
+            "active styling keeps priority"
+        );
         for cell in [0usize, 2, 3] {
-            assert!(damage.contains(&s.cell_rect(cell).expect("rect")), "damage covers cell {cell}");
+            assert!(
+                damage.contains(&s.cell_rect(cell).expect("rect")),
+                "damage covers cell {cell}"
+            );
         }
         assert_eq!(s.set_windows(&facts), None, "the same facts again: nothing");
         // the helper's Json wins over the fallback
@@ -720,20 +1008,44 @@ mod tests {
         let (_d, assets) = fire_dir(true);
         let mut s = strip(1.4);
         s.set_fire(&assets, 1.4);
-        let first = s.sprites.as_ref().map(|p| p.fire_at).expect("sprites on digit 1");
+        let first = s
+            .sprites
+            .as_ref()
+            .map(|p| p.fire_at)
+            .expect("sprites on digit 1");
         // before the output is named and before any document: the fallback (desktop 1)
         assert_eq!(s.model.active, Some(0));
-        assert_eq!(s.set_output(Some("Virtual-0")), None, "the fallback is unchanged: nothing to redraw");
+        assert_eq!(
+            s.set_output(Some("Virtual-0")),
+            None,
+            "the fallback is unchanged: nothing to redraw"
+        );
         let doc = json(r#"{"active":"Virtual-0","current":{"Virtual-0":3,"Virtual-1":2}}"#);
-        let damage = s.set_desktops(&doc).expect("desktop 3 is now active on Virtual-0");
+        let damage = s
+            .set_desktops(&doc)
+            .expect("desktop 3 is now active on Virtual-0");
         assert_eq!(s.model.active, Some(2));
-        let moved = s.sprites.as_ref().map(|p| p.fire_at).expect("sprites on digit 3");
-        assert!(moved.0 > first.0, "the flame follows the digit: {first:?} -> {moved:?}");
+        let moved = s
+            .sprites
+            .as_ref()
+            .map(|p| p.fire_at)
+            .expect("sprites on digit 3");
+        assert!(
+            moved.0 > first.0,
+            "the flame follows the digit: {first:?} -> {moved:?}"
+        );
         for cell in [0usize, 2] {
-            assert!(damage.contains(&s.cell_rect(cell).expect("rect")), "damage covers cell {cell}");
+            assert!(
+                damage.contains(&s.cell_rect(cell).expect("rect")),
+                "damage covers cell {cell}"
+            );
         }
         assert!(damage.contains(&s.animation_rect().expect("fire")));
-        assert_eq!(s.dirty, vec![0, 2], "the old and the new active digit are drawn again");
+        assert_eq!(
+            s.dirty,
+            vec![0, 2],
+            "the old and the new active digit are drawn again"
+        );
         // the same document again: nothing
         assert_eq!(s.set_desktops(&doc), None);
         // another panel (output) of the same Json shows its own desktop
@@ -742,26 +1054,40 @@ mod tests {
         other.set_output(Some("Virtual-1"));
         other.set_desktops(&doc);
         assert_eq!(other.model.active, Some(1));
-        assert!(!other.fire_running() || other.sprites.is_none(), "digit 2 has no sheet in the fixture: no fire there");
+        assert!(
+            !other.fire_running() || other.sprites.is_none(),
+            "digit 2 has no sheet in the fixture: no fire there"
+        );
         // an unknown output falls back to the seam, `null` document too
         let mut third = strip(1.4);
         third.set_output(Some("DP-9"));
         third.set_desktops(&doc);
         assert_eq!(third.model.active, Some(0));
         s.set_desktops(&None);
-        assert_eq!(s.model.active, Some(0), "no document: the fallback branch again");
+        assert_eq!(
+            s.model.active,
+            Some(0),
+            "no document: the fallback branch again"
+        );
     }
 
     // parity: STR-004 parity: INP-026
     #[test]
     fn redrawing_only_the_changed_digits_gives_the_picture_of_a_full_paint() {
         let mut text = engine();
-        let size = ((2057.0f64 * 1.4).ceil() as u32, (47.0f64 * 1.4).ceil() as u32);
+        let size = (
+            (2057.0f64 * 1.4).ceil() as u32,
+            (47.0f64 * 1.4).ceil() as u32,
+        );
         let bg = Rgb(0, 0, 0);
         let fresh = |s: &mut StripItem, text: &mut crate::render::text::TextEngine| {
             let mut layer = Pixmap::new(size.0, size.1).expect("layer");
             layer.fill(tiny_skia::Color::from_rgba8(bg.0, bg.1, bg.2, 255));
-            s.paint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(text) });
+            s.paint_static(&mut StaticCx {
+                layer: &mut layer,
+                dpr: 1.4,
+                text: Some(text),
+            });
             layer
         };
         let mut s = strip(1.4);
@@ -771,24 +1097,52 @@ mod tests {
         // desktop 4 becomes current, then the pointer enters cell 2 (lit) and leaves it
         s.set_desktops(&json(r#"{"current":{"Virtual-0":4}}"#));
         assert_eq!(s.set_lit_cell(1, true), s.cell_rect(1));
-        let damage = s.repaint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(&mut text) }).expect("redrawn");
+        let damage = s
+            .repaint_static(&mut StaticCx {
+                layer: &mut layer,
+                dpr: 1.4,
+                text: Some(&mut text),
+            })
+            .expect("redrawn");
         let mut reference = strip(1.4);
         reference.set_output(Some("Virtual-0"));
         reference.set_desktops(&json(r#"{"current":{"Virtual-0":4}}"#));
         reference.set_lit_cell(1, true);
         let expected = fresh(&mut reference, &mut text);
-        assert_eq!(layer.data(), expected.data(), "incremental repaint == full paint");
+        assert_eq!(
+            layer.data(),
+            expected.data(),
+            "incremental repaint == full paint"
+        );
         for cell in [0usize, 1, 3] {
-            assert!(damage.contains(&s.cell_rect(cell).expect("rect")), "cell {cell} in the damage {damage:?}");
+            assert!(
+                damage.contains(&s.cell_rect(cell).expect("rect")),
+                "cell {cell} in the damage {damage:?}"
+            );
         }
-        assert_eq!(s.static_paints, paints + 1, "one repaint pass, not a rasterisation per cell and tick");
+        assert_eq!(
+            s.static_paints,
+            paints + 1,
+            "one repaint pass, not a rasterisation per cell and tick"
+        );
         // the pointer leaves: back to dim, still equal to a full paint of that state
         assert_eq!(s.set_lit_cell(1, false), s.cell_rect(1));
-        s.repaint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(&mut text) });
+        s.repaint_static(&mut StaticCx {
+            layer: &mut layer,
+            dpr: 1.4,
+            text: Some(&mut text),
+        });
         reference.set_lit_cell(1, false);
         assert_eq!(layer.data(), fresh(&mut reference, &mut text).data());
         // nothing dirty: nothing drawn
-        assert_eq!(s.repaint_static(&mut StaticCx { layer: &mut layer, dpr: 1.4, text: Some(&mut text) }), None);
+        assert_eq!(
+            s.repaint_static(&mut StaticCx {
+                layer: &mut layer,
+                dpr: 1.4,
+                text: Some(&mut text)
+            }),
+            None
+        );
     }
 
     // parity: INP-026
@@ -797,7 +1151,11 @@ mod tests {
         let mut s = strip(1.4);
         assert_eq!(s.style_of(0).opacity, 1.0, "active");
         assert_eq!(s.style_of(1).opacity, 0.62);
-        assert_eq!(s.set_lit_cell(0, true), None, "the active cell is at 1 already: nothing changes");
+        assert_eq!(
+            s.set_lit_cell(0, true),
+            None,
+            "the active cell is at 1 already: nothing changes"
+        );
         assert!(s.set_lit_cell(1, true).is_some());
         assert_eq!(s.style_of(1).opacity, 1.0);
         assert_eq!(s.set_lit_cell(1, true), None, "same light: nothing");
@@ -830,8 +1188,14 @@ mod tests {
         let spin3 = Arc::clone(sp3.spin.as_ref().expect("spin on digit 3"));
 
         // Spin frames MUST be the exact same cached Arc allocation.
-        assert!(Arc::ptr_eq(&spin1, &spin3), "spin frames must be shared across digits");
-        assert!(!Arc::ptr_eq(&flame1, &flame3), "flame frames differ per digit");
+        assert!(
+            Arc::ptr_eq(&spin1, &spin3),
+            "spin frames must be shared across digits"
+        );
+        assert!(
+            !Arc::ptr_eq(&flame1, &flame3),
+            "flame frames differ per digit"
+        );
 
         // Now delete flame1-digit1.png and flame3-digit3.png from disk.
         std::fs::remove_file(d.0.join("flame1-digit1.png")).expect("remove flame1");
@@ -843,14 +1207,26 @@ mod tests {
         assert_eq!(s.model.active, Some(0));
 
         let sp1_again = s.sprites.as_ref().expect("sprites on digit 1 from cache");
-        assert!(Arc::ptr_eq(&sp1_again.fire, &flame1), "flame1 must be reused from cache");
-        assert!(Arc::ptr_eq(sp1_again.spin.as_ref().expect("spin1"), &spin1), "spin must be reused from cache");
+        assert!(
+            Arc::ptr_eq(&sp1_again.fire, &flame1),
+            "flame1 must be reused from cache"
+        );
+        assert!(
+            Arc::ptr_eq(sp1_again.spin.as_ref().expect("spin1"), &spin1),
+            "spin must be reused from cache"
+        );
 
         // Switch back to digit 3: flame3 must also be reused from cache!
         s.set_desktops(&doc3);
         assert_eq!(s.model.active, Some(2));
         let sp3_again = s.sprites.as_ref().expect("sprites on digit 3 from cache");
-        assert!(Arc::ptr_eq(&sp3_again.fire, &flame3), "flame3 must be reused from cache");
-        assert!(Arc::ptr_eq(sp3_again.spin.as_ref().expect("spin3"), &spin3), "spin must be reused from cache");
+        assert!(
+            Arc::ptr_eq(&sp3_again.fire, &flame3),
+            "flame3 must be reused from cache"
+        );
+        assert!(
+            Arc::ptr_eq(sp3_again.spin.as_ref().expect("spin3"), &spin3),
+            "spin must be reused from cache"
+        );
     }
 }
