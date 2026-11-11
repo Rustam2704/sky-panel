@@ -131,22 +131,28 @@ fn activity_prefixed_launchers_survive_the_file() {
 // parity: G1-201
 // parity: PJS-010
 #[test]
-fn the_import_is_read_only_and_the_states_are_told_apart() {
+fn the_import_tells_the_states_apart_and_sets_a_broken_file_aside() {
     let paths = sandbox("import");
     let store = Store::new(paths.clone());
     assert_eq!(store.import(), State::Absent);
     assert!(!paths.file.exists() && !paths.file.parent().unwrap().exists(), "importing creates nothing");
     seed_file(&paths, b"[]\n");
     assert_eq!(store.import(), State::List(vec![]), "an empty list is a list (authoritative), not 'absent'");
+    // owner 11.11 (P3-7), not the original's rule: a file that is not a list of strings is kept beside as `launchers.json.broken`
+    // and the default set takes its place (the original left it alone: an empty dock that could not be mended)
+    let defaults: Vec<String> = DEFAULT_LAUNCHERS.iter().map(|s| s.to_string()).collect();
+    let kept = paths.file.with_file_name("launchers.json.broken");
     for bad in [&b"{}"[..], b"[1]", b"not json", b""] {
         seed_file(&paths, bad);
-        assert!(matches!(store.import(), State::Invalid(_)), "{:?}", String::from_utf8_lossy(bad));
+        assert_eq!(store.import(), State::List(defaults.clone()), "{:?}", String::from_utf8_lossy(bad));
+        assert_eq!(std::fs::read(&kept).unwrap(), bad, "the person's file is kept beside");
+        assert_eq!(std::fs::read_to_string(&paths.file).unwrap(), launchers::dumps(&defaults));
     }
-    // read-only: the bytes of an invalid file are untouched after an import and a refused write
+    // a write on a broken file works from the default set; the broken bytes are beside it
     seed_file(&paths, b"{\"x\":1}");
-    store.import();
-    assert!(matches!(store.update(|l| launchers::add(l, "applications:a.desktop", &[launchers::NULL_UUID], &[])), Err(WriteError::Invalid(_))));
-    assert_eq!(std::fs::read(&paths.file).unwrap(), b"{\"x\":1}");
+    let c = store.update(|l| launchers::add(l, "applications:a.desktop", &[launchers::NULL_UUID], &[])).unwrap();
+    assert!(c.wrote && c.list.len() == defaults.len() + 1 && c.list.iter().any(|e| e.contains("applications:a.desktop")), "{:?}", c.list);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"{\"x\":1}");
 }
 
 // parity: G1-202
@@ -359,10 +365,12 @@ fn edits_by_others_arrive_as_updates_and_our_own_writes_do_not() {
     assert_eq!(c.list, list(&["applications:d.desktop"]));
     // text that is not a list, then the file removed
     std::fs::write(&paths.file, b"[1,2]").unwrap();
-    let u = next(&rx);
-    assert!(matches!(u.state, State::Invalid(_)));
-    assert!(matches!(h.add("applications:f.desktop", &[]), Err(WriteError::Invalid(_))), "an invalid file is not overwritten");
-    assert_eq!(std::fs::read(&paths.file).unwrap(), b"[1,2]");
+    // owner 11.11 (P3-7): it is kept beside and the default set comes instead, so a pin works at once
+    let defaults: Vec<String> = DEFAULT_LAUNCHERS.iter().map(|s| s.to_string()).collect();
+    assert_eq!(next(&rx).state, State::List(defaults.clone()));
+    assert_eq!(std::fs::read(paths.file.with_file_name("launchers.json.broken")).unwrap(), b"[1,2]");
+    let c = h.add("applications:f.desktop", &[]).unwrap();
+    assert!(c.wrote && c.list.len() == defaults.len() + 1, "the pin is added to the default set: {:?}", c.list);
     std::fs::remove_file(&paths.file).unwrap();
     assert_eq!(next(&rx).state, State::Absent);
     // from absent a pin creates the file

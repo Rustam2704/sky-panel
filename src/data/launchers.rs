@@ -20,7 +20,9 @@
 //!   what the caller last saw, else it returns the newer content and writes nothing. genmond's own writer takes no lock and uses the
 //!   other temporary name `launchers.json.tmp`, so its `os.replace` can still land between our read and our rename: the window is
 //!   microseconds wide, and the end of it is step 5.2 (the mirror stops), not a lock the old code does not take;
-//! * a file that is not a JSON array of strings is NOT overwritten (the original raised `ValueError` and left it alone);
+//! * a file that is not a JSON array of strings is NOT overwritten and NOT left in the way either (owner 11.11, P3-7; the original
+//!   raised `ValueError` and left it alone, so the dock stayed empty with no way to mend it): the store renames it to
+//!   `launchers.json.broken` (one generation kept) and goes on with [`DEFAULT_LAUNCHERS`], see [`Store::settle`];
 //! * the file is watched with inotify on its directory (no poll): an edit by anyone else is delivered as an [`Update`].
 //!
 //! Not copied from the original: the appletsrc parse (G1-192..G1-197) and "adopt the dock that changed" (G1-203): after the flip there
@@ -102,7 +104,8 @@ pub fn dumps(list: &[String]) -> String {
 pub enum State {
     /// `FileNotFoundError`: no file (the original seeds it)
     Absent,
-    /// not a JSON array of strings (`ValueError("invalid shared launcher list")` in the original); the text says why
+    /// not a JSON array of strings (`ValueError("invalid shared launcher list")` in the original); the text says why. The store
+    /// hands this out only for a file it could not set aside (owner 11.11, P3-7), or for an unfinished write that is not yet a state.
     Invalid(String),
     List(Vec<String>),
 }
@@ -383,7 +386,7 @@ impl Paths {
 /// Why a write did not happen.
 #[derive(Debug)]
 pub enum WriteError {
-    /// the file is not a JSON array of strings: left alone (the text says why)
+    /// the file is not a JSON array of strings and could not be renamed to `launchers.json.broken`: left in place (the text says why)
     Invalid(String),
     /// [`Store::set_if_unchanged`]: the file is not what the caller saw; this is what it holds now; nothing was written
     Conflict(State),
@@ -399,7 +402,7 @@ impl From<io::Error> for WriteError {
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WriteError::Invalid(why) => write!(f, "launchers.json is not a list of strings ({why}); left alone"),
+            WriteError::Invalid(why) => write!(f, "launchers.json is not a list of strings ({why}) and could not be set aside; left in place"),
             WriteError::Conflict(_) => write!(f, "launchers.json changed under us; nothing written"),
             WriteError::Io(e) => write!(f, "{e}"),
         }
@@ -446,10 +449,11 @@ impl Store {
         &self.paths
     }
 
-    /// The import at start (G1-201, read-only): the file as it is; remembered as what the consumer has seen. A read error is
-    /// reported as `Invalid` (an unreadable file must not be overwritten either).
+    /// The import at start (G1-201): the file as it is; remembered as what the consumer has seen. A file that is not a list of strings
+    /// (a read error too) is set aside and the default set comes instead (owner 11.11, P3-7, [`Store::settle`]).
     pub fn import(&self) -> State {
         let state = read_state(&self.paths.file).unwrap_or_else(|e| State::Invalid(format!("read: {e}")));
+        let state = self.settle(state);
         *lock_ignore_poison(&self.delivered) = Some(state.clone());
         state
     }
@@ -459,17 +463,17 @@ impl Store {
     /// `writer_done` = the event that woke us was a `CLOSE_WRITE` of the file. A 0-byte file read after any OTHER event is an in-place
     /// writer caught between its `O_TRUNC` open and its first `write` (P116, strace: 11 µs window after a `MOVED_TO`); its `CLOSE_WRITE`
     /// follows and brings the content, so that read is not a state of the file and is left to it. A 0-byte file at `CLOSE_WRITE` is what
-    /// the writer meant and is reported (as `Invalid`, like any non-list).
+    /// the writer meant: a broken file like any other (owner 11.11, P3-7). A file that is not a list of strings is set aside only when
+    /// `writer_done`, and the default set is what is delivered; at any other event it is reported as `Invalid` as it was found (an
+    /// unfinished write is not a broken file) and the `CLOSE_WRITE` that follows decides.
     pub fn refresh(&self, writer_done: bool) -> Option<State> {
-        let bytes = match fs::read(&self.paths.file) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return self.deliver(State::Invalid(format!("read: {e}"))),
+        let state = match fs::read(&self.paths.file) {
+            Ok(b) if b.is_empty() && !writer_done => return None,
+            Ok(b) => loads(&b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => State::Absent,
+            Err(e) => State::Invalid(format!("read: {e}")),
         };
-        if bytes.as_ref().is_some_and(Vec::is_empty) && !writer_done {
-            return None;
-        }
-        let state = bytes.map_or(State::Absent, |b| loads(&b));
+        let state = if writer_done { self.settle(state) } else { state };
         self.deliver(state)
     }
 
@@ -495,31 +499,96 @@ impl Store {
         Ok(file)
     }
 
-    /// The temporary file, `fsync`ed, then the rename. `delivered` is set BEFORE the rename so that the watcher, which wakes on the
-    /// rename, finds the file equal to what the consumer has been given and says nothing about our own write.
-    fn replace(&self, list: &[String]) -> io::Result<()> {
+    /// The temporary file, `fsync`ed, then the rename. With `announce`, `delivered` is set BEFORE the rename so that the watcher, which
+    /// wakes on the rename, finds the file equal to what the consumer has been given and says nothing about our own write. Without it
+    /// (the default set written by [`Store::settle`]) the consumer has been given nothing yet and the caller delivers the state.
+    fn replace(&self, list: &[String], announce: bool) -> io::Result<()> {
         let tmp = self.paths.tmp();
         let text = dumps(list);
         let mut out = OpenOptions::new().create(true).truncate(true).write(true).mode(0o644).open(&tmp)?;
         out.write_all(text.as_bytes())?;
         out.sync_all()?;
         drop(out);
-        let previous = lock_ignore_poison(&self.delivered).replace(State::List(list.to_vec()));
+        let previous = announce.then(|| lock_ignore_poison(&self.delivered).replace(State::List(list.to_vec())));
         if let Err(e) = fs::rename(&tmp, &self.paths.file) {
-            *lock_ignore_poison(&self.delivered) = previous;
+            if let Some(previous) = previous {
+                *lock_ignore_poison(&self.delivered) = previous;
+            }
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
         Ok(())
     }
 
+    /// The built-in list a dock shows when the file has none (`DCK-003`).
+    fn defaults() -> Vec<String> {
+        DEFAULT_LAUNCHERS.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The place of the broken file: `launchers.json.broken`, one generation (an older one is replaced).
+    fn broken(&self) -> PathBuf {
+        self.paths.sibling(".broken")
+    }
+
+    /// Owner 11.11, P3-7: move the file that is not a list of strings out of the way. The CALLER HOLDS THE FILE LOCK. True when it
+    /// is gone from its place; false (the file stays, nothing is deleted) when the rename failed, with the reason in the journal.
+    fn set_aside(&self, why: &str) -> bool {
+        let kept = self.broken();
+        match fs::rename(&self.paths.file, &kept) {
+            Ok(()) => {
+                log::error("launchers-set-aside", &[("kept", &kept.display().to_string()), ("why", why)]);
+                true
+            }
+            Err(e) => {
+                log::error("launchers-set-aside-failed", &[("kept", &kept.display().to_string()), ("why", why), ("error", &e.to_string())]);
+                false
+            }
+        }
+    }
+
+    /// The file as it is NOW; the CALLER HOLDS THE FILE LOCK. This is the one place where a file that is not a list of strings stops
+    /// being one (owner 11.11, P3-7): it is set aside and the default set is written in its place, so the file "was absent and got the
+    /// default set" and the state is `List(defaults)`. Not set aside (the rename failed): still `Invalid`. Set aside but the default
+    /// set could not be written: `Absent`, which is true (the consumer's own `ensure` path then seeds it).
+    fn read_settled(&self) -> State {
+        let state = read_state(&self.paths.file).unwrap_or_else(|e| State::Invalid(format!("read: {e}")));
+        let State::Invalid(why) = &state else { return state };
+        if !self.set_aside(why) {
+            return state;
+        }
+        let defaults = Store::defaults();
+        match self.replace(&defaults, false) {
+            Ok(()) => State::List(defaults),
+            Err(e) => {
+                log::error("launchers-seed-failed", &[("error", &e.to_string())]);
+                State::Absent
+            }
+        }
+    }
+
+    /// `state` was read without the lock. When it is a final `Invalid`, take the lock and settle the file as it is now (it may have
+    /// been rewritten in between); any other state is returned as it is.
+    fn settle(&self, state: State) -> State {
+        if !matches!(state, State::Invalid(_)) {
+            return state;
+        }
+        match self.lock_file() {
+            Ok(_lock) => self.read_settled(),
+            Err(e) => {
+                log::error("launchers-set-aside-failed", &[("error", &e.to_string())]);
+                state
+            }
+        }
+    }
+
     /// `G1-202` / `G1-204`: the file is created from `seed` when it is absent, and written even when nothing differs. An existing
-    /// file (valid or not) is never touched. True when this call created it.
+    /// file is not touched here (a broken one is set aside by the reads, [`Store::settle`], owner 11.11, P3-7). True when this call
+    /// created it.
     pub fn ensure(&self, seed: &[String]) -> Result<bool, WriteError> {
         let _lock = self.lock_file()?;
         match read_state(&self.paths.file)? {
             State::Absent => {
-                self.replace(seed)?;
+                self.replace(seed, true)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -527,10 +596,12 @@ impl Store {
     }
 
     /// Change the list the file holds NOW: `change` gets it and says whether it changed it. A file that is absent counts as `[]`
-    /// (and is created when `change` adds something). `external` tells that the file was not what the caller had seen.
+    /// (and is created when `change` adds something). `external` tells that the file was not what the caller had seen. A file that is
+    /// not a list of strings is set aside first and `change` works on the default set (owner 11.11, P3-7); `Invalid` only when it
+    /// could not be set aside.
     pub fn update(&self, change: impl FnOnce(&mut Vec<String>) -> bool) -> Result<Committed, WriteError> {
         let _lock = self.lock_file()?;
-        let current = read_state(&self.paths.file)?;
+        let current = self.read_settled();
         if let State::Invalid(why) = &current {
             return Err(WriteError::Invalid(why.clone()));
         }
@@ -539,15 +610,17 @@ impl Store {
         if !change(&mut list) {
             return Ok(Committed { list, wrote: false, external });
         }
-        self.replace(&list)?;
+        self.replace(&list, true)?;
         Ok(Committed { list, wrote: true, external })
     }
 
     /// Write a whole list (what a drag-reorder or the TasksModel's `launcherList` produces) only if the file still equals what the
-    /// consumer last saw. Otherwise nothing is written and the newer content comes back as `Conflict`.
+    /// consumer last saw. Otherwise nothing is written and the newer content comes back as `Conflict`. A file that is not a list of
+    /// strings is set aside first and counts as the default set it was replaced with (owner 11.11, P3-7): a caller that saw the broken
+    /// file gets `Conflict(List(defaults))`.
     pub fn set_if_unchanged(&self, new: &[String]) -> Result<Committed, WriteError> {
         let _lock = self.lock_file()?;
-        let current = read_state(&self.paths.file)?;
+        let current = self.read_settled();
         if self.seen().as_ref() != Some(&current) {
             return Err(WriteError::Conflict(current));
         }
@@ -556,7 +629,7 @@ impl Store {
             State::List(l) if l == new => return Ok(Committed { list: new.to_vec(), wrote: false, external: false }),
             _ => {}
         }
-        self.replace(new)?;
+        self.replace(new, true)?;
         Ok(Committed { list: new.to_vec(), wrote: true, external: false })
     }
 }
@@ -857,8 +930,87 @@ mod tests {
         assert!(matches!(store.import(), State::List(_)));
         fs::write(store.paths().file.as_path(), b"").expect("truncate");
         assert_eq!(store.refresh(false), None, "0 bytes after a MOVED_TO/other event: the writer is still at it");
-        assert!(matches!(store.refresh(true), Some(State::Invalid(_))), "0 bytes at CLOSE_WRITE is what the writer meant");
+        // owner 11.11, P3-7: 0 bytes at CLOSE_WRITE is what the writer meant: a broken file, set aside, the default set delivered
+        assert_eq!(store.refresh(true), Some(State::List(Store::defaults())), "0 bytes at CLOSE_WRITE is what the writer meant");
+        assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), b"");
         assert_eq!(store.refresh(true), None, "and it was delivered once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn broken_dir(name: &str) -> (PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("sky-launchers-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let store = Store::new(Paths { file: dir.join("launchers.json") });
+        (dir, store)
+    }
+
+    const JUNK: &[u8] = b"[\"applications:a.desktop\", oops";
+
+    #[test]
+    fn a_broken_file_at_start_is_set_aside_and_the_default_set_comes() {
+        let (dir, store) = broken_dir("start");
+        fs::write(dir.join("launchers.json.broken"), b"older generation").expect("old");
+        fs::write(&store.paths().file, JUNK).expect("junk");
+        assert_eq!(store.import(), State::List(Store::defaults()));
+        assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK, "the former .broken is replaced");
+        assert_eq!(fs::read_to_string(&store.paths().file).expect("seeded"), dumps(&Store::defaults()));
+        assert_eq!(store.seen(), Some(State::List(Store::defaults())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_became_broken_is_set_aside_at_close_write_only() {
+        let (dir, store) = broken_dir("running");
+        fs::write(&store.paths().file, b"[\"applications:a.desktop\"]\n").expect("seed");
+        assert!(matches!(store.import(), State::List(_)));
+        fs::write(&store.paths().file, JUNK).expect("junk");
+        // an event that is not a CLOSE_WRITE: reported as found, nothing moved
+        assert!(matches!(store.refresh(false), Some(State::Invalid(_))));
+        assert!(!dir.join("launchers.json.broken").exists());
+        assert_eq!(fs::read(&store.paths().file).expect("untouched"), JUNK);
+        // the CLOSE_WRITE: set aside, the default set delivered
+        assert_eq!(store.refresh(true), Some(State::List(Store::defaults())));
+        assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK);
+        assert_eq!(fs::read_to_string(&store.paths().file).expect("seeded"), dumps(&Store::defaults()));
+        assert_eq!(store.refresh(true), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_on_a_broken_file_works_from_the_default_set() {
+        let (dir, store) = broken_dir("update");
+        fs::write(&store.paths().file, JUNK).expect("junk");
+        let got = store.update(|l| add(l, "applications:new.desktop", &[NULL_UUID], &[])).expect("pinned");
+        let mut want = Store::defaults();
+        want.push("applications:new.desktop".into());
+        assert_eq!((got.list.clone(), got.wrote), (want.clone(), true));
+        assert_eq!(fs::read_to_string(&store.paths().file).expect("file"), dumps(&want));
+        assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_if_unchanged_on_a_broken_file_answers_with_the_default_set() {
+        let (dir, store) = broken_dir("setif");
+        fs::write(&store.paths().file, JUNK).expect("junk");
+        store.refresh(false);
+        assert!(matches!(store.set_if_unchanged(&s(&["x"])), Err(WriteError::Conflict(State::List(l))) if l == Store::defaults()));
+        assert_eq!(fs::read_to_string(&store.paths().file).expect("file"), dumps(&Store::defaults()));
+        assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_set_aside_stays_and_is_invalid() {
+        let (dir, store) = broken_dir("stuck");
+        // a non-empty directory in the place of .broken: the rename cannot succeed
+        fs::create_dir_all(dir.join("launchers.json.broken")).expect("dir");
+        fs::write(dir.join("launchers.json.broken").join("x"), b"x").expect("x");
+        fs::write(&store.paths().file, JUNK).expect("junk");
+        assert!(matches!(store.import(), State::Invalid(_)));
+        assert!(matches!(store.update(|l| add(l, "applications:new.desktop", &[NULL_UUID], &[])), Err(WriteError::Invalid(_))));
+        assert_eq!(fs::read(&store.paths().file).expect("untouched"), JUNK);
         let _ = fs::remove_dir_all(&dir);
     }
 
