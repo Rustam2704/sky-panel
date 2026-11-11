@@ -848,10 +848,11 @@ mod tests {
         }
         // Simulate what services_changed calls.
         clear_desktop_file_cache();
-        // The cache must be empty so the next lookup is a fresh probe.
+        // The seeded entry must be gone so the next lookup is a fresh probe. Not `is_empty()`: the cache is one per
+        // process and the other tests of this binary fill it from their own threads between the clear and this check.
         {
             let guard = desktop_file_cache().lock().expect("lock");
-            assert!(guard.is_empty(), "cache must be empty after clear_desktop_file_cache");
+            assert!(!guard.contains_key(absent_id), "the entry must be gone after clear_desktop_file_cache");
         }
     }
 
