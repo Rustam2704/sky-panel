@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::Type;
 use zbus::MatchRule;
 
@@ -471,20 +471,33 @@ pub trait Shell {
     fn set_available_rect(&mut self, screen: &str, rect: [i32; 4]) -> Result<(), String>;
 }
 
+/// The connection of the bus listener's current session; `None` before the first and between two.
+type Session = std::sync::Arc<std::sync::Mutex<Option<Connection>>>;
+
+fn session_of(slot: &Session) -> std::sync::MutexGuard<'_, Option<Connection>> {
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct BusShell {
-    conn: Connection,
+    session: Session,
+}
+
+impl BusShell {
+    fn conn(&self) -> Result<Connection, String> {
+        session_of(&self.session).clone().ok_or_else(|| "no session on the bus".to_string())
+    }
 }
 
 impl Shell for BusShell {
     fn evaluate(&mut self, script: &str) -> Result<String, String> {
-        let reply = self.conn.call_method(Some(SERVICE), PATH, Some(IFACE), "evaluateScript", &(script,)).map_err(|e| e.to_string())?;
+        let reply = self.conn()?.call_method(Some(SERVICE), PATH, Some(IFACE), "evaluateScript", &(script,)).map_err(|e| e.to_string())?;
         reply.body().deserialize::<String>().map_err(|e| e.to_string())
     }
 
     fn set_available_rect(&mut self, screen: &str, rect: [i32; 4]) -> Result<(), String> {
-        let me = self.conn.unique_name().map(|n| n.to_string()).ok_or("no unique name")?;
-        self.conn
-            .call_method(Some(SERVICE), STRUT_PATH, Some(STRUT_IFACE), "setAvailableScreenRect", &(me, screen, (rect[0], rect[1], rect[2], rect[3])))
+        let conn = self.conn()?;
+        let me = conn.unique_name().map(|n| n.to_string()).ok_or("no unique name")?;
+        conn.call_method(Some(SERVICE), STRUT_PATH, Some(STRUT_IFACE), "setAvailableScreenRect", &(me, screen, (rect[0], rect[1], rect[2], rect[3])))
             .map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -642,36 +655,42 @@ pub fn spawn(config: Config) -> std::io::Result<(Handle, JoinHandle<()>)> {
     spawn_with(config, super::connect_session)
 }
 
-pub fn spawn_with(config: Config, connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static) -> std::io::Result<(Handle, JoinHandle<()>)> {
+/// Two threads. `kickoff-host` is the worker: it owns the model ([`Host`]) and makes the calls to plasmashell, one event at a time.
+/// `kickoff-host-names` is the bus listener and runs on the one rule for bus threads ([`super::listen`]): a session = a connection,
+/// the `org.sky.KickoffHost` object and name on it, the watch of plasmashell's name. The worker calls through the connection of the
+/// current session. A session that ends is `ShellDown` for the model (what was declared to plasmashell is not known any more); the
+/// next session's answer to "is plasmashell there" is `ShellUp`, which ensures every output again (idempotent).
+pub fn spawn_with(config: Config, connect: impl Fn() -> zbus::Result<Connection> + Send + 'static) -> std::io::Result<(Handle, JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel::<Event>();
-    let watcher_tx = tx.clone();
-    let tx_for_reports = Handle { tx: tx.clone() };
-    let join = thread::Builder::new().name("kickoff-host".into()).spawn(move || {
-        let conn = match connect() {
-            Ok(c) => c,
-            Err(e) => {
-                log::error("dbus-worker-ended", &[("worker", "kickoff-host"), ("error", &e.to_string())]);
-                return;
-            }
-        };
-        // the object and the name BEFORE the first `ensure`: a desktop window that appears from here on is reported; one that appeared
-        // earlier has its containment already, so the `ensure` of `ShellUp` finds it
-        if let Err(e) = super::desktopready::serve(&conn, tx_for_reports) {
-            log::error("dbus-worker-ended", &[("worker", "kickoff-host-ready"), ("error", &e.to_string())]);
-            return;
-        }
-        if let Err(e) = watch_shell(&conn, watcher_tx) {
-            log::error("dbus-worker-ended", &[("worker", "kickoff-host-watch"), ("error", &e.to_string())]);
-            return;
-        }
-        run_loop(&rx, &mut BusShell { conn }, &config);
+    let session: Session = Session::default();
+    let listener_session = std::sync::Arc::clone(&session);
+    let listener_tx = tx.clone();
+    let reports = Handle { tx: tx.clone() };
+    thread::Builder::new().name("kickoff-host-names".into()).spawn(move || {
+        super::listen(
+            "kickoff-host",
+            connect,
+            |conn, live| {
+                *session_of(&listener_session) = Some(conn.clone());
+                watch_shell(&conn, live, &listener_tx, reports.clone())
+            },
+            |_| {
+                *session_of(&listener_session) = None;
+                let _ = listener_tx.send(Event::ShellDown);
+            },
+        );
     })?;
+    let join = thread::Builder::new().name("kickoff-host".into()).spawn(move || run_loop(&rx, &mut BusShell { session }, &config))?;
     Ok((Handle { tx }, join))
 }
 
-/// A second thread turns the presence of `org.kde.plasmashell` into [`Event::ShellUp`] / [`Event::ShellDown`]: the match rule is
-/// installed first, then `NameHasOwner` is asked, so an owner that appears between the two is not missed.
-fn watch_shell(conn: &Connection, tx: Sender<Event>) -> zbus::Result<()> {
+/// One session of the listener. The object and the name come BEFORE the question about plasmashell: a desktop window that appears
+/// from here on is reported; one that appeared earlier has its containment already, so the `ensure` of `ShellUp` finds it. The
+/// presence of `org.kde.plasmashell` becomes [`Event::ShellUp`] / [`Event::ShellDown`]: the match rule is installed first, then
+/// `NameHasOwner` is asked without waiting (its reply is taken from the stream like any other message - a thread that listens makes
+/// no blocking call), so an owner that appears between the two is not missed.
+fn watch_shell(conn: &Connection, live: &super::Live, tx: &Sender<Event>, reports: Handle) -> zbus::Result<()> {
+    super::desktopready::serve(conn, reports)?;
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(DBUS_NAME)?
@@ -680,22 +699,32 @@ fn watch_shell(conn: &Connection, tx: Sender<Event>) -> zbus::Result<()> {
         .path(DBUS_PATH)?
         .arg(0, SERVICE)?
         .build();
-    let stream = MessageIterator::for_match_rule(rule, conn, None)?;
-    let bus = DBusProxy::new(conn)?;
-    let has_owner = bus.name_has_owner(SERVICE.try_into()?)?;
-    if has_owner {
-        let _ = tx.send(Event::ShellUp);
-    }
-    thread::Builder::new().name("kickoff-host-names".into()).spawn(move || {
-        for message in stream {
-            let Ok(message) = message else { continue };
-            let Ok((_name, _old, new)) = message.body().deserialize::<(String, String, String)>() else { continue };
-            let event = if new.is_empty() { Event::ShellDown } else { Event::ShellUp };
-            if tx.send(event).is_err() {
-                return;
+    DBusProxy::new(conn)?.add_match_rule(rule)?;
+    let messages = live.messages(conn);
+    let ask = zbus::message::Message::method_call(DBUS_PATH, "NameHasOwner")?.destination(DBUS_NAME)?.interface("org.freedesktop.DBus")?.build(&(SERVICE,))?;
+    let asked = ask.primary_header().serial_num();
+    conn.send(&ask)?;
+    for message in messages {
+        let header = message.header();
+        let event = match header.message_type() {
+            Type::MethodReturn if header.reply_serial() == Some(asked) => match message.body().deserialize::<bool>() {
+                Ok(true) => Event::ShellUp,
+                _ => continue,
+            },
+            Type::Signal if header.member().map(|m| m.as_str()) == Some("NameOwnerChanged") && header.interface().map(|i| i.as_str()) == Some("org.freedesktop.DBus") => {
+                let Ok((name, _old, new)) = message.body().deserialize::<(String, String, String)>() else { continue };
+                if name != SERVICE {
+                    continue;
+                }
+                if new.is_empty() { Event::ShellDown } else { Event::ShellUp }
             }
+            // calls to the object served on this connection are answered by its object server, replies to the worker's calls go to the worker
+            _ => continue,
+        };
+        if tx.send(event).is_err() {
+            return Ok(());
         }
-    })?;
+    }
     Ok(())
 }
 
