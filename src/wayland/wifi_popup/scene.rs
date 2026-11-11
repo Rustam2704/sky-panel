@@ -27,6 +27,13 @@ const ROW_H: f64 = 37.0;
 const ROW_GAP: f64 = 4.0;
 const SWITCH: (f64, f64) = (50.0, 26.0);
 const GAP: f64 = 8.0;
+/// The icons of the lines under a row (owner, 11.11): the eye shows the key, the crossed eye hides it; the plug connects,
+/// the plug with a cross through its centre disconnects.
+pub const ICON_SHOW: &str = "view-reveal-symbolic";
+pub const ICON_HIDE: &str = "view-conceal-symbolic";
+pub const ICON_CONNECT: &str = "network-connect-symbolic";
+pub const ICON_DISCONNECT: &str = "sky:disconnect";
+const ICON_BUTTON: f64 = 50.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -169,6 +176,13 @@ pub fn needs_key(row: &WifiRow) -> bool {
     row.saved_connection_path.is_none() && matches!(row.security, SecurityType::Wep | SecurityType::WpaPsk | SecurityType::Sae)
 }
 
+/// The line under the network in use: its address, band and speed, as the model's details have them.
+fn connection_line(row: &WifiRow) -> String {
+    let find = |name: &str| row.details.iter().flat_map(|section| &section.entries).find(|(label, _)| label == name).map(|(_, value)| value.as_str());
+    // the band without its channel: the line is short
+    ["IPv4 Address", "Frequency", "Connection Speed"].into_iter().filter_map(find).map(|value| value.split(" (").next().unwrap_or(value)).collect::<Vec<_>>().join("  ·  ")
+}
+
 /// The words of a failure: NetworkManager's reason (`reason:<n>` of the model) in the owner's strings, anything else (a bus
 /// error) as it came.
 pub fn failure_text(reason: &str, s: &Strings) -> String {
@@ -264,16 +278,18 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
         shown += 1;
         match view.expanded {
             Some(Expanded::Password(k)) if k == key => {
-                let (show_w, connect_w) = (64.0, 104.0);
+                let (show_w, connect_w) = (ROW_H, ICON_BUTTON);
                 let entry_w = INNER - show_w - connect_w - 2.0 * GAP;
                 scene.rows.push(Item { rect: (0.0, y, entry_w, ROW_H), draw: Draw::Entry { shown: view.edit.shown(), placeholder: s.t("net.password").to_string(), caret: view.edit.cursor }, hit: Some(Hit::Password) });
-                scene.rows.push(Item { rect: (entry_w + GAP, y, show_w, ROW_H), draw: Draw::Button { label: s.t(if view.edit.show { "net.hide" } else { "net.show" }).to_string(), raised: false, icon: None, enabled: true }, hit: Some(Hit::Show) });
+                scene.rows.push(Item { rect: (entry_w + GAP, y, show_w, ROW_H), draw: Draw::Button { label: String::new(), raised: false, icon: Some(if view.edit.show { ICON_HIDE } else { ICON_SHOW }), enabled: true }, hit: Some(Hit::Show) });
                 let valid = view.edit.valid(row.security);
-                scene.rows.push(Item { rect: (entry_w + show_w + 2.0 * GAP, y, connect_w, ROW_H), draw: Draw::Button { label: s.t("net.connect").to_string(), raised: true, icon: None, enabled: valid }, hit: valid.then_some(Hit::Connect) });
+                scene.rows.push(Item { rect: (entry_w + show_w + 2.0 * GAP, y, connect_w, ROW_H), draw: Draw::Button { label: String::new(), raised: true, icon: Some(ICON_CONNECT), enabled: valid }, hit: valid.then_some(Hit::Connect) });
                 y += ROW_H + ROW_GAP;
             }
             Some(Expanded::Active(k)) if k == key => {
-                scene.rows.push(Item { rect: (0.0, y, INNER, ROW_H), draw: Draw::Button { label: s.t("net.disconnect").to_string(), raised: true, icon: None, enabled: true }, hit: Some(Hit::Disconnect(key.clone())) });
+                // what the connection is (address, band, speed) on the left, the way out of it on the right
+                scene.rows.push(Item { rect: (12.0, y, INNER - ICON_BUTTON - GAP - 12.0, ROW_H), draw: Draw::Label { text: connection_line(row), tone: Tone::Muted, small: true }, hit: None });
+                scene.rows.push(Item { rect: (INNER - ICON_BUTTON, y, ICON_BUTTON, ROW_H), draw: Draw::Button { label: String::new(), raised: true, icon: Some(ICON_DISCONNECT), enabled: true }, hit: Some(Hit::Disconnect(key.clone())) });
                 y += ROW_H + ROW_GAP;
             }
             _ => {}

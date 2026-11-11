@@ -5,7 +5,7 @@
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 use super::kit::{self, Align, R};
-use super::scene::{Draw, HEIGHT, Hit, Item, Scene, Tone, WIDTH};
+use super::scene::{Draw, HEIGHT, Hit, ICON_CONNECT, ICON_DISCONNECT, Item, Scene, Tone, WIDTH};
 use crate::wayland::surfaces::Ui;
 
 const PT: f64 = 10.0;
@@ -44,9 +44,17 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
         }
         Draw::Switch { on, enabled } => kit::switch(ui, pm, r, *on, *enabled, dpr),
         Draw::Button { label, raised, icon, enabled } => {
-            kit::boxed(pm, r, 8.0, if *raised { sky.surface_raised } else { sky.surface }, 1.0, edge, dpr);
-            if let Some(name) = icon {
-                kit::icon(ui, pm, Some("Sky-Dark-Icons"), name, r, 16, dpr);
+            let background = if *raised { sky.surface_raised } else { sky.surface };
+            kit::boxed(pm, r, 8.0, background, 1.0, edge, dpr);
+            let faint = if *enabled { 1.0 } else { 0.35 };
+            match *icon {
+                // disconnect is the connect icon with a cross through its centre
+                Some(ICON_DISCONNECT) => {
+                    kit::icon_faded(ui, pm, Some("Sky-Dark-Icons"), ICON_CONNECT, r, 22, faint, dpr);
+                    kit::cross(pm, r, 3.5, sky.danger, background, dpr);
+                }
+                Some(name) => kit::icon_faded(ui, pm, Some("Sky-Dark-Icons"), name, r, if name == ICON_CONNECT { 22 } else if name == "view-refresh-symbolic" { 16 } else { 18 }, faint, dpr),
+                None => {}
             }
             if !label.is_empty() {
                 let style = kit::style(ui, PT, if *enabled { sky.foreground } else { sky.muted }, dpr);

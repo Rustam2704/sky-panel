@@ -110,6 +110,19 @@ fn the_key_of_a_new_network_is_typed_in_its_own_line_and_connect_needs_a_valid_k
     let scene = scene_of(&snapshot, Some(&open), &edit);
     assert_eq!(scene.hit(centre(&scene, &Hit::Connect)), Some(Hit::Connect));
     assert_eq!(edit.shown(), "••••••••");
+    // the eye and the plug: icons, not words (owner, 11.11); the eye is crossed while the key is shown
+    let icon_of = |scene: &Scene, hit: Hit| scene.rows.iter().find(|i| i.hit == Some(hit.clone())).and_then(|i| match &i.draw { Draw::Button { icon, label, .. } if label.is_empty() => *icon, _ => None });
+    assert_eq!(icon_of(&scene, Hit::Show), Some(super::scene::ICON_SHOW));
+    assert_eq!(icon_of(&scene, Hit::Connect), Some(super::scene::ICON_CONNECT));
+    edit.show = true;
+    assert_eq!(icon_of(&scene_of(&snapshot, Some(&open), &edit), Hit::Show), Some(super::scene::ICON_HIDE));
+    let mut active = saved("Home");
+    active.state = WifiState::Connected;
+    active.is_active = true;
+    let snapshot = on(vec![active]);
+    let leave = Expanded::Active(snapshot.rows[0].key.clone());
+    let scene = scene_of(&snapshot, Some(&leave), &Edit::default());
+    assert_eq!(icon_of(&scene, Hit::Disconnect(snapshot.rows[0].key.clone())), Some(super::scene::ICON_DISCONNECT));
 }
 
 #[test]
@@ -210,6 +223,7 @@ fn pictures() {
     home.state = WifiState::Connected;
     home.is_active = true;
     home.signal = 78;
+    home.details = vec![crate::data::wifi_menu::WifiDetailSection { title: "Wi-Fi".into(), entries: vec![("Frequency".into(), "5.18 GHz (Channel 36)".into()), ("Connection Speed".into(), "866 MBit/s".into())] }, crate::data::wifi_menu::WifiDetailSection { title: "IPv4".into(), entries: vec![("IPv4 Address".into(), "192.168.1.70".into())] }];
     let mut guest = saved("Guest");
     guest.security = SecurityType::Open;
     guest.signal = 54;

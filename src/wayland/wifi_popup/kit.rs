@@ -111,10 +111,32 @@ pub fn text(ui: &mut Ui, pm: &mut Pixmap, text: &str, r: R, align: Align, style:
 
 /// A theme icon centred in `r`; `theme` is asked before the session's icon theme.
 pub fn icon(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str, r: R, size: u32, dpr: f64) {
+    icon_faded(ui, pm, theme, name, r, size, 1.0, dpr);
+}
+
+/// As [`icon`] at `opacity` (a control that cannot be used now is drawn faint).
+#[allow(clippy::too_many_arguments)]
+pub fn icon_faded(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str, r: R, size: u32, opacity: f32, dpr: f64) {
     if let Some(picture) = ui.icon_from(theme, name, size, dpr) {
         let x = (r.0 + (r.2 - f64::from(size)) / 2.0) * dpr;
         let y = (r.1 + (r.3 - f64::from(size)) / 2.0) * dpr;
-        pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
+    }
+}
+
+/// A cross through the centre of `r` (the "not" of an icon: disconnect = the connect icon crossed): `rgb` strokes over a
+/// wider outline in `outline`, so it reads on the icon under it.
+pub fn cross(pm: &mut Pixmap, r: R, half: f64, rgb: [u8; 3], outline: [u8; 3], dpr: f64) {
+    let (cx, cy, h) = (((r.0 + r.2 / 2.0) * dpr) as f32, ((r.1 + r.3 / 2.0) * dpr) as f32, (half * dpr) as f32);
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - h, cy - h);
+    pb.line_to(cx + h, cy + h);
+    pb.move_to(cx + h, cy - h);
+    pb.line_to(cx - h, cy + h);
+    let Some(path) = pb.finish() else { return };
+    for (colour, width) in [(outline, 3.6), (rgb, 1.8)] {
+        let stroke = Stroke { width: (width * dpr) as f32, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() };
+        pm.stroke_path(&path, &paint_of(colour, 1.0, false), &stroke, Transform::identity(), None);
     }
 }
 
