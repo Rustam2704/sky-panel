@@ -33,6 +33,7 @@ pub enum WifiState {
     Disconnected,
     Connecting,
     Connected,
+    Deactivating,
     Failed(String),
 }
 
@@ -61,10 +62,20 @@ pub struct WifiRow {
     pub device_path: String,
     pub ap_path: String,
     pub state: WifiState,
+    /// NM device state, used for Plasma's DeviceState subtitle while activating.
+    pub device_state: u32,
     pub is_active: bool,
     pub last_error: Option<String>,
     pub last_used: u64,
     pub is_slave: bool,
+    /// Stock ConnectionDetailsModel sections, prepared by the NM model.
+    pub details: Vec<WifiDetailSection>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiDetailSection {
+    pub title: String,
+    pub entries: Vec<(String, String)>,
 }
 
 /// `appletproxymodel.cpp:27-124`, `handler.cpp:686-751`.
@@ -109,6 +120,12 @@ pub struct NmDevice {
     pub last_scan_ms: i64,
     pub available_connections: Vec<String>,
     pub aps: Vec<NmAp>,
+    pub interface: String,
+    pub mac_address: String,
+    pub bit_rate: u32,
+    pub ipv4_address: String,
+    pub ipv4_gateway: String,
+    pub ipv4_dns: Vec<String>,
 }
 
 /// `networkmodel.cpp:560,1260`: AP identity, signal and security capabilities.
@@ -122,6 +139,7 @@ pub struct NmAp {
     pub rsn_flags: u32,
     pub mode: u32,
     pub bssid: String,
+    pub frequency: u32,
 }
 
 /// `networkmodel.cpp:474-543`: saved Wi-Fi profile metadata, never secrets.
@@ -202,6 +220,54 @@ pub fn security_from_ap(ap: &NmAp) -> SecurityType {
     }
 }
 
+/// `connectiondetails.cpp:47-170,317-352`: the visible DetailsText sections.
+fn wifi_details(device: &NmDevice, ap: Option<&NmAp>, profile: &NmProfile, active: bool, security: SecurityType) -> Vec<WifiDetailSection> {
+    let mut wifi = WifiDetailSection { title: "Wi-Fi".into(), entries: vec![("Access Point (SSID)".into(), String::from_utf8_lossy(&profile.ssid).into_owned())] };
+    if let Some(ap) = ap {
+        wifi.entries.push(("Signal Strength".into(), format!("{}%", ap.signal)));
+    }
+    wifi.entries.push(("Security Type".into(), security_label(security).into()));
+    if active && device.bit_rate > 0 {
+        wifi.entries.push(("Connection Speed".into(), format!("{} MBit/s", device.bit_rate / 1000)));
+    }
+    if let Some(ap) = ap {
+        if ap.frequency > 0 {
+            let channel = if (2412..=2472).contains(&ap.frequency) { (ap.frequency - 2407) / 5 }
+                else if ap.frequency == 2484 { 14 }
+                else if (5000..=5900).contains(&ap.frequency) { (ap.frequency - 5000) / 5 }
+                else { 0 };
+            let frequency = format!("{} GHz", f64::from(ap.frequency) / 1000.0);
+            wifi.entries.push(("Frequency".into(), if channel > 0 { format!("{frequency} (Channel {channel})") } else { frequency }));
+        }
+        if !ap.bssid.is_empty() { wifi.entries.push(("BSSID".into(), ap.bssid.clone())); }
+    }
+    if !device.mac_address.is_empty() { wifi.entries.push(("MAC Address".into(), device.mac_address.clone())); }
+    if active && !device.interface.is_empty() { wifi.entries.push(("Device".into(), device.interface.clone())); }
+    let mut sections = vec![wifi];
+    if active {
+        let mut ipv4 = WifiDetailSection { title: "IPv4".into(), entries: Vec::new() };
+        if !device.ipv4_address.is_empty() { ipv4.entries.push(("IPv4 Address".into(), device.ipv4_address.clone())); }
+        if !device.ipv4_gateway.is_empty() { ipv4.entries.push(("IPv4 Default Gateway".into(), device.ipv4_gateway.clone())); }
+        for (i, address) in device.ipv4_dns.iter().take(2).enumerate() {
+            ipv4.entries.push(((if i == 0 { "IPv4 Primary Nameserver" } else { "IPv4 Secondary Nameserver" }).into(), address.clone()));
+        }
+        if !ipv4.entries.is_empty() { sections.push(ipv4); }
+    }
+    sections
+}
+
+/// `uiutils.cpp:583-625`.
+pub fn security_label(security: SecurityType) -> &'static str {
+    match security {
+        SecurityType::Open => "Insecure",
+        SecurityType::Wep => "WEP",
+        SecurityType::WpaPsk => "WPA2-PSK",
+        SecurityType::Sae => "WPA3-SAE",
+        SecurityType::Owe => "Enhanced Open (OWE)",
+        SecurityType::Enterprise => "WPA2-EAP",
+    }
+}
+
 /// `networkmodel.cpp:403-639`: merge an available profile with its Wi-Fi network.
 fn build_rows(
     raw: &NmData,
@@ -256,7 +322,8 @@ fn build_rows(
             }
             let ap_path = ap.map_or_else(|| ROOT.to_string(), |ap| ap.path.clone());
             let key = WifiRowKey {
-                ap_path: ap_path.clone(),
+                // Plasma's saved row identity is UUID + device, not the strongest AP.
+                ap_path: device.path.clone(),
                 connection_path: profile.path.clone(),
             };
             let active = raw
@@ -287,9 +354,11 @@ fn build_rows(
                 ap_path,
                 is_active: active.is_some_and(|a| a.state == 2),
                 state,
+                device_state: device.state,
                 last_error: errors.get(&key).cloned(),
                 last_used: profile.timestamp,
                 is_slave: profile.is_slave,
+                details: wifi_details(device, ap, profile, active.is_some_and(|a| a.state == 2), profile.security),
             });
         }
         for (ssid, ap) in networks {
@@ -301,7 +370,8 @@ fn build_rows(
                 continue;
             }
             let key = WifiRowKey {
-                ap_path: ap.path.clone(),
+                // Plasma's unsaved row identity is SSID + device; the AP may change.
+                ap_path: format!("{}%{}", name, device.path),
                 connection_path: ROOT.into(),
             };
             rows.push(WifiRow {
@@ -314,10 +384,12 @@ fn build_rows(
                 device_path: device.path.clone(),
                 ap_path: ap.path.clone(),
                 state: row_state(None, &key, errors, pending),
+                device_state: device.state,
                 is_active: false,
                 last_error: errors.get(&key).cloned(),
                 last_used: 0,
                 is_slave: false,
+                details: wifi_details(device, Some(ap), &NmProfile { ssid: ssid.clone(), ..NmProfile::default() }, false, security_from_ap(ap)),
             });
         }
     }
@@ -345,21 +417,24 @@ fn row_state(
     errors: &HashMap<WifiRowKey, String>,
     pending: &HashSet<WifiRowKey>,
 ) -> WifiState {
-    if let Some(error) = errors.get(key) {
+    // The NM active connection is authoritative. An optimistic pending command
+    // must not turn Activated or Deactivating back into Activating.
+    if let Some(active) = active {
+        match active.state {
+            2 => return WifiState::Connected,
+            3 => return WifiState::Deactivating,
+            1 => return WifiState::Connecting,
+            _ => {}
+        }
+    }
+    if let Some(error) = errors.get(key).filter(|_| active.is_none()) {
         return WifiState::Failed(error.clone());
     }
     if pending.contains(key) {
         return WifiState::Connecting;
     }
-    match active.map(|a| a.state) {
-        Some(1) => WifiState::Connecting,
-        Some(2) => WifiState::Connected,
-        Some(4) => WifiState::Failed(format!(
-            "NetworkManager reason {}",
-            active.map_or(0, |a| a.reason)
-        )),
-        _ => WifiState::Disconnected,
-    }
+    // NM ActiveConnection state 4 is Deactivated, not a failure.
+    WifiState::Disconnected
 }
 
 /// `appletproxymodel.cpp:54-124`: descending active-state priority.
@@ -367,6 +442,7 @@ fn state_rank(state: &WifiState) -> u8 {
     match state {
         WifiState::Connected => 3,
         WifiState::Connecting => 2,
+        WifiState::Deactivating => 1,
         _ => 0,
     }
 }

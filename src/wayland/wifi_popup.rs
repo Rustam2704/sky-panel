@@ -1,7 +1,6 @@
 //! Wi-Fi applet popup. The model and all NetworkManager calls belong to `data::wifi_menu`.
 //! A grabbed xdg_popup is parented to the panel layer surface, just like the panel's own menu.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use calloop::channel::{self, Channel};
@@ -32,13 +31,13 @@ mod paint;
 use paint::render;
 
 const WIDTH: i32 = 380;
-const HEIGHT: i32 = 560;
+const MAX_HEIGHT: i32 = 560;
 const HEADER: f64 = 52.0;
 const SEARCH: f64 = 42.0;
 const ROW: f64 = 62.0;
-const EXPANDED: f64 = 114.0;
+const PASSWORD_EXPANDED: f64 = 116.0;
+const SECTION: f64 = 28.0;
 const LIST_TOP: f64 = HEADER + SEARCH;
-const LIST_BOTTOM: f64 = HEIGHT as f64 - 14.0;
 const PAD: f64 = 14.0;
 
 pub fn interactivity(open: bool) -> u32 {
@@ -138,27 +137,54 @@ struct Area {
 pub struct Layout {
     areas: Vec<Area>,
     rows: Vec<(WifiRowKey, f64, f64)>,
+    sections: Vec<(&'static str, f64)>,
     total: f64,
+    height: i32,
+    bottom: f64,
+}
+
+fn connected_section(row: &WifiRow) -> bool {
+    matches!(row.state, WifiState::Connected | WifiState::Connecting | WifiState::Deactivating)
+}
+
+fn row_height(row: &WifiRow, expanded: Option<&WifiRowKey>, editing: Option<&WifiRowKey>) -> f64 {
+    if editing == Some(&row.key) { return PASSWORD_EXPANDED; }
+    if expanded != Some(&row.key) { return ROW; }
+    let details = row.details.iter().map(|section| 24.0 + section.entries.len() as f64 * 22.0).sum::<f64>();
+    ROW + details + if matches!(row.state, WifiState::Failed(_)) { 28.0 } else { 8.0 }
 }
 
 impl Layout {
-    fn build(snapshot: &WifiSnapshot, editing: Option<&WifiRowKey>, scroll: f64) -> Self {
-        let mut out = Self::default();
+    fn build(snapshot: &WifiSnapshot, expanded: Option<&WifiRowKey>, editing: Option<&WifiRowKey>, scroll: f64) -> Self {
+        let mut out = Self { total: snapshot.rows.iter().map(|row| row_height(row, expanded, editing)).sum::<f64>(), ..Self::default() };
+        out.total += snapshot.rows.iter().fold((None, 0), |(previous, count), row| {
+            let section = connected_section(row);
+            (Some(section), count + usize::from(previous != Some(section)))
+        }).1 as f64 * SECTION;
+        out.height = if snapshot.rows.is_empty() { 250 } else { (LIST_TOP + out.total + 14.0).ceil().clamp(220.0, f64::from(MAX_HEIGHT)) as i32 };
+        out.bottom = f64::from(out.height) - 14.0;
         out.areas.push(Area {
             hit: Hit::Switch,
-            rect: (WIDTH as f64 - 68.0, 10.0, 54.0, 32.0),
+            rect: (60.0, 10.0, 52.0, 33.0),
         });
         out.areas.push(Area {
             hit: Hit::Search,
             rect: (PAD, HEADER + 4.0, WIDTH as f64 - PAD * 2.0, 32.0),
         });
         let mut y = LIST_TOP - scroll;
+        let mut previous_section = None;
         for row in &snapshot.rows {
-            let expanded = editing == Some(&row.key);
-            let height = if expanded { EXPANDED } else { ROW };
+            let section = connected_section(row);
+            if previous_section != Some(section) {
+                out.sections.push((if section { "Connected" } else { "Available" }, y));
+                y += SECTION;
+                previous_section = Some(section);
+            }
+            let password = editing == Some(&row.key);
+            let height = row_height(row, expanded, editing);
             out.rows.push((row.key.clone(), y, height));
             let visible_top = y.max(LIST_TOP);
-            let visible_end = (y + height).min(LIST_BOTTOM);
+            let visible_end = (y + height).min(out.bottom);
             if visible_end > visible_top {
                 out.areas.push(Area {
                     hit: Hit::Row(row.key.clone()),
@@ -169,16 +195,22 @@ impl Layout {
                         visible_end - visible_top,
                     ),
                 });
+                // Stock's single default action button is part of the row, beside the expand control.
+                if y + ROW > visible_top {
+                    out.areas.push(Area {
+                        hit: Hit::Connect(row.key.clone()),
+                        rect: (252.0, visible_top, 96.0, (y + ROW).min(visible_end) - visible_top),
+                    });
+                }
             }
-            if expanded && y + ROW < LIST_BOTTOM && y + height > LIST_TOP {
-                let field_y = y + ROW + 2.0;
+            if password && y + ROW < out.bottom && y + height > LIST_TOP {
+                let field_y = y + ROW + 8.0;
                 for (hit, x, w) in [
-                    (Hit::Password(row.key.clone()), 48.0, 204.0),
-                    (Hit::Show(row.key.clone()), 254.0, 42.0),
-                    (Hit::Connect(row.key.clone()), 300.0, 66.0),
+                    (Hit::Password(row.key.clone()), 42.0, 206.0),
+                    (Hit::Show(row.key.clone()), 250.0, 43.0),
                 ] {
                     let top = field_y.max(LIST_TOP);
-                    let end = (field_y + 36.0).min(LIST_BOTTOM);
+                    let end = (field_y + 36.0).min(out.bottom);
                     if end > top {
                         out.areas.push(Area {
                             hit,
@@ -189,17 +221,6 @@ impl Layout {
             }
             y += height;
         }
-        out.total = snapshot
-            .rows
-            .iter()
-            .map(|r| {
-                if editing == Some(&r.key) {
-                    EXPANDED
-                } else {
-                    ROW
-                }
-            })
-            .sum();
         out
     }
     fn hit(&self, p: (f64, f64)) -> Option<Hit> {
@@ -223,8 +244,7 @@ pub struct WifiPopup {
     open: Option<Open>,
     generation: u32,
     panel: Option<u32>,
-    order: Vec<WifiRowKey>,
-    stale: HashSet<WifiRowKey>,
+    expanded: Option<WifiRowKey>,
     editing: Option<WifiRowKey>,
     edit: Edit,
     filter: Edit,
@@ -255,8 +275,7 @@ impl Default for WifiPopup {
             open: None,
             generation: 0,
             panel: None,
-            order: Vec::new(),
-            stale: HashSet::new(),
+            expanded: None,
             editing: None,
             edit: Edit::default(),
             filter: Edit::default(),
@@ -308,61 +327,20 @@ impl WifiPopup {
         }
     }
     fn refresh(&mut self) {
-        let old_rows = self.snapshot.rows.clone();
         if let Some(h) = &self.handle {
             self.snapshot = h.snapshot();
         }
-        self.stale.clear();
-        // Keep the hovered row and earlier rows at their old positions until the pointer leaves.
-        // NM may remove an AP while a press is in progress; shifting its hit target would activate another AP.
-        if let Some(
-            Hit::Row(hovered) | Hit::Password(hovered) | Hit::Show(hovered) | Hit::Connect(hovered),
-        ) = self.open.as_ref().and_then(|o| o.hover.as_ref())
-            && let Some(limit) = self.order.iter().position(|k| k == hovered)
-        {
-            for key in self.order.iter().take(limit + 1) {
-                if !self.snapshot.rows.iter().any(|r| &r.key == key)
-                    && let Some(old) = old_rows.iter().find(|r| &r.key == key)
-                {
-                    let mut placeholder = old.clone();
-                    placeholder.state = WifiState::Failed("No longer available".into());
-                    self.snapshot.rows.push(placeholder);
-                    self.stale.insert(key.clone());
-                }
-            }
+        // Plasma's proxy re-sorts live rows. Only an inline password field delays updates.
+        if self.expanded.as_ref().is_some_and(|key| !self.snapshot.rows.iter().any(|r| &r.key == key)) {
+            self.expanded = None;
         }
-        // Stable row keys keep existing positions during live updates, including under the pointer.
-        self.order
-            .retain(|k| self.snapshot.rows.iter().any(|r| &r.key == k));
-        for row in &self.snapshot.rows {
-            if !self.order.contains(&row.key) {
-                self.order.push(row.key.clone());
-            }
-        }
-        self.snapshot.rows.sort_by_key(|r| {
-            self.order
-                .iter()
-                .position(|k| k == &r.key)
-                .unwrap_or(usize::MAX)
-        });
         self.clamp_scroll();
     }
     fn clamp_scroll(&mut self) {
-        let total: f64 = self
-            .snapshot
-            .rows
-            .iter()
-            .map(|r| {
-                if self.editing.as_ref() == Some(&r.key) {
-                    EXPANDED
-                } else {
-                    ROW
-                }
-            })
-            .sum();
+        let layout = Layout::build(&self.snapshot, self.expanded.as_ref(), self.editing.as_ref(), 0.0);
         self.scroll = self
             .scroll
-            .clamp(0.0, (total - (LIST_BOTTOM - LIST_TOP)).max(0.0));
+            .clamp(0.0, (layout.total - (layout.bottom - LIST_TOP)).max(0.0));
     }
     fn command(&self, c: WifiCommand) {
         if let Some(h) = &self.handle {
@@ -371,10 +349,11 @@ impl WifiPopup {
     }
     fn begin_edit(&mut self, key: WifiRowKey) {
         if let Some(index) = self.snapshot.rows.iter().position(|r| r.key == key) {
-            let bottom = index as f64 * ROW + EXPANDED;
-            self.scroll = self.scroll.max(bottom - (LIST_BOTTOM - LIST_TOP));
+            let bottom = index as f64 * ROW + PASSWORD_EXPANDED;
+            self.scroll = self.scroll.max(bottom - (self.layout().bottom - LIST_TOP));
         }
         self.editing = Some(key);
+        self.expanded = self.editing.clone();
         self.edit = Edit::default();
         self.filter_focused = false;
         if let Some(h) = &self.handle {
@@ -391,9 +370,6 @@ impl WifiPopup {
         self.clamp_scroll();
     }
     fn connect(&mut self, key: &WifiRowKey) {
-        if self.stale.contains(key) {
-            return;
-        }
         let Some(row) = self.snapshot.rows.iter().find(|r| &r.key == key) else {
             return;
         };
@@ -406,7 +382,7 @@ impl WifiPopup {
                 });
                 self.finish_edit();
             }
-        } else if row.is_active || row.state == WifiState::Connecting {
+        } else if row.is_active || matches!(row.state, WifiState::Connecting | WifiState::Deactivating) {
             self.command(WifiCommand::Deactivate { key: key.clone() });
         } else if row.saved_connection_path.is_some() {
             self.command(WifiCommand::Activate { key: key.clone() });
@@ -430,7 +406,17 @@ impl WifiPopup {
                 self.command(WifiCommand::SetWireless(!self.snapshot.wireless_enabled))
             }
             Hit::Search => self.filter_focused = true,
-            Hit::Row(key) | Hit::Connect(key) => self.connect(&key),
+            Hit::Row(key) => {
+                if self.expanded.as_ref() == Some(&key) {
+                    if self.editing.as_ref() == Some(&key) { self.finish_edit(); }
+                    self.expanded = None;
+                } else {
+                    if self.editing.is_some() { self.finish_edit(); }
+                    self.expanded = Some(key);
+                }
+                self.clamp_scroll();
+            }
+            Hit::Connect(key) => self.connect(&key),
             Hit::Password(_) => self.filter_focused = false,
             Hit::Show(_) => self.edit.show = !self.edit.show,
             _ => {}
@@ -509,7 +495,7 @@ impl WifiPopup {
         true
     }
     fn layout(&self) -> Layout {
-        Layout::build(&self.snapshot, self.editing.as_ref(), self.scroll)
+        Layout::build(&self.snapshot, self.expanded.as_ref(), self.editing.as_ref(), self.scroll)
     }
     #[allow(clippy::too_many_arguments)]
     fn open(
@@ -527,9 +513,10 @@ impl WifiPopup {
             return false;
         };
         self.generation = self.generation.wrapping_add(1);
+        let height = self.layout().height;
         let surface = env.compositor.create_surface(env.qh);
         let viewport = env.globals.viewporter.get_viewport(&surface, env.qh, Plain);
-        viewport.set_destination(WIDTH, HEIGHT);
+        viewport.set_destination(WIDTH, height);
         let blur = env
             .globals
             .blur
@@ -541,7 +528,7 @@ impl WifiPopup {
         positioner.set_anchor_rect(x, 0, 1, 1);
         positioner.set_anchor(Anchor::TopRight);
         positioner.set_gravity(Gravity::BottomRight);
-        positioner.set_size(WIDTH, HEIGHT);
+        positioner.set_size(WIDTH, height);
         positioner
             .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
         let popup = xdg.get_popup(
@@ -588,6 +575,7 @@ impl WifiPopup {
             h.set_editing(false);
         }
         self.editing = None;
+        self.expanded = None;
         self.edit = Edit::default();
         self.filter = Edit::default();
         self.filter_focused = false;
@@ -616,7 +604,7 @@ impl WifiPopup {
         let dpr = o.dpr;
         let Some(mut pm) = ui.frame(
             (WIDTH as f64 * dpr).ceil() as u32,
-            (HEIGHT as f64 * dpr).ceil() as u32,
+            (f64::from(o.layout.height) * dpr).ceil() as u32,
             dpr,
         ) else {
             return;
@@ -626,6 +614,7 @@ impl WifiPopup {
             &mut pm,
             &self.snapshot,
             &o.layout,
+            self.expanded.as_ref(),
             self.editing.as_ref(),
             &self.edit,
             &self.filter,
@@ -636,7 +625,7 @@ impl WifiPopup {
         let Some(buffer) = buffer_of(env.pool, &pm) else {
             return;
         };
-        o.xdg.set_window_geometry(0, 0, WIDTH, HEIGHT);
+        o.xdg.set_window_geometry(0, 0, WIDTH, o.layout.height);
         if buffer.attach_to(&o.surface).is_err() {
             return;
         }

@@ -147,6 +147,17 @@ fn worker(
                 let before = raw.clone();
                 refresh(&mut raw, &mut global_error);
                 read_at = Instant::now();
+                // A prior failure must not keep overriding a recovered NM state.
+                let failed_keys: HashSet<_> = build_rows(&raw, "", &HashMap::new(), &HashSet::new())
+                    .into_iter()
+                    .filter(|row| {
+                        raw.devices.iter().any(|device| {
+                            device.path == row.device_path && device.state == 120
+                        })
+                    })
+                    .map(|row| row.key)
+                    .collect();
+                errors.retain(|key, _| failed_keys.contains(key));
                 for active in &before.actives {
                     if active.state != 1 || raw.actives.iter().any(|a| a.path == active.path) {
                         continue;
@@ -345,7 +356,10 @@ fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData) -> Result<
             })
         }
         WifiCommand::Deactivate { .. } => {
-            if !row.is_active && row.state != WifiState::Connecting {
+            if !row.is_active
+                && row.state != WifiState::Connecting
+                && row.state != WifiState::Deactivating
+            {
                 return Err("Network is not active".into());
             }
             Ok(NmAction::Disconnect {

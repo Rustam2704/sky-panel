@@ -97,6 +97,7 @@ impl SystemNmBus {
             rsn_flags: p.get_property("RsnFlags").map_err(err)?,
             mode: p.get_property("Mode").map_err(err)?,
             bssid: p.get_property("HwAddress").map_err(err)?,
+            frequency: p.get_property("Frequency").unwrap_or(0),
         })
     }
 
@@ -121,6 +122,17 @@ impl SystemNmBus {
             p.get_property("AvailableConnections").map_err(err)?;
         let state_reason: (u32, u32) = p.get_property("StateReason").map_err(err)?;
         let last_scan: i64 = w.get_property("LastScan").unwrap_or(-1);
+        let ipv4_path: OwnedObjectPath = p.get_property("Ip4Config").map_err(err)?;
+        let (ipv4_address, ipv4_gateway, ipv4_dns) = if ipv4_path.as_str() == "/" {
+            (String::new(), String::new(), Vec::new())
+        } else {
+            let ip = self.proxy(ipv4_path.as_str(), "org.freedesktop.NetworkManager.IP4Config")?;
+            let addresses: Vec<HashMap<String, OwnedValue>> = ip.get_property("AddressData").unwrap_or_default();
+            let dns: Vec<HashMap<String, OwnedValue>> = ip.get_property("NameserverData").unwrap_or_default();
+            let address = addresses.first().map_or_else(String::new, |entry| setting_string(entry, "address"));
+            let dns = dns.iter().map(|entry| setting_string(entry, "address")).filter(|s| !s.is_empty()).collect();
+            (address, ip.get_property("Gateway").unwrap_or_default(), dns)
+        };
         let scan_age = if last_scan >= 0 {
             std::fs::read_to_string("/proc/uptime")
                 .ok()
@@ -140,6 +152,12 @@ impl SystemNmBus {
             last_scan_ms: scan_age,
             available_connections: available.into_iter().map(|p| p.to_string()).collect(),
             aps,
+            interface: p.get_property("Interface").unwrap_or_default(),
+            mac_address: p.get_property("HwAddress").unwrap_or_default(),
+            bit_rate: w.get_property("Bitrate").unwrap_or(0),
+            ipv4_address,
+            ipv4_gateway,
+            ipv4_dns,
         }))
     }
 

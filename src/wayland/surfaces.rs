@@ -283,7 +283,9 @@ impl Ui {
             Some(ref path) if path.extension().and_then(|e| e.to_str()) == Some("svg") => {
                 std::fs::read_to_string(path).ok().and_then(|text| {
                     let hex = format!("#{:02x}{:02x}{:02x}", self.fg[0], self.fg[1], self.fg[2]);
-                    let svg = text.replace("#232629", &hex).replace("#dfdfdf", &hex);
+                    // Breeze's symbolic status icons declare ColorScheme-Text as #31363b.
+                    // Recolour that palette entry exactly as the panel's other text icons.
+                    let svg = text.replace("#232629", &hex).replace("#dfdfdf", &hex).replace("#31363b", &hex);
                     crate::render::icons::rasterize_svg(svg.as_bytes(), px, px)
                 })
             }
