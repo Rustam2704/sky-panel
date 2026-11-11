@@ -3,9 +3,16 @@ Description=sky-panel: the owner's top panel in Rust, one layer-shell surface pe
 PartOf=graphical-session.target
 # After KWin is up (plasma-core.target is after plasma-kwin_wayland.service) and the session settings are applied; nothing visual waits for it
 After=plasma-core.target sky-session-prep.service
-# A crash loop must stop, not flap the 47 px work area: the 6th start within 30 s is refused and the unit stays failed
-StartLimitIntervalSec=30
-StartLimitBurst=5
+# Owner 11.11: the panel must never need a start by hand, and a crash loop must not spin. What limits the pace is the growing pause
+# between automatic restarts (RestartSteps below): a panel that cannot start is tried about once in 5 s for as long as it takes and
+# comes back by itself when the cause is gone. Measured 11.11 on systemd 262 with a start that fails at once: starts at
+# 0 / 0.4 / 0.9 / 2.1 / 4.6 / 9.8 s, then one per 5.2 s, never `start-limit-hit`. The old values (5 starts in 30 s, 200 ms apart)
+# ended in `failed` after 1.4 s and stayed there.
+# The start counter covers 5 s. Automatic restarts make at most 5 starts in any 5 s; 20 leaves room for restarts by hand and by
+# installs on top of a crash loop (measured: a loop plus 4 `systemctl restart` in 4 s = 15 starts in 5 s, unit still restarting).
+# It only stops something outside that hammers the unit; after that `systemctl --user start` works again 5 s later.
+StartLimitIntervalSec=5
+StartLimitBurst=20
 # measured 05.11 (systemd 262, BENCH unit): OnFailure= fires at EVERY crash of the panel (also the ones Restart= repairs), not only when the limit is hit
 OnFailure=desk-notify@%n.service
 
@@ -15,14 +22,20 @@ OnFailure=desk-notify@%n.service
 Type=notify
 TimeoutStartSec=30s
 ExecStart=%h/.local/bin/sky-panel
-# any exit is restarted (the panel has no reason to end by itself); the short delay keeps the work-area flap of a crash short (D-15)
+# any exit is restarted (the panel has no reason to end by itself); the first restart is short, so the work-area flap of a single
+# crash stays short (D-15); each further one waits longer: 0.2 -> 0.45 -> 1 -> 2.2 -> 5 s, then 5 s every time.
+# systemd does not shorten the pause again after a good run (measured: READY + 8 s of work changes nothing): from the 5th automatic
+# restart of one session on, each one waits 5 s. A start or restart by hand (every install of the panel does one) and a new login
+# begin at 0.2 s again. The journal of 04-11.11 has 44 starts of the panel and no automatic restart at all.
 Restart=always
 RestartSec=200ms
+RestartSteps=4
+RestartMaxDelaySec=5s
 SyslogIdentifier=sky-panel
 Slice=session.slice
 # no watchdog and no cleanup unit: the panel resets the files it publishes itself at every start (step 1.8)
 TimeoutStopSec=5
 
-# Installed as a file by `make apply` (units.txt carries the row as a comment); enabled and started only by `sky-panel migrate` (step 5.6)
+# Installed as a file by `make apply` (desktop-hosts/spectre/units.txt row `panel=rust`); enabled and started only by `sky-panel migrate` (step 5.6)
 [Install]
 WantedBy=graphical-session.target
