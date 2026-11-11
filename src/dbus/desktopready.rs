@@ -46,5 +46,7 @@ pub fn serve(conn: &Connection, host: Handle) -> zbus::Result<()> {
     conn.object_server().at(PATH, Service { host })?;
     let reply = conn.request_name_with_flags(NAME, empty_of())?;
     log::info("kickoff-host-ready-name", &[("name", NAME), ("reply", &format!("{reply:?}"))]);
+    // the desktop windows that appeared before this name existed were reported to nobody
+    super::ask_kwin_script(conn, "Sky Report Desktops");
     Ok(())
 }

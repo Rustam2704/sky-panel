@@ -242,8 +242,23 @@ fn uuid_id128() -> String {
 /// `prepareEnvironment`: the inherited environment plus the launch variables, less every name systemd would refuse (empty, leading digit,
 /// a character outside `[A-Za-z0-9_]`), as `KEY=value` strings.
 fn unit_environment(extra: &[(&str, String)]) -> Vec<String> {
+    environment_of(std::env::vars_os(), extra)
+}
+
+/// `unit_environment` over a given environment. A variable whose name or value is not UTF-8 is dropped with the same log line as an
+/// illegal name: `std::env::vars()` panics on one, and that was the panel gone at every launch of an application (P3-4).
+fn environment_of(inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>, extra: &[(&str, String)]) -> Vec<String> {
     let allowed = |k: &str| !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !extra.iter().any(|(e, _)| e == k)).collect();
+    let mut vars: Vec<(String, String)> = inherited
+        .filter_map(|(k, v)| match (k.into_string(), v.into_string()) {
+            (Ok(k), Ok(v)) => Some((k, v)),
+            (k, _) => {
+                log::warn("run-app-env-dropped", &[("variable", &k.unwrap_or_else(|raw| raw.to_string_lossy().into_owned())), ("reason", "not UTF-8")]);
+                None
+            }
+        })
+        .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+        .collect();
     vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
     vars.into_iter()
         .filter(|(k, _)| {
@@ -274,14 +289,19 @@ fn start_transient_service(bus: &zbus::blocking::Connection, plan: &Plan, env: V
 pub fn unit_properties(plan: &Plan, env: Vec<String>) -> Vec<(&'static str, zbus::zvariant::Value<'static>)> {
     use zbus::zvariant::Value;
     let argv: Vec<String> = plan.argv.iter().map(|a| a.replace('$', "$$")).collect();
-    let Some((program, _)) = argv.split_first() else { return Vec::new() };
-    let program = program.clone();
+    let Some(program) = plan.argv.first() else { return Vec::new() };
+    // systemd looks a bare program name up in its own built-in list of directories, not in the session's PATH: a program in
+    // ~/.local/bin or /opt did not start and nothing said why (P3-3). The name is resolved here, with the PATH the panel has (the
+    // session's); a name that is not found goes as it is and systemd reports the failure.
+    let program = find_program(program, std::env::var_os("PATH").as_deref()).unwrap_or_else(|| program.clone());
     let cwd = plan.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let exec: Vec<(String, Vec<String>, bool)> = vec![(program, argv, false)];
     let mut props: Vec<(&'static str, Value<'static>)> = vec![
         ("Type", Value::from("simple")),
         ("ExitType", Value::from("cgroup")),
         ("Slice", Value::from("app.slice")),
+        // an application that exits with an error must not stay behind as a `failed` unit for the rest of the session (P3-14)
+        ("CollectMode", Value::from("inactive-or-failed")),
         ("Description", Value::from(plan.description.clone())),
         ("Environment", Value::from(env)),
         ("WorkingDirectory", Value::from(cwd)),
@@ -291,6 +311,20 @@ pub fn unit_properties(plan: &Plan, env: Vec<String>) -> Vec<(&'static str, zbus
         props.push(("SourcePath", Value::from(path.to_string_lossy().into_owned())));
     }
     props
+}
+
+/// The file a bare program name (`kitty`, no `/` in it) means in `path` (the value of `PATH`), as `execvp` finds it: the first
+/// directory that holds an executable regular file of that name. `None` for a name with a `/`, an empty one, and one nothing holds.
+fn find_program(name: &str, path: Option<&std::ffi::OsStr>) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|file| std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .and_then(|file| file.into_os_string().into_string().ok())
 }
 
 /// `ForkingProcessRunner`: a detached child, reaped by a thread that sleeps in `waitpid`.
@@ -417,6 +451,40 @@ mod tests {
         assert_eq!(escape_unit_name("firefox-developer-edition"), "firefox\\x2ddeveloper\\x2dedition");
         assert_eq!(escape_unit_name("org.kde.dolphin"), "org.kde.dolphin");
         assert_eq!(escape_unit_name("a b/é"), "a\\x20b\\x2f\\xc3\\xa9");
+    }
+
+    #[test]
+    fn an_environment_variable_that_is_not_utf8_is_dropped_not_a_panic() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0x66, 0x6f, 0xff]);
+        let inherited = vec![(OsString::from("GOOD"), OsString::from("1")), (OsString::from("BAD_VALUE"), bad.clone()), (bad, OsString::from("x")), (OsString::from("TOKEN"), OsString::from("old"))];
+        assert_eq!(environment_of(inherited.into_iter(), &[("TOKEN", "new".into())]), ["GOOD=1", "TOKEN=new"]);
+    }
+
+    #[test]
+    fn a_bare_program_name_is_resolved_in_the_given_path_and_the_unit_is_collected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sp-runapp-{}-find", std::process::id()));
+        let (empty, bin) = (dir.join("empty"), dir.join("bin"));
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        std::fs::write(bin.join("tool"), "#!/bin/sh\n").expect("write");
+        std::fs::write(bin.join("data"), "not a program").expect("write");
+        std::fs::set_permissions(bin.join("tool"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(bin.join("data"), std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let path = std::env::join_paths([&empty, &bin]).expect("PATH");
+        assert_eq!(find_program("tool", Some(&path)), Some(bin.join("tool").to_string_lossy().into_owned()));
+        assert_eq!(find_program("data", Some(&path)), None, "not executable");
+        assert_eq!(find_program("missing", Some(&path)), None);
+        assert_eq!(find_program("/usr/bin/tool", Some(&path)), None, "a path is not looked up");
+        assert_eq!(find_program("tool", None), None);
+        let props = unit_properties(&command(vec!["sh".to_string(), "-c".to_string(), "echo $HOME 100%".to_string()]).expect("plan"), vec![]);
+        assert!(props.iter().any(|(k, v)| *k == "CollectMode" && *v == zbus::zvariant::Value::from("inactive-or-failed")));
+        let exec = props.iter().find(|(k, _)| *k == "ExecStart").map(|(_, v)| format!("{v:?}")).expect("ExecStart");
+        assert!(exec.contains("/sh\""), "the program is an absolute path: {exec}");
+        assert!(exec.contains("echo $$HOME 100%"), "arguments: `$` doubled, `%` as it is: {exec}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

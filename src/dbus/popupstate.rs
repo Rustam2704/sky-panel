@@ -651,6 +651,8 @@ fn run(conn: Connection, rx: Receiver<Event>, tx: Sender<Event>, shared: &Arc<Sh
     // zbus's default flags are DoNotQueue | ReplaceExisting | AllowReplacement: that would steal the name from the old popupd. GIO NONE = no flags.
     let reply = conn.request_name_with_flags(NAME, empty_of())?;
     log::info("popup-state-name", &[("name", NAME), ("reply", &format!("{reply:?}"))]);
+    // the popups that are open now were reported while nobody had this name (a restarted panel): ask for the list again
+    super::ask_kwin_script(&conn, "Sky Report Popups");
     // `acquired()` announces the state once
     let current = locked(&shared.json).clone();
     announce(&conn, &current);

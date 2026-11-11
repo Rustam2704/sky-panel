@@ -19,6 +19,24 @@ use zbus::blocking::connection::Builder;
 use zbus::blocking::Connection;
 use zbus::Address;
 
+/// Ask a KWin script of ours to send its state again. Those scripts (`sky-popups`, `sky-desktop-ready`) call the panel only when a
+/// window event happens, and a call made while the panel did not own the name is lost: the receiver that has just taken its name is
+/// the one who knows it may have missed something, so it asks (K1-5). The scripts register an action without a key for this; KWin
+/// itself owns `org.kde.kglobalaccel`. Sent and forgotten: no reply is waited for, nothing is started when nobody owns the name.
+pub fn ask_kwin_script(conn: &Connection, action: &str) {
+    use zbus::message::{Flags, Message};
+    let sent = Message::method_call("/component/kwin", "invokeShortcut")
+        .and_then(|b| b.destination("org.kde.kglobalaccel"))
+        .and_then(|b| b.interface("org.kde.kglobalaccel.Component"))
+        .and_then(|b| b.with_flags(Flags::NoAutoStart))
+        .and_then(|b| b.with_flags(Flags::NoReplyExpected))
+        .and_then(|b| b.build(&(action,)))
+        .and_then(|m| conn.send(&m));
+    if let Err(e) = sent {
+        crate::log::warn("kwin-script-ask", &[("action", action), ("error", &e.to_string())]);
+    }
+}
+
 /// A blocking connection to the session bus.
 ///
 /// Why not `Connection::session()`: zbus 5.19 opens the socket inside `blocking::unblock` (address/transport/mod.rs:103), which
