@@ -39,10 +39,10 @@ pub mod popup;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::{Message, Type};
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value};
@@ -282,19 +282,24 @@ struct Slot {
 
 /// What the worker and every sender share: the connection and the calls in flight.
 struct Shared {
-    conn: OnceLock<Connection>,
+    /// the connection of the worker's current session; `None` before the first and between two
+    conn: Mutex<Option<Connection>>,
     pending: Mutex<HashMap<NonZeroU32, Pending>>,
     icon_theme: Mutex<String>,
 }
 
 impl Shared {
+    fn conn(&self) -> std::sync::MutexGuard<'_, Option<Connection>> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<NonZeroU32, Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Send one method call without waiting. `what` is registered BEFORE the send: the reply cannot overtake its row.
     fn send(&self, what: Option<Pending>, dest: &str, path: &str, iface: &str, member: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) -> zbus::Result<()> {
-        let conn = self.conn.get().ok_or_else(|| zbus::Error::Failure("not connected".into()))?;
+        let conn = self.conn().clone().ok_or_else(|| zbus::Error::Failure("not connected".into()))?;
         let msg = Message::method_call(path, member)?.destination(BusName::try_from(dest)?)?.interface(iface)?.build(body)?;
         let serial = msg.primary_header().serial_num();
         if let Some(what) = what {
@@ -322,21 +327,28 @@ pub fn spawn(emit: Emit, icon_theme: String) -> std::io::Result<Host> {
 }
 
 /// Start the host on the connection `connect` makes (inside the thread: connecting waits for the bus), owning `host_name`.
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit, host_name: String, icon_theme: String) -> std::io::Result<Host> {
+/// One rule for the worker's life: [`crate::dbus::listen`]. A session that ends takes its items with it (`run` reports each one gone
+/// and the watcher absent), the next one registers with the watcher and lists the items from the start.
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit, host_name: String, icon_theme: String) -> std::io::Result<Host> {
     let shared = Arc::new(Shared {
-        conn: OnceLock::new(),
+        conn: Mutex::new(None),
         pending: Mutex::new(HashMap::new()),
         icon_theme: Mutex::new(icon_theme),
     });
     let host = Host { shared: Arc::clone(&shared), emit: Arc::clone(&emit), name: host_name.clone() };
     thread::Builder::new().name("sni-host".into()).spawn(move || {
-        let run = connect().and_then(|c| {
-            let _ = shared.conn.set(c.clone());
-            run(c, &shared, &*emit, &host_name)
-        });
-        if let Err(e) = run {
-            log::error("dbus-worker-ended", &[("worker", "sni-host"), ("error", &e.to_string())]);
-        }
+        crate::dbus::listen(
+            "sni-host",
+            connect,
+            |conn, live| {
+                *shared.conn() = Some(conn.clone());
+                let ended = run(conn, live, &shared, &*emit, &host_name);
+                *shared.conn() = None;
+                ended
+            },
+            // nothing more to tell: the session that ended has reported its own items gone (it owns the list)
+            |_| {},
+        );
     })?;
     Ok(host)
 }
@@ -583,41 +595,39 @@ impl Worker<'_> {
     }
 }
 
-fn run(conn: Connection, shared: &Shared, emit: &dyn Fn(HostEvent), host_name: &str) -> zbus::Result<()> {
+fn run(conn: Connection, live: &crate::dbus::Live, shared: &Shared, emit: &dyn Fn(HostEvent), host_name: &str) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, ask second: nothing that happens between the two is lost
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?))?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(WATCHER)?.interface(WATCHER)?))?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).interface(ITEM_IFACE)?))?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).interface(MENU_IFACE)?))?;
-    let stream = MessageIterator::from(&conn);
-    // `registerService(m_serviceName)`: the name stays owned for the life of the process
+    let messages = live.messages(&conn);
+    // `registerService(m_serviceName)`: the name stays owned for the life of the connection
     if let Err(e) = conn.request_name(host_name) {
         log::warn("sni-host-name", &[("name", host_name), ("error", &e.to_string())]);
     }
     let mut w = Worker { shared, host_name, items: HashMap::new(), watcher_present: false, emit };
-    w.ask(Pending::HasOwner, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(WATCHER,))?;
-    for msg in stream {
-        // R-21: one message that cannot be handled is that message's failure, never the end of the host for the session. Only a dead
-        // connection ends the worker.
-        let msg = match msg {
-            Ok(msg) => msg,
-            Err(e @ zbus::Error::InputOutput(_)) => return Err(e),
-            Err(e) => {
+    let asked = w.ask(Pending::HasOwner, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(WATCHER,));
+    if asked.is_ok() {
+        // R-21: one message that cannot be handled is that message's failure, never the end of the host for the session. Only a
+        // dead connection ends the session (`Live::messages`).
+        for msg in messages {
+            let handled = match msg.header().message_type() {
+                Type::MethodReturn | Type::Error => w.reply(&msg),
+                Type::Signal => w.signal(&msg),
+                Type::MethodCall => Ok(()),
+            };
+            if let Err(e) = handled {
                 log::warn("sni-message-failed", &[("error", &e.to_string())]);
-                continue;
             }
-        };
-        let handled = match msg.header().message_type() {
-            Type::MethodReturn | Type::Error => w.reply(&msg),
-            Type::Signal => w.signal(&msg),
-            Type::MethodCall => Ok(()),
-        };
-        if let Err(e) = handled {
-            log::warn("sni-message-failed", &[("error", &e.to_string())]);
         }
     }
-    Ok(())
+    // The session is over: its items went with the connection, and so did every question in flight. The worker owns the list, so
+    // it is the one to say so; the next session starts from an empty list.
+    w.lose_watcher();
+    shared.pending().clear();
+    asked
 }
 
 // ---------------------------------------------------------------------------------------------------------------

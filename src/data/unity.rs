@@ -3,11 +3,11 @@
 //! Updates are keyed by desktop file id. Sender exit signals clear every entry owned by that
 //! connection. The Telegram item reads its count from this same state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::thread::{self, JoinHandle};
 
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
-use zbus::message::Type;
+use zbus::blocking::{Connection, fdo::DBusProxy};
+use zbus::message::{Message, Type};
 use zbus::zvariant::Value;
 use zbus::MatchRule;
 
@@ -178,92 +178,67 @@ pub fn spawn(emit: Emit) -> std::io::Result<JoinHandle<()>> {
     spawn_with(super::super::dbus::connect_session, emit)
 }
 
-/// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
+/// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus). One rule for its life:
+/// [`crate::dbus::listen`].
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("unity-launcher".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(&conn, &*emit)) {
-            log::error("dbus-worker-ended", &[("worker", "unity-launcher"), ("error", &e.to_string())]);
-        }
+        // The senders that have published an entry. The set outlives a session: the next session asks the bus who is there and
+        // reports the ones that left in between.
+        let mut senders: HashSet<String> = HashSet::new();
+        crate::dbus::listen(
+            "unity-launcher",
+            connect,
+            |conn, live| run(&conn, live, &mut senders, &*emit),
+            // nothing to tell: the entries stay as they were, and the next session's `ListNames` answer settles who has left
+            |_| {},
+        );
     })
 }
 
-fn owner_rule(sender: &str) -> zbus::Result<MatchRule<'static>> {
-    Ok(MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(sender)?.build().to_owned())
-}
-
-fn client_rule() -> zbus::Result<MatchRule<'static>> {
-    owner_rule(CLIENT_NAME)
-}
-
-/// End the watch of a sender whose bus connection has gone away.
-fn forget(dbus: &DBusProxy<'_>, watched: &mut HashMap<String, MatchRule<'static>>, sender: &str) {
-    if let Some(old) = watched.remove(sender)
-        && let Err(e) = dbus.remove_match_rule(old)
-    {
-        log::warn("unity-rule", &[("error", &e.to_string())]);
-    }
-}
-
-fn watch(dbus: &DBusProxy<'_>, sender: &str) -> zbus::Result<MatchRule<'static>> {
-    let rule = owner_rule(sender)?;
-    dbus.add_match_rule(rule.clone())?;
-    Ok(rule)
-}
-
-fn sender_is_here(dbus: &DBusProxy<'_>, sender: &str) -> zbus::Result<bool> {
-    Ok(dbus.name_has_owner(zbus::names::BusName::try_from(sender)?)?)
-}
-
-fn run(conn: &Connection, emit: &dyn Fn(Event)) -> zbus::Result<()> {
+/// One session. The worker makes NO blocking call once it listens (P5-1): a call that waits for its reply while this thread is not
+/// taking messages off its stream stops for good when the stream's queue fills (zbus keeps 64 per stream, then stops reading the
+/// socket - the awaited reply included). So both subscriptions are made before the stream exists; the one question (`ListNames`)
+/// is sent without waiting and its reply is taken from the stream like any other message; a sender's exit comes from the one
+/// `NameOwnerChanged` subscription made at the start - no rule per sender and no `NameHasOwner` per update, and so no window
+/// between an update and its rule in which an exit could be missed.
+fn run(conn: &Connection, live: &crate::dbus::Live, senders: &mut HashSet<String>, emit: &dyn Fn(Event)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(conn)?;
-    let update = MatchRule::builder().msg_type(Type::Signal).interface(IFACE)?.member(MEMBER)?.build().to_owned();
-    dbus.add_match_rule(update)?;
-    dbus.add_match_rule(client_rule()?)?;
-    let stream = MessageIterator::from(conn);
-    // subscribed, now ask: the process that started or ended before the rule existed is not lost
-    emit(Event::Client { present: dbus.name_has_owner(zbus::names::BusName::try_from(CLIENT_NAME)?)? });
-    // One NameOwnerChanged match per live sender that has published an application entry.
-    let mut watched: HashMap<String, MatchRule<'static>> = HashMap::new();
-    for msg in stream {
-        let msg = msg?;
-        if msg.message_type() != Type::Signal {
-            continue;
-        }
+    dbus.add_match_rule(MatchRule::builder().msg_type(Type::Signal).interface(IFACE)?.member(MEMBER)?.build().to_owned())?;
+    dbus.add_match_rule(MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.build().to_owned())?;
+    let messages = live.messages(conn);
+    // subscribed, now ask who is on the bus: the answer tells whether Telegram runs and which known senders are gone; a name that
+    // comes or goes after the answer was made arrives as a signal
+    let names = Message::method_call(DBUS_PATH, "ListNames")?.destination(DBUS_NAME)?.interface(DBUS_NAME)?.build(&())?;
+    let asked = names.primary_header().serial_num();
+    conn.send(&names)?;
+    for msg in messages {
         let header = msg.header();
-        match header.member().map(|m| m.as_str()) {
-            Some(MEMBER) if header.interface().map(|i| i.as_str()) == Some(IFACE) => {
+        match (header.message_type(), header.interface().map(|i| i.as_str()), header.member().map(|m| m.as_str())) {
+            (Type::MethodReturn, _, _) if header.reply_serial() == Some(asked) => {
+                let Ok(names) = msg.body().deserialize::<Vec<String>>() else {
+                    log::warn("unity-names", &[("error", "the ListNames answer does not parse")]);
+                    continue;
+                };
+                emit(Event::Client { present: names.iter().any(|n| n == CLIENT_NAME) });
+                let left: Vec<String> = senders.iter().filter(|s| !names.contains(s)).cloned().collect();
+                for sender in left {
+                    senders.remove(&sender);
+                    emit(Event::SenderGone { sender });
+                }
+            }
+            (Type::Signal, Some(IFACE), Some(MEMBER)) => {
                 let body = msg.body();
                 let Ok((launcher, values)) = body.deserialize::<(String, HashMap<String, Value<'_>>)>() else { continue };
                 let (Some(desktop_id), Some(properties)) = (desktop_id(&launcher), properties_of(&values)) else { continue };
                 let Some(sender) = header.sender().map(|s| s.to_string()) else { continue };
-                if !watched.contains_key(&sender) {
-                    // R-21: a rule or a name query that fails costs the exit watch of this one sender, never the worker
-                    match watch(&dbus, &sender) {
-                        Ok(rule) => { watched.insert(sender.clone(), rule); }
-                        Err(e) => log::warn("unity-rule", &[("error", &e.to_string())]),
-                    }
-                }
-                emit(Event::Update { desktop_id, sender: sender.clone(), properties });
-                if watched.contains_key(&sender) {
-                    // subscribed, now ask: an exit between the signal and the rule is not lost
-                    match sender_is_here(&dbus, &sender) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            emit(Event::SenderGone { sender: sender.clone() });
-                            forget(&dbus, &mut watched, &sender);
-                        }
-                        Err(e) => log::warn("unity-rule", &[("error", &e.to_string())]),
-                    }
-                }
+                senders.insert(sender.clone());
+                emit(Event::Update { desktop_id, sender, properties });
             }
-            Some("NameOwnerChanged") => {
+            (Type::Signal, Some(DBUS_NAME), Some("NameOwnerChanged")) => {
                 let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>() else { continue };
                 if name == CLIENT_NAME {
                     emit(Event::Client { present: !new.is_empty() });
-                    continue;
-                }
-                if new.is_empty() && watched.contains_key(&name) {
-                    forget(&dbus, &mut watched, &name);
+                } else if new.is_empty() && senders.remove(&name) {
                     emit(Event::SenderGone { sender: name });
                 }
             }

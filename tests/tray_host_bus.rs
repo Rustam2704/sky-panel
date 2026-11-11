@@ -663,3 +663,48 @@ fn a_new_icon_signal_reads_the_item_again() {
         rig.item(&app.keys[0]);
     }
 }
+
+// ------------------------------------------------------------------------------------------------ dbus::listen
+
+// The session ends with its bus: the host reports every item gone and the watcher absent, and comes back on the bus that is there now
+#[test]
+fn the_items_go_with_the_bus_and_the_host_returns_on_the_next_one() {
+    let a = daemon_or_skip!();
+    let b = daemon_or_skip!();
+    let address = Arc::new(Mutex::new(a.address.clone()));
+    let for_worker = Arc::clone(&address);
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |e| {
+        let _ = tx.lock().unwrap().send(e);
+    });
+    let host = sky_panel::tray::spawn_with(
+        move || {
+            let current = for_worker.lock().unwrap().clone();
+            sky_panel::dbus::connect(&current.parse()?)
+        },
+        emit,
+        "org.kde.StatusNotifierHost-test-listen".to_string(),
+        "breeze".to_string(),
+    )
+    .expect("spawn");
+    let rig = Rig { host, rx };
+
+    let w = WatcherSide::start(&a, &[]);
+    let app = App::start(&a, None, vec![Spec::new("plain")]);
+    rig.wait("watcher on the first bus", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    let key = app.keys[0].clone();
+
+    let w2 = WatcherSide::start(&b, &[]);
+    let app2 = App::start(&b, None, vec![Spec::new("plain")]);
+    *address.lock().unwrap() = b.address.clone();
+    drop(a);
+    rig.wait("the item of the first bus is gone", |e| matches!(e, HostEvent::Gone(k) if *k == key).then_some(()));
+    rig.wait("the watcher is absent", |e| matches!(e, HostEvent::Watcher { present: false }).then_some(()));
+    rig.wait("watcher on the second bus", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w2.registered(&app2.keys[0]);
+    rig.item(&app2.keys[0]);
+    drop((w, app));
+}

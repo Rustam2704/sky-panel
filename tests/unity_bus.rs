@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sky_panel::data::unity::{self, Event, Properties, State};
@@ -253,4 +254,56 @@ fn a_telegram_that_runs_before_the_panel_is_found_at_start() {
     assert_eq!(next(&rx, "gone"), Event::Client { present: false });
     model.apply(Event::Client { present: false });
     assert_eq!(facts.set_unity(model.count(), model.client()).map(|s| s.art()), Some(Art::Off));
+}
+
+// P5-1: the worker asks the bus nothing while it listens, so a burst longer than the stream's queue (64 messages) is taken whole
+#[test]
+fn a_burst_of_updates_longer_than_the_queue_is_taken_whole() {
+    let d = daemon_or_skip!();
+    let rx = worker(&d);
+    let c = d.client();
+    let name = c.unique_name().unwrap().to_string();
+    first_update(&c, &rx, 1);
+    quiet(&rx);
+    for n in 0..300 {
+        update(&c, TG, true, n);
+    }
+    for n in 0..300 {
+        assert_eq!(next(&rx, "an update of the burst"), expected(&name, "org.telegram.desktop.desktop", n, true));
+    }
+}
+
+// dbus::listen: a session ends with its bus; the next one asks who is there and reports the sender that left in between
+#[test]
+fn a_sender_that_left_while_the_worker_had_no_bus_is_reported_by_the_next_session() {
+    let a = daemon_or_skip!();
+    let b = daemon_or_skip!();
+    let address = Arc::new(Mutex::new(a.address.clone()));
+    let for_worker = Arc::clone(&address);
+    let (tx, rx) = mpsc::channel();
+    unity::spawn_with(
+        move || {
+            let current = for_worker.lock().expect("address lock").clone();
+            sky_panel::dbus::connect(&current.parse()?)
+        },
+        Box::new(move |e| {
+            let _ = tx.send(e);
+        }),
+    )
+    .expect("spawn");
+    assert_eq!(next(&rx, "the process answer at start"), Event::Client { present: false });
+    // a sender whose unique name the second bus does not hand out (it numbers its connections from the start)
+    let others: Vec<Connection> = (0..4).map(|_| a.client()).collect();
+    let c = a.client();
+    let name = c.unique_name().unwrap().to_string();
+    assert_eq!(first_update(&c, &rx, 2), expected(&name, "org.telegram.desktop.desktop", 2, true));
+    quiet(&rx);
+
+    // the first bus goes away with everybody on it; the second one is where the session is now
+    *address.lock().expect("address lock") = b.address.clone();
+    drop(a);
+    drop(c);
+    drop(others);
+    assert_eq!(next(&rx, "the process answer of the second session"), Event::Client { present: false });
+    assert_eq!(next(&rx, "the sender that left"), Event::SenderGone { sender: name });
 }

@@ -23,12 +23,10 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::thread::{self, JoinHandle};
 
 use rustix::net::{self, AddressFamily, SocketFlags, SocketType, netlink};
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
+use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::Type;
 use zbus::zvariant::OwnedValue;
 use zbus::{Address, MatchRule};
-
-use crate::log;
 
 pub const UPOWER_NAME: &str = "org.freedesktop.UPower";
 pub const UPOWER_PATH: &str = "/org/freedesktop/UPower";
@@ -52,6 +50,8 @@ pub enum Wake {
     Owner,
     /// the kernel announced a `power_supply` change
     Uevent,
+    /// the worker's session on the bus ended (`dbus::listen`): what is shown must not rest on a source that has just gone
+    Lost,
 }
 
 /// Where the worker hands its facts: in the panel a calloop channel sender (which wakes the loop), in tests a std channel.
@@ -62,12 +62,11 @@ pub fn spawn(emit: Emit) -> std::io::Result<JoinHandle<()>> {
     spawn_with(|| crate::dbus::connect(&Address::system()?), emit)
 }
 
-/// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
+/// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus). One rule for its life:
+/// [`crate::dbus::listen`] - a session that ends is told to the reader ([`Wake::Lost`]) and followed by a new one from the start.
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("upower".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(conn, &*emit)) {
-            log::error("dbus-worker-ended", &[("worker", "upower"), ("error", &e.to_string())]);
-        }
+        crate::dbus::listen("upower", connect, |conn, live| run(conn, live, &*emit), |_| emit(Wake::Lost));
     })
 }
 
@@ -80,7 +79,7 @@ pub fn is_relevant(iface: &str, changed: &[&str], invalidated: &[String]) -> boo
     (iface == UPOWER_IFACE || iface == DEVICE_IFACE) && changed.iter().copied().chain(invalidated.iter().map(String::as_str)).any(|k| RELEVANT.contains(&k))
 }
 
-fn run(conn: Connection, emit: &dyn Fn(Wake)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &crate::dbus::Live, emit: &dyn Fn(Wake)) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, read second: nothing that happens between the two is lost
     dbus.add_match_rule(rule(
@@ -97,10 +96,9 @@ fn run(conn: Connection, emit: &dyn Fn(Wake)) -> zbus::Result<()> {
     dbus.add_match_rule(rule(
         MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(UPOWER_NAME)?,
     ))?;
-    let stream = MessageIterator::from(&conn);
+    let messages = live.messages(&conn);
     emit(Wake::Start);
-    for msg in stream {
-        let msg = msg?;
+    for msg in messages {
         let header = msg.header();
         if header.message_type() != Type::Signal {
             continue;
