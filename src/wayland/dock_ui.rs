@@ -38,6 +38,8 @@ pub enum TimerKind {
 /// The open list window and what the pointer does on it.
 struct ListWin {
     target: TargetId,
+    /// the id of the panel whose layer is the window's parent: the window goes with it (`dock_panel_gone`)
+    panel: u32,
     win: Win,
     /// the dialog's position in global logical px
     global: (i32, i32),
@@ -54,6 +56,8 @@ struct ListWin {
 /// The menu of a slot or of a row: entries, layout, the pointer.
 struct MenuWin {
     target: TargetId,
+    /// the id of the panel whose layer is the window's parent: the window goes with it (`dock_panel_gone`)
+    panel: u32,
     /// the slot (the menu of a row: the list's anchor) and, for a row's menu, the window's uuid and the row's number
     slot: Key,
     row: Option<(String, usize)>,
@@ -131,6 +135,16 @@ impl DockUi {
         self.start.elapsed().as_secs_f64() * 1000.0
     }
 
+    /// Is the list of `target` on screen? The window is the owner of this fact; the model gets it as `up` wherever it needs it.
+    fn dock_list_up(&self, target: &TargetId) -> bool {
+        self.list.as_ref().is_some_and(|l| &l.target == target)
+    }
+
+    /// Is a row's menu of `target` open (`windowMenuOpen`)? Again the window is the owner.
+    fn dock_row_menu_open(&self, target: &TargetId) -> bool {
+        self.wmenu.as_ref().is_some_and(|m| &m.target == target)
+    }
+
     fn model(&mut self, target: &TargetId) -> &mut ListModel {
         self.lists.entry(target.clone()).or_default()
     }
@@ -149,7 +163,7 @@ impl DockUi {
             }
         };
         for (target, m) in &self.lists {
-            if m.visible
+            if self.dock_list_up(target)
                 && let Some(k) = &m.anchor
             {
                 put(target, k);
@@ -331,7 +345,8 @@ impl App {
     fn dock_click(&mut self, at: usize, target: &TargetId, slot: Option<Key>, button: Button, force_new: bool) {
         // `showTimer.stop(); hideList(true)`
         let now = self.dock.ui.now();
-        let acts = self.dock.ui.model(target).click_began(now);
+        let up = self.dock.ui.dock_list_up(target);
+        let acts = self.dock.ui.model(target).click_began(now, up);
         self.dock_apply(target, acts);
         match button {
             // `else if (button === Qt.LeftButton) clickSlot(slot, modifiers & (Control | Shift))`
@@ -450,7 +465,7 @@ impl App {
                     open_changed = true;
                 }
                 Act::Unmap => {
-                    self.dock_list_unmap(target);
+                    self.dock_list_close(target);
                     open_changed = true;
                 }
                 Act::Redraw => self.dock_list_draw(target),
@@ -469,9 +484,11 @@ impl App {
         let now = self.dock.ui.now();
         let rows: Vec<TopRow> = self.dock.rows_of(target).to_vec();
         let ids = self.dock_ids();
+        let up = self.dock.ui.dock_list_up(target);
+        let row_menu_open = self.dock.ui.dock_row_menu_open(target);
         let acts = match kind {
-            TimerKind::Show => self.dock.ui.model(target).show_fired(&rows, &ids, now),
-            TimerKind::Hide => self.dock.ui.model(target).hide_fired(now),
+            TimerKind::Show => self.dock.ui.model(target).show_fired(&rows, &ids, now, up),
+            TimerKind::Hide => self.dock.ui.model(target).hide_fired(now, up, row_menu_open),
         };
         self.dock_apply(target, acts);
     }
@@ -481,27 +498,35 @@ impl App {
         let now = self.dock.ui.now();
         let m = self.dock.ui.lists.get(target)?;
         let hover = self.dock.ui.list.as_ref().and_then(|l| l.hover);
-        let menu_row = self.dock.ui.wmenu.as_ref().and_then(|w| w.row.as_ref().map(|r| r.1)).filter(|_| m.window_menu_open);
+        let menu_row = self.dock.ui.wmenu.as_ref().filter(|w| &w.target == target).and_then(|w| w.row.as_ref().map(|r| r.1));
         Some((m.wins.clone(), hover, menu_row, m.offset_at(now)))
     }
 
+    /// The list of `target` is to be shown (the model said `Map`). If no window comes of it, the model is told: it does not stay with an
+    /// animation and an anchor of a list that is not there.
     fn dock_list_map(&mut self, target: &TargetId) {
-        // one list at a time: another instance's list goes (its model is reset, the window destroyed)
+        // one list at a time: another instance's list goes
         if let Some(other) = self.dock.ui.list.as_ref().map(|l| l.target.clone()).filter(|t| t != target) {
-            let now = self.dock.ui.now();
-            let acts = self.dock.ui.model(&other).hide(true, now);
-            self.dock_apply(&other, acts);
+            self.dock_list_close(&other);
         }
-        let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
-        let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };
-        let Some(geo) = self.dock_geo(at) else { return };
-        let Some((wins, hover, menu_row, offset)) = self.dock_list_look(target) else { return };
+        if !self.dock_list_open(target) {
+            self.dock.ui.model(target).window_gone();
+        }
+    }
+
+    /// Open the list window of `target`; `false` when it cannot be (no anchor, slot, geometry, look or window).
+    fn dock_list_open(&mut self, target: &TargetId) -> bool {
+        let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return false };
+        let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return false };
+        let Some(geo) = self.dock_geo(at) else { return false };
+        let Some((wins, hover, menu_row, offset)) = self.dock_list_look(target) else { return false };
         let size = list::size(wins.len());
         let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);
         let global = dock_win::list_position(slot_global, size, geo.screen);
         let anchor_local = (global.0 - geo.window.0, global.1 - geo.window.1);
         self.dock.ui.generation = self.dock.ui.generation.wrapping_add(1);
         let generation = self.dock.ui.generation;
+        let panel = self.panels[at].id;
         let layer = self.panels[at].layer().clone();
         let accent = self.dock.ui.accent;
         let App { dock, globals, compositor, pool, qh, .. } = self;
@@ -509,10 +534,7 @@ impl App {
         let spec = Spec { which: Which::List, generation, layer: &layer, anchor: anchor_local, size, grab: None, plasma_at: Some(global), shadow: None };
         let Some(mut win) = Win::open(&mut env, &spec) else {
             log::warn("dock-win", &[("window", "List"), ("state", "open-failed")]);
-            // no window: the model must not go on believing the list is up (`listPopup.visible` is the window in the original)
-            let now = dock.ui.now();
-            let _ = dock.ui.model(target).hide(true, now);
-            return;
+            return false;
         };
         if let Some(ui) = dock.ui.ui.as_mut()
             && let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, geo.dpr)
@@ -520,17 +542,29 @@ impl App {
             win.set_content(&mut env, pm);
         }
         log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string())]);
-        dock.ui.list = Some(ListWin { target: target.clone(), win, global, dpr: geo.dpr, pointer: None, hover: None, pressed: None, frame_pending: false });
+        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, pointer: None, hover: None, pressed: None, frame_pending: false });
+        true
     }
 
-    fn dock_list_unmap(&mut self, target: &TargetId) {
-        if self.dock.ui.list.as_ref().is_some_and(|l| &l.target == target)
-            && let Some(l) = self.dock.ui.list.take()
-        {
-            drop(l);
-            self.dock.ui.list_cache = None;
-            log::info("dock-win", &[("window", "List"), ("state", "closed")]);
+    /// Take the list window of `target` away (dropping it closes it) with the picture cached for it. `false` when `target` has none.
+    fn dock_list_drop_window(&mut self, target: &TargetId) -> bool {
+        if !self.dock.ui.dock_list_up(target) {
+            return false;
         }
+        drop(self.dock.ui.list.take());
+        self.dock.ui.list_cache = None;
+        log::info("dock-win", &[("window", "List"), ("state", "closed")]);
+        true
+    }
+
+    /// The ONE end of a list window that is final: the window goes and the model forgets the list. Every end runs through here: the
+    /// model's `Unmap`, the compositor dismissing it, another target's list replacing it, its panel going.
+    fn dock_list_close(&mut self, target: &TargetId) -> bool {
+        let dropped = self.dock_list_drop_window(target);
+        if dropped {
+            self.dock.ui.model(target).window_gone();
+        }
+        dropped
     }
 
     /// Paint the list again (rows, hover, drop offset) into its window.
@@ -568,8 +602,8 @@ impl App {
             None => return,
         };
         if !placed {
-            // this window cannot be placed again: it goes (dropping it closes it) and the list is mapped anew at the new place
-            dock.ui.list = None;
+            // this window cannot be placed again: it goes and the list (the model still holds it) is mapped anew at the new place
+            self.dock_list_drop_window(target);
             self.dock_list_map(target);
             return;
         }
@@ -616,23 +650,42 @@ impl App {
         let Some((slot_at, rect)) = self.dock_slot_rect(target, slot) else { return };
         let Some(geo) = self.dock_geo(slot_at) else { return };
         let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);
-        self.dock_close_menus(false);
         self.dock_open_menu_window(slot_at, target, slot, None, entries, slot_global, Placement::BottomLeft);
     }
 
-    /// Open a menu window of `entries` at `slot_global`. `row`: for the menu of a list row, its window and number.
+    /// Open a menu window of `entries` at `slot_global`. `row`: for the menu of a list row, its window and number. At most one menu holds a
+    /// grab: the ones that are open go first (without the model being told at once), and what the model learns is told here, in one place:
+    /// a row's menu opened -> `window_menu_opened`; otherwise a row's menu that was open has ended -> `window_menu_ended`.
     #[allow(clippy::too_many_arguments)]
     fn dock_open_menu_window(&mut self, panel_at: usize, target: &TargetId, slot: &Key, row: Option<(String, usize)>, entries: Vec<MenuEntry>, slot_global: dock_win::IRect4, placement: Placement) {
-        let Some(geo) = self.dock_geo(panel_at) else { return };
-        let Some(seat) = self.seat.pointer_seat().cloned() else { return };
+        let had_row_menu = self.dock_drop_menus();
+        let is_row_menu = row.is_some();
+        let opened = self.dock_try_open_menu(panel_at, target, slot, row, entries, slot_global, placement);
+        if opened && is_row_menu {
+            let acts = self.dock.ui.model(target).window_menu_opened();
+            self.dock_apply(target, acts);
+        } else if let Some(old) = had_row_menu {
+            let now = self.dock.ui.now();
+            let up = self.dock.ui.dock_list_up(&old);
+            let acts = self.dock.ui.model(&old).window_menu_ended(now, up);
+            self.dock_apply(&old, acts);
+        }
+    }
+
+    /// The window of [`App::dock_open_menu_window`]; `false` when none opened.
+    #[allow(clippy::too_many_arguments)]
+    fn dock_try_open_menu(&mut self, panel_at: usize, target: &TargetId, slot: &Key, row: Option<(String, usize)>, entries: Vec<MenuEntry>, slot_global: dock_win::IRect4, placement: Placement) -> bool {
+        let Some(geo) = self.dock_geo(panel_at) else { return false };
+        let Some(seat) = self.seat.pointer_seat().cloned() else { return false };
         let serial = self.seat.press_serial;
+        let panel = self.panels[panel_at].id;
         let layer = self.panels[panel_at].layer().clone();
         let accent = self.dock.ui.accent;
         let which = if row.is_some() { Which::WindowMenu } else { Which::Menu };
         let generation = self.dock.ui.next_generation();
         let App { dock, globals, compositor, pool, qh, .. } = self;
         let DockUi { ui, menu_shadow, shadows_built, .. } = &mut dock.ui;
-        let Some(ui) = ui.as_mut() else { return };
+        let Some(ui) = ui.as_mut() else { return false };
         if !*shadows_built {
             *shadows_built = true;
             *menu_shadow = ShadowSet::new(pool, dock_win::MENU_SHADOW, 0.4);
@@ -642,12 +695,12 @@ impl App {
         let anchor = (pos.0 - geo.window.0, pos.1 - geo.window.1);
         let mut env = Env { globals, compositor, pool, qh };
         let spec = Spec { which, generation, layer: &layer, anchor, size: lay.size, grab: Some((&seat, serial)), plasma_at: None, shadow: menu_shadow.as_ref() };
-        let Some(mut win) = Win::open(&mut env, &spec) else { return };
+        let Some(mut win) = Win::open(&mut env, &spec) else { return false };
         if let Some(pm) = dock_win::paint_menu(ui, &entries, &lay, None, accent, geo.dpr) {
             win.set_content(&mut env, pm);
         }
         log::info("dock-win", &[("window", &format!("{which:?}")), ("state", "open"), ("anchor", &format!("{},{}", anchor.0, anchor.1)), ("size", &format!("{}x{}", lay.size.0, lay.size.1)), ("entries", &entries.iter().map(|e| e.label).collect::<Vec<_>>().join("|"))]);
-        let m = MenuWin { target: target.clone(), slot: slot.clone(), row, entries, lay, win, dpr: geo.dpr, hover: None, pressed: None };
+        let m = MenuWin { target: target.clone(), panel, slot: slot.clone(), row, entries, lay, win, dpr: geo.dpr, hover: None, pressed: None };
         if which == Which::Menu {
             dock.ui.menu = Some(m);
             dock.ui.menu_anchor = Some((target.clone(), slot.clone()));
@@ -655,31 +708,71 @@ impl App {
         } else {
             dock.ui.wmenu = Some(m);
         }
+        true
     }
 
-    /// Close the slot's menu and the row's menu. `notify`: tell the list that the row menu ended (`onStatusChanged: Closed -> windowMenuEnded`).
-    fn dock_close_menus(&mut self, notify: bool) {
+    /// Close the row's menu and then the slot's menu (the one opened later goes first: xdg_popup), the model is not told. Returns the target
+    /// of the row's menu that was open.
+    fn dock_drop_menus(&mut self) -> Option<TargetId> {
+        let row_menu = self.dock_drop_window_menu();
         let had_menu = self.dock.ui.menu.is_some();
         if let Some(m) = self.dock.ui.menu.take() {
             drop(m);
             log::info("dock-win", &[("window", "Menu"), ("state", "closed")]);
         }
         self.dock.ui.menu_anchor = None;
-        self.dock_close_window_menu(notify);
         if had_menu {
             self.dock_changed();
+        }
+        row_menu
+    }
+
+    /// Close the slot's menu and the row's menu. `notify`: tell the list that the row menu ended (`onStatusChanged: Closed -> windowMenuEnded`).
+    fn dock_close_menus(&mut self, notify: bool) {
+        let row_menu = self.dock_drop_menus();
+        if notify && let Some(target) = row_menu {
+            self.dock_window_menu_ended(&target);
         }
     }
 
     fn dock_close_window_menu(&mut self, notify: bool) {
-        let Some(m) = self.dock.ui.wmenu.take() else { return };
+        let Some(target) = self.dock_drop_window_menu() else { return };
+        if notify {
+            self.dock_window_menu_ended(&target);
+        }
+    }
+
+    fn dock_drop_window_menu(&mut self) -> Option<TargetId> {
+        let m = self.dock.ui.wmenu.take()?;
         let target = m.target.clone();
         drop(m);
         log::info("dock-win", &[("window", "WindowMenu"), ("state", "closed")]);
-        if notify {
-            let now = self.dock.ui.now();
-            let acts = self.dock.ui.model(&target).window_menu_ended(now);
-            self.dock_apply(&target, acts);
+        Some(target)
+    }
+
+    /// `windowMenuEnded()` for the list of `target`.
+    fn dock_window_menu_ended(&mut self, target: &TargetId) {
+        let now = self.dock.ui.now();
+        let up = self.dock.ui.dock_list_up(target);
+        let acts = self.dock.ui.model(target).window_menu_ended(now, up);
+        self.dock_apply(target, acts);
+    }
+
+    /// A panel is going: the dock's windows that hang on its layer go first (a window must not outlive its parent). The menus are told to the
+    /// model as when the compositor ends them, the list is closed with its timers.
+    pub(crate) fn dock_panel_gone(&mut self, id: u32) {
+        if self.dock.ui.wmenu.as_ref().is_some_and(|m| m.panel == id) {
+            self.dock_close_window_menu(true);
+        }
+        if self.dock.ui.menu.as_ref().is_some_and(|m| m.panel == id) {
+            self.dock_close_menus(true);
+        }
+        if let Some(target) = self.dock.ui.list.as_ref().filter(|l| l.panel == id).map(|l| l.target.clone()) {
+            self.dock.ui.cancel(&target, TimerKind::Show);
+            self.dock.ui.cancel(&target, TimerKind::Hide);
+            if self.dock_list_close(&target) {
+                self.dock_changed();
+            }
         }
     }
 
@@ -718,11 +811,11 @@ impl App {
                 self.dock_close_window_menu(true);
             }
             Which::List if self.dock.ui.list.as_ref().is_some_and(|l| l.win.generation == generation) => {
-                // the compositor dismissed the list (no grab, so only when its parent goes): the model follows
-                if let Some(target) = self.dock.ui.list.as_ref().map(|l| l.target.clone()) {
-                    let now = self.dock.ui.now();
-                    let acts = self.dock.ui.model(&target).hide(true, now);
-                    self.dock_apply(&target, acts);
+                // the compositor dismissed the list (no grab, so only when its parent goes): the window is gone, the model forgets the list
+                if let Some(target) = self.dock.ui.list.as_ref().map(|l| l.target.clone())
+                    && self.dock_list_close(&target)
+                {
+                    self.dock_changed();
                 }
             }
             _ => {}
@@ -808,21 +901,18 @@ impl App {
             Button::Right => {
                 // `openWindowMenu(rowItem)`: the menu hangs right of the row, tops aligned (`RightPosedTopAlignedPopup`)
                 let Some(global) = self.dock.ui.list.as_ref().map(|l| l.global) else { return };
-                let acts = self.dock.ui.model(target).window_menu_opened();
-                self.dock_apply(target, acts);
                 let r = list::row_rect(row);
                 let row_global = (global.0 + r.0.round() as i32, global.1 + r.1.round() as i32, r.2.round() as i32, r.3.round() as i32);
                 let entries = vec![MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" }];
-                self.dock_close_window_menu(false);
                 self.dock_open_menu_window(at, target, &anchor, Some((win.uuid.clone(), row)), entries, row_global, Placement::RightTop);
-                self.dock_list_draw(target);
             }
             Button::Left => {
                 if list::on_close_button(row, pos) {
                     self.dock_request(at, Request::Close { uuids: vec![win.uuid.clone()] });
                 } else {
                     self.dock_request(at, Request::Activate { uuid: win.uuid.clone() });
-                    let acts = self.dock.ui.model(target).click_began(now);
+                    let up = self.dock.ui.dock_list_up(target);
+                    let acts = self.dock.ui.model(target).click_began(now, up);
                     self.dock_apply(target, acts);
                 }
             }
@@ -915,7 +1005,8 @@ impl App {
         if matches!(motion, Motion::Started { .. }) {
             // `root.interaction.dragStarted()`
             let now = self.dock.ui.now();
-            let acts = self.dock.ui.model(&target).drag_started(now);
+            let up = self.dock.ui.dock_list_up(&target);
+            let acts = self.dock.ui.model(&target).drag_started(now, up);
             self.dock_apply(&target, acts);
             self.dock_changed();
         }
@@ -983,11 +1074,12 @@ impl App {
             let rows: Vec<TopRow> = self.dock.rows_of(&target).to_vec();
             let alive = |k: &Key| rows.iter().any(|r| &r.key == k);
             let gone: Vec<Key> = self.dock.ui.lists.get(&target).map_or_else(Vec::new, |m| [m.hover.clone(), m.selected.clone(), m.anchor.clone()].into_iter().flatten().filter(|k| !alive(k)).collect());
+            let up = self.dock.ui.dock_list_up(&target);
             let mut acts = Vec::new();
             for key in &gone {
-                acts.extend(self.dock.ui.model(&target).slot_gone(key, now));
+                acts.extend(self.dock.ui.model(&target).slot_gone(key, now, up));
             }
-            acts.extend(self.dock.ui.model(&target).refresh(&rows, &ids, now));
+            acts.extend(self.dock.ui.model(&target).refresh(&rows, &ids, now, up));
             self.dock_apply_quiet(&target, acts);
         }
         // `if (menuAnchor === slot) { menu.close(); menuAnchor = null }`
@@ -1019,7 +1111,9 @@ impl App {
                 Act::ArmHide => self.dock.ui.arm(target, TimerKind::Hide),
                 Act::CancelHide => self.dock.ui.cancel(target, TimerKind::Hide),
                 Act::Map => self.dock_list_map(target),
-                Act::Unmap => self.dock_list_unmap(target),
+                Act::Unmap => {
+                    self.dock_list_close(target);
+                }
                 Act::Redraw => self.dock_list_draw(target),
                 Act::Resize => self.dock_list_resize(target),
                 Act::Animate => self.dock_list_animate(target),
