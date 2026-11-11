@@ -162,9 +162,45 @@ fn frame_svg(env: &dyn Fn(&str) -> Option<String>, theme_name: &str) -> Option<(
     None
 }
 
+/// The Sky look of the owner's drop-down menus (`desktop/share/sky-desktop/popmenu.py` `STYLE`): the tokens of `theme.json`
+/// the menus use and the menu font. One source: the theme file; the defaults are the repo's values of today.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sky {
+    pub background: [u8; 3],
+    pub surface: [u8; 3],
+    pub surface_raised: [u8; 3],
+    pub border: [u8; 3],
+    pub foreground: [u8; 3],
+    pub muted: [u8; 3],
+    pub accent: [u8; 3],
+    pub light: [u8; 3],
+    pub danger: [u8; 3],
+    /// `@FONT@` (Consolas), loaded into the engine when its file is found; else the windows' own family.
+    pub font: String,
+}
+
+impl Sky {
+    fn from_theme(theme: &pyvalue::Value, font: String) -> Sky {
+        let pick = |key: &str, default: [u8; 3]| theme.get(key).and_then(pyvalue::Value::as_str).and_then(|h| crate::theme::parse_hex(h).ok()).map_or(default, |c| [c.0, c.1, c.2]);
+        Sky {
+            background: pick("background", [0, 0, 0]),
+            surface: pick("surface", [0x12, 0x17, 0x1a]),
+            surface_raised: pick("surface_raised", [0x1b, 0x23, 0x29]),
+            border: pick("border", [0x1e, 0x26, 0x2c]),
+            foreground: pick("foreground", [0xdf, 0xe8, 0xee]),
+            muted: pick("muted", [0x5b, 0x6b, 0x76]),
+            accent: pick("accent", [0x0d, 0x8e, 0xcb]),
+            light: pick("light", [0x48, 0xda, 0xf9]),
+            danger: pick("danger", [0xff, 0x5f, 0x57]),
+            font,
+        }
+    }
+}
+
 /// Fonts, colours, frame and icons of the own windows.
 pub struct Ui {
     pub engine: TextEngine,
+    pub sky: Sky,
     family: String,
     pt: f64,
     pub fg: [u8; 4],
@@ -180,9 +216,18 @@ impl Ui {
         let family = &session.font_family;
         let pt = session.font_pt;
         let file = font_file(family)?;
-        let engine = TextEngine::new(&[file.as_path()]).ok()?;
-        let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(family)).or_else(|| engine.families().into_iter().next())?;
         let theme = pyvalue::Value::from_serde(&serde_json::from_str::<serde_json::Value>(theme_text).ok()?);
+        // the menus' font (`@FONT@`): fontconfig answers with a substitute for an unknown family, so the loaded face is asked for its name
+        let sky_name = theme.get("font").and_then(pyvalue::Value::as_str).unwrap_or("Consolas").to_string();
+        let sky_file = font_file(&sky_name).filter(|f| *f != file);
+        let mut files = vec![file.as_path()];
+        if let Some(f) = sky_file.as_deref() {
+            files.push(f);
+        }
+        let engine = TextEngine::new(&files).ok()?;
+        let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(family)).or_else(|| engine.families().into_iter().next())?;
+        let sky_font = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&sky_name)).unwrap_or_else(|| family.clone());
+        let sky = Sky::from_theme(&theme, sky_font);
         let fg = theme.get("foreground").and_then(pyvalue::Value::as_str).and_then(|h| crate::theme::parse_hex(h).ok()).map_or([223, 232, 238, 255], |c| [c.0, c.1, c.2, 255]);
         let frame = match frame_svg(env, &session.theme_name) {
             Some((path, text)) => {
@@ -205,6 +250,7 @@ impl Ui {
         };
         Some(Ui {
             engine,
+            sky,
             family,
             pt,
             fg,
@@ -273,11 +319,18 @@ impl Ui {
 
     /// The icon `name` of the current theme at `box_logical` x `box_logical` logical px.
     pub fn icon(&mut self, name: &str, box_logical: u32, dpr: f64) -> Option<Pixmap> {
+        self.icon_from(None, name, box_logical, dpr)
+    }
+
+    /// As [`Ui::icon`], asking `first` before the session's theme (the Sky menus take their gear from `Sky-Dark-Icons` whatever
+    /// the session's icon theme is: `popmenu.settings_button`).
+    pub fn icon_from(&mut self, first: Option<&str>, name: &str, box_logical: u32, dpr: f64) -> Option<Pixmap> {
         let px = (f64::from(box_logical) * dpr).round() as u32;
-        if let Some(cached) = self.icon_cache.get(name).and_then(|sizes| sizes.get(&(box_logical, px))) {
+        let cache_key = first.map_or_else(|| name.to_string(), |theme| format!("{theme}/{name}"));
+        if let Some(cached) = self.icon_cache.get(&cache_key).and_then(|sizes| sizes.get(&(box_logical, px))) {
             return cached.clone();
         }
-        let chain = [self.icon_theme.as_str(), "breeze"];
+        let chain: Vec<&str> = first.into_iter().chain([self.icon_theme.as_str(), "breeze"]).collect();
         let path = self.icons.lookup(&chain, name, box_logical as i32, 1);
         let result = match path {
             Some(ref path) if path.extension().and_then(|e| e.to_str()) == Some("svg") => {
@@ -285,16 +338,26 @@ impl Ui {
                     let hex = format!("#{:02x}{:02x}{:02x}", self.fg[0], self.fg[1], self.fg[2]);
                     // Breeze's symbolic status icons declare ColorScheme-Text as #31363b.
                     // Recolour that palette entry exactly as the panel's other text icons.
-                    let svg = text.replace("#232629", &hex).replace("#dfdfdf", &hex).replace("#31363b", &hex);
+                    let svg = scheme_text_colour(&text, &hex).replace("#232629", &hex).replace("#dfdfdf", &hex).replace("#31363b", &hex);
                     crate::render::icons::rasterize_svg(svg.as_bytes(), px, px)
                 })
             }
             Some(ref path) => crate::render::icons::icon_pixmap(path, px, px),
             None => None,
         };
-        self.icon_cache.entry(name.to_string()).or_default().insert((box_logical, px), result.clone());
+        self.icon_cache.entry(cache_key).or_default().insert((box_logical, px), result.clone());
         result
     }
+}
+
+/// A symbolic icon's own stylesheet (`<style id="current-color-scheme">`) names its text colour as `.ColorScheme-Text { color:#…; }`
+/// and draws with `currentColor`: the toolkits put the widget's text colour there (KIconLoader, GTK). This does the same for
+/// `hex`; an icon without that rule is returned as it is.
+fn scheme_text_colour(svg: &str, hex: &str) -> String {
+    let Some(rule) = svg.find(".ColorScheme-Text") else { return svg.to_string() };
+    let Some(colour) = svg[rule..].find("color:").map(|at| rule + at + "color:".len()) else { return svg.to_string() };
+    let Some(end) = svg[colour..].find([';', '}']).map(|at| colour + at) else { return svg.to_string() };
+    format!("{}{hex}{}", &svg[..colour], &svg[end..])
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------------
@@ -971,6 +1034,14 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_symbolic_icon_takes_the_text_colour_through_its_own_stylesheet_rule() {
+        let svg = r#"<svg><style id="current-color-scheme">.ColorScheme-Text { color:#444444; } .ColorScheme-Highlight { color:#4285f4; }</style><path style="fill:currentColor" class="ColorScheme-Text"/></svg>"#;
+        let out = super::scheme_text_colour(svg, "#dfe8ee");
+        assert!(out.contains(".ColorScheme-Text { color:#dfe8ee; }") && out.contains("color:#4285f4"), "{out}");
+        assert_eq!(super::scheme_text_colour("<svg><path fill=\"#fff\"/></svg>", "#dfe8ee"), "<svg><path fill=\"#fff\"/></svg>");
+    }
+
     use super::*;
 
     const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");

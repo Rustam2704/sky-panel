@@ -1,166 +1,201 @@
+use super::scene::{Draw, build, listed};
 use super::*;
+use crate::data::wifi_menu::{HotspotRow, WifiRow};
 
-fn row(ap: &str) -> WifiRow {
-    let key = WifiRowKey {
-        ap_path: ap.into(),
-        connection_path: "/".into(),
-    };
+fn row(name: &str) -> WifiRow {
     WifiRow {
-        key,
-        name: ap.into(),
-        ssid: ap.into(),
+        key: WifiRowKey { ap_path: format!("{name}%/d"), connection_path: "/".into() },
+        name: name.into(),
+        ssid: name.into(),
         signal: 70,
         security: SecurityType::WpaPsk,
         saved_connection_path: None,
         device_path: "/d".into(),
-        ap_path: ap.into(),
+        ap_path: format!("/ap/{name}"),
         state: WifiState::Disconnected,
         device_state: 30,
         is_active: false,
         last_error: None,
         last_used: 0,
         is_slave: false,
-        details: vec![crate::data::wifi_menu::WifiDetailSection {
-            title: "Wi-Fi".into(),
-            entries: vec![("Access Point (SSID)".into(), ap.into()), ("Signal Strength".into(), "70%".into()), ("Security Type".into(), "WPA2-PSK".into())],
-        }],
+        details: Vec::new(),
     }
-}
-#[test]
-fn layout_hits_stable_keys_and_inline_controls() {
-    let snapshot = WifiSnapshot {
-        rows: vec![row("/ap1"), row("/ap2")],
-        ..WifiSnapshot::default()
-    };
-    let key = snapshot.rows[0].key.clone();
-    let lay = Layout::build(&snapshot, Some(&key), Some(&key), 0.0);
-    let first_y = lay.rows[0].1;
-    assert_eq!(
-        lay.hit((30.0, first_y + 10.0)),
-        Some(Hit::Row(key.clone()))
-    );
-    assert_eq!(
-        lay.hit((60.0, first_y + ROW + 10.0)),
-        Some(Hit::Password(key.clone()))
-    );
-    assert_eq!(
-        lay.hit((300.0, first_y + 10.0)),
-        Some(Hit::Connect(key))
-    );
-    assert_eq!(
-        lay.hit((30.0, lay.rows[1].1 + 10.0)),
-        Some(Hit::Row(snapshot.rows[1].key.clone()))
-    );
-}
-#[test]
-fn password_unicode_editing_and_validity() {
-    let mut e = Edit::default();
-    e.key(Key::Text, "abcde123");
-    e.key(Key::Left, "");
-    e.key(Key::Backspace, "");
-    assert_eq!(e.value, "abcde13");
-    assert_eq!(e.cursor, 6);
-    e.key(Key::Text, "é");
-    assert_eq!(e.value, "abcde1é3");
-    assert!(e.valid(SecurityType::WpaPsk));
-    assert_eq!(e.shown().chars().count(), 8);
-}
-#[test]
-fn focus_mode_returns_to_none() {
-    assert_eq!(interactivity(true), 2);
-    assert_eq!(
-        interactivity(false),
-        crate::geometry::KEYBOARD_INTERACTIVITY
-    );
-}
-#[test]
-fn route_toggles_open_close_open() {
-    let mut open = false;
-    open = toggled(open, false);
-    assert!(open);
-    open = toggled(open, true);
-    assert!(!open);
-    assert!(
-        !toggled(false, true),
-        "popup_done before release still consumes the same click"
-    );
-    open = toggled(open, false);
-    assert!(open);
 }
 
-/// W4 headless visual evidence. Run explicitly; reads NM only for the live case.
+fn saved(name: &str) -> WifiRow {
+    let mut r = row(name);
+    r.key = WifiRowKey { ap_path: "/d".into(), connection_path: format!("/profile/{name}") };
+    r.saved_connection_path = Some(format!("/profile/{name}"));
+    r
+}
+
+fn on(rows: Vec<WifiRow>) -> WifiSnapshot {
+    WifiSnapshot { wireless_enabled: true, hardware_enabled: true, airplane: Some(false), rows, ..WifiSnapshot::default() }
+}
+
+fn scene_of(snapshot: &WifiSnapshot, expanded: Option<&Expanded>, edit: &Edit) -> Scene {
+    let order: Vec<WifiRowKey> = snapshot.rows.iter().map(|r| r.key.clone()).collect();
+    build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0 }, &Strings::english())
+}
+
+fn centre(scene: &Scene, hit: &Hit) -> (f64, f64) {
+    if let Some(i) = scene.fixed.iter().find(|i| i.hit.as_ref() == Some(hit)) {
+        return (i.rect.0 + i.rect.2 / 2.0, i.rect.1 + i.rect.3 / 2.0);
+    }
+    let i = scene.rows.iter().find(|i| i.hit.as_ref() == Some(hit)).expect("the control is in the scene");
+    (scene.list.0 + i.rect.0 + i.rect.2 / 2.0, scene.list.1 + i.rect.1 - scene.scroll + i.rect.3 / 2.0)
+}
+
 #[test]
-#[ignore = "writes W4 PNG fixtures and attempts one read-only live snapshot"]
-fn render_w4_shots() {
+fn every_control_of_the_owners_menu_is_there_and_is_hit_where_it_is_drawn() {
+    let snapshot = WifiSnapshot { hotspot: Some(HotspotRow { sensitive: true, ..HotspotRow::default() }), ..on(vec![saved("Home"), row("Cafe")]) };
+    let scene = scene_of(&snapshot, None, &Edit::default());
+    for hit in [Hit::Tab(Tab::Wifi), Hit::Tab(Tab::Bluetooth), Hit::Gear, Hit::WifiSwitch, Hit::Rescan, Hit::Airplane, Hit::Hotspot, Hit::Other, Hit::Row(snapshot.rows[0].key.clone()), Hit::Row(snapshot.rows[1].key.clone())] {
+        assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()), "{hit:?}");
+    }
+    // nothing lies outside the window, and no two fixed controls overlap
+    let hits: Vec<_> = scene.fixed.iter().filter(|i| i.hit.is_some()).collect();
+    for (n, a) in hits.iter().enumerate() {
+        assert!(a.rect.0 >= 0.0 && a.rect.1 >= 0.0 && a.rect.0 + a.rect.2 <= f64::from(WIDTH) && a.rect.1 + a.rect.3 <= f64::from(HEIGHT), "{:?}", a.hit);
+        for b in &hits[n + 1..] {
+            let apart = a.rect.0 + a.rect.2 <= b.rect.0 || b.rect.0 + b.rect.2 <= a.rect.0 || a.rect.1 + a.rect.3 <= b.rect.1 || b.rect.1 + b.rect.3 <= a.rect.1;
+            assert!(apart, "{:?} overlaps {:?}", a.hit, b.hit);
+        }
+    }
+}
+
+#[test]
+fn a_row_says_what_its_network_is_doing() {
+    let mut connected = saved("Home");
+    connected.state = WifiState::Connected;
+    connected.is_active = true;
+    let mut connecting = saved("Office");
+    connecting.state = WifiState::Connecting;
+    let mut failed = saved("Broken");
+    failed.state = WifiState::Failed("Wrong password".into());
+    let snapshot = on(vec![connected, connecting, failed, row("Open")]);
+    let scene = scene_of(&snapshot, None, &Edit::default());
+    let nets: Vec<_> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, active, right, .. } => Some((name.as_str(), *active, right.as_str())), _ => None }).collect();
+    assert_eq!(nets, [("Home", true, "70%"), ("Office", false, "Connecting…"), ("Broken", false, "Failed"), ("Open", false, "70%")]);
+    assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Wrong password")), "the reason of a failure is under its row");
+}
+
+#[test]
+fn the_key_of_a_new_network_is_typed_in_its_own_line_and_connect_needs_a_valid_key() {
+    let snapshot = on(vec![row("Cafe"), row("Other")]);
+    let open = Expanded::Password(snapshot.rows[0].key.clone());
+    let mut edit = Edit::default();
+    let scene = scene_of(&snapshot, Some(&open), &edit);
+    let entry = scene.rows.iter().position(|i| matches!(i.draw, Draw::Entry { .. })).expect("entry");
+    assert_eq!(scene.rows[entry - 1].hit, Some(Hit::Row(snapshot.rows[0].key.clone())), "the line is right under its row");
+    assert!(scene.rows.iter().all(|i| i.hit != Some(Hit::Connect)), "a short key cannot be sent");
+    for c in "12345678".chars() {
+        edit.key(Key::Text, &c.to_string());
+    }
+    let scene = scene_of(&snapshot, Some(&open), &edit);
+    assert_eq!(scene.hit(centre(&scene, &Hit::Connect)), Some(Hit::Connect));
+    assert_eq!(edit.shown(), "••••••••");
+}
+
+#[test]
+fn only_networks_in_range_or_in_use_are_listed_and_off_shows_turn_on() {
+    let mut far = saved("Far");
+    far.ap_path = "/".into();
+    far.signal = 0;
+    assert!(!listed(&far));
+    let scene = scene_of(&on(vec![far]), None, &Edit::default());
+    assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "No networks found")));
+    let off = WifiSnapshot { wireless_enabled: false, hardware_enabled: true, airplane: Some(false), ..WifiSnapshot::default() };
+    let scene = scene_of(&off, None, &Edit::default());
+    assert_eq!(scene.hit(centre(&scene, &Hit::TurnOn)), Some(Hit::TurnOn));
+    assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::Rescan)), "no rescan while the radio is off");
+    assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Wi-Fi is off")));
+}
+
+#[test]
+fn rows_keep_their_places_while_the_pointer_is_over_the_list() {
+    let k = |n: &str| WifiRowKey { ap_path: n.into(), connection_path: "/".into() };
+    let shown = [k("a"), k("b"), k("c")];
+    let model = [k("c"), k("d"), k("a")];
+    assert_eq!(next_order(&shown, &model, true), [k("a"), k("c"), k("d")], "held: gone rows leave, new ones go to the end");
+    assert_eq!(next_order(&shown, &model, false), model, "free: the model's order");
+}
+
+#[test]
+fn editing_keys_work_on_characters() {
+    let mut e = Edit::default();
+    for c in ["п", "а", "р", "о", "л", "ь"] {
+        e.key(Key::Text, c);
+    }
+    e.key(Key::Left, "");
+    e.key(Key::Backspace, "");
+    assert_eq!((e.value.as_str(), e.cursor), ("пароь", 4));
+    e.key(Key::Home, "");
+    e.key(Key::Delete, "");
+    e.key(Key::End, "");
+    e.key(Key::Text, "\u{7}!");
+    assert_eq!((e.value.as_str(), e.cursor), ("ароь!", 5));
+    assert!(!e.valid(SecurityType::WpaPsk));
+    assert!(Edit { value: "abcde".into(), ..Edit::default() }.valid(SecurityType::Wep));
+}
+
+#[test]
+fn the_click_that_closed_the_menu_does_not_reopen_it_and_the_keyboard_goes_back() {
+    assert!(toggled(false, false));
+    assert!(!toggled(true, true));
+    assert!(!toggled(false, true), "the press ended the grab: this click only closed the menu");
+    assert_eq!((interactivity(true), interactivity(false)), (2, 0));
+}
+
+/// Pictures of the menu for the owner's eyes (`cargo test -p sky-panel --lib wifi_popup -- --ignored`): fixtures and the live
+/// network read-only, into `work/2026-11-11-wifi-rust/shots/`.
+#[test]
+#[ignore = "writes pictures for review"]
+fn pictures() {
     use crate::data::sessionconfig::SessionConfig;
     let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
-    let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default())
-        .expect("theme and font");
+    let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
     let root = std::path::Path::new("../../work/2026-11-11-wifi-rust/shots");
     std::fs::create_dir_all(root).expect("shots directory");
-    let enabled = WifiSnapshot { wireless_enabled: true, hardware_enabled: true, ..WifiSnapshot::default() };
-    let mut connected = row("/ap/connected");
-    connected.name = "Home network".into();
-    connected.ssid = "Home network".into();
-    connected.key.connection_path = "/profile/home".into();
-    connected.saved_connection_path = Some("/profile/home".into());
-    connected.state = WifiState::Connected;
-    connected.device_state = 100;
-    connected.is_active = true;
-    connected.signal = 86;
-    let mut connecting = connected.clone();
-    connecting.name = "Office".into();
-    connecting.ssid = "Office".into();
-    connecting.key.connection_path = "/profile/office".into();
-    connecting.saved_connection_path = Some("/profile/office".into());
+    let mut home = saved("Home Wi-Fi");
+    home.state = WifiState::Connected;
+    home.is_active = true;
+    home.signal = 78;
+    let mut guest = saved("Guest");
+    guest.security = SecurityType::Open;
+    guest.signal = 54;
+    let mut office = row("Office");
+    office.signal = 46;
+    let mut connecting = guest.clone();
     connecting.state = WifiState::Connecting;
-    connecting.device_state = 70;
-    connecting.is_active = false;
-    let mut failed = connecting.clone();
-    failed.name = "Failed office".into();
-    failed.ssid = "Failed office".into();
-    failed.state = WifiState::Failed("Authentication required".into());
-    failed.device_state = 120;
-    let mut new_secure = row("/ap/new");
-    new_secure.name = "Cafe Secure".into();
-    new_secure.ssid = "Cafe Secure".into();
-    let mut saved = connected.clone();
-    saved.name = "Saved out of range".into();
-    saved.ssid = "Saved out of range".into();
-    saved.state = WifiState::Disconnected;
-    saved.device_state = 30;
-    saved.is_active = false;
-    saved.signal = 0;
-    saved.last_used = 0;
-    let mut hidden = saved.clone();
-    hidden.name = "Hidden profile".into();
-    hidden.ssid.clear();
-    hidden.key.connection_path = "/profile/hidden".into();
-    hidden.saved_connection_path = Some("/profile/hidden".into());
-    let cases = [
-        ("wifi-off", WifiSnapshot { wireless_enabled: false, hardware_enabled: true, ..WifiSnapshot::default() }, None, None),
-        ("scanning-empty", WifiSnapshot { scanning: true, ..enabled.clone() }, None, None),
-        ("connected", WifiSnapshot { rows: vec![connected.clone(), new_secure.clone()], ..enabled.clone() }, Some(connected.key.clone()), None),
-        ("connecting", WifiSnapshot { rows: vec![connecting], ..enabled.clone() }, None, None),
-        ("failed", WifiSnapshot { rows: vec![failed.clone()], ..enabled.clone() }, Some(failed.key.clone()), None),
-        ("secured-password", WifiSnapshot { rows: vec![new_secure.clone()], ..enabled.clone() }, Some(new_secure.key.clone()), Some(new_secure.key.clone())),
-        ("saved-out-of-range", WifiSnapshot { rows: vec![saved], ..enabled.clone() }, None, None),
-        ("hidden-profile", WifiSnapshot { rows: vec![hidden], ..enabled.clone() }, None, None),
+    let mut failed = office.clone();
+    failed.state = WifiState::Failed("Wrong password".into());
+    let hotspot = Some(HotspotRow { active: false, sensitive: true, client: true, name: "spectre-hotspot".into(), password: "0123456789ABCDEF".into() });
+    let base = WifiSnapshot { hotspot: hotspot.clone(), ..on(vec![home.clone(), guest.clone(), office.clone()]) };
+    let typed = Edit { value: "secret-key".into(), cursor: 10, show: false };
+    struct Case(&'static str, WifiSnapshot, Option<Expanded>, Edit, Option<Hit>);
+    let cases = vec![
+        Case("wifi", base.clone(), None, Edit::default(), None),
+        Case("wifi-hover", base.clone(), None, Edit::default(), Some(Hit::Row(guest.key.clone()))),
+        Case("wifi-password", base.clone(), Some(Expanded::Password(office.key.clone())), typed, None),
+        Case("wifi-disconnect", base.clone(), Some(Expanded::Active(home.key.clone())), Edit::default(), None),
+        Case("wifi-connecting", WifiSnapshot { rows: vec![home.clone(), connecting, failed], scanning: true, ..base.clone() }, None, Edit::default(), None),
+        Case("wifi-off", WifiSnapshot { wireless_enabled: false, hardware_enabled: true, airplane: Some(true), hotspot: Some(HotspotRow::default()), ..WifiSnapshot::default() }, None, Edit::default(), None),
+        Case("wifi-many", WifiSnapshot { rows: (0..12).map(|n| { let mut r = row(&format!("Network {n}")); r.signal = 90 - n * 5; r }).collect(), ..base.clone() }, None, Edit::default(), None),
+        Case("wifi-hotspot-on", WifiSnapshot { hotspot: Some(HotspotRow { active: true, sensitive: true, ..hotspot.clone().unwrap() }), ..base.clone() }, None, Edit::default(), None),
     ];
-    let dpr = 1.4;
-    for (name, snapshot, expanded, editing) in cases {
-        let layout = Layout::build(&snapshot, expanded.as_ref(), editing.as_ref(), 0.0);
-        let mut pm = ui.frame((WIDTH as f64*dpr).ceil() as u32, (f64::from(layout.height)*dpr).ceil() as u32, dpr).expect("frame");
-        render(&mut ui, &mut pm, &snapshot, &layout, expanded.as_ref(), editing.as_ref(),
-            &Edit::default(), &Edit::default(), false, None, dpr);
-        pm.save_png(root.join(format!("{name}.png"))).expect("save png");
+    for dpr in [1.0, 1.4] {
+        for Case(name, snapshot, expanded, edit, hover) in &cases {
+            let mut scene = scene_of(snapshot, expanded.as_ref(), edit);
+            // as `WifiPopup::expand` does: the opened line is scrolled into view
+            if let Some((_, bottom)) = expanded.as_ref().and_then(|e| scene.row_span(e.key())) {
+                scene.scroll = (bottom - scene.list.3).max(0.0);
+            }
+            let pm = paint::render(&mut ui, &scene, hover.as_ref(), dpr).expect("picture");
+            pm.save_png(root.join(format!("{name}@{dpr}.png"))).expect("save png");
+        }
     }
-    let live = match SystemNmBus::read_once() {
-        Ok(snapshot) => snapshot,
-        Err(error) => WifiSnapshot { error: Some(error), ..enabled },
-    };
-    let layout = Layout::build(&live, None, None, 0.0);
-    let mut pm = ui.frame((WIDTH as f64*dpr).ceil() as u32, (f64::from(layout.height)*dpr).ceil() as u32, dpr).expect("frame");
-    render(&mut ui, &mut pm, &live, &layout, None, None, &Edit::default(), &Edit::default(), false, None, dpr);
-    pm.save_png(root.join("live-read-only.png")).expect("save live png");
+    let live = SystemNmBus::read_once().unwrap_or_else(|error| WifiSnapshot { error: Some(error), ..on(Vec::new()) });
+    let scene = scene_of(&WifiSnapshot { airplane: Some(false), ..live }, None, &Edit::default());
+    paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(root.join("live@1.4.png")).expect("save live png");
 }

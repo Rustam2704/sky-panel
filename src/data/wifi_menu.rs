@@ -88,6 +88,20 @@ pub struct WifiSnapshot {
     pub rows: Vec<WifiRow>,
     pub scanning: bool,
     pub error: Option<String>,
+    /// The hotspot row of the owner's menu (`netmenu.py` `hotspot_row`); `None` hides it.
+    pub hotspot: Option<HotspotRow>,
+}
+
+/// `netmenu.py` `hotspot_row` + `show_hotspot`: what the hotspot line shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotspotRow {
+    pub active: bool,
+    /// The switch can be used (an AP-capable device and the radio on, or a running hotspot to switch off).
+    pub sensitive: bool,
+    /// Turning it on would drop the Wi-Fi network the laptop is on.
+    pub client: bool,
+    pub name: String,
+    pub password: String,
 }
 
 /// `handler.cpp:106,270,474,600,686`: exact UI-to-handler operations.
@@ -98,6 +112,8 @@ pub enum WifiCommand {
     Deactivate { key: WifiRowKey },
     SetWireless(bool),
     RequestScan,
+    SetAirplane(bool),
+    SetHotspot(bool),
 }
 
 /// `networkmodel.cpp:202-228`: raw read-only NM objects used to reconstruct rows.

@@ -1,5 +1,11 @@
-//! Wi-Fi applet popup. The model and all NetworkManager calls belong to `data::wifi_menu`.
-//! A grabbed xdg_popup is parented to the panel layer surface, just like the panel's own menu.
+//! The network menu of the panel's Wi-Fi item: the owner's menu of `desktop/share/sky-desktop/netmenu.py` (the Sky look of
+//! `popmenu.py`, the same rows in the same places) drawn by the panel itself, on NetworkManager's own calls (`data::wifi_menu`,
+//! the translation of plasma-nm's model and handler).
+//!
+//! The window is a grabbed `xdg_popup` of the panel's layer surface, like the panel's right-click menu (`popup.rs`): a press
+//! anywhere else ends the grab (`popup_done`) and the menu, with the key being typed in it, is gone; the next click on the item
+//! opens a new one on top. While it is open the layer surface takes the keyboard on demand, so the key of a new network is typed
+//! in the network's own row; it gives the keyboard back when the menu closes.
 
 use std::sync::Arc;
 
@@ -7,42 +13,41 @@ use calloop::channel::{self, Channel};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::shm::slot::Buffer;
-use tiny_skia::Pixmap;
 use wayland_client::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
 use wayland_client::{Connection, QueueHandle};
-use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
-use wayland_protocols::xdg::shell::client::xdg_positioner::{
-    Anchor, ConstraintAdjustment, Gravity,
-};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 
 use super::app::{App, Plain};
 use super::input::{Button, Ev};
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
+use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
-use crate::data::wifi_menu::{
-    SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRow, WifiRowKey, WifiSnapshot,
-    WifiState,
-};
+use crate::data::strings::Strings;
+use crate::data::wifi_menu::{SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
+use crate::geometry;
 use crate::log;
+
+mod kit;
 mod paint;
-use paint::render;
+mod scene;
+pub use scene::{HEIGHT, Hit, Scene, Tab, View, WIDTH};
 
-const WIDTH: i32 = 380;
-const MAX_HEIGHT: i32 = 560;
-const HEADER: f64 = 52.0;
-const SEARCH: f64 = 42.0;
-const ROW: f64 = 62.0;
-const PASSWORD_EXPANDED: f64 = 116.0;
-const SECTION: f64 = 28.0;
-const LIST_TOP: f64 = HEADER + SEARCH;
-const PAD: f64 = 14.0;
+/// `popmenu.GAP`: the menu hangs this far under the panel.
+const GAP_UNDER_PANEL: i32 = 6;
+/// One notch of the wheel moves the list by three rows.
+const WHEEL_STEP: f64 = 3.0 * 41.0;
 
+/// `zwlr_layer_surface_v1.keyboard_interactivity`: on demand while the menu is open (the key of a network is typed in it), none
+/// otherwise (the panel never keeps the keyboard).
 pub fn interactivity(open: bool) -> u32 {
-    if open { 2 } else { 0 }
+    if open { 2 } else { geometry::KEYBOARD_INTERACTIVITY }
 }
+
+/// Does this click on the Wi-Fi item open the menu: not when it is open, and not when the press that came before this click
+/// closed it (the press ends the grab: the same click must not reopen the menu it has just closed).
 pub fn toggled(open: bool, was_open_at_press: bool) -> bool {
     !(open || was_open_at_press)
 }
@@ -52,43 +57,45 @@ pub enum Key {
     Escape,
     Enter,
     Backspace,
+    Delete,
     Left,
     Right,
+    Home,
+    End,
     Text,
 }
 
+/// The key being typed. `cursor` counts characters, never bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
     pub value: String,
-    pub cursor: usize, // Unicode scalar index, never a byte offset
+    pub cursor: usize,
     pub show: bool,
 }
 
 impl Edit {
+    fn byte(&self, at: usize) -> usize {
+        self.value.char_indices().nth(at).map_or(self.value.len(), |v| v.0)
+    }
+
     pub fn key(&mut self, key: Key, text: &str) {
+        let count = self.value.chars().count();
         match key {
             Key::Backspace if self.cursor > 0 => {
-                let a = self
-                    .value
-                    .char_indices()
-                    .nth(self.cursor - 1)
-                    .map_or(0, |v| v.0);
-                let b = self
-                    .value
-                    .char_indices()
-                    .nth(self.cursor)
-                    .map_or(self.value.len(), |v| v.0);
+                let (a, b) = (self.byte(self.cursor - 1), self.byte(self.cursor));
                 self.value.replace_range(a..b, "");
                 self.cursor -= 1;
             }
+            Key::Delete if self.cursor < count => {
+                let (a, b) = (self.byte(self.cursor), self.byte(self.cursor + 1));
+                self.value.replace_range(a..b, "");
+            }
             Key::Left => self.cursor = self.cursor.saturating_sub(1),
-            Key::Right => self.cursor = (self.cursor + 1).min(self.value.chars().count()),
+            Key::Right => self.cursor = (self.cursor + 1).min(count),
+            Key::Home => self.cursor = 0,
+            Key::End => self.cursor = count,
             Key::Text => {
-                let at = self
-                    .value
-                    .char_indices()
-                    .nth(self.cursor)
-                    .map_or(self.value.len(), |v| v.0);
+                let at = self.byte(self.cursor);
                 let safe: String = text.chars().filter(|c| !c.is_control()).collect();
                 self.value.insert_str(at, &safe);
                 self.cursor += safe.chars().count();
@@ -97,158 +104,59 @@ impl Edit {
         }
     }
 
-    fn valid(&self, security: SecurityType) -> bool {
+    /// `PasswordField.qml` `acceptableInput`: a WEP key is 5 / 13 characters or 10 / 26 hex digits, any other key 8 to 64.
+    pub fn valid(&self, security: SecurityType) -> bool {
         let n = self.value.chars().count();
         match security {
-            SecurityType::Wep => {
-                n == 5
-                    || n == 13
-                    || ((n == 10 || n == 26) && self.value.chars().all(|c| c.is_ascii_hexdigit()))
-            }
+            SecurityType::Wep => n == 5 || n == 13 || ((n == 10 || n == 26) && self.value.chars().all(|c| c.is_ascii_hexdigit())),
             _ => (8..=64).contains(&n),
         }
     }
-    fn shown(&self) -> String {
-        if self.show {
-            self.value.clone()
-        } else {
-            "•".repeat(self.value.chars().count())
-        }
+
+    pub fn shown(&self) -> String {
+        if self.show { self.value.clone() } else { "•".repeat(self.value.chars().count()) }
     }
 }
 
+/// The line open under a network's row.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Hit {
-    Switch,
-    Search,
-    Row(WifiRowKey),
+pub enum Expanded {
+    /// A new secured network: its key is typed here.
     Password(WifiRowKey),
-    Show(WifiRowKey),
-    Connect(WifiRowKey),
+    /// The network in use, or one being connected: "Disconnect".
+    Active(WifiRowKey),
+    /// A network this menu cannot set up (a login is needed): the line says where to go.
+    Note(WifiRowKey),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Area {
-    hit: Hit,
-    rect: (f64, f64, f64, f64),
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Layout {
-    areas: Vec<Area>,
-    rows: Vec<(WifiRowKey, f64, f64)>,
-    sections: Vec<(&'static str, f64)>,
-    total: f64,
-    height: i32,
-    bottom: f64,
-}
-
-fn connected_section(row: &WifiRow) -> bool {
-    matches!(row.state, WifiState::Connected | WifiState::Connecting | WifiState::Deactivating)
-}
-
-fn row_height(row: &WifiRow, expanded: Option<&WifiRowKey>, editing: Option<&WifiRowKey>) -> f64 {
-    if editing == Some(&row.key) { return PASSWORD_EXPANDED; }
-    if expanded != Some(&row.key) { return ROW; }
-    let details = row.details.iter().map(|section| 24.0 + section.entries.len() as f64 * 22.0).sum::<f64>();
-    ROW + details + if matches!(row.state, WifiState::Failed(_)) { 28.0 } else { 8.0 }
-}
-
-impl Layout {
-    fn build(snapshot: &WifiSnapshot, expanded: Option<&WifiRowKey>, editing: Option<&WifiRowKey>, scroll: f64) -> Self {
-        let mut out = Self { total: snapshot.rows.iter().map(|row| row_height(row, expanded, editing)).sum::<f64>(), ..Self::default() };
-        out.total += snapshot.rows.iter().fold((None, 0), |(previous, count), row| {
-            let section = connected_section(row);
-            (Some(section), count + usize::from(previous != Some(section)))
-        }).1 as f64 * SECTION;
-        out.height = if snapshot.rows.is_empty() { 250 } else { (LIST_TOP + out.total + 14.0).ceil().clamp(220.0, f64::from(MAX_HEIGHT)) as i32 };
-        out.bottom = f64::from(out.height) - 14.0;
-        out.areas.push(Area {
-            hit: Hit::Switch,
-            rect: (60.0, 10.0, 52.0, 33.0),
-        });
-        out.areas.push(Area {
-            hit: Hit::Search,
-            rect: (PAD, HEADER + 4.0, WIDTH as f64 - PAD * 2.0, 32.0),
-        });
-        let mut y = LIST_TOP - scroll;
-        let mut previous_section = None;
-        for row in &snapshot.rows {
-            let section = connected_section(row);
-            if previous_section != Some(section) {
-                out.sections.push((if section { "Connected" } else { "Available" }, y));
-                y += SECTION;
-                previous_section = Some(section);
-            }
-            let password = editing == Some(&row.key);
-            let height = row_height(row, expanded, editing);
-            out.rows.push((row.key.clone(), y, height));
-            let visible_top = y.max(LIST_TOP);
-            let visible_end = (y + height).min(out.bottom);
-            if visible_end > visible_top {
-                out.areas.push(Area {
-                    hit: Hit::Row(row.key.clone()),
-                    rect: (
-                        PAD,
-                        visible_top,
-                        WIDTH as f64 - PAD * 2.0,
-                        visible_end - visible_top,
-                    ),
-                });
-                // Stock's single default action button is part of the row, beside the expand control.
-                if y + ROW > visible_top {
-                    out.areas.push(Area {
-                        hit: Hit::Connect(row.key.clone()),
-                        rect: (252.0, visible_top, 96.0, (y + ROW).min(visible_end) - visible_top),
-                    });
-                }
-            }
-            if password && y + ROW < out.bottom && y + height > LIST_TOP {
-                let field_y = y + ROW + 8.0;
-                for (hit, x, w) in [
-                    (Hit::Password(row.key.clone()), 42.0, 206.0),
-                    (Hit::Show(row.key.clone()), 250.0, 43.0),
-                ] {
-                    let top = field_y.max(LIST_TOP);
-                    let end = (field_y + 36.0).min(out.bottom);
-                    if end > top {
-                        out.areas.push(Area {
-                            hit,
-                            rect: (x, top, w, end - top),
-                        });
-                    }
-                }
-            }
-            y += height;
+impl Expanded {
+    fn key(&self) -> &WifiRowKey {
+        match self {
+            Expanded::Password(k) | Expanded::Active(k) | Expanded::Note(k) => k,
         }
-        out
     }
-    fn hit(&self, p: (f64, f64)) -> Option<Hit> {
-        // Child controls override the broad row hit area.
-        self.areas
-            .iter()
-            .rev()
-            .find(|a| {
-                p.0 >= a.rect.0
-                    && p.0 < a.rect.0 + a.rect.2
-                    && p.1 >= a.rect.1
-                    && p.1 < a.rect.1 + a.rect.3
-            })
-            .map(|a| a.hit.clone())
-    }
+}
+
+/// What a click asks of the application besides the menu's own state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    /// Close the menu and run this (`systemsettings kcm_…`, `kitty … nmtui-connect`).
+    Run(Vec<String>),
 }
 
 pub struct WifiPopup {
     handle: Option<WifiHandle>,
     snapshot: WifiSnapshot,
+    strings: Strings,
     open: Option<Open>,
     generation: u32,
     panel: Option<u32>,
-    expanded: Option<WifiRowKey>,
-    editing: Option<WifiRowKey>,
+    tab: Tab,
+    /// The networks in the order they are shown.
+    order: Vec<WifiRowKey>,
+    expanded: Option<Expanded>,
     edit: Edit,
-    filter: Edit,
-    filter_focused: bool,
     scroll: f64,
 }
 
@@ -258,31 +166,32 @@ struct Open {
     xdg: XdgSurface,
     popup: XdgPopup,
     viewport: WpViewport,
-    blur: Option<ExtBackgroundEffectSurfaceV1>,
+    slide: Option<OrgKdeKwinSlide>,
     buffer: Option<Buffer>,
     configured: bool,
     dpr: f64,
-    layout: Layout,
+    scene: Scene,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    /// The pointer is over the list: its rows keep their places until it leaves (a row must not move under a click).
+    over_list: bool,
 }
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self {
-            handle: None,
-            snapshot: WifiSnapshot::default(),
-            open: None,
-            generation: 0,
-            panel: None,
-            expanded: None,
-            editing: None,
-            edit: Edit::default(),
-            filter: Edit::default(),
-            filter_focused: false,
-            scroll: 0.0,
-        }
+        Self { handle: None, snapshot: WifiSnapshot::default(), strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), scroll: 0.0 }
     }
+}
+
+/// The shown order after a new snapshot: `held` keeps every row that still exists where it is and puts new ones at the end;
+/// otherwise it is the model's order.
+pub fn next_order(shown: &[WifiRowKey], model: &[WifiRowKey], held: bool) -> Vec<WifiRowKey> {
+    if !held {
+        return model.to_vec();
+    }
+    let mut out: Vec<WifiRowKey> = shown.iter().filter(|k| model.contains(k)).cloned().collect();
+    out.extend(model.iter().filter(|k| !shown.contains(k)).cloned());
+    out
 }
 
 impl WifiPopup {
@@ -295,20 +204,19 @@ impl WifiPopup {
     pub fn panel(&self) -> Option<u32> {
         self.panel
     }
+
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, App>) {
         if self.handle.is_some() {
             return;
         }
+        self.strings = Strings::load(&|key| std::env::var(key).ok());
         let (tx, rx): (_, Channel<()>) = channel::channel();
         if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut App| {
             if let channel::Event::Msg(()) = event {
                 app.wifi_woke();
             }
         }) {
-            log::error(
-                "wifi-menu",
-                &[("state", "wake-failed"), ("error", &e.to_string())],
-            );
+            log::error("wifi-menu", &[("state", "wake-failed"), ("error", &e.to_string())]);
             return;
         }
         match SystemNmBus::connect() {
@@ -326,311 +234,265 @@ impl WifiPopup {
             }
         }
     }
+
+    /// Take the model's newest picture. The open line follows its network: gone with it, and closed once it no longer applies.
     fn refresh(&mut self) {
         if let Some(h) = &self.handle {
             self.snapshot = h.snapshot();
         }
-        // Plasma's proxy re-sorts live rows. Only an inline password field delays updates.
-        if self.expanded.as_ref().is_some_and(|key| !self.snapshot.rows.iter().any(|r| &r.key == key)) {
-            self.expanded = None;
+        let model: Vec<WifiRowKey> = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+        let held = self.open.as_ref().is_some_and(|o| o.over_list) || matches!(self.expanded, Some(Expanded::Password(_)));
+        self.order = next_order(&self.order, &model, held);
+        let stale = self.expanded.as_ref().is_some_and(|e| match self.snapshot.rows.iter().find(|r| &r.key == e.key()) {
+            None => true,
+            Some(row) => match e {
+                Expanded::Password(_) => !scene::needs_key(row),
+                Expanded::Active(_) => !(row.is_active || matches!(row.state, WifiState::Connecting | WifiState::Deactivating)),
+                Expanded::Note(_) => false,
+            },
+        });
+        if stale {
+            self.collapse();
         }
-        self.clamp_scroll();
     }
-    fn clamp_scroll(&mut self) {
-        let layout = Layout::build(&self.snapshot, self.expanded.as_ref(), self.editing.as_ref(), 0.0);
-        self.scroll = self
-            .scroll
-            .clamp(0.0, (layout.total - (layout.bottom - LIST_TOP)).max(0.0));
-    }
+
     fn command(&self, c: WifiCommand) {
         if let Some(h) = &self.handle {
             h.command(c);
         }
     }
-    fn begin_edit(&mut self, key: WifiRowKey) {
-        if let Some(index) = self.snapshot.rows.iter().position(|r| r.key == key) {
-            let bottom = index as f64 * ROW + PASSWORD_EXPANDED;
-            self.scroll = self.scroll.max(bottom - (self.layout().bottom - LIST_TOP));
-        }
-        self.editing = Some(key);
-        self.expanded = self.editing.clone();
-        self.edit = Edit::default();
-        self.filter_focused = false;
-        if let Some(h) = &self.handle {
-            h.set_editing(true);
-        }
-        self.clamp_scroll();
-    }
-    fn finish_edit(&mut self) {
-        self.editing = None;
-        self.edit = Edit::default();
-        if let Some(h) = &self.handle {
+
+    fn collapse(&mut self) {
+        if matches!(self.expanded, Some(Expanded::Password(_)))
+            && let Some(h) = &self.handle
+        {
             h.set_editing(false);
         }
-        self.clamp_scroll();
+        self.expanded = None;
+        self.edit = Edit::default();
     }
-    fn connect(&mut self, key: &WifiRowKey) {
-        let Some(row) = self.snapshot.rows.iter().find(|r| &r.key == key) else {
+
+    fn expand(&mut self, to: Expanded) {
+        self.collapse();
+        if matches!(to, Expanded::Password(_))
+            && let Some(h) = &self.handle
+        {
+            h.set_editing(true);
+        }
+        let key = to.key().clone();
+        self.expanded = Some(to);
+        // the opened line must be in view
+        let scene = self.scene();
+        if let Some((top, bottom)) = scene.row_span(&key) {
+            self.scroll = self.scroll.min(top).max(bottom - scene.list.3).max(0.0);
+        }
+    }
+
+    /// A click on a network's row (`ConnectionItem.qml` `changeState`, with this menu's lines in place of the stock applet's
+    /// expanding item): a saved or an open network is connected at once; a new secured one opens its key line; the one in use,
+    /// or one on its way, opens "Disconnect". A second click on the row closes its line.
+    fn row_clicked(&mut self, key: WifiRowKey) {
+        let Some(row) = self.snapshot.rows.iter().find(|r| r.key == key).cloned() else { return };
+        if self.expanded.as_ref().is_some_and(|e| e.key() == &key) {
+            self.collapse();
             return;
-        };
-        if self.editing.as_ref() == Some(key) {
-            if self.edit.valid(row.security) {
-                let psk = self.edit.value.clone();
-                self.command(WifiCommand::AddAndActivate {
-                    key: key.clone(),
-                    psk,
-                });
-                self.finish_edit();
-            }
-        } else if row.is_active || matches!(row.state, WifiState::Connecting | WifiState::Deactivating) {
-            self.command(WifiCommand::Deactivate { key: key.clone() });
+        }
+        if row.is_active || matches!(row.state, WifiState::Connecting | WifiState::Deactivating) {
+            self.expand(Expanded::Active(key));
+        } else if scene::needs_key(&row) {
+            self.expand(Expanded::Password(key));
         } else if row.saved_connection_path.is_some() {
-            self.command(WifiCommand::Activate { key: key.clone() });
-        } else if matches!(
-            row.security,
-            SecurityType::Wep | SecurityType::WpaPsk | SecurityType::Sae
-        ) {
-            self.begin_edit(key.clone());
+            self.collapse();
+            self.command(WifiCommand::Activate { key });
+        } else if row.security == SecurityType::Enterprise {
+            self.expand(Expanded::Note(key));
         } else {
-            self.command(WifiCommand::AddAndActivate {
-                key: key.clone(),
-                psk: String::new(),
-            });
+            self.collapse();
+            self.command(WifiCommand::AddAndActivate { key, psk: String::new() });
         }
     }
-    fn activate(&mut self, hit: Hit) {
+
+    fn connect_typed(&mut self) {
+        let Some(Expanded::Password(key)) = self.expanded.clone() else { return };
+        let Some(row) = self.snapshot.rows.iter().find(|r| r.key == key) else { return };
+        if self.edit.valid(row.security) {
+            let psk = std::mem::take(&mut self.edit.value);
+            self.collapse();
+            self.command(WifiCommand::AddAndActivate { key, psk });
+        }
+    }
+
+    fn activate(&mut self, hit: Hit) -> After {
+        let on = self.snapshot.wireless_enabled && self.snapshot.hardware_enabled;
         match hit {
-            Hit::Switch
-                if self.snapshot.hardware_enabled && self.snapshot.airplane != Some(true) =>
-            {
-                self.command(WifiCommand::SetWireless(!self.snapshot.wireless_enabled))
+            Hit::Tab(tab) => {
+                self.collapse();
+                self.tab = tab;
+                self.scroll = 0.0;
             }
-            Hit::Search => self.filter_focused = true,
-            Hit::Row(key) => {
-                if self.expanded.as_ref() == Some(&key) {
-                    if self.editing.as_ref() == Some(&key) { self.finish_edit(); }
-                    self.expanded = None;
-                } else {
-                    if self.editing.is_some() { self.finish_edit(); }
-                    self.expanded = Some(key);
+            Hit::Gear => return After::Run(vec!["systemsettings".into(), if self.tab == Tab::Bluetooth { "kcm_bluetooth" } else { "kcm_networkmanagement" }.into()]),
+            Hit::WifiSwitch => self.command(WifiCommand::SetWireless(!on)),
+            Hit::TurnOn => self.command(WifiCommand::SetWireless(true)),
+            Hit::Rescan => self.command(WifiCommand::RequestScan),
+            Hit::Row(key) => self.row_clicked(key),
+            Hit::Password => {}
+            Hit::Show => self.edit.show = !self.edit.show,
+            Hit::Connect => self.connect_typed(),
+            Hit::Disconnect(key) => {
+                self.collapse();
+                self.command(WifiCommand::Deactivate { key });
+            }
+            Hit::Airplane => self.command(WifiCommand::SetAirplane(self.snapshot.airplane != Some(true))),
+            Hit::Hotspot => {
+                if let Some(hotspot) = &self.snapshot.hotspot {
+                    self.command(WifiCommand::SetHotspot(!hotspot.active));
                 }
-                self.clamp_scroll();
             }
-            Hit::Connect(key) => self.connect(&key),
-            Hit::Password(_) => self.filter_focused = false,
-            Hit::Show(_) => self.edit.show = !self.edit.show,
-            _ => {}
+            Hit::Other => return After::Run(["kitty", "--class", "nmtui", "-e", "nmtui-connect"].map(String::from).to_vec()),
         }
+        After::Nothing
     }
-    fn input(&mut self, ev: Ev) -> bool {
-        let Some(o) = self.open.as_mut() else {
-            return false;
-        };
+
+    /// Returns whether the picture changed, and what the application has to do.
+    fn input(&mut self, ev: Ev) -> (bool, After) {
+        let Some(o) = self.open.as_mut() else { return (false, After::Nothing) };
         match ev {
             Ev::Motion(pos) | Ev::Enter(pos) => {
-                let h = o.layout.hit(pos);
-                if h != o.hover {
-                    o.hover = h;
-                    return true;
+                let (hover, over_list) = (o.scene.hit(pos), o.scene.in_list(pos));
+                let left_list = o.over_list && !over_list;
+                o.over_list = over_list;
+                if left_list {
+                    self.refresh();
+                    if let Some(o) = self.open.as_mut() {
+                        o.hover = hover;
+                    }
+                    return (true, After::Nothing);
+                }
+                if hover != o.hover {
+                    o.hover = hover;
+                    return (true, After::Nothing);
                 }
             }
             Ev::Leave | Ev::Cancel => {
                 o.hover = None;
                 o.pressed = None;
+                o.over_list = false;
                 self.refresh();
-                return true;
+                return (true, After::Nothing);
             }
-            Ev::Button {
-                button: Button::Left,
-                down: true,
-                pos,
-            } => o.pressed = o.layout.hit(pos),
-            Ev::Button {
-                button: Button::Left,
-                down: false,
-                pos,
-            } => {
+            Ev::Button { button: Button::Left, down: true, pos } => o.pressed = o.scene.hit(pos),
+            Ev::Button { button: Button::Left, down: false, pos } => {
                 let pressed = o.pressed.take();
                 if let Some(hit) = pressed
-                    && Some(hit.clone()) == o.layout.hit(pos)
+                    && Some(&hit) == o.scene.hit(pos).as_ref()
                 {
-                    self.activate(hit);
-                    return true;
+                    let after = self.activate(hit);
+                    return (true, after);
                 }
             }
-            Ev::Wheel { steps, pos } if pos.1 >= LIST_TOP => {
-                self.scroll -= steps * 3.0 * ROW;
-                self.clamp_scroll();
-                return true;
+            Ev::Wheel { steps, pos } if o.scene.in_list(pos) => {
+                let max = o.scene.max_scroll();
+                self.scroll = (self.scroll - steps * WHEEL_STEP).clamp(0.0, max);
+                return (true, After::Nothing);
             }
             _ => {}
         }
-        false
+        (false, After::Nothing)
     }
+
+    /// A key while the menu is open: only the key line takes text.
     fn key(&mut self, key: Key, text: &str) -> bool {
-        if !self.is_open() {
-            return false;
-        }
-        if key == Key::Escape {
+        if !matches!(self.expanded, Some(Expanded::Password(_))) {
             return false;
         }
         if key == Key::Enter {
-            if let Some(k) = self.editing.clone() {
-                self.connect(&k);
-                return true;
-            }
-            return false;
-        }
-        let field = if self.editing.is_some() && !self.filter_focused {
-            &mut self.edit
+            self.connect_typed();
         } else {
-            &mut self.filter
-        };
-        field.key(key, text);
-        if (self.filter_focused || self.editing.is_none())
-            && let Some(h) = &self.handle
-        {
-            h.set_filter(self.filter.value.clone());
+            self.edit.key(key, text);
         }
         true
     }
-    fn layout(&self) -> Layout {
-        Layout::build(&self.snapshot, self.expanded.as_ref(), self.editing.as_ref(), self.scroll)
+
+    fn scene(&self) -> Scene {
+        scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll }, &self.strings)
     }
+
     #[allow(clippy::too_many_arguments)]
-    fn open(
-        &mut self,
-        env: &mut Env<'_>,
-        panel: u32,
-        layer: &ZwlrLayerSurfaceV1,
-        anchor: i32,
-        panel_width: i32,
-        dpr: f64,
-        seat: &WlSeat,
-        serial: u32,
-    ) -> bool {
-        let Some(wm) = env.globals.wm_base.as_ref() else {
-            return false;
-        };
+    fn open(&mut self, env: &mut Env<'_>, panel: u32, layer: &ZwlrLayerSurfaceV1, anchor: i32, panel_size: (i32, i32), dpr: f64, seat: &WlSeat, serial: u32) -> bool {
+        let Some(wm) = env.globals.wm_base.as_ref() else { return false };
         self.generation = self.generation.wrapping_add(1);
-        let height = self.layout().height;
         let surface = env.compositor.create_surface(env.qh);
         let viewport = env.globals.viewporter.get_viewport(&surface, env.qh, Plain);
-        viewport.set_destination(WIDTH, height);
-        let blur = env
-            .globals
-            .blur
-            .as_ref()
-            .map(|m| m.get_background_effect(&surface, env.qh, Plain));
+        viewport.set_destination(WIDTH, HEIGHT);
+        // the one animation of every panel popup: KWin's slide from the top (`sky_slide.c`)
+        let slide = env.globals.slide.as_ref().map(|m| {
+            let s = m.create(&surface, env.qh, Plain);
+            s.set_location(geometry::SLIDE_LOCATION);
+            s.set_offset(geometry::SLIDE_OFFSET);
+            s.commit();
+            s
+        });
         let xdg = wm.get_xdg_surface(&surface, env.qh, SurfaceData { generation: self.generation });
         let positioner = wm.create_positioner(env.qh, Plain);
-        let x = anchor.clamp(0, (panel_width - WIDTH).max(0));
-        positioner.set_anchor_rect(x, 0, 1, 1);
-        positioner.set_anchor(Anchor::TopRight);
+        // `sky_screens.place_layer`: centred under the item, kept on the screen, `GAP` under the panel
+        let x = (anchor - WIDTH / 2).clamp(0, (panel_size.0 - WIDTH).max(0));
+        positioner.set_anchor_rect(x, panel_size.1 + GAP_UNDER_PANEL - 1, 1, 1);
+        positioner.set_anchor(Anchor::BottomLeft);
         positioner.set_gravity(Gravity::BottomRight);
-        positioner.set_size(WIDTH, height);
-        positioner
-            .set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
-        let popup = xdg.get_popup(
-            None,
-            &positioner,
-            env.qh,
-            PopupData {
-                generation: self.generation,
-            },
-        );
+        positioner.set_size(WIDTH, HEIGHT);
+        positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+        let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation: self.generation });
         positioner.destroy();
         popup.grab(seat, serial);
         layer.get_popup(&popup);
+        xdg.set_window_geometry(0, 0, WIDTH, HEIGHT);
         surface.commit();
         self.panel = Some(panel);
-        self.open = Some(Open {
-            generation: self.generation,
-            surface,
-            xdg,
-            popup,
-            viewport,
-            blur,
-            buffer: None,
-            configured: false,
-            dpr,
-            layout: self.layout(),
-            hover: None,
-            pressed: None,
-        });
+        self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
+        self.scroll = 0.0;
+        self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+        self.open = Some(Open { generation: self.generation, surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, scene: self.scene(), hover: None, pressed: None, over_list: false });
         if let Some(h) = &self.handle {
             h.set_visible(true);
         }
-        log::info(
-            "wifi-menu",
-            &[("state", "open"), ("panel", &panel.to_string())],
-        );
+        log::info("wifi-menu", &[("state", "open"), ("panel", &panel.to_string()), ("x", &x.to_string())]);
         true
     }
+
     fn close(&mut self) -> Option<u32> {
         let o = self.open.take()?;
+        self.collapse();
         if let Some(h) = &self.handle {
             h.set_visible(false);
-            h.set_filter(String::new());
-            h.set_editing(false);
         }
-        self.editing = None;
-        self.expanded = None;
-        self.edit = Edit::default();
-        self.filter = Edit::default();
-        self.filter_focused = false;
         self.scroll = 0.0;
+        if let Some(slide) = o.slide {
+            slide.release();
+        }
         o.popup.destroy();
         o.xdg.destroy();
         o.surface.attach(None, 0, 0);
         o.surface.commit();
         o.viewport.destroy();
-        if let Some(blur) = o.blur {
-            blur.destroy();
-        }
         o.surface.destroy();
         log::info("wifi-menu", &[("state", "closed")]);
         self.panel.take()
     }
+
     fn paint(&mut self, ui: &mut Ui, env: &mut Env<'_>) {
-        let lay = self.layout();
-        let Some(o) = self.open.as_mut() else {
-            return;
-        };
-        o.layout = lay;
+        let scene = self.scene();
+        self.scroll = scene.scroll;
+        let Some(o) = self.open.as_mut() else { return };
+        o.scene = scene;
         if !o.configured {
             return;
         }
-        let dpr = o.dpr;
-        let Some(mut pm) = ui.frame(
-            (WIDTH as f64 * dpr).ceil() as u32,
-            (f64::from(o.layout.height) * dpr).ceil() as u32,
-            dpr,
-        ) else {
-            return;
-        };
-        render(
-            ui,
-            &mut pm,
-            &self.snapshot,
-            &o.layout,
-            self.expanded.as_ref(),
-            self.editing.as_ref(),
-            &self.edit,
-            &self.filter,
-            self.filter_focused,
-            o.hover.as_ref(),
-            dpr,
-        );
-        let Some(buffer) = buffer_of(env.pool, &pm) else {
-            return;
-        };
-        o.xdg.set_window_geometry(0, 0, WIDTH, o.layout.height);
+        let Some(pm) = paint::render(ui, &o.scene, o.hover.as_ref(), o.dpr) else { return };
+        let Some(buffer) = buffer_of(env.pool, &pm) else { return };
         if buffer.attach_to(&o.surface).is_err() {
             return;
         }
-        o.surface
-            .damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
+        o.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
         o.surface.commit();
         o.buffer = Some(buffer);
     }
@@ -705,7 +567,16 @@ impl App {
         self.wifi_paint();
     }
     pub(crate) fn wifi_input(&mut self, ev: Ev) {
-        if self.wifi_popup.input(ev) {
+        let (changed, after) = self.wifi_popup.input(ev);
+        if let After::Run(argv) = after {
+            let at = self.wifi_popup.panel().and_then(|id| self.panels.iter().position(|p| p.id == id));
+            self.close_wifi();
+            if let (Some(at), Some(plan)) = (at, crate::data::runapp::command(argv)) {
+                self.launch(at, plan);
+            }
+            return;
+        }
+        if changed {
             self.wifi_paint();
         }
     }
@@ -717,8 +588,11 @@ impl App {
             Keysym::Escape => Key::Escape,
             Keysym::Return | Keysym::KP_Enter => Key::Enter,
             Keysym::BackSpace => Key::Backspace,
+            Keysym::Delete => Key::Delete,
             Keysym::Left => Key::Left,
             Keysym::Right => Key::Right,
+            Keysym::Home => Key::Home,
+            Keysym::End => Key::End,
             _ => Key::Text,
         };
         if key == Key::Escape {
@@ -726,8 +600,7 @@ impl App {
             return;
         }
         let text = event.utf8.as_deref().unwrap_or("");
-        if key != Key::Text || !text.is_empty() {
-            self.wifi_popup.key(key, text);
+        if (key != Key::Text || !text.is_empty()) && self.wifi_popup.key(key, text) {
             self.wifi_paint();
         }
     }
@@ -747,7 +620,7 @@ impl App {
         };
         let serial = self.seat.press_serial;
         let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
-        let width = placement.logical.0 as i32;
+        let size = (placement.logical.0 as i32, placement.logical.1 as i32);
         if let Some(h) = self.loop_handle.clone() {
             self.wifi_popup.ensure_worker(&h);
         }
@@ -768,7 +641,7 @@ impl App {
             id,
             &layer,
             anchor,
-            width,
+            size,
             f64::from(placement.scale120) / 120.0,
             &seat,
             serial,

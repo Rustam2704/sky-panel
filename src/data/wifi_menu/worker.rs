@@ -199,6 +199,8 @@ fn worker(
                     });
                 });
             }
+            // wired in the next step of this work (hotspot.rs, airplane): the menu is not installed before that
+            Ok(WorkerMessage::Command(WifiCommand::SetAirplane(_) | WifiCommand::SetHotspot(_))) => {}
             Ok(WorkerMessage::Command(command)) => {
                 let key = match &command {
                     WifiCommand::Activate { key }
@@ -389,6 +391,7 @@ fn publish(
         rows: build_rows(raw, filter, errors, pending),
         scanning,
         error: error.clone(),
+        hotspot: None,
     };
     let mut lock = latest
         .lock()

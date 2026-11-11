@@ -41,6 +41,7 @@ impl SystemNmBus {
             rows: build_rows(&raw, "", &HashMap::new(), &HashSet::new()),
             scanning: false,
             error: None,
+            hotspot: None,
         })
     }
 
