@@ -26,6 +26,9 @@ impl Element {
 #[derive(Debug)]
 pub struct XmlError(pub String);
 
+/// `&` + the longest entity name + `;`, in bytes.
+const ENTITY_MAX: usize = 12;
+
 fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
@@ -35,7 +38,9 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        if let Some(end) = rest.find(';') {
+        // an entity is short (`&#x10FFFF;` is the longest): its `;` is looked for in the next bytes only, so a text of bare `&`
+        // costs its length, not its length squared (P10-6)
+        if let Some(end) = rest.as_bytes().iter().take(ENTITY_MAX).position(|b| *b == b';') {
             let ent = &rest[1..end];
             let rep = match ent {
                 "lt" => Some('<'),
@@ -247,6 +252,15 @@ mod tests {
     }
 
     use super::*;
+
+    // P10-6: a bare `&` is text, and a long run of them costs its length
+    #[test]
+    fn bare_ampersands_are_text_and_cost_their_length() {
+        assert_eq!(decode_entities("a &amp; b &#x41;&#66; &lt;&gt;&quot;&apos;"), "a & b AB <>\"'");
+        assert_eq!(decode_entities("&&amp;& ; &toolongtobeanentity;"), "&&& ; &toolongtobeanentity;");
+        let run = "&".repeat(300_000) + ";";
+        assert_eq!(decode_entities(&run), run);
+    }
 
     #[test]
     fn parses_nested_elements_and_entities() {

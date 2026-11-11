@@ -367,6 +367,9 @@ impl MenuView {
 // text
 // ---------------------------------------------------------------------------------------------------------------
 
+/// The most characters of a label that are ever laid out for eliding.
+const ELIDE_INPUT_MAX: usize = 512;
+
 /// The font of the lists: the application font of the session (`kdeglobals [General] font=`, Inter 10 pt on the owner's machine,
 /// which is what a QML `Text` without a family uses), loaded from the file fontconfig names.
 pub struct Fonts {
@@ -400,19 +403,24 @@ impl Fonts {
     }
 
     /// Elide to `max` logical px with an ellipsis (`Text.ElideRight`).
+    ///
+    /// The label comes from another program (a tray item's menu): its length is bounded where it enters ([`ELIDE_INPUT_MAX`]
+    /// characters - no row is that wide) and the longest prefix that fits is found by halving, so a long label costs a handful
+    /// of layouts, not one per character on the main thread (P4-3).
     pub fn elide(&mut self, text: &str, max: f64) -> String {
-        if self.measure(text) <= max {
+        let chars: Vec<char> = text.chars().take(ELIDE_INPUT_MAX + 1).collect();
+        let cut = chars.len() > ELIDE_INPUT_MAX;
+        if !cut && self.measure(text) <= max {
             return text.to_string();
         }
-        let mut chars: Vec<char> = text.chars().collect();
-        while !chars.is_empty() {
-            chars.pop();
-            let candidate: String = chars.iter().collect::<String>() + "…";
-            if self.measure(&candidate) <= max {
-                return candidate;
-            }
+        let candidate = |n: usize| chars[..n].iter().collect::<String>() + "…";
+        // the widest prefix whose text with the ellipsis fits: `lo` fits (the bare ellipsis is the floor), `hi` does not
+        let (mut lo, mut hi) = (0, chars.len().min(ELIDE_INPUT_MAX) + 1);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.measure(&candidate(mid)) <= max { lo = mid } else { hi = mid }
         }
-        "…".to_string()
+        candidate(lo)
     }
 
     /// Draw one line with its top-left at the logical position (x, y), vertically centred in a row of `row_h`.
@@ -555,6 +563,26 @@ impl MenuView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // P4-3: the longest prefix that fits, found by halving; a label longer than any row is cut where it enters
+    #[test]
+    fn elide_keeps_the_longest_prefix_that_fits() {
+        // the font of this machine's fontconfig (as the neighbouring test): without one there is nothing to measure
+        let Ok(mut fonts) = Fonts::load(&|k| std::env::var(k).ok(), "Noto Sans") else { return };
+        assert_eq!(fonts.elide("short", 1000.0), "short");
+        let text = "The quick brown fox jumps over the lazy dog";
+        let max = fonts.measure(text) * 0.5;
+        let cut = fonts.elide(text, max);
+        let kept = cut.chars().count() - 1;
+        assert!(cut.ends_with('…') && text.starts_with(cut.trim_end_matches('…')), "{cut}");
+        assert!(fonts.measure(&cut) <= max, "the result fits");
+        let one_more: String = text.chars().take(kept + 1).collect::<String>() + "…";
+        assert!(fonts.measure(&one_more) > max, "and one character more would not");
+        assert_eq!(fonts.elide(text, 0.0), "…");
+        let long = "w".repeat(100_000);
+        let cut = fonts.elide(&long, 1.0e9);
+        assert_eq!(cut.chars().count(), ELIDE_INPUT_MAX + 1, "a label is laid out up to the input bound, then the ellipsis");
+    }
     use zbus::zvariant::Structure;
 
     fn leaf(id: i32, label: &str) -> MenuItem {

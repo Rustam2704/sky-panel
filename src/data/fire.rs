@@ -144,12 +144,29 @@ impl std::fmt::Display for SheetError {
     }
 }
 
+/// A sheet is the owner's own picture (tens of kilobytes, a few hundred pixels), but the directory it is read from is named by
+/// another process and it is read on the main thread: what a file may cost is bounded here (P6-12).
+const SHEET_BYTES_MAX: u64 = 16 * 1024 * 1024;
+const SHEET_SIDE_MAX: u32 = 8192;
+
 impl SpriteSheet {
     /// Load `<dir>/<file>` as `frames` frames of `frame_width` x `frame_height` (AnimatedSprite's contract: the picture must
     /// hold them; a missing or short sheet hides the sprite, IND:680).
     pub fn load(dir: &Path, file: &str, frames: u32, frame_width: u32, frame_height: u32) -> Result<SpriteSheet, SheetError> {
         let path = dir.join(file);
+        // bounded where the file enters: before it is read, and its declared size before it is decoded
+        let size = fs::metadata(&path).map_err(|_| SheetError::Missing(path.clone()))?.len();
+        if size > SHEET_BYTES_MAX {
+            return Err(SheetError::Decode(path, format!("{size} bytes, a sheet may be {SHEET_BYTES_MAX}")));
+        }
         let bytes = fs::read(&path).map_err(|_| SheetError::Missing(path.clone()))?;
+        // IHDR: the width and the height are the two big-endian numbers after the 8-byte signature and the 8-byte chunk header
+        if let Some(&[w0, w1, w2, w3, h0, h1, h2, h3]) = bytes.get(16..24) {
+            let (w, h) = (u32::from_be_bytes([w0, w1, w2, w3]), u32::from_be_bytes([h0, h1, h2, h3]));
+            if w > SHEET_SIDE_MAX || h > SHEET_SIDE_MAX {
+                return Err(SheetError::Decode(path, format!("{w}x{h}, a sheet's side may be {SHEET_SIDE_MAX}")));
+            }
+        }
         let pixmap = Pixmap::decode_png(&bytes).map_err(|e| SheetError::Decode(path.clone(), e.to_string()))?;
         if frame_width == 0 || frame_height == 0 || frames == 0 {
             return Err(SheetError::TooSmall { path, have: (pixmap.width(), pixmap.height()), need: (frame_width, frame_height) });
@@ -261,6 +278,13 @@ mod tests {
         assert!(matches!(SpriteSheet::load(&d, "wide.png", 1, 31, 4), Err(SheetError::TooSmall { .. })));
         assert!(matches!(SpriteSheet::load(&d, "wide.png", 1, 0, 4), Err(SheetError::TooSmall { .. })));
         assert!(matches!(SpriteSheet::load(&d, "nope.png", 3, 10, 4), Err(SheetError::Missing(_))));
+        // P6-12: a header that declares a picture larger than a sheet may be is refused before anything is decoded
+        let mut huge = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        huge.extend_from_slice(&20000u32.to_be_bytes());
+        huge.extend_from_slice(&20000u32.to_be_bytes());
+        huge.extend_from_slice(&[8, 6, 0, 0, 0]);
+        std::fs::write(d.join("huge.png"), &huge).unwrap();
+        assert!(matches!(SpriteSheet::load(&d, "huge.png", 1, 10, 4), Err(SheetError::Decode(_, why)) if why.contains("20000x20000")));
         fs::write(d.join("bad.png"), b"not a png").expect("write");
         assert!(matches!(SpriteSheet::load(&d, "bad.png", 1, 1, 1), Err(SheetError::Decode(..))));
         fs::remove_dir_all(&d).expect("rm");

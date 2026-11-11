@@ -78,34 +78,44 @@ impl Natural {
 
 /// The text a `Text.RichText` shows for the content of `<txt>`: tags dropped, the common entities decoded, white space collapsed.
 pub fn plain_text(rich: &str) -> String {
+    // One pass over the text (P3-8: the output of a command is not ours, and looking for the end of every `<` from scratch made
+    // a text of lone `<` cost its length squared, twice per result, on the main thread). `rest` only shrinks, so once no `>` is
+    // left ahead none will be found later either.
     let mut out = String::with_capacity(rich.len());
-    let mut chars = rich.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut rest = rich;
+    let mut tag_end_ahead = true;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
         match c {
             '<' => {
                 // a tag runs to the next '>'; a lone '<' is text
-                let rest: String = chars.clone().collect();
-                if let Some(end) = rest.find('>') {
-                    for _ in 0..=rest[..end].chars().count() {
-                        chars.next();
+                match tag_end_ahead.then(|| after.find('>')).flatten() {
+                    Some(end) => rest = &after[end + 1..],
+                    None => {
+                        tag_end_ahead = false;
+                        out.push('<');
+                        rest = after;
                     }
-                } else {
-                    out.push('<');
                 }
             }
             '&' => {
-                let rest: String = chars.clone().take(10).collect();
-                match rest.find(';').and_then(|end| decode_entity(&rest[..end]).map(|d| (end, d))) {
+                // an entity name is short: its `;` is looked for in the next ten characters only
+                let name_end = after.char_indices().take(10).find(|(_, c)| *c == ';').map(|(i, _)| i);
+                match name_end.and_then(|end| decode_entity(&after[..end]).map(|d| (end, d))) {
                     Some((end, decoded)) => {
-                        for _ in 0..=rest[..end].chars().count() {
-                            chars.next();
-                        }
                         out.push(decoded);
+                        rest = &after[end + 1..];
                     }
-                    None => out.push('&'),
+                    None => {
+                        out.push('&');
+                        rest = after;
+                    }
                 }
             }
-            c => out.push(c),
+            c => {
+                out.push(c);
+                rest = after;
+            }
         }
     }
     // HTML collapses white space; the paragraph drops it at both ends. `&nbsp;` (U+00A0) is not collapsed.
@@ -383,6 +393,17 @@ impl Item for CommandItem {
 mod tests {
     use super::*;
     use crate::data::command::Markup;
+
+    // P3-8: lone `<` and bare `&` are text, and a long run of them costs its length (the old code looked ahead from each one)
+    #[test]
+    fn plain_text_takes_a_long_run_of_lone_marks_in_one_pass() {
+        assert_eq!(plain_text("a<b>c<"), "ac<");
+        assert_eq!(plain_text("<<x"), "<<x");
+        assert_eq!(plain_text("1 < 2 <i>and</i> 3 > 2"), "1 and 3 > 2");
+        assert_eq!(plain_text("&&amp;&lt;&nosuchentity;&"), "&&<&nosuchentity;&");
+        let marks = "<".repeat(200_000) + &"&".repeat(200_000);
+        assert_eq!(plain_text(&marks), marks);
+    }
 
     #[test]
     fn plain_text_is_what_rich_text_shows_without_formatting() {
