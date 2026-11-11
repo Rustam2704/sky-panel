@@ -22,7 +22,8 @@
 //! nineteen calls). It links the system `libfontconfig`.
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uchar, c_void};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use super::ft::HintStyle;
 
@@ -43,6 +44,7 @@ const FC_SET_APPLICATION: c_int = 1;
 
 #[link(name = "fontconfig")]
 unsafe extern "C" {
+    fn FcNameParse(name: *const FcChar8) -> *mut c_void;
     fn FcPatternCreate() -> *mut c_void;
     fn FcPatternDestroy(p: *mut c_void);
     fn FcPatternAddString(p: *mut c_void, object: *const c_char, s: *const FcChar8) -> FcBool;
@@ -163,6 +165,15 @@ impl Pattern {
         // SAFETY: valid pattern, out pointer to a local.
         (unsafe { FcPatternGetBool(self.0, object.as_ptr(), 0, &mut v) } == FC_RESULT_MATCH).then_some(v != 0)
     }
+
+    /// The first string value of `object`, copied out (the pointer belongs to the pattern).
+    fn string(&self, object: &CStr) -> Option<Vec<u8>> {
+        let mut s: *mut FcChar8 = std::ptr::null_mut();
+        // SAFETY: valid pattern; `s` is set to a string owned by the pattern.
+        let found = unsafe { FcPatternGetString(self.0, object.as_ptr(), 0, &mut s) } == FC_RESULT_MATCH && !s.is_null();
+        // SAFETY: NUL terminated string owned by the pattern, copied before the pattern can go away.
+        found.then(|| unsafe { CStr::from_ptr(s.cast()) }.to_bytes().to_vec())
+    }
 }
 
 impl Drop for Pattern {
@@ -172,6 +183,64 @@ impl Drop for Pattern {
             unsafe { FcPatternDestroy(self.0) };
         }
     }
+}
+
+/// What `fc-match` prints for a pattern: the file, the face index, whether the face is a variable font.
+pub struct Matched {
+    pub file: PathBuf,
+    pub index: i32,
+    pub variable: bool,
+}
+
+/// The font fontconfig chooses for a pattern in `fc-match` syntax (`Inter`, `Noto Sans,DejaVu Sans:weight=80:slant=italic`):
+/// `FcNameParse` -> `FcConfigSubstitute(config, pattern, FcMatchPattern)` -> `FcDefaultSubstitute` -> `FcFontMatch`, then `FC_FILE`,
+/// `FC_INDEX`, `FC_VARIABLE` of the result. `None`: the pattern does not parse (or holds a NUL), nothing matched, or the match has no file.
+pub fn match_pattern(config: &FcConfig, pattern: &str) -> Option<Matched> {
+    let text = CString::new(pattern).ok()?;
+    // SAFETY: NUL terminated name; returns an owned pattern (null when the name does not parse).
+    let parsed = Pattern::owned(unsafe { FcNameParse(text.as_ptr().cast()) });
+    if parsed.0.is_null() {
+        return None;
+    }
+    let mut result = 0;
+    // SAFETY: valid pattern; a null config is the current one; the returned pattern is owned by `found`.
+    let found = unsafe {
+        FcConfigSubstitute(config.0, parsed.0, FC_MATCH_PATTERN);
+        FcDefaultSubstitute(parsed.0);
+        Pattern::owned(FcFontMatch(config.0, parsed.0, &mut result))
+    };
+    if found.0.is_null() {
+        return None;
+    }
+    let file = found.string(c"file").filter(|f| !f.is_empty())?;
+    Some(Matched {
+        file: PathBuf::from(std::ffi::OsStr::from_bytes(&file)),
+        index: found.int(c"index").unwrap_or(0),
+        variable: found.bool(c"variable").unwrap_or(false),
+    })
+}
+
+/// The first family name of every font of the configuration (system and application sets), as `fc-list : family` lists them;
+/// not sorted, with repeats.
+pub fn families(config: &FcConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    for set in [FC_SET_SYSTEM, FC_SET_APPLICATION] {
+        // SAFETY: the set belongs to the config and outlives this loop; null means no such set.
+        let fonts = unsafe { FcConfigGetFonts(config.0, set) };
+        if fonts.is_null() {
+            continue;
+        }
+        // SAFETY: `fonts` is a valid FcFontSet with `nfont` entries.
+        let (n, list) = unsafe { ((*fonts).nfont, (*fonts).fonts) };
+        for i in 0..usize::try_from(n).unwrap_or(0) {
+            // SAFETY: i < nfont; the pattern belongs to the set.
+            let font = Pattern::borrowed(unsafe { *list.add(i) });
+            if let Some(name) = font.string(c"family") {
+                out.push(String::from_utf8_lossy(&name).into_owned());
+            }
+        }
+    }
+    out
 }
 
 /// `FC_HINT_*` of `FC_HINT_STYLE`.
@@ -421,6 +490,28 @@ mod tests {
         );
         let c = query(&cfg).resolve(1.0);
         assert_eq!((c.hint, c.subpixel, c.format), (HintStyle::Full, Subpixel::Vrgb, GlyphFormat::A32));
+    }
+
+    #[test]
+    fn a_pattern_in_fc_match_syntax_names_the_font_file() {
+        let cfg = config("");
+        let m = match_pattern(&cfg, "Diablo").expect("the private font is matched");
+        // fontconfig names the file by its canonical path
+        assert_eq!(m.file, std::fs::canonicalize(DIABLO).expect("the test font exists"));
+        assert_eq!(m.index, 0);
+        assert!(!m.variable);
+        // the same with the options of the panel's own patterns
+        assert_eq!(match_pattern(&cfg, "Diablo:weight=80:slant=roman").map(|m| m.file), std::fs::canonicalize(DIABLO).ok());
+    }
+
+    #[test]
+    fn a_pattern_with_a_nul_is_no_pattern() {
+        assert!(match_pattern(&config(""), "Dia\u{0}blo").is_none());
+    }
+
+    #[test]
+    fn the_families_list_holds_the_family_of_the_private_font() {
+        assert!(families(&config("")).iter().any(|f| f == "Diablo"));
     }
 
     #[test]

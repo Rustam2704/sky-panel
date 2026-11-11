@@ -28,27 +28,23 @@ pub fn parse_hex_input(s: &str) -> Option<[u8; 3]> {
     Some([ch(0)?, ch(2)?, ch(4)?])
 }
 
-/// The family names of `fc-list : family` (`Family A,Family B` per line: the first name, sorted, without repeats).
-pub fn parse_fc_families(text: &str) -> Vec<String> {
-    let mut v: Vec<String> = text.lines().filter_map(|l| l.split(',').next()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+/// Sorted without regard to case, without repeats (what `fc-list : family | sort -u` gives).
+fn sorted_unique(mut v: Vec<String>) -> Vec<String> {
     v.sort_by_key(|s| s.to_lowercase());
     v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     v
 }
 
-/// The installed font families (fontconfig, the same database the panel's `fc-match` calls read).
+/// The family names of `fc-list : family` text (`Family A,Family B` per line: the first name, sorted, without repeats).
+#[cfg(test)]
+pub fn parse_fc_families(text: &str) -> Vec<String> {
+    sorted_unique(text.lines().filter_map(|l| l.split(',').next()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+}
+
+/// The installed font families (fontconfig, the same database the panel's font lookups read).
 pub fn installed_families() -> Vec<String> {
-    match std::process::Command::new("fc-list").args([":", "family"]).output() {
-        Ok(o) if o.status.success() => parse_fc_families(&String::from_utf8_lossy(&o.stdout)),
-        Ok(o) => {
-            crate::log::warn("settings-fonts", &[("error", &format!("fc-list exited with {}", o.status))]);
-            Vec::new()
-        }
-        Err(e) => {
-            crate::log::warn("settings-fonts", &[("error", &e.to_string())]);
-            Vec::new()
-        }
-    }
+    let names = crate::render::text::fc::families(&crate::render::text::fc::FcConfig::current());
+    sorted_unique(names.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
 }
 
 impl Gui<'_> {

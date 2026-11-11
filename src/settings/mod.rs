@@ -339,10 +339,10 @@ fn py_type_name(v: &Value) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// fc-match (resolve_font)
+// the font file of a family (resolve_font)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// How `fc-match -f %{file} <family>` ended.
+/// How the question "the file fontconfig names for the family" ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FcFailure {
     /// `subprocess.CalledProcessError`: "Command 'fc-match' returned non-zero exit status N."
@@ -351,7 +351,7 @@ pub enum FcFailure {
     Other(String),
 }
 
-/// Runs `fc-match -f %{file} <family>`; injected so tests can script it.
+/// The file fontconfig names for the family; injected so tests can script it.
 pub trait FcMatch {
     fn file_of(&self, family: &str) -> Result<String, FcFailure>;
 }
@@ -394,23 +394,20 @@ impl FcMatch for SystemFcMatch {
         {
             return cached.clone();
         }
-        let out = std::process::Command::new("fc-match")
-            .args(["-f", "%{file}", family])
-            .output()
-            .map_err(|e| FcFailure::Other(e.to_string()))?;
-        let res = if !out.status.success() {
-            Err(FcFailure::Status(out.status.code().unwrap_or(-1)))
-        } else {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        };
+        let path = crate::render::text::fc::match_pattern(&crate::render::text::fc::FcConfig::current(), family)
+            .ok_or_else(|| FcFailure::Other(format!("fontconfig has no font for {family}")))?
+            .file
+            .to_string_lossy()
+            .into_owned();
+        // only a success is remembered: a family that is not installed yet is asked again
         if let Ok(mut cache) = fc_cache().lock() {
-            cache.insert(family.to_string(), res.clone());
+            cache.insert(family.to_string(), Ok(path.clone()));
         }
-        res
+        Ok(path)
     }
 }
 
-/// Environment a validation needs besides the JSON: the `fc-match` runner and the cwd (for `os.path.abspath`).
+/// Environment a validation needs besides the JSON: the font-file lookup and the cwd (for `os.path.abspath`).
 pub struct Env<'a> {
     pub fc: &'a dyn FcMatch,
     pub cwd: PathBuf,

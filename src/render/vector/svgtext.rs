@@ -36,7 +36,7 @@ use freetype::{Face, Library, RenderMode, face::LoadFlag, ffi};
 
 use super::engine::{Brush, BrushStyle, Painter};
 use super::transform::{RectF, Transform, Tx};
-use crate::render::text::fc::{EngineSettings, FcConfig, FontSettings, GlyphFormat};
+use crate::render::text::fc::{self, EngineSettings, FcConfig, FontSettings, GlyphFormat};
 use crate::render::text::ft::{HintStyle, subpixel_quarter};
 
 /// `QFont` as far as QtSvg sets it on the painter (families, point size, weight, italic).
@@ -375,38 +375,37 @@ impl SvgFace {
 type FontKey = (Vec<String>, i32, bool, i32);
 
 thread_local! {
-    /// Faces per (families, weight, italic, pixel size): the fontconfig match (a process) and the FreeType face are made once.
-    static FACES: RefCell<HashMap<FontKey, Option<SvgFace>>> = RefCell::new(HashMap::new());
+    /// Faces per (families, weight, italic, pixel size): the fontconfig match and the FreeType face are made once; a failure is not remembered.
+    static FACES: RefCell<HashMap<FontKey, SvgFace>> = RefCell::new(HashMap::new());
 }
 
-/// The font file and face index fontconfig names for the families (in order) at the weight / slant (`fc-match`, as the other
+/// The font file and face index fontconfig names for the families (in order) at the weight / slant (`fc::match_pattern`, as the other
 /// font lookups of the panel; a variable font is not handled: its named instance would be needed).
 fn font_file(font: &FontSpec) -> Option<(PathBuf, i32)> {
     let families: Vec<String> = font.families.iter().map(|f| fc_escape(f)).collect();
     let mut pattern = families.join(",");
     pattern.push_str(&format!(":weight={}:slant={}", fc_weight(font.weight), if font.italic { "italic" } else { "roman" }));
-    let out = std::process::Command::new("fc-match").args(["-f", "%{file}\t%{index}\t%{variable}", &pattern]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut fields = text.split('\t');
-    let file = fields.next()?.trim();
-    let index: i32 = fields.next()?.trim().parse().ok()?;
-    let variable = fields.next().is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
-    (!file.is_empty() && !variable).then(|| (PathBuf::from(file), index))
+    let matched = fc::match_pattern(&FcConfig::current(), &pattern)?;
+    (!matched.variable).then_some((matched.file, matched.index))
 }
+
+/// The most faces kept: the key comes from an icon file (families, weight, slant, size), which is not ours to bound.
+const FACES_MAX: usize = 32;
 
 fn with_face<R>(font: &FontSpec, pixel_size: i32, f: impl FnOnce(&mut SvgFace) -> R) -> Option<R> {
     FACES.with(|cell| {
         let mut map = cell.borrow_mut();
         let key: FontKey = (font.families.clone(), font.weight, font.italic, pixel_size);
-        let face = map.entry(key).or_insert_with(|| {
+        if !map.contains_key(&key) {
             let (path, index) = font_file(font)?;
             let family = font.families.first().cloned().unwrap_or_default();
-            SvgFace::new(&path, index, &family, pixel_size, font.weight >= 700, font.italic)
-        });
-        face.as_mut().map(f)
+            let face = SvgFace::new(&path, index, &family, pixel_size, font.weight >= 700, font.italic)?;
+            if map.len() >= FACES_MAX {
+                map.clear();
+            }
+            map.insert(key.clone(), face);
+        }
+        map.get_mut(&key).map(f)
     })
 }
 
