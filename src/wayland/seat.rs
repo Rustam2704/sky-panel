@@ -89,6 +89,7 @@ pub struct SeatDevices {
     keyboard_focused: bool,
     modifiers: Modifiers,
     touch: Option<WlTouch>,
+    touch_seat: Option<wl_seat::WlSeat>,
     primary: Option<TouchPoint>,
     pub tablet: TabletDevices,
     /// Step 2.5b: the serial of the last button press (the menu's `xdg_popup.grab` needs it)
@@ -121,6 +122,10 @@ impl SeatDevices {
     /// The seat of the pointer, for `xdg_popup.grab`.
     pub fn pointer_seat(&self) -> Option<&wl_seat::WlSeat> {
         self.pointer.as_ref().map(|p| &p.seat)
+    }
+
+    pub fn grab_seat(&self) -> Option<&wl_seat::WlSeat> {
+        self.pointer_seat().or(self.touch_seat.as_ref())
     }
 }
 
@@ -199,6 +204,7 @@ impl SeatHandler for App {
             Capability::Touch if self.seat.touch.is_none() => {
                 if let Ok(touch) = self.seat_state.get_touch(qh, &seat) {
                     self.seat.touch = Some(touch);
+                    self.seat.touch_seat = Some(seat.clone());
                 }
             }
             _ => {}
@@ -231,6 +237,7 @@ impl SeatHandler for App {
                 }
             }
             Capability::Touch => {
+                self.seat.touch_seat = None;
                 if let Some(t) = self.seat.touch.take() {
                     if t.version() >= 3 {
                         t.release();
@@ -246,6 +253,7 @@ impl SeatHandler for App {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         self.seat.clear_modifiers();
         self.seat.keyboard_focused = false;
+        if self.seat.touch_seat.as_ref() == Some(&seat) { self.seat.touch_seat = None; }
         self.seat.tablet.remove_seat(&seat);
     }
 }
@@ -305,9 +313,9 @@ impl KeyboardHandler for App {
         self.seat.clear_modifiers();
     }
 
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { self.wifi_key(event); }
 
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { self.wifi_key(event); }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
 

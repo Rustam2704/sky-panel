@@ -9,6 +9,7 @@ pub mod dock_ui;
 pub mod dock_win;
 pub mod plasma_window;
 pub mod popup;
+pub mod wifi_popup;
 pub mod protocols;
 pub mod seat;
 pub mod seat_tablet;

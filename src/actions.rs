@@ -41,6 +41,7 @@ pub enum Do {
     Launcher,
     /// `org.sky.Menu.ToggleAt(name, x, y)`.
     Menu(&'static str),
+    Wifi,
     SwitchLayout,
     /// A desktop application by id (`applications:<id>` URL); the caller launches via runapp.
     App(String),
@@ -56,6 +57,7 @@ impl Do {
             Do::Nothing => "nothing",
             Do::Launcher => "launcher",
             Do::Menu(_) => "menu",
+            Do::Wifi => "wifi-menu",
             Do::SwitchLayout => "layout",
             Do::App(_) => "app",
             Do::Spawn(_) => "spawn",
@@ -94,7 +96,7 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
             _ => Do::Nothing,
         },
         "layout" => Do::SwitchLayout,
-        "wifi" => Do::Menu("wifi"),
+        "wifi" => Do::Wifi,
         "ping" => Do::Menu("info"),
         "weather" => Do::Menu("weather"),
         "clock" => Do::Menu("time"),
@@ -153,6 +155,7 @@ pub fn shortcut_anchor(panels: &[PanelAnchors<'_>], item: &str) -> Option<Anchor
 /// The side effects an action has. The real one talks to the bus; the tests record.
 pub trait Sink {
     fn menu(&self, name: &'static str, at: Anchor);
+    fn close_menu(&self);
     /// `closeOwnMenu()` then the launcher, in that order.
     fn launcher(&self);
     fn volume(&self, steps: f64);
@@ -178,6 +181,7 @@ impl Actions<Bus> {
 }
 
 impl<S: Sink> Actions<S> {
+    pub fn close_menu(&self) { self.sink.close_menu(); }
     pub fn with_sink(items: &[EffItem], sink: S) -> Actions<S> {
         Actions { targets: targets_of(items), sink, wheel_delta: Cell::new(0.0) }
     }
@@ -212,6 +216,13 @@ impl<S: Sink> Actions<S> {
                 let at = Anchor::of(c.origin, local, c.height);
                 log::info("action", &[item[0], item[1], item[2], ("menu", name), ("x", &at.x.to_string()), ("y", &at.y.to_string())]);
                 self.sink.menu(name, at);
+            }
+            Do::Wifi => {
+                if c.anchor_x.is_none() {
+                    log::warn("action-no-anchor", &[("item", c.key), ("menu", "wifi")]);
+                    return Do::Nothing;
+                }
+                log::info("action", &item);
             }
             Do::SwitchLayout => {
                 log::info("action", &item);
@@ -317,6 +328,8 @@ impl Sink for Bus {
         menu::toggle_at_or_fifo(&self.calls, &self.fifo, name, at.x, at.y);
     }
 
+    fn close_menu(&self) { menu::close(&self.calls); }
+
     fn launcher(&self) {
         // `closeOwnMenu()` (reply ignored) and `invokeShortcut`: both are SENT now, Close first (IND:244-250); neither waits for the other
         menu::close(&self.calls);
@@ -359,7 +372,7 @@ mod tests {
         let none = Target::default();
         let rows: [(&str, Do); 14] = [
             ("apple", Do::Launcher),
-            ("wifi", Do::Menu("wifi")),
+            ("wifi", Do::Wifi),
             ("ping", Do::Menu("info")),
             ("cpu", Do::Spawn(btop())),
             ("memory", Do::Spawn(btop())),
@@ -412,6 +425,7 @@ mod tests {
     struct Rec(RefCell<Vec<String>>);
 
     impl Sink for &Rec {
+        fn close_menu(&self) {}
         fn menu(&self, name: &'static str, at: Anchor) {
             self.0.borrow_mut().push(format!("menu {name} {} {}", at.x, at.y));
         }
@@ -472,9 +486,11 @@ mod tests {
     fn a_menu_click_calls_toggle_at_with_the_anchor() {
         let rec = Rec::default();
         let a = actions(&rec);
-        assert_eq!(a.click(&click("wifi", "wifi", L)), Do::Menu("wifi"));
-        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("wifi", "wifi", L) }), Do::Menu("wifi"));
-        assert_eq!(*rec.0.borrow(), ["menu wifi 1234 47", "menu wifi 3291 47"]);
+        assert_eq!(a.click(&click("ping", "ping", L)), Do::Menu("info"));
+        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("ping", "ping", L) }), Do::Menu("info"));
+        assert_eq!(*rec.0.borrow(), ["menu info 1234 47", "menu info 3291 47"]);
+        assert_eq!(a.click(&click("wifi", "wifi", L)), Do::Wifi);
+        assert_eq!(rec.0.borrow().len(), 2);
     }
 
     // parity: IND-024 IND-021 INP-005 (the apple closes our menu, then the stock launcher)

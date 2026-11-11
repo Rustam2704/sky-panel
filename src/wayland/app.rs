@@ -195,6 +195,8 @@ pub struct App {
     pub(crate) tray: TrayCtl,
     /// Step 2.5: the tooltip and the right-click menu
     pub(crate) surfaces: Surfaces,
+    pub(crate) wifi_popup: super::wifi_popup::WifiPopup,
+    pub(crate) wifi_open_at_press: bool,
     /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
     popup_active: popupstate::Active,
     coalesce_armed: bool,
@@ -267,6 +269,8 @@ impl App {
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text, &start.session),
             surfaces,
+            wifi_popup: super::wifi_popup::WifiPopup::default(),
+            wifi_open_at_press: false,
             popup_active: popupstate::Active::NONE,
             coalesce_armed: false,
             settings_reload: None,
@@ -379,6 +383,7 @@ impl App {
     }
 
     fn remove_panel(&mut self, id: u32, reason: &str) {
+        if self.wifi_popup.panel() == Some(id) { self.close_wifi(); }
         if let Some(i) = self.panels.iter().position(|p| p.id == id) {
             self.surfaces_panel_gone(id);
             self.tray_panel_gone(id);
@@ -582,6 +587,7 @@ impl App {
 
     /// Step 1.5: one input event of `src` over the surface `surface` (a panel's, else ignored).
     pub(crate) fn deliver(&mut self, surface: &wl_surface::WlSurface, src: Source, ev: Ev) {
+        if self.wifi_popup.surface() == Some(surface) { self.wifi_input(ev); return; }
         // step 4.1: the popups of the hidden tray area are surfaces of their own
         if self.tray_owns(surface) {
             self.tray_input(surface, src, ev);
@@ -598,6 +604,9 @@ impl App {
             return;
         }
         let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
+        if matches!(ev, Ev::Button { button: super::input::Button::Left, down: true, .. }) {
+            self.wifi_open_at_press = self.wifi_popup.is_open();
+        }
         let id = self.panels[at].id;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
@@ -612,6 +621,9 @@ impl App {
         }
         if let Some(click) = click {
             self.tray_click(id, click);
+        }
+        if matches!(ev, Ev::Button { button: super::input::Button::Left, down: false, .. }) {
+            self.wifi_open_at_press = false;
         }
     }
 
@@ -669,8 +681,10 @@ impl App {
             .filter(|c| c.kind != "sni")
             .map(|c| self.actions.click(&Click { key: &c.key, kind: &c.kind, button: c.button, anchor_x: c.anchor_x, origin: c.origin, height: c.height }))
             .collect();
-        for d in dos {
+        for (d, c) in dos.into_iter().zip(clicks.iter().filter(|c| c.kind != "sni")) {
             match d {
+                Do::Wifi => self.toggle_wifi(at, c.anchor_x.unwrap_or(0.0).round() as i32),
+                Do::Menu(_) => { if self.wifi_popup.is_open() { self.close_wifi(); } }
                 Do::App(ref id) => {
                     let key = format!("applications:{id}");
                     if let Some(plan) = runapp::plan(self.dock.db(), &key) {
