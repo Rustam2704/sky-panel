@@ -7,16 +7,19 @@
 # parity: INP-008
 # parity: INP-013
 # parity: INP-015
-# clicks (plan steps 2.1b + 2.4a, M-int-5): what a Left and a Middle click DO on every kind of item, against recorders on the private bus:
+# clicks (plan steps 2.1b + 2.4a, M-int-5): what a Left click DOES on every kind of item of the click table, against recorders on the private bus
+# (a Middle click does nothing anywhere: the pointer's middle button is no panel button at all, wayland/input.rs `Button::from_pointer`):
 #   * org.sky.Menu = lib/fake-menud.py (Toggle / ToggleAt / Close; one stdout line per call, `toggle <name> -> open at <x> <y>`),
 #   * the stock launcher / volume components of the REAL org.kde.kglobalaccel (the bench KWin hosts it) = lib/fake-accel-clients.py
 #     (`pressed <component> <action>`), the keyboard service is the bench KWin's own (org.kde.keyboard): `dbus-monitor` records the method call (`member=switchToNextLayout`),
-#   * gtk-launch / kitty = scripts first in PATH that append their argv to $PANEL_BENCH_DIR/spawn.log; the command item's click is a
-#     shell line that touches $PANEL_BENCH_DIR/cmd-ran.
-# Table (actions.rs): apple = Close() then invokeShortcut("activate application launcher") IN THAT ORDER; launcher = `gtk-launch <app>`;
+#   * fake-app (a private application entry, started through runapp like every launcher) / kitty = scripts that append their argv to
+#     $PANEL_BENCH_DIR/spawn.log; the command item's click is a shell line that touches $PANEL_BENCH_DIR/cmd-ran.
+#   * the dock has NO launchers here (a private empty launchers.json): without the file the panel seeds its default list and a click on
+#     a slot starts the REAL program (rustdesk, dolphin, firefox with the owner's HOME). The dock's clicks are scenario `dock`.
+# Table (actions.rs): apple = Close() then invokeShortcut("activate application launcher") IN THAT ORDER; launcher = runApp(<app>.desktop);
 # command = `sh -c <click>`; layout = switchToNextLayout; wifi->wifi, ping->info, weather->weather, clock->time, date->calendar, power->session,
-# battery->power, audio->audio (ToggleAt name x y: x = the item's centre, y = 47); cpu/memory = `kitty --class btop-float -e btop`;
-# gpu = nothing. R-11 (every call is `asyncCall`: sent at once, nobody waits): with the menu service STOPPED (SIGSTOP: it owns the name and never
+# battery->power, audio->audio (ToggleAt name x y: x = the item's centre, y = 47); cpu/memory/gpu = `kitty --class btop-float -e btop`
+# (INP-015, M12); telegram and the pinned tray icon (sni) belong to the dock's rules, not to the table. R-11 (every call is `asyncCall`: sent at once, nobody waits): with the menu service STOPPED (SIGSTOP: it owns the name and never
 # answers) a wifi click and then the apple click: the launcher invocation reaches the kglobalaccel recorder client in < 1 s (asserted on the
 # RECEIVER side, accel.log, never on the panel's own `event=action` line) and ToggleAt/Close are on the wire (dbus-monitor); the menu service
 # gone (kill -9): the ToggleAt error runs the fifo fallback, once per click (a fifo reader of the bench = the receiver), and the apple's
@@ -36,8 +39,10 @@ items = [b("apple", 0), {"kind": "launcher", "id": "L1", "app": "fake-app", "gap
          b("cpu"), b("memory"), b("gpu"), b("wifi"), b("ping", 6), b("weather"), b("battery"), b("audio"), b("layout"), b("date"), b("clock"), b("power")]
 json.dump({"items": items}, open(out, "w"), indent=1)
 PY
-    mkdir -p "$PANEL_BENCH_DIR/fakebin"
-    for p in gtk-launch kitty; do printf '#!/bin/sh\necho "%s $*" >>"%s/spawn.log"\n' "$p" "$PANEL_BENCH_DIR" >"$PANEL_BENCH_DIR/fakebin/$p"; chmod +x "$PANEL_BENCH_DIR/fakebin/$p"; done
+    printf '[]\n' >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"
+    mkdir -p "$PANEL_BENCH_DIR/fakebin" "$XDG_DATA_HOME/applications"
+    printf '[Desktop Entry]\nType=Application\nName=fake-app\nExec=%s/fakebin/fake-app\n' "$PANEL_BENCH_DIR" >"$XDG_DATA_HOME/applications/fake-app.desktop"
+    for p in fake-app kitty; do printf '#!/bin/sh\necho "%s $*" >>"%s/spawn.log"\n' "$p" "$PANEL_BENCH_DIR" >"$PANEL_BENCH_DIR/fakebin/$p"; chmod +x "$PANEL_BENCH_DIR/fakebin/$p"; done
     export PATH="$PANEL_BENCH_DIR/fakebin:$PATH"
     : >"$PANEL_BENCH_DIR/spawn.log"; : >"$PANEL_BENCH_DIR/menud.log"; : >"$PANEL_BENCH_DIR/accel.log"; : >"$PANEL_BENCH_DIR/keyboard.log"
     # org.kde.keyboard is served by the bench KWin itself (owner :1.0): no stand-in; the call is observed on the bus
@@ -66,27 +71,25 @@ run_scenario() {
     local M="$PANEL_BENCH_DIR/menud.log" A="$PANEL_BENCH_DIR/accel.log" S="$PANEL_BENCH_DIR/spawn.log" K="$PANEL_BENCH_DIR/keyboard.log"
     sleep "${PANEL_RUST_COST_SETTLE:-3}"
     # the strip's digits (`cell-<n>`) are mouse areas of the strip scenario, not part of the click table
-    local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out" | grep -v '^cell-') || { echo 'FAIL: no hit-table line'; return 1; }
+    local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out" | grep -v '^cell-')
+    if grep -q '^dock-' <<<"$aim"; then echo 'FAIL: the dock has slots (the private empty launchers.json was not taken); a click would start a real program'; return 1; fi || { echo 'FAIL: no hit-table line'; return 1; }
     echo "AREAS: $(tr '\n' ';' <<<"$aim")"
     # wifi is not in this table since 11.11: its menu is the panel's own window (scenario wifi-menu), not a call to the menu service
     declare -A MENU=([ping]=info [weather]=weather [clock]=time [date]=calendar [power]=session [battery]=power [audio]=audio)
-    local button
-    for button in left middle; do
+    local button=left
         while read -r k x y; do
             local mm ma ms mk
             mm=$(wc -l <"$M"); ma=$(wc -l <"$A"); ms=$(wc -l <"$S"); mk=$(wc -l <"$K"); n=$(log_n)
             finput "$button" "$x" "$y"; sleep "$pause"
-            # telegram: Left and Right are the dock's (DockInteractions, step 2.2g: no action in the table), Middle is not accepted
+            # telegram: Left and Right are the dock's (DockInteractions, step 2.2g: no action in the table)
             if [[ $k == telegram ]]; then
-                if [[ $button == middle ]]; then expect_ev "$n" 'event=unaccepted item=telegram button=middle' 1 'telegram middle: not accepted' || rc=1
-                else expect_ev "$n" 'event=action item=telegram button=left do=nothing' 1 'telegram left: no table action (dock interaction)' || rc=1; fi
+                expect_ev "$n" 'event=action item=telegram button=left do=nothing' 1 'telegram left: no table action (dock interaction)' || rc=1
                 continue
             fi
-            # dock slots: since steps 3.3/3.4 (DockInteractions.qml) a left click starts the launcher or activates/minimizes the window and a
-            # middle click is ignored like the original (main.qml acceptedButtons Left | Right): no action-table line
-            if [[ $k == dock-* ]]; then
-                if [[ $button == left ]]; then expect_ev "$n" "event=(run-app app=|dock-request action=|action item=$k button=left do=)" 1 "$k left: dock click (run-app / dock-request)" || rc=1
-                else expect_ev "$n" "event=action item=$k button=middle" 0 "$k middle: ignored like the original" || rc=1; fi
+            # the pinned tray icon: the dock's rules too (wayland/input.rs `accepts`); not running = one launch request, no table line
+            if [[ $k == sni ]]; then
+                expect_ev "$n" 'event=action item=sni ' 0 'sni left: no table action (dock interaction)' || rc=1
+                expect_ev "$n" 'event=dock-request action=new-instance url=applications:' 1 'sni left: the program is not running, one launch request' || rc=1
                 continue
             fi
             expect_ev "$n" "event=action item=$k button=$button do=" 1 "$k $button: one action line" || rc=1
@@ -95,20 +98,18 @@ run_scenario() {
                     fexpect "$M" '^Close was_open=' "$mm" 1 "apple $button: org.sky.Menu.Close() first" || rc=1
                     fexpect "$A" '^pressed plasmashell activate application launcher$' "$ma" 1 "apple $button: invokeShortcut(activate application launcher)" || rc=1
                     ;;
-                L1) fexpect "$S" '^gtk-launch fake-app$' "$ms" 1 "launcher $button: gtk-launch fake-app" || rc=1 ;;
+                L1) expect_ev "$n" 'event=action item=L1 button=left do=app app=fake-app.desktop' 1 'launcher left: runApp(fake-app.desktop)' || rc=1
+                    fexpect "$S" '^fake-app ' "$ms" 1 'launcher left: the entry was started (receiver side)' || rc=1 ;;
                 C1) for _ in 1 2 3 4 5; do [[ -e $PANEL_BENCH_DIR/cmd-ran ]] && break; sleep .3; done
                     [[ -e $PANEL_BENCH_DIR/cmd-ran ]] && echo "OK   command $button: the click shell line ran" || { echo "FAIL: command $button: click line did not run"; rc=1; }
                     rm -f "$PANEL_BENCH_DIR/cmd-ran" ;;
                 layout) fexpect "$K" 'member=switchToNextLayout' "$mk" 1 "layout $button: switchToNextLayout" || rc=1 ;;
-                cpu|memory) fexpect "$S" '^kitty --class btop-float -e btop$' "$ms" 1 "$k $button: kitty btop-float" || rc=1 ;;
+                cpu|memory|gpu) fexpect "$S" '^kitty --class btop-float -e btop$' "$ms" 1 "$k $button: kitty btop-float" || rc=1 ;;
                 wifi)
                     expect_ev "$n" "event=action item=wifi button=$button do=wifi-menu" 1 "wifi $button: the panel's own menu" || rc=1
                     fexpect "$M" '^toggle ' "$mm" 0 "wifi $button: no call to the menu service" || rc=1
                     # the menu closes with a second click on its item (the next item's press would close it too)
                     finput "$button" "$x" "$y"; sleep "$pause" ;;
-                gpu)
-                    expect_ev "$n" "event=action item=gpu button=$button do=nothing" 1 'gpu: do nothing' || rc=1
-                    fexpect "$M" '.' "$mm" 0 "gpu $button: no menu call" || rc=1; fexpect "$S" '.' "$ms" 0 "gpu $button: no process" || rc=1 ;;
                 *)
                     if [[ -n ${MENU[$k]:-} ]]; then
                         fexpect "$M" "^toggle ${MENU[$k]} -> open at " "$mm" 1 "$k $button: ToggleAt ${MENU[$k]}" || rc=1
@@ -123,7 +124,14 @@ PY
                     else echo "NOTE: $k has no expectation in this scenario"; fi ;;
             esac
         done <<<"$aim"
-    done
+    # a middle click does nothing on any item: no press, no click, no action, nothing reaches a recorder
+    local mm ma ms mk
+    mm=$(wc -l <"$M"); ma=$(wc -l <"$A"); ms=$(wc -l <"$S"); mk=$(wc -l <"$K"); n=$(log_n)
+    while read -r k x y; do finput middle "$x" "$y"; sleep 0.2; done <<<"$aim"
+    sleep "$pause"
+    expect_ev "$n" 'event=(press|click|action|unaccepted|dock-request|run-app) ' 0 'middle click on every item: nothing happens' || rc=1
+    fexpect "$M" '.' "$mm" 0 'middle clicks: no menu call' || rc=1; fexpect "$A" '.' "$ma" 0 'middle clicks: no shortcut' || rc=1
+    fexpect "$S" '.' "$ms" 0 'middle clicks: no process' || rc=1; fexpect "$K" 'member=switchToNextLayout' "$mk" 0 'middle clicks: no layout switch' || rc=1
     # a right click does nothing on the table's items (the stock context menu is step 2.5b)
     read -r k x y <<<"$(grep '^wifi ' <<<"$aim")"
     mm=$(wc -l <"$M"); ms=$(wc -l <"$S"); finput right "$x" "$y"; sleep "$pause"
