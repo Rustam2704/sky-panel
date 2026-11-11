@@ -202,13 +202,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).map_err(|e| format!("signals: {e}"))?;
     handle.insert_source(signals, |_, _, w: &mut Win| w.exit = true).map_err(|e| format!("signal source: {e}"))?;
 
+    // Every way out of the loop goes through `shutdown` (the session's close restores unsaved trial changes): an error of the
+    // event loop too. A window that is killed or aborts never gets here - see P8-3 in the register.
+    let mut ended = Ok(());
     while !win.exit {
-        event_loop.dispatch(None, &mut win)?;
+        if let Err(e) = event_loop.dispatch(None, &mut win) {
+            ended = Err(e.into());
+            break;
+        }
         win.process();
     }
     win.shell.shutdown();
     log::info("settings-closed", &[]);
-    Ok(())
+    ended
 }
 
 impl Win {

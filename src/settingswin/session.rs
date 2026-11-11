@@ -1,15 +1,19 @@
 //! One settings page session over `sky-panel set` (SettingsSession.qml + SettingsRestorer.qml). The original runs the helper CLI as a child
-//! process, one at a time, and keeps a preview until the answer arrives; here the same code path (`cli::run_set`: panel.lock, stale-seq rule,
-//! temporary file + rename, panel.seq) is called in the process, so an answer is there at once and no preview or queue is needed.
+//! process, one at a time, and keeps a preview until the answer arrives; here the same code path (`cli::run_set`: panel.lock,
+//! temporary file + rename) is called in the process, so an answer is there at once and no preview or queue is needed.
+//!
+//! No `seq`: the original numbered its writes with the clock (`seq=<ms>`) because its child processes could arrive out of order, and
+//! the helper drops a write whose number is below the one stored in `panel.seq`. Here every write is a synchronous call under
+//! `panel.lock`, so their order is the order of the calls and there is nothing to number. A number taken from the clock also made the
+//! window stop saving without a word after the clock went back (every write was "stale" and still answered with success, P8-1).
 //!
 //! Semantics kept (QML line numbers of SettingsSession.qml):
 //! - `get` at the start; the first answer is the snapshot Cancel restores (:23-24, :80);
-//! - `set seq=<ms> k=v ...`, other verbs by `run`; every change marks the session dirty (:57-60, :63-68);
+//! - `set k=v ...`, other verbs by `run`; every change marks the session dirty (:57-60, :63-68);
 //! - `save` (OK / Apply) takes the state as the new snapshot (:71-76);
 //! - a write the helper refused leaves the state as the file has it: one `get` asks for the truth (:25-27, :31-32);
-//! - closing a dirty session restores the snapshot: `restore seq=<ms> state=<base64 of the snapshot JSON>` (:81-86); its seq is the newest, so
-//!   nothing in flight can undo it. The original detaches that command because its runner dies with the page; here it runs before the window
-//!   exits (a restore the file refuses is logged).
+//! - closing a dirty session restores the snapshot: `restore state=<base64 of the snapshot JSON>` (:81-86). The original detaches that
+//!   command because its runner dies with the page; here it runs before the window exits (a restore the file refuses is logged).
 
 use serde_json::Value;
 
@@ -42,10 +46,6 @@ pub fn b64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn now_ms() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
-}
-
 pub struct Session {
     runner: Runner,
     /// what the page shows: the effective state the helper last printed (`{items, look}`)
@@ -55,7 +55,6 @@ pub struct Session {
     pub dirty: bool,
     /// the last refused write's message (the original shows nothing and asks for the truth again)
     pub error: Option<String>,
-    last_seq: u128,
     /// how many changes the page made (the shell's Apply button follows it)
     pub runs: u32,
 }
@@ -63,7 +62,7 @@ pub struct Session {
 impl Session {
     /// Opens the session: one `get`.
     pub fn open(runner: Runner) -> Session {
-        let mut s = Session { runner, state: Value::Null, saved: None, dirty: false, error: None, last_seq: 0, runs: 0 };
+        let mut s = Session { runner, state: Value::Null, saved: None, dirty: false, error: None, runs: 0 };
         s.exec(&["get".to_string()]);
         if s.saved.is_none() {
             s.saved = Some(s.state.clone());
@@ -98,18 +97,12 @@ impl Session {
         (self.runner)(args)
     }
 
-    fn seq(&mut self) -> String {
-        let n = now_ms().max(self.last_seq + 1);
-        self.last_seq = n;
-        format!("seq={n}")
-    }
-
     /// `session.run(verb, args)` (QML:63-68): the verb with the page's arguments; the answer replaces the state, a refusal is followed by one
     /// `get`.
     pub fn run(&mut self, verb: &str, args: &[String]) {
         self.dirty = true;
         self.runs += 1;
-        let mut cmd = vec![verb.to_string(), self.seq()];
+        let mut cmd = vec![verb.to_string()];
         cmd.extend(args.iter().cloned());
         self.error = None;
         if !self.exec(&cmd) {
@@ -138,7 +131,7 @@ impl Session {
         }
         let Some(saved) = self.saved.clone() else { return };
         let json = serde_json::to_string(&saved).unwrap_or_default();
-        let cmd = vec!["restore".to_string(), self.seq(), format!("state={}", b64_encode(json.as_bytes()))];
+        let cmd = vec!["restore".to_string(), format!("state={}", b64_encode(json.as_bytes()))];
         if self.exec(&cmd) {
             self.dirty = false;
         } else {
@@ -211,6 +204,32 @@ pub mod tests {
 
     fn read_json(dir: &std::path::Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(dir.join("sky-desktop/panel.json")).unwrap_or_default()).unwrap_or(Value::Null)
+    }
+
+    // P8-1: the clock went back after a write was numbered with it (`panel.seq` holds a number from the "future")
+    #[test]
+    fn a_number_from_the_future_in_panel_seq_does_not_stop_the_window_saving() {
+        let (mut s, dir) = temp_session(None);
+        std::fs::create_dir_all(dir.join("sky-desktop")).unwrap_or_default();
+        std::fs::write(dir.join("sky-desktop/panel.seq"), "99999999999999999\n").unwrap_or_default();
+        s.set(&[("look.text_scale".into(), Some("1.15".into()))]);
+        assert_eq!(s.error, None);
+        assert_eq!(read_json(&dir)["look"]["text_scale"], serde_json::json!(1.15));
+        s.close();
+        assert_eq!(read_json(&dir)["look"]["text_scale"], serde_json::json!(1.0), "the close restores the snapshot (the default scale) too");
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
+    // P8-2: a tray item's id has dots of its own; the property is the last segment of the path
+    #[test]
+    fn an_item_whose_id_has_dots_is_set_by_its_whole_id() {
+        let (mut s, dir) = temp_session(None);
+        s.set(&[("item.io.github.fanatic.DemonWatcher.visible".into(), Some("false".into()))]);
+        assert_eq!(s.error, None);
+        let items = read_json(&dir)["items"].as_array().cloned().unwrap_or_default();
+        let item = items.iter().find(|it| it["id"] == serde_json::json!("io.github.fanatic.DemonWatcher"));
+        assert_eq!(item.map(|it| it["visible"].clone()), Some(serde_json::json!(false)));
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]

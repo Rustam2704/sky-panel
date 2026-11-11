@@ -82,6 +82,33 @@ pub fn palette_from_json(text: &str) -> Result<Palette, ThemeError> {
     })
 }
 
+/// The theme the panel was built with: the repo's `theme.json` at build time.
+pub const BUILT_IN: &str = include_str!("../../../desktop/share/sky-desktop/theme.json");
+
+/// The palette of [`BUILT_IN`] (the literal is what the repo file holds today; a test keeps the two equal).
+pub fn built_in_palette() -> Palette {
+    palette_from_json(BUILT_IN).unwrap_or(Palette { background: Rgb(0, 0, 0), text: Rgb(0xc6, 0xd0, 0xd9), dim: Rgb(0x3f, 0x4a, 0x52), accent: Rgb(0x0d, 0x8e, 0xcb) })
+}
+
+/// The theme text and its palette for a start. A theme file that cannot be used (no path, unreadable, not JSON, a colour that is not
+/// `#rrggbb`) is not the end of the panel (P3-6): the built-in theme is taken whole, so every reader of the text gets a valid one,
+/// and the reason is a journal line, `theme-built-in` (P1-6).
+pub fn load(env: &dyn Fn(&str) -> Option<String>) -> (String, Palette) {
+    let read = || -> Result<(String, Palette), String> {
+        let path = theme_path(env).ok_or("neither SKY_THEME, XDG_DATA_HOME nor HOME is set")?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read theme {}: {e}", path.display()))?;
+        let palette = palette_from_json(&text).map_err(|e| e.to_string())?;
+        Ok((text, palette))
+    };
+    match read() {
+        Ok(loaded) => loaded,
+        Err(why) => {
+            crate::log::error("theme-built-in", &[("why", &why)]);
+            (BUILT_IN.to_string(), built_in_palette())
+        }
+    }
+}
+
 /// Where theme.json lives: `$SKY_THEME` (explicit file), else `$XDG_DATA_HOME/sky-desktop/theme.json`, else
 /// `~/.local/share/sky-desktop/theme.json` (the installed copy, `tools/desktop.py` puts it there).
 pub fn theme_path(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -106,6 +133,28 @@ pub fn load_background() -> Result<Rgb, ThemeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_built_in_theme_is_the_repo_file_and_stands_in_for_a_broken_one() {
+        assert_eq!(palette_from_json(BUILT_IN).ok(), Some(built_in_palette()));
+        assert_eq!(built_in_palette().background, Rgb(0, 0, 0));
+        let dir = std::env::temp_dir().join(format!("sky-panel-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [("broken.json", "{\"background\": "), ("colour.json", "{\"background\": \"black\"}"), ("token.json", "{\"text\": \"#ffffff\"}")] {
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            let path = file.display().to_string();
+            assert_eq!(load(&|k| (k == "SKY_THEME").then(|| path.clone())), (BUILT_IN.to_string(), built_in_palette()), "{name}");
+        }
+        let missing = dir.join("nope.json").display().to_string();
+        assert_eq!(load(&|k| (k == "SKY_THEME").then(|| missing.clone())).1, built_in_palette());
+        assert_eq!(load(&|_| None).0, BUILT_IN);
+        let good = dir.join("good.json");
+        std::fs::write(&good, "{\"background\": \"#102030\"}").unwrap();
+        let path = good.display().to_string();
+        assert_eq!(load(&|k| (k == "SKY_THEME").then(|| path.clone())).1.background, Rgb(0x10, 0x20, 0x30));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_hex() {

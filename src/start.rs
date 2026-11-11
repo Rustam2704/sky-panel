@@ -10,7 +10,7 @@
 //!   that get the `main` role; see `wayland::output::Role`).
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::geometry::Placement;
 use crate::render;
@@ -64,14 +64,12 @@ pub struct Hooks {
 pub enum StartError {
     /// a hook variable holds a value that cannot be used; the original dies later in a thread (G1-148), the port refuses to start
     Hook { name: &'static str, value: String },
-    Theme(String),
 }
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StartError::Hook { name, value } => write!(f, "{name}={value:?} is not a usable value"),
-            StartError::Theme(e) => write!(f, "{e}"),
         }
     }
 }
@@ -197,11 +195,8 @@ impl Start {
     /// a leftover of an earlier run.
     pub fn prepare(env: &dyn Fn(&str) -> Option<String>) -> Result<(Start, ResetReport), StartError> {
         let hooks = Hooks::from_env(env)?;
-        let theme_file = theme::theme_path(env)
-            .ok_or_else(|| StartError::Theme("neither SKY_THEME, XDG_DATA_HOME nor HOME is set".into()))?;
-        let text = std::fs::read_to_string(&theme_file)
-            .map_err(|e| StartError::Theme(format!("cannot read theme {}: {e}", Path::new(&theme_file).display())))?;
-        let palette = theme::palette_from_json(&text).map_err(|e| StartError::Theme(e.to_string()))?;
+        // never fatal: a theme file that cannot be used is replaced by the built-in theme, with the reason in the journal
+        let (text, palette) = theme::load(env);
         let background = palette.background;
         let dirs = RuntimeDirs::from_env(env);
         let (removed, failed) = dirs.reset_owned();
@@ -221,6 +216,7 @@ impl Start {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -343,8 +339,9 @@ mod tests {
     #[test]
     fn missing_theme_or_dirs_are_start_errors_or_a_clean_state() {
         let scratch = Scratch::new();
-        let err = Start::prepare(&env_of(&[("SKY_THEME", scratch.0.join("nope.json").display().to_string())])).expect_err("no theme");
-        assert!(matches!(err, StartError::Theme(_)));
+        // no theme file: the built-in theme, not an error (P3-6)
+        let (plain, _) = Start::prepare(&env_of(&[("SKY_THEME", scratch.0.join("nope.json").display().to_string())])).expect("start without a theme file");
+        assert_eq!((plain.palette, plain.theme_text.as_str()), (theme::built_in_palette(), theme::BUILT_IN));
         // no runtime or cache dir at all: nothing to reset
         let theme = scratch.0.join("t.json");
         write(&theme, r##"{"background": "#000000"}"##);

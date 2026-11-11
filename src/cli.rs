@@ -203,7 +203,8 @@ fn handle_set(d: &mut Value, set_args: &[(String, String)], env: &Env) -> R<Conf
         if let Some(prop) = path.strip_prefix("look.") {
             set_look(d, prop, val, env)?;
         } else if let Some(rest) = path.strip_prefix("item.") {
-            let Some((target, prop)) = rest.split_once('.') else {
+            // the property is the last segment: the target may be an id with dots of its own (a tray item, `io.github.app`)
+            let Some((target, prop)) = rest.rsplit_once('.') else {
                 return fail(format!("invalid item path {}, expected item.<kind_or_id>.<property>", py_str_repr(path)));
             };
             set_item(d, target, prop, val, env)?;
