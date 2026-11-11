@@ -2,7 +2,13 @@
 //! in the DESKTOP containment of every output, so that the Meta key and the apple click keep opening the launcher after the panel
 //! containments (which held the kickoff in the original) are gone. Only the public scripting interface of plasmashell is used,
 //! `org.kde.PlasmaShell.evaluateScript` (no private API, no config-file edits).
-//! It also keeps one notifications and one clipboard applet in the DESKTOP containment of every output (N1 11.11, P143). These two are
+//! It also keeps one notifications and one clipboard applet per output (N1 11.11, P143), in the SERVICE PANEL of that output: a panel
+//! containment of the own type `org.sky.svc` (`desktop-hosts/spectre/share/plasma/plasmoids/org.sky.svc`), about 10 x 2 px in the bottom
+//! right corner, no frame, no reserved space, its applets transparent and out of reach of the pointer (P125, owner 10.11 and 11.11: "one
+//! transparent non-clickable pixel"; the stock desktop keeps its file icons). The notification centre and the clipboard history open
+//! from that corner. Why a panel: on the stock desktop an applet's container is at least 64 x 64 px (`AppletsLayout.minimumItemWidth`
+//! = 3 grid units, rounded up to the 16 px cells), draws the applet's icon and takes its clicks; a panel view is the other stock home
+//! of an applet, and stock Plasma keeps these two in a panel (the system tray). These two are
 //! what starts plasmashell's services: the notification server (`org.freedesktop.Notifications`) is created by the applet's QML
 //! (`NotificationsModel::NotificationsModel()` calls `Server::self().init()`, libnotificationmanager/notificationsmodel.cpp:47) and
 //! Klipper by the clipboard applet's (`Klipper::self()`, klipper/declarative/klipperinterface.cpp:12). plasmashell creates an applet's
@@ -34,9 +40,11 @@
 //! Declaring the strut before adding the applet ensures a fresh plasmashell lays the applet into a desktop grid that already knows the bar, preventing the popup from opening one 16 px grid row too high (P109).
 //!
 //! # What it never does
-//! It reads `panels()` (to see a kickoff that still lives in a Sky panel containment during the migration) and writes to
-//! `desktops()` only: `addWidget` into the desktop containment of the output. It never removes anything, never touches a panel
-//! containment, and never adds an applet already present in the containments of that output.
+//! It reads `panels()` (to see a kickoff that still lives in a Sky panel containment during the migration). The launcher is written to
+//! `desktops()` only: `addWidget` into the desktop containment of the output. The service applets are written to the service panel
+//! of the output only, which the host creates when the output has none. It never removes anything, never touches any other panel
+//! containment, and never adds an applet already present (the launcher: in the containments of that output; a service applet: in the
+//! service panel of that output).
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -54,6 +62,9 @@ pub const IFACE: &str = "org.kde.PlasmaShell";
 pub const KICKOFF_PLUGIN: &str = "org.kde.plasma.kickoff";
 const NOTIFICATIONS_PLUGIN: &str = "org.kde.plasma.notifications";
 const CLIPBOARD_PLUGIN: &str = "org.kde.plasma.clipboard";
+/// The own panel containment of the service applets (a QML package, the host demands QML: it places the applet items and lets nothing
+/// be seen or clicked). Installed with the share of the host; [`ENSURE_SERVICE_JS`] names it as a literal.
+pub const SERVICE_PANEL_PLUGIN: &str = "org.sky.svc";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
@@ -62,17 +73,8 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 enum Placement {
     /// at the lever rect ([`LEVER_X`]..), the available rect declared first: the launcher, whose popup is anchored on the applet
     Lever,
-    /// wherever the desktop layout puts a new widget: the applets kept for the services they start
-    Free,
-}
-
-impl Placement {
-    fn as_js(self) -> &'static str {
-        match self {
-            Placement::Lever => "lever",
-            Placement::Free => "free",
-        }
-    }
+    /// in the service panel of the output ([`SERVICE_PANEL_PLUGIN`]): the applets kept for the services they start
+    ServicePanel,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,8 +85,8 @@ struct Applet {
 
 const APPLETS: [Applet; 3] = [
     Applet { plugin: KICKOFF_PLUGIN, placement: Placement::Lever },
-    Applet { plugin: NOTIFICATIONS_PLUGIN, placement: Placement::Free },
-    Applet { plugin: CLIPBOARD_PLUGIN, placement: Placement::Free },
+    Applet { plugin: NOTIFICATIONS_PLUGIN, placement: Placement::ServicePanel },
+    Applet { plugin: CLIPBOARD_PLUGIN, placement: Placement::ServicePanel },
 ];
 
 /// Request of `Containment.addWidget(plugin, x, y, w, h)` (containment-item px = logical px of the output). The desktop layout puts the
@@ -135,7 +137,7 @@ impl Config {
 }
 
 /// The script fragment shared with the migration (step 5.6, `desktop-hosts/spectre/bin/sky-panel-migrate`): defines
-/// `skyEnsureKickoff(name, x, y, w, h, icon, add)` as a compatibility wrapper around `skyEnsureApplet`.
+/// `skyEnsureKickoff(name, x, y, w, h, icon, add)`.
 /// Each call prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
 /// (global logical px) as plasmashell has it and `<status>` is
 /// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
@@ -145,18 +147,14 @@ impl Config {
 /// * `added`      a kickoff was added to the desktop containment of that screen and given the blank `icon` (a desktop applet draws its
 ///   icon: the default one would show on the wallpaper; the frame is the theme's business, see [`STRUT_TOP`]).
 ///
-/// Idempotent by construction (the `present` test comes first); it reads `panels()` and never writes to them. Every applet counts as
+/// Idempotent by construction (the `present` test comes first); it reads `panels()` and never writes to them. The kickoff counts as
 /// present only in the containments of the named output (the containment of an unplugged output has no view: its applets do not run). The migration (5.6) copies
 /// this text and appends `skyEnsureKickoff("<connector>", LEVER_X, LEVER_Y, LEVER_W, LEVER_H, "<blank.svg>");` per output (the numbers are the constants
-/// above; the panel must declare [`STRUT_TOP`] for the placement to be exact). The fragment is the single source for the worker's
-/// [`ensure_applet_script`] and the migration's [`ensure_kickoff_script`].
+/// above; the panel must declare [`STRUT_TOP`] for the placement to be exact).
 pub const ENSURE_KICKOFF_JS: &str = r#"
 function skyEnsureKickoff(name, x, y, w, h, icon, add) {
     if (add === undefined) { add = true; }
-    skyEnsureApplet(name, "org.kde.plasma.kickoff", "lever", x, y, w, h, icon, add);
-}
-
-function skyEnsureApplet(name, plugin, placement, x, y, w, h, icon, add) {
+    var plugin = "org.kde.plasma.kickoff";
     var idx = screenForConnector(name);
     if (idx < 0) { print("no-screen 0,0,0,0"); return; }
     var g = screenGeometry(idx);
@@ -176,12 +174,55 @@ function skyEnsureApplet(name, plugin, placement, x, y, w, h, icon, add) {
     if (have > 0) { print("present " + geom); return; }
     if (desktop === null) { print("no-desktop " + geom); return; }
     if (!add) { print("absent " + geom); return; }
-    var widget = placement === "lever" ? desktop.addWidget(plugin, x, y, w, h) : desktop.addWidget(plugin);
-    if (plugin === "org.kde.plasma.kickoff") {
-        widget.currentConfigGroup = ["General"];
-        widget.writeConfig("icon", icon);
-        widget.reloadConfig();
+    var widget = desktop.addWidget(plugin, x, y, w, h);
+    widget.currentConfigGroup = ["General"];
+    widget.writeConfig("icon", icon);
+    widget.reloadConfig();
+    print("added " + geom);
+}
+"#;
+
+/// The script fragment of the service applets: defines `skyEnsureService(name, plugin, add)`, which prints one line of the same form
+/// as [`ENSURE_KICKOFF_JS`]:
+/// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
+/// * `present`    the service panel of that screen has the applet: nothing was done;
+/// * `absent`     it has not (or the screen has no service panel), nothing added;
+/// * `no-package` the screen has no service panel and plasmashell does not know the `org.sky.svc` package: nothing was done (a panel
+///   of an unknown type would be a broken one);
+/// * `added`      the applet was added to the service panel of that screen; the panel was created first when the screen had none.
+///
+/// The panel as it is created (measured in the bench, scenario `probe-svc-panel`, scale 1.4): bottom edge, right end, custom length
+/// 10 (the least `PanelView` takes, `MINSIZE`), height 1 asked (the view makes it 2), `windowsgobelow` = no reserved space
+/// (`setExclusiveZone(-1)`, panelview.cpp), not floating. An applet of the same plugin elsewhere (on the desktop) does not count: only
+/// the service panel hides it. Idempotent (the `present` test comes first); the only containment it writes to is the service panel.
+pub const ENSURE_SERVICE_JS: &str = r#"
+function skyEnsureService(name, plugin, add) {
+    var idx = screenForConnector(name);
+    if (idx < 0) { print("no-screen 0,0,0,0"); return; }
+    var g = screenGeometry(idx);
+    var geom = g.x + "," + g.y + "," + g.width + "," + g.height;
+    var host = null;
+    var ps = panels();
+    for (var i = 0; i < ps.length; ++i) {
+        if (ps[i].screen === idx && ps[i].type === "org.sky.svc") { host = ps[i]; break; }
     }
+    if (host !== null && host.widgets(plugin).length > 0) { print("present " + geom); return; }
+    if (!add) { print("absent " + geom); return; }
+    if (host === null) {
+        if (knownPanelTypes.indexOf("org.sky.svc") < 0) { print("no-package " + geom); return; }
+        host = new Panel("org.sky.svc");
+        host.screen = idx;
+        host.location = "bottom";
+        host.hiding = "windowsgobelow";
+        host.floating = false;
+        host.lengthMode = "custom";
+        host.alignment = "right";
+        host.offset = 0;
+        host.minimumLength = 10;
+        host.maximumLength = 10;
+        host.height = 1;
+    }
+    host.addWidget(plugin);
     print("added " + geom);
 }
 "#;
@@ -191,11 +232,16 @@ pub fn ensure_kickoff_script(screen: &str, icon: &str, add: bool) -> String {
     format!("{ENSURE_KICKOFF_JS}\nskyEnsureKickoff({}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {}, {add});\n", js_string(screen), js_string(icon))
 }
 
+/// The whole script of one service applet for one output.
+pub fn ensure_service_script(screen: &str, plugin: &str, add: bool) -> String {
+    format!("{ENSURE_SERVICE_JS}\nskyEnsureService({}, {}, {add});\n", js_string(screen), js_string(plugin))
+}
+
 fn ensure_applet_script(applet: Applet, screen: &str, icon: &str, add: bool) -> String {
-    format!(
-        "{ENSURE_KICKOFF_JS}\nskyEnsureApplet({}, {}, {}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {}, {add});\n",
-        js_string(screen), js_string(applet.plugin), js_string(applet.placement.as_js()), js_string(icon)
-    )
+    match applet.placement {
+        Placement::Lever => ensure_kickoff_script(screen, icon, add),
+        Placement::ServicePanel => ensure_service_script(screen, applet.plugin, add),
+    }
 }
 
 /// A JS double-quoted string literal of `s` (backslash, quote, control characters and the two line separators escaped).
@@ -226,6 +272,8 @@ pub enum Status {
     Absent,
     Present,
     Added,
+    /// a service applet only: plasmashell does not know the package of the service panel
+    NoPackage,
 }
 
 impl Status {
@@ -236,11 +284,12 @@ impl Status {
             Status::Absent => "absent",
             Status::Present => "present",
             Status::Added => "added",
+            Status::NoPackage => "no-package",
         }
     }
 }
 
-/// The one line [`ENSURE_KICKOFF_JS`] prints.
+/// The one line [`ENSURE_KICKOFF_JS`] or [`ENSURE_SERVICE_JS`] prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub status: Status,
@@ -258,6 +307,7 @@ pub fn parse_outcome(reply: &str) -> Option<Outcome> {
         "absent" => Status::Absent,
         "present" => Status::Present,
         "added" => Status::Added,
+        "no-package" => Status::NoPackage,
         _ => return None,
     };
     let mut it = geom.split(',').map(|n| n.parse::<f64>().ok().map(|v| v.round() as i32));
@@ -671,13 +721,12 @@ mod tests {
 
     #[test]
     fn script_only_adds_to_desktops_and_never_removes() {
-        // both placements write only to a desktop; neither removes nor writes to panels
+        // the launcher is written only to a desktop; the fragment neither removes nor writes to panels
         let js = ENSURE_KICKOFF_JS;
-        assert_eq!(js.matches("addWidget(").count(), 2);
+        assert_eq!(js.matches("addWidget(").count(), 1);
         assert!(js.contains("desktop.addWidget(plugin, x, y, w, h)"));
-        assert!(js.contains("desktop.addWidget(plugin)"));
-        // presence is counted in the containments of the named output only, whatever the applet (N1: an applet in the containment of
-        // an unplugged output is in the config and starts nothing)
+        // presence is counted in the containments of the named output only (N1: an applet in the containment of an unplugged output
+        // is in the config and starts nothing)
         assert!(js.contains("        if (c.screen !== idx) { continue; }\n        have += c.widgets(plugin).length;"));
         assert!(!js.contains("scope"));
         assert!(js.contains("c.widgets(plugin).length"));
@@ -687,6 +736,30 @@ mod tests {
         // the only config write is the blank icon of the applet it has just added
         assert_eq!(js.matches("writeConfig(").count(), 1);
         assert!(js.find("addWidget(") < js.find("writeConfig("));
+    }
+
+    #[test]
+    fn service_script_writes_to_the_service_panel_only_and_never_removes() {
+        let js = ENSURE_SERVICE_JS;
+        // one add, into the panel of the own type on the named screen; nothing is read from or written to a desktop
+        assert_eq!(js.matches("addWidget(").count(), 1);
+        assert!(js.contains("host.addWidget(plugin)"));
+        assert!(js.contains(&format!("ps[i].screen === idx && ps[i].type === \"{SERVICE_PANEL_PLUGIN}\"")));
+        assert_eq!(js.matches("new Panel(").count(), 1);
+        assert!(js.contains(&format!("new Panel(\"{SERVICE_PANEL_PLUGIN}\")")));
+        // a panel is created only for a package plasmashell knows, and only when adding
+        assert!(js.find("if (!add)") < js.find("knownPanelTypes"));
+        assert!(js.find("knownPanelTypes") < js.find("new Panel("));
+        // no reserved space, the corner, the least size
+        for wanted in ["host.hiding = \"windowsgobelow\"", "host.location = \"bottom\"", "host.alignment = \"right\"", "host.maximumLength = 10", "host.height = 1"] {
+            assert!(js.contains(wanted), "{wanted}");
+        }
+        for forbidden in [".remove(", "desktops()", "destroy", "writeConfig("] {
+            assert!(!js.contains(forbidden), "{forbidden} must not appear");
+        }
+        let s = ensure_service_script("DP-3", NOTIFICATIONS_PLUGIN, true);
+        assert!(s.trim_end().ends_with("skyEnsureService(\"DP-3\", \"org.kde.plasma.notifications\", true);"));
+        assert_eq!(parse_outcome("no-package 0,0,10,10").map(|o| o.status), Some(Status::NoPackage));
     }
 
     #[test]
@@ -803,9 +876,9 @@ mod tests {
         let mut fake = Fake::new(Err("no bus".into()));
         run(vec![Event::OutputAdded("Virtual-0".into()), Event::ShellUp, Event::OutputAdded("Virtual-1".into())], &mut fake);
         assert_eq!(fake.scripts.len(), 2);
-        assert!(fake.scripts[0].contains("skyEnsureApplet(\"Virtual-0\", \"org.kde.plasma.kickoff\", \"lever\""));
+        assert!(fake.scripts[0].contains(&format!("skyEnsureKickoff(\"Virtual-0\", {LEVER_X}, ")));
         assert!(fake.scripts[0].contains("\"/i/blank.svg\""));
-        assert!(fake.scripts[1].contains("skyEnsureApplet(\"Virtual-1\", \"org.kde.plasma.kickoff\", \"lever\""));
+        assert!(fake.scripts[1].contains(&format!("skyEnsureKickoff(\"Virtual-1\", {LEVER_X}, ")));
     }
 
     #[test]
@@ -860,10 +933,7 @@ mod tests {
             let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into() }, *applet, "A", None);
             assert_eq!(got.map(|r| r.outcome.status), Some(Status::Present));
             assert_eq!(fake.scripts.len(), 1);
-            assert!(fake.scripts[0].trim_end().ends_with(&format!(
-                "skyEnsureApplet(\"A\", \"{}\", \"free\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/i/blank.svg\", false);",
-                applet.plugin
-            )));
+            assert!(fake.scripts[0].trim_end().ends_with(&format!("skyEnsureService(\"A\", \"{}\", false);", applet.plugin)));
             assert!(fake.rects.is_empty());
         }
     }
@@ -885,15 +955,13 @@ mod tests {
     fn service_adds(fake: &Fake, plugin: &str) -> usize {
         fake.scripts
             .iter()
-            .filter(|script| script.trim_end().ends_with(&format!(
-                "\"{plugin}\", \"free\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/i/blank.svg\", true);"
-            )))
+            .filter(|script| script.trim_end().ends_with(&format!("\"{plugin}\", true);")))
             .count()
     }
 
     #[test]
     fn each_output_gets_its_own_service_applets() {
-        // the desktop of B has none yet although the one of A has both: B gets its own (what "absent" means is the script's business)
+        // the service panel of B has none yet although the one of A has both: B gets its own (what "absent" means is the script's business)
         let mut fake = Fake::new(Ok("present 0,0,1920,1080".into()));
         fake.replies = ["present", "absent", "added", "absent", "added", "present", "absent", "added", "absent", "added"]
             .into_iter()
@@ -903,7 +971,7 @@ mod tests {
         assert_eq!(fake.scripts.len(), 10);
         for output in ["A", "B"] {
             for plugin in [NOTIFICATIONS_PLUGIN, CLIPBOARD_PLUGIN] {
-                let call = format!("skyEnsureApplet(\"{output}\", \"{plugin}\", \"free\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/i/blank.svg\", true);");
+                let call = format!("skyEnsureService(\"{output}\", \"{plugin}\", true);");
                 assert_eq!(fake.scripts.iter().filter(|s| s.trim_end().ends_with(&call)).count(), 1, "{output} {plugin}");
             }
         }
