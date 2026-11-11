@@ -220,6 +220,20 @@ pub mod tests {
         std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
+    // P8-4: one value of the wrong type makes the whole file the built-in panel; the first write keeps the person's file beside
+    #[test]
+    fn a_panel_json_that_cannot_be_used_is_kept_beside_before_the_first_write() {
+        let broken = r#"{"items": [], "look": {"text_scale": "big"}}"#;
+        let (mut s, dir) = temp_session(Some(broken));
+        let kept = dir.join("sky-desktop/panel.json.broken");
+        assert!(!kept.exists(), "reading alone keeps nothing");
+        s.set(&[("look.accent".into(), Some("#112233".into()))]);
+        assert_eq!(s.error, None);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap_or_default(), broken);
+        assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#112233"));
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
     // P8-2: a tray item's id has dots of its own; the property is the last segment of the path
     #[test]
     fn an_item_whose_id_has_dots_is_set_by_its_whole_id() {

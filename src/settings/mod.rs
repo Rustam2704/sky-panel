@@ -847,6 +847,20 @@ pub fn load_value_file(path: &Path, env: &Env) -> Value {
     load_value_text(text.as_deref(), env)
 }
 
+/// Why a `panel.json` that EXISTS cannot be used - the loaders above answer such a file with the built-in panel and say nothing
+/// (the original's `load()`), so whoever lets the file in asks here and tells the journal (P8-4). `None`: the file is usable, or
+/// there is no file (that is the built-in panel by design, not a fault).
+pub fn unusable(path: &Path, env: &Env) -> Option<String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("cannot read: {e}")),
+    };
+    let Ok(text) = String::from_utf8(bytes) else { return Some("the file is not UTF-8".into()) };
+    let Ok(raw) = pyvalue::parse(&text) else { return Some("the file is not JSON".into()) };
+    validate(&raw, false, env).err().map(|e| e.to_string())
+}
+
 /// `load(path)`: a missing, unreadable (or not UTF-8) file is the built-in panel.
 pub fn load_file(path: &Path, env: &Env) -> Config {
     let text = std::fs::read(path).ok().and_then(|b| String::from_utf8(b).ok());

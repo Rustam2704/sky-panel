@@ -87,7 +87,12 @@ pub fn load_items(env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> Vec
     let fc = SystemFcMatch;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let loader_env = Env { fc: &fc, cwd };
-    let cfg = settings::load_file(&settings::default_config_path(env), &loader_env);
+    let panel = settings::default_config_path(env);
+    if let Some(why) = settings::unusable(&panel, &loader_env) {
+        // the start is where the file enters: the built-in panel is shown and the reason is in the journal
+        crate::log::error("panel-json-built-in", &[("file", &panel.display().to_string()), ("why", &why)]);
+    }
+    let cfg = settings::load_file(&panel, &loader_env);
     let theme = pyvalue::parse(theme_text).unwrap_or(Value::Object(Vec::new()));
     let desktop = DesktopDirs::from_env(env);
     match settings::effective(&cfg, &theme, &desktop) {

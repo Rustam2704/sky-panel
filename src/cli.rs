@@ -1018,6 +1018,9 @@ fn run_inner(args: &[String], ctx: &Ctx) -> R<String> {
         .map_or(0, |t| if py_strip(&t).is_empty() { 0 } else { parse_py_int_wide(&t).unwrap_or(0) });
     let stale = cmd != "get" && seq > 0 && seq < last_seq;
 
+    // A panel.json that cannot be used reads as the built-in panel, and the first write would replace the person's file with it:
+    // the file is kept beside (`panel.json.broken`, one generation) before that write, and the journal says why (P8-4).
+    let broken = crate::settings::unusable(&cfg_path, &env);
     let mut d = load_value_file(&cfg_path, &env);
     let original_items = d.get("items").cloned();
 
@@ -1040,6 +1043,11 @@ fn run_inner(args: &[String], ctx: &Ctx) -> R<String> {
         };
         d = new_doc;
         if cmd != "adopt-order" || d.get("items") != original_items.as_ref() {
+            if let Some(why) = &broken {
+                let kept = cfg_path.with_file_name("panel.json.broken");
+                fs::copy(&cfg_path, &kept).map_err(|e| crash_os(&e))?;
+                crate::log::error("panel-json-set-aside", &[("kept", &kept.display().to_string()), ("why", why)]);
+            }
             save_config(&cfg_path, &seq_path, &d, seq, ctx.pid)?;
         }
     }
