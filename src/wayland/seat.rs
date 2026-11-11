@@ -86,12 +86,9 @@ struct TouchPoint {
 pub struct SeatDevices {
     pointer: Option<PointerState>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    /// the seat of the keyboard: a menu opened by a key (no pointer press) is grabbed on it
-    keyboard_seat: Option<wl_seat::WlSeat>,
     keyboard_focused: bool,
     modifiers: Modifiers,
     touch: Option<WlTouch>,
-    touch_seat: Option<wl_seat::WlSeat>,
     primary: Option<TouchPoint>,
     pub tablet: TabletDevices,
     /// Step 2.5b: the serial of the last button press (the menu's `xdg_popup.grab` needs it)
@@ -124,10 +121,6 @@ impl SeatDevices {
     /// The seat of the pointer, for `xdg_popup.grab`.
     pub fn pointer_seat(&self) -> Option<&wl_seat::WlSeat> {
         self.pointer.as_ref().map(|p| &p.seat)
-    }
-
-    pub fn grab_seat(&self) -> Option<&wl_seat::WlSeat> {
-        self.pointer_seat().or(self.touch_seat.as_ref()).or(self.keyboard_seat.as_ref())
     }
 }
 
@@ -199,15 +192,15 @@ impl SeatHandler for App {
                 self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone(), cursor, entered: None });
             }
             Capability::Keyboard if self.seat.keyboard.is_none() => {
-                self.seat.keyboard_seat = Some(seat.clone());
                 if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
                     self.seat.keyboard = Some(keyboard);
                 }
+                // the text input follows the keyboard focus of this seat
+                self.text_input.attach(self.globals.text_input.as_ref().map(|m| m.get_text_input(&seat, qh, super::text_input::TextInputData)));
             }
             Capability::Touch if self.seat.touch.is_none() => {
                 if let Ok(touch) = self.seat_state.get_touch(qh, &seat) {
                     self.seat.touch = Some(touch);
-                    self.seat.touch_seat = Some(seat.clone());
                 }
             }
             _ => {}
@@ -234,14 +227,13 @@ impl SeatHandler for App {
             }
             Capability::Keyboard => {
                 self.seat.clear_modifiers();
-                self.seat.keyboard_seat = None;
                 self.seat.keyboard_focused = false;
+                self.text_input.detach();
                 if let Some(keyboard) = self.seat.keyboard.take() && keyboard.version() >= 3 {
                     keyboard.release();
                 }
             }
             Capability::Touch => {
-                self.seat.touch_seat = None;
                 if let Some(t) = self.seat.touch.take() {
                     if t.version() >= 3 {
                         t.release();
@@ -257,7 +249,6 @@ impl SeatHandler for App {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         self.seat.clear_modifiers();
         self.seat.keyboard_focused = false;
-        if self.seat.touch_seat.as_ref() == Some(&seat) { self.seat.touch_seat = None; }
         self.seat.tablet.remove_seat(&seat);
     }
 }
@@ -315,6 +306,11 @@ impl KeyboardHandler for App {
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32) {
         self.seat.keyboard_focused = false;
         self.seat.clear_modifiers();
+        // the keyboard went to another window: the user turned to it, and the network menu closes (it holds no grab: a grab
+        // would end at the first touch of the on-screen keyboard, see `wifi_popup.rs`)
+        if self.wifi_popup.is_open() {
+            self.close_wifi();
+        }
     }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { self.wifi_key(event); }

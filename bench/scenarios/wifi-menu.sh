@@ -1,8 +1,9 @@
 # wifi-menu: the panel's own network menu (src/wayland/wifi_popup.rs) driven by real pointer and KEYBOARD input in the bench
 # KWin, on a private "system" bus with a stand-in NetworkManager (lib/fake-nm.py) — the owner's network is never touched.
-# Proves what a unit test cannot: a grabbed xdg_popup of the panel's layer surface gets the keyboard (the key of a new
-# network is typed in its row and reaches AddAndActivateConnection), a saved network is activated by its exact objects,
-# Escape and a click elsewhere close the menu, the click that closed it does not reopen it, the next click does.
+# Proves what a unit test cannot: while the menu (an xdg_popup of the panel's layer surface, no grab since 12.11.2026) is open
+# the panel gets the keyboard (the key of a new network is typed in its row and reaches AddAndActivateConnection), a saved
+# network is activated by its exact objects, Escape and a click on another program's window close the menu (that window
+# takes the keyboard: lib/input-probe.c stands in for it), the click that closed it does not reopen it, the next click does.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/fakes.sh"
 scenario_prepare() { scene_fakes; export SKY_FIXED_TIME=1793805726.0; export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$PANEL_BENCH_DIR/system-bus"; }
@@ -58,9 +59,13 @@ run_scenario() {
     expect_ev "$n" 'event=wifi-menu state=closed' 1 'Escape closes the menu' || rc=1
     expect_ev "$n" 'event=underline item=wifi on=false' 1 'the underline goes with the menu' || rc=1
     # --- a click elsewhere closes; the keyboard goes back -------------------------------------------------------------------------------
+    # another program's window: KWin centres a new window on the empty screen (2057x1286 logical: 400x300 at 828..1228 x 493..793)
+    input-probe 120 >"$PANEL_BENCH_DIR/probe.out" 2>"$PANEL_BENCH_DIR/probe.err" & local other=$!
+    sleep 2
     mark 'click elsewhere'; open_menu second || return 1
-    n=$(log_n); finput left 300 900; sleep "$pause"
-    expect_ev "$n" 'event=wifi-menu state=closed' 1 'a click elsewhere closes the menu' || rc=1
+    n=$(log_n); finput left 900 720; sleep "$pause"
+    [[ $(grep -ac '^PROBE' "$PANEL_BENCH_DIR/probe.out") -ge 1 ]] && echo 'OK   the click landed on the other window' || { echo 'FAIL the click did not reach the other window (where did KWin place it?)'; rc=1; }
+    expect_ev "$n" 'event=wifi-menu state=closed' 1 'a click on another window closes the menu' || rc=1
     # --- the item toggles: the click that closes does not reopen, the next one opens ----------------------------------------------------
     mark 'toggle'; open_menu third || return 1
     n=$(log_n); finput left "$wx" "$wy"; sleep "$pause"
@@ -83,5 +88,6 @@ run_scenario() {
     shotm wifi-menu-bluetooth
     finput key 1; sleep "$pause"
     [[ $rc == 0 ]] || { echo '--- fake-nm.log'; grep -v RequestScan "$PANEL_BENCH_DIR/fake-nm.log" | tail -12; }
+    kill "$other" 2>/dev/null || :
     return $rc
 }

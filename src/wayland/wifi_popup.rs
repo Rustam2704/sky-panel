@@ -2,10 +2,17 @@
 //! `popmenu.py`, the same rows in the same places) drawn by the panel itself, on NetworkManager's own calls (`data::wifi_menu`,
 //! the translation of plasma-nm's model and handler).
 //!
-//! The window is a grabbed `xdg_popup` of the panel's layer surface, like the panel's right-click menu (`popup.rs`): a press
-//! anywhere else ends the grab (`popup_done`) and the menu, with the key being typed in it, is gone; the next click on the item
-//! opens a new one on top. While it is open the layer surface takes the keyboard on demand, so the key of a new network is typed
-//! in the network's own row; it gives the keyboard back when the menu closes.
+//! The window is an `xdg_popup` of the panel's layer surface WITHOUT a grab. While it is open the layer surface takes the
+//! keyboard on demand (KWin activates a top-layer surface that starts accepting the keyboard, `layershellv1window.cpp`
+//! `handleAcceptsFocusChanged`), so the key of a new network is typed in the network's own row; it gives the keyboard back when
+//! the menu closes. The menu closes when the user turns elsewhere: a press on the panel's own surfaces (`App::deliver`), or the
+//! keyboard leaving for another program's window (`KeyboardHandler::leave`) — the way Plasma's own applet popups close on
+//! deactivation; the next click on the item opens a new one.
+//!
+//! Why no grab (it was one until 12.11.2026): KWin ends every grabbed popup at a press or touch on a window of ANOTHER client
+//! and swallows that touch (`popup_input_filter.cpp` `touchDown`: `!belongToSameApplication` -> `cancelPopups(); return true`).
+//! The on-screen keyboard is another client, so its first key closed the menu and typed nothing: with a grab the key of a
+//! network cannot be typed in tablet mode at all. What a line being typed tells the compositor: `text_input.rs`.
 
 use std::sync::Arc;
 
@@ -13,7 +20,7 @@ use calloop::channel::{self, Channel};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::shm::slot::Buffer;
-use wayland_client::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
@@ -48,7 +55,7 @@ pub fn interactivity(open: bool) -> u32 {
 }
 
 /// Does this click on the Wi-Fi item open the menu: not when it is open, and not when the press that came before this click
-/// closed it (the press ends the grab: the same click must not reopen the menu it has just closed).
+/// closed it (a press on the panel closes the menu: the same click must not reopen the menu it has just closed).
 pub fn toggled(open: bool, was_open_at_press: bool) -> bool {
     !(open || was_open_at_press)
 }
@@ -103,6 +110,22 @@ impl Edit {
             }
             _ => {}
         }
+    }
+
+    /// `zwp_text_input_v3.delete_surrounding_text`: `before` / `after` bytes of UTF-8 around the cursor go. A length that ends
+    /// inside a character takes the whole character (the protocol counts bytes, the line is made of characters).
+    pub fn delete_around(&mut self, before: usize, after: usize) {
+        let at = self.byte(self.cursor);
+        let mut a = at.saturating_sub(before);
+        while !self.value.is_char_boundary(a) {
+            a -= 1;
+        }
+        let mut b = at.saturating_add(after).min(self.value.len());
+        while !self.value.is_char_boundary(b) {
+            b += 1;
+        }
+        self.cursor -= self.value[a..at].chars().count();
+        self.value.replace_range(a..b, "");
     }
 
     /// `PasswordField.qml` `acceptableInput`: a WEP key is 5 / 13 characters or 10 / 26 hex digits, any other key 8 to 64.
@@ -203,6 +226,35 @@ impl WifiPopup {
     pub fn surface(&self) -> Option<&WlSurface> {
         self.open.as_ref().map(|o| &o.surface)
     }
+    /// Is a line being typed right now: the key of a network, or the PIN the Bluetooth agent asks for. The one fact the text
+    /// input (`text_input.rs`) is switched by.
+    pub fn typing(&self) -> bool {
+        self.open.is_some() && self.line_typed()
+    }
+
+    /// Does the page shown have a line that takes text (the same condition `key` types by).
+    fn line_typed(&self) -> bool {
+        match self.tab {
+            Tab::Bluetooth => self.bt_snapshot.prompt.as_ref().is_some_and(|p| p.typed()),
+            Tab::Wifi => matches!(self.expanded, Some(Expanded::Password(_))),
+        }
+    }
+
+    /// What the input method typed (`zwp_text_input_v3.done`) into the line being typed. Returns whether the line changed.
+    pub fn text(&mut self, changes: &[super::text_input::Change]) -> bool {
+        if !self.line_typed() {
+            return false;
+        }
+        let line = if self.tab == Tab::Bluetooth { &mut self.pin } else { &mut self.edit };
+        for change in changes {
+            match change {
+                super::text_input::Change::Delete { before, after } => line.delete_around(*before as usize, *after as usize),
+                super::text_input::Change::Insert(text) => line.key(Key::Text, text),
+            }
+        }
+        true
+    }
+
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -474,8 +526,7 @@ impl WifiPopup {
         scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll, bluetooth: &self.bt_snapshot, pin: &self.pin }, &self.strings)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn open(&mut self, env: &mut Env<'_>, panel: u32, layer: &ZwlrLayerSurfaceV1, anchor: i32, panel_size: (i32, i32), dpr: f64, seat: &WlSeat, serial: u32) -> bool {
+    fn open(&mut self, env: &mut Env<'_>, panel: u32, layer: &ZwlrLayerSurfaceV1, anchor: i32, panel_size: (i32, i32), dpr: f64) -> bool {
         let Some(wm) = env.globals.wm_base.as_ref() else { return false };
         self.generation = self.generation.wrapping_add(1);
         let surface = env.compositor.create_surface(env.qh);
@@ -500,7 +551,7 @@ impl WifiPopup {
         positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
         let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation: self.generation });
         positioner.destroy();
-        popup.grab(seat, serial);
+        // no `popup.grab`: see the module text
         layer.get_popup(&popup);
         xdg.set_window_geometry(0, 0, WIDTH, HEIGHT);
         surface.commit();
@@ -606,6 +657,19 @@ impl App {
     pub(crate) fn wifi_woke(&mut self) {
         self.wifi_popup.refresh();
         self.wifi_paint();
+        self.sync_text_input();
+    }
+    /// Tell the compositor whether a line is being typed. Called after everything that can open or close such a line: an
+    /// input event, a key, fresh data (the Bluetooth agent's question comes and goes with it), the menu closing, and the
+    /// text focus arriving.
+    pub(crate) fn sync_text_input(&mut self) {
+        self.text_input.sync(self.wifi_popup.typing());
+    }
+    /// What the input method typed.
+    pub(crate) fn wifi_text(&mut self, changes: &[super::text_input::Change]) {
+        if self.wifi_popup.text(changes) {
+            self.wifi_paint();
+        }
     }
     fn wifi_paint(&mut self) {
         let mut env = Env {
@@ -639,6 +703,7 @@ impl App {
         if changed {
             self.wifi_paint();
         }
+        self.sync_text_input();
     }
     pub(crate) fn wifi_key(&mut self, event: KeyEvent) {
         if !self.wifi_popup.is_open() {
@@ -663,6 +728,7 @@ impl App {
         if (key != Key::Text || !text.is_empty()) && self.wifi_popup.key(key, text) {
             self.wifi_paint();
         }
+        self.sync_text_input();
     }
     pub(crate) fn toggle_wifi(&mut self, at: usize, anchor: i32) {
         if !toggled(self.wifi_popup.is_open(), self.wifi_open_at_press) {
@@ -675,10 +741,6 @@ impl App {
         let Some(placement) = panel.placement() else {
             return;
         };
-        let Some(seat) = self.seat.grab_seat().cloned() else {
-            return;
-        };
-        let serial = self.seat.press_serial;
         let origin = self.origin_of(panel);
         let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
         let size = (placement.logical.0 as i32, placement.logical.1 as i32);
@@ -704,8 +766,6 @@ impl App {
             anchor,
             size,
             f64::from(placement.scale120) / 120.0,
-            &seat,
-            serial,
         ) {
             layer.set_keyboard_interactivity(interactivity(false));
             surface.commit();
@@ -718,6 +778,7 @@ impl App {
         let Some(id) = self.wifi_popup.close() else {
             return;
         };
+        self.sync_text_input();
         self.sources.panel_menu(None);
         if let Some(panel) = self.panels.iter().find(|p| p.id == id) {
             panel

@@ -27,6 +27,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1:
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
@@ -83,6 +84,9 @@ pub struct Globals {
     pub activation: Option<XdgActivationV1>,
     /// Step 2.5: `org_kde_plasma_shell` (the tooltip's role 5 and position); the tooltip and the right-click menu use `wm_base` above.
     pub plasma_shell: Option<OrgKdePlasmaShell>,
+    /// `zwp_text_input_manager_v3` (optional: without it the on-screen keyboard cannot type into the network menu; a real
+    /// keyboard still can). See `text_input.rs`.
+    pub text_input: Option<ZwpTextInputManagerV3>,
 }
 
 impl Globals {
@@ -122,7 +126,9 @@ impl Globals {
         optional("xdg_activation_v1", activation.is_some());
         let plasma_shell = globals.bind::<OrgKdePlasmaShell, _, _>(qh, 1..=8, Plain).ok();
         optional("org_kde_plasma_shell", plasma_shell.is_some());
-        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms, tablet, wm_base, activation, plasma_shell })
+        let text_input = globals.bind::<ZwpTextInputManagerV3, _, _>(qh, 1..=1, Plain).ok();
+        optional("zwp_text_input_manager_v3", text_input.is_some());
+        Ok(Globals { layer_shell, viewporter, fractional, blur, shadow, slide, cursor_shape, dpms, tablet, wm_base, activation, plasma_shell, text_input })
     }
 }
 
@@ -197,6 +203,8 @@ pub struct App {
     pub(crate) surfaces: Surfaces,
     pub(crate) wifi_popup: super::wifi_popup::WifiPopup,
     pub(crate) wifi_open_at_press: bool,
+    /// The seat's text input: on while a line of the network menu is typed (`text_input.rs`).
+    pub(crate) text_input: super::text_input::TextInput,
     /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
     popup_active: popupstate::Active,
     coalesce_armed: bool,
@@ -271,6 +279,7 @@ impl App {
             surfaces,
             wifi_popup: super::wifi_popup::WifiPopup::default(),
             wifi_open_at_press: false,
+            text_input: super::text_input::TextInput::default(),
             popup_active: popupstate::Active::NONE,
             coalesce_armed: false,
             settings_reload: None,
@@ -605,8 +614,8 @@ impl App {
             return;
         }
         let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
-        // a press on the panel while the network menu is open closes the menu (the grab belongs to this client, so the
-        // compositor sends no `popup_done` for it); the click on the Wi-Fi item itself then must not open it again
+        // a press on the panel while the network menu is open closes the menu (a press on another program's window closes it
+        // by taking the keyboard away, `KeyboardHandler::leave`); the click on the Wi-Fi item itself then must not open it again
         if matches!(ev, Ev::Button { down: true, .. }) {
             self.wifi_open_at_press = self.wifi_popup.is_open();
             if self.wifi_open_at_press {

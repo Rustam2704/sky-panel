@@ -202,10 +202,41 @@ fn editing_keys_work_on_characters() {
 }
 
 #[test]
+fn the_input_method_deletes_bytes_around_the_cursor_and_never_half_a_character() {
+    let mut e = Edit { value: "aбв€d".into(), cursor: 3, show: false }; // bytes: a=1 б=2 в=2 €=3 d=1; the cursor is before €
+    e.delete_around(2, 3); // "в" before, "€" after
+    assert_eq!((e.value.as_str(), e.cursor), ("aбd", 2));
+    e.delete_around(1, 0); // one byte of the two-byte "б": the whole character goes
+    assert_eq!((e.value.as_str(), e.cursor), ("ad", 1));
+    e.delete_around(99, 99); // more than there is: everything, no panic
+    assert_eq!((e.value.as_str(), e.cursor), ("", 0));
+    e.delete_around(1, 1);
+    assert_eq!((e.value.as_str(), e.cursor), ("", 0));
+}
+
+#[test]
+fn what_the_on_screen_keyboard_types_goes_into_the_line_being_typed_and_nowhere_else() {
+    use crate::wayland::text_input::Change;
+    let mut menu = WifiPopup::default();
+    let key = row("Cafe").key;
+    assert!(!menu.text(&[Change::Insert("x".into())]), "no line is open: the text has nowhere to go");
+    assert_eq!(menu.edit.value, "");
+    menu.expand(Expanded::Password(key.clone()));
+    assert!(menu.line_typed());
+    assert!(!menu.typing(), "typing is a fact of an OPEN menu: this one has no window");
+    assert!(menu.text(&[Change::Insert("qwer".into())]));
+    assert!(menu.text(&[Change::Delete { before: 1, after: 0 }, Change::Insert("ty".into())]));
+    assert_eq!((menu.edit.value.as_str(), menu.edit.cursor), ("qwety", 5));
+    menu.expand(Expanded::Active(key));
+    assert!(!menu.text(&[Change::Insert("x".into())]), "the Disconnect line takes no text");
+    assert_eq!(menu.edit.value, "", "and the key typed before is gone with its line");
+}
+
+#[test]
 fn the_click_that_closed_the_menu_does_not_reopen_it_and_the_keyboard_goes_back() {
     assert!(toggled(false, false));
     assert!(!toggled(true, true));
-    assert!(!toggled(false, true), "the press ended the grab: this click only closed the menu");
+    assert!(!toggled(false, true), "the press closed the menu: this click only finishes that press");
     assert_eq!((interactivity(true), interactivity(false)), (2, 0));
 }
 

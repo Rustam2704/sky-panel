@@ -16,4 +16,5 @@ pub mod seat_tablet;
 pub mod settings_live;
 pub mod sources;
 pub mod surfaces;
+pub mod text_input;
 pub mod tooltip;
