@@ -237,7 +237,7 @@ impl DockColours {
 
 /// Icon lookup shared by the docks of all panels: the theme chain and a cache of the rasterised icons.
 /// (icon name, box size bits, dpr bits)
-type IconKey = (String, u32, u64);
+type IconKey = (String, u64, u64);
 
 pub struct DockResources {
     themes: RefCell<IconThemes>,
@@ -256,7 +256,9 @@ impl DockResources {
     /// draws nothing (a `Kirigami.Icon` without a source), a name the theme does not know draws the fallback icon of the lookup.
     pub fn icon(&self, name: Option<&str>, box_logical: f64, dpr: f64) -> Option<Rc<Pixmap>> {
         let name = name.filter(|n| !n.is_empty())?;
-        let key = (name.to_string(), box_logical.to_bits() as u32, dpr.to_bits());
+        // the whole bit pattern of the size: `as u32` kept the low half of the mantissa, which is zero for every whole size, so
+        // 44, 62 and 88 px shared one entry and a changed dock scale went on drawing the old resolution (P1-4)
+        let key = (name.to_string(), box_logical.to_bits(), dpr.to_bits());
         if let Some(hit) = self.cache.borrow().get(&key) {
             return hit.clone();
         }

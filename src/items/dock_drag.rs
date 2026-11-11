@@ -75,9 +75,13 @@ impl Drag {
         sync
     }
 
-    /// `onReleased` of the left button (`:198`): `if (mouse.button === Left && dragMoved) endDrag()`.
+    /// `onReleased` of the left button (`:198`): `if (mouse.button === Left && dragMoved) endDrag()`. The original leaves a press
+    /// that did not move to `onClicked`; here a click is delivered only when the button goes up over the same slot, so a press let
+    /// go a few pixels off it was never ended and `active()` kept the dock's hover off until the next click (P1-2). The release of
+    /// the left button is the one event that always ends a press: the slot is cleared here in both cases, `moved` stays for the
+    /// click that may follow.
     pub fn released(&mut self) -> bool {
-        if self.moved { self.end() } else { false }
+        self.end()
     }
 
     /// `onClicked` (`:200-204`): whether the click is the end of a drag (`dragged`), which does nothing. A left click resets the state.
@@ -107,6 +111,16 @@ pub fn move_to(dragged_index: Option<usize>, target: Option<usize>) -> Option<(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_released_without_moving_is_over_even_when_no_click_follows() {
+        let mut d = Drag::default();
+        d.press(Key::from("a"), 10.0);
+        assert!(d.active());
+        assert!(!d.released(), "nothing was dragged: no syncLaunchers()");
+        assert!(!d.active(), "the press ended with the button: hover works again");
+        assert!(!d.clicked(true), "a click that does arrive is an ordinary click");
+    }
 
     #[test]
     fn a_motion_under_ten_pixels_is_no_drag_and_the_tenth_pixel_starts_it() {

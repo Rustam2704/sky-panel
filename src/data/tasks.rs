@@ -440,15 +440,12 @@ impl TasksModel {
         self.sort_map = keys.clone();
         let mut sorted = keys;
         let me = &*self;
-        sorted.sort_by(|a, b| {
-            let (Some(ra), Some(rb)) = (me.row(a), me.row(b)) else { return std::cmp::Ordering::Equal };
-            if me.less(ra, rb, only_launchers) {
-                std::cmp::Ordering::Less
-            } else if me.less(rb, ra, only_launchers) {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
+        // `std::stable_sort(..., lessThan)` of the original. Not `slice::sort_by`: that one may panic when the comparison is not
+        // a total order, and `less` is not one (launcher against launcher goes by the source order, launcher against window by
+        // the launcher position, a key without a row is equal to everything) - with panic = abort that is the panel gone (P5-2).
+        stable_sort_by_less(&mut sorted, |a, b| match (me.row(a), me.row(b)) {
+            (Some(ra), Some(rb)) => me.less(ra, rb, only_launchers),
+            _ => false,
         });
         self.sort_map = sorted;
     }
@@ -812,6 +809,19 @@ pub fn dump_rows(output: &str, rows: &[TopRow]) -> Value {
     })
 }
 
+/// A stable sort that asks nothing of `less` beyond being callable: binary-free insertion (an element moves left past every
+/// neighbour it is less than). For a strict weak order the result is the stable sorted order; for anything else it is some
+/// order of the same elements, reached without a panic. The list is the dock's tasks: tens of elements.
+fn stable_sort_by_less<T>(items: &mut [T], mut less: impl FnMut(&T, &T) -> bool) {
+    for end in 1..items.len() {
+        let mut at = end;
+        while at > 0 && less(&items[at], &items[at - 1]) {
+            items.swap(at, at - 1);
+            at -= 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,6 +878,23 @@ mod tests {
     const PINNED: [&str; 3] = ["kitty", "firefox", "dolphin"];
 
     // parity: DCK-001
+    #[test]
+    fn the_sort_of_the_task_order_is_stable_and_survives_a_comparison_that_is_no_order() {
+        // a strict weak order: the same result as the standard stable sort, equal elements keep their order
+        let mut pairs = vec![(2, 'a'), (1, 'b'), (2, 'c'), (0, 'd'), (1, 'e')];
+        let mut expected = pairs.clone();
+        expected.sort_by_key(|p| p.0);
+        stable_sort_by_less(&mut pairs, |l, r| l.0 < r.0);
+        assert_eq!(pairs, expected);
+        // rock-paper-scissors (0 < 1 < 2 < 0): `slice::sort_by` is allowed to panic on this; here every element is still there
+        let mut cycle: Vec<u32> = (0..60).map(|i| i % 3).collect();
+        stable_sort_by_less(&mut cycle, |l, r| (l + 1) % 3 == *r);
+        assert_eq!(cycle.len(), 60);
+        assert_eq!(cycle.iter().filter(|v| **v == 0).count(), 20);
+        let mut empty: Vec<u32> = Vec::new();
+        stable_sort_by_less(&mut empty, |l, r| l < r);
+    }
+
     #[test]
     fn the_pinned_launchers_are_the_rows_in_list_order() {
         let mut m = TasksModel::new();

@@ -167,13 +167,25 @@ fn string_of(v: Option<&OwnedValue>) -> String {
     v.and_then(|v| <&str>::try_from(&**v).ok()).unwrap_or_default().to_string()
 }
 
+/// What an item may hand over as `IconPixmap`: the data comes from another program and is kept for as long as the item lives.
+/// A tray icon is drawn at a few dozen pixels; the sizes applications send go up to 256. Larger pictures and a longer list are
+/// not copied at all (P4-2).
+const PIXMAP_MAX_SIDE: i32 = 1024;
+const PIXMAP_MAX_COUNT: usize = 32;
+
 fn pixmaps_of(v: Option<&OwnedValue>) -> Vec<Argb> {
     let Some(Value::Array(array)) = v.map(|v| &**v) else { return Vec::new() };
     let mut out = Vec::new();
     for entry in array.iter() {
+        if out.len() == PIXMAP_MAX_COUNT {
+            break;
+        }
         let Value::Structure(s) = menu::unwrap_variant(entry) else { continue };
         let fields = s.fields();
         let (Some(Value::I32(w)), Some(Value::I32(h)), Some(Value::Array(bytes))) = (fields.first().map(menu::unwrap_variant), fields.get(1).map(menu::unwrap_variant), fields.get(2).map(menu::unwrap_variant)) else { continue };
+        if *w > PIXMAP_MAX_SIDE || *h > PIXMAP_MAX_SIDE {
+            continue;
+        }
         let data: Vec<u8> = bytes.iter().filter_map(|b| if let Value::U8(b) = b { Some(*b) } else { None }).collect();
         // a pixmap whose byte count is not w * h * 4 is the item's mistake: skipped, as `imageVectorToPixmap` skips a bad image
         if *w > 0 && *h > 0 && data.len() == (*w as usize) * (*h as usize) * 4 {
@@ -723,6 +735,15 @@ mod tests {
         assert_eq!(split_key("org.kde.foo/a/b"), Some(("org.kde.foo", "/a/b")));
         assert_eq!(split_key("nope"), None, "Invalid notifierItemId");
         assert_eq!(split_key("/path-only"), None);
+    }
+
+    #[test]
+    fn oversized_and_endless_icon_pixmaps_are_not_kept() {
+        // P4-2: another program decides what `IconPixmap` holds; only the byte count was checked
+        let big = ov(Value::Array(vec![pixmap(PIXMAP_MAX_SIDE + 1, 1, 0xff), pixmap(1, PIXMAP_MAX_SIDE + 1, 0xff), pixmap(2, 2, 0x10)].into()));
+        assert_eq!(pixmaps_of(Some(&big)), vec![Argb { w: 2, h: 2, data: vec![0x10; 16] }]);
+        let many = ov(Value::Array((0..PIXMAP_MAX_COUNT + 8).map(|_| pixmap(1, 1, 0x20)).collect::<Vec<_>>().into()));
+        assert_eq!(pixmaps_of(Some(&many)).len(), PIXMAP_MAX_COUNT);
     }
 
     #[test]

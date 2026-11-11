@@ -476,8 +476,11 @@ pub fn services_from_cmd_line(db: &ServiceDb, cmd_line: &str) -> Vec<Service> {
     }
     if services.is_empty() {
         let ignore = cmd == "perl" || slash.filter(|s| *s > 0).is_some_and(|s| &cmd[s + 1..] == "perl");
-        if ignore {
-            return services_from_cmd_line(db, cmd_line.get(first_space.map_or(0, |s| s + 1)..).unwrap_or(""));
+        // the interpreter is skipped and the rest of the line is looked up. Only when there IS a rest: a command line that is
+        // just `perl` (or `/usr/bin/perl`) has no space, and "the rest" was the same string again - endless recursion, the panel
+        // died with a stack overflow for as long as such a window was open (P3-1)
+        if ignore && let Some(rest) = first_space.and_then(|s| cmd_line.get(s + 1..)).filter(|rest| !rest.is_empty()) {
+            return services_from_cmd_line(db, rest);
         }
     }
     // `QStandardPaths::findExecutable` + `new KService(processName, cmdLine, QString())` (an ad-hoc service with no desktop file and
@@ -535,6 +538,17 @@ mod tests {
         let p = dir.join(rel);
         fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
         fs::write(p, text).expect("write");
+    }
+
+    #[test]
+    fn a_command_line_that_is_only_the_interpreter_ends_instead_of_recursing() {
+        // P3-1: `perl` alone has no "rest of the line" to look up; this used to call itself with the same string until the stack ran out
+        let (db, root) = db();
+        assert!(services_from_cmd_line(&db, "perl").is_empty());
+        assert!(services_from_cmd_line(&db, "/usr/bin/perl").is_empty());
+        assert!(services_from_cmd_line(&db, "perl ").is_empty(), "a trailing space leaves an empty rest");
+        assert!(services_from_cmd_line(&db, "perl /usr/bin/no-such-script-for-this-test").is_empty(), "the rest is looked up, once");
+        let _ = fs::remove_dir_all(root);
     }
 
     fn db() -> (ServiceDb, PathBuf) {
