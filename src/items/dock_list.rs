@@ -45,6 +45,13 @@ pub fn size(n: usize) -> (i32, i32) {
     ((ROW_W + 2.0 * PAD) as i32, ((ROW_H).max(ROW_STEP * n as f64 - 2.0) + 2.0 * PAD) as i32)
 }
 
+/// How much of a list of `n` rows is in its window at drop offset `offset`: the height, from the window's top, that the shifted
+/// picture covers (`drop` moves up inside the clipped window). What lies behind the list (the blur) follows it.
+pub fn shown(n: usize, offset: f64) -> i32 {
+    let h = f64::from(size(n).1);
+    (h + offset).round().clamp(0.0, h) as i32
+}
+
 /// A row's rectangle in the window: `x: pad, y: pad + index * 36` (`:231-233`).
 pub fn row_rect(i: usize) -> (f64, f64, f64, f64) {
     (PAD, PAD + ROW_STEP * i as f64, ROW_W, ROW_H)
@@ -99,6 +106,9 @@ pub enum Act {
     Map,
     /// `listPopup.visible = false`
     Unmap,
+    /// `dropOut` ran to its end: nothing of the list is left in its window, and the window's LAST picture says so (the compositor
+    /// fades the last picture of a window that goes: a list caught half way up would stand there and fade). `Unmap` follows.
+    Vanish,
     /// the rows, their light or the drop offset changed
     Redraw,
     /// a drop animation runs: ask for frames until [`ListModel::animating`] is false
@@ -188,7 +198,9 @@ impl ListModel {
             }
             Anim::Out { start, .. } if now - start >= DROP_MS => {
                 self.offset = -self.height();
-                self.closed()
+                let mut acts = vec![Act::Vanish];
+                acts.extend(self.closed());
+                acts
             }
             _ => vec![Act::Redraw],
         }
@@ -501,7 +513,7 @@ mod tests {
         assert_eq!(m.hide_fired(50.0, up, false), [Act::Animate], "the drop-out runs first");
         assert!(up);
         assert_eq!(m.hide_fired(60.0, up, false), [], "already dropping out");
-        assert_eq!(track(m.tick(80.0), &mut up), [Act::Unmap]);
+        assert_eq!(track(m.tick(80.0), &mut up), [Act::Vanish, Act::Unmap], "the last picture is the empty one, then the window goes");
         assert!(!up);
         assert_eq!(m.anchor, None);
     }

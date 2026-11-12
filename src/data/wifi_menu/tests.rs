@@ -78,7 +78,10 @@ impl NmBus for Fake {
     /// `networkmodel.cpp:228-345`: register fake event delivery.
     fn subscribe(&self, tx: mpsc::Sender<NmEvent>) -> Result<(), String> {
         *self.event.lock().unwrap() = Some(tx);
-        Ok(())
+        // as the system bus adapter: the call lasts as long as the listening does (it does not return while the bus lives)
+        loop {
+            std::thread::park();
+        }
     }
 }
 

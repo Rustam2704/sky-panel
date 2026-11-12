@@ -469,6 +469,7 @@ impl App {
                     open_changed = true;
                 }
                 Act::Redraw => self.dock_list_draw(target),
+                Act::Vanish => self.dock_list_vanish(target),
                 Act::Resize => self.dock_list_resize(target),
                 Act::Animate => self.dock_list_animate(target),
             }
@@ -539,6 +540,7 @@ impl App {
         if let Some(ui) = dock.ui.ui.as_mut()
             && let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, geo.dpr)
         {
+            win.set_shown(list::shown(wins.len(), offset));
             win.set_content(&mut env, pm);
         }
         log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string())]);
@@ -578,8 +580,17 @@ impl App {
         }
         let mut env = Env { globals, compositor, pool, qh };
         if let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, l.dpr) {
+            l.win.set_shown(list::shown(wins.len(), offset));
             l.win.set_content(&mut env, pm);
         }
+    }
+
+    /// The drop-out of the list of `target` ended: its window's last picture is the empty one (the model's `Unmap` follows).
+    fn dock_list_vanish(&mut self, target: &TargetId) {
+        let App { dock, globals, compositor, pool, qh, .. } = self;
+        let Some(l) = dock.ui.list.as_mut().filter(|l| &l.target == target) else { return };
+        let mut env = Env { globals, compositor, pool, qh };
+        l.win.vanish(&mut env);
     }
 
     /// The open list has another number of rows or another slot: the same window is placed again, centred on its slot.
@@ -1115,6 +1126,7 @@ impl App {
                     self.dock_list_close(target);
                 }
                 Act::Redraw => self.dock_list_draw(target),
+                Act::Vanish => self.dock_list_vanish(target),
                 Act::Resize => self.dock_list_resize(target),
                 Act::Animate => self.dock_list_animate(target),
             }

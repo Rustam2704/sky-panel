@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use crate::log;
+
 /// A scan that never reports its end is no longer shown as running after this long.
 const SCAN_WAIT: Duration = Duration::from_secs(15);
 
@@ -128,12 +130,19 @@ impl Worker {
     fn run(mut self, rx: mpsc::Receiver<Message>) {
         let (events, event_rx) = mpsc::channel();
         let (event_bus, event_tx) = (Arc::clone(&self.bus), self.tx.clone());
+        // Two threads, because `subscribe` may stay in its call for as long as the bus lives (the system bus adapter reads the
+        // signal stream there): one listens, the other hands every signal to the model while the first is still listening.
+        // (Forwarding only after `subscribe` returned never forwarded a live signal: the menu learned of a change only at its
+        // next opening.) The forwarder ends when the listener is gone and with the model.
         thread::spawn(move || {
-            if event_bus.subscribe(events).is_ok() {
-                while event_rx.recv().is_ok() {
-                    if event_tx.send(Message::Event).is_err() {
-                        break;
-                    }
+            if let Err(error) = event_bus.subscribe(events) {
+                log::error("wifi-menu", &[("state", "listen-failed"), ("error", &error)]);
+            }
+        });
+        thread::spawn(move || {
+            while event_rx.recv().is_ok() {
+                if event_tx.send(Message::Event).is_err() {
+                    break;
                 }
             }
         });
@@ -306,6 +315,10 @@ impl Worker {
             Ok(data) => self.raw = data,
             Err(error) => {
                 self.raw = before;
+                // said once per text: the menu keeps the last picture it could read, and the journal says why
+                if self.global_error.as_deref() != Some(error.as_str()) {
+                    log::error("wifi-menu", &[("state", "read-failed"), ("error", &error)]);
+                }
                 self.global_error = Some(error);
                 return;
             }

@@ -176,6 +176,8 @@ pub struct Win {
     blur: Option<ExtBackgroundEffectSurfaceV1>,
     shadow: Option<OrgKdeKwinShadow>,
     pub size: (i32, i32),
+    /// how much of the window the picture covers, logical px from the top (`None`: all of it); the blur behind follows it
+    shown: Option<i32>,
     content: Option<Pixmap>,
     buffer: Option<Buffer>,
     configured: bool,
@@ -229,7 +231,7 @@ impl Win {
         }
         spec.layer.get_popup(&popup);
         surface.commit();
-        Some(Win { which: spec.which, generation: spec.generation, surface, xdg, popup, plasma, viewport, blur, shadow, size: spec.size, content: None, buffer: None, configured: false })
+        Some(Win { which: spec.which, generation: spec.generation, surface, xdg, popup, plasma, viewport, blur, shadow, size: spec.size, shown: None, content: None, buffer: None, configured: false })
     }
 
     pub fn surface(&self) -> &WlSurface {
@@ -241,6 +243,26 @@ impl Win {
         self.content = Some(pixmap);
         if self.configured {
             self.attach(env);
+        }
+    }
+
+    /// The picture covers only the top `rows` logical px of the window (the list on its way in or out). Goes out with the next picture.
+    pub fn set_shown(&mut self, rows: i32) {
+        self.shown = Some(rows);
+    }
+
+    /// The window's last picture before it goes: nothing. An empty picture, no blur behind it, no shadow around it, so what the
+    /// compositor animates away after the window is gone is nothing either. The window is not used after this; dropping it closes it.
+    pub fn vanish(&mut self, env: &mut Env<'_>) {
+        if let Some(s) = self.shadow.take() {
+            if let Some(m) = env.globals.shadow.as_ref() {
+                m.unset(&self.surface);
+            }
+            s.destroy();
+        }
+        self.shown = Some(0);
+        if let Some(empty) = self.content.as_ref().and_then(|pm| Pixmap::new(pm.width(), pm.height())) {
+            self.set_content(env, empty);
         }
     }
 
@@ -260,9 +282,16 @@ impl Win {
             return;
         }
         self.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
-        if let (Some(blur), Ok(region)) = (&self.blur, Region::new(env.compositor)) {
-            region.add(0, 0, w, h);
-            blur.set_blur_region(Some(region.wl_region()));
+        if let Some(blur) = &self.blur {
+            let shown = self.shown.map_or(h, |s| s.clamp(0, h));
+            match Region::new(env.compositor) {
+                Ok(region) if shown > 0 => {
+                    region.add(0, 0, w, shown);
+                    blur.set_blur_region(Some(region.wl_region()));
+                }
+                Ok(_) => blur.set_blur_region(None),
+                Err(_) => {}
+            }
         }
         self.surface.commit();
         self.buffer = Some(buffer);
