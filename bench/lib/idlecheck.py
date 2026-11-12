@@ -142,13 +142,15 @@ def main(argv):
                 problems.append(f'surface {sid}: fire commits {fire_c / dur:.2f}/s, want 13..17.5 (60 ms cadence)')
             if not 0.8 <= clock_c / dur <= 2.0:
                 problems.append(f'surface {sid}: clock commits {clock_c / dur:.2f}/s (kinds with the clock), want about 1')
-            if s['frames'] > fire_c:
-                problems.append(f'surface {sid}: {s["frames"]} frame requests for {fire_c} fire commits')
         else:
-            if fire_c or s['frames']:
-                problems.append(f'surface {sid}: fire commits {fire_c}, frame requests {s["frames"]} with the fire hidden')
+            if fire_c:
+                problems.append(f'surface {sid}: fire commits {fire_c} with the fire hidden')
             if not 0.8 <= clock_c / dur <= 2.0:
                 problems.append(f'surface {sid}: clock commits {clock_c / dur:.2f}/s, want about 1')
+        # every commit carries one frame request and the next commit waits for its callback (review 11.11 A1, 7c702adb); a frame
+        # request without a commit would wake the panel every frame with nothing to draw
+        if s['frames'] > s['commits']:
+            problems.append(f'surface {sid}: {s["frames"]} frame requests for {s["commits"]} commits (a frame request goes only with a commit)')
         if s['max_area'] >= 25:
             problems.append(f'surface {sid}: a damage rectangle covers {s["max_area"]:.1f} % of the surface')
     for p in problems:

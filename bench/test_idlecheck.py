@@ -1,6 +1,6 @@
 """lib/idlecheck.py (BENCH idle, plan step 1.4) against synthetic wayland-backend traces: a clean 60 ms fire + 1 s clock trace passes, and
 each mutation that the scenario must catch fails: a whole-surface commit, damage outside the clock/fire rectangles, a fire commit
-rate that is wrong, a frame request without an animation, a hidden panel that still commits. No KDE binary is started."""
+rate that is wrong, a frame request without a commit, a hidden panel that still commits. No KDE binary is started."""
 import subprocess
 import sys
 import tempfile
@@ -37,7 +37,7 @@ def trace(seconds=10, fire=True, clock=True, mutate=None):
     for i in range(n if fire else 0):
         out += commit(E0 + 1 + i * 0.06, FIRE, frame=True)
     for s in range(seconds if clock else 0):
-        out += commit(E0 + 1 + s + 0.008, CLOCK)
+        out += commit(E0 + 1 + s + 0.008, CLOCK, frame=True)
     if mutate:
         out = mutate(out)
     return "\n".join(out) + "\n"
@@ -76,10 +76,17 @@ class IdleCheckTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("clock commits", out)
 
-    def test_frame_requests_without_fire_fail_in_no_fire_mode(self):
-        rc, out = self.run_check(trace(fire=False, mutate=lambda t: t + commit(E0 + 5.5, CLOCK, frame=True)), "--fire", "no")
+    def test_a_frame_request_without_a_commit_fails(self):
+        lone = [f"{stamp(E0 + 5.5)} -> wl_surface@30.frame(new id wl_callback@51)"]
+        for args in ((), ("--fire", "no")):
+            rc, out = self.run_check(trace(fire=not args, mutate=lambda t: t + lone), *args)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("frame requests", out)
+
+    def test_fire_commits_fail_in_no_fire_mode(self):
+        rc, out = self.run_check(trace(fire=True), "--fire", "no")
         self.assertEqual(rc, 1, out)
-        self.assertIn("frame requests", out)
+        self.assertIn("with the fire hidden", out)
 
     def test_clock_only_passes_in_no_fire_mode(self):
         rc, out = self.run_check(trace(fire=False), "--fire", "no")

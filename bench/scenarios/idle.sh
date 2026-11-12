@@ -8,7 +8,7 @@
 # smaps_rollup + utime/stime ticks), 2 outputs 2880x1800 (V1 at 1.4), real fire sheets of ~/.local/share/sky-desktop/fire, real clock.
 #   window 1 (WAYLAND_DEBUG trace, PANEL_RUST_IDLE_SECS, default 60 s): commits per surface, damage rectangles of every commit,
 #       frame requests; lib/idlecheck.py: every rectangle inside the clock picture or the fire cell, fire at the 60 ms cadence, clock 1/s,
-#       frame requests only with fire commits, no whole-surface commit;
+#       a frame request only with a commit (every commit carries one since 7c702adb), no whole-surface commit;
 #   window 2 (screens off = fire hidden, 10 s): ZERO commits/frames/attaches and ZERO context switches of every thread (no timer, no poll);
 #       screens back on: the fire is back;
 #   window 3 (a fresh panel WITHOUT the trace, 60 s): CPU % (user+sys ticks), PSS/RSS/threads, context switches per second;
