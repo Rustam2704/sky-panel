@@ -904,14 +904,14 @@ impl App {
 // ---------------------------------------------------------------------------------------------- protocol events
 
 impl Dispatch2<ZwlrLayerSurfaceV1, App> for PanelData {
-    fn event(&self, app: &mut App, _: &ZwlrLayerSurfaceV1, event: zwlr_layer_surface_v1::Event, _: &Connection, _: &QueueHandle<App>) {
+    fn event(&self, app: &mut App, _: &ZwlrLayerSurfaceV1, event: zwlr_layer_surface_v1::Event, _: &Connection, qh: &QueueHandle<App>) {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 app.panel_configure(self.id, serial, width, height);
             }
-            // the compositor closed the surface (output removed): the panel goes with it, nothing is recreated here;
-            // a returning output arrives as a new wl_output global
-            zwlr_layer_surface_v1::Event::Closed => app.remove_panel(self.id, "closed"),
+            // the compositor closed the surface: the panel's state goes whole, and if the output is still announced the panel is created
+            // again once by the same path as for a new output (review A4); a gone output returns as a new wl_output global
+            zwlr_layer_surface_v1::Event::Closed => app.panel_closed(qh, self.id),
         }
     }
 }

@@ -9,8 +9,9 @@
 //! * role: `eDP-*` is `main`, every other connector is `copy` (sky-panel.js:202); the internal output off leaves
 //!   copies only (clamshell, test_sky_panel_js.py:164);
 //! * a panel appears for every output the compositor announces, with its final values at once (R5 3: +229 ms on re-plug);
-//! * a removed output takes its panel with it (R5 3), `closed` on a layer surface ends that panel and nothing is
-//!   recreated by a timer: a returning output is a new `wl_output` global and gets a new panel;
+//! * a removed output takes its panel with it (R5 3); `closed` on a layer surface ends that panel's state completely and, if the
+//!   output is still announced, the panel is created again once through the normal `add_panel` (review A4); if the output is
+//!   gone, a returning output is a new `wl_output` global and gets a new panel. No timer, no retry;
 //! * sleep/resume: the original has no code (R1 4.2); here every `configure` redraws, which is the only thing a resume
 //!   needs, and an output that came back is simply a new global.
 
@@ -95,6 +96,32 @@ impl Roster {
     }
 }
 
+/// What follows a `zwlr_layer_surface_v1.closed` (review A4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterClosed {
+    /// the compositor still announces the output: the panel is created again once, by the same function as for a new output
+    Recreate,
+    /// the output is gone: its removal (or its return as a new global) goes the normal output path
+    WaitForOutput,
+}
+
+/// `closed` arrived while the output is `still_announced` or not.
+pub fn after_closed(still_announced: bool) -> AfterClosed {
+    if still_announced { AfterClosed::Recreate } else { AfterClosed::WaitForOutput }
+}
+
+impl App {
+    /// `zwlr_layer_surface_v1.closed` of panel `id`: its state is destroyed whole, then the creation path runs again if the output is
+    /// still bound.
+    pub(crate) fn panel_closed(&mut self, qh: &QueueHandle<App>, id: u32) {
+        let Some(output) = self.panels.iter().find(|p| p.id == id).map(|p| p.output.clone()) else { return };
+        self.remove_panel_of(&output, "closed");
+        if after_closed(self.output_state.info(&output).is_some()) == AfterClosed::Recreate {
+            self.add_panel(qh, output);
+        }
+    }
+}
+
 impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
@@ -175,6 +202,13 @@ mod tests {
         let only_internal = roster(&[("eDP-1", &[])]);
         assert!(!only_internal.clamshell() && only_internal.len() == 1);
         assert!(roster(&[]).is_empty());
+    }
+
+    /// review A4: closed with the output still announced asks for one re-creation, with the output gone for none
+    #[test]
+    fn closed_recreates_only_while_the_output_is_announced() {
+        assert_eq!(after_closed(true), AfterClosed::Recreate);
+        assert_eq!(after_closed(false), AfterClosed::WaitForOutput);
     }
 
     #[test]

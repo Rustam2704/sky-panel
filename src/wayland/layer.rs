@@ -78,9 +78,10 @@ struct Draw {
     scene: Option<Scene>,
     /// damage (device px) painted into the canvas's future, not yet committed
     pending: Damage,
-    /// generation of the outstanding `wl_surface.frame` request; `None` = no callback is expected
-    frame_wait: Option<u32>,
-    frame_gen: u32,
+    /// commits paced by the compositor's `wl_surface.frame` callbacks (review A1)
+    pacer: Pacer,
+    /// the last `take` failed (all buffers busy or the pool failed): logged once on the way in, not on every retry
+    buffer_failed: bool,
     /// `fireVisible` of step 1.7 for this panel: false = locked, screen off or a fullscreen window on this output
     visible: bool,
     /// commits made (observable in the bench log: `commit` events are counted by the checker from the wire, this one is for tests)
@@ -94,9 +95,50 @@ struct Draw {
     strip_dirty: bool,
 }
 
+/// One redraw request per surface: after a commit the next one waits for the `wl_surface.frame` callback of the previous one
+/// (damage added meanwhile stays pending = the surface is dirty); a commit that could not get a buffer leaves the damage pending too
+/// and asks for a callback, so the callback serves the retry (review A1).
+#[derive(Default)]
+struct Pacer {
+    /// generation of the outstanding `wl_surface.frame` request; `None` = no callback is expected
+    wait: Option<u32>,
+    generation: u32,
+}
+
+impl Pacer {
+    /// The compositor has not yet shown the previous commit: new damage waits for its callback.
+    fn must_wait(&self) -> bool {
+        self.wait.is_some()
+    }
+
+    /// A commit is going out: the generation of the frame request to make with it (`None` = one is outstanding already).
+    fn ask(&mut self) -> Option<u32> {
+        if self.wait.is_some() {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.wait = Some(self.generation);
+        Some(self.generation)
+    }
+
+    /// A frame callback: true = it is the outstanding one, the dirty surface is drawn now.
+    fn done(&mut self, wait: u32) -> bool {
+        if self.wait != Some(wait) {
+            return false; // a callback of an earlier wait that was reset
+        }
+        self.wait = None;
+        true
+    }
+
+    /// An explicit full repaint or a hidden surface: no callback is waited for (the compositor may never send it).
+    fn reset(&mut self) {
+        self.wait = None;
+    }
+}
+
 impl Draw {
     fn new() -> Draw {
-        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), frame_wait: None, frame_gen: 0, visible: true, commits: 0, interaction: None, popup: None, strip_dirty: false }
+        Draw { built_for: None, canvas: None, scene: None, pending: Damage::new(), pacer: Pacer::default(), buffer_failed: false, visible: true, commits: 0, interaction: None, popup: None, strip_dirty: false }
     }
 }
 
@@ -243,8 +285,8 @@ impl Panel {
         // (the screen was off) is not waited for
         self.draw.pending.clear();
         self.draw.pending.add(IRect::full(size));
-        self.draw.frame_wait = None;
-        self.flush(env, false);
+        self.draw.pacer.reset();
+        self.flush(env);
     }
 
     /// New canvas and scene for a new size or scale (all shm buffers of the old size go with the old canvas).
@@ -321,9 +363,10 @@ impl Panel {
         log::info("hit-table", &[("surface", &self.surface.id().protocol_id().to_string()), ("output", self.label()), ("areas", &areas.join(" "))]);
     }
 
-    /// Paint the pending rectangle into the canvas, write it into a buffer, attach, damage, commit. `animation` asks for a frame
-    /// callback (and only an animation commit does): the next animation commit waits for it.
-    fn flush(&mut self, env: &mut DrawEnv<'_>, animation: bool) {
+    /// Paint the pending rectangle into the canvas, write it into a buffer, attach, damage, commit with a frame request: the next
+    /// commit waits for its callback. No buffer: the damage stays pending and an empty commit carries the frame request, so the
+    /// callback draws the surface again (nothing else would).
+    fn flush(&mut self, env: &mut DrawEnv<'_>) {
         let label = self.output_name.as_deref().unwrap_or("?");
         let (Some(canvas), Some(scene)) = (self.draw.canvas.as_mut(), self.draw.scene.as_mut()) else { return };
         let damage = self.draw.pending.clipped(canvas.size());
@@ -342,10 +385,19 @@ impl Panel {
                     BufferError::Busy => "buffers-busy".to_string(),
                     BufferError::Create(m) => m.clone(),
                 };
-                log::error("buffer-failed", &[("output", label), ("error", &what)]);
+                // a journal line on the way into the failed state only; the retries on the frame callbacks are silent, a take that
+                // works (a buffer was released) ends the state
+                if !std::mem::replace(&mut self.draw.buffer_failed, true) {
+                    log::error("buffer-failed", &[("output", label), ("error", &what)]);
+                }
+                if let Some(wait) = self.draw.pacer.ask() {
+                    self.surface.frame(env.qh, FrameData { id: self.id, wait });
+                    self.surface.commit();
+                }
                 return;
             }
         };
+        self.draw.buffer_failed = false;
         if canvas.buffer(index).attach_to(&self.surface).is_err() {
             return;
         }
@@ -353,27 +405,25 @@ impl Panel {
         for r in damage.rects() {
             self.surface.damage_buffer(r.x0, r.y0, r.width(), r.height());
         }
-        if animation && self.draw.frame_wait.is_none() {
-            self.draw.frame_gen = self.draw.frame_gen.wrapping_add(1);
-            self.surface.frame(env.qh, FrameData { id: self.id, wait: self.draw.frame_gen });
-            self.draw.frame_wait = Some(self.draw.frame_gen);
+        if let Some(wait) = self.draw.pacer.ask() {
+            self.surface.frame(env.qh, FrameData { id: self.id, wait });
         }
         self.surface.commit();
         self.draw.commits += 1;
     }
 
-    /// Record damage and commit it; an animation commit waits for the frame callback of the previous one.
-    fn commit_damage(&mut self, damage: IRect, animation: bool, env: &mut DrawEnv<'_>) {
-        self.commit_damages(&Damage::of(damage), animation, env);
+    /// Record damage and commit it; a commit waits for the frame callback of the previous one.
+    fn commit_damage(&mut self, damage: IRect, env: &mut DrawEnv<'_>) {
+        self.commit_damages(&Damage::of(damage), env);
     }
 
     /// The same for a set of rectangles (kept apart, not merged into their bounding box).
-    fn commit_damages(&mut self, damage: &Damage, animation: bool, env: &mut DrawEnv<'_>) {
+    fn commit_damages(&mut self, damage: &Damage, env: &mut DrawEnv<'_>) {
         self.draw.pending.add_all(damage);
-        if animation && self.draw.frame_wait.is_some() {
+        if self.draw.pacer.must_wait() {
             return;
         }
-        self.flush(env, animation);
+        self.flush(env);
     }
 
     /// One 60 ms step of the fire: damage of the sprites only.
@@ -382,7 +432,7 @@ impl Panel {
             return;
         }
         if let Some(d) = self.draw.scene.as_mut().and_then(Scene::on_fire_tick) {
-            self.commit_damage(d, true, env);
+            self.commit_damage(d, env);
         }
     }
 
@@ -392,7 +442,7 @@ impl Panel {
             return;
         }
         if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.on_second(now)) {
-            self.commit_damage(d, false, env);
+            self.commit_damage(d, env);
         }
         // a new day can change the date's width: the panel is laid out again
         self.relayout_if_needed(env);
@@ -404,7 +454,7 @@ impl Panel {
             return;
         }
         if let Some(d) = self.draw.scene.as_mut().map(|s| s.on_tick(now_ms)).filter(|d| !d.is_empty()) {
-            self.commit_damages(&d, false, env);
+            self.commit_damages(&d, env);
         }
     }
 
@@ -424,7 +474,7 @@ impl Panel {
         }
         if !damage.is_empty() {
             if self.draw.visible {
-                self.commit_damages(&damage, false, env);
+                self.commit_damages(&damage, env);
             } else {
                 self.draw.pending.add_all(&damage);
             }
@@ -448,13 +498,11 @@ impl Panel {
 
     /// The compositor says the frame was shown: deferred animation damage goes out now.
     pub fn frame_done(&mut self, wait: u32, env: &mut DrawEnv<'_>) {
-        if self.draw.frame_wait != Some(wait) {
-            return; // a callback of an earlier wait that was reset
+        if !self.draw.pacer.done(wait) {
+            return;
         }
-        self.draw.frame_wait = None;
         if !self.draw.pending.is_empty() && self.draw.visible {
-            let animation = self.draw.scene.as_ref().is_some_and(Scene::fire_running);
-            self.flush(env, animation);
+            self.flush(env);
         }
     }
 
@@ -469,7 +517,7 @@ impl Panel {
             scene.set_fire_visible(visible);
         }
         if !visible {
-            self.draw.frame_wait = None;
+            self.draw.pacer.reset();
             return;
         }
         let now = env.inputs.now();
@@ -478,7 +526,7 @@ impl Panel {
             self.draw.pending.add(d);
         }
         if !self.draw.pending.is_empty() {
-            self.flush(env, false);
+            self.flush(env);
         }
     }
 
@@ -486,7 +534,7 @@ impl Panel {
     pub fn set_fire(&mut self, assets: &FireAssets, env: &mut DrawEnv<'_>) {
         if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.set_fire(assets)) {
             self.log_scene();
-            self.commit_damage(d, false, env);
+            self.commit_damage(d, env);
         }
     }
 
@@ -578,10 +626,10 @@ impl Panel {
             }
         }
         if let Some(d) = change.damage {
-            self.commit_damage(d, false, env);
+            self.commit_damage(d, env);
         }
         if let Some(d) = icon_damage {
-            self.commit_damage(d, false, env);
+            self.commit_damage(d, env);
         }
         change
     }
@@ -611,7 +659,7 @@ impl Panel {
         }
         damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
         if let Some(d) = damage {
-            self.commit_damage(d, false, env);
+            self.commit_damage(d, env);
         }
         actions
     }
@@ -623,7 +671,7 @@ impl Panel {
         let damage = scene.set_output(self.output_name.as_deref());
         let damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
         if let Some(d) = damage {
-            self.commit_damage(d, false, env);
+            self.commit_damage(d, env);
         }
     }
 
@@ -786,6 +834,35 @@ pub fn make_shadow_buffer(pool: &mut SlotPool) -> Option<Buffer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// review A1: one frame request per surface; damage meanwhile waits; only the outstanding callback releases the draw
+    #[test]
+    fn a_commit_waits_for_the_frame_callback_of_the_previous_one() {
+        let mut p = Pacer::default();
+        assert!(!p.must_wait());
+        let first = p.ask().expect("the first commit asks for a callback");
+        assert!(p.must_wait(), "the surface is dirty-and-waiting until the callback");
+        assert_eq!(p.ask(), None, "one request per surface");
+        assert!(!p.done(first.wrapping_add(1)), "a callback of another wait does nothing");
+        assert!(p.must_wait());
+        assert!(p.done(first));
+        assert!(!p.must_wait());
+        assert!(!p.done(first), "a callback is served once");
+    }
+
+    /// review A1: a commit without a buffer (all busy) still has a callback outstanding, which serves the retry; a reset (hidden,
+    /// full repaint) forgets the wait and a late callback of the old wait is ignored
+    #[test]
+    fn busy_leaves_a_callback_that_serves_the_retry_and_a_reset_forgets_it() {
+        let mut p = Pacer::default();
+        let w = p.ask().unwrap();
+        p.reset();
+        assert!(!p.must_wait());
+        let w2 = p.ask().unwrap();
+        assert_ne!(w, w2);
+        assert!(!p.done(w));
+        assert!(p.done(w2));
+    }
 
     #[test]
     fn generated_enums_carry_the_r5_numbers() {
