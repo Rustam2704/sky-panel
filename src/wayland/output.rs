@@ -119,6 +119,8 @@ impl App {
         if after_closed(self.output_state.info(&output).is_some()) == AfterClosed::Recreate {
             self.add_panel(qh, output);
         }
+        // the panel that was not on screen is gone (or is being created again: then it is waited for)
+        self.check_ready(None);
     }
 }
 
@@ -142,6 +144,8 @@ impl OutputHandler for App {
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.remove_panel_of(&output, "output-gone");
+        // sctk still lists the output while this runs
+        self.check_ready(Some(&output));
     }
 }
 

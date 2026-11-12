@@ -228,6 +228,12 @@ impl Panel {
     }
 
     /// `zwlr_layer_surface_v1.configure`: remember the size, acknowledge, draw.
+    ///
+    /// Width 0 is not a size: the panel asks for `geometry::SIZE` = (0, 47), anchored left and right, so it has no width of its own and
+    /// the compositor's width is all there is (wlr-layer-shell-unstable-v1.xml, `set_size`/`configure`: "If the width or height
+    /// arguments are zero, it means the client should decide its own window dimension"). Such a configure is acknowledged and nothing
+    /// is laid out, drawn or committed for it; the panel stays unsized (or keeps its last real size) until a real one comes. Height 0
+    /// is a real answer: the panel decides its own height.
     pub fn configure(
         &mut self,
         serial: u32,
@@ -236,6 +242,10 @@ impl Panel {
         env: &mut DrawEnv<'_>,
     ) {
         self.layer.ack_configure(serial);
+        if width == 0 {
+            log::info("configure-unsized", &[("output", self.label()), ("width", "0"), ("height", &height.to_string())]);
+            return;
+        }
         let height = if height == 0 { geometry::HEIGHT } else { height };
         self.logical = Some((width, height));
         self.present(env);
@@ -256,15 +266,22 @@ impl Panel {
         self.present(env);
     }
 
-    /// Placement of the surface now (logical size from configure, scale from the compositor).
+    /// Placement of the surface once it is ON SCREEN: it has a real size from `configure` and a frame with a buffer was committed at
+    /// that size (`None` before: the compositor has not sized it, or its first frame found no buffer). The popups, the dock and the
+    /// tray place themselves against this, and so does the readiness for systemd: `Some` means the zone is in force.
     pub fn placement(&self) -> Option<Placement> {
+        self.sized().filter(|_| self.draw.commits > 0)
+    }
+
+    /// The size and scale the surface is drawn at, known from the first real `configure` (a frame may not have been committed yet).
+    fn sized(&self) -> Option<Placement> {
         self.logical.map(|logical| Placement { logical, scale120: self.scale120 })
     }
 
     /// Viewport destination, regions, the picture of `ceil(logical * scale)` px (the scene is rebuilt when the size or the scale
     /// changed), every item brought to now, then ONE commit with the whole surface as damage.
     fn present(&mut self, env: &mut DrawEnv<'_>) {
-        let Some(placement) = self.placement() else { return };
+        let Some(placement) = self.sized() else { return };
         let (dw, dh) = placement.viewport_destination();
         self.viewport.set_destination(dw, dh);
         if self.regions_for != Some(placement.logical) {

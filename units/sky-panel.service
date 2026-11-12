@@ -17,7 +17,7 @@ StartLimitBurst=20
 OnFailure=desk-notify@%n.service
 
 [Service]
-# Type=notify: the panel sends READY=1 (src/notify.rs) when every output has its surface and the 47 px zone is in force, so `systemctl start`
+# Type=notify: the panel sends READY=1 (src/notify.rs) when every output it has shows its panel (a real size and a first committed frame, so the 47 px zone is in force; no output at all counts as ready), so `systemctl start`
 # (and `sky-panel migrate`) returns exactly then; a panel that never gets there is stopped by TimeoutStartSec and restarted by Restart=always
 Type=notify
 TimeoutStartSec=30s

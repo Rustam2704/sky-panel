@@ -166,6 +166,8 @@ pub struct App {
     /// Test hooks of this run (step 1.8); read by the steps that own the hooked inputs.
     pub hooks: Hooks,
     pub(crate) panels: Vec<Panel>,
+    /// Step 5.6: has `READY=1` been sent (once)
+    readiness: crate::notify::Readiness,
     /// Step 1.7: what the session bus and the compositor say about the fire (built fresh at start).
     pub(crate) state: StateModel,
     pub(crate) power: ScreenPower,
@@ -258,6 +260,7 @@ impl App {
             timers: None,
             hooks: start.hooks,
             panels: Vec::new(),
+            readiness: crate::notify::Readiness::new(),
             state: StateModel::new(&std::env::var("HOME").unwrap_or_default()),
             power: ScreenPower::new(),
             gate: FireGate::new(),
@@ -880,8 +883,25 @@ impl App {
         panel.configure(serial, w, h, &mut env);
         self.sync_timers();
         self.popup_resync();
-        // step 5.6: the unit is Type=notify; READY=1 goes out once every panel has its size, i.e. its zone is in force (src/notify.rs)
-        crate::notify::ready_once(self.panels.iter().all(|p| p.placement().is_some()));
+        // the configure carries the panel's first commit
+        self.check_ready(None);
+    }
+
+    /// Step 5.6: the unit is Type=notify; `READY=1` goes out once, when every output the app has holds a panel that is on screen
+    /// (`Panel::placement`: a real size and a committed frame, so the zone is in force); no outputs is ready too (src/notify.rs). An
+    /// output the compositor announced whose panel does not exist yet counts as not placed; `leaving` is an output that is being
+    /// destroyed (sctk still lists it while `output_destroyed` runs). Asked at the events that can make it true: after the setup, after a
+    /// panel's configure, after a panel is removed, and when a first frame that found no buffer is committed by its retry.
+    pub(crate) fn check_ready(&mut self, leaving: Option<&wl_output::WlOutput>) {
+        if self.readiness.announced() {
+            return;
+        }
+        let placed = |output: &wl_output::WlOutput| self.panels.iter().any(|p| &p.output == output && p.placement().is_some());
+        let outputs: Vec<bool> = self.output_state.outputs().filter(|o| leaving != Some(o)).map(|o| placed(&o)).collect();
+        let panels = self.panels.iter().map(|p| p.placement().is_some());
+        if self.readiness.check(outputs.into_iter().chain(panels)) {
+            crate::notify::send_ready();
+        }
     }
 
     fn panel_scale(&mut self, id: u32, scale120: u32) {
@@ -898,6 +918,8 @@ impl App {
         let Some(panel) = self.panels.iter_mut().find(|p| p.id == id) else { return };
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         panel.frame_done(wait, &mut env);
+        // the retry of a first frame that found no buffer is a first commit too
+        self.check_ready(None);
     }
 }
 
@@ -1204,6 +1226,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .insert_source(signals, |_, _, app: &mut App| app.exit = true)
         .map_err(|e| format!("signal source: {e}"))?;
 
+    // the setup is over: with no output at all the panel is ready now; outputs are waited for through their panels
+    app.check_ready(None);
     while !app.exit {
         event_loop.dispatch(None, &mut app).map_err(|e| format!("event loop: {e}"))?;
         // a layout that changed under a still pointer in this dispatch: its hover leave / enter reach the tooltip now

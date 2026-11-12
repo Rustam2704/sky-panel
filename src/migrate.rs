@@ -12,7 +12,7 @@
 //! 3. write the backend switch `~/.config/sky-desktop/panel-backend` = `rust` (read by the components of the stop list at their start);
 //! 4. restart what reads the switch (the stop list `panel-flip-stop-list.txt`, rows `restart-unit` / `reload-kwin`);
 //! 5. `systemctl --user start sky-panel.service`: the unit is `Type=notify`, the panel sends `READY=1` ([`crate::notify`]) when its
-//!    layer surfaces are configured on every output, so the start job ends exactly when the zone is in force (an event, no sleep);
+//!    panel is on screen on every output it has (a real size and a first committed frame; no output at all counts as ready), so the start job ends exactly when the zone is in force (an event, no sleep);
 //! 6. only now remove the Sky panel containments from plasmashell (scripting D-Bus `org.kde.PlasmaShell.evaluateScript`, the same
 //!    interface the launcher host uses; the filter is `sky-panel.js:178-180`) and put the launcher host (stock kickoff) into the desktop
 //!    containment of every output with the text of [`crate::dbus::plasmashell::ENSURE_KICKOFF_JS`] (no second copy);
