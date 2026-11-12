@@ -28,7 +28,7 @@ use zbus::blocking::Connection;
 
 use super::{Feed, Item};
 use super::clock::{picture_box, Placed, Raster};
-use crate::data::pulse::AudioState;
+use crate::data::pulse::{AudioState, Recording};
 use crate::log;
 use crate::render::frame::IRect;
 use crate::render::glyphs::Glyphs;
@@ -139,7 +139,12 @@ pub fn lit_arcs(volume: u32, muted: bool, available: bool) -> usize {
 pub fn svg_for_state(style: &AudioStyle, s: &AudioState) -> String {
     let c = &style.colors;
     let body = style.speaker_body(lit_arcs(s.volume, s.muted, s.available), s.available, s.muted);
-    let colour = if s.recording { &c.danger } else { &c.foreground };
+    // an unknown recording state takes the look this item already gives a lost source: the speaker's muted ink (`!available`)
+    let colour = match s.recording {
+        Recording::Yes => &c.danger,
+        Recording::No => &c.foreground,
+        Recording::Unknown => &c.muted,
+    };
     let mic = format!(
             "<g fill=\"none\" stroke=\"{colour}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\">\
              <rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/>\
@@ -159,8 +164,10 @@ pub fn tooltip(s: &AudioState) -> String {
         let mic = if s.mic_muted { "muted".to_string() } else { format!("{}%", s.mic) };
         format!("Volume: {vol}\nMicrophone: {mic}")
     };
-    if s.recording {
-        tip.push_str("\nRecording now");
+    match s.recording {
+        Recording::Yes => tip.push_str("\nRecording now"),
+        Recording::No => {}
+        Recording::Unknown => tip.push_str("\nRecording: unknown"),
     }
     tip.push_str("\nClick: sound menu \u{b7} scroll: volume");
     tip
@@ -179,7 +186,7 @@ struct Key {
     lit: usize,
     available: bool,
     muted: bool,
-    recording: bool,
+    recording: Recording,
 }
 
 fn key_of(s: &AudioState) -> Key {
@@ -382,7 +389,7 @@ mod tests {
     }
 
     fn state(volume: u32, muted: bool) -> AudioState {
-        AudioState { available: true, volume, muted, mic: 50, mic_muted: false, recording: false }
+        AudioState { available: true, volume, muted, mic: 50, mic_muted: false, recording: Recording::No }
     }
 
     // parity: D2-193 D2-194 (arcs lit: <=33 one, <=66 two, else three; muted or unavailable none; volume 0 still one)
@@ -399,9 +406,11 @@ mod tests {
     fn the_tooltip_has_the_four_lines() {
         let tail = "Click: sound menu \u{b7} scroll: volume";
         assert_eq!(tooltip(&state(65, false)), format!("Volume: 65%\nMicrophone: 50%\n{tail}"));
-        assert_eq!(tooltip(&AudioState { mic_muted: true, muted: true, recording: true, ..state(65, true) }), format!("Volume: muted\nMicrophone: muted\nRecording now\n{tail}"));
-        assert_eq!(tooltip(&AudioState::unavailable()), format!("Audio unavailable\n{tail}"));
-        assert_eq!(tooltip(&AudioState { recording: true, ..AudioState::unavailable() }), format!("Audio unavailable\nRecording now\n{tail}"));
+        assert_eq!(tooltip(&AudioState { mic_muted: true, muted: true, recording: Recording::Yes, ..state(65, true) }), format!("Volume: muted\nMicrophone: muted\nRecording now\n{tail}"));
+        assert_eq!(tooltip(&AudioState { recording: Recording::No, ..AudioState::unavailable() }), format!("Audio unavailable\n{tail}"));
+        assert_eq!(tooltip(&AudioState::unavailable()), format!("Audio unavailable\nRecording: unknown\n{tail}"));
+        assert_eq!(tooltip(&AudioState { recording: Recording::Unknown, ..state(65, false) }), format!("Volume: 65%\nMicrophone: 50%\nRecording: unknown\n{tail}"));
+        assert_eq!(tooltip(&AudioState { recording: Recording::Yes, ..AudioState::unavailable() }), format!("Audio unavailable\nRecording now\n{tail}"));
     }
 
     // parity: G1-102 G1-103 (accent/light/muted/text of the look replace the tokens; a truthy item colour replaces `light` last)
@@ -439,16 +448,31 @@ mod tests {
     fn microphone_is_always_visible_and_changes_colour_only_with_recording() {
         let style = style();
         let idle = svg_for_state(&style, &state(50, false));
-        let active = svg_for_state(&style, &AudioState { recording: true, ..state(50, false) });
-        let muted = svg_for_state(&style, &AudioState { recording: true, mic_muted: true, ..state(50, false) });
+        let active = svg_for_state(&style, &AudioState { recording: Recording::Yes, ..state(50, false) });
+        let muted = svg_for_state(&style, &AudioState { recording: Recording::Yes, mic_muted: true, ..state(50, false) });
         assert!(idle.contains(&format!("stroke=\"{}\"", style.colors().foreground)));
         assert!(active.contains(&format!("stroke=\"{}\"", style.colors().danger)));
         assert_eq!(active, muted);
         let mut item = item();
         item.apply(state(50, false));
         let width = item.bounds().width();
-        item.apply(AudioState { recording: true, ..state(50, false) });
+        item.apply(AudioState { recording: Recording::Yes, ..state(50, false) });
         assert_eq!(item.bounds().width(), width);
+    }
+
+    // B4: "unknown" is drawn as the item's lost-source ink (muted), neither as idle (foreground) nor as recording (danger)
+    #[test]
+    fn an_unknown_recording_state_is_not_drawn_as_idle() {
+        let style = style();
+        let idle = svg_for_state(&style, &state(50, false));
+        let unknown = svg_for_state(&style, &AudioState { recording: Recording::Unknown, ..state(50, false) });
+        assert_ne!(idle, unknown);
+        assert!(unknown.contains(&format!("stroke=\"{}\" stroke-linecap", style.colors().muted)));
+        assert!(!unknown.contains(&style.colors().danger));
+        assert_ne!(key_of(&state(50, false)), key_of(&AudioState { recording: Recording::Unknown, ..state(50, false) }));
+        let mut it = item();
+        it.apply(state(50, false));
+        assert!(it.apply(AudioState { recording: Recording::Unknown, ..state(50, false) }).is_some(), "the change repaints");
     }
 
     fn item() -> AudioItem {
@@ -490,8 +514,8 @@ mod tests {
         assert_eq!(it.apply(AudioState { mic_muted: true, ..state(50, false) }), None, "mic mute changes only the tooltip");
         assert!(it.apply(state(70, false)).is_some(), "third arc");
         assert!(it.apply(state(70, true)).is_some(), "mute mark");
-        assert!(it.apply(AudioState { recording: true, ..state(70, true) }).is_some(), "microphone");
-        assert_eq!(it.apply(AudioState { recording: true, mic_muted: true, ..state(70, true) }), None, "recording stays red when muted");
+        assert!(it.apply(AudioState { recording: Recording::Yes, ..state(70, true) }).is_some(), "microphone");
+        assert_eq!(it.apply(AudioState { recording: Recording::Yes, mic_muted: true, ..state(70, true) }), None, "recording stays red when muted");
         assert!(it.apply(AudioState::unavailable()).is_some());
         assert_eq!(it.state(), Some(AudioState::unavailable()));
     }

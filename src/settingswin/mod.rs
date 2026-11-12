@@ -47,6 +47,27 @@ pub fn acquire(path: &std::path::Path) -> std::io::Result<Option<File>> {
     }
 }
 
+/// Restores `panel.json` from the snapshot of a settings window that did not end cleanly (`session::restore_trial_backup`), and says so.
+fn restore_logged(dir: &std::path::Path) {
+    match session::restore_trial_backup(dir) {
+        Ok(true) => log::warn("settings-trial-edits-undone", &[("dir", &dir.display().to_string())]),
+        Ok(false) => {}
+        Err(e) => log::error("settings-trial-restore-failed", &[("error", &e.to_string())]),
+    }
+}
+
+/// The event "a settings window is not alive": whoever sees it (the panel at its start) calls this. The window's single-instance
+/// lock is the proof of life: while it is held the window is there and still owns its trial edits, nothing is touched; when it can
+/// be taken, there is no window, and a snapshot left by a window that was killed puts `panel.json` back. Idempotent.
+pub fn restore_after_dead_window(env: impl Fn(&str) -> Option<String>) {
+    let Some(path) = lock_path(&env) else { return };
+    match acquire(&path) {
+        Ok(Some(_lock)) => restore_logged(&crate::settings::config_dir(&env)),
+        Ok(None) => {}
+        Err(e) => log::warn("settings-restore-lock", &[("error", &e.to_string())]),
+    }
+}
+
 /// `sky-panel settings`: returns the process exit code.
 pub fn settings_main() -> i32 {
     let Some(path) = lock_path(|k| std::env::var(k).ok()) else {
@@ -64,6 +85,8 @@ pub fn settings_main() -> i32 {
             return 1;
         }
     };
+    // the window before this one may have been killed with trial edits in `panel.json`; this process holds the lock, so it is the only one
+    restore_logged(&crate::settings::config_dir(|k| std::env::var(k).ok()));
     match wl::run() {
         Ok(()) => 0,
         Err(e) => {
@@ -95,5 +118,30 @@ mod tests {
         let p = lock_path(|k| (k == "XDG_RUNTIME_DIR").then(|| "/run/user/1000".to_string()));
         assert_eq!(p, Some(PathBuf::from("/run/user/1000/sky-panel-settings.lock")));
         assert_eq!(lock_path(|_| None), None);
+    }
+
+    #[test]
+    fn a_dead_windows_trial_edits_are_undone_but_a_living_windows_are_not() {
+        let dir = std::env::temp_dir().join(format!("sky-settings-dead-{}", std::process::id()));
+        let cfg = dir.join("config/sky-desktop");
+        std::fs::create_dir_all(&cfg).unwrap_or_default();
+        std::fs::create_dir_all(dir.join("run")).unwrap_or_default();
+        std::fs::write(cfg.join("panel.json"), "trial\n").unwrap_or_default();
+        std::fs::write(cfg.join("panel.json.before-trial"), b"Foriginal\n").unwrap_or_default();
+        let root = dir.clone();
+        let env = move |k: &str| match k {
+            "XDG_RUNTIME_DIR" => Some(root.join("run").to_string_lossy().into_owned()),
+            "XDG_CONFIG_HOME" => Some(root.join("config").to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let alive = acquire(&dir.join("run/sky-panel-settings.lock"));
+        assert!(matches!(alive, Ok(Some(_))));
+        restore_after_dead_window(&env);
+        assert_eq!(std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default(), "trial\n", "a window is alive");
+        drop(alive);
+        restore_after_dead_window(&env);
+        assert_eq!(std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default(), "original\n");
+        assert!(!cfg.join("panel.json.before-trial").exists());
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 }

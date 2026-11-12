@@ -116,21 +116,73 @@ pub fn exec_argv(exec: &str, service: &Service) -> Vec<String> {
     words
 }
 
-/// The plan for a launcher URL; `None` (and a log line) when the URL names no application (`runApp` does nothing then).
+/// Why a launcher URL gave no plan. The person is told in words (`launch.reason.*`, `dbus::notify_person`); `Terminal` is the one
+/// reason that is not told today (the terminal case is not translated and has its own place in this file's header).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// the URL names no application: a menu id nobody has, a `.desktop` file that is gone, a `preferred:` URL
+    NoEntry,
+    /// the `Exec` line has no word left once the field codes are dropped
+    NoCommand,
+    /// `Terminal=true`
+    Terminal,
+    /// the system took the start and refused it (a failed `StartTransientUnit`, a `spawn` that failed for another reason)
+    Refused,
+    /// the program file is not there (`spawn` said `NotFound`)
+    Missing,
+}
+
+impl Reason {
+    /// The string key of the sentence the person reads; `None` when the person is not told.
+    fn key(self) -> Option<&'static str> {
+        match self {
+            Reason::NoEntry => Some("launch.reason.entry"),
+            Reason::NoCommand => Some("launch.reason.command"),
+            Reason::Terminal => None,
+            Reason::Refused => Some("launch.reason.system"),
+            Reason::Missing => Some("launch.reason.missing"),
+        }
+    }
+
+    /// The journal's words for the same refusal.
+    fn log_text(self) -> &'static str {
+        match self {
+            Reason::NoEntry => "no service for the url (preferred: urls and missing entries are not resolved)",
+            Reason::NoCommand => "empty Exec",
+            Reason::Terminal => "Terminal=true is not translated (KIO starts the configured terminal)",
+            Reason::Refused => "the system refused the start",
+            Reason::Missing => "the program file is not there",
+        }
+    }
+}
+
+/// A refused launch: which program (as the person knows it) and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub name: String,
+    pub reason: Reason,
+}
+
+/// The program a launcher URL means, for a URL that names no service: the menu id or the file name without `.desktop`.
+fn name_of_url(url: &str) -> String {
+    let rest = url.strip_prefix("applications:").map(str::to_string).or_else(|| local_path(url).and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())));
+    let rest = rest.unwrap_or_else(|| url.to_string());
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    rest.strip_suffix(".desktop").unwrap_or(rest).to_string()
+}
+
+/// The plan for a launcher URL, or the reason there is none (`runApp` does nothing then). Pure: no log, no notification.
 /// Desktop file parsing and path canonicalization are pre-cached in `ServiceDb`, avoiding synchronous UI-thread disk I/O.
-pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
+pub fn try_plan(db: &ServiceDb, url: &str) -> Result<Plan, Refusal> {
     let Some(service) = service_of(db, url) else {
-        log::warn("run-app-skipped", &[("url", url), ("reason", "no service for the url (preferred: urls and missing entries are not resolved)")]);
-        return None;
+        return Err(Refusal { name: name_of_url(url), reason: Reason::NoEntry });
     };
     if service.terminal {
-        log::warn("run-app-skipped", &[("url", url), ("reason", "Terminal=true is not translated (KIO starts the configured terminal)")]);
-        return None;
+        return Err(Refusal { name: service.name, reason: Reason::Terminal });
     }
     let argv = exec_argv(&service.exec, &service);
     if argv.is_empty() {
-        log::warn("run-app-skipped", &[("url", url), ("reason", "empty Exec")]);
-        return None;
+        return Err(Refusal { name: service.name, reason: Reason::NoCommand });
     }
     let cwd = service.path.clone();
     let menu_stem = service.menu_id.strip_suffix(".desktop").unwrap_or(&service.menu_id);
@@ -138,7 +190,45 @@ pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
         .unwrap_or_else(|| if menu_stem.is_empty() { service.entry_name.clone() } else { menu_stem.to_string() });
     let description = if service.generic_name.is_empty() { service.name.clone() } else { format!("{} - {}", service.name, service.generic_name) };
     let entry_path = service.canonical_path.clone();
-    Some(Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path) })
+    Ok(Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path) })
+}
+
+/// The plan for a launcher URL; `None` when the URL names no application. A refusal is a journal line and, for the reasons the
+/// person can act on, a notification (sent from the `run-app` thread, not waited for).
+pub fn plan(db: &ServiceDb, url: &str) -> Option<Plan> {
+    match try_plan(db, url) {
+        Ok(plan) => Some(plan),
+        Err(refusal) => {
+            log::warn("run-app-skipped", &[("url", url), ("reason", refusal.reason.log_text())]);
+            tell_later(refusal.name, refusal.reason);
+            None
+        }
+    }
+}
+
+/// Tell the person the program `name` did not start. Runs on the calling thread: call it from a worker, never from the event loop.
+fn tell_now(name: &str, reason: Reason) {
+    let Some(key) = reason.key() else { return };
+    let Some(bus) = session() else { return };
+    let strings = crate::data::strings::Strings::load(&|key| std::env::var(key).ok());
+    let body = format!("{name}\n{}", strings.t(key));
+    if let Err(e) = crate::dbus::notify_person::send(bus, strings.t("launch.title"), &body) {
+        log::warn("run-app-notify-failed", &[("app", name), ("error", &e.to_string())]);
+    }
+}
+
+/// `tell_now` from the `run-app` thread: the caller is the event loop, which must not open the bus or read the strings itself.
+fn tell_later(name: String, reason: Reason) {
+    if reason.key().is_none() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("run-app".into()).spawn({
+        let name = name.clone();
+        move || tell_now(&name, reason)
+    });
+    if let Err(e) = started {
+        log::warn("run-app-thread-failed", &[("app", &name), ("error", &e.to_string())]);
+    }
 }
 
 /// A plan for a bare argv (no desktop file). `CommandLauncherJob` semantics: the unit stem is the basename of `argv[0]`.
@@ -349,7 +439,10 @@ fn fork_detached(plan: &Plan, env: &[(&str, String)]) {
                 log::warn("spawn-reaper-failed", &[("program", program), ("error", &e.to_string())]);
             }
         }
-        Err(e) => log::warn("spawn-failed", &[("program", program), ("error", &e.to_string())]),
+        Err(e) => {
+            log::warn("spawn-failed", &[("program", program), ("error", &e.to_string())]);
+            tell_now(&plan.description, if e.kind() == std::io::ErrorKind::NotFound { Reason::Missing } else { Reason::Refused });
+        }
     }
 }
 
@@ -368,7 +461,10 @@ pub fn spawn(plan: &Plan, token: Option<&str>) {
         match start_transient_service(bus, &own, unit_env) {
             Ok(unit) => log::info("run-app", &[("app", &own.app_id), ("unit", &unit), ("mode", "systemd-service"), ("token", if env.is_empty() { "no" } else { "yes" })]),
             // KIO: `systemdError` — the launch is reported failed, nothing else is tried
-            Err(e) => log::warn("run-app-systemd-failed", &[("app", &own.app_id), ("error", &e.to_string())]),
+            Err(e) => {
+                log::warn("run-app-systemd-failed", &[("app", &own.app_id), ("error", &e.to_string())]);
+                tell_now(&own.description, Reason::Refused);
+            }
         }
     });
     if let Err(e) = started {
@@ -439,8 +535,8 @@ mod tests {
         assert_eq!(p.argv, ["kitty", "--single-instance"]);
         assert_eq!(p.cwd, Some(PathBuf::from("/tmp")));
         assert_eq!(p.app_id, "kitty");
-        assert!(plan(&db, "applications:htop.desktop").is_none());
-        assert!(plan(&db, "applications:nothing.desktop").is_none());
+        assert_eq!(try_plan(&db, "applications:htop.desktop"), Err(Refusal { name: "htop".into(), reason: Reason::Terminal }));
+        assert_eq!(try_plan(&db, "applications:nothing.desktop"), Err(Refusal { name: "nothing".into(), reason: Reason::NoEntry }));
         let by_file = plan(&db, &format!("file://{}", apps.join("kitty.desktop").display())).expect("file url");
         assert_eq!(by_file.argv[0], "kitty");
         let _ = fs::remove_dir_all(root);
@@ -557,8 +653,31 @@ mod tests {
         assert_eq!(p.unit_name, "aliased-app");
 
         // Terminal=true must still be detected and refused from pre-cached ServiceDb
-        assert!(plan(&db, "applications:term.desktop").is_none());
+        assert!(try_plan(&db, "applications:term.desktop").is_err());
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_refusal_names_the_program_and_the_reason_the_person_is_told() {
+        let root = std::env::temp_dir().join(format!("p35-runapp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let apps = root.join("applications");
+        fs::create_dir_all(&apps).expect("mkdir");
+        fs::write(apps.join("blank.desktop"), "[Desktop Entry]\nType=Application\nName=Blank\nExec=%U\n").expect("write");
+        let db = ServiceDb::scan(vec![apps.clone()], vec![]);
+        assert_eq!(try_plan(&db, "applications:blank.desktop"), Err(Refusal { name: "Blank".into(), reason: Reason::NoCommand }));
+        let gone = format!("file://{}", apps.join("gone.desktop").display());
+        assert_eq!(try_plan(&db, &gone), Err(Refusal { name: "gone".into(), reason: Reason::NoEntry }));
+        assert_eq!(name_of_url("applications:org.kde.dolphin.desktop?x=1"), "org.kde.dolphin");
+        // every reason but the untranslated terminal case has a sentence in the dictionary
+        let strings = crate::data::strings::Strings::english();
+        for reason in [Reason::NoEntry, Reason::NoCommand, Reason::Refused, Reason::Missing] {
+            let key = reason.key().expect("told");
+            assert_ne!(strings.t(key), key, "{key} is missing from en.json");
+        }
+        assert_eq!(Reason::Terminal.key(), None);
+        assert_ne!(strings.t("launch.title"), "launch.title");
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -203,7 +203,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     handle.insert_source(signals, |_, _, w: &mut Win| w.exit = true).map_err(|e| format!("signal source: {e}"))?;
 
     // Every way out of the loop goes through `shutdown` (the session's close restores unsaved trial changes): an error of the
-    // event loop too. A window that is killed or aborts never gets here - see P8-3 in the register.
+    // event loop too. A window that is killed or aborts never gets here: the session's snapshot
+    // (`panel.json.before-trial`) is put back by the next window or panel start (`settingswin::restore_after_dead_window`).
     let mut ended = Ok(());
     while !win.exit {
         if let Err(e) = event_loop.dispatch(None, &mut win) {

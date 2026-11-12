@@ -14,22 +14,118 @@
 //! - a write the helper refused leaves the state as the file has it: one `get` asks for the truth (:25-27, :31-32);
 //! - closing a dirty session restores the snapshot: `restore state=<base64 of the snapshot JSON>` (:81-86). The original detaches that
 //!   command because its runner dies with the page; here it runs before the window exits (a restore the file refuses is logged).
+//!
+//! A window that is killed or crashes never reaches that close (P8-3). So the session keeps the file's state "before the trial edits"
+//! beside `panel.json` (`panel.json.before-trial`): written when the session turns dirty (the first trial edit), removed when it turns
+//! clean again (`save`, or a `close` whose restore went through). The file exists exactly while unsaved trial edits may be in
+//! `panel.json`. [`restore_trial_backup`] puts it back; it is idempotent and is run by whoever sees that no window is alive (the
+//! start of the next window, the start of the panel; see `settingswin::restore_after_dead_window`).
 
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{FlockOperation, flock};
 use serde_json::Value;
 
 use crate::cli::{Ctx, Outcome};
 use crate::settings::SystemFcMatch;
 
-/// Runs one `sky-panel set` command line (the arguments after `set`).
-pub type Runner = Box<dyn FnMut(&[String]) -> Outcome>;
+/// The snapshot "before the trial edits", beside `panel.json`.
+const BACKUP_NAME: &str = "panel.json.before-trial";
+/// First byte of the snapshot: the bytes of `panel.json` follow.
+const TAG_FILE: u8 = b'F';
+/// First (and only) byte of the snapshot when there was no `panel.json`.
+const TAG_ABSENT: u8 = b'A';
+
+type RunFn = Box<dyn FnMut(&[String]) -> Outcome>;
+
+/// Runs one `sky-panel set` command line (the arguments after `set`); knows the config directory it writes into, where the snapshot
+/// of the trial edits lives.
+pub struct Runner {
+    run: RunFn,
+    config_dir: PathBuf,
+}
+
+impl Runner {
+    pub fn new(config_dir: PathBuf, run: impl FnMut(&[String]) -> Outcome + 'static) -> Runner {
+        Runner { run: Box::new(run), config_dir }
+    }
+
+    fn invoke(&mut self, args: &[String]) -> Outcome {
+        (self.run)(args)
+    }
+}
 
 /// The real thing: real environment, `fc-match`, working directory and pid.
 pub fn system_runner() -> Runner {
-    Box::new(|args: &[String]| {
+    let config_dir = crate::settings::config_dir(|k| std::env::var(k).ok());
+    Runner::new(config_dir, |args: &[String]| {
         let env = |k: &str| std::env::var(k).ok();
         let ctx = Ctx { env: &env, fc: &SystemFcMatch, cwd: std::env::current_dir().unwrap_or_default(), pid: std::process::id() };
         crate::cli::run_set(args, &ctx)
     })
+}
+
+/// `<name>.tmp.<pid>` + rename: the target is never half written.
+fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = target.with_file_name(format!("{name}.tmp.{}", std::process::id()));
+    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, target));
+    if tmp.exists() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Keeps `panel.json` as it is now (or the fact that it is absent) before the first trial edit.
+fn take_backup(dir: &Path) -> io::Result<()> {
+    let snapshot = match fs::read(dir.join("panel.json")) {
+        Ok(bytes) => [&[TAG_FILE][..], &bytes].concat(),
+        Err(e) if e.kind() == ErrorKind::NotFound => vec![TAG_ABSENT],
+        Err(e) => return Err(e),
+    };
+    fs::create_dir_all(dir)?;
+    write_atomically(&dir.join(BACKUP_NAME), &snapshot)
+}
+
+/// The trial edits are settled (kept or rolled back): the snapshot has no meaning any more.
+fn drop_backup(dir: &Path) {
+    if let Err(e) = fs::remove_file(dir.join(BACKUP_NAME))
+        && e.kind() != ErrorKind::NotFound
+    {
+        crate::log::warn("settings-backup-remove-failed", &[("error", &e.to_string())]);
+    }
+}
+
+/// Puts `panel.json` back from the snapshot and removes the snapshot; `Ok(false)` when there is none (nothing to do). Idempotent: an
+/// interruption between the two steps is finished by the next call. The caller makes sure no settings window is alive (it holds the
+/// window's single-instance lock); the write itself is under `panel.lock`, like every other write of the file.
+pub fn restore_trial_backup(dir: &Path) -> io::Result<bool> {
+    let snapshot_path = dir.join(BACKUP_NAME);
+    let snapshot = match fs::read(&snapshot_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let lock = OpenOptions::new().write(true).create(true).truncate(true).open(dir.join("panel.lock"))?;
+    flock(&lock, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+    let cfg = dir.join("panel.json");
+    match snapshot.split_first() {
+        Some((&TAG_FILE, original)) => write_atomically(&cfg, original)?,
+        Some((&TAG_ABSENT, [])) => match fs::remove_file(&cfg) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        },
+        _ => {
+            // not ours: panel.json stays as it is, and the unreadable snapshot does not come back at every start
+            fs::remove_file(&snapshot_path)?;
+            return Err(io::Error::new(ErrorKind::InvalidData, format!("{} is not a snapshot", snapshot_path.display())));
+        }
+    }
+    fs::remove_file(&snapshot_path)?;
+    Ok(true)
 }
 
 /// `btoa(JSON.stringify(...))`: standard base64 with padding (the text `restore` decodes).
@@ -48,6 +144,8 @@ pub fn b64_encode(bytes: &[u8]) -> String {
 
 pub struct Session {
     runner: Runner,
+    /// where `panel.json` and the snapshot of the trial edits are
+    config_dir: PathBuf,
     /// what the page shows: the effective state the helper last printed (`{items, look}`)
     pub state: Value,
     saved: Option<Value>,
@@ -62,7 +160,8 @@ pub struct Session {
 impl Session {
     /// Opens the session: one `get`.
     pub fn open(runner: Runner) -> Session {
-        let mut s = Session { runner, state: Value::Null, saved: None, dirty: false, error: None, runs: 0 };
+        let config_dir = runner.config_dir.clone();
+        let mut s = Session { runner, config_dir, state: Value::Null, saved: None, dirty: false, error: None, runs: 0 };
         s.exec(&["get".to_string()]);
         if s.saved.is_none() {
             s.saved = Some(s.state.clone());
@@ -76,7 +175,7 @@ impl Session {
 
     /// Runs a command; true when the helper answered with a state.
     fn exec(&mut self, args: &[String]) -> bool {
-        let out = (self.runner)(args);
+        let out = self.runner.invoke(args);
         match (out.code, serde_json::from_str::<Value>(out.stdout.trim())) {
             (0, Ok(v)) if v.is_object() => {
                 self.state = v;
@@ -94,12 +193,19 @@ impl Session {
 
     /// A command outside the session's bookkeeping (`apps`).
     pub fn run_raw(&mut self, args: &[String]) -> Outcome {
-        (self.runner)(args)
+        self.runner.invoke(args)
     }
 
     /// `session.run(verb, args)` (QML:63-68): the verb with the page's arguments; the answer replaces the state, a refusal is followed by one
     /// `get`.
     pub fn run(&mut self, verb: &str, args: &[String]) {
+        if !self.dirty {
+            // the first trial edit since the snapshot: keep the file as it is before it changes (a refused snapshot is no reason to
+            // refuse the person's edit: the window still rolls back by itself on every clean way out)
+            if let Err(e) = take_backup(&self.config_dir) {
+                crate::log::error("settings-backup-failed", &[("error", &e.to_string())]);
+            }
+        }
         self.dirty = true;
         self.runs += 1;
         let mut cmd = vec![verb.to_string()];
@@ -120,6 +226,9 @@ impl Session {
 
     /// OK / Apply: what is shown becomes the snapshot.
     pub fn save(&mut self) {
+        if self.dirty {
+            drop_backup(&self.config_dir);
+        }
         self.dirty = false;
         self.saved = Some(self.state.clone());
     }
@@ -134,6 +243,7 @@ impl Session {
         let cmd = vec!["restore".to_string(), format!("state={}", b64_encode(json.as_bytes()))];
         if self.exec(&cmd) {
             self.dirty = false;
+            drop_backup(&self.config_dir);
         } else {
             crate::log::error("settings-restore", &[("error", self.error.as_deref().unwrap_or(""))]);
         }
@@ -166,7 +276,7 @@ pub mod tests {
             std::fs::write(cfg.join("panel.json"), text).unwrap_or_default();
         }
         let root = dir.clone();
-        let runner: Runner = Box::new(move |args: &[String]| {
+        let runner = Runner::new(cfg.clone(), move |args: &[String]| {
             let home = root.to_string_lossy().into_owned();
             let env = move |k: &str| match k {
                 "XDG_CONFIG_HOME" | "HOME" => Some(home.clone()),
@@ -189,7 +299,7 @@ pub mod tests {
         let root = dir.clone();
         let factory = move || -> Runner {
             let root = root.clone();
-            Box::new(move |args: &[String]| {
+            Runner::new(root.join("sky-desktop"), move |args: &[String]| {
                 let home = root.to_string_lossy().into_owned();
                 let env = move |k: &str| match k {
                     "XDG_CONFIG_HOME" | "HOME" => Some(home.clone()),
@@ -305,6 +415,85 @@ pub mod tests {
         let before = std::fs::metadata(dir.join("sky-desktop/panel.json")).is_ok();
         s.close();
         assert_eq!(std::fs::metadata(dir.join("sky-desktop/panel.json")).is_ok(), before);
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
+    fn backup_file(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join("sky-desktop").join(BACKUP_NAME)
+    }
+
+    // P8-3: the first trial edit keeps the file as it was; a window that is killed (no close) is undone by the restore
+    #[test]
+    fn the_first_trial_edit_keeps_the_snapshot_and_the_restore_brings_the_original_bytes_back() {
+        let original = "{\"items\": [],   \"look\": {\"accent\": \"#abcdef\"}}\n";
+        let (mut s, dir) = temp_session(Some(original));
+        let cfg = dir.join("sky-desktop/panel.json");
+        assert!(!backup_file(&dir).exists(), "opening and reading keeps nothing");
+        s.set(&[("look.accent".into(), Some("#112233".into()))]);
+        assert!(backup_file(&dir).exists());
+        assert_ne!(std::fs::read_to_string(&cfg).unwrap_or_default(), original);
+        s.set(&[("look.light".into(), Some("#445566".into()))]);
+        let kept = std::fs::read(backup_file(&dir)).unwrap_or_default();
+        assert_eq!(kept.get(1..), Some(original.as_bytes()), "the second edit does not replace the snapshot");
+        // the window dies here: no close()
+        std::mem::forget(s);
+        assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(true));
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap_or_default(), original);
+        assert!(!backup_file(&dir).exists());
+        assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(false), "a second restore does nothing");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap_or_default(), original);
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
+    #[test]
+    fn a_panel_json_that_was_absent_is_absent_again_after_the_restore() {
+        let (mut s, dir) = temp_session(None);
+        let cfg = dir.join("sky-desktop/panel.json");
+        assert!(!cfg.exists());
+        s.set(&[("look.accent".into(), Some("#112233".into()))]);
+        assert!(cfg.exists());
+        std::mem::forget(s);
+        assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(true));
+        assert!(!cfg.exists());
+        assert!(!backup_file(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
+    #[test]
+    fn a_restore_without_a_snapshot_changes_nothing() {
+        let (s, dir) = temp_session(Some("{\"items\": []}\n"));
+        let before = std::fs::read(dir.join("sky-desktop/panel.json")).unwrap_or_default();
+        assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(false));
+        assert_eq!(std::fs::read(dir.join("sky-desktop/panel.json")).unwrap_or_default(), before);
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
+    #[test]
+    fn a_clean_end_removes_the_snapshot_by_apply_and_by_close() {
+        let (mut s, dir) = temp_session(None);
+        s.set(&[("look.accent".into(), Some("#112233".into()))]);
+        assert!(backup_file(&dir).exists());
+        s.save();
+        assert!(!backup_file(&dir).exists(), "Apply settles the edits");
+        s.set(&[("look.light".into(), Some("#445566".into()))]);
+        let kept = std::fs::read(backup_file(&dir)).unwrap_or_default();
+        assert!(String::from_utf8_lossy(&kept).contains("#112233"), "the new snapshot is the applied state");
+        s.close();
+        assert!(!backup_file(&dir).exists(), "Cancel settles the edits");
+        assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#112233"));
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
+    #[test]
+    fn a_snapshot_that_is_not_ours_is_dropped_and_panel_json_is_left_alone() {
+        let (s, dir) = temp_session(Some("{\"items\": []}\n"));
+        let before = std::fs::read(dir.join("sky-desktop/panel.json")).unwrap_or_default();
+        std::fs::write(backup_file(&dir), "garbage").unwrap_or_default();
+        assert!(restore_trial_backup(&dir.join("sky-desktop")).is_err());
+        assert!(!backup_file(&dir).exists());
+        assert_eq!(std::fs::read(dir.join("sky-desktop/panel.json")).unwrap_or_default(), before);
+        drop(s);
         std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 }

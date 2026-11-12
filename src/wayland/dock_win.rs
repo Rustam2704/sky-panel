@@ -27,6 +27,7 @@ use crate::items::dock_click::{MenuEntry, MenuId};
 use crate::items::dock_list as list;
 use crate::items::dock::WinRef;
 use crate::log;
+use crate::render::elide::elide_right;
 use crate::render::text::{Raster, Run, TextStyle};
 
 /// Which of the dock's windows an xdg object belongs to.
@@ -355,40 +356,9 @@ fn draw_icon(ui: &mut Ui, pm: &mut Pixmap, name: &str, box_logical: u32, at: (f6
     pm.draw_pixmap((at.0 * dpr).round() as i32, (at.1 * dpr).round() as i32, icon.as_ref(), &paint, Transform::identity(), None);
 }
 
-/// Qt's `Text.ElideRight`: the longest prefix whose text with an ellipsis fits `max`.
+/// Qt's `Text.ElideRight`: the longest prefix whose text with an ellipsis fits `max` (the rule is `render::elide`, shared with the tray menu).
 fn elide(ui: &mut Ui, text: &str, style: &TextStyle, max: f64) -> String {
-    if ui.shape(text, style).width <= max {
-        return text.to_string();
-    }
-    let indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-    let mut low = 0;
-    let mut high = indices.len();
-    let mut best = None;
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let prefix = if mid < indices.len() { &text[..indices[mid]] } else { text };
-        let mut candidate = String::with_capacity(prefix.len() + 3);
-        candidate.push_str(prefix);
-        candidate.push('\u{2026}');
-        if ui.shape(&candidate, style).width <= max {
-            best = Some(mid);
-            low = mid + 1;
-        } else {
-            if mid == 0 {
-                break;
-            }
-            high = mid - 1;
-        }
-    }
-    if let Some(mid) = best {
-        let prefix = if mid < indices.len() { &text[..indices[mid]] } else { text };
-        let mut result = String::with_capacity(prefix.len() + 3);
-        result.push_str(prefix);
-        result.push('\u{2026}');
-        result
-    } else {
-        "\u{2026}".to_string()
-    }
+    elide_right(text, max, |s| ui.shape(s, style).width)
 }
 
 // ----------------------------------------------------------------------------------------------- the menus (QMenu, Breeze rules)
@@ -651,6 +621,18 @@ mod tests {
                     assert!(binary.ends_with('\u{2026}'));
                 }
             }
+        }
+    }
+
+    // one rule for the dock and the tray menu: the same font at the same size, the same text and width give the same line
+    #[test]
+    fn dock_and_tray_elide_the_same_text_the_same_way() {
+        let Ok(mut fonts) = crate::tray::menu::Fonts::load(&|k| std::env::var(k).ok(), "Noto Sans") else { return };
+        let mut ui = test_ui();
+        let style = TextStyle { size_px: crate::tray::menu::TEXT_PX, ..ui.style(1.0, 1.0) };
+        let text = "A very long document name that definitely exceeds normal limits - Mozilla Firefox (Private Browsing)";
+        for w in [0.0, 30.0, 120.0, 250.0, 5000.0] {
+            assert_eq!(elide(&mut ui, text, &style, w), fonts.elide(text, w), "at {w}");
         }
     }
 

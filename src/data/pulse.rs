@@ -59,6 +59,26 @@ const VOLUME_NORM: u64 = 0x10000;
 // the state (the dict of `AudioEvents.render`)
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// Whether something records. `Unknown` = the panel could not ask (the source-output query failed, or there is no connection to the
+/// server): a person must not read that as "nothing records" (review 11.11, B4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Recording {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl Recording {
+    /// The answer of a query that succeeded.
+    pub const fn known(recording: bool) -> Recording {
+        if recording {
+            Recording::Yes
+        } else {
+            Recording::No
+        }
+    }
+}
+
 /// `{"available", "volume", "muted", "mic", "mic_muted", "recording"}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioState {
@@ -67,13 +87,14 @@ pub struct AudioState {
     pub muted: bool,
     pub mic: u32,
     pub mic_muted: bool,
-    pub recording: bool,
+    pub recording: Recording,
 }
 
 impl AudioState {
-    /// Every `pactl` failed (no server, no default sink): the dict of the original's `pactl-missing-OSError` case.
+    /// Every `pactl` failed (no server, no default sink): the dict of the original's `pactl-missing-OSError` case, except that the
+    /// recording flag is `Unknown` (the original said "not recording" here).
     pub const fn unavailable() -> AudioState {
-        AudioState { available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: false }
+        AudioState { available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: Recording::Unknown }
     }
 }
 
@@ -91,8 +112,8 @@ pub struct Device {
 pub struct Replies {
     pub sink: Option<Device>,
     pub source: Option<Device>,
-    /// at least one source output belongs to a client (module streams, `client = -`, do not count)
-    pub recording: bool,
+    /// at least one source output belongs to a client (module streams, `client = -`, do not count); `Unknown` = the query failed
+    pub recording: Recording,
 }
 
 /// `pa_volume_snprint`'s percent: `(v * 100 + NORM / 2) / NORM` (`pactl` prints this, the original reads it back with `(\d+)%`).
@@ -231,7 +252,7 @@ impl Config {
 enum Part {
     Sink(Option<Device>),
     Source(Option<Device>),
-    Outputs(bool),
+    Outputs(Recording),
 }
 
 /// What the libpulse thread (callbacks) and the handle post to the worker. `u64` = the connection's number: a late message of an
@@ -248,7 +269,7 @@ enum Msg {
 struct Round {
     sink: Option<Option<Device>>,
     source: Option<Option<Device>>,
-    outputs: Option<bool>,
+    outputs: Option<Recording>,
 }
 
 impl Round {
@@ -372,10 +393,10 @@ impl Conn {
         let _ = intro.get_source_output_info_list(move |r| match r {
             ListResult::Item(i) => recording |= i.client.is_some(),
             ListResult::End => {
-                let _ = tx.send(Msg::Part(id, Part::Outputs(recording)));
+                let _ = tx.send(Msg::Part(id, Part::Outputs(Recording::known(recording))));
             }
             ListResult::Error => {
-                let _ = tx.send(Msg::Part(id, Part::Outputs(false)));
+                let _ = tx.send(Msg::Part(id, Part::Outputs(Recording::Unknown)));
             }
         });
         self.ml.unlock();
@@ -451,6 +472,10 @@ struct Publisher<'a> {
 impl Publisher<'_> {
     fn publish(&mut self, s: AudioState) {
         if self.last != Some(s) {
+            // one line on the transition into "unknown", not on every state that stays unknown
+            if s.recording == Recording::Unknown && self.last.map(|l| l.recording) != Some(Recording::Unknown) {
+                log::warn("recording-unknown", &[]);
+            }
             self.last = Some(s);
             (self.emit)(s);
         }
@@ -634,15 +659,31 @@ mod tests {
     // parity: G1-100 (the dict: available = sink answered; failed answers are 0 / not muted / not recording)
     #[test]
     fn the_state_is_the_dict_of_render() {
-        let all = Replies { sink: dev(Some(42575), false), source: dev(Some(52400), true), recording: true };
-        assert_eq!(state_of(&all), AudioState { available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: true });
-        let none = Replies { sink: None, source: None, recording: false };
+        let all = Replies { sink: dev(Some(42575), false), source: dev(Some(52400), true), recording: Recording::Yes };
+        assert_eq!(state_of(&all), AudioState { available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: Recording::Yes });
+        let none = Replies { sink: None, source: None, recording: Recording::Unknown };
         assert_eq!(state_of(&none), AudioState::unavailable());
-        let sources_broken = Replies { sink: dev(Some(36025), false), source: None, recording: false };
-        assert_eq!(state_of(&sources_broken), AudioState { available: true, volume: 55, muted: false, mic: 0, mic_muted: false, recording: false });
-        let muted_sink_gone = Replies { sink: None, source: dev(Some(1), true), recording: false };
+        let sources_broken = Replies { sink: dev(Some(36025), false), source: None, recording: Recording::No };
+        assert_eq!(state_of(&sources_broken), AudioState { available: true, volume: 55, muted: false, mic: 0, mic_muted: false, recording: Recording::No });
+        let muted_sink_gone = Replies { sink: None, source: dev(Some(1), true), recording: Recording::No };
         let s = state_of(&muted_sink_gone);
         assert!(!s.available && !s.muted && s.mic_muted, "{s:?}");
+    }
+
+    // B4: a failed source-output query is "unknown", never "not recording"
+    #[test]
+    fn a_failed_recording_query_is_unknown_not_idle() {
+        let failed = Replies { sink: dev(Some(36025), false), source: dev(Some(52400), false), recording: Recording::Unknown };
+        assert_eq!(state_of(&failed).recording, Recording::Unknown);
+        assert_ne!(state_of(&failed), state_of(&Replies { recording: Recording::No, ..failed }));
+        let mut round = Round::default();
+        round.add(Part::Sink(failed.sink));
+        round.add(Part::Source(failed.source));
+        round.add(Part::Outputs(Recording::Unknown));
+        assert_eq!(round.take().map(|s| s.recording), Some(Recording::Unknown));
+        assert_eq!(Recording::known(false), Recording::No);
+        assert_eq!(Recording::known(true), Recording::Yes);
+        assert_eq!(AudioState::unavailable().recording, Recording::Unknown, "no server: the panel cannot know either");
     }
 
     // parity: G1-092 G1-095 G1-096 G1-108 (batching: one timer armed by the first event; refresh one at a time, one queued)

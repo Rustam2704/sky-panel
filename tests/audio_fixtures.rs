@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value as J;
-use sky_panel::data::pulse::{AudioState, Device, Replies, percent_of, state_of};
+use sky_panel::data::pulse::{AudioState, Device, Recording, Replies, percent_of, state_of};
 use sky_panel::items::audio::{AudioColors, AudioItem, AudioStyle, MuteMark, svg_for_state, tooltip};
 use sky_panel::render::glyphs::Glyphs;
 use sky_panel::settings::pyvalue::{self, Value};
@@ -70,7 +70,7 @@ fn style_for_panel_json(text: Option<&str>) -> AudioStyle {
 fn state_from(v: &J) -> AudioState {
     let n = |k: &str| v.get(k).and_then(J::as_u64).unwrap_or(0) as u32;
     let b = |k: &str, default: bool| v.get(k).and_then(J::as_bool).unwrap_or(default);
-    AudioState { available: b("available", true), volume: n("volume"), muted: b("muted", false), mic: n("mic"), mic_muted: b("mic_muted", false), recording: b("recording", false) }
+    AudioState { available: b("available", true), volume: n("volume"), muted: b("muted", false), mic: n("mic"), mic_muted: b("mic_muted", false), recording: Recording::known(b("recording", false)) }
 }
 
 fn tool_of(markup: &str) -> &str {
@@ -95,7 +95,7 @@ fn current_expectation(original: &str, state: &AudioState, colors: &AudioColors)
             .to_owned();
     }
 
-    let source = if state.recording {
+    let source = if state.recording == Recording::Yes {
         original.to_owned()
     } else {
         let all = cases();
@@ -109,9 +109,9 @@ fn current_expectation(original: &str, state: &AudioState, colors: &AudioColors)
     let mic = &source[mic_start..mic_end];
     let stroke_start = mic.find("stroke=\"").expect("microphone stroke") + "stroke=\"".len();
     let stroke_end = stroke_start + mic[stroke_start..].find('"').expect("stroke end");
-    let color = if state.recording { &colors.danger } else { &colors.foreground };
+    let color = if state.recording == Recording::Yes { &colors.danger } else { &colors.foreground };
     let mic = format!("{}{}{}", &mic[..stroke_start], color, &mic[stroke_end..]);
-    let old = if state.recording { original.replacen(&source[mic_start..mic_end], "", 1) } else { original.to_owned() };
+    let old = if state.recording == Recording::Yes { original.replacen(&source[mic_start..mic_end], "", 1) } else { original.to_owned() };
     let (svg_open, rest) = old.split_once('>').expect("SVG opening tag");
     format!("{svg_open}>{mic}{rest}")
 }
@@ -185,8 +185,10 @@ fn device(volume: Option<String>, mute: Option<String>) -> Option<Device> {
 }
 
 /// `list source-outputs short`: a line whose third field is neither missing nor `-` is a client's stream.
-fn recording(text: Option<String>) -> bool {
-    text.unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).any(|l| !matches!(l.split('\t').nth(2), None | Some("-")))
+fn recording(text: Option<String>) -> Recording {
+    // a missing answer (the command failed) is unknown, not idle
+    let Some(text) = text else { return Recording::Unknown };
+    Recording::known(text.lines().filter(|l| !l.trim().is_empty()).any(|l| !matches!(l.split('\t').nth(2), None | Some("-"))))
 }
 
 fn replies_of(answers: &J) -> Replies {
@@ -203,17 +205,32 @@ fn genmond_render_cases_give_the_same_picture_and_tooltip() {
     let all = cases();
     let style = default_style();
     let mut n = 0;
+    let mut unknown = 0;
     for c in &all {
         let name = c["name"].as_str().expect("name");
         if !name.starts_with("genmond-render/") {
             continue;
         }
         let s = state_of(&replies_of(&c["input"]["pactl_answers"]));
-        assert_eq!(svg_for_state(&style, &s), current_expectation(c["expected"]["audio_svg"].as_str().expect("svg"), &s, style.colors()), "{name}");
-        assert_eq!(tooltip(&s), current_expectation(tool_of(c["expected"]["audio_txt"].as_str().expect("txt")), &s, style.colors()), "{name}");
+        // B4 (owner-approved deviation): where the original's source-output command failed it drew "not recording"; here the state is
+        // `Unknown`, drawn in the lost-source ink and with one more tooltip line. Everything else is the original's.
+        let failed_query = s.recording == Recording::Unknown;
+        let base = if failed_query { AudioState { recording: Recording::No, ..s } } else { s };
+        let mut svg = current_expectation(c["expected"]["audio_svg"].as_str().expect("svg"), &base, style.colors());
+        let mut tip = current_expectation(tool_of(c["expected"]["audio_txt"].as_str().expect("txt")), &base, style.colors());
+        if failed_query {
+            let idle_mic = format!("<g fill=\"none\" stroke=\"{}\"", style.colors().foreground);
+            assert!(svg.starts_with("<svg") && svg.contains(&idle_mic), "{name}");
+            svg = svg.replacen(&idle_mic, &format!("<g fill=\"none\" stroke=\"{}\"", style.colors().muted), 1);
+            tip = tip.replacen("\nClick:", "\nRecording: unknown\nClick:", 1);
+            unknown += 1;
+        }
+        assert_eq!(svg_for_state(&style, &s), svg, "{name}");
+        assert_eq!(tooltip(&s), tip, "{name}");
         n += 1;
     }
     assert_eq!(n, 13);
+    assert!(unknown > 0, "the fixture has cases whose source-output command failed");
 }
 
 // parity: G1-101..G1-104 (look("audio") of panel.json: accent/light/muted/text, the item colour, other kinds ignored, broken file)
@@ -286,7 +303,7 @@ fn the_item_paints_what_the_oracle_picture_is() {
     use sky_panel::layout::Rect;
     use sky_panel::render::frame::IRect;
     let style = std::rc::Rc::new(default_style());
-    let s = AudioState { available: true, volume: 80, muted: false, mic: 50, mic_muted: false, recording: true };
+    let s = AudioState { available: true, volume: 80, muted: false, mic: 50, mic_muted: false, recording: Recording::Yes };
     for dpr in [1.0, 1.4] {
         let mut it = AudioItem::new(Rect { x: 10.0, y: 4.0, w: 86.0 / 1.4, h: 38.0 / 1.4 }, dpr, style.clone());
         assert!(it.apply(s).is_some());

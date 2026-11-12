@@ -53,6 +53,7 @@ mod tests {
 }
 
 // Step 1.4 (render loop and damage): the drawing target with damage tracking, and the timers of the loop.
+pub mod elide;
 pub mod frame;
 pub mod frameloop;
 

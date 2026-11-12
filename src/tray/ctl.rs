@@ -198,8 +198,9 @@ pub struct TrayCtl {
     look: Look,
     font_family: String,
     icon_theme: String,
+    /// the font of the menu lists: loaded when a menu opens (and once at start / on a family change), kept while it loads; a
+    /// failed load leaves `None` and the next opening tries again
     fonts: Option<Fonts>,
-    fonts_failed: bool,
     cache: IconCache,
     grid: Option<GridPopup>,
     menu: Option<MenuPopup>,
@@ -224,7 +225,6 @@ impl TrayCtl {
             font_family: session.font_family.clone(),
             icon_theme: session.icon_theme.clone(),
             fonts: None,
-            fonts_failed: false,
             cache: IconCache::default(),
             grid: None,
             menu: None,
@@ -235,7 +235,7 @@ impl TrayCtl {
             next_id: 1,
             serial: 0,
         };
-        ctl.ensure_fonts();
+        ctl.load_fonts();
         ctl
     }
 
@@ -243,8 +243,7 @@ impl TrayCtl {
         if self.font_family != session.font_family {
             self.font_family = session.font_family.clone();
             self.fonts = None;
-            self.fonts_failed = false;
-            self.ensure_fonts();
+            self.load_fonts();
         }
         let mut refreshed = 0;
         if self.icon_theme != session.icon_theme {
@@ -306,16 +305,19 @@ impl TrayCtl {
         id
     }
 
-    fn ensure_fonts(&mut self) {
-        if self.fonts.is_some() || self.fonts_failed {
+    /// One attempt to load the list font, unless it is loaded. Called by the events that start a use of it (a menu opening, a
+    /// new family); a failure is logged and remembered by nothing - the next opening tries again. The paint paths never call it.
+    fn load_fonts(&mut self) {
+        self.load_fonts_with(&|k| std::env::var(k).ok());
+    }
+
+    fn load_fonts_with(&mut self, env: &dyn Fn(&str) -> Option<String>) {
+        if self.fonts.is_some() {
             return;
         }
-        match Fonts::load(&|k| std::env::var(k).ok(), &self.font_family) {
+        match Fonts::load(env, &self.font_family) {
             Ok(f) => self.fonts = Some(f),
-            Err(e) => {
-                self.fonts_failed = true;
-                log::error("tray-fonts-failed", &[("error", &e)]);
-            }
+            Err(e) => log::error("tray-fonts-failed", &[("error", &e)]),
         }
     }
 
@@ -478,7 +480,6 @@ impl TrayCtl {
     }
 
     fn draw_menu(&mut self, env: &mut Env<'_>) {
-        self.ensure_fonts();
         let Some(m) = self.menu.as_mut() else { return };
         let size = m.surface.size();
         let (view, look, fonts) = (&m.view, &self.look, &mut self.fonts);
@@ -780,7 +781,6 @@ impl TrayCtl {
     }
 
     fn menu_size(&mut self, view: &MenuView) -> (u32, u32) {
-        self.ensure_fonts();
         let rows = view.rows();
         let w = view.width(self.fonts.as_mut());
         (w.ceil() as u32, MenuView::height(&rows).ceil() as u32)
@@ -792,6 +792,7 @@ impl TrayCtl {
             log::info("tray-menu", &[("state", "empty"), ("key", &pending.key)]);
             return;
         }
+        self.load_fonts();
         let size = self.menu_size(&view);
         let Some(globals) = env.globals() else { return };
         let Some(path) = self.items.get(&pending.key).and_then(|i| i.menu.clone()) else { return };
@@ -1326,28 +1327,43 @@ mod tests {
         assert_eq!(t.font_family, "Inter");
         assert_eq!(t.icon_theme, "breeze");
         // Fonts preloaded at startup
-        assert!(t.fonts.is_some() || t.fonts_failed);
 
         // Simulate failed font load
         t.fonts = None;
-        t.fonts_failed = true;
 
-        // Same session does not reset fonts_failed
+        // Same session does not touch the fonts
         t.set_session(&session);
-        assert!(t.fonts_failed);
+        assert!(t.fonts.is_none());
 
         // Changing font family resets fonts and reloads
         let mut session2 = session.clone();
         session2.font_family = "Noto Sans".to_string();
         t.set_session(&session2);
         assert_eq!(t.font_family, "Noto Sans");
-        assert!(t.fonts.is_some() || t.fonts_failed);
 
         // Changing icon theme updates icon_theme
         let mut session3 = session2.clone();
         session3.icon_theme = "Sky-Dark-Icons".to_string();
         t.set_session(&session3);
         assert_eq!(t.icon_theme, "Sky-Dark-Icons");
+    }
+
+    #[test]
+    fn a_failed_font_load_is_tried_again_at_the_next_opening() {
+        use std::cell::Cell;
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        t.fonts = None;
+        let attempts = Cell::new(0);
+        let broken = |k: &str| {
+            attempts.set(attempts.get() + 1);
+            (k == "SKY_TRAY_FONT").then(|| "/nonexistent/sky-tray-font.ttf".to_string())
+        };
+        t.load_fonts_with(&broken);
+        assert!(t.fonts.is_none());
+        assert_eq!(attempts.get(), 1);
+        t.load_fonts_with(&broken);
+        assert!(t.fonts.is_none());
+        assert_eq!(attempts.get(), 2, "no sticky flag: the second opening tries again");
     }
 
     #[test]

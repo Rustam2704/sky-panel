@@ -23,6 +23,7 @@ use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, 
 use zbus::zvariant::{OwnedValue, Value};
 
 use super::grid::Look;
+use crate::render::elide::elide_right;
 use crate::render::text::{Raster, TextEngine, TextStyle};
 use crate::settings::{FcMatch, SystemFcMatch};
 
@@ -367,9 +368,6 @@ impl MenuView {
 // text
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The most characters of a label that are ever laid out for eliding.
-const ELIDE_INPUT_MAX: usize = 512;
-
 /// The font of the lists: the application font of the session (`kdeglobals [General] font=`, Inter 10 pt on the owner's machine,
 /// which is what a QML `Text` without a family uses), loaded from the file fontconfig names.
 pub struct Fonts {
@@ -402,25 +400,9 @@ impl Fonts {
         self.engine.shape(text, &style).width
     }
 
-    /// Elide to `max` logical px with an ellipsis (`Text.ElideRight`).
-    ///
-    /// The label comes from another program (a tray item's menu): its length is bounded where it enters ([`ELIDE_INPUT_MAX`]
-    /// characters - no row is that wide) and the longest prefix that fits is found by halving, so a long label costs a handful
-    /// of layouts, not one per character on the main thread (P4-3).
+    /// Elide to `max` logical px with an ellipsis (`Text.ElideRight`); the rule is [`elide_right`], shared with the dock.
     pub fn elide(&mut self, text: &str, max: f64) -> String {
-        let chars: Vec<char> = text.chars().take(ELIDE_INPUT_MAX + 1).collect();
-        let cut = chars.len() > ELIDE_INPUT_MAX;
-        if !cut && self.measure(text) <= max {
-            return text.to_string();
-        }
-        let candidate = |n: usize| chars[..n].iter().collect::<String>() + "…";
-        // the widest prefix whose text with the ellipsis fits: `lo` fits (the bare ellipsis is the floor), `hi` does not
-        let (mut lo, mut hi) = (0, chars.len().min(ELIDE_INPUT_MAX) + 1);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if self.measure(&candidate(mid)) <= max { lo = mid } else { hi = mid }
-        }
-        candidate(lo)
+        elide_right(text, max, |s| self.measure(s))
     }
 
     /// Draw one line with its top-left at the logical position (x, y), vertically centred in a row of `row_h`.
@@ -563,6 +545,7 @@ impl MenuView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::elide::ELIDE_INPUT_MAX;
 
     // P4-3: the longest prefix that fits, found by halving; a label longer than any row is cut where it enters
     #[test]

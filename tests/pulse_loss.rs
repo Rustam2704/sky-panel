@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use sky_panel::data::pulse::{self, AudioState, Config, Handle};
+use sky_panel::data::pulse::{self, AudioState, Config, Handle, Recording};
 
 static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -211,7 +211,7 @@ fn the_state_of_a_real_server_equals_pactls() {
     assert_eq!((s.volume, s.muted), (pct, muted));
     assert_eq!(s.volume, 42);
     assert_eq!(s.mic, first_percent(&st.pactl_out(&["get-source-volume", "t1.monitor"])), "the source's volume is the one pactl prints");
-    assert!(!s.recording && !s.mic_muted);
+    assert!(s.recording == Recording::No && !s.mic_muted);
 
     // an event: volume (the 150 ms batch), then the mute flag, then values pactl rounds the same way
     for v in ["70%", "0%", "33%", "100%", "150%"] {
@@ -226,13 +226,13 @@ fn the_state_of_a_real_server_equals_pactls() {
     expect(&rx, "unmuted", 3, |s| !s.muted);
     st.pactl(&["set-source-mute", "t1.monitor", "1"]);
     let s = expect(&rx, "mic muted", 3, |s| s.mic_muted);
-    assert!(!s.recording);
+    assert_eq!(s.recording, Recording::No);
 
     // a client's stream on the source = recording (the original's `list source-outputs short`, client != "-")
     st.record();
-    expect(&rx, "recording", 5, |s| s.recording);
+    expect(&rx, "recording", 5, |s| s.recording == Recording::Yes);
     st.stop_recording();
-    expect(&rx, "recording ended", 5, |s| !s.recording);
+    expect(&rx, "recording ended", 5, |s| s.recording == Recording::No);
     nothing_for(&rx, 400, "idle: no event, no state");
 }
 
@@ -334,6 +334,6 @@ fn live_server_equals_pactl() {
     assert_eq!(s.mic_muted, out(&["get-source-mute", "@DEFAULT_SOURCE@"]).contains("yes"));
     let outputs = out(&["list", "source-outputs", "short"]);
     let recording = outputs.lines().filter(|l| !l.trim().is_empty()).any(|l| !matches!(l.split('\t').nth(2), None | Some("-")));
-    assert_eq!(s.recording, recording);
+    assert_eq!(s.recording, Recording::known(recording));
     println!("live: {s:?}");
 }
