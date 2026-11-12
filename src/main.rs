@@ -26,6 +26,9 @@ fn main() {
         }
         std::process::exit(if help { 0 } else { 2 });
     }
+    // A settings window killed in an earlier life of the desktop may have left its trial edits in `panel.json`: undone here, before
+    // `app::run` (start state, config load) reads the file. Only the panel run gets here; `set`, `settings` and `migrate` left above.
+    sky_panel::settingswin::restore_after_dead_window(|k| std::env::var(k).ok());
     if let Err(e) = sky_panel::wayland::app::run() {
         sky_panel::log::error("fatal", &[("error", &e.to_string())]);
         std::process::exit(1);
