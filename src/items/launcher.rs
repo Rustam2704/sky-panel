@@ -4,7 +4,8 @@
 //! `gtk-launch <app>` (INP-006, step 2.4a).
 //!
 //! The picture uses Kirigami's geometry and sampling, with a launcher-specific lookup at its drawn device size:
-//! SVG first, else the nearest larger bitmap. Oracle tests check the new source and rendered pixels.
+//! SVG first, else the nearest larger bitmap. An SVG is drawn by resvg, like every program icon in the dock and the tray
+//! (owner 12.11). Oracle tests check the source and the rendered pixels.
 
 use tiny_skia::Pixmap;
 
@@ -15,7 +16,7 @@ use crate::render::frame::IRect;
 use crate::render::icons::{IconThemes, FALLBACK_ICON};
 
 /// `Kirigami.Icon { source: name || "application-x-executable" }` at the logical box of `placed`, as a pixmap and where it sits (the
-/// device rectangle its snapped quad covers). `None` when the icon is of a kind the port does not translate (`render::icons::kirigami`).
+/// device rectangle its snapped quad covers). `None` when no icon file is found or it cannot be read (`render::icons::kirigami`).
 pub fn icon_picture(themes: &mut IconThemes, chain: &[String], name: &str, placed: &Placed, dpr: f64) -> Option<(IRect, Pixmap)> {
     let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
     let name = if name.is_empty() { FALLBACK_ICON } else { name };
@@ -23,7 +24,7 @@ pub fn icon_picture(themes: &mut IconThemes, chain: &[String], name: &str, place
     let ((x0, y0, x1, y1), pixmap) = match themes.launcher_icon_at(&chain, name, (placed.picture.w, placed.picture.h), placed.node, dpr, &view) {
         Ok(drawn) => drawn,
         Err(why) => {
-            // nothing is drawn for this launcher (an icon file of a kind the port does not translate): say so, never silently
+            // nothing is drawn for this launcher (no icon file, or one that cannot be read): say so, never silently
             crate::log::warn("launcher-icon-not-drawn", &[("icon", name), ("reason", &why)]);
             return None;
         }

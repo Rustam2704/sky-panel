@@ -80,6 +80,14 @@ fn icon_image_mode(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64,
     match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("svg") => {
             let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if launcher {
+                // a program's icon is a foreign file: resvg draws it, as in the dock and the tray (owner 12.11). The own translation of
+                // Qt's SVG renderer below refuses what Qt does not model (gradients of Firefox, `<style>` of Papirus, Dolphin's blend
+                // modes) and stays for the panel's own pictures only.
+                let pm = super::rasterize_svg_fit(&data, (wanted.0.max(1) as u32, wanted.1.max(1) as u32))
+                    .ok_or_else(|| format!("{}: resvg cannot read the file", path.display()))?;
+                return centre_in_square(pm, wanted);
+            }
             let doc = SvgDocument::parse(&data).map_err(|e| format!("{}: {e}", path.display()))?;
             let default = doc.size();
             // `finalSize.isNull()` (no usable default size): nothing to scale, `wantedSize`

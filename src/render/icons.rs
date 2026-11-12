@@ -323,6 +323,20 @@ pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
     Some(pm)
 }
 
+/// Rasterise SVG bytes scaled into the `wanted` box keeping the picture's own aspect ratio (resvg's default size of the file): the
+/// pixmap has the scaled size, at most `wanted`. What a program's icon (a foreign file) is drawn with everywhere in the panel.
+pub fn rasterize_svg_fit(data: &[u8], wanted: (u32, u32)) -> Option<Pixmap> {
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(data, &opt).ok()?;
+    let size = tree.size();
+    let k = (wanted.0 as f32 / size.width()).min(wanted.1 as f32 / size.height());
+    let w = ((size.width() * k).round() as u32).min(wanted.0).max(1);
+    let h = ((size.height() * k).round() as u32).min(wanted.1).max(1);
+    let mut pm = Pixmap::new(w, h)?;
+    resvg::render(&tree, Transform::from_scale(w as f32 / size.width(), h as f32 / size.height()), &mut pm.as_mut());
+    Some(pm)
+}
+
 /// The exact device size of a logical picture on one output.
 pub fn picture_device_size(logical: (f64, f64), dpr: f64) -> (u32, u32) {
     (((logical.0 * dpr).round() as u32).max(1), ((logical.1 * dpr).round() as u32).max(1))

@@ -82,14 +82,14 @@ pub fn item_crop(themes: &mut IconThemes, c: &Case) -> Option<(Rect4, Vec<u8>)> 
     crop(themes, c, None)
 }
 
-/// Render the selected source through the original absolute-file path. This keeps the Kirigami
-/// geometry and sampling independent of the launcher's new name-to-file lookup.
+/// Render the selected source through the launcher's absolute-file path (the same renderer: resvg for an SVG, owner 12.11; the
+/// Qt bitmap translation for a PNG). This keeps the Kirigami geometry and sampling independent of the launcher's name-to-file lookup.
 fn crop(themes: &mut IconThemes, c: &Case, source: Option<&Path>) -> Option<(Rect4, Vec<u8>)> {
     let placed = Placed { picture: LRect { x: 0.0, y: 0.0, w: c.size.0, h: c.size.1 }, node: c.origin, view: Some(View::window(c.logical, c.device)) };
     let chain = vec![THEME.to_string()];
     let (bounds, pixmap) = if let Some(source) = source {
         let view = View::window(c.logical, c.device);
-        let ((x0, y0, x1, y1), pixmap) = themes.kirigami_icon_at(&[THEME], source.to_str()?, c.size, c.origin, c.dpr, &view).ok()?;
+        let ((x0, y0, x1, y1), pixmap) = themes.launcher_icon_at(&[THEME], source.to_str()?, c.size, c.origin, c.dpr, &view).ok()?;
         (sky_panel::render::frame::IRect::new(x0, y0, x1, y1), pixmap)
     } else {
         launcher::icon_picture(themes, &chain, &c.icon, &placed, c.dpr)?
@@ -112,7 +112,7 @@ fn crop(themes: &mut IconThemes, c: &Case, source: Option<&Path>) -> Option<(Rec
 }
 
 /// P77 changes only the source-file rule. The original screenshot is still the oracle when that
-/// file is unchanged; otherwise compare every pixel with the same Kirigami renderer fed the new
+/// file is an unchanged bitmap; otherwise compare every pixel with the same Kirigami renderer fed the new
 /// source file directly, and check that this source has enough real pixels.
 pub fn compare_new_source(themes: &mut IconThemes, c: &Case, got: &[u8]) -> Result<(PathBuf, bool), String> {
     if (c.size.0 - 28.571_428_571_428_573).abs() > 0.001 || c.size.0 != c.size.1 {
@@ -147,7 +147,8 @@ pub fn compare_new_source(themes: &mut IconThemes, c: &Case, got: &[u8]) -> Resu
         return Err(format!("{}: launcher differs from direct render of {}: {:?}", c.id, source.display(), got.iter().zip(&expected).filter(|(a, b)| a != b).count()));
     }
     let changed = old != source;
-    if !changed {
+    // the original panel's picture stays the oracle only for a bitmap source: an SVG is drawn by resvg, not by the translation of Qt
+    if !changed && source.extension().and_then(|e| e.to_str()) == Some("png") {
         let (n, bb) = compare(c, got);
         if n != 0 {
             return Err(format!("{}: source unchanged but original differs by {n} bytes in {bb:?}", c.id));
