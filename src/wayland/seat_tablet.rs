@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use wayland_client::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
-use wayland_client::{Connection, QueueHandle, WEnum, event_created_child};
+use wayland_client::{Connection, Proxy, QueueHandle, WEnum, event_created_child};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2;
@@ -34,6 +34,8 @@ struct Tool {
     state: ToolState<WlSurface>,
     /// the cursor shape device of this tool (`wp_cursor_shape_manager_v1.get_tablet_tool_v2`)
     shape: Option<WpCursorShapeDeviceV1>,
+    /// the seat whose tablet seat announced the tool (known from `tool_added`, which comes before the tool's first event)
+    seat: Option<WlSeat>,
 }
 
 /// All tablet objects of the panel.
@@ -48,11 +50,24 @@ impl TabletDevices {
         if self.seats.iter().any(|(s, _)| s == seat) {
             return;
         }
-        self.seats.push((seat.clone(), manager.get_tablet_seat(seat, qh, TabletSeatData)));
+        self.seats.push((seat.clone(), manager.get_tablet_seat(seat, qh, TabletSeatData { seat: seat.clone() })));
     }
 
-    pub fn remove_seat(&mut self, seat: &WlSeat) {
+    /// The seat global went away: its tablet seat and every tool it announced go with it. The caller ends what the pen held or
+    /// hovered when this returns true (`App::reset_source(Source::Pen)`, the path a `removed` tool takes).
+    pub fn remove_seat(&mut self, seat: &WlSeat) -> bool {
+        for (_, tablet_seat) in self.seats.iter().filter(|(s, _)| s == seat) {
+            tablet_seat.destroy();
+        }
         self.seats.retain(|(s, _)| s != seat);
+        let gone = drain_owned(&mut self.tools, |t| t.seat.as_ref(), seat);
+        for tool in &gone {
+            if let Some(shape) = &tool.shape {
+                shape.destroy();
+            }
+            tool.proxy.destroy();
+        }
+        !gone.is_empty()
     }
 
     pub fn tools(&self) -> usize {
@@ -63,14 +78,23 @@ impl TabletDevices {
         if let Some(i) = self.tools.iter().position(|t| t.id == id) {
             return &mut self.tools[i];
         }
-        self.tools.push(Tool { id, proxy: proxy.clone(), state: ToolState::new(), shape: None });
+        self.tools.push(Tool { id, proxy: proxy.clone(), state: ToolState::new(), shape: None, seat: None });
         let last = self.tools.len() - 1;
         &mut self.tools[last]
     }
 }
 
-/// User data of the tablet seat.
-pub struct TabletSeatData;
+/// Take out of `items` those whose owner is `owner`, keeping the order of both parts.
+fn drain_owned<T, S: PartialEq>(items: &mut Vec<T>, owner_of: impl Fn(&T) -> Option<&S>, owner: &S) -> Vec<T> {
+    let (gone, kept) = std::mem::take(items).into_iter().partition(|item| owner_of(item) == Some(owner));
+    *items = kept;
+    gone
+}
+
+/// User data of the tablet seat: the seat it belongs to.
+pub struct TabletSeatData {
+    seat: WlSeat,
+}
 
 /// User data of a tool: a process-unique id (the state lives in the application).
 pub struct ToolData {
@@ -96,7 +120,12 @@ impl Dispatch2<ZwpTabletSeatV2, App> for TabletSeatData {
         zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (ZwpTabletPadV2, PadData)
     ]);
 
-    fn event(&self, _: &mut App, _: &ZwpTabletSeatV2, _: zwp_tablet_seat_v2::Event, _: &Connection, _: &QueueHandle<App>) {}
+    fn event(&self, app: &mut App, _: &ZwpTabletSeatV2, event: zwp_tablet_seat_v2::Event, _: &Connection, _: &QueueHandle<App>) {
+        // a tool belongs to the seat whose tablet seat announced it; its own events carry no seat
+        if let zwp_tablet_seat_v2::Event::ToolAdded { id } = event && let Some(data) = id.data::<ToolData>() {
+            app.seat.tablet.tool(data.id, &id).seat = Some(self.seat.clone());
+        }
+    }
 }
 
 impl Dispatch2<ZwpTabletPadV2, App> for PadData {
@@ -167,5 +196,19 @@ impl Dispatch2<ZwpTabletToolV2, App> for ToolData {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tools_of_a_removed_seat_are_taken_out_and_the_others_stay_in_order() {
+        let mut tools = vec![(1, Some("a")), (2, Some("b")), (3, None), (4, Some("a"))];
+        let gone = drain_owned(&mut tools, |t| t.1.as_ref(), &"a");
+        assert_eq!(gone, vec![(1, Some("a")), (4, Some("a"))]);
+        assert_eq!(tools, vec![(2, Some("b")), (3, None)]);
+        assert!(drain_owned(&mut tools, |t| t.1.as_ref(), &"a").is_empty(), "a repeated removal takes nothing");
     }
 }

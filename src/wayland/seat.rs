@@ -85,10 +85,10 @@ struct TouchPoint {
 #[derive(Default)]
 pub struct SeatDevices {
     pointer: Option<PointerState>,
-    keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard: Option<(wl_keyboard::WlKeyboard, wl_seat::WlSeat)>,
     keyboard_focused: bool,
     modifiers: Modifiers,
-    touch: Option<WlTouch>,
+    touch: Option<(WlTouch, wl_seat::WlSeat)>,
     primary: Option<TouchPoint>,
     pub tablet: TabletDevices,
     /// Step 2.5b: the serial of the last button press (the menu's `xdg_popup.grab` needs it)
@@ -118,10 +118,97 @@ impl SeatDevices {
         self.touch.is_some()
     }
 
+    /// The devices held at all, whatever seat they came from.
+    fn held(&self) -> Caps {
+        Caps { pointer: self.pointer.is_some(), keyboard: self.keyboard.is_some(), touch: self.touch.is_some() }
+    }
+
+    /// The devices held from this seat.
+    fn held_on(&self, seat: &wl_seat::WlSeat) -> Caps {
+        Caps {
+            pointer: self.pointer.as_ref().is_some_and(|p| &p.seat == seat),
+            keyboard: self.keyboard.as_ref().is_some_and(|(_, s)| s == seat),
+            touch: self.touch.as_ref().is_some_and(|(_, s)| s == seat),
+        }
+    }
+
     /// The seat of the pointer, for `xdg_popup.grab`.
     pub fn pointer_seat(&self) -> Option<&wl_seat::WlSeat> {
         self.pointer.as_ref().map(|p| &p.seat)
     }
+}
+
+/// A kind of seat device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Device {
+    Pointer,
+    Keyboard,
+    Touch,
+}
+
+impl Device {
+    const ALL: [Device; 3] = [Device::Pointer, Device::Keyboard, Device::Touch];
+
+    fn of(capability: Capability) -> Option<Device> {
+        match capability {
+            Capability::Pointer => Some(Device::Pointer),
+            Capability::Keyboard => Some(Device::Keyboard),
+            Capability::Touch => Some(Device::Touch),
+            _ => None,
+        }
+    }
+}
+
+/// Which devices exist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Caps {
+    pub pointer: bool,
+    pub keyboard: bool,
+    pub touch: bool,
+}
+
+impl Caps {
+    fn has(self, device: Device) -> bool {
+        match device {
+            Device::Pointer => self.pointer,
+            Device::Keyboard => self.keyboard,
+            Device::Touch => self.touch,
+        }
+    }
+
+    fn with(mut self, device: Device, on: bool) -> Caps {
+        match device {
+            Device::Pointer => self.pointer = on,
+            Device::Keyboard => self.keyboard = on,
+            Device::Touch => self.touch = on,
+        }
+        self
+    }
+}
+
+/// One step of a change of the seat's capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// Destroy the device's protocol object.
+    Release(Device),
+    /// End the state the device fed (hover, held button, keyboard focus).
+    End(Device),
+    /// Create the device's protocol object again.
+    Bind(Device),
+}
+
+/// What to do when the devices held change into the devices wanted: a lost device is released and its state ended, a returned one
+/// is bound. Nothing happens for a device that is already as wanted, so a repeated event does nothing twice.
+pub(crate) fn plan(held: Caps, wanted: Caps) -> Vec<Action> {
+    let mut actions = Vec::new();
+    for device in Device::ALL {
+        match (held.has(device), wanted.has(device)) {
+            (true, false) => actions.extend([Action::Release(device), Action::End(device)]),
+            (false, true) => actions.push(Action::Bind(device)),
+            _ => {}
+        }
+    }
+    actions
 }
 
 /// `angleDelta.y / 120` of one vertical axis event: wayland's vertical axis is positive downwards, Qt's `angleDelta.y` positive away
@@ -178,9 +265,52 @@ impl SeatHandler for App {
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
         // tablets are not a seat capability (they have their own protocol), so any capability event is the moment to ask once
         self.watch_tablets(&seat, qh);
-        match capability {
-            Capability::Pointer if self.seat.pointer.is_none() => {
-                let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) else { return };
+        // the panel serves one device of each kind (the first seat that offers it): what is already held anywhere stays
+        if let Some(device) = Device::of(capability) {
+            let held = self.seat.held();
+            let actions = plan(held, held.with(device, true));
+            self.apply_actions(qh, &seat, actions);
+        }
+    }
+
+    fn remove_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        if let Some(device) = Device::of(capability) {
+            let held = self.seat.held_on(&seat);
+            let actions = plan(held, held.with(device, false));
+            self.apply_actions(qh, &seat, actions);
+        }
+    }
+
+    /// The seat global went away: its capabilities are gone with it (the compositor sends no `capabilities` event for this, and
+    /// sctk calls only this handler), so every device of this seat is released like a removed capability.
+    fn remove_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        let held = self.seat.held_on(&seat);
+        let actions = plan(held, Caps::default());
+        self.apply_actions(qh, &seat, actions);
+        self.seat.clear_modifiers();
+        self.seat.keyboard_focused = false;
+        // the pen's tools of this seat are gone with it: what they held or hovered ends like at a `removed` tool
+        if self.seat.tablet.remove_seat(&seat) {
+            self.reset_source(Source::Pen);
+        }
+    }
+}
+
+impl App {
+    fn apply_actions(&mut self, qh: &QueueHandle<App>, seat: &wl_seat::WlSeat, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Bind(device) => self.bind_device(qh, seat, device),
+                Action::Release(device) => self.release_device(device),
+                Action::End(device) => self.end_device(device),
+            }
+        }
+    }
+
+    fn bind_device(&mut self, qh: &QueueHandle<App>, seat: &wl_seat::WlSeat, device: Device) {
+        match device {
+            Device::Pointer => {
+                let Ok(pointer) = self.seat_state.get_pointer(qh, seat) else { return };
                 let shape = self.globals.cursor_shape.as_ref().map(|m| m.get_pointer(&pointer, qh, Plain));
                 let source = crate::data::clock::share_dir(&crate::data::clock::process_env)
                     .and_then(|dir| Pixmap::load_png(dir.join("cursor-diablo.png")).ok());
@@ -191,26 +321,25 @@ impl SeatHandler for App {
                 });
                 self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone(), cursor, entered: None });
             }
-            Capability::Keyboard if self.seat.keyboard.is_none() => {
-                if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
-                    self.seat.keyboard = Some(keyboard);
+            Device::Keyboard => {
+                if let Ok(keyboard) = self.seat_state.get_keyboard(qh, seat, None) {
+                    self.seat.keyboard = Some((keyboard, seat.clone()));
                 }
                 // the text input follows the keyboard focus of this seat
-                self.text_input.attach(self.globals.text_input.as_ref().map(|m| m.get_text_input(&seat, qh, super::text_input::TextInputData)));
+                self.text_input.attach(self.globals.text_input.as_ref().map(|m| m.get_text_input(seat, qh, super::text_input::TextInputData)));
             }
-            Capability::Touch if self.seat.touch.is_none() => {
-                if let Ok(touch) = self.seat_state.get_touch(qh, &seat) {
-                    self.seat.touch = Some(touch);
+            Device::Touch => {
+                if let Ok(touch) = self.seat_state.get_touch(qh, seat) {
+                    self.seat.touch = Some((touch, seat.clone()));
                 }
             }
-            _ => {}
         }
     }
 
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
-        match capability {
-            Capability::Pointer => {
-                self.seat.clear_modifiers();
+    /// Destroy the protocol object of a device that is gone (the device slot is emptied here, so the call is idempotent).
+    fn release_device(&mut self, device: Device) {
+        match device {
+            Device::Pointer => {
                 if let Some(p) = self.seat.pointer.take() {
                     if let Some(cursor) = p.cursor {
                         cursor.viewport.destroy();
@@ -222,34 +351,49 @@ impl SeatHandler for App {
                     if p.pointer.version() >= 3 {
                         p.pointer.release();
                     }
-                    self.reset_source(Source::Pointer);
                 }
             }
-            Capability::Keyboard => {
-                self.seat.clear_modifiers();
-                self.seat.keyboard_focused = false;
-                self.text_input.detach();
-                if let Some(keyboard) = self.seat.keyboard.take() && keyboard.version() >= 3 {
+            Device::Keyboard => {
+                if let Some((keyboard, _)) = self.seat.keyboard.take() && keyboard.version() >= 3 {
                     keyboard.release();
                 }
             }
-            Capability::Touch => {
-                if let Some(t) = self.seat.touch.take() {
-                    if t.version() >= 3 {
-                        t.release();
-                    }
-                    self.seat.primary = None;
-                    self.reset_source(Source::Touch);
+            Device::Touch => {
+                if let Some((t, _)) = self.seat.touch.take() && t.version() >= 3 {
+                    t.release();
                 }
             }
-            _ => {}
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
-        self.seat.clear_modifiers();
+    /// End the state a gone device fed, through the paths its events would have taken: hover and held button on every panel
+    /// (a cancel, no click) for pointer and touch, the keyboard focus loss for the keyboard.
+    fn end_device(&mut self, device: Device) {
+        match device {
+            Device::Pointer => {
+                self.seat.clear_modifiers();
+                self.reset_source(Source::Pointer);
+            }
+            Device::Keyboard => {
+                self.keyboard_focus_lost();
+                self.text_input.detach();
+            }
+            Device::Touch => {
+                self.seat.primary = None;
+                self.reset_source(Source::Touch);
+            }
+        }
+    }
+
+    /// The keyboard focus is gone (the surface was left, or the keyboard itself went away).
+    fn keyboard_focus_lost(&mut self) {
         self.seat.keyboard_focused = false;
-        self.seat.tablet.remove_seat(&seat);
+        self.seat.clear_modifiers();
+        // the keyboard went to another window: the user turned to it, and the network menu closes (it holds no grab: a grab
+        // would end at the first touch of the on-screen keyboard, see `wifi_popup.rs`)
+        if self.wifi_popup.is_open() {
+            self.close_wifi();
+        }
     }
 }
 
@@ -304,13 +448,7 @@ impl KeyboardHandler for App {
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32) {
-        self.seat.keyboard_focused = false;
-        self.seat.clear_modifiers();
-        // the keyboard went to another window: the user turned to it, and the network menu closes (it holds no grab: a grab
-        // would end at the first touch of the on-screen keyboard, see `wifi_popup.rs`)
-        if self.wifi_popup.is_open() {
-            self.close_wifi();
-        }
+        self.keyboard_focus_lost();
     }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { self.wifi_key(event); }
@@ -417,5 +555,40 @@ mod tests {
         modifiers.shift = true;
         assert!(seat.set_modifiers(modifiers));
         assert!(!seat.set_modifiers(modifiers), "unchanged Ctrl/Shift produce no diagnostic line");
+    }
+
+    const ALL: Caps = Caps { pointer: true, keyboard: true, touch: true };
+
+    #[test]
+    fn a_lost_pointer_is_released_and_its_hover_ended() {
+        let wanted = ALL.with(Device::Pointer, false);
+        assert_eq!(plan(ALL, wanted), vec![Action::Release(Device::Pointer), Action::End(Device::Pointer)]);
+    }
+
+    #[test]
+    fn a_lost_touch_is_released_and_its_press_cancelled() {
+        let wanted = ALL.with(Device::Touch, false);
+        assert_eq!(plan(ALL, wanted), vec![Action::Release(Device::Touch), Action::End(Device::Touch)]);
+    }
+
+    #[test]
+    fn a_lost_seat_releases_all_three_devices() {
+        let actions = plan(ALL, Caps::default());
+        assert_eq!(actions.len(), 6);
+        for device in Device::ALL {
+            assert!(actions.contains(&Action::Release(device)) && actions.contains(&Action::End(device)));
+        }
+    }
+
+    #[test]
+    fn a_returned_pointer_is_bound_again_and_nothing_is_ended() {
+        let held = ALL.with(Device::Pointer, false);
+        assert_eq!(plan(held, ALL), vec![Action::Bind(Device::Pointer)]);
+    }
+
+    #[test]
+    fn a_repeated_event_does_nothing_twice() {
+        assert!(plan(Caps::default(), Caps::default().with(Device::Touch, false)).is_empty());
+        assert!(plan(ALL, ALL).is_empty());
     }
 }
