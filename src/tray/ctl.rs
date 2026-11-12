@@ -338,8 +338,11 @@ impl TrayCtl {
                     (true, false) => "changed",
                     (false, false) => "added",
                 };
-                // a `GetAll` that returned the same properties (an item re-announcing itself) is no change on screen: no line
-                let same = self.items.get(&key).is_some_and(|old| *old == *data);
+                // a `GetAll` that returned the same properties (an item re-announcing itself) is no change on screen: no line.
+                // Nor is a known item that only changes its picture or tooltip: an item that animates its icon (Demon Watcher
+                // blinks busy / busy-dim about twice a second) is working normally, and a journal line per frame of it was 200
+                // lines a minute. The journal gets an item's coming, going, and a change of who or what it is (id, title, status).
+                let same = self.items.get(&key).is_some_and(|old| old.id == data.id && old.title == data.title && old.status == data.status);
                 if !same {
                     log::info("tray-item", &[("state", state), ("id", &entry.id), ("key", &key), ("title", &entry.title), ("icon", &data.icon.name)]);
                 }
