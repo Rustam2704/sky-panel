@@ -18,7 +18,7 @@ OnFailure=desk-notify@%n.service
 
 [Service]
 # Type=notify: the panel sends READY=1 (src/notify.rs) when every output it has shows its panel (a real size and a first committed frame, so the 47 px zone is in force; no output at all counts as ready), so `systemctl start`
-# (and `sky-panel migrate`) returns exactly then; a panel that never gets there is stopped by TimeoutStartSec and restarted by Restart=always
+# returns exactly then; a panel that never gets there is stopped by TimeoutStartSec and restarted by Restart=always
 Type=notify
 TimeoutStartSec=30s
 ExecStart=%h/.local/bin/sky-panel
@@ -36,6 +36,6 @@ Slice=session.slice
 # no watchdog and no cleanup unit: the panel resets the files it publishes itself at every start (step 1.8)
 TimeoutStopSec=5
 
-# Installed as a file by `make apply` (desktop-hosts/spectre/units.txt row `panel=rust`); enabled and started only by `sky-panel migrate` (step 5.6)
+# Installed and enabled by `make apply` (desktop-hosts/spectre/units.txt)
 [Install]
 WantedBy=graphical-session.target

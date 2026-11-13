@@ -10,24 +10,18 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("settings") {
         std::process::exit(sky_panel::settingswin::settings_main());
     }
-    // step 5.6: the one-command switch to this panel and back (src/migrate.rs)
-    match args.get(1).map(String::as_str) {
-        Some("migrate") => std::process::exit(sky_panel::migrate::main(&args[2..], sky_panel::migrate::Mode::Migrate)),
-        Some("rollback") => std::process::exit(sky_panel::migrate::main(&args[2..], sky_panel::migrate::Mode::Rollback)),
-        _ => {}
-    }
     // Any other word is a mistake, not a panel start: a second live panel over the running one is never what was meant
     // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
     if let Some(word) = args.get(1) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <path=value>...    write settings (no Wayland)\n       sky-panel settings               open the settings window\n       sky-panel migrate | rollback     switch the Plasma panel to this one and back");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <path=value>...    write settings (no Wayland)\n       sky-panel settings               open the settings window");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }
         std::process::exit(if help { 0 } else { 2 });
     }
     // A settings window killed in an earlier life of the desktop may have left its trial edits in `panel.json`: undone here, before
-    // `app::run` (start state, config load) reads the file. Only the panel run gets here; `set`, `settings` and `migrate` left above.
+    // `app::run` (start state, config load) reads the file. Only the panel run gets here; `set` and `settings` left above.
     sky_panel::settingswin::restore_after_dead_window(|k| std::env::var(k).ok());
     if let Err(e) = sky_panel::wayland::app::run() {
         sky_panel::log::error("fatal", &[("error", &e.to_string())]);

@@ -3,8 +3,7 @@
 //! all is ready too) (sd_notify(3): one datagram `READY=1` to the socket named by the environment variable; a name that
 //! starts with `@` is an abstract socket, any other is a path).
 //!
-//! Why: `systemctl --user start sky-panel.service` then returns exactly when the zone exists, so `sky-panel migrate` waits for an EVENT
-//! (the end of the start job), not for a sleep or a poll, before it removes the Plasma panels (never a moment without a top zone).
+//! `systemctl --user start sky-panel.service` returns when the zone exists, at the end of the start job.
 //! Outside systemd (bench driver, terminal) `NOTIFY_SOCKET` is unset and nothing happens.
 
 use std::ffi::OsStr;

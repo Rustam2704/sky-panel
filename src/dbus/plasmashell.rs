@@ -139,7 +139,7 @@ impl Config {
     }
 }
 
-/// The script fragment shared with the migration (step 5.6, `desktop-hosts/spectre/bin/sky-panel-migrate`): defines
+/// Reusable script fragment defining
 /// `skyEnsureKickoff(name, x, y, w, h, icon, add)`.
 /// Each call prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
 /// (global logical px) as plasmashell has it and `<status>` is
@@ -151,8 +151,8 @@ impl Config {
 ///   icon: the default one would show on the wallpaper; the frame is the theme's business, see [`STRUT_TOP`]).
 ///
 /// Idempotent by construction (the `present` test comes first); it reads `panels()` and never writes to them. The kickoff counts as
-/// present only in the containments of the named output (the containment of an unplugged output has no view: its applets do not run). The migration (5.6) copies
-/// this text and appends `skyEnsureKickoff("<connector>", LEVER_X, LEVER_Y, LEVER_W, LEVER_H, "<blank.svg>");` per output (the numbers are the constants
+/// present only in the containments of the named output (the containment of an unplugged output has no view: its applets do not run). A caller can append
+/// `skyEnsureKickoff("<connector>", LEVER_X, LEVER_Y, LEVER_W, LEVER_H, "<blank.svg>");` per output (the numbers are the constants
 /// above; the panel must declare [`STRUT_TOP`] for the placement to be exact).
 pub const ENSURE_KICKOFF_JS: &str = r#"
 function skyEnsureKickoff(name, x, y, w, h, icon, add) {

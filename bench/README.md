@@ -1,7 +1,7 @@
 # Rust panel bench (plan step 0.8)
 
 Driver for `sky-panel` (the Rust top panel). Everything that starts KWin or any KDE binary goes through `tools/kwin-bench`
-(bwrap, private D-Bus, private XDG dirs, own systemd scope). `tests/panel_bench/` (the plasmashell-panel bench) is untouched.
+(bwrap, private D-Bus, private XDG dirs, own systemd scope).
 
 ```sh
 tests/panel_rust_bench/run.sh <scenario> [--outputs 1|2]
@@ -33,7 +33,6 @@ plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: 
 | `fullscreen` | plan 1.7 (S1 section 5), 2 outputs: the REAL `sky-genmond` + the real `sky-wallpaper-state.js` in the bench KWin publish `/org/sky/Genmon/state`; a fullscreen client (KWin layer 5) above the panels (layer 3), exclusive zone 47 on both outputs, the fire pauses ONLY on the output that carries the window (`fire-visible` events), follows the window to the other output, resumes on exit; a panel started under a fullscreen window takes the state from the `Get` reply (`lib/state.sh`) | needs binary; no plasmashell |
 | `screen-off` | plan 1.7 (M2): real KWin DPMS (`kscreen-doctor --dpms off/on`, wake by input) -> `org_kde_kwin_dpms` events: per-output `screen-off`/`screen-on`, fire verdict, ZERO commits and ZERO context switches (all threads) of the panel while off (no timer, no probe), wake redraws each panel once (since 1.4: exactly one whole-buffer commit per panel; the fire/clock cell commits after it are not counted), a panel started while dark takes the state from the protocol (no stale value, no wake) | needs binary |
 | `state-loss` | plan 1.7 / 40 section 5 item 5: genmond (real) and the screen locker (stand-in `lib/fake-screensaver.py`) appear, lock/unlock, die (kill -9), come back, die together; panel started into the loss state; every state shown by `fire-visible`/`genmon-owner`/`screensaver-owner` events, recovery without a panel restart | needs binary |
-| `pixels` | P64: the ORIGINAL plasmashell panel and the Rust panel in ONE bench (one KWin, one output 2880x1800 at 1.4, owner `panel.json`, the `sky` theme's flat black bar with the stock margins (`lib/original.sh`), the scene fakes (`lib/fakes.sh`) and the same wall clock, battery, /proc, net state: the original's private script copies read them (`lib/orig-fakes.py`)). The original is screenshotted when its bar has settled (two equal shots), stopped, the Rust panel started and screenshotted; `lib/pixelcmp.py` compares every item rectangle of the Rust `scene` line byte for byte (not compared: stock applets' columns, the stray clock pictures of the original's workspace/power slots, items named in `PANEL_RUST_PIXELS_ALLOW` = data not identical, default weather: art, P66). `lib/make-gpu-oracle.py <run dir> <out dir>` turns a run into `oracle/gpu/` for `tests/gpu_oracle.rs`. `QSG_INFO=1` is on: plasmashell's log shows the scene graph backend (OpenGL on the real GPU) | needs binary |
 | `memgrow` | P63: a fresh panel without the trace, 2 outputs, all sources live; `PANEL_RUST_MEM_SECS` (1800) / `PANEL_RUST_MEM_STEP` (30) / `KWIN_BENCH_TIMEOUT` above it; one `MEM` line per sample (pss, rss, anon, vmdata, threads, [heap], 64 MB arenas, other anonymous, file-backed) and `$PANEL_BENCH_DIR/memgrow.csv` (`PANEL_RUST_MEM_COPY` copies it out); PASS = straight-line slope of the last half <= `PANEL_RUST_MEM_SLOPE_KB_PER_MIN` (5) | needs binary |
 | `idle` | plan step 1.4 (M6): steady state, 2 outputs 2880x1800 (V1 at 1.4), real fire sheets and clock. Window 1 (WAYLAND_DEBUG, `PANEL_RUST_IDLE_SECS` = 60): commits, damage rectangles of every commit, frame requests per surface; `lib/idlecheck.py` checks every rectangle lies in the clock picture or the fire cell (the panel's own `scene` log line), fire 13..17.5 commits/s, clock 1/s, frame requests only with fire commits, no whole-surface commit. Window 2: screens off = fire hidden: ZERO commits/frames/attaches and ZERO context switches on every thread; wake brings the fire back. Window 3: a fresh panel WITHOUT the trace: CPU % (utime+stime), PSS/RSS/threads, context switches/s, next to the S1 section 6 / S2 section 4 numbers. Use `PANEL_RUST_BIN=rust/target/release/sky-panel` for the numbers | needs binary |
 | `input` | plan step 1.5: the pointer matrix of R1 section 3.2 and the touch tap on the real panel (fake_input; 1 output 2880x1800, scale 1.4; `PANEL_BENCH_SCALE=` for 1.0). The panel logs its mouse areas (`event=hit-table`, layout px), `lib/hitaim.py` aims at them. Per Sky indicator: Left and Middle click, Right `event=unaccepted` (telegram: Left and Right click, Middle unaccepted), touch tap = ONE `event=click ... button=left source=touch`; the strip and a blank point: no event; hover lights only the item under the pointer (`event=light opacity=1.00` / `0.62`, hold-and-move); a press on a popup kind flips `event=underline`; the wheel over audio is `event=wheel`; wire: no `get_popup`, `set_shape` on enter, tablet seat requested. Pen is not injectable (P57, see `pen`). Click line: `sky-panel: event=click item=<id> button=<b> source=<pointer\|touch\|pen>` | needs binary |
@@ -43,21 +42,6 @@ plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: 
 | `cost` | S1 Q6: PSS/RSS/threads/CPU of `sky-panel` (+ memory helper) over `PANEL_RUST_COST_SECS` | needs binary |
 | `touch` | pointer/wheel/touch injection proven on a reference client (`input-probe`), then a tap on the panel | reference part runs without binary |
 | `pen` | search for a pen/tablet path | SKIP (77) = «готового не нашёл» |
-
-## Original-panel scenarios (plan steps 0.5, 0.9, 0.10)
-These run the ORIGINAL panel (private plasmashell + the repo's rendered Sky plasmoids from `tools/desktop.py build`, owner `panel.json` and
-`launchers.json` copied read-only, `sky-genmond`/`sky-popupd`/`sysqd`/`netqd`/`sky-layout-badges` on the private bus/runtime) instead of `sky-panel`
-(`SCENARIO_ORIGINAL_PANEL=1`; `lib/original.sh`; observation hooks are injected into the PRIVATE copies of the dock/indicator QML by
-`lib/original-hooks.py`, never into the repo). Outputs: Virtual-1 2880x1800 scale 1.4 (logical 2057 wide; kscreen prints 2058) + Virtual-0 scale 1.0.
-| scenario | what | output dir (`PANEL_BENCH_OUT` overrides) |
-|---|---|---|
-| `geom-owner` | slot / picture / mouse-area rects per item, `Screen.name`, leadingGap/trayComp effect (`lib/geomtable.py`) | `work/2026-11-04-panel-rust/oracle/geom-owner/` (compare two runs with `lib/geomdiff.py`) |
-| `probe-dock` | dock hover window list wire (kitty window) + hide path | `.../oracle/probes/dock/` |
-| `probe-tooltip` | hover every item: tooltip surfaces, position, timing, hide path, items without `<tool>` | `.../oracle/probes/tooltip/` |
-| `probe-rclick` | right click apple / telegram / strip / clock | `.../oracle/probes/rclick/` |
-| `probe-surface` | shadow/slide/blur/cursor-shape of the panel layer surfaces, keyboard-interactivity transitions | `.../oracle/probes/surface/` |
-| `kickoff-place` | launcher popup position: panel kickoff per output (+ disable/re-enable), then desktop-hosted kickoff and the `addWidget(x,y,w,h)` lever | `.../oracle/kickoff-place/` |
-Wire tools: `lib/probewire.py` (all requests per surface per mark interval), `lib/probesummary.py` (episodes), `lib/popuppos.py` (role-7 popup positions).
 
 ## Wire comparison (`lib/wlcheck.py`)
 `check LOG [--namespace NS] [--outputs N]` compares every live layer surface with `lib/r5-rows.json` (R5-oracle-wire.md 2.1: layer 2,

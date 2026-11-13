@@ -1,4 +1,4 @@
-//! P64: the GPU picture oracle. `oracle/gpu/<item>.{json,svg,rgb}` (made by tests/panel_rust_bench/lib/make-gpu-oracle.py from the ORIGINAL
+//! P64: the GPU picture oracle. `oracle/gpu/<item>.{json,svg,rgb}` (made on 05.11 by a script, since removed with the original panel, from the ORIGINAL
 //! plasmashell panel of a `pixels` bench run: its own SVG, its scene graph node origin read from the item tree, the crop of its screenshot)
 //! must be what `render::vector::gpu` makes of that SVG at that origin, byte for byte, nine items: no data had to be forced identical.
 #![allow(clippy::expect_used, clippy::unwrap_used)]

@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Bench driver for the Rust panel (plan step 0.8): runs the built `sky-panel` inside tools/kwin-bench ONLY.
 #   tests/panel_rust_bench/run.sh <scenario> [--outputs 1|2]
-# Scenarios: smoke layer surface outputs idle input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-* kickoff-place   (see README.md)
-# Original-panel scenarios (geom-owner, probe-*, kickoff-place; plan 0.5/0.9/0.10) set SCENARIO_ORIGINAL_PANEL=1: they run the
-# ORIGINAL plasmashell panel (lib/original.sh) instead of sky-panel.
+# Scenarios: smoke layer surface outputs idle input fullscreen kickoff tooltip rclick cost touch pen probe-* (see README.md)
 # Safety (live-desktop control): the driver refuses to run without tools/kwin-bench, never starts kwin_wayland/plasmashell
 # itself outside that boundary, never uses the live bus, never pkills by name, and compares the live plasmashell pid list
 # before and after (a bench plasmashell lives in a kwin-bench-*.scope cgroup and is not counted).
@@ -11,7 +9,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='osk-wifi-key smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks shortcuts windows telegram dock strip sni identity session-prep pixels popup menud-loss idle memgrow input fullscreen kickoff tooltip rclick cost touch pen geom-owner probe-dock probe-surface probe-rclick probe-tooltip probe-desk-host probe-svc-panel probe-notify-look kickoff-place kickoff-host unit backend-plasma backend-rust migrate rollback wifi-menu probe-shot probe-shot-dbus'
+SCENARIOS='osk-wifi-key smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks shortcuts windows telegram dock strip sni identity session-prep popup menud-loss idle memgrow input fullscreen kickoff tooltip rclick cost touch pen probe-desk-host probe-svc-panel probe-notify-look kickoff-host unit wifi-menu probe-shot probe-shot-dbus'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
@@ -31,7 +29,7 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     if [[ ${2:-} == --outputs && ${3:-} =~ ^[12]$ && $# == 3 ]]; then output_count=$3
     elif [[ $# -gt 1 && ${PANEL_BENCH_SCENARIO:-} == '' ]]; then usage; fi
     # scenario defaults (SCENARIO_OUTPUTS / SCENARIO_SIZE / SCENARIO_SCALE / SCENARIO_NEEDS_PLASMASHELL); sourcing only defines
-    SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE='' SCENARIO_NEEDS_PLASMASHELL=0 SCENARIO_ORIGINAL_PANEL=0 SCENARIO_OWNER_CONFIG=0 SCENARIO_FAKE_INTERNAL_OUTPUT=''
+    SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE='' SCENARIO_NEEDS_PLASMASHELL=0 SCENARIO_OWNER_CONFIG=0 SCENARIO_FAKE_INTERNAL_OUTPUT=''
     source "$here/scenarios/$scenario.sh"
     output_count=${output_count:-$SCENARIO_OUTPUTS}
     run_dir=$(mktemp -d /tmp/panel-rust-bench-XXXXXX) || exit 2
@@ -40,8 +38,7 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     export PANEL_BENCH_NEEDS_PLASMASHELL=${PANEL_BENCH_NEEDS_PLASMASHELL:-$SCENARIO_NEEDS_PLASMASHELL}
     # test seam of the panel's role rule (bench connectors are Virtual-N, never eDP-*), see src/start.rs
     export SKY_FAKE_INTERNAL_OUTPUT=${SKY_FAKE_INTERNAL_OUTPUT:-$SCENARIO_FAKE_INTERNAL_OUTPUT}
-    export PANEL_BENCH_ORIGINAL=$SCENARIO_ORIGINAL_PANEL PANEL_BENCH_OWNER_CONFIG=${PANEL_BENCH_OWNER_CONFIG:-$SCENARIO_OWNER_CONFIG}
-    [[ $SCENARIO_ORIGINAL_PANEL != 1 ]] || export PANEL_BENCH_NEEDS_PLASMASHELL=1
+    export PANEL_BENCH_OWNER_CONFIG=${PANEL_BENCH_OWNER_CONFIG:-$SCENARIO_OWNER_CONFIG}
     export XDG_RUNTIME_DIR=$run_dir/runtime XDG_CONFIG_HOME=$run_dir/config XDG_DATA_HOME=$run_dir/data XDG_CACHE_HOME=$run_dir/cache
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$run_dir/bin"
     # the telegram indicator's left click starts `sky-telegram-toggle` when Telegram has no window: in EVERY scenario that is a
@@ -54,7 +51,6 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     elif [[ ${PANEL_RUST_REQUIRE_BIN:-} == 1 ]]; then echo "panel-rust bench: no built sky-panel at $panel_bin (PANEL_RUST_REQUIRE_BIN=1)" >&2; exit 2
     fi
     if declare -F scenario_prepare >/dev/null; then scenario_prepare; fi   # a scenario's fakes (env of the panel), made before the bench starts
-    if [[ $SCENARIO_ORIGINAL_PANEL == 1 ]]; then source "$here/lib/original.sh"; original_prepare; fi
     "$here/lib/build.sh" "$run_dir/bin" >"$run_dir/build-fake-input.log" 2>&1 || { cat "$run_dir/build-fake-input.log" >&2; exit 2; }
     export PATH="$run_dir/bin:$PATH" PANEL_BENCH_INSIDE=1
     export SKY_THEME=${SKY_THEME:-$repo/desktop/share/sky-desktop/theme.json}   # the private XDG_DATA_HOME has no installed copy
@@ -149,11 +145,8 @@ fi
 
 source "$here/scenarios/$scenario.sh"   # defines the scenario's functions early: scenario_pre_panel may need the bus
 if declare -F scenario_pre_panel >/dev/null; then scenario_pre_panel || exit 1; fi
-if [[ ${PANEL_BENCH_ORIGINAL:-0} == 1 ]]; then
-    source "$here/lib/original.sh"; original_apply
-    echo 'SKY_PANEL=not started: original-panel scenario (plasmashell + Sky plasmoids)'
 # the Rust panel (WAYLAND_DEBUG=1 trace is the layer-request oracle comparison input)
-elif [[ -x $PANEL_BENCH_DIR/bin/sky-panel ]]; then
+if [[ -x $PANEL_BENCH_DIR/bin/sky-panel ]]; then
     # shellcheck disable=SC2086
     WAYLAND_DEBUG=1 sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_BENCH_DIR/panel.wl.log" 2>&1 &
     panel_pid=$!
@@ -176,7 +169,7 @@ else echo "SCREENSHOT_FAILED=$PANEL_BENCH_DIR/screenshot.log"; fi
 if [[ -n $panel_pid ]]; then
     if kill -0 "$panel_pid" 2>/dev/null; then echo 'SKY_PANEL_ALIVE=yes'; else echo 'SKY_PANEL_ALIVE=no'; scenario_status=1; fi
 fi
-[[ ! -s $PANEL_BENCH_DIR/shell.pid ]] || shell_pid=$(cat "$PANEL_BENCH_DIR/shell.pid")   # migrate/rollback scenarios restart the bench plasmashell (5.7)
+[[ ! -s $PANEL_BENCH_DIR/shell.pid ]] || shell_pid=$(cat "$PANEL_BENCH_DIR/shell.pid")
 [[ -z $shell_pid ]] || { kill -0 "$shell_pid" 2>/dev/null && echo 'PLASMASHELL_ALIVE=yes' || { echo 'PLASMASHELL_ALIVE=no'; scenario_status=1; }; }
 echo "LOG_PANEL=$PANEL_BENCH_DIR/panel.wl.log LOG_PLASMASHELL=$PANEL_BENCH_DIR/plasmashell.log"
 if [[ $scenario_status == 0 ]]; then verdict=PASS
