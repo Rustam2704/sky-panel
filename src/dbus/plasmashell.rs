@@ -81,12 +81,15 @@ enum Placement {
 struct Applet {
     plugin: &'static str,
     placement: Placement,
+    /// the global key that opens the applet's popup, "" for none (a service applet's only: its own stock action `activate widget N`)
+    key: &'static str,
 }
 
 const APPLETS: [Applet; 3] = [
-    Applet { plugin: KICKOFF_PLUGIN, placement: Placement::Lever },
-    Applet { plugin: NOTIFICATIONS_PLUGIN, placement: Placement::ServicePanel },
-    Applet { plugin: CLIPBOARD_PLUGIN, placement: Placement::ServicePanel },
+    Applet { plugin: KICKOFF_PLUGIN, placement: Placement::Lever, key: "" },
+    // Meta+N opens the notification centre (owner 12.11); the clipboard history has Klipper's own Meta+V
+    Applet { plugin: NOTIFICATIONS_PLUGIN, placement: Placement::ServicePanel, key: "Meta+N" },
+    Applet { plugin: CLIPBOARD_PLUGIN, placement: Placement::ServicePanel, key: "" },
 ];
 
 /// Request of `Containment.addWidget(plugin, x, y, w, h)` (containment-item px = logical px of the output). The desktop layout puts the
@@ -182,7 +185,7 @@ function skyEnsureKickoff(name, x, y, w, h, icon, add) {
 }
 "#;
 
-/// The script fragment of the service applets: defines `skyEnsureService(name, plugin, add)`, which prints one line of the same form
+/// The script fragment of the service applets: defines `skyEnsureService(name, plugin, add, key)`, which prints one line of the same form
 /// as [`ENSURE_KICKOFF_JS`]:
 /// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
 /// * `present`    the service panel of that screen has the applet: nothing was done;
@@ -195,8 +198,25 @@ function skyEnsureKickoff(name, x, y, w, h, icon, add) {
 /// 10 (the least `PanelView` takes, `MINSIZE`), height 1 asked (the view makes it 2), `windowsgobelow` = no reserved space
 /// (`setExclusiveZone(-1)`, panelview.cpp), not floating. An applet of the same plugin elsewhere (on the desktop) does not count: only
 /// the service panel hides it. Idempotent (the `present` test comes first); the only containment it writes to is the service panel.
+///
+/// `key` ("" = none) is the applet's global key (`Widget.globalShortcut`, the stock action `activate widget N` of plasmashell). A key
+/// has one owner: the applet of the first screen (index 0, the primary one), as the stock system tray's applet has it; the same
+/// applet of every other service panel is cleared first, so the result does not depend on which output is ensured first or on
+/// which screen was the first one before. Written only when it differs.
 pub const ENSURE_SERVICE_JS: &str = r#"
-function skyEnsureService(name, plugin, add) {
+function skyServiceKey(idx, plugin, widget, key) {
+    if (key === "") { return; }
+    var ps = panels();
+    for (var i = 0; i < ps.length; ++i) {
+        if (ps[i].type !== "org.sky.svc" || ps[i].screen === 0) { continue; }
+        var ws = ps[i].widgets(plugin);
+        for (var j = 0; j < ws.length; ++j) {
+            if (ws[j].globalShortcut !== "") { ws[j].globalShortcut = ""; }
+        }
+    }
+    if (idx === 0 && widget.globalShortcut !== key) { widget.globalShortcut = key; }
+}
+function skyEnsureService(name, plugin, add, key) {
     var idx = screenForConnector(name);
     if (idx < 0) { print("no-screen 0,0,0,0"); return; }
     var g = screenGeometry(idx);
@@ -206,7 +226,11 @@ function skyEnsureService(name, plugin, add) {
     for (var i = 0; i < ps.length; ++i) {
         if (ps[i].screen === idx && ps[i].type === "org.sky.svc") { host = ps[i]; break; }
     }
-    if (host !== null && host.widgets(plugin).length > 0) { print("present " + geom); return; }
+    if (host !== null && host.widgets(plugin).length > 0) {
+        skyServiceKey(idx, plugin, host.widgets(plugin)[0], key);
+        print("present " + geom);
+        return;
+    }
     if (!add) { print("absent " + geom); return; }
     if (host === null) {
         if (knownPanelTypes.indexOf("org.sky.svc") < 0) { print("no-package " + geom); return; }
@@ -222,7 +246,7 @@ function skyEnsureService(name, plugin, add) {
         host.maximumLength = 10;
         host.height = 1;
     }
-    host.addWidget(plugin);
+    skyServiceKey(idx, plugin, host.addWidget(plugin), key);
     print("added " + geom);
 }
 "#;
@@ -233,14 +257,14 @@ pub fn ensure_kickoff_script(screen: &str, icon: &str, add: bool) -> String {
 }
 
 /// The whole script of one service applet for one output.
-pub fn ensure_service_script(screen: &str, plugin: &str, add: bool) -> String {
-    format!("{ENSURE_SERVICE_JS}\nskyEnsureService({}, {}, {add});\n", js_string(screen), js_string(plugin))
+pub fn ensure_service_script(screen: &str, plugin: &str, add: bool, key: &str) -> String {
+    format!("{ENSURE_SERVICE_JS}\nskyEnsureService({}, {}, {add}, {});\n", js_string(screen), js_string(plugin), js_string(key))
 }
 
 fn ensure_applet_script(applet: Applet, screen: &str, icon: &str, add: bool) -> String {
     match applet.placement {
         Placement::Lever => ensure_kickoff_script(screen, icon, add),
-        Placement::ServicePanel => ensure_service_script(screen, applet.plugin, add),
+        Placement::ServicePanel => ensure_service_script(screen, applet.plugin, add, applet.key),
     }
 }
 
@@ -773,6 +797,10 @@ mod tests {
         // one add, into the panel of the own type on the named screen; nothing is read from or written to a desktop
         assert_eq!(js.matches("addWidget(").count(), 1);
         assert!(js.contains("host.addWidget(plugin)"));
+        // the key goes to the applet of the first screen only, after the other service panels' applets were cleared
+        assert!(js.find("ws[j].globalShortcut = \"\"") < js.find("widget.globalShortcut = key"));
+        assert!(js.contains("if (idx === 0 && widget.globalShortcut !== key)"));
+        assert!(js.contains("if (key === \"\") { return; }"));
         assert!(js.contains(&format!("ps[i].screen === idx && ps[i].type === \"{SERVICE_PANEL_PLUGIN}\"")));
         assert_eq!(js.matches("new Panel(").count(), 1);
         assert!(js.contains(&format!("new Panel(\"{SERVICE_PANEL_PLUGIN}\")")));
@@ -786,8 +814,9 @@ mod tests {
         for forbidden in [".remove(", "desktops()", "destroy", "writeConfig("] {
             assert!(!js.contains(forbidden), "{forbidden} must not appear");
         }
-        let s = ensure_service_script("DP-3", NOTIFICATIONS_PLUGIN, true);
-        assert!(s.trim_end().ends_with("skyEnsureService(\"DP-3\", \"org.kde.plasma.notifications\", true);"));
+        let s = ensure_service_script("DP-3", NOTIFICATIONS_PLUGIN, true, "Meta+N");
+        assert!(s.trim_end().ends_with("skyEnsureService(\"DP-3\", \"org.kde.plasma.notifications\", true, \"Meta+N\");"));
+        assert_eq!((APPLETS[1].key, APPLETS[2].key), ("Meta+N", ""));
         assert_eq!(parse_outcome("no-package 0,0,10,10").map(|o| o.status), Some(Status::NoPackage));
     }
 
@@ -962,7 +991,7 @@ mod tests {
             let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into() }, *applet, "A", None);
             assert_eq!(got.map(|r| r.outcome.status), Some(Status::Present));
             assert_eq!(fake.scripts.len(), 1);
-            assert!(fake.scripts[0].trim_end().ends_with(&format!("skyEnsureService(\"A\", \"{}\", false);", applet.plugin)));
+            assert!(fake.scripts[0].trim_end().ends_with(&format!("skyEnsureService(\"A\", \"{}\", false, \"{}\");", applet.plugin, applet.key)));
             assert!(fake.rects.is_empty());
         }
     }
@@ -975,8 +1004,8 @@ mod tests {
             let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into() }, *applet, "A", None);
             assert_eq!(got.map(|r| r.outcome.status), Some(Status::Added));
             assert_eq!(fake.scripts.len(), 2);
-            assert!(fake.scripts[0].trim_end().ends_with("false);"));
-            assert!(fake.scripts[1].trim_end().ends_with("true);"));
+            assert!(fake.scripts[0].contains(", false, \""));
+            assert!(fake.scripts[1].contains(", true, \""));
             assert!(fake.rects.is_empty());
         }
     }
@@ -984,7 +1013,7 @@ mod tests {
     fn service_adds(fake: &Fake, plugin: &str) -> usize {
         fake.scripts
             .iter()
-            .filter(|script| script.trim_end().ends_with(&format!("\"{plugin}\", true);")))
+            .filter(|script| script.contains(&format!("\"{plugin}\", true, \"")))
             .count()
     }
 
@@ -1000,8 +1029,8 @@ mod tests {
         assert_eq!(fake.scripts.len(), 10);
         for output in ["A", "B"] {
             for plugin in [NOTIFICATIONS_PLUGIN, CLIPBOARD_PLUGIN] {
-                let call = format!("skyEnsureService(\"{output}\", \"{plugin}\", true);");
-                assert_eq!(fake.scripts.iter().filter(|s| s.trim_end().ends_with(&call)).count(), 1, "{output} {plugin}");
+                let call = format!("skyEnsureService(\"{output}\", \"{plugin}\", true, \"");
+                assert_eq!(fake.scripts.iter().filter(|s| s.contains(&call)).count(), 1, "{output} {plugin}");
             }
         }
     }

@@ -162,7 +162,7 @@ fn the_first_service_applet_creates_the_panel_the_second_reuses_it() {
     let setup = "D.push(mk('d', 1, 0, [])); D.push(mk('d', 2, 1, ['org.kde.plasma.notifications']));";
     let n = "\"Virtual-1\", \"org.kde.plasma.notifications\"";
     let c = "\"Virtual-1\", \"org.kde.plasma.clipboard\"";
-    let calls = [format!("{n}, false"), format!("{n}, true"), format!("{c}, true"), format!("{n}, true"), format!("{c}, false")];
+    let calls = [format!("{n}, false, \"\""), format!("{n}, true, \"\""), format!("{c}, true, \"\""), format!("{n}, true, \"\""), format!("{c}, false, \"\"")];
     let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
     let Some((lines, writes)) = run_service(setup, &calls) else { return };
     let g = "2880,0,2057,1286";
@@ -181,11 +181,41 @@ fn the_first_service_applet_creates_the_panel_the_second_reuses_it() {
 #[test]
 fn a_service_panel_of_another_screen_does_not_count_and_an_unknown_package_creates_nothing() {
     let setup = "D.push(mk('d', 1, 0, [])); D.push(mk('d', 2, 1, [])); P.push(svc(9, 0, ['org.kde.plasma.notifications']));";
-    let Some((lines, writes)) = run_service(setup, &["\"Virtual-1\", \"org.kde.plasma.notifications\", false", "\"Virtual-0\", \"org.kde.plasma.notifications\", true", "\"HDMI-9\", \"org.kde.plasma.clipboard\", true"]) else { return };
+    let Some((lines, writes)) = run_service(setup, &["\"Virtual-1\", \"org.kde.plasma.notifications\", false, \"\"", "\"Virtual-0\", \"org.kde.plasma.notifications\", true, \"\"", "\"HDMI-9\", \"org.kde.plasma.clipboard\", true, \"\""]) else { return };
     assert_eq!(lines, ["absent 2880,0,2057,1286", "present 0,0,2880,1800", "no-screen 0,0,0,0"]);
     assert_eq!(writes, ["PANEL org.sky.svc 0       org.kde.plasma.notifications"]);
     let setup = "knownPanelTypes = ['org.kde.panel']; D.push(mk('d', 1, 0, []));";
-    let Some((lines, writes)) = run_service(setup, &["\"Virtual-0\", \"org.kde.plasma.clipboard\", true"]) else { return };
+    let Some((lines, writes)) = run_service(setup, &["\"Virtual-0\", \"org.kde.plasma.clipboard\", true, \"\""]) else { return };
     assert_eq!(lines, ["no-package 0,0,2880,1800"]);
     assert!(writes.is_empty(), "{writes:?}");
+}
+
+/// The key of a service applet (Meta+N of the notification centre) has one owner, the applet of the first screen: it is cleared on
+/// the other service panels first, written only when it differs, and never written for an applet without a key.
+#[test]
+fn the_key_goes_to_the_applet_of_the_first_screen_only() {
+    let setup = r#"
+function keyed(id, screen, key) {
+    var p = svc(id, screen, []);
+    var w = { k: key };
+    Object.defineProperty(w, "globalShortcut", { get: function () { return this.k; }, set: function (v) { writes.push("key p" + id + "=[" + v + "]"); this.k = v; } });
+    p.widgets = function (t) { return t === "org.kde.plasma.notifications" ? [w] : []; };
+    return p;
+}
+D.push(mk('d', 1, 0, [])); D.push(mk('d', 2, 1, []));
+P.push(keyed(7, 0, "")); P.push(keyed(8, 1, "Meta+N"));
+"#;
+    let n = "\"org.kde.plasma.notifications\"";
+    let calls = [
+        format!("\"Virtual-1\", {n}, false, \"Meta+N\""), // the other screen: its applet loses the key, gets none
+        format!("\"Virtual-0\", {n}, false, \"Meta+N\""), // the first screen: its applet gets the key
+        format!("\"Virtual-0\", {n}, false, \"Meta+N\""), // again: nothing is written
+        format!("\"Virtual-1\", {n}, false, \"\""),       // no key asked: nothing is touched
+    ];
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let Some((lines, writes)) = run_service(setup, &calls) else { return };
+    assert_eq!(lines.len(), 4);
+    assert!(lines.iter().all(|l| l.starts_with("present ")), "{lines:?}");
+    let keys: Vec<&String> = writes.iter().filter(|w| w.starts_with("key ")).collect();
+    assert_eq!(keys, ["key p8=[]", "key p7=[Meta+N]"]);
 }
