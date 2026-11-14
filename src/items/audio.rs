@@ -135,21 +135,29 @@ pub fn lit_arcs(volume: u32, muted: bool, available: bool) -> usize {
     }
 }
 
+/// The microphone in the speaker group's coordinates (ink 19.7..44.3 x 12.7..49), moved by `transform`. One drawing for the
+/// panel item and for the sound menu, from one state (owner 14.11.2026): white when idle, red while a program records, grey and
+/// struck through when the source is muted (a muted microphone records nothing, so mute wins over recording). An unknown
+/// recording state takes the look this item already gives a lost source: the speaker's muted ink (`!available`).
+pub fn mic_group(c: &AudioColors, recording: Recording, mic_muted: bool, transform: &str) -> String {
+    let colour = match (mic_muted, recording) {
+        (true, _) | (false, Recording::Unknown) => &c.muted,
+        (false, Recording::Yes) => &c.danger,
+        (false, Recording::No) => &c.foreground,
+    };
+    let strike = if mic_muted { "<path d=\"M20 46 44 15\" stroke-width=\"4\"/>" } else { "" };
+    format!(
+        "<g fill=\"none\" stroke=\"{colour}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"{transform}\">\
+         <rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/>\
+         <path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/>{strike}</g>"
+    )
+}
+
 /// `svg_for_state(state)`: the panel picture, 85.5 x 38 reference px (the microphone slot on the left is always reserved).
 pub fn svg_for_state(style: &AudioStyle, s: &AudioState) -> String {
     let c = &style.colors;
     let body = style.speaker_body(lit_arcs(s.volume, s.muted, s.available), s.available, s.muted);
-    // an unknown recording state takes the look this item already gives a lost source: the speaker's muted ink (`!available`)
-    let colour = match s.recording {
-        Recording::Yes => &c.danger,
-        Recording::No => &c.foreground,
-        Recording::Unknown => &c.muted,
-    };
-    let mic = format!(
-            "<g fill=\"none\" stroke=\"{colour}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(-19 -12)\">\
-             <rect x=\"26\" y=\"14\" width=\"12\" height=\"22\" rx=\"6\" stroke-width=\"2.6\"/>\
-             <path d=\"M21 29v1a11 11 0 0 0 22 0v-1\" stroke-width=\"4\"/><path d=\"M32 41v6M25 47h14\" stroke-width=\"4\"/></g>"
-        );
+    let mic = mic_group(c, s.recording, s.mic_muted, "translate(-19 -12)");
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"85.5\" height=\"38\" viewBox=\"0 0 85.5 38\">{mic}<g stroke-linecap=\"round\" stroke-linejoin=\"round\" transform=\"translate(26.5 -12)\">{body}</g></svg>"
     )
@@ -187,10 +195,11 @@ struct Key {
     available: bool,
     muted: bool,
     recording: Recording,
+    mic_muted: bool,
 }
 
 fn key_of(s: &AudioState) -> Key {
-    Key { lit: lit_arcs(s.volume, s.muted, s.available), available: s.available, muted: s.muted, recording: s.recording }
+    Key { lit: lit_arcs(s.volume, s.muted, s.available), available: s.available, muted: s.muted, recording: s.recording, mic_muted: s.mic_muted }
 }
 
 pub struct AudioItem {
@@ -445,14 +454,15 @@ mod tests {
     }
 
     #[test]
-    fn microphone_is_always_visible_and_changes_colour_only_with_recording() {
+    fn microphone_is_always_visible_white_idle_red_recording_grey_and_struck_when_muted() {
         let style = style();
         let idle = svg_for_state(&style, &state(50, false));
         let active = svg_for_state(&style, &AudioState { recording: Recording::Yes, ..state(50, false) });
         let muted = svg_for_state(&style, &AudioState { recording: Recording::Yes, mic_muted: true, ..state(50, false) });
         assert!(idle.contains(&format!("stroke=\"{}\"", style.colors().foreground)));
         assert!(active.contains(&format!("stroke=\"{}\"", style.colors().danger)));
-        assert_eq!(active, muted);
+        assert!(muted.contains(&format!("<g fill=\"none\" stroke=\"{}\"", style.colors().muted)), "mute wins over recording");
+        assert!(muted.contains("M20 46 44 15") && !active.contains("M20 46 44 15") && !idle.contains("M20 46 44 15"));
         let mut item = item();
         item.apply(state(50, false));
         let width = item.bounds().width();
@@ -511,11 +521,11 @@ mod tests {
         assert_eq!(it.apply(state(40, false)), None, "same state");
         assert_eq!(it.apply(state(50, false)), None, "34..66: still two arcs; the number is in the tooltip only");
         assert!(it.tooltip().contains("Volume: 50%"));
-        assert_eq!(it.apply(AudioState { mic_muted: true, ..state(50, false) }), None, "mic mute changes only the tooltip");
+        assert!(it.apply(AudioState { mic_muted: true, ..state(50, false) }).is_some(), "the muted microphone is struck through");
         assert!(it.apply(state(70, false)).is_some(), "third arc");
         assert!(it.apply(state(70, true)).is_some(), "mute mark");
         assert!(it.apply(AudioState { recording: Recording::Yes, ..state(70, true) }).is_some(), "microphone");
-        assert_eq!(it.apply(AudioState { recording: Recording::Yes, mic_muted: true, ..state(70, true) }), None, "recording stays red when muted");
+        assert!(it.apply(AudioState { recording: Recording::Yes, mic_muted: true, ..state(70, true) }).is_some(), "muted while recording: grey");
         assert!(it.apply(AudioState::unavailable()).is_some());
         assert_eq!(it.state(), Some(AudioState::unavailable()));
     }

@@ -497,15 +497,21 @@ impl Model {
         self.windows.iter().filter(move |w| self.accepts(w, f, screens))
     }
 
-    /// The facts of the workspace strip (`main.qml:377-429`): `min(6, desktops)` cells; a desktop is occupied when a row of the
-    /// default `TasksModel` (`filterByVirtualDesktop/Activity: false`, skip-taskbar windows hidden) lists it in `VirtualDesktops`, urgent
-    /// when such a row `IsDemandingAttention`; `current` = `VirtualDesktopInfo.currentDesktop` as a 1-based number.
+    /// The facts of the workspace strip: `min(6, desktops)` cells; a desktop is occupied when a window the user can switch to
+    /// lists it in `VirtualDesktops`, urgent when such a window `IsDemandingAttention`; `current` =
+    /// `VirtualDesktopInfo.currentDesktop` as a 1-based number.
+    ///
+    /// "A window the user can switch to" is a top-level window (no transient parent) without the skip-switcher flag. The
+    /// original (`main.qml:377-429`) took the rows of the default `TasksModel`, which hides skip-taskbar windows; the owner's
+    /// KWin rule gives Telegram that flag (its place in the panel is the Telegram item, not the dock), and the desktop Telegram
+    /// stood on looked empty (owner 14.11.2026). The task bar's flag says where the window's BUTTON is, not whether the desktop
+    /// holds a window.
     pub fn strip_facts(&self, screens: &[Screen]) -> (usize, Vec<bool>, Vec<bool>, Option<usize>) {
         let ids = self.desktops.ids();
         let count = ids.len().min(6);
-        let filter = Filter::default();
+        let filter = Filter { skip_taskbar: false, ..Filter::default() };
         let (mut occupied, mut urgent) = (vec![false; count], vec![false; count]);
-        for w in self.rows(&filter, screens) {
+        for w in self.rows(&filter, screens).filter(|w| w.parent.is_none() && !w.flag(state::SKIPSWITCHER)) {
             let demanding = self.demands_attention(w);
             for (i, id) in ids.iter().take(count).enumerate() {
                 if w.desktops.iter().any(|d| d == id) {
@@ -1238,13 +1244,18 @@ mod tests {
         ev(&mut m, "{a}", WindowEvent::DesktopEntered("d1".into()));
         win(&mut m, "{b}", "kate", state::DEMANDS_ATTENTION);
         ev(&mut m, "{b}", WindowEvent::DesktopEntered("d3".into()));
-        win(&mut m, "{c}", "hidden", state::SKIPTASKBAR);
+        win(&mut m, "{c}", "hidden", state::SKIPSWITCHER);
         ev(&mut m, "{c}", WindowEvent::DesktopEntered("d2".into()));
         win(&mut m, "{d}", "everywhere", 0); // on all desktops: `VirtualDesktops` is empty, occupies none (the QML loops over the list)
         let (count, occupied, urgent, current) = m.strip_facts(&sc);
         assert_eq!((count, current), (3, Some(2)));
-        assert_eq!(occupied, vec![true, false, true], "the skip-taskbar window on d2 is not a row of the model");
+        assert_eq!(occupied, vec![true, false, true], "a window outside the window switcher does not occupy d2");
         assert_eq!(urgent, vec![false, false, true]);
+        // Telegram under the owner's rule: no task-bar button, still a window of its desktop
+        win(&mut m, "{t}", "org.telegram.desktop", state::SKIPTASKBAR | state::DEMANDS_ATTENTION);
+        ev(&mut m, "{t}", WindowEvent::DesktopEntered("d2".into()));
+        let (_, occupied, urgent, _) = m.strip_facts(&sc);
+        assert_eq!((occupied, urgent), (vec![true, true, true], vec![false, true, true]));
     }
 
     #[test]
