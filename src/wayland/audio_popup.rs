@@ -1,0 +1,173 @@
+//! The panel's sound menu, with device facts from its worker and pictures from the panel audio feed.
+use std::rc::Rc;
+use std::sync::Arc;
+use calloop::channel::{self, Channel};
+use tiny_skia::Pixmap;
+use super::input::{Button, Ev};
+use super::own_menu::{After, MenuBody, MenuKey, Refresh};
+use super::surfaces::Ui;
+use crate::data::audio_menu::{AudioCommand, AudioMenuHandle, AudioMenuSnapshot, SystemAudioBus};
+use crate::data::pulse::AudioState;
+use crate::data::strings::Strings;
+use crate::items::audio::AudioStyle;
+use crate::log;
+mod paint;
+mod scene;
+use scene::{Hit, Scene, View};
+
+pub struct AudioMenu {
+    handle: Option<AudioMenuHandle>, snapshot: AudioMenuSnapshot, strings: Strings,
+    style: Option<Rc<AudioStyle>>, state: Option<AudioState>, dragging: Option<(usize,u32)>,
+    combo: Option<(usize,usize,usize)>, hover: Option<Hit>, pressed: Option<Hit>, focus: Option<usize>,
+    #[cfg(test)] sent: Vec<AudioCommand>,
+}
+impl Default for AudioMenu {
+    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, combo: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
+}
+impl AudioMenu {
+    pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
+        if self.handle.is_some() { return; }
+        self.strings = Strings::load(&|key| std::env::var(key).ok());
+        let (tx, rx): (_, Channel<()>) = channel::channel();
+        if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut super::app::App| {
+            if let channel::Event::Msg(()) = event { app.own_menu_woke(); }
+        }) { log::error("audio-menu",&[("state","wake-failed"),("error",&e.to_string())]); return; }
+        self.handle = Some(AudioMenuHandle::new(Arc::new(SystemAudioBus::new()),Box::new(move || { let _ = tx.send(()); })));
+    }
+    pub fn set_state(&mut self, style: Option<Rc<AudioStyle>>, state: Option<AudioState>) -> bool {
+        let changed = self.style != style || self.state != state;
+        self.style = style; self.state = state;
+        changed
+    }
+    fn scene(&self) -> Scene { scene::build(&View { snapshot: &self.snapshot, style: self.style.as_deref(), state: self.state, dragging: self.dragging, combo: self.combo },&self.strings) }
+    fn send(&mut self, command: AudioCommand) { #[cfg(test)] self.sent.push(command.clone()); if let Some(handle)=&self.handle { handle.command(command); } }
+    fn value(&self, row: usize) -> Option<u32> { self.state.map(|s| if row == 0 { s.volume } else { s.mic }) }
+    fn enabled(&self, row: usize) -> bool { row == 1 || self.state.is_some_and(|s| s.available) }
+    fn set_slider(&mut self, row: usize, p: u32) -> bool {
+        if !self.enabled(row) { return false; }
+        let p = p.min(150);
+        let old = self.dragging.filter(|(r,_)| *r == row).map(|(_,p)| p).or_else(|| self.value(row));
+        if old == Some(p) { return false; }
+        if self.dragging.is_some_and(|(r,_)| r == row) { self.dragging = Some((row,p)); }
+        self.send(if row == 0 { AudioCommand::SetVolume(p) } else { AudioCommand::SetMicVolume(p) });
+        true
+    }
+    fn slider_at(&mut self, row: usize, x: f64) -> bool {
+        let Some(r)=self.scene().rect(&Hit::Slider(row)) else { return false };
+        let p = (((x-r.0-super::kit::SLIDER_LEFT)/(r.2-super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0,1.0)*150.0).round() as u32;
+        self.set_slider(row,p)
+    }
+    fn devices(&self, kind: usize) -> &Vec<crate::data::audio_menu::AudioDevice> { if kind == 0 { &self.snapshot.sinks } else { &self.snapshot.sources } }
+    fn choose(&mut self, kind: usize, index: usize) {
+        if let Some(device) = self.devices(kind).get(index) {
+            let name = device.name.clone();
+            self.send(if kind == 0 { AudioCommand::SetSink(name) } else { AudioCommand::SetSource(name) });
+        }
+        self.combo = None;
+    }
+    fn activate(&mut self, hit: Hit) -> After {
+        match hit {
+            Hit::Picture(0) | Hit::Mute(0) if self.enabled(0) => { if let Some(s)=self.state { self.send(AudioCommand::SetMute(!s.muted)); } }
+            Hit::Picture(1) | Hit::Mute(1) => { if let Some(s)=self.state { self.send(AudioCommand::SetMicMute(!s.mic_muted)); } }
+            Hit::Combo(kind) => { self.combo = Some((kind,0,0)); }
+            Hit::Device(kind,index) => self.choose(kind,index),
+            Hit::Keysound => self.send(AudioCommand::SetKeysound(!self.snapshot.keysound)),
+            Hit::Echo => self.send(AudioCommand::SetEcho(!self.snapshot.echo)),
+            Hit::Mixer => return After::Run(vec!["pavucontrol".into()]),
+            Hit::Gear => return After::Run(vec!["systemsettings".into(),"kcm_pulseaudio".into()]),
+            _ => {}
+        }
+        After::Nothing
+    }
+    fn scroll_combo(&mut self, steps: f64) -> bool {
+        let Some((kind,offset,selected))=self.combo else { return false };
+        let y = if kind == 0 { 114.0 } else { 224.0 };
+        let visible = ((374.0-y)/34.0) as usize;
+        let max = self.devices(kind).len().saturating_sub(visible);
+        let new = (offset as i64 - steps.round() as i64).clamp(0,max as i64) as usize;
+        let selected = selected.clamp(new, (new + visible.saturating_sub(1)).min(self.devices(kind).len().saturating_sub(1)));
+        self.combo = Some((kind,new,selected)); new != offset
+    }
+}
+impl MenuBody for AudioMenu {
+    fn size(&self) -> (i32,i32) { (scene::WIDTH,scene::HEIGHT) }
+    fn opened(&mut self) { self.dragging=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(true); } }
+    fn closed(&mut self) { self.dragging=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(false); } }
+    fn refresh(&mut self) -> Refresh { let Some(h)=&self.handle else { return Refresh::Same }; let next=h.snapshot(); if next==self.snapshot { Refresh::Same } else { self.snapshot=next; Refresh::Repaint } }
+    fn input(&mut self, ev: Ev) -> (bool,After) {
+        if self.combo.is_some() {
+            match ev {
+                Ev::Wheel { steps,.. } => return (self.scroll_combo(steps),After::Nothing),
+                Ev::Button { button: Button::Left, down: true, pos } => { self.pressed=self.scene().hit(pos); return (false,After::Nothing) }
+                Ev::Button { button: Button::Left, down: false, pos } => {
+                    let hit=self.scene().hit(pos);
+                    if let Some(Hit::Device(kind,index))=hit.filter(|h| self.pressed.as_ref()==Some(h)) { self.choose(kind,index); }
+                    else { self.combo=None; }
+                    self.pressed=None; return (true,After::Nothing)
+                }
+                Ev::Motion(pos) | Ev::Enter(pos) => { let hit=self.scene().hit(pos).filter(|h| matches!(h,Hit::Device(_,_))); let changed=self.hover!=hit; self.hover=hit; return (changed,After::Nothing) }
+                _ => return (false,After::Nothing),
+            }
+        }
+        match ev {
+            Ev::Motion(pos) | Ev::Enter(pos) => { if let Some((row,_))=self.dragging { return (self.slider_at(row,pos.0),After::Nothing); } let hit=self.scene().hit(pos); let changed=self.hover!=hit; self.hover=hit; (changed,After::Nothing) }
+            Ev::Leave => (self.hover.take().is_some(),After::Nothing),
+            Ev::Cancel => { self.dragging=None; self.pressed=None; self.hover=None; (true,After::Nothing) }
+            Ev::Button { button: Button::Left, down: true, pos } => {
+                let hit=self.scene().hit(pos);
+                if let Some(Hit::Slider(row))=hit { self.dragging=Some((row,self.value(row).unwrap_or(0))); return (self.slider_at(row,pos.0),After::Nothing); }
+                self.pressed=hit; (false,After::Nothing)
+            }
+            Ev::Button { button: Button::Left, down: false, pos } => {
+                if self.dragging.take().is_some() { return (true,After::Nothing); }
+                let hit=self.pressed.take();
+                if let Some(hit)=hit.filter(|h| self.scene().hit(pos).as_ref()==Some(h)) { return (true,self.activate(hit)); }
+                (false,After::Nothing)
+            }
+            Ev::Wheel { steps,pos } => {
+                if let Some(Hit::Slider(row))=self.scene().hit(pos) {
+                    let old=self.value(row).unwrap_or(0);
+                    let next=(i64::from(old)+(steps*2.0).round() as i64).clamp(0,150) as u32;
+                    return (self.set_slider(row,next),After::Nothing);
+                }
+                (false,After::Nothing)
+            }
+            _ => (false,After::Nothing),
+        }
+    }
+    fn key(&mut self, key: MenuKey) -> (bool,After) {
+        if let Some((kind,offset,selected))=self.combo {
+            let len=self.devices(kind).len();
+            match key {
+                MenuKey::Escape => { self.combo=None; return (true,After::Nothing); }
+                MenuKey::Up | MenuKey::Down if len>0 => {
+                    let selected=if key==MenuKey::Up { selected.saturating_sub(1) } else { (selected+1).min(len-1) };
+                    let y=if kind==0 {114.0} else {224.0};
+                    let visible=((374.0-y)/34.0) as usize;
+                    let offset=if selected<offset { selected } else if selected>=offset+visible { selected+1-visible } else { offset };
+                    self.combo=Some((kind,offset,selected)); return (true,After::Nothing);
+                }
+                MenuKey::Enter | MenuKey::Space if len>0 => { self.choose(kind,selected); return (true,After::Nothing); }
+                _ => return (false,After::Nothing),
+            }
+        }
+        if key==MenuKey::Escape { return (false,After::Close); }
+        let scene=self.scene(); let len=scene.focus.len();
+        match key {
+            MenuKey::Tab | MenuKey::Down => self.focus=Some(self.focus.map_or(0,|i|(i+1)%len)),
+            MenuKey::BackTab | MenuKey::Up => self.focus=Some(self.focus.map_or(len-1,|i|(i+len-1)%len)),
+            MenuKey::Left | MenuKey::Right => {
+                if let Some(Hit::Slider(row))=self.focus.and_then(|i|scene.focus.get(i)) {
+                    let old=self.value(*row).unwrap_or(0);
+                    let next=if key==MenuKey::Left {old.saturating_sub(1)} else {(old+1).min(150)};
+                    return (self.set_slider(*row,next),After::Nothing);
+                }
+            }
+            MenuKey::Enter | MenuKey::Space => { if let Some(hit)=self.focus.and_then(|i|scene.focus.get(i)).cloned() { return (true,self.activate(hit)); } }
+            _ => {}
+        }
+        (matches!(key,MenuKey::Tab|MenuKey::Down|MenuKey::BackTab|MenuKey::Up),After::Nothing)
+    }
+    fn render(&mut self,ui:&mut Ui,dpr:f64)->Option<Pixmap> { let scene=self.scene(); let focused=self.focus.and_then(|i|scene.focus.get(i)); paint::render(ui,&scene,self.state,self.hover.as_ref(),focused,dpr) }
+}
+#[cfg(test)] mod tests;

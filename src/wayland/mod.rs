@@ -14,6 +14,7 @@ pub mod wifi_popup;
 pub(crate) use wifi_popup::kit;
 pub mod own_menu;
 pub mod power_popup;
+pub mod audio_popup;
 pub mod protocols;
 pub mod seat;
 pub mod seat_tablet;

@@ -296,6 +296,9 @@ impl Live {
         self.cfg_present = present;
     }
 
+    pub fn audio_style(&self) -> Option<Rc<AudioStyle>> { self.audio_style.clone() }
+    pub fn audio_state(&self) -> Option<crate::data::pulse::AudioState> { self.last.audio }
+
     /// Remember a fact; a scene built later replays it.
     pub fn remember(&mut self, feed: &Feed) {
         match feed {

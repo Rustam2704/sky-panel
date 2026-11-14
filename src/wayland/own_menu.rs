@@ -13,6 +13,7 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use super::app::{App, Plain};
 use super::input::Ev;
 use super::power_popup::PowerMenu;
+use super::audio_popup::AudioMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -83,7 +84,7 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power }
+pub enum MenuKind { Power, Audio }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, Other }
 pub enum After { Nothing, Close, Run(Vec<String>) }
@@ -106,6 +107,7 @@ pub struct OwnMenus {
     generation: u32,
     pub open_at_press: bool,
     pub power: PowerMenu,
+    pub audio: AudioMenu,
 }
 
 impl OwnMenus {
@@ -113,7 +115,7 @@ impl OwnMenus {
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio }
     }
 }
 
@@ -143,6 +145,7 @@ impl App {
     pub(crate) fn own_menu_woke(&mut self) {
         let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else {
             let _ = self.own_menus.power.refresh();
+            let _ = self.own_menus.audio.refresh();
             return;
         };
         match self.own_menus.body(kind).refresh() {
@@ -157,6 +160,12 @@ impl App {
         let Some(pm) = self.own_menus.body(kind).render(ui, dpr) else { return };
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.present(&mut env, &pm); }
+    }
+    pub(crate) fn own_menu_audio_state(&mut self) {
+        if self.own_menus.audio.set_state(self.inputs.live.audio_style(), self.inputs.live.audio_state())
+            && self.own_menus.open.as_ref().is_some_and(|o| o.0 == MenuKind::Audio) {
+            self.own_menu_paint();
+        }
     }
     pub(crate) fn own_menu_configured(&mut self) {
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.configured = true; }
@@ -204,6 +213,7 @@ impl App {
         let panel_size = (placement.logical.0 as i32, placement.logical.1 as i32);
         self.close_wifi();
         self.actions.close_menu();
+        if kind == MenuKind::Audio { self.own_menu_audio_state(); }
         let body = self.own_menus.body(kind);
         let _ = body.refresh();
         body.opened();

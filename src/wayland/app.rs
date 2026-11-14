@@ -559,7 +559,9 @@ impl App {
     /// One fact from a data source: remembered, given to the items of every panel, the damage committed; the timers follow (the
     /// battery's bolt and blink start and stop with the reading).
     pub(crate) fn feed(&mut self, feed: Feed) {
+        let audio = matches!(feed, Feed::Audio(_));
         self.inputs.live.remember(&feed);
+        if audio { self.own_menu_audio_state(); }
         let now_ms = (self.inputs.now() * 1000.0) as i64;
         self.each_panel(|p, env| p.feed(&feed, now_ms, env));
         self.sync_timers();
@@ -736,7 +738,12 @@ impl App {
     /// Step 2.6: one of the panel's own keys was pressed.
     pub(crate) fn shortcut(&mut self, binding: &'static kglobalaccel::Binding) {
         // the network menu is the panel's own window: the key toggles it at the item, like a click (no call to the menu service)
-        if binding.menu == "wifi" || binding.menu == "power" {
+        let own_kind = match binding.menu {
+            "power" => Some(super::own_menu::MenuKind::Power),
+            "audio" => Some(super::own_menu::MenuKind::Audio),
+            _ => None,
+        };
+        if binding.menu == "wifi" || own_kind.is_some() {
             let at = self.panels.iter().position(|p| p.role == Role::Main).or(if self.panels.is_empty() { None } else { Some(0) });
             let anchor = at.and_then(|at| self.panels[at].areas().iter().find(|a| a.kind == binding.item).and_then(|a| a.anchor_x));
             match (at, anchor) {
@@ -745,7 +752,7 @@ impl App {
                     self.wifi_open_at_press = false;
                     self.own_menus.open_at_press = false;
                     if binding.menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
-                    else { self.toggle_own_menu(super::own_menu::MenuKind::Power, at, anchor.round() as i32); }
+                    else if let Some(kind) = own_kind { self.toggle_own_menu(kind, at, anchor.round() as i32); }
                 }
                 _ => log::warn("shortcut-no-item", &[("action", binding.action), ("item", binding.item)]),
             }
@@ -1163,6 +1170,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.dock.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
     app.own_menus.power.ensure_worker(&handle);
+    app.own_menus.audio.ensure_worker(&handle);
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok(), app.session.startup) {
         Ok(client) => app.windows = Some(client),

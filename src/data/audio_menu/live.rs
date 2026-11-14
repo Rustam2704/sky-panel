@@ -73,15 +73,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let keysound = dir.join("keysound");
         let echo = dir.join("echo-cancel");
-        assert_eq!(SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap(), true);
-        assert_eq!(SystemAudioBus::read_state_at(&echo, "echo-cancel", false).unwrap(), false);
+        assert!(SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap());
+        assert!(!SystemAudioBus::read_state_at(&echo, "echo-cancel", false).unwrap());
         SystemAudioBus::write_state_at(&keysound, false).unwrap();
         assert_eq!(fs::read_to_string(&keysound).unwrap(), "off");
-        assert_eq!(SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap(), false);
+        assert!(!SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap());
         SystemAudioBus::write_state_at(&keysound, true).unwrap();
         SystemAudioBus::write_state_at(&echo, true).unwrap();
-        assert_eq!(SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap(), true);
-        assert_eq!(SystemAudioBus::read_state_at(&echo, "echo-cancel", false).unwrap(), true);
+        assert!(SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap());
+        assert!(SystemAudioBus::read_state_at(&echo, "echo-cancel", false).unwrap());
         assert!(!keysound.with_extension("tmp").exists());
         fs::remove_dir_all(dir).unwrap();
     }

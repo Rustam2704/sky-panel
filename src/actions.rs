@@ -106,7 +106,7 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
         "date" => Do::Menu("calendar"),
         "power" => Do::Menu("session"),
         "battery" => Do::Own(MenuKind::Power),
-        "audio" => Do::Menu("audio"),
+        "audio" => Do::Own(MenuKind::Audio),
         "cpu" | "memory" | "gpu" => Do::Spawn(btop()),
         // telegram is DockInteractions' (2.2g); tray is the SNI host's
         _ => Do::Nothing,
@@ -382,7 +382,7 @@ mod tests {
             ("gpu", Do::Spawn(btop())),
             ("weather", Do::Menu("weather")),
             ("battery", Do::Own(MenuKind::Power)),
-            ("audio", Do::Menu("audio")),
+            ("audio", Do::Own(MenuKind::Audio)),
             ("layout", Do::SwitchLayout),
             ("date", Do::Menu("calendar")),
             ("clock", Do::Menu("time")),

@@ -18,7 +18,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, focus: Option<&Hi
                 kit::text(ui, &mut pm, text, r, Align::Left, &style);
             }
             Draw::BrightnessIcon => kit::icon(ui, &mut pm, Some("Sky-Dark-Icons"), "display-brightness-symbolic", r, 48, dpr),
-            Draw::Slider { percent } => kit::slider(ui, &mut pm, r, f64::from(percent.saturating_sub(1)) / 99.0, &percent.to_string(), active, dpr),
+            Draw::Slider { percent } => kit::slider(ui, &mut pm, r, f64::from(percent.saturating_sub(1)) / 99.0, &percent.to_string(), active, None, dpr),
             Draw::Mode { title, description, chosen, enabled } => {
                 if *chosen { kit::fill(&mut pm, r, 8.0, sky.accent, if *enabled { 1.0 } else { 0.5 }, dpr); }
                 else { kit::boxed(&mut pm, r, 8.0, sky.surface, if *enabled { 1.0 } else { 0.5 }, edge, dpr); }

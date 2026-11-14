@@ -193,7 +193,7 @@ fn queued_sliders_coalesce_across_mute_and_wake_only_on_change() {
         &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "20%"],
         &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "40%"],
     ]));
-    assert_eq!(handle.snapshot().keysound, true);
+    assert!(handle.snapshot().keysound);
     assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 

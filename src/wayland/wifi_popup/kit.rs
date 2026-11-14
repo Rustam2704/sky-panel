@@ -69,6 +69,19 @@ pub fn disc(pm: &mut Pixmap, centre: (f64, f64), radius: f64, rgb: [u8; 3], dpr:
     fill(pm, (centre.0 - radius, centre.1 - radius, 2.0 * radius, 2.0 * radius), radius, rgb, 1.0, dpr);
 }
 
+pub fn down_arrow(pm: &mut Pixmap, centre: (f64, f64), rgb: [u8; 3], dpr: f64) {
+    let x = (centre.0 * dpr) as f32;
+    let y = (centre.1 * dpr) as f32;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x - (4.0 * dpr) as f32, y - (2.0 * dpr) as f32);
+    pb.line_to(x, y + (2.0 * dpr) as f32);
+    pb.line_to(x + (4.0 * dpr) as f32, y - (2.0 * dpr) as f32);
+    if let Some(path) = pb.finish() {
+        let stroke = Stroke { width: (1.6 * dpr) as f32, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+        pm.stroke_path(&path, &paint_of(rgb, 1.0, false), &stroke, Transform::identity(), None);
+    }
+}
+
 /// The menu font at `pt` points in a theme colour.
 pub fn style(ui: &Ui, pt: f64, rgb: [u8; 3], dpr: f64) -> TextStyle {
     TextStyle { family: ui.sky.font.clone(), size_px: qt_pixel_size(pt) as f32, colour: [rgb[0], rgb[1], rgb[2], 255], tabular_figures: false, bold: false, dpr, opacity: 1.0 }
@@ -181,10 +194,15 @@ pub fn switch(ui: &Ui, pm: &mut Pixmap, r: R, on: bool, enabled: bool, dpr: f64)
 pub const SLIDER_LEFT: f64 = 15.0;
 pub const SLIDER_TRAVEL_LESS: f64 = 75.0;
 
-pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &str, focused: bool, dpr: f64) {
+#[allow(clippy::too_many_arguments)]
+pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &str, focused: bool, mark: Option<f64>, dpr: f64) {
     let sky = ui.sky.clone();
     let trough = (r.0 + 11.0, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
     boxed(pm, trough, 4.0, sky.surface, 1.0, if focused { sky.light } else { sky.border }, dpr);
+    if let Some(mark) = mark {
+        let x = trough.0 + 4.0 + (trough.2 - 8.0) * mark.clamp(0.0, 1.0);
+        fill(pm, (x - 1.0, trough.1 + trough.3 + 3.0, 2.0, 5.0), 1.0, sky.muted, 1.0, dpr);
+    }
     let centre = trough.0 + 4.0 + (trough.2 - 8.0) * fraction.clamp(0.0, 1.0);
     fill(pm, (trough.0 + 1.0, trough.1 + 1.0, (centre - trough.0 - 1.0).max(0.0), 6.0), 3.0, sky.light, 1.0, dpr);
     disc(pm, (centre, r.1 + r.3 / 2.0), 11.0, sky.foreground, dpr);
