@@ -285,8 +285,11 @@ impl Win {
         if let Some(blur) = &self.blur {
             let shown = self.shown.map_or(h, |s| s.clamp(0, h));
             match Region::new(env.compositor) {
-                Ok(region) if shown > 0 => {
-                    region.add(0, 0, w, shown);
+                // Blur only under the whole window. A strip a few px high (the first frames of the drop-in, the last of the
+                // drop-out) makes KWin's blur halve it down to a zero-height texture: "Failed to create an offscreen
+                // framebuffer", 154 times a boot (P195). The drop takes 25 ms; the blur joins on its last frame.
+                Ok(region) if shown >= h => {
+                    region.add(0, 0, w, h);
                     blur.set_blur_region(Some(region.wl_region()));
                 }
                 Ok(_) => blur.set_blur_region(None),

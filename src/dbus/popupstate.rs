@@ -492,9 +492,9 @@ enum Event {
     /// the bus was up) collapses to the newest value.
     Publish,
     CloseOwnMenu,
-    Dbus(Message),
-    /// the reader thread lost the connection: the worker ends with the error, as the original's `bus_own_name` loss did
-    BusLost(zbus::Error),
+    Dbus(u64, Message),
+    /// The reader thread lost the connection for this session.
+    BusLost(u64, zbus::Error),
 }
 
 struct Shared {
@@ -582,19 +582,23 @@ pub fn spawn(config: Config, emit: Emit) -> io::Result<Handle> {
 }
 
 /// As [`spawn`] on the connection `connect` makes (inside the worker thread: connecting waits for the bus).
-pub fn spawn_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static, config: Config, emit: Emit) -> io::Result<Handle> {
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, config: Config, emit: Emit) -> io::Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let shared = Arc::new(Shared { json: Mutex::new(Published::NONE.text()) });
     // subscribe to the file BEFORE the first read: a change between the two is not lost
     let watch = Watch::open(&config.runtime_dir)?;
     let handle = Handle { shared: shared.clone(), tx: tx.clone() };
-    let worker_shared = shared.clone();
-    let worker_emit = emit.clone();
-    let own = config.own_file();
+    let mut worker = Worker { rx, tx, shared, emit, own: config.own_file(), watch: Some(watch), session: 0 };
     thread::Builder::new().name("popup-state".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| run(conn, rx, tx, &worker_shared, &worker_emit, &own, watch)) {
-            log::error("dbus-worker-ended", &[("worker", "popup-state"), ("error", &e.to_string())]);
-        }
+        crate::dbus::listen(
+            "popup-state",
+            connect,
+            |conn, live| {
+                worker.session += 1;
+                run(conn, live, &mut worker)
+            },
+            |_| {},
+        );
     })?;
     Ok(handle)
 }
@@ -618,32 +622,46 @@ pub fn read_own(path: &Path) -> OwnFile {
     }
 }
 
-fn run(conn: Connection, rx: Receiver<Event>, tx: Sender<Event>, shared: &Arc<Shared>, emit: &Emit, own: &Path, watch: Watch) -> zbus::Result<()> {
+struct Worker {
+    rx: Receiver<Event>,
+    tx: Sender<Event>,
+    shared: Arc<Shared>,
+    emit: Emit,
+    own: PathBuf,
+    watch: Option<Watch>,
+    session: u64,
+}
+
+fn run(conn: Connection, live: &crate::dbus::Live, worker: &mut Worker) -> zbus::Result<()> {
+    let session = worker.session;
     // objects first, name second: a call that arrives the moment the name is ours finds its object
-    conn.object_server().at(SET_PATH, SetService { emit: emit.clone() })?;
-    conn.object_server().at(ITEM_PATH, ItemService { shared: shared.clone() })?;
+    conn.object_server().at(SET_PATH, SetService { emit: worker.emit.clone() })?;
+    conn.object_server().at(ITEM_PATH, ItemService { shared: worker.shared.clone() })?;
     let dbus = DBusProxy::new(&conn)?;
     dbus.add_match_rule(rule(
         MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(MENU_NAME)?,
     ))?;
     let stream = MessageIterator::from(&conn);
-    let dbus_tx = tx;
+    // The reader thread owns the stream; tell `listen` that this session reached listening.
+    let _ = live.messages(&conn);
+    let dbus_tx = worker.tx.clone();
     thread::Builder::new()
         .name("popup-state-rx".into())
         .spawn(move || {
             for msg in stream {
                 match msg {
                     Ok(m) => {
-                        if dbus_tx.send(Event::Dbus(m)).is_err() {
+                        if dbus_tx.send(Event::Dbus(session, m)).is_err() {
                             return;
                         }
                     }
                     Err(e) => {
-                        let _ = dbus_tx.send(Event::BusLost(e));
-                        break;
+                        let _ = dbus_tx.send(Event::BusLost(session, e));
+                        return;
                     }
                 }
             }
+            let _ = dbus_tx.send(Event::BusLost(session, zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::UnexpectedEof, "D-Bus message stream ended")))));
         })
         .map_err(|e| zbus::Error::InputOutput(Arc::new(e)))?;
 
@@ -654,38 +672,41 @@ fn run(conn: Connection, rx: Receiver<Event>, tx: Sender<Event>, shared: &Arc<Sh
     // the popups that are open now were reported while nobody had this name (a restarted panel): ask for the list again
     super::ask_kwin_script(&conn, "Sky Report Popups");
     // `acquired()` announces the state once
-    let current = locked(&shared.json).clone();
+    let current = locked(&worker.shared.json).clone();
     announce(&conn, &current);
     let mut last_announced = current;
     let mut pending: HashMap<NonZeroU32, Pending> = HashMap::new();
     let ask = Message::method_call(DBUS_PATH, "NameHasOwner")?.destination(BusName::try_from(DBUS_NAME)?)?.interface(DBUS_NAME)?.build(&(MENU_NAME,))?;
     conn.send(&ask)?;
     pending.insert(ask.primary_header().serial_num(), Pending::MenuHasOwner);
-    let mut watch = Some(watch);
-    for event in rx {
+    for event in &worker.rx {
         match event {
             Event::Publish => {
-                let text = locked(&shared.json).clone();
+                let text = locked(&worker.shared.json).clone();
                 if text != last_announced {
                     announce(&conn, &text);
                     last_announced = text;
                 }
             }
-            Event::BusLost(e) => return Err(e),
+            Event::BusLost(id, e) => {
+                if id == session {
+                    return Err(e);
+                }
+            }
             Event::CloseOwnMenu => {
                 close_own_menu_on_bus(&conn);
             }
-            Event::Dbus(msg) => {
+            Event::Dbus(id, msg) if id == session => {
                 match msg.header().message_type() {
                     Type::MethodReturn | Type::Error => {
                         let header = msg.header();
                         let Some(Pending::MenuHasOwner) = header.reply_serial().and_then(|s| pending.remove(&s)) else { continue };
                         // the start state: who is on the bus now, then what the file says now, in this order (the model reads the file by the owner)
                         let present = header.message_type() == Type::MethodReturn && msg.body().deserialize::<bool>().unwrap_or(false);
-                        emit(Input::MenuOwner { present, initial: true });
-                        emit(Input::Own(read_own(own)));
-                        if let Some(w) = watch.take() {
-                            w.spawn(own.to_path_buf(), emit.clone())?;
+                        (worker.emit)(Input::MenuOwner { present, initial: true });
+                        (worker.emit)(Input::Own(read_own(&worker.own)));
+                        if let Some(w) = worker.watch.take() {
+                            w.spawn(worker.own.clone(), worker.emit.clone())?;
                         }
                     }
                     Type::Signal => {
@@ -694,12 +715,13 @@ fn run(conn: Connection, rx: Receiver<Event>, tx: Sender<Event>, shared: &Arc<Sh
                             && let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>()
                             && name == MENU_NAME
                         {
-                            emit(Input::MenuOwner { present: !new.is_empty(), initial: false });
+                            (worker.emit)(Input::MenuOwner { present: !new.is_empty(), initial: false });
                         }
                     }
                     Type::MethodCall => {}
                 }
             }
+            Event::Dbus(_, _) => {}
         }
     }
     Ok(())
@@ -1141,6 +1163,10 @@ mod tests {
                 .ok()?;
             let mut line = String::new();
             BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
+            if line.trim().is_empty() {
+                let _ = child.wait();
+                return None;
+            }
             Some(Daemon { child, address: line.trim().to_string() })
         }
     }
@@ -1245,6 +1271,80 @@ mod tests {
         }
         assert!(*menu_closed.lock().unwrap(), "Menu.Close was called via worker thread");
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn worker_republishes_state_after_bus_loss() {
+        let Some(first) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon not available");
+            return;
+        };
+        let first_client = crate::dbus::connect(&first.address.parse().unwrap()).unwrap();
+        let first_dbus = DBusProxy::new(&first_client).unwrap();
+        let signal_rule = rule(
+            MatchRule::builder()
+                .msg_type(Type::Signal)
+                .interface("org.freedesktop.DBus.Properties")
+                .unwrap()
+                .member("PropertiesChanged")
+                .unwrap()
+                .path(ITEM_PATH)
+                .unwrap(),
+        );
+        first_dbus.add_match_rule(signal_rule.clone()).unwrap();
+        let mut first_stream = MessageIterator::from(&first_client);
+
+        let temp_dir = std::env::temp_dir().join(format!("popup-reconnect-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let address = Arc::new(Mutex::new(first.address.clone()));
+        let next_address = address.clone();
+        let (emit_tx, _emit_rx) = mpsc::channel();
+        let emit: Emit = Arc::new(move |input| {
+            let _ = emit_tx.send(input);
+        });
+        let config = Config { runtime_dir: temp_dir.clone() };
+        let handle = spawn_with(
+            move || crate::dbus::connect(&locked(&next_address).parse().unwrap()),
+            config,
+            emit,
+        )
+        .unwrap();
+        let published = Published { centre: Some(Num::Float(456.0)), y: Some(Num::Int(22)) };
+        handle.publish(&published);
+        let mut first_published = false;
+        for msg in &mut first_stream {
+            let msg = msg.unwrap();
+            if let Ok((_iface, changed, _invalidated)) = msg.body().deserialize::<(&str, HashMap<String, ZValue<'_>>, Vec<&str>)>()
+                && matches!(changed.get("Json"), Some(ZValue::Str(s)) if s.as_str() == published.text())
+            {
+                first_published = true;
+                break;
+            }
+        }
+        assert!(first_published, "the first connection announces the published state");
+
+        let second = Daemon::start().expect("second test bus");
+        let second_client = crate::dbus::connect(&second.address.parse().unwrap()).unwrap();
+        let second_dbus = DBusProxy::new(&second_client).unwrap();
+        second_dbus.add_match_rule(signal_rule).unwrap();
+        let mut second_stream = MessageIterator::from(&second_client);
+        *locked(&address) = second.address.clone();
+        drop(first);
+
+        let mut republished = false;
+        for msg in &mut second_stream {
+            let msg = msg.unwrap();
+            if let Ok((_iface, changed, _invalidated)) = msg.body().deserialize::<(&str, HashMap<String, ZValue<'_>>, Vec<&str>)>()
+                && matches!(changed.get("Json"), Some(ZValue::Str(s)) if s.as_str() == published.text())
+            {
+                republished = true;
+                break;
+            }
+        }
+        assert!(republished, "the new connection announces the current state");
+        let item = zbus::blocking::Proxy::new(&second_client, NAME, ITEM_PATH, ITEM_IFACE).unwrap();
+        assert_eq!(item.get_property::<String>("Json").unwrap(), published.text());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
