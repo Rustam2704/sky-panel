@@ -175,3 +175,19 @@ pub fn switch(ui: &Ui, pm: &mut Pixmap, r: R, on: bool, enabled: bool, dpr: f64)
         pm.stroke_path(&path, &paint_of(mark, 1.0, false), &stroke, Transform::identity(), None);
     }
 }
+
+/// `.sky-menu scale`: the trough, the part left of the thumb in the light colour, the 22 px thumb; the value is written in
+/// the last 40 px of the box (`value_pos RIGHT`). The thumb's centre runs from `r.0 + SLIDER_LEFT` over `r.2 - SLIDER_TRAVEL_LESS`.
+pub const SLIDER_LEFT: f64 = 15.0;
+pub const SLIDER_TRAVEL_LESS: f64 = 75.0;
+
+pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &str, focused: bool, dpr: f64) {
+    let sky = ui.sky.clone();
+    let trough = (r.0 + 11.0, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
+    boxed(pm, trough, 4.0, sky.surface, 1.0, if focused { sky.light } else { sky.border }, dpr);
+    let centre = trough.0 + 4.0 + (trough.2 - 8.0) * fraction.clamp(0.0, 1.0);
+    fill(pm, (trough.0 + 1.0, trough.1 + 1.0, (centre - trough.0 - 1.0).max(0.0), 6.0), 3.0, sky.light, 1.0, dpr);
+    disc(pm, (centre, r.1 + r.3 / 2.0), 11.0, sky.foreground, dpr);
+    let style = style(ui, 10.0, sky.foreground, dpr);
+    text(ui, pm, value_text, (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
+}

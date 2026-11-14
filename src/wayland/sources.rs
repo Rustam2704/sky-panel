@@ -290,6 +290,7 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
                 }
                 if out.close_panel_menu {
                     app.close_wifi();
+                    app.close_own_menu();
                 }
                 if let Some(published) = &out.published {
                     h.publish(published);

@@ -38,7 +38,8 @@ use crate::data::wifi_menu::{SecurityType, SystemNmBus, WifiCommand, WifiHandle,
 use crate::geometry;
 use crate::log;
 
-mod kit;
+/// The widgets of the Sky menus: shared with the panel's other own menus (`wayland::kit`).
+pub(crate) mod kit;
 mod paint;
 mod scene;
 pub use scene::{HEIGHT, Hit, Scene, Tab, View, WIDTH};

@@ -1,0 +1,204 @@
+//! The panel's power menu, backed by the single session power worker.
+
+use std::sync::Arc;
+
+use calloop::channel::{self, Channel};
+use tiny_skia::Pixmap;
+
+use super::input::{Button, Ev};
+use super::own_menu::{After, MenuBody, MenuKey, Refresh};
+use super::surfaces::Ui;
+use crate::data::power_menu::{PowerCommand, PowerHandle, PowerSnapshot, SystemPowerBus, percent_to_raw, raw_to_percent};
+use crate::data::strings::Strings;
+use crate::log;
+
+mod paint;
+mod scene;
+use scene::{Hit, Scene, View};
+
+pub struct PowerMenu {
+    handle: Option<PowerHandle>,
+    snapshot: PowerSnapshot,
+    strings: Strings,
+    warning: Option<Hit>,
+    dragging: Option<(usize, u32)>,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    focus: Option<usize>,
+    open_size: Option<(i32, i32)>,
+    #[cfg(test)]
+    sent: Vec<PowerCommand>,
+}
+
+impl Default for PowerMenu {
+    fn default() -> Self {
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, open_size: None, #[cfg(test)] sent: Vec::new() }
+    }
+}
+
+impl PowerMenu {
+    pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
+        if self.handle.is_some() { return; }
+        self.strings = Strings::load(&|key| std::env::var(key).ok());
+        let (tx, rx): (_, Channel<()>) = channel::channel();
+        if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut super::app::App| {
+            if let channel::Event::Msg(()) = event { app.own_menu_woke(); }
+        }) {
+            log::error("power-menu", &[("state", "wake-failed"), ("error", &e.to_string())]);
+            return;
+        }
+        self.handle = Some(PowerHandle::new(Arc::new(SystemPowerBus::new()), Box::new(move || { let _ = tx.send(()); })));
+    }
+
+    fn scene(&self) -> Scene {
+        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging }, &self.strings)
+    }
+    fn check_size(&self) -> Refresh {
+        if self.open_size.is_some_and(|size| size != self.size()) { Refresh::Close } else { Refresh::Repaint }
+    }
+    fn send(&mut self, command: PowerCommand) {
+        #[cfg(test)] self.sent.push(command.clone());
+        if let Some(handle) = &self.handle { handle.command(command); }
+    }
+    fn set_slider(&mut self, index: usize, percent: u32) -> bool {
+        let Some(display) = self.snapshot.displays.get(index) else { return false };
+        let percent = percent.clamp(1, 100);
+        let old = self.dragging.filter(|(i, _)| *i == index).map_or_else(|| raw_to_percent(display.brightness, display.max), |(_, p)| p);
+        if percent == old { return false; }
+        let command = PowerCommand::SetBrightness { display: display.name.clone(), raw: percent_to_raw(percent, display.max) };
+        if self.dragging.as_ref().is_some_and(|(i, _)| *i == index) { self.dragging = Some((index, percent)); }
+        else { self.snapshot.displays[index].brightness = percent_to_raw(percent, display.max); }
+        self.send(command);
+        true
+    }
+    fn slider_at(&mut self, index: usize, x: f64) -> bool {
+        let Some(r) = self.scene().rect(&Hit::Slider(index)) else { return false };
+        let percent = (1.0 + ((x - (r.0 + super::kit::SLIDER_LEFT)) / (r.2 - super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0, 1.0) * 99.0).round() as u32;
+        self.set_slider(index, percent)
+    }
+    fn activate(&mut self, hit: Hit) -> After {
+        match hit {
+            Hit::Mode(mode) if !self.snapshot.mode_busy && self.snapshot.mode != mode => self.send(PowerCommand::SetMode(mode)),
+            Hit::Touchpad | Hit::Touchscreen => {
+                let (current, other) = if hit == Hit::Touchpad { (self.snapshot.touchpad, self.snapshot.touchscreen) } else { (self.snapshot.touchscreen, self.snapshot.touchpad) };
+                if let Some(on) = current {
+                    if on && other == Some(false) { self.warning = Some(hit); self.focus = None; }
+                    else { self.switch(hit, !on); }
+                }
+            }
+            Hit::TurnOff => {
+                if let Some(warning) = self.warning.take() { self.switch(warning, false); }
+                self.focus = None;
+            }
+            Hit::Cancel => { self.warning = None; self.focus = None; }
+            Hit::Gear => return After::Run(vec!["systemsettings".into(), "kcm_powerdevilprofilesconfig".into()]),
+            _ => {}
+        }
+        After::Nothing
+    }
+    fn switch(&mut self, hit: Hit, on: bool) {
+        match hit {
+            Hit::Touchpad => { self.snapshot.touchpad = Some(on); self.send(PowerCommand::SetTouchpad(on)); }
+            Hit::Touchscreen => { self.snapshot.touchscreen = Some(on); self.send(PowerCommand::SetTouchscreen(on)); }
+            _ => {}
+        }
+    }
+}
+
+impl MenuBody for PowerMenu {
+    fn size(&self) -> (i32, i32) { (scene::WIDTH, self.scene().height) }
+    fn opened(&mut self) {
+        self.warning = None;
+        self.dragging = None;
+        self.hover = None;
+        self.pressed = None;
+        self.focus = None;
+        self.open_size = Some(self.size());
+        if let Some(handle) = &self.handle { handle.set_visible(true); }
+    }
+    fn closed(&mut self) {
+        self.warning = None;
+        self.dragging = None;
+        self.hover = None;
+        self.pressed = None;
+        self.focus = None;
+        self.open_size = None;
+        if let Some(handle) = &self.handle { handle.set_visible(false); }
+    }
+    fn refresh(&mut self) -> Refresh {
+        let Some(handle) = &self.handle else { return if self.check_size() == Refresh::Close { Refresh::Close } else { Refresh::Same } };
+        let next = handle.snapshot();
+        if next == self.snapshot { return Refresh::Same; }
+        self.snapshot = next;
+        self.check_size()
+    }
+    fn input(&mut self, ev: Ev) -> (bool, After) {
+        match ev {
+            Ev::Motion(pos) | Ev::Enter(pos) => {
+                if let Some((index, _)) = self.dragging { return (self.slider_at(index, pos.0), After::Nothing); }
+                let hit = self.scene().hit(pos);
+                let changed = self.hover != hit;
+                self.hover = hit;
+                (changed, After::Nothing)
+            }
+            Ev::Leave => { let changed = self.hover.take().is_some(); (changed, After::Nothing) }
+            Ev::Cancel => { self.dragging = None; self.pressed = None; self.hover = None; (true, After::Nothing) }
+            Ev::Button { button: Button::Left, down: true, pos } => {
+                let hit = self.scene().hit(pos);
+                if let Some(Hit::Slider(index)) = hit { self.dragging = Some((index, raw_to_percent(self.snapshot.displays[index].brightness, self.snapshot.displays[index].max))); return (self.slider_at(index, pos.0), After::Nothing); }
+                self.pressed = hit;
+                (false, After::Nothing)
+            }
+            Ev::Button { button: Button::Left, down: false, pos } => {
+                if let Some((index, percent)) = self.dragging.take() {
+                    if let Some(display) = self.snapshot.displays.get_mut(index) { display.brightness = percent_to_raw(percent, display.max); }
+                    return (true, After::Nothing);
+                }
+                let hit = self.pressed.take();
+                if let Some(hit) = hit.filter(|hit| self.scene().hit(pos).as_ref() == Some(hit)) { return (true, self.activate(hit)); }
+                (false, After::Nothing)
+            }
+            Ev::Wheel { steps, pos } => {
+                if let Some(Hit::Slider(index)) = self.scene().hit(pos) {
+                    let display = &self.snapshot.displays[index];
+                    let old = raw_to_percent(display.brightness, display.max);
+                    let next = (i64::from(old) + (steps * 2.0).round() as i64).clamp(1, 100) as u32;
+                    return (self.set_slider(index, next), After::Nothing);
+                }
+                (false, After::Nothing)
+            }
+            _ => (false, After::Nothing),
+        }
+    }
+    fn key(&mut self, key: MenuKey) -> (bool, After) {
+        if key == MenuKey::Escape { return (false, After::Close); }
+        let scene = self.scene();
+        let len = scene.focus.len();
+        if len == 0 { return (false, After::Nothing); }
+        match key {
+            MenuKey::Tab | MenuKey::Down => self.focus = Some(self.focus.map_or(0, |i| (i + 1) % len)),
+            MenuKey::BackTab | MenuKey::Up => self.focus = Some(self.focus.map_or(len - 1, |i| (i + len - 1) % len)),
+            MenuKey::Left | MenuKey::Right => {
+                if let Some(Hit::Slider(index)) = self.focus.and_then(|i| scene.focus.get(i)).cloned() {
+                    let display = &self.snapshot.displays[index];
+                    let old = raw_to_percent(display.brightness, display.max);
+                    let next = if key == MenuKey::Left { old.saturating_sub(1).max(1) } else { (old + 1).min(100) };
+                    return (self.set_slider(index, next), After::Nothing);
+                }
+            }
+            MenuKey::Enter | MenuKey::Space => {
+                if let Some(hit) = self.focus.and_then(|i| scene.focus.get(i)).cloned() { return (true, self.activate(hit)); }
+            }
+            _ => {}
+        }
+        (matches!(key, MenuKey::Tab | MenuKey::Down | MenuKey::BackTab | MenuKey::Up), After::Nothing)
+    }
+    fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<Pixmap> {
+        let scene = self.scene();
+        let focused = self.focus.and_then(|i| scene.focus.get(i));
+        paint::render(ui, &scene, self.hover.as_ref(), focused, dpr)
+    }
+}
+
+#[cfg(test)]
+mod tests;

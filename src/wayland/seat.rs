@@ -394,6 +394,7 @@ impl App {
         if self.wifi_popup.is_open() {
             self.close_wifi();
         }
+        if self.own_menus.is_open() { self.close_own_menu(); }
     }
 }
 
@@ -451,9 +452,9 @@ impl KeyboardHandler for App {
         self.keyboard_focus_lost();
     }
 
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { self.wifi_key(event); }
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); } }
 
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { self.wifi_key(event); }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); } }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
 

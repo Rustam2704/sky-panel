@@ -205,6 +205,7 @@ pub struct App {
     pub(crate) surfaces: Surfaces,
     pub(crate) wifi_popup: super::wifi_popup::WifiPopup,
     pub(crate) wifi_open_at_press: bool,
+    pub(crate) own_menus: super::own_menu::OwnMenus,
     /// The seat's text input: on while a line of the network menu is typed (`text_input.rs`).
     pub(crate) text_input: super::text_input::TextInput,
     /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
@@ -282,6 +283,7 @@ impl App {
             surfaces,
             wifi_popup: super::wifi_popup::WifiPopup::default(),
             wifi_open_at_press: false,
+            own_menus: super::own_menu::OwnMenus::default(),
             text_input: super::text_input::TextInput::default(),
             popup_active: popupstate::Active::NONE,
             coalesce_armed: false,
@@ -396,6 +398,7 @@ impl App {
 
     fn remove_panel(&mut self, id: u32, reason: &str) {
         if self.wifi_popup.panel() == Some(id) { self.close_wifi(); }
+        if self.own_menus.panel() == Some(id) { self.close_own_menu(); }
         if let Some(i) = self.panels.iter().position(|p| p.id == id) {
             self.surfaces_panel_gone(id);
             self.tray_panel_gone(id);
@@ -601,6 +604,7 @@ impl App {
     /// Step 1.5: one input event of `src` over the surface `surface` (a panel's, else ignored).
     pub(crate) fn deliver(&mut self, surface: &wl_surface::WlSurface, src: Source, ev: Ev) {
         if self.wifi_popup.surface() == Some(surface) { self.wifi_input(ev); return; }
+        if self.own_menus.surface() == Some(surface) { self.own_menu_input(ev); return; }
         // step 4.1: the popups of the hidden tray area are surfaces of their own
         if self.tray_owns(surface) {
             self.tray_input(surface, src, ev);
@@ -621,9 +625,11 @@ impl App {
         // by taking the keyboard away, `KeyboardHandler::leave`); the click on the Wi-Fi item itself then must not open it again
         if matches!(ev, Ev::Button { down: true, .. }) {
             self.wifi_open_at_press = self.wifi_popup.is_open();
+            self.own_menus.open_at_press = self.own_menus.is_open();
             if self.wifi_open_at_press {
                 self.close_wifi();
             }
+            if self.own_menus.open_at_press { self.close_own_menu(); }
         }
         let id = self.panels[at].id;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
@@ -642,6 +648,7 @@ impl App {
         }
         if matches!(ev, Ev::Button { button: super::input::Button::Left, down: false, .. }) {
             self.wifi_open_at_press = false;
+            self.own_menus.open_at_press = false;
         }
     }
 
@@ -701,8 +708,9 @@ impl App {
             .collect();
         for (d, c) in dos.into_iter().zip(clicks.iter().filter(|c| c.kind != "sni")) {
             match d {
-                Do::Wifi => self.toggle_wifi(at, c.anchor_x.unwrap_or(0.0).round() as i32),
-                Do::Menu(_) => { if self.wifi_popup.is_open() { self.close_wifi(); } }
+                Do::Wifi => { self.close_own_menu(); self.toggle_wifi(at, c.anchor_x.unwrap_or(0.0).round() as i32); }
+                Do::Own(kind) => self.toggle_own_menu(kind, at, c.anchor_x.unwrap_or(0.0).round() as i32),
+                Do::Menu(_) => { if self.wifi_popup.is_open() { self.close_wifi(); } self.close_own_menu(); }
                 Do::App(ref id) => {
                     let key = format!("applications:{id}");
                     if let Some(plan) = runapp::plan(self.dock.db(), &key) {
@@ -728,14 +736,16 @@ impl App {
     /// Step 2.6: one of the panel's own keys was pressed.
     pub(crate) fn shortcut(&mut self, binding: &'static kglobalaccel::Binding) {
         // the network menu is the panel's own window: the key toggles it at the item, like a click (no call to the menu service)
-        if binding.menu == "wifi" {
+        if binding.menu == "wifi" || binding.menu == "power" {
             let at = self.panels.iter().position(|p| p.role == Role::Main).or(if self.panels.is_empty() { None } else { Some(0) });
             let anchor = at.and_then(|at| self.panels[at].areas().iter().find(|a| a.kind == binding.item).and_then(|a| a.anchor_x));
             match (at, anchor) {
                 (Some(at), Some(anchor)) => {
-                    log::info("action", &[("shortcut", binding.action), ("do", "wifi-menu")]);
+                    log::info("action", &[("shortcut", binding.action), ("do", if binding.menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
                     self.wifi_open_at_press = false;
-                    self.toggle_wifi(at, anchor.round() as i32);
+                    self.own_menus.open_at_press = false;
+                    if binding.menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
+                    else { self.toggle_own_menu(super::own_menu::MenuKind::Power, at, anchor.round() as i32); }
                 }
                 _ => log::warn("shortcut-no-item", &[("action", binding.action), ("item", binding.item)]),
             }
@@ -1152,6 +1162,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.surfaces.set_loop(handle.clone());
     app.dock.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
+    app.own_menus.power.ensure_worker(&handle);
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok(), app.session.startup) {
         Ok(client) => app.windows = Some(client),

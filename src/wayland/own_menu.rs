@@ -1,0 +1,234 @@
+//! Shared Wayland window and application glue for the panel's own menus.
+
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
+use smithay_client_toolkit::shm::slot::Buffer;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, QueueHandle};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
+use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+
+use super::app::{App, Plain};
+use super::input::Ev;
+use super::power_popup::PowerMenu;
+use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
+use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
+use super::surfaces::{Env, Ui, buffer_of};
+use crate::{geometry, log};
+
+pub struct MenuWindow {
+    surface: WlSurface,
+    xdg: XdgSurface,
+    popup: XdgPopup,
+    viewport: WpViewport,
+    slide: Option<OrgKdeKwinSlide>,
+    buffer: Option<Buffer>,
+    configured: bool,
+    dpr: f64,
+    size: (i32, i32),
+    generation: u32,
+}
+
+impl MenuWindow {
+    pub fn open(env: &mut Env<'_>, layer: &ZwlrLayerSurfaceV1, anchor: i32, panel_size: (i32, i32), size: (i32, i32), dpr: f64, generation: u32) -> Option<MenuWindow> {
+        let wm = env.globals.wm_base.as_ref()?;
+        let surface = env.compositor.create_surface(env.qh);
+        let viewport = env.globals.viewporter.get_viewport(&surface, env.qh, Plain);
+        viewport.set_destination(size.0, size.1);
+        let slide = env.globals.slide.as_ref().map(|m| {
+            let s = m.create(&surface, env.qh, Plain);
+            s.set_location(geometry::SLIDE_LOCATION);
+            s.set_offset(geometry::SLIDE_OFFSET);
+            s.commit();
+            s
+        });
+        let xdg = wm.get_xdg_surface(&surface, env.qh, SurfaceData { generation });
+        let positioner = wm.create_positioner(env.qh, Plain);
+        let x = (anchor - size.0 / 2).clamp(0, (panel_size.0 - size.0).max(0));
+        positioner.set_anchor_rect(x, panel_size.1 + 5, 1, 1);
+        positioner.set_anchor(Anchor::BottomLeft);
+        positioner.set_gravity(Gravity::BottomRight);
+        positioner.set_size(size.0, size.1);
+        positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+        let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation });
+        positioner.destroy();
+        layer.get_popup(&popup);
+        xdg.set_window_geometry(0, 0, size.0, size.1);
+        surface.commit();
+        Some(Self { surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, size, generation })
+    }
+
+    pub fn surface(&self) -> &WlSurface { &self.surface }
+    pub fn present(&mut self, env: &mut Env<'_>, pm: &tiny_skia::Pixmap) {
+        if !self.configured { return; }
+        debug_assert_eq!(pm.width(), (f64::from(self.size.0) * self.dpr).ceil() as u32);
+        debug_assert_eq!(pm.height(), (f64::from(self.size.1) * self.dpr).ceil() as u32);
+        let Some(buffer) = buffer_of(env.pool, pm) else { return };
+        if buffer.attach_to(&self.surface).is_err() { return; }
+        self.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
+        self.surface.commit();
+        self.buffer = Some(buffer);
+    }
+    pub fn close(self) {
+        if let Some(slide) = self.slide { slide.release(); }
+        self.popup.destroy();
+        self.xdg.destroy();
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.viewport.destroy();
+        self.surface.destroy();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKind { Power }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, Other }
+pub enum After { Nothing, Close, Run(Vec<String>) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refresh { Same, Repaint, Close }
+
+pub trait MenuBody {
+    fn size(&self) -> (i32, i32);
+    fn opened(&mut self);
+    fn closed(&mut self);
+    fn refresh(&mut self) -> Refresh;
+    fn input(&mut self, ev: Ev) -> (bool, After);
+    fn key(&mut self, key: MenuKey) -> (bool, After);
+    fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<tiny_skia::Pixmap>;
+}
+
+#[derive(Default)]
+pub struct OwnMenus {
+    open: Option<(MenuKind, MenuWindow, u32)>,
+    generation: u32,
+    pub open_at_press: bool,
+    pub power: PowerMenu,
+}
+
+impl OwnMenus {
+    pub fn is_open(&self) -> bool { self.open.is_some() }
+    pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
+    pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
+    fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
+        match kind { MenuKind::Power => &mut self.power }
+    }
+}
+
+pub struct SurfaceData { generation: u32 }
+impl Dispatch2<XdgSurface, App> for SurfaceData {
+    fn event(&self, app: &mut App, proxy: &XdgSurface, event: xdg_surface::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            proxy.ack_configure(serial);
+            if app.own_menus.open.as_ref().is_some_and(|o| o.1.generation == self.generation && o.1.xdg == *proxy) {
+                app.own_menu_configured();
+            }
+        }
+    }
+}
+pub struct PopupData { generation: u32 }
+impl Dispatch2<XdgPopup, App> for PopupData {
+    fn event(&self, app: &mut App, _: &XdgPopup, event: xdg_popup::Event, _: &Connection, _: &QueueHandle<App>) {
+        match event {
+            xdg_popup::Event::Configure { x, y, width, height } => log::info("own-menu", &[("state", "placed"), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{width}x{height}"))]),
+            xdg_popup::Event::PopupDone if app.own_menus.open.as_ref().is_some_and(|o| o.1.generation == self.generation) => app.close_own_menu(),
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn own_menu_woke(&mut self) {
+        let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else {
+            let _ = self.own_menus.power.refresh();
+            return;
+        };
+        match self.own_menus.body(kind).refresh() {
+            Refresh::Close => self.close_own_menu(),
+            Refresh::Repaint => self.own_menu_paint(),
+            Refresh::Same => {}
+        }
+    }
+    fn own_menu_paint(&mut self) {
+        let Some((kind, dpr)) = self.own_menus.open.as_ref().map(|o| (o.0, o.1.dpr)) else { return };
+        let Some(ui) = self.surfaces.menu_mut().1 else { return };
+        let Some(pm) = self.own_menus.body(kind).render(ui, dpr) else { return };
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.present(&mut env, &pm); }
+    }
+    pub(crate) fn own_menu_configured(&mut self) {
+        if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.configured = true; }
+        self.own_menu_paint();
+    }
+    fn own_menu_after(&mut self, changed: bool, after: After) {
+        match after {
+            After::Nothing => { if changed { self.own_menu_paint(); } }
+            After::Close => self.close_own_menu(),
+            After::Run(argv) => {
+                let at = self.own_menus.panel().and_then(|id| self.panels.iter().position(|p| p.id == id));
+                self.close_own_menu();
+                if let (Some(at), Some(plan)) = (at, crate::data::runapp::command(argv)) { self.launch(at, plan); }
+            }
+        }
+    }
+    pub(crate) fn own_menu_input(&mut self, ev: Ev) {
+        let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else { return };
+        let (changed, after) = self.own_menus.body(kind).input(ev);
+        self.own_menu_after(changed, after);
+    }
+    pub(crate) fn own_menu_key(&mut self, event: KeyEvent) {
+        let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else { return };
+        let key = match event.keysym {
+            Keysym::Escape => MenuKey::Escape,
+            Keysym::Return | Keysym::KP_Enter => MenuKey::Enter,
+            Keysym::space => MenuKey::Space,
+            Keysym::Tab => MenuKey::Tab,
+            Keysym::ISO_Left_Tab => MenuKey::BackTab,
+            Keysym::Up => MenuKey::Up,
+            Keysym::Down => MenuKey::Down,
+            Keysym::Left => MenuKey::Left,
+            Keysym::Right => MenuKey::Right,
+            _ => MenuKey::Other,
+        };
+        let (changed, after) = self.own_menus.body(kind).key(key);
+        self.own_menu_after(changed, after);
+    }
+    pub(crate) fn toggle_own_menu(&mut self, kind: MenuKind, at: usize, anchor: i32) {
+        if self.own_menus.is_open() || self.own_menus.open_at_press { self.close_own_menu(); return; }
+        let Some(panel) = self.panels.get(at) else { return };
+        let Some(placement) = panel.placement() else { return };
+        let origin = self.origin_of(panel);
+        let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
+        let panel_size = (placement.logical.0 as i32, placement.logical.1 as i32);
+        self.close_wifi();
+        self.actions.close_menu();
+        let body = self.own_menus.body(kind);
+        let _ = body.refresh();
+        body.opened();
+        let size = body.size();
+        layer.set_keyboard_interactivity(super::wifi_popup::interactivity(true));
+        surface.commit();
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        self.own_menus.generation = self.own_menus.generation.wrapping_add(1);
+        let Some(window) = MenuWindow::open(&mut env, &layer, anchor, panel_size, size, f64::from(placement.scale120) / 120.0, self.own_menus.generation) else {
+            self.own_menus.body(kind).closed();
+            layer.set_keyboard_interactivity(super::wifi_popup::interactivity(false));
+            surface.commit();
+            return;
+        };
+        self.own_menus.open = Some((kind, window, id));
+        self.sources.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + panel_size.1))));
+    }
+    pub(crate) fn close_own_menu(&mut self) {
+        let Some((kind, window, id)) = self.own_menus.open.take() else { return };
+        self.own_menus.body(kind).closed();
+        window.close();
+        self.sources.panel_menu(None);
+        if let Some(panel) = self.panels.iter().find(|p| p.id == id) {
+            panel.layer().set_keyboard_interactivity(super::wifi_popup::interactivity(false));
+            panel.surface().commit();
+        }
+    }
+}

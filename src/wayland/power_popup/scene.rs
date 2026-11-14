@@ -1,0 +1,124 @@
+//! One layout supplies both the painter and the hit test.
+
+use crate::wayland::kit::{R, inside};
+use crate::data::power_menu::{BatteryStatus, Mode, PowerSnapshot, raw_to_percent};
+use crate::data::strings::Strings;
+
+pub const WIDTH: i32 = 572;
+pub const BASE_PT: f64 = 10.0;
+pub const MODE_PT: f64 = 13.0;
+const MARGIN: f64 = 16.0;
+const INNER: f64 = 540.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hit { Slider(usize), Mode(Mode), Touchpad, Touchscreen, TurnOff, Cancel, Gear }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Draw {
+    Label { text: String, pt: f64, danger: bool },
+    BrightnessIcon,
+    Slider { percent: u32 },
+    Mode { title: &'static str, description: String, chosen: bool, enabled: bool },
+    Switch { label: String, on: bool },
+    Button { label: String },
+    Gear,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item { pub rect: R, pub draw: Draw, pub hit: Option<Hit> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene { pub items: Vec<Item>, pub focus: Vec<Hit>, pub height: i32 }
+
+impl Scene {
+    pub fn hit(&self, pos: (f64, f64)) -> Option<Hit> {
+        self.items.iter().rev().find(|i| i.hit.is_some() && inside(i.rect, pos)).and_then(|i| i.hit.clone())
+    }
+    pub fn rect(&self, hit: &Hit) -> Option<R> { self.items.iter().find(|i| i.hit.as_ref() == Some(hit)).map(|i| i.rect) }
+}
+
+pub struct View<'a> {
+    pub snapshot: &'a PowerSnapshot,
+    pub warning: Option<Hit>,
+    pub dragging: Option<(usize, u32)>,
+}
+
+fn label(items: &mut Vec<Item>, text: String, rect: R, pt: f64, danger: bool) {
+    items.push(Item { rect, draw: Draw::Label { text, pt, danger }, hit: None });
+}
+
+fn battery_line(snapshot: &PowerSnapshot, s: &Strings) -> String {
+    let Some(battery) = &snapshot.battery else { return s.t("battery.none").to_string() };
+    let state = s.t(match battery.status {
+        BatteryStatus::Charging => "battery.state.charging",
+        BatteryStatus::Full => "battery.state.full",
+        BatteryStatus::Discharging => "battery.state.discharging",
+        BatteryStatus::NotCharging => "battery.state.plugged_not_charging",
+        BatteryStatus::Unknown => "power.unknown",
+    });
+    let percent = battery.percent.map_or_else(|| s.t("power.unknown").to_string(), |n| n.to_string());
+    let mut line = s.t("power.battery").replace("{0}", &percent).replace("{1}", state);
+    if let Some(health) = battery.health {
+        line.push_str(" · ");
+        line.push_str(&s.t("power.health").replace("{0}", &health.to_string()));
+    }
+    line
+}
+
+pub fn build(view: &View<'_>, s: &Strings) -> Scene {
+    let mut items = Vec::new();
+    let mut focus = Vec::new();
+    let snap = view.snapshot;
+    label(&mut items, battery_line(snap, s), (MARGIN, 16.0, INNER, 13.0), 9.0, false);
+    let mut y = 41.0;
+    let many = snap.displays.len() >= 2;
+    for (i, display) in snap.displays.iter().enumerate() {
+        if many {
+            label(&mut items, display.label.clone(), (MARGIN, y, INNER, 13.0), 9.0, false);
+            y += 17.0;
+        }
+        items.push(Item { rect: (16.0, y, 48.0, 48.0), draw: Draw::BrightnessIcon, hit: None });
+        let percent = view.dragging.filter(|(index, _)| *index == i).map_or_else(|| raw_to_percent(display.brightness, display.max), |(_, value)| value);
+        items.push(Item { rect: (76.0, y, 480.0, 48.0), draw: Draw::Slider { percent }, hit: Some(Hit::Slider(i)) });
+        focus.push(Hit::Slider(i));
+        y += 48.0;
+        if i + 1 < snap.displays.len() { y += 8.0; }
+    }
+    if !snap.displays.is_empty() { y += 12.0; }
+    for (i, (mode, title, desc)) in [
+        (Mode::Auto, "Auto", "power.mode.auto.whitebook.desc"),
+        (Mode::Performance, "Turbo", "power.mode.performance.whitebook.desc"),
+        (Mode::Balanced, "Balance", "power.mode.balanced.whitebook.desc"),
+        (Mode::PowerSaver, "Eco", "power.mode.saver.whitebook.desc"),
+    ].into_iter().enumerate() {
+        if i > 0 { y += 12.0; }
+        let hit = Hit::Mode(mode);
+        items.push(Item { rect: (MARGIN, y, INNER, 50.0), draw: Draw::Mode { title, description: s.t(desc).to_string(), chosen: snap.mode == mode, enabled: !snap.mode_busy }, hit: (!snap.mode_busy).then_some(hit.clone()) });
+        focus.push(hit);
+        y += 50.0;
+    }
+    let switches = [(Hit::Touchpad, snap.touchpad, "power.touchpad"), (Hit::Touchscreen, snap.touchscreen, "power.touchscreen")];
+    let present: Vec<_> = switches.into_iter().filter_map(|(hit, state, key)| state.map(|on| (hit, on, key))).collect();
+    if !present.is_empty() { y += 12.0; }
+    if view.warning.is_some() {
+        label(&mut items, s.t("power.input.warning").to_string(), (MARGIN, y, INNER, 18.0), 9.0, true);
+        let buttons_y = y + 24.0;
+        for (hit, text, x) in [(Hit::TurnOff, s.t("power.input.turn_off"), MARGIN), (Hit::Cancel, s.t("power.input.cancel"), MARGIN + 276.0)] {
+            items.push(Item { rect: (x, buttons_y, 264.0, 38.0), draw: Draw::Button { label: text.to_string() }, hit: Some(hit.clone()) });
+            focus.push(hit);
+        }
+        y += present.len() as f64 * 38.0 + (present.len().saturating_sub(1)) as f64 * 12.0;
+    } else {
+        for (i, (hit, on, key)) in present.into_iter().enumerate() {
+            if i > 0 { y += 12.0; }
+            items.push(Item { rect: (MARGIN, y, INNER, 38.0), draw: Draw::Switch { label: s.t(key).to_string(), on }, hit: Some(hit.clone()) });
+            focus.push(hit);
+            y += 38.0;
+        }
+    }
+    y += 12.0;
+    if snap.mode_failed { label(&mut items, s.t("power.failed").to_string(), (MARGIN, y, INNER - 46.0, 38.0), 9.0, true); }
+    items.push(Item { rect: (522.0, y, 34.0, 38.0), draw: Draw::Gear, hit: Some(Hit::Gear) });
+    focus.push(Hit::Gear);
+    Scene { items, focus, height: (y + 38.0 + 16.0) as i32 }
+}

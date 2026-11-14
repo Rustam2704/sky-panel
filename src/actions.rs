@@ -31,6 +31,7 @@ use crate::layout::js_round;
 use crate::log;
 use crate::settings::EffItem;
 use crate::wayland::input::{Area, Button};
+use crate::wayland::own_menu::MenuKind;
 
 /// What a click on an item does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum Do {
     /// `org.sky.Menu.ToggleAt(name, x, y)`.
     Menu(&'static str),
     Wifi,
+    Own(MenuKind),
     SwitchLayout,
     /// A desktop application by id (`applications:<id>` URL); the caller launches via runapp.
     App(String),
@@ -58,6 +60,7 @@ impl Do {
             Do::Launcher => "launcher",
             Do::Menu(_) => "menu",
             Do::Wifi => "wifi-menu",
+            Do::Own(_) => "own-menu",
             Do::SwitchLayout => "layout",
             Do::App(_) => "app",
             Do::Spawn(_) => "spawn",
@@ -102,7 +105,7 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
         "clock" => Do::Menu("time"),
         "date" => Do::Menu("calendar"),
         "power" => Do::Menu("session"),
-        "battery" => Do::Menu("power"),
+        "battery" => Do::Own(MenuKind::Power),
         "audio" => Do::Menu("audio"),
         "cpu" | "memory" | "gpu" => Do::Spawn(btop()),
         // telegram is DockInteractions' (2.2g); tray is the SNI host's
@@ -217,9 +220,9 @@ impl<S: Sink> Actions<S> {
                 log::info("action", &[item[0], item[1], item[2], ("menu", name), ("x", &at.x.to_string()), ("y", &at.y.to_string())]);
                 self.sink.menu(name, at);
             }
-            Do::Wifi => {
+            Do::Wifi | Do::Own(_) => {
                 if c.anchor_x.is_none() {
-                    log::warn("action-no-anchor", &[("item", c.key), ("menu", "wifi")]);
+                    log::warn("action-no-anchor", &[("item", c.key), ("menu", what.name())]);
                     return Do::Nothing;
                 }
                 log::info("action", &item);
@@ -378,7 +381,7 @@ mod tests {
             ("memory", Do::Spawn(btop())),
             ("gpu", Do::Spawn(btop())),
             ("weather", Do::Menu("weather")),
-            ("battery", Do::Menu("power")),
+            ("battery", Do::Own(MenuKind::Power)),
             ("audio", Do::Menu("audio")),
             ("layout", Do::SwitchLayout),
             ("date", Do::Menu("calendar")),
