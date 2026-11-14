@@ -1,0 +1,226 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
+
+use super::*;
+
+#[derive(Default)]
+struct FakeState {
+    calls: Vec<Vec<String>>,
+    answers: HashMap<Vec<String>, Result<String, String>>,
+    keysound: bool,
+    echo: bool,
+    writes: Vec<(String, bool)>,
+}
+
+#[derive(Default)]
+struct FakeBus {
+    state: Mutex<FakeState>,
+    changed: Condvar,
+    startup_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+impl FakeBus {
+    fn answer(&self, argv: &[&str], output: &str) {
+        self.state.lock().unwrap().answers.insert(argv.iter().map(|s| (*s).to_string()).collect(), Ok(output.to_string()));
+    }
+
+    fn fail(&self, argv: &[&str], error: &str) {
+        self.state.lock().unwrap().answers.insert(argv.iter().map(|s| (*s).to_string()).collect(), Err(error.to_string()));
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> { self.state.lock().unwrap().calls.clone() }
+
+    fn wait_for(&self, count: usize) {
+        let state = self.state.lock().unwrap();
+        let (_state, timeout) = self.changed.wait_timeout_while(state, Duration::from_secs(3), |state| state.calls.len() < count).unwrap();
+        assert!(!timeout.timed_out(), "only {} calls, wanted {count}", self.calls().len());
+    }
+}
+
+impl AudioBus for FakeBus {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        let argv: Vec<String> = std::iter::once(program).chain(args.iter().copied()).map(str::to_string).collect();
+        let mut state = self.state.lock().unwrap();
+        state.calls.push(argv.clone());
+        let answer = state.answers.get(&argv).cloned().unwrap_or_else(|| Ok(String::new()));
+        self.changed.notify_all();
+        drop(state);
+        if args == ["list", "short", "modules"]
+            && let Some((entered, release)) = self.startup_gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        answer
+    }
+
+    fn read_keysound(&self) -> Result<bool, String> { Ok(self.state.lock().unwrap().keysound) }
+    fn read_echo(&self) -> Result<bool, String> { Ok(self.state.lock().unwrap().echo) }
+    fn write_keysound(&self, on: bool) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap(); state.keysound = on;
+        state.writes.push(("keysound".into(), on)); Ok(())
+    }
+    fn write_echo(&self, on: bool) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap(); state.echo = on;
+        state.writes.push(("echo".into(), on)); Ok(())
+    }
+}
+
+fn argv(lines: &[&[&str]]) -> Vec<Vec<String>> {
+    lines.iter().map(|line| line.iter().map(|s| (*s).to_string()).collect()).collect()
+}
+
+#[test]
+fn parse_devices_fallbacks_and_monitors() {
+    let raw = r#"[{"name":"a","description":"Speakers"},{"name":"b","properties":{"device.description":"Card"}},{"name":"c","description":"","properties":{"device.description":""}},{"name":"d.monitor"},{"name":"e","properties":{"device.class":"monitor"}},{"description":"unnamed"}]"#;
+    assert_eq!(parse_sinks(raw), vec![
+        AudioDevice { name: "a".into(), description: "Speakers".into() },
+        AudioDevice { name: "b".into(), description: "Card".into() },
+        AudioDevice { name: "c".into(), description: "c".into() },
+        AudioDevice { name: "d.monitor".into(), description: "d.monitor".into() },
+        AudioDevice { name: "e".into(), description: "e".into() },
+    ]);
+    assert_eq!(parse_sources(raw).len(), 3);
+    assert!(parse_sinks("{").is_empty());
+    assert!(parse_sources("null").is_empty());
+}
+
+#[test]
+fn all_setters_use_the_python_argv_and_switches_write() {
+    let bus = Arc::new(FakeBus::default());
+    let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
+    let mut worker = Worker::new(bus.clone(), latest, Box::new(|| {}));
+    worker.command(AudioCommand::SetVolume(160));
+    worker.command(AudioCommand::SetMicVolume(73));
+    worker.command(AudioCommand::SetMute(true));
+    worker.command(AudioCommand::SetMute(false));
+    worker.command(AudioCommand::SetMicMute(true));
+    worker.command(AudioCommand::SetMicMute(false));
+    worker.command(AudioCommand::SetKeysound(false));
+    assert_eq!(bus.calls(), argv(&[
+        &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "150%"],
+        &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "73%"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
+        &["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "1"],
+        &["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "0"],
+    ]));
+    assert_eq!(bus.state.lock().unwrap().writes, vec![("keysound".into(), false)]);
+    assert!(!worker.snapshot.keysound);
+}
+
+#[test]
+fn switching_devices_moves_streams_and_reads_lists_again() {
+    let bus = Arc::new(FakeBus::default());
+    bus.answer(&["pactl", "list", "short", "sink-inputs"], "3\tapp\n4\tapp\n");
+    bus.answer(&["pactl", "list", "short", "source-outputs"], "8\tapp\n");
+    bus.answer(&["pactl", "get-default-sink"], "new-sink\n");
+    bus.answer(&["pactl", "get-default-source"], "new-source\n");
+    let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
+    let mut worker = Worker::new(bus.clone(), latest, Box::new(|| {}));
+    worker.command(AudioCommand::SetSink("new-sink".into()));
+    worker.command(AudioCommand::SetSource("new-source".into()));
+    assert_eq!(bus.calls(), argv(&[
+        &["pactl", "set-default-sink", "new-sink"],
+        &["pactl", "list", "short", "sink-inputs"],
+        &["pactl", "move-sink-input", "3", "new-sink"],
+        &["pactl", "move-sink-input", "4", "new-sink"],
+        &["pactl", "-f", "json", "list", "sinks"],
+        &["pactl", "get-default-sink"],
+        &["pactl", "-f", "json", "list", "sources"],
+        &["pactl", "get-default-source"],
+        &["pactl", "set-default-source", "new-source"],
+        &["pactl", "list", "short", "source-outputs"],
+        &["pactl", "move-source-output", "8", "new-source"],
+        &["pactl", "-f", "json", "list", "sinks"],
+        &["pactl", "get-default-sink"],
+        &["pactl", "-f", "json", "list", "sources"],
+        &["pactl", "get-default-source"],
+    ]));
+    assert_eq!(worker.snapshot.default_sink, "new-sink");
+    assert_eq!(worker.snapshot.default_source, "new-source");
+}
+
+#[test]
+fn echo_loads_once_and_unloads_every_module() {
+    let bus = Arc::new(FakeBus::default());
+    let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
+    let mut worker = Worker::new(bus.clone(), latest, Box::new(|| {}));
+    worker.command(AudioCommand::SetEcho(true));
+    assert_eq!(bus.calls(), argv(&[
+        &["pactl", "list", "short", "modules"],
+        &["pactl", "load-module", "module-echo-cancel", "aec_method=webrtc", "source_name=echo-cancel-source", "sink_name=echo-cancel-sink", "source_properties=device.description=Microphone-echo-cancelled", "sink_properties=device.description=Speakers-echo-cancelled"],
+        &["pactl", "set-default-source", "echo-cancel-source"],
+        &["pactl", "set-default-sink", "echo-cancel-sink"],
+    ]));
+    bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\n12\tmodule-echo-cancel\n");
+    worker.apply_echo();
+    assert_eq!(bus.calls()[4..], argv(&[
+        &["pactl", "list", "short", "modules"],
+        &["pactl", "set-default-source", "echo-cancel-source"],
+        &["pactl", "set-default-sink", "echo-cancel-sink"],
+    ]));
+    worker.command(AudioCommand::SetEcho(false));
+    assert_eq!(bus.calls()[7..], argv(&[
+        &["pactl", "list", "short", "modules"],
+        &["pactl", "unload-module", "11"],
+        &["pactl", "unload-module", "12"],
+    ]));
+    assert_eq!(bus.state.lock().unwrap().writes, vec![("echo".into(), true), ("echo".into(), false)]);
+}
+
+#[test]
+fn queued_sliders_coalesce_across_mute_and_wake_only_on_change() {
+    let bus = Arc::new(FakeBus::default());
+    bus.state.lock().unwrap().keysound = true;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *bus.startup_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_count = Arc::clone(&wakes);
+    let handle = AudioMenuHandle::new(bus.clone(), Box::new(move || { wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    handle.command(AudioCommand::SetVolume(10));
+    handle.command(AudioCommand::SetMute(true));
+    handle.command(AudioCommand::SetVolume(20));
+    handle.command(AudioCommand::SetMicVolume(30));
+    handle.command(AudioCommand::SetMicVolume(40));
+    release_tx.send(()).unwrap();
+    bus.wait_for(4);
+    assert_eq!(bus.calls(), argv(&[
+        &["pactl", "list", "short", "modules"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
+        &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "20%"],
+        &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "40%"],
+    ]));
+    assert_eq!(handle.snapshot().keysound, true);
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unchanged_snapshot_does_not_wake() {
+    let bus = Arc::new(FakeBus::default());
+    let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_count = Arc::clone(&wakes);
+    let mut worker = Worker::new(bus, latest, Box::new(move || { wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+    worker.publish();
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    worker.snapshot.keysound = true;
+    worker.publish();
+    worker.publish();
+    worker.handle(Message::Visible(false));
+    worker.publish();
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn failed_read_keeps_previous_fact() {
+    let bus = Arc::new(FakeBus::default());
+    bus.fail(&["pactl", "get-default-sink"], "sound server unavailable");
+    let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
+    let mut worker = Worker::new(bus, latest, Box::new(|| {}));
+    worker.snapshot.default_sink = "known-sink".into();
+    worker.read_devices();
+    assert_eq!(worker.snapshot.default_sink, "known-sink");
+}

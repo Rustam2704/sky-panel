@@ -1,0 +1,253 @@
+//! Sound menu device facts, saved switches, and commands (`audiomenu.py`).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+use serde_json::Value;
+
+use crate::log;
+
+mod live;
+pub use live::SystemAudioBus;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice { pub name: String, pub description: String }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioMenuSnapshot {
+    pub sinks: Vec<AudioDevice>, pub default_sink: String,
+    pub sources: Vec<AudioDevice>, pub default_source: String,
+    pub keysound: bool, pub echo: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioCommand {
+    SetVolume(u32), SetMicVolume(u32), SetMute(bool), SetMicMute(bool),
+    SetSink(String), SetSource(String), SetKeysound(bool), SetEcho(bool),
+}
+
+/// `pactl`/`run_command` and the two saved files, behind a fakeable boundary.
+pub trait AudioBus: Send + Sync {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String, String>;
+    fn read_keysound(&self) -> Result<bool, String>;
+    fn read_echo(&self) -> Result<bool, String>;
+    fn write_keysound(&self, on: bool) -> Result<(), String>;
+    fn write_echo(&self, on: bool) -> Result<(), String>;
+}
+
+pub struct AudioMenuHandle { tx: mpsc::Sender<Message>, latest: Arc<Mutex<AudioMenuSnapshot>> }
+enum Message { Command(AudioCommand), Visible(bool) }
+
+impl AudioMenuHandle {
+    pub fn new(bus: Arc<dyn AudioBus>, wake: Box<dyn Fn() + Send>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
+        let worker_latest = Arc::clone(&latest);
+        thread::spawn(move || Worker::new(bus, worker_latest, wake).run(rx));
+        Self { tx, latest }
+    }
+
+    pub fn snapshot(&self) -> AudioMenuSnapshot {
+        self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    pub fn command(&self, c: AudioCommand) { let _ = self.tx.send(Message::Command(c)); }
+    pub fn set_visible(&self, visible: bool) { let _ = self.tx.send(Message::Visible(visible)); }
+}
+
+/// `parse_sinks`/`parse_sources`: description, property, then name fallback.
+fn parse_devices(json: &str, sources: bool) -> Vec<AudioDevice> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(json) else { return Vec::new(); };
+    items.into_iter().filter_map(|item| {
+        let name = item.get("name")?.as_str()?.to_string();
+        if name.is_empty() { return None; }
+        let properties = item.get("properties");
+        if sources && (name.ends_with(".monitor")
+            || properties.and_then(|p| p.get("device.class")).and_then(Value::as_str) == Some("monitor")) {
+            return None;
+        }
+        let description = item.get("description").and_then(Value::as_str).filter(|s| !s.is_empty())
+            .or_else(|| properties.and_then(|p| p.get("device.description")).and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .unwrap_or(&name).to_string();
+        Some(AudioDevice { name, description })
+    }).collect()
+}
+
+pub fn parse_sinks(json: &str) -> Vec<AudioDevice> { parse_devices(json, false) }
+pub fn parse_sources(json: &str) -> Vec<AudioDevice> { parse_devices(json, true) }
+
+/// `build_move_sink_inputs_commands`/`build_move_source_outputs_commands`.
+fn stream_ids(output: &str) -> impl Iterator<Item = &str> {
+    output.lines().filter_map(|line| line.split_whitespace().next())
+}
+
+struct Worker {
+    bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>,
+    wake: Box<dyn Fn() + Send>, snapshot: AudioMenuSnapshot,
+    errors: HashMap<&'static str, String>,
+}
+
+impl Worker {
+    fn new(bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>, wake: Box<dyn Fn() + Send>) -> Self {
+        Self { bus, latest, wake, snapshot: AudioMenuSnapshot::default(), errors: HashMap::new() }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Message>) {
+        // `apply_echo`: restore the saved server state once at session start.
+        self.apply_echo();
+        self.read_switches();
+        self.publish();
+        let mut pending = VecDeque::new();
+        loop {
+            if pending.is_empty() {
+                let Ok(message) = rx.recv() else { break; };
+                pending.push_back(message);
+            }
+            while let Ok(message) = rx.try_recv() { pending.push_back(message); }
+            let Some(message) = pending.pop_front() else { continue; };
+            // A later slider value supersedes this one, even across other commands.
+            if matches!(&message, Message::Command(AudioCommand::SetVolume(_)))
+                && pending.iter().any(|next| matches!(next, Message::Command(AudioCommand::SetVolume(_)))) { continue; }
+            if matches!(&message, Message::Command(AudioCommand::SetMicVolume(_)))
+                && pending.iter().any(|next| matches!(next, Message::Command(AudioCommand::SetMicVolume(_)))) { continue; }
+            self.handle(message);
+            self.publish();
+        }
+    }
+
+    fn warn(&mut self, what: &'static str, error: &str) {
+        if self.errors.get(what).is_none_or(|old| old != error) {
+            log::warn("audio-menu", &[("what", what), ("error", error)]);
+        }
+        self.errors.insert(what, error.to_string());
+    }
+
+    fn read<T>(&mut self, what: &'static str, f: impl FnOnce(&dyn AudioBus) -> Result<T, String>) -> Option<T> {
+        match f(self.bus.as_ref()) {
+            Ok(value) => { self.errors.remove(what); Some(value) }
+            Err(error) => { self.warn(what, &error); None }
+        }
+    }
+
+    fn run_command(&mut self, what: &'static str, program: &str, args: &[&str]) -> Option<String> {
+        self.read(what, |bus| bus.run(program, args))
+    }
+
+    fn read_switches(&mut self) {
+        // `keysound_on` and `echo_on` are saved facts, independent of audio state.
+        if let Some(on) = self.read("read-keysound", |bus| bus.read_keysound()) { self.snapshot.keysound = on; }
+        if let Some(on) = self.read("read-echo", |bus| bus.read_echo()) { self.snapshot.echo = on; }
+    }
+
+    fn read_devices(&mut self) {
+        // `read_devices`: retain each previous fact if its own command fails.
+        if let Some(raw) = self.run_command("list-sinks", "pactl", &["-f", "json", "list", "sinks"]) {
+            self.snapshot.sinks = parse_sinks(&raw);
+        }
+        if let Some(name) = self.run_command("default-sink", "pactl", &["get-default-sink"]) {
+            self.snapshot.default_sink = name.trim().to_string();
+        }
+        if let Some(raw) = self.run_command("list-sources", "pactl", &["-f", "json", "list", "sources"]) {
+            self.snapshot.sources = parse_sources(&raw);
+        }
+        if let Some(name) = self.run_command("default-source", "pactl", &["get-default-source"]) {
+            self.snapshot.default_source = name.trim().to_string();
+        }
+    }
+
+    fn apply_echo(&mut self) {
+        // `apply_echo`: list modules, load only if absent, then select both virtual defaults.
+        let Some(modules) = self.run_command("list-modules", "pactl", &["list", "short", "modules"]) else { return; };
+        let loaded: Vec<&str> = modules.lines().filter(|line| line.contains("module-echo-cancel"))
+            .filter_map(|line| line.split('\t').next()).collect();
+        let Some(on) = self.read("read-echo", |bus| bus.read_echo()) else { return; };
+        if on {
+            if loaded.is_empty() {
+                let _ = self.run_command("load-echo", "pactl", &[
+                    "load-module", "module-echo-cancel", "aec_method=webrtc",
+                    "source_name=echo-cancel-source", "sink_name=echo-cancel-sink",
+                    "source_properties=device.description=Microphone-echo-cancelled",
+                    "sink_properties=device.description=Speakers-echo-cancelled",
+                ]);
+            }
+            let _ = self.run_command("echo-default-source", "pactl", &["set-default-source", "echo-cancel-source"]);
+            let _ = self.run_command("echo-default-sink", "pactl", &["set-default-sink", "echo-cancel-sink"]);
+        } else {
+            for module in loaded {
+                let _ = self.run_command("unload-echo", "pactl", &["unload-module", module]);
+            }
+        }
+    }
+
+    fn handle(&mut self, message: Message) {
+        match message {
+            Message::Visible(true) => { self.read_devices(); self.read_switches(); }
+            Message::Visible(false) => {}
+            Message::Command(command) => self.command(command),
+        }
+    }
+
+    fn command(&mut self, command: AudioCommand) {
+        // `slider_row`: setters use the original output and microphone command lines.
+        match command {
+            AudioCommand::SetVolume(value) => {
+                let percent = format!("{}%", value.min(150));
+                let _ = self.run_command("set-volume", "pactl", &["set-sink-volume", "@DEFAULT_SINK@", &percent]);
+            }
+            AudioCommand::SetMicVolume(value) => {
+                let percent = format!("{}%", value.min(150));
+                let _ = self.run_command("set-mic-volume", "wpctl", &["set-volume", "@DEFAULT_AUDIO_SOURCE@", &percent]);
+            }
+            AudioCommand::SetMute(on) => {
+                let _ = self.run_command("set-mute", "pactl", &["set-sink-mute", "@DEFAULT_SINK@", if on { "1" } else { "0" }]);
+            }
+            AudioCommand::SetMicMute(on) => {
+                let _ = self.run_command("set-mic-mute", "pactl", &["set-source-mute", "@DEFAULT_SOURCE@", if on { "1" } else { "0" }]);
+            }
+            AudioCommand::SetSink(sink) => {
+                // `apply_sink`: change the default, then move each existing playback stream.
+                let _ = self.run_command("set-sink", "pactl", &["set-default-sink", &sink]);
+                if let Some(inputs) = self.run_command("sink-inputs", "pactl", &["list", "short", "sink-inputs"]) {
+                    for id in stream_ids(&inputs) {
+                        let _ = self.run_command("move-sink-input", "pactl", &["move-sink-input", id, &sink]);
+                    }
+                }
+                self.read_devices();
+            }
+            AudioCommand::SetSource(source) => {
+                // `apply_source`: change the default, then move each existing capture stream.
+                let _ = self.run_command("set-source", "pactl", &["set-default-source", &source]);
+                if let Some(outputs) = self.run_command("source-outputs", "pactl", &["list", "short", "source-outputs"]) {
+                    for id in stream_ids(&outputs) {
+                        let _ = self.run_command("move-source-output", "pactl", &["move-source-output", id, &source]);
+                    }
+                }
+                self.read_devices();
+            }
+            AudioCommand::SetKeysound(on) => {
+                // `keysound`: save the switch immediately.
+                if self.read("write-keysound", |bus| bus.write_keysound(on)).is_some() { self.snapshot.keysound = on; }
+            }
+            AudioCommand::SetEcho(on) => {
+                // `set_echo`: save first, then reconcile the Pulse module.
+                if self.read("write-echo", |bus| bus.write_echo(on)).is_some() {
+                    self.snapshot.echo = on;
+                    self.apply_echo();
+                }
+            }
+        }
+    }
+
+    fn publish(&self) {
+        let mut latest = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *latest != self.snapshot {
+            *latest = self.snapshot.clone();
+            drop(latest);
+            (self.wake)();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
