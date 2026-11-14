@@ -1,0 +1,178 @@
+//! Live sysfs, TLP and session D-Bus adapter for `powermenu.py` facts.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock, mpsc};
+use zbus::blocking::{Connection, MessageIterator, Proxy};
+use zbus::zvariant::Value;
+use super::{Battery, BatteryStatus, Display, InputDevice, Mode, PowerBus};
+
+const BRIGHTNESS: &str = "org.kde.ScreenBrightness";
+const BRIGHTNESS_PATH: &str = "/org/kde/ScreenBrightness";
+const DISPLAY_IFACE: &str = "org.kde.ScreenBrightness.Display";
+const KWIN: &str = "org.kde.KWin";
+const INPUT_PATH: &str = "/org/kde/KWin/InputDevice";
+const INPUT_MANAGER: &str = "org.kde.KWin.InputDeviceManager";
+const INPUT_DEVICE: &str = "org.kde.KWin.InputDevice";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+fn err(error: impl std::fmt::Display) -> String { error.to_string() }
+
+pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>> }
+impl SystemPowerBus {
+    /// Defer connection until the worker calls a method.
+    pub fn new() -> Self { Self { connection: OnceLock::new() } }
+    fn connection(&self) -> Result<Connection, String> {
+        let lock = self.connection.get_or_init(|| Mutex::new(None));
+        let mut connection = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if connection.is_none() { *connection = Some(Connection::session().map_err(err)?); }
+        connection.clone().ok_or_else(|| "session bus unavailable".to_string())
+    }
+    /// Unique destinations prevent auto-start even if a service exits after the owner check.
+    fn owner(connection: &Connection, service: &str) -> Result<Option<String>, String> {
+        let bus = Proxy::new(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").map_err(err)?;
+        let has_owner: bool = bus.call("NameHasOwner", &(service,)).map_err(err)?;
+        if !has_owner { return Ok(None); }
+        bus.call("GetNameOwner", &(service,)).map(Some).map_err(err)
+    }
+    fn proxy<'a>(connection: &'a Connection, owner: &'a str, path: &'a str, interface: &'a str) -> Result<Proxy<'a>, String> {
+        Proxy::new(connection, owner, path, interface).map_err(err)
+    }
+    fn display_path(name: &str) -> String { format!("{BRIGHTNESS_PATH}/{name}") }
+    fn input_path(name: &str) -> String { format!("{INPUT_PATH}/{name}") }
+    fn state_path() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME").ok_or_else(|| "HOME is unset".to_string())?;
+        Ok(PathBuf::from(home).join(".config/sky-desktop/power-mode"))
+    }
+}
+impl Default for SystemPowerBus { fn default() -> Self { Self::new() } }
+fn read_number(path: &Path) -> Option<u64> { fs::read_to_string(path).ok()?.trim().parse().ok() }
+
+pub(super) fn health(full: Option<u64>, design: Option<u64>) -> Option<u32> {
+    let (full, design) = (full?, design?);
+    if design == 0 { return None; }
+    Some(((u128::from(full) * 100 + u128::from(design) / 2) / u128::from(design)).min(u128::from(u32::MAX)) as u32)
+}
+pub(super) fn battery_at(path: &Path) -> Battery {
+    let status = match fs::read_to_string(path.join("status")).unwrap_or_default().trim() {
+        "Charging" => BatteryStatus::Charging, "Full" => BatteryStatus::Full,
+        "Discharging" => BatteryStatus::Discharging, "Not charging" => BatteryStatus::NotCharging,
+        _ => BatteryStatus::Unknown,
+    };
+    let percent = read_number(&path.join("capacity")).and_then(|n| u32::try_from(n).ok());
+    // `battery_line`: energy pair wins; charge pair is the fallback.
+    let health = health(read_number(&path.join("energy_full")), read_number(&path.join("energy_full_design")))
+        .or_else(|| health(read_number(&path.join("charge_full")), read_number(&path.join("charge_full_design"))));
+    Battery { percent, status, health }
+}
+impl PowerBus for SystemPowerBus {
+    fn saved_mode(&self) -> Result<Mode, String> {
+        match fs::read_to_string(Self::state_path()?) {
+            Ok(value) => Ok(Mode::from_word(value.trim()).unwrap_or(Mode::Auto)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Mode::Auto),
+            Err(error) => Err(err(error)),
+        }
+    }
+    fn active_profile(&self) -> Result<Option<Mode>, String> {
+        match fs::read_to_string("/run/tlp/last_pwr") {
+            Ok(text) => Ok(match text.split_whitespace().next() {
+                Some("0") => Some(Mode::Performance), Some("1") => Some(Mode::Balanced),
+                Some("2") => Some(Mode::PowerSaver), _ => None,
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(err(error)),
+        }
+    }
+    fn apply_mode(&self, mode: Mode) -> Result<(), String> {
+        // `apply`: GNU timeout enforces 30 seconds without a polling thread.
+        let arg = if mode == Mode::Auto { "start" } else { mode.word() };
+        let status = Command::new("timeout").args(["-s", "KILL", "30s", "sudo", "-n", "/usr/bin/tlp", arg])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_err(err)?;
+        if status.success() { Ok(()) } else { Err(format!("tlp exited with {status}")) }
+    }
+    fn save_mode(&self, mode: Mode) -> Result<(), String> {
+        let path = Self::state_path()?;
+        let parent = path.parent().ok_or_else(|| "invalid state path".to_string())?;
+        fs::create_dir_all(parent).map_err(err)?;
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, mode.word()).map_err(err)?;
+        fs::rename(tmp, path).map_err(err)
+    }
+    fn battery(&self) -> Result<Option<Battery>, String> {
+        let mut paths = Vec::new();
+        for item in fs::read_dir("/sys/class/power_supply").map_err(err)? {
+            let entry = item.map_err(err)?;
+            if entry.file_name().to_string_lossy().starts_with("BAT") { paths.push(entry.path()); }
+        }
+        paths.sort();
+        Ok(paths.first().map(|path| battery_at(path)))
+    }
+    fn displays(&self) -> Result<Vec<Display>, String> {
+        let connection = self.connection()?;
+        let Some(owner) = Self::owner(&connection, BRIGHTNESS)? else { return Ok(Vec::new()); };
+        let root = Self::proxy(&connection, &owner, BRIGHTNESS_PATH, BRIGHTNESS)?;
+        let names: Vec<String> = root.get_property("DisplaysDBusNames").map_err(err)?;
+        let mut displays = Vec::with_capacity(names.len());
+        for name in names {
+            let path = Self::display_path(&name);
+            let display = Self::proxy(&connection, &owner, &path, DISPLAY_IFACE)?;
+            displays.push(Display {
+                label: display.get_property("Label").map_err(err)?,
+                internal: display.get_property("IsInternal").map_err(err)?,
+                brightness: display.get_property("Brightness").map_err(err)?,
+                max: display.get_property("MaxBrightness").map_err(err)?, name,
+            });
+        }
+        Ok(displays)
+    }
+    fn input_devices(&self) -> Result<Vec<InputDevice>, String> {
+        let connection = self.connection()?;
+        let Some(owner) = Self::owner(&connection, KWIN)? else { return Ok(Vec::new()); };
+        let manager = Self::proxy(&connection, &owner, INPUT_PATH, INPUT_MANAGER)?;
+        let names: Vec<String> = manager.get_property("devicesSysNames").map_err(err)?;
+        let mut devices = Vec::new();
+        for name in names {
+            let path = Self::input_path(&name);
+            let device = Self::proxy(&connection, &owner, &path, INPUT_DEVICE)?;
+            let touchpad: bool = device.get_property("touchpad").map_err(err)?;
+            let touchscreen: bool = device.get_property("touch").map_err(err)?;
+            if touchpad || touchscreen {
+                devices.push(InputDevice { enabled: device.get_property("enabled").map_err(err)?, touchpad, touchscreen, name });
+            }
+        }
+        Ok(devices)
+    }
+    fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String> {
+        let connection = self.connection()?;
+        let owner = Self::owner(&connection, BRIGHTNESS)?.ok_or_else(|| "brightness service absent".to_string())?;
+        let path = Self::display_path(display);
+        Self::proxy(&connection, &owner, &path, DISPLAY_IFACE)?.call("SetBrightness", &(raw, 0_u32)).map_err(err)
+    }
+    fn set_input_enabled(&self, device: &str, enabled: bool) -> Result<(), String> {
+        let connection = self.connection()?;
+        let owner = Self::owner(&connection, KWIN)?.ok_or_else(|| "KWin absent".to_string())?;
+        let path = Self::input_path(device);
+        Self::proxy(&connection, &owner, &path, PROPERTIES)?.call("Set", &(INPUT_DEVICE, "enabled", Value::from(enabled))).map_err(err)
+    }
+    fn subscribe(&self, events: mpsc::Sender<()>) -> Result<(), String> {
+        let connection = self.connection()?;
+        // Root, device and owner signals invalidate the corresponding snapshot facts.
+        // KWin's rule names the input devices' subtree: the compositor signals about windows, desktops and effects all day,
+        // and each of those would otherwise make the worker read every display and device again.
+        for (service, namespace) in [(BRIGHTNESS, BRIGHTNESS_PATH), (KWIN, INPUT_PATH), ("org.freedesktop.DBus", "/org/freedesktop/DBus")] {
+            let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(service).map_err(err)?.path_namespace(namespace).map_err(err)?.build();
+            let stream = MessageIterator::for_match_rule(rule, &connection, Some(64)).map_err(err)?;
+            let sender = events.clone();
+            std::thread::spawn(move || {
+                for message in stream {
+                    let Ok(message) = message else { break; };
+                    let relevant = if service == "org.freedesktop.DBus" {
+                        message.header().member().is_some_and(|member| member.as_str() == "NameOwnerChanged")
+                            && message.body().deserialize::<(String, String, String)>().is_ok_and(|(name, _, _)| name == BRIGHTNESS || name == KWIN)
+                    } else { true };
+                    if relevant && sender.send(()).is_err() { break; }
+                }
+            });
+        }
+        Ok(())
+    }
+}

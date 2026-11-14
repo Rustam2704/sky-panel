@@ -27,3 +27,4 @@ pub mod desktops;
 pub mod sessionconfig;
 pub mod strip_files;
 pub mod strings;
+pub mod power_menu;
