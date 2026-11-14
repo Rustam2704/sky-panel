@@ -123,7 +123,9 @@ fn dialog_frame_is_the_theme_background_nine_patch() {
     assert!(!text.contains('@'), "tokens left: {text}");
     let np = NinePatch::from_svg(&text).expect("frame");
     assert_eq!(np.fixed_margins(), (1.0, 1.0, 1.0, 1.0));
-    assert_eq!(np.content_margins(), (0.0, 0.0, 0.0, 0.0));
+    // the stock 4x4 hints (14.11): Plasma's own dialogs (notifications, clipboard) keep their content that far from the frame.
+    // The panel's windows lay their content out themselves and do not read them; the hint rects are invisible (fill-opacity 0)
+    assert_eq!(np.content_margins(), (4.0, 4.0, 4.0, 4.0));
     // at its natural size the frame is exactly what resvg draws from the file (the rects are pixel aligned)
     let via_resvg = sky_panel::render::icons::rasterize_svg(text.as_bytes(), 30, 30).expect("resvg");
     let ours = np.render(30, 30, 1.0).expect("render");

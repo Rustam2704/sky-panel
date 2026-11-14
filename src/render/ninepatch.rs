@@ -2,7 +2,7 @@
 //! PJS-016, DIX-019); `widgets/panel-background.svg` is the flat panel bar (PJS-015, drawn by `render::paint_background`).
 //!
 //! The files are KSvg frames: elements `center`, `top`, `bottom`, `left`, `right`, `topleft`, `topright`, `bottomleft`,
-//! `bottomright` (solid rectangles in the theme) and `hint-*-margin` (zero sized). KSvg's `FrameSvg::paintFrame` draws the
+//! `bottomright` (solid rectangles in the theme) and `hint-*-margin` (invisible rectangles whose size is the hint). KSvg's `FrameSvg::paintFrame` draws the
 //! corners at their natural size, stretches the edges and the centre, and takes the fixed margins from the edge elements. The
 //! installer replaces the `@COLOUR_*@` tokens of the source files with `theme.json` values (`desktop.py`, `sky_theme.tokens`);
 //! [`substitute_tokens`] does the same for a file read from the repo.
@@ -75,7 +75,7 @@ impl NinePatch {
         )
     }
 
-    /// `hint-left-margin` etc.: the content margins the theme asks for (all 0 in `sky`).
+    /// `hint-left-margin` etc.: the content margins the theme asks for (4 in `sky`'s dialog frame, as in stock Plasma; 0 in its panel bar). Plasma's own dialogs use them; the panel's windows do not.
     pub fn content_margins(&self) -> Margins {
         let g = |id: &str, w: bool| self.parts.get(id).map_or(0.0, |p| if w { p.w } else { p.h });
         (g("hint-left-margin", true), g("hint-top-margin", false), g("hint-right-margin", true), g("hint-bottom-margin", false))
