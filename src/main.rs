@@ -1,5 +1,5 @@
 //! `sky-panel`: window class `sky-panel`, namespace `dock`. Steps 1.1/1.2/1.8: panel surfaces on every output with a plain background, roles, start state.
-//! `sky-panel set <args>` (step 4.3) is the settings writer (port of `sky-panel-set`), no Wayland.
+//! `sky-panel set <command> [args]...` (step 4.3) is the settings writer (port of `sky-panel-set`), no Wayland.
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -14,7 +14,7 @@ fn main() {
     // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
     if let Some(word) = args.get(1) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <path=value>...    write settings (no Wayland)\n       sky-panel settings               open the settings window");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }

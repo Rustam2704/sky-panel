@@ -113,6 +113,7 @@ struct MenuPopup {
     /// the panel the menu belongs to (`remove_panel` closes it with the panel)
     panel: u32,
     anchor: MenuAnchor,
+    parent: MenuParent,
 }
 
 /// What the menu's anchor rectangle is: a cell of the open grid, or (the grid already closed) the fixed place under the chevron.
@@ -129,6 +130,14 @@ enum MenuParent {
     Cell(usize),
     /// a child of the panel's layer surface under the chevron: the grid is gone (an `Activate` that failed after the click closed it)
     Panel { layer: ZwlrLayerSurfaceV1, scale120: u32, place: Place },
+}
+
+fn same_menu_parent(open: &MenuParent, requested: &MenuParent) -> bool {
+    match (open, requested) {
+        (MenuParent::Cell(a), MenuParent::Cell(b)) => a == b,
+        (MenuParent::Panel { layer: a, scale120: sa, place: pa }, MenuParent::Panel { layer: b, scale120: sb, place: pb }) => a == b && sa == sb && pa == pb,
+        _ => false,
+    }
 }
 
 /// A menu asked for and not yet answered: opened when its layout arrives.
@@ -622,6 +631,7 @@ impl TrayCtl {
             }
             Ev::Leave => {
                 let before = g.grid.hover();
+                let pressed_changed = g.grid.set_pressed(None);
                 if g.grid.set_hover(None) {
                     g.scroll_acc_v = 0.0;
                     g.scroll_acc_h = 0.0;
@@ -629,11 +639,14 @@ impl TrayCtl {
                     self.draw_grid(env);
                     return Outcome { closed_panel: None, tips };
                 }
+                if pressed_changed { self.draw_grid(env); }
             }
             Ev::Cancel => {
                 g.held.cancel();
+                let pressed_changed = g.grid.set_pressed(None);
                 g.scroll_acc_v = 0.0;
                 g.scroll_acc_h = 0.0;
+                if pressed_changed { self.draw_grid(env); }
             }
             // `StatusNotifierItem.qml:77-85`: both axes, each only when its `angleDelta` is not 0
             Ev::Wheel { steps, pos } => scroll_cell(g, self.host.as_ref(), pos, steps, "vertical"),
@@ -641,11 +654,14 @@ impl TrayCtl {
             Ev::Button { button, down: true, pos } => {
                 let c = cell(g, pos);
                 g.held.press(button, c);
+                if g.grid.set_pressed(c) { self.draw_grid(env); }
                 return Outcome { closed_panel: None, tips: vec![TipChange::Press] };
             }
             Ev::Button { button, down: false, pos } => {
                 let c = cell(g, pos);
-                if let Some(clicked) = g.held.release(button, c) {
+                let clicked = g.held.release(button, c);
+                if g.grid.set_pressed(None) { self.draw_grid(env); }
+                if let Some(clicked) = clicked {
                     return self.cell_click(env, clicked, button);
                 }
             }
@@ -675,10 +691,7 @@ impl TrayCtl {
         log::info("tray-click", &[("item", &item.id), ("key", key), ("button", button.as_str())]);
         let wants_menu = button == Button::Right || (button == Button::Left && item_is_menu);
         if wants_menu && let Some(path) = menu_path {
-            if let Some(host) = self.host.as_ref() {
-                self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent });
-                host.fetch_menu(key, &path, 0);
-            }
+            self.request_menu(key, &path, panel, parent);
             return Outcome::default();
         }
         let action = match (button, wants_menu) {
@@ -814,7 +827,7 @@ impl TrayCtl {
             }
         };
         log::info("tray-menu", &[("state", "open"), ("key", &pending.key), ("rows", &view.rows().len().to_string()), ("size", &format!("{}x{}", size.0, size.1))]);
-        self.menu = Some(MenuPopup { key: pending.key, path, surface, view, held: Held::default(), panel: pending.panel, anchor });
+        self.menu = Some(MenuPopup { key: pending.key, path, surface, view, held: Held::default(), panel: pending.panel, anchor, parent: pending.parent });
     }
 
     /// `SystemTray::openContextMenu`: the item's dbusmenu when it has one (`StatusNotifierItemSource::contextMenu` -> `updateMenu`), else
@@ -822,12 +835,24 @@ impl TrayCtl {
     fn open_context_menu(&mut self, env: &mut Env<'_>, key: &str, x: i32, y: i32, panel: u32, parent: MenuParent) {
         let Some(item) = self.items.get(key) else { return };
         match (item.menu.clone(), self.host.as_ref()) {
-            (Some(path), Some(host)) => {
-                self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent });
-                host.fetch_menu(key, &path, 0);
-            }
+            (Some(path), Some(_)) => self.request_menu(key, &path, panel, parent),
             // the stock tray passes no window (`xdgActivationToken(nullptr, {})`): no surface goes with the request
             _ => self.request_token(env, Then::Act { key: key.to_string(), action: Action::ContextMenu, x, y }, None),
+        }
+    }
+
+    fn request_menu(&mut self, key: &str, path: &str, panel: u32, parent: MenuParent) {
+        if let Some(menu) = self.menu.as_ref() {
+            let toggle = menu.key == key && menu.panel == panel && same_menu_parent(&menu.parent, &parent);
+            self.close_menu(if toggle { "toggle" } else { "other-item" });
+            if toggle {
+                self.pending_menu = None;
+                return;
+            }
+        }
+        if let Some(host) = self.host.as_ref() {
+            self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent });
+            host.fetch_menu(key, path, 0);
         }
     }
 
@@ -934,9 +959,9 @@ fn plain_text(s: &str) -> String {
     let s = s.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n");
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
-    for ch in s.chars() {
+    for (i, ch) in s.char_indices() {
         match (ch, in_tag) {
-            ('<', _) => in_tag = true,
+            ('<', false) if crate::items::command::is_tag_start(&s[i + 1..]) => in_tag = true,
             ('>', true) => in_tag = false,
             (_, true) => {}
             (c, false) => out.push(c),
@@ -1180,6 +1205,28 @@ mod tests {
         assert_eq!(tip_text(&d), "Steam - online\n3 friends & 2 downloads\npaused", "no Title: the ToolTipTitle is the text");
         let empty = ItemData { key: "k".into(), id: "x".into(), ..ItemData::default() };
         assert_eq!(tip_text(&empty), "", "nothing to say: no tooltip");
+    }
+
+    #[test]
+    fn tooltip_markup_keeps_literal_less_than_and_breaks_lines() {
+        assert_eq!(plain_text("CPU < 50%"), "CPU < 50%");
+        assert_eq!(plain_text("a<b>c</b>"), "ac");
+        assert_eq!(plain_text("x<br>y"), "x\ny");
+    }
+
+    #[test]
+    fn menu_parent_identity_distinguishes_cells() {
+        assert!(same_menu_parent(&MenuParent::Cell(2), &MenuParent::Cell(2)));
+        assert!(!same_menu_parent(&MenuParent::Cell(2), &MenuParent::Cell(3)));
+    }
+
+    #[test]
+    fn pressed_cell_is_cleared_on_release_or_cancel() {
+        let mut grid = Grid::open(&["item".to_string()]);
+        assert!(grid.set_pressed(Some(0)));
+        assert_eq!(grid.pressed(), Some(0));
+        assert!(grid.set_pressed(None));
+        assert_eq!(grid.pressed(), None);
     }
 
     #[test]

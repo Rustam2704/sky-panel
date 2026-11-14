@@ -120,7 +120,7 @@ impl SystemNmBus {
             uuid: setting_string(c, "uuid"),
             id: setting_string(c, "id"),
             ssid: setting_bytes(w, "ssid"),
-            bssid: setting_string(w, "bssid"),
+            bssid: format_bssid(&setting_bytes(w, "bssid")),
             security,
             timestamp: setting_u64(c, "timestamp"),
             is_slave: !setting_string(c, "master").is_empty(),
@@ -237,6 +237,10 @@ fn setting_bytes(map: &HashMap<String, OwnedValue>, key: &str) -> Vec<u8> {
         .and_then(|v| v.try_clone().ok())
         .and_then(|v| Vec::<u8>::try_from(v).ok())
         .unwrap_or_default()
+}
+fn format_bssid(bytes: &[u8]) -> String {
+    let Ok(bytes): Result<&[u8; 6], _> = bytes.try_into() else { return String::new() };
+    bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 /// `appletproxymodel.cpp:54-124`: saved profile timestamp.
 fn setting_u64(map: &HashMap<String, OwnedValue>, key: &str) -> u64 {
@@ -391,4 +395,15 @@ fn path(s: &str) -> Result<OwnedObjectPath, String> {
 /// `networkmodel.cpp:202`: pass a bus error to the snapshot.
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_bssid;
+
+    #[test]
+    fn bssid_bytes_use_uppercase_mac_address() {
+        assert_eq!(format_bssid(&[0, 0xab, 0xcd, 0xef, 0x12, 0x34]), "00:AB:CD:EF:12:34");
+        assert_eq!(format_bssid(&[0, 1, 2]), "");
+    }
 }

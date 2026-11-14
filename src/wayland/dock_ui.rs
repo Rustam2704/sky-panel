@@ -76,6 +76,8 @@ pub struct DockUi {
     handle: Option<LoopHandle<'static, App>>,
     start: Instant,
     lists: HashMap<TargetId, ListModel>,
+    /// Output of the panel that requested a shared Telegram or application list.
+    list_outputs: HashMap<TargetId, String>,
     timers: HashMap<(TargetId, TimerKind), RegistrationToken>,
     list: Option<ListWin>,
     /// `menu` (`Which::Menu`) and `windowMenu` (`Which::WindowMenu`)
@@ -101,6 +103,7 @@ impl Default for DockUi {
             handle: None,
             start: Instant::now(),
             lists: HashMap::new(),
+            list_outputs: HashMap::new(),
             timers: HashMap::new(),
             list: None,
             menu: None,
@@ -263,10 +266,16 @@ impl App {
                 let area = self.panels[at].areas().iter().find(|a| a.kind == "dock-slot" && a.key == format!("dock-{}", n + 1))?;
                 Some((at, area.rect))
             }
-            TargetId::Telegram => self.panels.iter().enumerate().find_map(|(at, p)| p.areas().iter().find(|a| a.kind == "telegram").map(|a| (at, a.slot))),
-            TargetId::Application(id) => self.panels.iter().enumerate().find_map(|(at, p)| {
-                p.areas().iter().find(|a| a.kind == "sni" && self.inputs.items.iter().any(|i| i.key == a.key && i.app.as_deref() == Some(id))).map(|a| (at, a.slot))
-            }),
+            TargetId::Telegram => {
+                let preferred = self.dock.ui.list_outputs.get(target).and_then(|output| self.panels.iter().position(|p| p.output_name.as_deref() == Some(output)));
+                let at = preferred.or_else(|| self.panels.iter().position(|p| p.areas().iter().any(|a| a.kind == "telegram")))?;
+                self.panels[at].areas().iter().find(|a| a.kind == "telegram").map(|a| (at, a.slot))
+            }
+            TargetId::Application(id) => {
+                let preferred = self.dock.ui.list_outputs.get(target).and_then(|output| self.panels.iter().position(|p| p.output_name.as_deref() == Some(output)));
+                let at = preferred.or_else(|| self.panels.iter().position(|p| p.areas().iter().any(|a| a.kind == "sni" && self.inputs.items.iter().any(|i| i.key == a.key && i.app.as_deref() == Some(id)))))?;
+                self.panels[at].areas().iter().find(|a| a.kind == "sni" && self.inputs.items.iter().any(|i| i.key == a.key && i.app.as_deref() == Some(id))).map(|a| (at, a.slot))
+            }
         }
     }
 
@@ -313,6 +322,11 @@ impl App {
                     if *enter {
                         // `onEntered: if (root.interaction && !root.dragSlot) root.interaction.enter(slot)`
                         if !self.dock.ui.drag.active() {
+                            if matches!(target, TargetId::Telegram | TargetId::Application(_))
+                                && let Some(output) = self.panels.get(at).and_then(|p| p.output_name.clone())
+                            {
+                                self.dock.ui.list_outputs.insert(target.clone(), output);
+                            }
                             let acts = self.dock.ui.model(&target).enter(slot);
                             self.dock_apply(&target, acts);
                         }

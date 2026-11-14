@@ -65,8 +65,8 @@ impl Gui<'_> {
     /// OK / Cancel at the bottom of a dialog frame. Enter accepts and Escape cancels when no field took the key.
     pub fn dialog_buttons(&mut self, f: Rect, ok_enabled: bool) -> DialogOut {
         let y = f.bottom() - 42.0;
-        let cancel = self.button("dlg.cancel", Rect::new(f.right() - 16.0 - 96.0, y, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
         let ok = self.button("dlg.ok", Rect::new(f.right() - 16.0 - 96.0 - 8.0 - 96.0, y, 96.0, 30.0), Some("dialog-ok"), "OK", ok_enabled);
+        let cancel = self.button("dlg.cancel", Rect::new(f.right() - 16.0 - 96.0, y, 96.0, 30.0), Some("dialog-cancel"), "Cancel", true);
         if ok {
             return DialogOut::Accept;
         }
@@ -259,5 +259,14 @@ mod tests {
         assert_eq!(d.result(), "#0d8ecb");
         let d = ColourDialog::new("x", "");
         assert_eq!(d.result(), "#808080");
+    }
+
+    #[test]
+    fn dialog_tab_order_starts_with_left_ok_button() {
+        let source = include_str!("dialogs.rs");
+        let buttons = source.split("pub fn dialog_buttons").nth(1).unwrap_or_default();
+        let ok = buttons.find("self.button(\"dlg.ok\"").unwrap_or(usize::MAX);
+        let cancel = buttons.find("self.button(\"dlg.cancel\"").unwrap_or(usize::MAX);
+        assert!(ok < cancel);
     }
 }

@@ -277,7 +277,11 @@ impl IconsPage {
                 self.own.exec = text;
                 if out.finished {
                     let call = models::exec_finished(sel.as_ref(), &self.own.exec);
-                    self.call(call);
+                    if call.is_some() {
+                        self.call(call);
+                    } else {
+                        self.load_own_fields();
+                    }
                 }
                 y += 34.0;
                 g.text_in(Rect::new(ox, y, 126.0, FIELD_H), "Every (seconds):", T::NORMAL, Align::Left);

@@ -244,26 +244,37 @@ pub fn printed_like_ping(ms: f64) -> f64 {
 fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
     let mut seq: u16 = 0;
     let mut sent: HashMap<u16, Instant> = HashMap::new();
-    let mut acked_last = true;
+    let mut settled_last = true;
+    let mut send_error: Option<String> = None;
     let mut next = Instant::now();
     'outer: loop {
         let now = Instant::now();
         if now >= next {
-            if seq > 0 && !acked_last
+            if seq > 0 && !settled_last
                 && let Ok(mut s) = samples.lock()
             {
                 s.push(mono_now(), None);
+                settled_last = true;
             }
             let try_seq = seq.wrapping_add(1);
             match wire.send(try_seq) {
                 Ok(()) => {
+                    if send_error.take().is_some() {
+                        log::info("ping-send", &[("state", "recovered")]);
+                    }
                     seq = try_seq;
-                    acked_last = false;
+                    settled_last = false;
                     sent.insert(seq, now);
                     sent.retain(|k, _| seq.wrapping_sub(*k) < 64);
                 }
                 // no route, buffer full, ...: nothing was sent, nothing is recorded; the next tick tries again
-                Err(e) => log::error("ping-send", &[("error", &e.to_string())]),
+                Err(e) => {
+                    let error = e.to_string();
+                    if send_error.as_deref() != Some(&error) {
+                        log::error("ping-send", &[("error", &error)]);
+                        send_error = Some(error);
+                    }
+                }
             }
             next += interval;
             if next < now {
@@ -295,10 +306,10 @@ fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex
                         let Some(at) = sent.get(&got).copied() else { continue };
                         // a duplicate of an answered packet is not a new sample
                         if got == seq {
-                            if acked_last {
+                            if settled_last {
                                 continue;
                             }
-                            acked_last = true;
+                            settled_last = true;
                         }
                         if let Ok(mut s) = samples.lock() {
                             s.push(mono_now(), Some(printed_like_ping(at.elapsed().as_secs_f64() * 1000.0)));
@@ -527,6 +538,46 @@ mod tests {
         a.set_nonblocking(true).expect("nb");
         b.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
         (PairWire { near: a }, b)
+    }
+
+    #[test]
+    fn failed_sends_record_the_previous_packet_as_lost_once() {
+        struct FailingWire {
+            near: UnixDatagram,
+            attempts: usize,
+            sent: std::sync::mpsc::Sender<usize>,
+        }
+
+        impl Wire for FailingWire {
+            fn send(&mut self, _seq: u16) -> std::io::Result<()> {
+                self.attempts += 1;
+                let _ = self.sent.send(self.attempts);
+                if self.attempts == 1 { Ok(()) } else { Err(std::io::Error::other("no route")) }
+            }
+            fn fd(&self) -> BorrowedFd<'_> {
+                self.near.as_fd()
+            }
+            fn recv(&mut self) -> std::io::Result<Option<u16>> {
+                Ok(None)
+            }
+        }
+
+        let (near, _far) = UnixDatagram::pair().expect("pair");
+        near.set_nonblocking(true).expect("nb");
+        let (sent, attempts) = std::sync::mpsc::channel();
+        let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let samples = Mutex::new(Samples::new(10));
+        let alive = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run(FailingWire { near, attempts: 0, sent }, Duration::from_millis(20), &stop, &samples, &alive, &mono));
+            for expected in 1..=4 {
+                assert_eq!(attempts.recv_timeout(Duration::from_secs(2)).expect("send attempt"), expected);
+            }
+            rustix::io::write(&stop, &1u64.to_ne_bytes()).expect("stop");
+            worker.join().expect("worker ends");
+        });
+        let samples = samples.lock().expect("lock");
+        assert_eq!(samples.items.iter().filter(|(_, r)| r.is_none()).count(), 1);
     }
 
     #[test]

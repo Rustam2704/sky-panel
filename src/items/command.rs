@@ -89,10 +89,12 @@ pub fn plain_text(rich: &str) -> String {
         match c {
             '<' => {
                 // a tag runs to the next '>'; a lone '<' is text
-                match tag_end_ahead.then(|| after.find('>')).flatten() {
+                match (is_tag_start(after) && tag_end_ahead).then(|| after.find('>')).flatten() {
                     Some(end) => rest = &after[end + 1..],
                     None => {
-                        tag_end_ahead = false;
+                        if is_tag_start(after) {
+                            tag_end_ahead = false;
+                        }
                         out.push('<');
                         rest = after;
                     }
@@ -133,6 +135,10 @@ pub fn plain_text(rich: &str) -> String {
         collapsed.push(c);
     }
     collapsed
+}
+
+pub(crate) fn is_tag_start(after: &str) -> bool {
+    after.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?'))
 }
 
 fn decode_entity(name: &str) -> Option<char> {
@@ -271,6 +277,12 @@ impl CommandItem {
         self.picture.as_ref().and_then(GlyphPicture::drawn)
     }
 
+    fn new_picture(&self, svg: Option<&str>) -> GlyphPicture {
+        let mut picture = GlyphPicture::from_svg(self.placed, self.dpr, svg);
+        picture.set_lit(self.lit);
+        picture
+    }
+
     /// Set the background the text is drawn over (the panel's, sampled by `paint_static`).
     pub fn set_background(&mut self, background: [u8; 4]) {
         if self.background != background {
@@ -311,7 +323,7 @@ impl CommandItem {
                 // SVG pictures only; a PNG is laid out (its size is known) but not drawn (deviation M-2.1a-4)
                 let svg = done.picture.as_ref().filter(|s| s.path == done.markup.image_path());
                 if matches!(self.laid_out, Natural::Picture(_)) {
-                    self.picture = Some(GlyphPicture::from_svg(self.placed, self.dpr, svg.map(|s| &*s.svg)));
+                    self.picture = Some(self.new_picture(svg.map(|s| &*s.svg)));
                 }
             }
             Natural::Text(_) => self.shown_text = plain_text(&done.markup.txt()),
@@ -322,6 +334,11 @@ impl CommandItem {
 }
 
 impl Item for CommandItem {
+    fn tooltip(&self, _now: f64) -> Option<String> {
+        let text = CommandItem::tooltip(self);
+        (!text.is_empty()).then_some(text)
+    }
+
     fn kind(&self) -> &str {
         "command"
     }
@@ -399,7 +416,7 @@ mod tests {
     fn plain_text_takes_a_long_run_of_lone_marks_in_one_pass() {
         assert_eq!(plain_text("a<b>c<"), "ac<");
         assert_eq!(plain_text("<<x"), "<<x");
-        assert_eq!(plain_text("1 < 2 <i>and</i> 3 > 2"), "1 and 3 > 2");
+        assert_eq!(plain_text("1 < 2 <i>and</i> 3 > 2"), "1 < 2 and 3 > 2");
         assert_eq!(plain_text("&&amp;&lt;&nosuchentity;&"), "&&<&nosuchentity;&");
         let marks = "<".repeat(200_000) + &"&".repeat(200_000);
         assert_eq!(plain_text(&marks), marks);
@@ -414,6 +431,27 @@ mod tests {
         assert_eq!(plain_text("a < b"), "a < b");
         assert_eq!(plain_text("fish &chips"), "fish &chips");
         assert_eq!(plain_text(""), "");
+    }
+
+    #[test]
+    fn tag_start_requires_markup_leader() {
+        assert_eq!(plain_text("1 < 2 <br> 3"), "1 < 2 3");
+        assert_eq!(plain_text("a<b>c</b>"), "ac");
+        assert!(!is_tag_start(" 2"));
+        assert!(is_tag_start("b>"));
+        let marks = "<".repeat(200_000);
+        assert_eq!(plain_text(&marks), marks);
+    }
+
+    #[test]
+    fn trait_tooltip_uses_command_markup() {
+        let setup = Setup { key: "c1".into(), period_ms: 1000, click: String::new(), centre_off: 0.0 };
+        let slot = LRect { x: 0.0, y: 4.0, w: 10.0, h: 39.0 };
+        let mut item = CommandItem::new(setup, slot, slot, 1.0, None, None, Natural::Nothing);
+        assert_eq!(Item::tooltip(&item, 0.0), None);
+        let done = Done { key: "c1".into(), markup: Markup::new("<tool>Ready</tool>"), picture: None, png: None };
+        item.apply(&done);
+        assert_eq!(Item::tooltip(&item, 0.0).as_deref(), Some("Ready"));
     }
 
     #[test]

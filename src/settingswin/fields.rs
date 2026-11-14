@@ -234,17 +234,20 @@ impl Gui<'_> {
     /// replaces the text.
     pub fn combo(&mut self, id: &str, r: Rect, text: &mut String, options: &[String], enabled: bool) -> FieldOut {
         let cid = self.id(id);
+        let arrow_id = self.id(&format!("{id}.arrow"));
         let (field_r, arrow_r) = r.split_right(26.0);
         let mut out = self.edit_core(cid, field_r, text, "", enabled, false);
         let open = self.st.combo_open == Some(cid);
         if self.button(&format!("{id}.arrow"), arrow_r, None, if open { "▴" } else { "▾" }, enabled) {
-            self.st.combo_open = if open { None } else { Some(cid) };
+            self.st.combo_open = toggle_combo(self.st.combo_open, cid);
             self.st.focus = Some(cid);
         }
         if out.changed && self.focused(cid) {
             self.st.combo_open = Some(cid);
         }
-        if !self.focused(cid) && self.st.combo_open == Some(cid) && !self.st.captures.iter().any(|c| c.contains(self.st.pointer)) {
+        if combo_lost_focus(self.st.combo_open, cid, self.st.focus, arrow_id)
+            && !self.st.captures.iter().any(|c| c.contains(self.st.pointer))
+        {
             self.st.combo_open = None;
         }
         if matches!(self.ev, Some(Ev::Key(Key::Escape, _))) && self.st.combo_open == Some(cid) {
@@ -288,6 +291,14 @@ impl Gui<'_> {
         }
         out
     }
+}
+
+fn toggle_combo(open: Option<Id>, cid: Id) -> Option<Id> {
+    if open == Some(cid) { None } else { Some(cid) }
+}
+
+fn combo_lost_focus(open: Option<Id>, cid: Id, focus: Option<Id>, arrow_id: Id) -> bool {
+    open == Some(cid) && focus != Some(cid) && focus != Some(arrow_id)
 }
 
 fn id_scroll(id: Id) -> Id {
@@ -348,7 +359,7 @@ impl Gui<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_int_prefix;
+    use super::{combo_lost_focus, parse_int_prefix, toggle_combo};
 
     #[test]
     fn parse_int_is_js_parse_int() {
@@ -359,5 +370,15 @@ mod tests {
         assert_eq!(parse_int_prefix(""), None);
         assert_eq!(parse_int_prefix("-"), None);
         assert_eq!(parse_int_prefix("12abc3"), Some(12));
+    }
+
+    #[test]
+    fn clicking_combo_arrow_twice_closes_the_list() {
+        let (cid, arrow_id) = (1, 2);
+        let mut open = toggle_combo(None, cid);
+        assert_eq!(open, Some(cid));
+        assert!(!combo_lost_focus(open, cid, Some(arrow_id), arrow_id));
+        open = toggle_combo(open, cid);
+        assert_eq!(open, None);
     }
 }

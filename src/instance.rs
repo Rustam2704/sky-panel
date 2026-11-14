@@ -23,6 +23,7 @@ pub enum Claim {
 /// that error is the "another panel runs" answer, not a failure; its pid comes from the bus, if it tells.
 pub fn claim() -> zbus::Result<Claim> {
     let conn = crate::dbus::connect_session()?;
+    conn.object_server();
     match conn.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into()) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(Claim::Ours(Guard { _conn: conn })),
         Ok(RequestNameReply::Exists | RequestNameReply::InQueue) | Err(zbus::Error::NameTaken) => {

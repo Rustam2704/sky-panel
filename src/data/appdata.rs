@@ -433,12 +433,20 @@ fn service_from_environment(db: &ServiceDb, pid: u32, proc: &ProcInfo) -> Option
         let Some((k, v)) = line.split_once('=') else { continue };
         if k == "BAMF_DESKTOP_FILE_HINT" {
             let path = Path::new(v);
-            return db.by_entry_path(path).cloned().or_else(|| db.by_menu_id(&url_file_name(v)).cloned());
+            if let Some(service) = db.by_entry_path(path).cloned().or_else(|| db.by_menu_id(&url_file_name(v)).cloned()) {
+                return Some(service);
+            }
+            break;
         }
         if k == "APPDIR" {
-            let mut found: Vec<PathBuf> = fs::read_dir(v).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "desktop") && p.is_file()).collect();
-            found.sort();
-            return found.first().and_then(|p| db.read_file(p));
+            if let Ok(entries) = fs::read_dir(v) {
+                let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "desktop") && p.is_file()).collect();
+                found.sort();
+                if let Some(service) = found.first().and_then(|p| db.read_file(p)) {
+                    return Some(service);
+                }
+            }
+            break;
         }
     }
     services_from_pid(db, pid, proc).into_iter().next()

@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use zbus::blocking::{Connection, fdo::DBusProxy};
-use zbus::message::{Message, Type};
+use zbus::message::{Flags, Message, Type};
 use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value};
 use zbus::MatchRule;
@@ -616,7 +616,14 @@ fn run(conn: Connection, live: &crate::dbus::Live, shared: &Shared, emit: &dyn F
             let handled = match msg.header().message_type() {
                 Type::MethodReturn | Type::Error => w.reply(&msg),
                 Type::Signal => w.signal(&msg),
-                Type::MethodCall => Ok(()),
+                Type::MethodCall => {
+                    let header = msg.header();
+                    if !expects_method_reply(&header) {
+                        Ok(())
+                    } else {
+                        conn.reply_dbus_error(&header, zbus::fdo::Error::UnknownMethod("Unknown method".into()))
+                    }
+                }
             };
             if let Err(e) = handled {
                 log::warn("sni-message-failed", &[("error", &e.to_string())]);
@@ -628,6 +635,10 @@ fn run(conn: Connection, live: &crate::dbus::Live, shared: &Shared, emit: &dyn F
     w.lose_watcher();
     shared.pending().clear();
     asked
+}
+
+fn expects_method_reply(header: &zbus::message::Header<'_>) -> bool {
+    !header.primary().flags().contains(Flags::NoReplyExpected)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -729,6 +740,14 @@ impl Host {
 mod tests {
     use super::*;
     use zbus::zvariant::{ObjectPath, Structure};
+
+    #[test]
+    fn method_calls_expect_replies_unless_flagged() {
+        let call = Message::method_call("/Host", "Unknown").unwrap().build(&()).unwrap();
+        assert!(expects_method_reply(&call.header()));
+        let no_reply = Message::method_call("/Host", "Unknown").unwrap().with_flags(Flags::NoReplyExpected).unwrap().build(&()).unwrap();
+        assert!(!expects_method_reply(&no_reply.header()));
+    }
 
     fn ov<'a, T: Into<Value<'a>>>(v: T) -> OwnedValue {
         OwnedValue::try_from(v.into()).expect("owned")

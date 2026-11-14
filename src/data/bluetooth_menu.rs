@@ -354,6 +354,11 @@ impl Worker {
                             _ => BtStatus::Error(error),
                         };
                     }
+                    Ok(()) if what == Did::Scan && self.scan_until.is_none() => {
+                        if let Some(adapter) = &self.data.adapter {
+                            self.spawn(Did::Other, vec![BtAction::StopDiscovery { adapter: adapter.clone() }]);
+                        }
+                    }
                     Ok(()) if what != Did::Scan && what != Did::Service && self.status != BtStatus::Scanning => self.status = BtStatus::None,
                     Ok(()) => {}
                 }

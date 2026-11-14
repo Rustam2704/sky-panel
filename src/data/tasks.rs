@@ -242,6 +242,8 @@ impl Source {
             r.uuid = w.uuid.clone();
             out.push(r);
         }
+        let current: HashSet<_> = model.windows().iter().map(|w| (w.app_id.clone(), w.pid, w.resource_name.clone())).collect();
+        self.windows.retain(|key, _| current.contains(key));
         for s in model.startups() {
             if let Some(r) = self.startup_row(s) {
                 out.push(r);
@@ -825,6 +827,16 @@ fn stable_sort_by_less<T>(items: &mut [T], mut less: impl FnMut(&T, &T) -> bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_rows_prunes_closed_window_cache_entries() {
+        let mut source = Source::with_proc(ServiceDb::scan(vec![], vec![]), Box::new(|_| None));
+        let model = Model::default();
+        source.windows.insert(("first".into(), 1, String::new()), AppData::default());
+        source.windows.insert(("second".into(), 2, String::new()), AppData::default());
+        source.rows(&model, &[], &[]);
+        assert!(source.windows.is_empty());
+    }
 
     fn win(n: u32, app: &str, url: &str) -> Row {
         let mut r = Row::blank(format!("w:{n}"), Kind::Window);

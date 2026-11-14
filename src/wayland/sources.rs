@@ -274,6 +274,7 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         Ok(h) => {
             app.sources.popup = Some(h.clone());
             let mut model = popupstate::State::new();
+            let mut logged: Option<String> = None;
             insert_channel(handle, rx, "popup", move |app, input| {
                 let is_set = matches!(input, popupstate::Input::Set(_));
                 let out = model.apply(input);
@@ -282,7 +283,10 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
                 }
                 if is_set && out.error.is_none() {
                     // the applet popup the KWin script reported (the last matching row), or none
-                    log::info("popup-set", &[("native", &model.native().map_or_else(|| "none".to_string(), |n| format!("{} {}", n.centre, n.y.dumps())))]);
+                    let native = model.native().map_or_else(|| "none".to_string(), |n| format!("{} {}", n.centre, n.y.dumps()));
+                    if changed_logged_native(&mut logged, &native) {
+                        log::info("popup-set", &[("native", &native)]);
+                    }
                 }
                 if out.close_own_menu {
                     log::info("popup-close-own-menu", &[]);
@@ -310,6 +314,14 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     if let Err(e) = crate::settings::watch::watch_dirs::<App>(handle, &dirs, ".desktop", 100, |app| &mut app.sources.services, App::services_changed) {
         log::error("source-failed", &[("source", "services-watch"), ("error", &e.to_string())]);
     }
+}
+
+fn changed_logged_native(logged: &mut Option<String>, native: &str) -> bool {
+    if logged.as_deref() == Some(native) {
+        return false;
+    }
+    *logged = Some(native.to_string());
+    true
 }
 
 /// `PanelLive.sync` (sky-genmond:912-926): the command hub follows the visible command items of the effective `panel.json`. The hub (its
@@ -506,6 +518,16 @@ pub(crate) fn spawn_net_writer(
 #[cfg(test)]
 mod write_note_tests {
     use super::*;
+
+    #[test]
+    fn popup_native_is_logged_only_when_it_changes() {
+        let mut logged = None;
+        assert!(changed_logged_native(&mut logged, "none"));
+        assert!(!changed_logged_native(&mut logged, "none"));
+        assert!(changed_logged_native(&mut logged, "20 40"));
+        assert!(!changed_logged_native(&mut logged, "20 40"));
+        assert!(changed_logged_native(&mut logged, "none"));
+    }
 
     // R-10: B5 of the stage-1/2 review wrote 6 identical lines in 6 s while netq.json could not be written
     #[test]

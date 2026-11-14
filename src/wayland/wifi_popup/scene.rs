@@ -215,6 +215,12 @@ fn net_row(row: &WifiRow, y: f64, s: &Strings) -> Item {
     }
 }
 
+fn hotspot_details(active: bool, name: &str, password: &str) -> Option<String> {
+    (active && !name.is_empty()).then(|| {
+        if password.is_empty() { name.to_string() } else { format!("{name}  ·  {password}") }
+    })
+}
+
 /// The scene of the open menu.
 pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     let mut scene = Scene { scroll: view.scroll, ..Scene::default() };
@@ -245,11 +251,8 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
         let top = bottom - LINE_H - 18.0;
         scene.fixed.push(label(s.t("net.hotspot"), (MARGIN, top, INNER - SWITCH.0 - GAP, LINE_H)));
         scene.fixed.push(switch_at(top, hotspot.active, hotspot.sensitive, Hit::Hotspot));
-        let hint = if hotspot.active && !hotspot.name.is_empty() && !hotspot.password.is_empty() {
-            format!("{}  ·  {}", hotspot.name, hotspot.password)
-        } else {
-            s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string()
-        };
+        let hint = hotspot_details(hotspot.active, &hotspot.name, &hotspot.password)
+            .unwrap_or_else(|| s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string());
         scene.fixed.push(Item { rect: (MARGIN, top + LINE_H - 4.0, INNER, 18.0), draw: Draw::Label { text: hint, tone: Tone::Muted, small: true }, hit: None });
         bottom = top - GAP;
     }
@@ -401,7 +404,8 @@ fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
         let state = s.t(if device.connected { "net.bt.connected" } else if device.paired { "net.bt.paired" } else { "net.bt.new" });
         let name = if device.name.is_empty() { s.t("net.bt.unknown_device") } else { device.name.as_str() };
         let button_w = INNER - icon_w - gap - if device.paired { forget_w + gap } else { 0.0 };
-        scene.rows.push(Item { rect: (0.0, y, icon_w, ROW_H), draw: Draw::Icon { name: device.icon.clone() }, hit: None });
+        // the icon is part of the device row: a click on it is a click on the device
+        scene.rows.push(Item { rect: (0.0, y, icon_w + gap, ROW_H), draw: Draw::Icon { name: device.icon.clone() }, hit: Some(Hit::BtDevice(device.path.clone())) });
         scene.rows.push(Item { rect: (icon_w + gap, y, button_w, ROW_H), draw: Draw::Net { name: format!("{name}  ·  {state}"), active: false, right: String::new(), tone: Tone::Normal, lock: false }, hit: Some(Hit::BtDevice(device.path.clone())) });
         if device.paired {
             scene.rows.push(Item { rect: (INNER - forget_w, y, forget_w, ROW_H), draw: Draw::Button { label: s.t("net.bt.forget").to_string(), raised: false, icon: None, enabled: true }, hit: Some(Hit::BtForget(device.path.clone())) });
@@ -413,4 +417,33 @@ fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
         y += 24.0 + ROW_GAP;
     }
     scene.content = (y - ROW_GAP).max(0.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bluetooth_device_icon_hits_the_row() {
+        let path = "/org/bluez/hci0/device".to_string();
+        let scene = Scene {
+            list: (MARGIN, 100.0, INNER, ROW_H),
+            rows: vec![
+                Item { rect: (0.0, 0.0, 22.0, ROW_H), draw: Draw::Icon { name: "bluetooth-symbolic".into() }, hit: Some(Hit::BtDevice(path.clone())) },
+                Item { rect: (22.0, 0.0, INNER - 22.0 - 76.0 - 6.0, ROW_H), draw: Draw::Net { name: "Device".into(), active: false, right: String::new(), tone: Tone::Normal, lock: false }, hit: Some(Hit::BtDevice(path.clone())) },
+                Item { rect: (INNER - 76.0, 0.0, 76.0, ROW_H), draw: Draw::Button { label: "Forget".into(), raised: false, icon: None, enabled: true }, hit: Some(Hit::BtForget(path.clone())) },
+            ],
+            ..Scene::default()
+        };
+        assert_eq!(scene.hit((MARGIN + 3.0, 103.0)), Some(Hit::BtDevice(path.clone())));
+        assert_eq!(scene.hit((MARGIN + 19.0, 103.0)), Some(Hit::BtDevice(path.clone())));
+        assert_eq!(scene.hit((MARGIN + INNER - 3.0, 103.0)), Some(Hit::BtForget(path)));
+    }
+
+    #[test]
+    fn active_hotspot_without_password_shows_name() {
+        assert_eq!(hotspot_details(true, "My hotspot", ""), Some("My hotspot".into()));
+        assert_eq!(hotspot_details(true, "My hotspot", "secret"), Some("My hotspot  ·  secret".into()));
+        assert_eq!(hotspot_details(false, "My hotspot", ""), None);
+    }
 }

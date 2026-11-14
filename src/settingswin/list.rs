@@ -44,6 +44,13 @@ pub struct ListState {
     press: Option<usize>,
 }
 
+impl ListState {
+    fn cancel_gesture(&mut self) {
+        self.drag = None;
+        self.press = None;
+    }
+}
+
 /// `crossesFixed(from, to)` (QML:149): does a move from `from` to `to` pass a fixed row (the target row included)?
 pub fn crosses_fixed(fixed: &[bool], from: usize, to: usize) -> bool {
     if from == to {
@@ -81,7 +88,6 @@ impl Gui<'_> {
             let i = ((y - r.y + off) / ROW_H).floor();
             (i >= 0.0 && (i as usize) < rows.len()).then_some(i as usize)
         };
-        let order: Vec<usize> = self.st.list.drag.as_ref().map_or_else(|| (0..rows.len()).collect(), |d| d.order.clone());
         match self.ev.clone() {
             Some(Ev::Down(x, y)) if hit_list => {
                 self.consume();
@@ -130,6 +136,7 @@ impl Gui<'_> {
                     outs.push(ListOut::Select(rows[p].key.clone()));
                 }
             }
+            Some(Ev::Leave) => self.st.list.cancel_gesture(),
             Some(Ev::Key(k, mods)) if self.focused(id) => {
                 let at = rows.iter().position(|row| row.key == selected);
                 match (k, at) {
@@ -167,6 +174,7 @@ impl Gui<'_> {
         }
 
         // the show/hide boxes are widgets of their own (a click on one does not select the row)
+        let order: Vec<usize> = self.st.list.drag.as_ref().map_or_else(|| (0..rows.len()).collect(), |d| d.order.clone());
         let box_rows: Vec<(usize, Rect)> = order.iter().enumerate().map(|(pos, &i)| (i, Rect::new(r.x + HANDLE_W, r.y + pos as f64 * ROW_H - off, BOX_W, ROW_H))).collect();
         let focused = self.focused(id);
         let dragging = self.st.list.drag.is_some();
@@ -253,5 +261,16 @@ mod tests {
         let f = [false, false, true];
         assert!(crosses_fixed(&f, 0, 2));
         assert!(!crosses_fixed(&f, 0, 1));
+    }
+
+    #[test]
+    fn cancelled_gesture_discards_drag_and_press() {
+        let mut state = ListState {
+            drag: Some(Drag { from: 0, order: vec![1, 0] }),
+            press: Some(0),
+        };
+        state.cancel_gesture();
+        assert!(state.drag.is_none());
+        assert!(state.press.is_none());
     }
 }

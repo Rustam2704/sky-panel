@@ -199,19 +199,24 @@ impl Session {
     /// `session.run(verb, args)` (QML:63-68): the verb with the page's arguments; the answer replaces the state, a refusal is followed by one
     /// `get`.
     pub fn run(&mut self, verb: &str, args: &[String]) {
-        if !self.dirty {
+        let was_clean = !self.dirty;
+        if was_clean {
             // the first trial edit since the snapshot: keep the file as it is before it changes (a refused snapshot is no reason to
             // refuse the person's edit: the window still rolls back by itself on every clean way out)
             if let Err(e) = take_backup(&self.config_dir) {
                 crate::log::error("settings-backup-failed", &[("error", &e.to_string())]);
             }
         }
-        self.dirty = true;
-        self.runs += 1;
         let mut cmd = vec![verb.to_string()];
         cmd.extend(args.iter().cloned());
         self.error = None;
-        if !self.exec(&cmd) {
+        if self.exec(&cmd) {
+            self.dirty = true;
+            self.runs += 1;
+        } else {
+            if was_clean {
+                drop_backup(&self.config_dir);
+            }
             let keep = self.error.take();
             self.exec(&["get".to_string()]);
             self.error = keep;
@@ -406,6 +411,18 @@ pub mod tests {
         s.set(&[("look.accent".into(), Some("red".into()))]);
         assert!(s.error.as_deref().is_some_and(|e| e.contains("invalid colour")));
         assert!(s.look()["accent"].is_null());
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
+    }
+
+    #[test]
+    fn a_refused_write_keeps_the_session_clean_and_removes_its_backup() {
+        let (mut s, dir) = temp_session(None);
+        let runs = s.runs;
+        s.set(&[("look.accent".into(), Some("red".into()))]);
+        assert!(s.error.is_some());
+        assert!(!s.dirty);
+        assert_eq!(s.runs, runs);
+        assert!(!backup_file(&dir).exists());
         std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 

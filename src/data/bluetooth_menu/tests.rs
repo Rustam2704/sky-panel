@@ -258,3 +258,27 @@ fn live_read_only() {
         Err(e) => println!("no system bus: {e}"),
     }
 }
+
+#[test]
+fn scan_completion_after_close_stops_unconfirmed_discovery() {
+    let fake = Fake::new(fixture());
+    let (tx, _rx) = mpsc::channel();
+    let mut worker = Worker {
+        bus: fake.clone(),
+        tx,
+        latest: Arc::new(Mutex::new(BtSnapshot::default())),
+        wake: Box::new(|| {}),
+        data: fixture(),
+        visible: true,
+        changed: false,
+        status: BtStatus::Scanning,
+        power_wish: None,
+        prompt: None,
+        agent: false,
+        scan_until: Some(Instant::now() + SCAN_FOR),
+    };
+    worker.handle(Message::Visible(false));
+    assert!(fake.actions().is_empty());
+    worker.handle(Message::Done { what: Did::Scan, result: Ok(()) });
+    assert_eq!(wait_actions(&fake, 1), [BtAction::StopDiscovery { adapter: "/org/bluez/hci0".into() }]);
+}

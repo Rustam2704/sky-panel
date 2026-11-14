@@ -85,7 +85,8 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             let theme = Some("Sky-Dark-Icons");
             let found = [symbolic.as_str(), name.as_str(), "bluetooth-symbolic"].into_iter().find(|n| ui.icon_from(theme, n, 16, dpr).is_some());
             if let Some(found) = found {
-                kit::icon(ui, pm, theme, found, r, 16, dpr);
+                // the icon stands at the left edge of its rectangle; the rest of the rectangle is the gap to the text (and takes clicks)
+                kit::icon(ui, pm, theme, found, (r.0, r.1, 16.0, r.3), 16, dpr);
             }
         }
         Draw::Entry { shown, placeholder, caret } => {

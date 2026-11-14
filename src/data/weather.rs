@@ -576,8 +576,8 @@ fn drain_inotify(fd: &OwnedFd, names: &[&str]) -> bool {
 }
 
 fn timespec(secs: f64) -> rustix::time::Timespec {
-    let s = secs.max(0.0);
-    rustix::time::Timespec { tv_sec: s.trunc() as i64, tv_nsec: (s.fract() * 1e9) as i64 + 1_000_000 }
+    let total = (secs.max(0.0) * 1_000_000_000.0) as i64 + 1_000_000;
+    rustix::time::Timespec { tv_sec: total / 1_000_000_000, tv_nsec: total % 1_000_000_000 }
 }
 
 /// What the worker needs from the process.
@@ -677,6 +677,16 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timespec_carries_milliseconds_into_seconds() {
+        let t = timespec(0.9995);
+        assert_eq!(t.tv_sec, 1);
+        assert!((t.tv_nsec - 500_000).abs() < 300);
+        for secs in [0.0, 0.9995, 1.999999, 60.0] {
+            assert!(timespec(secs).tv_nsec < 1_000_000_000);
+        }
+    }
 
     #[test]
     fn python_dumps_format() {

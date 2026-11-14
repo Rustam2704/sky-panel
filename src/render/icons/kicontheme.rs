@@ -359,8 +359,8 @@ impl KIconLoader {
                     return Some(path);
                 }
             }
-            let mut best: Option<(i32, PathBuf)> = None;
             for theme in &self.links {
+                let mut best: Option<(i32, PathBuf)> = None;
                 for dir in theme.dirs.iter().chain(&theme.scaled_dirs) {
                     let path = dir.path.join(format!("{candidate}.png"));
                     if !path.is_file() {
@@ -374,9 +374,9 @@ impl KIconLoader {
                         best = Some((size, path));
                     }
                 }
-            }
-            if let Some((_, path)) = best {
-                return Some(path);
+                if let Some((_, path)) = best {
+                    return Some(path);
+                }
             }
         }
         None
@@ -589,6 +589,25 @@ impl GenericIcons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_png_keeps_theme_precedence_over_closer_size() {
+        let tmp = std::env::temp_dir().join(format!("kicon-launcher-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut links = Vec::new();
+        for (name, size) in [("first", 48u32), ("second", 32u32)] {
+            let path = tmp.join(name);
+            std::fs::create_dir_all(&path).expect("mkdir");
+            let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            header.extend_from_slice(&size.to_be_bytes());
+            header.extend_from_slice(&size.to_be_bytes());
+            std::fs::write(path.join("test.png"), header).expect("png header");
+            links.push(Theme { internal_name: name.into(), inherits: vec![], extensions: vec![], dirs: vec![Dir { path, ..fixed(size as i32) }], scaled_dirs: vec![] });
+        }
+        let loader = KIconLoader { links, generic: GenericIcons::default() };
+        assert!(loader.launcher_file("test", 24).expect("png").ends_with("first/test.png"));
+        std::fs::remove_dir_all(tmp).expect("rm");
+    }
 
     fn fixed(size: i32) -> Dir {
         Dir { path: PathBuf::from(format!("/t/{size}x{size}/apps")), size, scale: 1, kind: Kind::Fixed, min: size, max: size, threshold: 2 }
