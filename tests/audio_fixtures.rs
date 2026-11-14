@@ -85,8 +85,8 @@ fn case<'a>(all: &'a [J], name: &str) -> &'a J {
     all.iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("{name}"))
 }
 
-/// Apply the owner's two audio rules to an original Python expectation: the mic is always drawn
-/// (foreground when idle, danger while recording even if muted), and the tooltip omits middle click.
+/// Apply the owner's audio rules to an original Python expectation: the mic is always drawn (foreground when idle, danger
+/// while recording; grey and struck through when the source is muted, owner 14.11.2026), and the tooltip omits middle click.
 fn current_expectation(original: &str, state: &AudioState, colors: &AudioColors) -> String {
     if !original.starts_with("<svg ") {
         return original
@@ -109,8 +109,17 @@ fn current_expectation(original: &str, state: &AudioState, colors: &AudioColors)
     let mic = &source[mic_start..mic_end];
     let stroke_start = mic.find("stroke=\"").expect("microphone stroke") + "stroke=\"".len();
     let stroke_end = stroke_start + mic[stroke_start..].find('"').expect("stroke end");
-    let color = if state.recording == Recording::Yes { &colors.danger } else { &colors.foreground };
-    let mic = format!("{}{}{}", &mic[..stroke_start], color, &mic[stroke_end..]);
+    let color = if state.mic_muted {
+        &colors.muted
+    } else if state.recording == Recording::Yes {
+        &colors.danger
+    } else {
+        &colors.foreground
+    };
+    let mut mic = format!("{}{}{}", &mic[..stroke_start], color, &mic[stroke_end..]);
+    if state.mic_muted {
+        mic = mic.replacen("</g>", "<path d=\"M20 46 44 15\" stroke-width=\"4\"/></g>", 1);
+    }
     let old = if state.recording == Recording::Yes { original.replacen(&source[mic_start..mic_end], "", 1) } else { original.to_owned() };
     let (svg_open, rest) = old.split_once('>').expect("SVG opening tag");
     format!("{svg_open}>{mic}{rest}")
