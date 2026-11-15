@@ -874,10 +874,14 @@ impl App {
     /// `org_kde_kwin_dpms.done` of one panel's output.
     fn dpms_done(&mut self, id: u32) {
         let change = self.power.done(id);
+        let woke = change.as_ref().is_some_and(|c| c.woke());
         if let Some(c) = change {
             self.screen_changed(c);
         }
         self.refresh_fire();
+        if woke {
+            self.item_tick();
+        }
     }
 
     fn screen_changed(&mut self, c: Change) {
@@ -890,7 +894,6 @@ impl App {
             panel.redraw(&mut env);
             // the items read their sources again and tick once (the original re-ran every item at `screen_on`)
             self.sources_woke();
-            self.item_tick();
         }
     }
 
@@ -1169,6 +1172,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.surfaces.set_loop(handle.clone());
     app.dock.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
+    handle
+        .insert_source(signals, |_, _, app: &mut App| app.exit = true)
+        .map_err(|e| format!("signal source: {e}"))?;
     app.own_menus.power.ensure_worker(&handle);
     app.own_menus.audio.ensure_worker(&handle);
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
@@ -1240,10 +1247,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Err(e) => log::error("dbus-worker-failed", &[("worker", "global-shortcuts"), ("error", &e.to_string())]),
     }
     app.tray_start(&handle);
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
-    handle
-        .insert_source(signals, |_, _, app: &mut App| app.exit = true)
-        .map_err(|e| format!("signal source: {e}"))?;
 
     // the setup is over: with no output at all the panel is ready now; outputs are waited for through their panels
     app.check_ready(None);

@@ -240,9 +240,25 @@ impl Reading {
         now - self.fetched
     }
 
-    /// `age > STALE_AFTER`: the picture is dimmed.
+    /// A future reading or `age > STALE_AFTER`: the picture is dimmed.
     pub fn stale(&self, now: f64) -> bool {
-        self.age(now) > STALE_AFTER
+        stale_age(self.age(now), STALE_AFTER)
+    }
+}
+
+fn stale_age(age: f64, limit: f64) -> bool {
+    age < 0.0 || age > limit
+}
+
+#[cfg(test)]
+mod future_reading_tests {
+    use super::stale_age;
+
+    #[test]
+    fn future_reading_is_stale_for_fetch_and_display() {
+        assert!(stale_age(-1.0, 900.0));
+        assert!(stale_age(-1.0, 10_800.0));
+        assert!(!stale_age(0.0, 900.0));
     }
 }
 
@@ -289,7 +305,7 @@ impl State {
     /// `(age is None or age > MAX_AGE) and time.time() >= retry.get("next", 0)`; the `not fetching()` part is the caller's.
     pub fn wants_fetch(&self, now: f64) -> bool {
         let age = self.reading().map(|r| r.age(now));
-        age.is_none_or(|a| a > MAX_AGE) && now >= retry_next(self.retry.as_ref())
+        age.is_none_or(|a| stale_age(a, MAX_AGE)) && now >= retry_next(self.retry.as_ref())
     }
 
     /// The first moment after `now` at which [`State::wants_fetch`] becomes true: `max(fetched + 900, retry.next)`.
@@ -328,7 +344,10 @@ pub fn tooltip(strings: &mut Strings, lang: &str, snap: &Snapshot, now: f64) -> 
         return format!("{}\n{credit}", strings.t(lang, "weather.tip.no_data", &[]));
     };
     let age = r.age(now);
-    let when = if age < 90.0 {
+    let when = if age < 0.0 {
+        // the clock went back past the reading's time: its age is not known (a reload is asked for, `wants_fetch`)
+        strings.t(lang, "weather.tip.unknown", &[])
+    } else if age < 90.0 {
         strings.t(lang, "weather.tip.just_now", &[])
     } else if age < 3600.0 {
         strings.t(lang, "weather.tip.minutes", &[&((age / 60.0).floor() as i64).to_string()])

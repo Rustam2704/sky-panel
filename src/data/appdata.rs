@@ -134,6 +134,25 @@ fn service_from_text(menu_id: &str, path: &Path, text: &str, locales: &[String])
     })
 }
 
+#[cfg(test)]
+mod hidden_override_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_home_entry_masks_system_entry() {
+        let root = std::env::temp_dir().join(format!("sky-panel-hidden-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let home = root.join("home");
+        let system = root.join("system");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&system).unwrap();
+        fs::write(home.join("same.desktop"), "[Desktop Entry]\nType=Application\nName=Hidden\nHidden=true\n").unwrap();
+        fs::write(system.join("same.desktop"), "[Desktop Entry]\nType=Application\nName=Visible\n").unwrap();
+        let db = ServiceDb::scan(vec![home, system], Vec::new());
+        assert!(db.by_menu_id("same.desktop").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// The scanned database.
 #[derive(Clone, Debug, Default)]
 pub struct ServiceDb {
@@ -156,12 +175,13 @@ impl ServiceDb {
 
     pub fn scan(dirs: Vec<PathBuf>, locales: Vec<String>) -> ServiceDb {
         let mut found: Vec<Service> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for dir in &dirs {
             let mut files = Vec::new();
             collect(dir, dir, &mut files);
             files.sort();
             for (id, path) in files {
-                if found.iter().any(|s| s.menu_id == id) {
+                if !seen.insert(id.clone()) {
                     continue;
                 }
                 let Ok(text) = fs::read_to_string(&path) else { continue };

@@ -387,7 +387,10 @@ impl Hub {
             if now_ms + SLACK_MS < entry.due_ms {
                 return;
             }
-            entry.due_ms = next_due(now_ms, entry.spec.period_ms);
+            // The next tick after the one served now. Counted from "now" alone, a poll that came a little early (within the slack)
+            // gave the very due time it had just served, and the next scene's poll ran the command again; counted from the
+            // served time alone, a panel that slept would run the command at every poll until the due time caught up.
+            entry.due_ms = next_due(now_ms.max(entry.due_ms), entry.spec.period_ms);
             if entry.running {
                 // `Panel.run`: a run asked for while one is going waits for it
                 entry.pending = true;
@@ -542,5 +545,21 @@ mod tests {
         assert_eq!(next_due(1_000, 500), 1_508);
         // above a second the period is plain
         assert_eq!(next_due(1_234_567_890, 2000), 1_234_569_890);
+    }
+
+    #[test]
+    fn early_poll_serves_due_time_only_once() {
+        let hub = Hub::new(Arc::new(|_| {}));
+        hub.lock().insert("test".into(), Entry {
+            spec: Spec { key: "test".into(), exec: String::new(), period_ms: 500 }, generation: 1,
+            running: true, pending: false, due_ms: 1_508, last_picture: None, sent: None,
+        });
+        hub.poll("test", 1_460);
+        assert_eq!(hub.lock().get("test").unwrap().due_ms, 2_008);
+        hub.poll("test", 1_461);
+        assert_eq!(hub.lock().get("test").unwrap().due_ms, 2_008);
+        // after a sleep the due time is the next tick after now, not one period after the tick missed long ago
+        hub.poll("test", 60_000);
+        assert_eq!(hub.lock().get("test").unwrap().due_ms, 60_508);
     }
 }

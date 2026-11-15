@@ -12,6 +12,14 @@ pub enum DialogOut {
     Cancel,
 }
 
+fn dialog_key_out(ev: Option<&Ev>, consumed: bool, ok_enabled: bool) -> DialogOut {
+    match ev {
+        Some(Ev::Key(Key::Enter, _)) if ok_enabled => DialogOut::Accept,
+        Some(Ev::Key(Key::Escape, _)) if !consumed => DialogOut::Cancel,
+        _ => DialogOut::None,
+    }
+}
+
 /// `"#rrggbb"` of a colour (lower case, two digits per channel: `SkyColorField.hex`, QML:20).
 pub fn hex_of(rgb: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
@@ -76,22 +84,13 @@ impl Gui<'_> {
         DialogOut::None
     }
 
-    /// Escape / Enter of a dialog, to call after its widgets.
+    /// Escape / Enter of a dialog, to call after its widgets. A field may consume Enter to finish editing.
     pub fn dialog_keys(&mut self, ok_enabled: bool) -> DialogOut {
-        if self.consumed_already() {
-            return DialogOut::None;
+        let out = dialog_key_out(self.ev.as_ref(), self.consumed_already(), ok_enabled);
+        if out != DialogOut::None {
+            self.consume();
         }
-        match self.ev {
-            Some(Ev::Key(Key::Escape, _)) => {
-                self.consume();
-                DialogOut::Cancel
-            }
-            Some(Ev::Key(Key::Enter, _)) if ok_enabled => {
-                self.consume();
-                DialogOut::Accept
-            }
-            _ => DialogOut::None,
-        }
+        out
     }
 }
 
@@ -268,5 +267,12 @@ mod tests {
         let ok = buttons.find("self.button(\"dlg.ok\"").unwrap_or(usize::MAX);
         let cancel = buttons.find("self.button(\"dlg.cancel\"").unwrap_or(usize::MAX);
         assert!(ok < cancel);
+    }
+
+    #[test]
+    fn consumed_field_enter_accepts_dialog() {
+        let enter = Ev::Key(Key::Enter, Default::default());
+        assert_eq!(dialog_key_out(Some(&enter), true, true), DialogOut::Accept);
+        assert_eq!(dialog_key_out(Some(&enter), true, false), DialogOut::None);
     }
 }
