@@ -37,6 +37,28 @@ pub enum Request {
     Pin { url: String },
     /// `tasks.requestRemoveLauncher(url)`.
     Unpin { url: String },
+    /// A click on the tray item with this `Id` (its `Activate`), asked from the dock slot `slot`: see [`tray_item_of_launcher`].
+    TrayItem { sni_id: String, slot: Key },
+}
+
+/// A launcher whose application already runs without a window and sits in the tray: the click is a click on its tray item, not a second
+/// start. Not in `DockInteractions.qml`: there a second start is all a launcher can do, and Zoom answers it with "Exit zoom as another zoom
+/// instance is running!" and shows nothing (measured 15.11.2026: no window in 20 s; `Activate` on its item maps the window in 37 ms).
+/// The item belongs to the launcher's application when its `Id` is the name of the desktop file, compared without case (the item's `Id`
+/// is "the application name": `zoom` and `Zoom.desktop`). Ctrl/Shift (`force_new`) still starts a new instance.
+pub fn tray_item_of_launcher<'a>(rows: &[TopRow], desktop_ids: &[String], slot: Option<&Key>, force_new: bool, mut tray_ids: impl Iterator<Item = &'a str>) -> Option<Request> {
+    let key = slot?;
+    let row = rows.iter().find(|r| &r.key == key)?;
+    if force_new || !row.is_launcher || !windows_of(rows, row.index, Some(row.index), desktop_ids).is_empty() {
+        return None;
+    }
+    let file = row.launcher_url.rsplit(['/', ':']).next()?;
+    let name = file.strip_suffix(".desktop").unwrap_or(file);
+    if name.is_empty() {
+        return None;
+    }
+    let sni_id = tray_ids.find(|id| id.eq_ignore_ascii_case(name))?;
+    Some(Request::TrayItem { sni_id: sni_id.to_string(), slot: key.clone() })
 }
 
 /// `clickSlot(slot, forceNew)` (`DockInteractions.qml:134-153`). `slot` is the row's key (`None` = the Telegram indicator without a
@@ -222,6 +244,23 @@ mod tests {
         assert_eq!(application_click(&rows, &[], &mut selected, id, true), Some(Request::Activate { uuid: "{0}".into() }));
         let active = vec![win(0, id, true, false)];
         assert_eq!(application_click(&active, &[], &mut selected, id, true), Some(Request::Minimize { uuid: "{0}".into() }));
+    }
+
+    // a launcher whose application sits in the tray without a window: the click goes to its tray item (Zoom ignores a second start)
+    #[test]
+    fn a_launcher_of_an_app_in_the_tray_clicks_its_tray_item() {
+        let rows = vec![launcher(0, "Zoom"), launcher(1, "kitty")];
+        let tray = ["TelegramDesktop", "zoom"];
+        let ask = |at: usize, force: bool| tray_item_of_launcher(&rows, &[], Some(&rows[at].key), force, tray.iter().copied());
+        assert_eq!(ask(0, false), Some(Request::TrayItem { sni_id: "zoom".into(), slot: "l:0".into() }));
+        // no tray item of that application: the launcher starts it as before
+        assert_eq!(ask(1, false), None);
+        assert_eq!(click(&rows, 1, false), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
+        // Ctrl/Shift asks for a new instance whatever the tray holds
+        assert_eq!(ask(0, true), None);
+        // a window of the application is there: the window decisions of clickSlot apply
+        let with_window = vec![win(0, "Zoom", false, false)];
+        assert_eq!(tray_item_of_launcher(&with_window, &[], Some(&with_window[0].key), false, tray.iter().copied()), None);
     }
 
     // DIX clickSlot: a launcher without windows starts the application

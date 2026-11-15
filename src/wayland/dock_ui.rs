@@ -24,7 +24,7 @@ use crate::data::launchers::{self, State};
 use crate::data::runapp;
 use crate::data::tasks::{Key, TopRow};
 use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
-use crate::items::dock_click::{application_click, click_slot, menu_entries, menu_request, MenuEntry, MenuId, Request, TargetId};
+use crate::items::dock_click::{application_click, click_slot, menu_entries, menu_request, tray_item_of_launcher, MenuEntry, MenuId, Request, TargetId};
 use crate::items::dock_drag::{self, Drag, Motion};
 use crate::items::dock_list::{self as list, Act, ListModel, HIDE_DELAY_MS, SHOW_DELAY_MS};
 use crate::log;
@@ -374,9 +374,18 @@ impl App {
                 let rows: Vec<TopRow> = self.dock.rows_of(target).to_vec();
                 let ids = self.dock_ids();
                 let mut selected = self.dock.ui.selected(target);
-                let request = match target {
-                    TargetId::Application(id) => application_click(&rows, &ids, &mut selected, id, slot.is_some()),
-                    _ => click_slot(&rows, &ids, &mut selected, slot.as_ref(), force_new, *target == TargetId::Telegram),
+                // a dock launcher whose application sits in the tray without a window: the click is a click on its tray item
+                let in_tray = match target {
+                    TargetId::Dock(_) => tray_item_of_launcher(&rows, &ids, slot.as_ref(), force_new, self.tray.items_ref().values().map(|d| d.id.as_str())),
+                    _ => None,
+                };
+                let request = match (in_tray, target) {
+                    (Some(request), _) => {
+                        selected = slot.clone();
+                        Some(request)
+                    }
+                    (None, TargetId::Application(id)) => application_click(&rows, &ids, &mut selected, id, slot.is_some()),
+                    (None, _) => click_slot(&rows, &ids, &mut selected, slot.as_ref(), force_new, *target == TargetId::Telegram),
                 };
                 self.dock.ui.model(target).selected = selected;
                 if let Some(r) = request {
@@ -430,6 +439,15 @@ impl App {
                 if let Some(plan) = runapp::command(vec![program]) {
                     self.launch(at, plan);
                 }
+            }
+            Request::TrayItem { sni_id, slot } => {
+                log::info("dock-request", &[("action", "tray-item"), ("id", &sni_id)]);
+                let Some(panel) = self.panels.get(at) else { return };
+                let (Some(placement), Some(output)) = (panel.placement(), panel.output_name.clone()) else { return };
+                let (panel_id, layer, scale120) = (panel.id, panel.layer().clone(), placement.scale120);
+                let Some((_, rect)) = self.dock_slot_rect(&TargetId::Dock(output), &slot) else { return };
+                // the same call as a left click on the item's own cell: activation token of the press, then `Activate`
+                self.tray_with_env(|tray, env| tray.inline_click(env, &sni_id, panel_id, &layer, scale120, rect, Button::Left));
             }
             Request::Pin { url } => self.dock_launcher_write("pin", &url, true),
             Request::Unpin { url } => self.dock_launcher_write("unpin", &url, false),
