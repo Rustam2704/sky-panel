@@ -70,7 +70,7 @@ impl AudioMenu {
         }
         self.hold = (self.state_value(h.row) != Some(h.value)).then_some(h);
     }
-    fn enabled(&self, row: usize) -> bool { row == 1 || self.state.is_some_and(|s| s.available) }
+    fn enabled(&self, row: usize) -> bool { self.state.is_some_and(|s| if row == 1 { s.source_available } else { s.available }) }
     fn set_slider(&mut self, row: usize, p: u32) -> bool {
         if !self.enabled(row) { return false; }
         let p = p.min(150);
@@ -104,7 +104,7 @@ impl AudioMenu {
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
             Hit::Picture(0) | Hit::Mute(0) if self.enabled(0) => { if let Some(s)=self.state { self.send(AudioCommand::SetMute(!s.muted)); } }
-            Hit::Picture(1) | Hit::Mute(1) => { if let Some(s)=self.state { self.send(AudioCommand::SetMicMute(!s.mic_muted)); } }
+            Hit::Picture(1) | Hit::Mute(1) if self.enabled(1) => { if let Some(s)=self.state { self.send(AudioCommand::SetMicMute(!s.mic_muted)); } }
             Hit::Combo(kind) => { self.combo = Some((kind,0,0)); }
             Hit::Device(kind,index) => self.choose(kind,index),
             Hit::Keysound => self.send(AudioCommand::SetKeysound(!self.snapshot.keysound)),
@@ -204,3 +204,24 @@ impl MenuBody for AudioMenu {
     fn render(&mut self,ui:&mut Ui,dpr:f64)->Option<Pixmap> { let scene=self.scene(); let focused=self.focus.and_then(|i|scene.focus.get(i)); paint::render(ui,&scene,self.state,self.hover.as_ref(),focused,dpr) }
 }
 #[cfg(test)] mod tests;
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+    use crate::data::pulse::{Device, Recording, Replies, state_of};
+
+    #[test]
+    fn microphone_row_uses_source_query_availability() {
+        let device = Some(Device { volume: Some(0), muted: false });
+        let mut menu = AudioMenu { state: Some(state_of(&Replies { sink: device, source: None, recording: Recording::No })), ..Default::default() };
+        assert!(menu.enabled(0));
+        assert!(!menu.enabled(1));
+        menu.activate(Hit::Mute(1));
+        assert!(menu.sent.is_empty());
+        menu.state = Some(state_of(&Replies { sink: None, source: device, recording: Recording::No }));
+        assert!(!menu.enabled(0));
+        assert!(menu.enabled(1));
+        menu.activate(Hit::Mute(1));
+        assert_eq!(menu.sent, vec![AudioCommand::SetMicMute(true)]);
+    }
+}

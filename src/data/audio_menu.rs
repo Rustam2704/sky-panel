@@ -1,7 +1,7 @@
 //! Sound menu device facts, saved switches, and commands (`audiomenu.py`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 
 use serde_json::Value;
@@ -49,12 +49,24 @@ pub trait AudioBus: Send + Sync {
     fn write_echo(&self, on: bool) -> Result<(), String>;
 }
 
-pub struct AudioMenuHandle { tx: mpsc::Sender<Message>, latest: Arc<Mutex<AudioMenuSnapshot>> }
-enum Message { Command(AudioCommand), Visible(bool) }
+pub struct AudioMenuHandle { tx: Arc<mpsc::Sender<Message>>, latest: Arc<Mutex<AudioMenuSnapshot>> }
+enum Message { Command(AudioCommand), Visible(bool), DevicesChanged }
+static DEVICE_EVENTS: Mutex<Option<Weak<mpsc::Sender<Message>>>> = Mutex::new(None);
+
+/// Forward device and default changes from the existing Pulse subscription (`pulse::Conn::subscribe`) to the menu worker.
+/// The way there is this one process-wide slot, set by the one menu handle the panel has: a shortcut in the wiring (the
+/// subscription's thread has no other path to the menu's worker), recorded as such in REGISTER P200.
+pub(crate) fn devices_changed() {
+    if let Some(tx) = DEVICE_EVENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(Weak::upgrade) {
+        let _ = tx.send(Message::DevicesChanged);
+    }
+}
 
 impl AudioMenuHandle {
     pub fn new(bus: Arc<dyn AudioBus>, wake: Box<dyn Fn() + Send>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        *DEVICE_EVENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&tx));
         let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
         let worker_latest = Arc::clone(&latest);
         thread::spawn(move || Worker::new(bus, worker_latest, wake).run(rx));
@@ -98,12 +110,14 @@ fn stream_ids(output: &str) -> impl Iterator<Item = &str> {
 struct Worker {
     bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>,
     wake: Box<dyn Fn() + Send>, snapshot: AudioMenuSnapshot,
-    errors: HashMap<&'static str, String>,
+    errors: HashMap<&'static str, String>, visible: bool,
+    previous_sink: Option<String>, previous_source: Option<String>,
 }
 
 impl Worker {
     fn new(bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>, wake: Box<dyn Fn() + Send>) -> Self {
-        Self { bus, latest, wake, snapshot: AudioMenuSnapshot::default(), errors: HashMap::new() }
+        Self { bus, latest, wake, snapshot: AudioMenuSnapshot::default(), errors: HashMap::new(), visible: false,
+            previous_sink: None, previous_source: None }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
@@ -176,6 +190,17 @@ impl Worker {
         }
     }
 
+    fn remember_echo_defaults(&mut self) {
+        if self.previous_sink.is_none() {
+            self.previous_sink = (!self.snapshot.default_sink.is_empty() && self.snapshot.default_sink != "echo-cancel-sink")
+                .then(|| self.snapshot.default_sink.clone());
+        }
+        if self.previous_source.is_none() {
+            self.previous_source = (!self.snapshot.default_source.is_empty() && self.snapshot.default_source != "echo-cancel-source")
+                .then(|| self.snapshot.default_source.clone());
+        }
+    }
+
     fn apply_echo(&mut self) {
         // `apply_echo`: list modules, load only if absent, then select both virtual defaults.
         let Some(modules) = self.run_command("list-modules", "pactl", &["list", "short", "modules"]) else { return; };
@@ -183,27 +208,33 @@ impl Worker {
             .filter_map(|line| line.split('\t').next()).collect();
         let Some(on) = self.read("read-echo", |bus| bus.read_echo()) else { return; };
         if on {
-            if loaded.is_empty() {
-                let _ = self.run_command("load-echo", "pactl", &[
+            if loaded.is_empty() && self.run_command("load-echo", "pactl", &[
                     "load-module", "module-echo-cancel", "aec_method=webrtc",
                     "source_name=echo-cancel-source", "sink_name=echo-cancel-sink",
                     "source_properties=device.description=Microphone-echo-cancelled",
                     "sink_properties=device.description=Speakers-echo-cancelled",
-                ]);
-            }
+                ]).is_none() { return; }
             let _ = self.run_command("echo-default-source", "pactl", &["set-default-source", "echo-cancel-source"]);
             let _ = self.run_command("echo-default-sink", "pactl", &["set-default-sink", "echo-cancel-sink"]);
         } else {
             for module in loaded {
                 let _ = self.run_command("unload-echo", "pactl", &["unload-module", module]);
             }
+            if let Some(source) = self.previous_source.take() {
+                let _ = self.run_command("echo-restore-source", "pactl", &["set-default-source", &source]);
+            }
+            if let Some(sink) = self.previous_sink.take() {
+                let _ = self.run_command("echo-restore-sink", "pactl", &["set-default-sink", &sink]);
+            }
         }
     }
 
     fn handle(&mut self, message: Message) {
         match message {
-            Message::Visible(true) => { self.read_devices(); self.read_switches(); }
-            Message::Visible(false) => {}
+            Message::Visible(true) => { self.visible = true; self.read_devices(); self.read_switches(); }
+            Message::Visible(false) => self.visible = false,
+            Message::DevicesChanged if self.visible => self.read_devices(),
+            Message::DevicesChanged => {}
             Message::Command(command) => self.command(command),
         }
     }
@@ -258,6 +289,7 @@ impl Worker {
                 // `set_echo`: save first, then reconcile the Pulse module.
                 if self.read("write-echo", |bus| bus.write_echo(on)).is_some() {
                     self.snapshot.echo = on;
+                    if on { self.remember_echo_defaults(); }
                     self.apply_echo();
                 }
             }
@@ -296,4 +328,83 @@ fn first_percent(text: &str) -> Option<u32> {
     let before = &text[..text.find('%')?];
     let digits = before.len() - before.bytes().rev().take_while(u8::is_ascii_digit).count();
     before[digits..].parse().ok()
+}
+
+#[cfg(test)]
+mod device_event_tests {
+    use super::*;
+
+    struct FakeBus { state: Mutex<FakeState> }
+    struct FakeState { echo: bool, loaded: bool, fail_load: bool, sink: String, source: String, sink_reads: usize }
+
+    impl FakeBus {
+        fn new() -> Self { Self { state: Mutex::new(FakeState { echo: false, loaded: false, fail_load: false,
+            sink: "speakers".into(), source: "microphone".into(), sink_reads: 0 }) } }
+    }
+
+    impl AudioBus for FakeBus {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<String, String> {
+            let mut s = self.state.lock().unwrap();
+            match args {
+                ["-f", "json", "list", "sinks"] => { s.sink_reads += 1; Ok("[]".into()) }
+                ["-f", "json", "list", "sources"] => Ok("[]".into()),
+                ["get-default-sink"] => Ok(s.sink.clone()),
+                ["get-default-source"] => Ok(s.source.clone()),
+                ["list", "short", "modules"] => Ok(if s.loaded { "7\tmodule-echo-cancel\n" } else { "" }.into()),
+                ["load-module", "module-echo-cancel", ..] => {
+                    if s.fail_load { Err("load failed".into()) } else { s.loaded = true; Ok("7".into()) }
+                }
+                ["unload-module", "7"] => { s.loaded = false; Ok(String::new()) }
+                ["set-default-sink", name] => { s.sink = (*name).into(); Ok(String::new()) }
+                ["set-default-source", name] => { s.source = (*name).into(); Ok(String::new()) }
+                _ => Ok(String::new()),
+            }
+        }
+        fn read_keysound(&self) -> Result<bool, String> { Ok(false) }
+        fn read_echo(&self) -> Result<bool, String> { Ok(self.state.lock().unwrap().echo) }
+        fn write_keysound(&self, _on: bool) -> Result<(), String> { Ok(()) }
+        fn write_echo(&self, on: bool) -> Result<(), String> { self.state.lock().unwrap().echo = on; Ok(()) }
+    }
+
+    fn worker(bus: Arc<FakeBus>) -> Worker {
+        Worker::new(bus, Arc::new(Mutex::new(AudioMenuSnapshot::default())), Box::new(|| {}))
+    }
+
+    #[test]
+    fn device_events_read_lists_only_while_visible() {
+        let bus = Arc::new(FakeBus::new());
+        let mut w = worker(Arc::clone(&bus));
+        w.handle(Message::DevicesChanged);
+        assert_eq!(bus.state.lock().unwrap().sink_reads, 0);
+        w.handle(Message::Visible(true));
+        w.handle(Message::DevicesChanged);
+        assert_eq!(bus.state.lock().unwrap().sink_reads, 2);
+        w.handle(Message::Visible(false));
+        w.handle(Message::DevicesChanged);
+        assert_eq!(bus.state.lock().unwrap().sink_reads, 2);
+    }
+
+    #[test]
+    fn echo_restores_defaults_and_does_not_select_virtual_devices_on_load_failure() {
+        let bus = Arc::new(FakeBus::new());
+        let mut w = worker(Arc::clone(&bus));
+        w.handle(Message::Visible(true));
+        bus.state.lock().unwrap().fail_load = true;
+        w.command(AudioCommand::SetEcho(true));
+        {
+            let s = bus.state.lock().unwrap();
+            assert_eq!((&*s.sink, &*s.source), ("speakers", "microphone"));
+            assert!(!s.loaded);
+        }
+        bus.state.lock().unwrap().fail_load = false;
+        w.apply_echo();
+        {
+            let s = bus.state.lock().unwrap();
+            assert_eq!((&*s.sink, &*s.source), ("echo-cancel-sink", "echo-cancel-source"));
+        }
+        w.command(AudioCommand::SetEcho(false));
+        let s = bus.state.lock().unwrap();
+        assert_eq!((&*s.sink, &*s.source), ("speakers", "microphone"));
+        assert!(!s.loaded);
+    }
 }

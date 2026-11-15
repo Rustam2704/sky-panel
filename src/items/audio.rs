@@ -398,7 +398,7 @@ mod tests {
     }
 
     fn state(volume: u32, muted: bool) -> AudioState {
-        AudioState { available: true, volume, muted, mic: 50, mic_muted: false, recording: Recording::No }
+        AudioState { available: true, source_available: true, volume, muted, mic: 50, mic_muted: false, recording: Recording::No }
     }
 
     // parity: D2-193 D2-194 (arcs lit: <=33 one, <=66 two, else three; muted or unavailable none; volume 0 still one)

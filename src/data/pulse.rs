@@ -34,7 +34,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use libpulse_binding::callbacks::ListResult;
-use libpulse_binding::context::subscribe::InterestMaskSet;
+use libpulse_binding::context::subscribe::{Facility, InterestMaskSet, Operation};
 use libpulse_binding::context::{Context, FlagSet, State};
 use libpulse_binding::mainloop::threaded::Mainloop;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
@@ -83,6 +83,7 @@ impl Recording {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioState {
     pub available: bool,
+    pub source_available: bool,
     pub volume: u32,
     pub muted: bool,
     pub mic: u32,
@@ -94,7 +95,7 @@ impl AudioState {
     /// Every `pactl` failed (no server, no default sink): the dict of the original's `pactl-missing-OSError` case, except that the
     /// recording flag is `Unknown` (the original said "not recording" here).
     pub const fn unavailable() -> AudioState {
-        AudioState { available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: Recording::Unknown }
+        AudioState { available: false, source_available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: Recording::Unknown }
     }
 }
 
@@ -129,6 +130,7 @@ fn percent(d: Option<Device>) -> u32 {
 pub fn state_of(r: &Replies) -> AudioState {
     AudioState {
         available: r.sink.is_some(),
+        source_available: r.source.is_some(),
         volume: percent(r.sink),
         muted: r.sink.is_some_and(|d| d.muted),
         mic: percent(r.source),
@@ -259,7 +261,7 @@ enum Part {
 /// older connection is ignored.
 enum Msg {
     Ctx(u64),
-    Event(u64),
+    Event(u64, bool),
     Part(u64, Part),
     Stop,
 }
@@ -350,8 +352,12 @@ impl Conn {
     fn subscribe(&mut self) {
         let (tx, id) = (self.tx.clone(), self.id);
         self.ml.lock();
-        self.ctx.set_subscribe_callback(Some(Box::new(move |_, _, _| {
-            let _ = tx.send(Msg::Event(id));
+        self.ctx.set_subscribe_callback(Some(Box::new(move |facility, operation, _| {
+            // The lists of the sound menu change when a device comes or goes and when the server's defaults change. A
+            // `changed` sink or source is its volume or mute: every step of a dragged slider is one, and re-reading the lists
+            // (four `pactl` runs) for each would stand in the queue before the slider's own commands.
+            let devices = matches!((facility, operation), (Some(Facility::Sink | Facility::Source), Some(Operation::New | Operation::Removed)) | (Some(Facility::Server), _));
+            let _ = tx.send(Msg::Event(id, devices));
         })));
         let _ = self.ctx.subscribe(interest(), |_| {});
         self.ml.unlock();
@@ -562,7 +568,10 @@ fn serve(mut conn: Conn, id: u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, s
                     return Outcome::Lost;
                 }
             }
-            Msg::Event(g) if g == id => sched.on_event(Instant::now()),
+            Msg::Event(g, devices) if g == id => {
+                if devices { super::audio_menu::devices_changed(); }
+                sched.on_event(Instant::now());
+            }
             Msg::Part(g, p) if g == id => {
                 round.add(p);
                 if let Some(state) = round.take() {
@@ -660,14 +669,21 @@ mod tests {
     #[test]
     fn the_state_is_the_dict_of_render() {
         let all = Replies { sink: dev(Some(42575), false), source: dev(Some(52400), true), recording: Recording::Yes };
-        assert_eq!(state_of(&all), AudioState { available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: Recording::Yes });
+        assert_eq!(state_of(&all), AudioState { available: true, source_available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: Recording::Yes });
         let none = Replies { sink: None, source: None, recording: Recording::Unknown };
         assert_eq!(state_of(&none), AudioState::unavailable());
         let sources_broken = Replies { sink: dev(Some(36025), false), source: None, recording: Recording::No };
-        assert_eq!(state_of(&sources_broken), AudioState { available: true, volume: 55, muted: false, mic: 0, mic_muted: false, recording: Recording::No });
+        assert_eq!(state_of(&sources_broken), AudioState { available: true, source_available: false, volume: 55, muted: false, mic: 0, mic_muted: false, recording: Recording::No });
         let muted_sink_gone = Replies { sink: None, source: dev(Some(1), true), recording: Recording::No };
         let s = state_of(&muted_sink_gone);
         assert!(!s.available && !s.muted && s.mic_muted, "{s:?}");
+    }
+
+    #[test]
+    fn source_availability_follows_its_own_query() {
+        let source = dev(Some(0), false);
+        assert!(state_of(&Replies { sink: None, source, recording: Recording::No }).source_available);
+        assert!(!state_of(&Replies { sink: dev(Some(0), false), source: None, recording: Recording::No }).source_available);
     }
 
     // B4: a failed source-output query is "unknown", never "not recording"
