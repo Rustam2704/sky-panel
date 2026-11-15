@@ -164,7 +164,7 @@ fn battery_health_energy_and_charge() {
     std::fs::remove_file(dir.join("energy_full")).unwrap();
     fs_test::create(&dir, "charge_full", "7");
     fs_test::create(&dir, "charge_full_design", "8");
-    assert_eq!(live::battery_at(&dir).health, Some(88));
+    assert_eq!(live::battery_at(&dir).health, Some(87));
     std::fs::remove_dir_all(dir).unwrap();
 }
 mod fs_test {

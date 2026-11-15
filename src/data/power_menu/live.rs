@@ -48,9 +48,8 @@ impl Default for SystemPowerBus { fn default() -> Self { Self::new() } }
 fn read_number(path: &Path) -> Option<u64> { fs::read_to_string(path).ok()?.trim().parse().ok() }
 
 pub(super) fn health(full: Option<u64>, design: Option<u64>) -> Option<u32> {
-    let (full, design) = (full?, design?);
-    if design == 0 { return None; }
-    Some(((u128::from(full) * 100 + u128::from(design) / 2) / u128::from(design)).min(u128::from(u32::MAX)) as u32)
+    let (full, design) = (i64::try_from(full?).ok()?, i64::try_from(design?).ok()?);
+    crate::data::sysfs::battery_health(full, design).and_then(|value| u32::try_from(value).ok())
 }
 pub(super) fn battery_at(path: &Path) -> Battery {
     let status = match fs::read_to_string(path.join("status")).unwrap_or_default().trim() {
@@ -173,6 +172,34 @@ impl PowerBus for SystemPowerBus {
                 }
             });
         }
+        let system = Connection::system().map_err(err)?;
+        for (service, path) in [("org.freedesktop.UPower", "/org/freedesktop/UPower/devices"), ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles")] {
+            let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(service).map_err(err)?
+                .path_namespace(path).map_err(err)?.interface(PROPERTIES).map_err(err)?.member("PropertiesChanged").map_err(err)?.build();
+            let stream = MessageIterator::for_match_rule(rule, &system, Some(64)).map_err(err)?;
+            let sender = events.clone();
+            std::thread::spawn(move || {
+                for message in stream {
+                    let Ok(message) = message else { break; };
+                    let relevant = service != "org.freedesktop.UPower" || message.header().path().is_some_and(|path| {
+                        path.as_str().contains("/battery_") || path.as_str().ends_with("/DisplayDevice")
+                    });
+                    if relevant && sender.send(()).is_err() { break; }
+                }
+            });
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::health;
+
+    #[test]
+    fn battery_health_uses_the_tooltip_fraction_dropped_formula() {
+        assert_eq!(crate::data::sysfs::battery_health(985, 1000), Some(98));
+        assert_eq!(health(Some(985), Some(1000)), Some(98));
+        assert_eq!(health(Some(100), Some(0)), None);
     }
 }

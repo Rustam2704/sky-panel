@@ -22,8 +22,7 @@
 //! * not a fifo (daemon never started): `systemctl --user start sky-menud.service`, then the write is tried once. The script slept 1 s
 //!   and then wrote into a fresh REGULAR file at the fifo path when the daemon was still not up (the daemon deletes it at its start):
 //!   the click was lost. Here no sleep and no regular file: the write is tried once and its failure is a log line (deviation M-2a-2);
-//! * a fifo with no reader (stale after the daemon died): the script's `>` blocked for ever; here the open is `O_NONBLOCK`, `ENXIO` is
-//!   a log line (deviation M-2a-2).
+//! * a fifo with no reader (stale after the daemon died): the non-blocking open returns `ENXIO`; start the daemon and retry the line.
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
@@ -79,12 +78,18 @@ fn write_line(fifo: &Path, line: &str) -> io::Result<()> {
 
 /// The `sky-menu` script: see the module comment. `start` is the "daemon is not up" branch (a parameter for the tests).
 pub fn fifo_fallback(fifo: &Path, name: &str, x: f64, y: f64, start: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    if !is_fifo(fifo)
-        && let Err(e) = start()
-    {
+    let line = fifo_line(name, x, y);
+    if is_fifo(fifo) {
+        match write_line(fifo, &line) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if let Err(e) = start() {
         log::warn("menu-daemon-start-failed", &[("error", &e.to_string())]);
     }
-    write_line(fifo, &fifo_line(name, x, y))
+    write_line(fifo, &line)
 }
 
 /// What the error callback of `ownMenu` does (IND:254, `run(bin + "/sky-menu " + name + " " + x + " " + y)`): the fifo, reported in the
@@ -98,9 +103,10 @@ fn fallback(fifo: PathBuf, name: String, x: f64, y: f64) {
         }
     }
     if is_fifo(&fifo) {
-        let r = write_line(&fifo, &fifo_line(&name, x, y));
-        report(&fifo, &name, x, y, r);
-        return;
+        match write_line(&fifo, &fifo_line(&name, x, y)) {
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) => {}
+            r => { report(&fifo, &name, x, y, r); return; }
+        }
     }
     let started = thread::Builder::new().name("menu-fifo".into()).spawn(move || {
         let r = fifo_fallback(&fifo, &name, x, y, &start_daemon);
@@ -128,7 +134,7 @@ pub fn toggle_at_or_fifo(calls: &Calls, fifo: &Path, name: &'static str, x: f64,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::io::Read;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -188,14 +194,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    // parity: INP-014 (a stale fifo, nobody reads: the write gives up at once instead of blocking for ever)
+    // A stale fifo starts the daemon, whose reader receives the original click.
     #[test]
-    fn a_fifo_without_a_reader_is_an_error_not_a_hang() {
+    fn a_fifo_without_a_reader_starts_the_daemon_and_delivers_the_line() {
         let d = scratch("stale");
         let fifo = d.join(FIFO_NAME);
         mkfifo(&fifo);
-        let r = fifo_fallback(&fifo, "power", 5.0, 47.0, &|| Ok(()));
-        assert_eq!(r.unwrap_err().raw_os_error(), Some(rustix::io::Errno::NXIO.raw_os_error()));
+        let reader = RefCell::new(None);
+        let started = Cell::new(false);
+        fifo_fallback(&fifo, "power", 5.0, 47.0, &|| {
+            started.set(true);
+            reader.replace(Some(OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(&fifo)?));
+            Ok(())
+        }).unwrap();
+        let mut got = String::new();
+        reader.borrow_mut().as_mut().unwrap().read_to_string(&mut got).unwrap();
+        assert!(started.get());
+        assert_eq!(got, "menu power 5 47\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

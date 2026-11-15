@@ -70,6 +70,10 @@ pub fn floor_div(a: i64, b: i64) -> i64 {
     if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
 }
 
+pub fn battery_health(now: i64, design: i64) -> Option<i64> {
+    (design != 0).then(|| floor_div(100 * now, design))
+}
+
 /// Entries of `root` whose name passes `keep`, sorted as strings (`sorted(glob.glob(...))`).
 fn names(root: &Path, keep: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out: Vec<String> = match std::fs::read_dir(root) {
@@ -116,7 +120,7 @@ pub fn read_reading(root: &Path) -> Result<Reading, NoBattery> {
     let health = (|| {
         let design = pair(&bat, "charge_full_design", "energy_full_design")?;
         let now = pair(&bat, "charge_full", "energy_full")?;
-        (design != 0).then(|| floor_div(100 * now, design))
+        battery_health(now, design)
     })();
     Ok(Reading { pct, status, plugged, health, ac_signature: adapter_signature(root) })
 }

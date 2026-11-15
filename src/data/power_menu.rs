@@ -136,6 +136,7 @@ struct Worker {
     latest: Arc<Mutex<PowerSnapshot>>,
     wake: Box<dyn Fn() + Send>,
     snapshot: PowerSnapshot,
+    visible: bool,
     saved: Mode,
     devices: Vec<InputDevice>,
     errors: HashMap<&'static str, String>,
@@ -143,7 +144,7 @@ struct Worker {
 
 impl Worker {
     fn new(bus: Arc<dyn PowerBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<PowerSnapshot>>, wake: Box<dyn Fn() + Send>) -> Self {
-        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), saved: Mode::Auto, devices: Vec::new(), errors: HashMap::new() }
+        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), visible: false, saved: Mode::Auto, devices: Vec::new(), errors: HashMap::new() }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
@@ -215,18 +216,23 @@ impl Worker {
         }
     }
 
+    fn read_visible(&mut self) {
+        if let Some(battery) = self.read("battery", |bus| bus.battery()) { self.snapshot.battery = battery; }
+        if let Some(saved) = self.read("saved-mode", |bus| bus.saved_mode()) { self.saved = saved; }
+        self.read_mode();
+        self.read_displays();
+        self.read_devices();
+    }
+
     fn handle(&mut self, message: Message) {
         match message {
             Message::Visible(true) => {
+                self.visible = true;
                 self.snapshot.mode_failed = false;
-                if let Some(battery) = self.read("battery", |bus| bus.battery()) { self.snapshot.battery = battery; }
-                if let Some(saved) = self.read("saved-mode", |bus| bus.saved_mode()) { self.saved = saved; }
-                self.read_mode();
-                self.read_displays();
-                self.read_devices();
+                self.read_visible();
             }
-            Message::Visible(false) => {}
-            Message::Event => { self.read_displays(); self.read_devices(); }
+            Message::Visible(false) => self.visible = false,
+            Message::Event => { if self.visible { self.read_visible(); } }
             Message::Command(command) => self.command(command),
         }
         self.publish();
@@ -286,3 +292,53 @@ impl Worker {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct FakeBus { state: Mutex<(Option<Battery>, Mode)>, reads: AtomicUsize }
+
+    impl PowerBus for FakeBus {
+        fn saved_mode(&self) -> Result<Mode, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(self.state.lock().unwrap().1) }
+        fn active_profile(&self) -> Result<Option<Mode>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Some(self.state.lock().unwrap().1)) }
+        fn apply_mode(&self, _: Mode) -> Result<(), String> { Ok(()) }
+        fn save_mode(&self, _: Mode) -> Result<(), String> { Ok(()) }
+        fn battery(&self) -> Result<Option<Battery>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(self.state.lock().unwrap().0.clone()) }
+        fn displays(&self) -> Result<Vec<Display>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Vec::new()) }
+        fn input_devices(&self) -> Result<Vec<InputDevice>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Vec::new()) }
+        fn set_brightness(&self, _: &str, _: i32) -> Result<(), String> { Ok(()) }
+        fn set_input_enabled(&self, _: &str, _: bool) -> Result<(), String> { Ok(()) }
+        fn subscribe(&self, _: mpsc::Sender<()>) -> Result<(), String> { Ok(()) }
+    }
+
+    fn worker(bus: Arc<FakeBus>) -> Worker {
+        let (tx, _) = mpsc::channel();
+        Worker::new(bus, tx, Arc::new(Mutex::new(PowerSnapshot::default())), Box::new(|| {}))
+    }
+
+    #[test]
+    fn visible_event_refreshes_battery_and_mode() {
+        let bus = Arc::new(FakeBus::default());
+        let mut worker = worker(Arc::clone(&bus));
+        worker.handle(Message::Visible(true));
+        let battery = Battery { percent: Some(75), status: BatteryStatus::Discharging, health: Some(98) };
+        *bus.state.lock().unwrap() = (Some(battery.clone()), Mode::Balanced);
+        worker.handle(Message::Event);
+        assert_eq!(worker.snapshot.battery, Some(battery));
+        assert_eq!(worker.snapshot.mode, Mode::Balanced);
+    }
+
+    #[test]
+    fn closed_event_does_not_read_power_facts() {
+        let bus = Arc::new(FakeBus::default());
+        let mut worker = worker(Arc::clone(&bus));
+        worker.handle(Message::Visible(true));
+        worker.handle(Message::Visible(false));
+        let before = bus.reads.load(Ordering::SeqCst);
+        worker.handle(Message::Event);
+        assert_eq!(bus.reads.load(Ordering::SeqCst), before);
+    }
+}
