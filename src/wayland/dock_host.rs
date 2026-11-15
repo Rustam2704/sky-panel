@@ -159,22 +159,25 @@ impl DockHost {
         if feed == self.last {
             return None;
         }
-        for (name, rows) in &feed.views {
-            let line = |f: &dyn Fn(&crate::data::tasks::TopRow) -> bool| rows.iter().filter(|r| f(r)).count().to_string();
-            log::info(
-                "dock-model",
-                &[
-                    ("output", name),
-                    ("rows", &rows.len().to_string()),
-                    ("launchers", &line(&|r| r.is_launcher)),
-                    ("windows", &line(&|r| r.is_window)),
-                    ("startups", &line(&|r| r.is_startup)),
-                    ("order", &rows.iter().map(|r| r.app_id.clone()).collect::<Vec<_>>().join("|")),
-                ],
-            );
+        let views_changed = feed.views != self.last.views;
+        if views_changed {
+            for (name, rows) in &feed.views {
+                let line = |f: &dyn Fn(&crate::data::tasks::TopRow) -> bool| rows.iter().filter(|r| f(r)).count().to_string();
+                log::info(
+                    "dock-model",
+                    &[
+                        ("output", name),
+                        ("rows", &rows.len().to_string()),
+                        ("launchers", &line(&|r| r.is_launcher)),
+                        ("windows", &line(&|r| r.is_window)),
+                        ("startups", &line(&|r| r.is_startup)),
+                        ("order", &rows.iter().map(|r| r.app_id.clone()).collect::<Vec<_>>().join("|")),
+                    ],
+                );
+            }
         }
         self.last = feed.clone();
-        self.write_dump();
+        if views_changed { self.write_dump(); }
         Some(feed)
     }
 
@@ -320,6 +323,23 @@ mod tests {
         assert_eq!(feed.views.len(), 1);
         assert!(host.models().get("Virtual-1").is_none(), "the model of a panel that went away is dropped (one model per surface)");
         let _ = state::ACTIVE;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_open_list_change_updates_the_feed_without_rewriting_the_rows_dump() {
+        let (db, root) = desktop_dir();
+        let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
+        let dump = root.join("dock.json");
+        host.dump = Some(dump.clone());
+        let windows = Model::new();
+        host.update(&windows, &screens(), &panels()).expect("initial rows");
+        fs::write(&dump, "sentinel").expect("replace dump");
+        host.last.open.insert("Virtual-0".into(), "stale-slot".into());
+        let feed = host.update(&windows, &screens(), &panels()).expect("open changed");
+        assert!(feed.open.is_empty());
+        assert_eq!(feed.views, host.last.views);
+        assert_eq!(fs::read_to_string(&dump).expect("read dump"), "sentinel");
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -12,6 +12,7 @@ pub enum Level {
     Error,
     Warn,
     Info,
+    Debug,
 }
 
 impl Level {
@@ -21,6 +22,7 @@ impl Level {
             Level::Error => "<3>",
             Level::Warn => "<4>",
             Level::Info => "<6>",
+            Level::Debug => "<7>",
         }
     }
 }
@@ -62,6 +64,10 @@ pub fn info(name: &str, fields: &[(&str, &str)]) {
     event(Level::Info, name, fields);
 }
 
+pub fn debug(name: &str, fields: &[(&str, &str)]) {
+    event(Level::Debug, name, fields);
+}
+
 pub fn warn(name: &str, fields: &[(&str, &str)]) {
     event(Level::Warn, name, fields);
 }
@@ -86,5 +92,11 @@ mod tests {
         assert!(format_event(Level::Warn, true, "x", &[]).starts_with("<4>"));
         assert!(format_event(Level::Info, true, "x", &[]).starts_with("<6>"));
         assert!(format_event(Level::Info, false, "x", &[]).starts_with("sky-panel:"));
+    }
+
+    #[test]
+    fn debug_has_journald_priority_seven_and_plain_terminal_output() {
+        assert_eq!(format_event(Level::Debug, true, "hover", &[("item", "a")]), "<7>sky-panel: event=hover item=a");
+        assert_eq!(format_event(Level::Debug, false, "light", &[]), "sky-panel: event=light");
     }
 }

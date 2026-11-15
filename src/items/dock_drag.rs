@@ -30,6 +30,8 @@ pub struct Drag {
     slot: Option<Key>,
     /// `dragMoved`
     moved: bool,
+    /// A click from the release that ended a drag still belongs to that drag.
+    suppress_click: bool,
     /// `pressAt.x`
     press_x: f64,
 }
@@ -39,7 +41,13 @@ impl Drag {
     pub fn press(&mut self, slot: Key, x: f64) {
         self.slot = Some(slot);
         self.moved = false;
+        self.suppress_click = false;
         self.press_x = x;
+    }
+
+    /// A press on another dock target starts a fresh click sequence without a draggable slot.
+    pub fn press_other(&mut self) {
+        self.suppress_click = false;
     }
 
     /// `dragSlot` while it is dragged, for the slot's light (`root.dragSlot === slot && root.dragMoved`, `:135`).
@@ -68,30 +76,30 @@ impl Drag {
         Motion::Over { slot }
     }
 
-    /// `endDrag()` (`:48-51`): true when `syncLaunchers()` has to run. `dragSlot` is cleared; `dragMoved` stays until the next press or click.
+    /// `endDrag()` (`:48-51`): true when `syncLaunchers()` has to run. The drag state is consumed here.
     pub fn end(&mut self) -> bool {
         let sync = self.slot.is_some() && self.moved;
         self.slot = None;
+        self.moved = false;
+        self.suppress_click |= sync;
         sync
     }
 
     /// `onReleased` of the left button (`:198`): `if (mouse.button === Left && dragMoved) endDrag()`. The original leaves a press
     /// that did not move to `onClicked`; here a click is delivered only when the button goes up over the same slot, so a press let
     /// go a few pixels off it was never ended and `active()` kept the dock's hover off until the next click (P1-2). The release of
-    /// the left button is the one event that always ends a press: the slot is cleared here in both cases, `moved` stays for the
-    /// click that may follow.
+    /// the left button is the one event that always ends a press: the slot is cleared here in both cases.
     pub fn released(&mut self) -> bool {
         self.end()
     }
 
-    /// `onClicked` (`:200-204`): whether the click is the end of a drag (`dragged`), which does nothing. A left click resets the state.
+    /// `onClicked` (`:200-204`): whether this click belongs to the drag that just ended.
     pub fn clicked(&mut self, left: bool) -> bool {
-        let dragged = self.moved && left;
         if left {
             self.slot = None;
-            self.moved = false;
+            return std::mem::take(&mut self.suppress_click);
         }
-        dragged
+        false
     }
 }
 
@@ -151,6 +159,17 @@ mod tests {
         assert!(d.clicked(true), "the click that follows a drag does nothing");
         assert!(!d.clicked(true), "and the state is reset");
         assert!(!d.active());
+    }
+
+    #[test]
+    fn a_later_telegram_press_is_not_swallowed_by_an_earlier_drag() {
+        let mut d = Drag::default();
+        d.press("a".into(), 0.0);
+        d.motion(20.0, true);
+        assert!(d.released());
+        assert!(!d.moved, "the drag ends at its own release");
+        d.press_other();
+        assert!(!d.clicked(true), "the Telegram click is a fresh click");
     }
 
     #[test]

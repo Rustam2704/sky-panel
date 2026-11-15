@@ -339,9 +339,13 @@ impl App {
                 }
                 Effect::Press { area, button: Button::Left, .. } => {
                     // `onPressed` (left): `pressAt`, `dragSlot = slot`, `dragMoved = false`; only the dock's slots drag
-                    if let (Some((target @ TargetId::Dock(_), Some(slot))), Ev::Button { pos, .. }) = (self.dock_area(at, *area), ev) {
-                        self.dock.ui.drag.press(slot, pos.0);
-                        self.dock.ui.drag_target = Some(target);
+                    if let Some((target, slot)) = self.dock_area(at, *area) {
+                        if let (TargetId::Dock(_), Some(slot), Ev::Button { pos, .. }) = (&target, slot, ev) {
+                            self.dock.ui.drag.press(slot, pos.0);
+                            self.dock.ui.drag_target = Some(target);
+                        } else {
+                            self.dock.ui.drag.press_other();
+                        }
                     }
                 }
                 Effect::Click { area, button, .. } => {

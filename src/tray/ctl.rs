@@ -13,7 +13,7 @@
 //!
 //! No timers anywhere: every change is an event (host, compositor, pointer).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::shm::slot::SlotPool;
@@ -204,6 +204,7 @@ pub struct TrayCtl {
     model: TrayModel,
     pinned: Vec<String>,
     items: HashMap<String, ItemData>,
+    hidden: HashSet<String>,
     look: Look,
     font_family: String,
     icon_theme: String,
@@ -230,6 +231,7 @@ impl TrayCtl {
             model: TrayModel::new(),
             pinned: Vec::new(),
             items: HashMap::new(),
+            hidden: HashSet::new(),
             look: Look::from_theme_text(theme_text),
             font_family: session.font_family.clone(),
             icon_theme: session.icon_theme.clone(),
@@ -314,6 +316,23 @@ impl TrayCtl {
         id
     }
 
+    fn hidden_changed(&mut self, key: &str, hidden: bool) -> bool {
+        if hidden { self.hidden.insert(key.to_string()) } else { self.hidden.remove(key); false }
+    }
+
+    fn take_pending_menu_for(&mut self, key: &str) -> Option<PendingMenu> {
+        if self.pending_menu.as_ref().is_some_and(|p| p.key == key) { self.pending_menu.take() } else { None }
+    }
+
+    fn forget_item_menu(&mut self, key: &str) {
+        if self.menu.as_ref().is_some_and(|m| m.key == key) {
+            self.close_menu("item-gone");
+        }
+        if self.pending_menu.as_ref().is_some_and(|p| p.key == key) {
+            self.pending_menu = None;
+        }
+    }
+
     /// One attempt to load the list font, unless it is loaded. Called by the events that start a use of it (a menu opening, a
     /// new family); a failure is logged and remembered by nothing - the next opening tries again. The paint paths never call it.
     fn load_fonts(&mut self) {
@@ -344,6 +363,7 @@ impl TrayCtl {
                 let known = self.items.contains_key(&key) || self.model.entries().iter().any(|e| e.service == key);
                 let entry = data.entry();
                 let hidden = TrayModel::is_hidden_id(&entry.id);
+                let newly_hidden = self.hidden_changed(&key, hidden);
                 let state = match (known, hidden) {
                     (_, true) => "hidden",
                     (true, false) => "changed",
@@ -354,7 +374,7 @@ impl TrayCtl {
                 // blinks busy / busy-dim about twice a second) is working normally, and a journal line per frame of it was 200
                 // lines a minute. The journal gets an item's coming, going, and a change of who or what it is (id, title, status).
                 let same = self.items.get(&key).is_some_and(|old| old.id == data.id && old.title == data.title && old.status == data.status);
-                if !same {
+                if (hidden && newly_hidden) || (!hidden && !same) {
                     log::info("tray-item", &[("state", state), ("id", &entry.id), ("key", &key), ("title", &entry.title), ("icon", &data.icon.name)]);
                 }
                 let event = if known { TrayEvent::Changed(entry) } else { TrayEvent::Added(entry) };
@@ -374,6 +394,8 @@ impl TrayCtl {
                 Some(event)
             }
             HostEvent::Gone(key) => {
+                self.forget_item_menu(&key);
+                self.hidden.remove(&key);
                 let id = self.items.remove(&key).map(|d| d.id).unwrap_or_default();
                 log::info("tray-item", &[("state", "removed"), ("id", &id), ("key", &key)]);
                 self.cache.invalidate(&key);
@@ -760,7 +782,7 @@ impl TrayCtl {
     pub fn menu_event(&mut self, env: &mut Env<'_>, key: &str, event: MenuEvent) {
         match event {
             MenuEvent::Layout { parent: 0, layout } if self.menu.is_none() => {
-                let Some(pending) = self.pending_menu.take().filter(|p| p.key == key) else { return };
+                let Some(pending) = self.take_pending_menu_for(key) else { return };
                 self.open_menu(env, pending, layout);
             }
             MenuEvent::Layout { parent, layout } => {
@@ -1218,6 +1240,37 @@ mod tests {
     fn menu_parent_identity_distinguishes_cells() {
         assert!(same_menu_parent(&MenuParent::Cell(2), &MenuParent::Cell(2)));
         assert!(!same_menu_parent(&MenuParent::Cell(2), &MenuParent::Cell(3)));
+    }
+
+    #[test]
+    fn a_foreign_layout_does_not_consume_the_awaited_menu() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0) });
+        assert!(t.take_pending_menu_for("a").is_none());
+        assert_eq!(t.pending_menu.as_ref().map(|p| p.key.as_str()), Some("b"));
+        assert_eq!(t.take_pending_menu_for("b").map(|p| p.key), Some("b".into()));
+        assert!(t.pending_menu.is_none());
+    }
+
+    #[test]
+    fn a_gone_item_forgets_only_its_awaited_menu() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0) });
+        t.host_event(HostEvent::Gone("a".into()));
+        assert_eq!(t.pending_menu.as_ref().map(|p| p.key.as_str()), Some("b"));
+        t.host_event(HostEvent::Gone("b".into()));
+        assert!(t.pending_menu.is_none());
+    }
+
+    #[test]
+    fn a_hidden_icon_is_a_new_transition_only_after_visible_or_gone() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        assert!(t.hidden_changed("a", true));
+        assert!(!t.hidden_changed("a", true));
+        assert!(!t.hidden_changed("a", false));
+        assert!(t.hidden_changed("a", true));
+        t.host_event(HostEvent::Gone("a".into()));
+        assert!(t.hidden_changed("a", true));
     }
 
     #[test]

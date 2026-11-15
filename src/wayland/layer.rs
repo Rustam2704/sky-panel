@@ -786,12 +786,12 @@ fn log_effect(i: &Interaction, e: &Effect) {
     match e {
         Effect::Hover { area: a, enter, source } => {
             if let Some(a) = area(*a) {
-                log::info("hover", &[("item", &a.key), ("state", if *enter { "enter" } else { "exit" }), ("source", source.as_str())]);
+                log::debug("hover", &[("item", &a.key), ("state", if *enter { "enter" } else { "exit" }), ("source", source.as_str())]);
             }
         }
         Effect::Lit { area: a, on } => {
             if let Some(a) = area(*a) {
-                log::info("light", &[("item", &a.key), ("opacity", &format!("{:.2}", opacity(*on)))]);
+                log::debug("light", &[("item", &a.key), ("opacity", &format!("{:.2}", opacity(*on)))]);
             }
         }
         Effect::Underline { area: a, on } => {
