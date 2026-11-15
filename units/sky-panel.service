@@ -32,9 +32,9 @@ RestartSec=200ms
 RestartSteps=4
 RestartMaxDelaySec=5s
 SyslogIdentifier=sky-panel
-# The panel writes its pointer lines (event=hover, event=light: half of its journal, night test 15.11 C-17) at the debug
-# level; they are not stored. To see them during an investigation: a drop-in with LogLevelMax=debug and a restart.
-LogLevelMax=info
+# The panel's pointer lines (event=hover, event=light: half of its journal, night test 15.11 C-17) are written only when
+# asked for. For an investigation: a drop-in with Environment=SKY_PANEL_DEBUG=1 and a restart. (LogLevelMax= does not do
+# it: journald applies it to system units only.)
 Slice=session.slice
 # no watchdog and no cleanup unit: the panel resets the files it publishes itself at every start (step 1.8)
 TimeoutStopSec=5

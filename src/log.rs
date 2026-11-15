@@ -64,8 +64,21 @@ pub fn info(name: &str, fields: &[(&str, &str)]) {
     event(Level::Info, name, fields);
 }
 
+/// `SKY_PANEL_DEBUG` set to anything but nothing or `0`: the debug lines are wanted.
+fn debug_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// A line for an investigation, not for every day: the pointer lines (`hover`, `light`) were half of the panel's journal
+/// (night test 15.11, C-17). Written only when the panel was started with `SKY_PANEL_DEBUG=1` (the bench does that; on the
+/// desktop: a drop-in of sky-panel.service with `Environment=SKY_PANEL_DEBUG=1`). The switch is here and not in the unit's
+/// `LogLevelMax=`: journald applies that setting to system units only, a user unit's debug lines were stored all the same
+/// (seen 15.11 after the install).
 pub fn debug(name: &str, fields: &[(&str, &str)]) {
-    event(Level::Debug, name, fields);
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WANTED.get_or_init(|| debug_wanted(std::env::var_os("SKY_PANEL_DEBUG").as_deref())) {
+        event(Level::Debug, name, fields);
+    }
 }
 
 pub fn warn(name: &str, fields: &[(&str, &str)]) {
@@ -98,5 +111,8 @@ mod tests {
     fn debug_has_journald_priority_seven_and_plain_terminal_output() {
         assert_eq!(format_event(Level::Debug, true, "hover", &[("item", "a")]), "<7>sky-panel: event=hover item=a");
         assert_eq!(format_event(Level::Debug, false, "light", &[]), "sky-panel: event=light");
+        use std::ffi::OsStr;
+        assert!(!debug_wanted(None) && !debug_wanted(Some(OsStr::new(""))) && !debug_wanted(Some(OsStr::new("0"))));
+        assert!(debug_wanted(Some(OsStr::new("1"))));
     }
 }

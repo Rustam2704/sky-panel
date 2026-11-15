@@ -148,7 +148,7 @@ if declare -F scenario_pre_panel >/dev/null; then scenario_pre_panel || exit 1; 
 # the Rust panel (WAYLAND_DEBUG=1 trace is the layer-request oracle comparison input)
 if [[ -x $PANEL_BENCH_DIR/bin/sky-panel ]]; then
     # shellcheck disable=SC2086
-    WAYLAND_DEBUG=1 sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_BENCH_DIR/panel.wl.log" 2>&1 &
+    WAYLAND_DEBUG=1 SKY_PANEL_DEBUG=1 sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_BENCH_DIR/panel.wl.log" 2>&1 &
     panel_pid=$!
     echo "BENCH_SKY_PANEL_PID=$panel_pid"
     sleep "${PANEL_RUST_SETTLE:-3}"
