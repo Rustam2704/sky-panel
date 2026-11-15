@@ -484,6 +484,9 @@ impl TouchHandler for App {
         }
         if let Some(t) = self.seat.primary.take() {
             self.deliver(&t.surface, Source::Touch, Ev::Button { button: Button::Left, down: false, pos: t.pos });
+            // A lifted finger is nowhere: unlike a pointer it does not stay over what it tapped. The surface hears that it
+            // left, so no list, menu or row keeps a hover that no later event would take away.
+            self.deliver(&t.surface, Source::Touch, Ev::Leave);
         }
     }
 

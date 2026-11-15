@@ -170,6 +170,27 @@ fn echo_loads_once_and_unloads_every_module() {
 }
 
 #[test]
+fn queued_steps_of_one_slider_add_up_and_stay_in_the_slider_range() {
+    let bus = Arc::new(FakeBus::default());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *bus.startup_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let handle = AudioMenuHandle::new(bus.clone(), Box::new(|| {}));
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    for by in [2, 2, 2] { handle.command(AudioCommand::StepVolume(by)); }
+    handle.command(AudioCommand::StepMicVolume(-1));
+    handle.command(AudioCommand::StepVolume(-2));
+    handle.command(AudioCommand::StepMicVolume(-1));
+    release_tx.send(()).unwrap();
+    bus.wait_for(3);
+    assert_eq!(bus.calls(), argv(&[
+        &["pactl", "list", "short", "modules"],
+        &["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "4%+"],
+        &["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SOURCE@", "2%-"],
+    ]));
+}
+
+#[test]
 fn queued_sliders_coalesce_across_mute_and_wake_only_on_change() {
     let bus = Arc::new(FakeBus::default());
     bus.state.lock().unwrap().keysound = true;

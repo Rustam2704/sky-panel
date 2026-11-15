@@ -39,7 +39,10 @@ fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect(
     m.state=Some(state()); assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(150))));
     m.input(Ev::Button { button:Button::Left,down:false,pos:(541.0,40.0) });
     assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(65))));
-    m.key(MenuKey::Tab); assert_eq!(m.scene().focus[m.focus.expect("focus")],Hit::Slider(0)); m.key(MenuKey::Right); assert_eq!(m.sent.last(),Some(&AudioCommand::SetVolume(66)));
+    m.key(MenuKey::Tab); assert_eq!(m.scene().focus[m.focus.expect("focus")],Hit::Slider(0)); m.key(MenuKey::Right); assert_eq!(m.sent.last(),Some(&AudioCommand::StepVolume(1)));
+    // three notches before the server reports anything are three steps, not three times one value
+    let before=m.sent.len(); for _ in 0..3 { m.input(Ev::Wheel { steps:1.0,pos:(300.0,40.0) }); }
+    assert_eq!(m.sent[before..],[AudioCommand::StepVolume(2),AudioCommand::StepVolume(2),AudioCommand::StepVolume(2)]);
     assert_eq!(m.scene().focus,[Hit::Slider(0),Hit::Mute(0),Hit::Combo(0),Hit::Slider(1),Hit::Mute(1),Hit::Combo(1),Hit::Keysound,Hit::Echo,Hit::Mixer,Hit::Gear]);
 }
 #[test] fn combo_switches_and_launches() {

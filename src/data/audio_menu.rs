@@ -24,6 +24,10 @@ pub struct AudioMenuSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioCommand {
     SetVolume(u32), SetMicVolume(u32), SetMute(bool), SetMicMute(bool),
+    /// A wheel notch or an arrow key: so many percent up or down from what the sound server has NOW. The menu does not
+    /// name the result: its own copy of the volume is 150 ms behind (`pulse::BATCH`), and three notches counted from one
+    /// stale value were three times the same volume.
+    StepVolume(i32), StepMicVolume(i32),
     SetSink(String), SetSource(String), SetKeysound(bool), SetEcho(bool),
 }
 
@@ -105,7 +109,14 @@ impl Worker {
                 pending.push_back(message);
             }
             while let Ok(message) = rx.try_recv() { pending.push_back(message); }
-            let Some(message) = pending.pop_front() else { continue; };
+            let Some(mut message) = pending.pop_front() else { continue; };
+            // The queued steps of one slider add up: a fast turn of the wheel is one command.
+            if let Message::Command(AudioCommand::StepVolume(sum)) = &mut message {
+                pending.retain(|next| match next { Message::Command(AudioCommand::StepVolume(n)) => { *sum += n; false } _ => true });
+            }
+            if let Message::Command(AudioCommand::StepMicVolume(sum)) = &mut message {
+                pending.retain(|next| match next { Message::Command(AudioCommand::StepMicVolume(n)) => { *sum += n; false } _ => true });
+            }
             // A later slider value supersedes this one, even across other commands.
             if matches!(&message, Message::Command(AudioCommand::SetVolume(_)))
                 && pending.iter().any(|next| matches!(next, Message::Command(AudioCommand::SetVolume(_)))) { continue; }
@@ -199,6 +210,9 @@ impl Worker {
                 let percent = format!("{}%", value.min(150));
                 let _ = self.run_command("set-mic-volume", "wpctl", &["set-volume", "@DEFAULT_AUDIO_SOURCE@", &percent]);
             }
+            // The sound server adds the step to its own value and keeps the slider's range (0 - 150 %) in the same call.
+            AudioCommand::StepVolume(by) => self.step("step-volume", "@DEFAULT_AUDIO_SINK@", by),
+            AudioCommand::StepMicVolume(by) => self.step("step-mic-volume", "@DEFAULT_AUDIO_SOURCE@", by),
             AudioCommand::SetMute(on) => {
                 let _ = self.run_command("set-mute", "pactl", &["set-sink-mute", "@DEFAULT_SINK@", if on { "1" } else { "0" }]);
             }
@@ -237,6 +251,12 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn step(&mut self, what: &'static str, device: &str, by: i32) {
+        if by == 0 { return; }
+        let amount = format!("{}%{}", by.unsigned_abs().min(150), if by > 0 { '+' } else { '-' });
+        let _ = self.run_command(what, "wpctl", &["set-volume", "-l", "1.5", device, &amount]);
     }
 
     fn publish(&self) {

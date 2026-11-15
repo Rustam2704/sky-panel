@@ -105,19 +105,26 @@ pub trait MenuBody {
 pub struct OwnMenus {
     open: Option<(MenuKind, MenuWindow, u32)>,
     generation: u32,
-    pub open_at_press: bool,
+    /// The menu that was open when the panel was pressed: that press closed it, and the click it ends must not open the same
+    /// menu again. A click on the other menu's item opens that other menu.
+    pub open_at_press: Option<MenuKind>,
     pub power: PowerMenu,
     pub audio: AudioMenu,
 }
 
 impl OwnMenus {
     pub fn is_open(&self) -> bool { self.open.is_some() }
+    pub fn kind(&self) -> Option<MenuKind> { self.open.as_ref().map(|o| o.0) }
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
         match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio }
     }
 }
+
+/// A click (or the key) on a menu's item closes that menu when it is the one open - or the one this very press has just
+/// closed - and opens it otherwise: with the OTHER menu open, one click goes from the sound menu to the power menu.
+pub fn opens(was: Option<MenuKind>, asked: MenuKind) -> bool { was != Some(asked) }
 
 pub struct SurfaceData { generation: u32 }
 impl Dispatch2<XdgSurface, App> for SurfaceData {
@@ -205,7 +212,9 @@ impl App {
         self.own_menu_after(changed, after);
     }
     pub(crate) fn toggle_own_menu(&mut self, kind: MenuKind, at: usize, anchor: i32) {
-        if self.own_menus.is_open() || self.own_menus.open_at_press { self.close_own_menu(); return; }
+        let was = self.own_menus.kind().or(self.own_menus.open_at_press);
+        self.close_own_menu();
+        if !opens(was, kind) { return; }
         let Some(panel) = self.panels.get(at) else { return };
         let Some(placement) = panel.placement() else { return };
         let origin = self.origin_of(panel);
@@ -240,5 +249,18 @@ impl App {
             panel.layer().set_keyboard_interactivity(super::wifi_popup::interactivity(false));
             panel.surface().commit();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MenuKind, opens};
+
+    #[test]
+    fn one_click_goes_from_one_own_menu_to_the_other() {
+        assert!(opens(None, MenuKind::Audio));
+        assert!(!opens(Some(MenuKind::Audio), MenuKind::Audio), "its own item closes it");
+        assert!(opens(Some(MenuKind::Audio), MenuKind::Power));
+        assert!(opens(Some(MenuKind::Power), MenuKind::Audio));
     }
 }

@@ -627,11 +627,11 @@ impl App {
         // by taking the keyboard away, `KeyboardHandler::leave`); the click on the Wi-Fi item itself then must not open it again
         if matches!(ev, Ev::Button { down: true, .. }) {
             self.wifi_open_at_press = self.wifi_popup.is_open();
-            self.own_menus.open_at_press = self.own_menus.is_open();
+            self.own_menus.open_at_press = self.own_menus.kind();
             if self.wifi_open_at_press {
                 self.close_wifi();
             }
-            if self.own_menus.open_at_press { self.close_own_menu(); }
+            self.close_own_menu();
         }
         let id = self.panels[at].id;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
@@ -650,7 +650,7 @@ impl App {
         }
         if matches!(ev, Ev::Button { button: super::input::Button::Left, down: false, .. }) {
             self.wifi_open_at_press = false;
-            self.own_menus.open_at_press = false;
+            self.own_menus.open_at_press = None;
         }
     }
 
@@ -750,7 +750,7 @@ impl App {
                 (Some(at), Some(anchor)) => {
                     log::info("action", &[("shortcut", binding.action), ("do", if binding.menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
                     self.wifi_open_at_press = false;
-                    self.own_menus.open_at_press = false;
+                    self.own_menus.open_at_press = None;
                     if binding.menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
                     else if let Some(kind) = own_kind { self.toggle_own_menu(kind, at, anchor.round() as i32); }
                 }

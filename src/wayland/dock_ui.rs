@@ -17,7 +17,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::app::App;
 use super::dock_win::{self, Env, ListLook, MenuLayout, Placement, Spec, Which, Win};
-use super::input::{Button, Effect, Ev};
+use super::input::{Button, Effect, Ev, Source};
 use super::surfaces::{ShadowSet, Ui};
 use crate::data::sessionconfig::SessionConfig;
 use crate::data::launchers::{self, State};
@@ -317,8 +317,10 @@ impl App {
         }
         for e in effects {
             match e {
-                Effect::Hover { area, enter, .. } => {
+                Effect::Hover { area, enter, source } => {
                     let Some((target, slot)) = self.dock_area(at, *area) else { continue };
+                    // a finger holding an icon lights it (`rehover`) but does not point at it: the window list is the pointer's
+                    if *enter && *source == Source::Touch { continue; }
                     if *enter {
                         // `onEntered: if (root.interaction && !root.dragSlot) root.interaction.enter(slot)`
                         if !self.dock.ui.drag.active() {

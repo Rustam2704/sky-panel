@@ -52,6 +52,13 @@ impl AudioMenu {
         self.send(if row == 0 { AudioCommand::SetVolume(p) } else { AudioCommand::SetMicVolume(p) });
         true
     }
+    /// A wheel notch or an arrow key on a slider: the step goes to the sound server, which owns the value; the drawing
+    /// follows when the server reports it.
+    fn step_slider(&mut self, row: usize, by: i64) {
+        if by == 0 || !self.enabled(row) { return; }
+        let by = by.clamp(-150, 150) as i32;
+        self.send(if row == 0 { AudioCommand::StepVolume(by) } else { AudioCommand::StepMicVolume(by) });
+    }
     fn slider_at(&mut self, row: usize, x: f64) -> bool {
         let Some(r)=self.scene().rect(&Hit::Slider(row)) else { return false };
         let p = (((x-r.0-super::kit::SLIDER_LEFT)/(r.2-super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0,1.0)*150.0).round() as u32;
@@ -125,11 +132,7 @@ impl MenuBody for AudioMenu {
                 (false,After::Nothing)
             }
             Ev::Wheel { steps,pos } => {
-                if let Some(Hit::Slider(row))=self.scene().hit(pos) {
-                    let old=self.value(row).unwrap_or(0);
-                    let next=(i64::from(old)+(steps*2.0).round() as i64).clamp(0,150) as u32;
-                    return (self.set_slider(row,next),After::Nothing);
-                }
+                if let Some(Hit::Slider(row))=self.scene().hit(pos) { self.step_slider(row,(steps*2.0).round() as i64); }
                 (false,After::Nothing)
             }
             _ => (false,After::Nothing),
@@ -157,11 +160,7 @@ impl MenuBody for AudioMenu {
             MenuKey::Tab | MenuKey::Down => self.focus=Some(self.focus.map_or(0,|i|(i+1)%len)),
             MenuKey::BackTab | MenuKey::Up => self.focus=Some(self.focus.map_or(len-1,|i|(i+len-1)%len)),
             MenuKey::Left | MenuKey::Right => {
-                if let Some(Hit::Slider(row))=self.focus.and_then(|i|scene.focus.get(i)) {
-                    let old=self.value(*row).unwrap_or(0);
-                    let next=if key==MenuKey::Left {old.saturating_sub(1)} else {(old+1).min(150)};
-                    return (self.set_slider(*row,next),After::Nothing);
-                }
+                if let Some(Hit::Slider(row))=self.focus.and_then(|i|scene.focus.get(i)) { let row=*row; self.step_slider(row,if key==MenuKey::Left {-1} else {1}); }
             }
             MenuKey::Enter | MenuKey::Space => { if let Some(hit)=self.focus.and_then(|i|scene.focus.get(i)).cloned() { return (true,self.activate(hit)); } }
             _ => {}
