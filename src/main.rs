@@ -2,6 +2,7 @@
 //! `sky-panel set <command> [args]...` (step 4.3) is the settings writer (port of `sky-panel-set`), no Wayland.
 
 fn main() {
+    sky_panel::notify::take_from_environment();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("set") {
         std::process::exit(sky_panel::cli::set_main(&args[2..]));

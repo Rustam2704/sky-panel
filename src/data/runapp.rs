@@ -329,6 +329,15 @@ fn uuid_id128() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What systemd tells ONE service about itself: the socket for its readiness and watchdog messages, its sockets, its
+/// invocation, its journal stream, its memory-pressure file. The panel is such a service (`Type=notify`), and a program it
+/// starts is not: with the panel's `NOTIFY_SOCKET` in its environment RustDesk's children wrote to systemd several times a
+/// second, each message refused with a journal line ("Got notification message from PID ..., but reception is disabled",
+/// 191 731 lines in one boot: night test 15.11, C-16). plasmashell, whose launch this is, drops the variable itself
+/// (`sd_notify(unset_environment = 1)`), so the programs it starts never see one.
+const OF_THIS_SERVICE_ONLY: [&str; 11] = ["NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
+    "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE"];
+
 /// `prepareEnvironment`: the inherited environment plus the launch variables, less every name systemd would refuse (empty, leading digit,
 /// a character outside `[A-Za-z0-9_]`), as `KEY=value` strings.
 fn unit_environment(extra: &[(&str, String)]) -> Vec<String> {
@@ -347,7 +356,7 @@ fn environment_of(inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi:
                 None
             }
         })
-        .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+        .filter(|(k, _)| !OF_THIS_SERVICE_ONLY.contains(&k.as_str()) && !extra.iter().any(|(e, _)| e == k))
         .collect();
     vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
     vars.into_iter()
@@ -425,6 +434,9 @@ fn fork_detached(plan: &Plan, env: &[(&str, String)]) {
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
+    }
+    for name in OF_THIS_SERVICE_ONLY {
+        cmd.env_remove(name);
     }
     for (k, v) in env {
         cmd.env(k, v);
@@ -556,6 +568,14 @@ mod tests {
         let bad = OsString::from_vec(vec![0x66, 0x6f, 0xff]);
         let inherited = vec![(OsString::from("GOOD"), OsString::from("1")), (OsString::from("BAD_VALUE"), bad.clone()), (bad, OsString::from("x")), (OsString::from("TOKEN"), OsString::from("old"))];
         assert_eq!(environment_of(inherited.into_iter(), &[("TOKEN", "new".into())]), ["GOOD=1", "TOKEN=new"]);
+    }
+
+    #[test]
+    fn what_systemd_told_the_panel_about_itself_is_not_handed_to_a_started_program() {
+        use std::ffi::OsString;
+        let inherited = vec![("NOTIFY_SOCKET", "/run/user/1000/systemd/notify"), ("PATH", "/usr/bin"), ("WATCHDOG_USEC", "1"), ("JOURNAL_STREAM", "9:1"), ("INVOCATION_ID", "ab")]
+            .into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        assert_eq!(environment_of(inherited, &[("XDG_ACTIVATION_TOKEN", "t".into())]), ["PATH=/usr/bin", "XDG_ACTIVATION_TOKEN=t"]);
     }
 
     #[test]

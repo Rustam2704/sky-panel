@@ -5,14 +5,36 @@
 //!
 //! `systemctl --user start sky-panel.service` returns when the zone exists, at the end of the start job.
 //! Outside systemd (bench driver, terminal) `NOTIFY_SOCKET` is unset and nothing happens.
+//!
+//! The variable is this process's alone. [`take_from_environment`] moves it out of the environment at the start of `main` (what
+//! `sd_notify(unset_environment = 1)` does and plasmashell relies on), so nothing the panel starts - an application from the
+//! dock, a menu daemon, a command of an item - inherits a socket that systemd reads for the panel only. Left in, it made
+//! RustDesk's children write to systemd several times a second, each message refused with a journal line (191 731 lines in
+//! one boot: night test 15.11, C-16).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::sync::OnceLock;
 
 use crate::log;
+
+/// `$NOTIFY_SOCKET` as systemd gave it to this process; set once by [`take_from_environment`].
+static SOCKET: OnceLock<Option<OsString>> = OnceLock::new();
+
+/// Move what systemd told this process about its own supervision out of the environment. Call once, first thing in `main`.
+pub fn take_from_environment() {
+    let socket = std::env::var_os("NOTIFY_SOCKET");
+    // SAFETY: the first statement of `main` - no other thread exists yet, so nothing reads or writes the environment now.
+    unsafe {
+        for name in ["NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC"] {
+            std::env::remove_var(name);
+        }
+    }
+    let _ = SOCKET.set(socket);
+}
 
 /// Send `state` (for example `READY=1`) to `socket` (`$NOTIFY_SOCKET`). Returns `Ok(false)` when there is no socket to tell.
 pub fn send(socket: Option<&OsStr>, state: &str) -> io::Result<bool> {
@@ -58,7 +80,7 @@ impl Readiness {
 
 /// Tell systemd `READY=1` (the caller does it when [`Readiness::check`] said `true`).
 pub fn send_ready() {
-    match send(std::env::var_os("NOTIFY_SOCKET").as_deref(), "READY=1") {
+    match send(SOCKET.get().and_then(|socket| socket.as_deref()), "READY=1") {
         Ok(true) => log::info("ready", &[("notify", "sent")]),
         Ok(false) => {}
         Err(e) => log::warn("ready-failed", &[("error", &e.to_string())]),
