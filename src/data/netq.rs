@@ -374,25 +374,10 @@ pub struct Engine<P: Probe, L: LinkSource, S: Sources> {
     last_route_check: Option<f64>,
 }
 
-fn internet_target(iface: Option<&str>) -> Option<&'static str> {
-    iface.map(|_| INTERNET)
-}
-
-#[cfg(test)]
-mod startup_probe_tests {
-    use super::internet_target;
-
-    #[test]
-    fn internet_probe_needs_an_interface() {
-        assert_eq!(internet_target(None), None);
-        assert_eq!(internet_target(Some("wlan0")), Some(super::INTERNET));
-    }
-}
-
 impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
-    /// The start: no Internet probe until a route supplies an interface.
+    /// The start: `internet.retarget(INTERNET)`.
     pub fn new(router: P, mut internet: P, link: L, io: S) -> Engine<P, L, S> {
-        internet.retarget(internet_target(None), 1, false);
+        internet.retarget(Some(INTERNET), 1, false);
         Engine { router, internet, link, io, iface: None, gw: None, prev: None, last_route_check: None }
     }
 
@@ -410,7 +395,7 @@ impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
                 self.router.retarget(new_gw.as_deref(), 5, true);
             }
             if new_iface.is_none() != self.iface.is_none() || (new_iface.is_some() && !self.internet.alive()) {
-                self.internet.retarget(internet_target(new_iface.as_deref()), 1, true);
+                self.internet.retarget(new_iface.as_ref().map(|_| INTERNET), 1, true);
             }
             self.iface = new_iface;
             self.gw = new_gw;
