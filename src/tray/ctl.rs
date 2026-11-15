@@ -13,7 +13,7 @@
 //!
 //! No timers anywhere: every change is an event (host, compositor, pointer).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::shm::slot::SlotPool;
@@ -204,7 +204,9 @@ pub struct TrayCtl {
     model: TrayModel,
     pinned: Vec<String>,
     items: HashMap<String, ItemData>,
-    hidden: HashSet<String>,
+    /// never-shown items (`HIDDEN_IDS`) that are alive: key -> `Id`. They have no cell, but the dock reaches them (a click on the
+    /// launcher of an application that sits in the tray without a window, `activate_id`)
+    hidden: HashMap<String, String>,
     look: Look,
     font_family: String,
     icon_theme: String,
@@ -231,7 +233,7 @@ impl TrayCtl {
             model: TrayModel::new(),
             pinned: Vec::new(),
             items: HashMap::new(),
-            hidden: HashSet::new(),
+            hidden: HashMap::new(),
             look: Look::from_theme_text(theme_text),
             font_family: session.font_family.clone(),
             icon_theme: session.icon_theme.clone(),
@@ -316,8 +318,24 @@ impl TrayCtl {
         id
     }
 
-    fn hidden_changed(&mut self, key: &str, hidden: bool) -> bool {
-        if hidden { self.hidden.insert(key.to_string()) } else { self.hidden.remove(key); false }
+    fn hidden_changed(&mut self, key: &str, id: &str, hidden: bool) -> bool {
+        if hidden { self.hidden.insert(key.to_string(), id.to_string()).is_none() } else { self.hidden.remove(key); false }
+    }
+
+    /// The `Id` of every live item, shown or never shown.
+    pub fn live_ids(&self) -> impl Iterator<Item = &str> {
+        self.items.values().map(|d| d.id.as_str()).chain(self.hidden.values().map(String::as_str))
+    }
+
+    /// `Activate(x, y)` of the live item with this `Id`, shown or never shown, with the activation token of the press on panel
+    /// `panel`: what a left click on its cell sends. `false` when no live item has the id.
+    pub fn activate_id(&mut self, env: &mut Env<'_>, id: &str, panel: u32, x: i32, y: i32) -> bool {
+        let shown = self.items.values().find(|d| d.id == id).map(|d| d.key.clone());
+        let Some(key) = shown.or_else(|| self.hidden.iter().find(|(_, v)| v.as_str() == id).map(|(k, _)| k.clone())) else { return false };
+        log::info("tray-click", &[("item", id), ("key", &key), ("button", "dock")]);
+        let panel_surface = env.panel_surface(panel);
+        self.request_token(env, Then::Act { key, action: Action::Activate, x, y }, panel_surface);
+        true
     }
 
     fn take_pending_menu_for(&mut self, key: &str) -> Option<PendingMenu> {
@@ -363,7 +381,7 @@ impl TrayCtl {
                 let known = self.items.contains_key(&key) || self.model.entries().iter().any(|e| e.service == key);
                 let entry = data.entry();
                 let hidden = TrayModel::is_hidden_id(&entry.id);
-                let newly_hidden = self.hidden_changed(&key, hidden);
+                let newly_hidden = self.hidden_changed(&key, &entry.id, hidden);
                 let state = match (known, hidden) {
                     (_, true) => "hidden",
                     (true, false) => "changed",
@@ -1262,15 +1280,29 @@ mod tests {
         assert!(t.pending_menu.is_none());
     }
 
+    // a never-shown item (Zoom's) has no cell, but it is alive and the dock must find it by its id
+    #[test]
+    fn a_never_shown_item_is_still_a_live_id_until_it_goes() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        t.host_event(HostEvent::Item(Box::new(ItemData { key: ":1.5/StatusNotifierItem".into(), id: "zoom".into(), ..ItemData::default() })));
+        t.host_event(HostEvent::Item(Box::new(ItemData { key: ":1.6/StatusNotifierItem".into(), id: "vesktop".into(), ..ItemData::default() })));
+        assert!(t.items_ref().values().all(|d| d.id != "zoom"));
+        let mut ids: Vec<&str> = t.live_ids().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["vesktop", "zoom"]);
+        t.host_event(HostEvent::Gone(":1.5/StatusNotifierItem".into()));
+        assert_eq!(t.live_ids().collect::<Vec<_>>(), ["vesktop"]);
+    }
+
     #[test]
     fn a_hidden_icon_is_a_new_transition_only_after_visible_or_gone() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
-        assert!(t.hidden_changed("a", true));
-        assert!(!t.hidden_changed("a", true));
-        assert!(!t.hidden_changed("a", false));
-        assert!(t.hidden_changed("a", true));
+        assert!(t.hidden_changed("a", "zoom", true));
+        assert!(!t.hidden_changed("a", "zoom", true));
+        assert!(!t.hidden_changed("a", "zoom", false));
+        assert!(t.hidden_changed("a", "zoom", true));
         t.host_event(HostEvent::Gone("a".into()));
-        assert!(t.hidden_changed("a", true));
+        assert!(t.hidden_changed("a", "zoom", true));
     }
 
     #[test]

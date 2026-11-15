@@ -376,7 +376,7 @@ impl App {
                 let mut selected = self.dock.ui.selected(target);
                 // a dock launcher whose application sits in the tray without a window: the click is a click on its tray item
                 let in_tray = match target {
-                    TargetId::Dock(_) => tray_item_of_launcher(&rows, &ids, slot.as_ref(), force_new, self.tray.items_ref().values().map(|d| d.id.as_str())),
+                    TargetId::Dock(_) => tray_item_of_launcher(&rows, &ids, slot.as_ref(), force_new, self.tray.live_ids()),
                     _ => None,
                 };
                 let request = match (in_tray, target) {
@@ -443,11 +443,15 @@ impl App {
             Request::TrayItem { sni_id, slot } => {
                 log::info("dock-request", &[("action", "tray-item"), ("id", &sni_id)]);
                 let Some(panel) = self.panels.get(at) else { return };
-                let (Some(placement), Some(output)) = (panel.placement(), panel.output_name.clone()) else { return };
-                let (panel_id, layer, scale120) = (panel.id, panel.layer().clone(), placement.scale120);
+                let Some(output) = panel.output_name.clone() else { return };
+                let panel_id = panel.id;
                 let Some((_, rect)) = self.dock_slot_rect(&TargetId::Dock(output), &slot) else { return };
-                // the same call as a left click on the item's own cell: activation token of the press, then `Activate`
-                self.tray_with_env(|tray, env| tray.inline_click(env, &sni_id, panel_id, &layer, scale120, rect, Button::Left));
+                let (x, y) = ((rect.x + rect.w / 2.0).round() as i32, (rect.y + rect.h / 2.0).round() as i32);
+                // what a left click on the item's cell sends (activation token of the press, then `Activate`); the item may be one
+                // of the never-shown ones (Zoom's is), so it is reached by its id, not through a cell
+                if !self.tray_with_env(|tray, env| tray.activate_id(env, &sni_id, panel_id, x, y)) {
+                    log::warn("dock-tray-item-gone", &[("id", &sni_id)]);
+                }
             }
             Request::Pin { url } => self.dock_launcher_write("pin", &url, true),
             Request::Unpin { url } => self.dock_launcher_write("unpin", &url, false),
