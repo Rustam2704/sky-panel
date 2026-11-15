@@ -19,7 +19,16 @@ pub struct AudioMenuSnapshot {
     pub sinks: Vec<AudioDevice>, pub default_sink: String,
     pub sources: Vec<AudioDevice>, pub default_source: String,
     pub keysound: bool, pub echo: bool,
+    /// The last executed slider command of the output (0) and of the microphone (1), with the worker's own reading.
+    pub settled: [Option<Settled>; 2],
 }
+
+/// What the sound server holds after one executed slider command. The worker reads it back itself, right after the
+/// command, so this value is newer than the command; the panel's own copy of the volume is `pulse::BATCH` behind and at
+/// that moment still shows the value from before it. `serial` counts the executed commands of the row: two commands
+/// that asked for the same value are two different answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settled { pub asked: u32, pub now: Option<u32>, pub serial: u64 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioCommand {
@@ -205,10 +214,12 @@ impl Worker {
             AudioCommand::SetVolume(value) => {
                 let percent = format!("{}%", value.min(150));
                 let _ = self.run_command("set-volume", "pactl", &["set-sink-volume", "@DEFAULT_SINK@", &percent]);
+                self.settle(0, value.min(150), "get-sink-volume", "@DEFAULT_SINK@");
             }
             AudioCommand::SetMicVolume(value) => {
                 let percent = format!("{}%", value.min(150));
                 let _ = self.run_command("set-mic-volume", "wpctl", &["set-volume", "@DEFAULT_AUDIO_SOURCE@", &percent]);
+                self.settle(1, value.min(150), "get-source-volume", "@DEFAULT_SOURCE@");
             }
             // The sound server adds the step to its own value and keeps the slider's range (0 - 150 %) in the same call.
             AudioCommand::StepVolume(by) => self.step("step-volume", "@DEFAULT_AUDIO_SINK@", by),
@@ -253,6 +264,14 @@ impl Worker {
         }
     }
 
+    /// The answer to one executed slider command: what the server holds now, in the percent the panel's own copy uses
+    /// (`pactl` prints `pulse::percent_of`). A command the server did not take (a locked microphone) shows here.
+    fn settle(&mut self, row: usize, asked: u32, query: &'static str, device: &str) {
+        let now = self.run_command(query, "pactl", &[query, device]).and_then(|text| first_percent(&text));
+        let serial = self.snapshot.settled[row].map_or(1, |old| old.serial + 1);
+        self.snapshot.settled[row] = Some(Settled { asked, now, serial });
+    }
+
     fn step(&mut self, what: &'static str, device: &str, by: i32) {
         if by == 0 { return; }
         let amount = format!("{}%{}", by.unsigned_abs().min(150), if by > 0 { '+' } else { '-' });
@@ -271,3 +290,10 @@ impl Worker {
 
 #[cfg(test)]
 mod tests;
+
+/// The first `NN%` of `pactl get-sink-volume` / `get-source-volume`: the first channel, as the panel's own copy reads it.
+fn first_percent(text: &str) -> Option<u32> {
+    let before = &text[..text.find('%')?];
+    let digits = before.len() - before.bytes().rev().take_while(u8::is_ascii_digit).count();
+    before[digits..].parse().ok()
+}

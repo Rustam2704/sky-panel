@@ -1,5 +1,5 @@
 use super::*;
-use crate::data::audio_menu::AudioDevice;
+use crate::data::audio_menu::{AudioDevice, Settled};
 use crate::data::pulse::Recording;
 use crate::items::audio::{AudioColors, MuteMark};
 use crate::render::glyphs::Glyphs;
@@ -9,7 +9,7 @@ fn style() -> Rc<AudioStyle> {
 }
 fn state() -> AudioState { AudioState { available:true,volume:65,muted:false,mic:42,mic_muted:false,recording:Recording::No } }
 fn menu() -> AudioMenu {
-    let mut m=AudioMenu { snapshot:AudioMenuSnapshot { sinks:vec![AudioDevice { name:"sink-a".into(),description:"Speakers".into() },AudioDevice { name:"sink-b".into(),description:"Headphones".into() }],default_sink:"sink-a".into(),sources:vec![AudioDevice { name:"source-a".into(),description:"Microphone".into() }],default_source:"source-a".into(),keysound:false,echo:true },..AudioMenu::default() };
+    let mut m=AudioMenu { snapshot:AudioMenuSnapshot { sinks:vec![AudioDevice { name:"sink-a".into(),description:"Speakers".into() },AudioDevice { name:"sink-b".into(),description:"Headphones".into() }],default_sink:"sink-a".into(),sources:vec![AudioDevice { name:"source-a".into(),description:"Microphone".into() }],default_source:"source-a".into(),keysound:false,echo:true,settled:[None;2] },..AudioMenu::default() };
     m.state=Some(state()); m.opened(); m
 }
 fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect("rect"); let pos=(r.0+r.2/2.0,r.1+r.3/2.0); m.input(Ev::Button { button:Button::Left,down:true,pos }); m.input(Ev::Button { button:Button::Left,down:false,pos }).1 }
@@ -38,12 +38,41 @@ fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect(
     m.input(Ev::Motion((541.0,40.0))); assert_eq!(m.sent.last(),Some(&AudioCommand::SetVolume(150)));
     m.state=Some(state()); assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(150))));
     m.input(Ev::Button { button:Button::Left,down:false,pos:(541.0,40.0) });
-    assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(65))));
+    assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(150))));
     m.key(MenuKey::Tab); assert_eq!(m.scene().focus[m.focus.expect("focus")],Hit::Slider(0)); m.key(MenuKey::Right); assert_eq!(m.sent.last(),Some(&AudioCommand::StepVolume(1)));
     // three notches before the server reports anything are three steps, not three times one value
     let before=m.sent.len(); for _ in 0..3 { m.input(Ev::Wheel { steps:1.0,pos:(300.0,40.0) }); }
     assert_eq!(m.sent[before..],[AudioCommand::StepVolume(2),AudioCommand::StepVolume(2),AudioCommand::StepVolume(2)]);
     assert_eq!(m.scene().focus,[Hit::Slider(0),Hit::Mute(0),Hit::Combo(0),Hit::Slider(1),Hit::Mute(1),Hit::Combo(1),Hit::Keysound,Hit::Echo,Hit::Mixer,Hit::Gear]);
+}
+fn shown(m:&AudioMenu,row:usize) -> Option<u32> { m.scene().items.iter().find_map(|i| match (&i.hit,&i.draw) { (Some(Hit::Slider(r)),scene::Draw::Slider(p)) if *r==row => Some(*p), _ => None }) }
+fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,down:true,pos:(136.0,40.0) }); m.input(Ev::Motion((541.0,40.0))); m.input(Ev::Button { button:Button::Left,down:false,pos:(541.0,40.0) }); }
+// Owner 15.11: "при передвижении ползунка звука он дёргается 2 раза" - the released slider showed the panel's copy of the
+// volume, which is 150 ms behind the server: back to the old value, then forward to the new one.
+#[test] fn a_released_slider_keeps_its_value_until_the_server_shows_it() {
+    let mut m=menu(); drag_to_the_end(&mut m);
+    assert_eq!(shown(&m,0),Some(150));
+    // a report read before the command ran is not an answer to it
+    let mut s=state(); s.volume=90; m.set_state(None,Some(s)); assert_eq!(shown(&m,0),Some(150));
+    // the worker ran the command and read the server: that reading is shown from now on
+    m.snapshot.settled[0]=Some(Settled { asked:150,now:Some(149),serial:1 }); m.follow(); assert_eq!(shown(&m,0),Some(149));
+    assert!(m.hold.is_some());
+    s.volume=149; m.set_state(None,Some(s)); assert_eq!(m.hold,None); assert_eq!(shown(&m,0),Some(149));
+}
+#[test] fn a_slider_command_the_server_did_not_take_shows_the_servers_value() {
+    let mut m=menu(); drag_to_the_end(&mut m);
+    m.snapshot.settled[0]=Some(Settled { asked:150,now:Some(65),serial:1 }); m.follow(); assert_eq!(m.hold,None); assert_eq!(shown(&m,0),Some(65));
+    drag_to_the_end(&mut m); m.snapshot.settled[0]=Some(Settled { asked:150,now:None,serial:2 }); m.follow(); assert_eq!(m.hold,None);
+    // after the command has run, the first move of the server's value ends the hold even when it is another value
+    drag_to_the_end(&mut m); m.snapshot.settled[0]=Some(Settled { asked:150,now:Some(150),serial:3 }); m.follow(); assert_eq!(shown(&m,0),Some(150));
+    let mut s=state(); s.volume=20; m.set_state(None,Some(s)); assert_eq!(m.hold,None); assert_eq!(shown(&m,0),Some(20));
+}
+#[test] fn an_answer_to_an_earlier_gesture_is_not_this_gestures_answer() {
+    let mut m=menu(); m.snapshot.settled[0]=Some(Settled { asked:150,now:Some(150),serial:7 });
+    drag_to_the_end(&mut m);
+    assert_eq!(m.hold,Some(Hold { row:0,value:150,settled:false })); assert_eq!(shown(&m,0),Some(150));
+    // a wheel notch hands the value back to the server
+    m.input(Ev::Wheel { steps:1.0,pos:(300.0,40.0) }); assert_eq!(m.hold,None);
 }
 #[test] fn combo_switches_and_launches() {
     let mut m=menu(); click(&mut m,Hit::Combo(0)); assert!(m.combo.is_some());

@@ -15,14 +15,22 @@ mod paint;
 mod scene;
 use scene::{Hit, Scene, View};
 
+/// The value the owner left a slider at, shown until the sound server's picture catches up with it. The panel's copy of
+/// the volume (`state`) is `pulse::BATCH` behind the server: without the hold a released slider jumped back to the value
+/// from before the drag and then forward again. `settled` = the worker has executed the command and `value` is its own
+/// reading of the server (`audio_menu::Settled`), no longer the asked value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hold { row: usize, value: u32, settled: bool }
+
 pub struct AudioMenu {
     handle: Option<AudioMenuHandle>, snapshot: AudioMenuSnapshot, strings: Strings,
     style: Option<Rc<AudioStyle>>, state: Option<AudioState>, dragging: Option<(usize,u32)>,
+    hold: Option<Hold>, ack_base: u64,
     combo: Option<(usize,usize,usize)>, hover: Option<Hit>, pressed: Option<Hit>, focus: Option<usize>,
     #[cfg(test)] sent: Vec<AudioCommand>,
 }
 impl Default for AudioMenu {
-    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, combo: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
+    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, combo: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
 }
 impl AudioMenu {
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
@@ -36,12 +44,32 @@ impl AudioMenu {
     }
     pub fn set_state(&mut self, style: Option<Rc<AudioStyle>>, state: Option<AudioState>) -> bool {
         let changed = self.style != style || self.state != state;
+        let before = self.hold.and_then(|h| self.state_value(h.row));
         self.style = style; self.state = state;
+        // After the command has run, any move of the server's value is the server's word: the hold is over.
+        if self.hold.is_some_and(|h| h.settled && self.state_value(h.row) != before) { self.hold = None; }
+        self.follow();
         changed
     }
-    fn scene(&self) -> Scene { scene::build(&View { snapshot: &self.snapshot, style: self.style.as_deref(), state: self.state, dragging: self.dragging, combo: self.combo },&self.strings) }
+    fn scene(&self) -> Scene { scene::build(&View { snapshot: &self.snapshot, style: self.style.as_deref(), state: self.state, dragging: self.dragging.or(self.hold.map(|h| (h.row,h.value))), combo: self.combo },&self.strings) }
     fn send(&mut self, command: AudioCommand) { #[cfg(test)] self.sent.push(command.clone()); if let Some(handle)=&self.handle { handle.command(command); } }
-    fn value(&self, row: usize) -> Option<u32> { self.state.map(|s| if row == 0 { s.volume } else { s.mic }) }
+    fn state_value(&self, row: usize) -> Option<u32> { self.state.map(|s| if row == 0 { s.volume } else { s.mic }) }
+    fn value(&self, row: usize) -> Option<u32> { self.hold.filter(|h| h.row == row).map(|h| h.value).or_else(|| self.state_value(row)) }
+    /// The hold takes the worker's reading once the command of this gesture has run (a reading that failed ends it) and
+    /// ends when the server's picture shows the held value. No timer: every way out is an event - the worker's answer,
+    /// the server's report, a new gesture, the menu closing.
+    fn follow(&mut self) {
+        let Some(mut h) = self.hold else { return };
+        if !h.settled {
+            let answer = self.snapshot.settled[h.row].filter(|s| s.serial != self.ack_base && s.asked == h.value);
+            match answer.map(|s| s.now) {
+                Some(Some(now)) => { h.value = now; h.settled = true; }
+                Some(None) => { self.hold = None; return; }
+                None => {}
+            }
+        }
+        self.hold = (self.state_value(h.row) != Some(h.value)).then_some(h);
+    }
     fn enabled(&self, row: usize) -> bool { row == 1 || self.state.is_some_and(|s| s.available) }
     fn set_slider(&mut self, row: usize, p: u32) -> bool {
         if !self.enabled(row) { return false; }
@@ -57,6 +85,7 @@ impl AudioMenu {
     fn step_slider(&mut self, row: usize, by: i64) {
         if by == 0 || !self.enabled(row) { return; }
         let by = by.clamp(-150, 150) as i32;
+        self.hold = None;
         self.send(if row == 0 { AudioCommand::StepVolume(by) } else { AudioCommand::StepMicVolume(by) });
     }
     fn slider_at(&mut self, row: usize, x: f64) -> bool {
@@ -98,9 +127,9 @@ impl AudioMenu {
 }
 impl MenuBody for AudioMenu {
     fn size(&self) -> (i32,i32) { (scene::WIDTH,scene::HEIGHT) }
-    fn opened(&mut self) { self.dragging=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(true); } }
-    fn closed(&mut self) { self.dragging=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(false); } }
-    fn refresh(&mut self) -> Refresh { let Some(h)=&self.handle else { return Refresh::Same }; let next=h.snapshot(); if next==self.snapshot { Refresh::Same } else { self.snapshot=next; Refresh::Repaint } }
+    fn opened(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(true); } }
+    fn closed(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(false); } }
+    fn refresh(&mut self) -> Refresh { let Some(h)=&self.handle else { return Refresh::Same }; let next=h.snapshot(); if next==self.snapshot { Refresh::Same } else { self.snapshot=next; self.follow(); Refresh::Repaint } }
     fn input(&mut self, ev: Ev) -> (bool,After) {
         if self.combo.is_some() {
             match ev {
@@ -119,14 +148,19 @@ impl MenuBody for AudioMenu {
         match ev {
             Ev::Motion(pos) | Ev::Enter(pos) => { if let Some((row,_))=self.dragging { return (self.slider_at(row,pos.0),After::Nothing); } let hit=self.scene().hit(pos); let changed=self.hover!=hit; self.hover=hit; (changed,After::Nothing) }
             Ev::Leave => (self.hover.take().is_some(),After::Nothing),
-            Ev::Cancel => { self.dragging=None; self.pressed=None; self.hover=None; (true,After::Nothing) }
+            Ev::Cancel => { self.dragging=None; self.hold=None; self.pressed=None; self.hover=None; (true,After::Nothing) }
             Ev::Button { button: Button::Left, down: true, pos } => {
                 let hit=self.scene().hit(pos);
-                if let Some(Hit::Slider(row))=hit { self.dragging=Some((row,self.value(row).unwrap_or(0))); return (self.slider_at(row,pos.0),After::Nothing); }
+                if let Some(Hit::Slider(row))=hit {
+                    // A new gesture starts from what the slider shows; answers to earlier commands are not its answers.
+                    let from=self.value(row).unwrap_or(0); self.hold=None;
+                    self.ack_base=self.snapshot.settled[row].map_or(0,|s| s.serial);
+                    self.dragging=Some((row,from)); return (self.slider_at(row,pos.0),After::Nothing);
+                }
                 self.pressed=hit; (false,After::Nothing)
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
-                if self.dragging.take().is_some() { return (true,After::Nothing); }
+                if let Some((row,value))=self.dragging.take() { self.hold=Some(Hold { row,value,settled:false }); self.follow(); return (true,After::Nothing); }
                 let hit=self.pressed.take();
                 if let Some(hit)=hit.filter(|h| self.scene().hit(pos).as_ref()==Some(h)) { return (true,self.activate(hit)); }
                 (false,After::Nothing)

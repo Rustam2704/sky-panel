@@ -99,7 +99,9 @@ fn all_setters_use_the_python_argv_and_switches_write() {
     worker.command(AudioCommand::SetKeysound(false));
     assert_eq!(bus.calls(), argv(&[
         &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "150%"],
+        &["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
         &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "73%"],
+        &["pactl", "get-source-volume", "@DEFAULT_SOURCE@"],
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
         &["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "1"],
@@ -206,16 +208,23 @@ fn queued_sliders_coalesce_across_mute_and_wake_only_on_change() {
     handle.command(AudioCommand::SetVolume(20));
     handle.command(AudioCommand::SetMicVolume(30));
     handle.command(AudioCommand::SetMicVolume(40));
+    // the last command only marks the end: when its call is seen, everything before it has been published
+    handle.command(AudioCommand::SetMute(false));
     release_tx.send(()).unwrap();
-    bus.wait_for(4);
+    bus.wait_for(7);
     assert_eq!(bus.calls(), argv(&[
         &["pactl", "list", "short", "modules"],
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
         &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "20%"],
+        &["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
         &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "40%"],
+        &["pactl", "get-source-volume", "@DEFAULT_SOURCE@"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
     ]));
     assert!(handle.snapshot().keysound);
-    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // the start-up picture, then one answer per executed slider command
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(handle.snapshot().settled.map(|s| s.map(|s| (s.asked, s.serial))), [Some((20, 1)), Some((40, 1))]);
 }
 
 #[test]
@@ -244,4 +253,20 @@ fn failed_read_keeps_previous_fact() {
     worker.snapshot.default_sink = "known-sink".into();
     worker.read_devices();
     assert_eq!(worker.snapshot.default_sink, "known-sink");
+}
+
+#[test]
+fn a_slider_command_is_answered_with_the_servers_own_value() {
+    let bus = Arc::new(FakeBus::default());
+    bus.answer(&["pactl", "get-sink-volume", "@DEFAULT_SINK@"], "Volume: front-left: 24248 /  37% / -25.91 dB,   front-right: 26214 /  40% / -23.88 dB\n        balance 0.04\n");
+    bus.fail(&["pactl", "get-source-volume", "@DEFAULT_SOURCE@"], "no source");
+    let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
+    let mut worker = Worker::new(bus, latest, Box::new(|| {}));
+    worker.command(AudioCommand::SetVolume(38));
+    worker.command(AudioCommand::SetVolume(38));
+    worker.command(AudioCommand::SetMicVolume(50));
+    assert_eq!(worker.snapshot.settled, [Some(Settled { asked: 38, now: Some(37), serial: 2 }), Some(Settled { asked: 50, now: None, serial: 1 })]);
+    assert_eq!(first_percent("Volume: mono: 65536 / 100% / 0.00 dB"), Some(100));
+    assert_eq!(first_percent("no percent here"), None);
+    assert_eq!(first_percent("%"), None);
 }
