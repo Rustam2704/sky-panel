@@ -160,8 +160,13 @@ fn qround(x: f64) -> i64 {
 impl QtFace {
     /// `bold`: the requested weight is >= 700 (`QFont::Bold`); the face is only emboldened when it is not bold itself.
     pub fn new(path: &Path, pixel_size: f64, settings: EngineSettings, bold: bool) -> Result<QtFace, freetype::Error> {
+        Self::new_indexed(path, 0, pixel_size, settings, bold)
+    }
+
+    /// As [`QtFace::new`] for the face `index` of the file: a collection (`.ttc`) holds several, a plain TTF/OTF has face 0.
+    pub fn new_indexed(path: &Path, index: i32, pixel_size: f64, settings: EngineSettings, bold: bool) -> Result<QtFace, freetype::Error> {
         let lib = Library::init()?;
-        let face = lib.new_face(path, 0)?;
+        let face = lib.new_face(path, index as isize)?;
         let xsize = qround(pixel_size * 64.0) as isize;
         face.set_char_size(xsize, xsize, 0, 0)?;
         let is_bold_face = face.style_flags().contains(freetype::face::StyleFlag::BOLD);

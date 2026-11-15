@@ -50,6 +50,14 @@ unsafe extern "C" {
     fn FcPatternAddString(p: *mut c_void, object: *const c_char, s: *const FcChar8) -> FcBool;
     fn FcPatternAddInteger(p: *mut c_void, object: *const c_char, i: c_int) -> FcBool;
     fn FcPatternAddDouble(p: *mut c_void, object: *const c_char, d: c_double) -> FcBool;
+    fn FcPatternAddCharSet(p: *mut c_void, object: *const c_char, c: *const c_void) -> FcBool;
+    fn FcPatternGetCharSet(p: *const c_void, object: *const c_char, n: c_int, c: *mut *mut c_void) -> c_int;
+    fn FcCharSetCreate() -> *mut c_void;
+    fn FcCharSetAddChar(c: *mut c_void, ucs4: u32) -> FcBool;
+    fn FcCharSetHasChar(c: *const c_void, ucs4: u32) -> FcBool;
+    fn FcCharSetDestroy(c: *mut c_void);
+    fn FcFontSort(config: *mut c_void, p: *mut c_void, trim: FcBool, csp: *mut *mut c_void, result: *mut c_int) -> *mut FcFontSet;
+    fn FcFontSetDestroy(set: *mut FcFontSet);
     fn FcPatternGetInteger(p: *const c_void, object: *const c_char, n: c_int, i: *mut c_int) -> c_int;
     fn FcPatternGetBool(p: *const c_void, object: *const c_char, n: c_int, b: *mut FcBool) -> c_int;
     fn FcPatternGetDouble(p: *const c_void, object: *const c_char, n: c_int, d: *mut c_double) -> c_int;
@@ -218,6 +226,54 @@ pub fn match_pattern(config: &FcConfig, pattern: &str) -> Option<Matched> {
         index: found.int(c"index").unwrap_or(0),
         variable: found.bool(c"variable").unwrap_or(false),
     })
+}
+
+/// The fonts fontconfig would fall back to for `ch` in a text of `family`, best first (`FcFontSort`, as Qt's fallback list is
+/// built), only those whose character set really has `ch`: `(file, index of the face in the file)`.
+pub fn fallback_for(config: &FcConfig, family: &str, ch: char) -> Vec<(PathBuf, i32)> {
+    let mut pattern = Pattern::new();
+    if pattern.0.is_null() {
+        return Vec::new();
+    }
+    pattern.add_string(c"family", family);
+    // SAFETY: the charset is owned here; the pattern keeps its own reference to the value it is given.
+    let charset = unsafe { FcCharSetCreate() };
+    if charset.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: valid charset and pattern; the charset is released once, after the pattern took it.
+    let added = unsafe { FcCharSetAddChar(charset, ch as u32) != 0 && FcPatternAddCharSet(pattern.0, c"charset".as_ptr(), charset) != 0 };
+    unsafe { FcCharSetDestroy(charset) };
+    if !added {
+        return Vec::new();
+    }
+    let mut result = 0;
+    // SAFETY: valid config and pattern; the sorted set is owned here until `FcFontSetDestroy` below.
+    let sorted = unsafe {
+        FcConfigSubstitute(config.0, pattern.0, FC_MATCH_PATTERN);
+        FcDefaultSubstitute(pattern.0);
+        FcFontSort(config.0, pattern.0, 1, std::ptr::null_mut(), &mut result)
+    };
+    if sorted.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // SAFETY: every entry belongs to the sorted set and is valid until the set is destroyed; a charset read from a pattern
+    // belongs to that pattern.
+    unsafe {
+        for i in 0..usize::try_from((*sorted).nfont).unwrap_or(0) {
+            let font = Pattern::borrowed(*(*sorted).fonts.add(i));
+            let mut chars = std::ptr::null_mut();
+            if FcPatternGetCharSet(font.0, c"charset".as_ptr(), 0, &mut chars) != FC_RESULT_MATCH || chars.is_null() || FcCharSetHasChar(chars, ch as u32) == 0 {
+                continue;
+            }
+            if let Some(file) = font.string(c"file").filter(|f| !f.is_empty()) {
+                out.push((PathBuf::from(std::ffi::OsStr::from_bytes(&file)), font.int(c"index").unwrap_or(0)));
+            }
+        }
+        FcFontSetDestroy(sorted);
+    }
+    out
 }
 
 /// The first family name of every font of the configuration (system and application sets), as `fc-list : family` lists them;
@@ -439,6 +495,19 @@ mod tests {
     use super::*;
 
     const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
+
+    #[test]
+    fn fallback_candidates_contain_the_char() {
+        let dejavu = Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf");
+        if !Path::new(DIABLO).exists() || !dejavu.exists() {
+            eprintln!("fallback test skipped: Diablo or DejaVu Sans is missing");
+            return;
+        }
+        let xml = "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\"><fontconfig></fontconfig>";
+        let config = FcConfig::from_memory(xml, &[Path::new(DIABLO), dejavu]).expect("private fontconfig");
+        let candidates = fallback_for(&config, "Diablo", '\u{2192}');
+        assert_eq!(candidates.first(), Some(&(std::fs::canonicalize(dejavu).expect("the fallback font exists"), 0)));
+    }
 
     fn config(rules: &str) -> FcConfig {
         let xml = format!("<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\"><fontconfig>{rules}</fontconfig>");

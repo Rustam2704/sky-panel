@@ -8,6 +8,7 @@
 //!
 //! The glyph OUTLINE drawing through tiny-skia stays available (`Raster::Outline`, used by `glyphs.rs` paths).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use cosmic_text::{
@@ -52,6 +53,14 @@ pub struct TextStyle {
 struct PlacedGlyph {
     id: u32,
     x: i64,
+    face: usize,
+}
+
+struct LoadedFile {
+    family: String,
+    path: PathBuf,
+    index: i32,
+    id: cosmic_text::fontdb::ID,
 }
 
 /// A shaped single line.
@@ -81,8 +90,9 @@ impl Run {
 pub struct TextEngine {
     fs: FontSystem,
     swash: SwashCache,
-    files: Vec<(String, PathBuf)>,
+    files: Vec<LoadedFile>,
     faces: Vec<((usize, u32, EngineSettings, bool), QtFace)>,
+    fallback: HashMap<char, Option<usize>>,
     /// The fontconfig configuration the settings are asked from (`FcConfig::current()` = what Qt uses).
     fc: FcConfig,
     /// fontconfig answers per (file index, pixel size bits): one `FcFontMatch` per font, as `setupFontEngine` runs once per engine.
@@ -103,13 +113,15 @@ impl TextEngine {
         for f in files {
             let before: Vec<_> = fs.db().faces().map(|x| x.id).collect();
             fs.db_mut().load_font_file(f)?;
-            if let Some((name, _)) = fs
-                .db()
-                .faces()
-                .find(|x| !before.contains(&x.id))
-                .and_then(|face| face.families.first())
-            {
-                named.push((name.clone(), f.to_path_buf()));
+            for face in fs.db().faces().filter(|x| !before.contains(&x.id)) {
+                if let Some((name, _)) = face.families.first() {
+                    named.push(LoadedFile {
+                        family: name.clone(),
+                        path: f.to_path_buf(),
+                        index: face.index as i32,
+                        id: face.id,
+                    });
+                }
             }
         }
         Ok(Self {
@@ -117,6 +129,7 @@ impl TextEngine {
             swash: SwashCache::new(),
             files: named,
             faces: Vec::new(),
+            fallback: HashMap::new(),
             fc,
             settings: Vec::new(),
         })
@@ -138,27 +151,37 @@ impl TextEngine {
         if let Some((_, s)) = self.settings.iter().find(|(k, _)| *k == key) {
             return s.clone();
         }
-        let (family, path) = &self.files[file];
-        let s = FontSettings::query(&self.fc, family, f64::from(size_px), Some((path, 0)));
+        let loaded = &self.files[file];
+        let s = FontSettings::query(
+            &self.fc,
+            &loaded.family,
+            f64::from(size_px),
+            Some((&loaded.path, loaded.index)),
+        );
         self.settings.push((key, s.clone()));
         s
     }
 
     /// The fontconfig-derived settings of the face a style names (hint style, anti-aliasing, subpixel layout, autohint, lcd filter).
     pub fn engine_settings(&mut self, style: &TextStyle) -> Option<EngineSettings> {
-        let file = self.files.iter().position(|(n, _)| *n == style.family)?;
+        let file = self.files.iter().position(|f| f.family == style.family)?;
         Some(self.font_settings(file, style.size_px).resolve(style.dpr))
     }
 
     fn face_index(&mut self, style: &TextStyle) -> Option<usize> {
-        let file = self.files.iter().position(|(n, _)| *n == style.family)?;
+        let file = self.files.iter().position(|f| f.family == style.family)?;
+        self.face_index_for_file(file, style)
+    }
+
+    fn face_index_for_file(&mut self, file: usize, style: &TextStyle) -> Option<usize> {
         let engine = self.font_settings(file, style.size_px).resolve(style.dpr);
         let key = (file, style.size_px.to_bits(), engine, style.bold);
         if let Some(i) = self.faces.iter().position(|(k, _)| *k == key) {
             return Some(i);
         }
-        let face = QtFace::new(
-            &self.files[file].1,
+        let face = QtFace::new_indexed(
+            &self.files[file].path,
+            self.files[file].index,
             f64::from(style.size_px),
             engine,
             style.bold,
@@ -168,10 +191,74 @@ impl TextEngine {
         Some(self.faces.len() - 1)
     }
 
+    fn fallback_file(&mut self, ch: char, style: &TextStyle) -> Option<usize> {
+        if let Some(cached) = self.fallback.get(&ch) {
+            return *cached;
+        }
+        // A font that already stood in for another char is asked first: a title in one script takes one fontconfig sort, not
+        // one per character.
+        let used: Vec<usize> = self.fallback.values().flatten().copied().collect();
+        for file in used {
+            if self.face_index_for_file(file, style).is_some_and(|face| self.faces[face].1.glyph_index(ch).is_some()) {
+                self.fallback.insert(ch, Some(file));
+                return Some(file);
+            }
+        }
+        let mut chosen = None;
+        for (path, index) in fc::fallback_for(&self.fc, &style.family, ch) {
+            if index < 0 {
+                continue;
+            }
+            let existing = self
+                .files
+                .iter()
+                .position(|f| f.path == path && f.index == index);
+            if let Some(file) = existing {
+                if self
+                    .face_index_for_file(file, style)
+                    .is_some_and(|face| self.faces[face].1.glyph_index(ch).is_some())
+                {
+                    chosen = Some(file);
+                    break;
+                }
+                continue;
+            }
+            // Test sizing and character coverage before adding a font to the shaping database.
+            let settings = FontSettings::default().resolve(style.dpr);
+            if !QtFace::new_indexed(&path, index, f64::from(style.size_px), settings, style.bold)
+                .is_ok_and(|face| face.glyph_index(ch).is_some())
+            {
+                continue;
+            }
+            let before: Vec<_> = self.fs.db().faces().map(|f| f.id).collect();
+            if self.fs.db_mut().load_font_file(&path).is_err() {
+                continue;
+            }
+            for face in self.fs.db().faces().filter(|f| !before.contains(&f.id)) {
+                if let Some((name, _)) = face.families.first() {
+                    self.files.push(LoadedFile {
+                        family: name.clone(),
+                        path: path.clone(),
+                        index: face.index as i32,
+                        id: face.id,
+                    });
+                }
+            }
+            chosen = self
+                .files
+                .iter()
+                .position(|f| f.path == path && f.index == index);
+            if chosen.is_some() {
+                break;
+            }
+        }
+        self.fallback.insert(ch, chosen);
+        chosen
+    }
+
     /// Shape one line of text the way Qt's Text item does it: glyph ids from the shaper, advances from the FreeType engine (26.6
     /// logical px, design or hinted by the hint style), item size = ascent + descent (+ the rich-text margins).
     pub fn shape(&mut self, text: &str, style: &TextStyle) -> Run {
-        let shaped = self.shape_ids(text, style);
         let Some(font) = self.face_index(style) else {
             return Run {
                 width: 0.0,
@@ -181,18 +268,53 @@ impl TextEngine {
                 font: usize::MAX,
             };
         };
-        let face = &self.faces[font].1;
-        let mut pen = 0i64;
-        let mut glyphs = Vec::with_capacity(shaped.len());
-        let upem = face.units_per_em() as f64;
-        for (id, w) in shaped {
-            glyphs.push(PlacedGlyph { id, x: pen });
-            // the pair adjustment HarfBuzz applied (GPOS `kern`): the shaper's advance in font units minus the plain one
-            let kern_units = (f64::from(w) * upem / f64::from(style.size_px)).round() as i64
-                - face.units_advance(id);
-            pen += face.advance(id, face.scale_units(kern_units, f64::from(style.size_px)));
+        let primary_file = self.faces[font].0.0;
+        let mut spans = Vec::new();
+        let (mut start, mut current_file) = (0, primary_file);
+        for (at, ch) in text.char_indices() {
+            let file = if carries_no_own_glyph(ch) {
+                current_file
+            } else if self.faces[font].1.glyph_index(ch).is_some() {
+                primary_file
+            } else {
+                self.fallback_file(ch, style)
+                    .filter(|&f| self.face_index_for_file(f, style).is_some())
+                    .unwrap_or(primary_file)
+            };
+            if file != current_file {
+                spans.push((start, at, current_file));
+                start = at;
+                current_file = file;
+            }
         }
+        spans.push((start, text.len(), current_file));
+        let mut pen = 0i64;
+        let mut glyphs = Vec::new();
+        for (start, end, file) in spans {
+            let face_index = if file == primary_file {
+                font
+            } else {
+                self.face_index_for_file(file, style).unwrap_or(font)
+            };
+            let family = self.files[file].family.clone();
+            let shaped = self.shape_ids(&text[start..end], style, &family);
+            let face = &self.faces[face_index].1;
+            let upem = face.units_per_em() as f64;
+            for (id, w) in shaped {
+                glyphs.push(PlacedGlyph {
+                    id,
+                    x: pen,
+                    face: face_index,
+                });
+                // the pair adjustment HarfBuzz applied (GPOS `kern`): the shaper's advance in font units minus the plain one
+                let kern_units = (f64::from(w) * upem / f64::from(style.size_px)).round() as i64
+                    - face.units_advance(id);
+                pen += face.advance(id, face.scale_units(kern_units, f64::from(style.size_px)));
+            }
+        }
+        let face = &self.faces[font].1;
         let (ascent, descent) = (face.ascent(), face.descent());
+        // A fallback face never changes the line height or baseline; this deliberately differs from Qt.
         Run {
             width: pen as f64 / 64.0,
             baseline: ascent,
@@ -205,9 +327,10 @@ impl TextEngine {
     /// Ink rectangle of the shaped glyphs, measured from the run's top-left.
     /// Advances and line metrics include empty space, so neither describes the visible glyph centre.
     pub fn ink_bounds(&self, run: &Run) -> Option<(f64, f64, f64, f64)> {
-        let face = &self.faces.get(run.font)?.1;
+        self.faces.get(run.font)?;
         let mut bounds: Option<(f64, f64, f64, f64)> = None;
         for glyph in &run.glyphs {
+            let face = &self.faces[glyph.face].1;
             let (left, top, width, height) = face.metrics_box(glyph.id);
             let x0 = glyph.x as f64 / 64.0 + left as f64;
             let x1 = x0 + width as f64;
@@ -220,7 +343,7 @@ impl TextEngine {
         bounds
     }
 
-    fn shape_ids(&mut self, text: &str, style: &TextStyle) -> Vec<(u32, f32)> {
+    fn shape_ids(&mut self, text: &str, style: &TextStyle, family: &str) -> Vec<(u32, f32)> {
         let size = style.size_px;
         let mut buffer = Buffer::new(&mut self.fs, Metrics::new(size, size));
         buffer.set_size(None, None);
@@ -229,7 +352,7 @@ impl TextEngine {
             features.set(FeatureTag::new(b"tnum"), 1);
         }
         let attrs = Attrs::new()
-            .family(Family::Name(&style.family))
+            .family(Family::Name(family))
             .font_features(features);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fs, false);
@@ -300,11 +423,12 @@ impl TextEngine {
         y: f64,
         mut visit: impl FnMut(i64, i64, GlyphBitmap),
     ) {
-        let Some(face) = self.faces.get(run.font).map(|(_, face)| face) else {
+        if self.faces.get(run.font).is_none() {
             return;
-        };
+        }
         let fixed_y = ((y + run.baseline) * style.dpr * 64.0) as i64;
         for g in &run.glyphs {
+            let face = &self.faces[g.face].1;
             let fixed_x = ((g.x as f64 / 64.0 * style.dpr + x * style.dpr) * 64.0) as i64;
             let Some(bmp) = face.bitmap(g.id, style.dpr, face.subpixel_for(fixed_x)) else {
                 continue;
@@ -367,12 +491,12 @@ impl TextEngine {
         if run.glyphs.is_empty() {
             return (0, 0, 0, 0);
         }
-        let face = &self.faces[run.font].1;
         let fixed = |r: f64| (r * 64.0) as i64; // QFixed::fromReal
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
         let ascent = fixed(run.baseline);
         for g in &run.glyphs {
-            let (left, top, width, height) = face.metrics_box(g.id);
+            // each glyph's box comes from its own face: an id of a fallback font means another glyph in the primary one
+            let (left, top, width, height) = self.faces[g.face].1.metrics_box(g.id);
             let gx = (left << 6) + g.x;
             let gy = (-top << 6) + ascent;
             min_x = min_x.min(gx);
@@ -403,16 +527,11 @@ impl TextEngine {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(r, g, b, a));
         paint.anti_alias = true;
-        let Some(face_id) = self
-            .fs
-            .db()
-            .faces()
-            .find(|f| f.families.iter().any(|(n, _)| *n == style.family))
-            .map(|f| f.id)
-        else {
+        if self.faces.get(run.font).is_none() {
             return;
-        };
+        }
         for pg in &run.glyphs {
+            let face_id = self.files[self.faces[pg.face].0.0].id;
             let Ok(gid) = u16::try_from(pg.id) else {
                 continue;
             };
@@ -450,6 +569,13 @@ impl TextEngine {
             }
         }
     }
+}
+
+fn carries_no_own_glyph(ch: char) -> bool {
+    matches!(ch as u32,
+        0x200d | 0xfe0e | 0xfe0f |
+        0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff |
+        0x20d0..=0x20ff | 0xfe20..=0xfe2f)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -724,6 +850,118 @@ fn py_round_div(a: i64, b: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DEJAVU: &str = "/usr/share/fonts/TTF/DejaVuSans.ttf";
+
+    fn fallback_fixture() -> Option<(TextEngine, TextStyle, PathBuf)> {
+        let dir = Path::new("/home/user/ai/claude/setup/desktop/share/fonts");
+        if !Path::new(DEJAVU).exists() || !dir.exists() {
+            eprintln!("fallback test skipped: required font directory or DejaVu Sans is missing");
+            return None;
+        }
+        let settings = FontSettings::default().resolve(1.0);
+        let primary = std::fs::read_dir(dir)
+            .expect("list primary fonts")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.extension().is_some_and(|e| e == "ttf")
+                    && QtFace::new_indexed(p, 0, 24.0, settings, false).is_ok_and(|f| {
+                        f.glyph_index('A').is_some()
+                            && f.glyph_index('B').is_some()
+                            && f.glyph_index('\u{2192}').is_none()
+                    })
+            })
+            .expect("a primary TTF without U+2192");
+        let xml = "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\"><fontconfig></fontconfig>";
+        let fc =
+            FcConfig::from_memory(xml, &[&primary, Path::new(DEJAVU)]).expect("private fontconfig");
+        let engine = TextEngine::with_fontconfig(&[&primary], fc).expect("primary font");
+        let family = engine.files.first().expect("primary face").family.clone();
+        let style = TextStyle {
+            family,
+            size_px: 24.0,
+            colour: [255, 255, 255, 255],
+            tabular_figures: false,
+            bold: false,
+            dpr: 1.0,
+            opacity: 1.0,
+        };
+        Some((engine, style, primary))
+    }
+
+    #[test]
+    fn a_char_the_font_lacks_is_shaped_from_the_fallback_font() {
+        let Some((mut engine, style, primary)) = fallback_fixture() else {
+            return;
+        };
+        let run = engine.shape("A\u{2192}B", &style);
+        let settings = FontSettings::default().resolve(1.0);
+        let own = QtFace::new_indexed(&primary, 0, 24.0, settings, false).unwrap();
+        let dejavu = QtFace::new_indexed(Path::new(DEJAVU), 0, 24.0, settings, false).unwrap();
+        assert_eq!(run.glyphs.len(), 3);
+        assert_eq!(run.glyphs[0].face, run.font);
+        assert_ne!(run.glyphs[1].face, run.font);
+        assert_eq!(run.glyphs[2].face, run.font);
+        assert_eq!(run.glyphs[0].id, own.glyph_index('A').unwrap());
+        assert_eq!(run.glyphs[1].id, dejavu.glyph_index('\u{2192}').unwrap());
+        assert_eq!(run.glyphs[2].id, own.glyph_index('B').unwrap());
+        assert_eq!(
+            (run.width * 64.0) as i64,
+            run.glyphs[2].x
+                + engine.faces[run.glyphs[2].face]
+                    .1
+                    .advance(run.glyphs[2].id, 0)
+        );
+    }
+
+    #[test]
+    fn plain_text_is_shaped_as_before() {
+        let Some((mut engine, style, primary)) = fallback_fixture() else {
+            return;
+        };
+        let run = engine.shape("Plain text 123", &style);
+        let own = QtFace::new_indexed(
+            &primary,
+            0,
+            24.0,
+            FontSettings::default().resolve(1.0),
+            false,
+        )
+        .unwrap();
+        assert_eq!(run.glyphs.len(), "Plain text 123".chars().count());
+        for (glyph, ch) in run.glyphs.iter().zip("Plain text 123".chars()) {
+            assert_eq!(glyph.face, run.font);
+            assert_eq!(glyph.id, own.glyph_index(ch).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_fallback_glyph_is_drawn() {
+        let Some((mut engine, style, _)) = fallback_fixture() else {
+            return;
+        };
+        let run = engine.shape("A\u{2192}B", &style);
+        assert_eq!(run.glyphs.len(), 3);
+        let mut pixmap =
+            Pixmap::new(run.width.ceil() as u32 + 20, run.height.ceil() as u32 + 20).unwrap();
+        engine.draw(&mut pixmap, &run, &style, 5.0, 5.0, Raster::Freetype);
+        let left = 5 + (run.glyphs[1].x >> 6) as usize;
+        let right = 5 + (run.glyphs[2].x >> 6) as usize;
+        assert!((0..pixmap.height() as usize).any(|y| {
+            (left..right).any(|x| pixmap.data()[(y * pixmap.width() as usize + x) * 4 + 3] > 0)
+        }));
+        // a run made of fallback glyphs only: the clip is measured with their own boxes, so the ink is all there
+        let arrows = engine.shape("\u{2192}\u{2192}\u{2192}", &style);
+        let mut wide = Pixmap::new(arrows.width.ceil() as u32 + 20, arrows.height.ceil() as u32 + 20).unwrap();
+        engine.draw(&mut wide, &arrows, &style, 5.0, 5.0, Raster::Freetype);
+        let ink_in = |from: i64, to: i64| (0..wide.height() as usize).any(|y| {
+            (from.max(0) as usize..to as usize).any(|x| wide.data()[(y * wide.width() as usize + x) * 4 + 3] > 0)
+        });
+        for pair in arrows.glyphs.windows(2) {
+            assert!(ink_in(5 + (pair[0].x >> 6), 5 + (pair[1].x >> 6)), "an arrow of the run is missing");
+        }
+    }
 
     #[test]
     fn fixed_digits_shapes() {
