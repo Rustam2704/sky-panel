@@ -100,7 +100,7 @@ fn drag_and_keyboard() {
 fn changed_height_closes() {
     let mut menu = menu(1, Some(true));
     menu.snapshot = sample(2, Some(true));
-    assert_ne!(menu.size(), menu.open_size.expect("open size"));
+    assert_ne!(menu.size_now(), menu.open_size.expect("open size"));
     // The worker refresh path compares the new scene with the opening size.
     assert_eq!(menu.refresh(), Refresh::Close);
 }

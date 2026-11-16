@@ -37,6 +37,7 @@ impl Default for PowerMenu {
 }
 
 impl PowerMenu {
+    fn size_now(&self) -> (i32, i32) { (scene::WIDTH, self.scene().height) }
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
         if self.handle.is_some() { return; }
         self.strings = Strings::load(&|key| std::env::var(key).ok());
@@ -54,7 +55,7 @@ impl PowerMenu {
         scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging }, &self.strings)
     }
     fn check_size(&self) -> Refresh {
-        if self.open_size.is_some_and(|size| size != self.size()) { Refresh::Close } else { Refresh::Repaint }
+        if self.open_size.is_some_and(|size| size != self.size_now()) { Refresh::Close } else { Refresh::Repaint }
     }
     fn send(&mut self, command: PowerCommand) {
         #[cfg(test)] self.sent.push(command.clone());
@@ -106,14 +107,14 @@ impl PowerMenu {
 }
 
 impl MenuBody for PowerMenu {
-    fn size(&self) -> (i32, i32) { (scene::WIDTH, self.scene().height) }
+    fn size(&mut self, _: &mut Ui) -> (i32, i32) { self.size_now() }
     fn opened(&mut self) {
         self.warning = None;
         self.dragging = None;
         self.hover = None;
         self.pressed = None;
         self.focus = None;
-        self.open_size = Some(self.size());
+        self.open_size = Some(self.size_now());
         if let Some(handle) = &self.handle { handle.set_visible(true); }
     }
     fn closed(&mut self) {

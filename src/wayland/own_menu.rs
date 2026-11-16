@@ -14,6 +14,7 @@ use super::app::{App, Plain};
 use super::input::Ev;
 use super::power_popup::PowerMenu;
 use super::audio_popup::AudioMenu;
+use super::session_popup::SessionMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -84,7 +85,7 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power, Audio }
+pub enum MenuKind { Power, Audio, Session }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, Other }
 pub enum After { Nothing, Close, Run(Vec<String>) }
@@ -92,7 +93,7 @@ pub enum After { Nothing, Close, Run(Vec<String>) }
 pub enum Refresh { Same, Repaint, Close }
 
 pub trait MenuBody {
-    fn size(&self) -> (i32, i32);
+    fn size(&mut self, ui: &mut Ui) -> (i32, i32);
     fn opened(&mut self);
     fn closed(&mut self);
     fn refresh(&mut self) -> Refresh;
@@ -110,6 +111,7 @@ pub struct OwnMenus {
     pub open_at_press: Option<MenuKind>,
     pub power: PowerMenu,
     pub audio: AudioMenu,
+    pub session: SessionMenu,
 }
 
 impl OwnMenus {
@@ -118,7 +120,7 @@ impl OwnMenus {
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session }
     }
 }
 
@@ -226,7 +228,9 @@ impl App {
         let body = self.own_menus.body(kind);
         let _ = body.refresh();
         body.opened();
-        let size = body.size();
+        // the size is measured with the menus' `Ui`; without it there is no picture either, and the body is told it did not open
+        let Some(ui) = self.surfaces.menu_mut().1 else { body.closed(); return };
+        let size = body.size(ui);
         layer.set_keyboard_interactivity(super::wifi_popup::interactivity(true));
         surface.commit();
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };

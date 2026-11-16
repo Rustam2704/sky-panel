@@ -91,9 +91,11 @@ pub fn volume_wheel(conn: &Connection, steps: f64) -> zbus::Result<()> {
 // ---------------------------------------------------------------------------------------------------------------------
 
 const META: i32 = 0x1000_0000;
+const SHIFT: i32 = 0x0200_0000;
 const CTRL: i32 = 0x0400_0000;
 const ALT: i32 = 0x0800_0000;
 const KEY_F1: i32 = 0x0100_0030;
+const KEY_E: i32 = 0x45;
 /// `SetShortcutFlag` of kglobalaccel_p.h.
 const SET_PRESENT: u32 = 2;
 /// Not used by the registration any more (R-22: the stored keys win); kept to name what the old flags were.
@@ -108,7 +110,7 @@ pub const DEFAULT_FLAGS: u32 = IS_DEFAULT;
 pub const COMPONENT: &str = "sky-panel";
 pub const COMPONENT_FRIENDLY: &str = "Sky Panel";
 
-/// One shortcut of the panel: Meta+Ctrl+Alt+F<n> opens `menu` at the panel item of kind `item`.
+/// One shortcut of the panel opens `menu` at the panel item of kind `item`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Binding {
     pub action: &'static str,
@@ -119,10 +121,12 @@ pub struct Binding {
 }
 
 /// F1 Wi-Fi (was the networkmanagement applet, applet id 449), F2 sound (volume, 493), F3 power (battery, 500; LIF-009).
-pub const BINDINGS: [Binding; 3] = [
+/// Meta+Shift+E opens the session menu at the power button.
+pub const BINDINGS: [Binding; 4] = [
     Binding { action: "wifi-menu", friendly: "Open the Wi-Fi menu", key: META | CTRL | ALT | KEY_F1, menu: "wifi", item: "wifi" },
     Binding { action: "audio-menu", friendly: "Open the sound menu", key: META | CTRL | ALT | (KEY_F1 + 1), menu: "audio", item: "audio" },
     Binding { action: "power-menu", friendly: "Open the power menu", key: META | CTRL | ALT | (KEY_F1 + 2), menu: "power", item: "battery" },
+    Binding { action: "session-menu", friendly: "Open the session menu", key: META | SHIFT | KEY_E, menu: "session", item: "power" },
 ];
 
 /// The object path of a component (kglobalacceld `Component::dbusPath`).
@@ -297,10 +301,10 @@ mod tests {
 
     // parity: LIF-009 (Meta+Ctrl+Alt+F1/F2/F3 as Qt combines them: Meta 0x10000000, Ctrl 0x04000000, Alt 0x08000000, Key_F1.. 0x01000030..)
     #[test]
-    fn the_three_keys_are_meta_ctrl_alt_f1_f2_f3() {
+    fn the_four_keys_open_their_menus() {
         let keys: Vec<i32> = BINDINGS.iter().map(|b| b.key).collect();
-        assert_eq!(keys, [0x1d00_0030, 0x1d00_0031, 0x1d00_0032]);
-        assert_eq!(BINDINGS.iter().map(|b| (b.menu, b.item)).collect::<Vec<_>>(), [("wifi", "wifi"), ("audio", "audio"), ("power", "battery")]);
+        assert_eq!(keys, [0x1d00_0030, 0x1d00_0031, 0x1d00_0032, 0x1200_0045]);
+        assert_eq!(BINDINGS.iter().map(|b| (b.menu, b.item)).collect::<Vec<_>>(), [("wifi", "wifi"), ("audio", "audio"), ("power", "battery"), ("session", "power")]);
     }
 
     // parity: LIF-009 (the 4-string action id, [key,0,0,0]); R-22: the active call autoloads (the stored keys win), the default call is

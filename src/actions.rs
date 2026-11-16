@@ -104,7 +104,7 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
         "weather" => Do::Menu("weather"),
         "clock" => Do::Menu("time"),
         "date" => Do::Menu("calendar"),
-        "power" => Do::Menu("session"),
+        "power" => Do::Own(MenuKind::Session),
         "battery" => Do::Own(MenuKind::Power),
         "audio" => Do::Own(MenuKind::Audio),
         "cpu" | "memory" | "gpu" => Do::Spawn(btop()),
@@ -386,7 +386,7 @@ mod tests {
             ("layout", Do::SwitchLayout),
             ("date", Do::Menu("calendar")),
             ("clock", Do::Menu("time")),
-            ("power", Do::Menu("session")),
+            ("power", Do::Own(MenuKind::Session)),
             ("telegram", Do::Nothing),
         ];
         for (kind, want) in rows {

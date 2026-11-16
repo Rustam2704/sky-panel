@@ -126,7 +126,7 @@ impl AudioMenu {
     }
 }
 impl MenuBody for AudioMenu {
-    fn size(&self) -> (i32,i32) { (scene::WIDTH,scene::HEIGHT) }
+    fn size(&mut self, _: &mut Ui) -> (i32,i32) { (scene::WIDTH,scene::HEIGHT) }
     fn opened(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(true); } }
     fn closed(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(false); } }
     fn refresh(&mut self) -> Refresh { let Some(h)=&self.handle else { return Refresh::Same }; let next=h.snapshot(); if next==self.snapshot { Refresh::Same } else { self.snapshot=next; self.follow(); Refresh::Repaint } }

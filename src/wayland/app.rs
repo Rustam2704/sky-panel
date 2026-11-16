@@ -741,6 +741,7 @@ impl App {
         let own_kind = match binding.menu {
             "power" => Some(super::own_menu::MenuKind::Power),
             "audio" => Some(super::own_menu::MenuKind::Audio),
+            "session" => Some(super::own_menu::MenuKind::Session),
             _ => None,
         };
         if binding.menu == "wifi" || own_kind.is_some() {
