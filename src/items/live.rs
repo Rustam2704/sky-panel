@@ -298,6 +298,7 @@ impl Live {
 
     pub fn audio_style(&self) -> Option<Rc<AudioStyle>> { self.audio_style.clone() }
     pub fn audio_state(&self) -> Option<crate::data::pulse::AudioState> { self.last.audio }
+    pub fn net_frame(&self) -> Option<&Frame> { self.last.net.as_ref() }
 
     /// Remember a fact; a scene built later replays it.
     pub fn remember(&mut self, feed: &Feed) {

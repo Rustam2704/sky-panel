@@ -258,6 +258,8 @@ pub struct Frame {
     pub gateway: Option<String>,
     pub internet: Option<Summary>,
     pub router: Option<Summary>,
+    /// Content of the speed file read during this pass.
+    pub speed: Option<String>,
 }
 
 /// `STATE` writer: atomic (`netq.json.tmp`, rename), only when the text changed.
@@ -451,7 +453,8 @@ impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
             (PingView::Measuring, "Measuring\u{2026}".to_string())
         };
 
-        let speed = speed_line(self.io.speed_file().as_deref());
+        let speed_file = self.io.speed_file();
+        let speed = speed_line(speed_file.as_deref());
         let gw_text = escape(self.gw.as_deref().unwrap_or("none"));
         let iface_text = escape(iface.as_deref().unwrap_or("none"));
         let tooltip = [
@@ -478,7 +481,7 @@ impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
             down.json(),
             up.json()
         );
-        Frame { art, link_tip, ping_tone, ping, verdict, tooltip, wifi_tooltip, json, iface, gateway: self.gw.clone(), internet: i, router: r }
+        Frame { art, link_tip, ping_tone, ping, verdict, tooltip, wifi_tooltip, json, iface, gateway: self.gw.clone(), internet: i, router: r, speed: speed_file }
     }
 }
 

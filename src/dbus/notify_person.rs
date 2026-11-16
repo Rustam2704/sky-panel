@@ -20,12 +20,17 @@ const NORMAL: u8 = 1;
 
 /// Send one notification of normal urgency; the server's own rule decides how long it stays (`expire_timeout` -1).
 pub fn send(conn: &Connection, summary: &str, body: &str) -> zbus::Result<()> {
+    send_as(conn, APP, ICON, summary, body)
+}
+
+/// Send as a named application with its own icon, retaining the panel's notification defaults.
+pub fn send_as(conn: &Connection, app: &str, icon: &str, summary: &str, body: &str) -> zbus::Result<()> {
     let hints: HashMap<&str, Value<'_>> = HashMap::from([("urgency", Value::U8(NORMAL))]);
     let actions: Vec<&str> = Vec::new();
     let message = Message::method_call(PATH, "Notify")?
         .destination(SERVICE)?
         .interface(SERVICE)?
         .with_flags(Flags::NoReplyExpected)?
-        .build(&(APP, 0u32, ICON, summary, body, actions, hints, -1i32))?;
+        .build(&(app, 0u32, icon, summary, body, actions, hints, -1i32))?;
     conn.send(&message)
 }

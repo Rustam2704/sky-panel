@@ -362,6 +362,7 @@ mod tests {
             gateway: None,
             internet: None,
             router: None,
+            speed: None,
         };
         assert!(item.apply(&frame(Art::Fan { signal: Some(70), dbm: Some(-52) })).is_some());
         assert_eq!(item.picture(), Some(natural_picture()));

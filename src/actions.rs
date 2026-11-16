@@ -100,7 +100,7 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
         },
         "layout" => Do::SwitchLayout,
         "wifi" => Do::Wifi,
-        "ping" => Do::Menu("info"),
+        "ping" => Do::Own(MenuKind::Ping),
         "weather" => Do::Menu("weather"),
         "clock" => Do::Menu("time"),
         "date" => Do::Menu("calendar"),
@@ -376,7 +376,7 @@ mod tests {
         let rows: [(&str, Do); 14] = [
             ("apple", Do::Launcher),
             ("wifi", Do::Wifi),
-            ("ping", Do::Menu("info")),
+            ("ping", Do::Own(MenuKind::Ping)),
             ("cpu", Do::Spawn(btop())),
             ("memory", Do::Spawn(btop())),
             ("gpu", Do::Spawn(btop())),
@@ -489,11 +489,11 @@ mod tests {
     fn a_menu_click_calls_toggle_at_with_the_anchor() {
         let rec = Rec::default();
         let a = actions(&rec);
-        assert_eq!(a.click(&click("ping", "ping", L)), Do::Menu("info"));
-        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("ping", "ping", L) }), Do::Menu("info"));
-        assert_eq!(*rec.0.borrow(), ["menu info 1234 47", "menu info 3291 47"]);
+        assert_eq!(a.click(&click("ping", "ping", L)), Do::Own(MenuKind::Ping));
+        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("ping", "ping", L) }), Do::Own(MenuKind::Ping));
+        assert!(rec.0.borrow().is_empty(), "own menus are handled by the caller");
         assert_eq!(a.click(&click("wifi", "wifi", L)), Do::Wifi);
-        assert_eq!(rec.0.borrow().len(), 2);
+        assert_eq!(rec.0.borrow().len(), 0);
     }
 
     // parity: IND-024 IND-021 INP-005 (the apple closes our menu, then the stock launcher)

@@ -560,8 +560,10 @@ impl App {
     /// battery's bolt and blink start and stop with the reading).
     pub(crate) fn feed(&mut self, feed: Feed) {
         let audio = matches!(feed, Feed::Audio(_));
+        let net = matches!(feed, Feed::Net(_));
         self.inputs.live.remember(&feed);
         if audio { self.own_menu_audio_state(); }
+        if net { self.own_menu_ping_state(); }
         let now_ms = (self.inputs.now() * 1000.0) as i64;
         self.each_panel(|p, env| p.feed(&feed, now_ms, env));
         self.sync_timers();

@@ -15,6 +15,7 @@ use super::input::Ev;
 use super::power_popup::PowerMenu;
 use super::audio_popup::AudioMenu;
 use super::session_popup::SessionMenu;
+use super::ping_popup::PingMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -85,7 +86,7 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power, Audio, Session }
+pub enum MenuKind { Power, Audio, Session, Ping }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, Other }
 pub enum After { Nothing, Close, Run(Vec<String>) }
@@ -112,6 +113,7 @@ pub struct OwnMenus {
     pub power: PowerMenu,
     pub audio: AudioMenu,
     pub session: SessionMenu,
+    pub ping: PingMenu,
 }
 
 impl OwnMenus {
@@ -120,7 +122,7 @@ impl OwnMenus {
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping }
     }
 }
 
@@ -176,6 +178,12 @@ impl App {
             self.own_menu_paint();
         }
     }
+    pub(crate) fn own_menu_ping_state(&mut self) {
+        if self.own_menus.kind() != Some(MenuKind::Ping) { return; }
+        if self.own_menus.ping.set_state(self.inputs.live.net_frame()) {
+            self.own_menu_paint();
+        }
+    }
     pub(crate) fn own_menu_configured(&mut self) {
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.configured = true; }
         self.own_menu_paint();
@@ -225,6 +233,7 @@ impl App {
         self.close_wifi();
         self.actions.close_menu();
         if kind == MenuKind::Audio { self.own_menu_audio_state(); }
+        if kind == MenuKind::Ping { self.own_menus.ping.set_state(self.inputs.live.net_frame()); }
         let body = self.own_menus.body(kind);
         let _ = body.refresh();
         body.opened();

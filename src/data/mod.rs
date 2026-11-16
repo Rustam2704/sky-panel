@@ -30,3 +30,4 @@ pub mod strings;
 pub mod power_menu;
 pub mod audio_menu;
 pub mod session_menu;
+pub mod speedtest;

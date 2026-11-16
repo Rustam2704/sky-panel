@@ -16,6 +16,7 @@ pub mod own_menu;
 pub mod power_popup;
 pub mod audio_popup;
 pub mod session_popup;
+pub mod ping_popup;
 pub mod protocols;
 pub mod seat;
 pub mod seat_tablet;
