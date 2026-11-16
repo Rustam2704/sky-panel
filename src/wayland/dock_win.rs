@@ -178,6 +178,8 @@ pub struct Win {
     pub size: (i32, i32),
     /// how much of the window the picture covers, logical px from the top (`None`: all of it); the blur behind follows it
     shown: Option<i32>,
+    /// the bottom part of the window that holds nothing, logical px ([`Win::set_tail`])
+    tail: i32,
     content: Option<Pixmap>,
     buffer: Option<Buffer>,
     configured: bool,
@@ -231,7 +233,7 @@ impl Win {
         }
         spec.layer.get_popup(&popup);
         surface.commit();
-        Some(Win { which: spec.which, generation: spec.generation, surface, xdg, popup, plasma, viewport, blur, shadow, size: spec.size, shown: None, content: None, buffer: None, configured: false })
+        Some(Win { which: spec.which, generation: spec.generation, surface, xdg, popup, plasma, viewport, blur, shadow, size: spec.size, shown: None, tail: 0, content: None, buffer: None, configured: false })
     }
 
     pub fn surface(&self) -> &WlSurface {
@@ -249,6 +251,12 @@ impl Win {
     /// The picture covers only the top `rows` logical px of the window (the list on its way in or out). Goes out with the next picture.
     pub fn set_shown(&mut self, rows: i32) {
         self.shown = Some(rows);
+    }
+
+    /// The bottom `tail` logical px of the window hold nothing: the picture is empty there and nothing is blurred behind it (a list
+    /// that lost rows under the pointer keeps its window until the pointer is off that part). Goes out with the next picture.
+    pub fn set_tail(&mut self, tail: i32) {
+        self.tail = tail.max(0);
     }
 
     /// The window's last picture before it goes: nothing. An empty picture, no blur behind it, no shadow around it, so what the
@@ -283,13 +291,14 @@ impl Win {
         }
         self.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
         if let Some(blur) = &self.blur {
-            let shown = self.shown.map_or(h, |s| s.clamp(0, h));
+            let body = (h - self.tail).max(0);
+            let shown = self.shown.map_or(body, |s| s.clamp(0, body));
             match Region::new(env.compositor) {
-                // Blur only under the whole window. A strip a few px high (the first frames of the drop-in, the last of the
+                // Blur only under the whole list (the window without its empty tail). A strip a few px high (the first frames of the drop-in, the last of the
                 // drop-out) makes KWin's blur halve it down to a zero-height texture: "Failed to create an offscreen
                 // framebuffer", 154 times a boot (P195). The drop takes 25 ms; the blur joins on its last frame.
-                Ok(region) if shown >= h => {
-                    region.add(0, 0, w, h);
+                Ok(region) if body > 0 && shown >= body => {
+                    region.add(0, 0, w, body);
                     blur.set_blur_region(Some(region.wl_region()));
                 }
                 Ok(_) => blur.set_blur_region(None),
@@ -573,6 +582,13 @@ pub fn paint_list(ui: &mut Ui, cache: &mut Option<ListCache>, look: &ListLook<'_
     let c = cache.as_ref()?;
     let mut out = Pixmap::new(dw, dh)?;
     out.draw_pixmap(0, (look.offset * dpr).round() as i32, c.content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Some(out)
+}
+
+/// `pm` at the top of an empty picture `h` logical px high: the picture of a window that is taller than its list ([`Win::set_tail`]).
+pub fn with_tail(pm: &Pixmap, h: i32, dpr: f64) -> Option<Pixmap> {
+    let mut out = Pixmap::new(pm.width(), device(f64::from(h), dpr))?;
+    out.draw_pixmap(0, 0, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     Some(out)
 }
 

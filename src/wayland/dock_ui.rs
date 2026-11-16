@@ -44,6 +44,8 @@ struct ListWin {
     /// the dialog's position in global logical px
     global: (i32, i32),
     dpr: f64,
+    /// the number of rows the window is as tall as: the list's, or more while the pointer rests where rows were ([`held_by_pointer`])
+    rows: usize,
     pointer: Option<(f64, f64)>,
     /// the row and whether the close button is hovered (what the picture shows)
     hover: Option<(usize, bool)>,
@@ -586,7 +588,7 @@ impl App {
             win.set_content(&mut env, pm);
         }
         log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string())]);
-        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, pointer: None, hover: None, pressed: None, frame_pending: false });
+        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: wins.len(), pointer: None, hover: None, pressed: None, frame_pending: false });
         true
     }
 
@@ -622,6 +624,10 @@ impl App {
         }
         let mut env = Env { globals, compositor, pool, qh };
         if let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, l.dpr) {
+            // a window taller than its list: the rows at the top, nothing below them
+            let (list_h, win_h) = (list::size(wins.len()).1, list::size(l.rows).1);
+            let Some(pm) = (if win_h > list_h { dock_win::with_tail(&pm, win_h, l.dpr) } else { Some(pm) }) else { return };
+            l.win.set_tail(win_h - list_h);
             l.win.set_shown(list::shown(wins.len(), offset));
             l.win.set_content(&mut env, pm);
         }
@@ -635,8 +641,25 @@ impl App {
         l.win.vanish(&mut env);
     }
 
-    /// The open list has another number of rows or another slot: the same window is placed again, centred on its slot.
+    /// The open list has another number of rows or another slot. Rows that went from under the pointer (the window of the last row
+    /// was closed with its close button) leave the window as tall as it was while the pointer rests where they were: a window that
+    /// shrinks away from the pointer sends `leave`, and the list would hide as if the pointer had left it (owner 16.11: closing a
+    /// window with its close button does not close the list). That part is empty; the window takes the list's size once the pointer
+    /// is off it (`dock_list_input`). Any other change places the window again.
     fn dock_list_resize(&mut self, target: &TargetId) {
+        let n = self.dock.ui.lists.get(target).map_or(0, |m| m.wins.len());
+        let Some(l) = self.dock.ui.list.as_mut().filter(|l| &l.target == target) else { return };
+        // the rows moved under a pointer that did not: what it is on now
+        l.hover = l.pointer.and_then(|p| list::row_at(n, p).map(|r| (r, list::on_close_button(r, p))));
+        if held_by_pointer(l.rows, n, l.pointer) {
+            self.dock_list_draw(target);
+            return;
+        }
+        self.dock_list_place(target);
+    }
+
+    /// The list's window takes the size of its rows, centred on its slot: the same window is placed again.
+    fn dock_list_place(&mut self, target: &TargetId) {
         let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
         let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };
         let Some(geo) = self.dock_geo(at) else { return };
@@ -650,6 +673,7 @@ impl App {
         let placed = match dock.ui.list.as_mut().filter(|l| &l.target == target) {
             Some(l) => {
                 l.global = global;
+                l.rows = n;
                 l.win.resize(&mut env, anchor_local, size, Some(global))
             }
             None => return,
@@ -939,6 +963,18 @@ impl App {
         let mut model_acts = self.dock.ui.model(&target).list_hover(hovered);
         model_acts.extend(acts);
         self.dock_apply(&target, model_acts);
+        // a window kept taller than its list (`dock_list_resize`) takes the list's size once the pointer is back on the rows or off the
+        // window; a press on the empty part is a press beside the list: the window gives the place up and the pointer leaves it
+        let list_h = f64::from(list::size(n).1);
+        let settle = match ev {
+            Ev::Enter(p) | Ev::Motion(p) => p.1 < list_h,
+            Ev::Leave | Ev::Cancel => true,
+            Ev::Button { down: true, pos, .. } => pos.1 >= list_h,
+            _ => false,
+        };
+        if settle && self.dock.ui.list.as_ref().is_some_and(|l| l.target == target && l.rows > n) {
+            self.dock_list_place(&target);
+        }
         if let Some((row, button, pos)) = tapped {
             self.dock_row_tapped(&target, row, button, pos, now);
         }
@@ -1176,9 +1212,30 @@ impl App {
     }
 }
 
+/// Does the pointer hold the list's window taller than its rows? `window_rows` is what the window is sized for, `rows` what the list
+/// has now, `pointer` where the pointer is on the window. True when rows went and the pointer is below the ones that stayed.
+fn held_by_pointer(window_rows: usize, rows: usize, pointer: Option<(f64, f64)>) -> bool {
+    rows < window_rows && pointer.is_some_and(|p| p.1 >= f64::from(list::size(rows).1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_that_went_from_under_the_pointer_keep_the_window_until_the_pointer_is_off_them() {
+        let on_row = |i: usize| {
+            let r = list::row_rect(i);
+            Some((r.0 + r.2 - 10.0, r.1 + r.3 / 2.0))
+        };
+        assert!(held_by_pointer(3, 2, on_row(2)), "the last of three rows was closed under the pointer");
+        assert!(held_by_pointer(2, 1, on_row(1)));
+        assert!(!held_by_pointer(3, 2, on_row(0)), "the pointer is on a row that stayed: the window shrinks under it");
+        assert!(!held_by_pointer(3, 2, on_row(1)));
+        assert!(!held_by_pointer(3, 2, None), "no pointer on the list");
+        assert!(!held_by_pointer(2, 3, on_row(2)), "the list grew");
+        assert!(!held_by_pointer(2, 2, on_row(1)));
+    }
 
     #[test]
     fn close_button_press_release_disambiguation() {

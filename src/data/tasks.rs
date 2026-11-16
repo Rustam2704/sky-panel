@@ -125,7 +125,8 @@ pub struct Child {
 pub struct TopRow {
     /// `index` of the delegate: the row number in the sorted model
     pub index: usize,
-    /// key of the first source row (the group's parent stands for it): the identity that survives a re-sort
+    /// the top-level row's own identity (not a source row's key): it survives a re-sort, the row's first window closing and a group
+    /// shrinking to one window; it ends when the row itself goes
     pub key: Key,
     pub app_id: String,
     pub app_name: String,
@@ -313,6 +314,29 @@ fn remove_icon_data(url: &str) -> String {
 // The model
 // ---------------------------------------------------------------------------------------------------------------
 
+/// One top-level row of `TaskGroupingProxyModel::rowMap`: a group (more than one key) or a plain row (one key).
+/// `id` is the row's OWN identity, given when the row is made and kept until the row goes: the original's top-level row (and its QML
+/// delegate) stays the same object when its first window closes or when the group shrinks to one window, so what points at the row
+/// (the open list, the hover, a menu) must not follow the key of whichever window is first at the moment.
+#[derive(Clone, Debug)]
+struct Group {
+    id: Key,
+    keys: Vec<Key>,
+}
+
+impl std::ops::Deref for Group {
+    type Target = Vec<Key>;
+    fn deref(&self) -> &Vec<Key> {
+        &self.keys
+    }
+}
+
+impl std::ops::DerefMut for Group {
+    fn deref_mut(&mut self) -> &mut Vec<Key> {
+        &mut self.keys
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TasksModel {
     /// the concatenation as the last [`TasksModel::apply`] gave it
@@ -322,7 +346,9 @@ pub struct TasksModel {
     /// the rows the filter proxy lets through, in concatenation order
     filtered: Vec<Key>,
     /// `TaskGroupingProxyModel::rowMap`: every inner list is a group (size > 1) or a plain row (size 1)
-    groups: Vec<Vec<Key>>,
+    groups: Vec<Group>,
+    /// the number the next top-level row's id is made of
+    next_group: u64,
     /// startup rows `TasksModel::filterAcceptsRow` dropped
     startup_hidden: HashSet<Key>,
     /// `launcherSortingDirty`
@@ -458,7 +484,7 @@ impl TasksModel {
             self.sort_map = self.rows.iter().map(|r| r.key.clone()).collect();
             self.stable_sort_map(false);
             // consolidate the map entries of the groups
-            let groups: Vec<Vec<Key>> = self.groups.iter().filter(|g| g.len() > 1).cloned().collect();
+            let groups: Vec<Vec<Key>> = self.groups.iter().filter(|g| g.len() > 1).map(|g| g.keys.clone()).collect();
             for g in groups {
                 self.consolidate(&g);
             }
@@ -612,7 +638,9 @@ impl TasksModel {
             match self.try_to_group(k) {
                 Some(g) => joined.push(self.groups[g][0].clone()),
                 None => {
-                    self.groups.push(vec![k.clone()]);
+                    let id = format!("g:{}", self.next_group);
+                    self.next_group += 1;
+                    self.groups.push(Group { id, keys: vec![k.clone()] });
                     top_level_insert = true;
                 }
             }
@@ -653,12 +681,12 @@ impl TasksModel {
 
     /// The top-level rows in display order: the groups, sorted by the map position of their first row; hidden startup rows dropped.
     pub fn view(&self) -> Vec<TopRow> {
-        let mut tops: Vec<(usize, &Vec<Key>)> = self.groups.iter().filter(|g| !self.startup_hidden.contains(&g[0])).map(|g| (self.map_pos(&g[0]).unwrap_or(usize::MAX), g)).collect();
+        let mut tops: Vec<(usize, &Group)> = self.groups.iter().filter(|g| !self.startup_hidden.contains(&g[0])).map(|g| (self.map_pos(&g[0]).unwrap_or(usize::MAX), g)).collect();
         tops.sort_by_key(|(p, _)| *p);
         tops.into_iter().enumerate().filter_map(|(index, (_, g))| self.top_row(index, g)).collect()
     }
 
-    fn top_row(&self, index: usize, group: &[Key]) -> Option<TopRow> {
+    fn top_row(&self, index: usize, group: &Group) -> Option<TopRow> {
         let first = self.row(group.first()?)?;
         let members: Vec<&Row> = group.iter().filter_map(|k| self.row(k)).collect();
         let is_group = group.len() > 1;
@@ -681,7 +709,7 @@ impl TasksModel {
         }
         Some(TopRow {
             index,
-            key: first.key.clone(),
+            key: group.id.clone(),
             app_id: first.app_id.clone(),
             app_name: first.app_name.clone(),
             launcher_url: first.launcher_url.clone(),
@@ -702,9 +730,14 @@ impl TasksModel {
         })
     }
 
-    /// The group (list of keys) a top-level row stands for.
+    /// The group (list of source row keys) a top-level row stands for; `key` is the top-level row's ([`TopRow::key`]).
     pub fn group_of(&self, key: &str) -> Option<&[Key]> {
-        self.groups.iter().find(|g| g.first().map(String::as_str) == Some(key)).map(Vec::as_slice)
+        self.groups.iter().find(|g| g.id == key).map(|g| g.keys.as_slice())
+    }
+
+    /// Where the first source row of a top-level row sits in the sort map.
+    fn top_pos(&self, key: &str) -> Option<usize> {
+        self.map_pos(self.group_of(key)?.first()?)
     }
 
     // ----------------------------------------------------------------------------------------- move and syncLaunchers
@@ -728,7 +761,7 @@ impl TasksModel {
             return false;
         }
         let adjacent = view.get(new_pos).map(|r| r.key.clone());
-        let (Some(from), Some(to)) = (self.map_pos(&view[row].key), self.map_pos(&view[new_pos].key)) else { return false };
+        let (Some(from), Some(to)) = (self.top_pos(&view[row].key), self.top_pos(&view[new_pos].key)) else { return false };
         let k = self.sort_map.remove(from);
         self.sort_map.insert(to, k);
         // a moved group parent: its children follow
@@ -972,6 +1005,38 @@ mod tests {
         // the second window closes: the group dissolves into the plain row
         m.apply(rows(vec![kitty(1), win(2, "gimp", &url("gimp"))], vec![], &PINNED), None);
         assert_eq!(names(&m), ["W:kitty 1", "L:firefox", "L:dolphin", "W:gimp 2"]);
+    }
+
+    // Owner 16.11: closing a window of a program with several windows must not close the list of its windows. The list is held by the
+    // top-level row's key, so the key must stay the row's own while the row lives (the original's group parent row and its delegate
+    // stay through `sourceRowsAboutToBeRemoved` of any child).
+    #[test]
+    fn a_top_level_row_keeps_its_key_while_its_windows_close_one_by_one() {
+        let mut m = TasksModel::new();
+        let kitty = |n| win(n, "kitty", &url("kitty"));
+        let gimp = || win(9, "gimp", &url("gimp"));
+        m.apply(rows(vec![kitty(1), gimp(), kitty(2), kitty(3)], vec![], &PINNED), None);
+        let key = m.view()[0].key.clone();
+        let uuids = |m: &TasksModel| m.view()[0].children.iter().map(|c| c.uuid.clone()).collect::<Vec<_>>();
+        assert_eq!(uuids(&m), ["1", "2", "3"]);
+        // the FIRST window of the group closes: the same row, two children
+        m.apply(rows(vec![gimp(), kitty(2), kitty(3)], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["G:kitty", "L:firefox", "L:dolphin", "W:gimp 9"]);
+        assert_eq!((m.view()[0].key.clone(), uuids(&m)), (key.clone(), vec!["2".to_string(), "3".to_string()]));
+        // the last one closes: the same row is a plain window row now
+        m.apply(rows(vec![gimp(), kitty(2)], vec![], &PINNED), None);
+        let v = m.view();
+        assert_eq!((v[0].key.clone(), v[0].is_group_parent, v[0].uuid.as_str()), (key.clone(), false, "2"));
+        // a window joins it again: still the same row
+        m.apply(rows(vec![gimp(), kitty(2), kitty(4)], vec![], &PINNED), None);
+        assert_eq!((m.view()[0].key.clone(), uuids(&m)), (key.clone(), vec!["2".to_string(), "4".to_string()]));
+        // every key is one row's
+        let keys: HashSet<Key> = m.view().into_iter().map(|r| r.key).collect();
+        assert_eq!(keys.len(), m.view().len());
+        // the row goes with its last window: the launcher that comes back is another row
+        m.apply(rows(vec![gimp()], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin", "W:gimp 9"]);
+        assert!(m.view().iter().all(|r| r.key != key));
     }
 
     // parity: DIX-004: Plasma 6.8 leaves an urgent window outside its group
