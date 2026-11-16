@@ -262,21 +262,26 @@ impl Worker {
                 let _ = self.run_command("set-mic-mute", "pactl", &["set-source-mute", "@DEFAULT_SOURCE@", if on { "1" } else { "0" }]);
             }
             AudioCommand::SetSink(sink) => {
-                // `apply_sink`: change the default, then move each existing playback stream.
+                // `apply_sink`: change the default, then move each existing playback stream. The streams go to "the default device",
+                // not to this device by name: a stream moved to a name stops following the default (a Bluetooth speaker, the dock
+                // coming and going), and WirePlumber saves the name as the target of the WHOLE program, so its next streams play
+                // into that device even when nothing is connected to it (P199: no sound in YouTube). A move to the default clears
+                // the saved target (run live 14.11: the metadata gets target -1).
                 let _ = self.run_command("set-sink", "pactl", &["set-default-sink", &sink]);
                 if let Some(inputs) = self.run_command("sink-inputs", "pactl", &["list", "short", "sink-inputs"]) {
                     for id in stream_ids(&inputs) {
-                        let _ = self.run_command("move-sink-input", "pactl", &["move-sink-input", id, &sink]);
+                        let _ = self.run_command("move-sink-input", "pactl", &["move-sink-input", id, "@DEFAULT_SINK@"]);
                     }
                 }
                 self.read_devices();
             }
             AudioCommand::SetSource(source) => {
-                // `apply_source`: change the default, then move each existing capture stream.
+                // `apply_source`: change the default, then move each existing capture stream, to "the default device" as the
+                // playback streams above.
                 let _ = self.run_command("set-source", "pactl", &["set-default-source", &source]);
                 if let Some(outputs) = self.run_command("source-outputs", "pactl", &["list", "short", "source-outputs"]) {
                     for id in stream_ids(&outputs) {
-                        let _ = self.run_command("move-source-output", "pactl", &["move-source-output", id, &source]);
+                        let _ = self.run_command("move-source-output", "pactl", &["move-source-output", id, "@DEFAULT_SOURCE@"]);
                     }
                 }
                 self.read_devices();
