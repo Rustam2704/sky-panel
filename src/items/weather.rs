@@ -188,6 +188,7 @@ pub fn ink_box(pm: &Pixmap) -> (i32, i32, i32, i32) {
 }
 
 impl Icon {
+    pub fn pixmap(&self) -> &Pixmap { &self.pm }
     pub fn load(path: &Path) -> Option<Icon> {
         Self::load_at(path, 48)
     }

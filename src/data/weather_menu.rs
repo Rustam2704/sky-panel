@@ -1,0 +1,535 @@
+//! Data and workers for the hourly weather menu. The window is a separate consumer of this module.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::data::clock;
+use crate::data::strings::Strings;
+use crate::data::weather::{self, Fetched, Http, Paths, UreqHttp};
+use crate::settings::pyvalue::{py_float_repr, round_half_even};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub time: String,
+    pub current: bool,
+    pub night: bool,
+    pub icon: String,
+    pub condition: String,
+    pub temperature: String,
+    pub sign: i8,
+}
+
+fn hour(text: &str) -> Option<&str> {
+    let b = text.as_bytes();
+    if b.len() < 16 || ![0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15].iter().all(|&i| b[i].is_ascii_digit())
+        || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':'
+        || b[11] > b'2' || (b[11] == b'2' && b[12] > b'3') || b[14] > b'5' { return None; }
+    text.get(11..13)
+}
+
+fn rounded_sign(value: f64) -> i8 {
+    let n = round_half_even(value);
+    if n > 0.0 { 1 } else if n < 0.0 { -1 } else { 0 }
+}
+
+pub fn format_temperature(value: f64) -> String {
+    let n = round_half_even(value);
+    if n > 0.0 { format!("+{n:.0}°") }
+    else if n < 0.0 { format!("−{:.0}°", -n) }
+    else { "0°".into() }
+}
+
+pub fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect(),
+        None => String::new(),
+    }
+}
+
+pub fn hourly_rows(strings: &Strings, cache: Option<&Value>) -> Vec<Row> {
+    let Some(hourly) = cache.and_then(|c| c.get("hourly")).and_then(Value::as_object) else { return Vec::new() };
+    let arrays: Option<Vec<&Vec<Value>>> = ["time", "weather_code", "temperature_2m", "is_day"]
+        .iter().map(|key| hourly.get(*key).and_then(Value::as_array).filter(|a| a.len() >= 24)).collect();
+    let Some(arrays) = arrays else { return Vec::new() };
+    let current_hour: String = cache.and_then(|c| c.get("current")).and_then(|c| c.get("time"))
+        .and_then(Value::as_str).unwrap_or("").chars().take(13).collect();
+    let mut rows = Vec::with_capacity(24);
+    for i in 0..24 {
+        let Some(timestamp) = arrays[0][i].as_str() else { return Vec::new() };
+        let Some(hh) = hour(timestamp) else { return Vec::new() };
+        let Some(code) = arrays[1][i].as_f64().filter(|_| arrays[1][i].is_number()) else { return Vec::new() };
+        let Some(temp) = arrays[2][i].as_f64().filter(|_| arrays[2][i].is_number()) else { return Vec::new() };
+        let code = code.trunc() as i64;
+        let night = !weather::truthy(&arrays[3][i]);
+        let key = format!("weather.wmo.{code}");
+        let label = strings.t(&key);
+        let condition = capitalize(if label == key { strings.t("weather.no_data") } else { label });
+        rows.push(Row { time: format!("{hh}:00"), current: timestamp.get(..13) == Some(current_hour.as_str()), night,
+            icon: weather::icon_file(Some(code), !night), condition, temperature: format_temperature(temp), sign: rounded_sign(temp) });
+    }
+    rows
+}
+
+pub fn place_path(location: &Path) -> PathBuf { location.with_file_name("weather-place") }
+
+pub fn place_name(place_file: Option<&str>, cache: Option<&Value>, lat_lon: (f64, f64)) -> String {
+    if let Some(place) = place_file.map(str::trim).filter(|s| !s.is_empty()) { return place.into(); }
+    if let Some(tz) = cache.and_then(|c| c.get("timezone")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return tz.replace('_', " ");
+    }
+    format!("{:.4}, {:.4}", lat_lon.0, lat_lon.1)
+}
+
+pub fn updated_text(strings: &Strings, cache: Option<&Value>) -> String {
+    let when = cache.and_then(|c| c.get("fetched")).and_then(Value::as_f64).filter(|n| n.is_finite())
+        .and_then(|n| clock::strftime_local(n.trunc() as i64, "%H:%M")).unwrap_or_else(|| "—".into());
+    strings.t1("weather.updated", &when)
+}
+
+pub fn quote_plus(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => out.push(byte as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub fn more_argv(place: &str) -> Vec<String> {
+    vec!["gio".into(), "open".into(), format!("https://www.google.com/search?q={}", quote_plus(&format!("{place} weather")))]
+}
+
+pub fn reference_scale(panel_screen_json: Option<&str>) -> f64 {
+    let parsed = panel_screen_json.and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let Some(obj) = parsed.as_ref().and_then(Value::as_object) else { return 1.0 };
+    for key in ["reference", "physical"] {
+        if let Some(n) = obj.get(key).filter(|v| v.is_number()).and_then(Value::as_f64).filter(|n| *n != 0.0) { return n; }
+    }
+    1.0
+}
+
+pub fn icon_px(reference: f64) -> i32 { round_half_even(1.5 * 48.0 / reference) as i32 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Located { pub lat: f64, pub lon: f64, pub place: String }
+
+fn coordinate(data: &Value, key: &str, min: f64, max: f64) -> Option<f64> {
+    data.get(key).filter(|v| v.is_number()).and_then(Value::as_f64).filter(|v| v.is_finite() && (min..=max).contains(v))
+}
+
+pub fn parse_location(data: &Value) -> Result<Located, String> {
+    if !data.is_object() || data.get("success") != Some(&Value::Bool(true)) { return Err("Location lookup failed".into()); }
+    let lat = coordinate(data, "latitude", -90.0, 90.0).ok_or("Invalid location coordinates")?;
+    let lon = coordinate(data, "longitude", -180.0, 180.0).ok_or("Invalid location coordinates")?;
+    let city = data.get("city").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("Location name is missing")?;
+    let country = data.get("country").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("Location name is missing")?;
+    Ok(Located { lat, lon, place: format!("{city}, {country}") })
+}
+
+pub fn access_points(nmcli_stdout: &str) -> Vec<(String, i64)> {
+    nmcli_stdout.lines().filter_map(|line| {
+        let unescaped = line.replace("\\:", ":");
+        let (mac, signal) = unescaped.rsplit_once(':')?;
+        if mac.is_empty() || signal.is_empty() || !signal.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        Some((mac.to_ascii_lowercase(), signal.parse::<i64>().ok()? / 2 - 100))
+    }).collect()
+}
+
+pub fn geolocate_body(aps: &[(String, i64)]) -> String {
+    json!({ "wifiAccessPoints": aps.iter().map(|(mac, signal)| json!({ "macAddress": mac, "signalStrength": signal })).collect::<Vec<_>>(),
+        "considerIp": false }).to_string()
+}
+
+pub fn wifi_fix(answer: &Value) -> Result<(f64, f64), String> {
+    let loc = answer.get("location").ok_or("Invalid Wi-Fi location")?;
+    let lat = loc.get("lat").filter(|v| v.is_number()).and_then(Value::as_f64).ok_or("Invalid Wi-Fi location")?;
+    let lon = loc.get("lng").filter(|v| v.is_number()).and_then(Value::as_f64).ok_or("Invalid Wi-Fi location")?;
+    let accuracy = answer.get("accuracy").filter(|v| v.is_number()).and_then(Value::as_f64).unwrap_or(1e9);
+    if accuracy > 20_000.0 { return Err("Wi-Fi location too rough".into()); }
+    Ok((lat, lon))
+}
+
+pub fn reverse_url(lat: f64, lon: f64) -> String {
+    format!("https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={}&lon={}&zoom=10&accept-language=en",
+        py_float_repr(lat), py_float_repr(lon))
+}
+
+pub fn town(answer: &Value, lat: f64, lon: f64) -> Result<Located, String> {
+    let address = answer.get("address");
+    let city = ["city", "town", "village", "municipality", "county"].iter().find_map(|key| {
+        address.and_then(|a| a.get(*key)).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+    });
+    parse_location(&json!({ "success": true, "latitude": lat, "longitude": lon, "city": city,
+        "country": address.and_then(|a| a.get("country")) }))
+}
+
+pub trait Net: Send + Sync {
+    fn wifi_list(&self) -> Result<String, String>;
+    fn get(&self, url: &str, user_agent: Option<&str>, timeout: Duration) -> Result<Vec<u8>, String>;
+    fn post_json(&self, url: &str, body: &str, user_agent: &str, timeout: Duration) -> Result<Vec<u8>, String>;
+}
+
+pub struct SystemNet;
+
+impl Net for SystemNet {
+    fn wifi_list(&self) -> Result<String, String> {
+        let output = Command::new("nmcli").args(["-w", "8", "-t", "-f", "BSSID,SIGNAL", "device", "wifi", "list", "--rescan", "no"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).output().map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn get(&self, url: &str, user_agent: Option<&str>, timeout: Duration) -> Result<Vec<u8>, String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).build().into();
+        let request = agent.get(url);
+        let request = if let Some(value) = user_agent { request.header("User-Agent", value) } else { request };
+        let mut response = request.call().map_err(|e| e.to_string())?;
+        response.body_mut().read_to_vec().map_err(|e| e.to_string())
+    }
+
+    fn post_json(&self, url: &str, body: &str, user_agent: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).build().into();
+        let mut response = agent.post(url).header("User-Agent", user_agent).header("Content-Type", "application/json")
+            .send(body).map_err(|e| e.to_string())?;
+        response.body_mut().read_to_vec().map_err(|e| e.to_string())
+    }
+}
+
+fn json_body(bytes: Vec<u8>) -> Result<Value, String> { serde_json::from_slice(&bytes).map_err(|e| e.to_string()) }
+
+pub fn locate(net: &dyn Net) -> Result<Located, String> {
+    let wifi = (|| {
+        let aps = access_points(&net.wifi_list()?);
+        if aps.len() < 2 { return Err("Too few Wi-Fi networks around".into()); }
+        let answer = json_body(net.post_json("https://api.beacondb.net/v1/geolocate", &geolocate_body(&aps), "sky-desktop", Duration::from_secs(10))?)?;
+        let (lat, lon) = wifi_fix(&answer)?;
+        let answer = json_body(net.get(&reverse_url(lat, lon), Some("sky-desktop weather"), Duration::from_secs(8))?)?;
+        town(&answer, lat, lon)
+    })();
+    if let Ok(found) = wifi { return Ok(found); }
+    parse_location(&json_body(net.get("https://ipwho.is/", None, Duration::from_secs(8))?)?)
+}
+
+fn write_replace(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, path)
+}
+
+pub fn store_location(paths: &Paths, located: &Located) -> std::io::Result<()> {
+    if let Some(parent) = paths.location.parent() { fs::create_dir_all(parent)?; }
+    write_replace(&paths.location, &format!("{} {}\n", py_float_repr(located.lat), py_float_repr(located.lon)))?;
+    write_replace(&place_path(&paths.location), &format!("{}\n", located.place))
+}
+
+pub fn update_location(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
+    let located = locate(net)?;
+    store_location(paths, &located).map_err(|e| e.to_string())?;
+    match weather::fetch_now(paths, http, now, true) {
+        Ok(Fetched::Done) => Ok(located.place),
+        _ => Err("Weather refresh failed".into()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event { Fetch(Fetched), Located(Result<String, String>) }
+
+pub struct Service {
+    paths: Paths,
+    runtime: PathBuf,
+    inbox: Arc<Mutex<Vec<Event>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    http: Arc<dyn Fn() -> Box<dyn Http> + Send + Sync>,
+    net: Arc<dyn Net>,
+}
+
+impl Service {
+    pub fn new(env: &dyn Fn(&str) -> Option<String>, wake: Arc<dyn Fn() + Send + Sync>) -> Service {
+        Service::with(Paths::from_env(env), PathBuf::from(env("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into())),
+            wake, Arc::new(|| Box::new(UreqHttp::new())), Arc::new(SystemNet))
+    }
+
+    pub fn with(paths: Paths, runtime: PathBuf, wake: Arc<dyn Fn() + Send + Sync>,
+        http: Arc<dyn Fn() -> Box<dyn Http> + Send + Sync>, net: Arc<dyn Net>) -> Service {
+        Service { paths, runtime, inbox: Arc::new(Mutex::new(Vec::new())), wake, http, net }
+    }
+
+    pub fn cache(&self) -> Option<Value> { weather::load_cache(&self.paths.cache) }
+
+    pub fn place(&self, cache: Option<&Value>) -> String {
+        let place = fs::read_to_string(place_path(&self.paths.location)).ok();
+        place_name(place.as_deref(), cache, weather::read_lat_lon(&self.paths.location))
+    }
+
+    pub fn icon_px(&self) -> i32 {
+        let screen = fs::read_to_string(self.runtime.join("sky-genmon/panel-screen.json")).ok();
+        icon_px(reference_scale(screen.as_deref()))
+    }
+
+    pub fn fetch(&self) {
+        let (paths, inbox, wake, http) = (self.paths.clone(), Arc::clone(&self.inbox), Arc::clone(&self.wake), Arc::clone(&self.http));
+        if let Err(e) = std::thread::Builder::new().name("weather-menu-fetch".into()).spawn(move || {
+            let client = (http)();
+            let fetched = weather::fetch_now(&paths, client.as_ref(), &weather::wall_now, false).unwrap_or(Fetched::Failed);
+            inbox.lock().unwrap_or_else(PoisonError::into_inner).push(Event::Fetch(fetched));
+            wake();
+        }) { crate::log::warn("weather-menu-fetch-thread-failed", &[("error", &e.to_string())]); }
+    }
+
+    pub fn locate(&self, strings: &Strings) {
+        let (paths, inbox, wake, http, net) = (self.paths.clone(), Arc::clone(&self.inbox), Arc::clone(&self.wake),
+            Arc::clone(&self.http), Arc::clone(&self.net));
+        let title = strings.t("weather.city").to_string();
+        let failure = strings.t("weather.location_failed").to_string();
+        if let Err(e) = std::thread::Builder::new().name("weather-menu-locate".into()).spawn(move || {
+            let client = (http)();
+            let result = update_location(&paths, net.as_ref(), client.as_ref(), &weather::wall_now).map_err(|reason| {
+                let text = format!("{failure}: {reason}");
+                match crate::dbus::connect_session() {
+                    Ok(bus) => if let Err(e) = crate::dbus::notify_person::send(&bus, &title, &text) {
+                        crate::log::warn("weather-menu-notify-failed", &[("error", &e.to_string())]);
+                    },
+                    Err(e) => crate::log::warn("weather-menu-bus-failed", &[("error", &e.to_string())]),
+                }
+                text
+            });
+            inbox.lock().unwrap_or_else(PoisonError::into_inner).push(Event::Located(result));
+            wake();
+        }) { crate::log::warn("weather-menu-locate-thread-failed", &[("error", &e.to_string())]); }
+    }
+
+    pub fn take(&self) -> Vec<Event> { std::mem::take(&mut *self.inbox.lock().unwrap_or_else(PoisonError::into_inner)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("weather-menu-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir_all(&path).expect("temporary directory");
+            Temp(path)
+        }
+        fn paths(&self) -> Paths { Paths::new(self.0.join("cache/panel-weather.json"), self.0.join("config/weather")) }
+    }
+    impl Drop for Temp { fn drop(&mut self) { fs::remove_dir_all(&self.0).expect("remove temporary directory"); } }
+
+    fn forecast() -> Value {
+        let times: Vec<_> = (0..24).map(|i| format!("2026-11-{:02}T{:02}:00", 17 + (4 + i) / 24, (4 + i) % 24)).collect();
+        let mut codes = vec![3; 24];
+        codes[3] = 61;
+        codes[9] = 2;
+        json!({ "current": { "time": "2026-11-17T04:15", "weather_code": 3, "temperature_2m": 5.5,
+                "apparent_temperature": 4.0 },
+            "hourly": { "time": times, "weather_code": codes,
+                "temperature_2m": (0..24).map(|i| 5.5 - i as f64 * 0.2).collect::<Vec<_>>(),
+                "is_day": (0..24).map(|i| if i < 4 { 0 } else { 1 }).collect::<Vec<_>>() },
+            "daily": { "temperature_2m_min": [0.0], "temperature_2m_max": [10.0] } })
+    }
+
+    #[test]
+    fn rows_and_invalid_rows() {
+        let strings = Strings::english();
+        let mut cache = forecast();
+        let rows = hourly_rows(&strings, Some(&cache));
+        assert_eq!(rows.len(), 24);
+        assert_eq!(rows[0], Row { time: "04:00".into(), current: true, night: true, icon: "overcast.png".into(),
+            condition: "Overcast".into(), temperature: "+6°".into(), sign: 1 });
+        assert_eq!((&rows[3].condition, &rows[3].icon), (&"Rain".into(), &"rain.png".into()));
+        assert_eq!(rows[9].condition, "Partly cloudy");
+        assert_eq!(rows[9].icon, "partly-cloudy-day.png");
+        assert!(!rows[9].night);
+        assert_eq!(rows[20].time, "00:00");
+        cache["hourly"]["weather_code"][0] = json!(4);
+        assert_eq!(hourly_rows(&strings, Some(&cache))[0].condition, "No data");
+        cache["hourly"]["time"].as_array_mut().expect("time array").pop();
+        assert!(hourly_rows(&strings, Some(&cache)).is_empty());
+        let mut cache = forecast();
+        cache["hourly"]["temperature_2m"][5] = json!("5.3");
+        assert!(hourly_rows(&strings, Some(&cache)).is_empty());
+        cache["hourly"]["temperature_2m"][5] = json!(5.3);
+        cache["hourly"]["time"][5] = json!("yesterday");
+        assert!(hourly_rows(&strings, Some(&cache)).is_empty());
+        assert!(hourly_rows(&strings, Some(&json!({}))).is_empty());
+        assert!(hourly_rows(&strings, None).is_empty());
+    }
+
+    #[test]
+    fn text_helpers() {
+        for (n, expected) in [(0.4, "0°"), (0.5, "0°"), (1.5, "+2°"), (-0.5, "0°"), (-0.6, "−1°"),
+            (-12.3, "−12°"), (25.0, "+25°")] { assert_eq!(format_temperature(n), expected); }
+        assert_eq!(capitalize("heavy Freezing drizzle"), "Heavy freezing drizzle");
+        assert_eq!(capitalize(""), "");
+        assert_eq!(capitalize("ясно"), "Ясно");
+        let cache = json!({ "timezone": "Europe/Kyiv", "fetched": 1_700_000_000.75 });
+        assert_eq!(place_name(Some(" Zhytomyr, Ukraine\n"), Some(&cache), (0.0, 0.0)), "Zhytomyr, Ukraine");
+        assert_eq!(place_name(None, Some(&cache), (0.0, 0.0)), "Europe/Kyiv");
+        assert_eq!(place_name(Some("  "), Some(&json!({ "timezone": "America/New_York" })), (0.0, 0.0)), "America/New York");
+        assert_eq!(place_name(None, None, (50.26, 28.67)), "50.2600, 28.6700");
+        let strings = Strings::english();
+        assert_eq!(updated_text(&strings, None), "Open-Meteo · updated —");
+        let updated = updated_text(&strings, Some(&cache));
+        let suffix = updated.rsplit_once(' ').expect("updated text").1;
+        assert!(suffix.len() == 5 && suffix.as_bytes()[2] == b':' && suffix[..2].bytes().all(|b| b.is_ascii_digit())
+            && suffix[3..].bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(quote_plus("Zhytomyr, Ukraine weather"), "Zhytomyr%2C+Ukraine+weather");
+        assert_eq!(quote_plus("Київ"), "%D0%9A%D0%B8%D1%97%D0%B2");
+        assert_eq!(more_argv("Zhytomyr, Ukraine")[2], "https://www.google.com/search?q=Zhytomyr%2C+Ukraine+weather");
+        assert_eq!(place_path(Path::new("/tmp/weather")), Path::new("/tmp/weather-place"));
+    }
+
+    #[test]
+    fn scale_helpers() {
+        for (source, expected) in [(Some(r#"{"reference":1.4,"physical":1.4}"#), 1.4),
+            (Some(r#"{"physical":2}"#), 2.0), (Some(r#"{"reference":0,"physical":1.25}"#), 1.25),
+            (None, 1.0), (Some("x"), 1.0), (Some("[]"), 1.0)] { assert_eq!(reference_scale(source), expected); }
+        assert_eq!(icon_px(1.4), 51);
+        assert_eq!(icon_px(1.0), 72);
+    }
+
+    #[test]
+    fn location_parsing() {
+        let good = json!({ "success": true, "latitude": 50.2547, "longitude": 28.6587,
+            "city": " Zhytomyr ", "country": " Ukraine " });
+        assert_eq!(parse_location(&good), Ok(Located { lat: 50.2547, lon: 28.6587, place: "Zhytomyr, Ukraine".into() }));
+        let mut bad = good.clone();
+        bad["success"] = json!(false);
+        assert_eq!(parse_location(&bad), Err("Location lookup failed".into()));
+        for latitude in [json!(true), json!(91), json!("50")] {
+            bad = good.clone(); bad["latitude"] = latitude;
+            assert_eq!(parse_location(&bad), Err("Invalid location coordinates".into()));
+        }
+        for city in [json!(" "), Value::Null] {
+            bad = good.clone(); bad["city"] = city;
+            assert_eq!(parse_location(&bad), Err("Location name is missing".into()));
+        }
+        let aps = access_points("AA\\:BB\\:CC\\:DD\\:EE\\:FF:72\n\\:x\n11\\:22\\:33\\:44\\:55\\:66:abc\n");
+        assert_eq!(aps, vec![("aa:bb:cc:dd:ee:ff".into(), -64)]);
+        assert_eq!(serde_json::from_str::<Value>(&geolocate_body(&aps)).expect("JSON body"),
+            json!({ "wifiAccessPoints": [{ "macAddress": "aa:bb:cc:dd:ee:ff", "signalStrength": -64 }], "considerIp": false }));
+        let answer = json!({ "location": { "lat": 50.0, "lng": 28.0 }, "accuracy": 20000 });
+        assert_eq!(wifi_fix(&answer), Ok((50.0, 28.0)));
+        assert_eq!(wifi_fix(&json!({ "location": { "lat": 50.0, "lng": 28.0 }, "accuracy": 20001 })), Err("Wi-Fi location too rough".into()));
+        assert_eq!(wifi_fix(&json!({ "location": { "lat": 50.0, "lng": 28.0 } })), Err("Wi-Fi location too rough".into()));
+        assert!(wifi_fix(&json!({})).is_err());
+        assert_eq!(reverse_url(50.2547, 28.6587),
+            "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=50.2547&lon=28.6587&zoom=10&accept-language=en");
+        assert_eq!(town(&json!({ "address": { "town": "Zhytomyr", "country": "Ukraine" } }), 50.0, 28.0),
+            Ok(Located { lat: 50.0, lon: 28.0, place: "Zhytomyr, Ukraine".into() }));
+        assert_eq!(town(&json!({ "address": { "country": "Ukraine" } }), 50.0, 28.0), Err("Location name is missing".into()));
+    }
+
+    struct FakeNet { wifi: String, post_fails: bool, ip_fails: bool, urls: Mutex<Vec<String>> }
+    impl FakeNet {
+        fn new(wifi: &str) -> Self { Self { wifi: wifi.into(), post_fails: false, ip_fails: false, urls: Mutex::new(Vec::new()) } }
+        fn urls(&self) -> Vec<String> { self.urls.lock().expect("URLs lock").clone() }
+    }
+    impl Net for FakeNet {
+        fn wifi_list(&self) -> Result<String, String> { Ok(self.wifi.clone()) }
+        fn get(&self, url: &str, _: Option<&str>, _: Duration) -> Result<Vec<u8>, String> {
+            self.urls.lock().expect("URLs lock").push(url.into());
+            if url == "https://ipwho.is/" {
+                if self.ip_fails { Err("IP failed".into()) }
+                else { Ok(json!({ "success": true, "latitude": 49.0, "longitude": 30.0,
+                    "city": "Kyiv", "country": "Ukraine" }).to_string().into_bytes()) }
+            } else { Ok(json!({ "address": { "city": "Zhytomyr", "country": "Ukraine" } }).to_string().into_bytes()) }
+        }
+        fn post_json(&self, url: &str, _: &str, _: &str, _: Duration) -> Result<Vec<u8>, String> {
+            self.urls.lock().expect("URLs lock").push(url.into());
+            if self.post_fails { Err("POST failed".into()) }
+            else { Ok(json!({ "location": { "lat": 50.2547, "lng": 28.6587 }, "accuracy": 100 }).to_string().into_bytes()) }
+        }
+    }
+
+    const TWO_APS: &str = "AA\\:BB\\:CC\\:DD\\:EE\\:FF:72\n11\\:22\\:33\\:44\\:55\\:66:80\n";
+
+    #[test]
+    fn location_sequence_and_files() {
+        let wifi = FakeNet::new(TWO_APS);
+        assert_eq!(locate(&wifi).expect("Wi-Fi fix").place, "Zhytomyr, Ukraine");
+        assert!(!wifi.urls().contains(&"https://ipwho.is/".into()));
+        let one = FakeNet::new("AA\\:BB\\:CC\\:DD\\:EE\\:FF:72\n");
+        assert_eq!(locate(&one).expect("IP fallback").place, "Kyiv, Ukraine");
+        assert_eq!(one.urls(), ["https://ipwho.is/"]);
+        let mut failed_post = FakeNet::new(TWO_APS);
+        failed_post.post_fails = true;
+        assert_eq!(locate(&failed_post).expect("IP fallback").place, "Kyiv, Ukraine");
+        assert_eq!(failed_post.urls().last().map(String::as_str), Some("https://ipwho.is/"));
+        failed_post.ip_fails = true;
+        assert_eq!(locate(&failed_post), Err("IP failed".into()));
+
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let found = Located { lat: 50.2547, lon: 28.6587, place: "Zhytomyr, Ukraine".into() };
+        store_location(&paths, &found).expect("store location");
+        assert_eq!(fs::read_to_string(&paths.location).expect("coordinates"), "50.2547 28.6587\n");
+        assert_eq!(fs::read_to_string(place_path(&paths.location)).expect("place"), "Zhytomyr, Ukraine\n");
+        assert!(!paths.location.with_extension("tmp").exists());
+        assert!(!PathBuf::from(format!("{}.tmp", place_path(&paths.location).display())).exists());
+    }
+
+    struct FakeHttp { fails: bool }
+    impl Http for FakeHttp {
+        fn get(&self, _: &str) -> Result<Vec<u8>, String> {
+            if self.fails { Err("forecast failed".into()) } else { Ok(forecast().to_string().into_bytes()) }
+        }
+    }
+
+    #[test]
+    fn update_and_service_fetch() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let wifi = FakeNet::new(TWO_APS);
+        assert_eq!(update_location(&paths, &wifi, &FakeHttp { fails: false }, &|| 1_700_000_000.0), Ok("Zhytomyr, Ukraine".into()));
+        assert!(paths.cache.exists());
+        let fail_paths = Paths::new(temp.0.join("other/cache.json"), temp.0.join("other/weather"));
+        assert_eq!(update_location(&fail_paths, &wifi, &FakeHttp { fails: true }, &|| 1_700_000_000.0),
+            Err("Weather refresh failed".into()));
+        assert!(fail_paths.location.exists());
+        assert!(place_path(&fail_paths.location).exists());
+
+        let (sender, receiver) = mpsc::channel();
+        let service = Service::with(Paths::new(temp.0.join("service/cache.json"), temp.0.join("service/weather")), temp.0.clone(),
+            Arc::new(move || { let _ = sender.send(()); }), Arc::new(|| Box::new(FakeHttp { fails: false })), Arc::new(FakeNet::new("")));
+        assert_eq!(service.icon_px(), 72);
+        fs::create_dir_all(temp.0.join("sky-genmon")).expect("screen directory");
+        fs::write(temp.0.join("sky-genmon/panel-screen.json"), r#"{"reference":1.4}"#).expect("screen scale");
+        assert_eq!(service.icon_px(), 51);
+        service.fetch();
+        receiver.recv_timeout(Duration::from_secs(5)).expect("worker wake");
+        assert_eq!(service.take(), [Event::Fetch(Fetched::Done)]);
+        assert!(service.take().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_locate_prints() { println!("{:?}", locate(&SystemNet)); }
+
+    /// By hand against a local listener (`SKY_TEST_URL=http://127.0.0.1:PORT/`): what `SystemNet` puts on the wire.
+    #[test]
+    #[ignore]
+    fn system_net_against_a_local_listener() {
+        let url = std::env::var("SKY_TEST_URL").expect("SKY_TEST_URL");
+        let text = |r: Result<Vec<u8>, String>| r.map(|b| String::from_utf8_lossy(&b).into_owned());
+        println!("GET  {:?}", text(SystemNet.get(&url, Some("sky-desktop weather"), Duration::from_secs(3))));
+        println!("GET  {:?}", text(SystemNet.get(&url, None, Duration::from_secs(3))));
+        println!("POST {:?}", text(SystemNet.post_json(&url, &geolocate_body(&[("aa:bb".into(), -64)]), "sky-desktop", Duration::from_secs(3))));
+        println!("GET 404 {:?}", text(SystemNet.get(&format!("{url}missing"), None, Duration::from_secs(3))));
+    }
+}

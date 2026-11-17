@@ -561,9 +561,11 @@ impl App {
     pub(crate) fn feed(&mut self, feed: Feed) {
         let audio = matches!(feed, Feed::Audio(_));
         let net = matches!(feed, Feed::Net(_));
+        let weather = matches!(feed, Feed::Weather(_));
         self.inputs.live.remember(&feed);
         if audio { self.own_menu_audio_state(); }
         if net { self.own_menu_ping_state(); }
+        if weather { self.own_menu_weather_state(); }
         let now_ms = (self.inputs.now() * 1000.0) as i64;
         self.each_panel(|p, env| p.feed(&feed, now_ms, env));
         self.sync_timers();
@@ -1181,6 +1183,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .map_err(|e| format!("signal source: {e}"))?;
     app.own_menus.power.ensure_worker(&handle);
     app.own_menus.audio.ensure_worker(&handle);
+    app.own_menus.weather.ensure_worker(&handle);
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok(), app.session.startup) {
         Ok(client) => app.windows = Some(client),

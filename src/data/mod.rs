@@ -23,6 +23,7 @@ pub mod unity;
 pub mod upower;
 pub mod windows;
 pub mod weather;
+pub mod weather_menu;
 pub mod desktops;
 pub mod sessionconfig;
 pub mod strip_files;

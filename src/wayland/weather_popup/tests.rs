@@ -1,0 +1,237 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::data::sessionconfig::SessionConfig;
+use crate::data::weather::{Http, Paths};
+use crate::data::weather_menu::Net;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("sky-weather-popup-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&path).expect("temporary directory");
+        Self(path)
+    }
+    fn paths(&self) -> Paths { Paths::new(self.0.join("cache/weather.json"), self.0.join("config/weather")) }
+    fn store(&self, value: &Value) {
+        fs::create_dir_all(self.0.join("cache")).expect("cache directory");
+        fs::write(self.0.join("cache/weather.json"), value.to_string()).expect("cache file");
+    }
+}
+impl Drop for Temp { fn drop(&mut self) { fs::remove_dir_all(&self.0).expect("remove temporary directory"); } }
+
+fn forecast() -> Value {
+    let times: Vec<_> = (0..24).map(|i| format!("2026-11-{:02}T{:02}:00", 17 + (4 + i) / 24, (4 + i) % 24)).collect();
+    let mut codes = vec![3; 24];
+    codes[3] = 61; codes[9] = 2;
+    let mut temps: Vec<_> = (0..24).map(|i| 5.5 - i as f64 * 0.5).collect();
+    temps[10] = 0.0;
+    json!({ "timezone": "Europe/Kyiv", "fetched": 1_700_000_000.0,
+        "current": { "time": "2026-11-17T04:15", "weather_code": 3, "temperature_2m": 5.5,
+            "apparent_temperature": 4.0 },
+        "hourly": { "time": times, "weather_code": codes, "temperature_2m": temps,
+            "is_day": (0..24).map(|i| if i < 4 { 0 } else { 1 }).collect::<Vec<_>>() },
+        "daily": { "temperature_2m_min": [0.0], "temperature_2m_max": [10.0] } })
+}
+
+struct FakeHttp { fails: bool, calls: Arc<AtomicUsize> }
+impl Http for FakeHttp {
+    fn get(&self, _: &str) -> Result<Vec<u8>, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.fails { Err("forecast failed".into()) } else { Ok(forecast().to_string().into_bytes()) }
+    }
+}
+struct FakeNet;
+impl Net for FakeNet {
+    fn wifi_list(&self) -> Result<String, String> { Err("unused".into()) }
+    fn get(&self, _: &str, _: Option<&str>, _: Duration) -> Result<Vec<u8>, String> { Err("unused".into()) }
+    fn post_json(&self, _: &str, _: &str, _: &str, _: Duration) -> Result<Vec<u8>, String> { Err("unused".into()) }
+}
+
+fn setup(cached: bool, fails: bool) -> (WeatherMenu, Temp, mpsc::Receiver<()>, Arc<AtomicUsize>) {
+    let temp = Temp::new();
+    fs::create_dir_all(temp.0.join("sky-genmon")).expect("screen directory");
+    fs::write(temp.0.join("sky-genmon/panel-screen.json"), r#"{"reference":1.4}"#).expect("screen scale");
+    fs::create_dir_all(temp.0.join("config")).expect("config directory");
+    fs::write(temp.0.join("config/weather-place"), "Zhytomyr, Ukraine\n").expect("place");
+    if cached { temp.store(&forecast()); }
+    let (tx, rx) = mpsc::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let service = Service::with(temp.paths(), temp.0.clone(), Arc::new(move || { let _ = tx.send(()); }),
+        Arc::new(move || Box::new(FakeHttp { fails, calls: Arc::clone(&counter) })), Arc::new(FakeNet));
+    let menu = WeatherMenu { service: Some(service), ..WeatherMenu::default() };
+    (menu, temp, rx, calls)
+}
+
+fn ui() -> Ui {
+    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font")
+}
+
+#[test]
+fn geometry_for_rows_status_and_fetching() {
+    let (mut menu, _temp, _, _) = setup(true, false);
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    let mut ui = ui();
+    assert_eq!(menu.size(&mut ui), (552, 753));
+    let s = menu.scene.as_ref().expect("scene");
+    assert_eq!(s.list, Some((16.0, 42.0, 520.0, 620.0)));
+    assert_eq!(s.rows.len(), 24);
+    assert_eq!(s.rows[0].rect, (0.0, 0.0, 506.0, 60.0));
+    assert_eq!(s.rows[1].rect, (0.0, 62.0, 506.0, 60.0));
+    assert_eq!(s.rows[0].time, (0.0, 0.0, 56.0, 60.0));
+    assert_eq!(s.rows[0].icon, (66.0, 4.5, 51.0, 51.0));
+    assert_eq!(s.rows[0].condition, (127.0, 0.0, 241.0, 60.0));
+    assert_eq!(s.rows[0].temperature, (378.0, 0.0, 128.0, 60.0));
+    assert_eq!(s.footer, (16.0, 674.0, 520.0, 13.0));
+    assert_eq!(s.update.1, 699.0);
+    assert_eq!(s.update.3, 38.0);
+    assert_eq!(s.more.0, s.update.0 + s.update.2 + 14.0);
+    assert_eq!(s.more.0 + s.more.2, 536.0);
+    menu.status = "Location updated".into();
+    assert_eq!(menu.size(&mut ui), (552, 778));
+    let s = menu.scene.as_ref().expect("scene");
+    assert_eq!(s.status, Some((16.0, 699.0, 520.0, 13.0)));
+    assert_eq!(s.update.1, 724.0);
+    menu.rows = None; menu.status.clear();
+    assert_eq!(menu.size(&mut ui), (552, 147));
+    let s = menu.scene.as_ref().expect("scene");
+    assert_eq!(s.fetching, Some((16.0, 42.0, 520.0, 14.0)));
+    assert_eq!(s.footer.1, 68.0);
+    assert_eq!(s.update.1, 93.0);
+    let texts = s.texts.clone();
+    let big = scene::build(Some(&weather_menu::hourly_rows(&menu.strings, Some(&forecast()))), texts, 72, 0.0, (50.0, 50.0));
+    assert_eq!(big.list, Some((16.0, 42.0, 520.0, 820.0)));
+}
+
+#[test]
+fn scrolling_and_open_reset() {
+    let (mut menu, _temp, _, _) = setup(true, false);
+    menu.refresh(); menu.opened(); menu.size(&mut ui());
+    let scene = menu.scene.as_ref().expect("scene");
+    assert_eq!(scene.max_scroll(), 866.0);
+    assert_eq!(scene.slider().expect("slider").3, (620.0_f64 * 620.0 / 1486.0).max(24.0));
+    assert!(menu.input(Ev::Wheel { steps: -1.0, pos: (40.0, 80.0) }).0);
+    assert_eq!(menu.scroll, 73.0);
+    menu.input(Ev::Wheel { steps: -100.0, pos: (40.0, 80.0) });
+    assert_eq!(menu.scroll, 866.0);
+    menu.input(Ev::Wheel { steps: 100.0, pos: (40.0, 80.0) });
+    assert_eq!(menu.scroll, 0.0);
+    menu.input(Ev::Wheel { steps: 1.0, pos: (40.0, 80.0) });
+    assert_eq!(menu.scroll, 0.0);
+    menu.input(Ev::Wheel { steps: -1.0, pos: (40.0, 20.0) });
+    assert_eq!(menu.scroll, 0.0);
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: (40.0, 180.0) });
+    menu.input(Ev::Motion((40.0, 80.0)));
+    assert_eq!(menu.scroll, 100.0);
+    menu.input(Ev::Button { button: Button::Left, down: false, pos: (40.0, 80.0) });
+    let slider = menu.scene.as_ref().expect("scene").slider().expect("slider");
+    let bar_pos = (slider.0 + 2.0, slider.1 + slider.3 / 2.0);
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: bar_pos });
+    menu.input(Ev::Motion((bar_pos.0, bar_pos.1 + 50.0)));
+    assert!(menu.scroll > 100.0);
+    menu.input(Ev::Cancel);
+    let before = menu.scroll;
+    menu.input(Ev::Motion((bar_pos.0, bar_pos.1 + 100.0)));
+    assert_eq!(menu.scroll, before);
+    menu.set_scroll(100.0);
+    menu.key(MenuKey::Down);
+    assert_eq!(menu.scroll, 162.0);
+    menu.key(MenuKey::Up);
+    assert_eq!(menu.scroll, 100.0);
+    menu.opened();
+    assert_eq!(menu.scroll, 0.0);
+}
+
+#[test]
+fn cache_and_fetch_lifecycle() {
+    let (mut menu, _temp, _, calls) = setup(true, false);
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    menu.opened();
+    assert_eq!(menu.rows.as_ref().map(Vec::len), Some(24));
+    assert!(!menu.fetch_started);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let (mut menu, _temp, wake, calls) = setup(false, false);
+    menu.refresh(); menu.opened();
+    wake.recv_timeout(Duration::from_secs(5)).expect("fetch wake");
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    assert_eq!(menu.rows.as_ref().map(Vec::len), Some(24));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let (mut menu, _temp, wake, calls) = setup(false, true);
+    menu.refresh(); menu.opened();
+    wake.recv_timeout(Duration::from_secs(5)).expect("failure wake");
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    assert_eq!(menu.status, menu.strings.t("weather.unavailable"));
+    assert!(!menu.fetch_started);
+    assert!(wake.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    menu.closed(); menu.opened();
+    wake.recv_timeout(Duration::from_secs(5)).expect("second fetch wake");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    menu.refresh();
+    _temp.store(&forecast());
+    assert!(menu.weather_changed());
+    assert_eq!(menu.rows.as_ref().map(Vec::len), Some(24));
+    assert!(menu.status.is_empty());
+    assert!(!menu.fetch_started);
+}
+
+#[test]
+fn buttons_and_location_events() {
+    let (mut menu, _temp, _, _) = setup(true, false);
+    menu.refresh(); menu.opened(); menu.size(&mut ui());
+    let update = menu.scene.as_ref().expect("scene").update;
+    let more = menu.scene.as_ref().expect("scene").more;
+    let p1 = (update.0 + 5.0, update.1 + 5.0);
+    let p2 = (more.0 + 5.0, more.1 + 5.0);
+    assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: p2 });
+    match menu.input(Ev::Button { button: Button::Left, down: false, pos: p2 }).1 {
+        After::Run(argv) => assert_eq!(argv, weather_menu::more_argv("Zhytomyr, Ukraine")),
+        _ => panic!("more should run"),
+    }
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: p1 });
+    assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: p2 }).1, After::Nothing));
+    menu.busy = true;
+    menu.status = menu.strings.t("weather.updating_location").into();
+    menu.size(&mut ui());
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: p1 });
+    assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: p1 }).1, After::Nothing));
+    menu.key(MenuKey::Tab);
+    assert_eq!(menu.focus, Some(Hit::More));
+    menu.test_events.push(Event::Located(Ok("Zhytomyr, Ukraine".into())));
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    assert!(!menu.busy);
+    assert_eq!(menu.status, menu.strings.t1("weather.location_updated", "Zhytomyr, Ukraine"));
+    menu.test_events.push(Event::Located(Err("Location failed".into())));
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    assert_eq!(menu.status, "Location failed");
+    assert!(matches!(menu.key(MenuKey::Escape).1, After::Close));
+}
+
+#[test]
+#[ignore = "writes two weather pictures for review"]
+fn picture() {
+    let (mut menu, _temp, _, _) = setup(true, false);
+    menu.icons_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root")
+        .join("../desktop/share/sky-desktop/weather"));
+    menu.refresh(); menu.opened();
+    let mut ui = ui();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").join("target/own-menu-pictures");
+    fs::create_dir_all(&path).expect("picture directory");
+    menu.render(&mut ui, 1.4).expect("weather picture").save_png(path.join("weather@1.4.png")).expect("save weather");
+    menu.busy = true;
+    menu.status = menu.strings.t("weather.updating_location").into();
+    menu.render(&mut ui, 1.4).expect("status picture").save_png(path.join("weather-status@1.4.png")).expect("save status");
+}

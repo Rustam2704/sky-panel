@@ -4,10 +4,11 @@ use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::shm::slot::Buffer;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
-use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity, XdgPositioner};
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 
 use super::app::{App, Plain};
@@ -16,6 +17,7 @@ use super::power_popup::PowerMenu;
 use super::audio_popup::AudioMenu;
 use super::session_popup::SessionMenu;
 use super::ping_popup::PingMenu;
+use super::weather_popup::WeatherMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -32,6 +34,13 @@ pub struct MenuWindow {
     dpr: f64,
     size: (i32, i32),
     generation: u32,
+    /// Where it was opened (`open`'s arguments), for a later [`MenuWindow::resize`].
+    anchor: i32,
+    panel_size: (i32, i32),
+    /// The last `xdg_popup.reposition` token (the compositor echoes it in `repositioned`; nothing here waits for the echo).
+    token: u32,
+    /// A new size was asked for: the viewport and the window geometry go with the next attached picture.
+    resized: bool,
 }
 
 impl MenuWindow {
@@ -48,6 +57,17 @@ impl MenuWindow {
             s
         });
         let xdg = wm.get_xdg_surface(&surface, env.qh, SurfaceData { generation });
+        let positioner = Self::positioner(env, wm, anchor, panel_size, size);
+        let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation });
+        positioner.destroy();
+        layer.get_popup(&popup);
+        xdg.set_window_geometry(0, 0, size.0, size.1);
+        surface.commit();
+        Some(Self { surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, size, generation, anchor, panel_size, token: 0, resized: false })
+    }
+
+    /// Under the panel, centred on `anchor` and kept inside the panel's width; the compositor may slide it to stay on the screen.
+    fn positioner(env: &Env<'_>, wm: &XdgWmBase, anchor: i32, panel_size: (i32, i32), size: (i32, i32)) -> XdgPositioner {
         let positioner = wm.create_positioner(env.qh, Plain);
         let x = (anchor - size.0 / 2).clamp(0, (panel_size.0 - size.0).max(0));
         positioner.set_anchor_rect(x, panel_size.1 + 5, 1, 1);
@@ -55,12 +75,25 @@ impl MenuWindow {
         positioner.set_gravity(Gravity::BottomRight);
         positioner.set_size(size.0, size.1);
         positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
-        let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation });
+        positioner
+    }
+
+    pub fn size(&self) -> (i32, i32) { self.size }
+
+    /// The open window takes a new size in place (`xdg_popup.reposition`, xdg_wm_base version 3): the compositor answers with a
+    /// configure, and the picture of the new size is attached then, with the new viewport and window geometry in the same commit.
+    /// False when the compositor's popup is older than that: the caller closes the menu (what a size change meant until now).
+    pub fn resize(&mut self, env: &mut Env<'_>, size: (i32, i32)) -> bool {
+        let Some(wm) = env.globals.wm_base.as_ref() else { return false };
+        if self.popup.version() < 3 { return false; }
+        let positioner = Self::positioner(env, wm, self.anchor, self.panel_size, size);
+        self.token = self.token.wrapping_add(1);
+        self.popup.reposition(&positioner, self.token);
         positioner.destroy();
-        layer.get_popup(&popup);
-        xdg.set_window_geometry(0, 0, size.0, size.1);
-        surface.commit();
-        Some(Self { surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, size, generation })
+        self.size = size;
+        self.configured = false;
+        self.resized = true;
+        true
     }
 
     pub fn surface(&self) -> &WlSurface { &self.surface }
@@ -70,6 +103,10 @@ impl MenuWindow {
         debug_assert_eq!(pm.height(), (f64::from(self.size.1) * self.dpr).ceil() as u32);
         let Some(buffer) = buffer_of(env.pool, pm) else { return };
         if buffer.attach_to(&self.surface).is_err() { return; }
+        if std::mem::take(&mut self.resized) {
+            self.viewport.set_destination(self.size.0, self.size.1);
+            self.xdg.set_window_geometry(0, 0, self.size.0, self.size.1);
+        }
         self.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
         self.surface.commit();
         self.buffer = Some(buffer);
@@ -86,7 +123,7 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power, Audio, Session, Ping }
+pub enum MenuKind { Power, Audio, Session, Ping, Weather }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, Other }
 pub enum After { Nothing, Close, Run(Vec<String>) }
@@ -101,6 +138,9 @@ pub trait MenuBody {
     fn input(&mut self, ev: Ev) -> (bool, After);
     fn key(&mut self, key: MenuKey) -> (bool, After);
     fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<tiny_skia::Pixmap>;
+    /// True for a menu whose window follows its content while open (`size` is then asked before every paint, and the window is
+    /// resized in place when the answer changed). The others keep the size they were opened with.
+    fn follows_size(&self) -> bool { false }
 }
 
 #[derive(Default)]
@@ -114,6 +154,7 @@ pub struct OwnMenus {
     pub audio: AudioMenu,
     pub session: SessionMenu,
     pub ping: PingMenu,
+    pub weather: WeatherMenu,
 }
 
 impl OwnMenus {
@@ -122,7 +163,7 @@ impl OwnMenus {
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather }
     }
 }
 
@@ -168,6 +209,14 @@ impl App {
     fn own_menu_paint(&mut self) {
         let Some((kind, dpr)) = self.own_menus.open.as_ref().map(|o| (o.0, o.1.dpr)) else { return };
         let Some(ui) = self.surfaces.menu_mut().1 else { return };
+        let body = self.own_menus.body(kind);
+        let wanted = if body.follows_size() { Some(body.size(ui)) } else { None };
+        if let Some(size) = wanted && self.own_menus.open.as_ref().is_some_and(|o| o.1.size() != size) {
+            let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+            // the picture of the new size is painted when the compositor has configured it (`own_menu_configured`)
+            if !self.own_menus.open.as_mut().is_some_and(|o| o.1.resize(&mut env, size)) { self.close_own_menu(); }
+            return;
+        }
         let Some(pm) = self.own_menus.body(kind).render(ui, dpr) else { return };
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.present(&mut env, &pm); }
@@ -183,6 +232,10 @@ impl App {
         if self.own_menus.ping.set_state(self.inputs.live.net_frame()) {
             self.own_menu_paint();
         }
+    }
+    pub(crate) fn own_menu_weather_state(&mut self) {
+        if self.own_menus.kind() != Some(MenuKind::Weather) { return; }
+        if self.own_menus.weather.weather_changed() { self.own_menu_paint(); }
     }
     pub(crate) fn own_menu_configured(&mut self) {
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.configured = true; }
