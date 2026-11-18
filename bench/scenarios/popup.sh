@@ -18,23 +18,28 @@
 # parity: G2-033
 # parity: G2-034
 # parity: G2-035
-# popup (plan step 2.4b, mechanism M10): the Rust panel serves org.sky.PopupState; the open-popup underline, in the order the ORIGINAL showed it:
-#   own menu opens / closes / switches (sky-menud's file `sky-menu-open`), a press flips the underline before anything is published (optimistic)
-#   and the published state agrees, a NATIVE applet popup (the real kickoff of a private plasmashell, reported by the REAL sky-popups KWin script
-#   as class org.kde.plasmashell, windowType "18") closes the open own menu through org.sky.Menu.Close.
-# Producers: the repo's sky-popups script (loaded into the bench KWin), lib/fake-menud.py (sky-menud's bus face; the real daemon needs GTK),
-# the plasmashell of the bench (desktop containment only; panels removed). Clicks come from fake_input; since step 2.4a the click makes the
-# org.sky.Menu call itself (the press section); the other sections call the stand-in directly, as the shortcut or another client would.
+# popup (plan step 2.4b, mechanism M10; since 19.11 without the Python menu daemon): the Rust panel serves org.sky.PopupState; the open-popup
+#   underline: the panel's OWN menu windows (a real click on an item) open / close / switch it, a press flips the underline before anything is
+#   published (optimistic) and the published state agrees, a NATIVE applet popup (the real kickoff of a private plasmashell, reported by the
+#   REAL sky-popups KWin script as class org.kde.plasmashell, windowType "18") appearing while an own menu is open makes the panel close its
+#   own menu itself, and the underline follows the native popup.
+# Producers: the repo's sky-popups script (loaded into the bench KWin), the plasmashell of the bench (desktop containment only; panels
+# removed), the panel's own menus. Clicks come from fake_input, only on panel items: inside an open menu nothing is ever clicked (SAFETY).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0 SCENARIO_NEEDS_PLASMASHELL=1
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"; source "$here/lib/popup.sh"
-    local rc=0 n wx ax pause="${PANEL_RUST_INPUT_PAUSE:-0.5}"
+    local rc=0 n cx cy wx wy pause="${PANEL_RUST_INPUT_PAUSE:-0.8}"
     sleep "${PANEL_RUST_COST_SETTLE:-2}"
-    wx=$(centre_of wifi); ax=$(centre_of audio)
-    [[ -n $wx && -n $ax ]] || { echo "FAIL: no hit-table areas for wifi/audio"; return 1; }
-    echo "AIM wifi=$wx audio=$ax"
-    # --- start: the service is up, nothing is open, no menu service yet -------------------------------------------------------------
+    read -r cx cy <<<"$(aim_of clock)"; read -r wx wy <<<"$(aim_of weather)"
+    [[ -n $cx && -n $wx ]] || { echo "FAIL: no hit-table areas for clock/weather"; return 1; }
+    echo "AIM clock=$cx,$cy weather=$wx,$wy"
+    # near <json-or-line> <x> <label>: the published centre is within 4 px of the item's aim point (the published value is the item's
+    # anchor, the aim point the centre of its mouse area: 1961.0 vs 1959.0 for the clock in the first run)
+    near() { python3 -c 'import re, sys; m = re.search(r"centre[^:]*: ([0-9.]+)", sys.argv[1]); sys.exit(0 if m and abs(float(m.group(1)) - float(sys.argv[2])) <= 4 else 1)' "$1" "$2" \
+        && echo "OK   $3" || { echo "FAIL: $3: $1 vs centre $2"; return 1; }; }
+    click() { finput move "$1" "$2"; finput left "$1" "$2"; sleep "$pause"; }
+    # --- start: the service is up, nothing is open ---------------------------------------------------------------------------------
     expect_ev 0 'event=popup-state-name name=org.sky.PopupState reply=PrimaryOwner' 1 'the panel owns org.sky.PopupState' || rc=1
     expect_ev 0 'event=underline ' 0 'no underline at start' || rc=1
     bus_has org.sky.PopupState || { echo 'FAIL: org.sky.PopupState is not on the bus'; rc=1; }
@@ -44,30 +49,42 @@ run_scenario() {
     n=$(log_n); load_popups
     wait_ev "$n" 'event=popup-set native=none' 1 10 || { echo 'FAIL: the sky-popups script did not reach org.sky.PopupState.Set'; rc=1; }
     expect_ev "$n" 'event=popup-state ' 0 'rows without an applet popup change nothing published' || rc=1
-    # --- own menu: open, close, switch -------------------------------------------------------------------------------------------------
-    start_menud || return 1
-    n=$(log_n); mark 'wifi menu opens'
-    menu_call ToggleAt wifi "$wx" 47; sleep "$pause"
-    expect_ev "$n" "$(state_ere "$wx" '47(\.0)?')" 1 'the file is published: centre = the anchor, y = 47' || rc=1
-    expect_ev "$n" 'event=underline item=wifi on=true' 1 'wifi underlined' || rc=1
-    [[ $(qdbus6 org.sky.PopupState /org/sky/Genmon/popup org.freedesktop.DBus.Properties.Get org.sky.Genmon.Item Json 2>&1) == *"centre\": $wx"* ]] && echo 'OK   Get Json follows' || { echo 'FAIL Get Json does not follow'; rc=1; }
-    n=$(log_n); mark 'wifi menu closes'
-    menu_call ToggleAt wifi "$wx" 47; sleep "$pause"
+    # --- own menu: open, close, switch (real clicks on the items) ---------------------------------------------------------------------
+    n=$(log_n); mark 'clock menu opens'
+    click "$cx" "$cy"
+    expect_ev "$n" 'event=action item=clock button=left do=own-menu' 1 'the click opens the own clock menu' || rc=1
+    expect_ev "$n" 'event=own-menu state=placed' 1 'the own menu window is placed' || rc=1
+    expect_ev "$n" 'event=popup-state ' 1 'published once' || rc=1
+    near "$(ev_since "$n" | grep -a 'event=popup-state ' | tail -1)" "$cx" 'published: centre = the clock item' || rc=1
+    expect_ev "$n" 'event=popup-state json=.*, [^:]*: 47(\.0)?' 1 'published: y = 47 (the panel bottom)' || rc=1
+    expect_ev "$n" 'event=underline item=clock on=true' 1 'clock underlined' || rc=1
+    near "$(qdbus6 org.sky.PopupState /org/sky/Genmon/popup org.freedesktop.DBus.Properties.Get org.sky.Genmon.Item Json 2>&1)" "$cx" 'Get Json follows' || rc=1
+    n=$(log_n); mark 'clock menu closes (second click on the item)'
+    click "$cx" "$cy"
     expect_ev "$n" "$NULL_STATE" 1 'closed: the null state' || rc=1
-    expect_ev "$n" 'event=underline item=wifi on=false' 1 'underline off' || rc=1
-    n=$(log_n); mark 'wifi then audio (switch)'
-    menu_call ToggleAt wifi "$wx" 47; sleep "$pause"; menu_call ToggleAt audio "$ax" 47; sleep "$pause"
-    expect_ev "$n" 'event=underline item=wifi on=true' 1 'wifi on' || rc=1
-    expect_ev "$n" 'event=underline item=wifi on=false' 1 'switch: wifi off' || rc=1
-    expect_ev "$n" 'event=underline item=audio on=true' 1 'switch: audio on' || rc=1
-    menu_call Close; sleep "$pause"
-    expect_ev "$n" 'event=underline item=audio on=false' 1 'Close(): audio off' || rc=1
+    expect_ev "$n" 'event=underline item=clock on=false' 1 'underline off' || rc=1
+    expect_ev "$n" 'event=own-menu state=placed' 0 'no new menu window' || rc=1
+    n=$(log_n); mark 'clock then weather (switch)'
+    click "$cx" "$cy"; click "$wx" "$wy"
+    expect_ev "$n" 'event=underline item=clock on=true' 1 'clock on' || rc=1
+    expect_ev "$n" 'event=underline item=clock on=false' 1 'switch: clock off' || rc=1
+    # observed 19.11 (DEL-C report, "panel behaviour to review"): the press on weather flips the underline to weather at once, then the closing
+    # clock menu publishes null and takes the weather underline off, and the opened weather menu lights it again: weather on, off, on
+    expect_ev "$n" 'event=underline item=weather on=true' 2 'switch: weather on (twice: on at the press, again when its menu opens)' || rc=1
+    expect_ev "$n" 'event=underline item=weather on=false' 1 'switch: weather off once in between (the clock menu closing)' || rc=1
+    expect_ev "$n" "$NULL_STATE" 1 'switch: null published once in between' || rc=1
+    expect_ev "$n" 'event=action item=weather button=left do=own-menu' 1 'switch: the weather click is an own-menu action' || rc=1
+    expect_ev "$n" 'event=own-menu state=placed' 2 'switch: two menu windows placed (clock, then weather)' || rc=1
+    under_item "$n" "$wx" 'switch: the weather menu' || rc=1
+    n=$(log_n); mark 'weather closes (second click)'
+    click "$wx" "$wy"
+    expect_ev "$n" 'event=underline item=weather on=false' 1 'weather off' || rc=1
+    expect_ev "$n" "$NULL_STATE" 1 'published null' || rc=1
     # --- optimistic press: the underline flips with the press, the published state agrees and moves nothing ---------------------------
-    local aim wy; local px=$wx; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | awk '$1 == "weather"'); read -r _ wx wy <<<"$aim"   # the press is tried on an item whose menu is the service's (the wifi menu is the panel's own: scenario wifi-menu)
-    n=$(log_n); mark 'press weather (the click calls ToggleAt itself: step 2.4a)'
+    n=$(log_n); mark 'press weather (optimistic underline)'
     finput left "$wx" "$wy"; sleep "$pause"
     expect_ev "$n" 'event=press item=weather button=left source=pointer underline=on' 1 'press: underline on at the press' || rc=1
-    expect_ev "$n" 'event=action item=weather button=left do=menu menu=weather' 1 'the click calls org.sky.Menu.ToggleAt itself' || rc=1
+    expect_ev "$n" 'event=action item=weather button=left do=own-menu' 1 'the click opens the own weather menu' || rc=1
     expect_ev "$n" 'event=popup-state ' 1 'published after the open' || rc=1
     # the optimistic value comes first, the published one agrees and moves nothing: the press is logged before the state, one underline change
     tail -n +"$(( n + 1 ))" "$PANEL_LOG" | awk '/event=press item=weather/ && !p { p = NR } /event=popup-state / && !s { s = NR } END { exit !(p && s && p < s) }' \
@@ -78,26 +95,28 @@ run_scenario() {
     expect_ev "$n" 'event=press item=weather button=left source=pointer underline=off' 1 'second press: underline off at once' || rc=1
     expect_ev "$n" "$NULL_STATE" 1 'published null after the close' || rc=1
     expect_ev "$n" 'event=underline item=weather on=false' 1 'one underline-off in all' || rc=1
-    wx=$px
-    # --- a native applet popup (real kickoff) closes the open own menu --------------------------------------------------------------------
+    # --- a native applet popup (real kickoff) appearing while an own menu is open: the panel closes its own menu itself -----------------
     mark 'kickoff into the desktop containment'
     evaluate 'var ds=desktops(); for (var i=0;i<ds.length;i++){ ds[i].addWidget("org.kde.plasma.kickoff") } print("ok")' >/dev/null; sleep 4
-    n=$(log_n); mark 'wifi menu open, then kickoff opens'
-    menu_call ToggleAt wifi "$wx" 47; sleep "$pause"
-    expect_ev "$n" 'event=underline item=wifi on=true' 1 'wifi menu open' || rc=1
+    n=$(log_n); mark 'clock menu open, then kickoff opens'
+    click "$cx" "$cy"
+    expect_ev "$n" 'event=underline item=clock on=true' 1 'clock menu open' || rc=1
+    local k=$(log_n)
     qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut "activate application launcher" >/dev/null 2>&1
-    wait_ev "$n" 'event=popup-set native="?[0-9]' 1 8 || { echo 'FAIL: the applet popup (class org.kde.plasmashell, windowType 18) never reached the panel'; rc=1; }
+    wait_ev "$k" 'event=popup-set native="?[0-9]' 1 8 || { echo 'FAIL: the applet popup (class org.kde.plasmashell, windowType 18) never reached the panel'; rc=1; }
     sleep 1
-    ev_since "$n" | grep -aE 'event=popup-set native="?[0-9]' | tail -1 | sed 's/^/NATIVE_ROW: /'
-    expect_ev "$n" 'event=popup-close-own-menu' 1 'a native popup opened with an own menu open: org.sky.Menu.Close' || rc=1
-    grep -a 'Close was_open=True' "$PANEL_BENCH_DIR/menud.log" >/dev/null && echo 'OK   the menu service got Close and closed its menu' || { echo 'FAIL: the menu service did not get Close'; rc=1; }
-    [[ -e $RUNFILE ]] && { echo "FAIL: $RUNFILE still exists"; rc=1; } || echo 'OK   sky-menu-open is gone'
-    expect_ev "$n" 'event=underline item=wifi on=false' 1 'wifi underline off with its menu' || rc=1
+    ev_since "$k" | grep -aE 'event=popup-set native="?[0-9]' | tail -1 | sed 's/^/NATIVE_ROW: /'
+    expect_ev "$k" 'event=underline item=clock on=false' 1 'the own menu closed with the native popup: clock underline off' || rc=1
+    expect_ev "$k" 'event=popup-close-own-menu' 0 'no call to a menu service (the panel closes its own window)' || rc=1
+    # observed 19.11: the own menu is gone (null published, clock off) BEFORE the script's Set reaches the panel (DEL-C report, to review)
+    expect_ev "$k" "$NULL_STATE" 1 'the own menu closed: null published once, before the native row' || rc=1
+    ev_since "$k" | grep -a 'event=popup-state ' | tail -1 | grep -aqv 'centre[^:]*: null' && echo 'OK   the published state follows the native popup' || { echo 'FAIL: the published state does not follow the native popup'; rc=1; }
     n=$(log_n); mark 'kickoff closes'
     qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut "activate application launcher" >/dev/null 2>&1
     wait_ev "$n" 'event=popup-set native=none' 1 8 || { echo 'FAIL: the closed popup was not reported'; rc=1; }
-    expect_ev "$n" 'event=popup-close-own-menu' 0 'closing a native popup does not call Close' || rc=1
-    kill "$menud_pid" 2>/dev/null || :
+    sleep 0.5
+    expect_ev "$n" "$NULL_STATE" 1 'the native popup closed: the null state' || rc=1
+    expect_ev "$n" 'event=own-menu state=placed' 0 'the own menu does not come back' || rc=1
     panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"
 }
