@@ -42,6 +42,8 @@ plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: 
 | `cost` | S1 Q6: PSS/RSS/threads/CPU of `sky-panel` (+ memory helper) over `PANEL_RUST_COST_SECS` | needs binary |
 | `touch` | pointer/wheel/touch injection proven on a reference client (`input-probe`), then a tap on the panel | reference part runs without binary |
 | `pen` | search for a pen/tablet path | SKIP (77) = «готового не нашёл» |
+| `calendar-menu` | P196 item 1: a real click on the date item opens the own calendar (`own-menu state=placed ... size=384x328`, no `do=menu`); clicks computed from the placed x,y (logged): right arrow, a wheel step up (month back), month name -> picker -> March, year -> year face -> row 0; each must change the menu's rect between screenshots (PIL); a second click on the item closes it. Screenshots to `$PANEL_BENCH_OUT` (default `/tmp/panel-rust-bench-calendar-menu-out`) | needs binary |
+| `time-menu` | P196 item 1: the clock menu (432x407, no `do=menu`, the seconds change the menu's rect within 2 s), "Time zone…" -> 432x707 in place, "Back" -> 432x407, "Calendar" -> 384x328, "Date & time settings" -> the `sky-panel-datetime` toplevel (client rect from a KWin script), its "Change…" -> the process ends, the menu opens at 432x707. SAFETY: "Sync now", zone rows, "Other… (Settings)", the switch and "Apply" are never clicked; a row is clicked only when the last placed size says its page (main 407 / zones 707), else the step FAILs unsent | needs binary |
 
 ## Wire comparison (`lib/wlcheck.py`)
 `check LOG [--namespace NS] [--outputs N]` compares every live layer surface with `lib/r5-rows.json` (R5-oracle-wire.md 2.1: layer 2,

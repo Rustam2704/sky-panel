@@ -30,8 +30,6 @@ const WIDTH: u32 = 410;
 const LINE: f64 = 14.0;
 /// Consolas 10 pt (13.33 px) of the `.sky-menu` CSS; the window's default font is larger.
 const FACE_PX: f64 = 40.0 / 3.0;
-/// The `.sky-menu` CSS family.
-const FACE_FAMILY: &str = "Consolas";
 
 /// `_loading` / `_busy` of the original: the NTP read at start, a job running.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,7 +171,8 @@ pub fn window_height(lines: usize) -> u32 {
 /// The status as lines `width` wide: split at the line breaks of stderr, each part wrapped.
 pub fn status_lines(ui: &mut Ui, status: &str, width: f64) -> Vec<String> {
     let mut st = ui.style(1.0, 1.0);
-    st.family = FACE_FAMILY.to_string();
+    // the `.sky-menu` CSS family: the Sky font when its file was found, else the window's own family (`Sky::font`)
+    st.family = ui.sky.font.clone();
     st.size_px = FACE_PX as f32;
     let mut out = Vec::new();
     for part in status.split('\n') {
@@ -243,7 +242,8 @@ impl Content for DateTime {
         if g.paint {
             g.pm.fill(Color::TRANSPARENT);
         }
-        g.face = Some((FACE_FAMILY.to_string(), FACE_PX));
+        // a family the engine has not loaded shapes to nothing: `Sky::font` is the Sky font only when its file was found
+        g.face = Some((g.ui.sky.font.clone(), FACE_PX));
         let s = &self.strings;
         let (ntp_t, change_t, heading_t, apply_t) =
             (s.t("clock.ntp").to_string(), s.t("clock.change").to_string(), s.t("clock.set_datetime").to_string(), s.t("clock.apply").to_string());
