@@ -7,9 +7,11 @@ pub mod genmon_state;
 pub mod kconfig;
 pub mod keyboard;
 pub mod kglobalaccel;
+pub mod kwin_oneshot;
 pub mod notify_person;
 pub mod plasmashell;
 pub mod popupstate;
+pub mod telegram_toggle;
 pub mod windowmemory;
 
 use std::os::unix::net::UnixStream;

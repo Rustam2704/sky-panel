@@ -1,7 +1,7 @@
 //! The audio item (step 2.2d, inventory ITM-014, D2-190..D2-209, INP-016): the speaker with three arcs, the red mute mark, the
 //! always visible microphone, the tooltip, and the wheel that moves the volume. A translation of
-//! `desktop/share/sky-desktop/osd/audio.py` (`svg_for_state`, `speaker_body`, `_mute_mark`, `render_markup`; the file stays Python for
-//! the OSD and the menus, D-16), of the look override of `AudioEvents.render` (GM:460-471) and of the indicator's audio wheel branch
+//! `desktop/share/sky-desktop/osd/audio.py` (`svg_for_state`, `speaker_body`, `_mute_mark`, `render_markup`; the Python file was deleted
+//! on 19.11.2026), of the look override of `AudioEvents.render` (GM:460-471) and of the indicator's audio wheel branch
 //! (IND:626-633).
 //!
 //! * The SVG TEXT is made here byte for byte as the original's ([`svg_for_state`]: the 0.7 fixture `audio.json` is compared as

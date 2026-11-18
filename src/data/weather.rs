@@ -5,9 +5,8 @@
 //! the reading was older than 15 minutes (or absent) and no `.retry` backoff was pending and no fetch held `panel-weather.json.lock`,
 //! it started a DETACHED `panel-weather --fetch` (so the panel never waited for the network). A failed fetch wrote
 //! `panel-weather.json.retry` = `{"delay": minutes, "next": epoch}` with the delay 15, 30, 60, 60 ... minutes. The reading is dimmed
-//! after 3 hours. The Python module stays on disk as the library of `weathermenu.py` (`--fetch` when the menu opens without a
-//! cache, `--locate` -> `--fetch-force`), so the file format, the paths and the lock are kept exactly: after the flip the panel is
-//! the only periodic writer, and the menu's own Python runs take the same `flock`.
+//! after 3 hours. The Python module was deleted on 19.11.2026 (the weather menu's fetch is the panel's own, `data/weather_menu.rs`);
+//! the file format, the paths and the lock are kept as the original had them.
 //!
 //! Here one worker thread does all of it with no 60 s poll: it sleeps in `poll(2)` on an inotify descriptor (the cache directory:
 //! `panel-weather.json`, `.retry`, `.lock`, i.e. what the menu's Python fetch writes) and an eventfd (`Handle::nudge`: after a

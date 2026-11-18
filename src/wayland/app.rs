@@ -188,6 +188,8 @@ pub struct App {
     pub(crate) windows: Option<WindowsClient>,
     /// The loop, for the one-shot timer of the earliest startup row (set in `run`).
     pub(crate) loop_handle: Option<LoopHandle<'static, App>>,
+    /// The door of the Telegram toggle's result (`dbus::telegram_toggle`): the run's thread sends (the clicked panel, what it came to).
+    pub(crate) telegram_toggle: Option<channel::Sender<(usize, crate::dbus::telegram_toggle::Toggled)>>,
     /// the calloop timer of the earliest startup-row deadline and the deadline (ms) it was armed for (R-30: re-armed only on a change)
     startup_timer: Option<(RegistrationToken, u64)>,
     /// the last strip facts fed from the model (a feed only when they changed)
@@ -275,6 +277,7 @@ impl App {
             shortcuts: None,
             windows: None,
             loop_handle: None,
+            telegram_toggle: None,
             startup_timer: None,
             strip_facts: None,
             telegram: TelegramFacts::default(),
@@ -1234,6 +1237,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })) {
         log::error("dbus-worker-failed", &[("worker", "kconfig"), ("error", &e.to_string())]);
     }
+    // the dock's Telegram click without a listed window: a toggle thread per click, its result comes back here (the loop starts Telegram)
+    let (tx, rx): (_, Channel<(usize, crate::dbus::telegram_toggle::Toggled)>) = channel::channel();
+    handle
+        .insert_source(rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg((at, toggled)) = event {
+                app.telegram_toggled(at, toggled);
+            }
+        })
+        .map_err(|e| format!("telegram-toggle channel: {e}"))?;
+    app.telegram_toggle = Some(tx);
     sources::start(&handle, &mut app, &|k| std::env::var(k).ok());
     // the panel's own global shortcuts: the service's key presses come over the bus on a worker thread
     let (tx, rx): (_, Channel<&'static kglobalaccel::Binding>) = channel::channel();

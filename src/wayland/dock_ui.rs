@@ -22,6 +22,7 @@ use super::surfaces::{ShadowSet, Ui};
 use crate::data::sessionconfig::SessionConfig;
 use crate::data::launchers::{self, State};
 use crate::data::runapp;
+use crate::dbus::telegram_toggle::{self, Toggled};
 use crate::data::tasks::{Key, TopRow};
 use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
 use crate::items::dock_click::{application_click, click_slot, menu_entries, menu_request, tray_item_of_launcher, MenuEntry, MenuId, Request, TargetId};
@@ -433,13 +434,26 @@ impl App {
                 self.dock_new_instance(at, &url);
             }
             Request::StartWithoutWindow => {
-                // `run(root.bin + "/sky-telegram-toggle")`, `bin` = `plasmoid.configuration.binPath || $HOME/.local/bin` (indicator main.qml:119)
-                // test seam: `SKY_TELEGRAM_TOGGLE` names the program (the bench must never start the owner's real script)
-                let program = std::env::var("SKY_TELEGRAM_TOGGLE").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| format!("{}/.local/bin/sky-telegram-toggle", std::env::var("HOME").unwrap_or_default()));
-                log::info("dock-request", &[("action", "telegram-toggle"), ("program", &program)]);
-                // the toggle starts Telegram: its own transient unit, like every process the panel starts (P110)
-                if let Some(plan) = runapp::command(vec![program]) {
-                    self.launch(at, plan);
+                // `run(root.bin + "/sky-telegram-toggle")` (indicator main.qml:119): the toggle is the panel's own code now
+                // (dbus::telegram_toggle). Test seam (plan SMALL-P Q3): `SKY_TELEGRAM_TOGGLE` set = run that program instead, so the
+                // bench never reaches a real KWin script or the owner's Telegram; its own transient unit like every process (P110)
+                if let Some(program) = std::env::var("SKY_TELEGRAM_TOGGLE").ok().filter(|p| !p.is_empty()) {
+                    log::info("dock-request", &[("action", "telegram-toggle"), ("program", &program)]);
+                    if let Some(plan) = runapp::command(vec![program]) {
+                        self.launch(at, plan);
+                    }
+                    return;
+                }
+                log::info("dock-request", &[("action", "telegram-toggle")]);
+                let Some(tx) = self.telegram_toggle.clone() else {
+                    log::warn("telegram-toggle-skipped", &[("reason", "no loop channel")]);
+                    return;
+                };
+                if let Err(e) = telegram_toggle::spawn(Box::new(move |toggled| {
+                    // the loop is gone only when the process is stopping
+                    let _ = tx.send((at, toggled));
+                })) {
+                    log::error("telegram-toggle-failed", &[("error", &e.to_string())]);
                 }
             }
             Request::TrayItem { sni_id, slot } => {
@@ -482,6 +496,18 @@ impl App {
     }
 
     /// Launch a `runapp::Plan` with the activation token of the click at panel `at`.
+    /// The Telegram toggle's result (lines 69-72 of the original): `none` or no answer starts Telegram through the launch path (its own
+    /// transient unit, an activation token for the panel `at` that was clicked); `shown` / `hid` were done by KWin.
+    pub(crate) fn telegram_toggled(&mut self, at: usize, toggled: Toggled) {
+        log::info("telegram-toggle", &[("state", toggled.log_text())]);
+        if !telegram_toggle::needs_start(toggled) {
+            return;
+        }
+        if let Some(plan) = runapp::command(vec![telegram_toggle::TELEGRAM.to_string()]) {
+            self.launch(at, plan);
+        }
+    }
+
     pub(crate) fn launch(&mut self, at: usize, plan: runapp::Plan) {
         let surface = self.panels.get(at).map(|p| p.surface().clone());
         let seat = self.seat.pointer_seat().cloned();
