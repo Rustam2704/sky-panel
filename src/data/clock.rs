@@ -141,6 +141,26 @@ pub fn local(secs: i64) -> Option<Local> {
     })
 }
 
+/// Re-reads the process's time zone (`TZ`, else `/etc/localtime`): `localtime_r` alone keeps the zone libc loaded last, so a
+/// zone changed with `timedatectl set-timezone` shows only after this call.
+pub fn reload_zone() {
+    // SAFETY: `tzset` takes no arguments.
+    unsafe {
+        tzset();
+    }
+}
+
+/// The UTC offset in seconds of the instant in local time (`tm_gmtoff`: DST included). `None` when libc refuses.
+pub fn utc_offset(secs: i64) -> Option<c_long> {
+    let mut tm = Tm { tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0, tm_gmtoff: 0, tm_zone: std::ptr::null() };
+    // SAFETY: `tm` is a valid, writable `struct tm`; `secs` outlives the call; `tzset` takes no arguments.
+    let ok = unsafe {
+        tzset();
+        !localtime_r(&secs, &mut tm).is_null()
+    };
+    ok.then_some(tm.tm_gmtoff)
+}
+
 /// `strftime(format)` of the instant in local time, names in the locale of `LC_TIME` (set from the environment once, like bash
 /// does at start). `None` when libc refuses.
 pub fn strftime_local(secs: i64, format: &str) -> Option<String> {
@@ -317,6 +337,20 @@ mod tests {
             let want = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let got = local(secs).expect("local");
             assert_eq!(format!("{} {}", got.hhmm(), got.iso_date()), want, "epoch {secs}");
+        }
+    }
+
+    /// The offset is the system's: it must equal what `date +%z` prints for the same instant.
+    #[test]
+    fn utc_offset_is_what_date_prints() {
+        reload_zone();
+        for secs in [1_793_786_400_i64, 1_711_846_800, 1_720_000_000] {
+            let out = std::process::Command::new("date").args(["-d", &format!("@{secs}"), "+%z"]).output().expect("date");
+            let z = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let (sign, digits) = z.split_at(1);
+            let minutes = digits[..2].parse::<c_long>().expect("hours") * 60 + digits[2..].parse::<c_long>().expect("minutes");
+            let want = if sign == "-" { -minutes * 60 } else { minutes * 60 };
+            assert_eq!(utc_offset(secs), Some(want), "epoch {secs}");
         }
     }
 
