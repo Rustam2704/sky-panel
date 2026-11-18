@@ -1,20 +1,16 @@
 //! Review defect R-11 (fix F1): the panel's D-Bus calls never block each other, on a real private D-Bus daemon (not the session bus;
 //! skipped when `dbus-daemon` is missing). Original: every call is `DBus.SessionBus.asyncCall` (indicator main.qml:217-222, :244-255,
-//! :302-306, :626-633): sent at once, never waited for; only `ownMenu` has a reaction to an error (the fifo, :254); an unanswered call
-//! ends as an error after the libdbus default of 25 s (the hub takes a short timeout here).
+//! :302-306, :626-633): sent at once, never waited for; an unanswered call ends as an error after the libdbus default of 25 s (the hub
+//! takes a short timeout here). `org.sky.Menu` below is only a stand-in name for a peer that hangs, is slow or answers.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sky_panel::actions::{Anchor, Bus, Sink};
+use sky_panel::actions::{Bus, Sink};
 use sky_panel::dbus::calls::{Calls, Reply, is_no_reply};
-use sky_panel::dbus::menu;
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 
@@ -144,47 +140,27 @@ fn kglobalaccel(d: &Daemon, log: &Log) -> Connection {
         .expect("kglobalaccel")
 }
 
-fn scratch(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("sky-panel-calls-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-/// A fifo like the menu daemon's, with a reader the test holds.
-fn fifo_with_reader(dir: &std::path::Path) -> (PathBuf, std::fs::File) {
-    let path = dir.join(menu::FIFO_NAME);
-    rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).unwrap();
-    let reader = OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(&path).unwrap();
-    (path, reader)
-}
-
-fn drain(reader: &mut std::fs::File) -> String {
-    let mut got = String::new();
-    let _ = reader.read_to_string(&mut got);
-    got
-}
-
-// R-11 (B1): the menu daemon owns its name and never answers; a wifi click and then the apple's click: the launcher call is on the
-// wire at once (within 100 ms), Close and ToggleAt are sent as well and nobody waits for them
+// R-11 (B1): a peer owns its name and never answers; a call to it and then the launcher's call on the same hub: the launcher call is
+// on the wire at once (within 100 ms), nobody waits for the hung one
 #[test]
 fn a_hung_menu_service_does_not_delay_the_launcher() {
     let d = daemon_or_skip!();
     let _menu = serve(&d, "org.sky.Menu", "/Menu", HungMenu);
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let _kga = kglobalaccel(&d, &log);
-    let bus = Bus::with_calls(d.hub(Duration::from_secs(25)), Some("/tmp".into()));
+    let hub = d.hub(Duration::from_secs(25));
+    let launcher = |hub: &Calls| hub.call("org.kde.kglobalaccel", "/component/plasmashell", "org.kde.kglobalaccel.Component", "invokeShortcut", &("activate application launcher",), None).unwrap();
 
-    // the first click opens the connection (not part of what is measured)
-    bus.launcher();
+    // the first call opens the connection (not part of what is measured)
+    launcher(&hub);
     wait_until("the first launcher call", Duration::from_secs(5), || !names(&log).is_empty());
 
-    bus.menu("wifi", Anchor { x: 2248.0, y: 47.0 });
+    hub.call("org.sky.Menu", "/Menu", "org.sky.Menu", "ToggleAt", &("wifi", 2248.0f64, 47.0f64), None).unwrap();
     let click = Instant::now();
-    bus.launcher();
+    launcher(&hub);
     wait_until("the second launcher call", Duration::from_secs(5), || names(&log).len() == 2);
     let at = log.lock().unwrap()[1].0;
-    assert!(at.duration_since(click) < Duration::from_millis(100), "the launcher call took {:?} behind a hung menu service", at.duration_since(click));
+    assert!(at.duration_since(click) < Duration::from_millis(100), "the launcher call took {:?} behind a hung peer", at.duration_since(click));
     assert_eq!(names(&log), ["plasmashell activate application launcher", "plasmashell activate application launcher"]);
 }
 
@@ -195,8 +171,7 @@ fn the_wheel_is_not_delayed_by_a_hung_menu_service() {
     let _menu = serve(&d, "org.sky.Menu", "/Menu", HungMenu);
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let _kga = kglobalaccel(&d, &log);
-    let bus = Bus::with_calls(d.hub(Duration::from_secs(25)), Some("/tmp".into()));
-    bus.menu("audio", Anchor { x: 1.0, y: 47.0 });
+    let bus = Bus::with_calls(d.hub(Duration::from_secs(25)));
     bus.launcher();
     bus.volume(1.0);
     bus.volume(-3.0);
@@ -259,75 +234,4 @@ fn a_late_reply_after_the_timeout_is_dropped() {
     hub.call("org.sky.Menu", "/Menu", "org.sky.Menu", "ToggleAt", &("a", 1.0f64, 2.0f64), Some(reply)).unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(*outcomes.lock().unwrap(), ["err"], "one outcome only: the timeout, not the late reply");
-}
-
-// R-11 / IND:251-255: a ToggleAt that ends as an error runs the fifo fallback exactly once; a ToggleAt that was answered does not
-#[test]
-fn a_toggle_that_gets_no_reply_runs_the_fifo_fallback_once() {
-    let d = daemon_or_skip!();
-    let _menu = serve(&d, "org.sky.Menu", "/Menu", HungMenu);
-    let dir = scratch("hung");
-    let (fifo, mut reader) = fifo_with_reader(&dir);
-    let hub = d.hub(Duration::from_millis(300));
-    menu::toggle_at_or_fifo(&hub, &fifo, "wifi", 2248.0, 47.0);
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(drain(&mut reader), "", "the fallback waits for the error, it does not run first");
-    let mut got = String::new();
-    wait_until("the fifo line", Duration::from_secs(5), || {
-        got.push_str(&drain(&mut reader));
-        !got.is_empty()
-    });
-    std::thread::sleep(Duration::from_millis(600));
-    got.push_str(&drain(&mut reader));
-    assert_eq!(got, "menu wifi 2248 47\n", "exactly one line");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_toggle_to_a_missing_service_runs_the_fifo_fallback_once() {
-    let d = daemon_or_skip!();
-    let dir = scratch("missing-service");
-    let (fifo, mut reader) = fifo_with_reader(&dir);
-    let hub = d.hub(Duration::from_secs(25));
-    menu::toggle_at_or_fifo(&hub, &fifo, "audio", 5.0, 47.0);
-    let mut got = String::new();
-    wait_until("the fifo line", Duration::from_secs(5), || {
-        got.push_str(&drain(&mut reader));
-        !got.is_empty()
-    });
-    std::thread::sleep(Duration::from_millis(300));
-    got.push_str(&drain(&mut reader));
-    assert_eq!(got, "menu audio 5 47\n");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn an_answered_toggle_does_not_touch_the_fifo() {
-    let d = daemon_or_skip!();
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let _menu = serve(&d, "org.sky.Menu", "/Menu", GoodMenu { log: log.clone() });
-    let dir = scratch("answered");
-    let (fifo, mut reader) = fifo_with_reader(&dir);
-    let hub = d.hub(Duration::from_secs(25));
-    menu::toggle_at_or_fifo(&hub, &fifo, "power", 9.0, 47.0);
-    wait_until("the call", Duration::from_secs(5), || names(&log).len() == 1);
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(drain(&mut reader), "");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-// the bus itself is unreachable: every call ends as an error at once (ToggleAt -> fifo), nothing hangs
-#[test]
-fn an_unreachable_bus_ends_the_toggle_as_an_error() {
-    let dir = scratch("no-bus");
-    let (fifo, mut reader) = fifo_with_reader(&dir);
-    let hub = Calls::start("test-calls", || Err(zbus::Error::Failure("no bus".into())));
-    menu::toggle_at_or_fifo(&hub, &fifo, "time", 3.0, 47.0);
-    let mut got = String::new();
-    wait_until("the fifo line", Duration::from_secs(5), || {
-        got.push_str(&drain(&mut reader));
-        !got.is_empty()
-    });
-    assert_eq!(got, "menu time 3 47\n");
-    let _ = std::fs::remove_dir_all(&dir);
 }

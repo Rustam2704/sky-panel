@@ -1,21 +1,18 @@
 //! Step 2.4b on a real (private) D-Bus daemon: the worker of `dbus::popupstate` (the successor of `sky-popupd`) against stand-ins for the
-//! KWin script `sky-popups` (a client calling `org.sky.PopupState /PopupState Set`), for `sky-menud` (`org.sky.Menu` `Close`, the file
-//! `sky-menu-open`) and for the indicators (a client reading `org.sky.Genmon.Item.Json` and waiting for `PropertiesChanged`).
+//! KWin script `sky-popups` (a client calling `org.sky.PopupState /PopupState Set`) and for the indicators (a client reading
+//! `org.sky.Genmon.Item.Json` and waiting for `PropertiesChanged`).
 //! Covers: the served objects and their signatures (`Set(s)`, property `Json` with the text of `Published::text`), one `PropertiesChanged`
-//! per published change and one at start, the open-menu file seen by inotify (create / change / remove / other names ignored), the menu
-//! service's presence at start and when it leaves and returns (`NameOwnerChanged`: the `menud-loss` case at bus level), `Close` with no
-//! auto-start and no wait (a gone service does not hang the caller), and the name taken in the original's way (flags NONE: queued behind
-//! another owner, taken when it leaves). `dbus-daemon` runs on a private socket; the test skips when it is missing.
+//! per published change, and the name taken in the original's way (flags NONE: queued behind another owner, taken when it leaves).
+//! `dbus-daemon` runs on a private socket; the test skips when it is missing.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use sky_panel::dbus::popupstate::{self, Config, Handle, Input, Num, OwnFile, Published};
+use sky_panel::dbus::popupstate::{self, Handle, Input, Num, Published};
 use zbus::blocking::connection::Builder;
 use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
 use zbus::message::Type;
@@ -63,55 +60,13 @@ macro_rules! daemon_or_skip {
     };
 }
 
-/// A private runtime directory (the place of `sky-menu-open`).
-struct RunDir(std::path::PathBuf);
-
-impl RunDir {
-    fn new(tag: &str) -> RunDir {
-        let p = std::env::temp_dir().join(format!("popupstate-bus-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        RunDir(p)
-    }
-
-    fn file(&self) -> std::path::PathBuf {
-        self.0.join(popupstate::OWN_FILE)
-    }
-}
-
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// `sky-menud`'s bus face: `Close` counted.
-struct FakeMenu {
-    closes: Arc<AtomicU32>,
-}
-
-#[zbus::interface(name = "org.sky.Menu")]
-impl FakeMenu {
-    #[zbus(name = "Close")]
-    fn close(&self) {
-        self.closes.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-fn menu(d: &Daemon) -> (Connection, Arc<AtomicU32>) {
-    let closes = Arc::new(AtomicU32::new(0));
-    let conn = Builder::address(d.address.as_str()).unwrap().name(popupstate::MENU_NAME).unwrap().serve_at(popupstate::MENU_PATH, FakeMenu { closes: closes.clone() }).unwrap().build().expect("menu");
-    (conn, closes)
-}
-
 /// The service under test: the panel's side. `rx` carries what the worker hands to the loop.
-fn service(d: &Daemon, dir: &RunDir) -> (Handle, Receiver<Input>) {
+fn service(d: &Daemon) -> (Handle, Receiver<Input>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let address = d.address.clone();
     let handle = popupstate::spawn_with(
         move || sky_panel::dbus::connect(&address.parse()?),
-        Config { runtime_dir: dir.0.clone() },
         Arc::new(move |i| {
             let _ = tx.lock().unwrap().send(i);
         }),
@@ -143,13 +98,6 @@ fn quiet(rx: &Receiver<Input>) -> Vec<Input> {
         got.push(i);
     }
     got
-}
-
-/// The start facts the worker hands over, in their order: who owns the menu service, then the file.
-fn start_facts(rx: &Receiver<Input>) -> (bool, OwnFile) {
-    let Input::MenuOwner { present, initial: true } = next(rx, "start: menu owner") else { panic!("the first fact is the menu service") };
-    let Input::Own(file) = next(rx, "start: the file") else { panic!("the second fact is the file") };
-    (present, file)
 }
 
 fn json_of(c: &Connection) -> String {
@@ -187,12 +135,9 @@ impl Changes {
 #[test]
 fn set_is_served_json_is_readable_and_every_published_change_is_announced() {
     let d = daemon_or_skip!();
-    let dir = RunDir::new("serve");
-    let (_menu, _closes) = menu(&d);
-    let (handle, rx) = service(&d, &dir);
+    let (handle, rx) = service(&d);
     let client = d.connect();
     wait("the name", || has_owner(&client, popupstate::NAME));
-    assert_eq!(start_facts(&rx), (true, OwnFile::Missing));
     assert_eq!(json_of(&client), r#"{"centre": null, "y": null}"#, "never published: the null state");
     let mut changes = Changes::new(&client);
     // the KWin script's call: one string, an empty reply
@@ -213,101 +158,15 @@ fn set_is_served_json_is_readable_and_every_published_change_is_announced() {
     assert!(quiet(&rx).is_empty(), "nothing else reached the loop");
 }
 
-// parity: G2-036, G2-037 (the runtime directory is watched, only the one file name counts; every kind of event re-reads it)
-#[test]
-fn the_open_menu_file_is_watched_by_name() {
-    let d = daemon_or_skip!();
-    let dir = RunDir::new("file");
-    let (_menu, _closes) = menu(&d);
-    let (_handle, rx) = service(&d, &dir);
-    assert_eq!(start_facts(&rx), (true, OwnFile::Missing));
-    // another file in the directory: nothing
-    std::fs::write(dir.0.join("other"), "1").unwrap();
-    assert!(quiet(&rx).is_empty(), "other names are ignored");
-    // sky-menud opens a menu: `"<x> <y>"`
-    std::fs::write(dir.file(), "2200.0 47.0").unwrap();
-    let mut last = None;
-    wait("the file is seen", || {
-        while let Ok(i) = rx.try_recv() {
-            last = Some(i);
-        }
-        last == Some(Input::Own(OwnFile::Text("2200.0 47.0".into())))
-    });
-    // replaced in place (a second open with another anchor)
-    std::fs::write(dir.file(), "1800.0 47.0").unwrap();
-    wait("the file changed", || {
-        while let Ok(i) = rx.try_recv() {
-            last = Some(i);
-        }
-        last == Some(Input::Own(OwnFile::Text("1800.0 47.0".into())))
-    });
-    // closed: removed
-    std::fs::remove_file(dir.file()).unwrap();
-    wait("the file removed", || {
-        while let Ok(i) = rx.try_recv() {
-            last = Some(i);
-        }
-        last == Some(Input::Own(OwnFile::Missing))
-    });
-}
-
-// a file that is there before the panel starts (a menu that is open, or a stale file of a crash) is the second start fact
-#[test]
-fn a_file_lying_there_at_start_is_read_once() {
-    let d = daemon_or_skip!();
-    let dir = RunDir::new("stale");
-    std::fs::write(dir.file(), "2200.0 47.0").unwrap();
-    let (_menu, _closes) = menu(&d);
-    let (_handle, rx) = service(&d, &dir);
-    assert_eq!(start_facts(&rx), (true, OwnFile::Text("2200.0 47.0".into())));
-}
-
-// BENCH menud-loss at bus level (plan section 5 item 5): the menu service's name goes away and comes back; both are facts, the start
-// answer is not a change; Close goes to the owner with no auto-start and never blocks
-#[test]
-fn the_menu_service_leaving_and_returning_are_facts_and_close_never_blocks() {
-    let d = daemon_or_skip!();
-    let dir = RunDir::new("menu");
-    // no menu service at start
-    let (handle, rx) = service(&d, &dir);
-    let client = d.connect();
-    wait("the name", || has_owner(&client, popupstate::NAME));
-    assert_eq!(start_facts(&rx), (false, OwnFile::Missing));
-    // Close with nobody to hear it: no panic, no wait (the reply, an error, is dropped by the worker)
-    let t = Instant::now();
-    handle.close_own_menu();
-    assert!(t.elapsed() < Duration::from_millis(200), "the send does not wait for an answer");
-    assert!(quiet(&rx).is_empty());
-    // the service appears
-    let (menu_conn, closes) = menu(&d);
-    assert_eq!(next(&rx, "menu appears"), Input::MenuOwner { present: true, initial: false });
-    handle.close_own_menu();
-    wait("Close arrives", || closes.load(Ordering::SeqCst) == 1);
-    // it dies (kill -9 is a closed socket; dropping the connection is the same to the bus)
-    drop(menu_conn);
-    assert_eq!(next(&rx, "menu gone"), Input::MenuOwner { present: false, initial: false });
-    let t = Instant::now();
-    handle.close_own_menu();
-    assert!(t.elapsed() < Duration::from_millis(200));
-    // and returns
-    let (_menu2, closes2) = menu(&d);
-    assert_eq!(next(&rx, "menu back"), Input::MenuOwner { present: true, initial: false });
-    handle.close_own_menu();
-    wait("Close arrives again", || closes2.load(Ordering::SeqCst) == 1);
-    assert_eq!(closes.load(Ordering::SeqCst), 1, "the dead one got nothing more");
-}
-
 // parity: G2-035 (`bus_own_name` with flags NONE: queued behind another owner, taken when it leaves; never steals)
 #[test]
 fn the_name_is_queued_behind_another_owner_and_taken_when_it_leaves() {
     let d = daemon_or_skip!();
-    let dir = RunDir::new("queue");
     let squatter = Builder::address(d.address.as_str()).unwrap().name(popupstate::NAME).unwrap().build().expect("squatter");
-    let (_menu, _closes) = menu(&d);
-    let (_handle, rx) = service(&d, &dir);
+    let (_handle, rx) = service(&d);
     let client = d.connect();
-    // the start facts are asked only after the request for the name returned
-    assert_eq!(start_facts(&rx), (true, OwnFile::Missing));
+    // the service's request is queued behind the squatter, not refused and not stealing
+    wait("the request is queued", || DBusProxy::new(&client).unwrap().list_queued_owners(popupstate::NAME.try_into().unwrap()).is_ok_and(|q| q.len() == 2));
     let owner = DBusProxy::new(&client).unwrap().get_name_owner(popupstate::NAME.try_into().unwrap()).unwrap();
     assert_eq!(owner.as_str(), squatter.unique_name().unwrap().as_str(), "the old owner keeps the name");
     drop(squatter);

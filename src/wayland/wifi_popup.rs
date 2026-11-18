@@ -749,7 +749,6 @@ impl App {
             self.wifi_popup.ensure_worker(&h);
         }
         self.wifi_popup.refresh();
-        self.actions.close_menu();
         layer.set_keyboard_interactivity(interactivity(true));
         surface.commit();
         let mut env = Env {

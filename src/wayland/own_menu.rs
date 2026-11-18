@@ -321,7 +321,6 @@ impl App {
         let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
         let panel_size = (placement.logical.0 as i32, placement.logical.1 as i32);
         self.close_wifi();
-        self.actions.close_menu();
         if kind == MenuKind::Audio { self.own_menu_audio_state(); }
         if kind == MenuKind::Ping { self.own_menus.ping.set_state(self.inputs.live.net_frame()); }
         let body = self.own_menus.body(kind);

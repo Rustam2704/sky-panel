@@ -46,7 +46,7 @@ use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1};
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
 use super::protocols::slide::client::org_kde_kwin_slide_manager::OrgKdeKwinSlideManager;
-use crate::actions::{Actions, Click, Do, PanelAnchors};
+use crate::actions::{Actions, Click, Do};
 use crate::data::fire;
 use crate::data::runapp;
 use crate::data::screen::{Change, ScreenPower};
@@ -244,7 +244,7 @@ impl App {
             live: Live::load(crate::data::clock::process_env, &start.theme_text, &start.session.icon_theme),
             build_output: None,
         };
-        let actions = Actions::new(&inputs.items, std::env::var_os("XDG_RUNTIME_DIR"));
+        let actions = Actions::new(&inputs.items);
         let mut surfaces = Surfaces::new(&env, &theme_text, &start.session);
         surfaces.build_shadows(&mut pool);
         Ok(App {
@@ -718,7 +718,6 @@ impl App {
             match d {
                 Do::Wifi => { self.close_own_menu(); self.toggle_wifi(at, c.anchor_x.unwrap_or(0.0).round() as i32); }
                 Do::Own(kind) => self.toggle_own_menu(kind, at, c.anchor_x.unwrap_or(0.0).round() as i32),
-                Do::Menu(_) => { if self.wifi_popup.is_open() { self.close_wifi(); } self.close_own_menu(); }
                 Do::App(ref id) => {
                     let key = format!("applications:{id}");
                     if let Some(plan) = runapp::plan(self.dock.db(), &key) {
@@ -743,39 +742,29 @@ impl App {
 
     /// Step 2.6: one of the panel's own keys was pressed.
     pub(crate) fn shortcut(&mut self, binding: &'static kglobalaccel::Binding) {
-        // the network menu is the panel's own window: the key toggles it at the item, like a click (no call to the menu service)
+        // every menu of a key is the panel's own window: the key toggles it at the item, like a click
         let own_kind = match binding.menu {
             "power" => Some(super::own_menu::MenuKind::Power),
             "audio" => Some(super::own_menu::MenuKind::Audio),
             "session" => Some(super::own_menu::MenuKind::Session),
             _ => None,
         };
-        if binding.menu == "wifi" || own_kind.is_some() {
-            let at = self.panels.iter().position(|p| p.role == Role::Main).or(if self.panels.is_empty() { None } else { Some(0) });
-            let anchor = at.and_then(|at| self.panels[at].areas().iter().find(|a| a.kind == binding.item).and_then(|a| a.anchor_x));
-            match (at, anchor) {
-                (Some(at), Some(anchor)) => {
-                    log::info("action", &[("shortcut", binding.action), ("do", if binding.menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
-                    self.wifi_open_at_press = false;
-                    self.own_menus.open_at_press = None;
-                    if binding.menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
-                    else if let Some(kind) = own_kind { self.toggle_own_menu(kind, at, anchor.round() as i32); }
-                }
-                _ => log::warn("shortcut-no-item", &[("action", binding.action), ("item", binding.item)]),
-            }
+        if binding.menu != "wifi" && own_kind.is_none() {
+            log::warn("shortcut-no-menu", &[("action", binding.action), ("menu", binding.menu)]);
             return;
         }
-        let views: Vec<PanelAnchors<'_>> = self
-            .panels
-            .iter()
-            .map(|p| PanelAnchors {
-                main: p.role == Role::Main,
-                origin: self.origin_of(p),
-                height: f64::from(p.logical_height().unwrap_or(crate::geometry::HEIGHT)),
-                areas: p.areas(),
-            })
-            .collect();
-        self.actions.shortcut(binding, &views);
+        let at = self.panels.iter().position(|p| p.role == Role::Main).or(if self.panels.is_empty() { None } else { Some(0) });
+        let anchor = at.and_then(|at| self.panels[at].areas().iter().find(|a| a.kind == binding.item).and_then(|a| a.anchor_x));
+        match (at, anchor) {
+            (Some(at), Some(anchor)) => {
+                log::info("action", &[("shortcut", binding.action), ("do", if binding.menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
+                self.wifi_open_at_press = false;
+                self.own_menus.open_at_press = None;
+                if binding.menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
+                else if let Some(kind) = own_kind { self.toggle_own_menu(kind, at, anchor.round() as i32); }
+            }
+            _ => log::warn("shortcut-no-item", &[("action", binding.action), ("item", binding.item)]),
+        }
     }
 
     /// A click on digit `n`: `org.sky.WindowMemory.QueueSwitch(<this panel's real output name>, n)` (`main.qml:714`; P50: the original

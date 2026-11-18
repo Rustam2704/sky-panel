@@ -261,12 +261,12 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         log::error("source-failed", &[("source", "unity"), ("error", &e.to_string())]);
     }
 
-    // popup state (2.4b): `org.sky.PopupState`, the open-menu file and the menu service's presence; the model lives in the loop
+    // popup state (2.4b): `org.sky.PopupState` (the KWin script's `Set`) and the panel's own menu windows; the model lives in the loop
     let (tx, rx): (_, Channel<popupstate::Input>) = channel::channel();
     // the panel's own menu window reports itself through the same door as the other producers
     app.sources.popup_input = Some(tx.clone());
     let tx = std::sync::Mutex::new(tx);
-    match popupstate::spawn(popupstate::Config::from_env(env), std::sync::Arc::new(move |input| {
+    match popupstate::spawn(std::sync::Arc::new(move |input| {
         if let Ok(tx) = tx.lock() {
             let _ = tx.send(input);
         }
@@ -287,10 +287,6 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
                     if changed_logged_native(&mut logged, &native) {
                         log::info("popup-set", &[("native", &native)]);
                     }
-                }
-                if out.close_own_menu {
-                    log::info("popup-close-own-menu", &[]);
-                    h.close_own_menu();
                 }
                 if out.close_panel_menu {
                     app.close_wifi();
@@ -415,7 +411,7 @@ impl App {
     fn net_pass(&mut self) {
         let Some(net) = self.sources.net.as_mut() else { return };
         let frame = net.iterate(data::ping::mono());
-        // `netq.json` has ONE writer: background worker (readers: netmenu, OSD, sky-menud until the menus block)
+        // `netq.json` has ONE writer: background worker (the Python readers netmenu, OSD and sky-menud are gone)
         if let Some(writer) = &self.sources.net_writer {
             let _ = writer.send(frame.json.clone());
         } else {

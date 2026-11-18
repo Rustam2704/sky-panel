@@ -7,7 +7,7 @@
 //! What the panel draws and says is a [`Frame`]; the pictures themselves are made by the items (`items::wifi`, `items::ping`), the
 //! text files of the original (`netq.txt`, `netq-wifi.txt`, the SVG files, the genmon refresh) have no reader left (D1: the panel is
 //! the only drawer). `netq.json` is the one contract kept: [`Frame::json`] is the text of the original byte for byte, written by
-//! [`write_state`] (atomic, only when it changed) until the menus block replaces `netmenu.py` / `osd` / `sky-menud`.
+//! [`write_state`] (atomic, only when it changed); its Python readers (`netmenu.py`, `osd`, `sky-menud`) are gone.
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +28,7 @@ pub const PERIOD_MS: u64 = 1000;
 pub const STATE_FILE: &str = "netq.json";
 /// `SPEED` below `~/.cache`: written by the menu's speed test, read here.
 pub const SPEED_FILE: &str = "netq-speed.json";
-/// The text the original's click handlers were given; the panel's own clicks (2.4a) use `org.sky.Menu` names `wifi` and `info`.
+/// The text the original's click handlers were given; the panel's own clicks (2.4a) open its own network and ping windows.
 pub const CLICK_TIP: &str = "Click: menu with speed test";
 pub const WIFI_CLICK_TIP: &str = "Click: Wi-Fi networks";
 

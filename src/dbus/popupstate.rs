@@ -2,20 +2,24 @@
 //! indicator's `PopupClicks.qml` that decides WHICH item is underlined while a popup is open (inventory G2-001..G2-039, S2-198,
 //! IND-008..IND-011, INP-003, INP-029, LAY-010/011).
 //!
-//! What the original did, and what is kept:
+//! What is kept:
 //!
 //! * Two sources tell "a popup is open": (1) the KWin script `sky-popups` calls `org.sky.PopupState /PopupState Set(s rows)` with every
 //!   window that is not an ordinary client (rows `[resourceClass, caption, windowType, x, y, width, height]`, all strings except the
-//!   numbers); (2) the file `$XDG_RUNTIME_DIR/sky-menu-open` (`"<x> <y>"`, `-1` = none), written by `sky-menud` while one of the owner's
-//!   layer-shell menus is open and removed when it closes. [`State`] is `popupd`'s `native` / `call` / `publish` translated branch by
-//!   branch: the file wins over a native popup, a native popup is an applet popup (`windowType` `"18"` and a Plasma class), the last
-//!   such row wins, the published text is `{"centre": <c>, "y": <y>}` and changes only when the text changes.
+//!   numbers); (2) the panel's own menu windows report themselves first-hand ([`Input::Panel`]: the item's centre and the panel's
+//!   bottom while one is open). [`State`] is `popupd`'s `native` / `call` / `publish` translated branch by branch: the panel's own
+//!   menu wins over a native popup, a native popup is an applet popup (`windowType` `"18"` and a Plasma class), the last such row
+//!   wins, the published text is `{"centre": <c>, "y": <y>}` and changes only when the text changes.
 //! * The duty "a Plasma popup opened, the owner's open menu goes away with it": on the transition "no native popup" to "native popup"
-//!   with the file present, `org.sky.Menu.Close` is called (no auto-start, nobody waits for the reply).
+//!   while the panel's own menu is open, the loop is told to close it ([`Outcome::close_panel_menu`]).
 //! * The served objects: `/PopupState` (interface `org.sky.PopupState`, method `Set(s rows)`) and `/org/sky/Genmon/popup` (interface
 //!   `org.sky.Genmon.Item`, property `Json`, `PropertiesChanged` on every published change and once at start). The panel itself reads
 //!   the verdict from [`State`] directly; the objects exist because the contract names them (the retired indicators and anyone else
-//!   who asks), and `sky-menud` and the KWin script stay unchanged.
+//!   who asks), and the KWin script stays unchanged.
+//!
+//! History: the second source was once the file `$XDG_RUNTIME_DIR/sky-menu-open` of the Python menu daemon `sky-menud` (watched by
+//! inotify, believed only while `org.sky.Menu` had an owner, `org.sky.Menu.Close` called when a native popup opened); the daemon and
+//! that half of the model are gone, every menu is the panel's own window.
 //!
 //! `windowType "18"`: KWin's `Window::windowType` is `KWin::WindowType` and `AppletPopup = 18` (`kwin/src/effect/globals.h:376`, the same
 //! number as `NET::AppletPopup` in KWindowSystem `netwm_def.h:421`); `xdgshellwindow.cpp:1643-1644` maps a `PlasmaShellSurface` of role
@@ -25,33 +29,20 @@
 //!
 //! What is new (the mechanism, not the behaviour):
 //!
-//! * events, not polls: the file is watched by inotify on its directory (the original's GIO monitor did the same, on the whole runtime
-//!   directory, and so does this: only the one name is looked at), the menu service by `NameOwnerChanged`;
-//! * the loss case (`BENCH menud-loss`): when `org.sky.Menu` leaves the bus the file it left behind is stale (sky-menud removes it only
-//!   from its `close`); the original kept the underline until the next open-and-close. Here the file counts only while the menu service
-//!   has an owner AND a change of the file was seen since that owner appeared ([`State::apply`], `Menu`); the underline of a menu that
-//!   can no longer be open goes at once. The same rule is the explicit reset at start: no owner at start = nothing is open;
 //! * the underline range is re-derived without the tray compensation ([`underline_target`], critique #16).
 //!
-//! Threads: one worker coordinates the session connection and processes channel events (publish, close, answers `NameHasOwner`,
-//! watches `NameOwnerChanged`, hands `Input`s to the loop); one reader thread reads the D-Bus connection stream; one reads inotify.
-//! None poll. The loop owns the [`State`], and publishes through the [`Handle`].
+//! Threads: one worker coordinates the session connection and processes channel events (publish); one reader thread reads the D-Bus
+//! connection stream (its end is the loss of the bus). None poll. The loop owns the [`State`], and publishes through the [`Handle`].
 
 use std::collections::HashMap;
 use std::io;
-use std::mem::MaybeUninit;
-use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::Value;
-use zbus::blocking::{Connection, MessageIterator, fdo::DBusProxy};
-use zbus::message::{Flags, Message, Type};
-use zbus::names::BusName;
+use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::Value as ZValue;
-use zbus::MatchRule;
 
 use crate::layout::Rect;
 use crate::log;
@@ -61,17 +52,10 @@ pub const SET_PATH: &str = "/PopupState";
 pub const SET_IFACE: &str = "org.sky.PopupState";
 pub const ITEM_PATH: &str = "/org/sky/Genmon/popup";
 pub const ITEM_IFACE: &str = "org.sky.Genmon.Item";
-pub const MENU_NAME: &str = "org.sky.Menu";
-pub const MENU_PATH: &str = "/Menu";
-pub const MENU_IFACE: &str = "org.sky.Menu";
-/// The file `sky-menud` writes while a menu is open (`sky-menud:34`).
-pub const OWN_FILE: &str = "sky-menu-open";
 /// Resource classes whose `windowType "18"` windows are applet popups (`sky-popupd:69`; `sky-panel` joins with step 5.1).
 pub const POPUP_CLASSES: [&str; 2] = ["org.kde.plasmashell", "sky-panel"];
 /// `KWin::WindowType::AppletPopup` as the KWin script prints it (`String(w.windowType)`).
 pub const APPLET_POPUP_TYPE: &str = "18";
-const DBUS_NAME: &str = "org.freedesktop.DBus";
-const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
 // ------------------------------------------------------------------------------------------------------------- numbers
 
@@ -143,38 +127,9 @@ pub fn py_float_repr(f: f64) -> String {
 pub enum Input {
     /// `Set(s rows)` from the KWin script.
     Set(String),
-    /// The file `sky-menu-open` was created, changed or removed (or read at start).
-    Own(OwnFile),
-    /// Who owns `org.sky.Menu`: `present`, and `initial` = the answer to the question asked at start (not a change).
-    MenuOwner { present: bool, initial: bool },
-    /// The panel's own menu window (the network menu, `wayland/wifi_popup.rs`): `(centre, y)` while it is open, as the menu
-    /// service writes them for its menus (the item's centre, the panel's bottom; global logical px); `None` when it closed.
+    /// The panel's own menu window (the network menu, `wayland/wifi_popup.rs`, and the own menus): `(centre, y)` while it is open (the
+    /// item's centre, the panel's bottom; global logical px); `None` when it closed.
     Panel(Option<(f64, f64)>),
-}
-
-/// The file `$XDG_RUNTIME_DIR/sky-menu-open` as the worker read it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum OwnFile {
-    /// `lexists` is false
-    Missing,
-    /// there is such a path and it cannot be read as text (`except (OSError, ValueError): pass` of `publish`)
-    Unreadable,
-    Text(String),
-}
-
-/// What `publish` takes from the file: `(centre, y)`, each `None` when absent or negative.
-pub fn parse_own(text: &str) -> (Option<f64>, Option<f64>) {
-    // `open(OWN).read().split()`; `float(...)` of one or two tokens, a bad token = ValueError = both stay None
-    let mut tokens = text.split_whitespace();
-    let (Some(t0), second) = (tokens.next(), tokens.next()) else { return (None, None) };
-    let non_negative = |v: f64| if v < 0.0 { None } else { Some(v) };
-    match second {
-        Some(t1) => match (t0.parse::<f64>(), t1.parse::<f64>()) {
-            (Ok(cx), Ok(cy)) => (non_negative(cx), non_negative(cy)),
-            _ => (None, None),
-        },
-        None => (t0.parse::<f64>().ok().and_then(non_negative), None),
-    }
 }
 
 /// An applet popup the KWin script reported: horizontal centre and top edge, logical px.
@@ -287,37 +242,22 @@ impl Active {
     pub const NONE: Active = Active { centre: -1.0, y: -1.0 };
 }
 
-/// The menu service as the model sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Menu {
-    /// nothing known yet (before the first answer)
-    Unknown,
-    /// no owner: nothing can be open, whatever file is lying around
-    Gone,
-    /// an owner; `fresh` = a change of the file was seen after it appeared (or at start), so the file tells the truth
-    Present { fresh: bool },
-}
-
 /// What `apply` asks the caller to do.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// `close_own_menu()`: call `org.sky.Menu.Close` (the file exists and a native popup just opened)
-    pub close_own_menu: bool,
     /// the published text changed: serve it, emit `PropertiesChanged`
     pub published: Option<Published>,
     /// the `Set` was rejected (the caller logs it, the reply was sent at once); the state is unchanged
     pub error: Option<SetError>,
-    /// the panel's own menu is open and a native popup just opened: the panel closes its menu (as `close_own_menu` for the service's)
+    /// the panel's own menu is open and a native popup just opened: the panel closes its menu
     pub close_panel_menu: bool,
 }
 
-/// `popupd`'s variables: `native`, `last` and the file (`sky-popupd:18-20`).
+/// `popupd`'s variables: `native` and `last` (`sky-popupd:18-20`), and the panel's own menu.
 #[derive(Debug)]
 pub struct State {
     native: Option<Native>,
-    own: OwnFile,
-    menu: Menu,
-    /// the panel's own menu window, known first-hand (no file, no service in between)
+    /// the panel's own menu window, known first-hand
     panel: Option<(f64, f64)>,
     last: Option<String>,
     current: Published,
@@ -330,9 +270,9 @@ impl Default for State {
 }
 
 impl State {
-    /// `native = None`, `last = None`, then the initial `publish()` of line 88 (no signal); the file is not yet known.
+    /// `native = None`, `last = None`, then the initial `publish()` of line 88 (no signal).
     pub fn new() -> State {
-        let mut s = State { native: None, own: OwnFile::Missing, menu: Menu::Unknown, panel: None, last: None, current: Published::NONE };
+        let mut s = State { native: None, panel: None, last: None, current: Published::NONE };
         let _ = s.publish();
         s
     }
@@ -351,29 +291,14 @@ impl State {
         self.native
     }
 
-    /// Does the open-menu file exist (the condition of `close_own_menu`, `os.path.lexists(OWN)`)?
-    pub fn own_file_exists(&self) -> bool {
-        self.own != OwnFile::Missing
-    }
-
-    /// The `(centre, y)` the file contributes: only while the menu service is there and has shown a change of the file since it came.
-    fn own_values(&self) -> (Option<f64>, Option<f64>) {
-        match (&self.own, self.menu) {
-            (OwnFile::Text(t), Menu::Present { fresh: true }) => parse_own(t),
-            _ => (None, None),
-        }
-    }
-
     /// `publish()`: the new verdict, `Some` when the text differs from the last one.
     fn publish(&mut self) -> Option<Published> {
-        let (own_centre, own_y) = self.own_values();
-        let (centre, y) = match (self.panel.map(|p| p.0).or(own_centre), self.native) {
-            // the panel's own window speaks first: it is open on this very click, the file follows a service's menu
-            (Some(c), _) if self.panel.is_some() => (Some(Num::Float(c)), self.panel.map(|p| Num::Float(p.1))),
-            (Some(c), _) => (Some(Num::Float(c)), own_y.map(Num::Float)),
-            // `centre, y = native`: BOTH values come from the native popup (the file's `y` is dropped with its missing centre)
+        let (centre, y) = match (self.panel, self.native) {
+            // the panel's own window speaks first: it is open on this very click
+            (Some((c, y)), _) => (Some(Num::Float(c)), Some(Num::Float(y))),
+            // `centre, y = native`: BOTH values come from the native popup
             (None, Some(n)) => (Some(Num::Float(n.centre)), Some(n.y)),
-            (None, None) => (None, own_y.map(Num::Float)),
+            (None, None) => (None, None),
         };
         let now = Published { centre, y };
         let text = now.text();
@@ -385,8 +310,7 @@ impl State {
         Some(now)
     }
 
-    /// One fact. Every branch is a branch of `popupd`'s `call` / `publish` / monitor callback (the file and the menu service are the
-    /// additions of the module comment).
+    /// One fact. `Set` is a branch of `popupd`'s `call` / `publish`; `Panel` is the panel's own menu (see the module comment).
     pub fn apply(&mut self, input: Input) -> Outcome {
         match input {
             Input::Set(rows) => {
@@ -399,23 +323,11 @@ impl State {
                 }
                 let was = std::mem::replace(&mut self.native, native);
                 let opened = self.native.is_some() && was.is_none();
-                let close_own_menu = opened && self.own_file_exists();
-                // `close_own_menu()` runs BEFORE `publish()`: the file is still there, this publish still shows the own menu
-                Outcome { close_own_menu, published: self.publish(), error: None, close_panel_menu: opened && self.panel.is_some() }
-            }
-            Input::Own(file) => {
-                self.own = file;
-                if let Menu::Present { fresh } = &mut self.menu {
-                    *fresh = true;
-                }
-                Outcome { published: self.publish(), ..Outcome::default() }
+                // the panel's menu is still open in this publish: it is what is shown until it has closed
+                Outcome { published: self.publish(), error: None, close_panel_menu: opened && self.panel.is_some() }
             }
             Input::Panel(open) => {
                 self.panel = open;
-                Outcome { published: self.publish(), ..Outcome::default() }
-            }
-            Input::MenuOwner { present, initial } => {
-                self.menu = if present { Menu::Present { fresh: initial } } else { Menu::Gone };
                 Outcome { published: self.publish(), ..Outcome::default() }
             }
         }
@@ -470,29 +382,11 @@ pub fn underline_target(active: Active, geometry: &PanelGeometry, spans: &[Optio
 /// Where the worker hands its facts: in the panel a calloop channel sender, in tests a std channel.
 pub type Emit = Arc<dyn Fn(Input) + Send + Sync>;
 
-/// Where the open-menu file lives and the bus to serve on.
-pub struct Config {
-    pub runtime_dir: PathBuf,
-}
-
-impl Config {
-    /// `$XDG_RUNTIME_DIR`, else `/tmp` (an empty variable stays empty, as in `os.environ.get`).
-    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Config {
-        Config { runtime_dir: PathBuf::from(env("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into())) }
-    }
-
-    pub fn own_file(&self) -> PathBuf {
-        self.runtime_dir.join(OWN_FILE)
-    }
-}
-
 #[derive(Debug)]
 enum Event {
     /// `shared.json` changed: announce it. The text is read when the worker gets to it, so a burst (and everything published before
     /// the bus was up) collapses to the newest value.
     Publish,
-    CloseOwnMenu,
-    Dbus(u64, Message),
     /// The reader thread lost the connection for this session.
     BusLost(u64, zbus::Error),
 }
@@ -501,7 +395,7 @@ struct Shared {
     json: Mutex<String>,
 }
 
-/// What the event loop keeps: publishes the verdict on the bus and sends `Close`.
+/// What the event loop keeps: publishes the verdict on the bus.
 #[derive(Clone)]
 pub struct Handle {
     shared: Arc<Shared>,
@@ -518,23 +412,6 @@ impl Handle {
     pub fn publish(&self, published: &Published) {
         *locked(&self.shared.json) = published.text();
         let _ = self.tx.send(Event::Publish);
-    }
-
-    /// `close_own_menu()`: `org.sky.Menu.Close()` with no auto-start, the reply is not awaited (the original's callback was `lambda *_: None`).
-    pub fn close_own_menu(&self) {
-        let _ = self.tx.send(Event::CloseOwnMenu);
-    }
-}
-
-fn close_own_menu_on_bus(conn: &Connection) {
-    let sent = Message::method_call(MENU_PATH, "Close")
-        .and_then(|b| b.destination(BusName::try_from(MENU_NAME)?))
-        .and_then(|b| b.interface(MENU_IFACE))
-        .and_then(|b| b.with_flags(Flags::NoAutoStart))
-        .and_then(|b| b.build(&()))
-        .and_then(|m| conn.send(&m));
-    if let Err(e) = sent {
-        log::warn("popup-close-menu", &[("error", &e.to_string())]);
     }
 }
 
@@ -570,25 +447,17 @@ impl ItemService {
     }
 }
 
-/// What a call of the worker waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending {
-    MenuHasOwner,
-}
-
-/// Start the service on the session bus and the file watch. The threads live as long as the process.
-pub fn spawn(config: Config, emit: Emit) -> io::Result<Handle> {
-    spawn_with(super::connect_session, config, emit)
+/// Start the service on the session bus. The threads live as long as the process.
+pub fn spawn(emit: Emit) -> io::Result<Handle> {
+    spawn_with(super::connect_session, emit)
 }
 
 /// As [`spawn`] on the connection `connect` makes (inside the worker thread: connecting waits for the bus).
-pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, config: Config, emit: Emit) -> io::Result<Handle> {
+pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit) -> io::Result<Handle> {
     let (tx, rx) = mpsc::channel();
     let shared = Arc::new(Shared { json: Mutex::new(Published::NONE.text()) });
-    // subscribe to the file BEFORE the first read: a change between the two is not lost
-    let watch = Watch::open(&config.runtime_dir)?;
     let handle = Handle { shared: shared.clone(), tx: tx.clone() };
-    let mut worker = Worker { rx, tx, shared, emit, own: config.own_file(), watch: Some(watch), session: 0 };
+    let mut worker = Worker { rx, tx, shared, emit, session: 0 };
     thread::Builder::new().name("popup-state".into()).spawn(move || {
         crate::dbus::listen(
             "popup-state",
@@ -610,25 +479,11 @@ fn empty_of<F: Default + Copy + std::ops::BitXor<Output = F>>() -> F {
     d ^ d
 }
 
-fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
-    builder.build().to_owned()
-}
-
-/// `lexists` + `open().read()` of the open-menu file.
-pub fn read_own(path: &Path) -> OwnFile {
-    match std::fs::symlink_metadata(path) {
-        Err(_) => OwnFile::Missing,
-        Ok(_) => std::fs::read(path).ok().and_then(|b| String::from_utf8(b).ok()).map_or(OwnFile::Unreadable, OwnFile::Text),
-    }
-}
-
 struct Worker {
     rx: Receiver<Event>,
     tx: Sender<Event>,
     shared: Arc<Shared>,
     emit: Emit,
-    own: PathBuf,
-    watch: Option<Watch>,
     session: u64,
 }
 
@@ -637,10 +492,6 @@ fn run(conn: Connection, live: &crate::dbus::Live, worker: &mut Worker) -> zbus:
     // objects first, name second: a call that arrives the moment the name is ours finds its object
     conn.object_server().at(SET_PATH, SetService { emit: worker.emit.clone() })?;
     conn.object_server().at(ITEM_PATH, ItemService { shared: worker.shared.clone() })?;
-    let dbus = DBusProxy::new(&conn)?;
-    dbus.add_match_rule(rule(
-        MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?.add_arg(MENU_NAME)?,
-    ))?;
     let stream = MessageIterator::from(&conn);
     // The reader thread owns the stream; tell `listen` that this session reached listening.
     let _ = live.messages(&conn);
@@ -648,13 +499,10 @@ fn run(conn: Connection, live: &crate::dbus::Live, worker: &mut Worker) -> zbus:
     thread::Builder::new()
         .name("popup-state-rx".into())
         .spawn(move || {
+            // the calls are served by the object server; this stream only tells when the connection ends
             for msg in stream {
                 match msg {
-                    Ok(m) => {
-                        if dbus_tx.send(Event::Dbus(session, m)).is_err() {
-                            return;
-                        }
-                    }
+                    Ok(_) => {}
                     Err(e) => {
                         let _ = dbus_tx.send(Event::BusLost(session, e));
                         return;
@@ -675,10 +523,6 @@ fn run(conn: Connection, live: &crate::dbus::Live, worker: &mut Worker) -> zbus:
     let current = locked(&worker.shared.json).clone();
     announce(&conn, &current);
     let mut last_announced = current;
-    let mut pending: HashMap<NonZeroU32, Pending> = HashMap::new();
-    let ask = Message::method_call(DBUS_PATH, "NameHasOwner")?.destination(BusName::try_from(DBUS_NAME)?)?.interface(DBUS_NAME)?.build(&(MENU_NAME,))?;
-    conn.send(&ask)?;
-    pending.insert(ask.primary_header().serial_num(), Pending::MenuHasOwner);
     for event in &worker.rx {
         match event {
             Event::Publish => {
@@ -693,94 +537,21 @@ fn run(conn: Connection, live: &crate::dbus::Live, worker: &mut Worker) -> zbus:
                     return Err(e);
                 }
             }
-            Event::CloseOwnMenu => {
-                close_own_menu_on_bus(&conn);
-            }
-            Event::Dbus(id, msg) if id == session => {
-                match msg.header().message_type() {
-                    Type::MethodReturn | Type::Error => {
-                        let header = msg.header();
-                        let Some(Pending::MenuHasOwner) = header.reply_serial().and_then(|s| pending.remove(&s)) else { continue };
-                        // the start state: who is on the bus now, then what the file says now, in this order (the model reads the file by the owner)
-                        let present = header.message_type() == Type::MethodReturn && msg.body().deserialize::<bool>().unwrap_or(false);
-                        (worker.emit)(Input::MenuOwner { present, initial: true });
-                        (worker.emit)(Input::Own(read_own(&worker.own)));
-                        if let Some(w) = worker.watch.take() {
-                            w.spawn(worker.own.clone(), worker.emit.clone())?;
-                        }
-                    }
-                    Type::Signal => {
-                        let header = msg.header();
-                        if header.member().map(|m| m.as_str()) == Some("NameOwnerChanged")
-                            && let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>()
-                            && name == MENU_NAME
-                        {
-                            (worker.emit)(Input::MenuOwner { present: !new.is_empty(), initial: false });
-                        }
-                    }
-                    Type::MethodCall => {}
-                }
-            }
-            Event::Dbus(_, _) => {}
         }
     }
     Ok(())
 }
 
-// -------------------------------------------------------------------------------------------------------------- the file watch
-
-/// An inotify watch on the runtime directory (the original watched it with `Gio.File.monitor_directory(WATCH_MOVES)`).
-pub struct Watch {
-    fd: rustix::fd::OwnedFd,
-}
-
-impl Watch {
-    pub fn open(dir: &Path) -> io::Result<Watch> {
-        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
-        let fd = inotify::init(CreateFlags::CLOEXEC)?;
-        inotify::add_watch(
-            &fd,
-            dir,
-            WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MODIFY | WatchFlags::CLOSE_WRITE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::ATTRIB,
-        )?;
-        Ok(Watch { fd })
-    }
-
-    /// Read events in a thread of its own, forever. One `Input::Own` per batch of events that named the file (a write is CREATE + MODIFY +
-    /// CLOSE_WRITE; the file is read once after the batch).
-    pub fn spawn(self, own: PathBuf, emit: Emit) -> io::Result<()> {
-        thread::Builder::new().name("popup-file".into()).spawn(move || {
-            use rustix::fs::inotify::Reader;
-            let name = own.file_name().map(std::ffi::OsStr::to_owned).unwrap_or_default();
-            let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
-            let mut reader = Reader::new(&self.fd, &mut buf);
-            loop {
-                let mut hit = false;
-                // block for the first event, then take what is already queued (the buffer holds the rest of this read)
-                loop {
-                    match reader.next() {
-                        Ok(ev) => hit |= ev.file_name().is_some_and(|n| n.to_bytes() == name.as_encoded_bytes()),
-                        Err(e) => {
-                            log::error("popup-file-watch-ended", &[("error", &e.to_string())]);
-                            return;
-                        }
-                    }
-                    if reader.is_buffer_empty() {
-                        break;
-                    }
-                }
-                if hit {
-                    emit(Input::Own(read_own(&own)));
-                }
-            }
-        })?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zbus::blocking::fdo::DBusProxy;
+    use zbus::message::Type;
+    use zbus::MatchRule;
+
+    fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
+        builder.build().to_owned()
+    }
 
     fn rows(items: &[&str]) -> String {
         format!("[{}]", items.join(","))
@@ -788,12 +559,6 @@ mod tests {
 
     fn popup_row(x: f64, y: i64, w: f64) -> String {
         format!(r#"["org.kde.plasmashell","Wi-Fi","18",{x},{y},{w},300]"#)
-    }
-
-    fn live_menu() -> State {
-        let mut s = State::new();
-        s.apply(Input::MenuOwner { present: true, initial: true });
-        s
     }
 
     // parity: G2-020 (exact text, default separators, key order)
@@ -824,21 +589,6 @@ mod tests {
         ] {
             assert_eq!(py_float_repr(f), want, "{f}");
         }
-    }
-
-    // parity: G2-012..G2-017 (the file: two tokens, one token, empty, garbage, negative = none)
-    #[test]
-    fn the_open_menu_file_is_read_like_popupd_reads_it() {
-        assert_eq!(parse_own("2200.0 47.0"), (Some(2200.0), Some(47.0)));
-        assert_eq!(parse_own("  2200 \n 47 \n"), (Some(2200.0), Some(47.0)), "any amount of whitespace");
-        assert_eq!(parse_own("2200.5"), (Some(2200.5), None), "one token: no y");
-        assert_eq!(parse_own("-1 -1"), (None, None), "none");
-        assert_eq!(parse_own("-1 47"), (None, Some(47.0)), "the file's y survives a missing centre");
-        assert_eq!(parse_own(""), (None, None), "the instant between create and write (G2-015)");
-        assert_eq!(parse_own("abc 47"), (None, None), "ValueError: both stay None");
-        assert_eq!(parse_own("2200 abc"), (None, None), "the tuple is built first: a bad second token drops the first");
-        assert_eq!(parse_own("2200 47 99"), (Some(2200.0), Some(47.0)), "extra tokens ignored");
-        assert!(parse_own("nan 1").0.is_some_and(f64::is_nan), "nan < 0 is false: centre = nan (G2-016)");
     }
 
     // parity: G2-027..G2-030 (rows: class, windowType "18", centre = x + width / 2, y = the top edge, the last row wins)
@@ -881,127 +631,36 @@ mod tests {
         let out = s.apply(Input::Set("not json".into()));
         assert!(matches!(out.error, Some(SetError::Json(_))));
         assert_eq!(out.published, None);
-        assert!(!out.close_own_menu);
+        assert!(!out.close_panel_menu);
         assert_eq!(s.native(), before, "the model still holds the popup that is published");
         assert_eq!(s.active().centre, 200.0, "the published text is the old one");
         let out = s.apply(Input::Set(r#"[["org.kde.plasmashell","x","18","a",1,2,3]]"#.into()));
         assert!(out.error.is_some());
         assert_eq!(s.native(), before, "a bad row leaves it too");
-        // the same popup reported again by a good Set is not a popup that just opened: the owner's menu is not closed
+        // the same popup reported again by a good Set is not a popup that just opened: the panel's open menu is not closed
+        s.apply(Input::Panel(Some((1296.0, 47.0))));
         let out = s.apply(Input::Set(rows(&[&popup_row(100.0, 47, 200.0)])));
         assert!(out.error.is_none());
-        assert!(!out.close_own_menu, "nothing opened: the popup was there all along");
+        assert!(!out.close_panel_menu, "nothing opened: the popup was there all along");
     }
 
-    // parity: G2-018, G2-019, G2-021 (the file wins; native fills in both values; nothing = nulls; unchanged text = no signal)
-    #[test]
-    fn publish_prefers_the_file_then_the_native_popup_and_dedupes() {
-        let mut s = live_menu();
-        assert_eq!(s.apply(Input::Own(OwnFile::Missing)).published, None, "still nothing: same text as at start");
-        let out = s.apply(Input::Set(rows(&[&popup_row(1000.0, 47, 200.0)])));
-        assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 1100.0, "y": 47}"#.to_string()));
-        let out = s.apply(Input::Own(OwnFile::Text("2200.0 47.0".into())));
-        assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 2200.0, "y": 47.0}"#.to_string()), "the file wins");
-        assert_eq!(s.apply(Input::Own(OwnFile::Text("2200.0 47.0".into()))).published, None, "same text: no signal");
-        let out = s.apply(Input::Own(OwnFile::Missing));
-        assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 1100.0, "y": 47}"#.to_string()), "closed: the native one is shown");
-        let out = s.apply(Input::Set("[]".into()));
-        assert_eq!(out.published, Some(Published::NONE));
-    }
-
-    /// The panel's own menu window (the network menu): known first-hand, it needs neither the file nor the menu service;
-    /// a native popup that opens over it closes it; when it closes, what else is open shows again.
+    /// The panel's own menu window: known first-hand; a native popup that opens over it closes it; when it closes, what else is
+    /// open shows again.
     #[test]
     fn the_panels_own_menu_is_published_without_file_or_service() {
         let mut s = State::new();
-        s.apply(Input::MenuOwner { present: false, initial: true });
         let out = s.apply(Input::Panel(Some((1296.0, 47.0))));
         assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 1296.0, "y": 47.0}"#.to_string()));
         assert_eq!(s.active(), Active { centre: 1296.0, y: 47.0 });
+        assert_eq!(s.apply(Input::Panel(Some((1296.0, 47.0)))).published, None, "same text: no signal");
         let out = s.apply(Input::Set(rows(&[&popup_row(1000.0, 47, 200.0)])));
-        assert!(out.close_panel_menu && !out.close_own_menu, "a native popup opened: the panel closes its own menu");
+        assert!(out.close_panel_menu, "a native popup opened: the panel closes its own menu");
         assert_eq!(out.published, None, "until it has closed, the panel's menu is what is shown");
         let out = s.apply(Input::Panel(None));
         assert_eq!(out.published.map(|p| p.text()), Some(r#"{"centre": 1100.0, "y": 47}"#.to_string()), "closed: the native one is shown");
         let out = s.apply(Input::Set("[]".into()));
         assert_eq!(out.published, Some(Published::NONE));
         assert!(!s.apply(Input::Set(rows(&[&popup_row(1000.0, 47, 200.0)]))).close_panel_menu, "nothing of the panel's is open");
-    }
-
-    // parity: G2-015, G2-017 (the instant between create and write; an unreadable path: no centre, but the file exists)
-    #[test]
-    fn an_empty_or_unreadable_file_gives_no_centre_but_still_exists() {
-        let mut s = live_menu();
-        s.apply(Input::Own(OwnFile::Text(String::new())));
-        assert_eq!(s.active(), Active::NONE);
-        assert!(s.own_file_exists());
-        s.apply(Input::Own(OwnFile::Unreadable));
-        assert!(s.own_file_exists());
-        assert_eq!(s.active(), Active::NONE);
-    }
-
-    // parity: G2-018 (a missing centre takes BOTH values from the native popup, the file's y is dropped)
-    #[test]
-    fn a_file_without_centre_but_with_y_loses_y_to_the_native_popup() {
-        let mut s = live_menu();
-        s.apply(Input::Own(OwnFile::Text("-1 47".into())));
-        assert_eq!(s.published().text(), r#"{"centre": null, "y": 47.0}"#);
-        s.apply(Input::Set(rows(&[&popup_row(1000.0, 33, 200.0)])));
-        assert_eq!(s.published().text(), r#"{"centre": 1100.0, "y": 33}"#);
-    }
-
-    // parity: G2-023, G2-031, G2-032 (Close only on the transition none -> native, only when the file exists; this publish still shows the own menu)
-    #[test]
-    fn a_native_popup_closes_the_own_menu_once_and_the_own_menu_wins_that_publish() {
-        let mut s = live_menu();
-        s.apply(Input::Own(OwnFile::Text("2200.0 47.0".into())));
-        let first = s.apply(Input::Set(rows(&[&popup_row(1000.0, 47, 200.0)])));
-        assert!(first.close_own_menu, "native appeared while the file exists");
-        assert_eq!(first.published, None, "the file still wins: the text did not change");
-        assert_eq!(s.active().centre, 2200.0);
-        let again = s.apply(Input::Set(rows(&[&popup_row(1010.0, 47, 200.0)])));
-        assert!(!again.close_own_menu, "native -> native is not a transition");
-        // the menu closes (menud unlinks the file): the native centre appears
-        let out = s.apply(Input::Own(OwnFile::Missing));
-        assert_eq!(out.published.map(|p| p.active().centre), Some(1110.0));
-        // native popup with no own menu: no Close
-        let mut t = live_menu();
-        assert!(!t.apply(Input::Set(rows(&[&popup_row(1000.0, 47, 200.0)]))).close_own_menu);
-    }
-
-    // BENCH menud-loss at unit level: the menu service leaves with a stale file; nothing is open, the underline source is clear
-    #[test]
-    fn the_menu_service_leaving_clears_the_stale_file() {
-        let mut s = live_menu();
-        s.apply(Input::Own(OwnFile::Text("2200.0 47.0".into())));
-        assert_eq!(s.active().centre, 2200.0);
-        let out = s.apply(Input::MenuOwner { present: false, initial: false });
-        assert_eq!(out.published, Some(Published::NONE), "the open menu is gone with its service");
-        assert_eq!(s.active(), Active::NONE);
-        // the service comes back: the stale file is not believed until a change of the file is seen
-        let out = s.apply(Input::MenuOwner { present: true, initial: false });
-        assert_eq!(out.published, None);
-        assert_eq!(s.active(), Active::NONE, "stale file ignored");
-        let out = s.apply(Input::Own(OwnFile::Text("1800.0 47.0".into())));
-        assert_eq!(out.published.map(|p| p.active().centre), Some(1800.0), "a new open is believed");
-    }
-
-    // the explicit start reset: no owner at start = nothing is open, whatever file is lying around; an owner at start = the file is current
-    #[test]
-    fn start_state_follows_the_menu_service() {
-        let mut s = State::new();
-        s.apply(Input::MenuOwner { present: false, initial: true });
-        s.apply(Input::Own(OwnFile::Text("2200.0 47.0".into())));
-        assert_eq!(s.active(), Active::NONE, "a stale file of a crashed service");
-        let mut t = State::new();
-        t.apply(Input::MenuOwner { present: true, initial: true });
-        t.apply(Input::Own(OwnFile::Text("2200.0 47.0".into())));
-        assert_eq!(t.active().centre, 2200.0, "a menu that is really open when the panel starts");
-        // the opposite arrival order of the two start facts
-        let mut u = State::new();
-        u.apply(Input::Own(OwnFile::Text("2200.0 47.0".into())));
-        u.apply(Input::MenuOwner { present: true, initial: true });
-        assert_eq!(u.active().centre, 2200.0);
     }
 
     // The owner's panel at dpr 1.4, 2057 logical px wide (oracle/geom-owner/geom-tables.txt, "pictures ... per slot": the `art` image of every
@@ -1123,9 +782,9 @@ mod tests {
         assert_eq!(Published { centre: Some(Num::Float(1656.0)), y: Some(Num::Int(47)) }.active(), Active { centre: 1656.0, y: 47.0 });
     }
 
-    // F-S3-1: Handle::publish and Handle::close_own_menu offload blocking D-Bus writes to the worker channel
+    // F-S3-1: Handle::publish offloads blocking D-Bus writes to the worker channel
     #[test]
-    fn handle_offloads_publish_and_close_to_channel() {
+    fn handle_offloads_publish_to_channel() {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared { json: Mutex::new(Published::NONE.text()) });
         let handle = Handle { shared: shared.clone(), tx };
@@ -1138,10 +797,6 @@ mod tests {
 
         let ev = rx.try_recv().expect("publish event");
         assert!(matches!(ev, Event::Publish));
-
-        handle.close_own_menu();
-        let ev = rx.try_recv().expect("close event");
-        assert!(matches!(ev, Event::CloseOwnMenu));
 
         assert!(rx.try_recv().is_err());
     }
@@ -1178,31 +833,12 @@ mod tests {
         }
     }
 
-    struct MenuService {
-        closed: Arc<Mutex<bool>>,
-    }
-
-    #[zbus::interface(name = "org.sky.Menu")]
-    impl MenuService {
-        fn close(&self) {
-            *self.closed.lock().unwrap() = true;
-        }
-    }
-
     #[test]
-    fn worker_publishes_state_and_closes_menu_on_bus() {
+    fn worker_publishes_state_on_bus() {
         let Some(daemon) = Daemon::start() else {
             eprintln!("skipped: dbus-daemon not available");
             return;
         };
-
-        let menu_closed = Arc::new(Mutex::new(false));
-        let menu_conn = crate::dbus::connect(&daemon.address.parse().unwrap()).unwrap();
-        menu_conn
-            .object_server()
-            .at(MENU_PATH, MenuService { closed: menu_closed.clone() })
-            .unwrap();
-        menu_conn.request_name_with_flags(MENU_NAME, empty_of()).unwrap();
 
         let client_conn = crate::dbus::connect(&daemon.address.parse().unwrap()).unwrap();
         let client_dbus = DBusProxy::new(&client_conn).unwrap();
@@ -1220,17 +856,13 @@ mod tests {
             .unwrap();
         let mut client_stream = MessageIterator::from(&client_conn);
 
-        let temp_dir = std::env::temp_dir().join(format!("popup-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let config = Config { runtime_dir: temp_dir.clone() };
-
         let (emit_tx, _emit_rx) = mpsc::channel();
         let emit: Emit = Arc::new(move |inp| {
             let _ = emit_tx.send(inp);
         });
 
         let addr = daemon.address.clone();
-        let handle = spawn_with(move || crate::dbus::connect(&addr.parse().unwrap()), config, emit).unwrap();
+        let handle = spawn_with(move || crate::dbus::connect(&addr.parse().unwrap()), emit).unwrap();
 
         // The worker should announce initial state
         let mut initial_announced = false;
@@ -1260,18 +892,6 @@ mod tests {
             }
         }
         assert_eq!(signal_text.as_deref(), Some(pub_state.text().as_str()));
-
-        // Calling handle.close_own_menu
-        handle.close_own_menu();
-        for _ in 0..50 {
-            if *menu_closed.lock().unwrap() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(*menu_closed.lock().unwrap(), "Menu.Close was called via worker thread");
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1295,21 +915,13 @@ mod tests {
         first_dbus.add_match_rule(signal_rule.clone()).unwrap();
         let mut first_stream = MessageIterator::from(&first_client);
 
-        let temp_dir = std::env::temp_dir().join(format!("popup-reconnect-test-{}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
         let address = Arc::new(Mutex::new(first.address.clone()));
         let next_address = address.clone();
         let (emit_tx, _emit_rx) = mpsc::channel();
         let emit: Emit = Arc::new(move |input| {
             let _ = emit_tx.send(input);
         });
-        let config = Config { runtime_dir: temp_dir.clone() };
-        let handle = spawn_with(
-            move || crate::dbus::connect(&locked(&next_address).parse().unwrap()),
-            config,
-            emit,
-        )
-        .unwrap();
+        let handle = spawn_with(move || crate::dbus::connect(&locked(&next_address).parse().unwrap()), emit).unwrap();
         let published = Published { centre: Some(Num::Float(456.0)), y: Some(Num::Int(22)) };
         handle.publish(&published);
         let mut first_published = false;
@@ -1345,6 +957,5 @@ mod tests {
         assert!(republished, "the new connection announces the current state");
         let item = zbus::blocking::Proxy::new(&second_client, NAME, ITEM_PATH, ITEM_IFACE).unwrap();
         assert_eq!(item.get_property::<String>("Json").unwrap(), published.text());
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

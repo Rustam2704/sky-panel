@@ -826,36 +826,34 @@ mod tests {
     // parity: INP-029 (setJson: the authoritative value replaces the optimistic one; pending = false), IND-008..IND-011 through the real range
     #[test]
     fn the_published_popup_state_replaces_the_optimistic_underline() {
-        use crate::dbus::popupstate::{underline_target, Active, Input, OwnFile, PanelGeometry, State};
+        use crate::dbus::popupstate::{underline_target, Active, Input, PanelGeometry, State};
         let geometry = PanelGeometry { origin: (0.0, 0.0), output_y: 0.0, output_height: 900.0 };
         let mut i = Interaction::new(table());
         let spans = i.underline_spans();
         assert_eq!(spans.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, true, true, true, false], "popup kinds only");
         let mut model = State::new();
-        model.apply(Input::MenuOwner { present: true, initial: true });
-        model.apply(Input::Own(OwnFile::Missing));
         // press on audio (area 3): optimistic underline at once
         click(&mut i, Source::Pointer, 3, Button::Left);
         assert_eq!(i.underline(), Some(3));
-        // sky-menud writes `"<x> <y>"` with x = the item centre: the verdict says the same, nothing moves
-        let out = model.apply(Input::Own(OwnFile::Text("330.0 47.0".into())));
+        // the panel's own menu reports `(x, y)` with x = the item centre: the verdict says the same, nothing moves
+        let out = model.apply(Input::Panel(Some((330.0, 47.0))));
         assert!(out.published.is_some());
         let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
         assert!(fx.is_empty(), "the optimistic value was right: {fx:?}");
         assert_eq!(i.underline(), Some(3));
         // the pointer leaves (the menu is open: the item stays lit by the underline); the menu is closed from elsewhere (Escape): the
-        // file goes, the underline goes with it, the item dims
+        // menu reports its close, the underline goes with it, the item dims
         i.handle(Source::Pointer, Ev::Leave);
-        model.apply(Input::Own(OwnFile::Missing));
+        model.apply(Input::Panel(None));
         assert_eq!(model.active(), Active::NONE);
         let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
         assert_eq!(fx, vec![Effect::Underline { area: 3, on: false }, Effect::Lit { area: 3, on: false }]);
         // a shortcut opens the wifi menu without any press: the underline comes from the verdict alone, and lights the item
-        model.apply(Input::Own(OwnFile::Text("130.0 47.0".into())));
+        model.apply(Input::Panel(Some((130.0, 47.0))));
         let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
         assert_eq!(fx, vec![Effect::Underline { area: 1, on: true }, Effect::Lit { area: 1, on: true }]);
         // a menu on the other output (y outside this output's range) lights nothing here
-        model.apply(Input::Own(OwnFile::Text("330.0 1000.0".into())));
+        model.apply(Input::Panel(Some((330.0, 1000.0))));
         let fx = i.popup_state(underline_target(model.active(), &geometry, &spans));
         assert_eq!(fx, vec![Effect::Underline { area: 1, on: false }, Effect::Lit { area: 1, on: false }]);
         // an area that does not exist (a stale index) is no underline

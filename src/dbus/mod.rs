@@ -7,7 +7,6 @@ pub mod genmon_state;
 pub mod kconfig;
 pub mod keyboard;
 pub mod kglobalaccel;
-pub mod menu;
 pub mod notify_person;
 pub mod plasmashell;
 pub mod popupstate;
