@@ -36,6 +36,11 @@ pub const HEIGHT: i32 = 44;
 /// Opacity of the ghost segments (of the foreground colour).
 pub const GHOST_OPACITY: f64 = 0.20;
 pub const GHOST: &str = "88:88";
+/// The clock menu's face (`clockface.svg_seconds`): ghost and canvas height.
+pub const SECONDS_GHOST: &str = "88:88:88";
+pub const SECONDS_HEIGHT: i32 = 88;
+/// The clock menu draws its face at this fixed dpi, not the screen's.
+pub const SECONDS_DPI: f64 = 288.0;
 
 /// `font_path()`: the item's font from `panel.json` when it is a file, else the `fc-match` answer when it is the DSEG7 file, else the
 /// Arch location.
@@ -121,6 +126,44 @@ impl ClockFace {
         let (first, last) = (&self.glyphs[&ghost[0]], &self.glyphs[&ghost[ghost.len() - 1]]);
         let advances: i32 = ghost[..ghost.len() - 1].iter().map(|c| self.glyphs[c].advance).sum();
         (f64::from(advances) + last.xmax - first.xmin) * self.scale()
+    }
+
+    /// `canvas` of another ghost face (`clockface.svg_seconds`: `88:88:88`): its ink width in px; an error for a character the
+    /// font lacks or an empty ghost.
+    pub fn canvas_of(&self, ghost: &str) -> Result<f64, String> {
+        let chars: Vec<char> = ghost.chars().collect();
+        let (Some(first), Some(last)) = (chars.first(), chars.last()) else { return Err("empty ghost".into()) };
+        let mut advances = 0;
+        for c in &chars[..chars.len() - 1] { advances += self.glyph(*c)?.advance; }
+        Ok((f64::from(advances) + self.glyph(*last)?.xmax - self.glyph(*first)?.xmin) * self.scale())
+    }
+
+    /// `_paths` on a canvas `height` px high (the baseline centres the em box in it), the pen starting at `-xmin(ghost[0])`.
+    fn paths_in(&self, text: &str, fill: &str, opacity: f64, ghost_first: char, height: f64) -> Result<String, String> {
+        let s = self.scale();
+        let baseline = (height + self.em * s) / 2.0;
+        let mut pen = -self.glyph(ghost_first)?.xmin * s;
+        let mut out = String::new();
+        for c in text.chars() {
+            let g = self.glyph(c)?;
+            out.push_str(&format!("<path d=\"{}\" transform=\"translate({:.3} {:.3}) scale({:.6} {:.6})\"/>", g.path, pen, baseline, s, -s));
+            pen += f64::from(g.advance) * s;
+        }
+        let fade = if opacity < 1.0 { format!(" fill-opacity=\"{opacity}\"") } else { String::new() };
+        Ok(format!("<g fill=\"{fill}\"{fade}>{out}</g>"))
+    }
+
+    /// `svg_seconds(hhmmss)` (the clock menu's face): ghost `88:88:88` at the ghost opacity, the time `HH:MM:SS` in `light` with
+    /// both colons lit, canvas [`SECONDS_HEIGHT`] px high. The style's `dpi` sets the scale (the menu uses 288).
+    pub fn svg_seconds(&self, hhmmss: &str) -> Result<String, String> {
+        let digits: Vec<char> = hhmmss.chars().collect();
+        if digits.len() != 6 { return Err(format!("not HHMMSS: {hhmmss:?}")); }
+        let time: String = [&digits[0..2], &[':'], &digits[2..4], &[':'], &digits[4..6]].concat().into_iter().collect();
+        let height = f64::from(SECONDS_HEIGHT);
+        let body = self.paths_in(SECONDS_GHOST, &self.style.foreground, GHOST_OPACITY, '8', height)?
+            + &self.paths_in(&time, &self.style.light, 1.0, '8', height)?;
+        let w = self.canvas_of(SECONDS_GHOST)?;
+        Ok(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"{SECONDS_HEIGHT}\" viewBox=\"0 0 {w:.3} {SECONDS_HEIGHT}\">{body}</svg>"))
     }
 
     /// The natural picture the layout needs (`size_rule`: ceil of the SVG's width and height, `sky-genmond picture_size`).

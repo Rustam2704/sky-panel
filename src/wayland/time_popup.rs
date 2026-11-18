@@ -1,0 +1,314 @@
+//! The panel's own clock menu (`timemenu.py` `View`): the seven-segment face with seconds, the date, the zone line, the main
+//! and the zones page, the status line. The data and the commands are `data::time_menu`'s; the face is the clock item's
+//! `ClockFace` at a fixed 288 dpi. The face follows the wall second through the panel's own second timer
+//! (`App::clock_tick`), nothing here keeps a timer.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use calloop::channel::{self, Channel, Sender};
+use tiny_skia::Pixmap;
+
+use super::input::{Button, Ev};
+use super::own_menu::{After, MenuBody, MenuKey, MenuKind, Refresh};
+use super::surfaces::Ui;
+use crate::data::clock::{self, Civil, Look};
+use crate::data::strings::{self, Strings};
+use crate::data::time_menu::{self, Event, Job, Service, State};
+use crate::items::clock::{ClockFace, ClockStyle, Placed, Raster, SECONDS_DPI, picture_box};
+use crate::layout::Rect as LRect;
+use crate::log;
+use crate::settings::SystemFcMatch;
+
+mod paint;
+mod scene;
+use scene::{Action, Page, Scene};
+
+/// Where the menu was open when its settings row started the window: (panel id, anchor).
+pub type At = (u32, i32);
+
+/// The exit code of `sky-panel datetime` after its "Change…" button: the clock menu opens on its zones page.
+pub const CHANGE_ZONE_EXIT: i32 = 10;
+
+/// The moment the menu shows: `HHMMSS`, the local day, the UTC offset in minutes.
+type Moment = (String, Civil, i32);
+/// The rasterised face: (`HHMMSS`, dpr bits, the picture and its device position).
+type FaceCache = (String, u64, Option<(Pixmap, (i32, i32))>);
+
+pub struct TimeMenu {
+    strings: Strings,
+    service: Option<Service>,
+    state: State,
+    status: String,
+    page: Page,
+    busy: bool,
+    /// the next opening shows the zones page (the settings window ended with [`CHANGE_ZONE_EXIT`])
+    zones_next: bool,
+    scene: Option<Scene>,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    focus: Option<usize>,
+    face: Option<ClockFace>,
+    /// the rasterised face: (`HHMMSS`, dpr bits, picture and its device position)
+    face_cache: Option<FaceCache>,
+    /// the panel font's family wanted for the date (`panel_font` without its size; `Diablo Cyr` for a non-English language)
+    date_family: String,
+    reopen: Option<Sender<At>>,
+    #[cfg(test)] fixed: Option<Moment>,
+    #[cfg(test)] test_events: Vec<Event>,
+}
+
+impl Default for TimeMenu {
+    fn default() -> Self {
+        let strings = Strings::english();
+        let status = time_menu::initial_status(&strings);
+        Self { strings, service: None, state: State::unknown(), status, page: Page::Main, busy: false, zones_next: false,
+            scene: None, hover: None, pressed: None, focus: None, face: None, face_cache: None, date_family: "Diablo".into(),
+            reopen: None, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
+    }
+}
+
+/// `panel_font` ("Diablo 18") without its size; "Diablo Cyr" for a language other than English when it is a Diablo face.
+pub fn date_family(panel_font: &str, language: &str) -> String {
+    let family = match panel_font.trim().rsplit_once(' ') {
+        Some((name, size)) if size.parse::<f64>().is_ok() => name.trim(),
+        _ => panel_font.trim(),
+    };
+    if language != "en" && family.starts_with("Diablo") { "Diablo Cyr".into() } else { family.to_string() }
+}
+
+/// The arguments of the panel's own binary for "Date & time settings": `datetime [<zone>]`.
+pub fn datetime_args(state: &State) -> Vec<String> {
+    std::iter::once("datetime".to_string()).chain(state.zone.clone()).collect()
+}
+
+/// The end of the settings window: exit code 10 sends the place the menu had back to the panel.
+pub fn window_ended(code: Option<i32>, at: At, send: impl FnOnce(At)) {
+    if code == Some(CHANGE_ZONE_EXIT) { send(at); }
+}
+
+impl TimeMenu {
+    pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
+        if self.service.is_some() { return; }
+        let env = |key: &str| std::env::var(key).ok();
+        self.strings = Strings::load(&env);
+        self.status = time_menu::initial_status(&self.strings);
+        let (tx, rx): (_, Channel<()>) = channel::channel();
+        if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut super::app::App| {
+            if let channel::Event::Msg(()) = event { app.own_menu_woke(); }
+        }) { log::error("time-menu", &[("state", "wake-failed"), ("error", &e.to_string())]); return; }
+        let (reopen, back): (_, Channel<At>) = channel::channel();
+        match loop_handle.insert_source(back, |event, _, app: &mut super::app::App| {
+            if let channel::Event::Msg((id, anchor)) = event { app.own_menu_time_zones(id, anchor); }
+        }) {
+            Ok(_) => self.reopen = Some(reopen),
+            Err(e) => log::error("time-menu", &[("state", "reopen-failed"), ("error", &e.to_string())]),
+        }
+        let tx = Arc::new(Mutex::new(tx));
+        self.service = Some(Service::new(Arc::new(move || {
+            let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(());
+        })));
+        match Look::load_system("clock", &env, &SystemFcMatch) {
+            Ok(look) => {
+                let home = env("HOME").map(PathBuf::from).unwrap_or_default();
+                let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map_or_else(|| home.join(".config"), PathBuf::from);
+                let panel_font = look.theme_str("panel_font").unwrap_or_else(|| "Diablo 18".into());
+                self.date_family = date_family(&panel_font, strings::language(&config));
+                let face = ClockStyle::from_look(&look, SECONDS_DPI, &SystemFcMatch).and_then(|style| ClockFace::load(&style));
+                match face {
+                    Ok(face) => self.face = Some(face),
+                    Err(e) => log::error("time-menu", &[("state", "no-face"), ("error", &e)]),
+                }
+            }
+            Err(e) => log::error("time-menu", &[("state", "no-look"), ("error", &e)]),
+        }
+    }
+
+    /// The settings window (`current_exe() <args>`), not waited for: a reaper thread sleeps in `wait()` and sends `at` back when
+    /// the window ends with [`CHANGE_ZONE_EXIT`]. stdin and stdout null, stderr the panel's.
+    pub fn start_window(&self, args: Vec<String>, at: At) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => { log::warn("datetime-spawn-failed", &[("error", &e.to_string())]); return; }
+        };
+        let reopen = self.reopen.clone();
+        match Command::new(&exe).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                let reaper = std::thread::Builder::new().name("reap-datetime".into()).spawn(move || {
+                    let code = child.wait().ok().and_then(|status| status.code());
+                    window_ended(code, at, |at| { if let Some(tx) = reopen { let _ = tx.send(at); } });
+                });
+                if let Err(e) = reaper { log::warn("datetime-reaper-failed", &[("error", &e.to_string())]); }
+            }
+            Err(e) => log::warn("datetime-spawn-failed", &[("program", &exe.to_string_lossy()), ("error", &e.to_string())]),
+        }
+    }
+
+    /// `true`: the next opening shows the zones page; `false` takes that back.
+    pub fn open_on_zones(&mut self, on: bool) { self.zones_next = on; }
+
+    /// The open menu turns to its zones page (the settings window asked for it while the menu is open).
+    pub fn show_zones(&mut self) -> bool {
+        let changed = self.page != Page::Zones;
+        self.page = Page::Zones; self.hover = None; self.pressed = None; self.focus = None;
+        changed
+    }
+
+    fn moment(&self) -> Option<Moment> {
+        #[cfg(test)] if let Some(fixed) = &self.fixed { return Some(fixed.clone()); }
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let local = clock::local(secs)?;
+        let hhmmss = format!("{:02}{:02}{:02}", local.hour, local.minute, local.second);
+        Some((hhmmss, local.date, time_menu::local_offset_minutes(secs)))
+    }
+
+    fn zone_line(&self, offset: i32) -> String { time_menu::zone_status_line(&self.strings, &self.state, offset) }
+
+    fn hit(&self, pos: (f64, f64)) -> Option<usize> {
+        if self.busy { return None; }
+        self.scene.as_ref().and_then(|s| s.hit(pos))
+    }
+
+    fn rows(&self) -> usize { self.scene.as_ref().map_or_else(|| scene::build(self.page, &self.strings, None).rows.len(), |s| s.rows.len()) }
+
+    fn action(&self, i: usize) -> Option<Action> { self.scene.as_ref().and_then(|s| s.rows.get(i)).map(|row| row.action) }
+
+    fn start(&mut self, job: Job) {
+        self.busy = true;
+        self.hover = None; self.pressed = None; self.focus = None;
+        self.status = self.strings.t("clock.sync.working").to_string();
+        if let Some(service) = &self.service { service.start(job); }
+    }
+
+    fn turn(&mut self, page: Page) {
+        self.page = page;
+        self.hover = None; self.pressed = None; self.focus = None;
+        self.scene = Some(scene::build(page, &self.strings, self.state.zone.as_deref()));
+    }
+
+    fn activate(&mut self, action: Action) -> After {
+        if self.busy { return After::Nothing; }
+        match action {
+            Action::SyncNow => { self.start(Job::SyncNow); After::Nothing }
+            Action::TimeZone => { self.turn(Page::Zones); After::Nothing }
+            Action::Zone(zone) => { self.start(Job::SetZone(zone.to_string())); After::Nothing }
+            Action::OtherZone => After::Run(time_menu::other_zone_argv()),
+            Action::Back => { self.turn(Page::Main); After::Nothing }
+            Action::Calendar => After::Own(MenuKind::Calendar),
+            Action::Settings => After::Window(datetime_args(&self.state)),
+        }
+    }
+
+    fn face_picture(&mut self, hhmmss: &str, dpr: f64) -> Option<(&Pixmap, (i32, i32))> {
+        let fresh = self.face_cache.as_ref().is_some_and(|c| c.0 == hhmmss && c.1 == dpr.to_bits());
+        if !fresh {
+            let picture = self.face.as_ref().and_then(|face| {
+                let svg = face.svg_seconds(hhmmss).ok()?;
+                let w = face.canvas_of(clock_ghost()).ok()?;
+                let placed = Placed::from(LRect { x: scene::FACE.0, y: scene::FACE.1, w, h: scene::FACE.3 });
+                let (rect, _) = picture_box(placed, dpr);
+                Raster::new(&placed, dpr).svg(&svg).map(|pm| (pm, (rect.x0, rect.y0)))
+            });
+            self.face_cache = Some((hhmmss.to_string(), dpr.to_bits(), picture));
+        }
+        self.face_cache.as_ref().and_then(|c| c.2.as_ref()).map(|(pm, at)| (pm, *at))
+    }
+}
+
+fn clock_ghost() -> &'static str { crate::items::clock::SECONDS_GHOST }
+
+impl MenuBody for TimeMenu {
+    fn size(&mut self, _ui: &mut Ui) -> (i32, i32) {
+        let scene = scene::build(self.page, &self.strings, self.state.zone.as_deref());
+        let size = (scene::WIDTH, scene.height);
+        self.scene = Some(scene);
+        size
+    }
+    fn opened(&mut self) {
+        self.page = if std::mem::take(&mut self.zones_next) { Page::Zones } else { Page::Main };
+        self.hover = None; self.pressed = None; self.focus = None;
+        if let Some(service) = &self.service { service.read(); }
+    }
+    fn closed(&mut self) {
+        self.scene = None; self.hover = None; self.pressed = None; self.focus = None; self.face_cache = None;
+    }
+    fn refresh(&mut self) -> Refresh {
+        let events = self.service.as_ref().map_or_else(Vec::new, Service::take);
+        #[cfg(test)] let events = events.into_iter().chain(std::mem::take(&mut self.test_events)).collect::<Vec<_>>();
+        let old = (self.state.clone(), self.status.clone(), self.busy);
+        for event in events {
+            match event {
+                Event::State(state) => self.state = state,
+                Event::Finished(done) => {
+                    self.status = time_menu::menu_status(&self.strings, &done);
+                    self.state = done.state;
+                    self.busy = false;
+                }
+                Event::Ntp(_) => {}
+            }
+        }
+        if old == (self.state.clone(), self.status.clone(), self.busy) { Refresh::Same } else { Refresh::Repaint }
+    }
+    fn input(&mut self, ev: Ev) -> (bool, After) {
+        match ev {
+            Ev::Enter(pos) | Ev::Motion(pos) => {
+                let hover = self.hit(pos);
+                let changed = self.hover != hover;
+                self.hover = hover;
+                (changed, After::Nothing)
+            }
+            Ev::Leave => (self.hover.take().is_some(), After::Nothing),
+            Ev::Cancel => { self.pressed = None; (self.hover.take().is_some(), After::Nothing) }
+            Ev::Button { button: Button::Left, down: true, pos } => { self.pressed = self.hit(pos); (false, After::Nothing) }
+            Ev::Button { button: Button::Left, down: false, pos } => {
+                let hit = self.hit(pos);
+                match self.pressed.take().filter(|pressed| Some(*pressed) == hit).and_then(|i| self.action(i)) {
+                    Some(action) => (true, self.activate(action)),
+                    None => (false, After::Nothing),
+                }
+            }
+            _ => (false, After::Nothing),
+        }
+    }
+    fn key(&mut self, key: MenuKey) -> (bool, After) {
+        let len = self.rows();
+        match key {
+            MenuKey::Escape => (false, After::Close),
+            MenuKey::Tab | MenuKey::Down | MenuKey::BackTab | MenuKey::Up if !self.busy && len > 0 => {
+                let forward = matches!(key, MenuKey::Tab | MenuKey::Down);
+                self.focus = Some(match (self.focus, forward) {
+                    (None, true) => 0,
+                    (None, false) => len - 1,
+                    (Some(i), true) => (i + 1) % len,
+                    (Some(i), false) => (i + len - 1) % len,
+                });
+                (true, After::Nothing)
+            }
+            MenuKey::Enter | MenuKey::Space if !self.busy => match self.focus.and_then(|i| self.action(i)) {
+                Some(action) => (true, self.activate(action)),
+                None => (false, After::Nothing),
+            },
+            _ => (false, After::Nothing),
+        }
+    }
+    fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<Pixmap> {
+        self.size(ui);
+        let moment = self.moment();
+        let date = moment.as_ref().map(|m| time_menu::full_date(&self.strings, &m.1)).unwrap_or_default();
+        let zone = self.zone_line(moment.as_ref().map_or(0, |m| m.2));
+        let status = self.status.clone();
+        let family = ui.engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&self.date_family));
+        let (hover, focus, busy) = (self.hover, self.focus, self.busy);
+        let scene = self.scene.clone()?;
+        let face = match &moment { Some(m) => self.face_picture(&m.0, dpr), None => None };
+        paint::render(ui, &scene, &paint::Texts { date: &date, zone: &zone, status: &status }, face, hover, focus, busy,
+            family.as_deref(), dpr)
+    }
+    /// The zones page is taller than the main page: the window follows.
+    fn follows_size(&self) -> bool { true }
+}
+
+#[cfg(test)]
+mod tests;

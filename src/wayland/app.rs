@@ -457,6 +457,8 @@ impl App {
         // every fact that can move the strip (configure, scale, a new layout, an output named) ends here
         self.publish_strips();
         let (fire, clock) = self.panels.iter().map(Panel::wants).fold((false, false), |a, w| (a.0 || w.0, a.1 || w.1));
+        // the open clock menu follows the wall second too
+        let clock = clock || self.own_menus.kind() == Some(super::own_menu::MenuKind::Time);
         let items = self.panels.iter().filter_map(Panel::item_period).min();
         if let Some(timers) = self.timers.as_mut()
             && let Err(e) = timers.sync(fire, clock, items)
@@ -992,6 +994,7 @@ impl Ticks for App {
     fn clock_tick(&mut self) {
         let now = self.inputs.now();
         self.each_panel(|p, env| p.clock_tick(now, env));
+        self.own_menu_time_tick();
     }
 
     fn item_tick(&mut self) {
@@ -1184,6 +1187,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.own_menus.power.ensure_worker(&handle);
     app.own_menus.audio.ensure_worker(&handle);
     app.own_menus.weather.ensure_worker(&handle);
+    app.own_menus.time.ensure_worker(&handle);
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok(), app.session.startup) {
         Ok(client) => app.windows = Some(client),

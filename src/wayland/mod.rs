@@ -19,6 +19,7 @@ pub mod session_popup;
 pub mod ping_popup;
 pub mod weather_popup;
 pub mod calendar_popup;
+pub mod time_popup;
 pub mod protocols;
 pub mod seat;
 pub mod seat_tablet;

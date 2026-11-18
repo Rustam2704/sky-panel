@@ -102,7 +102,7 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
         "wifi" => Do::Wifi,
         "ping" => Do::Own(MenuKind::Ping),
         "weather" => Do::Own(MenuKind::Weather),
-        "clock" => Do::Menu("time"),
+        "clock" => Do::Own(MenuKind::Time),
         "date" => Do::Own(MenuKind::Calendar),
         "power" => Do::Own(MenuKind::Session),
         "battery" => Do::Own(MenuKind::Power),
@@ -385,7 +385,7 @@ mod tests {
             ("audio", Do::Own(MenuKind::Audio)),
             ("layout", Do::SwitchLayout),
             ("date", Do::Own(MenuKind::Calendar)),
-            ("clock", Do::Menu("time")),
+            ("clock", Do::Own(MenuKind::Time)),
             ("power", Do::Own(MenuKind::Session)),
             ("telegram", Do::Nothing),
         ];

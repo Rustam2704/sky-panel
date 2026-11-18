@@ -19,6 +19,7 @@ use super::session_popup::SessionMenu;
 use super::ping_popup::PingMenu;
 use super::weather_popup::WeatherMenu;
 use super::calendar_popup::CalendarMenu;
+use super::time_popup::TimeMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -80,6 +81,8 @@ impl MenuWindow {
     }
 
     pub fn size(&self) -> (i32, i32) { self.size }
+    /// The panel x the window is centred on (`open`'s `anchor`).
+    pub fn anchor(&self) -> i32 { self.anchor }
 
     /// The open window takes a new size in place (`xdg_popup.reposition`, xdg_wm_base version 3): the compositor answers with a
     /// configure, and the picture of the new size is attached then, with the new viewport and window geometry in the same commit.
@@ -124,10 +127,19 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power, Audio, Session, Ping, Weather, Calendar }
+pub enum MenuKind { Power, Audio, Session, Ping, Weather, Calendar, Time }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, BackSpace, Char(char), Other }
-pub enum After { Nothing, Close, Run(Vec<String>) }
+pub enum After {
+    Nothing,
+    Close,
+    Run(Vec<String>),
+    /// The menu closes and this own menu opens under the same anchor on the same panel.
+    Own(MenuKind),
+    /// The menu closes and the panel's own binary starts with these arguments as a window process (the clock menu's
+    /// "Date & time settings"); its exit code 10 brings the clock menu back on its zones page where it was.
+    Window(Vec<String>),
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh { Same, Repaint, Close }
 
@@ -157,15 +169,17 @@ pub struct OwnMenus {
     pub ping: PingMenu,
     pub weather: WeatherMenu,
     pub calendar: CalendarMenu,
+    pub time: TimeMenu,
 }
 
 impl OwnMenus {
     pub fn is_open(&self) -> bool { self.open.is_some() }
     pub fn kind(&self) -> Option<MenuKind> { self.open.as_ref().map(|o| o.0) }
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
+    pub fn anchor(&self) -> Option<i32> { self.open.as_ref().map(|o| o.1.anchor()) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather, MenuKind::Calendar => &mut self.calendar }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather, MenuKind::Calendar => &mut self.calendar, MenuKind::Time => &mut self.time }
     }
 }
 
@@ -207,6 +221,8 @@ impl App {
         let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else {
             let _ = self.own_menus.power.refresh();
             let _ = self.own_menus.audio.refresh();
+            // a job's result that arrives while the clock menu is closed is still its state and status
+            let _ = self.own_menus.time.refresh();
             return;
         };
         match self.own_menus.body(kind).refresh() {
@@ -258,6 +274,17 @@ impl App {
                 let at = self.own_menus.panel().and_then(|id| self.panels.iter().position(|p| p.id == id));
                 self.close_own_menu();
                 if let (Some(at), Some(plan)) = (at, crate::data::runapp::command(argv)) { self.launch(at, plan); }
+            }
+            After::Own(kind) => {
+                let at = self.own_menus.panel().and_then(|id| self.panels.iter().position(|p| p.id == id));
+                let anchor = self.own_menus.anchor();
+                self.close_own_menu();
+                if let (Some(at), Some(anchor)) = (at, anchor) { self.toggle_own_menu(kind, at, anchor); }
+            }
+            After::Window(args) => {
+                let place = self.own_menus.panel().zip(self.own_menus.anchor());
+                self.close_own_menu();
+                if let Some(place) = place { self.own_menus.time.start_window(args, place); }
             }
         }
     }
@@ -315,6 +342,28 @@ impl App {
         };
         self.own_menus.open = Some((kind, window, id));
         self.sources.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + panel_size.1))));
+        // the open clock menu wants the wall second (`sync_timers` counts it)
+        if kind == MenuKind::Time { self.sync_timers(); }
+    }
+    /// The wall second while the clock menu is open (`Ticks::clock_tick`): its face, date and zone line follow.
+    pub(crate) fn own_menu_time_tick(&mut self) {
+        if self.own_menus.kind() == Some(MenuKind::Time) { self.own_menu_paint(); }
+    }
+    /// The settings window ended with exit code 10: the clock menu opens on its zones page on the panel and under the anchor it
+    /// had when its settings row was pressed (a panel that is gone: nothing).
+    pub(crate) fn own_menu_time_zones(&mut self, id: u32, anchor: i32) {
+        if self.own_menus.kind() == Some(MenuKind::Time) {
+            if self.own_menus.time.show_zones() { self.own_menu_paint(); }
+            return;
+        }
+        let Some(at) = self.panels.iter().position(|p| p.id == id) else { return };
+        self.own_menus.time.open_on_zones(true);
+        // no press of the panel closed a menu here: the toggle must open
+        let pressed = self.own_menus.open_at_press.take();
+        self.toggle_own_menu(MenuKind::Time, at, anchor);
+        self.own_menus.open_at_press = pressed;
+        // a toggle that could not open leaves no zones page for a later opening
+        self.own_menus.time.open_on_zones(false);
     }
     pub(crate) fn close_own_menu(&mut self) {
         let Some((kind, window, id)) = self.own_menus.open.take() else { return };
@@ -325,6 +374,7 @@ impl App {
             panel.layer().set_keyboard_interactivity(super::wifi_popup::interactivity(false));
             panel.surface().commit();
         }
+        if kind == MenuKind::Time { self.sync_timers(); }
     }
 }
 

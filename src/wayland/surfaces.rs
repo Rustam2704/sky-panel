@@ -263,9 +263,14 @@ impl Ui {
         let sky_file = font_file(&sky_name).filter(|f| *f != file);
         // the Sky font's bold file beside the regular one: the calendar's bold texts are drawn with it, as GTK drew them
         let sky_bold = bold_font_file(&sky_name).filter(|f| *f != file && Some(f) != sky_file.as_ref());
+        // the panel's faces (Diablo, Diablo Cyr) from where the bar takes them: the clock menu writes its date in the panel font
+        let panel_faces: Vec<PathBuf> = crate::data::clock::font_dir(env).map_or_else(Vec::new, |dir| {
+            ["Diablo.ttf", "DiabloCyr.ttf"].into_iter().map(|name| dir.join(name)).filter(|p| p.is_file()).collect()
+        });
         let mut files = vec![file.as_path()];
         files.extend(sky_file.as_deref());
         files.extend(sky_bold.as_deref());
+        files.extend(panel_faces.iter().map(PathBuf::as_path));
         let engine = TextEngine::new(&files).ok()?;
         let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(family)).or_else(|| engine.families().into_iter().next())?;
         let sky_font = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&sky_name)).unwrap_or_else(|| family.clone());

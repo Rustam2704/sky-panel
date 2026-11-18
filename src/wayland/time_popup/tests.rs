@@ -1,0 +1,247 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use super::*;
+use crate::data::sessionconfig::SessionConfig;
+use crate::data::time_menu::{Output, Runner, Synced};
+use crate::items::clock::FONT_FALLBACK;
+
+/// The commands of `data::time_menu` answered without the system: the state read gives the zone the fake holds, a job
+/// succeeds or fails with two lines of stderr; a `set-timezone` changes the zone.
+struct Fake { zone: Mutex<String>, fails: bool, seen: Mutex<Vec<Vec<String>>> }
+
+impl Runner for Fake {
+    fn run(&self, argv: &[String], _: Duration) -> Result<Output, String> {
+        self.seen.lock().expect("seen").push(argv.to_vec());
+        let ok = |stdout: String| Ok(Output { code: 0, stdout, stderr: String::new() });
+        if argv.first().map(String::as_str) == Some("timedatectl") {
+            return ok(format!("Timezone={}\nNTPSynchronized=yes\n", self.zone.lock().expect("zone")));
+        }
+        if self.fails { return Ok(Output { code: 1, stdout: String::new(), stderr: "first line\nsudo: a password is required\n".into() }); }
+        if argv.get(3).map(String::as_str) == Some("set-timezone") && let Some(zone) = argv.get(4) {
+            *self.zone.lock().expect("zone") = zone.clone();
+        }
+        ok(String::new())
+    }
+}
+
+fn setup(fails: bool) -> (TimeMenu, Arc<Fake>, mpsc::Receiver<()>) {
+    let fake = Arc::new(Fake { zone: Mutex::new("Europe/Kyiv".into()), fails, seen: Mutex::new(Vec::new()) });
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let service = Service::with(fake.clone(), Arc::new(move || { let _ = tx.lock().expect("wake").send(()); }));
+    (TimeMenu { service: Some(service), ..TimeMenu::default() }, fake, rx)
+}
+
+fn wait(menu: &mut TimeMenu, wake: &mpsc::Receiver<()>) -> Refresh {
+    wake.recv_timeout(Duration::from_secs(5)).expect("wake");
+    menu.refresh()
+}
+
+fn ui() -> Ui {
+    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font")
+}
+
+fn face() -> ClockFace {
+    let style = ClockStyle { font: PathBuf::from(FONT_FALLBACK), text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: SECONDS_DPI };
+    ClockFace::load(&style).expect("face")
+}
+
+fn centre(menu: &TimeMenu, i: usize) -> (f64, f64) {
+    let r = menu.scene.as_ref().expect("scene").rows[i].rect;
+    (r.0 + 20.0, r.1 + 19.0)
+}
+
+fn click(menu: &mut TimeMenu, i: usize) -> After {
+    let pos = centre(menu, i);
+    menu.input(Ev::Button { button: Button::Left, down: true, pos });
+    menu.input(Ev::Button { button: Button::Left, down: false, pos }).1
+}
+
+#[test]
+fn the_scene_is_the_old_menus_geometry() {
+    let strings = Strings::english();
+    let main = scene::build(Page::Main, &strings, Some("Europe/Kyiv"));
+    assert_eq!(main.rows.iter().map(|r| r.rect).collect::<Vec<_>>(),
+        [178.0, 228.0, 278.0, 328.0].map(|y| (16.0, y, 397.0, 38.0)).to_vec());
+    assert_eq!(main.rows[0].icon, (29.0, 185.0, 24.0, 24.0));
+    assert_eq!(main.rows[0].label.0, 65.0);
+    assert_eq!(main.status, (16.0, 378.0, 397.0, 13.0));
+    assert_eq!((scene::WIDTH, main.height), (432, 407));
+    assert_eq!(main.rows.iter().map(|r| r.icon_name).collect::<Vec<_>>(), ["view-refresh-symbolic",
+        "preferences-system-time-symbolic", "x-office-calendar-symbolic", "preferences-system-time-symbolic"]);
+    let zones = scene::build(Page::Zones, &strings, Some("Asia/Tbilisi"));
+    assert_eq!(zones.rows.len(), 10);
+    assert_eq!(zones.status, (16.0, 678.0, 397.0, 13.0));
+    assert_eq!(zones.height, 707);
+    assert_eq!(zones.rows.iter().filter(|r| r.marked).map(|r| r.action).collect::<Vec<_>>(), [Action::Zone("Asia/Tbilisi")]);
+    assert_eq!((zones.rows[8].action, zones.rows[9].action), (Action::OtherZone, Action::Back));
+    assert_eq!((zones.rows[8].icon_name, zones.rows[9].icon_name), ("utilities-terminal-symbolic", "go-previous-symbolic"));
+}
+
+#[test]
+fn the_face_has_seconds_at_288_dpi() {
+    let face = face();
+    assert!((face.scale() - 0.072).abs() < 1e-12);
+    let svg = face.svg_seconds("224443").expect("svg");
+    assert!(svg.contains("width=\"372.384\" height=\"88\""), "{}", &svg[..120]);
+    let groups: Vec<&str> = svg.split("<g ").skip(1).collect();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.iter().map(|g| g.matches("<path").count()).collect::<Vec<_>>(), [8, 8]);
+    let pens: Vec<String> = groups[1].split("translate(").skip(1).map(|t| t.split(' ').next().unwrap_or("").to_string()).collect();
+    assert_eq!(pens, ["-4.464", "54.288", "113.040", "127.440", "186.192", "244.944", "259.344", "318.096"]);
+    assert!(groups.iter().all(|g| g.split("translate(").skip(1).all(|t| t.split(' ').nth(1).is_some_and(|b| b.starts_with("80.000)")))));
+    assert!(groups[0].contains("fill-opacity=\"0.2\"") && groups[1].contains("fill=\"#48daf9\""));
+    // the item's face is untouched
+    let item = ClockFace::load(&ClockStyle { font: PathBuf::from(FONT_FALLBACK), text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: 144.0 }).expect("item face");
+    assert_eq!(item.svg("2244", true).expect("item svg").matches("<path").count(), 10);
+    assert_eq!(item.picture().w, 121.0);
+}
+
+#[test]
+fn the_date_family_is_the_panel_font() {
+    assert_eq!(date_family("Diablo 18", "en"), "Diablo");
+    assert_eq!(date_family("Diablo 18", "uk"), "Diablo Cyr");
+    assert_eq!(date_family("Sans 12", "uk"), "Sans");
+    assert_eq!(date_family("Diablo", "en"), "Diablo");
+}
+
+#[test]
+fn opening_reads_once_and_sync_runs_the_job() {
+    let (mut menu, fake, wake) = setup(false);
+    menu.refresh(); menu.opened();
+    assert_eq!(wait(&mut menu, &wake), Refresh::Repaint);
+    assert_eq!(menu.state, State { zone: Some("Europe/Kyiv".into()), synced: Synced::Yes });
+    assert_eq!(*fake.seen.lock().expect("seen"), [time_menu::state_argv()]);
+    assert_eq!(menu.status, "Last sync: not requested");
+    menu.size(&mut ui());
+    assert!(matches!(click(&mut menu, 0), After::Nothing));
+    assert!(menu.busy);
+    assert_eq!(menu.status, "Syncing…");
+    // busy: no click, no Enter, no focus
+    let seen = 1;
+    assert!(matches!(menu.input(Ev::Motion(centre(&menu, 1))).1, After::Nothing) && menu.hover.is_none());
+    assert!(matches!(click(&mut menu, 1), After::Nothing));
+    assert!(!menu.key(MenuKey::Tab).0);
+    assert!(menu.focus.is_none());
+    assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
+    assert_eq!(wait(&mut menu, &wake), Refresh::Repaint);
+    assert!(!menu.busy);
+    assert_eq!(menu.status, "Last sync: Sync requested");
+    let seen_all = fake.seen.lock().expect("seen").clone();
+    assert_eq!(seen_all[seen..].to_vec(), [Job::SyncNow.argv(), time_menu::state_argv()]);
+    assert_eq!(menu.page, Page::Main, "the menu stays on its page");
+}
+
+#[test]
+fn a_failing_sync_shows_the_last_stderr_line() {
+    let (mut menu, _fake, wake) = setup(true);
+    menu.opened();
+    wait(&mut menu, &wake);
+    menu.size(&mut ui());
+    click(&mut menu, 0);
+    wait(&mut menu, &wake);
+    assert_eq!(menu.status, "Last sync: sudo: a password is required");
+}
+
+#[test]
+fn pages_zone_rows_and_the_other_rows() {
+    let (mut menu, _fake, wake) = setup(false);
+    menu.opened();
+    wait(&mut menu, &wake);
+    let mut ui = ui();
+    assert_eq!(menu.size(&mut ui), (432, 407));
+    click(&mut menu, 1);
+    assert_eq!(menu.size(&mut ui), (432, 707));
+    let tbilisi = menu.scene.as_ref().expect("scene").rows.iter().position(|r| r.action == Action::Zone("Asia/Tbilisi")).expect("row");
+    click(&mut menu, tbilisi);
+    assert!(menu.busy);
+    wait(&mut menu, &wake);
+    assert_eq!(menu.status, "Time zone: Asia/Tbilisi");
+    assert!(menu.zone_line(240).starts_with("Asia/Tbilisi · UTC+4"), "{}", menu.zone_line(240));
+    assert_eq!(menu.page, Page::Zones, "the page stays");
+    menu.size(&mut ui);
+    assert!(menu.scene.as_ref().expect("scene").rows[tbilisi].marked);
+    match click(&mut menu, 8) { After::Run(argv) => assert_eq!(argv, time_menu::other_zone_argv()), _ => panic!("other zone runs") }
+    click(&mut menu, 9);
+    assert_eq!(menu.size(&mut ui), (432, 407));
+    click(&mut menu, 1);
+    menu.closed(); menu.opened();
+    assert_eq!(menu.size(&mut ui), (432, 407), "an opening returns to the main page");
+    assert!(matches!(click(&mut menu, 2), After::Own(MenuKind::Calendar)));
+    match click(&mut menu, 3) { After::Window(args) => assert_eq!(args, ["datetime", "Asia/Tbilisi"]), _ => panic!("settings window") }
+    assert_eq!(datetime_args(&State::unknown()), ["datetime"]);
+    // press on one row, release on another: nothing
+    let (a, b) = (centre(&menu, 0), centre(&menu, 1));
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: a });
+    assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: b }).1, After::Nothing));
+    assert!(!menu.busy);
+    // keys: focus wraps, Enter activates, Escape closes
+    assert!(menu.key(MenuKey::BackTab).0);
+    assert_eq!(menu.focus, Some(3));
+    menu.key(MenuKey::Down);
+    assert_eq!(menu.focus, Some(0));
+    menu.key(MenuKey::Down);
+    assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
+    assert_eq!(menu.size(&mut ui), (432, 707));
+    assert!(matches!(menu.key(MenuKey::Escape).1, After::Close));
+}
+
+#[test]
+fn exit_code_10_brings_the_menu_back_on_its_zones_page() {
+    let mut got = None;
+    window_ended(Some(0), (3, 900), |at| got = Some(at));
+    window_ended(None, (3, 900), |at| got = Some(at));
+    assert_eq!(got, None);
+    window_ended(Some(CHANGE_ZONE_EXIT), (3, 900), |at| got = Some(at));
+    assert_eq!(got, Some((3, 900)));
+    let mut menu = TimeMenu::default();
+    menu.open_on_zones(true);
+    menu.opened();
+    assert_eq!(menu.size(&mut ui()), (432, 707));
+    menu.closed(); menu.opened();
+    assert_eq!(menu.size(&mut ui()), (432, 407), "only the one opening");
+    menu.open_on_zones(true);
+    menu.open_on_zones(false);
+    menu.opened();
+    assert_eq!(menu.page, Page::Main);
+    assert!(menu.show_zones());
+    assert_eq!(menu.page, Page::Zones);
+}
+
+#[test]
+fn a_result_while_closed_is_applied() {
+    let mut menu = TimeMenu { busy: true, ..TimeMenu::default() };
+    menu.test_events.push(Event::Finished(time_menu::Finished { job: Job::SyncNow, ok: true, stderr: String::new(), failure: None,
+        state: State { zone: Some("UTC".into()), synced: Synced::No } }));
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    assert!(!menu.busy);
+    assert_eq!(menu.state.zone.as_deref(), Some("UTC"));
+    menu.test_events.push(Event::Ntp(Ok(true)));
+    assert_eq!(menu.refresh(), Refresh::Same);
+}
+
+fn picture_menu(hhmmss: &str) -> TimeMenu {
+    TimeMenu { face: Some(face()), state: State { zone: Some("Europe/Kyiv".into()), synced: Synced::Yes },
+        fixed: Some((hhmmss.into(), Civil { year: 2026, month: 11, day: 18 }, 120)), ..TimeMenu::default() }
+}
+
+#[test]
+#[ignore = "writes the clock menu's pictures for the comparison with the old menu"]
+fn time_popup_pictures() {
+    let dir = Path::new("/home/user/ai/claude/setup/work/2026-11-18-time-menu/new");
+    std::fs::create_dir_all(dir).expect("picture directory");
+    let mut ui = ui();
+    let mut menu = picture_menu("224442");
+    menu.render(&mut ui, 1.0).expect("main").save_png(dir.join("time-main.png")).expect("save main");
+    let mut menu = picture_menu("224443");
+    menu.page = Page::Zones;
+    menu.render(&mut ui, 1.0).expect("zones").save_png(dir.join("time-zones.png")).expect("save zones");
+    let mut menu = picture_menu("224444");
+    menu.busy = true;
+    menu.status = menu.strings.t("clock.sync.working").into();
+    menu.render(&mut ui, 1.0).expect("busy").save_png(dir.join("time-main-busy.png")).expect("save busy");
+    eprintln!("date family {:?} of {:?}", menu.date_family, ui.engine.families());
+}
