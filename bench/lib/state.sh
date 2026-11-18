@@ -32,12 +32,15 @@ thread_switches() {
 
 # ---- producers of the state inputs (the ORIGINALS stay: genmond's wallpaper half + the star-time KWin script; a stand-in only
 # where the bench has none: the screen locker) ----
-# start_genmond: the real sky-genmond on the private bus; it loads the real sky-wallpaper-state.js into the bench KWin (G1-244) and
-# publishes /org/sky/Genmon/state and /fire. The panel half of genmond finds no panel-* programs in SKY_PANEL_BIN and idles.
+# start_genmond: the real sky-genmond (the Rust binary GENMOND_BIN, default rust/target/debug/sky-genmond) on the private bus; it
+# loads the real sky-wallpaper-state.js into the bench KWin and publishes /org/sky/Genmon/state and /fire. SKY_PANEL_BIN is only where
+# it looks for sky-fire-digits: the tree's copy is on it (the Python daemon found that copy next to itself).
 start_genmond() {
-    SKY_PANEL_BIN="$PANEL_BENCH_DIR/bin" SKY_DESKTOP_SHARE="$repo/desktop/share/sky-desktop" \
+    local bin=${GENMOND_BIN:-$repo/rust/target/debug/sky-genmond}
+    [[ -x $bin ]] || { echo "FAIL: no built sky-genmond at $bin (cargo build -p sky-genmond, or set GENMOND_BIN)"; return 1; }
+    SKY_PANEL_BIN="$PANEL_BENCH_DIR/bin:$repo/desktop-hosts/spectre/bin" SKY_DESKTOP_SHARE="$repo/desktop/share/sky-desktop" \
         SKY_WALLPAPER_SCRIPT="$HOME/.local/share/sky-desktop/sky-wallpaper-state.js" \
-        python3 "$repo/desktop-hosts/spectre/bin/sky-genmond" >>"$PANEL_BENCH_DIR/genmond.log" 2>&1 &
+        "$bin" >>"$PANEL_BENCH_DIR/genmond.log" 2>&1 &
     genmond_pid=$!
     local i
     for ((i=0; i<50; ++i)); do bus_has org.sky.WallpaperState && return 0; sleep .2; done

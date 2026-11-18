@@ -32,6 +32,9 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE='' SCENARIO_NEEDS_PLASMASHELL=0 SCENARIO_OWNER_CONFIG=0 SCENARIO_FAKE_INTERNAL_OUTPUT=''
     source "$here/scenarios/$scenario.sh"
     output_count=${output_count:-$SCENARIO_OUTPUTS}
+    # the window-memory daemon (rust/sky-window-memory) runs on the private bus in every scenario (P39): a built binary is required
+    memory_bin=${WINDOW_MEMORY_BIN:-$repo/rust/target/debug/sky-window-memory}
+    [[ -x $memory_bin ]] || { echo "panel-rust bench: no built sky-window-memory at $memory_bin (cargo build -p sky-window-memory, or set WINDOW_MEMORY_BIN)" >&2; exit 2; }
     run_dir=$(mktemp -d /tmp/panel-rust-bench-XXXXXX) || exit 2
     export PANEL_BENCH_DIR=$run_dir PANEL_BENCH_SCENARIO=$scenario KWIN_BENCH_OUTPUT_COUNT=$output_count
     export PANEL_BENCH_SIZE=${PANEL_BENCH_SIZE:-$SCENARIO_SIZE} PANEL_BENCH_SCALE=${PANEL_BENCH_SCALE-$SCENARIO_SCALE}
@@ -41,11 +44,12 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     export PANEL_BENCH_OWNER_CONFIG=${PANEL_BENCH_OWNER_CONFIG:-$SCENARIO_OWNER_CONFIG}
     export XDG_RUNTIME_DIR=$run_dir/runtime XDG_CONFIG_HOME=$run_dir/config XDG_DATA_HOME=$run_dir/data XDG_CACHE_HOME=$run_dir/cache
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$run_dir/bin"
-    # the telegram indicator's left click starts `sky-telegram-toggle` when Telegram has no window: in EVERY scenario that is a
-    # stand-in that only logs the call (the bench never starts the owner's real script)
+    # the dock's Telegram click runs the panel's own toggle (src/dbus/telegram_toggle.rs) unless SKY_TELEGRAM_TOGGLE names a program:
+    # in EVERY scenario that is a stand-in that only logs the call (the bench never reaches a real KWin script or the owner's Telegram)
     printf '#!/bin/sh\necho "sky-telegram-toggle $*" >>"%s/spawn.log"\n' "$run_dir" >"$run_dir/bin/fake-telegram-toggle"
     chmod +x "$run_dir/bin/fake-telegram-toggle"
     export SKY_TELEGRAM_TOGGLE=$run_dir/bin/fake-telegram-toggle
+    cp "$memory_bin" "$run_dir/bin/sky-window-memory"
     panel_bin=${PANEL_RUST_BIN:-$repo/rust/target/debug/sky-panel}
     if [[ -x $panel_bin ]]; then cp "$panel_bin" "$run_dir/bin/sky-panel"
     elif [[ ${PANEL_RUST_REQUIRE_BIN:-} == 1 ]]; then echo "panel-rust bench: no built sky-panel at $panel_bin (PANEL_RUST_REQUIRE_BIN=1)" >&2; exit 2
@@ -102,8 +106,8 @@ echo "OUTPUT_COUNT_REQUESTED=$KWIN_BENCH_OUTPUT_COUNT SIZE=$PANEL_BENCH_SIZE SCA
 scenario_status=0
 panel_pid=''; shell_pid=''
 
-# P39: the window-memory helper and the sky-windows KWin script run on the PRIVATE bus, from the repo copy under test
-python3 "$repo/desktop-hosts/spectre/share/kwin/scripts/sky-windows/contents/code/memory-helper.py" >"$PANEL_BENCH_DIR/memory-helper.log" 2>&1 &
+# P39: the window-memory daemon (the copy of WINDOW_MEMORY_BIN) and the sky-windows KWin script of the tree run on the PRIVATE bus
+"$PANEL_BENCH_DIR/bin/sky-window-memory" >"$PANEL_BENCH_DIR/memory-helper.log" 2>&1 &
 helper_pid=$!
 echo "BENCH_MEMORY_HELPER_PID=$helper_pid"
 ready=0

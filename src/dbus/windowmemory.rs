@@ -1,6 +1,6 @@
 //! `org.sky.WindowMemory` as the workspace strip uses it (step 3.5; contract P7, P8).
 //!
-//! The service is the helper `memory-helper.py` (D-Bus activated; it stays). The panel is its client in two places only:
+//! The service is the daemon `sky-window-memory` (rust/sky-window-memory; D-Bus activated as sky-window-memory.service). The panel is its client in two places only:
 //!
 //! * the desktops: property `Json` of `/org/sky/Genmon/desktops` (interface `org.sky.Genmon.Item`): one `Get` when the strip loads
 //!   (`main.qml:117`) and every `PropertiesChanged` after (`main.qml:104-110`). A `Get` on a name nobody owns starts the helper through

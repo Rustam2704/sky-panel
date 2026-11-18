@@ -2,7 +2,7 @@
 //!
 //! Original (indicator `main.qml`, `IND`): `setDesktops(text)` (lines 78-80) is `desktopState = text ? JSON.parse(text) : null`, a text
 //! that does not parse also gives `null`; the producer is the KWin script `sky-windows` (`publishScreens`, `main.js:16-33`:
-//! `{active, current: {<output>: <desktop number>}, geometry}`) through `memory-helper.py` (`Desktops`, `publish_desktops`).
+//! `{active, current: {<output>: <desktop number>}, geometry}`) through the daemon `sky-window-memory` (`Desktops`, `publish_desktops` of the original memory-helper.py).
 //! The only field the strip reads is `current[Screen.name]` (lines 652-654):
 //!
 //! ```text

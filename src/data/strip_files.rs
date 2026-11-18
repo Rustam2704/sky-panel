@@ -3,8 +3,8 @@
 //! * `digits.<output>.json` in `$XDG_CACHE_HOME/sky-windows` (indicator `main.qml:453-469`, `publishDigits`): a JSON array of
 //!   `{n, x, y, w, h}` per cell in GLOBAL logical px (`mapToGlobal(0,0)` rounded, width and height rounded), written with
 //!   `mkdir -p && printf %s > file.tmp && mv`, only when the text differs from the last one written for that output. The KWin script
-//!   `sky-windows` reads them through `memory-helper.py` (`Digits()`, the drop-target frames of `Drag(true)`); the helper deletes the
-//!   file of an output that went away (`on_outputs_changed`, memory-helper.py:177-182).
+//!   `sky-windows` reads them through the daemon `sky-window-memory` (`Digits()`, the drop-target frames of `Drag(true)`); the helper deletes the
+//!   file of an output that went away (`on_outputs_changed` of the original memory-helper.py:177-182).
 //! * `panel-screen.json` in `$XDG_RUNTIME_DIR/sky-genmon` (`main.qml:437-448`, `publishPanelScreen`): `{name, x, y, width, height,
 //!   scale, physical, reference}` of the MAIN panel's screen only (`!panelCopy`); read by `sky_screens.py` to place menus and the OSD.
 //!   When no main panel exists (clamshell) nothing is written and the old file stays (the original's behaviour; contract.md notes it as stale).
@@ -160,7 +160,7 @@ impl Publisher {
     }
 
     /// The panel of `output` is gone (or its surface was rebuilt from nothing): the next publish writes again (`lastDigits = ""` on
-    /// `Window.onWindowChanged` / `Screen.onNameChanged`). The file itself is the helper's to delete (memory-helper.py:177-182).
+    /// `Window.onWindowChanged` / `Screen.onNameChanged`). The file itself is sky-window-memory's to delete (memory-helper.py:177-182 in the original).
     pub fn forget(&mut self, output: &str) {
         self.last_digits.remove(if output.is_empty() { "screen" } else { output });
     }
@@ -214,7 +214,7 @@ mod tests {
         let r = vec![DigitRow { n: 1, x: 927.0, y: 4.0, w: 59.0, h: 39.0 }, DigitRow { n: 2, x: -5.0, y: 0.0, w: 1.0, h: 2.0 }];
         let text = digits_json(&r);
         assert_eq!(text, r#"[{"n":1,"x":927,"y":4,"w":59,"h":39},{"n":2,"x":-5,"y":0,"w":1,"h":2}]"#);
-        // what memory-helper.py read_digits() accepts: numbers in all five keys
+        // what sky-window-memory accepts (read_digits() of the original memory-helper.py): numbers in all five keys
         let back: Vec<serde_json::Value> = serde_json::from_str(&text).expect("json");
         assert!(back.iter().all(|o| ["n", "x", "y", "w", "h"].iter().all(|k| o[k].is_number())));
         assert_eq!(digits_json(&[]), "[]");
