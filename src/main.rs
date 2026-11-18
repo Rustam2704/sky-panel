@@ -11,11 +11,15 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("settings") {
         std::process::exit(sky_panel::settingswin::settings_main());
     }
+    // the date-and-time settings window of the clock menu (`timemenu.py` `DateTimeSettings`): exit 10 = "Change…" (the zones page)
+    if args.get(1).map(String::as_str) == Some("datetime") {
+        std::process::exit(sky_panel::settingswin::datetime::datetime_main(args.get(2).map(String::as_str)));
+    }
     // Any other word is a mistake, not a panel start: a second live panel over the running one is never what was meant
     // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
     if let Some(word) = args.get(1) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }

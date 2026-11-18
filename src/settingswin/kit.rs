@@ -32,6 +32,8 @@ pub struct Pal {
     pub muted: Rgba,
     pub accent: Rgba,
     pub danger: Rgba,
+    /// the hover and focus edge and the caret of the `.sky-menu` widgets (`menu_kit.rs`, `Gui::sky_entry`); the settings window does not read it
+    pub light: Rgba,
 }
 
 fn hex(v: &serde_json::Value, key: &str, default: Rgba) -> Rgba {
@@ -54,6 +56,24 @@ impl Pal {
             muted: hex(&v, "muted", [0x5b, 0x6b, 0x76, 255]),
             accent: hex(&v, "accent", [0x0d, 0x8e, 0xcb, 255]),
             danger: hex(&v, "danger", [0xff, 0x5f, 0x57, 255]),
+            light: hex(&v, "light", [0x48, 0xda, 0xf9, 255]),
+        }
+    }
+
+    /// The `.sky-menu` palette of the own menus (the date-and-time window): the window black, buttons and the enabled entry on the
+    /// surface, every edge the theme's border, the light colour for hover and focus.
+    pub fn sky_menu(text: &str) -> Pal {
+        let v: serde_json::Value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
+        Pal {
+            window: hex(&v, "background", [0, 0, 0, 255]),
+            raised: hex(&v, "surface", [0x12, 0x17, 0x1a, 255]),
+            field: hex(&v, "background", [0, 0, 0, 255]),
+            border: hex(&v, "border", [0x1e, 0x26, 0x2c, 255]),
+            fg: hex(&v, "foreground", [0xdf, 0xe8, 0xee, 255]),
+            muted: hex(&v, "muted", [0x5b, 0x6b, 0x76, 255]),
+            accent: hex(&v, "accent", [0x0d, 0x8e, 0xcb, 255]),
+            danger: hex(&v, "danger", [0xff, 0x5f, 0x57, 255]),
+            light: hex(&v, "light", [0x48, 0xda, 0xf9, 255]),
         }
     }
 }
@@ -145,6 +165,8 @@ pub struct Gui<'a> {
     pub paint: bool,
     /// while true the widgets ignore pointer and key events (a modal dialog is on top)
     pub blocked: bool,
+    /// the text face of the date-and-time window: its family and logical px replace the default font's (`None` = the default font)
+    pub face: Option<(String, f64)>,
     origin: (f64, f64),
     clip: Rect,
     consumed: bool,
@@ -209,7 +231,7 @@ impl<'a> Gui<'a> {
             _ => {}
         }
         let clip = Rect::new(0.0, 0.0, f64::from(pm.width()) / dpr, f64::from(pm.height()) / dpr);
-        Gui { ui, pm, st, pal, dpr, ev, mods, paint, blocked: false, origin: (0.0, 0.0), clip, consumed: false, popups: Vec::new() }
+        Gui { ui, pm, st, pal, dpr, ev, mods, paint, blocked: false, face: None, origin: (0.0, 0.0), clip, consumed: false, popups: Vec::new() }
     }
 
     /// Ends the pass: Tab moves the focus when no widget took the key, a released pointer ends every press, the popups of this pass become
@@ -402,6 +424,10 @@ impl<'a> Gui<'a> {
 
     fn style(&self, t: T) -> crate::render::text::TextStyle {
         let mut s = self.ui.style(t.factor, self.dpr);
+        if let Some((family, px)) = &self.face {
+            s.family = family.clone();
+            s.size_px = (px * t.factor) as f32;
+        }
         s.bold = t.bold;
         s.colour = t.colour.unwrap_or(self.pal.fg);
         s.opacity = t.opacity;
@@ -488,9 +514,9 @@ impl<'a> Gui<'a> {
         self.text_in(r, s, t, Align::Left);
     }
 
-    /// A push button with an optional icon. True when it was activated (pressed and released inside, or Space while focused).
-    pub fn button(&mut self, id: &str, r: Rect, icon: Option<&str>, label: &str, enabled: bool) -> bool {
-        let id = self.id(id);
+    /// The click logic of a button-like widget in `r`: Tab reaches it while enabled; pressed and released inside, or Space while
+    /// focused, is a click. Returns `(clicked, hit)`, `hit` = the pointer is over the enabled widget.
+    pub fn clickable(&mut self, id: Id, r: Rect, enabled: bool) -> (bool, bool) {
         self.focusable(id, enabled);
         let hit = enabled && self.hit(r);
         let mut clicked = false;
@@ -511,6 +537,13 @@ impl<'a> Gui<'a> {
             }
             _ => {}
         }
+        (clicked, hit)
+    }
+
+    /// A push button with an optional icon. True when it was activated (pressed and released inside, or Space while focused).
+    pub fn button(&mut self, id: &str, r: Rect, icon: Option<&str>, label: &str, enabled: bool) -> bool {
+        let id = self.id(id);
+        let (clicked, hit) = self.clickable(id, r, enabled);
         if self.paint {
             let hovered = hit && !self.st.down;
             let pressed = self.pressed(id) && hit;
@@ -535,25 +568,7 @@ impl<'a> Gui<'a> {
     /// A check box in a clickable area `r`; the box sits at its left. `Some(new value)` when toggled.
     pub fn checkbox(&mut self, id: &str, r: Rect, checked: bool, enabled: bool) -> Option<bool> {
         let id = self.id(id);
-        self.focusable(id, enabled);
-        let hit = enabled && self.hit(r);
-        let mut toggled = false;
-        match &self.ev {
-            Some(Ev::Down(..)) if hit => {
-                self.st.active = Some(id);
-                self.st.focus = Some(id);
-                self.consumed = true;
-            }
-            Some(Ev::Up(..)) if self.st.active == Some(id) => {
-                toggled = hit;
-                self.consumed = true;
-            }
-            Some(Ev::Key(Key::Space, _)) if self.focused(id) && enabled => {
-                toggled = true;
-                self.consumed = true;
-            }
-            _ => {}
-        }
+        let (toggled, hit) = self.clickable(id, r, enabled);
         if self.paint {
             let b = Rect::new(r.x, r.y + ((r.h - 18.0) / 2.0).trunc(), 18.0, 18.0);
             let opacity = if enabled { 1.0 } else { 0.4 };

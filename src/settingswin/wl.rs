@@ -32,8 +32,6 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1:
 use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
 use super::kit::{Gui, GuiState, Pal, Pass};
-use super::session::system_runner;
-use super::shell::{Shell, size_rule};
 use crate::log;
 use crate::wayland::surfaces::{Ui, buffer_of};
 
@@ -41,6 +39,36 @@ use crate::wayland::surfaces::{Ui, buffer_of};
 const BTN_LEFT: u32 = 0x110;
 /// The window's `app_id` (not `sky-panel`: the panel's own KWin rules match that class).
 pub const APP_ID: &str = "sky-panel-settings";
+
+/// Wakes the window's loop from a worker thread (a calloop ping: several calls before the loop runs are one wake).
+pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// What the toplevel is called: its title, its `app_id`, the prefix of its log events (`{log_name}-draw`, `{log_name}-closed`, ...).
+pub struct WindowSpec {
+    pub title: String,
+    pub app_id: &'static str,
+    pub log_name: &'static str,
+}
+
+/// What a window process draws in this client: the settings window (`Shell`) or the date-and-time window (`DateTime`).
+pub trait Content {
+    fn spec(&self) -> WindowSpec;
+    /// The palette, read once at start.
+    fn palette(&self, theme: &str) -> Pal;
+    /// The size at start, and on a configure without a size (`bounds` = the compositor's suggested bounds).
+    fn size(&self, bounds: Option<(u32, u32)>) -> (u32, u32);
+    /// The minimum size for the window `width` wide, asked before every paint; a change is sent and the window grows to it.
+    fn min_size(&mut self, ui: &mut Ui, width: u32) -> Option<(u32, u32)>;
+    fn frame(&mut self, g: &mut Gui, win: Rect);
+    /// The compositor's close button.
+    fn request_close(&mut self);
+    /// A worker thread called the [`Waker`].
+    fn woken(&mut self) {}
+    /// `Some(code)`: the window ends and the process exits with `code`.
+    fn exit_code(&self) -> Option<i32>;
+    /// Every way out of the loop ends here.
+    fn shutdown(&mut self) {}
+}
 
 /// A key as the kit's events: Ctrl+letter is `Key::Char`, named keys are `Key`s, other text is `Ev::Text`.
 pub fn key_events(keysym: Keysym, utf8: Option<&str>, mods: Mods) -> Vec<Ev> {
@@ -131,7 +159,10 @@ struct Win {
     pal: Pal,
     gst: GuiState,
     pm: Pixmap,
-    shell: Shell,
+    content: Box<dyn Content>,
+    /// the minimum size last sent to the compositor
+    min_sent: Option<(u32, u32)>,
+    log_name: &'static str,
     qh: QueueHandle<Win>,
 }
 
@@ -140,19 +171,30 @@ pub fn theme_text() -> String {
     path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
 }
 
-/// Runs the window until it is closed. Errors are those of starting (no compositor, no xdg shell, no font).
-pub fn run() -> Result<(), Box<dyn Error>> {
+/// Runs the window `make` builds until it is closed; returns the content's exit code (0 after a signal). Errors are those of
+/// starting (no compositor, no xdg shell, no font).
+pub fn run(make: impl FnOnce(Waker) -> Box<dyn Content>) -> Result<i32, Box<dyn Error>> {
     let theme = theme_text();
     let env = |k: &str| std::env::var(k).ok();
     let session = crate::data::sessionconfig::SessionConfig::read(&env);
-    let ui = Ui::load(&env, &theme, &session).ok_or("no usable font or theme.json for the window")?;
-    let pal = Pal::from_theme(&theme);
+    let mut ui = Ui::load(&env, &theme, &session).ok_or("no usable font or theme.json for the window")?;
+
+    let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
+    let handle = event_loop.handle();
+    let (ping, ping_source) = calloop::ping::make_ping()?;
+    handle
+        .insert_source(ping_source, |_, _, w: &mut Win| {
+            w.content.woken();
+            w.dirty = true;
+        })
+        .map_err(|e| format!("ping source: {e}"))?;
+    let mut content = make(std::sync::Arc::new(move || ping.ping()));
+    let pal = content.palette(&theme);
+    let spec = content.spec();
 
     let conn = Connection::connect_to_env()?;
     let (globals, event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
-    let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
-    let handle = event_loop.handle();
     WaylandSource::new(conn.clone(), event_queue).insert(handle.clone())?;
 
     let compositor = CompositorState::bind(&globals, &qh).map_err(|e| format!("wl_compositor: {e}"))?;
@@ -160,12 +202,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm: {e}"))?;
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("Configure Sky Panel");
-    window.set_app_id(APP_ID);
-    window.set_min_size(Some((560, 420)));
+    let (w, h) = content.size(None);
+    let min = content.min_size(&mut ui, w);
+    window.set_title(spec.title);
+    window.set_app_id(spec.app_id);
+    window.set_min_size(min);
     window.commit();
 
-    let (w, h) = size_rule(None);
     let pool = SlotPool::new((w * h * 4) as usize, &shm).map_err(|e| format!("shm pool: {e}"))?;
     let mut win = Win {
         registry_state: RegistryState::new(&globals),
@@ -195,7 +238,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         pal,
         gst: GuiState::default(),
         pm: Pixmap::new(1, 1).ok_or("pixmap")?,
-        shell: Shell::new(Box::new(system_runner)),
+        content,
+        min_sent: min,
+        log_name: spec.log_name,
         qh: qh.clone(),
     };
     // a terminating signal still restores unsaved changes (the session's close)
@@ -213,9 +258,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         win.process();
     }
-    win.shell.shutdown();
-    log::info("settings-closed", &[]);
-    ended
+    win.content.shutdown();
+    log::info(&format!("{}-closed", win.log_name), &[]);
+    ended.map(|()| win.content.exit_code().unwrap_or(0))
 }
 
 impl Win {
@@ -232,7 +277,7 @@ impl Win {
         let dpr = self.dpr();
         let win = Rect::new(0.0, 0.0, f64::from(self.size.0), f64::from(self.size.1));
         let mut gui = Gui::new(&mut self.ui, &mut self.pm, &mut self.gst, &self.pal, Pass { dpr, ev, mods: self.mods, paint });
-        self.shell.frame(&mut gui, win);
+        self.content.frame(&mut gui, win);
         gui.finish();
     }
 
@@ -250,7 +295,7 @@ impl Win {
         if self.configured {
             for ev in evs {
                 self.pass(Some(ev), false);
-                if self.shell.quit {
+                if self.content.exit_code().is_some() {
                     self.exit = true;
                     return;
                 }
@@ -263,20 +308,30 @@ impl Win {
 
     fn draw(&mut self) {
         self.dirty = false;
+        // a longer status wraps to more lines: the minimum grows and the window with it (GTK grows to its minimum request and
+        // does not shrink back); the settings window's minimum never changes
+        let min = self.content.min_size(&mut self.ui, self.size.0);
+        if min != self.min_sent {
+            self.window.set_min_size(min);
+            self.min_sent = min;
+            if let Some((mw, mh)) = min {
+                self.size = (self.size.0.max(mw), self.size.1.max(mh));
+            }
+        }
         let dpr = self.dpr();
         let (pw, ph) = ((f64::from(self.size.0) * dpr).round() as u32, (f64::from(self.size.1) * dpr).round() as u32);
         if (self.pm.width(), self.pm.height()) != (pw, ph) {
             match Pixmap::new(pw.max(1), ph.max(1)) {
                 Some(p) => self.pm = p,
                 None => {
-                    log::error("settings-draw", &[("error", "pixmap")]);
+                    log::error(&format!("{}-draw", self.log_name), &[("error", "pixmap")]);
                     return;
                 }
             }
         }
         self.pass(None, true);
         let Some(buffer) = buffer_of(&mut self.pool, &self.pm) else {
-            log::error("settings-draw", &[("error", "no shm buffer")]);
+            log::error(&format!("{}-draw", self.log_name), &[("error", "no shm buffer")]);
             return;
         };
         let surface = self.window.wl_surface();
@@ -286,14 +341,14 @@ impl Win {
         self.frame_pending = true;
         if buffer.attach_to(surface).is_err() {
             self.frame_pending = false;
-            log::error("settings-draw", &[("error", "attach")]);
+            log::error(&format!("{}-draw", self.log_name), &[("error", "attach")]);
             return;
         }
         self.window.commit();
         self.buffer = Some(buffer);
         if !self.drawn {
             self.drawn = true;
-            log::info("settings-window", &[("state", "drawn"), ("size", &format!("{}x{}", self.size.0, self.size.1)), ("scale", &self.scale.to_string())]);
+            log::info(&format!("{}-window", self.log_name), &[("state", "drawn"), ("size", &format!("{}x{}", self.size.0, self.size.1)), ("scale", &self.scale.to_string())]);
         }
     }
 
@@ -343,15 +398,15 @@ impl OutputHandler for Win {
 impl WindowHandler for Win {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
         // `closing()`: with unapplied changes the prompt opens instead
-        self.shell.request_close();
-        if self.shell.quit {
+        self.content.request_close();
+        if self.content.exit_code().is_some() {
             self.exit = true;
         }
         self.dirty = true;
     }
 
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, configure: WindowConfigure, _: u32) {
-        let (aw, ah) = size_rule(configure.suggested_bounds);
+        let (aw, ah) = self.content.size(configure.suggested_bounds);
         let w = configure.new_size.0.map_or(aw, |v| v.get());
         let h = configure.new_size.1.map_or(ah, |v| v.get());
         self.size = (w, h);
@@ -373,7 +428,7 @@ impl SeatHandler for Win {
                 let repeat = Box::new(|win: &mut Win, _: &wl_keyboard::WlKeyboard, event: KeyEvent| win.push_keys(&event));
                 match self.seat_state.get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), repeat) {
                     Ok(k) => self.keyboard = Some(k),
-                    Err(e) => log::error("settings-keyboard", &[("error", &e.to_string())]),
+                    Err(e) => log::error(&format!("{}-keyboard", self.log_name), &[("error", &e.to_string())]),
                 }
             }
             Capability::Pointer if self.pointer.is_none() => match self.seat_state.get_pointer(qh, &seat) {
@@ -381,11 +436,11 @@ impl SeatHandler for Win {
                     self.shape = self.shape_manager.as_ref().map(|m| m.get_pointer(&p, qh, Plain));
                     self.pointer = Some(p);
                 }
-                Err(e) => log::error("settings-pointer", &[("error", &e.to_string())]),
+                Err(e) => log::error(&format!("{}-pointer", self.log_name), &[("error", &e.to_string())]),
             },
             Capability::Touch if self.touch.is_none() => match self.seat_state.get_touch(qh, &seat) {
                 Ok(t) => self.touch = Some(t),
-                Err(e) => log::error("settings-touch", &[("error", &e.to_string())]),
+                Err(e) => log::error(&format!("{}-touch", self.log_name), &[("error", &e.to_string())]),
             },
             _ => {}
         }

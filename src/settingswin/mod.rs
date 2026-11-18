@@ -7,6 +7,7 @@
 //! the first window's client and is not done (see the done file).
 
 pub mod composite;
+pub mod datetime;
 pub mod dialogs;
 pub mod fields;
 pub mod geom;
@@ -16,6 +17,7 @@ pub mod input;
 pub mod kit;
 pub mod launch;
 pub mod list;
+pub mod menu_kit;
 pub mod models;
 pub mod pages;
 pub mod session;
@@ -33,8 +35,13 @@ use crate::log;
 
 /// The lock file of the single instance.
 pub fn lock_path(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    lock_path_named(env, "sky-panel-settings.lock")
+}
+
+/// The lock file `file` in the runtime directory (one window process of each kind at a time).
+pub fn lock_path_named(env: impl Fn(&str) -> Option<String>, file: &str) -> Option<PathBuf> {
     let dir = env("XDG_RUNTIME_DIR").filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(dir).join("sky-panel-settings.lock"))
+    Some(PathBuf::from(dir).join(file))
 }
 
 /// Takes the lock; `Ok(None)` when another window holds it.
@@ -87,8 +94,8 @@ pub fn settings_main() -> i32 {
     };
     // the window before this one may have been killed with trial edits in `panel.json`; this process holds the lock, so it is the only one
     restore_logged(&crate::settings::config_dir(|k| std::env::var(k).ok()));
-    match wl::run() {
-        Ok(()) => 0,
+    match wl::run(|_| Box::new(shell::Shell::new(Box::new(session::system_runner)))) {
+        Ok(code) => code,
         Err(e) => {
             log::error("settings-start", &[("error", &e.to_string())]);
             1

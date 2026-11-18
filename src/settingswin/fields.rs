@@ -3,8 +3,35 @@
 
 use super::geom::Rect;
 use super::input::{Ev, Key};
-use super::kit::{Align, Gui, Id, T, mix, with_alpha};
+use super::kit::{Align, Gui, Id, Pal, Rgba, T, mix, with_alpha};
 use super::textedit::TextEdit;
+
+/// How a field is painted: the kit's QQC2 field, or the `.sky-menu` entry of the date-and-time window.
+#[derive(Clone, Copy, Debug)]
+pub struct FieldLook {
+    pub radius: f64,
+    /// the text's distance from the left and right edges
+    pub pad: f64,
+    pub bg: Rgba,
+    pub bg_disabled: Rgba,
+    /// the text colour of a disabled field; `None` = the enabled text at 0.4 opacity
+    pub fg_disabled: Option<Rgba>,
+    /// true: a focused field has a 2 px accent edge and a hovered one a half-accent edge; false: both have a 1 px light edge
+    pub edge_focus_accent: bool,
+    pub caret: Rgba,
+}
+
+impl FieldLook {
+    /// The kit's field (settings window).
+    pub fn kit(pal: &Pal) -> FieldLook {
+        FieldLook { radius: 3.0, pad: 6.0, bg: pal.field, bg_disabled: pal.field, fg_disabled: None, edge_focus_accent: true, caret: pal.fg }
+    }
+
+    /// `.sky-menu entry`: radius 6, the text 10 px in, the surface when enabled, black with muted text when not.
+    pub fn sky(pal: &Pal) -> FieldLook {
+        FieldLook { radius: 6.0, pad: 10.0, bg: pal.raised, bg_disabled: pal.field, fg_disabled: Some(pal.muted), edge_focus_accent: false, caret: pal.light }
+    }
+}
 
 /// What a field did in one pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,10 +81,11 @@ impl Gui<'_> {
     }
 
     /// The shared field machinery: focus by click or Tab, the cursor, typing, `finished`. `text` is the field's string.
-    fn edit_core(&mut self, id: Id, r: Rect, text: &mut String, placeholder: &str, enabled: bool, digits_only: bool) -> FieldOut {
+    #[allow(clippy::too_many_arguments)]
+    fn edit_core(&mut self, id: Id, r: Rect, text: &mut String, placeholder: &str, enabled: bool, digits_only: bool, look: &FieldLook) -> FieldOut {
         self.focusable(id, enabled);
         let hit = enabled && self.hit(r);
-        let inner = Rect::new(r.x + 6.0, r.y, (r.w - 12.0).max(1.0), r.h);
+        let inner = Rect::new(r.x + look.pad, r.y, (r.w - 2.0 * look.pad).max(1.0), r.h);
         let mut out = FieldOut::default();
         let mut es = self.st.edits.remove(&id).unwrap_or_default();
         es.te.clamp(text);
@@ -120,23 +148,30 @@ impl Gui<'_> {
         }
 
         if self.paint {
-            self.paint_field(r, inner, text, placeholder, enabled, hit, now, &es, caret);
+            self.paint_field(r, inner, text, placeholder, enabled, hit, now, &es, caret, look);
         }
         self.st.edits.insert(id, es);
         out
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_field(&mut self, r: Rect, inner: Rect, text: &str, placeholder: &str, enabled: bool, hit: bool, focused: bool, es: &super::kit::EditState, caret: f64) {
-        self.fill(r, 3.0, self.pal.field);
-        let edge = if focused { self.pal.accent } else if hit { mix(self.pal.border, self.pal.accent, 0.5) } else { self.pal.border };
-        self.stroke(r, 3.0, edge, if focused { 2.0 } else { 1.0 });
-        let t = T::NORMAL.disabled(enabled);
+    fn paint_field(&mut self, r: Rect, inner: Rect, text: &str, placeholder: &str, enabled: bool, hit: bool, focused: bool, es: &super::kit::EditState, caret: f64, look: &FieldLook) {
+        self.fill(r, look.radius, if enabled { look.bg } else { look.bg_disabled });
+        let (edge, width) = if look.edge_focus_accent {
+            (if focused { self.pal.accent } else if hit { mix(self.pal.border, self.pal.accent, 0.5) } else { self.pal.border }, if focused { 2.0 } else { 1.0 })
+        } else {
+            (if focused || hit { self.pal.light } else { self.pal.border }, 1.0)
+        };
+        self.stroke(r, look.radius, edge, width);
+        let t = match look.fg_disabled {
+            Some(c) if !enabled => T { colour: Some(c), ..T::NORMAL },
+            _ => T::NORMAL.disabled(enabled),
+        };
         let th = self.text_h(t);
         let ty = r.y + ((r.h - th) / 2.0).trunc();
         let (a, b) = es.te.range();
         let (xa, xb) = (self.prefix_w(text, a), self.prefix_w(text, b));
-        let (accent, fg) = (self.pal.accent, self.pal.fg);
+        let (accent, fg) = (self.pal.accent, look.caret);
         let x0 = inner.x - es.scroll_x;
         self.clipped(inner, |g| {
             if focused && a != b {
@@ -156,7 +191,15 @@ impl Gui<'_> {
     /// A one-line text field. The string is the caller's; cursor and selection are the kit's.
     pub fn text_field(&mut self, id: &str, r: Rect, text: &mut String, placeholder: &str, enabled: bool) -> FieldOut {
         let id = self.id(id);
-        self.edit_core(id, r, text, placeholder, enabled, false)
+        let look = FieldLook::kit(self.pal);
+        self.edit_core(id, r, text, placeholder, enabled, false, &look)
+    }
+
+    /// The `.sky-menu` one-line entry (the date-and-time window): Enter does nothing more than in `text_field`.
+    pub fn sky_entry(&mut self, id: &str, r: Rect, text: &mut String, enabled: bool) -> FieldOut {
+        let id = self.id(id);
+        let look = FieldLook::sky(self.pal);
+        self.edit_core(id, r, text, "", enabled, false, &look)
     }
 
     /// A spin box (`QQC2.SpinBox`): `[-] value [+]`. The text is `fmt(value)` until the field gets the focus; typed text is read with
@@ -177,7 +220,8 @@ impl Gui<'_> {
         }
         let mut es_buf = self.st.edits.get_mut(&sid).and_then(|e| e.buf.take());
         let mut shown = es_buf.clone().unwrap_or_else(|| fmt(value));
-        let out = self.edit_core(sid, field_r, &mut shown, "", enabled, true);
+        let look = FieldLook::kit(self.pal);
+        let out = self.edit_core(sid, field_r, &mut shown, "", enabled, true, &look);
         if out.gained {
             es_buf = Some(shown.clone());
             if let Some(e) = self.st.edits.get_mut(&sid) {
@@ -236,7 +280,8 @@ impl Gui<'_> {
         let cid = self.id(id);
         let arrow_id = self.id(&format!("{id}.arrow"));
         let (field_r, arrow_r) = r.split_right(26.0);
-        let mut out = self.edit_core(cid, field_r, text, "", enabled, false);
+        let look = FieldLook::kit(self.pal);
+        let mut out = self.edit_core(cid, field_r, text, "", enabled, false, &look);
         let open = self.st.combo_open == Some(cid);
         if self.button(&format!("{id}.arrow"), arrow_r, None, if open { "▴" } else { "▾" }, enabled) {
             self.st.combo_open = toggle_combo(self.st.combo_open, cid);

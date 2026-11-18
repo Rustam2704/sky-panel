@@ -322,6 +322,41 @@ fn category(g: &mut Gui, id: &str, r: Rect, icon: &str, name: &str, selected: bo
     clicked
 }
 
+/// The settings window in the Wayland client (`wl::run`).
+impl super::wl::Content for Shell {
+    fn spec(&self) -> super::wl::WindowSpec {
+        super::wl::WindowSpec { title: "Configure Sky Panel".to_string(), app_id: super::wl::APP_ID, log_name: "settings" }
+    }
+
+    fn palette(&self, theme: &str) -> super::kit::Pal {
+        super::kit::Pal::from_theme(theme)
+    }
+
+    fn size(&self, bounds: Option<(u32, u32)>) -> (u32, u32) {
+        size_rule(bounds)
+    }
+
+    fn min_size(&mut self, _: &mut crate::wayland::surfaces::Ui, _: u32) -> Option<(u32, u32)> {
+        Some((560, 420))
+    }
+
+    fn frame(&mut self, g: &mut Gui, win: Rect) {
+        Shell::frame(self, g, win);
+    }
+
+    fn request_close(&mut self) {
+        Shell::request_close(self);
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        self.quit.then_some(0)
+    }
+
+    fn shutdown(&mut self) {
+        Shell::shutdown(self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
