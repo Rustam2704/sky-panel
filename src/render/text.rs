@@ -40,7 +40,8 @@ pub struct TextStyle {
     pub colour: [u8; 4],
     /// `font.features: {"tnum": 1}` (the workspace digits).
     pub tabular_figures: bool,
-    /// `font.bold` (weight 700): synthesised by `FT_GlyphSlot_Embolden` for a face without a bold style.
+    /// `font.bold` (weight 700): the family's bold file when one is loaded (see [`TextEngine::file_for`]), else synthesised by
+    /// `FT_GlyphSlot_Embolden` for a face without a bold style.
     pub bold: bool,
     /// Device pixels per logical pixel (`QT_SCALE_FACTOR` / the output scale).
     pub dpr: f64,
@@ -61,6 +62,8 @@ struct LoadedFile {
     path: PathBuf,
     index: i32,
     id: cosmic_text::fontdb::ID,
+    /// The face is a bold style: fontdb's weight of the face (OS/2 `usWeightClass`) is >= 700 (`QFont::Bold`).
+    bold: bool,
 }
 
 /// A shaped single line.
@@ -120,6 +123,7 @@ impl TextEngine {
                         path: f.to_path_buf(),
                         index: face.index as i32,
                         id: face.id,
+                        bold: face.weight.0 >= 700,
                     });
                 }
             }
@@ -164,12 +168,21 @@ impl TextEngine {
 
     /// The fontconfig-derived settings of the face a style names (hint style, anti-aliasing, subpixel layout, autohint, lcd filter).
     pub fn engine_settings(&mut self, style: &TextStyle) -> Option<EngineSettings> {
-        let file = self.files.iter().position(|f| f.family == style.family)?;
+        let file = self.file_for(style)?;
         Some(self.font_settings(file, style.size_px).resolve(style.dpr))
     }
 
+    /// The loaded file a style names: among the files of `style.family` the one whose boldness is `style.bold` (a family with
+    /// a bold file draws bold with it, as fontconfig gives Qt and Pango the bold file), else the family's first file (a bold
+    /// style of a family without a bold file is then synthesised by [`QtFace`]).
+    fn file_for(&self, style: &TextStyle) -> Option<usize> {
+        let mut family = self.files.iter().enumerate().filter(|(_, f)| f.family == style.family);
+        let first = family.next()?;
+        Some(std::iter::once(first).chain(family).find(|(_, f)| f.bold == style.bold).unwrap_or(first).0)
+    }
+
     fn face_index(&mut self, style: &TextStyle) -> Option<usize> {
-        let file = self.files.iter().position(|f| f.family == style.family)?;
+        let file = self.file_for(style)?;
         self.face_index_for_file(file, style)
     }
 
@@ -241,6 +254,7 @@ impl TextEngine {
                         path: path.clone(),
                         index: face.index as i32,
                         id: face.id,
+                        bold: face.weight.0 >= 700,
                     });
                 }
             }
@@ -296,8 +310,8 @@ impl TextEngine {
             } else {
                 self.face_index_for_file(file, style).unwrap_or(font)
             };
-            let family = self.files[file].family.clone();
-            let shaped = self.shape_ids(&text[start..end], style, &family);
+            let (family, bold) = (self.files[file].family.clone(), self.files[file].bold);
+            let shaped = self.shape_ids(&text[start..end], style, &family, bold);
             let face = &self.faces[face_index].1;
             let upem = face.units_per_em() as f64;
             for (id, w) in shaped {
@@ -343,7 +357,9 @@ impl TextEngine {
         bounds
     }
 
-    fn shape_ids(&mut self, text: &str, style: &TextStyle, family: &str) -> Vec<(u32, f32)> {
+    /// `bold`: the file the glyph ids are for is a bold face, so the shaper is asked for that face of the family, not the
+    /// regular one (the two files of a family need not number their glyphs alike).
+    fn shape_ids(&mut self, text: &str, style: &TextStyle, family: &str, bold: bool) -> Vec<(u32, f32)> {
         let size = style.size_px;
         let mut buffer = Buffer::new(&mut self.fs, Metrics::new(size, size));
         buffer.set_size(None, None);
@@ -353,6 +369,7 @@ impl TextEngine {
         }
         let attrs = Attrs::new()
             .family(Family::Name(family))
+            .weight(if bold { cosmic_text::Weight::BOLD } else { cosmic_text::Weight::NORMAL })
             .font_features(features);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fs, false);
@@ -1002,5 +1019,64 @@ mod tests {
         assert_eq!(py_round_div(3, 2), 2);
         assert_eq!(py_round_div(5, 2), 2);
         assert_eq!(py_round_div(7, 3), 2);
+    }
+
+    const REPO_FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
+
+    fn style_of(family: &str, bold: bool) -> TextStyle {
+        TextStyle {
+            family: family.to_string(),
+            size_px: 22.0,
+            colour: [255, 255, 255, 255],
+            tabular_figures: false,
+            bold,
+            dpr: 1.0,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_bold_style_takes_the_family_bold_file() {
+        let (regular, bold) = (Path::new(REPO_FONTS).join("consola.ttf"), Path::new(REPO_FONTS).join("consolab.ttf"));
+        if !regular.is_file() || !bold.is_file() {
+            eprintln!("bold file test skipped: consola.ttf / consolab.ttf missing in {REPO_FONTS}");
+            return;
+        }
+        let mut both = TextEngine::new(&[&regular, &bold]).expect("Consolas regular and bold");
+        let family = both.files[0].family.clone();
+        assert_eq!(both.files.iter().map(|f| (f.family.as_str(), f.bold)).collect::<Vec<_>>(), [(family.as_str(), false), (family.as_str(), true)]);
+        let file = |e: &TextEngine, b: bool| e.file_for(&style_of(&family, b)).map(|i| e.files[i].path.clone());
+        assert_eq!(file(&both, true), Some(bold.clone()), "bold style -> bold file");
+        assert_eq!(file(&both, false), Some(regular.clone()), "regular style -> regular file");
+        let run = both.shape("2026", &style_of(&family, true));
+        assert_eq!(both.files[both.faces[run.font].0.0].path, bold, "the run is shaped with the bold face");
+        // listed the other way round, the choice is the same
+        let swapped = TextEngine::new(&[&bold, &regular]).expect("Consolas bold and regular");
+        assert_eq!((file(&swapped, true), file(&swapped, false)), (Some(bold.clone()), Some(regular.clone())));
+        // only the regular file: a bold style resolves to it, as before
+        let only = TextEngine::new(&[&regular]).expect("Consolas regular");
+        assert_eq!(file(&only, true), Some(regular));
+    }
+
+    #[test]
+    fn a_family_without_a_bold_file_keeps_the_synthesis() {
+        let diablo = Path::new(REPO_FONTS).join("Diablo.ttf");
+        if !diablo.is_file() {
+            eprintln!("synthesis test skipped: Diablo.ttf missing in {REPO_FONTS}");
+            return;
+        }
+        let mut engine = TextEngine::new(&[&diablo]).expect("Diablo");
+        let family = engine.files[0].family.clone();
+        assert!(!engine.files[0].bold);
+        assert_eq!(engine.file_for(&style_of(&family, true)), Some(0));
+        let mut ink = |bold: bool| {
+            let style = style_of(&family, bold);
+            let run = engine.shape("12345", &style);
+            let mut pm = Pixmap::new(200, 60).expect("pixmap");
+            engine.draw(&mut pm, &run, &style, 4.0, 4.0, Raster::Freetype);
+            pm.data().chunks(4).map(|p| u64::from(p[3])).sum::<u64>()
+        };
+        let (regular, bold) = (ink(false), ink(true));
+        assert!(bold > regular, "FT_GlyphSlot_Embolden thickens the strokes: ink {bold} > {regular}");
     }
 }

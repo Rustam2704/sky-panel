@@ -18,6 +18,7 @@ use super::audio_popup::AudioMenu;
 use super::session_popup::SessionMenu;
 use super::ping_popup::PingMenu;
 use super::weather_popup::WeatherMenu;
+use super::calendar_popup::CalendarMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -123,9 +124,9 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power, Audio, Session, Ping, Weather }
+pub enum MenuKind { Power, Audio, Session, Ping, Weather, Calendar }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, Other }
+pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, BackSpace, Char(char), Other }
 pub enum After { Nothing, Close, Run(Vec<String>) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh { Same, Repaint, Close }
@@ -155,6 +156,7 @@ pub struct OwnMenus {
     pub session: SessionMenu,
     pub ping: PingMenu,
     pub weather: WeatherMenu,
+    pub calendar: CalendarMenu,
 }
 
 impl OwnMenus {
@@ -163,13 +165,20 @@ impl OwnMenus {
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather, MenuKind::Calendar => &mut self.calendar }
     }
 }
 
 /// A click (or the key) on a menu's item closes that menu when it is the one open - or the one this very press has just
 /// closed - and opens it otherwise: with the OTHER menu open, one click goes from the sound menu to the power menu.
 pub fn opens(was: Option<MenuKind>, asked: MenuKind) -> bool { was != Some(asked) }
+
+/// `MenuKey::Char`: the key's text when it is one printable character (GDK `event.string`).
+fn text_char(utf8: Option<&str>) -> Option<char> {
+    let mut chars = utf8?.chars();
+    let c = chars.next()?;
+    (chars.next().is_none() && !c.is_control()).then_some(c)
+}
 
 pub struct SurfaceData { generation: u32 }
 impl Dispatch2<XdgSurface, App> for SurfaceData {
@@ -269,7 +278,8 @@ impl App {
             Keysym::Down => MenuKey::Down,
             Keysym::Left => MenuKey::Left,
             Keysym::Right => MenuKey::Right,
-            _ => MenuKey::Other,
+            Keysym::BackSpace => MenuKey::BackSpace,
+            _ => text_char(event.utf8.as_deref()).map_or(MenuKey::Other, MenuKey::Char),
         };
         let (changed, after) = self.own_menus.body(kind).key(key);
         self.own_menu_after(changed, after);
@@ -320,7 +330,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{MenuKind, opens};
+    use super::{MenuKind, opens, text_char};
 
     #[test]
     fn one_click_goes_from_one_own_menu_to_the_other() {
@@ -328,5 +338,15 @@ mod tests {
         assert!(!opens(Some(MenuKind::Audio), MenuKind::Audio), "its own item closes it");
         assert!(opens(Some(MenuKind::Audio), MenuKind::Power));
         assert!(opens(Some(MenuKind::Power), MenuKind::Audio));
+    }
+
+    #[test]
+    fn a_key_text_is_one_printable_char() {
+        assert_eq!(text_char(Some("b")), Some('b'));
+        assert_eq!(text_char(Some("7")), Some('7'));
+        assert_eq!(text_char(Some("ab")), None);
+        assert_eq!(text_char(Some("\u{8}")), None);
+        assert_eq!(text_char(Some("")), None);
+        assert_eq!(text_char(None), None);
     }
 }

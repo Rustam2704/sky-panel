@@ -98,36 +98,70 @@ unsafe extern "C" {
     fn FcPatternDestroy(p: *mut c_void);
     fn FcPatternAddString(p: *mut c_void, object: *const c_char, s: *const c_uchar) -> FcBool;
     fn FcPatternGetString(p: *const c_void, object: *const c_char, n: c_int, s: *mut *mut c_uchar) -> c_int;
+    fn FcPatternAddInteger(p: *mut c_void, object: *const c_char, i: c_int) -> FcBool;
+    fn FcPatternGetInteger(p: *const c_void, object: *const c_char, n: c_int, i: *mut c_int) -> c_int;
     fn FcConfigSubstitute(config: *mut c_void, p: *mut c_void, kind: c_int) -> FcBool;
     fn FcDefaultSubstitute(p: *mut c_void);
     fn FcFontMatch(config: *mut c_void, p: *mut c_void, result: *mut c_int) -> *mut c_void;
 }
 
-/// The file fontconfig matches for `family` (what Qt's font database resolves the default font to).
-pub fn font_file(family: &str) -> Option<PathBuf> {
+/// `FC_WEIGHT_BOLD`: fontconfig's weight of a bold style (`QFont::Bold` = 700 maps to it).
+const FC_WEIGHT_BOLD: c_int = 200;
+
+/// What `FcFontMatch` answers for `family` (with `weight` when given): the file, the family it names first and its weight.
+struct FcMatch {
+    file: PathBuf,
+    family: String,
+    weight: c_int,
+}
+
+fn fc_match(family: &str, weight: Option<c_int>) -> Option<FcMatch> {
     let name = CString::new(family).ok()?;
-    // SAFETY: plain fontconfig calls on a pattern created here and destroyed here; the file string is copied before the pattern goes.
+    // SAFETY: plain fontconfig calls on a pattern created here and destroyed here; the strings are copied before the pattern goes.
     unsafe {
         let pattern = FcPatternCreate();
         if pattern.is_null() {
             return None;
         }
         FcPatternAddString(pattern, c"family".as_ptr(), name.as_ptr().cast());
+        if let Some(w) = weight {
+            FcPatternAddInteger(pattern, c"weight".as_ptr(), w);
+        }
         FcConfigSubstitute(std::ptr::null_mut(), pattern, 0);
         FcDefaultSubstitute(pattern);
         let mut result = 0;
         let found = FcFontMatch(std::ptr::null_mut(), pattern, &mut result);
-        let mut file = None;
+        let mut answer = None;
         if !found.is_null() {
-            let mut s: *mut c_uchar = std::ptr::null_mut();
-            if FcPatternGetString(found, c"file".as_ptr(), 0, &mut s) == 0 && !s.is_null() {
-                file = Some(PathBuf::from(CStr::from_ptr(s.cast()).to_string_lossy().into_owned()));
+            let string = |object: &CStr| {
+                let mut s: *mut c_uchar = std::ptr::null_mut();
+                (FcPatternGetString(found, object.as_ptr(), 0, &mut s) == 0 && !s.is_null())
+                    .then(|| CStr::from_ptr(s.cast()).to_string_lossy().into_owned())
+            };
+            let mut w: c_int = 0;
+            let w = if FcPatternGetInteger(found, c"weight".as_ptr(), 0, &mut w) == 0 { w } else { 0 };
+            if let Some(file) = string(c"file") {
+                answer = Some(FcMatch { file: PathBuf::from(file), family: string(c"family").unwrap_or_default(), weight: w });
             }
             FcPatternDestroy(found);
         }
         FcPatternDestroy(pattern);
-        file
+        answer
     }
+}
+
+/// The file fontconfig matches for `family` (what Qt's font database resolves the default font to).
+pub fn font_file(family: &str) -> Option<PathBuf> {
+    fc_match(family, None).map(|m| m.file)
+}
+
+/// The bold file of `family` (`family:weight=bold`, what fontconfig gives Qt and Pango for a bold run): accepted only when
+/// fontconfig answers with the same family at a bold weight, so a family without a bold style gives `None` (not a substitute,
+/// not the regular file).
+pub fn bold_font_file(family: &str) -> Option<PathBuf> {
+    fc_match(family, Some(FC_WEIGHT_BOLD))
+        .filter(|m| m.family.eq_ignore_ascii_case(family) && m.weight >= FC_WEIGHT_BOLD)
+        .map(|m| m.file)
 }
 
 /// `dialogs/background.svg` of the Sky Plasma theme (tokens `@COLOUR_SURFACE@`, `@COLOUR_BORDER@`); the installer substitutes them from
@@ -177,6 +211,8 @@ pub struct Sky {
     pub accent: [u8; 3],
     pub light: [u8; 3],
     pub danger: [u8; 3],
+    /// The calendar's week numbers and the days of the neighbouring months.
+    pub dim: [u8; 3],
     /// `@FONT@` (Consolas), loaded into the engine when its file is found; else the windows' own family.
     pub font: String,
 }
@@ -196,6 +232,7 @@ impl Sky {
             accent: pick("accent", [0x0d, 0x8e, 0xcb]),
             light: pick("light", [0x48, 0xda, 0xf9]),
             danger: pick("danger", [0xff, 0x5f, 0x57]),
+            dim: pick("dim", [0x3f, 0x4a, 0x52]),
             font,
         }
     }
@@ -224,10 +261,11 @@ impl Ui {
         // the menus' font (`@FONT@`): fontconfig answers with a substitute for an unknown family, so the loaded face is asked for its name
         let sky_name = theme.get("font").and_then(pyvalue::Value::as_str).unwrap_or("Consolas").to_string();
         let sky_file = font_file(&sky_name).filter(|f| *f != file);
+        // the Sky font's bold file beside the regular one: the calendar's bold texts are drawn with it, as GTK drew them
+        let sky_bold = bold_font_file(&sky_name).filter(|f| *f != file && Some(f) != sky_file.as_ref());
         let mut files = vec![file.as_path()];
-        if let Some(f) = sky_file.as_deref() {
-            files.push(f);
-        }
+        files.extend(sky_file.as_deref());
+        files.extend(sky_bold.as_deref());
         let engine = TextEngine::new(&files).ok()?;
         let family = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(family)).or_else(|| engine.families().into_iter().next())?;
         let sky_font = engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&sky_name)).unwrap_or_else(|| family.clone());
