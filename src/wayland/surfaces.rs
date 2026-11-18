@@ -881,6 +881,11 @@ impl Surfaces {
     pub fn menu_mut(&mut self) -> (&mut Menu, Option<&mut Ui>) {
         (&mut self.menu, self.ui.as_mut())
     }
+
+    /// The own windows' fonts (the layout badge measures and draws with their engine).
+    pub fn ui_mut(&mut self) -> Option<&mut Ui> {
+        self.ui.as_mut()
+    }
 }
 
 

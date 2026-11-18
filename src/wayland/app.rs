@@ -206,6 +206,8 @@ pub struct App {
     pub(crate) wifi_popup: super::wifi_popup::WifiPopup,
     pub(crate) wifi_open_at_press: bool,
     pub(crate) own_menus: super::own_menu::OwnMenus,
+    /// the keyboard-layout badge (`sky-osd`)
+    pub(crate) osd: super::osd::Osd,
     /// The seat's text input: on while a line of the network menu is typed (`text_input.rs`).
     pub(crate) text_input: super::text_input::TextInput,
     /// 2.4b: the last verdict of the popup state (`org.sky.PopupState`), the input of every panel's underline
@@ -284,6 +286,7 @@ impl App {
             wifi_popup: super::wifi_popup::WifiPopup::default(),
             wifi_open_at_press: false,
             own_menus: super::own_menu::OwnMenus::default(),
+            osd: super::osd::Osd::new(&env, &theme_text),
             text_input: super::text_input::TextInput::default(),
             popup_active: popupstate::Active::NONE,
             coalesce_armed: false,
@@ -400,6 +403,8 @@ impl App {
         if self.wifi_popup.panel() == Some(id) { self.close_wifi(); }
         if self.own_menus.panel() == Some(id) { self.close_own_menu(); }
         if let Some(i) = self.panels.iter().position(|p| p.id == id) {
+            let output = self.panels[i].output.clone();
+            self.osd_output_gone(&output);
             self.surfaces_panel_gone(id);
             self.tray_panel_gone(id);
             self.dock_panel_gone(id);
@@ -1254,6 +1259,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // a layout that changed under a still pointer in this dispatch: its hover leave / enter reach the tooltip now
         app.deliver_rehover();
     }
+    app.osd.destroy();
     for panel in std::mem::take(&mut app.panels) {
         panel.destroy(&app.globals);
     }

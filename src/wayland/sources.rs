@@ -8,7 +8,7 @@
 //! * audio: the pulse subscription worker (channel); the first message is the state at start;
 //! * weather: the single-fetcher worker (channel); a screen wake nudges it;
 //! * wifi and ping: one timer every second runs one pass of `data::netq`, which also writes `netq.json` (the one writer);
-//! * layout: the keyboard layout service worker (channel);
+//! * layout: the keyboard layout service worker (channel); it feeds the layout item and the layout OSD;
 //! * own command items: `data::command::Hub` (a worker thread per run, a channel for the results that changed; the runs are triggered by the
 //!   items' own tick).
 //!
@@ -302,8 +302,9 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         Err(e) => log::error("source-failed", &[("source", "popup"), ("error", &e.to_string())]),
     }
 
-    // keyboard layout, only when the panel has a layout item (the original loads `KeyboardLayout` only for that kind)
+    // keyboard layout: the worker always runs (the layout OSD follows KWin whatever panel.json shows)
     ensure_keyboard(handle, app);
+    super::osd::start(handle, app);
     // F5a: `panel.json` is watched from here on
     super::settings_live::start(handle, app, env);
     let dirs = app.dock.db().dirs().to_vec();
@@ -342,18 +343,28 @@ pub(crate) fn sync_commands(handle: &LoopHandle<'static, App>, app: &mut App) {
     app.inputs.live.forget_commands(&removed);
 }
 
-/// The keyboard layout worker, started once, when the panel first has a visible layout item (at start or after a change of the file).
+/// The keyboard layout worker, started once at start: the layout OSD follows KWin whatever panel.json shows (the calls after a change
+/// of the file find it running).
 pub(crate) fn ensure_keyboard(handle: &LoopHandle<'static, App>, app: &mut App) {
-    if app.sources.keyboard_started || !app.inputs.items.iter().any(|i| i.kind == "layout" && i.visible) {
+    if app.sources.keyboard_started {
         return;
     }
     app.sources.keyboard_started = true;
     let (tx, rx): (_, Channel<keyboard::Event>) = channel::channel();
     let mut model = keyboard::State::default();
     insert_channel(handle, rx, "keyboard", move |app, event| {
+        // the OSD takes KWin's list and its signal only (a `getLayout()` answer is not a switch)
+        let osd = match &event {
+            keyboard::Event::List(list) => Some(data::layout_osd::Input::Names(list.clone())),
+            keyboard::Event::Changed(index) => Some(data::layout_osd::Input::Kwin(*index)),
+            keyboard::Event::Layout(_) => None,
+        };
         // an answer (also an empty one after an error) is KWin having answered; the layout item keeps its width from then on
         model.apply(event);
         app.feed(Feed::Layout(model.short_name().map(str::to_string)));
+        if let Some(input) = osd {
+            app.osd_input(input);
+        }
     });
     if let Err(e) = keyboard::spawn(Box::new(move |ev| {
         let _ = tx.send(ev);

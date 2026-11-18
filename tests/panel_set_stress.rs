@@ -1,6 +1,6 @@
 //! Step 4.3: concurrent writers. Real processes write the same `panel.json`: the Rust subcommand (this test executable
-//! re-executed as a child, running `cli::run_set` in a loop) against other Rust children and against the Python original
-//! (`desktop/bin/sky-panel-set`). The rule under test (S1-165..S1-167, S1-150/151): flock on `panel.lock` around load ->
+//! re-executed as a child, running `cli::run_set` in a loop) against other Rust children (the Python original
+//! `desktop/bin/sky-panel-set` was a second kind of writer here until it left the tree on 19.11.2026). The rule under test (S1-165..S1-167, S1-150/151): flock on `panel.lock` around load ->
 //! change -> save, atomic rename, `panel.seq` stale rule. Invariants: no lost update (every acknowledged `add` is in the
 //! final file), no torn read (a reader polling the file always sees valid JSON), `panel.seq` never goes down.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -15,7 +15,6 @@ use sky_panel::cli::{Ctx, run_set};
 use sky_panel::settings::{FcFailure, FcMatch};
 
 const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
-const PY_SET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/bin/sky-panel-set");
 
 struct NoFc;
 impl FcMatch for NoFc {
@@ -74,30 +73,6 @@ fn spawn_rust_child(root: &Path, mode: &str, tag: &str, n: u64, w: u64) -> std::
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn child")
-}
-
-/// A Python writer: `n` sequential calls of the original script.
-fn spawn_python_writer(root: &Path, mode: &'static str, tag: String, n: u64, w: u64) -> std::thread::JoinHandle<()> {
-    let root = root.to_path_buf();
-    std::thread::spawn(move || {
-        for i in 0..n {
-            let mut cmd = Command::new("python3");
-            cmd.arg(PY_SET);
-            if mode == "add" {
-                cmd.args(["add", "kind=command"]).arg(format!("exec={tag}-{i}"));
-            } else {
-                let seq = i * 10 + w;
-                cmd.args(["set"]).arg(format!("seq={seq}")).arg(format!("item.wifi.gap={}", seq % 150));
-            }
-            let out = cmd
-                .env("XDG_CONFIG_HOME", root.join("config"))
-                .env("HOME", root.join("home"))
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .output()
-                .expect("python3");
-            assert!(out.status.success(), "python writer: {}", String::from_utf8_lossy(&out.stderr));
-        }
-    })
 }
 
 /// Polls `panel.json` and `panel.seq` until told to stop; returns (reads, torn reads, seq decreases).
@@ -186,41 +161,13 @@ fn rust_vs_rust_no_lost_update() {
 }
 
 #[test]
-fn rust_vs_python_no_lost_update() {
-    let root = sandbox("rp");
-    let reader = start_reader(&root);
-    let rust_tags: Vec<(String, u64)> = (0..2).map(|i| (format!("r{i}"), 60)).collect();
-    let py_tags: Vec<(String, u64)> = (0..2).map(|i| (format!("p{i}"), 20)).collect();
-    let children: Vec<_> = rust_tags.iter().enumerate().map(|(i, (t, n))| spawn_rust_child(&root, "add", t, *n, i as u64)).collect();
-    let pys: Vec<_> = py_tags.iter().enumerate().map(|(i, (t, n))| spawn_python_writer(&root, "add", t.clone(), *n, i as u64)).collect();
-    wait_children(children);
-    for p in pys {
-        p.join().expect("python writer thread");
-    }
-    finish(reader);
-    let all: Vec<(String, u64)> = rust_tags.into_iter().chain(py_tags).collect();
-    assert_no_lost_add(&root, &all);
-    // ids stay unique: the Python `add` and the Rust `add` both pick the first free cN under the lock
-    let text = std::fs::read_to_string(root.join("config/sky-desktop/panel.json")).expect("final");
-    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
-    let mut ids: Vec<&str> = v["items"].as_array().expect("items").iter().filter_map(|i| i["id"].as_str()).collect();
-    let n = ids.len();
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), n, "duplicate ids in the final file");
-}
-
-#[test]
 fn stale_seq_rule_holds_across_processes() {
     let root = sandbox("seq");
     let reader = start_reader(&root);
     let n = 50u64;
-    let children: Vec<_> = (0..2u64).map(|w| spawn_rust_child(&root, "seq", "s", n, w)).collect();
-    let pys: Vec<_> = (2..4u64).map(|w| spawn_python_writer(&root, "seq", "s".into(), 15, w)).collect();
+    let mut children: Vec<_> = (0..2u64).map(|w| spawn_rust_child(&root, "seq", "s", n, w)).collect();
+    children.extend((2..4u64).map(|w| spawn_rust_child(&root, "seq", "s", 15, w)));
     wait_children(children);
-    for p in pys {
-        p.join().expect("python writer thread");
-    }
     finish(reader);
     // the largest seq ever sent can never be stale: it is accepted, and every later call has a smaller seq and is dropped
     let max_seq = (0..n).map(|i| i * 10 + 1).max().expect("max");

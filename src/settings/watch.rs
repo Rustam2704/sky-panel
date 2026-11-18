@@ -99,6 +99,18 @@ pub struct Debounce {
 enum Filter {
     Name(String),
     Suffix(&'static str),
+    /// any of these whole file names (the layout OSD's files: one filter for every watched directory, sky-osd:119,123)
+    Names(&'static [&'static str]),
+}
+
+impl Filter {
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Filter::Name(n) => name == n,
+            Filter::Suffix(s) => name.ends_with(s),
+            Filter::Names(ns) => ns.contains(&name),
+        }
+    }
 }
 
 /// The inotify descriptor of the watched directory / directories, registered with the loop; only events matching `filter` count.
@@ -162,23 +174,51 @@ impl DirWatch {
         Ok(DirWatch { fd, filter: Filter::Suffix(suffix) })
     }
 
+    /// One inotify descriptor on every directory of `dirs` (each made first, as `os.makedirs` of sky-osd:120 and [`DirWatch::open_file`]
+    /// do), the same events as the other watches; only the whole file names of `names` count.
+    fn open_names(dirs: &[PathBuf], names: &'static [&'static str]) -> io::Result<DirWatch> {
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+        let flags = inotify::WatchFlags::CLOSE_WRITE
+            | inotify::WatchFlags::CREATE
+            | inotify::WatchFlags::MOVED_TO
+            | inotify::WatchFlags::MOVED_FROM
+            | inotify::WatchFlags::DELETE;
+        for dir in dirs {
+            std::fs::create_dir_all(dir)?;
+            inotify::add_watch(&fd, dir, flags)?;
+        }
+        Ok(DirWatch { fd, filter: Filter::Names(names) })
+    }
+
     /// Read everything queued; true when an event concerned a matching file.
     fn drain(&self) -> bool {
         let mut hit = false;
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&self.fd, &mut buf);
         while let Ok(ev) = reader.next() {
-            if let Some(name) = ev.file_name().and_then(|n| n.to_str().ok()) {
-                let matches = match &self.filter {
-                    Filter::Name(n) => name == n,
-                    Filter::Suffix(s) => name.ends_with(s),
-                };
-                if matches {
-                    hit = true;
-                }
+            if let Some(name) = ev.file_name().and_then(|n| n.to_str().ok())
+                && self.filter.matches(name)
+            {
+                hit = true;
             }
         }
         hit
+    }
+
+    /// Read everything queued; the name of every event that concerned a matching file, in the queue's order (a name twice when two
+    /// events concern it).
+    fn drain_names(&self) -> Vec<String> {
+        let mut hits = Vec::new();
+        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&self.fd, &mut buf);
+        while let Ok(ev) = reader.next() {
+            if let Some(name) = ev.file_name().and_then(|n| n.to_str().ok())
+                && self.filter.matches(name)
+            {
+                hits.push(name.to_string());
+            }
+        }
+        hits
     }
 }
 
@@ -221,6 +261,28 @@ pub fn watch_dirs<D: 'static>(
     fire: fn(&mut D),
 ) -> io::Result<()> {
     watch_with(handle, DirWatch::open_dirs(dirs, suffix)?, debounce_ms, debounce, fire)
+}
+
+/// Watch the file names `names` in every directory of `dirs` (each made when missing) with ONE inotify descriptor, and call
+/// `fire(data, name)` at once for every event of a matching name, in the queue's order: no debounce (the layout OSD's files,
+/// sky-osd:118-123, whose Gio monitors fired per event). Errors when a directory cannot be made or watched, or the source cannot be
+/// inserted.
+pub fn watch_names<D: 'static>(
+    handle: &LoopHandle<'static, D>,
+    dirs: &[PathBuf],
+    names: &'static [&'static str],
+    fire: fn(&mut D, &str),
+) -> io::Result<()> {
+    let watch = DirWatch::open_names(dirs, names)?;
+    handle
+        .insert_source(Generic::new(watch, Interest::READ, Mode::Level), move |_, watch, data: &mut D| {
+            for name in watch.drain_names() {
+                fire(data, &name);
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(())
 }
 
 /// `PanelLive.changed`: `GLib.source_remove(timer)` then `timeout_add(debounce_ms, fire)`.
@@ -560,5 +622,55 @@ mod tests {
         std::fs::write(dir.0.join("afile"), b"x").expect("file");
         assert!(watch(&event_loop.handle(), &dir.0.join("afile/panel.json"), |p| &mut p.debounce, |p| p.fired += 1).is_err());
         assert!(watch(&event_loop.handle(), &dir.0.join("nope/panel.json"), |p| &mut p.debounce, |p| p.fired += 1).is_ok());
+    }
+
+    // ---- the layout OSD's files: one descriptor, two directories, whole names, no debounce ------------------------------------------
+
+    const OSD_NAMES: &[&str] = &["sky-layout-input", "sky-layout", "active-screen"];
+
+    fn rename_in(dir: &Path, name: &str, text: &str) {
+        let tmp = dir.join(format!("{name}.tmp"));
+        std::fs::write(&tmp, text).expect("write");
+        std::fs::rename(&tmp, dir.join(name)).expect("rename");
+    }
+
+    #[test]
+    fn watch_names_fires_at_once_for_a_rename_into_either_directory() {
+        let dir = Scratch::new();
+        let (run, genmon) = (dir.0.join("run"), dir.0.join("run/sky-genmon"));
+        std::fs::create_dir_all(&genmon).expect("dirs");
+        let mut event_loop: calloop::EventLoop<'static, Vec<String>> = calloop::EventLoop::try_new().expect("loop");
+        watch_names(&event_loop.handle(), &[run.clone(), genmon.clone()], OSD_NAMES, |seen, name| seen.push(name.to_string())).expect("watch");
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        std::fs::write(run.join("x.tmp"), "1\nRU\n").expect("write");
+        std::fs::rename(run.join("x.tmp"), run.join("sky-layout")).expect("rename");
+        event_loop.dispatch(Some(Duration::from_millis(200)), &mut seen).expect("dispatch");
+        assert_eq!(seen, vec!["sky-layout".to_string()], "one dispatch, no debounce");
+        assert!(start.elapsed() < Duration::from_millis(DEBOUNCE_MS), "{:?}", start.elapsed());
+        rename_in(&genmon, "active-screen", "DP-1\n");
+        event_loop.dispatch(Some(Duration::from_millis(200)), &mut seen).expect("dispatch");
+        assert_eq!(seen, vec!["sky-layout".to_string(), "active-screen".to_string()]);
+    }
+
+    #[test]
+    fn watch_names_ignores_other_names_and_makes_missing_directories() {
+        let dir = Scratch::new();
+        let (run, genmon) = (dir.0.join("run"), dir.0.join("run/missing/sky-genmon"));
+        std::fs::create_dir_all(&run).expect("dir");
+        let mut event_loop: calloop::EventLoop<'static, Vec<String>> = calloop::EventLoop::try_new().expect("loop");
+        watch_names(&event_loop.handle(), &[run.clone(), genmon.clone()], OSD_NAMES, |seen, name| seen.push(name.to_string())).expect("watch");
+        assert!(genmon.is_dir(), "the missing directory was made");
+        let mut seen = Vec::new();
+        std::fs::write(run.join("sky-layout.tmp"), "1\nRU\n").expect("write");
+        std::fs::write(genmon.join("active-screen.old"), "x").expect("write");
+        let end = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < end {
+            event_loop.dispatch(Some(Duration::from_millis(20)), &mut seen).expect("dispatch");
+        }
+        assert!(seen.is_empty(), "{seen:?}");
+        rename_in(&genmon, "active-screen", "HDMI-A-1\n");
+        event_loop.dispatch(Some(Duration::from_millis(200)), &mut seen).expect("dispatch");
+        assert_eq!(seen, vec!["active-screen".to_string()], "the made directory is watched");
     }
 }

@@ -41,8 +41,10 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 pub enum Event {
     /// `getLayoutsList()` answered (short names only: the indicator reads nothing else), or errored (empty).
     List(Vec<String>),
-    /// the current layout index: `getLayout()` answered, or `layoutChanged(index)`, or an error (0).
+    /// the current layout index: `getLayout()` answered, or an error (0).
     Layout(u32),
+    /// KWin's `layoutChanged(index)` signal (the layout OSD shows on this one only, as sky-osd listened to the signal only).
+    Changed(u32),
 }
 
 /// What the indicator's `KeyboardLayout` object holds (`mLayoutsList`, `mLayout`): empty list and index 0 until the first replies.
@@ -58,7 +60,7 @@ impl State {
         let before = self.short_name().map(str::to_string);
         match event {
             Event::List(list) => self.list = list,
-            Event::Layout(index) => self.layout = index,
+            Event::Layout(index) | Event::Changed(index) => self.layout = index,
         }
         self.short_name().map(str::to_string) != before
     }
@@ -169,7 +171,7 @@ impl Worker<'_> {
             }
             (IFACE, "layoutChanged") => {
                 if let Ok(index) = msg.body().deserialize::<u32>() {
-                    (self.emit)(Event::Layout(index));
+                    (self.emit)(Event::Changed(index));
                 }
             }
             (IFACE, "layoutListChanged") => self.initialize()?,
@@ -266,5 +268,17 @@ mod tests {
         assert_eq!(s.short_name(), None);
         assert!(!s.apply(Event::Layout(0)), "still no entry: nothing moved");
         assert_eq!((s.layout(), s.list().len()), (0, 0));
+    }
+
+    // the signal's own variant (for the layout OSD) moves the index exactly like a `getLayout()` answer
+    #[test]
+    fn the_changed_signal_moves_the_index_like_a_layout_answer() {
+        let (mut a, mut b) = (State::default(), State::default());
+        a.apply(list(&["us", "ru", "ua"]));
+        b.apply(list(&["us", "ru", "ua"]));
+        assert_eq!(a.apply(Event::Changed(2)), b.apply(Event::Layout(2)));
+        assert_eq!(a, b);
+        assert_eq!(a.short_name(), Some("ua"));
+        assert!(!a.apply(Event::Changed(2)), "same index: nothing moved");
     }
 }
