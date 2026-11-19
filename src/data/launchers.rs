@@ -467,12 +467,22 @@ impl Store {
     /// `writer_done`, and the default set is what is delivered; at any other event it is reported as `Invalid` as it was found (an
     /// unfinished write is not a broken file) and the `CLOSE_WRITE` that follows decides.
     pub fn refresh(&self, writer_done: bool) -> Option<State> {
-        let state = match fs::read(&self.paths.file) {
-            Ok(b) if b.is_empty() && !writer_done => return None,
-            Ok(b) => loads(&b),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => State::Absent,
-            Err(e) => State::Invalid(format!("read: {e}")),
-        };
+        self.read_now(writer_done).and_then(|state| self.accept(state, writer_done))
+    }
+
+    /// The first half of [`Store::refresh`]: the file as read now, nothing settled or delivered; `None` for the 0-byte read of a
+    /// writer in progress. The worker checks that no write raced the read before it calls [`Store::accept`].
+    fn read_now(&self, writer_done: bool) -> Option<State> {
+        match fs::read(&self.paths.file) {
+            Ok(b) if b.is_empty() && !writer_done => None,
+            Ok(b) => Some(loads(&b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(State::Absent),
+            Err(e) => Some(State::Invalid(format!("read: {e}"))),
+        }
+    }
+
+    /// The second half of [`Store::refresh`]: a final `Invalid` is settled when `writer_done`, then the state is delivered if new.
+    fn accept(&self, state: State, writer_done: bool) -> Option<State> {
         let state = if writer_done { self.settle(state) } else { state };
         self.deliver(state)
     }
@@ -730,6 +740,10 @@ struct Hit {
     any: bool,
     /// one of them was `CLOSE_WRITE`: a writer that had the file open for writing is done with it
     closed: bool,
+    /// the last of them was a `MODIFY`: an in-place writer has truncated or written the file and not closed it yet, so the file is
+    /// not a state of anybody's; its `CLOSE_WRITE` follows and is read instead (P256: a read between the writer's `write` and its
+    /// `close` gave `Invalid` for a list that was settled into the default set a moment later)
+    writing: bool,
 }
 
 /// Drain the inotify descriptor; which events concerned the list file.
@@ -740,26 +754,32 @@ fn drain_inotify(fd: &OwnedFd, name: &str) -> Hit {
     while let Ok(ev) = reader.next() {
         if ev.file_name().and_then(|n| n.to_str().ok()).is_some_and(|n| n == name) {
             hit.any = true;
-            if ev.events().contains(inotify::ReadFlags::CLOSE_WRITE) {
+            let flags = ev.events();
+            if flags.contains(inotify::ReadFlags::CLOSE_WRITE) {
                 hit.closed = true;
             }
+            // a MODIFY opens a write; the writer's close, or a rename / delete that puts another file (or none) at the name, ends it
+            hit.writing = flags.contains(inotify::ReadFlags::MODIFY);
         }
     }
     hit
 }
+
+/// What the worker watches in the file's directory. Not CREATE: an in-place writer opens (empty file), writes, closes; MODIFY says
+/// such a writer is at work (its truncate and its writes), and the list is read at its CLOSE_WRITE, never in between. A write by
+/// rename arrives as MOVED_TO.
+const WATCH: inotify::WatchFlags = inotify::WatchFlags::CLOSE_WRITE
+    .union(inotify::WatchFlags::MODIFY)
+    .union(inotify::WatchFlags::MOVED_TO)
+    .union(inotify::WatchFlags::DELETE)
+    .union(inotify::WatchFlags::MOVED_FROM);
 
 /// Start the worker. `notify` gets the import at once (`Origin::Start`) and then every change by somebody else. The directory is
 /// created (0700, like the original's `makedirs`) and watched BEFORE the first read, so a write cannot fall between.
 pub fn spawn(paths: Paths, notify: Box<dyn Fn(Update) + Send>) -> io::Result<Handle> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(paths.dir())?;
     let ino = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-    inotify::add_watch(
-        &ino,
-        paths.dir(),
-        // not CREATE and not MODIFY: an in-place writer opens (empty file), writes, closes; the list is read at CLOSE_WRITE, never
-        // between the open and the write. A write by rename arrives as MOVED_TO.
-        inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE | inotify::WatchFlags::MOVED_FROM,
-    )?;
+    inotify::add_watch(&ino, paths.dir(), WATCH)?;
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
     let store = Arc::new(Store::new(paths));
@@ -768,9 +788,18 @@ pub fn spawn(paths: Paths, notify: Box<dyn Fn(Update) + Send>) -> io::Result<Han
     Ok(Handle { store, wake, stop, join: Some(join) })
 }
 
+/// Events wait on the inotify descriptor: something happened in the directory after the last drain.
+fn pending(ino: &OwnedFd) -> bool {
+    let mut fds = [PollFd::new(ino, PollFlags::IN)];
+    matches!(poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 0 })), Ok(n) if n > 0)
+}
+
 fn run(store: &Store, notify: Box<dyn Fn(Update) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool) {
     let name = file_name(&store.paths.file);
     notify(Update { origin: Origin::Start, state: store.import() });
+    // a read that a newer event raced: the next drain reads again even when its events name other files (the event of the write
+    // that raced the read may have been the last one for the list file); `closed` of the raced batch is carried with it
+    let mut reread: Option<bool> = None;
     while !stop.load(Ordering::SeqCst) {
         let mut fds = [PollFd::new(ino, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
         match poll(&mut fds, None) {
@@ -787,7 +816,23 @@ fn run(store: &Store, notify: Box<dyn Fn(Update) + Send>, ino: &OwnedFd, wake: &
         }
         if fds[0].revents().contains(PollFlags::IN) {
             let hit = drain_inotify(ino, &name);
-            if hit.any && let Some(state) = store.refresh(hit.closed) {
+            if hit.writing {
+                // the writer's CLOSE_WRITE brings the content
+                reread = None;
+                continue;
+            }
+            let closed = hit.closed || reread.unwrap_or(false);
+            if !hit.any && reread.is_none() {
+                continue;
+            }
+            reread = None;
+            let Some(state) = store.read_now(closed) else { continue };
+            if pending(ino) {
+                // a write (or another event) came while the file was read: the read may be half of it
+                reread = Some(closed);
+                continue;
+            }
+            if let Some(state) = store.accept(state, closed) {
                 notify(Update { origin: Origin::External, state });
             }
         }
@@ -918,6 +963,33 @@ mod tests {
         assert_eq!(dumps(&s(&["a", "é"])), "[\"a\",\"\\u00e9\"]\n");
         assert_eq!(dumps(&s(&["\u{1F600}"])), "[\"\\ud83d\\ude00\"]\n");
         assert_eq!(dumps(&s(&["a\nb\t\"\\\u{7f}\u{1f}"])), "[\"a\\nb\\t\\\"\\\\\\u007f\\u001f\"]\n");
+    }
+
+    #[test]
+    fn a_writer_that_has_not_closed_the_file_is_at_work_and_its_close_ends_it() {
+        let (dir, store) = broken_dir("writing");
+        let ino = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).expect("inotify");
+        inotify::add_watch(&ino, dir.as_path(), WATCH).expect("watch");
+        let name = file_name(&store.paths().file);
+        // P256: the in-place writer of `[1,2]` between its write and its close
+        let mut w = File::create(&store.paths().file).expect("open");
+        w.write_all(b"[1,2]").expect("write");
+        assert!(pending(&ino));
+        let hit = drain_inotify(&ino, &name);
+        assert!(hit.any && hit.writing && !hit.closed, "{hit:?}");
+        assert!(!pending(&ino));
+        drop(w);
+        let hit = drain_inotify(&ino, &name);
+        assert_eq!(hit, Hit { any: true, closed: true, writing: false });
+        // a rename puts a finished file at the name: no writer at work, even after a MODIFY of the old one in the same batch
+        let mut w = File::create(&store.paths().file).expect("open again");
+        w.write_all(b"[").expect("half");
+        fs::write(dir.join("launchers.json.tmp"), b"[]\n").expect("tmp");
+        fs::rename(dir.join("launchers.json.tmp"), &store.paths().file).expect("rename");
+        let hit = drain_inotify(&ino, &name);
+        assert!(hit.any && !hit.writing, "{hit:?}");
+        drop(w);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
