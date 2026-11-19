@@ -241,6 +241,27 @@ pub fn update_location(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn 
     }
 }
 
+/// `sky-panel weather-locate` (the star-time wallpaper's «Find my place», once `panel-weather --locate`): the menu's "Update
+/// location" without the menu - (exit code, stdout, stderr): the place on one line and 0, or the reason on one line and 1.
+pub fn locate_command(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> f64) -> (i32, String, String) {
+    let one_line = |text: String| format!("{}\n", text.replace(['\r', '\n'], " "));
+    match update_location(paths, net, http, now) {
+        Ok(place) => (0, one_line(place), String::new()),
+        Err(reason) => (1, String::new(), one_line(reason)),
+    }
+}
+
+/// [`locate_command`] on the real network, forecast and files, as the panel's menu builds them ([`Service::new`]); no window,
+/// no bus, no notification.
+pub fn locate_main() -> i32 {
+    use std::io::Write;
+    let (code, out, err) = locate_command(&Paths::from_env(&|key| std::env::var(key).ok()), &SystemNet, &UreqHttp::new(), &weather::wall_now);
+    // a closed stdout or stderr has nowhere to be reported; the exit code still says it
+    let _ = std::io::stdout().lock().write_all(out.as_bytes());
+    let _ = std::io::stderr().lock().write_all(err.as_bytes());
+    code
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event { Fetch(Fetched), Located(Result<String, String>) }
 
@@ -489,6 +510,22 @@ mod tests {
         fn get(&self, _: &str) -> Result<Vec<u8>, String> {
             if self.fails { Err("forecast failed".into()) } else { Ok(forecast().to_string().into_bytes()) }
         }
+    }
+
+    #[test]
+    fn locate_command_prints_the_place_or_the_reason_on_one_line() {
+        let temp = Temp::new();
+        let wifi = FakeNet::new(TWO_APS);
+        assert_eq!(locate_command(&temp.paths(), &wifi, &FakeHttp { fails: false }, &|| 1_700_000_000.0),
+            (0, "Zhytomyr, Ukraine\n".to_string(), String::new()));
+        assert_eq!(fs::read_to_string(place_path(&temp.paths().location)).expect("place"), "Zhytomyr, Ukraine\n");
+        let other = Paths::new(temp.0.join("other/cache.json"), temp.0.join("other/weather"));
+        assert_eq!(locate_command(&other, &wifi, &FakeHttp { fails: true }, &|| 1_700_000_000.0),
+            (1, String::new(), "Weather refresh failed\n".to_string()));
+        let mut nowhere = FakeNet::new("");
+        nowhere.ip_fails = true;
+        assert_eq!(locate_command(&other, &nowhere, &FakeHttp { fails: false }, &|| 1_700_000_000.0),
+            (1, String::new(), "IP failed\n".to_string()));
     }
 
     #[test]

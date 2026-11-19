@@ -3,9 +3,14 @@
 //! Under systemd the unit sets `SyslogIdentifier=sky-panel` (step 5.5), which gives the journal tag; stderr lines are
 //! read by journald, which understands the `<N>` priority prefix when `JOURNAL_STREAM` says stderr is the journal
 //! (sd-daemon(3)). Outside the journal (bench, terminal) the prefix is left out. No journald crate, no socket: the log
-//! has one writer, the process's own stderr.
+//! has one writer, the process's own stderr - or, when `SKY_PANEL_LOG_FILE` names a file, that file (opened once, appended
+//! to; the bench uses it to keep the log out of the `WAYLAND_DEBUG` trace, which libwayland writes to stderr, REGISTER P85).
+//! Each line, newline included, is ONE write call, so a line of another writer of the same stream cannot land inside it.
 
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Write;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -53,11 +58,47 @@ pub fn format_event(level: Level, journal: bool, event: &str, fields: &[(&str, &
     line
 }
 
-/// Write one event to stderr.
+/// The file `SKY_PANEL_LOG_FILE` names (empty = none), opened for appending; `None` when it is not set or cannot be opened.
+fn open_log_file(value: Option<&OsStr>) -> Option<File> {
+    let path = value.filter(|v| !v.is_empty())?;
+    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            // said once, where the lines go instead
+            let line = format_event(Level::Error, false, "log-file-failed", &[("path", &path.to_string_lossy()), ("error", &e.to_string())]);
+            let _ = write_line(&mut std::io::stderr().lock(), &line);
+            None
+        }
+    }
+}
+
+/// The log's file, decided at the first line of the process's life.
+fn log_file() -> Option<&'static Mutex<File>> {
+    static FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+    FILE.get_or_init(|| open_log_file(std::env::var_os("SKY_PANEL_LOG_FILE").as_deref()).map(Mutex::new)).as_ref()
+}
+
+/// The line and its newline in one buffer, handed over in one call (stderr and a `File` are unbuffered: one `write(2)`).
+fn write_line(out: &mut dyn Write, line: &str) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    out.write_all(&bytes)
+}
+
+/// Write one event to the log file, else to stderr.
 pub fn event(level: Level, name: &str, fields: &[(&str, &str)]) {
-    let line = format_event(level, std::env::var_os("JOURNAL_STREAM").is_some(), name, fields);
-    // a failed write to stderr has nowhere to be reported
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
+    // a failed write of the log has nowhere to be reported
+    match log_file() {
+        Some(file) => {
+            let line = format_event(level, false, name, fields);
+            let _ = write_line(&mut *file.lock().unwrap_or_else(PoisonError::into_inner), &line);
+        }
+        None => {
+            let line = format_event(level, std::env::var_os("JOURNAL_STREAM").is_some(), name, fields);
+            let _ = write_line(&mut std::io::stderr().lock(), &line);
+        }
+    }
 }
 
 pub fn info(name: &str, fields: &[(&str, &str)]) {
@@ -114,5 +155,38 @@ mod tests {
         use std::ffi::OsStr;
         assert!(!debug_wanted(None) && !debug_wanted(Some(OsStr::new(""))) && !debug_wanted(Some(OsStr::new("0"))));
         assert!(debug_wanted(Some(OsStr::new("1"))));
+    }
+
+    /// A writer that keeps every call apart, as a pipe shared with libwayland would see them.
+    struct Calls(Vec<Vec<u8>>);
+    impl Write for Calls {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn a_line_and_its_newline_are_one_write() {
+        let mut out = Calls(Vec::new());
+        write_line(&mut out, "sky-panel: event=x a=b").expect("write");
+        assert_eq!(out.0, [b"sky-panel: event=x a=b\n".to_vec()]);
+    }
+
+    #[test]
+    fn the_log_file_is_appended_to_and_unset_or_empty_means_stderr() {
+        assert!(open_log_file(None).is_none());
+        assert!(open_log_file(Some(OsStr::new(""))).is_none());
+        let dir = std::env::temp_dir().join(format!("sky-panel-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("panel.log");
+        std::fs::write(&path, "earlier\n").expect("earlier line");
+        let mut file = open_log_file(Some(path.as_os_str())).expect("log file opens");
+        write_line(&mut file, "sky-panel: event=one").expect("first");
+        write_line(&mut file, "sky-panel: event=two").expect("second");
+        assert_eq!(std::fs::read_to_string(&path).expect("log text"), "earlier\nsky-panel: event=one\nsky-panel: event=two\n");
+        assert!(open_log_file(Some(dir.join("missing/panel.log").as_os_str())).is_none(), "a file that cannot be opened is stderr");
+        std::fs::remove_dir_all(&dir).expect("temp dir removed");
     }
 }

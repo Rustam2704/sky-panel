@@ -602,7 +602,6 @@ fn scanning_lasts_until_the_device_reports_a_newer_scan() {
 /// The answer to the scan request arrives after NetworkManager already reported the newer scan (the order is fixed here: the
 /// request is held until the worker has read the new `LastScan`): the scan is over all the same.
 #[test]
-#[ignore = "fails until worker.rs checks a scan's answer against the last read (REGISTER P200 (a); worker.rs is not in this test file's change)"]
 fn a_scan_answered_after_the_newer_scan_was_read_is_over() {
     let mut raw = fixture();
     raw.devices[0].last_scan_ms = 60_000;

@@ -7,7 +7,8 @@
 //! - One connect/disconnect per device is the current one (a generation number): the answer of an older one changes nothing.
 //! - What NetworkManager says about a connection wins over what the menu asked for.
 //! - A failure stays on its row until the user starts something else, the network connects, or the menu closes.
-//! - "Scanning" lasts from the request until the device reports a scan newer than the request (or [`SCAN_WAIT`]).
+//! - "Scanning" lasts from the request until the device reports a scan newer than the request (or [`SCAN_WAIT`]); the request's
+//!   time is when it was sent, and its answer is checked against the last read (which may already show the newer scan).
 
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,8 @@ enum Message {
     Done { device: String, key: WifiRowKey, generation: u64, result: Result<String, String> },
     /// A switch (radio, airplane, hotspot) was answered.
     Switched(Result<(), String>),
-    ScanDone { device: String, result: Result<String, String> },
+    /// A scan request was answered; `asked` is when it was sent.
+    ScanDone { device: String, asked: Instant, result: Result<String, String> },
 }
 
 impl WifiHandle {
@@ -219,11 +221,15 @@ impl Worker {
                 self.global_error = result.err();
                 self.changed = true;
             }
-            Message::ScanDone { device, result } => {
+            Message::ScanDone { device, asked, result } => {
                 self.scan_in_flight.remove(&device);
                 match result {
+                    // the scan was asked at its request, and the last read may already show it over (its answer can come after the
+                    // read that saw NetworkManager's new `LastScan`): only a scan the last read has not seen end is waited for
                     Ok(_) => {
-                        self.scan_wait.insert(device, Instant::now());
+                        if !scan_over(&self.raw, self.read_at, &device, asked) {
+                            self.scan_wait.insert(device, asked);
+                        }
                     }
                     // NetworkManager refuses a scan right after another: asked again shortly
                     Err(_) if self.visible => self.next_scan = Instant::now() + Duration::from_secs(2),
@@ -341,8 +347,8 @@ impl Worker {
             self.pending.remove(&key);
         }
         // a scan is over when the device's last scan is newer than the request
-        let (devices, read_at) = (&self.raw.devices, self.read_at);
-        self.scan_wait.retain(|path, asked| devices.iter().find(|d| &d.path == path).is_some_and(|d| d.last_scan_ms < 0 || Duration::from_millis(d.last_scan_ms as u64) > read_at.duration_since(*asked)));
+        let (raw, read_at) = (&self.raw, self.read_at);
+        self.scan_wait.retain(|path, asked| raw.devices.iter().any(|d| &d.path == path) && !scan_over(raw, read_at, path, *asked));
     }
 
     /// `handler.cpp:686-751` `requestScan`: every Wi-Fi device that may scan is asked, not more often than [`SCAN_LIMIT`]
@@ -369,7 +375,7 @@ impl Worker {
                 let (bus, tx, path) = (Arc::clone(&self.bus), self.tx.clone(), device.path.clone());
                 thread::spawn(move || {
                     let result = bus.action(NmAction::RequestScan { device: path.clone() });
-                    let _ = tx.send(Message::ScanDone { device: path, result });
+                    let _ = tx.send(Message::ScanDone { device: path, asked: now, result });
                 });
             }
         }
@@ -386,6 +392,14 @@ impl Worker {
             (self.wake)();
         }
     }
+}
+
+/// The read taken at `read_at` shows the device's scan asked at `asked` as over: NetworkManager's `LastScan` (its age at the read)
+/// is not older than the request. A device that never scanned (`-1`) or is gone has not finished it.
+fn scan_over(raw: &NmData, read_at: Instant, device: &str, asked: Instant) -> bool {
+    raw.devices.iter().find(|d| d.path == device).is_some_and(|d| {
+        d.last_scan_ms >= 0 && read_at.checked_sub(Duration::from_millis(d.last_scan_ms as u64)).is_some_and(|scanned| scanned >= asked)
+    })
 }
 
 /// The menu's picture of NetworkManager's.

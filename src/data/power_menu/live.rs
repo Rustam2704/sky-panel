@@ -27,7 +27,7 @@ impl SystemPowerBus {
     fn connection(&self) -> Result<Connection, String> {
         let lock = self.connection.get_or_init(|| Mutex::new(None));
         let mut connection = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if connection.is_none() { *connection = Some(Connection::session().map_err(err)?); }
+        if connection.is_none() { *connection = Some(crate::dbus::connect_session().map_err(err)?); }
         connection.clone().ok_or_else(|| "session bus unavailable".to_string())
     }
     /// Unique destinations prevent auto-start even if a service exits after the owner check.

@@ -266,7 +266,7 @@ const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 /// reached is forking mode).
 fn session() -> Option<&'static zbus::blocking::Connection> {
     static BUS: std::sync::OnceLock<Option<zbus::blocking::Connection>> = std::sync::OnceLock::new();
-    BUS.get_or_init(|| match zbus::blocking::Connection::session() {
+    BUS.get_or_init(|| match crate::dbus::connect_session() {
         Ok(c) => Some(c),
         Err(e) => {
             log::warn("run-app-bus", &[("error", &e.to_string())]);
