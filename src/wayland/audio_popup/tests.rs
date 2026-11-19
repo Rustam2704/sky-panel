@@ -7,7 +7,7 @@ fn style() -> Rc<AudioStyle> {
     let mut glyphs=Glyphs::with_override(std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf"),1.0).expect("font");
     Rc::new(AudioStyle::new(AudioColors { foreground:"#ffffff".into(),muted:"#888888".into(),light:"#0d8ecb".into(),success:"#00ff00".into(),warning:"#ffff00".into(),danger:"#ff0000".into() },MuteMark::Cross,&mut glyphs))
 }
-fn state() -> AudioState { AudioState { available:true,source_available:true,volume:65,muted:false,mic:42,mic_muted:false,recording:Recording::No } }
+fn state() -> AudioState { AudioState { available:true,source_available:true,volume:65,muted:false,mic:42,mic_muted:false,recording:Recording::No,devices:0 } }
 fn menu() -> AudioMenu {
     let mut m=AudioMenu { snapshot:AudioMenuSnapshot { sinks:vec![AudioDevice { name:"sink-a".into(),description:"Speakers".into() },AudioDevice { name:"sink-b".into(),description:"Headphones".into() }],default_sink:"sink-a".into(),sources:vec![AudioDevice { name:"source-a".into(),description:"Microphone".into() }],default_source:"source-a".into(),keysound:false,echo:true,settled:[None;2] },..AudioMenu::default() };
     m.state=Some(state()); m.opened(); m

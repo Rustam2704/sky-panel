@@ -1,7 +1,7 @@
 //! Sound menu device facts, saved switches, and commands (`audiomenu.py`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use serde_json::Value;
@@ -49,24 +49,12 @@ pub trait AudioBus: Send + Sync {
     fn write_echo(&self, on: bool) -> Result<(), String>;
 }
 
-pub struct AudioMenuHandle { tx: Arc<mpsc::Sender<Message>>, latest: Arc<Mutex<AudioMenuSnapshot>> }
+pub struct AudioMenuHandle { tx: mpsc::Sender<Message>, latest: Arc<Mutex<AudioMenuSnapshot>> }
 enum Message { Command(AudioCommand), Visible(bool), DevicesChanged }
-static DEVICE_EVENTS: Mutex<Option<Weak<mpsc::Sender<Message>>>> = Mutex::new(None);
-
-/// Forward device and default changes from the existing Pulse subscription (`pulse::Conn::subscribe`) to the menu worker.
-/// The way there is this one process-wide slot, set by the one menu handle the panel has: a shortcut in the wiring (the
-/// subscription's thread has no other path to the menu's worker), recorded as such in REGISTER P200.
-pub(crate) fn devices_changed() {
-    if let Some(tx) = DEVICE_EVENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(Weak::upgrade) {
-        let _ = tx.send(Message::DevicesChanged);
-    }
-}
 
 impl AudioMenuHandle {
     pub fn new(bus: Arc<dyn AudioBus>, wake: Box<dyn Fn() + Send>) -> Self {
         let (tx, rx) = mpsc::channel();
-        let tx = Arc::new(tx);
-        *DEVICE_EVENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&tx));
         let latest = Arc::new(Mutex::new(AudioMenuSnapshot::default()));
         let worker_latest = Arc::clone(&latest);
         thread::spawn(move || Worker::new(bus, worker_latest, wake).run(rx));
@@ -79,6 +67,9 @@ impl AudioMenuHandle {
 
     pub fn command(&self, c: AudioCommand) { let _ = self.tx.send(Message::Command(c)); }
     pub fn set_visible(&self, visible: bool) { let _ = self.tx.send(Message::Visible(visible)); }
+    /// The sound server's device set or defaults changed (`pulse::AudioState::devices` moved): the lists are read again
+    /// while the menu is open. Called by the menu that owns this handle, from the state the Pulse subscription publishes.
+    pub fn devices_changed(&self) { let _ = self.tx.send(Message::DevicesChanged); }
 }
 
 /// `parse_sinks`/`parse_sources`: description, property, then name fallback.

@@ -271,3 +271,22 @@ fn a_slider_command_is_answered_with_the_servers_own_value() {
     assert_eq!(first_percent("no percent here"), None);
     assert_eq!(first_percent("%"), None);
 }
+
+#[test]
+fn a_device_change_reaches_the_worker_of_the_handle_it_was_given_to_and_no_other() {
+    // P200 (b): the change came through one slot of the process, set by whichever handle was made last.
+    let (first, second) = (Arc::new(FakeBus::default()), Arc::new(FakeBus::default()));
+    let a = AudioMenuHandle::new(first.clone(), Box::new(|| {}));
+    let b = AudioMenuHandle::new(second.clone(), Box::new(|| {}));
+    a.set_visible(true);
+    b.set_visible(true);
+    a.devices_changed();
+    // the last command only marks the end: when its call is seen, everything before it has been handled
+    a.command(AudioCommand::SetMute(true));
+    b.command(AudioCommand::SetMute(true));
+    first.wait_for(10);
+    second.wait_for(6);
+    let lists = |bus: &FakeBus| bus.calls().iter().filter(|c| c[..] == ["pactl", "-f", "json", "list", "sinks"]).count();
+    assert_eq!((lists(&first), lists(&second)), (2, 1));
+    assert_eq!(second.calls().len(), 6);
+}

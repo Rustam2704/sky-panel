@@ -70,7 +70,7 @@ fn style_for_panel_json(text: Option<&str>) -> AudioStyle {
 fn state_from(v: &J) -> AudioState {
     let n = |k: &str| v.get(k).and_then(J::as_u64).unwrap_or(0) as u32;
     let b = |k: &str, default: bool| v.get(k).and_then(J::as_bool).unwrap_or(default);
-    AudioState { available: b("available", true), source_available: b("source_available", b("available", true)), volume: n("volume"), muted: b("muted", false), mic: n("mic"), mic_muted: b("mic_muted", false), recording: Recording::known(b("recording", false)) }
+    AudioState { available: b("available", true), source_available: b("source_available", b("available", true)), volume: n("volume"), muted: b("muted", false), mic: n("mic"), mic_muted: b("mic_muted", false), recording: Recording::known(b("recording", false)), devices: 0 }
 }
 
 fn tool_of(markup: &str) -> &str {
@@ -312,7 +312,7 @@ fn the_item_paints_what_the_oracle_picture_is() {
     use sky_panel::layout::Rect;
     use sky_panel::render::frame::IRect;
     let style = std::rc::Rc::new(default_style());
-    let s = AudioState { available: true, source_available: true, volume: 80, muted: false, mic: 50, mic_muted: false, recording: Recording::Yes };
+    let s = AudioState { available: true, source_available: true, volume: 80, muted: false, mic: 50, mic_muted: false, recording: Recording::Yes, devices: 0 };
     for dpr in [1.0, 1.4] {
         let mut it = AudioItem::new(Rect { x: 10.0, y: 4.0, w: 86.0 / 1.4, h: 38.0 / 1.4 }, dpr, style.clone());
         assert!(it.apply(s).is_some());

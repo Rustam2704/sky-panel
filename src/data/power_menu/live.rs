@@ -15,6 +15,9 @@ const INPUT_PATH: &str = "/org/kde/KWin/InputDevice";
 const INPUT_MANAGER: &str = "org.kde.KWin.InputDeviceManager";
 const INPUT_DEVICE: &str = "org.kde.KWin.InputDevice";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// TLP's record of the profile it applied last (`tlp-func-base`: `PWRRUNFILE=$RUNDIR/last_pwr`, written by `write_sysf`, removed
+/// by `rm -f`): the active profile the menu shows. No bus signal tells of it, so its changes come from [`FileWatch`].
+const TLP_STATE: &str = "/run/tlp/last_pwr";
 fn err(error: impl std::fmt::Display) -> String { error.to_string() }
 
 pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>> }
@@ -72,7 +75,7 @@ impl PowerBus for SystemPowerBus {
         }
     }
     fn active_profile(&self) -> Result<Option<Mode>, String> {
-        match fs::read_to_string("/run/tlp/last_pwr") {
+        match fs::read_to_string(TLP_STATE) {
             Ok(text) => Ok(match text.split_whitespace().next() {
                 Some("0") => Some(Mode::Performance), Some("1") => Some(Mode::Balanced),
                 Some("2") => Some(Mode::PowerSaver), _ => None,
@@ -153,6 +156,17 @@ impl PowerBus for SystemPowerBus {
         Self::proxy(&connection, &owner, &path, PROPERTIES)?.call("Set", &(INPUT_DEVICE, "enabled", Value::from(enabled))).map_err(err)
     }
     fn subscribe(&self, events: mpsc::Sender<()>) -> Result<(), String> {
+        // `tlp` run by anyone else (a terminal, its own udev and systemd hooks on a power-source change) moves the active
+        // profile without a signal: the file's change is the event (P200 e).
+        match FileWatch::new(Path::new(TLP_STATE)) {
+            Ok(watch) => {
+                let sender = events.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = watch.run(&sender) { crate::log::warn("power-menu", &[("what", "tlp-watch"), ("error", &error)]); }
+                });
+            }
+            Err(error) => crate::log::warn("power-menu", &[("what", "tlp-watch"), ("error", &error)]),
+        }
         let connection = self.connection()?;
         // Root, device and owner signals invalidate the corresponding snapshot facts.
         // KWin's rule names the input devices' subtree: the compositor signals about windows, desktops and effects all day,
@@ -189,6 +203,119 @@ impl PowerBus for SystemPowerBus {
             });
         }
         Ok(())
+    }
+}
+
+/// The changes of one file whose directory may come and go (TLP makes `/run/tlp` on its first run): one inotify descriptor
+/// with a watch on the file's directory, or, while the directory is absent, on its parent for the directory's arrival. Each
+/// event that names the file, the directory's arrival and its end are one "changed" (the file may have been written before
+/// the new watch). Events, no re-reads: the thread sleeps in `poll(2)`.
+pub(super) struct FileWatch { ino: std::os::fd::OwnedFd, dir: PathBuf, parent: PathBuf, name: std::ffi::OsString, dir_name: std::ffi::OsString, armed: Armed }
+#[derive(Clone, Copy)]
+enum Armed { Dir(i32), Parent(i32) }
+type Facts = Vec<(i32, rustix::fs::inotify::ReadFlags, Option<Vec<u8>>)>;
+
+impl FileWatch {
+    /// Arms the watch before it returns: a change made after `new` is seen.
+    pub(super) fn new(file: &Path) -> Result<FileWatch, String> {
+        use rustix::fs::inotify::{self, CreateFlags};
+        let no_dir = || format!("{} has no directory to watch", file.display());
+        let (dir, name) = (file.parent().ok_or_else(no_dir)?, file.file_name().ok_or_else(no_dir)?);
+        let (parent, dir_name) = (dir.parent().ok_or_else(no_dir)?, dir.file_name().ok_or_else(no_dir)?);
+        let ino = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(err)?;
+        let mut watch = FileWatch { ino, dir: dir.to_path_buf(), parent: parent.to_path_buf(), name: name.to_os_string(),
+            dir_name: dir_name.to_os_string(), armed: Armed::Parent(-1) };
+        watch.arm()?;
+        Ok(watch)
+    }
+
+    /// Watch the directory when it is there, else its parent.
+    fn arm(&mut self) -> Result<(), String> {
+        use rustix::fs::inotify::{self, WatchFlags};
+        loop {
+            let on_dir = WatchFlags::CLOSE_WRITE | WatchFlags::MOVED_TO | WatchFlags::MOVED_FROM | WatchFlags::CREATE | WatchFlags::DELETE
+                | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR;
+            match inotify::add_watch(&self.ino, &self.dir, on_dir) {
+                Ok(wd) => { self.armed = Armed::Dir(wd); return Ok(()); }
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {}
+                Err(error) => return Err(err(error)),
+            }
+            let wd = inotify::add_watch(&self.ino, &self.parent, WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::ONLYDIR).map_err(err)?;
+            if !self.dir.is_dir() { self.armed = Armed::Parent(wd); return Ok(()); }
+            // the directory came between the two watches
+            let _ = inotify::remove_watch(&self.ino, wd);
+        }
+    }
+
+    /// Sleep until the descriptor has events, then take all of them.
+    fn wait(&self, buf: &mut [std::mem::MaybeUninit<u8>]) -> Result<Facts, String> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let mut fds = [PollFd::new(&self.ino, PollFlags::IN)];
+        match poll(&mut fds, None) { Ok(_) | Err(rustix::io::Errno::INTR) => {} Err(error) => return Err(err(error)) }
+        let mut facts = Vec::new();
+        let mut reader = rustix::fs::inotify::Reader::new(&self.ino, buf);
+        loop {
+            match reader.next() {
+                Ok(ev) => facts.push((ev.wd(), ev.events(), ev.file_name().map(|n| n.to_bytes().to_vec()))),
+                Err(rustix::io::Errno::AGAIN) => return Ok(facts),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(err(error)),
+            }
+        }
+    }
+
+    /// One `()` per batch of events that changed the file; returns when nobody receives them.
+    pub(super) fn run(mut self, events: &mpsc::Sender<()>) -> Result<(), String> {
+        use rustix::fs::inotify::ReadFlags;
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        loop {
+            let (mut changed, mut rearm) = (false, false);
+            for (wd, flags, name) in self.wait(&mut buf)? {
+                let names = |wanted: &std::ffi::OsStr| name.as_deref() == Some(wanted.as_bytes());
+                match self.armed {
+                    Armed::Dir(dir) if wd == dir => {
+                        if flags.intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF | ReadFlags::IGNORED) { rearm = true; }
+                        else if names(&self.name) { changed = true; }
+                    }
+                    Armed::Parent(parent) if wd == parent => rearm |= names(&self.dir_name),
+                    _ => {}
+                }
+                changed |= flags.contains(ReadFlags::QUEUE_OVERFLOW);
+            }
+            if rearm {
+                let (Armed::Dir(old) | Armed::Parent(old)) = self.armed;
+                let _ = rustix::fs::inotify::remove_watch(&self.ino, old);
+                self.arm()?;
+                changed = true;
+            }
+            if changed && events.send(()).is_err() { return Ok(()); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tlp_watch_tests {
+    use super::FileWatch;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn the_tlp_file_is_an_event_once_its_directory_has_arrived() {
+        // P200 (e): the profile shown did not move when only this file changed.
+        let base = std::env::temp_dir().join(format!("sky-panel-tlp-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("tlp").join("last_pwr");
+        let watch = FileWatch::new(&file).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || watch.run(&tx));
+        std::fs::create_dir(base.join("tlp")).unwrap();
+        // sent after the directory itself is watched: the write below cannot fall between
+        rx.recv_timeout(Duration::from_secs(3)).expect("the directory's arrival");
+        std::fs::write(&file, "2 0\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).expect("the write of the file");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

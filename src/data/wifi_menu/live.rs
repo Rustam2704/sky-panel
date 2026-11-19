@@ -1,6 +1,6 @@
 //! Blocking system-bus adapter. Only `read` and `subscribe` run before an explicit command.
 use super::*;
-use zbus::blocking::{Connection, MessageIterator, Proxy};
+use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::OwnedObjectPath;
 
 const NM: &str = "org.freedesktop.NetworkManager";
@@ -358,34 +358,52 @@ impl NmBus for SystemNmBus {
         Ok(started)
     }
 
-    /// `networkmodel.cpp:228-345`: NM signal stream triggers read-only refresh.
+    /// `networkmodel.cpp:228-345`: NM signal stream triggers read-only refresh. The listener lives by the crate's rule
+    /// (`dbus::listen`, P156 P7-2) on a system-bus connection of its own; this call stays in it for as long as the rule
+    /// keeps the listener.
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String> {
-        // BlueZ's adapters too: airplane mode is "Wi-Fi off and Bluetooth off", whoever switches Bluetooth
-        let bluez = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(BLUEZ).map_err(err)?.build();
-        let (connection, bluez_events) = (self.connection.clone(), events.clone());
-        std::thread::spawn(move || {
-            if let Ok(stream) = MessageIterator::for_match_rule(bluez, &connection, Some(64)) {
-                for message in stream {
-                    if message.is_err() || bluez_events.send(NmEvent::Changed).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        let rule = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(NM)
-            .map_err(err)?
-            .build();
-        let mut stream =
-            MessageIterator::for_match_rule(rule, &self.connection, Some(256)).map_err(err)?;
-        for message in &mut stream {
-            if message.is_err() || events.send(NmEvent::Changed).is_err() {
-                break;
-            }
-        }
+        listen(crate::dbus::connect_system, &events);
         Ok(())
     }
+}
+
+/// The model's one bus listener: NetworkManager's signals, BlueZ's (airplane mode is "Wi-Fi off and Bluetooth off", whoever
+/// switches Bluetooth) and both names coming and going. Every one of them is an `NmEvent::Changed` (the model reads again, once
+/// per burst); so are the start of a session (what moved while there was none) and its end (what is shown must not rest on a
+/// source that has just gone). A session that listened is followed by a new one (`dbus::listen`).
+pub(super) fn listen(connect: impl Fn() -> zbus::Result<Connection>, events: &mpsc::Sender<NmEvent>) {
+    crate::dbus::listen("wifi-menu", connect, |conn, live| session(&conn, live, events), |_| {
+        let _ = events.send(NmEvent::Changed);
+    });
+}
+
+fn session(conn: &Connection, live: &crate::dbus::Live, events: &mpsc::Sender<NmEvent>) -> zbus::Result<()> {
+    use zbus::message::Type;
+    use zbus::MatchRule;
+    const BUS: &str = "org.freedesktop.DBus";
+    let gone = || zbus::Error::Failure("the Wi-Fi menu's model is gone".into());
+    let dbus = zbus::blocking::fdo::DBusProxy::new(conn)?;
+    // subscribe first, then listen, then ask for a read: nothing that happens between them is lost
+    for name in [NM, BLUEZ] {
+        dbus.add_match_rule(MatchRule::builder().msg_type(Type::Signal).sender(name)?.build().to_owned())?;
+        dbus.add_match_rule(
+            MatchRule::builder().msg_type(Type::Signal).sender(BUS)?.interface(BUS)?.member("NameOwnerChanged")?.path("/org/freedesktop/DBus")?.add_arg(name)?.build().to_owned(),
+        )?;
+    }
+    let messages = live.messages(conn);
+    events.send(NmEvent::Changed).map_err(|_| gone())?;
+    for msg in messages {
+        let header = msg.header();
+        if header.message_type() != Type::Signal {
+            continue;
+        }
+        // the bus's own signals to this connection (`NameAcquired`) are none of the two services' news
+        if header.sender().is_some_and(|s| s.as_str() == BUS) && header.member().is_none_or(|m| m.as_str() != "NameOwnerChanged") {
+            continue;
+        }
+        events.send(NmEvent::Changed).map_err(|_| gone())?;
+    }
+    Ok(())
 }
 
 /// `handler.cpp:207,459`: validate concrete object path.
@@ -395,6 +413,50 @@ fn path(s: &str) -> Result<OwnedObjectPath, String> {
 /// `networkmodel.cpp:202`: pass a bus error to the snapshot.
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A private bus (`dbus-daemon --session`: any client may own any name), killed on drop.
+    struct Daemon { child: std::process::Child, address: String }
+    impl Daemon {
+        fn start() -> Option<Daemon> {
+            use std::io::{BufRead, BufReader};
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
+                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+            let mut line = String::new();
+            BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
+            if line.trim().is_empty() { let _ = child.wait(); return None; }
+            Some(Daemon { child, address: line.trim().to_string() })
+        }
+    }
+    impl Drop for Daemon {
+        fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+    }
+
+    #[test]
+    fn the_listener_follows_the_names_and_signals_of_network_manager_and_tells_of_its_own_end() {
+        // P156 P7-2: the listener ended silently with its stream and knew nothing of the name's owner.
+        let Some(mut daemon) = Daemon::start() else { eprintln!("skipped: dbus-daemon not available"); return; };
+        let address = daemon.address.clone();
+        let (tx, rx) = mpsc::channel();
+        let listener = std::thread::spawn(move || listen(|| crate::dbus::connect(&address.parse()?), &tx));
+        let next = |what: &str| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("no event: {what}"));
+        next("the session's start");
+        let nm = crate::dbus::connect(&daemon.address.parse().unwrap()).unwrap();
+        nm.request_name(NM).unwrap();
+        next("NetworkManager taking its name");
+        nm.emit_signal(None::<&str>, ROOT_PATH, NM_IFACE, "StateChanged", &(70u32,)).unwrap();
+        next("a signal of NetworkManager");
+        let _ = daemon.child.kill();
+        let _ = daemon.child.wait();
+        next("the end of the session");
+        listener.join().unwrap();
+    }
 }
 
 #[cfg(test)]

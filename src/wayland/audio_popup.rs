@@ -44,6 +44,9 @@ impl AudioMenu {
     }
     pub fn set_state(&mut self, style: Option<Rc<AudioStyle>>, state: Option<AudioState>) -> bool {
         let changed = self.style != style || self.state != state;
+        // The subscription counts the server's device changes in its state (`AudioState::devices`): a new count is the
+        // worker's cue to list the devices again.
+        if state.map(|s| s.devices) != self.state.map(|s| s.devices) && let Some(handle) = &self.handle { handle.devices_changed(); }
         let before = self.hold.and_then(|h| self.state_value(h.row));
         self.style = style; self.state = state;
         // After the command has run, any move of the server's value is the server's word: the hold is over.

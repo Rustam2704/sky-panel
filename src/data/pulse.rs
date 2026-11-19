@@ -89,13 +89,18 @@ pub struct AudioState {
     pub mic: u32,
     pub mic_muted: bool,
     pub recording: Recording,
+    /// The generation of the server's device set: one more each time a device came or went or the server's defaults changed
+    /// (the subscription's `Msg::Event` with `devices`), and on each new connection (a new server is a new set). Counted by the
+    /// worker across connections, 0 while it has never been connected; [`state_of`] leaves it 0 and `serve` stamps it. The
+    /// sound menu reads its device lists again when it moves: this state is the one way from the subscription to the menu.
+    pub devices: u64,
 }
 
 impl AudioState {
     /// Every `pactl` failed (no server, no default sink): the dict of the original's `pactl-missing-OSError` case, except that the
     /// recording flag is `Unknown` (the original said "not recording" here).
     pub const fn unavailable() -> AudioState {
-        AudioState { available: false, source_available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: Recording::Unknown }
+        AudioState { available: false, source_available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: Recording::Unknown, devices: 0 }
     }
 }
 
@@ -136,6 +141,7 @@ pub fn state_of(r: &Replies) -> AudioState {
         mic: percent(r.source),
         mic_muted: r.source.is_some_and(|d| d.muted),
         recording: r.recording,
+        devices: 0,
     }
 }
 
@@ -497,13 +503,14 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
     let path = cfg.socket_path();
     let mut out = Publisher { emit, last: None };
     let mut id = 0u64;
+    let mut devices = 0u64;
     let mut settle = 0u32;
     while !stop.load(Ordering::SeqCst) {
         // watch BEFORE the attempt: a socket created between a failed attempt and the sleep still wakes it
         let watcher = path.as_deref().and_then(|p| Watcher::new(p).ok());
         id += 1;
         match Conn::open(cfg, id, tx, rx) {
-            Ok(conn) => match serve(conn, id, &mut out, rx, stop) {
+            Ok(conn) => match serve(conn, id, &mut devices, &mut out, rx, stop) {
                 Outcome::Stop => return,
                 Outcome::Lost => {
                     log::warn("pulse-lost", &[]);
@@ -533,8 +540,10 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
     }
 }
 
-fn serve(mut conn: Conn, id: u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, stop: &AtomicBool) -> Outcome {
+fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, stop: &AtomicBool) -> Outcome {
     conn.subscribe();
+    // a new connection is a new device set for whoever listed the old one
+    *devices += 1;
     let mut sched = Scheduler::default();
     let mut round = Round::default();
     // `self.refresh()` at construction: the initial state, including a recording that began before the panel
@@ -568,13 +577,14 @@ fn serve(mut conn: Conn, id: u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, s
                     return Outcome::Lost;
                 }
             }
-            Msg::Event(g, devices) if g == id => {
-                if devices { super::audio_menu::devices_changed(); }
+            Msg::Event(g, set_changed) if g == id => {
+                if set_changed { *devices += 1; }
                 sched.on_event(Instant::now());
             }
             Msg::Part(g, p) if g == id => {
                 round.add(p);
-                if let Some(state) = round.take() {
+                if let Some(mut state) = round.take() {
+                    state.devices = *devices;
                     out.publish(state);
                     if sched.done() {
                         conn.query();
@@ -669,11 +679,11 @@ mod tests {
     #[test]
     fn the_state_is_the_dict_of_render() {
         let all = Replies { sink: dev(Some(42575), false), source: dev(Some(52400), true), recording: Recording::Yes };
-        assert_eq!(state_of(&all), AudioState { available: true, source_available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: Recording::Yes });
+        assert_eq!(state_of(&all), AudioState { available: true, source_available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: Recording::Yes, devices: 0 });
         let none = Replies { sink: None, source: None, recording: Recording::Unknown };
         assert_eq!(state_of(&none), AudioState::unavailable());
         let sources_broken = Replies { sink: dev(Some(36025), false), source: None, recording: Recording::No };
-        assert_eq!(state_of(&sources_broken), AudioState { available: true, source_available: false, volume: 55, muted: false, mic: 0, mic_muted: false, recording: Recording::No });
+        assert_eq!(state_of(&sources_broken), AudioState { available: true, source_available: false, volume: 55, muted: false, mic: 0, mic_muted: false, recording: Recording::No, devices: 0 });
         let muted_sink_gone = Replies { sink: None, source: dev(Some(1), true), recording: Recording::No };
         let s = state_of(&muted_sink_gone);
         assert!(!s.available && !s.muted && s.mic_muted, "{s:?}");
