@@ -39,6 +39,8 @@ pub struct DockHost {
     /// the launcher list as `launchers.json` holds it (None until the watcher reported)
     list: Option<Vec<String>>,
     last: DockFeed,
+    /// the `dock-model` summary last printed per output (S1-7: a line only when it says something new)
+    logged: HashMap<String, Summary>,
     dump: Option<PathBuf>,
     /// the Telegram indicator's own `TasksModel` (`indicator main.qml:150-158`: no launchers, no screen filter) and its rows
     telegram: TasksModel,
@@ -54,6 +56,7 @@ impl DockHost {
             models: HashMap::new(),
             list: None,
             last: DockFeed::default(),
+            logged: HashMap::new(),
             dump: env("SKY_DUMP_DOCK").filter(|p| !p.is_empty()).map(PathBuf::from),
             telegram: TasksModel::new(),
             telegram_rows: Vec::new(),
@@ -63,7 +66,7 @@ impl DockHost {
 
     /// A host over a given application database and process table (tests).
     pub fn with_source(source: Source) -> DockHost {
-        DockHost { source, models: HashMap::new(), list: None, last: DockFeed::default(), dump: None, telegram: TasksModel::new(), telegram_rows: Vec::new(), ui: Default::default() }
+        DockHost { source, models: HashMap::new(), list: None, last: DockFeed::default(), logged: HashMap::new(), dump: None, telegram: TasksModel::new(), telegram_rows: Vec::new(), ui: Default::default() }
     }
 
     /// `launchers.json` was read (start) or edited by somebody else. An absent file is the built-in list of a brand-new dock
@@ -161,19 +164,9 @@ impl DockHost {
         }
         let views_changed = feed.views != self.last.views;
         if views_changed {
-            for (name, rows) in &feed.views {
-                let line = |f: &dyn Fn(&crate::data::tasks::TopRow) -> bool| rows.iter().filter(|r| f(r)).count().to_string();
-                log::info(
-                    "dock-model",
-                    &[
-                        ("output", name),
-                        ("rows", &rows.len().to_string()),
-                        ("launchers", &line(&|r| r.is_launcher)),
-                        ("windows", &line(&|r| r.is_window)),
-                        ("startups", &line(&|r| r.is_startup)),
-                        ("order", &rows.iter().map(|r| r.app_id.clone()).collect::<Vec<_>>().join("|")),
-                    ],
-                );
+            for line in model_lines(&mut self.logged, &feed.views) {
+                let fields: Vec<(&str, &str)> = line.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                log::info("dock-model", &fields);
             }
         }
         self.last = feed.clone();
@@ -190,6 +183,36 @@ impl DockHost {
             log::warn("dock-dump-failed", &[("file", &path.display().to_string())]);
         }
     }
+}
+
+/// The summary a `dock-model` journal line gives of one output's rows: the counts and the order of the app ids.
+type Summary = Vec<(&'static str, String)>;
+
+/// The `dock-model` lines for these views: one per output whose summary differs from the one printed last for it (S1-7). A row
+/// changes in fields the summary does not show (the active window, a title, attention, geometry); such a change is still a new
+/// feed, but no new line. `logged` keeps the last printed summary per output; an output that is gone is forgotten, so its
+/// panel's return prints again.
+fn model_lines(logged: &mut HashMap<String, Summary>, views: &BTreeMap<String, Vec<TopRow>>) -> Vec<Summary> {
+    logged.retain(|name, _| views.contains_key(name));
+    let mut lines = Vec::new();
+    for (name, rows) in views {
+        let count = |f: fn(&TopRow) -> bool| rows.iter().filter(|r| f(r)).count().to_string();
+        let summary: Summary = vec![
+            ("rows", rows.len().to_string()),
+            ("launchers", count(|r| r.is_launcher)),
+            ("windows", count(|r| r.is_window)),
+            ("startups", count(|r| r.is_startup)),
+            ("order", rows.iter().map(|r| r.app_id.clone()).collect::<Vec<_>>().join("|")),
+        ];
+        if logged.get(name) == Some(&summary) {
+            continue;
+        }
+        let mut line: Summary = vec![("output", name.clone())];
+        line.extend(summary.iter().cloned());
+        logged.insert(name.clone(), summary);
+        lines.push(line);
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -323,6 +346,35 @@ mod tests {
         assert_eq!(feed.views.len(), 1);
         assert!(host.models().get("Virtual-1").is_none(), "the model of a panel that went away is dropped (one model per surface)");
         let _ = state::ACTIVE;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // S1-7: a feed that differs only in a field the summary does not show (here a window's title) prints no `dock-model` line;
+    // a new window prints one line for each output whose summary it changes
+    #[test]
+    fn the_dock_model_line_is_printed_only_when_its_summary_changes() {
+        let (db, root) = desktop_dir();
+        let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
+        host.set_launchers(&State::List(vec!["applications:kitty.desktop".into()]));
+        let mut m = Model::new();
+        open(&mut m, "{a}", "gimp", 100);
+        let first = host.update(&m, &screens(), &panels()).expect("first feed");
+        m.apply(Event::Window { uuid: "{a}".into(), event: WindowEvent::Title("gimp renamed".into()) }, 0);
+        let renamed = host.update(&m, &screens(), &panels()).expect("the title is a new feed");
+        assert_ne!(first.views, renamed.views);
+        open(&mut m, "{b}", "firefox", 100);
+        let more = host.update(&m, &screens(), &panels()).expect("a new window is a new feed");
+        let mut logged = HashMap::new();
+        assert_eq!(model_lines(&mut logged, &first.views).len(), 2, "the first feed: one line per output");
+        assert!(model_lines(&mut logged, &renamed.views).is_empty(), "only the title changed: nothing new to print");
+        let lines = model_lines(&mut logged, &more.views);
+        assert_eq!(lines.len(), 1, "the window is on the first screen: the copy dock's (by_screen) summary is unchanged");
+        assert_eq!(lines[0][0], ("output", "Virtual-0".to_string()));
+        assert_eq!(lines[0][1], ("rows", "3".to_string()));
+        assert_eq!(host.logged, logged, "the host printed the same lines");
+        let one = vec![PanelRef { output: "Virtual-0".into(), by_screen: false }];
+        assert!(model_lines(&mut logged, &host.update(&m, &screens(), &one).expect("a panel went").views).is_empty());
+        assert_eq!(model_lines(&mut logged, &more.views).len(), 1, "a panel that went and came back prints again");
         let _ = fs::remove_dir_all(root);
     }
 

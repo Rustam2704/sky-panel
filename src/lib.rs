@@ -4,6 +4,7 @@
 //! formula, blur region, shadow, slide, cursor shape, and a plain background drawn from `theme.json`.
 
 pub mod actions;
+pub mod atomic;
 pub mod cli;
 pub mod data;
 pub mod dbus;

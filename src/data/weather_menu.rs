@@ -218,18 +218,12 @@ pub fn locate(net: &dyn Net) -> Result<Located, String> {
     parse_location(&json_body(net.get("https://ipwho.is/", None, Duration::from_secs(8))?)?)
 }
 
-fn write_replace(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text)?;
-    fs::rename(tmp, path)
-}
-
+/// The coordinates, then the place name, each through the crate's one replace-a-file writer: its temporary file is the writer's
+/// own, so the panel's menu and `sky-panel weather-locate` storing at the same moment never rename each other's file (S2-5).
 pub fn store_location(paths: &Paths, located: &Located) -> std::io::Result<()> {
     if let Some(parent) = paths.location.parent() { fs::create_dir_all(parent)?; }
-    write_replace(&paths.location, &format!("{} {}\n", py_float_repr(located.lat), py_float_repr(located.lon)))?;
-    write_replace(&place_path(&paths.location), &format!("{}\n", located.place))
+    crate::atomic::replace(&paths.location, format!("{} {}\n", py_float_repr(located.lat), py_float_repr(located.lon)).as_bytes())?;
+    crate::atomic::replace(&place_path(&paths.location), format!("{}\n", located.place).as_bytes())
 }
 
 pub fn update_location(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
@@ -501,8 +495,33 @@ mod tests {
         store_location(&paths, &found).expect("store location");
         assert_eq!(fs::read_to_string(&paths.location).expect("coordinates"), "50.2547 28.6587\n");
         assert_eq!(fs::read_to_string(place_path(&paths.location)).expect("place"), "Zhytomyr, Ukraine\n");
-        assert!(!paths.location.with_extension("tmp").exists());
-        assert!(!PathBuf::from(format!("{}.tmp", place_path(&paths.location).display())).exists());
+        let files: Vec<_> = fs::read_dir(paths.location.parent().expect("config dir")).expect("config dir").flatten().collect();
+        assert_eq!(files.len(), 2, "no temporary file left: {files:?}");
+    }
+
+    /// S2-5: the panel's menu and `sky-panel weather-locate` (another process) store the location at the same moment: every
+    /// write succeeds (no rename of a temporary file the other writer already renamed away, ENOENT), the files hold one whole
+    /// answer each and no temporary file is left.
+    #[test]
+    fn two_writers_of_the_location_at_once_never_fail_and_leave_no_temporary() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let found = [Located { lat: 50.2547, lon: 28.6587, place: "Zhytomyr, Ukraine".into() },
+            Located { lat: 49.0, lon: 30.0, place: "Kyiv, Ukraine".into() }];
+        std::thread::scope(|s| {
+            for located in &found {
+                let paths = &paths;
+                s.spawn(move || for _ in 0..300 { store_location(paths, located).expect("a writer of the location failed"); });
+            }
+        });
+        let mut files: Vec<String> = fs::read_dir(paths.location.parent().expect("config dir")).expect("config dir").flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        files.sort();
+        assert_eq!(files, ["weather", "weather-place"], "a temporary file was left behind");
+        let coordinates = fs::read_to_string(&paths.location).expect("coordinates");
+        assert!(["50.2547 28.6587\n", "49.0 30.0\n"].contains(&coordinates.as_str()), "{coordinates:?}");
+        let place = fs::read_to_string(place_path(&paths.location)).expect("place");
+        assert!(["Zhytomyr, Ukraine\n", "Kyiv, Ukraine\n"].contains(&place.as_str()), "{place:?}");
     }
 
     struct FakeHttp { fails: bool }

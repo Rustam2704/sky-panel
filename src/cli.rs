@@ -41,7 +41,8 @@ pub struct Ctx<'a> {
     pub env: &'a dyn Fn(&str) -> Option<String>,
     pub fc: &'a dyn FcMatch,
     pub cwd: PathBuf,
-    /// `os.getpid()`: the suffix of the temporary files.
+    /// `os.getpid()`: was the suffix of the temporary files; no longer read since the files are written by
+    /// [`crate::atomic::replace`], which names its own (S2-6). Kept until its constructors in `tests/panel_set_*.rs` drop it.
     pub pid: u32,
 }
 
@@ -935,25 +936,15 @@ fn list_apps(ctx: &Ctx) -> Value {
 // save_config + main
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `Path.write_text` into `<name>.tmp.<pid>`, `os.replace` over the target, the temporary removed on failure.
-fn replace_atomically(target: &Path, text: &str, pid: u32) -> std::io::Result<()> {
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = target.with_file_name(format!("{name}.tmp.{pid}"));
-    let result = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, target));
-    if tmp.exists() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// `save_config`: `panel.json` first, then (for `seq != 0`) `panel.seq`; both by temporary file + rename.
-fn save_config(cfg_path: &Path, seq_path: &Path, d: &Value, seq: i128, pid: u32) -> R<()> {
+/// `save_config`: `panel.json` first, then (for `seq != 0`) `panel.seq`; both by temporary file + rename (`os.replace` of a
+/// `<name>.tmp.<pid>` in the original; [`crate::atomic::replace`] adds a counter of the process to the name).
+fn save_config(cfg_path: &Path, seq_path: &Path, d: &Value, seq: i128) -> R<()> {
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent).map_err(|e| crash_os(&e))?;
     }
-    replace_atomically(cfg_path, &format!("{}\n", d.dumps_indent(2)), pid).map_err(|e| crash_os(&e))?;
+    crate::atomic::replace(cfg_path, format!("{}\n", d.dumps_indent(2)).as_bytes()).map_err(|e| crash_os(&e))?;
     if seq != 0 {
-        replace_atomically(seq_path, &format!("{seq}\n"), pid).map_err(|e| crash_os(&e))?;
+        crate::atomic::replace(seq_path, format!("{seq}\n").as_bytes()).map_err(|e| crash_os(&e))?;
     }
     Ok(())
 }
@@ -1048,7 +1039,7 @@ fn run_inner(args: &[String], ctx: &Ctx) -> R<String> {
                 fs::copy(&cfg_path, &kept).map_err(|e| crash_os(&e))?;
                 crate::log::error("panel-json-set-aside", &[("kept", &kept.display().to_string()), ("why", why)]);
             }
-            save_config(&cfg_path, &seq_path, &d, seq, ctx.pid)?;
+            save_config(&cfg_path, &seq_path, &d, seq)?;
         }
     }
     drop(lock_file);

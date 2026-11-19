@@ -6,6 +6,8 @@ struct Fake {
     data: Mutex<NmData>,
     actions: Mutex<Vec<NmAction>>,
     event: Mutex<Option<mpsc::Sender<NmEvent>>>,
+    /// the event of the worker's subscription: `subscribe` (on the worker's listener thread) stored its sender in `event`
+    subscribed: Condvar,
     gate: (Mutex<bool>, Condvar),
     block_first: bool,
     /// the scan requests that reached the fake, and the event of each one
@@ -26,6 +28,7 @@ impl Fake {
             data: Mutex::new(data),
             actions: Mutex::new(Vec::new()),
             event: Mutex::new(None),
+            subscribed: Condvar::new(),
             gate: (Mutex::new(false), Condvar::new()),
             block_first: false,
             scans_seen: (Mutex::new(0), Condvar::new()),
@@ -49,12 +52,14 @@ impl Fake {
     fn scans(&self) -> usize {
         self.actions.lock().unwrap().iter().filter(|a| matches!(a, NmAction::RequestScan { .. })).count()
     }
-    /// `networkmodel.cpp:228-345`: emit a fake NM change signal.
+    /// `networkmodel.cpp:228-345`: emit a fake NM change signal. A signal reaches only a subscription, and the worker subscribes
+    /// on a listener thread of its own that runs beside its first read and scan request (under load it can start after both): the
+    /// signal waits for the subscription, the worker's own event; the bound only turns a missing subscription into a failure.
     fn change(&self, data: NmData) {
         *self.data.lock().unwrap() = data;
-        if let Some(tx) = self.event.lock().unwrap().as_ref() {
-            tx.send(NmEvent::Changed).unwrap();
-        }
+        let event = self.event.lock().unwrap();
+        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
+        event.as_ref().expect("the worker never subscribed").send(NmEvent::Changed).unwrap();
     }
     /// Block until `n` scan requests reached the fake (the request is sent by a thread of its own, after the snapshot that
     /// says "scanning"); the bound only turns a missing request into a failure.
@@ -116,6 +121,7 @@ impl NmBus for Fake {
     /// `networkmodel.cpp:228-345`: register fake event delivery.
     fn subscribe(&self, tx: mpsc::Sender<NmEvent>) -> Result<(), String> {
         *self.event.lock().unwrap() = Some(tx);
+        self.subscribed.notify_all();
         // as the system bus adapter: the call lasts as long as the listening does (it does not return while the bus lives)
         loop {
             std::thread::park();

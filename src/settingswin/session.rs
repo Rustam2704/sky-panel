@@ -67,17 +67,6 @@ pub fn system_runner() -> Runner {
     })
 }
 
-/// `<name>.tmp.<pid>` + rename: the target is never half written.
-fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = target.with_file_name(format!("{name}.tmp.{}", std::process::id()));
-    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, target));
-    if tmp.exists() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
 /// Keeps `panel.json` as it is now (or the fact that it is absent) before the first trial edit.
 fn take_backup(dir: &Path) -> io::Result<()> {
     let snapshot = match fs::read(dir.join("panel.json")) {
@@ -86,7 +75,7 @@ fn take_backup(dir: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     fs::create_dir_all(dir)?;
-    write_atomically(&dir.join(BACKUP_NAME), &snapshot)
+    crate::atomic::replace(&dir.join(BACKUP_NAME), &snapshot)
 }
 
 /// The trial edits are settled (kept or rolled back): the snapshot has no meaning any more.
@@ -112,7 +101,7 @@ pub fn restore_trial_backup(dir: &Path) -> io::Result<bool> {
     flock(&lock, FlockOperation::LockExclusive).map_err(io::Error::from)?;
     let cfg = dir.join("panel.json");
     match snapshot.split_first() {
-        Some((&TAG_FILE, original)) => write_atomically(&cfg, original)?,
+        Some((&TAG_FILE, original)) => crate::atomic::replace(&cfg, original)?,
         Some((&TAG_ABSENT, [])) => match fs::remove_file(&cfg) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
