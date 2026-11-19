@@ -2,7 +2,7 @@
 """Parse a WAYLAND_DEBUG=1 client log into per-object histories grouped by wl_surface.
 Copied from work/2026-11-04-panel-rust/30-system/S1-bench/wlparse.py (libwayland format, verified on plasmashell logs) and
 extended for the wayland-backend (Rust) format `[ms.us][rs] -> iface@id.msg(args)` (read from wayland-backend 0.3.16
-src/debug.rs) and verified on a real wayland-rs client log: work/2026-11-04-panel-rust/10-research/R3-src/lnp-dock-wldebug-nested-kwin.log.
+src/debug.rs) and verified on a real wayland-rs client log: tests/panel_rust_bench/lib/fixtures/lnp-dock-wldebug-nested-kwin.log.
 Not yet verified on sky-panel itself (not built).
 usage: wlparse.py LOG
 Object keys are (id, serial): ids are reused after delete_id, serial increments on every `new id iface#N`.

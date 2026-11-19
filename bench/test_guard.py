@@ -129,17 +129,15 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(wlparse.CLOCK[0], "wall")
 
     def test_real_rust_client_log_parses(self):
-        real = REPO / "work/2026-11-04-panel-rust/10-research/R3-src/lnp-dock-wldebug-nested-kwin.log"
-        if not real.exists():
-            self.skipTest("R3 lnp-dock log not present")
+        # a real wayland-rs client log (R3 of 04.11), kept with the tests since 19.11 (was under work/)
+        real = LIB / "fixtures/lnp-dock-wldebug-nested-kwin.log"
         panels = wlcheck.layer_surfaces(str(real))
         self.assertEqual([(d["namespace"], d["layer"], d["anchor"]) for d in panels], [("lnp-dock", 2, 2)])
         self.assertEqual(wlparse.CLOCK[0], "rs")
 
     def test_r5_oracle_passes_its_own_rows(self):
-        oracle = REPO / "work/2026-11-04-panel-rust/10-research/R5-raw/push-plasmashell.log"
-        if not oracle.exists():
-            self.skipTest("R5 raw log not present")
+        # plasmashell's own wire log of R5 (04.11), kept with the tests since 19.11 (was under work/)
+        oracle = LIB / "fixtures/push-plasmashell.log"
         self.assertEqual(wlcheck.check(str(oracle), str(LIB / "r5-rows.json"), None, 2), 0)
 
 
