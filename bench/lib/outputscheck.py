@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""outputscheck.py: plan steps 1.2 / 1.8 assertions on a sky-panel trace (WAYLAND_DEBUG wire lines + the panel's own
-`sky-panel: event=...` lines in the same file).
-  outputscheck.py state LOG UPTO --expect Virtual-0:main,Virtual-1:copy [--clamshell true|false]
-      the live panels after the first UPTO lines of LOG, from THREE independent sources, must all equal the expectation:
+"""outputscheck.py: plan steps 1.2 / 1.8 assertions on a sky-panel run's separate event and wire logs.
+  outputscheck.py state EVENTS WIRE BEFORE_US --expect Virtual-0:main,Virtual-1:copy [--clamshell true|false]
+      the live panels before BEFORE_US, from THREE independent sources, must all equal the expectation:
         wire   live zwlr_layer_surface_v1 objects (namespace dock), each named by the `wl_output.name` event of the wl_output
                the layer surface was created on (never by the panel's own claim);
         events panel-add / panel-remove lines;
         roster the last `outputs` line (main / copies / clamshell).
       The expectation comes from the scenario (kscreen-doctor's enabled outputs), never from the panel.
-  outputscheck.py fingerprint LOG [UPTO]    JSON: per output name the final surface values (layer rows, configure, buffer, scale,
+  outputscheck.py fingerprint EVENTS WIRE [BEFORE_US]    JSON: per output name the final surface values (layer rows, configure, buffer, scale,
                                             viewport, blur, shadow, slide) of the live panels
   outputscheck.py same A B                  exit 1 when two fingerprint files differ
 Exit 1 on any FAIL; every row is printed."""
 import json, os, re, sys
+import mergelog
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 NAME = re.compile(r'wl_output[#@](\d+)\.name,? \((?:Some\()?"([^"]*)"\)?\)')
@@ -29,12 +29,9 @@ def kvs(rest):
     return out
 
 
-def replay(path, upto=None):
+def replay(path, wire_path, before_us=None):
     names, wire, panels, roster, hooks = {}, {}, {}, None, None
-    with open(path, errors='replace') as fh:
-        for n, line in enumerate(fh, 1):
-            if upto is not None and n > upto:
-                break
+    for n, line in enumerate(mergelog.merge(path, wire_path, before_us=before_us), 1):
             line = line.rstrip('\n')
             m = EVENT.search(line)
             if m:
@@ -65,9 +62,9 @@ def replay(path, upto=None):
 
 
 def state(argv):
-    path, upto = argv[0], int(argv[1])
+    path, wire_path, before_us = argv[0], argv[1], int(argv[2])
     expect, clam = None, None
-    i = 2
+    i = 3
     while i < len(argv):
         if argv[i] == '--expect':
             expect = dict(x.split(':') for x in argv[i + 1].split(',') if x); i += 2
@@ -75,7 +72,7 @@ def state(argv):
             clam = argv[i + 1]; i += 2
         else:
             print(__doc__); return 2
-    live, panels, roster, _ = replay(path, upto)
+    live, panels, roster, _ = replay(path, wire_path, before_us)
     ok = True
 
     def row(field, want, got, good):
@@ -106,17 +103,17 @@ def state(argv):
 
 def fingerprint(argv):
     import wlcheck, surfacecheck
-    path = argv[0]
-    upto = int(argv[1]) if len(argv) > 1 else None
-    if upto is not None:   # the state after the first UPTO lines: the other parsers read whole files, so cut a copy
+    path, wire_path = argv[:2]
+    upto = int(argv[2]) if len(argv) > 2 else None
+    live, _, _, _ = replay(path, wire_path, upto)
+    if upto is not None:   # other parsers read whole files, so cut the wire trace at the requested instant
         import tempfile
-        with open(path, errors='replace') as fh, tempfile.NamedTemporaryFile('w', suffix='.wl.log', delete=False) as cut:
-            cut.writelines(l for n, l in enumerate(fh, 1) if n <= upto)
-        path = cut.name
-    live, _, _, _ = replay(path)
+        with tempfile.NamedTemporaryFile('w', suffix='.wl.log', delete=False) as cut:
+            cut.writelines(line for line in mergelog.merge(path, wire_path, before_us=upto) if 'sky-panel: event=' not in line)
+        wire_path = cut.name
     live = [d for d in live if d['ns'] == 'dock']
-    layers = [d for d in wlcheck.layer_surfaces(path) if d['namespace'] == 'dock' and not d['destroyed']]
-    st, _, _ = surfacecheck.analyse(path)
+    layers = [d for d in wlcheck.layer_surfaces(wire_path) if d['namespace'] == 'dock' and not d['destroyed']]
+    st, _, _ = surfacecheck.analyse(wire_path)
     out = {}
     for w, l in zip(live, layers):
         s = st[l['surface']]
@@ -129,7 +126,7 @@ def fingerprint(argv):
             'shadow': {'edges': [e for e, _ in s['shadow_attach']], 'offsets': s['shadow_offsets']}, 'slide': s['slide'],
             'get_layer_surface_requests': s['get_layer']}
     if upto is not None:
-        os.unlink(path)
+        os.unlink(wire_path)
     print(json.dumps(out, sort_keys=True, indent=1))
     return 0 if out else 1
 

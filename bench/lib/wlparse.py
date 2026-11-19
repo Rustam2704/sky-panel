@@ -49,19 +49,7 @@ def parse(path):
         o = Obj(iface, id_, serial[id_], t); cur[id_] = o; allobjs.append(o); return o
     with open(path, errors='replace') as fh:
         lines = fh.readlines()
-    prefix = None
     for lineno, raw in enumerate(lines, 1):
-        # a log line of another thread (stderr, not line-synchronised with WAYLAND_DEBUG) can land at the end of a wire line
-        # (found 05.11 when the shortcut thread registered while the panel created its slide objects): the wire text is what precedes it
-        if raw.startswith('[') and '<' in raw:
-            pre = re.match(r'(\[\s*\d+\.\d+\]\[[a-z]+\])<\d>sky-panel: ', raw)
-            if pre:      # the log line came between the timestamp prefix and the wire text, which continues on the next line
-                prefix = pre.group(1)
-                continue
-            raw = re.sub(r'<\d>sky-panel: .*$', '', raw)
-        if prefix and raw[:4] in (' -> ', ' <- '):
-            raw = prefix + raw
-        prefix = None
         m = LINE.match(raw.rstrip('\n'))
         if not m: continue
         t = tsec((m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7)))

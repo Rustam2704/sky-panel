@@ -68,7 +68,7 @@ JS
         echo '[Service]'
         echo 'NotifyAccess=all'   # the unit is Type=notify; the panel is a child of bwrap here, not the main pid
         echo 'ExecStart='
-        echo "ExecStart=/bin/sh -c 'exec /usr/bin/bwrap --ro-bind / / --bind /tmp /tmp --ro-bind $home $home --tmpfs /run/user/$uid --dev /dev --dev-bind-try /dev/dri /dev/dri --proc /proc --die-with-parent -- $PANEL_BENCH_DIR/bin/sky-panel 2>$sd/plog/panel.\$\$\$\$.log'"
+        echo "ExecStart=/bin/sh -c 'SKY_PANEL_LOG_FILE=$sd/plog/panel.\$\$\$\$.events.log exec /usr/bin/bwrap --ro-bind / / --bind /tmp /tmp --ro-bind $home $home --tmpfs /run/user/$uid --dev /dev --dev-bind-try /dev/dri /dev/dri --proc /proc --die-with-parent -- $PANEL_BENCH_DIR/bin/sky-panel 2>$sd/plog/panel.\$\$\$\$.log'"
         for v in XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME DBUS_SESSION_BUS_ADDRESS SKY_THEME SKY_DESKTOP_SHARE SKY_FAKE_INTERNAL_OUTPUT; do
             echo "Environment=\"$v=${!v}\""
         done
@@ -109,9 +109,7 @@ JS
     local newpid; newpid=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["new_pid"])' "$json")
     echo "PROCS: unit processes=$(sdctl show "$unit" -p ControlGroup --value | xargs -I{} sh -c 'cat /sys/fs/cgroup{}/cgroup.procs 2>/dev/null | wc -l') (main pid $newpid, log $sd/plog/panel.$newpid.log)"
     if [[ -s $sd/plog/panel.$newpid.log ]]; then
-        # the panel's own log lines and libwayland's debug lines share one stderr and can interleave inside a line: unmix before the rows are read
-        $uc unmix "$sd/plog/panel.$newpid.log" "$PANEL_BENCH_DIR/restarted.wl.log"
-        $WLCHECK check "$PANEL_BENCH_DIR/restarted.wl.log" --outputs 2 >"$PANEL_BENCH_DIR/wlcheck-restart.out" 2>&1 && echo 'OK   wire rows of the restarted panel (R5 rows, 2 outputs) hold' || { echo 'FAIL wire rows of the restarted panel'; tail -8 "$PANEL_BENCH_DIR/wlcheck-restart.out"; rc=1; }
+        $WLCHECK check "$sd/plog/panel.$newpid.log" --outputs 2 >"$PANEL_BENCH_DIR/wlcheck-restart.out" 2>&1 && echo 'OK   wire rows of the restarted panel (R5 rows, 2 outputs) hold' || { echo 'FAIL wire rows of the restarted panel'; tail -8 "$PANEL_BENCH_DIR/wlcheck-restart.out"; rc=1; }
         local zones; zones=$(grep -ac 'set_exclusive_zone(47)' "$sd/plog/panel.$newpid.log")
         local gets; gets=$(grep -ac 'get_layer_surface' "$sd/plog/panel.$newpid.log")
         echo "WIRE: restarted process get_layer_surface=$gets set_exclusive_zone(47)=$zones"

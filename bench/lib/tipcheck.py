@@ -2,8 +2,8 @@
 """tipcheck.py: pass/fail checks of the tooltip (plan 2.5a) and the right-click menu (plan 2.5b) of the Rust panel, from the panel's WAYLAND_DEBUG
 trace (wayland-backend format, microsecond clock), its own `event=` lines and the bench marks.
 
-  tipcheck.py tooltip LOG MARKS OUTPUT   scenario `tooltip`: marks `hover <item>`, `hover <item> +2.2s`, `leave <item>`, `pair first <a>`, `pair second <b>`, `pair end`
-  tipcheck.py rclick  LOG MARKS OUTPUT   scenario `rclick`:  marks `rclick <item>`, `rclick <item> +1.5s`, `dismissed <item>`
+  tipcheck.py tooltip EVENTS WIRE MARKS OUTPUT   scenario `tooltip`: marks `hover <item>`, `hover <item> +2.2s`, `leave <item>`, `pair first <a>`, `pair second <b>`, `pair end`
+  tipcheck.py rclick  EVENTS WIRE MARKS OUTPUT   scenario `rclick`:  marks `rclick <item>`, `rclick <item> +1.5s`, `dismissed <item>`
 
 Exit 0 = every row passed. Rows print as `OK ...` / `FAIL ...`; `INFO` rows are observations without a verdict.
 Oracle numbers: oracle/probes/tooltip (S1 section 3, 0.9 (b)), oracle/probes/rclick (S1 section 4, 0.9 (e))."""
@@ -133,8 +133,8 @@ def expected_x(rect, w, screen_w):
 
 
 # ------------------------------------------------------------------------------------------------------------------------------
-def tooltip(log, marks_path, output):
-    wire = Wire(log)
+def tooltip(log, wire_path, marks_path, output):
+    wire = Wire(wire_path)
     marks = marks_of(marks_path)
     areas = areas_of(log, output)
     screen_w = wire.panel_width()
@@ -251,8 +251,8 @@ def _pair_second(marks):
 
 
 # ------------------------------------------------------------------------------------------------------------------------------
-def rclick(log, marks_path, output):
-    wire = Wire(log)
+def rclick(log, wire_path, marks_path, output):
+    wire = Wire(wire_path)
     marks = marks_of(marks_path)
     areas = areas_of(log, output)
     screen_w = wire.panel_width()
@@ -303,8 +303,8 @@ def rclick(log, marks_path, output):
 
 
 def main(argv):
-    if len(argv) == 5 and argv[1] in ("tooltip", "rclick"):
-        return (tooltip if argv[1] == "tooltip" else rclick)(argv[2], argv[3], argv[4])
+    if len(argv) == 6 and argv[1] in ("tooltip", "rclick"):
+        return (tooltip if argv[1] == "tooltip" else rclick)(argv[2], argv[3], argv[4], argv[5])
     print(__doc__)
     return 2
 

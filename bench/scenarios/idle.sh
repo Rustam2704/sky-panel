@@ -49,7 +49,7 @@ run_scenario() {
     grep -a 'event=fire-dir' "$PANEL_LOG" | sed 's/^/START /'
     # window 1: the wire
     mark 'wire start'; sleep "$secs"; mark 'wire end'
-    python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'wire start')" "$(mark_time 'wire end')" --fire yes || rc=1
+    python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$PANEL_WIRE" "$(mark_time 'wire start')" "$(mark_time 'wire end')" --fire yes || rc=1
     # window 2: the fire hidden (screens off)
     n=$(log_n); mark 'dpms off'
     kscreen-doctor --dpms off >"$PANEL_BENCH_DIR/dpms-off.log" 2>&1 || { echo "DPMS_OFF_FAILED: $(cat "$PANEL_BENCH_DIR/dpms-off.log")"; return 1; }
@@ -58,7 +58,7 @@ run_scenario() {
     s1=$(ctxt_switches "$panel_pid"); thread_switches "$panel_pid" >"$PANEL_BENCH_DIR/threads-before.txt"
     sleep 10; mark 'hidden end'
     s2=$(ctxt_switches "$panel_pid"); thread_switches "$panel_pid" >"$PANEL_BENCH_DIR/threads-after.txt"
-    python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'hidden start')" "$(mark_time 'hidden end')" --fire hidden || rc=1
+    python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$PANEL_WIRE" "$(mark_time 'hidden start')" "$(mark_time 'hidden end')" --fire hidden || rc=1
     echo "HIDDEN_WINDOW ctxt_switches_delta=$((s2 - s1)) threads=$(threads "$panel_pid")"
     paste "$PANEL_BENCH_DIR/threads-before.txt" "$PANEL_BENCH_DIR/threads-after.txt" | awk '{ printf "THREAD %s tid=%s before=%s after=%s\n", $1, $2, $3, $6 }'
     # Stage 2 (M-int-2): the net loop keeps running while the screens are off (2.3a: the original netqd did; the probes' windows and the
@@ -70,7 +70,7 @@ run_scenario() {
     sleep 4; mark 'on settled'
     expect_ev "$n" 'event=fire-visible .*visible=true reason=-' 2 'fire back on both outputs' || rc=1
     sleep 8; mark 'resumed end'
-    python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'on settled')" "$(mark_time 'resumed end')" --fire yes || rc=1
+    python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$PANEL_WIRE" "$(mark_time 'on settled')" "$(mark_time 'resumed end')" --fire yes || rc=1
     # window 3: a fresh panel without the trace
     kill "$panel_pid"; wait "$panel_pid" 2>/dev/null || :
     PANEL_WAYLAND_DEBUG=0 start_panel "$PANEL_BENCH_DIR/panel-notrace.log" || return 1

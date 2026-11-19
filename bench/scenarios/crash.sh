@@ -14,7 +14,7 @@ run_scenario() {
     names=$(enabled_names)
     [[ $names == 'Virtual-0 Virtual-1' ]] || { echo 'SKIP: need exactly Virtual-0 and Virtual-1'; return 77; }
     check_outputs run1 false || rc=1
-    $OUTPUTSCHECK fingerprint "$PANEL_LOG" >"$PANEL_BENCH_DIR/fp1.json" || rc=1
+    $OUTPUTSCHECK fingerprint "$PANEL_LOG" "$PANEL_WIRE" >"$PANEL_BENCH_DIR/fp1.json" || rc=1
     a1=$(work_areas running); echo "WORK_AREAS running: $a1"
     # kill -9
     mark 'kill -9'
@@ -28,7 +28,7 @@ run_scenario() {
     echo 17 >"$XDG_RUNTIME_DIR/sky-genmon/telegram-count"
     start_panel "$PANEL_BENCH_DIR/panel-run2.wl.log" || return 1
     check_outputs run2-after-kill9 false || rc=1
-    $OUTPUTSCHECK fingerprint "$PANEL_LOG" >"$PANEL_BENCH_DIR/fp2.json" || rc=1
+    $OUTPUTSCHECK fingerprint "$PANEL_LOG" "$PANEL_WIRE" >"$PANEL_BENCH_DIR/fp2.json" || rc=1
     a3=$(work_areas restarted); echo "WORK_AREAS restarted: $a3"
     # since step 3.5 the panel publishes panel-screen.json / digits.<output>.json itself: the stale ones are gone when the planted content
     # (GONE-9) is no longer there (the file may exist again, written by this run for the live output)
@@ -43,7 +43,7 @@ run_scenario() {
     a4=$(work_areas stopped); echo "WORK_AREAS stopped: $a4"
     start_panel "$PANEL_BENCH_DIR/panel-run3.wl.log" || return 1
     check_outputs run3-after-sigterm false || rc=1
-    $OUTPUTSCHECK fingerprint "$PANEL_LOG" >"$PANEL_BENCH_DIR/fp3.json" || rc=1
+    $OUTPUTSCHECK fingerprint "$PANEL_LOG" "$PANEL_WIRE" >"$PANEL_BENCH_DIR/fp3.json" || rc=1
     $OUTPUTSCHECK same "$PANEL_BENCH_DIR/fp1.json" "$PANEL_BENCH_DIR/fp2.json" || rc=1
     $OUTPUTSCHECK same "$PANEL_BENCH_DIR/fp1.json" "$PANEL_BENCH_DIR/fp3.json" || rc=1
     # work areas

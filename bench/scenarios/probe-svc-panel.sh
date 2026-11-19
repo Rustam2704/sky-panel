@@ -47,7 +47,7 @@ run_scenario() {
     echo '=== PHASE svc: what the panel made at its start ==='
     dh_state | sed 's/^/STATE svc: /'
     echo "PANELS svc: $(sp_panels)"
-    dh_hostlog "$PANEL_BENCH_DIR/panel.wl.log" 'panel log'
+    dh_hostlog "$PANEL_LOG" 'panel log'
     dh_owners; sp_avail
     echo "PLASMASHELLRC: $(grep -a -A6 'PlasmaViews..Panel' "$XDG_CONFIG_HOME/plasmashellrc" 2>/dev/null | tr '\n' '|')"
     # the bottom right corner of screen 0, inside the 10 x 2 service panel (global logical px)
@@ -98,7 +98,7 @@ run_scenario() {
     sleep 9
     echo "PANELS after restart: $(sp_panels)"
     dh_state | sed 's/^/STATE after restart: /'
-    dh_hostlog "$PANEL_BENCH_DIR/panel.wl.log" 'panel log' | tail -6
+    dh_hostlog "$PANEL_LOG" 'panel log' | tail -6
     dh_owners
     sp_windows "$PANEL_BENCH_DIR/plasmashell-svc.log" 'after restart'
     echo "QML messages: $(grep -av '^\[' "$PANEL_BENCH_DIR/plasmashell-svc.log" | grep -ai 'sky\.svc\|error\|qml' | head -20 | tr '\n' '|')"

@@ -48,9 +48,11 @@ wait_ev() {
 }
 # osd_trace <n>: the sky-osd layer surfaces created after log line n, one line each (trace of the panel's WAYLAND_DEBUG)
 osd_trace() {
-    python3 - "$PANEL_LOG" "$1" <<'EOF'
+    python3 - "$here/lib" "$PANEL_WIRE" "$1" <<'EOF'
 import re, sys
-path, start = sys.argv[1], int(sys.argv[2])
+sys.path.insert(0, sys.argv[1])
+import mergelog
+path, start = sys.argv[2], int(sys.argv[3])
 req = re.compile(r'(->|<-)\s*(?:\{[^}]*\}\s*)?([A-Za-z_0-9]+)[#@](\d+)\.([a-z_0-9]+),?\s*\((.*)\)\s*$')
 names, regions, live, recs, layers, xdg = {}, {}, {}, [], {}, {}
 def text(a):
@@ -75,7 +77,7 @@ for ln, line in enumerate(open(path, errors='replace'), 1):
         if r: regions[int(r.group(1))] = 'empty'
     elif iface == 'wl_region' and meth == 'add':
         regions[oid] = 'nonempty'
-    elif meth == 'get_layer_surface' and '"sky-osd"' in args and ln > start:
+    elif meth == 'get_layer_surface' and '"sky-osd"' in args and mergelog.stamp(line) is not None and mergelog.distance(mergelog.stamp(line), start % mergelog.MOD) > 0:
         lid = int(re.search(r'zwlr_layer_surface_v1[#@](\d+)', args).group(1))
         sid = int(re.search(r'wl_surface[#@](\d+)', args).group(1))
         o = re.search(r'wl_output[#@](\d+)', args)
@@ -137,11 +139,11 @@ osd_steps() {   # the steps of part A; rc in $rc
 
     echo 'STEP 1: sky-layout = 1/RU (tmp + rename) -> show RU; the layer surface; the badge centred on the output'
     shot_full osd-0-base
-    n=$(log_n); put "$OSD_RUN" sky-layout '1\nRU\n'
+    n=$(log_n); wire_from=$(date +%s%6N); put "$OSD_RUN" sky-layout '1\nRU\n'
     wait_ev "$n" 'event=osd state=show name=RU' 3 >/dev/null; sleep 0.5
     expect_ev "$n" 'event=osd state=show name=RU .*size=147x94' 1 'step 1: show RU, 147x94' || rc=1
     ev_since "$n" | grep -a 'event=osd' | sed 's/^/     /'
-    line=$(osd_trace "$n" | tail -1); echo "     $line"
+    line=$(osd_trace "$wire_from" | tail -1); echo "     $line"
     if [[ $line == *"layer=3 size=147x94 excl=-1"* && $line =~ kbd=(0|unset) && $line == *"input=empty"* ]]; then
         echo "OK   step 1: sky-osd on layer 3, set_size(147, 94), set_exclusive_zone(-1), keyboard interactivity ${BASH_REMATCH[1]}, empty input region"
     else echo 'FAIL step 1: the sky-osd layer surface requests differ'; rc=1; fi
@@ -157,15 +159,15 @@ osd_steps() {   # the steps of part A; rc in $rc
     if [[ $(printf '%s|' "$token") =~ ^[0-9a-f]{16}\|$ ]] && [[ $(od -An -c "$OSD_RUN/sky-layout-armed" | tr -d ' ') == *'\n' ]]; then
         echo "OK   step 2: sky-layout-armed = '$token' + newline"
     else echo "FAIL step 2: sky-layout-armed is '$(od -An -c "$OSD_RUN/sky-layout-armed" 2>&1 | tr -s ' ')'"; rc=1; fi
-    n=$(log_n); put "$OSD_RUN" sky-layout-input "$token\n"
+    n=$(log_n); wire_from=$(date +%s%6N); put "$OSD_RUN" sky-layout-input "$token\n"
     wait_ev "$n" 'event=osd state=hide' 3 >/dev/null; sleep 0.3
     expect_ev "$n" 'event=osd state=hide reason=input' 1 'step 2: hide reason=input' || rc=1
-    if grep -aqE "zwlr_layer_surface_v1[#@]$(sed -n 's/.* obj=\([0-9]*\) .*/\1/p' <<<"$line")\.destroy\(" < <(tail -n +"$(( n + 1 ))" "$PANEL_LOG"); then
+    if grep -aqE "zwlr_layer_surface_v1[#@]$(sed -n 's/.* obj=\([0-9]*\) .*/\1/p' <<<"$line")\.destroy\(" < <(python3 "$here/lib/mergelog.py" "$PANEL_LOG" "$PANEL_WIRE" --after-us "$wire_from"); then
         echo 'OK   step 2: zwlr_layer_surface_v1.destroy of the badge'
     else echo 'FAIL step 2: no destroy of the badge layer surface'; rc=1; fi
 
     echo 'STEP 3: 2/UA -> show UA; no input -> hide reason=timer ~4 s later; 2/UA again -> no show'
-    n=$(log_n); put "$OSD_RUN" sky-layout '2\nUA\n'
+    n=$(log_n); wire_from=$(date +%s%6N); put "$OSD_RUN" sky-layout '2\nUA\n'
     t0=$(wait_ev "$n" 'event=osd state=show name=UA' 3 || :)
     t1=$(wait_ev "$n" 'event=osd state=hide reason=timer' 7 || :)
     expect_ev "$n" 'event=osd state=show name=UA' 1 'step 3: show UA' || rc=1
@@ -174,24 +176,24 @@ osd_steps() {   # the steps of part A; rc in $rc
         dt=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
         if awk -v d="$dt" 'BEGIN { exit !(d >= 3.5 && d <= 5) }'; then echo "OK   step 3: show -> timer hide $dt s"; else echo "FAIL step 3: show -> timer hide $dt s (want 3.5-5)"; rc=1; fi
     fi
-    n=$(log_n); put "$OSD_RUN" sky-layout '2\nUA\n'; sleep 1
+    n=$(log_n); wire_from=$(date +%s%6N); put "$OSD_RUN" sky-layout '2\nUA\n'; sleep 1
     expect_ev "$n" 'event=osd state=show' 0 'step 3: the same name again shows nothing' || rc=1
 
     echo 'STEP 4: 0/EN -> show; while visible 1/RU -> the badge shows RU, the hide time restarts'
-    n=$(log_n); put "$OSD_RUN" sky-layout '0\nEN\n'
+    n=$(log_n); wire_from=$(date +%s%6N); put "$OSD_RUN" sky-layout '0\nEN\n'
     t0=$(wait_ev "$n" 'event=osd state=show name=EN' 3 || :); sleep 2
-    local n2; n2=$(log_n); put "$OSD_RUN" sky-layout '1\nRU\n'
+    local n2; n2=$(log_n); wire_from2=$(date +%s%6N); put "$OSD_RUN" sky-layout '1\nRU\n'
     t1=$(wait_ev "$n2" 'event=osd state=show name=RU' 3 || :)
     expect_ev "$n" 'event=osd state=show name=EN' 1 'step 4: show EN' || rc=1
     expect_ev "$n2" 'event=osd state=show name=RU' 1 'step 4: show RU while EN is visible' || rc=1
     expect_ev "$n2" 'event=osd state=hide' 0 'step 4: no hide between EN and RU' || rc=1
     local t2; t2=$(wait_ev "$n2" 'event=osd state=hide reason=timer' 7 || :)
     ev_since "$n" | grep -a 'event=osd' | sed 's/^/     /'
-    osd_trace "$n" | sed 's/^/     /'
-    case $(osd_trace "$n" | grep -c OSDSURF) in
+    osd_trace "$wire_from" | sed 's/^/     /'
+    case $(osd_trace "$wire_from" | grep -c OSDSURF) in
         1) echo 'OK   step 4: one layer surface for EN and RU (repainted in place, not re-created)';;
         2) echo 'OK   step 4: RU re-created the layer surface (two get_layer_surface)';;
-        *) echo "FAIL step 4: $(osd_trace "$n" | grep -c OSDSURF) sky-osd layer surfaces for EN+RU"; rc=1;;
+        *) echo "FAIL step 4: $(osd_trace "$wire_from" | grep -c OSDSURF) sky-osd layer surfaces for EN+RU"; rc=1;;
     esac
     if [[ -n $t1 && -n $t2 ]]; then
         dt=$(awk -v a="$t1" -v b="$t2" 'BEGIN { printf "%.2f", b - a }')
@@ -202,18 +204,18 @@ osd_steps() {   # the steps of part A; rc in $rc
     echo 'STEP 5: active-screen moves a visible badge (second output), an unknown name -> the main output'
     second=$(tr ' ' '\n' <<<"$names" | grep -vx Virtual-0 | head -1)
     if [[ -z $second ]]; then echo 'NOT RUN step 5: one output only'; rc=1; else
-        n=$(log_n); put "$OSD_RUN" sky-layout '2\nUA\n'
+        n=$(log_n); wire_from=$(date +%s%6N); put "$OSD_RUN" sky-layout '2\nUA\n'
         wait_ev "$n" 'event=osd state=show name=UA' 3 >/dev/null; sleep 0.3
-        n2=$(log_n); put "$OSD_RUN" sky-genmon/active-screen "$second\n"
+        n2=$(log_n); wire_from2=$(date +%s%6N); put "$OSD_RUN" sky-genmon/active-screen "$second\n"
         wait_ev "$n2" 'event=osd state=move' 2 >/dev/null; sleep 0.3
         expect_ev "$n2" "event=osd state=move output=$second" 1 "step 5: move to $second" || rc=1
-        line=$(osd_trace "$n2" | tail -1); echo "     $line"
+        line=$(osd_trace "$wire_from2" | tail -1); echo "     $line"
         if [[ $line == *" out=$second "* ]]; then echo "OK   step 5: a new get_layer_surface on $second"
         else echo "FAIL step 5: no new sky-osd layer surface on $second"; rc=1; fi
-        n2=$(log_n); put "$OSD_RUN" sky-genmon/active-screen 'Nowhere-9\n'
+        n2=$(log_n); wire_from2=$(date +%s%6N); put "$OSD_RUN" sky-genmon/active-screen 'Nowhere-9\n'
         wait_ev "$n2" 'event=osd state=move' 2 >/dev/null; sleep 0.3
         expect_ev "$n2" 'event=osd state=move output=Virtual-0' 1 'step 5: an unknown name -> the main output Virtual-0' || rc=1
-        line=$(osd_trace "$n2" | tail -1); echo "     $line"
+        line=$(osd_trace "$wire_from2" | tail -1); echo "     $line"
         if [[ $line == *" out=$OSD_MAIN_OUT "* || $line == *" out=Virtual-0 "* ]]; then echo "OK   step 5: a new get_layer_surface on the main output ($OSD_MAIN_OUT)"
         else echo 'FAIL step 5: no new sky-osd layer surface on the main output'; rc=1; fi
         ev_since "$n" | grep -a 'event=osd' | sed 's/^/     /'
@@ -226,7 +228,7 @@ osd_steps() {   # the steps of part A; rc in $rc
     echo "     bench KWin layouts: $(tr '\n' ' ' <<<"$list")"
     if [[ $(grep -oiwE 'us|ru|ua' <<<"$list" | sort -u | wc -l) -ge 2 ]]; then
         echo "     layout before: $(timeout 3 qdbus6 org.kde.keyboard /Layouts org.kde.KeyboardLayouts.getLayout 2>&1)"
-        n=$(log_n); mark 'switchToNextLayout'
+        n=$(log_n); wire_from=$(date +%s%6N); mark 'switchToNextLayout'
         timeout 3 qdbus6 org.kde.keyboard /Layouts org.kde.KeyboardLayouts.switchToNextLayout >/dev/null 2>&1 || echo '     switchToNextLayout call failed'
         sleep 1.5
         echo "     layout after: $(timeout 3 qdbus6 org.kde.keyboard /Layouts org.kde.KeyboardLayouts.getLayout 2>&1)"

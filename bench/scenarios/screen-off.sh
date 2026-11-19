@@ -50,7 +50,7 @@ run_scenario() {
     expect_ev "$n" 'event=screen-on output=Virtual-1' 1 'Virtual-1 woke (request)' || rc=1
     expect_ev "$n" 'event=fire-visible .*visible=true reason=-' 2 'fire resumes on both outputs (request)' || rc=1
     # since step 1.4 the panels also animate (fire 60 ms, clock 1 s): the wake is the commit with the whole buffer as damage
-    c2=$(python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'dpms on')" "$(mark_time 'on settled')" --count-full | sed -n 's/^FULL_COMMITS=\([0-9]*\).*/\1/p')
+    c2=$(python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$PANEL_WIRE" "$(mark_time 'dpms on')" "$(mark_time 'on settled')" --count-full | sed -n 's/^FULL_COMMITS=\([0-9]*\).*/\1/p')
     echo "WAKE_COMMITS=$c2 whole-buffer redraws (one per panel = 2; ticks after the wake are cell commits)"
     [[ $c2 == 2 ]] || { echo 'FAIL: wake must redraw each panel once'; rc=1; }
     # (3b) wake by input: off again, then a pointer event reaches KWin's DPMS input filter
@@ -69,7 +69,7 @@ run_scenario() {
     kill -9 "$panel_pid"; wait "$panel_pid" 2>/dev/null
     start_panel "$PANEL_BENCH_DIR/panel-run2.wl.log" || return 1
     sleep 3
-    PANEL_LOG="$PANEL_BENCH_DIR/panel-run2.wl.log"
+    PANEL_LOG="$PANEL_BENCH_DIR/panel-run2.log"; PANEL_WIRE="$PANEL_BENCH_DIR/panel-run2.wl.log"; export PANEL_LOG PANEL_WIRE
     expect_ev 0 'event=dpms-supported' 2 'run 2: dpms objects' || rc=1
     expect_ev 0 'event=screen-off' 2 'run 2: starts dark, from the protocol' || rc=1
     expect_ev 0 'event=fire-visible .*visible=false reason=screen-off' 2 'run 2: paused from the first verdict' || rc=1

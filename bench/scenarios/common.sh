@@ -14,4 +14,4 @@ geom() {
         V0-spacer) echo 600;; V0-dock) echo 1500;; V0-systray-wifi) echo 2190;; V1-clock) echo 4839;; V1-gpu) echo 4452;; *) echo "unknown geometry $1" >&2; return 1;; esac; fi
 }
 # panel_state_check <expected live panel count>: wire rows of the CURRENT panel trace against the R5 rows
-panel_state_check() { $WLCHECK check "$PANEL_BENCH_DIR/panel.wl.log" --outputs "$1"; }
+panel_state_check() { $WLCHECK check "$PANEL_WIRE" --outputs "$1"; }

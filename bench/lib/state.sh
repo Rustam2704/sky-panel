@@ -1,5 +1,6 @@
 # helpers of the state-input scenarios (plan step 1.7: fullscreen, screen-off, state-loss); sourced inside the bench, never alone.
-PANEL_LOG="${PANEL_LOG:-$PANEL_BENCH_DIR/panel.wl.log}"
+PANEL_LOG="${PANEL_LOG:-$PANEL_BENCH_DIR/panel.log}"
+PANEL_WIRE="${PANEL_WIRE:-$PANEL_BENCH_DIR/panel.wl.log}"
 # log_n: number of lines of the panel log now (a position to ask "what happened since")
 log_n() { wc -l <"$PANEL_LOG"; }
 # ev_since <n>: the panel's own `sky-panel: event=` lines after line n
@@ -14,7 +15,7 @@ expect_ev() {
 mark_time() { awk -v m="$1" 'index($0, " " m) { t = $1 } END { print t }' "$PANEL_BENCH_DIR/marks.txt"; }
 # commits_between <label0> <label1>: total wl_surface.commit of the panel's layer surfaces between two marks
 commits_between() {
-    python3 "$here/lib/wlcheck.py" idle "$PANEL_LOG" "$(mark_time "$1")" "$(mark_time "$2")" | awk '/^IDLE .*commits=/ { split($0, a, "commits="); split(a[2], b, " "); s += b[1] } END { print s + 0 }'
+    python3 "$here/lib/wlcheck.py" idle "$PANEL_WIRE" "$(mark_time "$1")" "$(mark_time "$2")" | awk '/^IDLE .*commits=/ { split($0, a, "commits="); split(a[2], b, " "); s += b[1] } END { print s + 0 }'
 }
 # ctxt_switches <pid>: voluntary + involuntary context switches summed over all threads (a thread that sleeps in poll adds none)
 ctxt_switches() {

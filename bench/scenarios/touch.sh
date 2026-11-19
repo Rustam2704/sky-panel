@@ -40,8 +40,8 @@ JS
     if panel_alive; then
         mark 'tap on the panel (V0-clock)'
         finput tap "$(geom V0-clock)" 23 120; sleep 2
-        echo "PANEL_wl_touch_down=$(grep -c 'wl_touch[#@][0-9]*.down' "$PANEL_BENCH_DIR/panel.wl.log" || :)"
-        grep -q 'wl_touch[#@][0-9]*.down' "$PANEL_BENCH_DIR/panel.wl.log" || { echo 'PANEL_DID_NOT_GET_TOUCH'; rc=1; }
+        echo "PANEL_wl_touch_down=$(grep -c 'wl_touch[#@][0-9]*.down' "$PANEL_WIRE" || :)"
+        grep -q 'wl_touch[#@][0-9]*.down' "$PANEL_WIRE" || { echo 'PANEL_DID_NOT_GET_TOUCH'; rc=1; }
     else echo 'SKIP panel part: no sky-panel (reference-client rows above are the bench result)'; fi
     return "$rc"
 }

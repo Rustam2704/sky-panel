@@ -170,13 +170,15 @@ fi
 source "$here/scenarios/$scenario.sh"   # defines the scenario's functions early: scenario_pre_panel may need the bus
 if declare -F scenario_pre_panel >/dev/null; then scenario_pre_panel || exit 1; fi
 # the Rust panel (WAYLAND_DEBUG=1 trace is the layer-request oracle comparison input)
+PANEL_LOG="$PANEL_BENCH_DIR/panel.log"; PANEL_WIRE="$PANEL_BENCH_DIR/panel.wl.log"
+export PANEL_LOG PANEL_WIRE
 if [[ -x $PANEL_BENCH_DIR/bin/sky-panel ]]; then
     # shellcheck disable=SC2086
-    WAYLAND_DEBUG=1 SKY_PANEL_DEBUG=1 sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_BENCH_DIR/panel.wl.log" 2>&1 &
+    WAYLAND_DEBUG=1 SKY_PANEL_DEBUG=1 SKY_PANEL_LOG_FILE="$PANEL_LOG" sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_WIRE" 2>&1 &
     panel_pid=$!
     echo "BENCH_SKY_PANEL_PID=$panel_pid"
     sleep "${PANEL_RUST_SETTLE:-3}"
-    kill -0 "$panel_pid" 2>/dev/null || { echo 'FAIL: sky-panel exited at start'; tail -20 "$PANEL_BENCH_DIR/panel.wl.log"; exit 1; }
+    kill -0 "$panel_pid" 2>/dev/null || { echo 'FAIL: sky-panel exited at start'; tail -20 "$PANEL_LOG" "$PANEL_WIRE"; exit 1; }
 else
     echo 'SKY_PANEL=missing: no built binary (rust/target/debug/sky-panel); panel assertions are SKIPped, infrastructure still runs'
 fi
@@ -195,7 +197,7 @@ if [[ -n $panel_pid ]]; then
 fi
 [[ ! -s $PANEL_BENCH_DIR/shell.pid ]] || shell_pid=$(cat "$PANEL_BENCH_DIR/shell.pid")
 [[ -z $shell_pid ]] || { kill -0 "$shell_pid" 2>/dev/null && echo 'PLASMASHELL_ALIVE=yes' || { echo 'PLASMASHELL_ALIVE=no'; scenario_status=1; }; }
-echo "LOG_PANEL=$PANEL_BENCH_DIR/panel.wl.log LOG_PLASMASHELL=$PANEL_BENCH_DIR/plasmashell.log"
+echo "LOG_PANEL=$PANEL_LOG LOG_PANEL_WIRE=$PANEL_WIRE LOG_PLASMASHELL=$PANEL_BENCH_DIR/plasmashell.log"
 if [[ $scenario_status == 0 ]]; then verdict=PASS
 elif [[ $scenario_status == 77 ]]; then verdict=SKIP; scenario_status=0
 else verdict=FAIL; fi

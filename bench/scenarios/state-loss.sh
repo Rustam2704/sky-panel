@@ -83,7 +83,7 @@ run_scenario() {
     kill -9 "$panel_pid"; wait "$panel_pid" 2>/dev/null
     start_panel "$PANEL_BENCH_DIR/panel-run2.wl.log" || return 1
     sleep 2
-    PANEL_LOG="$PANEL_BENCH_DIR/panel-run2.wl.log"
+    PANEL_LOG="$PANEL_BENCH_DIR/panel-run2.log"; PANEL_WIRE="$PANEL_BENCH_DIR/panel-run2.wl.log"; export PANEL_LOG PANEL_WIRE
     expect_ev 0 'event=fire-visible .*visible=true reason=-' 2 'run 2: starts with no producers: fire runs, nothing hangs' || rc=1
     expect_ev 0 'event=genmon-owner present=false' 1 'run 2: genmond absent' || rc=1
     start_genmond || return 1

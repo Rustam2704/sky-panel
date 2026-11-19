@@ -42,7 +42,7 @@ run_scenario() {
     expect_ev "$n" 'event=fire-visible output=Virtual-0' 0 'no verdict change on the other output' || rc=1
     # step 1.4: a hidden panel is silent (no fire step, no clock second); the visible one keeps animating
     mark 'fs window start'; sleep 4; mark 'fs window end'
-    oc=$(python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$(mark_time 'fs window start')" "$(mark_time 'fs window end')" --count-full | sed -n 's/^OUTPUT_COMMITS //p')
+    oc=$(python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$PANEL_WIRE" "$(mark_time 'fs window start')" "$(mark_time 'fs window end')" --count-full | sed -n 's/^OUTPUT_COMMITS //p')
     echo "FULLSCREEN_WINDOW commits per output: $oc"
     [[ $oc == *"Virtual-1=0"* && $oc != *"Virtual-0=0"* ]] || { echo "FAIL: the covered panel must not commit and the other one must keep animating: $oc"; rc=1; }
     [[ $out == *"output=Virtual-1 fullScreen=true layer=5" ]] || { echo "FAIL: fullscreen window not on Virtual-1 at layer 5: $out"; rc=1; }
@@ -68,7 +68,7 @@ run_scenario() {
     kill -9 "$panel_pid"; wait "$panel_pid" 2>/dev/null
     start_panel "$PANEL_BENCH_DIR/panel-run2.wl.log" || return 1
     sleep 2
-    PANEL_LOG="$PANEL_BENCH_DIR/panel-run2.wl.log"
+    PANEL_LOG="$PANEL_BENCH_DIR/panel-run2.log"; PANEL_WIRE="$PANEL_BENCH_DIR/panel-run2.wl.log"; export PANEL_LOG PANEL_WIRE
     echo "RUN2 verdicts: V0=$(last_verdict 0 Virtual-0) V1=$(last_verdict 0 Virtual-1)  (window on $(window_info fs-r rust-bench-fs))"
     out=$(window_info fs-r2 rust-bench-fs)
     case $out in

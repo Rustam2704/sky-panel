@@ -67,7 +67,7 @@ run_scenario() {
     finput move 1500 700; sleep 1
     mark end
     grep -a 'event=menu\|event=settings-open' "$PANEL_LOG" | sed 's/^/LOG /'
-    python3 "$here/lib/tipcheck.py" rclick "$PANEL_LOG" "$PANEL_BENCH_DIR/marks.txt" "$out" || rc=1
+    python3 "$here/lib/tipcheck.py" rclick "$PANEL_LOG" "$PANEL_WIRE" "$PANEL_BENCH_DIR/marks.txt" "$out" || rc=1
     kill "${keyboard_pid:-0}" 2>/dev/null || :
     panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"

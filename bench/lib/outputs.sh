@@ -1,7 +1,8 @@
 # helpers of the output / crash scenarios (plan steps 1.2 and 1.8); sourced by the scenarios inside the bench, never alone.
 OUTPUTSCHECK="python3 $here/lib/outputscheck.py"
 SURFACECHECK="python3 $here/lib/surfacecheck.py"
-PANEL_LOG="$PANEL_BENCH_DIR/panel.wl.log"
+PANEL_LOG="${PANEL_LOG:-$PANEL_BENCH_DIR/panel.log}"
+PANEL_WIRE="${PANEL_WIRE:-$PANEL_BENCH_DIR/panel.wl.log}"
 # enabled_names: connector names of the enabled outputs of the bench KWin, sorted, one line
 enabled_names() { kscreen-doctor -j | python3 -c 'import json,sys; print(" ".join(sorted(x["name"] for x in json.load(sys.stdin)["outputs"] if x.get("enabled"))))'; }
 # expect_roles <names>: `Virtual-0:main,Virtual-1:copy` by the ORIGINAL rule (sky-panel.js:202: eDP-* is main, the rest copy);
@@ -23,24 +24,28 @@ check_outputs() {
     local label=$1 clam=${2:-} names expect n rc=0 count
     sleep "${PANEL_RUST_OUTPUT_SETTLE:-3}"
     names=$(enabled_names); expect=$(expect_roles $names); count=$(wc -w <<<"$names")
-    n=$(wc -l <"$PANEL_LOG")
+    n=$(date +%s%6N)
     mark "state $label"
     echo "STATE $label enabled=[$names] expect=[$expect]"
-    $OUTPUTSCHECK state "$PANEL_LOG" "$n" --expect "$expect" ${clam:+--clamshell "$clam"} || rc=1
-    $WLCHECK check "$PANEL_LOG" --outputs "$count" || rc=1
-    $SURFACECHECK "$PANEL_LOG" --outputs "$count" >"$PANEL_BENCH_DIR/surfacecheck-$label.out" || { rc=1; grep FAIL "$PANEL_BENCH_DIR/surfacecheck-$label.out"; }
+    $OUTPUTSCHECK state "$PANEL_LOG" "$PANEL_WIRE" "$n" --expect "$expect" ${clam:+--clamshell "$clam"} || rc=1
+    $WLCHECK check "$PANEL_WIRE" --outputs "$count" || rc=1
+    $SURFACECHECK "$PANEL_WIRE" --outputs "$count" >"$PANEL_BENCH_DIR/surfacecheck-$label.out" || { rc=1; grep FAIL "$PANEL_BENCH_DIR/surfacecheck-$label.out"; }
     panel_alive || { echo "PANEL_DEAD at $label"; rc=1; }
     return "$rc"
 }
-# start_panel <log>: a new sky-panel process, WAYLAND_DEBUG trace in <log> (the stand-in for systemd Restart= of step 5.5)
+# start_panel <events .log or wire .wl.log>: a new sky-panel process (the stand-in for systemd Restart=)
 start_panel() {
-    PANEL_LOG=$1
-    WAYLAND_DEBUG=${PANEL_WAYLAND_DEBUG:-1} SKY_PANEL_DEBUG=1 sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_LOG" 2>&1 &
+    local base=${1%.wl.log}
+    base=${base%.log}
+    PANEL_LOG=$base.log
+    PANEL_WIRE=$base.wl.log
+    export PANEL_LOG PANEL_WIRE
+    WAYLAND_DEBUG=${PANEL_WAYLAND_DEBUG:-1} SKY_PANEL_DEBUG=1 SKY_PANEL_LOG_FILE="$PANEL_LOG" sky-panel ${PANEL_RUST_ARGS:-} >"$PANEL_WIRE" 2>&1 &
     panel_pid=$!
     export panel_pid
     sleep "${PANEL_RUST_SETTLE:-3}"
-    kill -0 "$panel_pid" 2>/dev/null || { echo "PANEL_START_FAILED: $(tail -5 "$PANEL_LOG")"; return 1; }
-    echo "PANEL_PID=$panel_pid LOG=$PANEL_LOG"
+    kill -0 "$panel_pid" 2>/dev/null || { echo "PANEL_START_FAILED: $(tail -5 "$PANEL_LOG" "$PANEL_WIRE")"; return 1; }
+    echo "PANEL_PID=$panel_pid LOG=$PANEL_LOG WIRE=$PANEL_WIRE"
 }
 # kwin_print <tag> <js>: run a KWin script on the PRIVATE bus whose body `<js>` calls print(...) once with a string; echoes that string
 # (journal technique of fullscreen.sh: the bench KWin's print() goes to the user journal, QT_CATEGORY=js, unit = the bench scope).

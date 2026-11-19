@@ -17,7 +17,6 @@ Verbs: ctl ARG..   `systemctl --user ARG..` on the private manager (first word f
        burst UNIT N          N kills, each as soon as the restarted main process runs; JSON per kill (the pause systemd announced,
                              RestartUSecNext, and the measured one) and the unit state right after the last restart
        quit                  `systemctl --user exit`, the server ends
-  unitcheck.py unmix IN OUT           separate the panel's own `sky-panel: event=` lines from libwayland's WAYLAND_DEBUG lines where the two writers (one stderr)
                                       interleaved inside a line, so lib/wlcheck.py reads whole wire lines
   unitcheck.py flap EVENTS KILL_MS BASELINE   flap numbers from the KWin monitor log (lines `RUSTFLAP <ms> <tag> <class> <output> <areas>`)
 Only the private manager is addressed (its socket is in RT); the live manager is never touched, no scope is made in it."""
@@ -274,36 +273,6 @@ def call(sock_path, verb, args):
     return json.loads(reply)
 
 
-def unmix(source_path, target_path):
-    """Two writers share one stderr: libwayland writes `[ts][rs]` then ` -> request(args)` in pieces, the panel writes whole event lines.
-    An event line can land (a) after `[ts][rs]` (the request text follows on the next line) or (b) after the request text (its newline
-    follows). Writes the event line first and the wire line whole."""
-    import re
-    pending = None
-    with open(source_path, encoding="utf-8", errors="replace") as source, open(target_path, "w", encoding="utf-8") as target:
-        for raw in source:
-            line = raw.rstrip("\n")
-            if pending is not None and line.startswith(" ->"):
-                target.write(pending + line + "\n")
-                pending = None
-                continue
-            if pending is not None:
-                target.write(pending + "\n")
-                pending = None
-            match = re.match(r"^(\[\d+\.\d+\]\[rs\])(.*?)(sky-panel: event=.*)$", line)
-            if not match:
-                target.write(line + "\n")
-                continue
-            target.write(match.group(3) + "\n")
-            if match.group(2):
-                target.write(match.group(1) + match.group(2) + "\n")
-            else:
-                pending = match.group(1)
-    if pending is not None:
-        with open(target_path, "a", encoding="utf-8") as target:
-            target.write(pending + "\n")
-
-
 def analyse_flap(events, kill_ms, baseline):
     """events: [(ms, tag, class, output, areas)], areas like 'Virtual-0=47,Virtual-1=47'; baseline: the areas string before the kill.
     Returns gone_ms (first dock remove after the kill), released_ms (first event after the kill whose areas differ from the baseline),
@@ -356,9 +325,6 @@ def main(argv):
         sys.stdout.write(reply.get("out", ""))
         sys.stderr.write(reply.get("err", "") or reply.get("error", ""))
         return reply.get("rc", 1)
-    if len(argv) == 3 and argv[0] == "unmix":
-        unmix(argv[1], argv[2])
-        return 0
     if len(argv) == 4 and argv[0] == "flap":
         print(json.dumps(analyse_flap(parse_events(argv[1]), float(argv[2]), argv[3])))
         return 0

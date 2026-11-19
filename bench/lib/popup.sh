@@ -1,7 +1,8 @@
 # helpers of the popup-state scenario (plan step 2.4b: popup) and of the scenarios that open the panel's own menus (clicks, shortcuts);
 # sourced inside the bench, never alone. The producers of the popup state: the REAL KWin script sky-popups (the repo copy, loaded into the
 # bench KWin) for native applet popups, and the Rust panel itself (its own menu windows) as the server of org.sky.PopupState.
-PANEL_LOG="${PANEL_LOG:-$PANEL_BENCH_DIR/panel.wl.log}"
+PANEL_LOG="${PANEL_LOG:-$PANEL_BENCH_DIR/panel.log}"
+PANEL_WIRE="${PANEL_WIRE:-$PANEL_BENCH_DIR/panel.wl.log}"
 # load_popups: the real sky-popups script into the bench KWin (it calls org.sky.PopupState.Set on every window event)
 load_popups() {
     local id

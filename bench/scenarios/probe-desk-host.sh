@@ -80,7 +80,7 @@ dh_rclick() {
     finput key 1; sleep 1.5
     dh_shot "$1-esc"; dh_diff "$2" "$1-esc" "after Esc ($1)"
 }
-dh_hostlog() { grep -a 'event=stock-applet-host' "$1" | sed 's/^[^s]*sky-panel: //' | sed "s/^/HOSTLOG $2: /"; }
+dh_hostlog() { grep -a 'event=stock-applet-host' "$1" | sed 's/^.*sky-panel: //' | sed "s/^/HOSTLOG $2: /"; }
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"
@@ -93,7 +93,7 @@ run_scenario() {
 
     echo '=== PHASE stock (org.kde.plasma.folder) ==='
     dh_state | sed 's/^/STATE stock: /'
-    dh_hostlog "$PANEL_BENCH_DIR/panel.wl.log" stock
+    dh_hostlog "$PANEL_LOG" stock
     dh_owners
     finput move 1028 1200; sleep 1
     dh_shot stock-desktop; dh_wallpaper stock-desktop
@@ -128,7 +128,7 @@ run_scenario() {
     echo '=== PHASE host (org.sky.desk) ==='
     echo "QML/PACKAGE messages: $(grep -av '^\[' "$PANEL_BENCH_DIR/plasmashell-host.log" | grep -ai 'sky\.desk\|containment\|error\|qml' | head -25 | tr '\n' '|')"
     dh_state | sed 's/^/STATE host: /'
-    dh_hostlog "$PANEL_BENCH_DIR/panel.wl.log" 'panel log after the shell restart' | tail -8
+    dh_hostlog "$PANEL_LOG" 'panel log after the shell restart' | tail -8
     dh_owners
     finput move 1028 1200; sleep 1
     dh_shot host-desktop; dh_wallpaper host-desktop
@@ -175,7 +175,7 @@ run_scenario() {
     kill "$panel_pid" 2>/dev/null; wait "$panel_pid" 2>/dev/null
     start_panel "$PANEL_BENCH_DIR/panel2.wl.log" || return 1
     sleep 5
-    dh_hostlog "$PANEL_BENCH_DIR/panel2.wl.log" 'panel restart'
+    dh_hostlog "$PANEL_LOG" 'panel restart'
     dh_state | sed 's/^/STATE after panel restart: /'
     dh_owners
     if [[ ${N2_STEP7:-0} == 1 ]]; then

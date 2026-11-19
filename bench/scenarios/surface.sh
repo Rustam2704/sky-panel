@@ -12,6 +12,6 @@ run_scenario() {
     finput move 300 400; sleep 1
     finput move 1800 20; sleep 1
     local rc=0
-    python3 "$here/lib/surfacecheck.py" "$PANEL_BENCH_DIR/panel.wl.log" --outputs 2 --expect-scales 120,168 --expect-cursor | tee "$PANEL_BENCH_DIR/surfacecheck.out" || rc=$?
+    python3 "$here/lib/surfacecheck.py" "$PANEL_WIRE" --outputs 2 --expect-scales 120,168 --expect-cursor | tee "$PANEL_BENCH_DIR/surfacecheck.out" || rc=$?
     return "$rc"
 }

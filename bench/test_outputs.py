@@ -23,9 +23,25 @@ RUN2_LIVE = 231   # last line before the SIGTERM shutdown of run 2
 
 
 def check(*args):
-    r = subprocess.run([sys.executable, str(LIB / "outputscheck.py"), *map(str, args)], capture_output=True, text=True, timeout=60,
-                       env={k: v for k, v in os.environ.items() if k != "SKY_PANEL_NAMESPACE"})
-    return r.returncode, r.stdout
+    with tempfile.TemporaryDirectory(prefix="outputscheck-split-", dir="/tmp") as tmp:
+        if args[0] in ("state", "fingerprint"):
+            events, wire = Path(tmp) / "events.log", Path(tmp) / "wire.log"
+            ev, wl = [], []
+            for i, line in enumerate(Path(args[1]).read_text().splitlines(), 1):
+                if "sky-panel: event=" in line:
+                    ev.append(f"[{i}.000] {line[line.index('sky-panel: event='):]}\n")
+                elif line.startswith('['):
+                    wl.append(f"[{i}.000]{line.split(']', 1)[1]}\n")
+            events.write_text(''.join(ev)); wire.write_text(''.join(wl))
+            if args[0] == "state":
+                args = (args[0], events, wire, (int(args[2]) + 1) * 1000, *args[3:])
+            elif len(args) > 2:
+                args = (args[0], events, wire, (int(args[2]) + 1) * 1000, *args[3:])
+            else:
+                args = (args[0], events, wire)
+        r = subprocess.run([sys.executable, str(LIB / "outputscheck.py"), *map(str, args)], capture_output=True, text=True, timeout=60,
+                           env={k: v for k, v in os.environ.items() if k != "SKY_PANEL_NAMESPACE"})
+        return r.returncode, r.stdout
 
 
 class StateTest(unittest.TestCase):

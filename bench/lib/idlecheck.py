@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""idlecheck.py LOG T0_EPOCH T1_EPOCH [--fire yes|no|hidden | --count-full]   (plan step 1.4, BENCH idle)
+"""idlecheck.py EVENTS WIRE T0_EPOCH T1_EPOCH [--fire yes|no|hidden | --count-full]   (plan step 1.4, BENCH idle)
 
-Reads the WAYLAND_DEBUG trace + the `sky-panel: event=scene ...` lines of ONE sky-panel run (panel.wl.log) and, for every panel
+Reads one run's wire trace and `sky-panel: event=scene ...` lines from its separate events file and, for every panel
 surface, inside the window [T0, T1] (epoch seconds from the scenario's marks):
   * commits, commits per second, frame requests, attaches (like S1-bench/idle.py),
   * the damage rectangles of every commit (the `damage_buffer` requests before it) and which part of the scene each belongs to
@@ -13,17 +13,16 @@ surface, inside the window [T0, T1] (epoch seconds from the scenario's marks):
 Prints `IDLECHECK ...` lines and `IDLECHECK_RESULT PASS|FAIL`; exit 1 on FAIL."""
 import collections, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import wlparse
+import wlparse, mergelog
 from wlparse import parse
 
 FIELD = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S+)')
 
 
-def scene_lines(path):
+def scene_lines(path, wire):
     """surface id -> last `scene` event's fields {output, buffer, rects: {name: (x0,y0,x1,y1)}}"""
     out = {}
-    with open(path, errors='replace') as fh:
-        for line in fh:
+    for line in mergelog.merge(path, wire):
             if 'sky-panel: event=scene ' not in line:
                 continue
             f = {k: v.strip('"') for k, v in FIELD.findall(line)}
@@ -39,10 +38,10 @@ def inside(r, big):
     return big is not None and r[0] >= big[0] and r[1] >= big[1] and r[0] + r[2] <= big[2] and r[1] + r[3] <= big[3]
 
 
-def count_full(path, e0, e1):
+def count_full(path, wire, e0, e1):
     """`FULL_COMMITS=<n>`: commits in the window whose damage is the whole buffer of the surface (a full redraw), over all panels."""
-    scenes = scene_lines(path)
-    objs, events = parse(path)
+    scenes = scene_lines(path, wire)
+    objs, events = parse(wire)
     a, b = wlparse.to_log_clock(e0), wlparse.to_log_clock(e1)
     pending, full, total = collections.defaultdict(list), 0, 0
     by_output = collections.Counter({sc['output']: 0 for sc in scenes.values()})
@@ -64,16 +63,16 @@ def count_full(path, e0, e1):
 
 
 def main(argv):
-    if len(argv) < 4:
+    if len(argv) < 5:
         print(__doc__)
         return 2
-    path, e0, e1 = argv[1], float(argv[2]), float(argv[3])
+    path, wire, e0, e1 = argv[1], argv[2], float(argv[3]), float(argv[4])
     if '--count-full' in argv:
-        return count_full(argv[1], float(argv[2]), float(argv[3]))
+        return count_full(path, wire, e0, e1)
     mode = argv[argv.index('--fire') + 1] if '--fire' in argv else 'yes'
     fire_expected = mode == 'yes'
-    scenes = scene_lines(path)
-    objs, events = parse(path)
+    scenes = scene_lines(path, wire)
+    objs, events = parse(wire)
     a, b = wlparse.to_log_clock(e0), wlparse.to_log_clock(e1)
     dur = b - a
     problems = []

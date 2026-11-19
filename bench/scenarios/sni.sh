@@ -66,20 +66,20 @@ run_scenario() {
     close_all() { finput left 700 500; sleep "$pause"; }
     open_grid() {
         grid_open_now && close_all
-        read -r x y <<<"$(tray_area)"; gn=$(log_n); finput left "$x" "$y"; sleep "$pause"
+        read -r x y <<<"$(tray_area)"; gn=$(log_n); gtime=$(date +%s%6N); finput left "$x" "$y"; sleep "$pause"
         wait_ev "$gn" 'event=tray-popup-placed popup=grid' 1 5 || true
         read -r px py pw ph <<<"$(ev_since "$gn" | grep -a 'tray-popup-placed popup=grid' | tail -1 | sed -E 's/.* x=(-?[0-9]+) y=(-?[0-9]+) w=([0-9]+) h=([0-9]+).*/\1 \2 \3 \4/')"
     }
     cell_y() { echo $(( py + 6 + 22 )); }
     cell_x() { echo $(( px + 6 + 44 * $1 + 22 )); }
-    popup_commits() { # <first line> <mark0> <mark1>: wl_surface.commit of the first xdg_popup created after that line, between two marks
-        python3 - "$here/lib" "$PANEL_LOG" "$1" "$(mark_time "$2")" "$(mark_time "$3")" <<'PY'
+    popup_commits() { # <epoch microseconds> <mark0> <mark1>: wl_surface.commit of the first xdg_popup created after that instant
+        python3 - "$here/lib" "$PANEL_WIRE" "$1" "$(mark_time "$2")" "$(mark_time "$3")" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import wlparse
 objs, events = wlparse.parse(sys.argv[2])
-first, a, b = int(sys.argv[3]), wlparse.to_log_clock(float(sys.argv[4])), wlparse.to_log_clock(float(sys.argv[5]))
-target = next((o.surface for i, (t, d, o, m, args, q, disc) in enumerate(events) if wlparse.LINENOS[i] > first and d == '->' and o.iface == 'xdg_surface' and m == 'get_popup'), None)
+first, a, b = wlparse.to_log_clock(int(sys.argv[3]) / 1e6), wlparse.to_log_clock(float(sys.argv[4])), wlparse.to_log_clock(float(sys.argv[5]))
+target = next((o.surface for i, (t, d, o, m, args, q, disc) in enumerate(events) if t > first and d == '->' and o.iface == 'xdg_surface' and m == 'get_popup'), None)
 print('NOPOPUP' if target is None else sum(1 for (t, d, o, m, args, q, disc) in events if d == '->' and o is target and m == 'commit' and a <= t < b))
 PY
     }
@@ -90,10 +90,10 @@ PY
     open_grid
     expect_ev "$gn" 'event=tray-popup state=open panel=[0-9]+ cells=4 ' 1 'the grid opens with four icons' || rc=1
     # R-20: an open grid repaints when an icon changes (no key changes); commits of the grid surface: none while idle, >= 1 after NewIcon
-    local gline=$gn; mark r20a; sleep 1.5; mark r20b
-    k=$(popup_commits "$gline" r20a r20b); [[ $k == 0 ]] && echo 'OK   R-20 an idle grid commits nothing (1.5 s)' || { echo "FAIL: R-20 idle grid commits: $k"; rc=1; }
+    local gtime=${gtime:-$(date +%s%6N)}; mark r20a; sleep 1.5; mark r20b
+    k=$(popup_commits "$gtime" r20a r20b); [[ $k == 0 ]] && echo 'OK   R-20 an idle grid commits nothing (1.5 s)' || { echo "FAIL: R-20 idle grid commits: $k"; rc=1; }
     sni_cmd icon 2; sleep 1; mark r20c
-    k=$(popup_commits "$gline" r20b r20c); [[ $k =~ ^[0-9]+$ && $k -ge 1 ]] && echo "OK   R-20 NewIcon repaints the open grid (commits=$k)" || { echo "FAIL: R-20 no commit after NewIcon: $k"; rc=1; }
+    k=$(popup_commits "$gtime" r20b r20c); [[ $k =~ ^[0-9]+$ && $k -ge 1 ]] && echo "OK   R-20 NewIcon repaints the open grid (commits=$k)" || { echo "FAIL: R-20 no commit after NewIcon: $k"; rc=1; }
     # R-19: a wheel notch over a cell = Scroll(+-120, vertical), a horizontal one = Scroll(+-120, horizontal); never delta 0
     sl=$(wc -l <"$L"); finput scroll "$(cell_x 0)" "$(cell_y)" 1; sleep "$pause"; finput hscroll "$(cell_x 0)" "$(cell_y)" 1; sleep "$pause"
     calls=$(tail -n +"$((sl + 1))" "$L" | grep -a '^item2 Scroll' | tr '\n' '|')

@@ -46,9 +46,12 @@ def trace(seconds=10, fire=True, clock=True, mutate=None):
 class IdleCheckTest(unittest.TestCase):
     def run_check(self, text, *args, seconds=10):
         with tempfile.NamedTemporaryFile("w", suffix=".log", dir="/tmp", delete=False) as f:
-            f.write(text)
+            f.write(''.join(line + '\n' for line in text.splitlines() if 'sky-panel: event=' not in line))
         self.addCleanup(Path(f.name).unlink)
-        p = subprocess.run([sys.executable, "-I", str(CHECK), f.name, str(E0 + 1), str(E0 + 1 + seconds), *args], capture_output=True, text=True)
+        with tempfile.NamedTemporaryFile("w", suffix=".log", dir="/tmp", delete=False) as events:
+            events.write(stamp(E0).replace('[rs]', '') + ' ' + SCENE.removeprefix('<6>') + '\n')
+        self.addCleanup(Path(events.name).unlink)
+        p = subprocess.run([sys.executable, "-I", str(CHECK), events.name, f.name, str(E0 + 1), str(E0 + 1 + seconds), *args], capture_output=True, text=True)
         return p.returncode, p.stdout
 
     def test_a_clean_trace_passes(self):

@@ -55,7 +55,7 @@ QML
     got=$(window_output win-back rust-bench-win); echo "WINDOW_OUTPUT v1-enabled=$got (want Virtual-1)"; [[ $got == Virtual-1 ]] || rc=1
     kill "$win" 2>/dev/null || :
     mark end
-    $WLCHECK episodes "$PANEL_LOG" "$PANEL_BENCH_DIR/marks.txt" >"$PANEL_BENCH_DIR/episodes.txt" && echo "EPISODES=$PANEL_BENCH_DIR/episodes.txt"
+    $WLCHECK episodes "$PANEL_WIRE" "$PANEL_BENCH_DIR/marks.txt" >"$PANEL_BENCH_DIR/episodes.txt" && echo "EPISODES=$PANEL_BENCH_DIR/episodes.txt"
     grep -c 'event=panel-add' "$PANEL_LOG" | sed 's/^/PANEL_ADD_EVENTS=/'
     grep 'event=\(panel-add\|panel-remove\|outputs\)' "$PANEL_LOG" | sed 's/^/LOG /' | head -60
     panel_alive || rc=1

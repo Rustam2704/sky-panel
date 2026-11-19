@@ -132,16 +132,16 @@ run_scenario() {
     # precedes must be EXACTLY those logged openings (more = a popup from an unexpected click; fewer = an opening that made no popup).
     # The cursor over the panel is the owner's own image (C-177, 3344ba47: cursor-diablo.png, hotspot 0,0 through wl_pointer.set_cursor;
     # the default shape only when that image is missing); the tablet seat was requested (the pen path is live; no tablet device in the bench)
-    local wl="$PANEL_BENCH_DIR/panel.wl.log"
+    local wl="$PANEL_WIRE"
     local stray
     stray=$(awk '/wl_pointer@[0-9]+\.button, \(/ { last = $0; sub(/.*\.button, \(/, "", last); split(last, f, ", "); lastbtn = f[3]; laststate = f[4]; sub(/\).*/, "", laststate) }
                  /zwlr_layer_surface_v1@[0-9]+\.get_popup/ { n++; if (lastbtn != 273 || laststate != 1) bad++ }
                  END { print bad + 0, n + 0 }' "$wl")
     # since steps 3.3/3.4 the dock hover list is an xdg_popup too (dock_win.rs), opened by a pointer move: `event=dock-win window=List state=open`
     local lists owns wifis logged
-    lists=$(grep -ac 'event=dock-win window=List state=open' "$wl" || :)
-    owns=$(grep -ac 'event=own-menu state=placed' "$wl" || :)
-    wifis=$(grep -ac 'event=wifi-menu state=open' "$wl" || :)
+    lists=$(grep -ac 'event=dock-win window=List state=open' "$PANEL_LOG" || :)
+    owns=$(grep -ac 'event=own-menu state=placed' "$PANEL_LOG" || :)
+    wifis=$(grep -ac 'event=wifi-menu state=open' "$PANEL_LOG" || :)
     logged=$((lists + owns + wifis))
     [[ ${stray% *} == "$logged" ]] && echo "OK   every xdg_popup without a right press before it is a logged opening (${stray% *} = $owns own menus + $wifis Wi-Fi + $lists dock lists; ${stray#* } popups in all)" || { echo "FAIL: popups without a right press before them: ${stray% *}, logged openings: $logged ($owns own menus + $wifis Wi-Fi + $lists dock lists; ${stray#* } popups in all)"; rc=1; }
     [[ $(grep -acE 'wl_pointer@[0-9]+\.set_cursor\([0-9]+, wl_surface@[0-9]+, 0, 0\)' "$wl" || :) -ge 1 ]] && echo "OK   the owner's cursor image on enter ($(grep -ac 'set_cursor(' "$wl") set_cursor requests, hotspot 0,0)" || { echo "FAIL: no wl_pointer.set_cursor with the cursor surface (set_cursor lines: $(grep -a 'set_cursor(' "$wl" | head -2))"; rc=1; }

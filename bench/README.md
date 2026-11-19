@@ -27,7 +27,9 @@ scope is still active. Inside (session script of kwin-bench): refuses without th
 boundary (exit 125); starts the window-memory daemon (`WINDOW_MEMORY_BIN`, default `rust/target/debug/sky-window-memory`; outside: exit 2 when it is
 not built) and loads the `sky-windows` KWin script on the PRIVATE bus (P39); optionally a private
 plasmashell with panels removed (scenarios with `SCENARIO_NEEDS_PLASMASHELL=1`: wallpaper + kickoff host); starts `sky-panel` with
-`WAYLAND_DEBUG=1` (`panel.wl.log`); runs the scenario; screenshot; `RESULT=<scenario> PASS|FAIL|SKIP`.
+`WAYLAND_DEBUG=1`; runs the scenario; screenshot; `RESULT=<scenario> PASS|FAIL|SKIP`.
+
+Each panel run writes its own events to `<base>.log` and its Wayland wire trace plus stray stderr to `<base>.wl.log`; `PANEL_LOG` and `PANEL_WIRE` name the current pair. Use `python3 lib/mergelog.py EVENTS WIRE` to inspect their shared timestamp order, with `--after-us EPOCH_US` to start at a wall-clock instant.
 
 ## Scenarios
 | scenario | what | result rules |

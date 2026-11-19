@@ -19,11 +19,11 @@ run_scenario() {
     local rc=0
     sleep "${PANEL_RUST_SCENE_SETTLE:-6}"
     shotm scene-items
-    grep -a 'event=scene' "$PANEL_BENCH_DIR/panel.wl.log" | sed 's/^/LOG /' | tail -2
-    grep -a 'event=source-failed\|event=live-resource\|event=fonts-failed' "$PANEL_BENCH_DIR/panel.wl.log" | sed 's/^/LOG /' || :
-    python3 "$here/lib/itemcheck.py" "$PANEL_BENCH_DIR/scene-items.png" "$PANEL_BENCH_DIR/panel.wl.log" Virtual-0 || rc=1
+    grep -a 'event=scene' "$PANEL_LOG" | sed 's/^/LOG /' | tail -2
+    grep -a 'event=source-failed\|event=live-resource\|event=fonts-failed' "$PANEL_LOG" | sed 's/^/LOG /' || :
+    python3 "$here/lib/itemcheck.py" "$PANEL_BENCH_DIR/scene-items.png" "$PANEL_LOG" Virtual-0 || rc=1
     # the fake sources really reached the items: the tooltips' inputs are what the fakes say (log of the first pass, not a picture)
-    grep -aq 'event=scene .*layout=' "$PANEL_BENCH_DIR/panel.wl.log" || { echo 'FAIL: no layout item in the scene line'; rc=1; }
+    grep -aq 'event=scene .*layout=' "$PANEL_LOG" || { echo 'FAIL: no layout item in the scene line'; rc=1; }
     kill "${keyboard_pid:-0}" 2>/dev/null || :
     panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"

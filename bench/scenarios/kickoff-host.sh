@@ -45,7 +45,7 @@ kh_count() {
     evaluate 'var i=screenForConnector("'"$1"'"); var d=0, p=0; desktops().forEach(function(c){ if (c.screen===i) d+=c.widgets("org.kde.plasma.kickoff").length }); panels().forEach(function(c){ if (c.screen===i) p+=c.widgets("org.kde.plasma.kickoff").length }); print("desk="+d+" panel="+p)'
 }
 kh_counts() { local n x y w h sc out=''; while read -r n x y w h sc; do out+="$n:$(kh_count "$n") "; done < <(kh_outputs); echo "${out% }"; }
-kh_hostlog() { grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel.wl.log" | sed 's/^[^s]*sky-panel: //'; }
+kh_hostlog() { grep -a 'event=kickoff-host' "$PANEL_LOG" | sed 's/^.*sky-panel: //'; }
 kh_open() {  # kh_open <label> <pointer x> <pointer y>
     local active
     finput move 20 20; sleep .5
@@ -69,7 +69,7 @@ kh_geom() { kh_outputs | awk -v n="$1" '$1 == n { print $2 "," $3 "," $4 "," $5 
 kh_wait_strut() {
     local i
     for i in $(seq 30); do
-        grep -aq "event=kickoff-host-strut output=$1 geometry=$2 strut=set" "$PANEL_BENCH_DIR/panel.wl.log" && return 0
+        grep -aq "event=kickoff-host-strut output=$1 geometry=$2 strut=set" "$PANEL_LOG" && return 0
         sleep .5
     done
     return 1
@@ -155,11 +155,11 @@ PY
     # 5 panel restart: restores Virtual-0 once and adds nothing twice
     mark 'panel restart'
     kill "$panel_pid" 2>/dev/null; wait "$panel_pid" 2>/dev/null
-    start_panel "$PANEL_BENCH_DIR/panel2.wl.log" || return 1
+    start_panel "$PANEL_BENCH_DIR/panel2.log" || return 1
     sleep 4
     c=$(kh_counts); echo "COUNTS after panel restart: $c" | tee -a "$out/counts.txt"
     [[ $c != *'desk=2'* && $c != *'desk=0'* ]] || { echo 'FAIL: restart left a number of kickoffs other than one per desktop'; rc=1; }
-    grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel2.wl.log" | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt"
+    grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel2.log" | sed 's/^.*sky-panel: //' | tee -a "$out/host-log.txt"
     # 5b a kickoff in a stock panel containment counts as present; the panel is not modified
     mark 'stock panel holds the kickoff'
     local pj
@@ -169,14 +169,14 @@ PY
     local before after
     before=$(evaluate 'var o=[]; panels().forEach(function(p){ o.push("panel#"+p.id+" screen="+p.screen+" loc="+p.location+" h="+p.height+" w="+p.widgetIds.join("+")) }); print(o.join(" | "))')
     kill "$panel_pid" 2>/dev/null; wait "$panel_pid" 2>/dev/null
-    start_panel "$PANEL_BENCH_DIR/panel3.wl.log" || return 1
+    start_panel "$PANEL_BENCH_DIR/panel3.log" || return 1
     sleep 4
     after=$(evaluate 'var o=[]; panels().forEach(function(p){ o.push("panel#"+p.id+" screen="+p.screen+" loc="+p.location+" h="+p.height+" w="+p.widgetIds.join("+")) }); print(o.join(" | "))')
     echo "PANELS before=[$before] after=[$after]" | tee -a "$out/counts.txt"
     [[ $before == "$after" ]] || { echo 'FAIL: a panel containment changed'; rc=1; }
     c=$(kh_counts); echo "COUNTS stock panel host: $c" | tee -a "$out/counts.txt"
     [[ $c == *'Virtual-0:desk=0 panel=1'* ]] || { echo 'FAIL: kickoff in the stock panel was not recognised (duplicate added or removed)'; rc=1; }
-    grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel3.wl.log" | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt"
+    grep -a 'event=kickoff-host' "$PANEL_BENCH_DIR/panel3.log" | sed 's/^.*sky-panel: //' | tee -a "$out/host-log.txt"
     # 6 (review R-13, F3b) cold start: plasmashell is stopped and started again while the panel runs, with no panels and no kickoff in its
     #   configuration. The panel's `ensure` at ShellUp may find no screen / no desktop yet (it says so in its log); the KWin script
     #   sky-desktop-ready (loaded here only, never enabled in the live session) reports plasmashell's desktop window, the panel asks again.
@@ -187,7 +187,7 @@ PY
     evaluate 'panels().forEach(function(p){ p.remove() }); desktops().forEach(function(c){ c.widgets("org.kde.plasma.kickoff").forEach(function(w){ w.remove() }) }); print("clean")' >/dev/null
     sleep 1
     local sid cold_from cold_log
-    cold_log=$PANEL_BENCH_DIR/panel3.wl.log
+    cold_log=$PANEL_BENCH_DIR/panel3.log
     sid=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$repo/desktop-hosts/spectre/share/kwin/scripts/sky-desktop-ready/contents/code/main.js" sky-desktop-ready) || { echo 'FAIL: cannot load sky-desktop-ready'; return 1; }
     qdbus6 org.kde.KWin "/Scripting/Script$sid" org.kde.kwin.Script.run >/dev/null 2>&1 || { echo 'FAIL: cannot run sky-desktop-ready'; return 1; }
     sleep 1
@@ -204,7 +204,7 @@ PY
         sleep .5
     done
     sleep 2
-    tail -n +$((cold_from + 1)) "$cold_log" | grep -a 'event=kickoff-host' | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt" >"$PANEL_BENCH_DIR/cold-log.txt"
+    tail -n +$((cold_from + 1)) "$cold_log" | grep -a 'event=kickoff-host' | sed 's/^.*sky-panel: //' | tee -a "$out/host-log.txt" >"$PANEL_BENCH_DIR/cold-log.txt"
     cat "$PANEL_BENCH_DIR/cold-log.txt"
     echo "COLD_FIRST_ANSWERS: $(grep -a 'event=kickoff-host ' "$PANEL_BENCH_DIR/cold-log.txt" | sed 's/.*output=\(\S*\) status=\(\S*\).*/\1=\2/' | tr '\n' ' ')" | tee -a "$out/counts.txt"
     [[ $(grep -ac 'status=\(added\|present\)' "$PANEL_BENCH_DIR/cold-log.txt") -ge 2 ]] || { echo 'FAIL: cold start: not every output got added/present'; rc=1; }
@@ -223,7 +223,7 @@ PY
     output_cmd disable Virtual-1 || return 1; sleep 4
     evaluate 'desktops().forEach(function(c){ if (c.screen < 0) c.remove() }); print("removed")' >/dev/null
     output_cmd enable Virtual-1 || return 1; sleep 10
-    tail -n +$((cold_from + 1)) "$cold_log" | grep -a 'event=kickoff-host' | sed 's/^[^s]*sky-panel: //' | tee -a "$out/host-log.txt" >"$PANEL_BENCH_DIR/fresh-log.txt"
+    tail -n +$((cold_from + 1)) "$cold_log" | grep -a 'event=kickoff-host' | sed 's/^.*sky-panel: //' | tee -a "$out/host-log.txt" >"$PANEL_BENCH_DIR/fresh-log.txt"
     cat "$PANEL_BENCH_DIR/fresh-log.txt"
     python3 "$here/lib/retrycheck.py" "$PANEL_BENCH_DIR/fresh-log.txt" fresh || { echo 'FAIL: fresh monitor: an output without a host was not asked again'; rc=1; }
     c=$(kh_counts); echo "COUNTS after fresh monitor: $c" | tee -a "$out/counts.txt"
