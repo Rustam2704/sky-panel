@@ -2,9 +2,13 @@
 # own menu (432x407, no call to the Python menu daemon, the seconds tick); "Time zone…" grows it in place to the zones page (432x707),
 # "Back" shrinks it; "Calendar" swaps it for the calendar (384x328); "Date & time settings" starts `sky-panel datetime` (toplevel
 # app id sky-panel-datetime, 410x274) and its "Change…" ends that process with code 10, the panel opens the zones page.
+# The commands the menu and the settings window run are the bench's stand-ins (run.sh, lib/fake-timedatectl.sh, lib/fake-sudo.sh:
+# REGISTER P242 (3)); the scenario asserts on their argv log (system-argv.log): one `timedatectl show` state read per open, the
+# stand-in's zone (Asia/Tokyo) reaching the settings window's command line, that window's NTP read, and no write command at all.
 # SAFETY: "Sync now" (row 0), the zone rows (zones page 0..7), "Other… (Settings)" (zones page 8), the datetime window's switch and
-# "Apply" run privileged commands on the REAL system: they are never clicked. A row is clicked only when the panel's last placed line
-# says the page it belongs to (main = 432x407, zones = 432x707) and the row is on the allowed list; otherwise the step FAILs unsent.
+# "Apply" are write commands: they are not clicked (they would only reach the stand-ins now, but the bench's rule is no such click).
+# A row is clicked only when the panel's last placed line says the page it belongs to (main = 432x407, zones = 432x707) and the row
+# is on the allowed list; otherwise the step FAILs unsent.
 # The screenshots go to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-time-menu-out).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1920x1200 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 
@@ -16,6 +20,19 @@ placed_since() {
     ev_since "$1" | grep -a 'event=own-menu state=placed' | tail -1 |
         sed -n 's/.* x=\(-\?[0-9]*\) y=\(-\?[0-9]*\) size=\([0-9]*\)x\([0-9]*\).*/\1 \2 \3 \4/p'
 }
+# argv log of the stand-ins (run.sh): argv_n = its line count now; expect_argv <n> <ERE> <count> <label>: exactly <count> lines
+# after line n match (the same shape as expect_ev of lib/state.sh). ARGV_LOG is set by run_scenario: outside the bench this file is
+# sourced for its SCENARIO_* defaults before the run dir exists
+argv_n() { if [[ -f $ARGV_LOG ]]; then wc -l <"$ARGV_LOG"; else echo 0; fi; }
+expect_argv() {
+    local got
+    got=$(tail -n +"$(( $1 + 1 ))" "$ARGV_LOG" 2>/dev/null | grep -aEc -- "$2" || :)
+    if [[ ${got:-0} == "$3" ]]; then echo "OK   $4 (${got:-0} x /$2/)"
+    else echo "FAIL $4: want $3 x /$2/ in system-argv.log, got ${got:-0}"; tail -n +"$(( $1 + 1 ))" "$ARGV_LOG" 2>/dev/null | head -20 | sed 's/^/     /'; return 1; fi
+}
+STATE_READ='^timedatectl show -p TimeUSec -p Timezone -p NTPSynchronized$'
+# a write command: a timedatectl verb other than show, or anything through sudo that is the clock menu's (timedatectl, systemctl)
+WRITE_CMD='^timedatectl +[^s ]|^timedatectl +s[^h]|^sudo .*(timedatectl|systemctl)'
 # region_differs <a.png> <b.png> <x> <y> <w> <h>: the two screenshots differ inside the rect (exit 0) or not (exit 1)
 region_differs() {
     python3 - "$@" <<'EOF'
@@ -39,8 +56,9 @@ print("@TAG@ " + o)'
 
 run_scenario() {
     need_panel || return $?
+    ARGV_LOG=$PANEL_BENCH_DIR/system-argv.log
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
-    local rc=0 n kind px py dx dy wx=-1 wy=-1 ww=0 wh=0 page=none cx cy name gx gy gw gh rest dpid i out=${PANEL_BENCH_OUT:-/tmp/panel-rust-bench-time-menu-out}
+    local rc=0 n a dcmd='' kind px py dx dy wx=-1 wy=-1 ww=0 wh=0 page=none cx cy name gx gy gw gh rest dpid i out=${PANEL_BENCH_OUT:-/tmp/panel-rust-bench-time-menu-out}
     mkdir -p "$out"
     read -r kind px py <<<"$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | grep '^clock ' | head -1)"
     if [[ $kind == clock && $px =~ ^[0-9]+([.][0-9]+)?$ ]]; then echo "OK   clock item at $px,$py"; else echo 'FAIL no clock area found'; return 1; fi
@@ -68,10 +86,11 @@ run_scenario() {
     item_click() { echo "CLICK $1 item at ($2,$3)"; finput move "$2" "$3"; finput left "$2" "$3"; sleep 1.5; }
 
     echo 'STEP 1: a click on the clock item opens the own clock menu; the seconds tick'
-    n=$(log_n); item_click clock "$px" "$py"
+    n=$(log_n); a=$(argv_n); item_click clock "$px" "$py"
     expect_ev "$n" 'event=action .*do=own-menu' 1 'step 1: the click is an own-menu action' || rc=1
     expect_ev "$n" 'event=own-menu state=placed .* size=432x407' 1 'step 1: the menu window is placed, 432x407' || rc=1
     expect_ev "$n" 'do=menu' 0 'step 1: no call to the Python menu daemon' || rc=1
+    expect_argv "$a" "$STATE_READ" 1 'step 1: one state read on open, from the timedatectl stand-in' || rc=1
     take_page "$n" 'step 1' || rc=1
     shotm time-1-main
     sleep 2
@@ -111,10 +130,11 @@ run_scenario() {
     shotm time-4b-closed
 
     echo 'STEP 5: the clock menu again, "Date & time settings" -> the menu closes, the sky-panel-datetime toplevel appears'
-    n=$(log_n); item_click clock "$px" "$py"
+    n=$(log_n); a=$(argv_n); item_click clock "$px" "$py"
     expect_ev "$n" 'event=own-menu state=placed .* size=432x407' 1 'step 5: the menu opens on its main page, 432x407' || rc=1
+    expect_argv "$a" "$STATE_READ" 1 'step 5: one state read on this open too' || rc=1
     take_page "$n" 'step 5' || page=none
-    n=$(log_n)
+    n=$(log_n); a=$(argv_n)
     gx=''
     if row 'Date & time settings' 3 main; then
         for ((i=0; i<6; ++i)); do
@@ -123,7 +143,11 @@ run_scenario() {
             gx=''
         done
         dpid=$(pgrep -P "$panel_pid" -f 'datetime' | head -1 || :)
-        echo "     datetime child pid='${dpid}' cmdline='$( [[ -n $dpid ]] && tr '\0' ' ' <"/proc/$dpid/cmdline")'"
+        dcmd=$( [[ -n $dpid ]] && tr '\0' ' ' <"/proc/$dpid/cmdline" || :)
+        echo "     datetime child pid='${dpid}' cmdline='$dcmd'"
+        if [[ $dcmd == *' datetime Asia/Tokyo ' ]]; then echo 'OK   step 5: the window got the zone of the timedatectl stand-in (Asia/Tokyo)'
+        else echo "FAIL step 5: the window's command line is '$dcmd', not '... datetime Asia/Tokyo'"; rc=1; fi
+        expect_argv "$a" '^timedatectl show -p NTP --value$' 1 "step 5: the window read the NTP state from the stand-in" || rc=1
         if [[ -n $gx ]]; then echo "OK   step 5: the sky-panel-datetime toplevel is at ($gx,$gy) ${gw}x$gh $rest"
         else echo 'FAIL step 5: no sky-panel-datetime window in the bench KWin'; rc=1; fi
         expect_ev "$n" 'event=own-menu state=placed' 0 'step 5: no menu window placed after the click (the menu closed)' || rc=1
@@ -153,6 +177,8 @@ run_scenario() {
     n=$(log_n); item_click clock "$px" "$py"
     expect_ev "$n" 'event=own-menu state=placed' 0 'step 7: no new menu window' || rc=1
     shotm time-7-closed
+    expect_argv 0 "$WRITE_CMD" 0 'whole run: no write command reached the stand-ins (none of the clicks writes)' || rc=1
+    echo "SYSTEM_ARGV_LOG=$ARGV_LOG:"; sed 's/^/     /' "$ARGV_LOG" 2>/dev/null || echo '     (none)'
     for name in time-1-main time-1b-tick time-2-zones time-3-main time-4-calendar time-4b-closed time-5-settings time-6-zones time-7-closed; do
         if cp "$PANEL_BENCH_DIR/$name.png" "$out/$name.png"; then echo "OK   screenshot copied: $name.png"; else echo "FAIL screenshot copy: $name.png"; rc=1; fi
     done

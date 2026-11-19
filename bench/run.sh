@@ -36,6 +36,22 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     memory_bin=${WINDOW_MEMORY_BIN:-$repo/rust/target/debug/sky-window-memory}
     [[ -x $memory_bin ]] || { echo "panel-rust bench: no built sky-window-memory at $memory_bin (cargo build -p sky-window-memory, or set WINDOW_MEMORY_BIN)" >&2; exit 2; }
     run_dir=$(mktemp -d /tmp/panel-rust-bench-XXXXXX) || exit 2
+    # /tmp is tmpfs (RAM): the driver owns its run dir and ends it on EVERY exit of the driver (a refusal, a failed build of the
+    # fakes, an interruption included). After a PASS it is removed; otherwise it is kept for its logs, but without bin/: the copies
+    # of the panel and the helper (~290 MB) and what the scenarios copy there are not evidence (REGISTER P74: 198 leftover dirs =
+    # 13 GB on 05.11; P220 (в): 298 MB per kept dir). PANEL_RUST_KEEP_RUN=1 keeps all of it.
+    run_passed=0
+    end_run_dir() {
+        if [[ ${PANEL_RUST_KEEP_RUN:-0} == 1 ]]; then echo "RUN_DIR_KEPT=$run_dir (PANEL_RUST_KEEP_RUN=1: bin/ kept)"; return 0; fi
+        if [[ $run_passed == 1 ]]; then
+            rm -rf --one-file-system "$run_dir" 2>/dev/null || :
+            [[ -d $run_dir ]] && echo "RUN_DIR_LEFT=$run_dir (root-owned bwrap stubs)" || echo "RUN_DIR_REMOVED=$run_dir (PANEL_RUST_KEEP_RUN=1 keeps it)"
+        else
+            rm -rf --one-file-system "$run_dir/bin" 2>/dev/null || :
+            [[ -d $run_dir/bin ]] && echo "RUN_DIR_KEPT=$run_dir (bin/ NOT removed)" || echo "RUN_DIR_KEPT=$run_dir (for its logs; bin/ removed)"
+        fi
+    }
+    trap end_run_dir EXIT
     export PANEL_BENCH_DIR=$run_dir PANEL_BENCH_SCENARIO=$scenario KWIN_BENCH_OUTPUT_COUNT=$output_count
     export PANEL_BENCH_SIZE=${PANEL_BENCH_SIZE:-$SCENARIO_SIZE} PANEL_BENCH_SCALE=${PANEL_BENCH_SCALE-$SCENARIO_SCALE}
     export PANEL_BENCH_NEEDS_PLASMASHELL=${PANEL_BENCH_NEEDS_PLASMASHELL:-$SCENARIO_NEEDS_PLASMASHELL}
@@ -49,6 +65,14 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     printf '#!/bin/sh\necho "sky-telegram-toggle $*" >>"%s/spawn.log"\n' "$run_dir" >"$run_dir/bin/fake-telegram-toggle"
     chmod +x "$run_dir/bin/fake-telegram-toggle"
     export SKY_TELEGRAM_TOGGLE=$run_dir/bin/fake-telegram-toggle
+    # the bench reaches the machine's system bus and sudo (REGISTER P242 (3)): the clock menu and its settings window run `timedatectl`
+    # and `sudo -n ...`, the power menu `timeout ... sudo -n /usr/bin/tlp`, the Bluetooth menu `sudo -n ...`, all BY NAME (a PATH lookup;
+    # no absolute path in src/data/time_menu.rs, power_menu/live.rs, bluetooth_menu/live.rs). In EVERY scenario both names are
+    # stand-ins first on PATH (lib/fake-sudo.sh, lib/fake-timedatectl.sh): they write their argv to system-argv.log and change nothing
+    for f in sudo timedatectl; do
+        sed "s|@ARGV_LOG@|$run_dir/system-argv.log|" "$here/lib/fake-$f.sh" >"$run_dir/bin/$f"
+        chmod +x "$run_dir/bin/$f"
+    done
     cp "$memory_bin" "$run_dir/bin/sky-window-memory"
     panel_bin=${PANEL_RUST_BIN:-$repo/rust/target/debug/sky-panel}
     if [[ -x $panel_bin ]]; then cp "$panel_bin" "$run_dir/bin/sky-panel"
@@ -66,7 +90,7 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
         export SKY_DESKTOP_SHARE=$run_dir/share
     fi
     export KWIN_WAYLAND_NO_PERMISSION_CHECKS=1   # bench KWin only (inherited through systemd-run --scope); live KWin never sees it
-    trap '"$bench" --stop' EXIT
+    trap '"$bench" --stop; end_run_dir' EXIT
     echo "RUN_DIR=$run_dir"
     before=$(live_plasmashell)
     echo "LIVE_PLASMASHELL_BEFORE=$before"
@@ -82,12 +106,8 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     echo "KWIN_BENCH_UNITS_ACTIVE_NOW=$(systemctl --user list-units --all --no-legend 'kwin-bench*' 2>/dev/null | grep -c . || :)"
     [[ $before == "$after" ]] || { echo 'LIVE_PLASMASHELL_CHANGED: FAIL'; result=3; }
     [[ $unit_state == gone ]] || { echo 'KWIN_BENCH_UNIT_LEFT: FAIL'; result=3; }
-    # /tmp is tmpfs (RAM): the driver owns its run dir — removed after a PASS, kept after a FAIL/SKIP for evidence
-    # (REGISTER P74; 198 leftover dirs = 13 GB on 05.11). PANEL_RUST_KEEP_RUN=1 keeps it always.
-    if [[ $result == 0 && ${PANEL_RUST_KEEP_RUN:-0} != 1 ]] && grep -q "^RESULT=$scenario PASS" "$run_dir/result.txt" 2>/dev/null; then
-        rm -rf --one-file-system "$run_dir" 2>/dev/null || :
-        [[ -d $run_dir ]] && echo "RUN_DIR_LEFT=$run_dir (root-owned bwrap stubs)" || echo "RUN_DIR_REMOVED=$run_dir (PANEL_RUST_KEEP_RUN=1 keeps it)"
-    fi
+    # the run dir is ended by end_run_dir on exit (above): removed only after a PASS
+    if [[ $result == 0 ]] && grep -q "^RESULT=$scenario PASS" "$run_dir/result.txt" 2>/dev/null; then run_passed=1; fi
     exit "$result"
 fi
 
