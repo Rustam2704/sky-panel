@@ -6,11 +6,15 @@
 //! has one writer, the process's own stderr - or, when `SKY_PANEL_LOG_FILE` names a file, that file (opened once, appended
 //! to; the bench uses it to keep the log out of the `WAYLAND_DEBUG` trace, which libwayland writes to stderr, REGISTER P85).
 //! Each line, newline included, is ONE write call, so a line of another writer of the same stream cannot land inside it.
+//! A line of the log file starts with the stamp wayland-backend puts in front of each `WAYLAND_DEBUG` line ([`wire_stamp`]),
+//! so the bench can put the two files back in one order without sharing a stream (REGISTER P85: wayland-backend prints the
+//! stamp and the message in separate writes, and a log line written between them broke both lines).
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -58,6 +62,14 @@ pub fn format_event(level: Level, journal: bool, event: &str, fields: &[(&str, &
     line
 }
 
+/// The stamp of wayland-backend 0.3 (`debug.rs` `print_timestamp`): the wall-clock microseconds since the epoch cut to
+/// 32 bits (it wraps every 71.6 minutes), as `[ms.µs]` with the milliseconds right-aligned in 7 places.
+fn wire_stamp(now: SystemTime) -> String {
+    let t = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let micros = (t.as_secs() * 1_000_000 + u64::from(t.subsec_micros())) as u32;
+    format!("[{:7}.{:03}]", micros / 1000, micros % 1000)
+}
+
 /// The file `SKY_PANEL_LOG_FILE` names (empty = none), opened for appending; `None` when it is not set or cannot be opened.
 fn open_log_file(value: Option<&OsStr>) -> Option<File> {
     let path = value.filter(|v| !v.is_empty())?;
@@ -91,7 +103,7 @@ pub fn event(level: Level, name: &str, fields: &[(&str, &str)]) {
     // a failed write of the log has nowhere to be reported
     match log_file() {
         Some(file) => {
-            let line = format_event(level, false, name, fields);
+            let line = format!("{} {}", wire_stamp(SystemTime::now()), format_event(level, false, name, fields));
             let _ = write_line(&mut *file.lock().unwrap_or_else(PoisonError::into_inner), &line);
         }
         None => {
@@ -172,6 +184,16 @@ mod tests {
         let mut out = Calls(Vec::new());
         write_line(&mut out, "sky-panel: event=x a=b").expect("write");
         assert_eq!(out.0, [b"sky-panel: event=x a=b\n".to_vec()]);
+    }
+
+    #[test]
+    fn the_file_stamp_is_wayland_backends() {
+        use std::time::Duration;
+        // 1 763 560 000.123456 s -> micros mod 2^32 = 1 763 560 000 123 456 mod 4 294 967 296
+        let at = UNIX_EPOCH + Duration::from_micros(1_763_560_000_123_456);
+        let micros = (1_763_560_000_123_456_u64 % (1 << 32)) as u32;
+        assert_eq!(wire_stamp(at), format!("[{:7}.{:03}]", micros / 1000, micros % 1000));
+        assert_eq!(wire_stamp(UNIX_EPOCH + Duration::from_micros(1_234_567)), "[   1234.567]");
     }
 
     #[test]
