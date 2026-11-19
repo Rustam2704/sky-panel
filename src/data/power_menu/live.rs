@@ -186,7 +186,9 @@ impl PowerBus for SystemPowerBus {
                 }
             });
         }
-        let system = Connection::system().map_err(err)?;
+        // the crate's socket-first connect (dbus/mod.rs): Connection::system() opens the socket inside blocking::unblock, whose
+        // pool thread then wakes the panel twice a second for its whole life
+        let system = crate::dbus::connect_system().map_err(err)?;
         for (service, path) in [("org.freedesktop.UPower", "/org/freedesktop/UPower/devices"), ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles")] {
             let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(service).map_err(err)?
                 .path_namespace(path).map_err(err)?.interface(PROPERTIES).map_err(err)?.member("PropertiesChanged").map_err(err)?.build();

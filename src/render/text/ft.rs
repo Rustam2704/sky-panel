@@ -180,8 +180,13 @@ impl QtFace {
             // a bitmap-only face has no size but its strikes: the smallest strike at least as big as the request, else the
             // biggest, scaled down (or up) to the request
             let raw = face.raw();
-            // SAFETY: FreeType keeps `num_fixed_sizes` entries at `available_sizes` for the life of the face.
-            let sizes = unsafe { std::slice::from_raw_parts(raw.available_sizes, usize::try_from(raw.num_fixed_sizes).unwrap_or(0)) };
+            let count = usize::try_from(raw.num_fixed_sizes).unwrap_or(0);
+            let sizes: &[ffi::FT_Bitmap_Size] = if raw.available_sizes.is_null() || count == 0 {
+                &[]
+            } else {
+                // SAFETY: not null (checked), and FreeType keeps `num_fixed_sizes` entries at `available_sizes` for the life of the face.
+                unsafe { std::slice::from_raw_parts(raw.available_sizes, count) }
+            };
             let want = xsize as ffi::FT_Pos;
             let bigger = sizes.iter().enumerate().filter(|(_, s)| s.y_ppem >= want).min_by_key(|(_, s)| s.y_ppem);
             let (strike, size) = bigger.or_else(|| sizes.iter().enumerate().max_by_key(|(_, s)| s.y_ppem)).ok_or(freetype::Error::InvalidPixelSize)?;
