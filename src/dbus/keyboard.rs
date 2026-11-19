@@ -41,7 +41,7 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 pub enum Event {
     /// `getLayoutsList()` answered (short names only: the indicator reads nothing else), or errored (empty).
     List(Vec<String>),
-    /// the current layout index: `getLayout()` answered, or an error (0).
+    /// the current layout index: `getLayout()` answered, or an error (0). The layout OSD takes it as its start value, never a switch.
     Layout(u32),
     /// KWin's `layoutChanged(index)` signal (the layout OSD shows on this one only, as sky-osd listened to the signal only).
     Changed(u32),

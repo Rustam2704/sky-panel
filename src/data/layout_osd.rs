@@ -2,9 +2,14 @@
 //!
 //! The original shows the name of a new layout (EN / RU / UA, in its language colour) in a box in the middle of the
 //! active screen for `HIDE_MS`, when `sky-chords` writes `$XDG_RUNTIME_DIR/sky-layout` ("<index>\n<NAME>") or KWin sends
-//! `layoutChanged(index)`. Both triggers name the same layout, so a name equal to the last one shown is not news. Each show
+//! `layoutChanged(index)`. Both triggers name the same layout, so a name equal to the last one known is not news. Each show
 //! writes a fresh token into `sky-layout-armed`; `sky-chords` writes it back into `sky-layout-input` when a key is typed,
 //! and the badge with that token hides at once. A visible badge follows `sky-genmon/active-screen`.
+//!
+//! The layout is born in KWin, so the last one known starts as KWin's own answer to the panel's `getLayout()` ([`Input::Current`]),
+//! a start value and never a switch. The original took it from `sky-layout` at its start (sky-osd:110-114); that file outlives the
+//! session (`/run/user/<uid>` stays with Linger), so a previous session's name swallowed the first switch to it, and with no file a
+//! start publication of sky-chords showed a badge without a switch. The file is only the switch signal here.
 //!
 //! [`Model::apply`] turns one [`Input`] into the [`Out`]s the window side runs, in the original's order (plan OSD-P, 2).
 
@@ -199,6 +204,9 @@ pub enum Input {
     File(Option<String>),
     /// KWin's `layoutChanged(index)` (the signal only)
     Kwin(u32),
+    /// KWin's `getLayout()` answer (at the panel's start, at KWin's (re)registration, after `layoutListChanged`): the layout now, a
+    /// start value; it sets the last name known by index in KWin's list and shows nothing
+    Current(u32),
     /// KWin's `getLayoutsList` short names (raw "us", "ru", ...; mapped by [`osd_name`] inside)
     Names(Vec<String>),
     /// sky-layout-input changed: its text (None: unreadable)
@@ -235,13 +243,13 @@ pub struct Model {
 }
 
 impl Model {
-    /// sky-osd:110-114: `last` = the name in sky-layout at start (not news), `active_screen` read, `names` empty until KWin's list
-    /// arrives, no token, hidden.
-    pub fn new(theme: OsdTheme, layout_file: Option<&str>, active_screen: Option<&str>) -> Model {
+    /// sky-osd:110-114 without the read of sky-layout: `last` unknown until KWin's [`Input::Current`] (see the module text),
+    /// `active_screen` read, `names` empty until KWin's list arrives, no token, hidden.
+    pub fn new(theme: OsdTheme, active_screen: Option<&str>) -> Model {
         Model {
             theme,
             names: Vec::new(),
-            last: layout_file.and_then(parse_layout_file),
+            last: None,
             token: None,
             active_screen: parse_active_screen(active_screen),
             visible: false,
@@ -258,6 +266,12 @@ impl Model {
                 Some(name) => self.announce(name, fresh_token),
                 None => Vec::new(),
             },
+            Input::Current(index) => {
+                if let Some(name) = self.names.get(index as usize) {
+                    self.last = Some(name.clone());
+                }
+                Vec::new()
+            }
             Input::Names(list) => {
                 self.names = list.iter().map(|n| osd_name(n)).collect();
                 Vec::new()
@@ -339,8 +353,8 @@ mod tests {
         OsdTheme::from_json(&std::fs::read_to_string(THEME).expect("theme")).expect("osd theme")
     }
 
-    fn model(file: Option<&str>, active: Option<&str>) -> Model {
-        Model::new(theme(), file, active)
+    fn model(active: Option<&str>) -> Model {
+        Model::new(theme(), active)
     }
 
     /// "t1", "t2", ...
@@ -364,21 +378,53 @@ mod tests {
         Input::File(Some(name.to_string()))
     }
 
+    // KWin's getLayout answer is the start value: sky-chords' start publication of the same layout is not news (X2, S4-1 2.2)
     #[test]
-    fn the_layout_at_start_is_not_news() {
+    fn no_file_at_start_then_the_first_publication_is_not_news() {
         let mut t = counter();
-        let mut m = model(Some("1\nRU\n"), None);
+        let mut m = model(None);
+        assert_eq!(m.last(), None, "nothing known before KWin answers");
+        m.apply(names(&["us", "ru", "ua"]), &mut t);
+        assert_eq!(m.apply(Input::Current(1), &mut t), vec![], "a start value shows nothing");
         assert_eq!(m.last(), Some("RU"));
         assert_eq!(m.apply(file("RU"), &mut t), vec![]);
-        m.apply(names(&["us", "ru", "ua"]), &mut t);
         assert_eq!(m.apply(Input::Kwin(1), &mut t), vec![]);
+        assert!(!m.visible());
+        assert_eq!(m.apply(file("UA"), &mut t), vec![show("UA", ""), Out::WriteToken("t1".into())], "a switch after it shows");
+    }
+
+    // the previous session's sky-layout (RU) is not read: KWin starts on EN, and the first switch to RU shows (X2, S4-1 2.2)
+    #[test]
+    fn the_first_switch_to_the_previous_sessions_name_shows() {
+        let mut t = counter();
+        let mut m = model(None);
+        m.apply(names(&["us", "ru", "ua"]), &mut t);
+        m.apply(Input::Current(0), &mut t);
+        assert_eq!(m.apply(file("RU"), &mut t), vec![show("RU", ""), Out::WriteToken("t1".into())]);
+        m.apply(Input::TimerFired, &mut t);
+        assert_eq!(m.apply(Input::Kwin(0), &mut t), vec![show("EN", ""), Out::WriteToken("t2".into())], "and the signal back to EN");
+    }
+
+    // a start value outside KWin's list (an error reply: empty list, index 0) changes nothing; a later answer moves `last` silently
+    #[test]
+    fn a_start_value_outside_the_list_is_ignored_and_a_later_one_is_not_a_switch() {
+        let mut t = counter();
+        let mut m = model(None);
+        m.apply(names(&[]), &mut t);
+        assert_eq!(m.apply(Input::Current(0), &mut t), vec![]);
+        assert_eq!(m.last(), None);
+        m.apply(names(&["us", "ru", "ua"]), &mut t);
+        m.apply(file("UA"), &mut t);
+        m.apply(Input::TimerFired, &mut t);
+        assert_eq!(m.apply(Input::Current(0), &mut t), vec![], "KWin re-registered on EN: no badge");
+        assert_eq!(m.last(), Some("EN"));
         assert!(!m.visible());
     }
 
     #[test]
     fn a_new_name_shows_on_the_active_screen_and_arms_a_token() {
         let mut t = counter();
-        let mut m = model(None, Some("DP-1\n"));
+        let mut m = model(Some("DP-1\n"));
         assert_eq!(m.apply(file("UA"), &mut t), vec![show("UA", "DP-1"), Out::WriteToken("t1".into())]);
         assert!(m.visible());
         assert_eq!((m.last(), m.token()), (Some("UA"), Some("t1")));
@@ -387,7 +433,7 @@ mod tests {
     #[test]
     fn the_same_name_never_shows_again_even_after_the_badge_hid() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         assert_eq!(m.apply(file("UA"), &mut t).len(), 2);
         assert_eq!(m.apply(Input::TimerFired, &mut t), vec![Out::Hide]);
         assert_eq!(m.apply(file("UA"), &mut t), vec![]);
@@ -397,7 +443,7 @@ mod tests {
     #[test]
     fn kwin_signal_names_by_index_with_the_codes_rule() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         assert_eq!(m.apply(names(&["us", "ru", "ua"]), &mut t), vec![]);
         assert_eq!(m.apply(Input::Kwin(1), &mut t), vec![show("RU", ""), Out::WriteToken("t1".into())]);
         m.apply(names(&["gb", "de"]), &mut t);
@@ -412,7 +458,7 @@ mod tests {
     #[test]
     fn an_index_outside_the_list_shows_nothing() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         assert_eq!(m.apply(Input::Kwin(0), &mut t), vec![]);
         m.apply(names(&["us", "ru", "ua"]), &mut t);
         assert_eq!(m.apply(Input::Kwin(3), &mut t), vec![]);
@@ -422,7 +468,7 @@ mod tests {
     #[test]
     fn file_and_kwin_naming_one_layout_show_once() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         m.apply(names(&["us", "ru", "ua"]), &mut t);
         assert_eq!(m.apply(file("RU"), &mut t).len(), 2);
         assert_eq!(m.apply(Input::Kwin(1), &mut t), vec![]);
@@ -432,7 +478,7 @@ mod tests {
     #[test]
     fn the_token_dismisses_only_a_visible_badge_with_that_token() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         m.apply(file("EN"), &mut t);
         assert_eq!(m.apply(Input::Token(Some("t2\n".into())), &mut t), vec![]);
         assert!(m.visible());
@@ -445,7 +491,7 @@ mod tests {
     #[test]
     fn a_new_show_makes_a_new_token_and_the_old_one_dismisses_nothing() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         m.apply(file("EN"), &mut t);
         assert_eq!(m.apply(file("RU"), &mut t), vec![show("RU", ""), Out::WriteToken("t2".into())]);
         assert_eq!(m.apply(Input::Token(Some("t1".into())), &mut t), vec![]);
@@ -456,7 +502,7 @@ mod tests {
     #[test]
     fn a_visible_badge_follows_the_active_screen_a_hidden_one_only_remembers_it() {
         let mut t = counter();
-        let mut m = model(None, Some("eDP-1"));
+        let mut m = model(Some("eDP-1"));
         m.apply(file("EN"), &mut t);
         assert_eq!(m.apply(Input::ActiveScreen("HDMI-A-1".into()), &mut t), vec![Out::Move { output: "HDMI-A-1".into() }]);
         m.apply(Input::TimerFired, &mut t);
@@ -468,7 +514,7 @@ mod tests {
     #[test]
     fn the_timer_hides_once() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         m.apply(file("EN"), &mut t);
         assert_eq!(m.apply(Input::TimerFired, &mut t), vec![Out::Hide]);
         assert_eq!(m.apply(Input::TimerFired, &mut t), vec![]);
@@ -477,7 +523,7 @@ mod tests {
     #[test]
     fn gone_and_show_failed_leave_the_badge_hidden() {
         let mut t = counter();
-        let mut m = model(None, None);
+        let mut m = model(None);
         m.apply(file("EN"), &mut t);
         assert_eq!(m.apply(Input::Gone, &mut t), vec![Out::Hide]);
         assert!(!m.visible());
@@ -494,7 +540,7 @@ mod tests {
     #[test]
     fn no_token_source_means_no_token_file() {
         let mut none = || None;
-        let mut m = model(None, None);
+        let mut m = model(None);
         assert_eq!(m.apply(file("UA"), &mut none), vec![show("UA", "")]);
         assert_eq!(m.token(), None);
         assert!(m.visible());

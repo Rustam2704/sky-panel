@@ -100,14 +100,14 @@ pub struct Osd {
 }
 
 impl Osd {
-    /// Reads the two files `Model::new` needs (sky-osd:110-114), before any watch is set up.
+    /// Reads the active screen `Model::new` needs (sky-osd:110-114), before any watch is set up. `sky-layout` is not read: the start
+    /// layout is KWin's answer to the panel's keyboard worker (`Input::Current`), the file can be a previous session's.
     pub fn new(env: &dyn Fn(&str) -> Option<String>, theme_text: &str) -> Osd {
         let paths = Paths::from_env(env);
         let model = match OsdTheme::from_json(theme_text) {
             Ok(theme) => {
-                let layout = std::fs::read_to_string(&paths.layout).ok();
                 let active = std::fs::read_to_string(&paths.active).ok();
-                Some(Model::new(theme, layout.as_deref(), active.as_deref()))
+                Some(Model::new(theme, active.as_deref()))
             }
             Err(e) => {
                 log::error("osd-theme-invalid", &[("error", &e), ("effect", "no layout badge")]);

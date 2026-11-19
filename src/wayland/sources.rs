@@ -334,18 +334,16 @@ pub(crate) fn ensure_keyboard(handle: &LoopHandle<'static, App>, app: &mut App) 
     let (tx, rx): (_, Channel<keyboard::Event>) = channel::channel();
     let mut model = keyboard::State::default();
     insert_channel(handle, rx, "keyboard", move |app, event| {
-        // the OSD takes KWin's list and its signal only (a `getLayout()` answer is not a switch)
+        // the OSD announces KWin's signal only; a `getLayout()` answer is not a switch, it is the OSD's start value
         let osd = match &event {
-            keyboard::Event::List(list) => Some(data::layout_osd::Input::Names(list.clone())),
-            keyboard::Event::Changed(index) => Some(data::layout_osd::Input::Kwin(*index)),
-            keyboard::Event::Layout(_) => None,
+            keyboard::Event::List(list) => data::layout_osd::Input::Names(list.clone()),
+            keyboard::Event::Changed(index) => data::layout_osd::Input::Kwin(*index),
+            keyboard::Event::Layout(index) => data::layout_osd::Input::Current(*index),
         };
         // an answer (also an empty one after an error) is KWin having answered; the layout item keeps its width from then on
         model.apply(event);
         app.feed(Feed::Layout(model.short_name().map(str::to_string)));
-        if let Some(input) = osd {
-            app.osd_input(input);
-        }
+        app.osd_input(osd);
     });
     if let Err(e) = keyboard::spawn(Box::new(move |ev| {
         let _ = tx.send(ev);
