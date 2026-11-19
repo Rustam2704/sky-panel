@@ -19,15 +19,10 @@ use std::time::{Duration, Instant};
 
 use sky_panel::data::weather::{self, Http, Paths, Snapshot, Source, UreqHttp};
 
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
-
-fn sandbox(name: &str) -> Paths {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = PathBuf::from(TARGET_TMP).join(format!("weather-ev-{name}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("dir");
-    Paths::new(dir.join("panel-weather.json"), dir.join("location"))
+fn sandbox(name: &str) -> (sky_testbus::ScratchDir, Paths) {
+    let dir = sky_testbus::ScratchDir::new(&format!("weather-ev-{name}"));
+    let paths = Paths::new(dir.join("panel-weather.json"), dir.join("location"));
+    (dir, paths)
 }
 
 fn body(temp: f64) -> String {
@@ -101,7 +96,7 @@ fn quiet(rx: &Receiver<Snapshot>, ms: u64) -> bool {
 
 #[test]
 fn no_cache_one_fetch_then_fresh_and_quiet() {
-    let paths = sandbox("first");
+    let (_dir, paths) = sandbox("first");
     let fake = Fake::new(Some(body(12.4)));
     let (h, rx) = start(&paths, &fake, real_now());
     let first = rx.recv_timeout(Duration::from_secs(2)).expect("first snapshot");
@@ -121,7 +116,7 @@ fn no_cache_one_fetch_then_fresh_and_quiet() {
 
 #[test]
 fn a_failed_fetch_backs_off_and_shows_the_offline_note() {
-    let paths = sandbox("fail");
+    let (_dir, paths) = sandbox("fail");
     let fake = Fake::new(None);
     let (h, rx) = start(&paths, &fake, real_now());
     let s = wait_for(&rx, 3.0, |s| s.offline).expect("offline snapshot");
@@ -137,7 +132,7 @@ fn a_failed_fetch_backs_off_and_shows_the_offline_note() {
 
 #[test]
 fn the_menus_python_fetch_is_seen_without_a_request_of_ours() {
-    let paths = sandbox("external");
+    let (_dir, paths) = sandbox("external");
     put(&paths.cache, &cache_text(12.4, weather::wall_now() - 5.0));
     let fake = Fake::new(Some(body(99.0)));
     let (h, rx) = start(&paths, &fake, real_now());
@@ -154,7 +149,7 @@ fn the_menus_python_fetch_is_seen_without_a_request_of_ours() {
 #[test]
 fn another_fetcher_holding_the_lock_is_waited_for() {
     // it writes the cache
-    let paths = sandbox("lock-writes");
+    let (_dir, paths) = sandbox("lock-writes");
     let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
     let fake = Fake::new(Some(body(7.0)));
@@ -169,7 +164,7 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
     h.stop();
 
     // it dies without a result: its lock closing wakes us and we fetch
-    let paths = sandbox("lock-dies");
+    let (_dir, paths) = sandbox("lock-dies");
     let holder = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&paths.lock).expect("lock");
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::LockExclusive).expect("flock");
     let fake = Fake::new(Some(body(8.0)));
@@ -184,7 +179,7 @@ fn another_fetcher_holding_the_lock_is_waited_for() {
 
 #[test]
 fn the_dim_arrives_as_an_event_at_three_hours() {
-    let paths = sandbox("dim");
+    let (_dir, paths) = sandbox("dim");
     let fetched = weather::wall_now() - weather::STALE_AFTER + 0.7;
     put(&paths.cache, &cache_text(12.4, fetched));
     let fake = Fake::new(None); // stale (> 15 min): a fetch is tried and fails: backoff
@@ -199,7 +194,7 @@ fn the_dim_arrives_as_an_event_at_three_hours() {
 
 #[test]
 fn a_clock_jump_and_nudge_reevaluate_the_deadlines() {
-    let paths = sandbox("nudge");
+    let (_dir, paths) = sandbox("nudge");
     let jump = Arc::new(Mutex::new(0.0f64));
     let j = Arc::clone(&jump);
     let now: Arc<dyn Fn() -> f64 + Send + Sync> = Arc::new(move || weather::wall_now() + *j.lock().expect("lock"));
@@ -219,7 +214,7 @@ fn a_clock_jump_and_nudge_reevaluate_the_deadlines() {
 
 #[test]
 fn the_cache_removed_shows_no_data_and_is_fetched_again() {
-    let paths = sandbox("removed");
+    let (_dir, paths) = sandbox("removed");
     put(&paths.cache, &cache_text(12.4, weather::wall_now() - 10.0));
     let fake = Fake::new(Some(body(14.0)));
     let (h, rx) = start(&paths, &fake, real_now());

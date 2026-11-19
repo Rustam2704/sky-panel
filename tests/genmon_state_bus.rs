@@ -2,15 +2,14 @@
 //! (`org.sky.WallpaperState`, `/org/sky/Genmon/{state,fire}`, property `Json`) and `org.freedesktop.ScreenSaver`.
 //! Covers: start state by `Get`, `PropertiesChanged`, `ActiveChanged`, the owner going away and coming back (state-loss),
 //! and the ordering rule (a `Get` reply is never overtaken by an older signal). `dbus-daemon` is started on a private socket
-//! in a temp dir (not the session bus, no KDE binary); the test is skipped with a message when it is not installed.
+//! in a temp dir (not the session bus, no KDE binary); a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use sky_testbus::TestBus;
 use sky_panel::data::state::{Input, StateModel};
 use sky_panel::dbus::genmon_state;
 use zbus::blocking::connection::Builder;
@@ -19,36 +18,6 @@ use zbus::zvariant::Value;
 
 fn connect(address: &str) -> Connection {
     sky_panel::dbus::connect(&address.parse().expect("address")).expect("connect")
-}
-
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn connect(&self) -> Connection {
-        connect(&self.address)
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 struct Item {
@@ -80,8 +49,8 @@ struct FakeGenmon {
 }
 
 impl FakeGenmon {
-    fn start(d: &Daemon, state: &str, fire: &str) -> FakeGenmon {
-        let conn = Builder::address(d.address.as_str())
+    fn start(d: &TestBus, state: &str, fire: &str) -> FakeGenmon {
+        let conn = Builder::address(d.address())
             .unwrap()
             .name(genmon_state::GENMON_NAME)
             .unwrap()
@@ -105,8 +74,8 @@ impl FakeGenmon {
     }
 }
 
-fn saver(d: &Daemon, active: bool) -> Connection {
-    Builder::address(d.address.as_str())
+fn saver(d: &TestBus, active: bool) -> Connection {
+    Builder::address(d.address())
         .unwrap()
         .name(genmon_state::SAVER_NAME)
         .unwrap()
@@ -116,9 +85,9 @@ fn saver(d: &Daemon, active: bool) -> Connection {
         .expect("saver")
 }
 
-fn worker(d: &Daemon) -> Receiver<Input> {
+fn worker(d: &TestBus) -> Receiver<Input> {
     let (tx, rx) = mpsc::channel();
-    let address = d.address.clone();
+    let address = d.address().to_owned();
     genmon_state::spawn_with(
         move || sky_panel::dbus::connect(&address.parse()?),
         Box::new(move |i| {
@@ -143,21 +112,9 @@ fn pump(rx: &Receiver<Input>, model: &mut StateModel, what: &str, done: impl Fn(
     }
 }
 
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("SKIP: dbus-daemon is not available");
-                return;
-            }
-        }
-    };
-}
-
 #[test]
 fn start_state_comes_from_get_and_later_values_from_signals() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let genmon = FakeGenmon::start(&d, r#"{"fullscreen_outputs":["DP-1"],"locked":false,"screen_off":false}"#, "/cache/fire/abc\n");
     let _saver = saver(&d, true);
     let rx = worker(&d);
@@ -176,17 +133,17 @@ fn start_state_comes_from_get_and_later_values_from_signals() {
 
 /// ScreenSaver's `ActiveChanged` from a client that is not the owner is still a signal on the bus: send it from the owner's
 /// connection, as kscreenlocker does.
-fn saver_signal(d: &Daemon, active: bool) -> Connection {
+fn saver_signal(d: &TestBus, active: bool) -> Connection {
     // the stand-in owner is the connection that holds the name; emitting needs it, so look it up by creating a fresh one
     // that takes over the emit role: a plain signal with the right interface/path is all the worker matches
-    let c = d.connect();
+    let c = connect(d.address());
     c.emit_signal(None::<&str>, genmon_state::SAVER_PATH, genmon_state::SAVER_NAME, "ActiveChanged", &(active,)).unwrap();
     c
 }
 
 #[test]
 fn state_loss_resets_and_the_returning_owner_is_asked_again() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let genmon = FakeGenmon::start(&d, r#"{"fullscreen_outputs":["A","B"],"screen_off":true}"#, "/cache/fire/abc");
     let saver_conn = saver(&d, true);
     let rx = worker(&d);
@@ -209,7 +166,7 @@ fn state_loss_resets_and_the_returning_owner_is_asked_again() {
 fn a_get_reply_is_not_overtaken_by_an_older_signal() {
     // genmond emits 100 values; the worker's start `Get` lands somewhere in the middle: whatever the interleaving, the model
     // must end on the LAST value (a stale queued signal applied after the newer reply would end on an older one)
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let genmon = FakeGenmon::start(&d, r#"{"fullscreen_outputs":["n0"]}"#, "");
     let rx = worker(&d);
     for n in 1..=100 {

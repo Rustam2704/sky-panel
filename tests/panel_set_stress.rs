@@ -14,8 +14,6 @@ use std::time::Duration;
 use sky_panel::cli::{Ctx, run_set};
 use sky_panel::settings::{FcFailure, FcMatch};
 
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
-
 struct NoFc;
 impl FcMatch for NoFc {
     fn file_of(&self, _family: &str) -> Result<String, FcFailure> {
@@ -23,9 +21,8 @@ impl FcMatch for NoFc {
     }
 }
 
-fn sandbox(label: &str) -> PathBuf {
-    let root = Path::new(TARGET_TMP).join(format!("stress-{}-{label}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+fn sandbox(label: &str) -> sky_testbus::ScratchDir {
+    let root = sky_testbus::ScratchDir::new(&format!("stress-{label}"));
     std::fs::create_dir_all(root.join("config/sky-desktop")).expect("mkdir");
     std::fs::create_dir_all(root.join("home")).expect("mkdir");
     root

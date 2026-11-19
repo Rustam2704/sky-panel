@@ -381,7 +381,6 @@ fn session(conn: &Connection, live: &crate::dbus::Live, events: &mpsc::Sender<Nm
     use zbus::message::Type;
     use zbus::MatchRule;
     const BUS: &str = "org.freedesktop.DBus";
-    let gone = || zbus::Error::Failure("the Wi-Fi menu's model is gone".into());
     let dbus = zbus::blocking::fdo::DBusProxy::new(conn)?;
     // subscribe first, then listen, then ask for a read: nothing that happens between them is lost
     for name in [NM, BLUEZ] {
@@ -391,7 +390,11 @@ fn session(conn: &Connection, live: &crate::dbus::Live, events: &mpsc::Sender<Nm
         )?;
     }
     let messages = live.messages(conn);
-    events.send(NmEvent::Changed).map_err(|_| gone())?;
+    // the model dropped its receiver: no one is left to tell - the end of the worker, not a lost bus (A5)
+    if events.send(NmEvent::Changed).is_err() {
+        live.owner_gone();
+        return Ok(());
+    }
     for msg in messages {
         let header = msg.header();
         if header.message_type() != Type::Signal {
@@ -401,7 +404,10 @@ fn session(conn: &Connection, live: &crate::dbus::Live, events: &mpsc::Sender<Nm
         if header.sender().is_some_and(|s| s.as_str() == BUS) && header.member().is_none_or(|m| m.as_str() != "NameOwnerChanged") {
             continue;
         }
-        events.send(NmEvent::Changed).map_err(|_| gone())?;
+        if events.send(NmEvent::Changed).is_err() {
+            live.owner_gone();
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -419,43 +425,48 @@ fn err(e: impl std::fmt::Display) -> String {
 mod listener_tests {
     use super::*;
     use std::time::Duration;
-
-    /// A private bus (`dbus-daemon --session`: any client may own any name), killed on drop.
-    struct Daemon { child: std::process::Child, address: String }
-    impl Daemon {
-        fn start() -> Option<Daemon> {
-            use std::io::{BufRead, BufReader};
-            let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
-                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
-            let mut line = String::new();
-            BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-            if line.trim().is_empty() { let _ = child.wait(); return None; }
-            Some(Daemon { child, address: line.trim().to_string() })
-        }
-    }
-    impl Drop for Daemon {
-        fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
-    }
+    use sky_testbus::TestBus;
 
     #[test]
     fn the_listener_follows_the_names_and_signals_of_network_manager_and_tells_of_its_own_end() {
         // P156 P7-2: the listener ended silently with its stream and knew nothing of the name's owner.
-        let Some(mut daemon) = Daemon::start() else { eprintln!("skipped: dbus-daemon not available"); return; };
-        let address = daemon.address.clone();
+        let daemon = TestBus::start();
+        let address = daemon.address().to_string();
         let (tx, rx) = mpsc::channel();
         let listener = std::thread::spawn(move || listen(|| crate::dbus::connect(&address.parse()?), &tx));
         let next = |what: &str| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("no event: {what}"));
         next("the session's start");
-        let nm = crate::dbus::connect(&daemon.address.parse().unwrap()).unwrap();
+        let nm = crate::dbus::connect(&daemon.address().parse().unwrap()).unwrap();
         nm.request_name(NM).unwrap();
         next("NetworkManager taking its name");
         nm.emit_signal(None::<&str>, ROOT_PATH, NM_IFACE, "StateChanged", &(70u32,)).unwrap();
         next("a signal of NetworkManager");
-        let _ = daemon.child.kill();
-        let _ = daemon.child.wait();
+        drop(daemon);
         next("the end of the session");
         listener.join().unwrap();
+    }
+
+    /// A5 (review 19.11): the model dropped its receiver - the worker ends at its next news, quietly, and does not open a new
+    /// session (before: an error line, `lost` and a reconnect, as if the bus had gone).
+    #[test]
+    fn a_dropped_model_ends_the_listener_without_a_new_session() {
+        let daemon = TestBus::start();
+        let address = daemon.address().to_string();
+        let connects = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = connects.clone();
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let listener = std::thread::spawn(move || {
+            listen(
+                || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::dbus::connect(&address.parse()?)
+                },
+                &tx,
+            )
+        });
+        listener.join().unwrap();
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 

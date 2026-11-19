@@ -3,7 +3,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value as J;
 use sky_panel::settings::pyvalue::{self, Value};
@@ -13,7 +13,6 @@ use sky_panel::settings::{
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 
 fn fixture(name: &str) -> J {
@@ -33,14 +32,13 @@ fn legacy(v: J) -> J {
 
 /// A private directory per test case (HOME of the sandbox).
 struct Box {
-    root: PathBuf,
+    root: sky_testbus::ScratchDir,
 }
 
 impl Box {
     fn new(label: &str) -> Self {
         let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        let root = Path::new(TARGET_TMP).join(format!("settings-{}-{safe}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = sky_testbus::ScratchDir::new(&format!("settings-{safe}"));
         std::fs::create_dir_all(root.join("home")).expect("mkdir");
         Self { root }
     }

@@ -8,7 +8,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value as J;
 use sky_panel::data::sysfs::{NoBattery, read_reading};
@@ -23,7 +23,6 @@ const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
 const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
 /// SHA-256 (the multi-step case of the fixture lists its pictures by digest).
 fn sha256_hex(data: &[u8]) -> String {
@@ -71,9 +70,8 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// The tests run in parallel: each replay gets its own directory.
-fn unique_dir() -> PathBuf {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    PathBuf::from(TARGET_TMP).join(format!("battery-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+fn unique_dir() -> sky_testbus::ScratchDir {
+    sky_testbus::ScratchDir::new("battery")
 }
 
 fn json(path: &str) -> J {
@@ -228,7 +226,6 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
         }
     }
     assert!(ran >= 70, "{ran} renderer steps");
-    let _ = std::fs::remove_dir_all(&base);
     (labels, changed_labels)
 }
 

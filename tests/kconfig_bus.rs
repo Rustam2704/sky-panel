@@ -4,66 +4,23 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use sky_panel::dbus::kconfig::{self, Changed, File};
+use sky_testbus::TestBus;
 use zbus::blocking::Connection;
 
-fn connect(address: &str) -> Connection {
-    sky_panel::dbus::connect(&address.parse().expect("address")).expect("connect")
-}
-
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn connect(&self) -> Connection {
-        connect(&self.address)
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("skipping: dbus-daemon is not installed");
-                return;
-            }
-        }
-    };
+fn connect(d: &TestBus) -> Connection {
+    sky_panel::dbus::connect(&d.address().parse().expect("address")).expect("connect")
 }
 
 #[test]
 fn kconfig_bus_notifies_subscribed_files_and_ignores_others() {
-    let d = daemon_or_skip!();
-    let conn = d.connect();
+    let d = TestBus::start();
+    let conn = connect(&d);
     let (tx, rx) = mpsc::channel();
-    let address = d.address.clone();
+    let address = d.address().to_string();
     kconfig::spawn_with(
         move || sky_panel::dbus::connect(&address.parse()?),
         Box::new(move |c| {
@@ -132,9 +89,9 @@ fn wait_for_plasmarc(conn: &Connection, rx: &mpsc::Receiver<Changed>) -> bool {
 
 #[test]
 fn kconfig_bus_source_returns_after_its_bus_is_replaced() {
-    let a = daemon_or_skip!();
-    let b = daemon_or_skip!();
-    let address = Arc::new(Mutex::new(a.address.clone()));
+    let a = TestBus::start();
+    let b = TestBus::start();
+    let address = Arc::new(Mutex::new(a.address().to_string()));
     let for_worker = Arc::clone(&address);
     let (tx, rx) = mpsc::channel();
     kconfig::spawn_with(
@@ -148,15 +105,15 @@ fn kconfig_bus_source_returns_after_its_bus_is_replaced() {
     )
     .expect("spawn");
 
-    let conn_a = a.connect();
+    let conn_a = connect(&a);
     assert!(wait_for_plasmarc(&conn_a, &rx), "the worker heard the first bus");
 
     // the first bus goes away; the second one is where the session is now
-    *address.lock().expect("address lock") = b.address.clone();
+    *address.lock().expect("address lock") = b.address().to_string();
     drop(conn_a);
     drop(a);
     while rx.try_recv().is_ok() {}
 
-    let conn_b = b.connect();
+    let conn_b = connect(&b);
     assert!(wait_for_plasmarc(&conn_b, &rx), "the worker came back on the second bus");
 }

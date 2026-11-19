@@ -1,60 +1,21 @@
 //! Review defect R-11 (fix F1): the panel's D-Bus calls never block each other, on a real private D-Bus daemon (not the session bus;
-//! skipped when `dbus-daemon` is missing). Original: every call is `DBus.SessionBus.asyncCall` (indicator main.qml:217-222, :244-255,
+//! a missing `dbus-daemon` fails the test). Original: every call is `DBus.SessionBus.asyncCall` (indicator main.qml:217-222, :244-255,
 //! :302-306, :626-633): sent at once, never waited for; an unanswered call ends as an error after the libdbus default of 25 s (the hub
 //! takes a short timeout here). `org.sky.Menu` below is only a stand-in name for a peer that hangs, is slow or answers.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sky_testbus::TestBus;
 use sky_panel::actions::{Bus, Sink};
 use sky_panel::dbus::calls::{Calls, Reply, is_no_reply};
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn hub(&self, timeout: Duration) -> Calls {
-        let address = self.address.clone();
-        Calls::start_with_timeout("test-calls", move || sky_panel::dbus::connect(&address.parse()?), timeout)
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("skipped: dbus-daemon not available");
-                return;
-            }
-        }
-    };
+fn hub(d: &TestBus, timeout: Duration) -> Calls {
+    let address = d.address().to_owned();
+    Calls::start_with_timeout("test-calls", move || sky_panel::dbus::connect(&address.parse()?), timeout)
 }
 
 type Log = Arc<Mutex<Vec<(Instant, String)>>>;
@@ -123,12 +84,12 @@ impl Component {
     }
 }
 
-fn serve<I: zbus::object_server::Interface>(d: &Daemon, name: &str, path: &str, iface: I) -> Connection {
-    Builder::address(d.address.as_str()).unwrap().name(name.to_string()).unwrap().serve_at(path.to_string(), iface).unwrap().build().expect("peer")
+fn serve<I: zbus::object_server::Interface>(d: &TestBus, name: &str, path: &str, iface: I) -> Connection {
+    Builder::address(d.address()).unwrap().name(name.to_string()).unwrap().serve_at(path.to_string(), iface).unwrap().build().expect("peer")
 }
 
-fn kglobalaccel(d: &Daemon, log: &Log) -> Connection {
-    Builder::address(d.address.as_str())
+fn kglobalaccel(d: &TestBus, log: &Log) -> Connection {
+    Builder::address(d.address())
         .unwrap()
         .name("org.kde.kglobalaccel")
         .unwrap()
@@ -144,11 +105,11 @@ fn kglobalaccel(d: &Daemon, log: &Log) -> Connection {
 // on the wire at once (within 100 ms), nobody waits for the hung one
 #[test]
 fn a_hung_menu_service_does_not_delay_the_launcher() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let _menu = serve(&d, "org.sky.Menu", "/Menu", HungMenu);
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let _kga = kglobalaccel(&d, &log);
-    let hub = d.hub(Duration::from_secs(25));
+    let hub = hub(&d, Duration::from_secs(25));
     let launcher = |hub: &Calls| hub.call("org.kde.kglobalaccel", "/component/plasmashell", "org.kde.kglobalaccel.Component", "invokeShortcut", &("activate application launcher",), None).unwrap();
 
     // the first call opens the connection (not part of what is measured)
@@ -167,11 +128,11 @@ fn a_hung_menu_service_does_not_delay_the_launcher() {
 // the wheel (IND:626-633) and the layout switch are calls of the same hub: a hung peer elsewhere delays neither
 #[test]
 fn the_wheel_is_not_delayed_by_a_hung_menu_service() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let _menu = serve(&d, "org.sky.Menu", "/Menu", HungMenu);
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let _kga = kglobalaccel(&d, &log);
-    let bus = Bus::with_calls(d.hub(Duration::from_secs(25)));
+    let bus = Bus::with_calls(hub(&d, Duration::from_secs(25)));
     bus.launcher();
     bus.volume(1.0);
     bus.volume(-3.0);
@@ -183,10 +144,10 @@ fn the_wheel_is_not_delayed_by_a_hung_menu_service() {
 // the sends keep the order of the clicks (one connection): many calls to one peer arrive in the order they were made
 #[test]
 fn the_wire_order_is_the_order_of_the_calls() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let _menu = serve(&d, "org.sky.Menu", "/Menu", GoodMenu { log: log.clone() });
-    let hub = d.hub(Duration::from_secs(25));
+    let hub = hub(&d, Duration::from_secs(25));
     let want: Vec<String> = (0..40).map(|i| format!("ToggleAt m{i}")).collect();
     for i in 0..40 {
         hub.call("org.sky.Menu", "/Menu", "org.sky.Menu", "ToggleAt", &(format!("m{i}"), 1.0f64, 2.0f64), None).unwrap();
@@ -198,11 +159,11 @@ fn the_wire_order_is_the_order_of_the_calls() {
 // a call whose peer never answers ends as "no reply" after the hub's timeout, exactly once, and the hub is usable afterwards
 #[test]
 fn a_call_with_no_reply_ends_as_no_reply_once_and_the_hub_goes_on() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let _menu = serve(&d, "org.sky.Menu", "/Menu", HungMenu);
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let _kga = kglobalaccel(&d, &log);
-    let hub = d.hub(Duration::from_millis(300));
+    let hub = hub(&d, Duration::from_millis(300));
     let outcomes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let o2 = outcomes.clone();
     let reply: Reply = Box::new(move |o| o2.lock().unwrap().push(match o {
@@ -225,9 +186,9 @@ fn a_call_with_no_reply_ends_as_no_reply_once_and_the_hub_goes_on() {
 // a late reply after the timeout is dropped: the handler ran once (no-reply), the next call to the same peer works
 #[test]
 fn a_late_reply_after_the_timeout_is_dropped() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let _menu = serve(&d, "org.sky.Menu", "/Menu", SlowMenu { pause: Duration::from_millis(700) });
-    let hub = d.hub(Duration::from_millis(200));
+    let hub = hub(&d, Duration::from_millis(200));
     let outcomes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let o2 = outcomes.clone();
     let reply: Reply = Box::new(move |o| o2.lock().unwrap().push(if o.is_ok() { "ok".into() } else { "err".into() }));

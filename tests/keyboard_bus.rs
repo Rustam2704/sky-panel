@@ -3,48 +3,21 @@
 //! `layoutChanged` / `layoutListChanged`). Covers the branches of the original's `KeyboardLayout` QML type: start state by two
 //! calls, `layoutChanged`, `layoutListChanged`, the service appearing after the panel, the service going away (the last values
 //! stay) and returning (asked again), an error reply (empty list / index 0), and the click's `switchToNextLayout` including the
-//! absent service. `dbus-daemon` is started on a private socket (not the session bus, no KDE binary); skipped when it is missing.
+//! absent service. `dbus-daemon` is started on a private socket (not the session bus, no KDE binary); a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use sky_testbus::TestBus;
 use sky_panel::dbus::keyboard::{self, Event, State};
 use zbus::blocking::connection::Builder;
 use zbus::blocking::Connection;
 
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn connect(&self) -> Connection {
-        sky_panel::dbus::connect(&self.address.parse().expect("address")).expect("connect")
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn connect(d: &TestBus) -> Connection {
+    sky_panel::dbus::connect(&d.address().parse().expect("address")).expect("connect")
 }
 
 /// The interface of KWin's `KeyboardLayoutDBusInterface` (kwin/src/keyboard_layout.h:80-100).
@@ -85,13 +58,13 @@ struct Kwin {
 }
 
 impl Kwin {
-    fn start(d: &Daemon, shorts: &[&str], layout: u32) -> Kwin {
+    fn start(d: &TestBus, shorts: &[&str], layout: u32) -> Kwin {
         Kwin::start_with(d, shorts, layout, false)
     }
 
-    fn start_with(d: &Daemon, shorts: &[&str], layout: u32, broken: bool) -> Kwin {
+    fn start_with(d: &TestBus, shorts: &[&str], layout: u32, broken: bool) -> Kwin {
         let switches = Arc::new(AtomicU32::new(0));
-        let conn = Builder::address(d.address.as_str())
+        let conn = Builder::address(d.address())
             .unwrap()
             .name(keyboard::NAME)
             .unwrap()
@@ -118,9 +91,9 @@ impl Kwin {
     }
 }
 
-fn worker(d: &Daemon) -> Receiver<Event> {
+fn worker(d: &TestBus) -> Receiver<Event> {
     let (tx, rx) = mpsc::channel();
-    let address = d.address.clone();
+    let address = d.address().to_owned();
     keyboard::spawn_with(
         move || sky_panel::dbus::connect(&address.parse()?),
         Box::new(move |e| {
@@ -154,22 +127,10 @@ fn drain(rx: &Receiver<Event>, ms: u64) -> Vec<Event> {
     got
 }
 
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("SKIP: dbus-daemon is not available");
-                return;
-            }
-        }
-    };
-}
-
 // parity: IND-030 (construction: the service is on the bus, so the list and the index are asked for)
 #[test]
 fn start_state_is_two_calls_and_a_signal_moves_the_index_at_once() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let kwin = Kwin::start(&d, &["us", "ru", "ua"], 1);
     let rx = worker(&d);
     let mut s = State::default();
@@ -184,7 +145,7 @@ fn start_state_is_two_calls_and_a_signal_moves_the_index_at_once() {
 // parity: IND-030 (`layoutListChanged` asks both again: `kxkbrc LayoutList` edited, keyboard plugged)
 #[test]
 fn a_list_change_asks_for_the_list_and_the_index_again() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let kwin = Kwin::start(&d, &["us", "ru"], 0);
     let rx = worker(&d);
     let mut s = State::default();
@@ -197,7 +158,7 @@ fn a_list_change_asks_for_the_list_and_the_index_again() {
 // parity: IND-030 (QDBusServiceWatcher WatchForRegistration: the service that is not there yet is picked up when it registers)
 #[test]
 fn a_service_that_appears_after_the_panel_is_picked_up() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let rx = worker(&d);
     let mut s = State::default();
     assert_eq!(drain(&rx, 300), [], "nothing on the bus: nothing asked, nothing shown");
@@ -208,7 +169,7 @@ fn a_service_that_appears_after_the_panel_is_picked_up() {
 // parity: IND-030 (no watch for unregistration: the last values stay; the returning service is asked again)
 #[test]
 fn the_service_going_away_keeps_the_last_badge_and_its_return_is_asked_again() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let kwin = Kwin::start(&d, &["us", "ru", "ua"], 1);
     let rx = worker(&d);
     let mut s = State::default();
@@ -223,7 +184,7 @@ fn the_service_going_away_keeps_the_last_badge_and_its_return_is_asked_again() {
 // parity: IND-030 (keyboardlayout.cpp:97: an error reply stores the default value, an empty list)
 #[test]
 fn an_error_reply_gives_an_empty_list_and_index_zero() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let _kwin = Kwin::start_with(&d, &["us", "ru"], 1, true);
     let rx = worker(&d);
     let mut s = State::default();
@@ -235,20 +196,20 @@ fn an_error_reply_gives_an_empty_list_and_index_zero() {
 // parity: INP-008 (click: `org.kde.keyboard /Layouts switchToNextLayout()`; the badge follows the signal KWin sends)
 #[test]
 fn the_click_calls_switch_to_next_layout() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let kwin = Kwin::start(&d, &["us", "ru", "ua"], 0);
-    keyboard::switch_next_on(&d.connect()).expect("call");
-    keyboard::switch_next_on(&d.connect()).expect("call");
+    keyboard::switch_next_on(&connect(&d)).expect("call");
+    keyboard::switch_next_on(&connect(&d)).expect("call");
     assert_eq!(kwin.switches.load(Ordering::SeqCst), 2);
 }
 
 // parity: INP-008 (service absent: the call fails, the panel only logs; nothing hangs, nothing panics)
 #[test]
 fn a_click_without_the_service_is_an_error_not_a_hang() {
-    let d = daemon_or_skip!();
-    let err = keyboard::switch_next_on(&d.connect()).expect_err("no service");
+    let d = TestBus::start();
+    let err = keyboard::switch_next_on(&connect(&d)).expect_err("no service");
     assert!(err.to_string().to_lowercase().contains("service") || err.to_string().contains("keyboard"), "{err}");
     // the thread form returns at once and the failure is a log line
-    let address = d.address.clone();
+    let address = d.address().to_owned();
     keyboard::switch_to_next_layout_with(move || sky_panel::dbus::connect(&address.parse()?));
 }

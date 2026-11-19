@@ -15,22 +15,18 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use serde_json::Value;
 use sky_panel::data::launchers::{self, Committed, DEFAULT_LAUNCHERS, Origin, Paths, State, Store, Update, WriteError};
 
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
-fn sandbox(name: &str) -> Paths {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = PathBuf::from(TARGET_TMP).join(format!("launchers-{name}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    Paths::new(dir.join("sky-desktop").join("launchers.json"))
+fn sandbox(name: &str) -> (sky_testbus::ScratchDir, Paths) {
+    let dir = sky_testbus::ScratchDir::new(&format!("launchers-{name}"));
+    let paths = Paths::new(dir.join("sky-desktop").join("launchers.json"));
+    (dir, paths)
 }
 
 fn owner_bytes() -> Vec<u8> {
@@ -66,7 +62,7 @@ fn the_owners_file_round_trips_byte_for_byte() {
     assert_eq!(entries[7], "applications:kitty.desktop");
     assert_eq!(launchers::dumps(&entries).as_bytes(), bytes.as_slice(), "serialise(parse(file)) == file");
     // through the store: import, a no-op change writes nothing, pin + unpin of the same launcher restores the bytes
-    let paths = sandbox("owner");
+    let (_dir, paths) = sandbox("owner");
     seed_file(&paths, &bytes);
     let store = Store::new(paths.clone());
     assert_eq!(store.import(), State::List(entries.clone()));
@@ -110,7 +106,7 @@ fn lists_written_by_the_python_original_are_byte_equal() {
 // parity: DCK-002
 #[test]
 fn activity_prefixed_launchers_survive_the_file() {
-    let paths = sandbox("activities");
+    let (_dir, paths) = sandbox("activities");
     let store = Store::new(paths.clone());
     let (a, b) = ("11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-aaaaaaaaaaaa");
     let known = list(&[a, b, "cccccccc-dddd-eeee-ffff-000000000000"]);
@@ -131,7 +127,7 @@ fn activity_prefixed_launchers_survive_the_file() {
 // parity: PJS-010
 #[test]
 fn the_import_tells_the_states_apart_and_sets_a_broken_file_aside() {
-    let paths = sandbox("import");
+    let (_dir, paths) = sandbox("import");
     let store = Store::new(paths.clone());
     assert_eq!(store.import(), State::Absent);
     assert!(!paths.file.exists() && !paths.file.parent().unwrap().exists(), "importing creates nothing");
@@ -160,7 +156,7 @@ fn the_import_tells_the_states_apart_and_sets_a_broken_file_aside() {
 // parity: DCK-003
 #[test]
 fn the_seed_creates_the_file_even_without_differences_and_never_touches_an_existing_one() {
-    let paths = sandbox("seed");
+    let (_dir, paths) = sandbox("seed");
     let store = Store::new(paths.clone());
     let seed: Vec<String> = DEFAULT_LAUNCHERS.iter().map(|s| s.to_string()).collect();
     assert_eq!(seed[0], "applications:kitty.desktop");
@@ -184,7 +180,7 @@ fn the_seed_creates_the_file_even_without_differences_and_never_touches_an_exist
 #[test]
 fn stale_files_of_a_killed_panel_are_harmless() {
     // the restore case: the panel was killed between writing the temporary file and the rename
-    let paths = sandbox("dirty");
+    let (_dir, paths) = sandbox("dirty");
     seed_file(&paths, &owner_bytes());
     std::fs::write(paths.tmp(), b"[\"half").unwrap();
     std::fs::write(paths.lock(), b"").unwrap();
@@ -217,7 +213,7 @@ fn child_writer() {
 // parity: DCK-002
 #[test]
 fn two_processes_pinning_at_once_lose_nothing() {
-    let paths = sandbox("concurrent");
+    let (_dir, paths) = sandbox("concurrent");
     seed_file(&paths, &owner_bytes());
     let dir = paths.file.parent().unwrap().parent().unwrap().to_string_lossy().into_owned();
     let exe = std::env::current_exe().unwrap();
@@ -248,7 +244,7 @@ fn two_processes_pinning_at_once_lose_nothing() {
 // parity: PJS-010
 #[test]
 fn a_writer_that_is_not_ours_is_never_overwritten_from_a_stale_picture() {
-    let paths = sandbox("stale");
+    let (_dir, paths) = sandbox("stale");
     seed_file(&paths, &owner_bytes());
     let store = Store::new(paths.clone());
     store.import();
@@ -294,7 +290,7 @@ fn next(rx: &Receiver<Update>) -> Update {
 // parity: DCK-002
 #[test]
 fn edits_by_others_arrive_as_updates_and_our_own_writes_do_not() {
-    let paths = sandbox("inotify");
+    let (_dir, paths) = sandbox("inotify");
     seed_file(&paths, &owner_bytes());
     let (h, rx) = updates(&paths);
     let first = next(&rx);
@@ -344,7 +340,7 @@ fn edits_by_others_arrive_as_updates_and_our_own_writes_do_not() {
 // parity: G1-201
 #[test]
 fn the_worker_starts_on_an_absent_directory_and_sees_the_first_file() {
-    let paths = sandbox("late");
+    let (_dir, paths) = sandbox("late");
     let (h, rx) = updates(&paths);
     assert_eq!(next(&rx).state, State::Absent);
     assert!(paths.file.parent().unwrap().is_dir());

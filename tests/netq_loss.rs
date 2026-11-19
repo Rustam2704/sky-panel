@@ -3,17 +3,15 @@
 //! [`Frame::json`], the text of the original's `netq.json`, which is no longer written), restores the source and checks the recovery.
 //!
 //! * NM: a stand-in for `org.freedesktop.NetworkManager` on a PRIVATE `dbus-daemon` (not the system bus), the real `NmBus` (zbus, the
-//!   same socket-first connection as `dbus::connect`), the real `Link`; `nmcli` and `/proc/net/wireless` are scripted. Skipped with a
-//!   message when `dbus-daemon` is not installed.
+//!   same socket-first connection as `dbus::connect`), the real `Link`; `nmcli` and `/proc/net/wireless` are scripted. A missing
+//!   `dbus-daemon` fails the test.
 //! * Interface removed: the real `Engine` on scripted files and probes (the route file loses its row, then gets it back).
 //! * Target unreachable: the real `Pinger` on a socket pair that does not answer (and then answers), through the real `Engine`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixDatagram;
-use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,48 +20,17 @@ use std::time::{Duration, Instant};
 use sky_panel::data::netq::{Art, Engine, Frame, LinkSource, PingView, Sources, Tone, counters_from_text, route_from_text};
 use sky_panel::data::nm::{Link, LinkProbe, LinkState, NmBus, NmError, SignalSource, connect_with_timeout};
 use sky_panel::data::ping::{Pinger, Probe, Summary, Wire, mono};
+use sky_testbus::TestBus;
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 use zbus::{Address, interface};
 
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 const NM: &str = "org.freedesktop.NetworkManager";
 
 // ---------------------------------------------------------------------------------------------------------------
 // NetworkManager lost
 // ---------------------------------------------------------------------------------------------------------------
-
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .arg(format!("--address=unix:tmpdir={TARGET_TMP}"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
 
 struct FakeNmRoot {
     iface: String,
@@ -163,17 +130,14 @@ const WIRELESS: &str = "Inter-| sta-|   Quality        |   Discard packets      
 // parity: D1-016..D1-019, D1-038..D1-047 negative scenario 2.3a: "NM name lost / interface removed"
 #[test]
 fn networkmanager_name_lost_then_the_bus_gone_then_back() {
-    let Some(mut daemon) = Daemon::start() else {
-        eprintln!("SKIP: dbus-daemon is not available");
-        return;
-    };
-    let address = Address::try_from(daemon.address.as_str()).expect("address");
+    let daemon = TestBus::start();
+    let address = Address::try_from(daemon.address()).expect("address");
     let connect = move || connect_with_timeout(&address, Duration::from_secs(2));
     let mut probe = BusProbe { nm: NmBus::with_connect(Box::new(connect)), nmcli: Some("*:61:From nmcli\n".into()), wireless: Some(WIRELESS.into()), signal: SignalSource::new() };
     let mut link = Link::new();
 
     // 1. NetworkManager answers: its ssid and strength, the dBm from the proc table
-    let nm = fake_nm(&daemon.address, "wlan0", "Home", 70);
+    let nm = fake_nm(daemon.address(), "wlan0", "Home", 70);
     link.refresh(Some("wlan0"), 100.0, &mut probe);
     assert_eq!((link.state.ssid.as_deref(), link.state.signal, link.state.dbm), (Some("Home"), Some(70), Some(-52)), "{:?}", link.state);
 
@@ -192,14 +156,14 @@ fn networkmanager_name_lost_then_the_bus_gone_then_back() {
     assert_eq!(tip, "From nmcli (-52 dBm, 61%)");
 
     // 3. the name comes back: the same client, the same connection, the next look after the cache is NetworkManager's again
-    let _nm = fake_nm(&daemon.address, "wlan0", "Home", 80);
+    let _nm = fake_nm(daemon.address(), "wlan0", "Home", 80);
     link.refresh(Some("wlan0"), 119.0, &mut probe);
     assert_eq!(link.state.ssid.as_deref(), Some("From nmcli"), "cache");
     link.refresh(Some("wlan0"), 120.0, &mut probe);
     assert_eq!((link.state.ssid.as_deref(), link.state.signal), (Some("Home"), Some(80)), "{:?}", link.state);
 
     // 4. the bus itself goes away: the dead connection is dropped, nmcli carries on, nothing panics
-    daemon.kill();
+    drop(daemon);
     link.refresh(Some("wlan0"), 130.0, &mut probe);
     assert_eq!((link.state.kind, link.state.ssid.as_deref()), (Some(sky_panel::data::nm::Kind::Wifi), Some("From nmcli")), "{:?}", link.state);
     // and without nmcli too: the kind from the name, no details, a plain "Wi-Fi" line

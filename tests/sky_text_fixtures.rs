@@ -3,24 +3,18 @@
 //! Pango-specific (hinted advances of the font fontconfig resolved on the oracle machine) and is not reproduced: 50-done-1-6.md.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::path::Path;
-
 use serde_json::Value as J;
 use sky_panel::render::text::{Content, Measure, XrdbResult, dpi, fixed_digits, pad_to, panel_font, write_changed};
 use sky_panel::settings::pyvalue;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
 fn fixture() -> J {
     pyvalue::parse(&std::fs::read_to_string(format!("{FIXTURES}/sky-text.json")).expect("fixture")).expect("json").to_serde()
 }
 
-fn sandbox(label: &str) -> std::path::PathBuf {
-    let p = Path::new(TARGET_TMP).join(format!("skytext-{}-{label}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).expect("mkdir");
-    p
+fn sandbox(label: &str) -> sky_testbus::ScratchDir {
+    sky_testbus::ScratchDir::new(&format!("skytext-{label}"))
 }
 
 fn hex(b: &[u8]) -> String {

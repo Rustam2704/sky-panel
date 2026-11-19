@@ -328,8 +328,7 @@ fn the_memory_item_follows_the_reading_and_paints_at_the_items_opacity() {
 // parity: D1-115, D1-117 (the files themselves; the fake root is the bench seam SKY_FAKE_PROC)
 #[test]
 fn the_sampler_reads_a_fake_proc_directory_and_the_real_one() {
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("proc-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = sky_testbus::ScratchDir::new("proc");
     let mut sampler = Sampler::new();
     std::fs::write(dir.join("stat"), "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n").expect("stat");
     std::fs::write(dir.join("meminfo"), "MemTotal: 16000000 kB\nMemFree: 8000000 kB\nMemAvailable: 12000000 kB\n").expect("meminfo");
@@ -341,5 +340,4 @@ fn the_sampler_reads_a_fake_proc_directory_and_the_real_one() {
     let mut live = Sampler::new();
     let first = live.poll(Path::new("/proc")).expect("real /proc");
     assert!((0..=100).contains(&first.memory.pct) && first.memory.total_mb > 0);
-    std::fs::remove_dir_all(&dir).ok();
 }

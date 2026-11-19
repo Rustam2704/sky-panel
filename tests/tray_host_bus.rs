@@ -10,18 +10,17 @@
 //! * R-21: an item string the bus refuses does not end the worker; the watcher leaving and returning; an owner leaving without unregistering;
 //! * the menu fetch (`AboutToShow` -> `GetLayout`) with no waiting, even when `AboutToShow` fails.
 //!
-//! `dbus-daemon` runs on a private socket; the tests skip when it is missing.
+//! `dbus-daemon` runs on a private socket; a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sky_panel::tray::menu::MenuEvent;
 use sky_panel::tray::{Action, Emit, Host, HostEvent};
+use sky_testbus::TestBus;
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Structure, Value};
@@ -31,41 +30,8 @@ const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM_IFACE: &str = "org.kde.StatusNotifierItem";
 const MENU_IFACE: &str = "com.canonical.dbusmenu";
 
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn builder(&self) -> Builder<'_> {
-        Builder::address(self.address.as_str()).unwrap()
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("SKIP: dbus-daemon is not available");
-                return;
-            }
-        }
-    };
+fn builder(d: &TestBus) -> Builder<'_> {
+    Builder::address(d.address()).unwrap()
 }
 
 /// What an item (or a menu) received, one line per call: `Activate 5 6`, `ProvideXdgActivationToken tok`, `Event 3 clicked`.
@@ -119,9 +85,9 @@ struct WatcherSide {
 }
 
 impl WatcherSide {
-    fn start(d: &Daemon, items: &[&str]) -> WatcherSide {
+    fn start(d: &TestBus, items: &[&str]) -> WatcherSide {
         let hosts: Calls = Arc::default();
-        let conn = d.builder().name(WATCHER).unwrap().serve_at(WATCHER_PATH, Watcher { items: items.iter().map(|s| s.to_string()).collect(), hosts: hosts.clone() }).unwrap().build().expect("watcher");
+        let conn = builder(d).name(WATCHER).unwrap().serve_at(WATCHER_PATH, Watcher { items: items.iter().map(|s| s.to_string()).collect(), hosts: hosts.clone() }).unwrap().build().expect("watcher");
         WatcherSide { conn, hosts }
     }
 
@@ -272,8 +238,8 @@ impl Spec {
 }
 
 impl App {
-    fn start(d: &Daemon, name: Option<&str>, specs: Vec<Spec>) -> App {
-        let mut b = d.builder();
+    fn start(d: &TestBus, name: Option<&str>, specs: Vec<Spec>) -> App {
+        let mut b = builder(d);
         if let Some(n) = name {
             b = b.name(n).unwrap();
         }
@@ -311,13 +277,13 @@ struct Rig {
     rx: Receiver<HostEvent>,
 }
 
-fn host(d: &Daemon, name: &str) -> Rig {
+fn host(d: &TestBus, name: &str) -> Rig {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let emit: Emit = Arc::new(move |e| {
         let _ = tx.lock().unwrap().send(e);
     });
-    let address = d.address.clone();
+    let address = d.address().to_string();
     let host = sky_panel::tray::spawn_with(move || sky_panel::dbus::connect(&address.parse()?), emit, name.to_string(), "breeze".to_string()).expect("spawn");
     Rig { host, rx }
 }
@@ -366,7 +332,7 @@ impl Rig {
 // R-12: a failing ProvideXdgActivationToken never drops the action that follows it
 #[test]
 fn an_item_without_the_token_method_still_gets_every_action() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let mut spec = Spec::new("plain");
     spec.token_method = false;
@@ -406,7 +372,7 @@ fn an_item_without_the_token_method_still_gets_every_action() {
 // R-17: an Activate answered with an error is reported (the controller opens the context menu); a good one is not
 #[test]
 fn a_failed_activate_is_reported_and_a_good_one_is_not() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let mut bad = Spec::new("appindicator");
     bad.activate_fails = true;
@@ -436,7 +402,7 @@ fn a_failed_activate_is_reported_and_a_good_one_is_not() {
 // the fetch is two sends chained by the worker; an AboutToShow that errors still gets its GetLayout
 #[test]
 fn a_menu_is_fetched_even_when_about_to_show_fails() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let mut spec = Spec::new("menu");
     spec.about_to_show_fails = true;
@@ -467,7 +433,7 @@ fn a_menu_is_fetched_even_when_about_to_show_fails() {
 // R-18: two items on one connection: a dbusmenu signal belongs to the item whose menu path sent it
 #[test]
 fn dbusmenu_signals_are_attributed_by_sender_and_menu_path() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     // a well-known name: the host resolves its owner first (`GetNameOwner`), then matches signals by the unique name
     let app = App::start(&d, Some("org.kde.StatusNotifierItem-4242-1"), vec![Spec::new("first"), Spec::new("second")]);
@@ -508,7 +474,7 @@ fn dbusmenu_signals_are_attributed_by_sender_and_menu_path() {
 // that emits NewIcon + NewAttentionIcon + NewToolTip together is read at most twice (once now, once after the reply), never per signal.
 #[test]
 fn a_burst_of_item_signals_is_read_at_most_twice() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let app = App::start(&d, None, vec![Spec::new("dw")]);
     let rig = host(&d, "org.kde.StatusNotifierHost-test-p117");
@@ -530,7 +496,7 @@ fn a_burst_of_item_signals_is_read_at_most_twice() {
 // R-19: no Scroll(0, ...); both axes carry their delta
 #[test]
 fn a_scroll_of_zero_is_never_sent() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let app = App::start(&d, None, vec![Spec::new("kmix")]);
     let rig = host(&d, "org.kde.StatusNotifierHost-test-r19a");
@@ -562,7 +528,7 @@ fn call_threads() -> Vec<String> {
 // R-19 / R-12 / F1's rule: an item that never answers delays nobody, and a wheel burst on it makes no thread
 #[test]
 fn an_item_that_never_answers_delays_no_other_item_and_costs_no_thread() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let lock = Arc::new(Mutex::new(()));
     let mut stuck = Spec::new("stuck");
@@ -599,7 +565,7 @@ fn an_item_that_never_answers_delays_no_other_item_and_costs_no_thread() {
 // R-21: an item string the bus refuses is ONE bad item
 #[test]
 fn a_bad_item_string_does_not_end_the_worker() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let app = App::start(&d, None, vec![Spec::new("good")]);
     let rig = host(&d, "org.kde.StatusNotifierHost-test-r21");
@@ -619,7 +585,7 @@ fn a_bad_item_string_does_not_end_the_worker() {
 // the host registers itself, reads the watcher's list, and follows its loss and return; an owner that leaves removes its items
 #[test]
 fn the_watcher_the_list_and_owners_leaving() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let app = App::start(&d, None, vec![Spec::new("early")]);
     let w = WatcherSide::start(&d, &[app.keys[0].as_str()]);
     let rig = host(&d, "org.kde.StatusNotifierHost-test-w");
@@ -651,7 +617,7 @@ fn the_watcher_the_list_and_owners_leaving() {
 // a property change reaches the host as a whole new record (what R-20's repaint starts from)
 #[test]
 fn a_new_icon_signal_reads_the_item_again() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let app = App::start(&d, None, vec![Spec::new("changing")]);
     let rig = host(&d, "org.kde.StatusNotifierHost-test-icon");
@@ -669,9 +635,9 @@ fn a_new_icon_signal_reads_the_item_again() {
 // The session ends with its bus: the host reports every item gone and the watcher absent, and comes back on the bus that is there now
 #[test]
 fn the_items_go_with_the_bus_and_the_host_returns_on_the_next_one() {
-    let a = daemon_or_skip!();
-    let b = daemon_or_skip!();
-    let address = Arc::new(Mutex::new(a.address.clone()));
+    let a = TestBus::start();
+    let b = TestBus::start();
+    let address = Arc::new(Mutex::new(a.address().to_string()));
     let for_worker = Arc::clone(&address);
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
@@ -699,7 +665,7 @@ fn the_items_go_with_the_bus_and_the_host_returns_on_the_next_one() {
 
     let w2 = WatcherSide::start(&b, &[]);
     let app2 = App::start(&b, None, vec![Spec::new("plain")]);
-    *address.lock().unwrap() = b.address.clone();
+    *address.lock().unwrap() = b.address().to_string();
     drop(a);
     rig.wait("the item of the first bus is gone", |e| matches!(e, HostEvent::Gone(k) if *k == key).then_some(()));
     rig.wait("the watcher is absent", |e| matches!(e, HostEvent::Watcher { present: false }).then_some(()));

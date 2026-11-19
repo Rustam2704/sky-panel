@@ -6,13 +6,11 @@
 //!
 //! The sequence is the fixture case `transition-plug-unplug-low` of 0.7 (plug at 50 %, unplug, 10 %, plug, 100 % Full, unplug at
 //! 62 %): the original's mode word and tooltip per step are read from the fixture and compared with what the item shows.
-//! Skipped with a message when `dbus-daemon` is not installed.
+//! A missing `dbus-daemon` fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -24,6 +22,7 @@ use sky_panel::items::battery::{BatteryItem, BatteryTheme, Mode, Pick, render};
 use sky_panel::layout::Rect;
 use sky_panel::render::frame::IRect;
 use sky_panel::render::glyphs::Glyphs;
+use sky_testbus::{ScratchDir, TestBus};
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{ObjectPath, Value};
@@ -32,7 +31,6 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
 const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
 /// 2025-... an even second: the blink is on at T0, off at T0 + 1000.
 const T0: i64 = 1_700_000_000_000;
@@ -40,53 +38,14 @@ const BAT_PATH: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
 const AC_PATH: &str = "/org/freedesktop/UPower/devices/line_power_ADP1";
 const DEVICE: &str = "org.freedesktop.UPower.Device";
 
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .arg(format!("--address=unix:tmpdir={TARGET_TMP}"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("SKIP: dbus-daemon is not available");
-                return;
-            }
-        }
-    };
-}
-
 /// A stand-in for UPower: owns the name and announces what the real daemon announces.
 struct FakeUPower {
     conn: Connection,
 }
 
 impl FakeUPower {
-    fn start(d: &Daemon) -> FakeUPower {
-        let conn = Builder::address(d.address.as_str()).unwrap().name(upower::UPOWER_NAME).unwrap().build().expect("fake upower");
+    fn start(d: &TestBus) -> FakeUPower {
+        let conn = Builder::address(d.address()).unwrap().name(upower::UPOWER_NAME).unwrap().build().expect("fake upower");
         FakeUPower { conn }
     }
 
@@ -128,14 +87,14 @@ fn new_glyphs() -> Glyphs {
 }
 
 impl Panel {
-    fn start(d: &Daemon, root: &Path) -> Panel {
+    fn start(d: &TestBus, root: &Path) -> Panel {
         let theme = BatteryTheme::from_json(&std::fs::read_to_string(THEME).unwrap()).unwrap();
         // the layout rectangle of the picture at scale 1.4: 86 x 44 device px
         let picture = Rect { x: 1700.0, y: 8.0, w: 86.0 / 1.4, h: 44.0 / 1.4 };
         let mut item = BatteryItem::new(picture, 1.4, theme.clone(), new_glyphs(), 144.0);
         item.set_lit(true); // opacity 1.0, comparable with the plain raster
         let (tx, rx) = mpsc::channel();
-        let address = d.address.clone();
+        let address = d.address().to_string();
         upower::spawn_with(
             move || sky_panel::dbus::connect(&address.parse()?),
             Box::new(move |w| {
@@ -172,12 +131,12 @@ fn same(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> bool {
 // parity: ITM-013 M1 G1-056 D2-060 (plug / unplug visible within the original's 1 s bound; frames and blink as the original)
 #[test]
 fn plug_unplug_and_low_charge_follow_the_events_with_the_originals_pictures() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let fx: J = serde_json::from_str(&std::fs::read_to_string(format!("{FIXTURES}/battery.json")).unwrap()).unwrap();
     let case = fx["cases"].as_array().unwrap().iter().find(|c| c["name"] == "transition-plug-unplug-low").unwrap();
     let steps = case["input"]["steps"].as_array().unwrap();
     let want = case["expected"]["steps"].as_array().unwrap();
-    let root = PathBuf::from(TARGET_TMP).join(format!("battery-events-{}", std::process::id()));
+    let root = ScratchDir::new("battery-events");
 
     // start state: the first step's tree is there before the panel starts
     write_tree(&root, &steps[0]["sysfs"]);
@@ -245,14 +204,13 @@ fn plug_unplug_and_low_charge_follow_the_events_with_the_originals_pictures() {
     }
     println!("battery-events: every push seen within {worst:?} (original bound: 1 s)");
     assert!(worst < Duration::from_secs(1));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 // parity: M1 (properties that show nothing of the item do not wake it)
 #[test]
 fn energy_and_time_properties_do_not_wake_the_item() {
-    let d = daemon_or_skip!();
-    let root = PathBuf::from(TARGET_TMP).join(format!("battery-quiet-{}", std::process::id()));
+    let d = TestBus::start();
+    let root = ScratchDir::new("battery-quiet");
     write_tree(&root, &serde_json::json!({"ADP1": {"online": "0\n"}, "BAT0": {"capacity": "70\n", "status": "Discharging\n"}}));
     let up = FakeUPower::start(&d);
     let panel = Panel::start(&d, &root);
@@ -262,14 +220,13 @@ fn energy_and_time_properties_do_not_wake_the_item() {
     assert_eq!(panel.wake(Duration::from_millis(400)), None, "nothing to read again");
     up.changed(BAT_PATH, DEVICE, &["Percentage"]);
     assert_eq!(panel.wake(Duration::from_secs(1)), Some(Wake::UPower));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 // parity: DR (device removal) 2.2c negative scenario `battery-remove`, SL (service loss): the battery is removed, comes back, UPower dies and returns
 #[test]
 fn battery_remove_and_upower_loss_and_recovery() {
-    let d = daemon_or_skip!();
-    let root = PathBuf::from(TARGET_TMP).join(format!("battery-remove-{}", std::process::id()));
+    let d = TestBus::start();
+    let root = ScratchDir::new("battery-remove");
     let full = serde_json::json!({"ADP1": {"online": "0\n"}, "BAT0": {"capacity": "50\n", "status": "Discharging\n", "energy_full": "90000\n", "energy_full_design": "100000\n"}});
     write_tree(&root, &full);
     let up = FakeUPower::start(&d);
@@ -319,19 +276,17 @@ fn battery_remove_and_upower_loss_and_recovery() {
     assert_eq!(panel.wake(Duration::from_secs(1)), Some(Wake::UPower));
     assert!(panel.on_wake(T0 + 40).is_some());
     assert_eq!(panel.item.mode(), Some(Mode::Blink));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 // parity: M1 (no UPower on the bus at all: the worker does not take the panel down; the uevent socket is the other source)
 #[test]
 fn without_upower_the_worker_waits_and_the_name_arriving_is_a_wake() {
-    let d = daemon_or_skip!();
-    let root = PathBuf::from(TARGET_TMP).join(format!("battery-late-{}", std::process::id()));
+    let d = TestBus::start();
+    let root = ScratchDir::new("battery-late");
     write_tree(&root, &serde_json::json!({"BAT0": {"capacity": "80\n", "status": "Discharging\n"}}));
     let panel = Panel::start(&d, &root);
     assert_eq!(panel.wake(Duration::from_secs(5)), Some(Wake::Start), "the start state is read whether or not UPower runs");
     assert_eq!(panel.wake(Duration::from_millis(300)), None);
     let _up = FakeUPower::start(&d);
     assert_eq!(panel.wake(Duration::from_secs(2)), Some(Wake::Owner));
-    let _ = std::fs::remove_dir_all(&root);
 }

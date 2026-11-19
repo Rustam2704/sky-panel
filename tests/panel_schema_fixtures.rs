@@ -5,7 +5,7 @@
 //! `look()` of the listed kinds.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value as J;
 use sky_panel::cli::{Ctx, run_set};
@@ -14,7 +14,6 @@ use sky_panel::settings::{Env, FcFailure, FcMatch, LookOf, load_text, load_value
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/panel-schema");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
 struct NoFc;
 impl FcMatch for NoFc {
@@ -38,15 +37,15 @@ fn cases() -> Vec<(String, J)> {
 }
 
 struct Sandbox {
+    _root: sky_testbus::ScratchDir,
     config: PathBuf,
 }
 
 impl Sandbox {
     fn new(name: &str) -> Self {
-        let root = Path::new(TARGET_TMP).join(format!("schema-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = sky_testbus::ScratchDir::new(&format!("schema-{name}"));
         std::fs::create_dir_all(root.join("config/sky-desktop")).expect("mkdir");
-        Self { config: root.join("config") }
+        Self { config: root.join("config"), _root: root }
     }
 
     fn panel_path(&self) -> PathBuf {

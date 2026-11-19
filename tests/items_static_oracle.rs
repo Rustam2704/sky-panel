@@ -389,7 +389,7 @@ fn run_replays_panel_x_cases() -> R {
 #[test]
 fn publish_sizes_replay_the_picture_cases() -> R {
     let fx = fixture("genmond")?;
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("items_static_oracle");
+    let base = sky_testbus::ScratchDir::new("items_static_oracle");
     let (mut svg, mut png, mut none) = (0, 0, 0);
     for (i, c) in list(&fx, "cases")?.iter().enumerate() {
         let name = text(c, "name")?;

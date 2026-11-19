@@ -546,6 +546,7 @@ fn run(conn: Connection, live: &crate::dbus::Live, worker: &mut Worker) -> zbus:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sky_testbus::TestBus;
     use zbus::blocking::fdo::DBusProxy;
     use zbus::message::Type;
     use zbus::MatchRule;
@@ -802,46 +803,11 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    struct Daemon {
-        child: std::process::Child,
-        address: String,
-    }
-
-    impl Daemon {
-        fn start() -> Option<Daemon> {
-            use std::io::{BufRead, BufReader};
-            use std::process::{Command, Stdio};
-            let mut child = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut line = String::new();
-            BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-            if line.trim().is_empty() {
-                let _ = child.wait();
-                return None;
-            }
-            Some(Daemon { child, address: line.trim().to_string() })
-        }
-    }
-
-    impl Drop for Daemon {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
     #[test]
     fn worker_publishes_state_on_bus() {
-        let Some(daemon) = Daemon::start() else {
-            eprintln!("skipped: dbus-daemon not available");
-            return;
-        };
+        let daemon = TestBus::start();
 
-        let client_conn = crate::dbus::connect(&daemon.address.parse().unwrap()).unwrap();
+        let client_conn = crate::dbus::connect(&daemon.address().parse().unwrap()).unwrap();
         let client_dbus = DBusProxy::new(&client_conn).unwrap();
         client_dbus
             .add_match_rule(rule(
@@ -862,7 +828,7 @@ mod tests {
             let _ = emit_tx.send(inp);
         });
 
-        let addr = daemon.address.clone();
+        let addr = daemon.address().to_string();
         let handle = spawn_with(move || crate::dbus::connect(&addr.parse().unwrap()), emit).unwrap();
 
         // The worker should announce initial state
@@ -897,11 +863,8 @@ mod tests {
 
     #[test]
     fn worker_republishes_state_after_bus_loss() {
-        let Some(first) = Daemon::start() else {
-            eprintln!("skipped: dbus-daemon not available");
-            return;
-        };
-        let first_client = crate::dbus::connect(&first.address.parse().unwrap()).unwrap();
+        let first = TestBus::start();
+        let first_client = crate::dbus::connect(&first.address().parse().unwrap()).unwrap();
         let first_dbus = DBusProxy::new(&first_client).unwrap();
         let signal_rule = rule(
             MatchRule::builder()
@@ -916,7 +879,7 @@ mod tests {
         first_dbus.add_match_rule(signal_rule.clone()).unwrap();
         let mut first_stream = MessageIterator::from(&first_client);
 
-        let address = Arc::new(Mutex::new(first.address.clone()));
+        let address = Arc::new(Mutex::new(first.address().to_string()));
         let next_address = address.clone();
         let (emit_tx, _emit_rx) = mpsc::channel();
         let emit: Emit = Arc::new(move |input| {
@@ -937,12 +900,12 @@ mod tests {
         }
         assert!(first_published, "the first connection announces the published state");
 
-        let second = Daemon::start().expect("second test bus");
-        let second_client = crate::dbus::connect(&second.address.parse().unwrap()).unwrap();
+        let second = TestBus::start();
+        let second_client = crate::dbus::connect(&second.address().parse().unwrap()).unwrap();
         let second_dbus = DBusProxy::new(&second_client).unwrap();
         second_dbus.add_match_rule(signal_rule).unwrap();
         let mut second_stream = MessageIterator::from(&second_client);
-        *locked(&address) = second.address.clone();
+        *locked(&address) = second.address().to_string();
         drop(first);
 
         let mut republished = false;

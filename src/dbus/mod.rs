@@ -45,11 +45,19 @@ pub struct Live {
     seen: std::cell::Cell<u64>,
     /// the session got as far as listening (`messages` was called): the connection was made and the subscriptions were accepted
     open: std::cell::Cell<bool>,
+    /// the session's owner (the receiver of what it tells) is gone: the worker has no one left to listen for (A5)
+    owner_gone: std::cell::Cell<bool>,
 }
 
 impl Live {
     fn new(worker: &'static str) -> Live {
-        Live { worker, seen: std::cell::Cell::new(0), open: std::cell::Cell::new(false) }
+        Live { worker, seen: std::cell::Cell::new(0), open: std::cell::Cell::new(false), owner_gone: std::cell::Cell::new(false) }
+    }
+
+    /// The session ends because the one it listens for is gone (its receiver was dropped), not because of the bus: the session
+    /// returns right after this call, and [`listen`] ends the worker without `lost`, without a reconnect and without an error line.
+    pub fn owner_gone(&self) {
+        self.owner_gone.set(true);
     }
 
     /// The messages of `conn`, from the moment of this call (call it BEFORE the first question is sent, so no reply can be missed).
@@ -92,7 +100,9 @@ const SHORT_SESSION: std::time::Duration = std::time::Duration::from_secs(2);
 ///    once, the source comes back by itself (`dbus-worker-restarted`). Not "took at least one message": a listener of rare
 ///    signals (settings changes) is silent for hours on a healthy connection;
 /// 4. if it never got to listen (no connection, no subscription, no bus) or two sessions in a row lived under two seconds, there
-///    is no bus: the thread ends (`dbus-worker-stopped`) and the owner keeps what `lost` told it. No timers, no polling.
+///    is no bus: the thread ends (`dbus-worker-stopped`) and the owner keeps what `lost` told it. No timers, no polling;
+/// 5. a session that called [`Live::owner_gone`] (the receiver of its news was dropped) ends the worker quietly: no `lost`, no
+///    reconnect, one `dbus-worker-done` info line - the end of the worker's owner is not a lost bus.
 pub fn listen(
     worker: &'static str,
     connect: impl Fn() -> zbus::Result<Connection>,
@@ -116,6 +126,10 @@ fn listen_with<C>(
         let started = std::time::Instant::now();
         let outcome = connect().and_then(|conn| session(conn, &live));
         let seen = live.seen.get();
+        if live.owner_gone.get() {
+            log::info("dbus-worker-done", &[("worker", worker), ("why", "its owner is gone"), ("messages", &seen.to_string())]);
+            return;
+        }
         let reason = match outcome {
             Ok(()) => "the message stream ended".to_string(),
             Err(e) => e.to_string(),
@@ -223,6 +237,19 @@ mod tests {
         let (sessions, losts) = (Cell::new(0), Cell::new(0));
         listen_with("t", Duration::ZERO, || Ok(()), |_, _| { sessions.set(sessions.get() + 1); Ok(()) }, |_| losts.set(losts.get() + 1));
         assert_eq!((sessions.get(), losts.get()), (1, 1));
+    }
+
+    #[test]
+    fn a_session_whose_owner_is_gone_ends_the_worker_without_lost_or_reconnect() {
+        let (sessions, losts, connects) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        listen_with(
+            "t",
+            Duration::ZERO,
+            || { connects.set(connects.get() + 1); Ok(()) },
+            |_, live| { sessions.set(sessions.get() + 1); live.count_for_test(5); live.owner_gone(); Ok(()) },
+            |_| losts.set(losts.get() + 1),
+        );
+        assert_eq!((sessions.get(), losts.get(), connects.get()), (1, 0, 1));
     }
 
     #[test]

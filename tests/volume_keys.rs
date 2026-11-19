@@ -3,56 +3,17 @@
 //! (`steps = angleDelta.y / 120`, |steps| 3 is still one call), `increase_volume` for steps > 0 and `decrease_volume` for < 0, nothing
 //! for 0, in order, over ONE connection; the service absent is a warning and the next event after it appears works (the connection is
 //! opened by the first event and re-opened after a failure). `dbus-daemon` is started on a private socket (not the session bus);
-//! skipped when it is missing.
+//! a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sky_testbus::TestBus;
 use sky_panel::items::audio::{COMPONENT_IFACE, KGLOBALACCEL, KMIX_PATH, VolumeKeys, invoke_on};
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
-
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("skipped: dbus-daemon not available");
-                return;
-            }
-        }
-    };
-}
 
 /// `KGlobalAccel`'s `Component` interface as far as the item uses it.
 struct Kmix {
@@ -69,15 +30,15 @@ impl Kmix {
     }
 }
 
-fn serve(d: &Daemon) -> (Connection, Arc<Mutex<Vec<String>>>, Arc<AtomicU32>) {
+fn serve(d: &TestBus) -> (Connection, Arc<Mutex<Vec<String>>>, Arc<AtomicU32>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let count = Arc::new(AtomicU32::new(0));
-    let conn = Builder::address(d.address.as_str()).unwrap().name(KGLOBALACCEL).unwrap().serve_at(KMIX_PATH, Kmix { calls: calls.clone(), count: count.clone() }).unwrap().build().expect("kglobalaccel");
+    let conn = Builder::address(d.address()).unwrap().name(KGLOBALACCEL).unwrap().serve_at(KMIX_PATH, Kmix { calls: calls.clone(), count: count.clone() }).unwrap().build().expect("kglobalaccel");
     (conn, calls, count)
 }
 
-fn keys(d: &Daemon) -> VolumeKeys {
-    let address = d.address.clone();
+fn keys(d: &TestBus) -> VolumeKeys {
+    let address = d.address().to_owned();
     VolumeKeys::start_with(move || sky_panel::dbus::connect(&address.parse()?))
 }
 
@@ -92,7 +53,7 @@ fn wait_for(count: &AtomicU32, n: u32) {
 // parity: INP-016 (one call per wheel event by sign; steps 0 does nothing; the notch count is not used)
 #[test]
 fn one_call_per_event_by_sign() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let (_conn, calls, count) = serve(&d);
     let k = keys(&d);
     k.wheel(1.0);
@@ -110,7 +71,7 @@ fn one_call_per_event_by_sign() {
 // parity: INP-016 (error -> warn only; the next event works once the service is there: the failed connection is not kept)
 #[test]
 fn a_missing_service_is_a_warning_and_the_next_event_recovers() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let k = keys(&d);
     k.wheel(1.0);
     std::thread::sleep(Duration::from_millis(300));
@@ -123,9 +84,9 @@ fn a_missing_service_is_a_warning_and_the_next_event_recovers() {
 // parity: C2 (the call is to org.kde.kglobalaccel /component/kmix, interface Component, method invokeShortcut with one string)
 #[test]
 fn the_call_goes_to_the_kmix_component() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let (_conn, calls, _count) = serve(&d);
-    let me = sky_panel::dbus::connect(&d.address.parse().unwrap()).expect("connect");
+    let me = sky_panel::dbus::connect(&d.address().parse().unwrap()).expect("connect");
     invoke_on(&me, "increase_volume").expect("call");
     assert_eq!(*calls.lock().unwrap(), ["increase_volume"]);
     assert_eq!((KGLOBALACCEL, KMIX_PATH, COMPONENT_IFACE), ("org.kde.kglobalaccel", "/component/kmix", "org.kde.kglobalaccel.Component"));

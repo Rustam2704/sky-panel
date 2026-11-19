@@ -813,8 +813,7 @@ mod tests {
     #[test]
     fn the_digit_font_is_the_installed_file_then_the_one_beside_the_share() {
         // parity: D2-096
-        let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp")).join(format!("weather-font-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = sky_testbus::ScratchDir::new("weather-font");
         let (home, share) = (root.join("home"), root.join("local/share/sky-desktop"));
         std::fs::create_dir_all(&share).expect("share");
         std::fs::create_dir_all(&home).expect("home");
@@ -859,9 +858,7 @@ mod tests {
 
     #[test]
     fn weather_item_tooltip_retains_strings_across_hover_calls() {
-        let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp"))
-            .join(format!("weather-strings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = sky_testbus::ScratchDir::new("weather-strings");
         let strings_dir = root.join("strings");
         std::fs::create_dir_all(&strings_dir).expect("strings dir");
         let en_json = r#"{
@@ -894,9 +891,7 @@ mod tests {
 
     #[test]
     fn weather_item_tooltip_updates_on_apply_and_calculates_age_dynamically() {
-        let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp"))
-            .join(format!("weather-apply-strings-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = sky_testbus::ScratchDir::new("weather-apply-strings");
         let strings_dir = root.join("strings");
         std::fs::create_dir_all(&strings_dir).expect("strings dir");
         let en_json = r#"{

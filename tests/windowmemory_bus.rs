@@ -2,58 +2,20 @@
 //! (`org.sky.WindowMemory`: `/org/sky/Genmon/desktops` property `Json`, `/Memory` method `QueueSwitch(s, d)`).
 //! Covers: the start state by `Get`, `PropertiesChanged`, a click arriving as `QueueSwitch(<real output name>, <number as a double>)`,
 //! a failing `QueueSwitch` (no panic, the worker lives on), the helper going away and a new one being asked again, and the ordering
-//! rule (a `Get` reply is never overtaken by an older signal). `dbus-daemon` runs on a private socket; the test is skipped with a
-//! message when it is not installed.
+//! rule (a `Get` reply is never overtaken by an older signal). `dbus-daemon` runs on a private socket; a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sky_testbus::TestBus;
 use sky_panel::data::desktops::{active_cell, Desktops};
 use sky_panel::dbus::windowmemory::{self, Client, Event};
 use zbus::blocking::connection::Builder;
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
-
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-/// A session-type daemon with NO service directories: the user's `org.sky.WindowMemory.service` must not start the real helper here
-/// (a `Get` to a name nobody owns is an activation request on a stock session bus).
-const CONFIG: &str = r#"<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen>
-<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#;
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let conf = std::env::temp_dir().join(format!("sky-panel-wm-bus-{}-{}.conf", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        std::fs::write(&conf, CONFIG).ok()?;
-        let mut child = Command::new("dbus-daemon")
-            .arg(format!("--config-file={}", conf.display()))
-            .args(["--nofork", "--print-address"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        let _ = std::fs::remove_file(&conf);
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 struct Item {
     json: String,
@@ -91,9 +53,9 @@ struct FakeHelper {
 }
 
 impl FakeHelper {
-    fn start(d: &Daemon, json: &str, fail: bool) -> FakeHelper {
+    fn start(d: &TestBus, json: &str, fail: bool) -> FakeHelper {
         let memory = Memory { switches: Arc::default(), fail };
-        let conn = Builder::address(d.address.as_str())
+        let conn = Builder::address(d.address())
             .unwrap()
             .name(windowmemory::NAME)
             .unwrap()
@@ -117,9 +79,9 @@ impl FakeHelper {
     }
 }
 
-fn worker(d: &Daemon) -> (Client, Receiver<Event>) {
+fn worker(d: &TestBus) -> (Client, Receiver<Event>) {
     let (tx, rx) = mpsc::channel();
-    let address = d.address.clone();
+    let address = d.address().to_owned();
     let (client, _handle) = windowmemory::spawn_with(
         move || sky_panel::dbus::connect(&address.parse()?),
         Box::new(move |e| {
@@ -154,22 +116,10 @@ fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-macro_rules! daemon_or_skip {
-    () => {
-        match Daemon::start() {
-            Some(d) => d,
-            None => {
-                eprintln!("SKIP: dbus-daemon is not available");
-                return;
-            }
-        }
-    };
-}
-
 // parity: STR-005 parity: INP-025
 #[test]
 fn the_start_value_comes_from_get_a_click_goes_out_as_queue_switch_with_the_real_output() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let helper = FakeHelper::start(&d, r#"{"active":"Virtual-0","current":{"Virtual-0":2,"Virtual-1":5}}"#, false);
     let (client, rx) = worker(&d);
     let first = next_desktops(&rx, "start Get");
@@ -192,7 +142,7 @@ fn the_start_value_comes_from_get_a_click_goes_out_as_queue_switch_with_the_real
 // parity: INP-025
 #[test]
 fn a_failing_queue_switch_is_a_warning_and_the_worker_goes_on() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let helper = FakeHelper::start(&d, r#"{"current":{"A":1}}"#, true);
     let (client, rx) = worker(&d);
     next_desktops(&rx, "start Get");
@@ -206,7 +156,7 @@ fn a_failing_queue_switch_is_a_warning_and_the_worker_goes_on() {
 // parity: S2-160
 #[test]
 fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     // no helper yet: the Get fails (nobody can be activated here); the worker survives and says so
     let (client, rx) = worker(&d);
     std::thread::sleep(Duration::from_millis(300));
@@ -235,7 +185,7 @@ fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again()
 // parity: STR-005
 #[test]
 fn a_get_reply_is_never_overtaken_by_an_older_signal() {
-    let d = daemon_or_skip!();
+    let d = TestBus::start();
     let helper = FakeHelper::start(&d, r#"{"current":{"A":1}}"#, false);
     let (_client, rx) = worker(&d);
     // 100 values in a row: whatever the worker delivers last must be the last one set (no stale overwrite)

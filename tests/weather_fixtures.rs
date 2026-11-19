@@ -32,7 +32,6 @@ const FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fo
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
 const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
 const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures");
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 const W_NOW: f64 = 1_800_000_000.0;
 
 fn json(path: &str) -> J {
@@ -56,13 +55,8 @@ fn theme() -> pyvalue::Value {
 }
 
 /// A fresh directory per call (tests run in parallel threads: nothing is shared).
-fn sandbox(name: &str) -> PathBuf {
-    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = PathBuf::from(TARGET_TMP).join(format!("weather-{}-{}-{n}", name.replace('/', "-"), std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("sandbox");
-    dir
+fn sandbox(name: &str) -> sky_testbus::ScratchDir {
+    sky_testbus::ScratchDir::new(&format!("weather-{}", name.replace('/', "-")))
 }
 
 struct NoFc;

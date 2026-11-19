@@ -3,38 +3,16 @@
 //! No plasmashell stands in: the test watches the name the listener takes in every session, `org.sky.KickoffHost`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sky_testbus::TestBus;
 use sky_panel::dbus::plasmashell::{self, Config};
 use zbus::blocking::fdo::DBusProxy;
 use zbus::blocking::Connection;
 
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn connect(&self) -> Connection {
-        sky_panel::dbus::connect(&self.address.parse().expect("address")).expect("connect")
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn connect(d: &TestBus) -> Connection {
+    sky_panel::dbus::connect(&d.address().parse().expect("address")).expect("connect")
 }
 
 /// The test's own wait (not the panel's): the name has an owner on this bus within five seconds.
@@ -52,11 +30,9 @@ fn name_appears(conn: &Connection) -> bool {
 
 #[test]
 fn the_listener_returns_on_the_bus_that_replaces_its_own() {
-    let (Some(a), Some(b)) = (Daemon::start(), Daemon::start()) else {
-        eprintln!("SKIP: dbus-daemon is not available");
-        return;
-    };
-    let address = Arc::new(Mutex::new(a.address.clone()));
+    let a = TestBus::start();
+    let b = TestBus::start();
+    let address = Arc::new(Mutex::new(a.address().to_owned()));
     let for_worker = Arc::clone(&address);
     let (handle, _join) = plasmashell::spawn_with(Config { icon: "/nonexistent/blank.svg".into() }, move || {
         let current = for_worker.lock().expect("address lock").clone();
@@ -65,9 +41,9 @@ fn the_listener_returns_on_the_bus_that_replaces_its_own() {
     .expect("spawn");
     handle.output_added("Virtual-1");
 
-    assert!(name_appears(&a.connect()), "the listener serves its object on the first bus");
-    let on_b = b.connect();
-    *address.lock().expect("address lock") = b.address.clone();
+    assert!(name_appears(&connect(&a)), "the listener serves its object on the first bus");
+    let on_b = connect(&b);
+    *address.lock().expect("address lock") = b.address().to_owned();
     drop(a);
     assert!(name_appears(&on_b), "the listener came back on the second bus");
 }

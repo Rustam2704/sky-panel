@@ -1,43 +1,21 @@
 //! Fix F2, R-21 (unity part): the `NameOwnerChanged` match rule the Unity worker adds for the sender of an `Update` must not outlive that
 //! sender. Before the fix the branch "the sender is already gone when the rule is in place" set `watched = None` without removing the rule:
 //! one rule leaked in the daemon per such sender. The daemon's own count (`org.freedesktop.DBus.Debug.Stats.GetStats`, `MatchRules`) is the
-//! receiver-side evidence. `dbus-daemon` runs on a private socket; skipped when it is missing.
+//! receiver-side evidence. `dbus-daemon` runs on a private socket; a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use sky_testbus::TestBus;
 use sky_panel::data::unity::{self, Event};
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{OwnedValue, Value};
 
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Option<Daemon> {
-        let mut child = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address", "--address=unix:tmpdir=/tmp"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-        Some(Daemon { child, address: line.trim().to_string() })
-    }
-
-    fn client(&self) -> Connection {
-        Builder::address(self.address.as_str()).unwrap().build().expect("client")
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn client(d: &TestBus) -> Connection {
+    Builder::address(d.address()).unwrap().build().expect("client")
 }
 
 fn match_rules(c: &Connection) -> u32 {
@@ -56,13 +34,10 @@ fn update(c: &Connection) {
 // R-21 (unity): senders that come and go leave no rule behind, whichever side of "rule in place" their exit falls on
 #[test]
 fn no_match_rule_outlives_its_sender() {
-    let Some(d) = Daemon::start() else {
-        eprintln!("SKIP: dbus-daemon is not available");
-        return;
-    };
-    let probe = d.client();
+    let d = TestBus::start();
+    let probe = client(&d);
     let (tx, rx): (_, Receiver<Event>) = mpsc::channel();
-    let address = d.address.clone();
+    let address = d.address().to_owned();
     unity::spawn_with(move || sky_panel::dbus::connect(&address.parse()?), Box::new(move |e| {
         let _ = tx.send(e);
     }))
@@ -71,7 +46,7 @@ fn no_match_rule_outlives_its_sender() {
     // the rules of an idle worker: the Update rule, the client-name rule
     let base = match_rules(&probe);
     for round in 0..60 {
-        let c = d.client();
+        let c = client(&d);
         let name = c.unique_name().unwrap().to_string();
         // the worker may not have its Update subscription matched yet at the very first signal: send until it shows
         let mut seen = false;

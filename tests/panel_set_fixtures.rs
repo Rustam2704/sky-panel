@@ -3,7 +3,6 @@
 //! same sequences through the real binary (argument plumbing of `main.rs`).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value as J;
@@ -11,7 +10,6 @@ use sky_panel::cli::{Ctx, Outcome, run_set};
 use sky_panel::settings::{FcFailure, FcMatch};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/panel-set.json");
-const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
 struct NoFc;
 impl FcMatch for NoFc {
@@ -23,14 +21,13 @@ impl FcMatch for NoFc {
 /// The sandbox `Box` of the fixture generator (`tools/panel-fixtures-gen.py`, deleted; see `fixtures/README.md`): home, config, data
 /// dirs below one root.
 struct Box {
-    root: PathBuf,
+    root: sky_testbus::ScratchDir,
 }
 
 impl Box {
     fn new(label: &str, desktop: &J) -> Self {
         let slug: String = label.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        let root = Path::new(TARGET_TMP).join(format!("set-{}-{slug}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = sky_testbus::ScratchDir::new(&format!("set-{slug}"));
         for d in ["home/.local/share", "config/sky-desktop", "data/applications", "home/.local/bin", "cache", "run"] {
             std::fs::create_dir_all(root.join(d)).expect("mkdir");
         }
@@ -74,13 +71,13 @@ impl Box {
 
 fn run_in_process(b: &Box, args: &[String]) -> Outcome {
     let env = |k: &str| b.env(k);
-    let ctx = Ctx { env: &env, fc: &NoFc, cwd: b.root.clone(), pid: std::process::id() };
+    let ctx = Ctx { env: &env, fc: &NoFc, cwd: b.root.path().to_path_buf(), pid: std::process::id() };
     run_set(args, &ctx)
 }
 
 fn run_binary(b: &Box, args: &[String]) -> Outcome {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sky-panel"));
-    cmd.arg("set").args(args).env_clear().current_dir(&b.root);
+    cmd.arg("set").args(args).env_clear().current_dir(b.root.path());
     for k in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS"] {
         cmd.env(k, b.env(k).expect("env"));
     }
