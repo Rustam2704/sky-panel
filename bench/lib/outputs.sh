@@ -43,16 +43,30 @@ start_panel() {
     echo "PANEL_PID=$panel_pid LOG=$PANEL_LOG"
 }
 # kwin_print <tag> <js>: run a KWin script on the PRIVATE bus whose body `<js>` calls print(...) once with a string; echoes that string
-# (journal technique of fullscreen.sh: the bench KWin's stdout lands in the user journal)
+# (journal technique of fullscreen.sh: the bench KWin's print() goes to the user journal, QT_CATEGORY=js, unit = the bench scope).
+# The answer is born when the script prints its line: kwin_print takes the journal's cursor BEFORE the script is loaded and follows
+# the journal of the bench KWin's own scope from that cursor until that run's tagged line arrives (journalctl -f is woken by the
+# journal itself), so neither a line of an earlier run with the same tag nor a line of another session is read, and no fixed time is
+# waited. PANEL_RUST_KWIN_PRINT_WAIT (10 s) only bounds a script that never prints: then the answer is empty and
+# KWIN_PRINT_NO_ANSWER is written to stderr (the caller reports the empty answer).
 kwin_print() {
-    local tag=$1 id out js="$PANEL_BENCH_DIR/probe-$1.js"
+    local tag=$1 id out='' line cur unit fd jpid js="$PANEL_BENCH_DIR/probe-$1.js"
     printf '%s\n' "$2" | sed "s/@TAG@/RUSTPROBE $tag/" >"$js"
+    unit=$(sed -n 's/^unit://p' "$XDG_RUNTIME_DIR/kwin-bench.pids" 2>/dev/null | tail -1)
+    cur=$(journalctl --user -n 1 --show-cursor -q --no-pager -o cat 2>/dev/null | sed -n 's/^-- cursor: //p')
     id=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$js" "rust-probe-$tag")
+    exec {fd}< <(exec timeout "${PANEL_RUST_KWIN_PRINT_WAIT:-10}" journalctl --user --no-pager -o cat -f \
+        ${cur:+"--after-cursor=$cur"} ${unit:+"_SYSTEMD_USER_UNIT=$unit"} 2>/dev/null)
+    jpid=$!
     qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.run >/dev/null 2>&1 || :
-    sleep 1
-    out=$(journalctl --user --no-pager -o cat --since '-15 seconds' 2>/dev/null | grep "RUSTPROBE $tag " | tail -1 | sed "s/^.*RUSTPROBE $tag //")
+    while IFS= read -r line <&"$fd"; do
+        [[ $line == *"RUSTPROBE $tag "* ]] && { out=${line#*"RUSTPROBE $tag "}; break; }
+    done
+    kill "$jpid" 2>/dev/null || :
+    exec {fd}<&-
     qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.stop >/dev/null 2>&1 || :
     qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "rust-probe-$tag" >/dev/null 2>&1 || :
+    [[ -n $out ]] || echo "KWIN_PRINT_NO_ANSWER tag=$tag unit=${unit:-?} cursor=${cur:+set} (no tagged line within ${PANEL_RUST_KWIN_PRINT_WAIT:-10} s)" >&2
     echo "$out"
 }
 # work_areas <tag>: KWin MaximizeArea per screen as `Virtual-0=47+853 Virtual-1=47+853` (y+height, logical px)

@@ -14,7 +14,8 @@ talks to the server over a plain unix socket in /tmp (a file socket crosses pid 
   unitcheck.py ctl SOCK ARG..         `systemctl --user ARG..` on the private manager: its stdout/stderr as they are, its exit code
 Verbs: ctl ARG..   `systemctl --user ARG..` on the private manager (first word from a short allow-list)
        kill-once UNIT        kill -9 the main process once; JSON with kill time, restart time (ExecMainStart of the new process), detection
-       burst UNIT N          N kills, each as soon as the restarted main process runs; JSON with the unit state afterwards
+       burst UNIT N          N kills, each as soon as the restarted main process runs; JSON per kill (the pause systemd announced,
+                             RestartUSecNext, and the measured one) and the unit state right after the last restart
        quit                  `systemctl --user exit`, the server ends
   unitcheck.py unmix IN OUT           separate the panel's own `sky-panel: event=` lines from libwayland's WAYLAND_DEBUG lines where the two writers (one stderr)
                                       interleaved inside a line, so lib/wlcheck.py reads whole wire lines
@@ -62,19 +63,48 @@ def mono_to_epoch_ms(usec):
     return (time.time() - time.monotonic()) * 1000 + int(usec) / 1000
 
 
-def wait_running(rt, unit, old_pid, limit=10.0):
-    """Wait (5 ms steps; a test harness measuring a restart, not the panel) until the unit is active with a main pid other than old_pid.
-    Returns (epoch ms of the detection, props) or (None, props)."""
-    end = time.monotonic() + limit
+UNITS_USEC = {"us": 1, "ms": 1_000, "s": 1_000_000, "min": 60_000_000, "h": 3_600_000_000}
+
+
+def timespan_usec(text):
+    """systemctl show's timespan (`200ms`, `1.329s`, `1min 30s`, `infinity`) -> microseconds (None for infinity / empty)."""
+    import re
+    parts = re.findall(r"(\d+(?:\.\d+)?)(us|ms|s|min|h)\b", text or "")
+    return sum(float(n) * UNITS_USEC[u] for n, u in parts) if parts else None
+
+
+def next_start_bound(rt, unit):
+    """The unit's own bound of its next automatic start, read BEFORE the kill: the pause systemd will wait now (RestartUSecNext: it grows
+    with NRestarts by RestartSteps up to RestartMaxDelaySec) + the start up to READY (TimeoutStartUSec; after it systemd itself fails the
+    start). Returns (seconds, RestartUSecNext as systemd prints it)."""
+    props = show(rt, unit, "RestartUSecNext", "RestartUSec", "TimeoutStartUSec")
+    pause = props.get("RestartUSecNext") or props.get("RestartUSec", "")
+    start = timespan_usec(props.get("TimeoutStartUSec"))
+    return ((timespan_usec(pause) or 0) + (start or 90_000_000)) / 1e6, pause
+
+
+def wait_running(rt, unit, before):
+    """Wait for the unit's own next start after a kill: NRestarts above `before["NRestarts"]` and the unit active (Type=notify: READY)
+    with a main pid other than `before["MainPID"]`. The properties are read in 5 ms steps (a test harness measuring a restart, not the
+    panel); the only bound is the unit's own (next_start_bound, read before the kill and passed in `before["bound_s"]`), past it systemd
+    has failed the start itself. Returns (epoch ms of the detection, props) or (None, props)."""
+    end = time.monotonic() + before["bound_s"]
     props = {}
     while time.monotonic() < end:
         props = show(rt, unit, "ActiveState", "SubState", "MainPID", "ExecMainStartTimestampMonotonic", "NRestarts", "Result")
-        if props.get("ActiveState") == "active" and props.get("MainPID") not in ("0", old_pid):
+        if (int(props.get("NRestarts") or 0) > int(before["NRestarts"] or 0) and props.get("ActiveState") == "active"
+                and props.get("MainPID") not in ("0", before["MainPID"])):
             return time.time() * 1000, props
         if props.get("ActiveState") == "failed":
             return None, props
         time.sleep(0.005)
     return None, props
+
+
+def before_kill(rt, unit):
+    before = show(rt, unit, "MainPID", "NRestarts")
+    before["bound_s"], before["pause"] = next_start_bound(rt, unit)
+    return before
 
 
 def comm_of(pid):
@@ -120,10 +150,10 @@ def kill_panel(main_pid):
 
 
 def kill_once(rt, unit):
-    before = show(rt, unit, "MainPID", "NRestarts")
+    before = before_kill(rt, unit)
     t_kill = time.time() * 1000
     killed, comm = kill_panel(before["MainPID"])
-    detect, props = wait_running(rt, unit, before["MainPID"])
+    detect, props = wait_running(rt, unit, before)
     result = {"ok": detect is not None, "kill_ms": t_kill, "old_pid": before["MainPID"], "killed_pid": killed, "killed_comm": comm,
               "new_pid": props.get("MainPID"), "state": props.get("ActiveState"), "nrestarts": props.get("NRestarts")}
     if detect is not None:
@@ -135,16 +165,20 @@ def kill_once(rt, unit):
 def burst(rt, unit, count):
     steps = []
     for number in range(1, count + 1):
-        before = show(rt, unit, "MainPID")
+        before = before_kill(rt, unit)
+        t_kill = time.time() * 1000
         kill_panel(before["MainPID"])
-        detect, props = wait_running(rt, unit, before["MainPID"], limit=3.0)
-        steps.append({"kill": number, "old_pid": before["MainPID"], "restarted": detect is not None,
-                      "state": props.get("ActiveState"), "new_pid": props.get("MainPID")})
+        detect, props = wait_running(rt, unit, before)
+        step = {"kill": number, "old_pid": before["MainPID"], "restarted": detect is not None, "state": props.get("ActiveState"),
+                "new_pid": props.get("MainPID"), "pause_next": before["pause"], "bound_s": round(before["bound_s"], 1)}
+        if detect is not None:
+            step["restart_exec_ms"] = round(mono_to_epoch_ms(props["ExecMainStartTimestampMonotonic"]) - t_kill, 1)
+        steps.append(step)
         if detect is None:
             break
-    time.sleep(3)    # a looping unit would have started again long before (RestartSec is 200 ms)
+    # read right after the last restart was seen: the unit is in the state the loop left (no fixed wait)
     final = show(rt, unit, "ActiveState", "SubState", "Result", "NRestarts", "MainPID")
-    return {"ok": True, "steps": steps, "after_3s": final}
+    return {"ok": True, "steps": steps, "after": final}
 
 
 def handle(rt, request):
@@ -233,7 +267,7 @@ def serve(rt, cfg, sock_path):
 
 def call(sock_path, verb, args):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(60)
+        client.settimeout(None)   # a burst lasts as long as the unit's pauses; a server that dies closes the socket (EOF)
         client.connect(sock_path)
         client.sendall((json.dumps({"verb": verb, "args": args}) + "\n").encode())
         reply = client.makefile("r", encoding="utf-8").readline()

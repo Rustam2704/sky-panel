@@ -11,13 +11,19 @@
 # (`event=hit-table`, logical px from the layout), lib/hitaim.py reads them. Each click is a log line
 #   sky-panel: event=click item=<id> button=<left|middle|right> source=<pointer|touch|pen>
 # and the matrix is asserted on those lines:
-#   every Sky indicator: Left and Middle click, Right does not (event=unaccepted: goes to the stock context menu, step 2.5b);
-#   telegram: Left and Right click, Middle does not; the workspace strip's digits (step 3.5): Left only; the spacer and any blank point: no area (no event at all);
+#   every Sky indicator: Left click, Right does not (event=unaccepted: goes to the stock context menu, step 2.5b);
+#   telegram and the tray icon (sni): Left and Right click (the dock's rules, as in `clicks`); the workspace strip's digits (step 3.5): Left only;
+#   Middle: nothing on any item - no press, no click, no unaccepted (the middle button was removed from the panel, eb8e88ca; `clicks`);
+#   the spacer and any blank point: no area (no event at all);
 #   a touch tap (down+up) = ONE Left click with source=touch; hover lights the item under the pointer (light opacity=1.00) and dims it when
 #   the device goes (0.62); a press on a popup kind flips the underline (event=underline); the wheel over audio is `event=wheel`.
 # Pen (zwp_tablet_tool_v2): not injectable here (scenarios/pen.sh: «готового не нашёл», P57); the pen path is proven by CARGO (input.rs
 # `ToolState` frames) and stays a live row of 5.8.
+# The dock has NO launchers here (a private empty launchers.json, as in `clicks`, REGISTER P167): without the file the panel seeds its
+# default list (data/launchers.rs DEFAULT_LAUNCHERS) and the matrix's clicks on a slot would start the REAL program with the owner's HOME.
+# The dock's own clicks are scenario `dock`.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
+scenario_prepare() { mkdir -p "$XDG_CONFIG_HOME/sky-desktop"; printf '[]\n' >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"; }
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
@@ -26,17 +32,17 @@ run_scenario() {
     grep -a 'event=hit-table' "$PANEL_LOG" | sed 's/^/START /'
     # the strip's digits (`cell-<n>`, step 3.5) are mouse areas of their own: Left only, tested below; the matrix is the indicators'
     local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out" | grep -v '^cell-') || { echo "FAIL: no hit-table line"; return 1; }
+    if grep -q '^dock-' <<<"$aim"; then echo 'FAIL: the dock has slots (the private empty launchers.json was not taken); a click would start a real program'; return 1; fi
     [[ $(wc -l <<<"$aim") -ge 8 ]] || { echo "FAIL: too few mouse areas: $aim"; return 1; }
     echo "AREAS: $(tr '\n' ';' <<<"$aim")"
     # --- the matrix ---------------------------------------------------------------------------------------------------------------
     while read -r k x y; do
-        local left=1 middle=1 right=0
-        [[ $k == telegram ]] && { middle=0; right=1; }
+        local right=0
+        [[ $k == telegram || $k == sni ]] && right=1
         n=$(log_n); finput left "$x" "$y"; sleep "$pause"
         expect_ev "$n" "event=click item=$k button=left source=pointer( |\$)" 1 "$k: left click" || rc=1
         n=$(log_n); finput middle "$x" "$y"; sleep "$pause"
-        expect_ev "$n" "event=click item=$k button=middle source=pointer( |\$)" "$middle" "$k: middle click ($middle)" || rc=1
-        [[ $middle == 1 ]] || { expect_ev "$n" "event=unaccepted item=$k button=middle source=pointer( |\$)" 1 "$k: middle not accepted" || rc=1; }
+        expect_ev "$n" 'event=(press|click|unaccepted) ' 0 "$k: middle does nothing" || rc=1
         n=$(log_n); finput right "$x" "$y"; sleep "$pause"
         expect_ev "$n" "event=click item=$k button=right source=pointer( |\$)" "$right" "$k: right click ($right)" || rc=1
         [[ $right == 1 ]] || { expect_ev "$n" "event=unaccepted item=$k button=right source=pointer( |\$)" 1 "$k: right not accepted (stock menu)" || rc=1; }
@@ -119,21 +125,26 @@ run_scenario() {
         n=$(log_n); finput scroll "$x" "$y" -1; sleep "$pause"
         expect_ev "$n" 'event=wheel' 0 'the first item is not audio: the wheel is not accepted' || rc=1
     else echo 'NOTE: no audio item in this panel'; fi
-    # wire facts: a left or middle click, a tap or a pen never creates a popup (INP-033: `fullRepresentation: Item {}`); since step 2.5b the
-    # RIGHT press opens the context menu (an xdg_popup, rclick scenario), so every get_popup must follow a right button press (BTN_RIGHT 273,
-    # state 1) directly; the cursor is the default shape (INP-024), the tablet seat was requested (the pen path is live; no tablet device
-    # exists in the bench)
+    # wire facts: since step 2.5b the RIGHT press opens the context menu (an xdg_popup, rclick scenario): such a get_popup follows a right
+    # button press (BTN_RIGHT 273, state 1) directly. The panel's own menus and the Wi-Fi window open on a LEFT click or a tap (owner: the
+    # touchscreen; own_menu.rs / wifi_popup.rs get_popup), and each of those popups is logged by the panel: `event=own-menu state=placed`
+    # (KWin's configure of the menu popup) and `event=wifi-menu state=open`; the dock hover list below too. So the popups that no right press
+    # precedes must be EXACTLY those logged openings (more = a popup from an unexpected click; fewer = an opening that made no popup).
+    # The cursor over the panel is the owner's own image (C-177, 3344ba47: cursor-diablo.png, hotspot 0,0 through wl_pointer.set_cursor;
+    # the default shape only when that image is missing); the tablet seat was requested (the pen path is live; no tablet device in the bench)
     local wl="$PANEL_BENCH_DIR/panel.wl.log"
     local stray
     stray=$(awk '/wl_pointer@[0-9]+\.button, \(/ { last = $0; sub(/.*\.button, \(/, "", last); split(last, f, ", "); lastbtn = f[3]; laststate = f[4]; sub(/\).*/, "", laststate) }
                  /zwlr_layer_surface_v1@[0-9]+\.get_popup/ { n++; if (lastbtn != 273 || laststate != 1) bad++ }
                  END { print bad + 0, n + 0 }' "$wl")
-    # since steps 3.3/3.4 the dock hover list is an xdg_popup too (dock_win.rs), opened by a pointer move, not a press: every such opening
-    # (`event=dock-win window=List state=open`) accounts for one popup that no right press precedes
-    local lists; lists=$(grep -ac 'event=dock-win window=List state=open' "$wl" || :)
-    stray="$(( ${stray% *} - lists )) ${stray#* }"; (( ${stray% *} < 0 )) && stray="0 ${stray#* }"
-    [[ ${stray% *} == 0 ]] && echo "OK   no xdg_popup was created by a left or middle click, tap or pen (${stray#* } popups, each right after a right press)" || { echo "FAIL: a popup was created by something other than a right press ($stray)"; rc=1; }
-    [[ $(grep -ac 'wp_cursor_shape_device_v1@[0-9]*\.set_shape([0-9]*, 1)' "$wl" || :) -ge 1 ]] && echo "OK   cursor shape default on enter ($(grep -ac 'set_shape(' "$wl") requests)" || { echo 'FAIL: no set_shape'; rc=1; }
+    # since steps 3.3/3.4 the dock hover list is an xdg_popup too (dock_win.rs), opened by a pointer move: `event=dock-win window=List state=open`
+    local lists owns wifis logged
+    lists=$(grep -ac 'event=dock-win window=List state=open' "$wl" || :)
+    owns=$(grep -ac 'event=own-menu state=placed' "$wl" || :)
+    wifis=$(grep -ac 'event=wifi-menu state=open' "$wl" || :)
+    logged=$((lists + owns + wifis))
+    [[ ${stray% *} == "$logged" ]] && echo "OK   every xdg_popup without a right press before it is a logged opening (${stray% *} = $owns own menus + $wifis Wi-Fi + $lists dock lists; ${stray#* } popups in all)" || { echo "FAIL: popups without a right press before them: ${stray% *}, logged openings: $logged ($owns own menus + $wifis Wi-Fi + $lists dock lists; ${stray#* } popups in all)"; rc=1; }
+    [[ $(grep -acE 'wl_pointer@[0-9]+\.set_cursor\([0-9]+, wl_surface@[0-9]+, 0, 0\)' "$wl" || :) -ge 1 ]] && echo "OK   the owner's cursor image on enter ($(grep -ac 'set_cursor(' "$wl") set_cursor requests, hotspot 0,0)" || { echo "FAIL: no wl_pointer.set_cursor with the cursor surface (set_cursor lines: $(grep -a 'set_cursor(' "$wl" | head -2))"; rc=1; }
     [[ $(grep -ac 'zwp_tablet_manager_v2@[0-9]*\.get_tablet_seat' "$wl" || :) -ge 1 ]] && echo 'OK   tablet seat requested' || { echo 'FAIL: no get_tablet_seat'; rc=1; }
     ev_since 0 | grep -aE 'event=(click|unaccepted)' | awk '{ print $3, $4, $5 }' | sort | uniq -c | sed 's/^/MATRIX /'
     panel_alive || { echo PANEL_DEAD; rc=1; }

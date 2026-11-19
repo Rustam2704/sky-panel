@@ -68,11 +68,18 @@ run_scenario() {
     click "$cx" "$cy"; click "$wx" "$wy"
     expect_ev "$n" 'event=underline item=clock on=true' 1 'clock on' || rc=1
     expect_ev "$n" 'event=underline item=clock on=false' 1 'switch: clock off' || rc=1
-    # observed 19.11 (DEL-C report, "panel behaviour to review"): the press on weather flips the underline to weather at once, then the closing
-    # clock menu publishes null and takes the weather underline off, and the opened weather menu lights it again: weather on, off, on
-    expect_ev "$n" 'event=underline item=weather on=true' 2 'switch: weather on (twice: on at the press, again when its menu opens)' || rc=1
-    expect_ev "$n" 'event=underline item=weather on=false' 1 'switch: weather off once in between (the clock menu closing)' || rc=1
-    expect_ev "$n" "$NULL_STATE" 1 'switch: null published once in between' || rc=1
+    # the switch without flicker (wave2 PANEL-A 1(e)): the press on weather lights its underline once and nothing takes it off while the
+    # clock menu closes and the weather menu opens; the closing clock menu publishes at most one null, and it reaches the popup state before
+    # the press's optimistic underline (so the null never lands on the weather underline). Observed 19.11 before the repair: weather on, off,
+    # on, with the null after the press (DEL-C report) - this block fails on that panel by design.
+    expect_ev "$n" 'event=underline item=weather on=true' 1 'switch: weather on once (at the press)' || rc=1
+    expect_ev "$n" 'event=underline item=weather on=false' 0 'switch: weather never off during the switch' || rc=1
+    local nulls; nulls=$(ev_count "$n" "$NULL_STATE")
+    [[ $nulls -le 1 ]] && echo "OK   switch: at most one null published ($nulls)" || { echo "FAIL: switch: $nulls nulls published, want at most 1"; rc=1; }
+    tail -n +"$(( n + 1 ))" "$PANEL_LOG" | awk -v null="$NULL_STATE" '$0 ~ null && !z { z = NR } /event=underline item=weather on=true/ && !u { u = NR } /event=press item=weather/ && !p { p = NR }
+        END { exit !(u && p && (!z || (z < u && z < p))) }' \
+        && echo 'OK   switch: the null (if any) comes before the press on weather and its underline' \
+        || { echo 'FAIL: switch: the null comes after the press on weather or its underline'; ev_since "$n" | grep -aE "event=(press|underline)|$NULL_STATE" | sed 's/^/     /'; rc=1; }
     expect_ev "$n" 'event=action item=weather button=left do=own-menu' 1 'switch: the weather click is an own-menu action' || rc=1
     expect_ev "$n" 'event=own-menu state=placed' 2 'switch: two menu windows placed (clock, then weather)' || rc=1
     under_item "$n" "$wx" 'switch: the weather menu' || rc=1

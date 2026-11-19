@@ -70,8 +70,9 @@ run_scenario() {
     local aim; aim=$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$out" | grep -v '^cell-')
     if grep -q '^dock-' <<<"$aim"; then echo 'FAIL: the dock has slots (the private empty launchers.json was not taken); a click would start a real program'; return 1; fi || { echo 'FAIL: no hit-table line'; return 1; }
     echo "AREAS: $(tr '\n' ';' <<<"$aim")"
-    # the items whose click opens an own menu window (wifi opens the Wi-Fi window: scenario wifi-menu)
-    declare -A MENU=([ping]=info [weather]=weather [clock]=time [date]=calendar [power]=session [battery]=power [audio]=audio)
+    # the items whose click opens an own menu window, with the panel's name of that menu (actions.rs `Do::Own(MenuKind::..)`; wifi opens
+    # the Wi-Fi window: scenario wifi-menu)
+    declare -A MENU=([ping]=Ping [weather]=Weather [clock]=Time [date]=Calendar [power]=Session [battery]=Power [audio]=Audio)
     local button=left
         while read -r k x y; do
             local ma ms mk
@@ -107,7 +108,7 @@ run_scenario() {
                     finput "$button" "$x" "$y"; sleep "$pause" ;;
                 *)
                     if [[ -n ${MENU[$k]:-} ]]; then
-                        expect_ev "$n" "event=action item=$k button=$button do=own-menu" 1 "$k $button: the own ${MENU[$k]} menu" || rc=1
+                        expect_ev "$n" "event=action item=$k button=$button do=own-menu" 1 "$k $button: the own menu ${MENU[$k]}" || rc=1
                         # placed at least once: the weather menu was placed 552x147 and then grown in place to 552x753 in the run of 19.11
                         local placed; placed=$(ev_since "$n" | grep -a 'event=own-menu state=placed ' | sed 's/.*state=placed //' | tr '\n' ';')
                         [[ -n $placed ]] && echo "OK   $k $button: its window is placed ($placed)" || { echo "FAIL: $k $button: no own-menu placed line"; rc=1; }

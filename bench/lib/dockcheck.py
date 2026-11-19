@@ -2,11 +2,12 @@
 """Dock-model check of the `dock` scenario (plan step 3.2): the rows of every panel's dock model (SKY_DUMP_DOCK, `tasks::dump_rows`)
 against (a) an explicit expectation of the row sequence and (b) what the bench KWin says about the same windows.
 
-  dockcheck.py compare <dock.json> <kwin-windows.json> --main Virtual-0 [--expect OUTPUT=SPEC ...] [--note text]
+  dockcheck.py compare <dock.json> <kwin-windows.json> --main Virtual-0 [--main OUTPUT ...] [--expect OUTPUT=SPEC ...] [--note text]
 
 SPEC = rows separated by `|`:  L:<app>  launcher row,  S:<app>  startup row,  W:<app>:<title>  one window,  G:<app>:<title>,<title>  group
 (titles in the group's order). A row may end with `!` and flags: `m` minimized (all windows for a group), `u` demanding attention (any).
-(b): the titles of the window rows of the MAIN panel's dock are the captions of every normal window of KWin; the titles on a COPY panel
+(b): the titles of the window rows of a panel named by `--main` (repeatable: a panel without filterByScreen; since 08.11 the dock's
+by_screen setting is off by default, so every panel) are the captions of every normal window of KWin; the titles on a COPY panel
 (filterByScreen) are those whose output is that panel's. Prints one `OK ...` / `FAIL ...` line per check; exit 1 on any FAIL."""
 import json
 import sys
@@ -30,7 +31,7 @@ def main(argv):
         return 2
     dump = json.load(open(argv[2]))
     kwin = json.load(open(argv[3]))
-    main_out = argv[argv.index("--main") + 1]
+    every_output = {argv[i + 1] for i, a in enumerate(argv) if a == "--main"}
     expects = {}
     for i, a in enumerate(argv):
         if a == "--expect":
@@ -54,8 +55,8 @@ def main(argv):
         check(got == spec, f"{out}: rows {spec}", f"model {got}")
     for out, p in panels.items():
         titles = sorted(t for r in p["rows"] if r["window"] for t in r["titles"])
-        want = sorted(w["caption"] for w in normal if out == main_out or w["output"] == out)
-        check(titles == want, f"{out}: window titles equal KWin's ({'all outputs' if out == main_out else 'own output only'}): {want}", f"model {titles}")
+        want = sorted(w["caption"] for w in normal if out in every_output or w["output"] == out)
+        check(titles == want, f"{out}: window titles equal KWin's ({'all outputs' if out in every_output else 'own output only'}): {want}", f"model {titles}")
         idx = [r["index"] for r in p["rows"]]
         check(idx == list(range(len(idx))), f"{out}: row indexes are 0..n-1 in order", f"{idx}")
     return 1 if fails else 0

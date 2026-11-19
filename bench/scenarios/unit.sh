@@ -8,8 +8,10 @@
 # Type=notify, SyslogIdentifier=, OnFailure= are the unit's own (OnFailure's desk-notify@ is a stub in the private config that writes the unit name).
 # Checks: (0) `systemd-analyze --user verify`; (1) unit properties as systemd reads them; (2) one kill -9 -> restarted <= 1 s, both docks and
 # the 47 px work areas back, exactly one panel process and one layer surface per output on the wire (no double strut), flap numbers measured
-# from a KWin monitor script (recorded, not claimed); (3) a crash loop: 5 kills inside StartLimitIntervalSec -> the unit stays `failed`
-# (start-limit-hit), no process, no looping, no docks, OnFailure ran; (4) reset-failed + start recovers.
+# from a KWin monitor script (recorded, not claimed); (3) a crash loop of StartLimitBurst kills, each as soon as the panel runs again: the
+# unit's contract (its own comment, owner 11.11) is that automatic restarts never reach the start limit - the growing pause (RestartSteps)
+# slows the loop, the unit is never `failed` (start-limit-hit) and comes back by itself with both docks, OnFailure ran.
+# StartLimitIntervalSec / StartLimitBurst are read from the unit file under test, never repeated here (REGISTER P188).
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 UNIT_REL=desktop-hosts/spectre/config/systemd/user/sky-panel.service
 scenario_prepare() {   # outside the bench: the private manager and its control server (nothing of the live manager is used)
@@ -75,9 +77,16 @@ JS
     } >"$sd/cfg/systemd/user/sky-panel.service.d/bench.conf"
     [[ -S $sock ]] || { echo "FAIL: the bench Wayland socket $sock does not exist"; return 1; }
     sdctl daemon-reload
+    # the start limit as the unit file under test has it (the private copy of the repo's unit); systemd prints the interval as a timespan
+    unit_value() { sed -n "s/^$1=//p" "$sd/cfg/systemd/user/sky-panel.service" | tail -1; }
+    local limit_sec limit_burst limit_span
+    limit_sec=$(unit_value StartLimitIntervalSec); limit_burst=$(unit_value StartLimitBurst)
+    limit_span=$(systemd-analyze timespan "$limit_sec" 2>/dev/null | sed -n 's/^ *Human: //p')
+    [[ -n $limit_span && $limit_burst =~ ^[0-9]+$ ]] || { echo "FAIL: the unit file has no StartLimitIntervalSec/StartLimitBurst ($limit_sec / $limit_burst)"; return 1; }
+    echo "UNIT_FILE_START_LIMIT: StartLimitIntervalSec=$limit_sec ($limit_span) StartLimitBurst=$limit_burst"
     echo "UNIT_PROPS: $(sdctl show "$unit" -p Type -p Restart -p RestartUSec -p StartLimitIntervalUSec -p StartLimitBurst -p SyslogIdentifier -p OnFailure -p WantedBy -p After -p PartOf | tr '\n' ' ')"
     local props; props=$(sdctl show "$unit" -p Type -p Restart -p RestartUSec -p StartLimitIntervalUSec -p StartLimitBurst -p SyslogIdentifier)
-    for want in Type=notify Restart=always RestartUSec=200ms StartLimitIntervalUSec=30s StartLimitBurst=5 SyslogIdentifier=sky-panel; do
+    for want in Type=notify Restart=always RestartUSec=200ms "StartLimitIntervalUSec=$limit_span" "StartLimitBurst=$limit_burst" SyslogIdentifier=sky-panel; do
         grep -qx "$want" <<<"$props" && echo "OK   unit property $want" || { echo "FAIL unit property $want"; rc=1; }
     done
     sdctl show "$unit" -p OnFailure | grep -q 'desk-notify@sky-panel.service' && echo 'OK   OnFailure=desk-notify@sky-panel.service' || { echo 'FAIL OnFailure'; rc=1; }
@@ -118,28 +127,31 @@ ok = r.get("killed_comm") == "sky-panel" and r.get("state") == "active" and r.ge
 print(f"{'OK  ' if ok else 'FAIL'} restarted by Restart=always within 1 s: killed {r.get('killed_comm')} {r.get('killed_pid')} (unit main {r['old_pid']}) -> new main {r.get('new_pid')}, exec {r.get('restart_exec_ms', float('nan')):.0f} ms after the kill, seen after {r.get('detect_ms', float('nan')):.0f} ms")
 sys.exit(0 if ok else 1)
 PY
-    # ---- crash loop: 5 kills in the burst window ----
+    # ---- crash loop: StartLimitBurst kills, each as soon as the panel runs again ----
     sdctl stop "$unit"; sdctl reset-failed "$unit" 2>/dev/null; sdctl start "$unit"; sleep 3
     : >"$sd/notify.log"
-    mark 'unit burst'
-    json=$($uc call "$sd/ctl.sock" burst "$unit" 5); echo "BURST: $json"
-    python3 - "$json" <<'PY' || rc=1
+    mark 'unit crash loop'
+    # lib/unitcheck.py burst kills again as soon as the unit's own next start is seen (NRestarts up, active with a new main pid); each wait
+    # is bounded by the unit itself (RestartUSecNext + TimeoutStartSec), so the loop goes through the grown pauses: all StartLimitBurst kills
+    json=$($uc call "$sd/ctl.sock" burst "$unit" "$limit_burst"); echo "BURST: $json"
+    python3 - "$json" "$limit_burst" <<'PY' || rc=1
 import json, sys
-r = json.loads(sys.argv[1]); f = r["after_3s"]
-ok = len(r["steps"]) == 5 and f.get("ActiveState") == "failed" and f.get("Result") == "start-limit-hit" and f.get("MainPID") == "0"
-print(f"{'OK  ' if ok else 'FAIL'} 5 kills: unit stays failed ({f.get('Result')}), ActiveState={f.get('ActiveState')}, MainPID={f.get('MainPID')}, restarts={f.get('NRestarts')}; steps {[(s['kill'], s['restarted']) for s in r['steps']]}")
+r = json.loads(sys.argv[1]); f = r["after"]; steps = r["steps"]; want = int(sys.argv[2])
+failed = [s["kill"] for s in steps if s["state"] == "failed"]
+missed = [s["kill"] for s in steps if not s["restarted"]]
+ok = len(steps) == want and not missed and not failed and f.get("ActiveState") != "failed" and f.get("Result") != "start-limit-hit"
+print(f"{'OK  ' if ok else 'FAIL'} crash loop of {len(steps)} of {want} kills, each restarted: never failed (Result={f.get('Result')}, ActiveState={f.get('ActiveState')}/{f.get('SubState')}, failed at kills {failed}, not restarted at kills {missed}), restarts={f.get('NRestarts')}")
+print("     pace (kill: pause systemd announced -> exec of the new panel after the kill): " + ", ".join(f"{s['kill']}: {s.get('pause_next')} -> {s.get('restart_exec_ms', float('nan')):.0f} ms" for s in steps))
 sys.exit(0 if ok else 1)
 PY
+    # back by itself: no reset-failed, no start by hand (the wait only bounds the grown pause: RestartMaxDelaySec + the start)
+    unit_active() { [[ $(sdctl show "$unit" -p ActiveState --value) == active ]]; }
+    wait_until 15 unit_active && echo 'OK   the unit came back by itself after the crash loop' || { echo 'FAIL: the unit did not come back by itself'; rc=1; }
     sleep 2
-    echo "STAYS_FAILED: $(sdctl show "$unit" -p ActiveState -p SubState -p Result -p MainPID | tr '\n' ' ') docks: $(dock_layers u-docks3) work areas: $(work_areas u-wa2)"
-    [[ $(sdctl show "$unit" -p ActiveState --value) == failed ]] && echo 'OK   still failed 5 s later (not looping)' || { echo 'FAIL: the unit moved on by itself'; rc=1; }
+    echo "BACK: $(sdctl show "$unit" -p ActiveState -p SubState -p Result -p NRestarts -p MainPID | tr '\n' ' ') docks: $(dock_layers u-docks3) work areas: $(work_areas u-wa2)"
     docks=$(dock_layers u-docks3b)
-    [[ -z ${docks// /} ]] && echo 'OK   no dock windows while failed' || { echo 'FAIL: dock windows while the unit is failed'; rc=1; }
+    [[ $docks == *'@Virtual-0'* && $docks == *'@Virtual-1'* ]] && echo 'OK   both docks back after the crash loop' || { echo "FAIL: docks after the crash loop: $docks"; rc=1; }
     grep -qx 'sky-panel.service' "$sd/notify.log" && echo 'OK   OnFailure=desk-notify@ ran for sky-panel.service' || { echo "FAIL: OnFailure did not run (notify.log: $(cat "$sd/notify.log"))"; rc=1; }
-    # ---- recovery ----
-    sdctl reset-failed "$unit"; sdctl start "$unit"; sleep 4
-    echo "RECOVERED: $(sdctl show "$unit" -p ActiveState -p MainPID | tr '\n' ' ') docks: $(dock_layers u-docks4) work areas: $(work_areas u-wa3)"
-    [[ $(sdctl show "$unit" -p ActiveState --value) == active ]] && echo 'OK   reset-failed + start brings the panel back' || { echo 'FAIL: no recovery'; rc=1; }
     # ---- end: the unit and the private manager go; a plain panel is left for the driver's final check ----
     sdctl stop "$unit"; sleep 1
     qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript rust-flap-monitor >/dev/null 2>&1 || :
