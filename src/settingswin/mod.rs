@@ -15,6 +15,7 @@ pub mod geom;
 mod harness;
 pub mod input;
 pub mod kit;
+pub mod keys;
 pub mod launch;
 pub mod list;
 pub mod menu_kit;

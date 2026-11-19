@@ -16,6 +16,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("datetime") {
         std::process::exit(sky_panel::settingswin::datetime::datetime_main(args.get(2).map(String::as_str)));
     }
+    if args.get(1).map(String::as_str) == Some("keys") {
+        std::process::exit(sky_panel::settingswin::keys::keys_main());
+    }
     // the star-time wallpaper's «Find my place»: the weather menu's "Update location" without a panel, a window or Wayland
     if args.get(1).map(String::as_str) == Some("weather-locate") {
         std::process::exit(sky_panel::data::weather_menu::locate_main());
@@ -24,7 +27,7 @@ fn main() {
     // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
     if let Some(word) = args.get(1) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel weather-locate         find the place (Wi-Fi, else IP), store it, refresh the forecast; print the place");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel weather-locate         find the place (Wi-Fi, else IP), store it, refresh the forecast; print the place");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }

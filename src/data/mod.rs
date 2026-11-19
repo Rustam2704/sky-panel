@@ -35,3 +35,4 @@ pub mod speedtest;
 pub mod time_menu;
 pub mod calendar;
 pub mod layout_osd;
+pub mod shortcuts;
