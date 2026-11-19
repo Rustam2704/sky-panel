@@ -101,17 +101,24 @@ PY
         if grep -q '"sky-panel"' <<<"$rows"; then echo 'OK   control: the pre-5.1 script DOES report the panel as a row'; else echo 'FAIL: control did not show the old behaviour'; rc=1; fi
         unload_script sky-popups-id-old
     else echo 'FAIL: the frozen pre-5.1 sky-popups (oracle/identity) is missing: no negative control'; rc=1; fi
-    # positive control: a dock window of another class IS a row
+    # positive control: a dock window of another class IS a row. The second dock is a renamed copy of the panel (KWin takes the class
+    # bench-dock from the executable); the panel refuses a second copy on a bus where org.sky.Panel is owned, so the copy gets a bus of
+    # its own (dbus-run-session, a private dbus-daemon of the copy alone) on the SAME bench Wayland display. The KWin scripts report on the
+    # bench bus as before. The wrapper writes the copy's own pid (exec) so the copy itself is stopped, then dbus-run-session ends its bus.
     cp "$PANEL_BENCH_DIR/bin/sky-panel" "$PANEL_BENCH_DIR/bin/bench-dock"
-    WAYLAND_DEBUG=0 "$PANEL_BENCH_DIR/bin/bench-dock" >"$PANEL_BENCH_DIR/bench-dock.log" 2>&1 &
-    dock_pid=$!
+    dbus-run-session -- bash -c 'echo $$ >"$1"; WAYLAND_DEBUG=0 exec "$2"' bench-dock "$PANEL_BENCH_DIR/bench-dock.pid" "$PANEL_BENCH_DIR/bin/bench-dock" \
+        >"$PANEL_BENCH_DIR/bench-dock.log" 2>&1 &
+    local session_pid=$!
+    wait_until 10 test -s "$PANEL_BENCH_DIR/bench-dock.pid"
+    dock_pid=$(cat "$PANEL_BENCH_DIR/bench-dock.pid" 2>/dev/null || echo "$session_pid")
     sleep 3
+    kill -0 "$dock_pid" 2>/dev/null && echo "BENCH_DOCK_PID=$dock_pid (own bus)" || { echo "BENCH_DOCK_EXITED: $(tail -3 "$PANEL_BENCH_DIR/bench-dock.log")"; }
     n=$(sink_n); load_script "$repo/$POPUPS_REL" sky-popups-id-ctl
     wait_until 10 test -n "$(sink_last popup "$n")"
     rows=$(sink_last popup "$n"); echo "POPUPS_NEW with a second dock class: $rows"
     if grep -q '"bench-dock"' <<<"$rows" && ! grep -q '"sky-panel"' <<<"$rows"; then echo 'OK   control: a dock of another class is reported, the panel is not'; else echo 'FAIL: positive control'; rc=1; fi
     unload_script sky-popups-id-ctl
-    kill "$dock_pid" 2>/dev/null; wait "$dock_pid" 2>/dev/null; sleep 1
+    kill "$dock_pid" 2>/dev/null; wait "$session_pid" 2>/dev/null; sleep 1
 
     # ---- wallpaper state ----
     layout=$(docks id-d2); echo "DOCKS_AGAIN: $layout"

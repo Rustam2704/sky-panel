@@ -8,24 +8,29 @@
 # parity: G1-204
 # parity: G1-205
 # launchers (plan step 3.6): the Rust panel is the single writer of launchers.json. In the bench profile (private XDG_CONFIG_HOME, a
-# read-only copy of the OWNER'S live file: 8 entries) the scenario checks, in the real panel process:
-#   (1) import at start, read-only: `launchers-model origin=start` carries exactly the owner's 8 entries;
+# copy of the RECORDED owner's file rust/sky-panel/tests/fixtures/launchers-owner-live.json: 8 entries, 05.11) the scenario checks, in
+# the real panel process (the owner's live ~/.config file is not read: he changes it - 11.11 moved dolphin - and the six operations
+# below assume its content, so an expectation built from the live file would move with every edit of his; the fixture keeps it fixed):
+#   (1) import at start, read-only: `launchers-model origin=start` carries exactly the fixture's 8 entries;
 #   (2) the panel writes: the bench seam SKY_BENCH_LAUNCHERS_OPS (pin, pin for activities, reorder, unpin, unpin from an activity, applied
 #       once after the import was reported) -> six `launchers-write` lines, and the FILE equals an independently written expectation
 #       (Python's json.dumps of the list the six operations must give), no temporary file left;
-#   (3) the model follows edits by others: a genmond-style write (tmp + os.replace), an in-place edit, an invalid text (the panel
-#       reports `state=invalid` and does NOT overwrite it), and the file removed;
+#   (3) the model follows edits by others: a genmond-style write (tmp + os.replace), an in-place edit, an invalid text (since cb202938,
+#       owner 11.11 "the dock stayed empty and nothing could be pinned": the panel keeps it beside as launchers.json.broken, writes its
+#       default set, logs one `launchers-set-aside` and the model follows the default list), and the file removed;
 #   (4) restart after kill -9 with debris (a half temporary file, a stale lock): the import shows the file as it was, nothing is written.
 # THE GENMOND MIRROR IS ABSENT in this bench: no sky-genmond runs (the scenario never starts it), and the bench's config directory is
 # private, so the live genmond (which writes ~/.config) cannot touch it. The two-writer interleaving is covered by the CARGO test
 # `the_real_genmond_writer_between_our_writes_is_seen_and_kept` (the real sky-genmond function), not here.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=''
 source "$here/lib/fakes.sh"
+# the panel's default set (what it writes in place of a set-aside file; its own log line in BENCH-D, 19.11: count=4, this order)
+LDEFAULT='applications:kitty.desktop|applications:firefox-developer-edition.desktop|applications:org.kde.dolphin.desktop|applications:rustdesk.desktop'
 LA='11111111-2222-3333-4444-555555555555'; LB='66666666-7777-8888-9999-aaaaaaaaaaaa'; LC='cccccccc-dddd-eeee-ffff-000000000000'
 scenario_prepare() {
     scene_fakes    # fresh weather cache (no fetch), fake proc/gpu/power: the panel starts with every source, nothing needs the network
     mkdir -p -m 700 "$XDG_CONFIG_HOME/sky-desktop"
-    cp "$HOME/.config/sky-desktop/launchers.json" "$XDG_CONFIG_HOME/sky-desktop/launchers.json" || { echo 'FAIL: the owner file is missing'; exit 2; }
+    cp "$here/../../rust/sky-panel/tests/fixtures/launchers-owner-live.json" "$XDG_CONFIG_HOME/sky-desktop/launchers.json" || { echo 'FAIL: the recorded owner file (fixture) is missing'; exit 2; }
     sha256sum <"$XDG_CONFIG_HOME/sky-desktop/launchers.json" | cut -d' ' -f1 >"$PANEL_BENCH_DIR/launchers.owner.sha"
     export SKY_BENCH_LAUNCHERS_OPS="known:$LA,$LB,$LC;add:applications:bench-new.desktop;addto:$LA:applications:bench-act.desktop;addto:$LB:applications:bench-act.desktop;move:0:3;remove:applications:rustdesk.desktop;removefrom:$LA:applications:bench-act.desktop"
 }
@@ -108,9 +113,13 @@ PY
     printf '["applications:in-place.desktop"]\n' >"$LJSON"; sleep 1
     expect_ev "$n" 'event=launchers-model origin=external state=list count=1 ' 1 'in-place edit: the model follows' || rc=1
     n=$(log_n); mark 'external invalid'
+    rm -f "$LJSON.broken"
     printf '{"not":"a list"}' >"$LJSON"; sleep 1
-    expect_ev "$n" 'event=launchers-model origin=external state=invalid count=0 ' 1 'invalid text is reported' || rc=1
-    [[ $(cat "$LJSON") == '{"not":"a list"}' ]] && echo 'OK   an invalid file is left alone' || { echo 'FAIL: the invalid file was changed'; rc=1; }
+    expect_ev "$n" 'event=launchers-set-aside kept=[^ ]*/sky-desktop/launchers\.json\.broken ' 1 'invalid text is set aside, once' || rc=1
+    expect_ev "$n" 'event=launchers-model origin=external state=invalid ' 0 'the invalid text is not taken as the model' || rc=1
+    expect_ev "$n" 'event=launchers-model origin=external state=list count=4 ' 1 'the model follows the default set' || rc=1
+    [[ $(cat "$LJSON.broken" 2>/dev/null) == '{"not":"a list"}' ]] && echo 'OK   the invalid text is kept as launchers.json.broken, byte for byte' || { echo "FAIL: launchers.json.broken: $(cat "$LJSON.broken" 2>&1)"; rc=1; }
+    [[ $(lfile) == "$LDEFAULT" ]] && echo 'OK   the file now holds the default set' || { echo "FAIL: the file after the set-aside: $(lfile)"; rc=1; }
     n=$(log_n); mark 'external removed'
     rm -f "$LJSON"; sleep 1
     expect_ev "$n" 'event=launchers-model origin=external state=absent count=0 ' 1 'file removed: absent' || rc=1
