@@ -575,6 +575,11 @@ impl Panel {
         self.draw.interaction.as_ref().map_or(&[], |i| i.table().areas.as_slice())
     }
 
+    /// Whether this press should flip the currently underlined item before its own menu reports closing.
+    pub fn press_on_underlined_item(&self, button: Button, pos: (f64, f64)) -> bool {
+        self.draw.interaction.as_ref().is_some_and(|i| i.press_on_underlined_item(button, pos))
+    }
+
     /// Logical height of the surface (the last `configure`), 47 on the owner's panel.
     pub fn logical_height(&self) -> Option<u32> {
         self.logical.map(|l| l.1)

@@ -265,6 +265,14 @@ impl Interaction {
         self.underline
     }
 
+    /// Whether a panel press targets the popup currently underlined here. The caller uses this to close an own menu after this press;
+    /// a press on another item closes the old menu first, so its published null cannot erase the new optimistic underline.
+    pub fn press_on_underlined_item(&self, button: Button, pos: (f64, f64)) -> bool {
+        self.table.at(pos).is_some_and(|area| {
+            self.underline == Some(area) && press_flips_underline(&self.table.areas[area].kind, button)
+        })
+    }
+
     /// The hover moves of the table replacements since the last call (see [`HoverMove`]).
     pub fn take_rehover(&mut self) -> Vec<HoverMove> {
         std::mem::take(&mut self.rehover)
@@ -908,6 +916,36 @@ mod tests {
             ["{\"centre\": null, \"y\": null}", "underline 3 false", "underline 1 true", "{\"centre\": 130.0, \"y\": 47.0}"],
             "the close and the new underline in one step, one null and before the new underline, wifi on once and never off"
         );
+        assert_eq!(i.underline(), Some(1));
+    }
+
+    #[test]
+    fn second_click_close_leaves_next_press_ready_to_underline_once() {
+        let mut i = Interaction::new(table());
+        let pos = at(1);
+        let press = Ev::Button { button: Button::Left, down: true, pos };
+        let release = Ev::Button { button: Button::Left, down: false, pos };
+        i.handle(Source::Pointer, Ev::Enter(pos));
+        let opened = i.handle(Source::Pointer, press);
+        assert!(opened.contains(&Effect::Underline { area: 1, on: true }));
+        i.handle(Source::Pointer, release);
+        i.popup_state(Some(1));
+
+        // App::deliver closes an open menu around a press. Its order comes from the underline owner.
+        let second = if i.press_on_underlined_item(Button::Left, pos) {
+            let mut fx = i.handle(Source::Pointer, press);
+            fx.extend(i.popup_state(None));
+            fx
+        } else {
+            let mut fx = i.popup_state(None);
+            fx.extend(i.handle(Source::Pointer, press));
+            fx
+        };
+        i.handle(Source::Pointer, release);
+        let third = i.handle(Source::Pointer, press);
+        let underlines = |fx: Vec<Effect>| fx.into_iter().filter(|e| matches!(e, Effect::Underline { .. })).collect::<Vec<_>>();
+        assert_eq!(underlines(second), vec![Effect::Underline { area: 1, on: false }], "the closing press turns the underline off once");
+        assert_eq!(underlines(third), vec![Effect::Underline { area: 1, on: true }], "the next press turns it on once");
         assert_eq!(i.underline(), Some(1));
     }
 

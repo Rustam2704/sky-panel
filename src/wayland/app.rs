@@ -639,17 +639,28 @@ impl App {
         let Some(at) = self.panels.iter().position(|p| p.surface() == surface) else { return };
         // a press on the panel while the network menu is open closes the menu (a press on another program's window closes it
         // by taking the keyboard away, `KeyboardHandler::leave`); the click on the Wi-Fi item itself then must not open it again
-        if matches!(ev, Ev::Button { down: true, .. }) {
+        let mut close_after_press = false;
+        if let Ev::Button { button, down: true, pos } = ev {
             self.wifi_open_at_press = self.wifi_popup.is_open();
             self.own_menus.open_at_press = self.own_menus.kind();
+            close_after_press = (self.wifi_open_at_press || self.own_menus.open_at_press.is_some())
+                && self.panels[at].press_on_underlined_item(button, pos);
+            if !close_after_press {
+                if self.wifi_open_at_press {
+                    self.close_wifi();
+                }
+                self.close_own_menu();
+            }
+        }
+        let id = self.panels[at].id;
+        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
+        let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
+        if close_after_press {
             if self.wifi_open_at_press {
                 self.close_wifi();
             }
             self.close_own_menu();
         }
-        let id = self.panels[at].id;
-        let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
-        let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
         self.act(at, &effects);
         self.dock_effects(at, &effects, ev);
         self.surfaces_effects(id, &effects, ev);
