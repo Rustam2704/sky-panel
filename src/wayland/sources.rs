@@ -7,7 +7,7 @@
 //! * cpu and memory: one timer every 2 s (`data::proc::PERIOD_MS`), `SKY_FAKE_PROC` replaces `/proc`;
 //! * audio: the pulse subscription worker (channel); the first message is the state at start;
 //! * weather: the single-fetcher worker (channel); a screen wake nudges it;
-//! * wifi and ping: one timer every second runs one pass of `data::netq`, which also writes `netq.json` (the one writer);
+//! * wifi and ping: one timer every second runs one pass of `data::netq` (no file is written: `netq.json` has no reader left);
 //! * layout: the keyboard layout service worker (channel); it feeds the layout item and the layout OSD;
 //! * own command items: `data::command::Hub` (a worker thread per run, a channel for the results that changed; the runs are triggered by the
 //!   items' own tick).
@@ -38,19 +38,14 @@ pub struct Sources {
     power_root: PathBuf,
     pub(crate) battery_trigger: Option<std::sync::mpsc::Sender<()>>,
     net: Option<netq::System>,
-    net_state: PathBuf,
-    pub(crate) net_writer: Option<std::sync::mpsc::Sender<String>>,
-    /// the error the last `netq.json` write ended with (R-10: the log gets a line when this CHANGES, not every second)
-    net_state_error: Option<String>,
     weather: Option<weather::Handle>,
     /// `launchers.json`: the single writer and its inotify watcher (step 3.6); the dock (3.2) writes through it
     pub(crate) launchers: Option<launchers::Handle>,
     /// the audio worker lives as long as the process
     _pulse: Option<pulse::Handle>,
-    /// 2.4b: the popup-state service (`org.sky.PopupState`) and its last verdict
-    popup: Option<popupstate::Handle>,
-    /// the door of the popup-state model for the panel's own menu window (`popupstate::Input::Panel`)
-    popup_input: Option<channel::Sender<popupstate::Input>>,
+    /// 2.4b: the popup-state model and the service (`org.sky.PopupState`) it publishes through; owned by the loop, so a fact born on
+    /// the loop (the panel's own menu) is taken in the same step it is born
+    pub(crate) popup: PopupModel,
     /// step 5.4: the kickoff host (a desktop-hosted kickoff applet per output, the available screen rect); lives as long as the process
     kickoff: Option<plasmashell::Handle>,
     /// the keyboard layout worker runs (started when the first visible layout item exists)
@@ -60,15 +55,43 @@ pub struct Sources {
     pub(crate) services: crate::settings::watch::Debounce,
 }
 
-impl Sources {
-    /// The panel's own menu window opened at `(centre, y)` (global logical px) or closed: the popup-state model hears it like
-    /// the other producers, so the item's underline and `org.sky.PopupState` follow.
-    pub(crate) fn panel_menu(&self, open: Option<(f64, f64)>) {
-        if let Some(tx) = &self.popup_input {
-            let _ = tx.send(popupstate::Input::Panel(open));
-        }
-    }
+/// The loop's popup-state model (2.4b): the [`popupstate::State`], the service handle it publishes through (none until the service
+/// started, or when it could not start: the panel's own underline still follows the model), and the last logged native popup.
+#[derive(Default)]
+pub(crate) struct PopupModel {
+    state: popupstate::State,
+    handle: Option<popupstate::Handle>,
+    logged: Option<String>,
+}
 
+impl PopupModel {
+    /// One fact, applied now: a rejected `Set` and a changed native popup are logged, a changed verdict is served on the bus and
+    /// logged. The outcome is returned for the loop to act on (the underline, the close of the panel's menu); the model is no longer
+    /// borrowed then, so acting on it may apply further facts.
+    pub(crate) fn apply(&mut self, input: popupstate::Input) -> popupstate::Outcome {
+        let is_set = matches!(input, popupstate::Input::Set(_));
+        let out = self.state.apply(input);
+        if let Some(e) = &out.error {
+            log::warn("popup-set-rejected", &[("error", &e.to_string())]);
+        }
+        if is_set && out.error.is_none() {
+            // the applet popup the KWin script reported (the last matching row), or none
+            let native = self.state.native().map_or_else(|| "none".to_string(), |n| format!("{} {}", n.centre, n.y.dumps()));
+            if changed_logged_native(&mut self.logged, &native) {
+                log::info("popup-set", &[("native", &native)]);
+            }
+        }
+        if let Some(published) = &out.published {
+            if let Some(h) = &self.handle {
+                h.publish(published);
+            }
+            log::info("popup-state", &[("json", &published.text())]);
+        }
+        out
+    }
+}
+
+impl Sources {
     /// Read the environment (the bench seams) and build the sources that need no loop. Nothing runs yet.
     pub fn new(env: &dyn Fn(&str) -> Option<String>) -> Sources {
         let net = match netq::system(env) {
@@ -85,14 +108,10 @@ impl Sources {
             power_root: env("SKY_FAKE_POWER_SUPPLY").filter(|s| !s.is_empty()).map_or_else(|| PathBuf::from(sysfs::POWER_SUPPLY), PathBuf::from),
             battery_trigger: None,
             net,
-            net_state: netq::state_path(env),
-            net_writer: None,
-            net_state_error: None,
             weather: None,
             launchers: None,
             _pulse: None,
-            popup: None,
-            popup_input: None,
+            popup: PopupModel::default(),
             kickoff: None,
             keyboard_started: false,
             settings: crate::settings::watch::Debounce::default(),
@@ -146,20 +165,6 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     timer(handle, "proc", Duration::ZERO, Duration::from_millis(proc::PERIOD_MS), |app| app.proc_pass());
 
     // wifi and ping: one pass BEFORE the first scene so that its first frame already has them
-    let (reply_tx, reply_rx): (_, Channel<Result<(), String>>) = channel::channel();
-    insert_channel(handle, reply_rx, "netq-write", |app, written| {
-        match write_note(&mut app.sources.net_state_error, written) {
-            Some(WriteNote::Failed(error)) => log::error("netq-state", &[("error", &error)]),
-            Some(WriteNote::Recovered) => log::info("netq-state-ok", &[]),
-            None => {}
-        }
-    });
-    match spawn_net_writer(app.sources.net_state.clone(), move |res| {
-        let _ = reply_tx.send(res);
-    }) {
-        Ok(tx) => app.sources.net_writer = Some(tx),
-        Err(e) => log::error("source-failed", &[("source", "netq-writer"), ("error", &e.to_string())]),
-    }
     app.net_pass();
     timer(handle, "netq", Duration::from_millis(netq::PERIOD_MS), Duration::from_millis(netq::PERIOD_MS), |app| app.net_pass());
 
@@ -261,10 +266,10 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         log::error("source-failed", &[("source", "unity"), ("error", &e.to_string())]);
     }
 
-    // popup state (2.4b): `org.sky.PopupState` (the KWin script's `Set`) and the panel's own menu windows; the model lives in the loop
+    // popup state (2.4b): the model lives in the loop (`Sources::popup`). The KWin script's `Set` is born on the service's worker
+    // thread and comes through this channel; the panel's own menu windows are born on the loop and tell the model directly
+    // (`App::panel_menu`), in the same step as the open or close itself
     let (tx, rx): (_, Channel<popupstate::Input>) = channel::channel();
-    // the panel's own menu window reports itself through the same door as the other producers
-    app.sources.popup_input = Some(tx.clone());
     let tx = std::sync::Mutex::new(tx);
     match popupstate::spawn(std::sync::Arc::new(move |input| {
         if let Ok(tx) = tx.lock() {
@@ -272,32 +277,8 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         }
     })) {
         Ok(h) => {
-            app.sources.popup = Some(h.clone());
-            let mut model = popupstate::State::new();
-            let mut logged: Option<String> = None;
-            insert_channel(handle, rx, "popup", move |app, input| {
-                let is_set = matches!(input, popupstate::Input::Set(_));
-                let out = model.apply(input);
-                if let Some(e) = &out.error {
-                    log::warn("popup-set-rejected", &[("error", &e.to_string())]);
-                }
-                if is_set && out.error.is_none() {
-                    // the applet popup the KWin script reported (the last matching row), or none
-                    let native = model.native().map_or_else(|| "none".to_string(), |n| format!("{} {}", n.centre, n.y.dumps()));
-                    if changed_logged_native(&mut logged, &native) {
-                        log::info("popup-set", &[("native", &native)]);
-                    }
-                }
-                if out.close_panel_menu {
-                    app.close_wifi();
-                    app.close_own_menu();
-                }
-                if let Some(published) = &out.published {
-                    h.publish(published);
-                    log::info("popup-state", &[("json", &published.text())]);
-                    app.popup_changed(model.active());
-                }
-            });
+            app.sources.popup.handle = Some(h);
+            insert_channel(handle, rx, "popup", |app, input| app.popup_input(input));
         }
         Err(e) => log::error("source-failed", &[("source", "popup"), ("error", &e.to_string())]),
     }
@@ -396,6 +377,27 @@ fn timer(handle: &LoopHandle<'static, App>, name: &'static str, first: Duration,
 }
 
 impl App {
+    /// The panel's own menu window (an own menu, the network menu) opened at `(centre, y)` (global logical px) or closed. The fact is
+    /// born here, on the loop: the model takes it now, so the published state and the item's underline follow before the caller's next
+    /// step (a press that closed a menu and then flips the underline sees the close already applied).
+    pub(crate) fn panel_menu(&mut self, open: Option<(f64, f64)>) {
+        self.popup_input(popupstate::Input::Panel(open));
+    }
+
+    /// One fact for the popup-state model (a `Set` from the channel, the panel's own menu from `panel_menu`) and what follows from it:
+    /// a changed verdict moves the underline of every panel; a native popup that opened over the panel's open menu closes that menu
+    /// (its close is one more fact, applied as it happens).
+    pub(crate) fn popup_input(&mut self, input: popupstate::Input) {
+        let out = self.sources.popup.apply(input);
+        if let Some(published) = &out.published {
+            self.popup_changed(published.active());
+        }
+        if out.close_panel_menu {
+            self.close_wifi();
+            self.close_own_menu();
+        }
+    }
+
     /// One look at the power supplies.
     pub(crate) fn battery_pass(&mut self) {
         if let Some(tx) = &self.sources.battery_trigger {
@@ -422,17 +424,6 @@ impl App {
     fn net_pass(&mut self) {
         let Some(net) = self.sources.net.as_mut() else { return };
         let frame = net.iterate(data::ping::mono());
-        // `netq.json` has ONE writer: background worker (the Python readers netmenu, OSD and sky-menud are gone)
-        if let Some(writer) = &self.sources.net_writer {
-            let _ = writer.send(frame.json.clone());
-        } else {
-            let written = netq::write_state(&self.sources.net_state, &frame.json).map(drop).map_err(|e| e.to_string());
-            match write_note(&mut self.sources.net_state_error, written) {
-                Some(WriteNote::Failed(error)) => log::error("netq-state", &[("error", &error)]),
-                Some(WriteNote::Recovered) => log::info("netq-state-ok", &[]),
-                None => {}
-            }
-        }
         self.feed(Feed::Net(Box::new(frame)));
     }
 
@@ -466,27 +457,6 @@ impl App {
     }
 }
 
-/// What the log hears of one write pass (R-10).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum WriteNote {
-    /// the write failed with an error that differs from the last pass's (or the first failure)
-    Failed(String),
-    /// the write works again after a failure
-    Recovered,
-}
-
-/// `last` is the error of the previous pass; a line only when the state changes: ok -> failed, failed -> another error, failed -> ok.
-pub(crate) fn write_note(last: &mut Option<String>, result: Result<(), String>) -> Option<WriteNote> {
-    match result {
-        Ok(()) => last.take().map(|_| WriteNote::Recovered),
-        Err(e) if last.as_deref() == Some(e.as_str()) => None,
-        Err(e) => {
-            *last = Some(e.clone());
-            Some(WriteNote::Failed(e))
-        }
-    }
-}
-
 /// Spawn a background worker that reads battery sysfs attributes off the UI thread and sends updates via `emit`.
 pub(crate) fn spawn_battery_worker(
     power_root: PathBuf,
@@ -503,27 +473,8 @@ pub(crate) fn spawn_battery_worker(
     Ok(tx)
 }
 
-/// Spawn a background worker that writes `netq.json` off the UI thread and reports results via `reply`.
-pub(crate) fn spawn_net_writer(
-    path: PathBuf,
-    reply: impl Fn(Result<(), String>) + Send + 'static,
-) -> std::io::Result<std::sync::mpsc::Sender<String>> {
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::Builder::new().name("netq-writer".into()).spawn(move || {
-        while let Ok(json) = rx.recv() {
-            let mut latest = json;
-            while let Ok(newer) = rx.try_recv() {
-                latest = newer;
-            }
-            let written = netq::write_state(&path, &latest).map(drop).map_err(|e| e.to_string());
-            reply(written);
-        }
-    })?;
-    Ok(tx)
-}
-
 #[cfg(test)]
-mod write_note_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -534,44 +485,6 @@ mod write_note_tests {
         assert!(changed_logged_native(&mut logged, "20 40"));
         assert!(!changed_logged_native(&mut logged, "20 40"));
         assert!(changed_logged_native(&mut logged, "none"));
-    }
-
-    // R-10: B5 of the stage-1/2 review wrote 6 identical lines in 6 s while netq.json could not be written
-    #[test]
-    fn the_same_failure_is_one_line_a_change_is_another() {
-        let mut last = None;
-        assert_eq!(write_note(&mut last, Ok(())), None);
-        assert_eq!(write_note(&mut last, Err("is a directory".into())), Some(WriteNote::Failed("is a directory".into())));
-        for _ in 0..6 {
-            assert_eq!(write_note(&mut last, Err("is a directory".into())), None);
-        }
-        assert_eq!(write_note(&mut last, Err("no space".into())), Some(WriteNote::Failed("no space".into())));
-        assert_eq!(write_note(&mut last, Ok(())), Some(WriteNote::Recovered));
-        assert_eq!(write_note(&mut last, Ok(())), None);
-        assert_eq!(write_note(&mut last, Err("no space".into())), Some(WriteNote::Failed("no space".into())));
-    }
-
-    #[test]
-    fn net_writer_offloads_and_coalesces_writes() {
-        let dir = std::env::temp_dir().join(format!("sky-test-net-writer-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let target = dir.join("netq.json");
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let writer = spawn_net_writer(target.clone(), move |res| {
-            let _ = done_tx.send(res);
-        })
-        .expect("spawn");
-
-        writer.send("{\"first\": 1}".into()).expect("send");
-        writer.send("{\"second\": 2}".into()).expect("send");
-
-        let res = done_rx.recv_timeout(Duration::from_secs(2)).expect("result");
-        assert_eq!(res, Ok(()));
-        let content = std::fs::read_to_string(&target).expect("read");
-        assert!(content == "{\"first\": 1}" || content == "{\"second\": 2}");
-
-        drop(writer);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

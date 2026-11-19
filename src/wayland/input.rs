@@ -861,6 +861,56 @@ mod tests {
         assert_eq!(i.underline(), None);
     }
 
+    // REGISTER P244 а: one own menu open (audio, area 3) and a press on another item (wifi, area 1). `App::deliver` closes the open
+    // menu at the press and then hands the press to the panel; the close is a fact of the loop, and the loop's model
+    // (`sources::PopupModel`, what `App::panel_menu` applies) takes it in that same step. The release opens the new menu. The new
+    // item's underline goes on once and never off; one null is published, and before the new underline. (With the close arriving one
+    // dispatch late, through the channel, the log was: audio off, wifi on, null, wifi off, 130, wifi on.)
+    #[test]
+    fn switching_own_menus_lights_the_new_item_once_and_publishes_one_null_before_it() {
+        use crate::dbus::popupstate::{underline_target, Input, PanelGeometry};
+        use crate::wayland::sources::PopupModel;
+        let geometry = PanelGeometry { origin: (0.0, 0.0), output_y: 0.0, output_height: 900.0 };
+        let mut i = Interaction::new(table());
+        let spans = i.underline_spans();
+        let mut model = PopupModel::default();
+        let mut log: Vec<String> = Vec::new();
+        fn underlines(fx: &[Effect], log: &mut Vec<String>) {
+            for e in fx {
+                if let Effect::Underline { area, on } = e {
+                    log.push(format!("underline {area} {on}"));
+                }
+            }
+        }
+        // `App::popup_input`: a changed verdict goes to the panel's underline
+        let mut tell = |i: &mut Interaction, input: Input, log: &mut Vec<String>| {
+            if let Some(published) = model.apply(input).published {
+                log.push(published.text());
+                underlines(&i.popup_state(underline_target(published.active(), &geometry, &spans)), log);
+            }
+        };
+        // the audio menu is open: its click, then its own report
+        underlines(&click(&mut i, Source::Pointer, 3, Button::Left), &mut log);
+        tell(&mut i, Input::Panel(Some((330.0, 47.0))), &mut log);
+        assert_eq!(log, ["underline 3 true", "{\"centre\": 330.0, \"y\": 47.0}"]);
+        log.clear();
+        // the pointer goes to wifi and presses: `App::deliver` closes the audio menu first, then the panel takes the press
+        underlines(&i.handle(Source::Pointer, Ev::Motion(at(1))), &mut log);
+        tell(&mut i, Input::Panel(None), &mut log);
+        underlines(&i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: at(1) }), &mut log);
+        // the release is the click that opens the network menu, which reports itself
+        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: at(1) });
+        assert_eq!(clicks(&fx), vec![(1, Button::Left, Source::Pointer)]);
+        underlines(&fx, &mut log);
+        tell(&mut i, Input::Panel(Some((130.0, 47.0))), &mut log);
+        assert_eq!(
+            log,
+            ["{\"centre\": null, \"y\": null}", "underline 3 false", "underline 1 true", "{\"centre\": 130.0, \"y\": 47.0}"],
+            "the close and the new underline in one step, one null and before the new underline, wifi on once and never off"
+        );
+        assert_eq!(i.underline(), Some(1));
+    }
+
     // parity: INP-004
     #[test]
     fn a_release_outside_the_pressed_area_is_not_a_click_and_a_return_is() {

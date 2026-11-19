@@ -6,8 +6,8 @@
 //!   control characters, astral characters, activity prefixes);
 //! * the import is read-only; the seed creates the file (0700 directory) even when nothing differs and never touches an existing
 //!   file; an invalid file is never overwritten; stale `.lock` / temporary files at start are harmless;
-//! * two processes pinning at the same time through the lock lose nothing; the real genmond writer (python) landing between the
-//!   panel's reads is seen as an external change and the next write goes on top of it; a stale whole-list write is refused;
+//! * two processes pinning at the same time through the lock lose nothing; an external writer landing between the panel's reads
+//!   is seen as an external change and the next write goes on top of it; a stale whole-list write is refused;
 //! * inotify: an edit by somebody else (rename, in-place write, invalid text, delete) arrives as an update; the panel's own write
 //!   and the lock/temporary files do not.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -24,7 +24,6 @@ use sky_panel::data::launchers::{self, Committed, DEFAULT_LAUNCHERS, Origin, Pat
 
 const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const GENMOND: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop-hosts/spectre/bin/sky-genmond");
 
 fn sandbox(name: &str) -> Paths {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -274,44 +273,6 @@ fn a_writer_that_is_not_ours_is_never_overwritten_from_a_stale_picture() {
     assert_eq!(std::fs::read_to_string(&paths.file).unwrap(), launchers::dumps(&list(&["applications:mine.desktop"])));
     // the same whole list again: nothing to write
     assert!(!store.set_if_unchanged(&list(&["applications:mine.desktop"])).unwrap().wrote);
-}
-
-// parity: G1-203
-// parity: G1-205
-#[test]
-fn the_real_genmond_writer_between_our_writes_is_seen_and_kept() {
-    // sky-genmond's own function adopts a dock's list into the shared file (tmp + os.replace, no lock); python3 + PyGObject needed
-    let paths = sandbox("genmond");
-    seed_file(&paths, &owner_bytes());
-    let store = Store::new(paths.clone());
-    store.import();
-    let rc = paths.file.parent().unwrap().join("appletsrc");
-    std::fs::write(
-        &rc,
-        "[Containments][1]\nplugin=org.kde.panel\nskyRole=main\n[Containments][1][General]\nAppletOrder=2;\n\
-         [Containments][1][Applets][2]\nplugin=org.sky.panel.dock\n\
-         [Containments][1][Applets][2][Configuration][General]\nlaunchers=applications:genmond.desktop,applications:kitty.desktop\n",
-    )
-    .unwrap();
-    let script = format!(
-        "import importlib.machinery, importlib.util, sys\n\
-         l = importlib.machinery.SourceFileLoader('g', {GENMOND:?}); s = importlib.util.spec_from_loader('g', l)\n\
-         g = importlib.util.module_from_spec(s); l.exec_module(g)\n\
-         print(g.sync_shared_launchers(sys.argv[1], sys.argv[2], lambda: None, {{}}, {{}}))\n"
-    );
-    let out = Command::new("python3").arg("-I").arg("-c").arg(&script).arg(&rc).arg(&paths.file).output().unwrap();
-    if !out.status.success() {
-        eprintln!("SKIP: sky-genmond cannot be imported here: {}", String::from_utf8_lossy(&out.stderr));
-        return;
-    }
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "True", "genmond adopted the dock's list");
-    assert_eq!(launchers::loads(&std::fs::read(&paths.file).unwrap()).list(), list(&["applications:genmond.desktop", "applications:kitty.desktop"]));
-    // our next write sits on genmond's content and says so
-    let c = store.update(|l| launchers::add(l, "applications:mine.desktop", &[launchers::NULL_UUID], &[])).unwrap();
-    assert!(c.external && c.wrote);
-    assert_eq!(c.list, list(&["applications:genmond.desktop", "applications:kitty.desktop", "applications:mine.desktop"]));
-    // and genmond's temporary name is not ours
-    assert_ne!(paths.tmp(), paths.file.with_extension("json.tmp"));
 }
 
 // ---------------------------------------------------------------------------------------------------------------- inotify

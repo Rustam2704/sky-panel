@@ -112,8 +112,6 @@ pub struct Click<'a> {
     pub kind: &'a str,
     pub button: Button,
     pub anchor_x: Option<f64>,
-    pub origin: (i32, i32),
-    pub height: f64,
 }
 
 /// The side effects an action has. The real one talks to the bus; the tests record.
@@ -396,7 +394,7 @@ mod tests {
     }
 
     fn click<'a>(key: &'a str, kind: &'a str, button: Button) -> Click<'a> {
-        Click { key, kind, button, anchor_x: Some(1234.4), origin: (0, 0), height: 47.0 }
+        Click { key, kind, button, anchor_x: Some(1234.4) }
     }
 
     // the menu kinds open the panel's own windows: the caller does it, nothing goes through the sink
@@ -405,7 +403,6 @@ mod tests {
         let rec = Rec::default();
         let a = actions(&rec);
         assert_eq!(a.click(&click("ping", "ping", L)), Do::Own(MenuKind::Ping));
-        assert_eq!(a.click(&Click { origin: (2057, 0), ..click("ping", "ping", L) }), Do::Own(MenuKind::Ping));
         assert!(rec.0.borrow().is_empty(), "own menus are handled by the caller");
         assert_eq!(a.click(&click("wifi", "wifi", L)), Do::Wifi);
         assert_eq!(rec.0.borrow().len(), 0);

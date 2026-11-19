@@ -2,18 +2,18 @@
 //!
 //! The original loop (`main()`, one pass a second) is [`Engine::iterate`]: look at the default route every 5 s (lowest metric of
 //! `/proc/net/route`) and retarget the two probes when it moved or a probe died, ask the link (`data::nm`), read the probes' summaries
-//! and the interface counters, and from them make the verdict, the colour, the tooltip text and `netq.json`.
+//! and the interface counters, and from them make the verdict, the colour, the tooltip text and the text of `netq.json`.
 //!
-//! What the panel draws and says is a [`Frame`]; the pictures themselves are made by the items (`items::wifi`, `items::ping`), the
-//! text files of the original (`netq.txt`, `netq-wifi.txt`, the SVG files, the genmon refresh) have no reader left (D1: the panel is
-//! the only drawer). `netq.json` is the one contract kept: [`Frame::json`] is the text of the original byte for byte, written by
-//! [`write_state`] (atomic, only when it changed); its Python readers (`netmenu.py`, `osd`, `sky-menud`) are gone.
+//! What the panel draws and says is a [`Frame`]; the pictures themselves are made by the items (`items::wifi`, `items::ping`). No file
+//! of the original is written: `netq.txt`, `netq-wifi.txt`, the SVG files and the genmon refresh had no reader left once the panel
+//! was the only drawer (D1), and `netq.json` none once its Python readers (`netmenu.py`, `osd`, `sky-menud`) were deleted.
+//! [`Frame::json`] is still the text of the original's `netq.json` byte for byte: the replay tests (`tests/netq_fixtures.rs`,
+//! `tests/netq_loss.rs`) compare it as the recorded result of the original's arithmetic.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::nm::{Kind, LinkHandle, LinkState, escape, wired_speed_text};
 use super::ping::{Num, Pinger, Probe, Summary, mono};
-use crate::render::text::{Content, write_changed};
 use crate::settings::pyvalue::round_half_even;
 
 /// `INTERNET`
@@ -24,8 +24,6 @@ pub const WINDOW: i64 = 10;
 pub const ROUTER_WINDOW: i64 = 30;
 /// The loop's period (`time.sleep(max(0.2, 1 - elapsed))`).
 pub const PERIOD_MS: u64 = 1000;
-/// `STATE` file name below `$XDG_RUNTIME_DIR`.
-pub const STATE_FILE: &str = "netq.json";
 /// `SPEED` below `~/.cache`: written by the menu's speed test, read here.
 pub const SPEED_FILE: &str = "netq-speed.json";
 /// The text the original's click handlers were given; the panel's own clicks (2.4a) open its own network and ping windows.
@@ -252,7 +250,7 @@ pub struct Frame {
     pub tooltip: String,
     /// the wifi item's tooltip (`<tool>` of `netq-wifi.txt`)
     pub wifi_tooltip: String,
-    /// `netq.json`
+    /// the text of the original's `netq.json` (no file is written; the replay tests compare it)
     pub json: String,
     pub iface: Option<String>,
     pub gateway: Option<String>,
@@ -260,16 +258,6 @@ pub struct Frame {
     pub router: Option<Summary>,
     /// Content of the speed file read during this pass.
     pub speed: Option<String>,
-}
-
-/// `STATE` writer: atomic (`netq.json.tmp`, rename), only when the text changed.
-pub fn write_state(path: &Path, json: &str) -> std::io::Result<bool> {
-    write_changed(path, &Content::Text(json))
-}
-
-/// `$XDG_RUNTIME_DIR/netq.json` (`/tmp` without the variable, as `RUN` of the original).
-pub fn state_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
-    PathBuf::from(env("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".to_string())).join(STATE_FILE)
 }
 
 /// `~/.cache/netq-speed.json`
@@ -357,7 +345,7 @@ impl Sources for FsSources {
     }
 }
 
-/// `max(0, x)` of Python: `x` when positive, else the INTEGER 0 (so `netq.json` says `0`, not `0.0`, after the first pass).
+/// `max(0, x)` of Python: `x` when positive, else the INTEGER 0 (so [`Frame::json`] says `0`, not `0.0`, after the first pass).
 fn clamp_rate(x: f64) -> Num {
     if x > 0.0 { Num::Float(x) } else { Num::Int(0) }
 }
@@ -526,28 +514,17 @@ mod tests {
         assert_eq!(fmt(None, true), "\u{2014}");
     }
 
-    // parity: D1-001, D1-002, D1-059, D1-108, D1-111
+    // parity: D1-002, D1-059
     #[test]
-    fn the_state_file_is_written_atomically_and_only_when_it_changed_and_missing_files_are_empty_readings() {
+    fn the_speed_file_is_below_home_and_missing_files_are_empty_readings() {
         let dir = std::env::temp_dir().join(format!("sky-netq-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
         let env = |k: &str| match k {
-            "XDG_RUNTIME_DIR" => Some(dir.display().to_string()),
             "HOME" => Some("/home/x".to_string()),
             _ => None,
         };
-        let path = state_path(&env);
-        assert_eq!((path.file_name().and_then(|n| n.to_str()), path.parent()), (Some("netq.json"), Some(dir.as_path())));
         assert_eq!(speed_path(&env), PathBuf::from("/home/x/.cache/netq-speed.json"));
-        assert_eq!(state_path(&|_: &str| None), PathBuf::from("/tmp/netq.json"));
-        assert!(write_state(&path, "{\"a\": 1}").expect("write"), "new file");
-        assert!(!write_state(&path, "{\"a\": 1}").expect("write"), "same text: not written");
-        assert!(write_state(&path, "{\"a\": 2}").expect("write"));
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), "{\"a\": 2}");
-        assert!(!dir.join("netq.json.tmp").exists(), "no tmp file left");
         let mut io = FsSources { proc_root: dir.join("nothing-here"), sys_root: dir.join("nothing-here"), speed: dir.join("none.json") };
         assert_eq!((io.route(), io.counters("wlan0"), io.speed_file(), io.wired_speed_file("enp1s0")), ((None, None), (0, 0), None, None));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

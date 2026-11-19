@@ -122,7 +122,8 @@ pub fn py_float_repr(f: f64) -> String {
 
 // ------------------------------------------------------------------------------------------------------------- the model
 
-/// What the model is told. The worker threads produce these; the event loop applies them.
+/// What the model is told. The event loop applies them: a `Set` comes from the service's worker thread through a channel, a `Panel`
+/// is born on the loop itself and applied in the same step (`App::panel_menu`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
     /// `Set(s rows)` from the KWin script.

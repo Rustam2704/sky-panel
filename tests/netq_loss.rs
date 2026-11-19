@@ -1,6 +1,6 @@
 //! Negative scenario 2.3a (40-plan §5.5, `BENCH nm-loss` at integration level with fakes): NetworkManager's name lost and the bus gone,
 //! the interface removed, the ping target unreachable. Each kills the source, checks the visible result (the frame the items draw and
-//! the text of `netq.json`), restores the source and checks the recovery.
+//! [`Frame::json`], the text of the original's `netq.json`, which is no longer written), restores the source and checks the recovery.
 //!
 //! * NM: a stand-in for `org.freedesktop.NetworkManager` on a PRIVATE `dbus-daemon` (not the system bus), the real `NmBus` (zbus, the
 //!   same socket-first connection as `dbus::connect`), the real `Link`; `nmcli` and `/proc/net/wireless` are scripted. Skipped with a
@@ -385,7 +385,7 @@ fn the_ping_target_unreachable_and_answering_again() {
 }
 
 /// Read-only look at THIS machine (run with `--ignored`): the real engine on the real `/proc`, the real system bus and the real ICMP
-/// socket for six seconds. Nothing is written; the frame is printed and compared with what the running `netqd` published.
+/// socket for six seconds. Nothing is written; the frame is printed.
 #[test]
 #[ignore = "live: reads /proc, asks the system bus, pings the router and 1.1.1.1"]
 fn live_read_only_run() {
@@ -398,6 +398,4 @@ fn live_read_only_run() {
     }
     let f = last.expect("frame");
     println!("ART {:?}\nPING {:?}\nTIP\n{}\nWIFI TIP\n{}\nJSON {}", f.art, f.ping, f.tooltip, f.wifi_tooltip, f.json);
-    let theirs = std::fs::read_to_string(sky_panel::data::netq::state_path(&env)).unwrap_or_default();
-    println!("NETQD JSON {theirs}");
 }

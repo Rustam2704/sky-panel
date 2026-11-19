@@ -20,7 +20,8 @@ impl FcMatch for NoFc {
     }
 }
 
-/// The sandbox of `tools/panel-fixtures-gen.py` `Box`: home, config, data dirs below one root.
+/// The sandbox `Box` of the fixture generator (`tools/panel-fixtures-gen.py`, deleted; see `fixtures/README.md`): home, config, data
+/// dirs below one root.
 struct Box {
     root: PathBuf,
 }

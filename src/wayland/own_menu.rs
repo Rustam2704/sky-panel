@@ -340,7 +340,7 @@ impl App {
             return;
         };
         self.own_menus.open = Some((kind, window, id));
-        self.sources.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + panel_size.1))));
+        self.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + panel_size.1))));
         // the open clock menu wants the wall second (`sync_timers` counts it)
         if kind == MenuKind::Time { self.sync_timers(); }
     }
@@ -368,7 +368,7 @@ impl App {
         let Some((kind, window, id)) = self.own_menus.open.take() else { return };
         self.own_menus.body(kind).closed();
         window.close();
-        self.sources.panel_menu(None);
+        self.panel_menu(None);
         if let Some(panel) = self.panels.iter().find(|p| p.id == id) {
             panel.layer().set_keyboard_interactivity(super::wifi_popup::interactivity(false));
             panel.surface().commit();

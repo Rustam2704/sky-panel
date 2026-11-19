@@ -676,18 +676,16 @@ impl App {
     /// Step 2.1b/2.4a/M-int-5: the clicks and wheel notches of one input event do what the table says (`actions.rs`).
     fn act(&mut self, at: usize, effects: &[Effect]) {
         // Phase 1: collect click descriptors and handle wheel — immutable borrow of panels ends here.
-        struct ClickDesc { key: String, kind: String, button: crate::wayland::input::Button, anchor_x: Option<f64>, origin: (i32, i32), height: f64 }
+        struct ClickDesc { key: String, kind: String, button: crate::wayland::input::Button, anchor_x: Option<f64> }
         let (clicks, wheels): (Vec<ClickDesc>, Vec<_>) = {
             let panel = &self.panels[at];
-            let origin = self.origin_of(panel);
-            let height = f64::from(panel.logical_height().unwrap_or(crate::geometry::HEIGHT));
             let mut clicks = Vec::new();
             let mut wheels: Vec<(String, f64)> = Vec::new();
             for e in effects {
                 match e {
                     Effect::Click { area, button, .. } => {
                         if let Some(a) = panel.areas().get(*area) {
-                            clicks.push(ClickDesc { key: a.key.clone(), kind: a.kind.clone(), button: *button, anchor_x: a.anchor_x, origin, height });
+                            clicks.push(ClickDesc { key: a.key.clone(), kind: a.kind.clone(), button: *button, anchor_x: a.anchor_x });
                         }
                     }
                     Effect::Wheel { area, steps } => {
@@ -720,7 +718,7 @@ impl App {
         let dos: Vec<Do> = clicks
             .iter()
             .filter(|c| c.kind != "sni")
-            .map(|c| self.actions.click(&Click { key: &c.key, kind: &c.kind, button: c.button, anchor_x: c.anchor_x, origin: c.origin, height: c.height }))
+            .map(|c| self.actions.click(&Click { key: &c.key, kind: &c.kind, button: c.button, anchor_x: c.anchor_x }))
             .collect();
         for (d, c) in dos.into_iter().zip(clicks.iter().filter(|c| c.kind != "sni")) {
             match d {

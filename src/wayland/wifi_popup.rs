@@ -772,14 +772,14 @@ impl App {
             return;
         }
         // the item's underline: the menu is open under its centre, at the panel's bottom
-        self.sources.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + size.1))));
+        self.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + size.1))));
     }
     pub(crate) fn close_wifi(&mut self) {
         let Some(id) = self.wifi_popup.close() else {
             return;
         };
         self.sync_text_input();
-        self.sources.panel_menu(None);
+        self.panel_menu(None);
         if let Some(panel) = self.panels.iter().find(|p| p.id == id) {
             panel
                 .layer()
