@@ -64,7 +64,10 @@ pub struct GlyphBitmap {
     pub top: i32,
     pub width: usize,
     pub rows: usize,
+    /// `width * rows` coverages, or for a colour glyph (`colour`) `width * rows` premultiplied BGRA pixels.
     pub data: Vec<u8>,
+    /// The glyph is a colour picture (`FT_PIXEL_MODE_BGRA`: a CBDT / sbix strike or a COLR glyph), drawn in its own colours.
+    pub colour: bool,
 }
 
 /// A face at a logical pixel size with Qt's engine settings.
@@ -75,6 +78,11 @@ pub struct QtFace {
     /// `setupFontEngine` result for this font at this DPR (fontconfig: `fc.rs`).
     settings: EngineSettings,
     embolden: bool,
+    /// The face has colour glyphs (`FT_HAS_COLOR`): they are loaded with `FT_LOAD_COLOR`.
+    colour: bool,
+    /// A bitmap-only face (no outlines, fixed strikes: Noto Color Emoji's CBDT): the requested size over the selected strike's,
+    /// by which its pictures and metrics are scaled (Qt's `scalableBitmapScaleFactor`). `None` for an outline face.
+    strike_scale: Option<f64>,
     /// `QFontEngine::ascent() / descent() / leading()` (26.6): the font's own table values, see [`line_metrics`] (`descender` is positive, like Qt's `m_descent`).
     ascender: i64,
     descender: i64,
@@ -168,15 +176,36 @@ impl QtFace {
         let lib = Library::init()?;
         let face = lib.new_face(path, index as isize)?;
         let xsize = qround(pixel_size * 64.0) as isize;
-        face.set_char_size(xsize, xsize, 0, 0)?;
+        let strike_scale = if !face.is_scalable() && face.has_fixed_sizes() {
+            // a bitmap-only face has no size but its strikes: the smallest strike at least as big as the request, else the
+            // biggest, scaled down (or up) to the request
+            let raw = face.raw();
+            // SAFETY: FreeType keeps `num_fixed_sizes` entries at `available_sizes` for the life of the face.
+            let sizes = unsafe { std::slice::from_raw_parts(raw.available_sizes, usize::try_from(raw.num_fixed_sizes).unwrap_or(0)) };
+            let want = xsize as ffi::FT_Pos;
+            let bigger = sizes.iter().enumerate().filter(|(_, s)| s.y_ppem >= want).min_by_key(|(_, s)| s.y_ppem);
+            let (strike, size) = bigger.or_else(|| sizes.iter().enumerate().max_by_key(|(_, s)| s.y_ppem)).ok_or(freetype::Error::InvalidPixelSize)?;
+            face.select_size(strike as i32)?;
+            Some(pixel_size * 64.0 / size.y_ppem.max(1) as f64)
+        } else {
+            face.set_char_size(xsize, xsize, 0, 0)?;
+            None
+        };
         let is_bold_face = face.style_flags().contains(freetype::face::StyleFlag::BOLD);
         // `calculateActualWeight` reads OS/2 usWeightClass: the faces here are regular (400)
-        let embolden = bold && !is_bold_face && !face.is_fixed_width() && pixel_size < 64.0;
+        let embolden = bold && !is_bold_face && !face.is_fixed_width() && pixel_size < 64.0 && strike_scale.is_none();
         let m = face.size_metrics().ok_or(freetype::Error::InvalidSizeHandle)?;
-        let ft = (m.ascender, -m.descender, m.height - m.ascender + m.descender);
+        let k = strike_scale.unwrap_or(1.0);
+        let ft = ((m.ascender as f64 * k) as i64, (-m.descender as f64 * k) as i64, ((m.height - m.ascender + m.descender) as f64 * k) as i64);
         let subpixel = settings.hint.subpixel_positions();
         let (ascender, descender, leading) = line_metrics(path, pixel_size, i64::from(face.em_size()), subpixel, ft);
-        Ok(QtFace { face, _lib: lib, hint: settings.hint, settings, embolden, ascender, descender, leading })
+        let colour = face.has_color();
+        Ok(QtFace { face, _lib: lib, hint: settings.hint, settings, embolden, colour, strike_scale, ascender, descender, leading })
+    }
+
+    /// A bitmap-only face whose strike is scaled to the run's size (its advances carry no GPOS kern).
+    pub fn is_scaled_bitmap(&self) -> bool {
+        self.strike_scale.is_some()
     }
 
     /// Glyph index of a code point (`QFontEngineFT::glyphIndex`).
@@ -202,7 +231,14 @@ impl QtFace {
     /// `HintNone`, `FORCE_AUTOHINT` from `FC_AUTOHINT`.
     fn load_flags(&self, hint: HintStyle) -> LoadFlag {
         // (the crate spells the constant IGNORE_GLOBAL_ADVANCE_WITH)
-        let mut flags = LoadFlag::IGNORE_GLOBAL_ADVANCE_WITH | LoadFlag::NO_BITMAP;
+        let mut flags = LoadFlag::IGNORE_GLOBAL_ADVANCE_WITH;
+        // a bitmap-only face has nothing but its bitmaps; a colour face's glyphs load as colour pictures
+        if self.strike_scale.is_none() {
+            flags |= LoadFlag::NO_BITMAP;
+        }
+        if self.colour {
+            flags |= LoadFlag::COLOR;
+        }
         if hint == HintStyle::None {
             flags |= LoadFlag::NO_HINTING;
         } else if self.settings.format == GlyphFormat::Mono {
@@ -228,7 +264,12 @@ impl QtFace {
             return 0;
         }
         // HarfBuzz's `x_advance` = the font function's advance (the design advance) + the GPOS `kern` of the pair; the rounding comes after
-        let advance = (self.face.glyph().linear_hori_advance() >> 10) + kern;
+        // a strike's bitmap has no design advance: its own advance scaled from the strike to the request
+        let design = match self.strike_scale {
+            Some(k) => (self.face.glyph().advance().x as f64 * k) as i64,
+            None => self.face.glyph().linear_hori_advance() >> 10,
+        };
+        let advance = design + kern;
         if self.hint.subpixel_positions() { advance } else { (advance + 32) & !63 }
     }
 
@@ -263,7 +304,9 @@ impl QtFace {
             unsafe { ffi::FT_GlyphSlot_Embolden(self.face.raw().glyph) }; // loadGlyph embolden also for the metrics-only path
         }
         let m = self.face.glyph().metrics();
-        let (bx, by, w, h) = (m.horiBearingX, m.horiBearingY, m.width, m.height);
+        let k = self.strike_scale.unwrap_or(1.0);
+        let scaled = |v: ffi::FT_Pos| (v as f64 * k) as i64;
+        let (bx, by, w, h) = (scaled(m.horiBearingX), scaled(m.horiBearingY), scaled(m.width), scaled(m.height));
         let floor = |v: i64| v & !63;
         let ceil = |v: i64| (v + 63) & !63;
         let (left, right, bottom, top) = (floor(bx), ceil(bx + w), floor(by - h), ceil(by));
@@ -306,6 +349,10 @@ impl QtFace {
         unsafe { ffi::FT_Library_SetLcdFilter(self._lib.raw(), ffi::FT_LCD_FILTER_NONE) };
         rendered.ok()?;
         let bmp = slot.bitmap();
+        if bmp.pixel_mode().ok() == Some(freetype::bitmap::PixelMode::Bgra) {
+            // a strike is drawn at its own size (FreeType's transform moves outlines only): scale it to the device size
+            return colour_bitmap(slot, self.strike_scale.map_or(1.0, |k| k * dpr));
+        }
         let (width, rows, pitch) = (bmp.width() as usize, bmp.rows() as usize, bmp.pitch().unsigned_abs() as usize);
         if width == 0 || rows == 0 {
             return None;
@@ -320,7 +367,7 @@ impl QtFace {
                 data.extend_from_slice(&buf[r * pitch..r * pitch + width]);
             }
         }
-        Some(GlyphBitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data })
+        Some(GlyphBitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data, colour: false })
     }
 
     /// `QFontEngine::subPixelPositionFor` for the x of a device position (26.6 in, 26.6 out in {0, 16, 32, 48}).
@@ -330,6 +377,44 @@ impl QtFace {
         }
         subpixel_quarter(fixed_x)
     }
+}
+
+/// The slot's premultiplied BGRA picture scaled by `factor`: each device pixel is the area average of the source pixels under it
+/// (premultiplied values, so edges do not darken); `left` / `top` scaled with it.
+fn colour_bitmap(slot: &GlyphSlot, factor: f64) -> Option<GlyphBitmap> {
+    let bmp = slot.bitmap();
+    let (w, h, pitch) = (bmp.width() as usize, bmp.rows() as usize, bmp.pitch().unsigned_abs() as usize);
+    if w == 0 || h == 0 || factor.is_nan() || factor <= 0.0 {
+        return None;
+    }
+    let buf = bmp.buffer();
+    let (dw, dh) = (((w as f64 * factor).round() as usize).max(1), ((h as f64 * factor).round() as usize).max(1));
+    let (fx, fy) = (w as f64 / dw as f64, h as f64 / dh as f64);
+    let mut data = Vec::with_capacity(dw * dh * 4);
+    for y in 0..dh {
+        let (y0, y1) = (y as f64 * fy, (y + 1) as f64 * fy);
+        for x in 0..dw {
+            let (x0, x1) = (x as f64 * fx, (x + 1) as f64 * fx);
+            let (mut acc, mut area) = ([0.0f64; 4], 0.0);
+            for sy in (y0.floor() as usize)..(y1.ceil() as usize).min(h) {
+                let wy = y1.min(sy as f64 + 1.0) - y0.max(sy as f64);
+                for sx in (x0.floor() as usize)..(x1.ceil() as usize).min(w) {
+                    let wxy = (x1.min(sx as f64 + 1.0) - x0.max(sx as f64)) * wy;
+                    if wxy <= 0.0 {
+                        continue;
+                    }
+                    let at = sy * pitch + sx * 4;
+                    for (a, c) in acc.iter_mut().zip(&buf[at..at + 4]) {
+                        *a += f64::from(*c) * wxy;
+                    }
+                    area += wxy;
+                }
+            }
+            data.extend(acc.map(|v| if area > 0.0 { (v / area).round().min(255.0) as u8 } else { 0 }));
+        }
+    }
+    let scale = |v: i32| (f64::from(v) * factor).round() as i32;
+    Some(GlyphBitmap { left: scale(slot.bitmap_left()), top: scale(slot.bitmap_top()), width: dw, rows: dh, data, colour: true })
 }
 
 /// The arithmetic of `QFontEngine::subPixelPositionFor` (count 4): a nonzero QFixed `v` becomes `v - floor(v) + 1` (one 26.6 unit),

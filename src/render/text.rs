@@ -64,6 +64,27 @@ struct LoadedFile {
     id: cosmic_text::fontdb::ID,
     /// The face is a bold style: fontdb's weight of the face (OS/2 `usWeightClass`) is >= 700 (`QFont::Bold`).
     bold: bool,
+    /// fontdb's weight of the face (OS/2 `usWeightClass`) and whether it is an italic or oblique face: among many faces of
+    /// one family (a collection such as Inter.ttc: Thin to Black, each upright and italic) they choose the one a style means.
+    weight: u16,
+    italic: bool,
+    /// fontdb's style of the face, handed to the shaper with `weight` (see [`TextEngine::shape_ids`]).
+    slant: cosmic_text::Style,
+}
+impl LoadedFile {
+    fn of(face: &cosmic_text::fontdb::FaceInfo, path: &Path) -> Option<Self> {
+        let (name, _) = face.families.first()?;
+        Some(Self {
+            family: name.clone(),
+            path: path.to_path_buf(),
+            index: face.index as i32,
+            id: face.id,
+            bold: face.weight.0 >= 700,
+            weight: face.weight.0,
+            italic: face.style != cosmic_text::fontdb::Style::Normal,
+            slant: face.style,
+        })
+    }
 }
 
 /// A shaped single line.
@@ -111,32 +132,48 @@ impl TextEngine {
 
     /// As [`TextEngine::new`] with an explicit fontconfig configuration (tests build a private one).
     pub fn with_fontconfig(files: &[&Path], fc: FcConfig) -> std::io::Result<Self> {
-        let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), Default::default());
-        let mut named = Vec::new();
-        for f in files {
-            let before: Vec<_> = fs.db().faces().map(|x| x.id).collect();
-            fs.db_mut().load_font_file(f)?;
-            for face in fs.db().faces().filter(|x| !before.contains(&x.id)) {
-                if let Some((name, _)) = face.families.first() {
-                    named.push(LoadedFile {
-                        family: name.clone(),
-                        path: f.to_path_buf(),
-                        index: face.index as i32,
-                        id: face.id,
-                        bold: face.weight.0 >= 700,
-                    });
-                }
-            }
-        }
-        Ok(Self {
+        let fs = FontSystem::new_with_locale_and_db("en-US".to_string(), Default::default());
+        let mut engine = Self {
             fs,
             swash: SwashCache::new(),
-            files: named,
+            files: Vec::new(),
             faces: Vec::new(),
             fallback: HashMap::new(),
             fc,
             settings: Vec::new(),
-        })
+        };
+        for f in files {
+            engine.load_file(f)?;
+        }
+        Ok(engine)
+    }
+
+    /// Add the faces of the font file `path` to the database (all faces of a collection), in the order of the file.
+    fn load_file(&mut self, path: &Path) -> std::io::Result<()> {
+        let before: Vec<_> = self.fs.db().faces().map(|x| x.id).collect();
+        self.fs.db_mut().load_font_file(path)?;
+        let added: Vec<LoadedFile> = self
+            .fs
+            .db()
+            .faces()
+            .filter(|x| !before.contains(&x.id))
+            .filter_map(|face| LoadedFile::of(face, path))
+            .collect();
+        self.files.extend(added);
+        Ok(())
+    }
+
+    /// The family name a style has to give to draw with face `index` of the font file `path` (as fontconfig names a file:
+    /// `fc::match_pattern`); the file is loaded on the first call and stays loaded. `None`: the file has no such face.
+    pub fn load_face(&mut self, path: &Path, index: i32) -> std::io::Result<Option<String>> {
+        if !self.files.iter().any(|f| f.path == path) {
+            self.load_file(path)?;
+        }
+        Ok(self
+            .files
+            .iter()
+            .find(|f| f.path == path && f.index == index)
+            .map(|f| f.family.clone()))
     }
 
     /// The family names of the loaded faces (first name of each face).
@@ -172,13 +209,27 @@ impl TextEngine {
         Some(self.font_settings(file, style.size_px).resolve(style.dpr))
     }
 
-    /// The loaded file a style names: among the files of `style.family` the one whose boldness is `style.bold` (a family with
+    /// The loaded file a style names: among the files of `style.family` one whose boldness is `style.bold` (a family with
     /// a bold file draws bold with it, as fontconfig gives Qt and Pango the bold file), else the family's first file (a bold
-    /// style of a family without a bold file is then synthesised by [`QtFace`]).
+    /// style of a family without a bold file is then synthesised by [`QtFace`]). Among several faces of that boldness (a
+    /// collection of many weights) the upright one nearest to 700 for bold and 400 for regular, as fontconfig matches
+    /// `weight=bold` / `regular`; an equal choice goes to the first in loading order.
     fn file_for(&self, style: &TextStyle) -> Option<usize> {
-        let mut family = self.files.iter().enumerate().filter(|(_, f)| f.family == style.family);
-        let first = family.next()?;
-        Some(std::iter::once(first).chain(family).find(|(_, f)| f.bold == style.bold).unwrap_or(first).0)
+        let target = if style.bold { 700 } else { 400 };
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.family == style.family)
+            .min_by_key(|(i, f)| (f.bold != style.bold, f.italic, f.weight.abs_diff(target), *i))
+            .map(|(i, _)| i)
+    }
+
+    /// The font file and the index of the face in it that the engine draws `style` with (the face [`TextEngine::shape`]
+    /// measures and draws every character it has): a caller that chose a face through fontconfig can see whether the engine
+    /// draws that one. `None`: no loaded face of `style.family`.
+    pub fn face_for(&self, style: &TextStyle) -> Option<(PathBuf, i32)> {
+        let loaded = &self.files[self.file_for(style)?];
+        Some((loaded.path.clone(), loaded.index))
     }
 
     fn face_index(&mut self, style: &TextStyle) -> Option<usize> {
@@ -243,20 +294,8 @@ impl TextEngine {
             {
                 continue;
             }
-            let before: Vec<_> = self.fs.db().faces().map(|f| f.id).collect();
-            if self.fs.db_mut().load_font_file(&path).is_err() {
+            if self.load_file(&path).is_err() {
                 continue;
-            }
-            for face in self.fs.db().faces().filter(|f| !before.contains(&f.id)) {
-                if let Some((name, _)) = face.families.first() {
-                    self.files.push(LoadedFile {
-                        family: name.clone(),
-                        path: path.clone(),
-                        index: face.index as i32,
-                        id: face.id,
-                        bold: face.weight.0 >= 700,
-                    });
-                }
             }
             chosen = self
                 .files
@@ -310,8 +349,9 @@ impl TextEngine {
             } else {
                 self.face_index_for_file(file, style).unwrap_or(font)
             };
-            let (family, bold) = (self.files[file].family.clone(), self.files[file].bold);
-            let shaped = self.shape_ids(&text[start..end], style, &family, bold);
+            let (family, weight, slant) = (self.files[file].family.clone(), self.files[file].weight, self.files[file].slant);
+            let shaped = self.shape_ids(&text[start..end], style, &family, cosmic_text::Weight(weight), slant);
+            let kerned = !self.faces[face_index].1.is_scaled_bitmap();
             let face = &self.faces[face_index].1;
             let upem = face.units_per_em() as f64;
             for (id, w) in shaped {
@@ -320,9 +360,13 @@ impl TextEngine {
                     x: pen,
                     face: face_index,
                 });
-                // the pair adjustment HarfBuzz applied (GPOS `kern`): the shaper's advance in font units minus the plain one
-                let kern_units = (f64::from(w) * upem / f64::from(style.size_px)).round() as i64
-                    - face.units_advance(id);
+                // the pair adjustment HarfBuzz applied (GPOS `kern`): the shaper's advance in font units minus the plain one; a
+                // bitmap-only face has no unscaled advance to compare with (its glyphs load at a strike), and no GPOS kern
+                let kern_units = if kerned {
+                    (f64::from(w) * upem / f64::from(style.size_px)).round() as i64 - face.units_advance(id)
+                } else {
+                    0
+                };
                 pen += face.advance(id, face.scale_units(kern_units, f64::from(style.size_px)));
             }
         }
@@ -357,9 +401,9 @@ impl TextEngine {
         bounds
     }
 
-    /// `bold`: the file the glyph ids are for is a bold face, so the shaper is asked for that face of the family, not the
-    /// regular one (the two files of a family need not number their glyphs alike).
-    fn shape_ids(&mut self, text: &str, style: &TextStyle, family: &str, bold: bool) -> Vec<(u32, f32)> {
+    /// `weight`, `slant`: those of the face the glyph ids are for (the one [`TextEngine::file_for`] chose), so the shaper's own
+    /// match lands on that face of the family and no other (the faces of a family need not number their glyphs alike).
+    fn shape_ids(&mut self, text: &str, style: &TextStyle, family: &str, weight: cosmic_text::Weight, slant: cosmic_text::Style) -> Vec<(u32, f32)> {
         let size = style.size_px;
         let mut buffer = Buffer::new(&mut self.fs, Metrics::new(size, size));
         buffer.set_size(None, None);
@@ -369,7 +413,8 @@ impl TextEngine {
         }
         let attrs = Attrs::new()
             .family(Family::Name(family))
-            .weight(if bold { cosmic_text::Weight::BOLD } else { cosmic_text::Weight::NORMAL })
+            .weight(weight)
+            .style(slant)
             .font_features(features);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fs, false);
@@ -414,8 +459,10 @@ impl TextEngine {
         let clip = self.node_clip(run, style, x, y);
         let mut bounds: Option<(i64, i64, i64, i64)> = None;
         self.for_each_freetype_glyph(run, style, x, y, |bx, by, bmp| {
-            for (index, coverage) in bmp.data.iter().enumerate() {
-                if *coverage == 0 {
+            for index in 0..bmp.width * bmp.rows {
+                // a colour glyph's coverage is the alpha of its BGRA pixel
+                let coverage = if bmp.colour { bmp.data[index * 4 + 3] } else { bmp.data[index] };
+                if coverage == 0 {
                     continue;
                 }
                 let px = bx + (index % bmp.width) as i64;
@@ -462,6 +509,8 @@ impl TextEngine {
         }
         let src = pen_premultiplied(style.colour, style.opacity);
         let src_bgra = [src[2], src[1], src[0], src[3]];
+        // the painter opacity as Qt's integer alpha (`(int)(opacity * 256)`), as a coverage for `blend_pixel`
+        let colour_cov = ((style.opacity * 256.0) as u32).min(255);
         let (pw, ph) = (pixmap.width() as i64, pixmap.height() as i64);
         let stride = pw as usize * 4;
         let clip = self.node_clip(run, style, x, y);
@@ -483,14 +532,22 @@ impl TextEngine {
                     {
                         continue;
                     }
-                    let cov = u32::from(bmp.data[(my * bmp.width as i64 + mx) as usize]);
+                    let at = (my * bmp.width as i64 + mx) as usize;
+                    // a colour glyph (emoji) is its own premultiplied BGRA picture, weighted by the item opacity only: the pen
+                    // colour does not tint it; any other glyph is a coverage mask of the pen colour
+                    let (src, cov) = if bmp.colour {
+                        let p = &bmp.data[at * 4..at * 4 + 4];
+                        ([p[0], p[1], p[2], p[3]], if p[3] == 0 { 0 } else { colour_cov })
+                    } else {
+                        (src_bgra, u32::from(bmp.data[at]))
+                    };
                     if cov == 0 {
                         continue;
                     }
                     let o = py as usize * stride + px as usize * 4;
                     // tiny-skia stores premultiplied RGBA; Qt's blend_pixel runs on the same bytes in any channel order
                     let mut d = [data[o + 2], data[o + 1], data[o], data[o + 3]];
-                    blend_pixel(&mut d, src_bgra, cov);
+                    blend_pixel(&mut d, src, cov);
                     data[o] = d[2];
                     data[o + 1] = d[1];
                     data[o + 2] = d[0];
@@ -1058,6 +1115,27 @@ mod tests {
         assert_eq!(file(&only, true), Some(regular));
     }
 
+    /// A collection of many weights (Inter.ttc: Regular, Black, ..., Bold, each upright and italic, all of the family "Inter"):
+    /// regular is the upright 400 face and bold the upright 700 one, not the first heavy face of the file (Black); a face
+    /// loaded on demand by its file and index names its family.
+    #[test]
+    fn a_collection_gives_the_upright_regular_and_bold_faces() {
+        let inter = Path::new("/usr/share/fonts/inter/Inter.ttc");
+        if !inter.is_file() {
+            eprintln!("collection test skipped: {} missing", inter.display());
+            return;
+        }
+        let mut engine = TextEngine::new(&[]).expect("empty engine");
+        assert_eq!(engine.load_face(inter, 14).expect("Inter loads").as_deref(), Some("Inter"));
+        let pick = |e: &TextEngine, bold: bool| e.file_for(&style_of("Inter", bold)).map(|i| (e.files[i].weight, e.files[i].italic));
+        assert_eq!(pick(&engine, false), Some((400, false)));
+        assert_eq!(pick(&engine, true), Some((700, false)));
+        let bold = engine.file_for(&style_of("Inter", true)).map(|i| (engine.files[i].path.clone(), engine.files[i].index));
+        assert_eq!(engine.face_for(&style_of("Inter", true)), bold, "face_for names the face file_for draws");
+        assert_eq!(engine.face_for(&style_of("No Such Family", false)), None);
+        assert_eq!(engine.load_face(inter, 999).expect("loaded already"), None, "no such face");
+    }
+
     #[test]
     fn a_family_without_a_bold_file_keeps_the_synthesis() {
         let diablo = Path::new(REPO_FONTS).join("Diablo.ttf");
@@ -1078,5 +1156,42 @@ mod tests {
         };
         let (regular, bold) = (ink(false), ink(true));
         assert!(bold > regular, "FT_GlyphSlot_Embolden thickens the strokes: ink {bold} > {regular}");
+    }
+
+    /// An emoji missing from the run's font comes from the colour bitmap face (Noto Color Emoji: CBDT strikes only), scaled to
+    /// the run's size and drawn in its own colours: a white pen does not tint it.
+    #[test]
+    fn an_emoji_is_drawn_in_its_own_colours() {
+        let (diablo, noto) = (Path::new(REPO_FONTS).join("Diablo.ttf"), Path::new("/usr/share/fonts/noto/NotoColorEmoji.ttf"));
+        if !diablo.is_file() || !noto.is_file() {
+            eprintln!("emoji test skipped: Diablo.ttf or NotoColorEmoji.ttf missing");
+            return;
+        }
+        let xml = "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\"><fontconfig></fontconfig>";
+        let fc = FcConfig::from_memory(xml, &[&diablo, noto]).expect("private fontconfig");
+        let mut engine = TextEngine::with_fontconfig(&[&diablo], fc).expect("Diablo");
+        let style = style_of(&engine.files[0].family.clone(), false);
+        let run = engine.shape("1\u{1F600}", &style);
+        assert_eq!(run.glyphs.len(), 2);
+        let emoji = run.glyphs[1];
+        assert_ne!(emoji.face, run.font, "the emoji is not the primary font's .notdef");
+        assert!(engine.files[engine.faces[emoji.face].0.0].path.ends_with("NotoColorEmoji.ttf"));
+        let advance = run.width - emoji.x as f64 / 64.0;
+        assert!((14.0..=34.0).contains(&advance), "the emoji's advance is scaled to 22 px: {advance}");
+        let mut pm = Pixmap::new(run.width.ceil() as u32 + 20, run.height.ceil() as u32 + 20).expect("pixmap");
+        engine.draw(&mut pm, &run, &style, 5.0, 5.0, Raster::Freetype);
+        let (w, left) = (pm.width() as usize, 5 + (emoji.x >> 6) as usize);
+        let (mut colour, mut rows) = (0, Vec::new());
+        for (i, p) in pm.data().chunks(4).enumerate() {
+            if i % w >= left && p[3] > 0 {
+                rows.push(i / w);
+                if p[0].abs_diff(p[2]) > 40 {
+                    colour += 1;
+                }
+            }
+        }
+        assert!(colour > 20, "colour pixels, not a white mask: {colour}");
+        let height = rows.iter().max().zip(rows.iter().min()).map_or(0, |(a, b)| a - b + 1);
+        assert!((12..=30).contains(&height), "the emoji's ink is about the text height: {height}");
     }
 }
