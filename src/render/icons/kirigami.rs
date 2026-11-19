@@ -79,7 +79,7 @@ fn icon_image_mode(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64,
     let Some(path) = path else { return Err(format!("no suitable icon {name:?} in the theme chain")) };
     match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("svg") => {
-            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let data = super::read_svg(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if launcher {
                 // a program's icon is a foreign file: resvg draws it, as in the dock and the tray (owner 12.11). The own translation of
                 // Qt's SVG renderer below refuses what Qt does not model (gradients of Firefox, `<style>` of Papirus, Dolphin's blend

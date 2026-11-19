@@ -24,7 +24,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, ipproto};
@@ -237,19 +237,22 @@ pub fn printed_like_ping(ms: f64) -> f64 {
     (ms * scale).round() / scale
 }
 
-/// The sender/receiver loop of one target until `stop` becomes readable. `interval` is `ping -i`.
+/// The sender/receiver loop of one target until `stop` becomes readable. `tick` becomes readable once per interval of `ping -i` (a
+/// periodic `timerfd` in the process, an `eventfd` the test writes): the loop keeps no clock of its own.
 ///
-/// Every `interval`: if the packet sent last is unanswered, record `(now, None)` (`-O`), then send the next. Every reply that arrives
-/// records `(now, rtt)`. `mono_now` is injected for tests; `alive` is cleared when the loop ends for any reason.
-fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
+/// At the start and on every tick: if the packet sent last is unanswered, record `(now, None)` (`-O`), then send the next (one send
+/// per wake, whatever number of intervals passed, as the old deadline loop did). Every reply that arrives records `(now, rtt)`; a
+/// reply and a tick ready at the same wake: the reply is taken first. `mono_now` is the clock of the samples and of the round-trip
+/// times; `alive` is cleared when the loop ends for any reason.
+fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
     let mut seq: u16 = 0;
-    let mut sent: HashMap<u16, Instant> = HashMap::new();
+    let mut sent: HashMap<u16, f64> = HashMap::new();
     let mut settled_last = true;
     let mut send_error: Option<String> = None;
-    let mut next = Instant::now();
+    let mut due = true;
     'outer: loop {
-        let now = Instant::now();
-        if now >= next {
+        if due {
+            due = false;
             if seq > 0 && !settled_last
                 && let Ok(mut s) = samples.lock()
             {
@@ -264,7 +267,7 @@ fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex
                     }
                     seq = try_seq;
                     settled_last = false;
-                    sent.insert(seq, now);
+                    sent.insert(seq, mono_now());
                     sent.retain(|k, _| seq.wrapping_sub(*k) < 64);
                 }
                 // no route, buffer full, ...: nothing was sent, nothing is recorded; the next tick tries again
@@ -276,17 +279,11 @@ fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex
                     }
                 }
             }
-            next += interval;
-            if next < now {
-                next = now + interval;
-            }
         }
-        let wait = next.saturating_duration_since(Instant::now());
-        let timeout = rustix::time::Timespec { tv_sec: wait.as_secs() as _, tv_nsec: wait.subsec_nanos() as _ };
-        let (stopped, readable) = {
+        let (stopped, readable, ticked) = {
             let wire_fd = wire.fd();
-            let mut fds = [PollFd::new(&wire_fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
-            match poll(&mut fds, Some(&timeout)) {
+            let mut fds = [PollFd::new(&wire_fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN), PollFd::new(tick, PollFlags::IN)];
+            match poll(&mut fds, None) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => {
@@ -294,7 +291,11 @@ fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex
                     break;
                 }
             }
-            (fds[1].revents().intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP), fds[0].revents().intersects(PollFlags::IN | PollFlags::ERR))
+            (
+                fds[1].revents().intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
+                fds[0].revents().intersects(PollFlags::IN | PollFlags::ERR),
+                fds[2].revents().intersects(PollFlags::IN | PollFlags::ERR),
+            )
         };
         if stopped {
             break;
@@ -312,7 +313,8 @@ fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex
                             settled_last = true;
                         }
                         if let Ok(mut s) = samples.lock() {
-                            s.push(mono_now(), Some(printed_like_ping(at.elapsed().as_secs_f64() * 1000.0)));
+                            let now = mono_now();
+                            s.push(now, Some(printed_like_ping((now - at) * 1000.0)));
                         }
                     }
                     Ok(None) => break,
@@ -324,6 +326,18 @@ fn run<W: Wire>(mut wire: W, interval: Duration, stop: &OwnedFd, samples: &Mutex
                     }
                 }
             }
+        }
+        if ticked {
+            // the count of intervals passed is read to re-arm the descriptor; the count itself is not used
+            let mut count = [0u8; 8];
+            match rustix::io::read(tick, &mut count[..]) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => {
+                    log::error("ping-tick", &[("error", &e.to_string())]);
+                    break;
+                }
+            }
+            due = true;
         }
     }
     alive.store(false, Ordering::SeqCst);
@@ -395,10 +409,22 @@ impl Pinger {
                 return;
             }
         };
+        // `ping -i <interval>`: a periodic timer of the kernel, first expiry one interval after the first send
+        let period = rustix::time::Timespec { tv_sec: i64::from(interval) as _, tv_nsec: 0 };
+        let tick = rustix::time::timerfd_create(rustix::time::TimerfdClockId::Monotonic, rustix::time::TimerfdFlags::CLOEXEC).and_then(|fd| {
+            rustix::time::timerfd_settime(&fd, rustix::time::TimerfdTimerFlags::empty(), &rustix::time::Itimerspec { it_interval: period, it_value: period }).map(|_| fd)
+        });
+        let tick = match tick {
+            Ok(fd) => fd,
+            Err(e) => {
+                log::error("ping-timerfd", &[("error", &e.to_string())]);
+                return;
+            }
+        };
         let alive = Arc::new(AtomicBool::new(true));
         let (samples, stop2, alive2) = (self.samples.clone(), stop.clone(), alive.clone());
         let spawned = thread::Builder::new().name(format!("ping-{target}")).spawn(move || {
-            run(BoxedWire(wire), Duration::from_secs(u64::from(interval)), &stop2, &samples, &alive2, &mono);
+            run(BoxedWire(wire), &tick, &stop2, &samples, &alive2, &mono);
         });
         match spawned {
             Ok(handle) => self.worker = Some(Worker { stop, alive, handle: Some(handle) }),
@@ -452,8 +478,15 @@ impl Drop for Pinger {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixDatagram;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
 
     use super::*;
+
+    /// One interval of `ping -i` passes: what the timer does in the process.
+    fn interval(tick: &OwnedFd) {
+        rustix::io::write(tick, &1u64.to_ne_bytes()).expect("tick");
+    }
 
     #[test]
     fn python_float_text() {
@@ -566,12 +599,16 @@ mod tests {
         near.set_nonblocking(true).expect("nb");
         let (sent, attempts) = std::sync::mpsc::channel();
         let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
         let samples = Mutex::new(Samples::new(10));
         let alive = AtomicBool::new(true);
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| run(FailingWire { near, attempts: 0, sent }, Duration::from_millis(20), &stop, &samples, &alive, &mono));
+            let worker = scope.spawn(|| run(FailingWire { near, attempts: 0, sent }, &tick, &stop, &samples, &alive, &mono));
             for expected in 1..=4 {
-                assert_eq!(attempts.recv_timeout(Duration::from_secs(2)).expect("send attempt"), expected);
+                assert_eq!(attempts.recv_timeout(Duration::from_secs(5)).expect("send attempt"), expected);
+                if expected < 4 {
+                    interval(&tick);
+                }
             }
             rustix::io::write(&stop, &1u64.to_ne_bytes()).expect("stop");
             worker.join().expect("worker ends");
@@ -583,27 +620,43 @@ mod tests {
     #[test]
     fn replies_are_samples_and_an_unanswered_packet_is_a_lost_sample_one_interval_late() {
         let (wire, far) = pair();
-        let stop = Arc::new(eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd"));
-        let samples = Arc::new(Mutex::new(Samples::new(10)));
-        let alive = Arc::new(AtomicBool::new(true));
-        let (s2, st2, a2) = (samples.clone(), stop.clone(), alive.clone());
-        let t = thread::spawn(move || run(wire, Duration::from_millis(150), &st2, &s2, &a2, &mono));
-        let mut b = [0u8; 2];
-        far.recv(&mut b).expect("echo 1");
-        assert_eq!(u16::from_be_bytes(b), 1);
-        far.send(&b).expect("reply 1");
-        far.recv(&mut b).expect("echo 2");
-        assert_eq!(u16::from_be_bytes(b), 2);
-        // no reply to 2: the next send records the loss first
-        far.recv(&mut b).expect("echo 3");
-        assert_eq!(u16::from_be_bytes(b), 3);
-        let s = samples.lock().expect("lock").summary(mono()).expect("samples");
-        assert_eq!((s.lost, s.loss), (1, 50), "{s:?}");
-        assert!(matches!(s.median, Some(Num::Float(m)) if (0.0..100.0).contains(&m)));
-        // a late reply to 2 is still a sample, as `ping` printed it
-        far.send(&2u16.to_be_bytes()).expect("late reply");
-        rustix::io::write(&*stop, &1u64.to_ne_bytes()).expect("stop");
-        t.join().expect("worker ends");
+        let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let samples = Mutex::new(Samples::new(10));
+        let alive = AtomicBool::new(true);
+        // the test's clock: it moves only here, and only while the worker waits for the next datagram or tick
+        let clock = AtomicU64::new(100f64.to_bits());
+        let set = |t: f64| clock.store(t.to_bits(), Ordering::SeqCst);
+        let summary = |now: f64| samples.lock().expect("lock").summary(now).expect("samples");
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run(wire, &tick, &stop, &samples, &alive, &|| f64::from_bits(clock.load(Ordering::SeqCst))));
+            let mut b = [0u8; 2];
+            far.recv(&mut b).expect("echo 1");
+            assert_eq!(u16::from_be_bytes(b), 1, "sent at 100.0");
+            set(100.25);
+            far.send(&b).expect("reply 1");
+            // the reply is queued before the tick: the worker takes it first
+            interval(&tick);
+            far.recv(&mut b).expect("echo 2");
+            assert_eq!(u16::from_be_bytes(b), 2, "sent at 100.25");
+            set(101.0);
+            // no reply to 2: the next send records the loss first
+            interval(&tick);
+            far.recv(&mut b).expect("echo 3");
+            assert_eq!(u16::from_be_bytes(b), 3);
+            let s = summary(101.0);
+            assert_eq!((s.now, s.median, s.lost, s.loss, s.fresh), (None, Some(Num::Float(250.0)), 1, 50, true), "{s:?}");
+            // a late reply to 2 is still a sample, as `ping` printed it: 1.25 s after its send
+            set(101.5);
+            far.send(&2u16.to_be_bytes()).expect("late reply");
+            interval(&tick);
+            far.recv(&mut b).expect("echo 4");
+            assert_eq!(u16::from_be_bytes(b), 4);
+            let s = summary(101.5);
+            assert_eq!((s.now, s.median, s.lost, s.loss), (None, Some(Num::Float(750.0)), 2, 50), "{s:?}");
+            rustix::io::write(&stop, &1u64.to_ne_bytes()).expect("stop");
+            worker.join().expect("worker ends");
+        });
         assert!(!alive.load(Ordering::SeqCst), "the worker says it ended");
     }
 

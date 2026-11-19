@@ -43,6 +43,14 @@ pub struct View<'a> {
     pub dragging: Option<(usize, u32)>,
 }
 
+/// The mode rows: the mode, its title, the key of its description in `strings/<lang>.json` (the TLP profiles of this machine).
+pub const MODES: [(Mode, &str, &str); 4] = [
+    (Mode::Auto, "Auto", "power.mode.auto.tlp.desc"),
+    (Mode::Performance, "Turbo", "power.mode.performance.tlp.desc"),
+    (Mode::Balanced, "Balance", "power.mode.balanced.tlp.desc"),
+    (Mode::PowerSaver, "Eco", "power.mode.saver.tlp.desc"),
+];
+
 fn label(items: &mut Vec<Item>, text: String, rect: R, pt: f64, danger: bool) {
     items.push(Item { rect, draw: Draw::Label { text, pt, danger }, hit: None });
 }
@@ -85,12 +93,7 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         if i + 1 < snap.displays.len() { y += 8.0; }
     }
     if !snap.displays.is_empty() { y += 12.0; }
-    for (i, (mode, title, desc)) in [
-        (Mode::Auto, "Auto", "power.mode.auto.whitebook.desc"),
-        (Mode::Performance, "Turbo", "power.mode.performance.whitebook.desc"),
-        (Mode::Balanced, "Balance", "power.mode.balanced.whitebook.desc"),
-        (Mode::PowerSaver, "Eco", "power.mode.saver.whitebook.desc"),
-    ].into_iter().enumerate() {
+    for (i, (mode, title, desc)) in MODES.into_iter().enumerate() {
         if i > 0 { y += 12.0; }
         let hit = Hit::Mode(mode);
         items.push(Item { rect: (MARGIN, y, INNER, 50.0), draw: Draw::Mode { title, description: s.t(desc).to_string(), chosen: snap.mode == mode, enabled: !snap.mode_busy }, hit: (!snap.mode_busy).then_some(hit.clone()) });

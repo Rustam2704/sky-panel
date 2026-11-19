@@ -305,16 +305,57 @@ fn parse_index(text: &str) -> (Vec<Dir>, Vec<String>) {
 // rasterising
 // ---------------------------------------------------------------------------------------------------------------
 
+/// The largest SVG the panel reads, in bytes. The largest icon on this machine (19.11: breeze `apps/48/kmplot.svg`, 250 032 bytes,
+/// the largest of 146 161 `.svg` files under `/usr/share/icons`, `/usr/share/pixmaps`, `~/.local/share/icons`; flatpak and `/opt`
+/// have none) with four times headroom.
+pub const SVG_MAX_BYTES: usize = 1 << 20;
+
+/// The start of a gzip stream. usvg decompresses such input (an `.svgz` body) without a bound on the expanded size; no SVG the
+/// panel draws is compressed (the lookup's `.svgz` paths are not drawn, and none of the 146 161 `.svg` files above is gzip).
+const GZIP: [u8; 2] = [0x1f, 0x8b];
+
+/// The options every SVG of the panel is parsed with. An icon is often a foreign file (a program's icon, a tray icon from another
+/// program's theme path): an `<image href>` naming a file is not read (usvg's default resolver reads any path from disk); an
+/// embedded `data:` image stays drawn, except compressed SVG data.
+fn svg_options() -> resvg::usvg::Options<'static> {
+    let embedded = resvg::usvg::ImageHrefResolver::default_data_resolver();
+    resvg::usvg::Options {
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, opts| if data.starts_with(&GZIP) { None } else { embedded(mime, data, opts) }),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..resvg::usvg::Options::default()
+    }
+}
+
+/// The parsed picture, `None` for input above [`SVG_MAX_BYTES`], compressed input or a file usvg refuses.
+fn svg_tree(data: &[u8]) -> Option<resvg::usvg::Tree> {
+    if data.len() > SVG_MAX_BYTES || data.starts_with(&GZIP) {
+        return None;
+    }
+    resvg::usvg::Tree::from_data(data, &svg_options()).ok()
+}
+
+/// The bytes of an SVG file, read up to one byte past [`SVG_MAX_BYTES`]: a longer file is an error, not a read of all of it.
+pub fn read_svg(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path)?.take(SVG_MAX_BYTES as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > SVG_MAX_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {SVG_MAX_BYTES} bytes")));
+    }
+    Ok(data)
+}
+
 /// Rasterise an SVG file to exactly `w` x `h` device pixels (stretched like `Image.fillMode: Stretch` with `sourceSize`).
 pub fn rasterize_svg_file(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
-    let data = std::fs::read(path).ok()?;
+    let data = read_svg(path).ok()?;
     rasterize_svg(&data, w, h)
 }
 
 /// Rasterise SVG bytes to exactly `w` x `h` pixels.
 pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
-    let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(data, &opt).ok()?;
+    let tree = svg_tree(data)?;
     let size = tree.size();
     let mut pm = Pixmap::new(w, h)?;
     let sx = w as f32 / size.width();
@@ -326,8 +367,7 @@ pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
 /// Rasterise SVG bytes scaled into the `wanted` box keeping the picture's own aspect ratio (resvg's default size of the file): the
 /// pixmap has the scaled size, at most `wanted`. What a program's icon (a foreign file) is drawn with everywhere in the panel.
 pub fn rasterize_svg_fit(data: &[u8], wanted: (u32, u32)) -> Option<Pixmap> {
-    let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(data, &opt).ok()?;
+    let tree = svg_tree(data)?;
     let size = tree.size();
     let k = (wanted.0 as f32 / size.width()).min(wanted.1 as f32 / size.height());
     let w = ((size.width() * k).round() as u32).min(wanted.0).max(1);
@@ -472,6 +512,61 @@ mod tests {
         let got = load_png_scaled(&small, 48, 48).unwrap();
         assert_eq!(got.pixel(24, 24).unwrap().green(), 255);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_image_href_naming_a_file_is_not_read_and_embedded_data_is_drawn() {
+        let dir = std::env::temp_dir().join(format!("sky-svg-href-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let png = dir.join("red.png");
+        let mut red = Pixmap::new(8, 8).unwrap();
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        red.save_png(&png).unwrap();
+        let svg = |href: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='8' height='8'><image width='8' height='8' xlink:href='{href}'/></svg>");
+        for href in [png.display().to_string(), format!("file://{}", png.display()), "red.png".to_string()] {
+            let got = rasterize_svg(svg(&href).as_bytes(), 8, 8).expect("the svg itself is valid");
+            assert_eq!(got.pixel(4, 4).unwrap().alpha(), 0, "{href}: a file named by the picture is not read");
+            let got = rasterize_svg_fit(svg(&href).as_bytes(), (8, 8)).expect("the svg itself is valid");
+            assert_eq!(got.pixel(4, 4).unwrap().alpha(), 0, "{href}: a file named by the picture is not read");
+        }
+        let embedded = format!("data:image/png;base64,{}", base64(&std::fs::read(&png).unwrap()));
+        let got = rasterize_svg(svg(&embedded).as_bytes(), 8, 8).expect("embedded");
+        assert_eq!((got.pixel(4, 4).unwrap().red(), got.pixel(4, 4).unwrap().alpha()), (255, 255), "embedded data stays drawn");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn input_above_the_byte_limit_or_compressed_is_refused() {
+        let svg = |len: usize| {
+            let head = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='#00ff00'/><!--";
+            let tail = "--></svg>";
+            format!("{head}{}{tail}", "x".repeat(len - head.len() - tail.len()))
+        };
+        assert_eq!(SVG_MAX_BYTES, 1 << 20);
+        assert!(rasterize_svg(svg(SVG_MAX_BYTES).as_bytes(), 8, 8).is_some(), "exactly the limit is read");
+        assert!(rasterize_svg(svg(SVG_MAX_BYTES + 1).as_bytes(), 8, 8).is_none());
+        assert!(rasterize_svg_fit(svg(SVG_MAX_BYTES + 1).as_bytes(), (8, 8)).is_none());
+        let dir = std::env::temp_dir().join(format!("sky-svg-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let big = dir.join("big.svg");
+        std::fs::write(&big, svg(SVG_MAX_BYTES + 1)).unwrap();
+        assert!(rasterize_svg_file(&big, 8, 8).is_none());
+        assert!(read_svg(&big).is_err(), "the reader stops at the limit");
+        std::fs::remove_dir_all(dir).unwrap();
+        // a gzip stream (an `.svgz` body) is not decompressed: its expanded size is not bounded by its length
+        assert!(rasterize_svg(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3], 8, 8).is_none());
     }
 
     #[test]

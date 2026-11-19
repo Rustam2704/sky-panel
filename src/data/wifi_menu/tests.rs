@@ -8,6 +8,13 @@ struct Fake {
     event: Mutex<Option<mpsc::Sender<NmEvent>>>,
     gate: (Mutex<bool>, Condvar),
     block_first: bool,
+    /// the scan requests that reached the fake, and the event of each one
+    scans_seen: (Mutex<usize>, Condvar),
+    /// when set, a scan request is answered only after `release_scans`
+    hold_scans: bool,
+    scans_released: (Mutex<bool>, Condvar),
+    /// `last_scan_ms` of the first device in every answer `read` gave, and the event of each answer
+    reads_seen: (Mutex<Vec<i64>>, Condvar),
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: fake bus, never live NM.
@@ -21,6 +28,10 @@ impl Fake {
             event: Mutex::new(None),
             gate: (Mutex::new(false), Condvar::new()),
             block_first: false,
+            scans_seen: (Mutex::new(0), Condvar::new()),
+            hold_scans: false,
+            scans_released: (Mutex::new(false), Condvar::new()),
+            reads_seen: (Mutex::new(Vec::new()), Condvar::new()),
         }
     }
     /// `handler.cpp:207`: hold the first fake reply until the next choice arrives.
@@ -45,6 +56,22 @@ impl Fake {
             tx.send(NmEvent::Changed).unwrap();
         }
     }
+    /// Block until `n` scan requests reached the fake (the request is sent by a thread of its own, after the snapshot that
+    /// says "scanning"); the bound only turns a missing request into a failure.
+    fn wait_scans(&self, n: usize) -> usize {
+        let seen = self.scans_seen.0.lock().unwrap();
+        *self.scans_seen.1.wait_timeout_while(seen, Duration::from_secs(10), |seen| *seen < n).unwrap().0
+    }
+    /// Block until a `read` answered with the first device's `last_scan_ms` equal to `age`.
+    fn wait_read_with_scan_age(&self, age: i64) {
+        let seen = self.reads_seen.0.lock().unwrap();
+        let (seen, _) = self.reads_seen.1.wait_timeout_while(seen, Duration::from_secs(10), |seen| !seen.contains(&age)).unwrap();
+        assert!(seen.contains(&age), "no read answered with last_scan_ms {age}: {seen:?}");
+    }
+    fn release_scans(&self) {
+        *self.scans_released.0.lock().unwrap() = true;
+        self.scans_released.1.notify_all();
+    }
     /// `handler.cpp:207`: release the delayed fake reply.
     fn release(&self) {
         *self.gate.0.lock().unwrap() = true;
@@ -57,7 +84,10 @@ impl NmBus for Fake {
     /// `networkmodel.cpp:202-228`: clone fake state.
     fn read(&self) -> Result<NmData, String> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self.data.lock().unwrap().clone())
+        let data = self.data.lock().unwrap().clone();
+        self.reads_seen.0.lock().unwrap().push(data.devices.first().map_or(-1, |d| d.last_scan_ms));
+        self.reads_seen.1.notify_all();
+        Ok(data)
     }
     /// `handler.cpp:207-751`: record a fake action.
     fn action(&self, action: NmAction) -> Result<String, String> {
@@ -66,6 +96,14 @@ impl NmBus for Fake {
         actions.push(action);
         let first = !scan && actions.iter().filter(|a| !matches!(a, NmAction::RequestScan { .. })).count() == 1;
         drop(actions);
+        if scan {
+            *self.scans_seen.0.lock().unwrap() += 1;
+            self.scans_seen.1.notify_all();
+            let mut released = self.scans_released.0.lock().unwrap();
+            while self.hold_scans && !*released {
+                released = self.scans_released.1.wait(released).unwrap();
+            }
+        }
         if self.block_first && first {
             let mut ready = self.gate.0.lock().unwrap();
             while !*ready {
@@ -552,11 +590,29 @@ fn scanning_lasts_until_the_device_reports_a_newer_scan() {
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
     handle.set_visible(true);
     wait_for(&handle, |s| s.scanning);
-    assert_eq!(fake.scans(), 1);
+    assert_eq!(fake.wait_scans(1), 1);
     fake.change(raw.clone());
     std::thread::sleep(Duration::from_millis(50));
     assert!(handle.snapshot().scanning, "the old scan's age says nothing new");
     raw.devices[0].last_scan_ms = 0;
     fake.change(raw);
+    wait_for(&handle, |s| !s.scanning);
+}
+
+/// The answer to the scan request arrives after NetworkManager already reported the newer scan (the order is fixed here: the
+/// request is held until the worker has read the new `LastScan`): the scan is over all the same.
+#[test]
+#[ignore = "fails until worker.rs checks a scan's answer against the last read (REGISTER P200 (a); worker.rs is not in this test file's change)"]
+fn a_scan_answered_after_the_newer_scan_was_read_is_over() {
+    let mut raw = fixture();
+    raw.devices[0].last_scan_ms = 60_000;
+    let fake = Arc::new(Fake { hold_scans: true, ..Fake::new(raw.clone()) });
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    assert_eq!(fake.wait_scans(1), 1);
+    raw.devices[0].last_scan_ms = 0;
+    fake.change(raw);
+    fake.wait_read_with_scan_age(0);
+    fake.release_scans();
     wait_for(&handle, |s| !s.scanning);
 }
