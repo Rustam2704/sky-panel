@@ -20,8 +20,12 @@ pub mod list;
 pub mod menu_kit;
 pub mod models;
 pub mod pages;
+pub mod popover;
+pub mod popup_wl;
+pub mod scrollbar;
 pub mod session;
 pub mod shell;
+pub mod textarea;
 pub mod textedit;
 pub mod wl;
 

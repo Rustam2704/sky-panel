@@ -106,7 +106,7 @@ impl Gui<'_> {
             }
             Some(Ev::Up(..)) if self.st.active == Some(id) => self.consume(),
             Some(Ev::Key(k, mods)) if self.focused(id) && enabled => {
-                let (changed, took) = es.te.key(text, k, mods);
+                let (changed, took) = if self.st.clipboard { es.te.key_or_clip(text, k, mods, &mut self.st.clip) } else { es.te.key(text, k, mods) };
                 out.changed |= changed;
                 if took {
                     self.consume();
@@ -156,17 +156,8 @@ impl Gui<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn paint_field(&mut self, r: Rect, inner: Rect, text: &str, placeholder: &str, enabled: bool, hit: bool, focused: bool, es: &super::kit::EditState, caret: f64, look: &FieldLook) {
-        self.fill(r, look.radius, if enabled { look.bg } else { look.bg_disabled });
-        let (edge, width) = if look.edge_focus_accent {
-            (if focused { self.pal.accent } else if hit { mix(self.pal.border, self.pal.accent, 0.5) } else { self.pal.border }, if focused { 2.0 } else { 1.0 })
-        } else {
-            (if focused || hit { self.pal.light } else { self.pal.border }, 1.0)
-        };
-        self.stroke(r, look.radius, edge, width);
-        let t = match look.fg_disabled {
-            Some(c) if !enabled => T { colour: Some(c), ..T::NORMAL },
-            _ => T::NORMAL.disabled(enabled),
-        };
+        self.field_frame(r, enabled, hit, focused, look);
+        let t = field_text_style(look, enabled);
         let th = self.text_h(t);
         let ty = r.y + ((r.h - th) / 2.0).trunc();
         let (a, b) = es.te.range();
@@ -186,6 +177,25 @@ impl Gui<'_> {
                 g.fill(Rect::new(x0 + caret, ty, 1.0, th), 0.0, fg);
             }
         });
+    }
+
+    /// The background and the edge of a field in `look` (also the frame of the text area): `hit` = the pointer is over it.
+    pub(super) fn field_frame(&mut self, r: Rect, enabled: bool, hit: bool, focused: bool, look: &FieldLook) {
+        self.fill(r, look.radius, if enabled { look.bg } else { look.bg_disabled });
+        let (edge, width) = if look.edge_focus_accent {
+            (if focused { self.pal.accent } else if hit { mix(self.pal.border, self.pal.accent, 0.5) } else { self.pal.border }, if focused { 2.0 } else { 1.0 })
+        } else {
+            (if focused || hit { self.pal.light } else { self.pal.border }, 1.0)
+        };
+        self.stroke(r, look.radius, edge, width);
+    }
+
+    /// A one-line entry painted with the caller's `look` (the light-year dialog's fields: black, radius 8, light focus edge). The string
+    /// is the caller's; cursor, selection and horizontal scroll are the kit's (`GuiState::edits` under `Gui::id(id)`, so the caller can
+    /// select all when the dialog opens). Enter = `finished`, as in `text_field`.
+    pub fn entry(&mut self, id: &str, r: Rect, text: &mut String, placeholder: &str, enabled: bool, look: &FieldLook) -> FieldOut {
+        let id = self.id(id);
+        self.edit_core(id, r, text, placeholder, enabled, false, look)
     }
 
     /// A one-line text field. The string is the caller's; cursor and selection are the kit's.
@@ -335,6 +345,14 @@ impl Gui<'_> {
             }
         }
         out
+    }
+}
+
+/// The text style of a field's text in `look`.
+pub(super) fn field_text_style(look: &FieldLook, enabled: bool) -> T {
+    match look.fg_disabled {
+        Some(c) if !enabled => T { colour: Some(c), ..T::NORMAL },
+        _ => T::NORMAL.disabled(enabled),
     }
 }
 

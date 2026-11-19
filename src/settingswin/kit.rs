@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
 use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
@@ -141,6 +142,15 @@ pub struct GuiState {
     pub combo_open: Option<Id>,
     /// scratch pixmap reused by `clipped` to avoid heap allocations on every paint pass
     pub scratch: Option<Pixmap>,
+    /// the pointer shape the widgets of the last pass asked for ([`Gui::set_cursor`]; `None` = the default arrow). Every pass
+    /// starts it at `None`; `wl.rs` sends it when it differs from the shape on screen and the pointer is over this surface
+    pub cursor: Option<Shape>,
+    /// the clipboard request of the last pass (Ctrl+C / Ctrl+X / Ctrl+V in a text field, [`super::textedit::Clip`]): every pass starts
+    /// it at `None`; `wl.rs` takes it after the pass and carries it out
+    pub clip: Option<super::textedit::Clip>,
+    /// whether the client of this surface carries out [`clip`](Self::clip) requests (`wl.rs` with a `wl_data_device_manager` sets it
+    /// when it makes the surface); `false` (the panel's own menus): Ctrl+C / Ctrl+X / Ctrl+V stay what they were in a field
+    pub clipboard: bool,
 }
 
 /// What a pass is: the scale, the event (`None` = a plain repaint), the modifier state, whether it paints.
@@ -172,6 +182,10 @@ pub struct Gui<'a> {
     consumed: bool,
     /// popups queued by this pass, drawn by `draw_popups` after everything else
     pub popups: Vec<super::fields::PopupDraw>,
+    /// for a pass of a key (`Ev::Key`, `Ev::Text`): the key's character in the first layout (xkb layout 0, level 0), whatever layout
+    /// is active - T, R, Z by the physical key on the Cyrillic layout, as GTK matches accelerators. `None` for other passes and for
+    /// keys without a character; set by `wl.rs` (`wl::phys_table`) after `Gui::new`
+    pub phys: Option<char>,
 }
 
 pub fn id_of(name: &str) -> Id {
@@ -231,7 +245,15 @@ impl<'a> Gui<'a> {
             _ => {}
         }
         let clip = Rect::new(0.0, 0.0, f64::from(pm.width()) / dpr, f64::from(pm.height()) / dpr);
-        Gui { ui, pm, st, pal, dpr, ev, mods, paint, blocked: false, face: None, origin: (0.0, 0.0), clip, consumed: false, popups: Vec::new() }
+        st.cursor = None;
+        st.clip = None;
+        Gui { ui, pm, st, pal, dpr, ev, mods, paint, blocked: false, face: None, origin: (0.0, 0.0), clip, consumed: false, popups: Vec::new(), phys: None }
+    }
+
+    /// Asks for the pointer shape `shape` in this pass (an I-beam over a field, ...): a widget calls it while the pointer is over it
+    /// (`hit`); the last call of the pass wins, a pass without a call means the default arrow (`GuiState::cursor`).
+    pub fn set_cursor(&mut self, shape: Shape) {
+        self.st.cursor = Some(shape);
     }
 
     /// Ends the pass: Tab moves the focus when no widget took the key, a released pointer ends every press, the popups of this pass become

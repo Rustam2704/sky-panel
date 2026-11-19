@@ -1,0 +1,685 @@
+//! A menu at the pointer for a program that is not the panel: one overlay layer surface (written by task T-OP2).
+//!
+//! The kit's own client (`wl.rs`) makes toplevels, which KWin places; a separate process does not know where the pointer is. This
+//! client makes ONE `zwlr_layer_surface_v1` on the `overlay` layer anchored to all four edges (the whole output the compositor
+//! picks for a surface without an output: KWin's active output), exclusive zone -1, exclusive keyboard, transparent. The first
+//! `wl_pointer.enter` (or motion) gives the pointer in the output's logical px; the content's box is placed with its top-left
+//! there, moved inside the output when it would stick out ([`place`]), and drawn with the kit's [`Gui`] into its own picture,
+//! which is copied into the transparent buffer of the whole surface.
+//!
+//! Input ([`Gate`]): a press outside the box, Escape, or the layer surface's `closed` end the client with the content's
+//! [`PopupContent::dismissed`] code; the content's [`PopupContent::done`] ends it with its own code. Every other key, motion and
+//! button reaches the content as an [`Ev`] in the box's coordinates. A button RELEASE before the first press is dropped: the
+//! release of the button that started the process (kitty's middle click) may land on the new surface (plan SMALL-P 1.4).
+//!
+//! Scale: `wp_fractional_scale_v1` + `wp_viewporter` when the compositor has both (as `wayland/layer.rs` and `wayland/osd.rs`),
+//! else the integer `wl_surface` scale with `set_buffer_scale`. Nothing is polled and no timer runs (no key repeat): the loop
+//! sleeps until the compositor or the content's [`Waker`] wakes it. Touch is not handled.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use calloop::EventLoop;
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{delegate_registry, registry_handlers};
+use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+
+use super::geom::Rect;
+use super::input::{Ev, Key, Mods};
+use super::kit::{Gui, GuiState, Pal, Pass};
+pub use super::wl::Waker;
+use crate::wayland::protocols::layer_shell::client::zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1};
+use crate::wayland::protocols::layer_shell::client::zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1};
+use crate::wayland::surfaces::{Ui, buffer_of};
+
+/// `BTN_LEFT`
+const BTN_LEFT: u32 = 0x110;
+/// `zwlr_layer_surface_v1.keyboard_interactivity.exclusive`
+const KEYBOARD_EXCLUSIVE: u32 = 1;
+
+/// What a popup process draws: its box, its events, its end.
+pub trait PopupContent {
+    /// The layer surface's namespace (KWin rules and effects see it).
+    fn namespace(&self) -> String {
+        "sky-popup".to_string()
+    }
+    /// The palette of the kit's widgets, read once at start (a content with its own colours may ignore it).
+    fn palette(&self, theme: &str) -> Pal {
+        Pal::sky_menu(theme)
+    }
+    /// The box's logical size; asked in a pass that does not paint (measure text with `g`), before every painted frame.
+    fn size(&mut self, g: &mut Gui) -> (u32, u32);
+    /// One pass: `g.ev` is this pass's event in the box's coordinates (`None` = a plain repaint), `rect` = the box `(0, 0, w, h)`.
+    /// Events come in passes that do not paint; one painting pass follows each batch.
+    fn frame(&mut self, g: &mut Gui, rect: Rect);
+    /// `Some(code)`: the popup ends and [`run_popup`] returns `code`.
+    fn done(&self) -> Option<i32>;
+    /// The popup was dismissed (a press outside the box, Escape, the compositor closed the surface): the code [`run_popup`] returns.
+    fn dismissed(&mut self) -> i32;
+    /// The [`Waker`] was called.
+    fn woken(&mut self) {}
+}
+
+/// A seat event as the client sees it, in the surface's logical px.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Raw {
+    Enter(f64, f64),
+    Motion(f64, f64),
+    Leave,
+    Button { button: u32, pressed: bool, x: f64, y: f64 },
+    Key(Key, Mods),
+}
+
+/// What the client does with a [`Raw`] event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// the first pointer position: the box goes there, then the content gets a `Move` to it
+    Place(f64, f64),
+    /// to the content (surface coordinates; [`to_local`] moves them into the box)
+    Pass(Ev),
+    /// the popup ends with [`PopupContent::dismissed`]
+    Dismiss,
+    /// dropped
+    Ignore,
+}
+
+/// The input rules of the popup: placing, dismissal, and the release that started the process.
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// a press was seen: releases count from now on
+    armed: bool,
+}
+
+impl Gate {
+    /// `menu` = the box in surface coordinates once it is placed.
+    pub fn step(&mut self, raw: Raw, menu: Option<Rect>) -> Step {
+        match raw {
+            Raw::Enter(x, y) | Raw::Motion(x, y) => match menu {
+                None => Step::Place(x, y),
+                Some(_) => Step::Pass(Ev::Move(x, y)),
+            },
+            Raw::Leave => Step::Pass(Ev::Leave),
+            Raw::Button { button, pressed: true, x, y } => {
+                self.armed = true;
+                match menu {
+                    Some(r) if r.contains((x, y)) => Step::Pass(if button == BTN_LEFT { Ev::Down(x, y) } else { Ev::Press { button, x, y } }),
+                    _ => Step::Dismiss,
+                }
+            }
+            Raw::Button { pressed: false, .. } if !self.armed => Step::Ignore,
+            Raw::Button { button, pressed: false, x, y } => Step::Pass(if button == BTN_LEFT { Ev::Up(x, y) } else { Ev::Release { button, x, y } }),
+            Raw::Key(Key::Escape, _) => Step::Dismiss,
+            Raw::Key(k, m) => Step::Pass(Ev::Key(k, m)),
+        }
+    }
+}
+
+/// The box's top-left for the pointer at `anchor`: there, moved left / up as far as needed to stay inside the output `out`
+/// (logical px), never past its left / top edge.
+pub fn place(anchor: (f64, f64), size: (u32, u32), out: (u32, u32)) -> (f64, f64) {
+    let fit = |a: f64, s: u32, o: u32| a.round().min(f64::from(o) - f64::from(s)).max(0.0);
+    (fit(anchor.0, size.0, out.0), fit(anchor.1, size.1, out.1))
+}
+
+/// `ev` moved from surface coordinates into the box at `origin`.
+pub fn to_local(ev: Ev, origin: (f64, f64)) -> Ev {
+    let (ox, oy) = origin;
+    match ev {
+        Ev::Move(x, y) => Ev::Move(x - ox, y - oy),
+        Ev::Down(x, y) => Ev::Down(x - ox, y - oy),
+        Ev::Up(x, y) => Ev::Up(x - ox, y - oy),
+        Ev::Press { button, x, y } => Ev::Press { button, x: x - ox, y: y - oy },
+        Ev::Release { button, x, y } => Ev::Release { button, x: x - ox, y: y - oy },
+        other => other,
+    }
+}
+
+/// The keys a popup takes (GTK 3 menu keys); `None` = not for the popup.
+pub fn key_of(sym: Keysym) -> Option<Key> {
+    Some(match sym {
+        Keysym::Escape => Key::Escape,
+        Keysym::Up | Keysym::KP_Up => Key::Up,
+        Keysym::Down | Keysym::KP_Down => Key::Down,
+        Keysym::Home | Keysym::KP_Home => Key::Home,
+        Keysym::End | Keysym::KP_End => Key::End,
+        Keysym::Return | Keysym::KP_Enter | Keysym::ISO_Enter => Key::Enter,
+        Keysym::space | Keysym::KP_Space => Key::Space,
+        _ => return None,
+    })
+}
+
+/// The text engine of the session's font and the theme text (theme.json of the installed theme), as [`run_popup`] loads them.
+pub fn load_ui() -> Result<(Ui, String), Box<dyn Error>> {
+    let env = |k: &str| std::env::var(k).ok();
+    let theme = crate::theme::theme_path(env).and_then(|p| std::fs::read_to_string(p).ok()).ok_or("no theme.json")?;
+    let session = crate::data::sessionconfig::SessionConfig::read(&env);
+    let ui = Ui::load(&env, &theme, &session).ok_or("no usable font or theme.json for the popup")?;
+    Ok((ui, theme))
+}
+
+/// `f` in a pass that does not paint at `dpr` (to measure text off-screen, as [`PopupContent::size`] is asked).
+pub fn measure<R>(ui: &mut Ui, pal: &Pal, dpr: f64, f: impl FnOnce(&mut Gui) -> R) -> Option<R> {
+    let mut scratch = Pixmap::new(1, 1)?;
+    let mut st = GuiState::default();
+    let mut g = Gui::new(ui, &mut scratch, &mut st, pal, Pass { dpr, ev: None, mods: Mods::default(), paint: false });
+    let out = f(&mut g);
+    g.finish();
+    Some(out)
+}
+
+/// Off-screen: the content's box after `events` (box coordinates, each in a pass that does not paint), painted at `dpr` over
+/// `background`, as PNG bytes. The tests' picture of a content; no Wayland.
+pub fn offscreen_png(ui: &mut Ui, content: &mut dyn PopupContent, events: Vec<Ev>, dpr: f64, background: super::kit::Rgba) -> Option<Vec<u8>> {
+    let pal = content.palette("");
+    let size = measure(ui, &pal, dpr, |g| content.size(g))?;
+    let mut pm = Pixmap::new(((f64::from(size.0) * dpr).ceil() as u32).max(1), ((f64::from(size.1) * dpr).ceil() as u32).max(1))?;
+    let rect = Rect::new(0.0, 0.0, f64::from(size.0), f64::from(size.1));
+    let mut st = GuiState::default();
+    for ev in events.into_iter().map(Some).chain([None]) {
+        let paint = ev.is_none();
+        if paint {
+            pm.fill(Color::from_rgba8(background[0], background[1], background[2], background[3]));
+        }
+        let mut g = Gui::new(ui, &mut pm, &mut st, &pal, Pass { dpr, ev, mods: Mods::default(), paint });
+        content.frame(&mut g, rect);
+        g.finish();
+    }
+    pm.encode_png().ok()
+}
+
+/// User data of the bound globals and of objects without events this client reads.
+struct Bare;
+
+impl<I: Proxy> Dispatch2<I, Popup> for Bare {
+    fn event(&self, _: &mut Popup, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<Popup>) {}
+}
+
+/// User data of the layer surface and its fractional-scale object.
+struct LayerData;
+
+impl Dispatch2<ZwlrLayerSurfaceV1, Popup> for LayerData {
+    fn event(&self, p: &mut Popup, layer: &ZwlrLayerSurfaceV1, event: zwlr_layer_surface_v1::Event, _: &Connection, _: &QueueHandle<Popup>) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+                layer.ack_configure(serial);
+                if width > 0 && height > 0 {
+                    p.out = (width, height);
+                    p.configured = true;
+                    p.dirty = true;
+                }
+            }
+            zwlr_layer_surface_v1::Event::Closed => p.apply(Step::Dismiss),
+        }
+    }
+}
+
+impl Dispatch2<WpFractionalScaleV1, Popup> for LayerData {
+    fn event(&self, p: &mut Popup, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<Popup>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale > 0
+        {
+            p.scale120 = scale;
+            p.dirty = true;
+        }
+    }
+}
+
+/// What the surface shows: buffer size, the box's offset in buffer px, the box's picture.
+type Shown = ((u32, u32), (i32, i32), Vec<u8>);
+
+/// The client's state.
+struct Popup {
+    registry: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    shm: Shm,
+    pool: SlotPool,
+    cursor_shape: Option<WpCursorShapeManagerV1>,
+    cursors: Vec<(wl_pointer::WlPointer, WpCursorShapeDeviceV1)>,
+    surface: wl_surface::WlSurface,
+    layer: ZwlrLayerSurfaceV1,
+    /// the viewport and the fractional-scale object: both or neither
+    fractional: Option<(WpViewport, WpFractionalScaleV1)>,
+    scale120: u32,
+    int_scale: i32,
+    /// the configured size of the surface (the output), logical px
+    out: (u32, u32),
+    configured: bool,
+    ui: Ui,
+    pal: Pal,
+    gst: GuiState,
+    mods: Mods,
+    gate: Gate,
+    content: Box<dyn PopupContent>,
+    /// the first pointer position, once known
+    anchor: Option<(f64, f64)>,
+    /// the box's logical size, measured at placing and before every painted frame
+    size: (u32, u32),
+    /// the box's picture (its size also bounds the widgets' hits)
+    menu_pm: Pixmap,
+    full_pm: Option<Pixmap>,
+    /// what was last committed
+    shown: Option<Shown>,
+    buffer: Option<Buffer>,
+    dirty: bool,
+    exit: Option<i32>,
+}
+
+impl Popup {
+    fn dpr(&self) -> f64 {
+        if self.fractional.is_some() { f64::from(self.scale120) / 120.0 } else { f64::from(self.int_scale.max(1)) }
+    }
+
+    fn origin(&self) -> Option<(f64, f64)> {
+        self.anchor.map(|a| place(a, self.size, self.out))
+    }
+
+    fn menu_rect(&self) -> Option<Rect> {
+        self.origin().map(|(x, y)| Rect::new(x, y, f64::from(self.size.0), f64::from(self.size.1)))
+    }
+
+    /// Measures the box and sizes its picture at the current scale.
+    fn measure(&mut self) {
+        let dpr = self.dpr();
+        let Some(mut scratch) = Pixmap::new(1, 1) else { return };
+        let mut g = Gui::new(&mut self.ui, &mut scratch, &mut self.gst, &self.pal, Pass { dpr, ev: None, mods: self.mods, paint: false });
+        self.size = self.content.size(&mut g);
+        g.finish();
+        let (w, h) = (((f64::from(self.size.0) * dpr).ceil() as u32).max(1), ((f64::from(self.size.1) * dpr).ceil() as u32).max(1));
+        if (self.menu_pm.width(), self.menu_pm.height()) != (w, h)
+            && let Some(pm) = Pixmap::new(w, h)
+        {
+            self.menu_pm = pm;
+        }
+    }
+
+    /// One pass of the content; `paint` false = the event's logic only.
+    fn pass(&mut self, ev: Option<Ev>, paint: bool) {
+        let dpr = self.dpr();
+        let rect = Rect::new(0.0, 0.0, f64::from(self.size.0), f64::from(self.size.1));
+        let mut g = Gui::new(&mut self.ui, &mut self.menu_pm, &mut self.gst, &self.pal, Pass { dpr, ev, mods: self.mods, paint });
+        self.content.frame(&mut g, rect);
+        g.finish();
+        if self.exit.is_none() {
+            self.exit = self.content.done();
+        }
+    }
+
+    fn apply(&mut self, step: Step) {
+        if self.exit.is_some() {
+            return;
+        }
+        match step {
+            Step::Place(x, y) => {
+                self.anchor = Some((x, y));
+                self.measure();
+                self.dirty = true;
+                let origin = self.origin().unwrap_or_default();
+                self.pass(Some(to_local(Ev::Move(x, y), origin)), false);
+            }
+            Step::Pass(ev) => {
+                let origin = self.origin().unwrap_or_default();
+                self.pass(Some(to_local(ev, origin)), false);
+                self.dirty = true;
+            }
+            Step::Dismiss => self.exit = Some(self.content.dismissed()),
+            Step::Ignore => {}
+        }
+    }
+
+    fn raw(&mut self, raw: Raw) {
+        let step = self.gate.step(raw, self.menu_rect());
+        self.apply(step);
+    }
+
+    /// The surface's buffer: transparent, with the box's picture at its place. Committed only when something on it changed.
+    fn paint(&mut self) {
+        self.dirty = false;
+        if !self.configured || self.exit.is_some() {
+            return;
+        }
+        let dpr = self.dpr();
+        let (bw, bh) = match &self.fractional {
+            Some(_) => {
+                let s = |v: u32| ((u64::from(v) * u64::from(self.scale120) + 60) / 120).max(1) as u32;
+                (s(self.out.0), s(self.out.1))
+            }
+            None => (self.out.0 * self.int_scale.max(1) as u32, self.out.1 * self.int_scale.max(1) as u32),
+        };
+        let mut at = (0, 0);
+        let mut picture = Vec::new();
+        if self.anchor.is_some() {
+            self.measure();
+            self.menu_pm.fill(Color::TRANSPARENT);
+            self.pass(None, true);
+            if self.exit.is_some() {
+                return;
+            }
+            let (ox, oy) = self.origin().unwrap_or_default();
+            at = ((ox * dpr).round() as i32, (oy * dpr).round() as i32);
+            picture = self.menu_pm.data().to_vec();
+        }
+        if let Some((size, place, bytes)) = &self.shown
+            && *size == (bw, bh)
+            && *place == at
+            && *bytes == picture
+        {
+            return;
+        }
+        let full = match self.full_pm.take() {
+            Some(pm) if (pm.width(), pm.height()) == (bw, bh) => Some(pm),
+            _ => Pixmap::new(bw, bh),
+        };
+        let Some(mut full) = full else { return };
+        full.fill(Color::TRANSPARENT);
+        if self.anchor.is_some() {
+            full.draw_pixmap(at.0, at.1, self.menu_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        let Some(buffer) = buffer_of(&mut self.pool, &full) else { return };
+        match &self.fractional {
+            Some((viewport, _)) => viewport.set_destination(self.out.0 as i32, self.out.1 as i32),
+            None => self.surface.set_buffer_scale(self.int_scale.max(1)),
+        }
+        if buffer.attach_to(&self.surface).is_err() {
+            return;
+        }
+        self.surface.damage_buffer(0, 0, bw as i32, bh as i32);
+        self.surface.commit();
+        self.buffer = Some(buffer);
+        self.full_pm = Some(full);
+        self.shown = Some(((bw, bh), at, picture));
+    }
+
+    /// The surface and its objects go, and the compositor has seen it before this returns.
+    fn destroy(self, conn: &Connection) {
+        for (_, device) in &self.cursors {
+            device.destroy();
+        }
+        if let Some((viewport, fractional)) = &self.fractional {
+            fractional.destroy();
+            viewport.destroy();
+        }
+        self.layer.destroy();
+        self.surface.destroy();
+        drop(self.buffer);
+        let _ = conn.roundtrip();
+    }
+}
+
+/// Runs a popup: the content made by `make` (given the loop's [`Waker`]) is shown at the pointer until it is done or dismissed.
+/// Returns the content's code after the surface is gone; an error when there is no Wayland display, no layer shell, no font or
+/// no theme.
+pub fn run_popup(make: impl FnOnce(Waker) -> Box<dyn PopupContent>) -> Result<i32, Box<dyn Error>> {
+    let (ui, theme) = load_ui()?;
+
+    let conn = Connection::connect_to_env()?;
+    let (globals, event_queue) = registry_queue_init::<Popup>(&conn)?;
+    let qh = event_queue.handle();
+    let mut event_loop: EventLoop<'static, Popup> = EventLoop::try_new()?;
+    let (ping, ping_source) = calloop::ping::make_ping()?;
+    event_loop
+        .handle()
+        .insert_source(ping_source, |_, _, p: &mut Popup| {
+            p.content.woken();
+            p.dirty = true;
+            if p.exit.is_none() {
+                p.exit = p.content.done();
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let waker: Waker = Arc::new(move || ping.ping());
+    let content = make(waker);
+
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let shm = Shm::bind(&globals, &qh)?;
+    let layer_shell = globals.bind::<ZwlrLayerShellV1, _, _>(&qh, 1..=5, Bare)?;
+    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, Bare).ok();
+    let fractional_manager = globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Bare).ok();
+    let cursor_shape = globals.bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, Bare).ok();
+
+    let surface = compositor.create_surface(&qh);
+    let fractional = match (viewporter, fractional_manager) {
+        (Some(v), Some(m)) => Some((v.get_viewport(&surface, &qh, Bare), m.get_fractional_scale(&surface, &qh, LayerData))),
+        _ => None,
+    };
+    let layer = layer_shell.get_layer_surface(&surface, None, Layer::Overlay, content.namespace(), &qh, LayerData);
+    layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+    layer.set_size(0, 0);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KEYBOARD_EXCLUSIVE);
+    surface.commit();
+
+    let pal = content.palette(&theme);
+    let menu_pm = Pixmap::new(1, 1).ok_or("pixmap")?;
+    let mut p = Popup {
+        registry: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        pool: SlotPool::new(1 << 20, &shm).map_err(|e| format!("shm pool: {e}"))?,
+        shm,
+        cursor_shape,
+        cursors: Vec::new(),
+        surface,
+        layer,
+        fractional,
+        scale120: 120,
+        int_scale: 1,
+        out: (0, 0),
+        configured: false,
+        ui,
+        pal,
+        gst: GuiState::default(),
+        mods: Mods::default(),
+        gate: Gate::default(),
+        content,
+        anchor: None,
+        size: (0, 0),
+        menu_pm,
+        full_pm: None,
+        shown: None,
+        buffer: None,
+        dirty: false,
+        exit: None,
+    };
+    WaylandSource::new(conn.clone(), event_queue).insert(event_loop.handle()).map_err(|e| e.to_string())?;
+    while p.exit.is_none() {
+        event_loop.dispatch(None, &mut p)?;
+        if p.dirty {
+            p.paint();
+        }
+    }
+    let code = p.exit.unwrap_or_default();
+    p.destroy(&conn);
+    Ok(code)
+}
+
+impl CompositorHandler for Popup {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, new_factor: i32) {
+        if self.fractional.is_none() && new_factor != self.int_scale {
+            self.int_scale = new_factor.max(1);
+            self.dirty = true;
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for Popup {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl SeatHandler for Popup {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        match capability {
+            Capability::Keyboard => {
+                let _ = self.seat_state.get_keyboard(qh, &seat, None);
+            }
+            Capability::Pointer => {
+                if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat)
+                    && let Some(manager) = &self.cursor_shape
+                {
+                    let device = manager.get_pointer(&pointer, qh, Bare);
+                    self.cursors.push((pointer, device));
+                }
+            }
+            _ => {}
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for Popup {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if let Some(k) = key_of(event.keysym) {
+            self.raw(Raw::Key(k, self.mods));
+        }
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.mods = Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt };
+    }
+}
+
+impl PointerHandler for Popup {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, pointer: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for e in events {
+            if e.surface != self.surface {
+                continue;
+            }
+            let (x, y) = e.position;
+            let raw = match e.kind {
+                PointerEventKind::Enter { serial } => {
+                    if let Some((_, device)) = self.cursors.iter().find(|(p, _)| p == pointer) {
+                        device.set_shape(serial, Shape::Default);
+                    }
+                    Raw::Enter(x, y)
+                }
+                PointerEventKind::Leave { .. } => Raw::Leave,
+                PointerEventKind::Motion { .. } => Raw::Motion(x, y),
+                PointerEventKind::Press { button, .. } => Raw::Button { button, pressed: true, x, y },
+                PointerEventKind::Release { button, .. } => Raw::Button { button, pressed: false, x, y },
+                _ => continue,
+            };
+            self.raw(raw);
+            if self.exit.is_some() {
+                return;
+            }
+        }
+    }
+}
+
+impl ShmHandler for Popup {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Popup {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(Popup);
+smithay_client_toolkit::delegate_dispatch2!(Popup);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MENU: Rect = Rect { x: 100.0, y: 80.0, w: 213.0, h: 133.0 };
+    const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
+
+    #[test]
+    fn the_first_position_places_the_box_then_motion_reaches_it() {
+        let mut g = Gate::default();
+        assert_eq!(g.step(Raw::Enter(100.4, 80.0), None), Step::Place(100.4, 80.0));
+        assert_eq!(g.step(Raw::Motion(150.0, 90.0), Some(MENU)), Step::Pass(Ev::Move(150.0, 90.0)));
+        assert_eq!(g.step(Raw::Leave, Some(MENU)), Step::Pass(Ev::Leave));
+        // a motion without an enter before it places too
+        assert_eq!(Gate::default().step(Raw::Motion(3.0, 4.0), None), Step::Place(3.0, 4.0));
+    }
+
+    #[test]
+    fn a_release_before_the_first_press_is_dropped() {
+        let mut g = Gate::default();
+        let middle_up = Raw::Button { button: 0x112, pressed: false, x: 150.0, y: 120.0 };
+        let left_up = Raw::Button { button: BTN_LEFT, pressed: false, x: 150.0, y: 120.0 };
+        assert_eq!(g.step(middle_up.clone(), Some(MENU)), Step::Ignore);
+        assert_eq!(g.step(left_up.clone(), Some(MENU)), Step::Ignore);
+        assert_eq!(g.step(Raw::Button { button: BTN_LEFT, pressed: true, x: 150.0, y: 120.0 }, Some(MENU)), Step::Pass(Ev::Down(150.0, 120.0)));
+        assert_eq!(g.step(left_up, Some(MENU)), Step::Pass(Ev::Up(150.0, 120.0)));
+        assert_eq!(g.step(middle_up, Some(MENU)), Step::Pass(Ev::Release { button: 0x112, x: 150.0, y: 120.0 }));
+    }
+
+    #[test]
+    fn a_press_outside_or_escape_dismisses() {
+        let mut g = Gate::default();
+        assert_eq!(g.step(Raw::Button { button: BTN_LEFT, pressed: true, x: 20.0, y: 20.0 }, Some(MENU)), Step::Dismiss);
+        assert_eq!(g.step(Raw::Button { button: 0x111, pressed: true, x: 313.0, y: 100.0 }, Some(MENU)), Step::Dismiss);
+        assert_eq!(g.step(Raw::Button { button: 0x111, pressed: true, x: 312.0, y: 100.0 }, Some(MENU)), Step::Pass(Ev::Press { button: 0x111, x: 312.0, y: 100.0 }));
+        // a press before the box is placed is outside it
+        assert_eq!(Gate::default().step(Raw::Button { button: BTN_LEFT, pressed: true, x: 0.0, y: 0.0 }, None), Step::Dismiss);
+        assert_eq!(g.step(Raw::Key(Key::Escape, NO), Some(MENU)), Step::Dismiss);
+        assert_eq!(g.step(Raw::Key(Key::Down, NO), Some(MENU)), Step::Pass(Ev::Key(Key::Down, NO)));
+        assert_eq!(g.step(Raw::Key(Key::Enter, NO), None), Step::Pass(Ev::Key(Key::Enter, NO)));
+    }
+
+    #[test]
+    fn the_box_is_moved_inside_the_output() {
+        assert_eq!(place((100.0, 80.0), (213, 133), (1280, 800)), (100.0, 80.0));
+        assert_eq!(place((100.6, 79.5), (213, 133), (1280, 800)), (101.0, 80.0));
+        assert_eq!(place((1200.0, 750.0), (213, 133), (1280, 800)), (1067.0, 667.0));
+        assert_eq!(place((10.0, 10.0), (500, 900), (400, 800)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn events_move_into_the_box() {
+        assert_eq!(to_local(Ev::Move(150.0, 90.0), (100.0, 80.0)), Ev::Move(50.0, 10.0));
+        assert_eq!(to_local(Ev::Release { button: 3, x: 101.0, y: 81.0 }, (100.0, 80.0)), Ev::Release { button: 3, x: 1.0, y: 1.0 });
+        assert_eq!(to_local(Ev::Leave, (100.0, 80.0)), Ev::Leave);
+    }
+
+    #[test]
+    fn menu_keys() {
+        assert_eq!(key_of(Keysym::Escape), Some(Key::Escape));
+        assert_eq!(key_of(Keysym::KP_Enter), Some(Key::Enter));
+        assert_eq!(key_of(Keysym::Return), Some(Key::Enter));
+        assert_eq!(key_of(Keysym::Down), Some(Key::Down));
+        assert_eq!(key_of(Keysym::a), None);
+    }
+}
