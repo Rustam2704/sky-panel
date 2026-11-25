@@ -127,7 +127,7 @@ fn mode_descriptions_come_from_the_tlp_keys_of_every_language() {
     let snapshot = sample(1, Some(true));
     let scene = scene::build(&scene::View { snapshot: &snapshot, warning: None, dragging: None }, &crate::data::strings::Strings::english());
     let descriptions: Vec<_> = scene.items.iter().filter_map(|i| if let scene::Draw::Mode { description, .. } = &i.draw { Some(description.as_str()) } else { None }).collect();
-    assert_eq!(descriptions, ["Performance on the charger, balanced on battery", "Full speed, turbo on", "TLP's battery settings", "No turbo, CPU capped at 60 %, deepest PCIe power saving"]);
+    assert_eq!(descriptions, ["Performance on the charger, power saver on battery", "Full speed, turbo on", "Balanced speed and power use", "No turbo, CPU capped at 60 %, deepest PCIe power saving"]);
     for (lang, text) in [
         ("en", include_str!("../../../../../desktop/share/sky-desktop/strings/en.json")),
         ("ua", include_str!("../../../../../desktop/share/sky-desktop/strings/ua.json")),

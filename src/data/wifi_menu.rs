@@ -72,6 +72,30 @@ pub struct WifiRow {
     pub is_slave: bool,
     /// Stock ConnectionDetailsModel sections, prepared by the NM model.
     pub details: Vec<WifiDetailSection>,
+    /// The saved key of the network in use, for the line under its details.
+    pub saved_key: SavedKey,
+}
+
+/// The saved key of the network in use (`handler.cpp:223-268,1030-1059` `requestWifiCode`: the profile's secret, asked of
+/// NetworkManager only while its details are shown). `Debug` never prints the key.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum SavedKey {
+    /// Nothing to show: an open or enterprise network, a key NetworkManager does not keep, or it would not give it.
+    #[default]
+    None,
+    /// The network is connected and its profile keeps a key: the line is there, its value is on its way.
+    Expected,
+    Known(String),
+}
+
+impl std::fmt::Debug for SavedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SavedKey::None => "None",
+            SavedKey::Expected => "Expected",
+            SavedKey::Known(_) => "Known(<hidden>)",
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -116,6 +140,8 @@ pub enum WifiCommand {
     RequestScan,
     SetAirplane(bool),
     SetHotspot(bool),
+    /// The details of this connected network are shown (`None`: no longer): its saved key is asked for, or forgotten.
+    ShowSavedKey(Option<WifiRowKey>),
 }
 
 /// `networkmodel.cpp:202-228`: raw read-only NM objects used to reconstruct rows.
@@ -181,6 +207,9 @@ pub struct NmProfile {
     pub is_slave: bool,
     /// `802-11-wireless.mode` (`ap` = a hotspot profile: never a row of the list).
     pub mode: String,
+    /// The name of the key NetworkManager keeps for this profile in `802-11-wireless-security` (`psk` for WPA-PSK and SAE,
+    /// `wep-key<tx-keyidx>` for WEP); `None` for open, OWE and enterprise profiles and for a key flagged not-saved.
+    pub secret_key: Option<String>,
 }
 
 /// `networkmodel.cpp:346-402,762-799`: current active connection.
@@ -250,6 +279,9 @@ pub trait NmBus: Send + Sync + 'static {
     fn action(&self, action: NmAction) -> Result<String, String>;
     /// `networkmodel.cpp:228-345`: publish NM signal notifications, without polling.
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String>;
+    /// `Settings.Connection.GetSecrets("802-11-wireless-security")` of a saved profile (`handler.cpp:262`): that setting's
+    /// secrets. Called only while the profile's details are shown.
+    fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String>;
 }
 
 /// `networkmodel.cpp:560,1260`: approximate NMQt's best supported AP security.
@@ -303,6 +335,25 @@ fn wifi_details(device: &NmDevice, ap: Option<&NmAp>, profile: &NmProfile, activ
         if !ipv4.entries.is_empty() { sections.push(ipv4); }
     }
     sections
+}
+
+/// The name of the key a saved profile keeps (`handler.cpp:1039-1053`: `psk` for WPA-PSK and SAE; WEP's `wep-key<tx-keyidx>`
+/// as the owner asked, which stock's QR code leaves out). `flags` is `psk-flags` / `wep-key-flags`: 4 = not saved, 8 = not
+/// required (`NMSettingSecretFlags`); an agent-owned key (1) is still given by GetSecrets through the session's agent.
+pub fn secret_key_name(key_mgmt: &str, flags: u32, wep_index: u32) -> Option<String> {
+    if flags & (4 | 8) != 0 {
+        return None;
+    }
+    match key_mgmt {
+        "wpa-psk" | "wpa-none" | "sae" => Some("psk".into()),
+        "none" => Some(format!("wep-key{}", wep_index.min(3))),
+        _ => None,
+    }
+}
+
+/// The key named `name` in GetSecrets' `802-11-wireless-security` answer; an empty one is no key.
+pub fn secret_value(secrets: &HashMap<String, OwnedValue>, name: &str) -> Option<String> {
+    secrets.get(name).and_then(|v| v.try_clone().ok()).and_then(|v| String::try_from(v).ok()).filter(|s| !s.is_empty())
 }
 
 /// `uiutils.cpp:583-625`.
@@ -412,6 +463,8 @@ fn build_rows(
                 last_used: profile.timestamp,
                 is_slave: profile.is_slave,
                 details: wifi_details(device, ap, profile, active.is_some_and(|a| a.state == 2), profile.security),
+                // the worker puts the value in while the details are shown (`worker::Worker::saved_key`)
+                saved_key: if active.is_some_and(|a| a.state == 2) && profile.secret_key.is_some() { SavedKey::Expected } else { SavedKey::None },
             });
         }
         for (ssid, ap) in networks {
@@ -443,6 +496,7 @@ fn build_rows(
                 last_used: 0,
                 is_slave: false,
                 details: wifi_details(device, Some(ap), &NmProfile { ssid: ssid.clone(), ..NmProfile::default() }, false, security_from_ap(ap)),
+                saved_key: SavedKey::None,
             });
         }
     }

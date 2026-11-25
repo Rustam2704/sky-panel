@@ -61,12 +61,17 @@ pub enum PowerCommand { SetBrightness { display: String, raw: i32 }, SetMode(Mod
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputDevice { pub name: String, pub touchpad: bool, pub touchscreen: bool, pub enabled: bool }
 
+/// TLP's own record of the power profile: the one it applied last and the one it assigns to the power source of that run
+/// (`TLP_PROFILE_AC` / `TLP_PROFILE_BAT`; `None` for an unknown source or an unreadable configuration).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile { pub active: Mode, pub assigned: Option<Mode> }
+
 /// Every external fact and effect, so the worker can be driven without a live bus.
 pub trait PowerBus: Send + Sync {
-    fn saved_mode(&self) -> Result<Mode, String>;
-    fn active_profile(&self) -> Result<Option<Mode>, String>;
+    /// `None` while TLP has applied no profile yet.
+    fn profile(&self) -> Result<Option<Profile>, String>;
+    /// `Auto` hands the choice back to TLP (`tlp start`); a profile holds until TLP's next power-source change.
     fn apply_mode(&self, mode: Mode) -> Result<(), String>;
-    fn save_mode(&self, mode: Mode) -> Result<(), String>;
     fn battery(&self) -> Result<Option<Battery>, String>;
     fn displays(&self) -> Result<Vec<Display>, String>;
     fn input_devices(&self) -> Result<Vec<InputDevice>, String>;
@@ -110,8 +115,13 @@ pub fn percent_to_raw(percent: u32, max: i32) -> i32 {
     ((i64::from(percent.min(100)) * i64::from(max) + 50) / 100) as i32
 }
 
-fn mode_shown(saved: Mode, active: Option<Mode>) -> Mode {
-    if saved == Mode::Auto { saved } else { active.unwrap_or(saved) }
+/// TLP is the one owner of the mode (its udev rule switches on every charger change, `TLP_AUTO_SWITCH=1`): the menu shows
+/// Auto while the active profile is the one TLP assigns to the power source, else the profile picked by hand.
+fn mode_shown(profile: Option<Profile>) -> Mode {
+    match profile {
+        Some(Profile { active, assigned }) if assigned != Some(active) => active,
+        _ => Mode::Auto,
+    }
 }
 
 fn sorted_displays(mut displays: Vec<Display>) -> Vec<Display> {
@@ -137,14 +147,13 @@ struct Worker {
     wake: Box<dyn Fn() + Send>,
     snapshot: PowerSnapshot,
     visible: bool,
-    saved: Mode,
     devices: Vec<InputDevice>,
     errors: HashMap<&'static str, String>,
 }
 
 impl Worker {
     fn new(bus: Arc<dyn PowerBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<PowerSnapshot>>, wake: Box<dyn Fn() + Send>) -> Self {
-        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), visible: false, saved: Mode::Auto, devices: Vec::new(), errors: HashMap::new() }
+        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), visible: false, devices: Vec::new(), errors: HashMap::new() }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
@@ -159,9 +168,7 @@ impl Worker {
                 if tx.send(Message::Event).is_err() { break; }
             }
         });
-        // `apply()`: the session restores the saved choice once, before serving commands.
-        if let Some(mode) = self.read("saved-mode", |bus| bus.saved_mode()) { self.saved = mode; }
-        if let Err(error) = self.bus.apply_mode(self.saved) { self.warn("apply-mode", &error); }
+        // No profile is applied at start: tlp.service applied one at boot and TLP's udev rule on each charger change.
         self.read_mode();
         self.read_displays();
         self.read_devices();
@@ -198,10 +205,11 @@ impl Worker {
         self.errors.insert(what, error.to_string());
     }
 
-    fn read_mode(&mut self) {
-        if let Some(active) = self.read("active-profile", |bus| bus.active_profile()) {
-            self.snapshot.mode = mode_shown(self.saved, active);
-        } else { self.snapshot.mode = self.saved; }
+    /// The shown mode; `None` when TLP's record could not be read (the last shown mode stays).
+    fn read_mode(&mut self) -> Option<Option<Profile>> {
+        let profile = self.read("profile", |bus| bus.profile())?;
+        self.snapshot.mode = mode_shown(profile);
+        Some(profile)
     }
 
     fn read_displays(&mut self) {
@@ -218,7 +226,6 @@ impl Worker {
 
     fn read_visible(&mut self) {
         if let Some(battery) = self.read("battery", |bus| bus.battery()) { self.snapshot.battery = battery; }
-        if let Some(saved) = self.read("saved-mode", |bus| bus.saved_mode()) { self.saved = saved; }
         self.read_mode();
         self.read_displays();
         self.read_devices();
@@ -250,16 +257,12 @@ impl Worker {
                 self.snapshot.mode_failed = false;
                 self.publish();
                 let applied = self.bus.apply_mode(mode);
-                let active = self.read("active-profile", |bus| bus.active_profile()).flatten();
+                let profile = self.read_mode().flatten();
                 let success = match applied {
-                    Ok(()) if mode == Mode::Auto || active == Some(mode) => match self.bus.save_mode(mode) {
-                        Ok(()) => { self.saved = mode; true }
-                        Err(error) => { self.warn("save-mode", &error); false }
-                    },
+                    Ok(()) if mode == Mode::Auto || profile.is_some_and(|p| p.active == mode) => true,
                     Ok(()) => { self.warn("set-mode", "active profile does not match"); false }
                     Err(error) => { self.warn("set-mode", &error); false }
                 };
-                self.snapshot.mode = if success { mode } else { active.unwrap_or(self.saved) };
                 self.snapshot.mode_busy = false;
                 self.snapshot.mode_failed = !success;
             }
@@ -302,10 +305,11 @@ mod event_tests {
     struct FakeBus { state: Mutex<(Option<Battery>, Mode)>, reads: AtomicUsize }
 
     impl PowerBus for FakeBus {
-        fn saved_mode(&self) -> Result<Mode, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(self.state.lock().unwrap().1) }
-        fn active_profile(&self) -> Result<Option<Mode>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Some(self.state.lock().unwrap().1)) }
+        fn profile(&self) -> Result<Option<Profile>, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Profile { active: self.state.lock().unwrap().1, assigned: Some(Mode::Performance) }))
+        }
         fn apply_mode(&self, _: Mode) -> Result<(), String> { Ok(()) }
-        fn save_mode(&self, _: Mode) -> Result<(), String> { Ok(()) }
         fn battery(&self) -> Result<Option<Battery>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(self.state.lock().unwrap().0.clone()) }
         fn displays(&self) -> Result<Vec<Display>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Vec::new()) }
         fn input_devices(&self) -> Result<Vec<InputDevice>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Vec::new()) }

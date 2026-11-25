@@ -25,6 +25,7 @@ use super::app::{App, Globals, Plain};
 use super::protocols::plasma_shell::client::org_kde_plasma_surface::OrgKdePlasmaSurface;
 use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
 use super::surfaces::{self, Kind, SurfaceData, Ui};
+use crate::data::proc::LiveKind;
 use crate::render::text::Raster;
 
 /// `plasmarc` `[PlasmaToolTips] Delay` default (`ToolTipArea::loadSettings`).
@@ -177,6 +178,55 @@ impl TipModel {
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------------
+// the live refresh (owner 25.11: the cpu, gpu and memory tooltips show fresh numbers every 0.5 s while they are up)
+
+/// The refresh step of a live tooltip.
+pub const LIVE_MS: u64 = 500;
+
+/// What the glue does with the one refresh timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveAct {
+    /// insert the repeating [`LIVE_MS`] timer
+    Arm,
+    /// remove it
+    Disarm,
+    Nothing,
+}
+
+/// Whether the tooltip on screen is a live one, and whose: the timer exists exactly while this holds an owner.
+#[derive(Debug, Default)]
+pub struct LiveRefresh {
+    on: Option<(Owner, LiveKind)>,
+}
+
+impl LiveRefresh {
+    /// The tooltip of `owner` is up (a first show, a move to another item, or a redraw); `kind` = it is a live item's.
+    pub fn shown(&mut self, owner: &Owner, kind: Option<LiveKind>) -> LiveAct {
+        let was = self.on.is_some();
+        self.on = kind.map(|k| (owner.clone(), k));
+        match (was, self.on.is_some()) {
+            (false, true) => LiveAct::Arm,
+            (true, false) => LiveAct::Disarm,
+            _ => LiveAct::Nothing,
+        }
+    }
+
+    /// The tooltip went away (hidden, failed, its panel gone).
+    pub fn hidden(&mut self) -> LiveAct {
+        if self.on.take().is_some() { LiveAct::Disarm } else { LiveAct::Nothing }
+    }
+
+    pub fn current(&self) -> Option<(&Owner, LiveKind)> {
+        self.on.as_ref().map(|(o, k)| (o, *k))
+    }
+
+    /// `true` when `owner`'s tooltip of `kind` is the live one now (a redraw keeps its sampler and reserved width).
+    pub fn is(&self, owner: &Owner, kind: LiveKind) -> bool {
+        self.current() == Some((owner, kind))
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------
 // placement
 
 /// An integer rectangle in global logical px, Qt semantics (`right = x + w - 1`).
@@ -279,6 +329,12 @@ pub struct Layout {
 /// `implicitWidth` of 219 and the item 235); the item is that plus `largeSpacing` on each side; the dialog grows it by the frame's margins
 /// (`QSize::grownBy(padding())`, 4 px each side from the `hint-*-margin` of the theme's `widgets/tooltip` frame).
 pub fn layout(ui: &mut Ui, text: &str, dpr: f64) -> Layout {
+    layout_reserving(ui, text, None, dpr)
+}
+
+/// [`layout`] with the text column at least as wide as `reserve` (a live tooltip keeps the width of its widest value, so the window
+/// does not move while the numbers change); the lines and the height are `text`'s.
+pub fn layout_reserving(ui: &mut Ui, text: &str, reserve: Option<&str>, dpr: f64) -> Layout {
     let style = ui.style(HEADING_FACTOR, dpr);
     let mut lines = Vec::new();
     let mut max_w = 0.0f64;
@@ -295,6 +351,11 @@ pub fn layout(ui: &mut Ui, text: &str, dpr: f64) -> Layout {
     }
     if lines.is_empty() {
         return Layout { lines, line_height: 0.0, baseline: 0.0, size: (0, 0) };
+    }
+    for paragraph in reserve.unwrap_or_default().split('\n').filter(|p| !p.is_empty()) {
+        for line in ui.wrap(paragraph, &style, MAX_TEXT_WIDTH) {
+            max_w = max_w.max(ui.engine.shape(&line, &style).width);
+        }
     }
     let text_w = max_w.min(MAX_TEXT_WIDTH).ceil();
     let text_h = (lines.len() as f64 * line_height).ceil();
@@ -598,6 +659,22 @@ mod tests {
         let panel2 = IRectQ { x: 2880, y: 0, w: 2057, h: 47 };
         let (x, y) = place((1900.0, 4.0, 150.0, 39.0), panel2, second, (243, 45));
         assert_eq!((x, y), (2880 + 2057 - 243, 47));
+    }
+
+    #[test]
+    fn the_live_timer_exists_only_while_a_live_tooltip_is_shown() {
+        let mut l = LiveRefresh::default();
+        assert_eq!(l.shown(&who("clock"), None), LiveAct::Nothing, "a plain tooltip arms nothing");
+        assert_eq!(l.shown(&who("cpu"), Some(LiveKind::Cpu)), LiveAct::Arm);
+        assert!(l.is(&who("cpu"), LiveKind::Cpu));
+        assert_eq!(l.shown(&who("cpu"), Some(LiveKind::Cpu)), LiveAct::Nothing, "a redraw keeps the one timer");
+        assert_eq!(l.shown(&who("gpu"), Some(LiveKind::Gpu)), LiveAct::Nothing, "cpu -> gpu inside the 200 ms: the timer stays");
+        assert!(l.is(&who("gpu"), LiveKind::Gpu) && !l.is(&who("cpu"), LiveKind::Cpu));
+        assert_eq!(l.shown(&who("clock"), None), LiveAct::Disarm, "gpu -> clock: the timer goes");
+        assert_eq!(l.current(), None);
+        assert_eq!(l.shown(&who("memory"), Some(LiveKind::Memory)), LiveAct::Arm);
+        assert_eq!(l.hidden(), LiveAct::Disarm);
+        assert_eq!(l.hidden(), LiveAct::Nothing, "a second hide does nothing");
     }
 
     #[test]

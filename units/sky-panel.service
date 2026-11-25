@@ -2,7 +2,7 @@
 Description=sky-panel: the owner's top panel in Rust, one layer-shell surface per output (setup/lab)
 PartOf=graphical-session.target
 # After KWin is up (plasma-core.target is after plasma-kwin_wayland.service) and the session settings are applied; nothing visual waits for it
-After=plasma-core.target sky-session-prep.service
+After=plasma-core.target
 # Owner 11.11: the panel must never need a start by hand, and a crash loop must not spin. What limits the pace is the growing pause
 # between automatic restarts (RestartSteps below): a panel that cannot start is tried about once in 5 s for as long as it takes and
 # comes back by itself when the cause is gone. Measured 11.11 on systemd 262 with a start that fails at once: starts at

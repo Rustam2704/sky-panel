@@ -8,14 +8,18 @@
 //! transparent non-clickable pixel"; the stock desktop keeps its file icons). The notification centre and the clipboard history open
 //! from that corner. Why a panel: on the stock desktop an applet's container is at least 64 x 64 px (`AppletsLayout.minimumItemWidth`
 //! = 3 grid units, rounded up to the 16 px cells), draws the applet's icon and takes its clicks; a panel view is the other stock home
-//! of an applet, and stock Plasma keeps these two in a panel (the system tray). These two are
+//! of an applet, and stock Plasma keeps these two in a panel (the system tray). The same panel keeps the stock device notifier
+//! (`org.kde.plasma.devicenotifier`, "Disks & Devices", setup-83 DEV): in the stock panel it was a system tray item, the only place that
+//! offers "mount and open" and "safely remove" for a plugged stick (kded `devicenotifications` only tells, without actions). Its popup
+//! opens by itself when a device is added (its own `popupOnNewDevice`, default on, `devicenotifier/qml/main.qml` `onLastUdiChanged`),
+//! from the same corner as the other two; it has no global key of its own (stock gives it none). The first two are
 //! what starts plasmashell's services: the notification server (`org.freedesktop.Notifications`) is created by the applet's QML
 //! (`NotificationsModel::NotificationsModel()` calls `Server::self().init()`, libnotificationmanager/notificationsmodel.cpp:47) and
 //! Klipper by the clipboard applet's (`Klipper::self()`, klipper/declarative/klipperinterface.cpp:12). plasmashell creates an applet's
 //! QML only for a containment that has a view, that is, whose screen is connected (libplasma containmentview.cpp:125,
 //! containmentitem.cpp:81). An applet in the containment of an unplugged output is in the config and starts nothing: measured 11.11,
 //! both applets lived in the containment of DP-1 (added there 10.11), plasmashell started with eDP-1 alone, and the bus had neither a
-//! notification server nor Klipper. So "present" means present in the containments of THIS output, for all three applets.
+//! notification server nor Klipper. So "present" means present in the containments of THIS output, for every applet.
 //!
 //! # Why a host at all
 //! `ShellCorona::activateLauncherMenu(screen)` (plasma-workspace `shell/shellcorona.cpp:2958-2985`, tag v6.8.2) walks the containments of
@@ -62,6 +66,7 @@ pub const IFACE: &str = "org.kde.PlasmaShell";
 pub const KICKOFF_PLUGIN: &str = "org.kde.plasma.kickoff";
 const NOTIFICATIONS_PLUGIN: &str = "org.kde.plasma.notifications";
 const CLIPBOARD_PLUGIN: &str = "org.kde.plasma.clipboard";
+const DEVICENOTIFIER_PLUGIN: &str = "org.kde.plasma.devicenotifier";
 /// The own panel containment of the service applets (a QML package, the host demands QML: it places the applet items and lets nothing
 /// be seen or clicked). Installed with the share of the host; [`ENSURE_SERVICE_JS`] names it as a literal.
 pub const SERVICE_PANEL_PLUGIN: &str = "org.sky.svc";
@@ -85,12 +90,17 @@ struct Applet {
     key: &'static str,
 }
 
-const APPLETS: [Applet; 3] = [
+const APPLETS: [Applet; 4] = [
     Applet { plugin: KICKOFF_PLUGIN, placement: Placement::Lever, key: "" },
     // Meta+N opens the notification centre (owner 12.11); the clipboard history has Klipper's own Meta+V
     Applet { plugin: NOTIFICATIONS_PLUGIN, placement: Placement::ServicePanel, key: "Meta+N" },
     Applet { plugin: CLIPBOARD_PLUGIN, placement: Placement::ServicePanel, key: "" },
+    // opens by itself on a new device; stock has no default key for it, the owner chooses one (setup-83 DEV report)
+    Applet { plugin: DEVICENOTIFIER_PLUGIN, placement: Placement::ServicePanel, key: "" },
 ];
+
+/// The service applets: every applet of [`APPLETS`] after the launcher.
+const SERVICE_APPLETS: usize = APPLETS.len() - 1;
 
 /// Request of `Containment.addWidget(plugin, x, y, w, h)` (containment-item px = logical px of the output). The desktop layout puts the
 /// applet CONTAINER at `16 * round(y / 16)` (cell grid, `GridLayoutManager::cellBasedGeometry`, cell = `iconSizes.small` = 16) below the
@@ -388,8 +398,8 @@ struct Slot {
     screen_known: bool,
     /// the last `ensure` ended in `present` / `added`: the output has its host (`no-screen`, `no-desktop` and a failed call do not)
     ensured: bool,
-    /// each service applet (notifications, clipboard) was present or added on the last attempt for this output
-    service_ensured: [bool; 2],
+    /// each service applet (notifications, clipboard, device notifier) was present or added on the last attempt for this output
+    service_ensured: [bool; SERVICE_APPLETS],
 }
 
 /// The state behind the decision: which outputs the panel knows, where they are, and what plasmashell was told. Pure; the worker only
@@ -457,7 +467,7 @@ impl Host {
             slot.declared = None;
             slot.screen_known = false;
             slot.ensured = false;
-            slot.service_ensured = [false; 2];
+            slot.service_ensured = [false; SERVICE_APPLETS];
         }
     }
 
@@ -816,7 +826,7 @@ mod tests {
         }
         let s = ensure_service_script("DP-3", NOTIFICATIONS_PLUGIN, true, "Meta+N");
         assert!(s.trim_end().ends_with("skyEnsureService(\"DP-3\", \"org.kde.plasma.notifications\", true, \"Meta+N\");"));
-        assert_eq!((APPLETS[1].key, APPLETS[2].key), ("Meta+N", ""));
+        assert_eq!((APPLETS[1].key, APPLETS[2].key, APPLETS[3].key), ("Meta+N", "", ""));
         assert_eq!(parse_outcome("no-package 0,0,10,10").map(|o| o.status), Some(Status::NoPackage));
     }
 
@@ -996,6 +1006,27 @@ mod tests {
         }
     }
 
+    /// setup-83 DEV: the stock device notifier (mount and open, safely remove) lives in the service panel of every output, keyless
+    #[test]
+    fn the_device_notifier_is_a_keyless_service_applet_of_every_output() {
+        let notifier = APPLETS.iter().filter(|a| a.plugin == DEVICENOTIFIER_PLUGIN).collect::<Vec<_>>();
+        assert_eq!(notifier.len(), 1);
+        assert_eq!((notifier[0].placement, notifier[0].key), (Placement::ServicePanel, ""));
+        assert_eq!(SERVICE_APPLETS, 3);
+        let s = ensure_service_script("eDP-1", DEVICENOTIFIER_PLUGIN, false, "");
+        assert!(s.trim_end().ends_with("skyEnsureService(\"eDP-1\", \"org.kde.plasma.devicenotifier\", false, \"\");"));
+        // a ready output missing only the device notifier is asked again
+        let mut h = Host::new();
+        h.apply(Event::ShellUp);
+        h.apply(Event::OutputAdded("A".into()));
+        let present = Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None };
+        h.ensured("A", Some(&present));
+        h.service_ensured("A", 0, Some(&present));
+        h.service_ensured("A", 1, Some(&present));
+        h.service_ensured("A", 2, None);
+        assert_eq!(ensure_of(h.apply(Event::DesktopReady("A".into()))), ["A"]);
+    }
+
     #[test]
     fn absent_service_applet_is_added_once() {
         for applet in &APPLETS[1..] {
@@ -1021,14 +1052,14 @@ mod tests {
     fn each_output_gets_its_own_service_applets() {
         // the service panel of B has none yet although the one of A has both: B gets its own (what "absent" means is the script's business)
         let mut fake = Fake::new(Ok("present 0,0,1920,1080".into()));
-        fake.replies = ["present", "absent", "added", "absent", "added", "present", "absent", "added", "absent", "added"]
+        fake.replies = ["present", "absent", "added", "absent", "added", "absent", "added", "present", "absent", "added", "absent", "added", "absent", "added"]
             .into_iter()
             .map(|status| Ok(format!("{status} 0,0,1920,1080")))
             .collect();
         run(vec![Event::ShellUp, Event::OutputAdded("A".into()), Event::OutputAdded("B".into())], &mut fake);
-        assert_eq!(fake.scripts.len(), 10);
+        assert_eq!(fake.scripts.len(), 14);
         for output in ["A", "B"] {
-            for plugin in [NOTIFICATIONS_PLUGIN, CLIPBOARD_PLUGIN] {
+            for plugin in [NOTIFICATIONS_PLUGIN, CLIPBOARD_PLUGIN, DEVICENOTIFIER_PLUGIN] {
                 let call = format!("skyEnsureService(\"{output}\", \"{plugin}\", true, \"");
                 assert_eq!(fake.scripts.iter().filter(|s| s.contains(&call)).count(), 1, "{output} {plugin}");
             }
@@ -1038,14 +1069,15 @@ mod tests {
     #[test]
     fn plasmashell_restart_reensures_service_applets() {
         let mut fake = Fake::new(Ok("present 0,0,1920,1080".into()));
-        fake.replies = ["present", "absent", "added", "absent", "added", "present", "absent", "added", "absent", "added"]
+        fake.replies = ["present", "absent", "added", "absent", "added", "absent", "added", "present", "absent", "added", "absent", "added", "absent", "added"]
             .into_iter()
             .map(|status| Ok(format!("{status} 0,0,1920,1080")))
             .collect();
         run(vec![Event::ShellUp, Event::OutputAdded("A".into()), Event::ShellDown, Event::ShellUp], &mut fake);
-        assert_eq!(fake.scripts.len(), 10);
+        assert_eq!(fake.scripts.len(), 14);
         assert_eq!(service_adds(&fake, NOTIFICATIONS_PLUGIN), 2);
         assert_eq!(service_adds(&fake, CLIPBOARD_PLUGIN), 2);
+        assert_eq!(service_adds(&fake, DEVICENOTIFIER_PLUGIN), 2);
     }
 
     #[test]
@@ -1090,7 +1122,7 @@ mod tests {
             ],
             &mut fake,
         );
-        assert_eq!(fake.scripts.len(), 3, "a geometry change needs no further script");
+        assert_eq!(fake.scripts.len(), 4, "a geometry change needs no further script");
         assert_eq!(
             fake.rects,
             [
@@ -1144,7 +1176,7 @@ mod tests {
             ],
             &mut fake,
         );
-        assert_eq!(fake.scripts.len(), 6);
+        assert_eq!(fake.scripts.len(), 8);
         assert_eq!(fake.rects.len(), 2);
     }
 
@@ -1159,7 +1191,7 @@ mod tests {
     #[test]
     fn a_desktop_report_asks_again_an_output_that_has_no_host_and_nothing_else() {
         let mut fake = Fake::new(Ok("no-screen 0,0,0,0".into()));
-        fake.replies = ["no-screen", "absent", "added", "absent", "added", "absent", "added"]
+        fake.replies = ["no-screen", "absent", "added", "absent", "added", "absent", "added", "absent", "added"]
             .into_iter()
             .map(|status| Ok(format!("{status} 0,0,1920,1080")))
             .collect();
@@ -1172,7 +1204,7 @@ mod tests {
             ],
             &mut fake,
         );
-        assert_eq!(fake.scripts.len(), 7, "no-screen, then all three applets added");
+        assert_eq!(fake.scripts.len(), 9, "no-screen, then all four applets added");
         assert_eq!(fake.rects, [("DP-3".to_string(), [0, 43, 1920, 1037])]);
     }
 
@@ -1185,6 +1217,7 @@ mod tests {
         let present = Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None };
         h.service_ensured("A", 0, Some(&present));
         h.service_ensured("A", 1, Some(&present));
+        h.service_ensured("A", 2, Some(&present));
         assert!(h.apply(Event::DesktopReady("A".into())).is_empty(), "ensured: idempotent");
         assert!(h.apply(Event::DesktopReady("ghost".into())).is_empty(), "unknown output");
         // `present` counts as ensured too; `no-desktop` and a failed call do not
@@ -1194,6 +1227,7 @@ mod tests {
         h.ensured("B", Some(&Ensured { outcome: Outcome { status: Status::Present, screen: [0, 0, 100, 100] }, declared: None }));
         h.service_ensured("B", 0, Some(&present));
         h.service_ensured("B", 1, Some(&present));
+        h.service_ensured("B", 2, Some(&present));
         assert!(h.apply(Event::DesktopReady("B".into())).is_empty());
         h.apply(Event::OutputAdded("C".into()));
         h.ensured("C", None);
@@ -1209,6 +1243,7 @@ mod tests {
         h.ensured("A", Some(&present));
         h.service_ensured("A", 0, Some(&Ensured { outcome: Outcome { status: Status::NoDesktop, screen: [0, 0, 100, 100] }, declared: None }));
         h.service_ensured("A", 1, Some(&present));
+        h.service_ensured("A", 2, Some(&present));
         assert_eq!(ensure_of(h.apply(Event::DesktopReady("A".into()))), ["A"]);
         h.service_ensured("A", 0, Some(&present));
         assert!(h.apply(Event::DesktopReady("A".into())).is_empty());

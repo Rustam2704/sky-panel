@@ -4,7 +4,8 @@ use std::time::Duration;
 
 #[derive(Default)]
 struct Fake {
-    saved: Mutex<Mode>,
+    /// The profile TLP assigns to the current power source.
+    assigned: Mutex<Option<Mode>>,
     active: Mutex<Option<Mode>>,
     unreadable: AtomicBool,
     fail: AtomicBool,
@@ -16,21 +17,18 @@ struct Fake {
     start_gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 impl PowerBus for Fake {
-    fn saved_mode(&self) -> Result<Mode, String> { Ok(*self.saved.lock().unwrap()) }
-    fn active_profile(&self) -> Result<Option<Mode>, String> {
-        if self.unreadable.load(Ordering::SeqCst) { Err("unreadable".into()) } else { Ok(*self.active.lock().unwrap()) }
+    fn profile(&self) -> Result<Option<Profile>, String> {
+        if self.unreadable.load(Ordering::SeqCst) { return Err("unreadable".into()); }
+        Ok(self.active.lock().unwrap().map(|active| Profile { active, assigned: *self.assigned.lock().unwrap() }))
     }
     fn apply_mode(&self, mode: Mode) -> Result<(), String> {
         if let Some(gate) = self.start_gate.lock().unwrap().take() { let _ = gate.recv(); }
         if self.fail.load(Ordering::SeqCst) { Err("failed".into()) } else {
-            if mode != Mode::Auto { *self.active.lock().unwrap() = Some(mode); }
+            self.writes.lock().unwrap().push(mode);
+            let next = if mode == Mode::Auto { *self.assigned.lock().unwrap() } else { Some(mode) };
+            *self.active.lock().unwrap() = next;
             Ok(())
         }
-    }
-    fn save_mode(&self, mode: Mode) -> Result<(), String> {
-        self.writes.lock().unwrap().push(mode);
-        *self.saved.lock().unwrap() = mode;
-        Ok(())
     }
     fn battery(&self) -> Result<Option<Battery>, String> { Ok(None) }
     fn displays(&self) -> Result<Vec<Display>, String> { Ok(self.displays.lock().unwrap().clone()) }
@@ -79,35 +77,47 @@ fn conversion_matches_python() {
 fn mode_words_and_shown() {
     for mode in Mode::ALL { assert_eq!(Mode::from_word(mode.word()), Some(mode)); }
     assert_eq!(Mode::from_word("unknown"), None);
-    assert_eq!(mode_shown(Mode::Auto, Some(Mode::Performance)), Mode::Auto);
-    assert_eq!(mode_shown(Mode::Balanced, Some(Mode::Performance)), Mode::Performance);
-    assert_eq!(mode_shown(Mode::Balanced, None), Mode::Balanced);
+    let p = |active, assigned| Some(Profile { active, assigned });
+    assert_eq!(mode_shown(p(Mode::PowerSaver, Some(Mode::PowerSaver))), Mode::Auto);
+    assert_eq!(mode_shown(p(Mode::Balanced, Some(Mode::Performance))), Mode::Balanced);
+    assert_eq!(mode_shown(p(Mode::Performance, None)), Mode::Performance);
+    assert_eq!(mode_shown(None), Mode::Auto);
 }
 
 #[test]
-fn worker_shows_saved_mode_or_active_profile() {
+fn worker_shows_tlp_state_and_applies_nothing_at_start() {
+    // on battery TLP assigns power saver: Auto is shown while it is active
     let auto = Arc::new(Fake::default());
-    *auto.active.lock().unwrap() = Some(Mode::Performance);
-    let (handle, _rx) = handle(auto);
-    assert_eq!(handle.snapshot().mode, Mode::Auto);
+    *auto.assigned.lock().unwrap() = Some(Mode::PowerSaver);
+    *auto.active.lock().unwrap() = Some(Mode::PowerSaver);
+    let (handle, rx) = handle(Arc::clone(&auto));
+    handle.set_visible(true);
+    await_snapshot(&handle, &rx, |s| s.mode == Mode::Auto);
 
-    let balanced = Arc::new(Fake::default());
-    *balanced.saved.lock().unwrap() = Mode::Balanced;
-    *balanced.active.lock().unwrap() = Some(Mode::Performance);
-    balanced.fail.store(true, Ordering::SeqCst);
-    let (handle, rx) = self::handle(balanced);
-    await_snapshot(&handle, &rx, |s| s.mode == Mode::Performance);
+    // a profile picked by hand (TLP holds it until the power source changes) is shown as itself
+    let picked = Arc::new(Fake::default());
+    *picked.assigned.lock().unwrap() = Some(Mode::Performance);
+    *picked.active.lock().unwrap() = Some(Mode::Balanced);
+    let (handle, rx) = self::handle(Arc::clone(&picked));
+    await_snapshot(&handle, &rx, |s| s.mode == Mode::Balanced);
+    // the charger came: TLP switched to its profile, the file event re-reads it
+    *picked.active.lock().unwrap() = Some(Mode::Performance);
+    handle.set_visible(true);
+    await_snapshot(&handle, &rx, |s| s.mode == Mode::Auto);
 
     let unreadable = Arc::new(Fake::default());
-    *unreadable.saved.lock().unwrap() = Mode::Balanced;
     unreadable.unreadable.store(true, Ordering::SeqCst);
-    let (handle, rx) = self::handle(unreadable);
-    await_snapshot(&handle, &rx, |s| s.mode == Mode::Balanced);
+    let (handle, _rx) = self::handle(Arc::clone(&unreadable));
+    handle.set_visible(true);
+    assert_eq!(handle.snapshot().mode, Mode::Auto);
+    for fake in [auto, picked, unreadable] { assert!(fake.writes.lock().unwrap().is_empty(), "no profile applied at start"); }
 }
 
 #[test]
 fn mode_success_and_failure() {
     let fake = Arc::new(Fake::default());
+    *fake.assigned.lock().unwrap() = Some(Mode::Performance);
+    *fake.active.lock().unwrap() = Some(Mode::Performance);
     let (handle, rx) = handle(Arc::clone(&fake));
     handle.command(PowerCommand::SetMode(Mode::Balanced));
     let done = await_snapshot(&handle, &rx, |s| s.mode == Mode::Balanced && !s.mode_busy);
@@ -121,6 +131,12 @@ fn mode_success_and_failure() {
     assert_eq!(*fake.writes.lock().unwrap(), vec![Mode::Balanced]);
     handle.set_visible(true);
     await_snapshot(&handle, &rx, |s| !s.mode_failed);
+    // Auto hands the choice back to TLP: its profile for the power source is active again
+    fake.fail.store(false, Ordering::SeqCst);
+    handle.command(PowerCommand::SetMode(Mode::Auto));
+    let auto = await_snapshot(&handle, &rx, |s| s.mode == Mode::Auto && !s.mode_busy);
+    assert!(!auto.mode_failed);
+    assert_eq!(*fake.active.lock().unwrap(), Some(Mode::Performance));
 }
 
 #[test]

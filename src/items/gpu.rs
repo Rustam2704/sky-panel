@@ -336,6 +336,8 @@ pub struct GpuItem {
     shown_at: IRect,
     bounds: IRect,
     reading: Reading,
+    /// the shown tooltip's own 0.5 s reading (its text only); the strip's next pass clears it
+    tip: Option<Reading>,
     /// the picture of the level shown, at device size
     drawn: Option<Pixmap>,
     lit: bool,
@@ -356,6 +358,7 @@ impl GpuItem {
             shown_at: IRect::new(x0, y0, x0 + dev, y0 + dev),
             bounds,
             reading: Reading::ABSENT,
+            tip: None,
             drawn: None,
             lit: false,
             paints: 0,
@@ -380,13 +383,14 @@ impl GpuItem {
     }
 
     pub fn tooltip(&self) -> String {
-        self.reading.tooltip()
+        self.tip.as_ref().unwrap_or(&self.reading).tooltip()
     }
 
     /// A new poll result. The device rectangle that looks different now: the picture rectangle when the level changed.
     pub fn apply(&mut self, reading: Reading) -> Option<IRect> {
         let changed = reading.level != self.reading.level;
         self.reading = reading;
+        self.tip = None;
         if !changed {
             return None;
         }
@@ -409,6 +413,10 @@ impl Item for GpuItem {
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Gpu(reading) => self.apply(reading.clone()),
+            Feed::Tip(crate::data::proc::TipSample::Gpu(r)) => {
+                self.tip = Some(r.clone());
+                None
+            }
             _ => None,
         }
     }

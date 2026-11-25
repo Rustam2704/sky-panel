@@ -34,7 +34,7 @@ use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
 use crate::data::bluetooth_menu::{BtCommand, BtHandle, BtSnapshot, SystemBluez};
 use crate::data::strings::Strings;
-use crate::data::wifi_menu::{SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
+use crate::data::wifi_menu::{SavedKey, SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
 use crate::geometry;
 use crate::log;
 
@@ -352,10 +352,18 @@ impl WifiPopup {
     }
 
     fn collapse(&mut self) {
-        if matches!(self.expanded, Some(Expanded::Password(_)))
-            && let Some(h) = &self.handle
-        {
-            h.set_editing(false);
+        if let Some(h) = &self.handle {
+            match self.expanded {
+                Some(Expanded::Password(_)) => h.set_editing(false),
+                // the saved key is forgotten by the model, and this copy of it now
+                Some(Expanded::Active(_)) => h.command(WifiCommand::ShowSavedKey(None)),
+                _ => {}
+            }
+        }
+        for row in &mut self.snapshot.rows {
+            if matches!(row.saved_key, SavedKey::Known(_)) {
+                row.saved_key = SavedKey::Expected;
+            }
         }
         self.expanded = None;
         self.edit = Edit::default();
@@ -363,10 +371,13 @@ impl WifiPopup {
 
     fn expand(&mut self, to: Expanded) {
         self.collapse();
-        if matches!(to, Expanded::Password(_))
-            && let Some(h) = &self.handle
-        {
-            h.set_editing(true);
+        if let Some(h) = &self.handle {
+            match &to {
+                Expanded::Password(_) => h.set_editing(true),
+                // `ConnectionItem.qml`'s details: the key of the network in use is asked for while they are shown
+                Expanded::Active(key) => h.command(WifiCommand::ShowSavedKey(Some(key.clone()))),
+                Expanded::Note(_) => {}
+            }
         }
         let key = to.key().clone();
         self.expanded = Some(to);

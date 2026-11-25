@@ -198,6 +198,8 @@ pub struct App {
     pub(crate) telegram: TelegramFacts,
     /// step 3.2: the dock's models (one per panel) and the launcher list
     pub(crate) dock: super::dock_host::DockHost,
+    /// a drag of another program over the dock: the seat's data device, the slot under the drag and its activation timer
+    pub(crate) dnd: super::dock_dnd::DockDnd,
     /// Step 3.5: the click end of `org.sky.WindowMemory` (set in `run`) and the single writer of `digits.<output>.json` / `panel-screen.json`
     memory: Option<windowmemory::Client>,
     strip_files: Publisher,
@@ -282,6 +284,7 @@ impl App {
             strip_facts: None,
             telegram: TelegramFacts::default(),
             dock: super::dock_host::DockHost::new(&|k| std::env::var(k).ok()).with_theme(&|k| std::env::var(k).ok(), &theme_text, &start.session),
+            dnd: super::dock_dnd::DockDnd::new(smithay_client_toolkit::data_device_manager::DataDeviceManagerState::bind(globals, qh).ok()),
             memory: None,
             strip_files: Publisher::new(&start_dirs),
             tray: TrayCtl::new(&start.theme_text, &start.session),

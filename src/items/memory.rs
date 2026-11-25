@@ -53,6 +53,11 @@ impl Item for MemoryItem {
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Proc(sample) => self.apply(sample.memory),
+            // the shown tooltip's fresh reading: the text follows, the picture keeps the strip's pass
+            Feed::Tip(crate::data::proc::TipSample::Memory(m)) => {
+                self.reading = Some(*m);
+                None
+            }
             _ => None,
         }
     }

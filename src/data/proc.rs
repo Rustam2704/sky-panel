@@ -152,6 +152,114 @@ impl Sampler {
     }
 }
 
+/// The cpu item's `<tool>` text for a percent (`CPU: N%`).
+pub fn cpu_tooltip(pct: i64) -> String {
+    format!("CPU: {pct}%")
+}
+
+/// Which item a live tooltip refreshes (owner 25.11: the cpu, gpu and memory tooltips follow the load every 0.5 s while shown).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveKind {
+    Cpu,
+    Memory,
+    Gpu,
+}
+
+impl LiveKind {
+    /// The item kind of an area (`AreaInfo::kind`), when its tooltip is a live one.
+    pub fn of(kind: &str) -> Option<LiveKind> {
+        match kind {
+            "cpu" => Some(LiveKind::Cpu),
+            "memory" => Some(LiveKind::Memory),
+            "gpu" => Some(LiveKind::Gpu),
+            _ => None,
+        }
+    }
+}
+
+/// One fresh reading for a shown live tooltip: it updates the item's tooltip text only (the strip's picture keeps its 2 s pass).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TipSample {
+    Cpu(i64),
+    Memory(Memory),
+    Gpu(super::gpu::Reading),
+}
+
+impl TipSample {
+    /// The widest text this tooltip can show while it stays up (its width is reserved: the window does not jump when a value
+    /// gains a digit): the percent at 100, the used memory at the total.
+    pub fn reserve(&self) -> String {
+        match self {
+            TipSample::Cpu(_) => cpu_tooltip(100),
+            TipSample::Memory(m) => Memory { pct: 100, used_mb: m.total_mb, ..*m }.tooltip(),
+            TipSample::Gpu(r) if !r.present => r.tooltip(),
+            // `GPU: measuring` (a counter that went back) is a moment's text: its width is not kept for the whole show
+            TipSample::Gpu(_) => super::gpu::Reading { level: 4, percent: Some(100.0), present: true }.tooltip(),
+        }
+    }
+}
+
+/// The sampler of a shown live tooltip: its own counters, so the window of a tick is the time since the previous tick (0.5 s),
+/// apart from the strip's 2 s sampler. `prime` at show takes the starting counters; `sample` at each tick reads them again.
+#[derive(Debug)]
+pub struct TipSampler {
+    proc_root: PathBuf,
+    gpu_pattern: String,
+    cpu: Option<(i64, i64)>,
+    /// `(monotonic ms, rc6 ms)` of the previous read
+    gpu: Option<(f64, i64)>,
+}
+
+impl TipSampler {
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> TipSampler {
+        let gpu_pattern = env("SKY_GPU_GT").filter(|p| !p.is_empty()).unwrap_or_else(|| super::gpu::DEFAULT_GT_GLOB.to_string());
+        TipSampler { proc_root: root_from_env(env), gpu_pattern, cpu: None, gpu: None }
+    }
+
+    /// A new live tooltip of `kind` is up: the previous counters are forgotten and read anew. The reading returned holds what the
+    /// reserved width needs (the memory total, whether a GPU counter exists).
+    pub fn prime(&mut self, kind: LiveKind) -> Option<TipSample> {
+        self.cpu = None;
+        self.gpu = None;
+        self.sample(kind)
+    }
+
+    /// One tick: the share since the previous read (`None` = the file could not be read: the tooltip keeps its text).
+    pub fn sample(&mut self, kind: LiveKind) -> Option<TipSample> {
+        match kind {
+            LiveKind::Cpu => {
+                let stat = std::fs::read_to_string(self.proc_root.join("stat")).ok()?;
+                let now = cpu_times(&stat).ok()?;
+                let pct = cpu_percent(now, self.cpu);
+                self.cpu = Some(now);
+                Some(TipSample::Cpu(pct))
+            }
+            LiveKind::Memory => {
+                let text = std::fs::read_to_string(self.proc_root.join("meminfo")).ok()?;
+                memory(&text).ok().map(TipSample::Memory)
+            }
+            LiveKind::Gpu => {
+                let Some(rc6) = super::gpu::find_gt(&self.gpu_pattern).and_then(|gt| super::gpu::read_rc6(&gt)) else {
+                    self.gpu = None;
+                    return Some(TipSample::Gpu(super::gpu::Reading::ABSENT));
+                };
+                Some(TipSample::Gpu(self.gpu_reading(super::gpu::monotonic_ms(), rc6)))
+            }
+        }
+    }
+
+    /// The GPU busy share between the previous read and `(now_ms, rc6)`: `measuring` on the first read, after a counter that went
+    /// back (suspend, GPU reset) or when no time passed.
+    fn gpu_reading(&mut self, now_ms: f64, rc6: i64) -> super::gpu::Reading {
+        let percent = self.gpu.and_then(|(t0, r0)| {
+            let (wall, idle) = (now_ms - t0, rc6 - r0);
+            (wall > 0.0 && idle >= 0).then(|| (100.0 * (1.0 - idle as f64 / wall)).clamp(0.0, 100.0))
+        });
+        self.gpu = Some((now_ms, rc6));
+        super::gpu::Reading { level: percent.map_or(0, super::gpu::level_for), percent, present: true }
+    }
+}
+
 /// `$SKY_FAKE_PROC`, else `/proc`.
 pub fn root_from_env(env: impl Fn(&str) -> Option<String>) -> PathBuf {
     env("SKY_FAKE_PROC").filter(|s| !s.is_empty()).map_or_else(|| PathBuf::from(DEFAULT_ROOT), PathBuf::from)
@@ -228,6 +336,45 @@ mod tests {
         assert_eq!(pass(&mut s, "cpu 1 0 0 1 0\n"), Ok(0), "went back");
         assert_eq!(pass(&mut s, "cpu 1 0 0 1 0\n"), Ok(0), "no time passed");
         assert_eq!(pass(&mut s, "cpu 11 0 0 11 0\n"), Ok(50));
+    }
+
+    #[test]
+    fn the_live_tip_sampler_reads_the_share_since_its_previous_tick() {
+        let dir = std::env::temp_dir().join(format!("sky-test-tip-sampler-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("meminfo"), "MemTotal: 16000000 kB\nMemFree: 8000000 kB\nMemAvailable: 12000000 kB\n").expect("meminfo");
+        std::fs::write(dir.join("stat"), "cpu 100 0 0 100 0\n").expect("stat");
+        let root = dir.to_string_lossy().to_string();
+        let env = |k: &str| match k {
+            "SKY_FAKE_PROC" => Some(root.clone()),
+            "SKY_GPU_GT" => Some(format!("{root}/no-gpu")),
+            _ => None,
+        };
+        let mut s = TipSampler::from_env(&env);
+        assert_eq!(s.prime(LiveKind::Cpu), Some(TipSample::Cpu(0)), "the first read has no window");
+        std::fs::write(dir.join("stat"), "cpu 175 0 0 125 0\n").expect("stat");
+        assert_eq!(s.sample(LiveKind::Cpu), Some(TipSample::Cpu(75)));
+        std::fs::write(dir.join("stat"), "cpu 180 0 0 220 0\n").expect("stat");
+        assert_eq!(s.sample(LiveKind::Cpu), Some(TipSample::Cpu(5)), "the window is the last tick only");
+        assert_eq!(s.prime(LiveKind::Cpu), Some(TipSample::Cpu(0)), "a new show starts over");
+        let mem = s.sample(LiveKind::Memory);
+        assert_eq!(mem, Some(TipSample::Memory(Memory { pct: 25, used_mb: 3906, total_mb: 15625 })));
+        assert_eq!(mem.map(|m| m.reserve()).as_deref(), Some("Memory: 15625 of 15625 MB (100%)"));
+        assert_eq!(s.sample(LiveKind::Gpu), Some(TipSample::Gpu(crate::data::gpu::Reading::ABSENT)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_live_gpu_share_is_the_rc6_residency_over_the_tick() {
+        let mut s = TipSampler::from_env(&|_| None);
+        assert_eq!(s.gpu_reading(1000.0, 400).percent, None, "first read: measuring");
+        let r = s.gpu_reading(1500.0, 525);
+        assert_eq!((r.percent, r.level), (Some(75.0), 3));
+        assert_eq!(s.gpu_reading(2000.0, 100).percent, None, "the counter went back");
+        assert_eq!(TipSample::Cpu(3).reserve(), "CPU: 100%");
+        assert_eq!(TipSample::Gpu(r).reserve(), "GPU 100 %");
+        assert_eq!(LiveKind::of("memory"), Some(LiveKind::Memory));
+        assert_eq!(LiveKind::of("clock"), None);
     }
 
     #[test]

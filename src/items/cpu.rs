@@ -32,7 +32,7 @@ impl CpuItem {
 
     /// `<tool>`: `CPU: N%`; empty until the first pass (the fallback of `panel-sys` printed `<tool></tool>`).
     pub fn tooltip(&self) -> String {
-        self.pct.map(|p| format!("CPU: {p}%")).unwrap_or_default()
+        self.pct.map(crate::data::proc::cpu_tooltip).unwrap_or_default()
     }
 
     pub fn level(&self) -> u8 {
@@ -54,6 +54,11 @@ impl Item for CpuItem {
     fn feed(&mut self, feed: &Feed, _now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Proc(sample) => self.apply(sample.cpu),
+            // the shown tooltip's own 0.5 s window: the text follows, the picture keeps the strip's pass
+            Feed::Tip(crate::data::proc::TipSample::Cpu(pct)) => {
+                self.pct = Some(*pct);
+                None
+            }
             _ => None,
         }
     }

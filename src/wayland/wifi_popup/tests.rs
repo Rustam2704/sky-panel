@@ -20,6 +20,7 @@ fn row(name: &str) -> WifiRow {
         last_used: 0,
         is_slave: false,
         details: Vec::new(),
+        saved_key: crate::data::wifi_menu::SavedKey::None,
     }
 }
 
@@ -313,4 +314,56 @@ fn pictures() {
     let live = SystemNmBus::read_once().unwrap_or_else(|error| WifiSnapshot { error: Some(error), ..on(Vec::new()) });
     let scene = scene_of(&WifiSnapshot { airplane: Some(false), ..live }, None, &Edit::default());
     paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(root.join("live@1.4.png")).expect("save live png");
+}
+
+fn connected_home(key: crate::data::wifi_menu::SavedKey) -> WifiRow {
+    let mut home = saved("Home Wi-Fi");
+    home.state = WifiState::Connected;
+    home.is_active = true;
+    home.signal = 78;
+    home.details = vec![crate::data::wifi_menu::WifiDetailSection { title: "Wi-Fi".into(), entries: vec![("Frequency".into(), "5.18 GHz (Channel 36)".into()), ("Connection Speed".into(), "866 MBit/s".into())] }, crate::data::wifi_menu::WifiDetailSection { title: "IPv4".into(), entries: vec![("IPv4 Address".into(), "192.168.1.70".into())] }];
+    home.saved_key = key;
+    home
+}
+
+/// The saved key's line under the details: there while the key is expected and when it is known, at the same place (the block
+/// does not move when the value arrives); none for a network without a key.
+#[test]
+fn the_key_line_keeps_its_place_and_is_absent_without_a_key() {
+    use crate::data::wifi_menu::SavedKey;
+    let rects = |key: SavedKey| {
+        let home = connected_home(key);
+        let expanded = Expanded::Active(home.key.clone());
+        let scene = scene_of(&on(vec![home, saved("Guest")]), Some(&expanded), &Edit::default());
+        let texts: Vec<String> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Label { text, .. } => Some(text.clone()), _ => None }).collect();
+        (scene.rows.iter().map(|i| i.rect).collect::<Vec<_>>(), texts)
+    };
+    let (expected, expected_texts) = rects(SavedKey::Expected);
+    let (known, known_texts) = rects(SavedKey::Known("test-password-123".into()));
+    let (none, none_texts) = rects(SavedKey::None);
+    assert_eq!(expected, known);
+    assert!(expected_texts.contains(&"Password".to_string()));
+    assert!(known_texts.contains(&"Password  ·  test-password-123".to_string()));
+    assert_eq!(none.len() + 1, known.len());
+    assert!(!none_texts.iter().any(|t| t.starts_with("Password")));
+}
+
+/// The details with a fake saved key, for the report (`cargo test -p sky-panel --lib key_line_picture -- --ignored`).
+#[test]
+#[ignore = "writes pictures for review"]
+fn key_line_picture() {
+    use crate::data::sessionconfig::SessionConfig;
+    use crate::data::wifi_menu::SavedKey;
+    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
+    let root = std::path::Path::new("../../work/2026-11-25-setup83/shots");
+    std::fs::create_dir_all(root).expect("shots directory");
+    for (name, key) in [("WIFI-key", SavedKey::Known("test-password-123".into())), ("WIFI-key-open", SavedKey::None)] {
+        let home = connected_home(key);
+        let mut guest = saved("Guest");
+        guest.security = SecurityType::Open;
+        let expanded = Expanded::Active(home.key.clone());
+        let scene = scene_of(&on(vec![home, guest, row("Office")]), Some(&expanded), &Edit::default());
+        paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+    }
 }

@@ -29,7 +29,8 @@ use super::app::{App, Globals, Plain};
 use super::popup::{self, Menu};
 use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
-use super::tooltip::{self, Act, IRectQ, Owner, TipModel, TipWindow};
+use super::tooltip::{self, Act, IRectQ, LiveAct, LiveRefresh, Owner, TipModel, TipWindow};
+use crate::data::proc::{LiveKind, TipSample, TipSampler};
 use crate::layout::Rect;
 use crate::log;
 use crate::render::icons::IconThemes;
@@ -592,6 +593,12 @@ pub struct Surfaces {
     /// the tray grid's cells under the pointer: anchor (global logical px) and text, by owner (`tray/<key>`); the panels' hit tables
     /// know nothing of the popup, so these facts come with the grid's `TipChange`s
     tray_tips: HashMap<Owner, TrayTip>,
+    /// the live tooltip (cpu, memory, gpu) on screen, if any: its 0.5 s timer exists exactly while it is shown
+    live: LiveRefresh,
+    live_timer: Option<RegistrationToken>,
+    /// the live tooltip's own counters (a 0.5 s window) and the widest text of the show (its reserved width)
+    tip_sampler: TipSampler,
+    live_reserve: Option<String>,
 }
 
 impl Surfaces {
@@ -613,6 +620,10 @@ impl Surfaces {
             hide_timer: None,
             hover: None,
             tray_tips: HashMap::new(),
+            live: LiveRefresh::default(),
+            live_timer: None,
+            tip_sampler: TipSampler::from_env(env),
+            live_reserve: None,
         }
     }
 
@@ -695,6 +706,8 @@ impl Surfaces {
                         log::info("tooltip", &[("state", "hide")]);
                     }
                     self.tip.hide();
+                    let live = self.live.hidden();
+                    self.live_act(live);
                 }
             }
         }
@@ -703,20 +716,23 @@ impl Surfaces {
     /// `Act::Show`: make (or move) the window; when no window can be made the model is told so (review R-25: `visible` is only
     /// set by `shown()` after the window exists; a failed show leaves no owner and no armed state behind).
     fn show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) {
-        if !self.try_show(owner, cx) {
+        if !self.try_show(owner, cx, false) {
             log::warn("tooltip", &[("state", "show-failed"), ("item", &owner.key)]);
             self.model.show_failed();
+            let live = self.live.hidden();
+            self.live_act(live);
         }
     }
 
     /// `false` = no window could be made (the caller resets the model); the empty-text case is handled by the model inside and is `true`.
-    fn try_show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) -> bool {
+    /// `refresh` = a tick of the live tooltip redraws its new numbers (not logged: it is not a show).
+    fn try_show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>, refresh: bool) -> bool {
         // a tray cell's text and anchor came with its `TipChange`; a panel item's are asked from the panel's hit table
-        let (text, cell) = match self.tray_tips.get(owner) {
-            Some(tip) => (tip.text.clone(), Some(tip.anchor)),
+        let (text, cell, live) = match self.tray_tips.get(owner) {
+            Some(tip) => (tip.text.clone(), Some(tip.anchor), None),
             None => {
                 let Some(info) = cx.area_info(owner) else { return false };
-                (info.tooltip.clone().unwrap_or_default(), None)
+                (info.tooltip.clone().unwrap_or_default(), None, LiveKind::of(&info.kind))
             }
         };
         let slot = cell.is_none().then(|| cx.area_info(owner).map(|i| (i.slot.x, i.slot.y, i.slot.w, i.slot.h))).flatten();
@@ -727,9 +743,10 @@ impl Surfaces {
             return true;
         }
         let Some(geom) = cx.geom(owner.panel) else { return false };
+        let reserve = live.and_then(|k| self.live_reserve(owner, k));
         let Some(ui) = self.ui.as_mut() else { return false };
         let dpr = geom.dpr();
-        let lay = tooltip::layout(ui, &text, dpr);
+        let lay = tooltip::layout_reserving(ui, &text, reserve.as_deref(), dpr);
         let Some(pm) = tooltip::paint(ui, &lay, dpr) else { return false };
         let (x, y) = match (cell, slot) {
             (Some(c), _) => tooltip::place_under(IRectQ { x: geom.window.x + c.0, y: geom.window.y + c.1, w: c.2, h: c.3 }, geom.window, geom.screen, lay.size),
@@ -745,13 +762,69 @@ impl Surfaces {
             tip_shadow: self.tip_shadow.as_ref(),
             menu_shadow: self.menu_shadow.as_ref(),
         };
-        log::info("tooltip", &[("state", "show"), ("item", &owner.key), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{}x{}", lay.size.0, lay.size.1))]);
+        if !refresh {
+            log::info("tooltip", &[("state", "show"), ("item", &owner.key), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{}x{}", lay.size.0, lay.size.1))]);
+        }
         self.tip.show(&mut env, owner.clone(), &text, (pm, lay.size), (x, y));
         if !self.tip.is_mapped() {
             return false;
         }
         self.model.shown();
+        let act = self.live.shown(owner, live);
+        self.live_act(act);
         true
+    }
+
+    /// The reserved width's text of a live tooltip: kept while the same item's tooltip stays up; a new one reads its counters anew.
+    fn live_reserve(&mut self, owner: &Owner, kind: LiveKind) -> Option<String> {
+        if !self.live.is(owner, kind) {
+            self.live_reserve = self.tip_sampler.prime(kind).map(|s| s.reserve());
+        }
+        self.live_reserve.clone()
+    }
+
+    /// Execute what the live refresh decided: the one repeating timer of the loop goes in or out.
+    fn live_act(&mut self, act: LiveAct) {
+        match act {
+            LiveAct::Nothing => {}
+            LiveAct::Disarm => {
+                if let (Some(token), Some(handle)) = (self.live_timer.take(), &self.handle) {
+                    handle.remove(token);
+                }
+            }
+            LiveAct::Arm => {
+                let Some(handle) = &self.handle else { return };
+                let step = std::time::Duration::from_millis(tooltip::LIVE_MS);
+                match handle.insert_source(Timer::from_duration(step), move |_, _, app: &mut App| {
+                    if app.tooltip_live_tick() { TimeoutAction::ToDuration(step) } else { TimeoutAction::Drop }
+                }) {
+                    Ok(t) => self.live_timer = Some(t),
+                    Err(e) => log::error("timer-failed", &[("timer", "tooltip-live"), ("error", &e.to_string())]),
+                }
+            }
+        }
+    }
+
+    /// A tick of the live refresh: the fresh reading of the shown live item (`None` when none is shown or the file was unreadable).
+    fn live_sample(&mut self) -> Option<TipSample> {
+        let (_, kind) = self.live.current()?;
+        self.tip_sampler.sample(kind)
+    }
+
+    /// After the items took the tick's reading: the shown live tooltip is drawn again when its text changed.
+    fn live_refresh(&mut self, cx: &mut Cx<'_, '_>) {
+        let Some((owner, _)) = self.live.current() else { return };
+        let owner = owner.clone();
+        let text = cx.area_info(&owner).and_then(|i| i.tooltip).unwrap_or_default();
+        if self.tip.shown().is_some_and(|(o, t)| *o == owner && *t == text) {
+            return;
+        }
+        if !self.try_show(&owner, cx, true) {
+            log::warn("tooltip", &[("state", "refresh-failed"), ("item", &owner.key)]);
+            self.model.show_failed();
+            let acts = vec![Act::CancelHide, Act::Hide];
+            self.run(acts, cx);
+        }
     }
 
     /// The item under a still pointer changed with a new layout (review R-15): the leave is known by the item's key only.
@@ -1069,6 +1142,31 @@ impl App {
 
     pub(crate) fn menu_popup_done(&mut self, generation: u32) {
         self.surfaces.menu.popup_done(generation);
+    }
+
+    /// The live tooltip's 0.5 s timer fired: its item reads fresh numbers (the tooltip text only; the strip's picture keeps its own
+    /// 2 s pass) and the tooltip is drawn again when the text changed. `false` = no live tooltip is up any more: the timer drops.
+    pub(crate) fn tooltip_live_tick(&mut self) -> bool {
+        // this timer's token is held here while it runs: a hide inside the tick ends the timer through the return value
+        let token = self.surfaces.live_timer.take();
+        if let Some(sample) = self.surfaces.live_sample() {
+            let feed = crate::items::Feed::Tip(sample);
+            let now_ms = (self.inputs.now() * 1000.0) as i64;
+            self.each_panel(|p, env| p.feed(&feed, now_ms, env));
+        }
+        let now = self.inputs.now();
+        let panels = &self.panels;
+        let areas = |p: u32, r: AreaRef<'_>| panels.iter().find(|x| x.id == p).and_then(|x| x.area_info(r, now));
+        let geoms: Vec<(u32, Option<PanelGeom>)> = self.panels.iter().map(|p| (p.id, self.panel_geom(p.id))).collect();
+        let geom_of = |p: u32| geoms.iter().find(|(k, _)| *k == p).and_then(|(_, g)| *g);
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geom_of, open_menu: false };
+        self.surfaces.live_refresh(&mut cx);
+        let keep = self.surfaces.live.current().is_some();
+        if keep {
+            self.surfaces.live_timer = token;
+        }
+        keep
     }
 
     /// A tooltip timer of the loop fired (the show delay or the 200 ms hide).

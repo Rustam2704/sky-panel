@@ -38,6 +38,26 @@ enum Message {
     Switched(Result<(), String>),
     /// A scan request was answered; `asked` is when it was sent.
     ScanDone { device: String, asked: Instant, result: Result<String, String> },
+    /// NetworkManager answered GetSecrets for this profile: the key, or none.
+    SavedKey { connection: String, result: Result<Option<String>, String> },
+}
+
+/// The saved key of the shown network, by its profile's path. It lives only while that network's details are shown.
+#[derive(Clone, PartialEq, Eq)]
+enum KeyState {
+    Idle,
+    Asking(String),
+    Known(String, String),
+    Missing(String),
+}
+
+impl KeyState {
+    fn connection(&self) -> Option<&str> {
+        match self {
+            KeyState::Idle => None,
+            KeyState::Asking(c) | KeyState::Known(c, _) | KeyState::Missing(c) => Some(c),
+        }
+    }
 }
 
 impl WifiHandle {
@@ -100,6 +120,9 @@ struct Worker {
     global_error: Option<String>,
     /// Airplane mode remembers whether Bluetooth was on, to bring it back (`BLUETOOTH_WAS_ON`).
     bluetooth_was_on: bool,
+    /// The connected network whose details the menu shows (`WifiCommand::ShowSavedKey`).
+    key_shown: Option<WifiRowKey>,
+    key: KeyState,
 }
 
 impl Worker {
@@ -126,6 +149,8 @@ impl Worker {
             scan_wait: HashMap::new(),
             global_error: None,
             bluetooth_was_on: true,
+            key_shown: None,
+            key: KeyState::Idle,
         }
     }
 
@@ -163,6 +188,7 @@ impl Worker {
             if self.changed && self.visible {
                 self.read();
             }
+            self.saved_key();
             self.scan_wait.retain(|_, asked| asked.elapsed() < SCAN_WAIT);
             if self.visible && !self.editing && (self.scan_now || Instant::now() >= self.next_scan) {
                 self.scan();
@@ -197,6 +223,7 @@ impl Worker {
                 self.scan_wait.clear();
                 self.errors.clear();
                 self.global_error = None;
+                self.key_shown = None;
             }
             Message::Editing(editing) => {
                 self.editing = editing;
@@ -236,7 +263,47 @@ impl Worker {
                     Err(_) => {}
                 }
             }
+            Message::SavedKey { connection, result } => {
+                // the answer of the request still wanted; one that comes after the details closed is dropped with its key
+                if self.key != KeyState::Asking(connection.clone()) {
+                    return;
+                }
+                self.key = match result {
+                    Ok(Some(value)) => KeyState::Known(connection, value),
+                    Ok(None) => {
+                        log::info("wifi-menu", &[("state", "no-saved-key"), ("connection", &connection)]);
+                        KeyState::Missing(connection)
+                    }
+                    Err(error) => {
+                        log::error("wifi-menu", &[("state", "saved-key-failed"), ("connection", &connection), ("error", &error)]);
+                        KeyState::Missing(connection)
+                    }
+                };
+            }
         }
+    }
+
+    /// The saved key follows what is shown: asked once when the shown network is connected and its profile keeps a key,
+    /// forgotten as soon as it is not shown (another network, the details closed, the menu closed, the network gone).
+    fn saved_key(&mut self) {
+        let wanted = self.key_shown.as_ref().filter(|_| self.visible).and_then(|key| {
+            let profile = self.raw.profiles.iter().find(|p| p.path == key.connection_path)?;
+            let connected = self.raw.actives.iter().any(|a| a.connection_path == profile.path && a.device_path == key.ap_path && a.state == 2);
+            connected.then(|| profile.secret_key.clone().map(|name| (profile.path.clone(), name)))?
+        });
+        let Some((connection, name)) = wanted else {
+            self.key = KeyState::Idle;
+            return;
+        };
+        if self.key.connection() == Some(connection.as_str()) {
+            return;
+        }
+        self.key = KeyState::Asking(connection.clone());
+        let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
+        thread::spawn(move || {
+            let result = bus.security_secrets(&connection).map(|secrets| secret_value(&secrets, &name));
+            let _ = tx.send(Message::SavedKey { connection, result });
+        });
     }
 
     fn command(&mut self, command: WifiCommand) {
@@ -265,6 +332,7 @@ impl Worker {
                 };
                 self.switch(actions);
             }
+            WifiCommand::ShowSavedKey(key) => self.key_shown = key,
             WifiCommand::SetHotspot(wanted) => match hotspot::plan(&self.raw, wanted, hotspot::new_password) {
                 Ok(steps) => {
                     let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
@@ -384,7 +452,8 @@ impl Worker {
 
     /// Publish a new snapshot and wake the menu, when it differs from the last one.
     fn publish(&self) {
-        let snapshot = snapshot_of(&self.raw, &self.filter, &self.errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &self.global_error);
+        let mut snapshot = snapshot_of(&self.raw, &self.filter, &self.errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &self.global_error);
+        with_saved_key(&mut snapshot, &self.key);
         let mut lock = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *lock != snapshot {
             *lock = snapshot;
@@ -400,6 +469,18 @@ fn scan_over(raw: &NmData, read_at: Instant, device: &str, asked: Instant) -> bo
     raw.devices.iter().find(|d| d.path == device).is_some_and(|d| {
         d.last_scan_ms >= 0 && read_at.checked_sub(Duration::from_millis(d.last_scan_ms as u64)).is_some_and(|scanned| scanned >= asked)
     })
+}
+
+/// The shown network's row gets its key, or loses the line when NetworkManager gave none.
+fn with_saved_key(snapshot: &mut WifiSnapshot, key: &KeyState) {
+    let (connection, value) = match key {
+        KeyState::Known(c, v) => (c, SavedKey::Known(v.clone())),
+        KeyState::Missing(c) => (c, SavedKey::None),
+        KeyState::Idle | KeyState::Asking(_) => return,
+    };
+    for row in snapshot.rows.iter_mut().filter(|r| r.saved_connection_path.as_ref() == Some(connection) && r.saved_key == SavedKey::Expected) {
+        row.saved_key = value.clone();
+    }
 }
 
 /// The menu's picture of NetworkManager's.

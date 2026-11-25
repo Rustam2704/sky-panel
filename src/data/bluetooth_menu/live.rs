@@ -1,5 +1,6 @@
 //! BlueZ on the system bus (`BluezBackend`): one `GetManagedObjects` per read, the calls of the page, and the pairing agent
-//! at `/org/sky_desktop/BluetoothAgent` (capability `DisplayYesNo`, registered as the default agent every time BlueZ appears).
+//! at `/org/sky_desktop/BluetoothAgent` (capability `DisplayYesNo`, registered every time BlueZ appears; it serves the pairings
+//! the menu starts, the default role stays with bluedevil).
 
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -48,6 +49,12 @@ impl SystemBluez {
         Ok(SystemBluez { connection: crate::dbus::connect_with_timeout(&address, std::time::Duration::from_secs(120)).map_err(err)? })
     }
 
+    /// The same backend on a bus of the tests' own (a fake `org.bluez` on `sky-testbus`).
+    #[cfg(test)]
+    pub(super) fn on(connection: Connection) -> SystemBluez {
+        SystemBluez { connection }
+    }
+
     fn proxy<'a>(&'a self, path: &'a str, interface: &'a str) -> Result<Proxy<'a>, String> {
         Proxy::new(&self.connection, BLUEZ, path, interface).map_err(err)
     }
@@ -57,15 +64,19 @@ impl SystemBluez {
     }
 }
 
-/// `_agent_ready`: register the agent and ask for the default role (without it another agent may get the requests).
+/// `_agent_ready`: register the agent for the pairings this menu starts. BlueZ asks the agent of the connection that called
+/// `Device1.Pair` (`pair_device`: `agent_get(sender)`; `new_auth`: the bonding's agent); a request the panel did not start (a
+/// phone pairing with the laptop, a service authorization) goes to the default agent (`agent_get(NULL)`).
+/// The default role is NOT asked for (FIX2, setup-83): it belongs to bluedevil (kded `bluedevil` calls `RequestDefaultAgent`
+/// when BlueZ is operational) and bluedevil shows those requests as notifications with accept / reject. Taken by the panel, an
+/// incoming request went to a question that is drawn only inside the open menu and, with the menu closed, waited unseen until
+/// BlueZ gave up (`REQUEST_TIMEOUT`, 60 s) - the phone saw a refusal. BlueZ still falls back to this agent when no agent took
+/// the role (`agent_create`: the first agent registered, or the next one queued once the default leaves).
 fn register_agent(connection: &Connection, events: &mpsc::Sender<BtEvent>) {
     let registered = (|| -> Result<(), String> {
         let manager = Proxy::new(connection, BLUEZ, "/org/bluez", AGENT_MANAGER).map_err(err)?;
         let path = ObjectPath::try_from(AGENT_PATH).map_err(err)?;
         let _: () = manager.call("RegisterAgent", &(&path, "DisplayYesNo")).map_err(err)?;
-        if let Err(e) = manager.call::<_, _, ()>("RequestDefaultAgent", &(&path,)) {
-            log::warn("bluetooth-menu", &[("state", "default-agent-refused"), ("error", &e.to_string())]);
-        }
         Ok(())
     })();
     if let Err(e) = &registered {
@@ -224,5 +235,76 @@ impl BtBus for SystemBluez {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bus_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use sky_testbus::TestBus;
+
+    /// BlueZ's `AgentManager1`, faked: each call with the unique name of its caller.
+    struct FakeManager {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[zbus::interface(name = "org.bluez.AgentManager1")]
+    impl FakeManager {
+        fn register_agent(&self, #[zbus(header)] header: zbus::message::Header<'_>, agent: OwnedObjectPath, capability: String) {
+            let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+            self.calls.lock().unwrap().push((format!("RegisterAgent {} {capability}", agent.as_str()), sender));
+        }
+
+        fn request_default_agent(&self, #[zbus(header)] header: zbus::message::Header<'_>, agent: OwnedObjectPath) {
+            let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+            self.calls.lock().unwrap().push((format!("RequestDefaultAgent {}", agent.as_str()), sender));
+        }
+    }
+
+    fn next(rx: &mpsc::Receiver<BtEvent>) -> BtEvent {
+        rx.recv_timeout(Duration::from_secs(5)).expect("the backend told nothing")
+    }
+
+    /// FIX2 (setup-83): the panel took BlueZ's default-agent role from bluedevil, so a pairing started from a phone went to a
+    /// question drawn only inside the open menu. Now it registers its agent (for its own `Pair` calls) and asks for no role; the
+    /// pairing it starts still reaches the menu, and the menu's answer reaches BlueZ.
+    #[test]
+    fn the_agent_is_registered_without_the_default_role_and_still_answers_the_panels_own_pairing() {
+        let daemon = TestBus::start();
+        let address: zbus::Address = daemon.address().parse().unwrap();
+        let bluez = crate::dbus::connect(&address).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        bluez.object_server().at("/org/bluez", FakeManager { calls: Arc::clone(&calls) }).unwrap();
+        bluez.request_name(BLUEZ).unwrap();
+        let panel = SystemBluez::on(crate::dbus::connect(&address).unwrap());
+        let panel_name = panel.connection.unique_name().unwrap().to_string();
+        let (events, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = panel.subscribe(events);
+        });
+        let registered = loop {
+            if let BtEvent::Agent(registered) = next(&rx) {
+                break registered;
+            }
+        };
+        assert!(registered);
+        assert_eq!(*calls.lock().unwrap(), vec![(format!("RegisterAgent {AGENT_PATH} DisplayYesNo"), panel_name.clone())]);
+
+        // BlueZ asks the agent of the connection that called `Pair` (`agent_get(sender)`): the panel's
+        let asker = bluez.clone();
+        let call = std::thread::spawn(move || {
+            let agent = Proxy::new(&asker, panel_name.as_str(), AGENT_PATH, "org.bluez.Agent1").unwrap();
+            agent.call::<_, _, ()>("RequestConfirmation", &(ObjectPath::try_from("/org/bluez/hci0/dev_00_11_22_33_44_55").unwrap(), 123456u32))
+        });
+        let reply = loop {
+            if let BtEvent::Prompt(BtPrompt::Confirm(123456), Some(reply)) = next(&rx) {
+                break reply;
+            }
+        };
+        reply(Answer::Accept(String::new()));
+        assert!(call.join().unwrap().is_ok(), "the menu's Confirm did not reach BlueZ");
+        assert!(!calls.lock().unwrap().iter().any(|(call, _)| call.starts_with("RequestDefaultAgent")), "the panel asked for the default role");
     }
 }

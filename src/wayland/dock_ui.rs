@@ -245,7 +245,7 @@ impl App {
         self.dock.rows_of(&TargetId::Dock(output.to_string())).iter().find(|r| r.index == row).map(|r| r.key.clone())
     }
 
-    fn dock_ids(&self) -> Vec<String> {
+    pub(crate) fn dock_ids(&self) -> Vec<String> {
         self.windows.as_ref().map(|c| c.model.desktops.ids().iter().map(|s| s.to_string()).collect()).unwrap_or_default()
     }
 
@@ -284,7 +284,7 @@ impl App {
 
     /// An area of panel `at` as a `DockInteractions` instance and its slot (`None` for the Telegram indicator without a window row);
     /// `None` when the area is not one of theirs.
-    fn dock_area(&self, at: usize, area: usize) -> Option<(TargetId, Option<Key>)> {
+    pub(crate) fn dock_area(&self, at: usize, area: usize) -> Option<(TargetId, Option<Key>)> {
         let panel = self.panels.get(at)?;
         let a = panel.areas().get(area)?;
         match a.kind.as_str() {

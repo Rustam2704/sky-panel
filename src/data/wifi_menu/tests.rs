@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::{Arc, Condvar, Mutex};
 
+/// One GetSecrets answer of the fake: (name, key) pairs, or the bus error.
+type FakeSecrets = Result<Vec<(&'static str, &'static str)>, String>;
+
 struct Fake {
     reads: std::sync::atomic::AtomicUsize,
     data: Mutex<NmData>,
@@ -17,6 +20,10 @@ struct Fake {
     scans_released: (Mutex<bool>, Condvar),
     /// `last_scan_ms` of the first device in every answer `read` gave, and the event of each answer
     reads_seen: (Mutex<Vec<i64>>, Condvar),
+    /// GetSecrets answers by profile path (absent: "no such setting", as NetworkManager says for an open profile), and the
+    /// profiles it was asked for
+    secrets: Mutex<HashMap<String, FakeSecrets>>,
+    secrets_asked: Mutex<Vec<String>>,
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: fake bus, never live NM.
@@ -35,6 +42,8 @@ impl Fake {
             hold_scans: false,
             scans_released: (Mutex::new(false), Condvar::new()),
             reads_seen: (Mutex::new(Vec::new()), Condvar::new()),
+            secrets: Mutex::new(HashMap::new()),
+            secrets_asked: Mutex::new(Vec::new()),
         }
     }
     /// `handler.cpp:207`: hold the first fake reply until the next choice arrives.
@@ -126,6 +135,13 @@ impl NmBus for Fake {
         loop {
             std::thread::park();
         }
+    }
+    fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String> {
+        self.secrets_asked.lock().unwrap().push(connection.to_string());
+        let answer = self.secrets.lock().unwrap().get(connection).cloned();
+        answer
+            .unwrap_or_else(|| Err("Connection didn't have requested setting '802-11-wireless-security'.".into()))
+            .map(|keys| keys.into_iter().map(|(name, key)| (name.to_string(), value(key.to_string()))).collect())
     }
 }
 
@@ -620,4 +636,103 @@ fn a_scan_answered_after_the_newer_scan_was_read_is_over() {
     fake.wait_read_with_scan_age(0);
     fake.release_scans();
     wait_for(&handle, |s| !s.scanning);
+}
+
+/// The fixture with "Alpha" connected; its profile keeps a WPA key unless `secret_key` is changed.
+fn connected_alpha() -> NmData {
+    let mut data = fixture();
+    data.profiles[0].secret_key = Some("psk".into());
+    data.actives.push(NmActive { path: "/A/1".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: 2, ..NmActive::default() });
+    data
+}
+
+fn alpha(snapshot: &WifiSnapshot) -> Option<&WifiRow> {
+    snapshot.rows.iter().find(|r| r.key.connection_path == "/C/1")
+}
+
+/// `handler.cpp:223-268,1030-1059`: the key of the network in use is asked for only while its details are shown, reaches the
+/// row, and is forgotten when the details close; its `Debug` never shows it.
+#[test]
+fn the_saved_key_is_shown_only_while_the_details_are_open() {
+    let fake = Arc::new(Fake::new(connected_alpha()));
+    fake.secrets.lock().unwrap().insert("/C/1".into(), Ok(vec![("psk", "test-password-123")]));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    let row = wait_for(&handle, |s| alpha(s).is_some_and(|r| r.is_active)).rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
+    // the line is expected before anything is asked: the block does not grow when the key arrives
+    assert_eq!(row.saved_key, SavedKey::Expected);
+    assert!(fake.secrets_asked.lock().unwrap().is_empty(), "asked before the details were shown");
+    handle.command(WifiCommand::ShowSavedKey(Some(row.key.clone())));
+    let shown = wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::Known("test-password-123".into())));
+    assert!(!format!("{shown:?}").contains("test-password-123"), "the key is in the Debug text");
+    assert_eq!(*fake.secrets_asked.lock().unwrap(), ["/C/1"]);
+    handle.command(WifiCommand::ShowSavedKey(None));
+    wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::Expected));
+    // shown again: asked again; the menu closed: forgotten
+    handle.command(WifiCommand::ShowSavedKey(Some(row.key.clone())));
+    wait_for(&handle, |s| alpha(s).is_some_and(|r| matches!(r.saved_key, SavedKey::Known(_))));
+    handle.set_visible(false);
+    wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::Expected));
+    assert_eq!(fake.secrets_asked.lock().unwrap().len(), 2);
+}
+
+/// An open network's profile keeps no key: no line, and NetworkManager is not asked.
+#[test]
+fn an_open_network_has_no_key_line() {
+    let mut data = connected_alpha();
+    data.profiles[0].secret_key = None;
+    data.profiles[0].security = SecurityType::Open;
+    let fake = Arc::new(Fake::new(data));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    let row = wait_for(&handle, |s| alpha(s).is_some_and(|r| r.is_active)).rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
+    assert_eq!(row.saved_key, SavedKey::None);
+    handle.command(WifiCommand::ShowSavedKey(Some(row.key)));
+    handle.command(WifiCommand::RequestScan);
+    wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::None));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(fake.secrets_asked.lock().unwrap().is_empty());
+}
+
+/// polkit refused (or NetworkManager has no key after all): the line goes, and it is not asked again while shown.
+#[test]
+fn a_refused_key_removes_the_line() {
+    for answer in [Err("org.freedesktop.NetworkManager.PermissionDenied: Not authorized".to_string()), Ok(vec![])] {
+        let fake = Arc::new(Fake::new(connected_alpha()));
+        fake.secrets.lock().unwrap().insert("/C/1".into(), answer);
+        let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+        handle.set_visible(true);
+        let row = wait_for(&handle, |s| alpha(s).is_some_and(|r| r.is_active)).rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
+        handle.command(WifiCommand::ShowSavedKey(Some(row.key)));
+        wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::None));
+        fake.change(connected_alpha());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(alpha(&handle.snapshot()).unwrap().saved_key, SavedKey::None);
+        assert_eq!(fake.secrets_asked.lock().unwrap().len(), 1);
+    }
+}
+
+/// `handler.cpp:1039-1053`: which key a profile keeps.
+#[test]
+fn the_key_name_follows_key_mgmt_and_flags() {
+    assert_eq!(secret_key_name("wpa-psk", 0, 0).as_deref(), Some("psk"));
+    assert_eq!(secret_key_name("sae", 1, 0).as_deref(), Some("psk"));
+    assert_eq!(secret_key_name("none", 0, 2).as_deref(), Some("wep-key2"));
+    assert_eq!(secret_key_name("wpa-psk", 4, 0), None);
+    assert_eq!(secret_key_name("wpa-eap", 0, 0), None);
+    assert_eq!(secret_key_name("owe", 0, 0), None);
+}
+
+/// Live, read-only: the connected Wi-Fi profile's key name from GetSettings and whether GetSecrets gives that key; prints only
+/// the name and the key's length, never the key (`cargo test -p sky-panel --lib live_saved_key -- --ignored --nocapture`).
+#[test]
+#[ignore = "reads the live NetworkManager"]
+fn live_saved_key() {
+    let bus = SystemNmBus::connect().expect("system bus");
+    let raw = bus.read().expect("read");
+    for active in raw.actives.iter().filter(|a| a.state == 2) {
+        let Some(profile) = raw.profiles.iter().find(|p| p.path == active.connection_path) else { continue };
+        let answer = profile.secret_key.as_ref().map(|name| bus.security_secrets(&profile.path).map(|s| secret_value(&s, name).map_or(0, |k| k.chars().count())));
+        println!("profile={} security={:?} key-name={:?} key-length={:?}", profile.path, profile.security, profile.secret_key, answer);
+    }
 }

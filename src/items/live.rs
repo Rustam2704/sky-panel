@@ -70,6 +70,8 @@ pub enum Feed {
     /// step 3.2: the rows of every panel's dock model (`TasksModel` of the dock plasmoid), by output name
     Dock(Box<super::dock::DockFeed>),
     Unity(Box<crate::data::unity::State>),
+    /// a fresh reading for the shown live tooltip of the cpu, memory or gpu item (0.5 s while it is up): the tooltip text only
+    Tip(crate::data::proc::TipSample),
 }
 
 /// The last fact of every source.
@@ -318,6 +320,8 @@ impl Live {
             Feed::StripWindows(w) => self.last.strip_windows = Some(w.clone()),
             Feed::Dock(d) => self.last.dock = Some((**d).clone()),
             Feed::Unity(u) => self.last.unity = Some((**u).clone()),
+            // not replayed: it belongs to one show of the tooltip; a rebuilt item starts from the strip's last pass
+            Feed::Tip(_) => {}
         }
     }
 

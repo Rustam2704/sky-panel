@@ -9,7 +9,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 self="$here/run.sh"
-SCENARIOS='osk-wifi-key smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks shortcuts windows telegram dock dock-list-close ping-menu weather-menu calendar-menu time-menu strip sni identity session-prep popup idle memgrow input fullscreen kickoff tooltip rclick cost touch pen probe-desk-host probe-svc-panel probe-notify-look kickoff-host unit wifi-menu probe-shot probe-shot-dbus osd-badge probe-osd-old'
+SCENARIOS='osk-wifi-key smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks shortcuts windows telegram dock dock-list-close dock-dnd ping-menu weather-menu calendar-menu time-menu strip sni identity popup idle memgrow input fullscreen kickoff tooltip tooltip-live rclick cost touch pen probe-desk-host probe-svc-panel probe-notify-look kickoff-host unit wifi-menu probe-shot probe-shot-dbus osd-badge probe-osd-old devnotifier-host'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope

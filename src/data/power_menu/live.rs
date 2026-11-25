@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::Value;
-use super::{Battery, BatteryStatus, Display, InputDevice, Mode, PowerBus};
+use super::{Battery, BatteryStatus, Display, InputDevice, Mode, PowerBus, Profile};
 
 const BRIGHTNESS: &str = "org.kde.ScreenBrightness";
 const BRIGHTNESS_PATH: &str = "/org/kde/ScreenBrightness";
@@ -18,6 +18,8 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// TLP's record of the profile it applied last (`tlp-func-base`: `PWRRUNFILE=$RUNDIR/last_pwr`, written by `write_sysf`, removed
 /// by `rm -f`): the active profile the menu shows. No bus signal tells of it, so its changes come from [`FileWatch`].
 const TLP_STATE: &str = "/run/tlp/last_pwr";
+/// TLP's merged configuration (`tlp-readconfs` writes it for every TLP run): `TLP_PROFILE_AC` / `TLP_PROFILE_BAT`.
+const TLP_CONFIG: &str = "/run/tlp/run.conf";
 fn err(error: impl std::fmt::Display) -> String { error.to_string() }
 
 pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>> }
@@ -42,12 +44,23 @@ impl SystemPowerBus {
     }
     fn display_path(name: &str) -> String { format!("{BRIGHTNESS_PATH}/{name}") }
     fn input_path(name: &str) -> String { format!("{INPUT_PATH}/{name}") }
-    fn state_path() -> Result<PathBuf, String> {
-        let home = std::env::var_os("HOME").ok_or_else(|| "HOME is unset".to_string())?;
-        Ok(PathBuf::from(home).join(".config/sky-desktop/power-mode"))
-    }
 }
 impl Default for SystemPowerBus { fn default() -> Self { Self::new() } }
+/// `last_pwr` is "<profile> <power source>" (`tlp-func-base`: PP_PRF=0 / PP_BAL=1 / PP_SAV=2, PS_AC=0 / PS_BAT=1 /
+/// PS_UNKNOWN=128); the source's profile is `TLP_PROFILE_AC` or `TLP_PROFILE_BAT` of `run.conf` (`id2pp`: PRF / BAL / SAV,
+/// legacy AC / BAT).
+pub(super) fn tlp_profile(last_pwr: &str, run_conf: Option<&str>) -> Option<Profile> {
+    let mut fields = last_pwr.split_whitespace();
+    let active = match fields.next()? { "0" => Mode::Performance, "1" => Mode::Balanced, "2" => Mode::PowerSaver, _ => return None };
+    let key = match fields.next() { Some("0") => "TLP_PROFILE_AC", Some("1") => "TLP_PROFILE_BAT", _ => return Some(Profile { active, assigned: None }) };
+    let assigned = run_conf.and_then(|text| text.lines().find_map(|line| {
+        let value = line.strip_prefix(key)?.strip_prefix('=')?;
+        match value.trim().trim_matches('"') {
+            "PRF" | "AC" => Some(Mode::Performance), "BAL" | "BAT" => Some(Mode::Balanced), "SAV" => Some(Mode::PowerSaver), _ => None,
+        }
+    }));
+    Some(Profile { active, assigned })
+}
 fn read_number(path: &Path) -> Option<u64> { fs::read_to_string(path).ok()?.trim().parse().ok() }
 
 pub(super) fn health(full: Option<u64>, design: Option<u64>) -> Option<u32> {
@@ -67,22 +80,14 @@ pub(super) fn battery_at(path: &Path) -> Battery {
     Battery { percent, status, health }
 }
 impl PowerBus for SystemPowerBus {
-    fn saved_mode(&self) -> Result<Mode, String> {
-        match fs::read_to_string(Self::state_path()?) {
-            Ok(value) => Ok(Mode::from_word(value.trim()).unwrap_or(Mode::Auto)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Mode::Auto),
-            Err(error) => Err(err(error)),
-        }
-    }
-    fn active_profile(&self) -> Result<Option<Mode>, String> {
-        match fs::read_to_string(TLP_STATE) {
-            Ok(text) => Ok(match text.split_whitespace().next() {
-                Some("0") => Some(Mode::Performance), Some("1") => Some(Mode::Balanced),
-                Some("2") => Some(Mode::PowerSaver), _ => None,
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(err(error)),
-        }
+    fn profile(&self) -> Result<Option<Profile>, String> {
+        let state = match fs::read_to_string(TLP_STATE) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(err(error)),
+        };
+        // an unreadable configuration leaves the assignment unknown: the menu then shows the active profile
+        Ok(tlp_profile(&state, fs::read_to_string(TLP_CONFIG).ok().as_deref()))
     }
     fn apply_mode(&self, mode: Mode) -> Result<(), String> {
         // `apply`: GNU timeout enforces 30 seconds without a polling thread.
@@ -90,14 +95,6 @@ impl PowerBus for SystemPowerBus {
         let status = Command::new("timeout").args(["-s", "KILL", "30s", "sudo", "-n", "/usr/bin/tlp", arg])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_err(err)?;
         if status.success() { Ok(()) } else { Err(format!("tlp exited with {status}")) }
-    }
-    fn save_mode(&self, mode: Mode) -> Result<(), String> {
-        let path = Self::state_path()?;
-        let parent = path.parent().ok_or_else(|| "invalid state path".to_string())?;
-        fs::create_dir_all(parent).map_err(err)?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, mode.word()).map_err(err)?;
-        fs::rename(tmp, path).map_err(err)
     }
     fn battery(&self) -> Result<Option<Battery>, String> {
         let mut paths = Vec::new();
@@ -318,6 +315,22 @@ mod tlp_watch_tests {
         std::fs::write(&file, "2 0\n").unwrap();
         rx.recv_timeout(Duration::from_secs(3)).expect("the write of the file");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod tlp_profile_tests {
+    use super::{Mode, Profile, tlp_profile};
+
+    #[test]
+    fn the_profile_of_the_power_source_comes_from_run_conf() {
+        let conf = "TLP_AUTO_SWITCH=\"1\"\nTLP_PROFILE_AC=\"PRF\"\nTLP_PROFILE_BAT=\"SAV\"\n";
+        assert_eq!(tlp_profile("2 1\n", Some(conf)), Some(Profile { active: Mode::PowerSaver, assigned: Some(Mode::PowerSaver) }));
+        assert_eq!(tlp_profile("1 0\n", Some(conf)), Some(Profile { active: Mode::Balanced, assigned: Some(Mode::Performance) }));
+        assert_eq!(tlp_profile("0 1", Some("TLP_PROFILE_BAT=BAT\n")), Some(Profile { active: Mode::Performance, assigned: Some(Mode::Balanced) }));
+        assert_eq!(tlp_profile("0 128", Some(conf)), Some(Profile { active: Mode::Performance, assigned: None }));
+        assert_eq!(tlp_profile("0 0", None), Some(Profile { active: Mode::Performance, assigned: None }));
+        assert_eq!(tlp_profile("", Some(conf)), None);
     }
 }
 

@@ -10,7 +10,7 @@ use super::kit::{R, inside};
 use super::{Edit, Expanded};
 use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus};
 use crate::data::strings::Strings;
-use crate::data::wifi_menu::{SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState};
+use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState};
 
 /// The menu's size: the width of `popmenu.py`'s (`stack.set_size_request(410, 390)` + the grid's margins); the height is 66 px
 /// more than the Python menu's, so the list holds five networks with the hotspot row shown (it held three) — deviation D-1,
@@ -183,6 +183,18 @@ fn connection_line(row: &WifiRow) -> String {
     ["IPv4 Address", "Frequency", "Connection Speed"].into_iter().filter_map(find).map(|value| value.split(" (").next().unwrap_or(value)).collect::<Vec<_>>().join("  ·  ")
 }
 
+/// Height of the saved key's line under the details.
+const KEY_LINE_H: f64 = 20.0;
+
+/// The saved key's line: "Password  ·  <key>", the label alone while the key is on its way, none without a key.
+fn key_line(key: &SavedKey, s: &Strings) -> Option<String> {
+    match key {
+        SavedKey::None => None,
+        SavedKey::Expected => Some(s.t("net.saved_key").to_string()),
+        SavedKey::Known(value) => Some(format!("{}  ·  {value}", s.t("net.saved_key"))),
+    }
+}
+
 /// The words of a failure: NetworkManager's reason (`reason:<n>` of the model) in the owner's strings, anything else (a bus
 /// error) as it came.
 pub fn failure_text(reason: &str, s: &Strings) -> String {
@@ -294,6 +306,11 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
                 scene.rows.push(Item { rect: (12.0, y, INNER - ICON_BUTTON - GAP - 12.0, ROW_H), draw: Draw::Label { text: connection_line(row), tone: Tone::Muted, small: true }, hit: None });
                 scene.rows.push(Item { rect: (INNER - ICON_BUTTON, y, ICON_BUTTON, ROW_H), draw: Draw::Button { label: String::new(), raised: true, icon: Some(ICON_DISCONNECT), enabled: true }, hit: Some(Hit::Disconnect(key.clone())) });
                 y += ROW_H + ROW_GAP;
+                // the saved key under it, in the same look; the line is there from the first frame, its value fills it in
+                if let Some(text) = key_line(&row.saved_key, s) {
+                    scene.rows.push(Item { rect: (12.0, y - 2.0, INNER - ICON_BUTTON - GAP - 12.0, KEY_LINE_H), draw: Draw::Label { text, tone: Tone::Muted, small: true }, hit: None });
+                    y += KEY_LINE_H + ROW_GAP;
+                }
             }
             _ => {}
         }

@@ -265,6 +265,8 @@ impl SeatHandler for App {
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
         // tablets are not a seat capability (they have their own protocol), so any capability event is the moment to ask once
         self.watch_tablets(&seat, qh);
+        // the drags of other programs over the dock come through this seat's data device (`dock_dnd.rs`; idempotent)
+        self.dnd_attach(qh, &seat);
         // the panel serves one device of each kind (the first seat that offers it): what is already held anywhere stays
         if let Some(device) = Device::of(capability) {
             let held = self.seat.held();
@@ -289,6 +291,7 @@ impl SeatHandler for App {
         self.apply_actions(qh, &seat, actions);
         self.seat.clear_modifiers();
         self.seat.keyboard_focused = false;
+        self.dnd_detach(&seat);
         // the pen's tools of this seat are gone with it: what they held or hovered ends like at a `removed` tool
         if self.seat.tablet.remove_seat(&seat) {
             self.reset_source(Source::Pen);

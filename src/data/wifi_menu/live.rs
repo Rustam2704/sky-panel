@@ -104,8 +104,14 @@ impl SystemNmBus {
         let Some(w) = settings.get("802-11-wireless") else {
             return Ok(None);
         };
-        let security = settings
-            .get("802-11-wireless-security")
+        let wireless_security = settings.get("802-11-wireless-security");
+        // GetSettings carries the flags of the key, never the key itself
+        let secret_key = wireless_security.and_then(|s| {
+            let mgmt = setting_string(s, "key-mgmt");
+            let flags = if mgmt == "none" { setting_u32(s, "wep-key-flags") } else { setting_u32(s, "psk-flags") };
+            secret_key_name(&mgmt, flags, setting_u32(s, "wep-tx-keyidx"))
+        });
+        let security = wireless_security
             .map_or(SecurityType::Open, |s| {
                 match setting_string(s, "key-mgmt").as_str() {
                     "none" => SecurityType::Wep,
@@ -125,6 +131,7 @@ impl SystemNmBus {
             timestamp: setting_u64(c, "timestamp"),
             is_slave: !setting_string(c, "master").is_empty(),
             mode: setting_string(w, "mode"),
+            secret_key,
         }))
     }
 
@@ -241,6 +248,9 @@ fn setting_bytes(map: &HashMap<String, OwnedValue>, key: &str) -> Vec<u8> {
 fn format_bssid(bytes: &[u8]) -> String {
     let Ok(bytes): Result<&[u8; 6], _> = bytes.try_into() else { return String::new() };
     bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+fn setting_u32(map: &HashMap<String, OwnedValue>, key: &str) -> u32 {
+    map.get(key).and_then(|v| v.try_clone().ok()).and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
 }
 /// `appletproxymodel.cpp:54-124`: saved profile timestamp.
 fn setting_u64(map: &HashMap<String, OwnedValue>, key: &str) -> u64 {
@@ -364,6 +374,15 @@ impl NmBus for SystemNmBus {
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String> {
         listen(crate::dbus::connect_system, &events);
         Ok(())
+    }
+
+    /// `handler.cpp:262` `connection->secrets("802-11-wireless-security")`, on the model's own system-bus connection.
+    /// NetworkManager answers it after polkit's `settings.modify.system` (an active local session gets it) or the agent of the
+    /// session for an agent-owned key.
+    fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String> {
+        let p = self.proxy(connection, PROFILE)?;
+        let mut secrets: Settings = p.call("GetSecrets", &("802-11-wireless-security",)).map_err(err)?;
+        Ok(secrets.remove("802-11-wireless-security").unwrap_or_default())
     }
 }
 
