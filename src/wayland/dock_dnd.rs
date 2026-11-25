@@ -5,16 +5,29 @@
 //!
 //! The drag is a pointer hover for the panel: its enter / motion / leave go through [`App::deliver`] as the pointer's events (the
 //! compositor took the pointer focus away for the drag), so the slot is lit and hovered exactly as under the pointer and the hit test
-//! is the pointer's. The dock never takes the drop: every offer is refused (no mime type, no action).
+//! is the pointer's.
+//!
+//! The rows of the open window list are the group dialog's `MouseHandler` (`isGroupDialog`: `itemAt`): the row under the drag arms the
+//! same timer, and on fire that row's window is activated (`requestActivate`). A group parent slot does not activate on fire: stock opens
+//! the group dialog there (`createGroupDialog`); our list already opens under the drag as under the pointer.
+//!
+//! The drop (`onDropped` → `urlsDropped` → `main.qml:403-418`): only a `text/uri-list` offer over a slot with an application is taken
+//! (action copy); every other offer, the list's rows and the gaps are refused (no mime type, no action). The URLs are read from the
+//! offer's pipe on the loop and go to [`App::dock_open_urls`]: all of them application desktop files → launchers; else the slot's
+//! application is started with them (`requestOpenUrls` for a launcher, a single task and a group alike).
 //!
 //! The one owner of the hover is [`DockDnd`]: the slot under the drag ([`DragHover`]) and the one calloop timer armed for it, armed when
 //! the drag reaches a slot, re-armed on another slot, removed on leave, drop and the seat's end. On fire the decision is the left click's
 //! ([`click_slot`]) restricted to its activation: a slot whose window is already in front, a launcher, a startup row and the Telegram
 //! indicator without a window do nothing.
 
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::time::Duration;
 
-use calloop::RegistrationToken;
+use calloop::generic::{Generic, NoIoDrop};
+use calloop::{Interest, Mode, PostAction, Readiness, RegistrationToken};
 use calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
@@ -34,11 +47,32 @@ use crate::log;
 /// `activationTimer.interval` (`MouseHandler.qml:151`).
 pub const ACTIVATION_DELAY: Duration = Duration::from_millis(250);
 
-/// A dock slot under the drag: the panel (by id) and the key of its mouse area.
+/// What is under the drag: a dock slot (the panel by id and the key of its mouse area) or a row of the open window list (its window).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Cell {
-    pub panel: u32,
-    pub area_key: String,
+pub enum Cell {
+    Slot { panel: u32, area_key: String },
+    Row { uuid: String },
+}
+
+/// The mime type of a URL list (`event.hasUrls`).
+pub const URI_LIST: &str = "text/uri-list";
+
+/// `onEntered` / `onDropped`: an offer of the task manager's own buttons or of a plasmoid is refused; one with URLs is taken.
+pub fn offers_urls(mimes: &[String]) -> bool {
+    let has = |m: &str| mimes.iter().any(|x| x == m);
+    has(URI_LIST) && !has("text/x-plasmoidservicename") && !has("application/x-orgkdeplasmataskmanager_taskbuttonitem")
+}
+
+/// The application URL a drop on `slot` opens the URLs with (`requestOpenUrls(hoveredItem)`): the slot's `appData` URL for a launcher,
+/// a window and a group; nothing for a startup row (its model opens nothing), a gone slot or a slot without one.
+pub fn drop_app(rows: &[TopRow], slot: Option<&Key>) -> Option<String> {
+    let row = rows.iter().find(|r| Some(&r.key) == slot)?;
+    (!row.is_startup && !row.launcher_url.is_empty()).then(|| row.launcher_url.clone())
+}
+
+/// A `text/uri-list` body (RFC 2483): one URL per line, CRLF or LF, `#` lines are comments.
+pub fn parse_uri_list(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes).lines().map(|l| l.trim_end_matches('\r').trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect()
 }
 
 /// What the hover asks of its timer.
@@ -86,6 +120,10 @@ impl DragHover {
 pub fn drag_activation(rows: &[TopRow], desktop_ids: &[String], slot: Option<&Key>) -> Option<Request> {
     let key = slot?;
     let row = rows.iter().find(|r| &r.key == key)?;
+    // `if (hoveredItem.model.IsGroupParent) createGroupDialog(..)`: a group is not activated, its list is shown
+    if row.is_group_parent {
+        return None;
+    }
     if windows_of(rows, row.index, Some(row.index), desktop_ids).iter().any(|w| w.active) {
         return None;
     }
@@ -105,6 +143,8 @@ pub struct DockDnd {
     surface: Option<WlSurface>,
     hover: DragHover,
     timer: Option<RegistrationToken>,
+    /// what the current offer was last answered: `Some((panel index, application URL))` = taken as `text/uri-list` / copy
+    taken: Option<Option<(usize, String)>>,
 }
 
 impl DockDnd {
@@ -149,18 +189,52 @@ impl App {
         self.deliver(&surface, Source::Pointer, ev);
         let cell = self.dnd_cell(&surface, pos);
         self.dnd.surface = Some(surface);
+        self.dnd_answer(cell.as_ref());
         let arm = self.dnd.hover.over(cell);
         self.dnd_arm(arm);
+    }
+
+    /// Answer the offer for the cell under the drag: `text/uri-list` with action copy over a slot that has an application, else
+    /// nothing. Sent again only when the answer changes.
+    fn dnd_answer(&mut self, cell: Option<&Cell>) {
+        let Some(offer) = self.dnd_offer() else { return };
+        let urls = offer.with_mime_types(offers_urls);
+        let want = match cell {
+            Some(Cell::Slot { panel, area_key }) if urls => self.dnd_slot(*panel, area_key).and_then(|(at, target, slot)| drop_app(self.dock.rows_of(&target), slot.as_ref()).map(|u| (at, u))),
+            _ => None,
+        };
+        if self.dnd.taken.as_ref() == Some(&want) {
+            return;
+        }
+        if want.is_some() {
+            offer.accept_mime_type(offer.serial, Some(URI_LIST.to_string()));
+            offer.set_actions(DndAction::Copy, DndAction::Copy);
+        } else {
+            offer.accept_mime_type(offer.serial, None);
+            offer.set_actions(DndAction::empty(), DndAction::empty());
+        }
+        self.dnd.taken = Some(want);
+    }
+
+    /// The panel index, dock target and slot of a slot cell, if it is still there.
+    fn dnd_slot(&self, panel: u32, area_key: &str) -> Option<(usize, crate::items::dock_click::TargetId, Option<Key>)> {
+        let at = self.panels.iter().position(|p| p.id == panel)?;
+        let area = self.panels[at].areas().iter().position(|a| a.key == area_key)?;
+        let (target, slot) = self.dock_area(at, area)?;
+        Some((at, target, slot))
     }
 
     /// The dock slot of a panel under `pos`: the pointer's hit test (`HitTable::at`: the last area containing the point) and the dock's
     /// own areas (`dock_area`: dock slots, the Telegram indicator, an application indicator).
     fn dnd_cell(&self, surface: &WlSurface, pos: (f64, f64)) -> Option<Cell> {
+        if let Some(uuid) = self.dock_list_row_under(surface, pos) {
+            return Some(Cell::Row { uuid });
+        }
         let at = self.panels.iter().position(|p| p.surface() == surface)?;
         let panel = &self.panels[at];
         let area = panel.areas().iter().rposition(|a| a.contains(pos))?;
         self.dock_area(at, area)?;
-        Some(Cell { panel: panel.id, area_key: panel.areas()[area].key.clone() })
+        Some(Cell::Slot { panel: panel.id, area_key: panel.areas()[area].key.clone() })
     }
 
     /// The drag left, dropped, or its device is gone: the hover ends where it was and the timer goes.
@@ -170,6 +244,7 @@ impl App {
         }
         let arm = self.dnd.hover.end();
         self.dnd_arm(arm);
+        self.dnd.taken = None;
     }
 
     fn dnd_arm(&mut self, arm: Arm) {
@@ -197,25 +272,70 @@ impl App {
     /// `activationTimer.onTriggered`: the slot under the drag is activated like the left click activates it.
     fn dnd_fired(&mut self) {
         let Some(cell) = self.dnd.hover.cell().cloned() else { return };
-        let Some(at) = self.panels.iter().position(|p| p.id == cell.panel) else { return };
-        let Some(area) = self.panels[at].areas().iter().position(|a| a.key == cell.area_key) else { return };
-        let Some((target, slot)) = self.dock_area(at, area) else { return };
+        let (panel, area_key) = match cell {
+            Cell::Row { uuid } => {
+                let done = self.dock_list_drag_activate(&uuid);
+                log::info("dock-drag-hover", &[("row", &uuid), ("activate", &done.to_string())]);
+                return;
+            }
+            Cell::Slot { panel, area_key } => (panel, area_key),
+        };
+        let Some((at, target, slot)) = self.dnd_slot(panel, &area_key) else { return };
         let ids = self.dock_ids();
         let request = drag_activation(self.dock.rows_of(&target), &ids, slot.as_ref());
-        log::info("dock-drag-hover", &[("area", &cell.area_key), ("slot", slot.as_deref().unwrap_or("")), ("activate", &request.is_some().to_string())]);
+        log::info("dock-drag-hover", &[("area", &area_key), ("slot", slot.as_deref().unwrap_or("")), ("activate", &request.is_some().to_string())]);
         if let Some(r) = request {
             self.dock_request(at, r);
+        }
+    }
+
+    /// The drop on a slot that took the offer: the URL list is read from the offer's pipe on the loop (one `read` per readiness, so the
+    /// loop never waits on the source), then the offer is finished and the URLs go to [`App::dock_open_urls`].
+    fn dnd_drop(&mut self, offer: DragOffer, at: usize, app_url: String) {
+        let pipe = match offer.receive(URI_LIST.to_string()) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn("dock-drop-failed", &[("error", &e.to_string())]);
+                offer.destroy();
+                return;
+            }
+        };
+        let Some(handle) = self.loop_handle.as_ref() else { return };
+        let mut buf = Vec::new();
+        let read = move |_: Readiness, f: &mut NoIoDrop<File>, app: &mut App| {
+            let mut chunk = [0u8; 4096];
+            let mut file: &File = f;
+            match file.read(&mut chunk) {
+                Ok(0) => {
+                    offer.finish();
+                    offer.destroy();
+                    let urls = parse_uri_list(&buf);
+                    log::info("dock-drop", &[("app", &app_url), ("urls", &urls.len().to_string())]);
+                    app.dock_open_urls(at, &app_url, &urls);
+                    Ok(PostAction::Remove)
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    Ok(PostAction::Continue)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(PostAction::Continue),
+                Err(e) => {
+                    log::warn("dock-drop-failed", &[("error", &e.to_string())]);
+                    offer.destroy();
+                    Ok(PostAction::Remove)
+                }
+            }
+        };
+        if let Err(e) = handle.insert_source(Generic::new(File::from(OwnedFd::from(pipe)), Interest::READ, Mode::Level), read) {
+            log::warn("dock-drop-failed", &[("error", &e.error.to_string())]);
         }
     }
 }
 
 impl DataDeviceHandler for App {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64, surface: &WlSurface) {
-        // the dock takes no drop: no mime type, no action (the source sees the drop refused here)
-        if let Some(offer) = self.dnd_offer() {
-            offer.accept_mime_type(offer.serial, None);
-            offer.set_actions(DndAction::empty(), DndAction::empty());
-        }
+        // a new offer: answered afresh for the cell under it (`dnd_answer`)
+        self.dnd.taken = None;
         self.dnd_at(surface.clone(), (x, y), Ev::Enter((x, y)));
     }
 
@@ -231,7 +351,12 @@ impl DataDeviceHandler for App {
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        let taken = self.dnd.taken.clone().flatten();
+        let offer = self.dnd_offer();
         self.dnd_end();
+        if let (Some((at, app_url)), Some(offer)) = (taken, offer) {
+            self.dnd_drop(offer, at, app_url);
+        }
     }
 }
 
@@ -246,7 +371,7 @@ mod tests {
     use super::*;
 
     fn cell(n: usize) -> Option<Cell> {
-        Some(Cell { panel: 1, area_key: format!("dock-{n}") })
+        Some(Cell::Slot { panel: 1, area_key: format!("dock-{n}") })
     }
 
     #[test]
@@ -307,6 +432,53 @@ mod tests {
     fn the_window_in_front_is_left_alone_not_minimised() {
         let rows = vec![win(0, "telegram", true, false)];
         assert_eq!(drag_activation(&rows, &[], Some(&"w:0".into())), None);
+    }
+
+    #[test]
+    fn a_row_of_the_list_is_its_own_cell() {
+        let mut h = DragHover::default();
+        assert_eq!(h.over(cell(1)), Arm::Start);
+        let row = |u: &str| Some(Cell::Row { uuid: u.into() });
+        assert_eq!(h.over(row("{a}")), Arm::Start, "from the slot onto a row of its list: the full delay again");
+        assert_eq!(h.over(row("{a}")), Arm::Keep);
+        assert_eq!(h.over(row("{b}")), Arm::Start, "another row restarts the delay");
+        assert_eq!(h.cell(), row("{b}").as_ref());
+    }
+
+    #[test]
+    fn a_group_is_not_activated_its_list_is_shown() {
+        let group = TopRow { key: "g:1".into(), is_group_parent: true, child_count: 2, ..win(0, "kitty", false, false) };
+        assert_eq!(drag_activation(&[group], &[], Some(&"g:1".into())), None);
+    }
+
+    #[test]
+    fn only_a_url_list_is_taken_and_never_the_task_managers_own_drags() {
+        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(offers_urls(&m(&["text/uri-list", "text/plain"])));
+        assert!(!offers_urls(&m(&["text/plain", "text/html"])));
+        assert!(!offers_urls(&m(&["text/uri-list", "text/x-plasmoidservicename"])));
+        assert!(!offers_urls(&m(&["text/uri-list", "application/x-orgkdeplasmataskmanager_taskbuttonitem"])));
+    }
+
+    #[test]
+    fn a_launcher_a_window_and_a_group_open_with_their_application_a_startup_does_not() {
+        let launcher = TopRow { key: "l:0".into(), is_window: false, is_launcher: true, ..win(0, "kitty", false, false) };
+        let window = win(1, "telegram", false, false);
+        let group = TopRow { key: "g:2".into(), is_group_parent: true, ..win(2, "firefox", true, false) };
+        let startup = TopRow { key: "s:3".into(), is_window: false, is_startup: true, ..win(3, "gimp", false, false) };
+        let bare = TopRow { key: "w:4".into(), launcher_url: String::new(), ..win(4, "xterm", false, false) };
+        let rows = vec![launcher, window, group, startup, bare];
+        assert_eq!(drop_app(&rows, Some(&"l:0".into())).as_deref(), Some("applications:kitty.desktop"));
+        assert_eq!(drop_app(&rows, Some(&"w:1".into())).as_deref(), Some("applications:telegram.desktop"));
+        assert_eq!(drop_app(&rows, Some(&"g:2".into())).as_deref(), Some("applications:firefox.desktop"));
+        assert_eq!(drop_app(&rows, Some(&"s:3".into())), None);
+        assert_eq!(drop_app(&rows, Some(&"w:4".into())), None, "a window without an application URL");
+        assert_eq!(drop_app(&rows, None), None);
+    }
+
+    #[test]
+    fn a_uri_list_is_split_on_lines_and_comments_dropped() {
+        assert_eq!(parse_uri_list(b"# from dolphin\r\nfile:///a/b%20c.txt\r\nfile:///d\n\n"), vec!["file:///a/b%20c.txt".to_string(), "file:///d".to_string()]);
     }
 
     #[test]

@@ -2,15 +2,20 @@
 # (the stock task manager's activationTimer, MouseHandler.qml), the dock refuses the drop. Real drags: lib/dnd-source.py (GTK 3 drag
 # source, app_id rust-bench-drag) and lib/fake-drag.c (press, move, hold, move away, release). A: a pass over the slot shorter than the
 # delay activates nothing. B: a stay of 800 ms activates the pinned qml6 window behind (journal line + KWin's active window and stacking
-# order before / after). C: the wire: every offer the panel saw was refused (accept with no mime type, set_actions 0 0).
-# Own launchers.json (P167): the pinned launcher runs `true`, nothing real starts.
+# order before / after). C: the wire: an offer is taken (text/uri-list, copy) only over the slot, refused elsewhere.
+# DND2: D: two windows of the pinned program (a group): a stay over the slot activates nothing (stock opens the group dialog), a stay
+# over row 2 of the list activates that row's window. E: a drop on the slot opens the URL with the slot's application (main.qml
+# onUrlsDropped -> requestOpenUrls): the pinned entry's Exec is lib-made `drop-sink %F`, which only writes its arguments to a file.
+# Own launchers.json (P167): the pinned launcher runs the sink, nothing real starts.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 APP=org.qt-project.qml6
 P=rust-bench-pin
 scenario_prepare() {
     local apps="$XDG_DATA_HOME/applications"
     mkdir -p "$apps" "$XDG_CONFIG_HOME/sky-desktop"
-    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=true\nStartupWMClass=%s\n' "$APP" >"$apps/$P.desktop"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@" >>"%s/drop-args.txt"\n' "$PANEL_BENCH_DIR" >"$PANEL_BENCH_DIR/drop-sink"
+    chmod +x "$PANEL_BENCH_DIR/drop-sink"
+    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=%s %%F\nStartupWMClass=%s\n' "$PANEL_BENCH_DIR/drop-sink" "$APP" >"$apps/$P.desktop"
     printf '%s\n' "[\"applications:$P.desktop\"]" >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"
 }
 active_caption() { kwin_print "active-$1" 'var w = workspace.activeWindow; print("@TAG@ " + (w ? w.caption : "none"))'; }
@@ -66,14 +71,51 @@ run_scenario() {
     ev_since "$n" | grep -aE 'dock-drag|dock-request|dock-win' | sed 's/^/     /' | head -12
     echo "INFO source log: $(tr '\n' ' ' <"$PANEL_BENCH_DIR/dnd-source.log")"
 
-    echo 'STEP 4: the wire: the panel refused every offer'
-    local acc refused actions
+    echo 'STEP 4: the wire: over the slot the offer is taken as text/uri-list with copy, other mime types never'
+    local acc refused uri other copy
     acc=$(grep -aEc 'wl_data_offer[@#][0-9]+\.accept\(' "$PANEL_WIRE" || :)
     refused=$(grep -aEc 'wl_data_offer[@#][0-9]+\.accept\([0-9]+, (nil|NULL|null|None)\)' "$PANEL_WIRE" || :)
-    actions=$(grep -aE 'wl_data_offer[@#][0-9]+\.set_actions\(' "$PANEL_WIRE" | grep -avEc 'set_actions\(0, 0\)' || :)
-    grep -aE 'wl_data_offer[@#][0-9]+\.(accept|set_actions)\(|wl_data_device[@#][0-9]+\.(enter|leave|drop)' "$PANEL_WIRE" | head -8 | sed 's/^/     /'
-    if (( acc >= 2 && acc == refused && actions == 0 )); then echo "OK   step 4: $acc offers, all refused, no action offered"; else
-        echo "FAIL step 4: accept=$acc refused=$refused non-zero set_actions=$actions"; rc=1; fi
+    uri=$(grep -aEc 'wl_data_offer[@#][0-9]+\.accept\([0-9]+, (Some\()?"text/uri-list"\)?\)' "$PANEL_WIRE" || :)
+    other=$(( acc - refused - uri ))
+    copy=$(grep -aEc 'wl_data_offer[@#][0-9]+\.set_actions\(1, 1\)' "$PANEL_WIRE" || :)
+    grep -aE 'wl_data_offer[@#][0-9]+\.(accept|set_actions)\(|wl_data_device[@#][0-9]+\.(enter|leave|drop)' "$PANEL_WIRE" | head -10 | sed 's/^/     /'
+    if (( uri >= 2 && other == 0 && copy >= 2 )); then echo "OK   step 4: accept=$acc (uri-list $uri, refused $refused, other 0), set_actions(1,1) x$copy"; else
+        echo "FAIL step 4: accept=$acc uri-list=$uri refused=$refused other=$other copy=$copy"; rc=1; fi
+
+    echo 'STEP 5: a group: a stay over the slot activates nothing; a stay over row 2 of its list activates that window'
+    start_window rust-bench-target2
+    sleep 2
+    kwin_print raise5 'var ws = workspace.windowList(); for (var i = 0; i < ws.length; i++) if (ws[i].caption == "rust-bench-drag") workspace.activeWindow = ws[i]; print("@TAG@ ok")' >/dev/null
+    sleep .5; read -r cx cy <<<"$(geometry_of rust-bench-drag)"
+    n=$(log_n); finput move "$sx" "$sy"; sleep 1.2
+    local line5 X Y; line5=$(ev_since "$n" | grep -a 'event=dock-win window=List state=placed ' | tail -1)
+    read -r X Y <<<"$(sed -nE 's/.* state=placed x=([0-9]+) y=([0-9]+) .*/\1 \2/p' <<<"$line5")"
+    ev_since "$n" | grep -aE 'dock-win window=List' | head -3 | sed 's/^/     /'
+    finput move "$cx" "$cy"; sleep 1.2
+    if [[ $X =~ ^[0-9]+$ && $Y =~ ^[0-9]+$ ]] && [[ $(ev_since "$n" | grep -aEc 'state=open .* rows=2' || :) -ge 1 ]]; then echo "OK   step 5: the pointer opened a two-row list placed at $X,$Y"; else
+        echo "FAIL step 5: no two-row list placement ($line5)"; kill "$src_pid" 2>/dev/null || :; return 1; fi
+    before=$(active_caption a5); echo "INFO active before: $before"
+    n=$(log_n); fdrag "$cx" "$cy" "$sx" "$sy" 600 "$((X + 150))" "$((Y + 59))" 800 700 600; sleep 1.5
+    expect_ev "$n" 'event=dock-drag-hover area=.*activate=false' 1 'step 5: the group slot fired without an activation' || rc=1
+    expect_ev "$n" 'event=dock-drag-hover row=.*activate=true' 1 'step 5: the row fired with an activation' || rc=1
+    expect_ev "$n" 'event=dock-request action=activate ' 1 'step 5: one window activated' || rc=1
+    local uuid want; uuid=$(ev_since "$n" | grep -aoE 'event=dock-drag-hover row=\S+' | head -1 | sed 's/.*row=//; s/"//g')
+    want=$(kwin_print uuid5 'var ws = workspace.windowList(); var r = "none"; for (var i = 0; i < ws.length; i++) if (ws[i].internalId.toString() == "'"$uuid"'") r = ws[i].caption; print("@TAG@ " + r)')
+    after=$(active_caption a6)
+    [[ $after == "$want" && $after == rust-bench-target* ]] && echo "OK   step 5: active became $after = the window of row 2 ($uuid)" || { echo "FAIL step 5: active $after, row 2 window $want ($uuid)"; rc=1; }
+    ev_since "$n" | grep -aE 'dock-drag|dock-request|dock-win' | sed 's/^/     /' | head -12
+
+    echo 'STEP 6: a drop on the slot opens the file with the slot application (drop-sink %F)'
+    kwin_print raise6 'var ws = workspace.windowList(); for (var i = 0; i < ws.length; i++) if (ws[i].caption == "rust-bench-drag") workspace.activeWindow = ws[i]; print("@TAG@ ok")' >/dev/null
+    sleep .5; read -r cx cy <<<"$(geometry_of rust-bench-drag)"
+    rm -f "$PANEL_BENCH_DIR/drop-args.txt"
+    n=$(log_n); fdrag "$cx" "$cy" "$sx" "$sy" 400 "$sx" "$sy"; sleep 2
+    expect_ev "$n" 'event=dock-drop .*urls=1' 1 'step 6: the panel read one URL from the offer' || rc=1
+    expect_ev "$n" 'event=dock-request action=open-urls .*file:///etc/hostname' 1 'step 6: open-urls with the slot application' || rc=1
+    local got; got=$(cat "$PANEL_BENCH_DIR/drop-args.txt" 2>/dev/null | tr '\n' ' ')
+    [[ $got == '/etc/hostname ' ]] && echo "OK   step 6: drop-sink got: $got" || { echo "FAIL step 6: drop-sink got: '$got'"; rc=1; }
+    echo "INFO source log: $(tr '\n' ' ' <"$PANEL_BENCH_DIR/dnd-source.log")"
+    grep -aE 'wl_data_offer[@#][0-9]+\.(receive|finish)\(' "$PANEL_WIRE" | tail -2 | sed 's/^/     /'
     kill "$src_pid" 2>/dev/null || :
     return "$rc"
 }

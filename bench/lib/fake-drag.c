@@ -24,7 +24,11 @@ static void glide(double x0, double y0, double x1, double y1, int steps, unsigne
 }
 
 int main(int argc, char **argv) {
-    if (argc < 8) { fprintf(stderr, "usage: fake-drag X0 Y0 X1 Y1 HOLD_MS X2 Y2\n"); return 2; }
+    if (argc < 8) { fprintf(stderr, "usage: fake-drag X0 Y0 X1 Y1 HOLD_MS X2 Y2 [HOLD2_MS X3 Y3]\n"); return 2; }
+    /* the optional second stop: hold at X2,Y2 for HOLD2_MS, then go to X3,Y3 and release there */
+    int two = argc >= 11;
+    unsigned hold2 = two ? (unsigned)atoi(argv[8]) : 0;
+    double x3 = two ? atof(argv[9]) : 0, y3 = two ? atof(argv[10]) : 0;
     double x0 = atof(argv[1]), y0 = atof(argv[2]), x1 = atof(argv[3]), y1 = atof(argv[4]), x2 = atof(argv[6]), y2 = atof(argv[7]);
     unsigned hold = (unsigned)atoi(argv[5]);
     display = wl_display_connect(NULL);
@@ -40,6 +44,10 @@ int main(int argc, char **argv) {
     glide(x0, y0, x1, y1, 12, 40);
     for (unsigned t = 0; t < hold; t += 50) { to(x1 + (t / 50 % 2), y1); flush(50); }
     glide(x1, y1, x2, y2, 6, 40);
+    if (two) {
+        for (unsigned t = 0; t < hold2; t += 50) { to(x2 + (t / 50 % 2), y2); flush(50); }
+        glide(x2, y2, x3, y3, 6, 40);
+    }
     flush(100);
     org_kde_kwin_fake_input_button(fake, 0x110, 0); flush(200);
     wl_display_disconnect(display);

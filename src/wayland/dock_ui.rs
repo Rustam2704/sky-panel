@@ -476,7 +476,7 @@ impl App {
 
     /// `tasks.requestAddLauncher(url)` / `requestRemoveLauncher(url)` through the launcher store (step 3.6, the single writer); the dock's
     /// launcher rows follow the list the store holds afterwards (a write by us is not reported by the file watcher).
-    fn dock_launcher_write(&mut self, op: &str, url: &str, add: bool) {
+    pub(crate) fn dock_launcher_write(&mut self, op: &str, url: &str, add: bool) {
         let Some(handle) = self.sources.launchers.as_ref() else {
             log::warn("dock-launcher-write-skipped", &[("op", op), ("reason", "no launcher store")]);
             return;
@@ -926,6 +926,46 @@ impl App {
     }
 
     // ----------------------------------------------------------------------------------------------------- pointer events on the windows
+
+    /// The window of the list's row under a drag at `pos` on `surface` (`GroupDialog`'s `MouseHandler`, `isGroupDialog`: `itemAt`);
+    /// `None` off the rows, on another surface, with no list open.
+    pub(crate) fn dock_list_row_under(&self, surface: &WlSurface, pos: (f64, f64)) -> Option<String> {
+        let l = self.dock.ui.list.as_ref().filter(|l| l.win.surface() == surface)?;
+        let wins = &self.dock.ui.lists.get(&l.target)?.wins;
+        list::row_at(wins.len(), pos).and_then(|r| wins.get(r)).map(|w| w.uuid.clone())
+    }
+
+    /// `activationTimer.onTriggered` over a row of the list: `tasksModel.requestActivate(row)` — the activation a left click on the row
+    /// asks for (`dock_row_tapped`); the list stays open while the drag is on it (`GroupDialog.onContainsDragChanged` closes it after).
+    /// The row must still be in the open list.
+    pub(crate) fn dock_list_drag_activate(&mut self, uuid: &str) -> bool {
+        let Some(target) = self.dock.ui.list.as_ref().map(|l| l.target.clone()) else { return false };
+        let Some(m) = self.dock.ui.lists.get(&target) else { return false };
+        let Some(anchor) = m.anchor.clone().filter(|_| m.wins.iter().any(|w| w.uuid == uuid)) else { return false };
+        let Some((at, _)) = self.dock_slot_rect(&target, &anchor) else { return false };
+        self.dock_request(at, Request::Activate { uuid: uuid.to_string() });
+        true
+    }
+
+    /// `onUrlsDropped` (`main.qml:403-418`) on the slot of panel `at` whose application URL is `app_url`: URLs that are all application
+    /// desktop files each become a launcher (`addLauncher`); else `requestOpenUrls(hoveredItem, urls)` → `runApp(appData, urls)`: the
+    /// slot's application started with the URLs (launcher, single task and group alike), through the launch path of a click.
+    pub(crate) fn dock_open_urls(&mut self, at: usize, app_url: &str, urls: &[String]) {
+        if urls.is_empty() {
+            return;
+        }
+        if urls.iter().all(|u| runapp::is_application(self.dock.db(), u)) {
+            for u in urls {
+                log::info("dock-request", &[("action", "add-launcher"), ("url", u)]);
+                self.dock_launcher_write("drop-add", u, true);
+            }
+            return;
+        }
+        log::info("dock-request", &[("action", "open-urls"), ("app", app_url), ("urls", &urls.join(" "))]);
+        for plan in runapp::plans_with_urls(self.dock.db(), app_url, urls) {
+            self.launch(at, plan);
+        }
+    }
 
     /// Is `surface` one of the dock's windows?
     pub(crate) fn dock_owns(&self, surface: &WlSurface) -> bool {

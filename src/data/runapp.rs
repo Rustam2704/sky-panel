@@ -39,7 +39,8 @@ pub struct Plan {
 fn local_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    rest.starts_with('/').then(|| PathBuf::from(rest))
+    // `QUrl::toLocalFile`: the path percent-decoded
+    rest.starts_with('/').then(|| PathBuf::from(crate::data::appdata::percent_decode(rest)))
 }
 
 /// The service a launcher URL names (`runApp`: `applications:` by menu id, else the `.desktop` file of a `file:` URL).
@@ -52,10 +53,40 @@ pub fn service_of(db: &ServiceDb, url: &str) -> Option<Service> {
     db.by_entry_path(&path).cloned().or_else(|| db.read_file(&path))
 }
 
+/// `backend.isApplication(url)` (`backend.cpp`): a local `.desktop` file that is an application (`KDesktopFile::isDesktopFile`, `KService`).
+pub fn is_application(db: &ServiceDb, url: &str) -> bool {
+    local_path(url).is_some_and(|p| p.extension().is_some_and(|e| e == "desktop") && (db.by_entry_path(&p).is_some() || db.read_file(&p).is_some()))
+}
+
 /// Split an `Exec` value into words: double quotes group, a backslash inside quotes escapes `"` `` ` `` `$` `\` (Desktop Entry spec,
 /// "The Exec key"); field codes: `%%` is a percent sign, `%i` is `--icon <Icon>`, `%c` the name, `%k` the file's path, every other code
 /// (`%f %F %u %U %d %D %n %N %v %m`) is dropped because no URL is passed.
 pub fn exec_argv(exec: &str, service: &Service) -> Vec<String> {
+    exec_argv_urls(exec, service, &[])
+}
+
+/// `KRunMX2::subst`: what one URL gives for a field code (`%u`: a local file without query or fragment as its path, any other URL as
+/// it is; `%f`: the local path; `%d`: the directory of the path; `%n`: the file name).
+fn subst(code: char, url: &str) -> String {
+    let path = || local_path(url).map(|p| p.to_string_lossy().into_owned());
+    match code {
+        'u' => if url.contains(['?', '#']) { None } else { path() }.unwrap_or_else(|| url.to_string()),
+        'f' => path().unwrap_or_default(),
+        'd' => path().map(|p| p.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"))).unwrap_or_default(),
+        _ => path().map(|p| p.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default(),
+    }
+}
+
+/// [`exec_argv`] with URLs (`KIO::DesktopExecParser::resultingArguments`): `%f %u %d %n` take the one URL, `%F %U %D %N` every URL;
+/// an `Exec` line with none of `%f %F %u %U %n %N %d %D %v` gets ` %f` appended (`!mx1.hasSpec`: "the user forgot %f").
+pub fn exec_argv_urls(exec: &str, service: &Service, urls: &[String]) -> Vec<String> {
+    let appended;
+    let exec = if !urls.is_empty() && !has_spec(exec) {
+        appended = format!("{exec} %f");
+        appended.as_str()
+    } else {
+        exec
+    };
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut started = false;
@@ -102,6 +133,19 @@ pub fn exec_argv(exec: &str, service: &Service) -> Vec<String> {
                     }
                     Some('c') => word.push_str(&service.name),
                     Some('k') => word.push_str(&service.entry_path.to_string_lossy()),
+                    // `KRunMX2::expandEscapedMacro`: a single-URL code takes the one URL, a list code every URL, one word each
+                    Some(code @ ('f' | 'u' | 'd' | 'n' | 'F' | 'U' | 'D' | 'N')) if !urls.is_empty() => {
+                        let one = code.to_ascii_lowercase();
+                        let taken: &[String] = if code.is_ascii_lowercase() { if urls.len() == 1 { urls } else { &[] } } else { urls };
+                        let values: Vec<String> = taken.iter().map(|u| subst(one, u)).collect();
+                        let whole = !was_started && chars.peek().is_none_or(|c| matches!(c, ' ' | '\t'));
+                        if whole {
+                            words.extend(values);
+                            started = false;
+                        } else {
+                            word.push_str(&values.join(" "));
+                        }
+                    }
                     // a dropped code leaves no word behind when it was the whole word
                     Some(_) | None => started = was_started || !word.is_empty(),
                 }
@@ -114,6 +158,36 @@ pub fn exec_argv(exec: &str, service: &Service) -> Vec<String> {
     }
     flush(&mut words, &mut word, &mut started);
     words
+}
+
+/// The field codes of an `Exec` line outside quotes and `%%` (`KRunMX1`): `(hasSpec, hasUrls)`.
+fn codes(exec: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        if c == '%'
+            && let Some(n) = chars.next()
+            && n != '%'
+        {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// `mx1.hasSpec`: the line takes files or URLs at all.
+fn has_spec(exec: &str) -> bool {
+    codes(exec).iter().any(|c| "fFuUnNdDv".contains(*c))
+}
+
+/// `mx1.hasUrls`: the line takes URLs (`%u %U`), not only local files.
+fn has_urls(exec: &str) -> bool {
+    codes(exec).iter().any(|c| "uU".contains(*c))
+}
+
+/// `KService::allowMultipleFiles`: one process takes every URL (`%F %U %N %D`); else `ApplicationLauncherJob` starts one per URL.
+fn allows_multiple(exec: &str) -> bool {
+    codes(exec).iter().any(|c| "FUND".contains(*c))
 }
 
 /// Why a launcher URL gave no plan. The person is told in words (`launch.reason.*`, `dbus::notify_person`); `Terminal` is the one
@@ -130,6 +204,8 @@ pub enum Reason {
     Refused,
     /// the program file is not there (`spawn` said `NotFound`)
     Missing,
+    /// a URL that is not a local file for an `Exec` line that takes only files (KIO downloads it first with `kioexec`; not translated)
+    RemoteFile,
 }
 
 impl Reason {
@@ -141,6 +217,7 @@ impl Reason {
             Reason::Terminal => None,
             Reason::Refused => Some("launch.reason.system"),
             Reason::Missing => Some("launch.reason.missing"),
+            Reason::RemoteFile => None,
         }
     }
 
@@ -152,6 +229,7 @@ impl Reason {
             Reason::Terminal => "Terminal=true is not translated (KIO starts the configured terminal)",
             Reason::Refused => "the system refused the start",
             Reason::Missing => "the program file is not there",
+            Reason::RemoteFile => "a remote url for an application that takes only local files (kioexec is not translated)",
         }
     }
 }
@@ -184,13 +262,53 @@ pub fn try_plan(db: &ServiceDb, url: &str) -> Result<Plan, Refusal> {
     if argv.is_empty() {
         return Err(Refusal { name: service.name, reason: Reason::NoCommand });
     }
+    Ok(plan_of(&service, argv))
+}
+
+/// `requestOpenUrls` → `runApp(appData, urls)` → `ApplicationLauncherJob(service).setUrls(urls)`: the plans that open `urls` with the
+/// application of a launcher URL — one process for all of them when the `Exec` line takes a list (`%F %U`), else one per URL.
+pub fn try_plans_with_urls(db: &ServiceDb, url: &str, urls: &[String]) -> Result<Vec<Plan>, Refusal> {
+    let Some(service) = service_of(db, url) else {
+        return Err(Refusal { name: name_of_url(url), reason: Reason::NoEntry });
+    };
+    if service.terminal {
+        return Err(Refusal { name: service.name, reason: Reason::Terminal });
+    }
+    if !has_urls(&service.exec) && urls.iter().any(|u| local_path(u).is_none()) {
+        return Err(Refusal { name: service.name, reason: Reason::RemoteFile });
+    }
+    let groups: Vec<&[String]> = if urls.len() > 1 && !allows_multiple(&service.exec) { urls.chunks(1).collect() } else { vec![urls] };
+    let mut plans = Vec::new();
+    for group in groups {
+        let argv = exec_argv_urls(&service.exec, &service, group);
+        if argv.is_empty() {
+            return Err(Refusal { name: service.name, reason: Reason::NoCommand });
+        }
+        plans.push(plan_of(&service, argv));
+    }
+    Ok(plans)
+}
+
+/// [`try_plans_with_urls`] with the refusal logged and told like [`plan`]'s.
+pub fn plans_with_urls(db: &ServiceDb, url: &str, urls: &[String]) -> Vec<Plan> {
+    match try_plans_with_urls(db, url, urls) {
+        Ok(plans) => plans,
+        Err(refusal) => {
+            log::warn("run-app-skipped", &[("url", url), ("reason", refusal.reason.log_text())]);
+            tell_later(refusal.name, refusal.reason);
+            Vec::new()
+        }
+    }
+}
+
+fn plan_of(service: &Service, argv: Vec<String>) -> Plan {
     let cwd = service.path.clone();
     let menu_stem = service.menu_id.strip_suffix(".desktop").unwrap_or(&service.menu_id);
     let unit_name = service.alias_for.clone()
         .unwrap_or_else(|| if menu_stem.is_empty() { service.entry_name.clone() } else { menu_stem.to_string() });
     let description = if service.generic_name.is_empty() { service.name.clone() } else { format!("{} - {}", service.name, service.generic_name) };
     let entry_path = service.canonical_path.clone();
-    Ok(Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path) })
+    Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path) }
 }
 
 /// The plan for a launcher URL; `None` when the URL names no application. A refusal is a journal line and, for the reasons the
@@ -510,6 +628,49 @@ mod tests {
 
     fn argv(exec: &str) -> Vec<String> {
         exec_argv(exec, &service(exec))
+    }
+
+    fn with(exec: &str, urls: &[&str]) -> Vec<String> {
+        let urls: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
+        exec_argv_urls(exec, &service(exec), &urls)
+    }
+
+    #[test]
+    fn dropped_urls_fill_the_field_codes_as_kio_does() {
+        // `%f`: the local path, percent-decoded; `%u`: a local file as its path, another URL as it is
+        assert_eq!(with("app %f", &["file:///home/u/a%20b.txt"]), vec!["app", "/home/u/a b.txt"]);
+        assert_eq!(with("app %u", &["file:///x/y"]), vec!["app", "/x/y"]);
+        assert_eq!(with("app %u", &["https://kde.org/?q=1"]), vec!["app", "https://kde.org/?q=1"]);
+        assert_eq!(with("app %u", &["file:///x/y?q"]), vec!["app", "file:///x/y?q"], "a query keeps the URL form");
+        // list codes take every URL, one word each, in place
+        assert_eq!(with("app --open %F --end", &["file:///a", "file:///b"]), vec!["app", "--open", "/a", "/b", "--end"]);
+        assert_eq!(with("app %U", &["file:///a", "smb://h/b"]), vec!["app", "/a", "smb://h/b"]);
+        assert_eq!(with("app %d %n", &["file:///a/b/c.txt"]), vec!["app", "/a/b/", "c.txt"]);
+        // no file code at all: ` %f` is appended (`!hasSpec`)
+        assert_eq!(with("app --new-window", &["file:///a"]), vec!["app", "--new-window", "/a"]);
+        // no URLs: the codes are dropped as before
+        assert_eq!(with("app %U", &[]), vec!["app"]);
+    }
+
+    #[test]
+    fn a_single_file_application_is_started_once_per_url_and_a_remote_url_needs_url_support() {
+        let dir = std::env::temp_dir().join(format!("runapp-urls-{}", std::process::id()));
+        let apps = dir.join("applications");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(apps.join("one.desktop"), "[Desktop Entry]\nType=Application\nName=One\nExec=one %f\n").unwrap();
+        fs::write(apps.join("many.desktop"), "[Desktop Entry]\nType=Application\nName=Many\nExec=many %U\n").unwrap();
+        let db = ServiceDb::scan(vec![apps.clone()], Vec::new());
+        let urls = vec!["file:///a".to_string(), "file:///b".to_string()];
+        let one = try_plans_with_urls(&db, "applications:one.desktop", &urls).unwrap();
+        assert_eq!(one.iter().map(|p| p.argv.clone()).collect::<Vec<_>>(), vec![vec!["one".to_string(), "/a".into()], vec!["one".to_string(), "/b".into()]]);
+        let many = try_plans_with_urls(&db, "applications:many.desktop", &urls).unwrap();
+        assert_eq!(many.iter().map(|p| p.argv.clone()).collect::<Vec<_>>(), vec![vec!["many".to_string(), "/a".into(), "/b".into()]]);
+        let remote = vec!["https://kde.org/".to_string()];
+        assert_eq!(try_plans_with_urls(&db, "applications:one.desktop", &remote).unwrap_err().reason, Reason::RemoteFile);
+        assert!(try_plans_with_urls(&db, "applications:many.desktop", &remote).is_ok());
+        assert!(is_application(&db, &format!("file://{}", apps.join("one.desktop").display())));
+        assert!(!is_application(&db, "file:///etc/hostname"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
