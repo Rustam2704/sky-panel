@@ -581,6 +581,8 @@ impl App {
         if weather { self.own_menu_weather_state(); }
         let now_ms = (self.inputs.now() * 1000.0) as i64;
         self.each_panel(|p, env| p.feed(&feed, now_ms, env));
+        // the shown tooltip of the item that took the fact follows its new text (battery, wifi, ping, audio, weather, ...)
+        self.tooltip_follow();
         self.sync_timers();
     }
 
@@ -1003,6 +1005,8 @@ impl Ticks for App {
     fn clock_tick(&mut self) {
         let now = self.inputs.now();
         self.each_panel(|p, env| p.clock_tick(now, env));
+        // the clock's and the date's tooltip texts are functions of the wall time (a new day)
+        self.tooltip_follow();
         self.own_menu_time_tick();
     }
 

@@ -227,6 +227,30 @@ impl LiveRefresh {
 }
 
 // ----------------------------------------------------------------------------------------------------------------------------------
+// the shown tooltip follows its item (libplasma `ToolTipArea`: `mainTextChanged` updates the dialog that is up)
+
+/// What the tooltip owner does when an item's data changed (a fact of a source, a wall second, a tray fact).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Follow {
+    /// no tooltip is up, or the item's text is the one on screen: nothing is drawn
+    Keep,
+    /// the item's text changed: the window is drawn again with it, at the item's anchor
+    Redraw(Owner),
+    /// the item's text went empty (`setMainText("")`): the tooltip hides at once
+    Empty(Owner),
+}
+
+/// `shown` = the owner and text on screen ([`TipWindow::shown`]); `now` = the owner's text as its item gives it now.
+pub fn follow(shown: Option<&(Owner, String)>, now: &str) -> Follow {
+    match shown {
+        None => Follow::Keep,
+        Some((_, on_screen)) if on_screen == now => Follow::Keep,
+        Some((owner, _)) if now.is_empty() => Follow::Empty(owner.clone()),
+        Some((owner, _)) => Follow::Redraw(owner.clone()),
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------
 // placement
 
 /// An integer rectangle in global logical px, Qt semantics (`right = x + w - 1`).
@@ -572,6 +596,20 @@ mod tests {
 
     fn who(key: &str) -> Owner {
         Owner { panel: 1, key: key.into() }
+    }
+
+    #[test]
+    fn a_shown_tooltip_follows_its_items_text_once_per_change_and_a_hidden_one_does_nothing() {
+        // the battery's tooltip is up with 41 %; UPower says 42 %: one redraw with the new text
+        let mut on_screen = Some((who("battery"), "Battery: 41%".to_string()));
+        assert_eq!(follow(on_screen.as_ref(), "Battery: 42%"), Follow::Redraw(who("battery")));
+        // the window now holds the new text (`TipWindow::show` records it): the same fact again draws nothing
+        on_screen = Some((who("battery"), "Battery: 42%".to_string()));
+        assert_eq!(follow(on_screen.as_ref(), "Battery: 42%"), Follow::Keep);
+        // the text went away: the tooltip hides, it is not drawn empty
+        assert_eq!(follow(on_screen.as_ref(), ""), Follow::Empty(who("battery")));
+        // no tooltip is up: a changed item draws nothing
+        assert_eq!(follow(None, "Battery: 43%"), Follow::Keep);
     }
 
     // parity: TIP-001

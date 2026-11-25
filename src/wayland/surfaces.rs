@@ -29,7 +29,7 @@ use super::app::{App, Globals, Plain};
 use super::popup::{self, Menu};
 use super::protocols::shadow::client::org_kde_kwin_shadow::OrgKdeKwinShadow;
 use super::protocols::shadow::client::org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager;
-use super::tooltip::{self, Act, IRectQ, LiveAct, LiveRefresh, Owner, TipModel, TipWindow};
+use super::tooltip::{self, Act, Follow, IRectQ, LiveAct, LiveRefresh, Owner, TipModel, TipWindow};
 use crate::data::proc::{LiveKind, TipSample, TipSampler};
 use crate::layout::Rect;
 use crate::log;
@@ -813,17 +813,34 @@ impl Surfaces {
 
     /// After the items took the tick's reading: the shown live tooltip is drawn again when its text changed.
     fn live_refresh(&mut self, cx: &mut Cx<'_, '_>) {
-        let Some((owner, _)) = self.live.current() else { return };
-        let owner = owner.clone();
-        let text = cx.area_info(&owner).and_then(|i| i.tooltip).unwrap_or_default();
-        if self.tip.shown().is_some_and(|(o, t)| *o == owner && *t == text) {
-            return;
+        if self.live.current().is_some() {
+            self.follow(cx);
         }
-        if !self.try_show(&owner, cx, true) {
-            log::warn("tooltip", &[("state", "refresh-failed"), ("item", &owner.key)]);
-            self.model.show_failed();
-            let acts = vec![Act::CancelHide, Act::Hide];
-            self.run(acts, cx);
+    }
+
+    /// The items' data changed (a fact of a source, a wall second, a tray fact): the tooltip on screen follows its item's text — drawn
+    /// again at the item's anchor when the text differs, hidden when it went empty, untouched otherwise (`ToolTipArea` on
+    /// `mainTextChanged`). The one path for every item; the live items' 0.5 s tick ends here too.
+    pub fn follow(&mut self, cx: &mut Cx<'_, '_>) {
+        let Some(owner) = self.tip.shown().map(|(o, _)| o.clone()) else { return };
+        let text = match self.tray_tips.get(&owner) {
+            Some(tip) => tip.text.clone(),
+            None => cx.area_info(&owner).and_then(|i| i.tooltip).unwrap_or_default(),
+        };
+        match tooltip::follow(self.tip.shown(), &text) {
+            Follow::Keep => {}
+            Follow::Empty(owner) => {
+                let acts = self.model.text_emptied(&owner);
+                self.run(acts, cx);
+            }
+            Follow::Redraw(owner) => {
+                if !self.try_show(&owner, cx, true) {
+                    log::warn("tooltip", &[("state", "refresh-failed"), ("item", &owner.key)]);
+                    self.model.show_failed();
+                    let acts = vec![Act::CancelHide, Act::Hide];
+                    self.run(acts, cx);
+                }
+            }
         }
     }
 
@@ -1167,6 +1184,22 @@ impl App {
             self.surfaces.live_timer = token;
         }
         keep
+    }
+
+    /// The items took a change of their data (`App::feed`, the wall second, a tray fact): the tooltip on screen follows its item.
+    /// Nothing is read or drawn while no tooltip is up.
+    pub(crate) fn tooltip_follow(&mut self) {
+        if self.surfaces.tip.shown().is_none() {
+            return;
+        }
+        let now = self.inputs.now();
+        let panels = &self.panels;
+        let areas = |p: u32, r: AreaRef<'_>| panels.iter().find(|x| x.id == p).and_then(|x| x.area_info(r, now));
+        let geoms: Vec<(u32, Option<PanelGeom>)> = self.panels.iter().map(|p| (p.id, self.panel_geom(p.id))).collect();
+        let geom_of = |p: u32| geoms.iter().find(|(k, _)| *k == p).and_then(|(_, g)| *g);
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geom_of, open_menu: false };
+        self.surfaces.follow(&mut cx);
     }
 
     /// A tooltip timer of the loop fired (the show delay or the 200 ms hide).

@@ -1160,6 +1160,8 @@ impl App {
                 }
             }
         }
+        // a strip icon's title changed: its shown tooltip follows
+        self.tooltip_follow();
         let out = self.tray_with_env(|t, env| t.follow_model(env));
         self.tray_outcome(out);
         if let Some(id) = closed {
