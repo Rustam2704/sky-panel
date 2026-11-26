@@ -139,12 +139,6 @@ pub fn fmt_g(x: f64) -> String {
     trim(&format!("{:.*}", (5 - exp) as usize, x))
 }
 
-/// Python's `round(x)` (half to even) for the values here.
-fn round_even(x: f64) -> i64 {
-    let r = x.round();
-    if (x - x.trunc()).abs() == 0.5 && (r as i64) % 2 != 0 { (r - x.signum()) as i64 } else { r as i64 }
-}
-
 // ---------------------------------------------------------------------------------------------------------------------
 // the picture
 // ---------------------------------------------------------------------------------------------------------------------
@@ -178,9 +172,11 @@ fn path_d(points: &[(f64, f64)]) -> String {
     format!("M{}z", body.join(" "))
 }
 
-/// How many of the four segments are lit, from the bottom: `max(1, min(4, round(pct / 25)))`, 0 for an empty battery.
+/// How many of the four segments are lit, from the bottom, by quarters: 1..=25 % one, 26..=50 two, 51..=75 three, 76+ four,
+/// 0 for an empty battery (`ceil(pct / 25)`, as the CPU item). Owner 26.11: the original's `round(pct / 25)` showed 35 % as one
+/// red segment.
 pub fn lit_segments(pct: i64) -> usize {
-    if pct > 0 { round_even(pct as f64 / 25.0).clamp(1, 4) as usize } else { 0 }
+    if pct > 0 { ((pct + 24) / 25).clamp(1, 4) as usize } else { 0 }
 }
 
 /// What one reading puts into every picture of its set.
@@ -487,18 +483,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn python_round_is_half_to_even() {
-        for (x, want) in [(0.5, 0), (1.5, 2), (2.5, 2), (3.5, 4), (-0.5, 0), (-1.5, -2), (1.4, 1), (3.6, 4)] {
-            assert_eq!(round_even(x), want, "{x}");
-        }
-    }
-
     // parity: ITM-013 (segments lit from the bottom)
     #[test]
     fn segments_light_from_the_bottom_by_quarters() {
         let got: Vec<usize> = [-5, 0, 1, 12, 13, 25, 37, 38, 50, 62, 63, 75, 87, 88, 100, 150].iter().map(|p| lit_segments(*p)).collect();
-        assert_eq!(got, [0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]);
+        assert_eq!(got, [0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4]);
+        let edges: Vec<usize> = [25, 26, 35, 50, 51, 75, 76].iter().map(|p| lit_segments(*p)).collect();
+        assert_eq!(edges, [1, 2, 2, 2, 3, 3, 4]);
     }
 
     // parity: IND-013 G2-171..G2-173 (frame choice of the wrapper, the 500 ms bolt clock)

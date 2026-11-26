@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::Value as J;
 use sky_panel::data::sysfs::{NoBattery, read_reading};
-use sky_panel::items::battery::{BatteryTheme, Mode, Pick, Rendered, pick, render};
+use sky_panel::items::battery::{BatteryTheme, Mode, Pick, Rendered, lit_segments, pick, render};
 use sky_panel::render::glyphs::Glyphs;
 
 mod common;
@@ -125,6 +125,34 @@ fn files_after(files: &mut BTreeMap<String, String>, r: &Rendered, ac_signature:
     files.insert("panel-battery.state".into(), state);
 }
 
+/// Segments lit by the Python oracle: `max(1, min(4, round(pct / 25)))` with Python's half-to-even `round`.
+fn oracle_lit(pct: i64) -> usize {
+    if pct <= 0 {
+        return 0;
+    }
+    let x = pct as f64 / 25.0;
+    let r = x.round();
+    let r = if (x - x.trunc()).abs() == 0.5 && (r as i64) % 2 != 0 { r - 1.0 } else { r };
+    (r as i64).clamp(1, 4) as usize
+}
+
+/// The oracle's picture with the owner's quarter rule (26.11: `ceil(pct / 25)` segments) applied: the four segment rects
+/// and the digits' colour (the topmost lit segment) recoloured, every other byte kept.
+fn requarter(oracle: &str, old: usize, new: usize, theme: &BatteryTheme) -> String {
+    let colours = [&theme.light, &theme.success, &theme.warning, &theme.danger];
+    let digit = |lit: usize| if lit == 0 { theme.danger.as_str() } else { colours[4 - lit].as_str() };
+    let mut out = oracle.to_string();
+    for (index, y) in ["7.0", "11.5", "16.0", "20.5"].iter().enumerate() {
+        let fill = |lit: usize| if index >= 4 - lit { colours[index].as_str() } else { "#23404a" };
+        let rect = |lit: usize| format!("<rect x=\"5\" y=\"{y}\" width=\"10\" height=\"3\" rx=\".7\" fill=\"{}\"/>", fill(lit));
+        assert_eq!(out.matches(&rect(old)).count(), 1, "segment {index} of the oracle picture");
+        out = out.replace(&rect(old), &rect(new));
+    }
+    let (from, to) = (format!("<g fill=\"{}\">", digit(old)), format!("<g fill=\"{}\">", digit(new)));
+    assert!(out.matches(&from).count() <= 1, "one digit group");
+    out.replace(&from, &to)
+}
+
 /// Replay every renderer case. Returns the SVG text of every file after every step keyed by the oracle label
 /// `<case>::steps/<i>/files/<name>`.
 fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
@@ -134,6 +162,7 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
     let mut labels = HashMap::new();
     let mut changed_labels = HashSet::new();
     let mut ran = 0;
+    let mut quartered = 0;
     let base = unique_dir();
     for case in fx["cases"].as_array().expect("cases") {
         let name = case["name"].as_str().expect("name");
@@ -154,6 +183,7 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
             }
             let epoch = step["ms"].as_i64().expect("ms") / 1000;
             let mut changed = false;
+            let mut lit = (0, 0);
             match read_reading(&root) {
                 Err(NoBattery) => {
                     assert_eq!(exp["rc"], 1, "{name} step {i}: the renderer exits 1");
@@ -162,6 +192,8 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
                 Ok(reading) => {
                     assert_eq!(exp["rc"], 0, "{name} step {i}");
                     let rendered = render(&reading, &theme, &mut glyphs, dpi);
+                    let shown = reading.pct.min(100);
+                    lit = (oracle_lit(shown), lit_segments(shown));
                     // The Python oracle stopped the bolt at 60% and forced "Full" or plugged >=97% to 100%.
                     // The owner's rule fills while plugged below 100% and shows full only at 100%.
                     let old_full = reading.status == "Full" || (reading.plugged && reading.pct >= 97);
@@ -211,13 +243,26 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
                     }
                     continue;
                 }
+                let segments_differ = lit.0 != lit.1 && file.ends_with(".svg");
                 match text {
+                    J::String(t) if segments_differ => {
+                        assert_eq!(files[file], requarter(t, lit.0, lit.1, &theme), "{name} step {i}: {file} (quarter rule)");
+                        // the Qt reference was drawn with the old segments: rasterise our picture taken back to them
+                        labels.insert(format!("{name}::steps/{i}/files/{file}"), requarter(&files[file], lit.1, lit.0, &theme));
+                        quartered += 1;
+                    }
                     // full text, or (the multi-step case) the digest of it
                     J::String(t) => {
                         assert_eq!(&files[file], t, "{name} step {i}: {file}");
                         if file.ends_with(".svg") {
                             labels.insert(format!("{name}::steps/{i}/files/{file}"), t.clone());
                         }
+                    }
+                    digest if segments_differ => {
+                        // the oracle keeps only a digest here: take our picture back to round(pct / 25) and compare the digest
+                        let back = requarter(&files[file], lit.1, lit.0, &theme);
+                        assert_eq!(sha256_hex(back.as_bytes()), digest["sha256"].as_str().expect("digest"), "{name} step {i}: {file} (quarter rule)");
+                        quartered += 1;
                     }
                     digest => assert_eq!(sha256_hex(files[file].as_bytes()), digest["sha256"].as_str().expect("digest"), "{name} step {i}: {file}"),
                 }
@@ -226,6 +271,8 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
         }
     }
     assert!(ran >= 70, "{ran} renderer steps");
+    assert!(quartered >= 1, "the quarter rule is exercised by at least one oracle picture");
+    println!("quarter rule: {quartered} oracle pictures recoloured and compared");
     (labels, changed_labels)
 }
 
