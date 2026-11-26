@@ -17,6 +17,10 @@
 //!   wait for the CPU (REGISTER P262, CRITIC-0400). `ping(8)` says it prints the "network round trip time" unless `-U` asks for
 //!   the "full user-to-user latency" (its source is not in this tree); the panel's send stamp is the kernel's, so its number can be
 //!   smaller than `ping`'s by the time from `ping`'s own clock read to the packet scheduler.
+//! * The stamps are on `CLOCK_REALTIME`, which can be set (the panel's own date window, `date -s`, an NTP step): a timerfd with
+//!   `CANCEL_ON_SET` in the worker's poll says so, and the requests in flight at a step are neither samples nor losses. A kernel
+//!   that refuses the per-send id of the send stamps (`SCM_TS_OPT_ID`, Linux < 6.13) makes the socket drop the send stamps on the
+//!   first refused `sendmsg` (logged once, `ping-stamps`); the send time is then the clock just before `send`.
 //! * Not copied (not verified against the iputils source, which is not in this tree): `DUP!` replies are recorded once; a failed
 //!   `sendto` (no route) records nothing and the next tick tries again (iputils may exit there; the engine would restart it).
 //!
@@ -192,6 +196,16 @@ pub trait Wire: Send {
     /// the replies queued with them. Errors that mean "the network said no" (unreachable) are returned as `Err` with the kind of the
     /// OS error; the worker ignores them like `ping` lines it did not parse.
     fn recv(&mut self) -> std::io::Result<Option<Heard>>;
+    /// A descriptor that becomes readable when the wire's clock is set discontinuously (`date -s`, the panel's own date window, an
+    /// NTP step); `None` for a clock nobody can set (the test doubles on a monotonic or scripted clock).
+    fn clock_steps(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+    /// Whether the wire's clock was set since the last call (it reads the event and re-arms the descriptor). A request sent before
+    /// the step and a stamp taken after it are on two different timelines: their difference is not a round-trip time.
+    fn clock_stepped(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// `SCM_TS_OPT_ID` (`include/uapi/asm-generic/socket.h`, Linux 6.13): the id the kernel puts on the send stamps of one `sendmsg`.
@@ -209,12 +223,62 @@ const STAMPS: libc::c_uint = libc::SOF_TIMESTAMPING_RX_SOFTWARE
     | libc::SOF_TIMESTAMPING_OPT_ID
     | libc::SOF_TIMESTAMPING_OPT_TSONLY;
 
+/// The receive stamps alone: what the socket keeps when it cannot have send stamps with the sequence number as id. Send stamps
+/// without the per-send id would carry the socket's own counter and be matched to the wrong requests.
+const RX_STAMPS: libc::c_uint = libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE;
+
+/// The deadline of the clock-step descriptor, 2100-01-01 on `CLOCK_REALTIME`: it is armed only to be cancelled by a clock step.
+const STEP_FD_DEADLINE: i64 = 4_102_444_800;
+
+/// `setsockopt(SO_TIMESTAMPING, stamps)`.
+fn set_stamps(fd: BorrowedFd<'_>, stamps: libc::c_uint) -> std::io::Result<()> {
+    // SAFETY: a valid descriptor, a c_uint value and its size, as setsockopt(2) takes them
+    let set = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPING,
+            (&raw const stamps).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if set == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Leave the socket with the receive stamps only (or none, where the kernel refuses even those); the word says which.
+fn keep_receive_stamps(fd: BorrowedFd<'_>) -> &'static str {
+    if set_stamps(fd, RX_STAMPS).is_ok() {
+        "receive"
+    } else if set_stamps(fd, 0).is_ok() {
+        "none"
+    } else {
+        "unchanged"
+    }
+}
+
+/// Arm the clock-step descriptor: an absolute `CLOCK_REALTIME` deadline with `CANCEL_ON_SET`, so the kernel makes it readable
+/// (`read` fails with `ECANCELED`) when the clock is set (the same flags as the panel's wall-second clock, `render/frameloop.rs`).
+fn arm_steps(fd: BorrowedFd<'_>) -> rustix::io::Result<()> {
+    use rustix::time::{Itimerspec, Timespec, TimerfdTimerFlags, timerfd_settime};
+    let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let value = Timespec { tv_sec: STEP_FD_DEADLINE as _, tv_nsec: 0 };
+    timerfd_settime(fd, TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET, &Itimerspec { it_interval: zero, it_value: value })?;
+    Ok(())
+}
+
 /// The unprivileged ICMP echo socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): the kernel fills the identifier and the checksum, and stamps
 /// the requests and the replies (`stamped`; where the kernel refuses the stamps, the wire's clock stands in for them).
 pub struct IcmpWire {
     fd: OwnedFd,
     to: SocketAddrV4,
+    /// The kernel stamps the requests with their sequence number as id: `SO_TIMESTAMPING` was taken and `sendmsg` has not refused
+    /// the id message. Cleared for good on the first refusal; the send time is then the wire's clock just before `send`.
     stamped: bool,
+    /// The `cmsg_type` of the id message: `SCM_TS_OPT_ID`. Tests put a type no kernel knows, which the kernel refuses exactly as a
+    /// kernel older than 6.13 refuses `SCM_TS_OPT_ID` (`__sock_cmsg_send`: unknown `SOL_SOCKET` type, `EINVAL`).
+    opt_id: libc::c_int,
+    /// The clock-step descriptor ([`arm_steps`]): the clock of the stamps is `CLOCK_REALTIME`, which can be set.
+    steps: OwnedFd,
 }
 
 /// What one `recvmsg` of the ICMP socket read.
@@ -227,31 +291,73 @@ struct Datagram {
     id: Option<u32>,
 }
 
+/// The kernel's stamp and send-stamp id in the control data of one `recvmsg`. A control message is read only when its length
+/// holds the structure and lies inside the control data the kernel wrote; truncated control data (`MSG_CTRUNC`: the kernel had
+/// more than the buffer holds, and may have left a message whose stated length runs past it) gives neither.
+///
+/// SAFETY: `msg.msg_control` points at `msg.msg_controllen` readable bytes, aligned for `cmsghdr`.
+unsafe fn control_stamps(msg: &libc::msghdr) -> (Option<Nanos>, Option<u32>) {
+    let (mut stamp, mut id) = (None, None);
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return (stamp, id);
+    }
+    let end = msg.msg_control as usize + msg.msg_controllen;
+    // a message `c` whose data holds a `T` and ends inside the control data
+    let holds = |c: *const libc::cmsghdr, size: usize| {
+        // SAFETY: CMSG_FIRSTHDR / CMSG_NXTHDR give a header that lies inside the control data; CMSG_LEN is arithmetic
+        let (len, need) = unsafe { ((*c).cmsg_len, libc::CMSG_LEN(size as libc::c_uint) as usize) };
+        len >= need && (c as usize).checked_add(len).is_some_and(|e| e <= end)
+    };
+    // SAFETY: the CMSG_* walk of the control data the kernel wrote (msg_controllen is its length); every read is bounded by `holds`
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(msg);
+        while !c.is_null() {
+            let data = libc::CMSG_DATA(c);
+            match ((*c).cmsg_level, (*c).cmsg_type) {
+                // struct scm_timestamping { struct timespec ts[3]; }: software stamps are in ts[0]
+                (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) if holds(c, std::mem::size_of::<[libc::timespec; 3]>()) => {
+                    let ts = std::ptr::read_unaligned(data.cast::<libc::timespec>());
+                    if ts.tv_sec != 0 || ts.tv_nsec != 0 {
+                        stamp = Some(ts.tv_sec * 1_000_000_000 + ts.tv_nsec);
+                    }
+                }
+                (libc::SOL_IP, libc::IP_RECVERR) if holds(c, std::mem::size_of::<libc::sock_extended_err>()) => {
+                    let ee = std::ptr::read_unaligned(data.cast::<libc::sock_extended_err>());
+                    if ee.ee_origin == libc::SO_EE_ORIGIN_TIMESTAMPING {
+                        id = Some(ee.ee_data);
+                    }
+                }
+                _ => {}
+            }
+            c = libc::CMSG_NXTHDR(msg, c);
+        }
+    }
+    (stamp, id)
+}
+
 impl IcmpWire {
     pub fn connect(target: Ipv4Addr) -> std::io::Result<IcmpWire> {
-        let fd = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC, Some(ipproto::ICMP))?;
-        let stamps: libc::c_uint = STAMPS;
-        // SAFETY: a valid descriptor, a c_uint value and its size, as setsockopt(2) takes them
-        let set = unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_TIMESTAMPING,
-                (&raw const stamps).cast(),
-                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-            )
-        };
-        let stamped = set == 0;
-        if !stamped {
-            log::error("ping-stamps", &[("error", &std::io::Error::last_os_error().to_string())]);
-        }
-        Ok(IcmpWire { fd, to: SocketAddrV4::new(target, 0), stamped })
+        IcmpWire::open(target, STAMPS)
     }
 
-    /// One `recvmsg` with control data; `Ok(None)` when nothing is queued.
-    fn read(&self, buf: &mut [u8], flags: libc::c_int) -> std::io::Result<Option<Datagram>> {
-        // room for a `scm_timestamping` and a `sock_extended_err` with its offender address; u64 for the alignment of cmsghdr
-        let mut control = [0u64; 32];
+    /// The socket asking the kernel for `stamps` (tests ask for flags the kernel refuses).
+    fn open(target: Ipv4Addr, stamps: libc::c_uint) -> std::io::Result<IcmpWire> {
+        let fd = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC, Some(ipproto::ICMP))?;
+        let steps = rustix::time::timerfd_create(rustix::time::TimerfdClockId::Realtime, rustix::time::TimerfdFlags::CLOEXEC | rustix::time::TimerfdFlags::NONBLOCK)?;
+        arm_steps(steps.as_fd())?;
+        let stamped = match set_stamps(fd.as_fd(), stamps) {
+            Ok(()) => true,
+            Err(e) => {
+                let kept = keep_receive_stamps(fd.as_fd());
+                log::error("ping-stamps", &[("error", &e.to_string()), ("send-stamps", "off"), ("kept", kept)]);
+                false
+            }
+        };
+        Ok(IcmpWire { fd, to: SocketAddrV4::new(target, 0), stamped, opt_id: SCM_TS_OPT_ID, steps })
+    }
+
+    /// One `recvmsg` with control data in `control`; `Ok(None)` when nothing is queued.
+    fn read(&self, buf: &mut [u8], control: &mut [u64], flags: libc::c_int) -> std::io::Result<Option<Datagram>> {
         let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
         loop {
             // SAFETY: an all-zero msghdr is valid; the pointers set below outlive the call
@@ -259,7 +365,7 @@ impl IcmpWire {
             msg.msg_iov = &raw mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = control.as_mut_ptr().cast();
-            msg.msg_controllen = std::mem::size_of_val(&control);
+            msg.msg_controllen = std::mem::size_of_val(control);
             // SAFETY: msg points at live buffers of the sizes it states
             let got = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut msg, flags | libc::MSG_DONTWAIT) };
             if got < 0 {
@@ -270,55 +376,14 @@ impl IcmpWire {
                     _ => return Err(e),
                 }
             }
-            let (mut stamp, mut id) = (None, None);
-            // SAFETY: the CMSG_* walk of the control data the kernel wrote (msg_controllen is its length)
-            unsafe {
-                let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
-                while !c.is_null() {
-                    let data = libc::CMSG_DATA(c);
-                    match ((*c).cmsg_level, (*c).cmsg_type) {
-                        // struct scm_timestamping { struct timespec ts[3]; }: software stamps are in ts[0]
-                        (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) => {
-                            let ts = std::ptr::read_unaligned(data.cast::<libc::timespec>());
-                            if ts.tv_sec != 0 || ts.tv_nsec != 0 {
-                                stamp = Some(ts.tv_sec * 1_000_000_000 + ts.tv_nsec);
-                            }
-                        }
-                        (libc::SOL_IP, libc::IP_RECVERR) => {
-                            let ee = std::ptr::read_unaligned(data.cast::<libc::sock_extended_err>());
-                            if ee.ee_origin == libc::SO_EE_ORIGIN_TIMESTAMPING {
-                                id = Some(ee.ee_data);
-                            }
-                        }
-                        _ => {}
-                    }
-                    c = libc::CMSG_NXTHDR(&raw const msg, c);
-                }
-            }
+            // SAFETY: msg_control is `control` (u64-aligned), msg_controllen the length the kernel wrote into it
+            let (stamp, id) = unsafe { control_stamps(&msg) };
             return Ok(Some(Datagram { len: got as usize, stamp, id }));
         }
     }
-}
 
-impl Wire for IcmpWire {
-    fn now(&self) -> Nanos {
-        let t = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
-        t.tv_sec * 1_000_000_000 + t.tv_nsec
-    }
-
-    fn send(&mut self, seq: u16) -> std::io::Result<()> {
-        // type 8 (echo request), code 0, checksum (kernel), identifier (kernel), sequence, 48 bytes of pattern as ping's 56-byte default
-        let mut packet = [0u8; 8 + 48];
-        packet[0] = 8;
-        packet[6..8].copy_from_slice(&seq.to_be_bytes());
-        for (i, b) in packet[8..].iter_mut().enumerate() {
-            *b = 0x10 + i as u8;
-        }
-        if !self.stamped {
-            net::sendto(&self.fd, &packet, SendFlags::empty(), &self.to)?;
-            return Ok(());
-        }
-        // the id of this request's send stamps is its sequence number (control message SCM_TS_OPT_ID, a u32)
+    /// `sendmsg` of `packet` with the id message (`opt_id` = `seq`) that makes the kernel's send stamps carry the sequence number.
+    fn send_with_id(&self, packet: &mut [u8], seq: u16) -> std::io::Result<()> {
         let mut control = [0u64; 4];
         let mut iov = libc::iovec { iov_base: packet.as_mut_ptr().cast(), iov_len: packet.len() };
         let mut to = libc::sockaddr_in {
@@ -338,14 +403,43 @@ impl Wire for IcmpWire {
             msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<u32>() as libc::c_uint) as usize;
             let c = libc::CMSG_FIRSTHDR(&raw const msg);
             (*c).cmsg_level = libc::SOL_SOCKET;
-            (*c).cmsg_type = SCM_TS_OPT_ID;
+            (*c).cmsg_type = self.opt_id;
             (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u32>() as libc::c_uint) as usize;
             std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<u32>(), u32::from(seq));
             libc::sendmsg(self.fd.as_raw_fd(), &raw const msg, 0)
         };
-        if sent < 0 {
-            return Err(std::io::Error::last_os_error());
+        if sent < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+}
+
+impl Wire for IcmpWire {
+    fn now(&self) -> Nanos {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
+        t.tv_sec * 1_000_000_000 + t.tv_nsec
+    }
+
+    fn send(&mut self, seq: u16) -> std::io::Result<()> {
+        // type 8 (echo request), code 0, checksum (kernel), identifier (kernel), sequence, 48 bytes of pattern as ping's 56-byte default
+        let mut packet = [0u8; 8 + 48];
+        packet[0] = 8;
+        packet[6..8].copy_from_slice(&seq.to_be_bytes());
+        for (i, b) in packet[8..].iter_mut().enumerate() {
+            *b = 0x10 + i as u8;
         }
+        if self.stamped {
+            match self.send_with_id(&mut packet, seq) {
+                Ok(()) => return Ok(()),
+                // a kernel that takes SO_TIMESTAMPING but not the id message (Linux < 6.13) refuses every such sendmsg alike: the
+                // send stamps go off for good (the receive stamps stay) and this request leaves by the plain send below
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    self.stamped = false;
+                    let kept = keep_receive_stamps(self.fd.as_fd());
+                    log::error("ping-stamps", &[("error", &e.to_string()), ("send-stamps", "off"), ("kept", kept)]);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        net::sendto(&self.fd, &packet, SendFlags::empty(), &self.to)?;
         Ok(())
     }
 
@@ -355,13 +449,16 @@ impl Wire for IcmpWire {
 
     fn recv(&mut self) -> std::io::Result<Option<Heard>> {
         let mut buf = [0u8; 256];
-        // the error queue first: the send stamps of a request are queued before its reply can be
-        while let Some(Datagram { stamp, id, .. }) = self.read(&mut buf, libc::MSG_ERRQUEUE)? {
-            if let (Some(at), Some(id)) = (stamp, id) {
+        // room for a `scm_timestamping` and a `sock_extended_err` with its offender address; u64 for the alignment of cmsghdr
+        let mut control = [0u64; 32];
+        // the error queue first: the send stamps of a request are queued before its reply can be. Without the per-send id
+        // (`stamped` off) a send stamp's id is not a sequence number: it is drained, not given.
+        while let Some(Datagram { stamp, id, .. }) = self.read(&mut buf, &mut control, libc::MSG_ERRQUEUE)? {
+            if let (true, Some(at), Some(id)) = (self.stamped, stamp, id) {
                 return Ok(Some(Heard::Sent { seq: id as u16, at }));
             }
         }
-        while let Some(Datagram { len: got, stamp, .. }) = self.read(&mut buf, 0)? {
+        while let Some(Datagram { len: got, stamp, .. }) = self.read(&mut buf, &mut control, 0)? {
             // a datagram socket gives the ICMP message without the IP header: type 0 = echo reply, sequence at bytes 6..8
             if got >= 8 && buf[0] == 0 {
                 let at = stamp.unwrap_or_else(|| self.now());
@@ -369,6 +466,27 @@ impl Wire for IcmpWire {
             }
         }
         Ok(None)
+    }
+
+    fn clock_steps(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.steps.as_fd())
+    }
+
+    fn clock_stepped(&mut self) -> std::io::Result<bool> {
+        let mut count = [0u8; 8];
+        loop {
+            return match rustix::io::read(&self.steps, &mut count[..]) {
+                // the clock was set: the kernel cancelled the deadline; armed again for the next step
+                Err(rustix::io::Errno::CANCELED) => {
+                    arm_steps(self.steps.as_fd())?;
+                    Ok(true)
+                }
+                // nothing happened, or the far deadline itself passed (the clock was set past it: that step was ECANCELED first)
+                Ok(_) | Err(rustix::io::Errno::AGAIN) => Ok(false),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => Err(e.into()),
+            };
+        }
     }
 }
 
@@ -398,6 +516,11 @@ pub fn printed_like_ping(ms: f64) -> f64 {
 /// time is the difference of the wire's stamps: the kernel's receive stamp minus the kernel's last send stamp of the request (the
 /// wire's clock just before the send where the kernel gave none), so neither depends on when this thread got the CPU. `alive` is
 /// cleared when the loop ends for any reason.
+///
+/// A step of the wire's clock ([`Wire::clock_steps`]) discards the send times of the requests in flight: their replies are neither
+/// samples nor losses (a send time on the old timeline minus a receive stamp on the new one would be a sample like -3600000 ms).
+/// It is looked for when its descriptor wakes the loop and again before every reply becomes a sample: a step between the wake and
+/// the read of the reply is seen there.
 fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
     let mut seq: u16 = 0;
     let mut sent: HashMap<u16, Nanos> = HashMap::new();
@@ -437,9 +560,12 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                 }
             }
         }
-        let (stopped, readable, ticked) = {
-            let wire_fd = wire.fd();
-            let mut fds = [PollFd::new(&wire_fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN), PollFd::new(tick, PollFlags::IN)];
+        let (stopped, readable, ticked, stepped) = {
+            let (wire_fd, steps_fd) = (wire.fd(), wire.clock_steps());
+            let mut fds = vec![PollFd::new(&wire_fd, PollFlags::IN), PollFd::new(stop, PollFlags::IN), PollFd::new(tick, PollFlags::IN)];
+            if let Some(steps) = &steps_fd {
+                fds.push(PollFd::new(steps, PollFlags::IN));
+            }
             match poll(&mut fds, None) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
@@ -452,9 +578,13 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                 fds[1].revents().intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
                 fds[0].revents().intersects(PollFlags::IN | PollFlags::ERR),
                 fds[2].revents().intersects(PollFlags::IN | PollFlags::ERR),
+                fds.get(3).is_some_and(|f| f.revents().intersects(PollFlags::IN | PollFlags::ERR)),
             )
         };
         if stopped {
+            break;
+        }
+        if stepped && discard_on_step(&mut wire, &mut sent, &mut settled_last).is_err() {
             break;
         }
         if readable {
@@ -468,6 +598,11 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                         }
                     }
                     Ok(Some(Heard::Reply { seq: got, at: received })) => {
+                        match discard_on_step(&mut wire, &mut sent, &mut settled_last) {
+                            Ok(false) => {}
+                            Ok(true) => continue,
+                            Err(()) => break 'outer,
+                        }
                         let Some(at) = sent.get(&got).copied() else { continue };
                         // a duplicate of an answered packet is not a new sample
                         if got == seq {
@@ -504,6 +639,24 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
         }
     }
     alive.store(false, Ordering::SeqCst);
+}
+
+/// When the wire's clock was set: forget the send times of the requests in flight (on the old timeline); the last request is
+/// settled, so it is not recorded as lost either. `Ok(true)` when the clock was set; `Err` (logged) when the step descriptor fails.
+fn discard_on_step<W: Wire>(wire: &mut W, sent: &mut HashMap<u16, Nanos>, settled_last: &mut bool) -> Result<bool, ()> {
+    match wire.clock_stepped() {
+        Ok(false) => Ok(false),
+        Ok(true) => {
+            log::info("ping-clock", &[("state", "set"), ("dropped", &sent.len().to_string())]);
+            sent.clear();
+            *settled_last = true;
+            Ok(true)
+        }
+        Err(e) => {
+            log::error("ping-clock", &[("error", &e.to_string())]);
+            Err(())
+        }
+    }
 }
 
 struct Worker {
@@ -611,6 +764,12 @@ impl Wire for BoxedWire {
     fn recv(&mut self) -> std::io::Result<Option<Heard>> {
         self.0.recv()
     }
+    fn clock_steps(&self) -> Option<BorrowedFd<'_>> {
+        self.0.clock_steps()
+    }
+    fn clock_stepped(&mut self) -> std::io::Result<bool> {
+        self.0.clock_stepped()
+    }
 }
 
 impl Probe for Pinger {
@@ -681,7 +840,7 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             let (near, _far) = UnixDatagram::pair()?;
             near.set_nonblocking(true)?;
-            Ok(Box::new(PairWire { near, clock: Arc::new(AtomicI64::new(0)) }) as Box<dyn Wire>)
+            Ok(Box::new(PairWire { near, clock: Arc::new(AtomicI64::new(0)), steps: steps_fd() }) as Box<dyn Wire>)
         });
         let mut p = Pinger::with_connect(10, connect);
         let started = |m: &Arc<std::sync::atomic::AtomicU32>| m.load(Ordering::SeqCst);
@@ -726,6 +885,12 @@ mod tests {
     struct PairWire {
         near: UnixDatagram,
         clock: Arc<AtomicI64>,
+        /// The clock steps: an eventfd the test writes when it sets `clock` discontinuously.
+        steps: Arc<OwnedFd>,
+    }
+
+    fn steps_fd() -> Arc<OwnedFd> {
+        Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd"))
     }
 
     /// What the far end of a [`PairWire`] writes: a reply (kind 0) or a send stamp (kind 1) of `seq` at `at`.
@@ -758,14 +923,25 @@ mod tests {
                 Err(e) => Err(e),
             }
         }
+        fn clock_steps(&self) -> Option<BorrowedFd<'_>> {
+            Some(self.steps.as_fd())
+        }
+        fn clock_stepped(&mut self) -> std::io::Result<bool> {
+            let mut count = [0u8; 8];
+            match rustix::io::read(&*self.steps, &mut count[..]) {
+                Ok(_) => Ok(true),
+                Err(rustix::io::Errno::AGAIN) => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        }
     }
 
-    fn pair() -> (PairWire, UnixDatagram, Arc<AtomicI64>) {
+    fn pair() -> (PairWire, UnixDatagram, Arc<AtomicI64>, Arc<OwnedFd>) {
         let (a, b) = UnixDatagram::pair().expect("pair");
         a.set_nonblocking(true).expect("nb");
         b.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
-        let clock = Arc::new(AtomicI64::new(0));
-        (PairWire { near: a, clock: clock.clone() }, b, clock)
+        let (clock, steps) = (Arc::new(AtomicI64::new(0)), steps_fd());
+        (PairWire { near: a, clock: clock.clone(), steps: steps.clone() }, b, clock, steps)
     }
 
     #[test]
@@ -818,7 +994,7 @@ mod tests {
 
     #[test]
     fn replies_are_samples_timed_by_the_wire_stamps_and_an_unanswered_packet_is_a_lost_sample_one_interval_late() {
-        let (wire, far, clock) = pair();
+        let (wire, far, clock, _steps) = pair();
         let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
         let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
         let samples = Mutex::new(Samples::new(10));
@@ -867,6 +1043,198 @@ mod tests {
             worker.join().expect("worker ends");
         });
         assert!(!alive.load(Ordering::SeqCst), "the worker says it ended");
+    }
+
+    #[test]
+    fn a_clock_step_between_a_send_and_its_reply_drops_the_request_neither_sample_nor_loss() {
+        let (wire, far, clock, steps) = pair();
+        let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
+        let samples = Mutex::new(Samples::new(10));
+        let alive = AtomicBool::new(true);
+        let s = |sec: f64| (sec * 1e9).round() as Nanos;
+        let reply = |seq: u16, at: f64| far.send(&heard(0, seq, s(at))).map(|_| ()).expect("reply");
+        let stamp = |seq: u16, at: f64| far.send(&heard(1, seq, s(at))).map(|_| ()).expect("send stamp");
+        clock.store(s(3700.0), Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run(wire, &tick, &stop, &samples, &alive, &|| 100.0));
+            let stop_worker = StopOnDrop(&stop);
+            let mut b = [0u8; 2];
+            far.recv(&mut b).expect("echo 1");
+            assert_eq!(u16::from_be_bytes(b), 1);
+            stamp(1, 3700.010);
+            // the clock is set back one hour while request 1 is in flight; its reply is stamped on the new timeline
+            clock.store(s(100.0), Ordering::SeqCst);
+            rustix::io::write(&*steps, &1u64.to_ne_bytes()).expect("step");
+            reply(1, 100.260);
+            interval(&tick);
+            far.recv(&mut b).expect("echo 2");
+            assert_eq!(u16::from_be_bytes(b), 2, "sent at 100.0 on the new timeline");
+            reply(2, 100.050);
+            // a late duplicate of the dropped request changes nothing either
+            reply(1, 100.300);
+            interval(&tick);
+            far.recv(&mut b).expect("echo 3");
+            assert_eq!(u16::from_be_bytes(b), 3);
+            let got: Vec<Option<f64>> = samples.lock().expect("lock").items.iter().map(|(_, r)| *r).collect();
+            assert_eq!(got, [Some(50.0)], "request 1: no -3599750 ms sample and no loss; request 2: 50 ms");
+            drop(stop_worker);
+            worker.join().expect("worker ends");
+        });
+    }
+
+    /// Send `seq` on a loopback ICMP wire and collect what it hears until the reply (3 s at most): (clock before, heard, clock after).
+    fn exchange(wire: &mut IcmpWire, seq: u16) -> (Nanos, Vec<Heard>, Nanos) {
+        let before = wire.now();
+        wire.send(seq).expect("send");
+        let mut heard = Vec::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && !heard.iter().any(|h| matches!(h, Heard::Reply { .. })) {
+            let mut fds = [PollFd::new(&wire.fd, PollFlags::IN)];
+            poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 100_000_000 })).expect("poll");
+            while let Some(h) = wire.recv().expect("recv") {
+                heard.push(h);
+            }
+        }
+        (before, heard, wire.now())
+    }
+
+    #[test]
+    fn a_kernel_that_refuses_the_send_id_message_turns_the_send_stamps_off_and_the_request_still_leaves() {
+        let Ok(mut wire) = IcmpWire::connect(Ipv4Addr::LOCALHOST) else {
+            eprintln!("SKIP: unprivileged ICMP sockets are not allowed here");
+            return;
+        };
+        // a SOL_SOCKET control message type no kernel knows: refused with EINVAL as SCM_TS_OPT_ID is by Linux < 6.13
+        wire.opt_id = 0x7fff;
+        let (before, heard, after) = exchange(&mut wire, 5);
+        assert!(!wire.stamped, "the first refusal turns the send stamps off");
+        let [Heard::Reply { seq: 5, at }] = heard[..] else { panic!("only the reply, no send stamp: {heard:?}") };
+        assert!(before <= at && at <= after, "the reply keeps the kernel's receive stamp on the wire's clock: {before} {at} {after}");
+        let (_, heard, _) = exchange(&mut wire, 6);
+        assert!(matches!(heard[..], [Heard::Reply { seq: 6, .. }]), "the next request goes the plain way: {heard:?}");
+    }
+
+    #[test]
+    fn a_refused_so_timestamping_leaves_a_wire_that_still_answers() {
+        // flags beyond SOF_TIMESTAMPING_MASK: the kernel refuses the setsockopt with EINVAL
+        let Ok(mut wire) = IcmpWire::open(Ipv4Addr::LOCALHOST, STAMPS | 1 << 30) else {
+            eprintln!("SKIP: unprivileged ICMP sockets are not allowed here");
+            return;
+        };
+        assert!(!wire.stamped);
+        let (before, heard, after) = exchange(&mut wire, 3);
+        let [Heard::Reply { seq: 3, at }] = heard[..] else { panic!("only the reply: {heard:?}") };
+        assert!(before <= at && at <= after, "{before} {at} {after}");
+    }
+
+    #[test]
+    fn truncated_control_data_gives_no_stamp_and_no_id() {
+        let Ok(mut wire) = IcmpWire::connect(Ipv4Addr::LOCALHOST) else {
+            eprintln!("SKIP: unprivileged ICMP sockets are not allowed here");
+            return;
+        };
+        wire.send(9).expect("send");
+        // a control buffer of one header and 8 bytes: the kernel truncates the 64-byte stamp message (MSG_CTRUNC)
+        let (mut buf, mut control) = ([0u8; 256], [0u64; 3]);
+        let (mut stamps, mut reply) = (Vec::new(), None);
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && reply.is_none() {
+            let mut fds = [PollFd::new(&wire.fd, PollFlags::IN)];
+            poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 100_000_000 })).expect("poll");
+            while let Some(d) = wire.read(&mut buf, &mut control, libc::MSG_ERRQUEUE).expect("errqueue") {
+                stamps.push((d.stamp, d.id));
+            }
+            if let Some(d) = wire.read(&mut buf, &mut control, 0).expect("read") {
+                reply = Some((d.len, buf[0], d.stamp, d.id));
+            }
+        }
+        assert!(!stamps.is_empty() && stamps.iter().all(|s| *s == (None, None)), "{stamps:?}");
+        assert_eq!(reply, Some((56, 0, None, None)), "the echo reply, without a stamp");
+    }
+
+    /// One control message `(level, type)` with `data`, its `cmsg_len` stated as `stated`, the control data `controllen` long.
+    fn crafted(level: libc::c_int, ty: libc::c_int, data: &[u8], stated: usize, controllen: usize, flags: libc::c_int) -> (Option<Nanos>, Option<u32>) {
+        let mut control = [0u64; 16];
+        // SAFETY: the header and the data are written inside `control` (128 bytes); the walk reads `controllen` <= 128 of them
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&control);
+            let c = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*c).cmsg_level = level;
+            (*c).cmsg_type = ty;
+            (*c).cmsg_len = stated;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), libc::CMSG_DATA(c), data.len());
+            msg.msg_controllen = controllen;
+            msg.msg_flags = flags;
+            control_stamps(&msg)
+        }
+    }
+
+    #[test]
+    fn a_control_message_is_read_only_when_its_length_holds_it() {
+        let mut ts = [0u8; 48];
+        ts[..8].copy_from_slice(&5i64.to_ne_bytes());
+        ts[8..16].copy_from_slice(&7i64.to_ne_bytes());
+        let mut ee = [0u8; 16];
+        ee[4] = libc::SO_EE_ORIGIN_TIMESTAMPING;
+        ee[12..16].copy_from_slice(&42u32.to_ne_bytes());
+        // SAFETY: CMSG_LEN / CMSG_SPACE are arithmetic
+        let len = |n: usize| unsafe { libc::CMSG_LEN(n as libc::c_uint) } as usize;
+        // SAFETY: as above
+        let space = |n: usize| unsafe { libc::CMSG_SPACE(n as libc::c_uint) } as usize;
+        let (sol, ts_type, ip, recverr) = (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING, libc::SOL_IP, libc::IP_RECVERR);
+        assert_eq!(crafted(sol, ts_type, &ts, len(48), space(48), 0), (Some(5_000_000_007), None));
+        assert_eq!(crafted(sol, ts_type, &ts, len(16), space(48), 0), (None, None), "a stamp message shorter than scm_timestamping");
+        assert_eq!(crafted(sol, ts_type, &ts, len(48), len(16), 0), (None, None), "a stated length past the control data");
+        assert_eq!(crafted(sol, ts_type, &ts, len(48), space(48), libc::MSG_CTRUNC), (None, None), "truncated control data");
+        assert_eq!(crafted(ip, recverr, &ee, len(16), space(16), 0), (None, Some(42)));
+        assert_eq!(crafted(ip, recverr, &ee, len(8), space(16), 0), (None, None), "an error message shorter than sock_extended_err");
+    }
+
+    #[test]
+    fn the_clock_step_descriptor_is_armed_and_quiet_while_nobody_sets_the_clock() {
+        let Ok(mut wire) = IcmpWire::connect(Ipv4Addr::LOCALHOST) else {
+            eprintln!("SKIP: unprivileged ICMP sockets are not allowed here");
+            return;
+        };
+        let steps = wire.clock_steps().expect("the ICMP wire's clock can be set");
+        let mut fds = [PollFd::new(&steps, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 0 })).expect("poll"), 0);
+        let armed = rustix::time::timerfd_gettime(&wire.steps).expect("gettime");
+        assert!(armed.it_value.tv_sec > 0, "armed: {:?}", armed.it_value.tv_sec);
+        assert!(!wire.clock_stepped().expect("read"));
+    }
+
+    /// The live check of PING3 (not part of the run): `PING_TARGET=<ipv4> cargo test -p sky-panel --lib -- --ignored --nocapture
+    /// live_rtts`. 20 requests 200 ms apart: the round-trip time of the kernel's stamps next to the thread's clocks around them.
+    #[test]
+    #[ignore = "pings the network; run by hand with PING_TARGET"]
+    fn live_rtts_of_the_kernels_stamps_and_of_the_threads_clock() {
+        let target: Ipv4Addr = std::env::var("PING_TARGET").expect("PING_TARGET").parse().expect("ipv4");
+        let mut wire = IcmpWire::connect(target).expect("socket");
+        let ms = |ns: Nanos| ns as f64 / 1e6;
+        let (mut kernel, mut user) = (Vec::new(), Vec::new());
+        for seq in 1..=20u16 {
+            let (before, heard, after) = exchange(&mut wire, seq);
+            let sent = heard.iter().filter_map(|h| if let Heard::Sent { seq: s, at } = h { (*s == seq).then_some(*at) } else { None }).max();
+            match heard.iter().find_map(|h| if let Heard::Reply { seq: s, at } = h { (*s == seq).then_some(*at) } else { None }) {
+                Some(at) => {
+                    let k = ms(at - sent.unwrap_or(before));
+                    println!("seq {seq:2}: kernel {k:8.3} ms (send stamp {}), thread {:8.3} ms", if sent.is_some() { "yes" } else { "no " }, ms(after - before));
+                    kernel.push(k);
+                    user.push(ms(after - before));
+                }
+                None => println!("seq {seq:2}: no reply"),
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let stat = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v.first().copied().unwrap_or(f64::NAN), v.get(v.len() / 2).copied().unwrap_or(f64::NAN), v.last().copied().unwrap_or(f64::NAN))
+        };
+        println!("{} replies; kernel min/median/max {:?}; thread min/median/max {:?}; stamped {}", kernel.len(), stat(&mut kernel), stat(&mut user), wire.stamped);
     }
 
     #[test]
