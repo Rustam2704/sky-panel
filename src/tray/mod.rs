@@ -173,8 +173,20 @@ fn string_of(v: Option<&OwnedValue>) -> String {
 const PIXMAP_MAX_SIDE: i32 = 1024;
 const PIXMAP_MAX_COUNT: usize = 32;
 
-fn pixmaps_of(v: Option<&OwnedValue>) -> Vec<Argb> {
-    let Some(Value::Array(array)) = v.map(|v| &**v) else { return Vec::new() };
+/// Whether a pixmap of `w` x `h` with `len` bytes is kept: not larger than [`PIXMAP_MAX_SIDE`], and a byte count that is not
+/// w * h * 4 is the item's mistake: skipped, as `imageVectorToPixmap` skips a bad image.
+fn pixmap_fits(w: i32, h: i32, len: usize) -> bool {
+    w > 0 && h > 0 && w <= PIXMAP_MAX_SIDE && h <= PIXMAP_MAX_SIDE && len == (w as usize) * (h as usize) * 4
+}
+
+/// The pixmaps of an `a(iiay)` value read as typed data: each `ay` is one slice of the message, copied once into the kept [`Argb`].
+fn pixmaps_of_raw(raw: &[(i32, i32, &[u8])]) -> Vec<Argb> {
+    raw.iter().filter(|(w, h, data)| pixmap_fits(*w, *h, data.len())).take(PIXMAP_MAX_COUNT).map(|&(w, h, data)| Argb { w, h, data: data.to_vec() }).collect()
+}
+
+/// The pixmaps of an array value of any other signature (entries or fields wrapped in variants, e.g. `av`): read value by value.
+fn pixmaps_of(v: &Value<'_>) -> Vec<Argb> {
+    let Value::Array(array) = v else { return Vec::new() };
     let mut out = Vec::new();
     for entry in array.iter() {
         if out.len() == PIXMAP_MAX_COUNT {
@@ -183,16 +195,91 @@ fn pixmaps_of(v: Option<&OwnedValue>) -> Vec<Argb> {
         let Value::Structure(s) = menu::unwrap_variant(entry) else { continue };
         let fields = s.fields();
         let (Some(Value::I32(w)), Some(Value::I32(h)), Some(Value::Array(bytes))) = (fields.first().map(menu::unwrap_variant), fields.get(1).map(menu::unwrap_variant), fields.get(2).map(menu::unwrap_variant)) else { continue };
-        if *w > PIXMAP_MAX_SIDE || *h > PIXMAP_MAX_SIDE {
-            continue;
-        }
         let data: Vec<u8> = bytes.iter().filter_map(|b| if let Value::U8(b) = b { Some(*b) } else { None }).collect();
-        // a pixmap whose byte count is not w * h * 4 is the item's mistake: skipped, as `imageVectorToPixmap` skips a bad image
-        if *w > 0 && *h > 0 && data.len() == (*w as usize) * (*h as usize) * 4 {
+        if pixmap_fits(*w, *h, data.len()) {
             out.push(Argb { w: *w, h: *h, data });
         }
     }
     out
+}
+
+/// A `GetAll("org.kde.StatusNotifierItem")` reply (`a{sv}`). The three pixmap properties are decoded straight into [`Argb`]: a
+/// generic [`Value`] would hold every byte of their `ay` as a value of its own (and [`OwnedValue`] copies it once more), ~18 000
+/// values for a 48x48 icon and its attention icon, on every `NewIcon`. Every other property stays a value.
+#[derive(Debug, Default)]
+pub struct ItemProps {
+    pub values: HashMap<String, OwnedValue>,
+    pub icon: Vec<Argb>,
+    pub attention: Vec<Argb>,
+    pub overlay: Vec<Argb>,
+}
+
+impl zbus::zvariant::Type for ItemProps {
+    const SIGNATURE: &'static zbus::zvariant::Signature = <HashMap<String, OwnedValue> as zbus::zvariant::Type>::SIGNATURE;
+}
+
+impl<'de> serde::Deserialize<'de> for ItemProps {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Props;
+        impl<'de> serde::de::Visitor<'de> for Props {
+            type Value = ItemProps;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a{sv}")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ItemProps, A::Error> {
+                let mut out = ItemProps::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    let list = match key.as_str() {
+                        "IconPixmap" => &mut out.icon,
+                        "AttentionIconPixmap" => &mut out.attention,
+                        "OverlayIconPixmap" => &mut out.overlay,
+                        _ => {
+                            let value = map.next_value::<OwnedValue>()?;
+                            out.values.insert(key, value);
+                            continue;
+                        }
+                    };
+                    *list = map.next_value::<PixmapVariant>()?.0;
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(Props)
+    }
+}
+
+/// The variant of one pixmap property: `a(iiay)` (the specification's type) is read typed; another array signature value by
+/// value ([`pixmaps_of`]); anything else holds no pixmap.
+struct PixmapVariant(Vec<Argb>);
+
+impl<'de> serde::Deserialize<'de> for PixmapVariant {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Variant;
+        impl<'de> serde::de::Visitor<'de> for Variant {
+            type Value = PixmapVariant;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a variant")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<PixmapVariant, A::Error> {
+                use serde::de::Error;
+                use zbus::zvariant::{Array, DynamicDeserialize, Signature, Type};
+                let signature: Signature = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let missing = || A::Error::invalid_length(1, &"a variant");
+                if &signature == <Vec<(i32, i32, Vec<u8>)> as Type>::SIGNATURE {
+                    let raw: Vec<(i32, i32, &'de [u8])> = seq.next_element()?.ok_or_else(missing)?;
+                    return Ok(PixmapVariant(pixmaps_of_raw(&raw)));
+                }
+                if matches!(signature, Signature::Array(_)) {
+                    let seed = Array::deserializer_for_signature(&signature).map_err(A::Error::custom)?;
+                    let array = seq.next_element_seed(seed)?.ok_or_else(missing)?;
+                    return Ok(PixmapVariant(pixmaps_of(&Value::Array(array))));
+                }
+                seq.next_element::<serde::de::IgnoredAny>()?.ok_or_else(missing)?;
+                Ok(PixmapVariant(Vec::new()))
+            }
+        }
+        deserializer.deserialize_struct("Variant", &["signature", "value"], Variant)
+    }
 }
 
 fn tooltip_of(v: Option<&OwnedValue>) -> (String, String) {
@@ -206,8 +293,9 @@ fn tooltip_of(v: Option<&OwnedValue>) -> (String, String) {
 }
 
 /// The record of a `GetAll("org.kde.StatusNotifierItem")` reply (`StatusNotifierItemSource::performRefresh` second half).
-pub fn parse_props(key: &str, props: &HashMap<String, OwnedValue>) -> ItemData {
-    let get = |k: &str| props.get(k);
+pub fn parse_props(key: &str, props: ItemProps) -> ItemData {
+    let ItemProps { values, icon, attention, overlay } = props;
+    let get = |k: &str| values.get(k);
     let (tooltip_title, tooltip_text) = tooltip_of(get("ToolTip"));
     let mut title = string_of(get("Title"));
     if title.is_empty() && !tooltip_title.is_empty() {
@@ -223,9 +311,9 @@ pub fn parse_props(key: &str, props: &HashMap<String, OwnedValue>) -> ItemData {
         title,
         category: string_of(get("Category")),
         status: Status::parse(&string_of(get("Status"))),
-        icon: IconSet { name: string_of(get("IconName")), file: None, pixmaps: pixmaps_of(get("IconPixmap")) },
-        attention: IconSet { name: string_of(get("AttentionIconName")), file: None, pixmaps: pixmaps_of(get("AttentionIconPixmap")) },
-        overlay: IconSet { name: string_of(get("OverlayIconName")), file: None, pixmaps: pixmaps_of(get("OverlayIconPixmap")) },
+        icon: IconSet { name: string_of(get("IconName")), file: None, pixmaps: icon },
+        attention: IconSet { name: string_of(get("AttentionIconName")), file: None, pixmaps: attention },
+        overlay: IconSet { name: string_of(get("OverlayIconName")), file: None, pixmaps: overlay },
         theme_path: string_of(get("IconThemePath")),
         tooltip_title,
         tooltip_text,
@@ -493,8 +581,8 @@ impl Worker<'_> {
                     self.drop_bad(&key, &e);
                     return Ok(());
                 }
-                let Ok(props) = msg.body().deserialize::<HashMap<String, OwnedValue>>() else { return Ok(()) };
-                let mut data = parse_props(&key, &props);
+                let Ok(props) = msg.body().deserialize::<ItemProps>() else { return Ok(()) };
+                let mut data = parse_props(&key, props);
                 if let Some(slot) = self.items.get_mut(&key) {
                     slot.menu = data.menu.clone();
                 }
@@ -753,6 +841,12 @@ mod tests {
         OwnedValue::try_from(v.into()).expect("owned")
     }
 
+    /// A property map as an item sends it, decoded the way the worker decodes a reply.
+    fn decode(p: &HashMap<String, OwnedValue>) -> ItemProps {
+        let ctxt = zbus::zvariant::serialized::Context::new_dbus(zbus::zvariant::LE, 0);
+        zbus::zvariant::to_bytes(ctxt, p).expect("a{sv}").deserialize::<ItemProps>().expect("decoded").0
+    }
+
     fn pixmap(w: i32, h: i32, fill: u8) -> Value<'static> {
         let bytes: Vec<u8> = vec![fill; (w * h * 4) as usize];
         Value::Structure(Structure::from((w, h, bytes)))
@@ -769,10 +863,20 @@ mod tests {
     #[test]
     fn oversized_and_endless_icon_pixmaps_are_not_kept() {
         // P4-2: another program decides what `IconPixmap` holds; only the byte count was checked
-        let big = ov(Value::Array(vec![pixmap(PIXMAP_MAX_SIDE + 1, 1, 0xff), pixmap(1, PIXMAP_MAX_SIDE + 1, 0xff), pixmap(2, 2, 0x10)].into()));
-        assert_eq!(pixmaps_of(Some(&big)), vec![Argb { w: 2, h: 2, data: vec![0x10; 16] }]);
-        let many = ov(Value::Array((0..PIXMAP_MAX_COUNT + 8).map(|_| pixmap(1, 1, 0x20)).collect::<Vec<_>>().into()));
-        assert_eq!(pixmaps_of(Some(&many)).len(), PIXMAP_MAX_COUNT);
+        // value by value (an `av` array)
+        let big = Value::Array(vec![pixmap(PIXMAP_MAX_SIDE + 1, 1, 0xff), pixmap(1, PIXMAP_MAX_SIDE + 1, 0xff), pixmap(2, 2, 0x10)].into());
+        assert_eq!(pixmaps_of(&big), vec![Argb { w: 2, h: 2, data: vec![0x10; 16] }]);
+        let many = Value::Array((0..PIXMAP_MAX_COUNT + 8).map(|_| pixmap(1, 1, 0x20)).collect::<Vec<_>>().into());
+        assert_eq!(pixmaps_of(&many).len(), PIXMAP_MAX_COUNT);
+        // typed (`a(iiay)`, what items send), through the reply decode
+        let raw = |w: i32, h: i32, fill: u8| (w, h, vec![fill; (w.max(0) * h.max(0) * 4) as usize]);
+        let mut p: HashMap<String, OwnedValue> = HashMap::new();
+        p.insert("IconPixmap".into(), ov(vec![raw(PIXMAP_MAX_SIDE + 1, 1, 0xff), raw(1, PIXMAP_MAX_SIDE + 1, 0xff), (3, 3, vec![0; 5]), raw(2, 2, 0x10)]));
+        p.insert("OverlayIconPixmap".into(), ov((0..PIXMAP_MAX_COUNT + 8).map(|_| raw(1, 1, 0x20)).collect::<Vec<_>>()));
+        let d = decode(&p);
+        assert_eq!(d.icon, vec![Argb { w: 2, h: 2, data: vec![0x10; 16] }]);
+        assert_eq!(d.overlay.len(), PIXMAP_MAX_COUNT);
+        assert!(d.values.is_empty(), "pixmap properties are not kept as values");
     }
 
     #[test]
@@ -790,7 +894,7 @@ mod tests {
         p.insert("Menu".into(), ov(ObjectPath::try_from("/MenuBar").expect("path")));
         p.insert("IconPixmap".into(), ov(Value::Array(vec![pixmap(2, 2, 0xff), pixmap(1, 1, 0x10)].into())));
         p.insert("ToolTip".into(), ov(Value::Structure(Structure::from(("steam", Vec::<(i32, i32, Vec<u8>)>::new(), "Steam", "3 friends online")))));
-        let d = parse_props(":1.9/StatusNotifierItem", &p);
+        let d = parse_props(":1.9/StatusNotifierItem", decode(&p));
         assert_eq!((d.id.as_str(), d.category.as_str(), d.status), ("Steam", "ApplicationStatus", Status::NeedsAttention));
         assert_eq!(d.title, "Steam", "an empty Title takes the tooltip title");
         assert_eq!((d.tooltip_title.as_str(), d.tooltip_text.as_str()), ("Steam", "3 friends online"));
@@ -813,7 +917,7 @@ mod tests {
         p.insert("Menu".into(), ov(ObjectPath::try_from("/NO_DBUSMENU").expect("path")));
         let short = Value::Structure(Structure::from((4i32, 4i32, vec![0u8; 10])));
         p.insert("IconPixmap".into(), ov(Value::Array(vec![short].into())));
-        let d = parse_props(":1.1/x", &p);
+        let d = parse_props(":1.1/x", decode(&p));
         assert!(d.icon.pixmaps.is_empty());
         assert_eq!(d.menu, None, "/NO_DBUSMENU disables the menu");
         assert_eq!(d.status, Status::Active, "no Status: active");
@@ -829,5 +933,73 @@ mod tests {
         assert_eq!(d.shown_icon().name, "alert");
         d.status = Status::Active;
         assert_eq!(d.shown_icon().name, "idle");
+    }
+
+    /// A `GetAll("org.kde.StatusNotifierItem")` reply of rustam's tray item as it came over the bus (26.11, `dbus-monitor --binary`):
+    /// the whole message, 19101 bytes, two 48x48 ARGB pixmaps (`IconPixmap`, `AttentionIconPixmap`).
+    const RUSTAM_REPLY: &[u8] = include_bytes!("testdata/rustam-getall-reply.bin");
+
+    /// The body of a raw little-endian message: after the 16-byte fixed header and the header fields, padded to 8.
+    fn body_of(msg: &[u8]) -> zbus::zvariant::serialized::Data<'static, 'static> {
+        assert_eq!(msg[0], b'l');
+        let u32_at = |i: usize| u32::from_le_bytes([msg[i], msg[i + 1], msg[i + 2], msg[i + 3]]) as usize;
+        let start = (16 + u32_at(12)).div_ceil(8) * 8;
+        let body = msg[start..start + u32_at(4)].to_vec();
+        zbus::zvariant::serialized::Data::new(body, zbus::zvariant::serialized::Context::new_dbus(zbus::zvariant::LE, 0))
+    }
+
+    /// The decode before 26.11: the whole reply as generic values, the pixmaps read value by value.
+    fn decode_by_values(data: &zbus::zvariant::serialized::Data<'static, 'static>) -> ItemProps {
+        let mut values: HashMap<String, OwnedValue> = data.deserialize().expect("a{sv}").0;
+        let mut take = |k: &str| values.remove(k).map(|v| pixmaps_of(&v)).unwrap_or_default();
+        let (icon, attention, overlay) = (take("IconPixmap"), take("AttentionIconPixmap"), take("OverlayIconPixmap"));
+        ItemProps { values, icon, attention, overlay }
+    }
+
+    #[test]
+    fn a_real_reply_decodes_to_the_same_record_as_by_values() {
+        let data = body_of(RUSTAM_REPLY);
+        let typed: ItemProps = data.deserialize().expect("decoded").0;
+        let by_values = decode_by_values(&data);
+        assert_eq!(typed.icon.len(), 1);
+        assert_eq!((typed.icon[0].w, typed.icon[0].h, typed.icon[0].data.len()), (48, 48, 9216));
+        assert_eq!(typed.attention.len(), 1);
+        assert!(typed.overlay.is_empty());
+        assert_eq!((&typed.icon, &typed.attention, &typed.overlay), (&by_values.icon, &by_values.attention, &by_values.overlay));
+        assert_eq!(typed.values, by_values.values);
+        let (a, b) = (parse_props(":1.1792/StatusNotifierItem", typed), parse_props(":1.1792/StatusNotifierItem", by_values));
+        assert_eq!(a, b);
+        assert_eq!((a.title.as_str(), a.status), ("rustam", Status::Active));
+    }
+
+    #[test]
+    fn pixmaps_of_another_signature_are_read_by_value_and_a_non_array_is_none() {
+        let mut p: HashMap<String, OwnedValue> = HashMap::new();
+        // `av` of `(iiay)`: entries wrapped in variants
+        p.insert("IconPixmap".into(), ov(Value::Array(vec![Value::Value(Box::new(pixmap(1, 1, 0x30)))].into())));
+        p.insert("AttentionIconPixmap".into(), ov("not a pixmap"));
+        p.insert("Id".into(), ov("x"));
+        let d = decode(&p);
+        assert_eq!(d.icon, vec![Argb { w: 1, h: 1, data: vec![0x30; 4] }]);
+        assert!(d.attention.is_empty());
+        assert_eq!(string_of(d.values.get("Id")), "x", "the property after a skipped one is still read");
+    }
+
+    /// Time per decode of the captured reply: `cargo test -p sky-panel --release -- --ignored --nocapture decode_time`.
+    #[test]
+    #[ignore]
+    fn decode_time_of_a_real_reply() {
+        let data = body_of(RUSTAM_REPLY);
+        let n = 2000;
+        let time = |what: &str, decode: &dyn Fn() -> ItemProps| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                let d = parse_props(":1.1792/StatusNotifierItem", decode());
+                assert_eq!(d.icon.pixmaps.len(), 1);
+            }
+            eprintln!("decode {what}: {:.1} us per reply ({n} runs)", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+        };
+        time("by values", &|| decode_by_values(&data));
+        time("typed", &|| data.deserialize::<ItemProps>().expect("decoded").0);
     }
 }
