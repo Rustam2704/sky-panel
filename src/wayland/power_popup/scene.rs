@@ -96,7 +96,7 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     for (i, (mode, title, desc)) in MODES.into_iter().enumerate() {
         if i > 0 { y += 12.0; }
         let hit = Hit::Mode(mode);
-        items.push(Item { rect: (MARGIN, y, INNER, 50.0), draw: Draw::Mode { title, description: s.t(desc).to_string(), chosen: snap.mode == mode, enabled: !snap.mode_busy }, hit: (!snap.mode_busy).then_some(hit.clone()) });
+        items.push(Item { rect: (MARGIN, y, INNER, 50.0), draw: Draw::Mode { title, description: s.t(desc).to_string(), chosen: snap.mode == mode || snap.active == Some(mode), enabled: !snap.mode_busy }, hit: (!snap.mode_busy).then_some(hit.clone()) });
         focus.push(hit);
         y += 50.0;
     }

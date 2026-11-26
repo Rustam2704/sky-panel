@@ -79,7 +79,7 @@ impl PowerMenu {
     }
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
-            Hit::Mode(mode) if !self.snapshot.mode_busy && self.snapshot.mode != mode => self.send(PowerCommand::SetMode(mode)),
+            Hit::Mode(mode) if !self.snapshot.mode_busy && self.snapshot.mode != mode && self.snapshot.active != Some(mode) => self.send(PowerCommand::SetMode(mode)),
             Hit::Touchpad | Hit::Touchscreen => {
                 let (current, other) = if hit == Hit::Touchpad { (self.snapshot.touchpad, self.snapshot.touchscreen) } else { (self.snapshot.touchscreen, self.snapshot.touchpad) };
                 if let Some(on) = current {

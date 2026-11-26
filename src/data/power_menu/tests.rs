@@ -137,6 +137,7 @@ fn mode_success_and_failure() {
     let auto = await_snapshot(&handle, &rx, |s| s.mode == Mode::Auto && !s.mode_busy);
     assert!(!auto.mode_failed);
     assert_eq!(*fake.active.lock().unwrap(), Some(Mode::Performance));
+    assert_eq!(auto.active, Some(Mode::Performance), "the profile TLP runs under Auto is published");
 }
 
 #[test]

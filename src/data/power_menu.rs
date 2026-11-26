@@ -48,7 +48,11 @@ pub struct Display { pub name: String, pub label: String, pub internal: bool, pu
 pub struct PowerSnapshot {
     pub battery: Option<Battery>,
     pub displays: Vec<Display>,
+    /// The row the menu marks as chosen: Auto while TLP runs the profile it assigns to the power source, else the hand-picked profile.
     pub mode: Mode,
+    /// The profile TLP applied last (`None` before its first run). Under Auto it is marked too: on battery Auto and Eco are
+    /// the same TLP state (`TLP_PROFILE_BAT=SAV`), so a tap on Eco must show Eco lit, not only Auto (owner 26.11).
+    pub active: Option<Mode>,
     pub mode_busy: bool,
     pub mode_failed: bool,
     pub touchpad: Option<bool>,
@@ -209,6 +213,7 @@ impl Worker {
     fn read_mode(&mut self) -> Option<Option<Profile>> {
         let profile = self.read("profile", |bus| bus.profile())?;
         self.snapshot.mode = mode_shown(profile);
+        self.snapshot.active = profile.map(|p| p.active);
         Some(profile)
     }
 

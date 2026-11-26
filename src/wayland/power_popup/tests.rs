@@ -70,6 +70,22 @@ fn modes_and_switch_warning() {
     assert_eq!(warned.warning, None);
 }
 
+// owner 26.11: on battery Auto runs Eco (TLP_PROFILE_BAT=SAV); the Eco row is lit with Auto, and a tap on it sends nothing
+#[test]
+fn auto_marks_the_profile_tlp_runs() {
+    let mut menu = menu(1, Some(true));
+    menu.snapshot.active = Some(Mode::PowerSaver);
+    let chosen: Vec<Mode> = menu.scene().items.iter().filter_map(|item| match (&item.draw, &item.hit) {
+        (scene::Draw::Mode { chosen: true, .. }, Some(Hit::Mode(mode))) => Some(*mode),
+        _ => None,
+    }).collect();
+    assert_eq!(chosen, [Mode::Auto, Mode::PowerSaver]);
+    click(&mut menu, Hit::Mode(Mode::PowerSaver));
+    assert!(menu.sent.is_empty());
+    click(&mut menu, Hit::Mode(Mode::Balanced));
+    assert_eq!(menu.sent, [PowerCommand::SetMode(Mode::Balanced)]);
+}
+
 #[test]
 fn drag_and_keyboard() {
     let mut menu = menu(1, Some(true));
