@@ -7,7 +7,7 @@
 #   * an item whose Id is in the hidden list (zoom) never enters (`tray-item`), an unknown id (bench-visible) does; the chevron gets its area;
 #   * a left click on the chevron opens the grid popup (xdg_popup under the bar: `tray-popup state=open cells=1`, `tray-popup-placed`);
 #   * a left click on the icon: the host asks for an xdg-activation token, calls `ProvideXdgActivationToken(token)` and THEN `Activate(x, y)` on the
-#     item; a middle click = `SecondaryActivate`; a wheel notch = `Scroll(delta, vertical)` (no token);
+#     item; a middle click calls nothing on the item (owner 08.11, P42); a wheel notch = `Scroll(delta, vertical)` (no token);
 #   * the item leaves: `tray-item state=removed`, the grid closes, the chevron loses its area; the watcher leaves/returns: items cleared / re-read.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 scenario_pre_panel() {
@@ -53,14 +53,19 @@ run_scenario() {
     expect_ev "$n" 'event=tray-act key=[^ ]+ action=Activate token=yes' 1 'Activate goes with the token' || rc=1
     local calls; calls=$(tail -n +"$((sl + 1))" "$L" | grep -a '^item2 ' | awk '{ print $2 }' | tr '\n' ' ')
     [[ $calls == 'ProvideXdgActivationToken Activate ' ]] && echo "OK   the item got ProvideXdgActivationToken, THEN Activate ($calls)" || { echo "FAIL: item calls in order: [$calls]"; rc=1; }
-    # --- middle click: SecondaryActivate; the grid may have closed after the activation -------------------------------------------------
-    if [[ $(fcount "$PANEL_LOG" 'event=tray-popup state=closed' "$n") == 0 ]]; then :; else
-        # re-open
+    # --- middle click calls nothing (owner 08.11, REGISTER P42: no middle-button actions in the panel) --------------------------------------
+    # the grid closes after the activation: re-open it so the middle click lands on cell 0, not on an empty bar
+    if [[ $(fcount "$PANEL_LOG" 'event=tray-popup state=closed' "$n") != 0 ]]; then
         n=$(log_n); finput left "$x" "$y"; sleep "$pause"
+        wait_ev "$n" 'event=tray-popup-placed popup=grid' 1 5 || true
+        expect_ev "$n" 'event=tray-popup state=open panel=[0-9]+ cells=1 ' 1 'the grid is open again for the middle click' || rc=1
+        read -r px py pw ph <<<"$(ev_since "$n" | grep -a 'tray-popup-placed popup=grid' | tail -1 | sed -E 's/.* x=(-?[0-9]+) y=(-?[0-9]+) w=([0-9]+) h=([0-9]+).*/\1 \2 \3 \4/')"
+        cx=$((px + 6 + 22)) cy=$((py + 6 + 22))
     fi
     sl=$(wc -l <"$L"); n=$(log_n); finput middle "$cx" "$cy"; sleep 1.5
     calls=$(tail -n +"$((sl + 1))" "$L" | grep -a '^item2 ' | awk '{ print $2 }' | tr '\n' ' ')
-    [[ $calls == 'ProvideXdgActivationToken SecondaryActivate ' ]] && echo "OK   middle click: token, then SecondaryActivate ($calls)" || { echo "NOTE: middle click calls: [$calls] (popup state may have changed after the first activation)"; }
+    [[ -z $calls ]] && echo 'OK   middle click on cell 0: the item got no call (no Activate/SecondaryActivate/ContextMenu)' || { echo "FAIL: middle click called the item: [$calls]"; rc=1; }
+    expect_ev "$n" 'event=tray-(click|token|act) ' 0 'middle click: the panel starts no click, token or action' || rc=1
     # --- F2 (R-12, R-16..R-20): items 4-6 on top of item 2 ---------------------------------------------------------------------------------
     # 4 `notoken` = no ProvideXdgActivationToken; 5 `failact menu` = libappindicator-like (Activate errors); 6 `menu` = a plain dbusmenu item
     grid_open_now() { [[ $(( $(fcount "$PANEL_LOG" 'event=tray-popup state=open' 0) - $(fcount "$PANEL_LOG" 'event=tray-popup state=closed' 0) )) -gt 0 ]]; }
