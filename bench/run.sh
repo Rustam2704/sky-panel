@@ -58,8 +58,11 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     # test seam of the panel's role rule (bench connectors are Virtual-N, never eDP-*), see src/start.rs
     export SKY_FAKE_INTERNAL_OUTPUT=${SKY_FAKE_INTERNAL_OUTPUT:-$SCENARIO_FAKE_INTERNAL_OUTPUT}
     export PANEL_BENCH_OWNER_CONFIG=${PANEL_BENCH_OWNER_CONFIG:-$SCENARIO_OWNER_CONFIG}
+    # every XDG base of the owner is replaced: a program left on the owner's XDG_STATE_HOME writes window sizes and layouts into
+    # ~/.local/state (setup-84 AUD-C: a rig Dolphin rewrote the owner's dolphinstaterc)
     export XDG_RUNTIME_DIR=$run_dir/runtime XDG_CONFIG_HOME=$run_dir/config XDG_DATA_HOME=$run_dir/data XDG_CACHE_HOME=$run_dir/cache
-    mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$run_dir/bin"
+    export XDG_STATE_HOME=$run_dir/state
+    mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$run_dir/bin"
     # the dock's Telegram click runs the panel's own toggle (src/dbus/telegram_toggle.rs) unless SKY_TELEGRAM_TOGGLE names a program:
     # in EVERY scenario that is a stand-in that only logs the call (the bench never reaches a real KWin script or the owner's Telegram)
     printf '#!/bin/sh\necho "sky-telegram-toggle $*" >>"%s/spawn.log"\n' "$run_dir" >"$run_dir/bin/fake-telegram-toggle"
