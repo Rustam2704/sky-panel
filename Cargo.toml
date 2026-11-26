@@ -35,6 +35,9 @@ serde_json = "1"
 sky-strings = { path = "../sky-strings" }
 # 1.5 (M8): timerfd on CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the wall-second clock
 rustix = { version = "1", features = ["time", "net", "fs", "event", "process"] }
+# ping (data/ping.rs): the kernel's send/receive stamps of the ICMP socket (SO_TIMESTAMPING, sendmsg/recvmsg control data),
+# which rustix 1.1 does not wrap; already in the tree (async-process -> signal-hook-registry -> errno -> libc)
+libc = "0.2"
 # 2.2f: the HTTPS client of the weather fetch (`urllib` in bin/panel-weather): blocking, rustls with bundled roots, no async runtime
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # K1 (light-year): the key's character in the first layout (`wl::phys_table`) from the keymap text sctk hands to `update_keymap`;

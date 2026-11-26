@@ -12,6 +12,11 @@
 //! * `-O` of iputils (`ping_common.c`, `pinger()`): before every send, if the packet sent last has not been answered, print `no
 //!   answer yet`. The worker does the same (a lost sample is recorded one interval late) and records every echo reply it receives
 //!   with the round-trip time of its own send time (a late reply is still a sample, as `ping` printed it).
+//! * The round-trip time is taken from the kernel's socket stamps (`SO_TIMESTAMPING`: the reply's receive stamp minus the request's
+//!   send stamp), not from the thread's clock around `send` and after its wake: under CPU load the thread's times are late by its
+//!   wait for the CPU (REGISTER P262, CRITIC-0400). `ping(8)` says it prints the "network round trip time" unless `-U` asks for
+//!   the "full user-to-user latency" (its source is not in this tree); the panel's send stamp is the kernel's, so its number can be
+//!   smaller than `ping`'s by the time from `ping`'s own clock read to the packet scheduler.
 //! * Not copied (not verified against the iputils source, which is not in this tree): `DUP!` replies are recorded once; a failed
 //!   `sendto` (no route) records nothing and the next tick tries again (iputils may exit there; the engine would restart it).
 //!
@@ -20,14 +25,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
-use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, ipproto};
+use rustix::net::{self, AddressFamily, SendFlags, SocketFlags, SocketType, ipproto};
 
 use crate::log;
 use crate::settings::pyvalue::round_half_even;
@@ -161,31 +166,146 @@ pub trait Probe {
     fn summary(&mut self, now: f64) -> Option<Summary>;
 }
 
-/// One end of an echo exchange: the real ICMP socket, or a test double.
-pub trait Wire: Send {
-    /// Send echo request number `seq`.
-    fn send(&mut self, seq: u16) -> std::io::Result<()>;
-    /// The descriptor the worker waits on for replies.
-    fn fd(&self) -> BorrowedFd<'_>;
-    /// One queued echo reply: `Ok(Some(seq))`, `Ok(None)` when nothing (more) is queued. Errors that mean "the network said no"
-    /// (unreachable) are returned as `Err` with the kind of the OS error; the worker ignores them like `ping` lines it did not parse.
-    fn recv(&mut self) -> std::io::Result<Option<u16>>;
+/// A moment on the clock of a [`Wire`], in nanoseconds (for the ICMP socket: `CLOCK_REALTIME`, the clock of the kernel's socket
+/// stamps). Integer nanoseconds: an `f64` of seconds since 1970 resolves only ~0.4 us, coarser than a loopback round trip.
+pub type Nanos = i64;
+
+/// What one read of a [`Wire`] heard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Heard {
+    /// Echo reply `seq`, received at `at` (the kernel's receive stamp; the wire's clock at the read when the kernel gave none).
+    Reply { seq: u16, at: Nanos },
+    /// The kernel saw echo request `seq` leave at `at` (a send stamp: entering the packet scheduler, or handed to the driver).
+    Sent { seq: u16, at: Nanos },
 }
 
-/// The unprivileged ICMP echo socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): the kernel fills the identifier and the checksum.
+/// One end of an echo exchange: the real ICMP socket, or a test double. Every time it reports is on its own clock ([`Wire::now`]),
+/// so a round-trip time is the difference of two of its stamps.
+pub trait Wire: Send {
+    /// The wire's clock: what the worker records as the send time of a request the kernel sends no stamp for.
+    fn now(&self) -> Nanos;
+    /// Send echo request number `seq`.
+    fn send(&mut self, seq: u16) -> std::io::Result<()>;
+    /// The descriptor the worker waits on for replies and send stamps.
+    fn fd(&self) -> BorrowedFd<'_>;
+    /// One queued event: `Ok(Some(..))`, `Ok(None)` when nothing (more) is queued. The send stamps of the requests are given before
+    /// the replies queued with them. Errors that mean "the network said no" (unreachable) are returned as `Err` with the kind of the
+    /// OS error; the worker ignores them like `ping` lines it did not parse.
+    fn recv(&mut self) -> std::io::Result<Option<Heard>>;
+}
+
+/// `SCM_TS_OPT_ID` (`include/uapi/asm-generic/socket.h`, Linux 6.13): the id the kernel puts on the send stamps of one `sendmsg`.
+/// libc 0.2.191 names it only for sparc.
+const SCM_TS_OPT_ID: libc::c_int = 81;
+
+/// The stamps the ICMP socket asks the kernel for (`Documentation/networking/timestamping.rst`): software receive stamps, software
+/// send stamps when the request enters the packet scheduler (`TX_SCHED`) and when the driver takes it (`TX_SOFTWARE`), each send
+/// stamp alone (`OPT_TSONLY`) with the id given per `sendmsg` (`OPT_ID` + `SCM_TS_OPT_ID` = the sequence number).
+/// FACT (26.11, kernel 7.3.4, this machine): on `lo` both send stamps arrive, on `wlo1` (iwlwifi) only the scheduler one.
+const STAMPS: libc::c_uint = libc::SOF_TIMESTAMPING_RX_SOFTWARE
+    | libc::SOF_TIMESTAMPING_TX_SOFTWARE
+    | libc::SOF_TIMESTAMPING_TX_SCHED
+    | libc::SOF_TIMESTAMPING_SOFTWARE
+    | libc::SOF_TIMESTAMPING_OPT_ID
+    | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+
+/// The unprivileged ICMP echo socket (`SOCK_DGRAM`, `IPPROTO_ICMP`): the kernel fills the identifier and the checksum, and stamps
+/// the requests and the replies (`stamped`; where the kernel refuses the stamps, the wire's clock stands in for them).
 pub struct IcmpWire {
     fd: OwnedFd,
     to: SocketAddrV4,
+    stamped: bool,
+}
+
+/// What one `recvmsg` of the ICMP socket read.
+struct Datagram {
+    /// The length of the message (0 for a send stamp: `OPT_TSONLY`).
+    len: usize,
+    /// The kernel's stamp of it.
+    stamp: Option<Nanos>,
+    /// The id of a send stamp (`MSG_ERRQUEUE`).
+    id: Option<u32>,
 }
 
 impl IcmpWire {
     pub fn connect(target: Ipv4Addr) -> std::io::Result<IcmpWire> {
         let fd = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC, Some(ipproto::ICMP))?;
-        Ok(IcmpWire { fd, to: SocketAddrV4::new(target, 0) })
+        let stamps: libc::c_uint = STAMPS;
+        // SAFETY: a valid descriptor, a c_uint value and its size, as setsockopt(2) takes them
+        let set = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_TIMESTAMPING,
+                (&raw const stamps).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            )
+        };
+        let stamped = set == 0;
+        if !stamped {
+            log::error("ping-stamps", &[("error", &std::io::Error::last_os_error().to_string())]);
+        }
+        Ok(IcmpWire { fd, to: SocketAddrV4::new(target, 0), stamped })
+    }
+
+    /// One `recvmsg` with control data; `Ok(None)` when nothing is queued.
+    fn read(&self, buf: &mut [u8], flags: libc::c_int) -> std::io::Result<Option<Datagram>> {
+        // room for a `scm_timestamping` and a `sock_extended_err` with its offender address; u64 for the alignment of cmsghdr
+        let mut control = [0u64; 32];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        loop {
+            // SAFETY: an all-zero msghdr is valid; the pointers set below outlive the call
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&control);
+            // SAFETY: msg points at live buffers of the sizes it states
+            let got = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut msg, flags | libc::MSG_DONTWAIT) };
+            if got < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EAGAIN) => return Ok(None),
+                    Some(libc::EINTR) => continue,
+                    _ => return Err(e),
+                }
+            }
+            let (mut stamp, mut id) = (None, None);
+            // SAFETY: the CMSG_* walk of the control data the kernel wrote (msg_controllen is its length)
+            unsafe {
+                let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
+                while !c.is_null() {
+                    let data = libc::CMSG_DATA(c);
+                    match ((*c).cmsg_level, (*c).cmsg_type) {
+                        // struct scm_timestamping { struct timespec ts[3]; }: software stamps are in ts[0]
+                        (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) => {
+                            let ts = std::ptr::read_unaligned(data.cast::<libc::timespec>());
+                            if ts.tv_sec != 0 || ts.tv_nsec != 0 {
+                                stamp = Some(ts.tv_sec * 1_000_000_000 + ts.tv_nsec);
+                            }
+                        }
+                        (libc::SOL_IP, libc::IP_RECVERR) => {
+                            let ee = std::ptr::read_unaligned(data.cast::<libc::sock_extended_err>());
+                            if ee.ee_origin == libc::SO_EE_ORIGIN_TIMESTAMPING {
+                                id = Some(ee.ee_data);
+                            }
+                        }
+                        _ => {}
+                    }
+                    c = libc::CMSG_NXTHDR(&raw const msg, c);
+                }
+            }
+            return Ok(Some(Datagram { len: got as usize, stamp, id }));
+        }
     }
 }
 
 impl Wire for IcmpWire {
+    fn now(&self) -> Nanos {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
+        t.tv_sec * 1_000_000_000 + t.tv_nsec
+    }
+
     fn send(&mut self, seq: u16) -> std::io::Result<()> {
         // type 8 (echo request), code 0, checksum (kernel), identifier (kernel), sequence, 48 bytes of pattern as ping's 56-byte default
         let mut packet = [0u8; 8 + 48];
@@ -194,7 +314,38 @@ impl Wire for IcmpWire {
         for (i, b) in packet[8..].iter_mut().enumerate() {
             *b = 0x10 + i as u8;
         }
-        net::sendto(&self.fd, &packet, SendFlags::empty(), &self.to)?;
+        if !self.stamped {
+            net::sendto(&self.fd, &packet, SendFlags::empty(), &self.to)?;
+            return Ok(());
+        }
+        // the id of this request's send stamps is its sequence number (control message SCM_TS_OPT_ID, a u32)
+        let mut control = [0u64; 4];
+        let mut iov = libc::iovec { iov_base: packet.as_mut_ptr().cast(), iov_len: packet.len() };
+        let mut to = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: u32::from(*self.to.ip()).to_be() },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: an all-zero msghdr is valid; the pointers set below outlive the call, the control buffer holds one u32 message
+        let sent = unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_name = (&raw mut to).cast();
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<u32>() as libc::c_uint) as usize;
+            let c = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = SCM_TS_OPT_ID;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u32>() as libc::c_uint) as usize;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<u32>(), u32::from(seq));
+            libc::sendmsg(self.fd.as_raw_fd(), &raw const msg, 0)
+        };
+        if sent < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         Ok(())
     }
 
@@ -202,21 +353,22 @@ impl Wire for IcmpWire {
         self.fd.as_fd()
     }
 
-    fn recv(&mut self) -> std::io::Result<Option<u16>> {
+    fn recv(&mut self) -> std::io::Result<Option<Heard>> {
         let mut buf = [0u8; 256];
-        loop {
-            match net::recvfrom(&self.fd, &mut buf[..], RecvFlags::empty()) {
-                // a datagram socket gives the ICMP message without the IP header: type 0 = echo reply, sequence at bytes 6..8
-                Ok((got, _, _)) => {
-                    if got >= 8 && buf[0] == 0 {
-                        return Ok(Some(u16::from_be_bytes([buf[6], buf[7]])));
-                    }
-                }
-                Err(rustix::io::Errno::AGAIN) => return Ok(None),
-                Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
+        // the error queue first: the send stamps of a request are queued before its reply can be
+        while let Some(Datagram { stamp, id, .. }) = self.read(&mut buf, libc::MSG_ERRQUEUE)? {
+            if let (Some(at), Some(id)) = (stamp, id) {
+                return Ok(Some(Heard::Sent { seq: id as u16, at }));
             }
         }
+        while let Some(Datagram { len: got, stamp, .. }) = self.read(&mut buf, 0)? {
+            // a datagram socket gives the ICMP message without the IP header: type 0 = echo reply, sequence at bytes 6..8
+            if got >= 8 && buf[0] == 0 {
+                let at = stamp.unwrap_or_else(|| self.now());
+                return Ok(Some(Heard::Reply { seq: u16::from_be_bytes([buf[6], buf[7]]), at }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -242,11 +394,13 @@ pub fn printed_like_ping(ms: f64) -> f64 {
 ///
 /// At the start and on every tick: if the packet sent last is unanswered, record `(now, None)` (`-O`), then send the next (one send
 /// per wake, whatever number of intervals passed, as the old deadline loop did). Every reply that arrives records `(now, rtt)`; a
-/// reply and a tick ready at the same wake: the reply is taken first. `mono_now` is the clock of the samples and of the round-trip
-/// times; `alive` is cleared when the loop ends for any reason.
+/// reply and a tick ready at the same wake: the reply is taken first. `mono_now` is the clock of the samples (`now`); the round-trip
+/// time is the difference of the wire's stamps: the kernel's receive stamp minus the kernel's last send stamp of the request (the
+/// wire's clock just before the send where the kernel gave none), so neither depends on when this thread got the CPU. `alive` is
+/// cleared when the loop ends for any reason.
 fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Samples>, alive: &AtomicBool, mono_now: &dyn Fn() -> f64) {
     let mut seq: u16 = 0;
-    let mut sent: HashMap<u16, f64> = HashMap::new();
+    let mut sent: HashMap<u16, Nanos> = HashMap::new();
     let mut settled_last = true;
     let mut send_error: Option<String> = None;
     let mut due = true;
@@ -260,9 +414,9 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                 settled_last = true;
             }
             let try_seq = seq.wrapping_add(1);
-            // the send time is the moment before the packet leaves: read after `send`, it would be late by however long this thread
-            // waited for the CPU between the two calls, and the round-trip time short by as much (the reply may already be queued)
-            let sent_at = mono_now();
+            // the send time until the kernel's send stamp replaces it: the moment before the packet leaves (read after `send`, it would
+            // be late by however long this thread waited for the CPU between the two calls, the round-trip time short by as much)
+            let sent_at = wire.now();
             match wire.send(try_seq) {
                 Ok(()) => {
                     if send_error.take().is_some() {
@@ -306,7 +460,14 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
         if readable {
             loop {
                 match wire.recv() {
-                    Ok(Some(got)) => {
+                    // the stamps of one request (scheduler, then driver) are each later than the one before: the last is the
+                    // closest to the wire, whatever order they are read in
+                    Ok(Some(Heard::Sent { seq: got, at })) => {
+                        if let Some(t) = sent.get_mut(&got) {
+                            *t = (*t).max(at);
+                        }
+                    }
+                    Ok(Some(Heard::Reply { seq: got, at: received })) => {
                         let Some(at) = sent.get(&got).copied() else { continue };
                         // a duplicate of an answered packet is not a new sample
                         if got == seq {
@@ -316,8 +477,7 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                             settled_last = true;
                         }
                         if let Ok(mut s) = samples.lock() {
-                            let now = mono_now();
-                            s.push(now, Some(printed_like_ping((now - at) * 1000.0)));
+                            s.push(mono_now(), Some(printed_like_ping((received - at) as f64 / 1e6)));
                         }
                     }
                     Ok(None) => break,
@@ -439,13 +599,16 @@ impl Pinger {
 struct BoxedWire(Box<dyn Wire>);
 
 impl Wire for BoxedWire {
+    fn now(&self) -> Nanos {
+        self.0.now()
+    }
     fn send(&mut self, seq: u16) -> std::io::Result<()> {
         self.0.send(seq)
     }
     fn fd(&self) -> BorrowedFd<'_> {
         self.0.fd()
     }
-    fn recv(&mut self) -> std::io::Result<Option<u16>> {
+    fn recv(&mut self) -> std::io::Result<Option<Heard>> {
         self.0.recv()
     }
 }
@@ -481,7 +644,7 @@ impl Drop for Pinger {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixDatagram;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::AtomicI64;
     use std::time::Duration;
 
     use super::*;
@@ -518,7 +681,7 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             let (near, _far) = UnixDatagram::pair()?;
             near.set_nonblocking(true)?;
-            Ok(Box::new(PairWire { near }) as Box<dyn Wire>)
+            Ok(Box::new(PairWire { near, clock: Arc::new(AtomicI64::new(0)) }) as Box<dyn Wire>)
         });
         let mut p = Pinger::with_connect(10, connect);
         let started = |m: &Arc<std::sync::atomic::AtomicU32>| m.load(Ordering::SeqCst);
@@ -558,33 +721,51 @@ mod tests {
         assert!(s.summary(1100.0).is_none(), "everything pruned");
     }
 
-    /// A wire whose far end is a datagram socket pair: `send` writes the sequence to the peer, `recv` reads sequences the test wrote.
+    /// A wire whose far end is a datagram socket pair: `send` writes the sequence to the peer, `recv` reads what the test wrote as
+    /// the kernel would give it ([`heard`]); `clock` is the wire's clock, which only the test moves.
     struct PairWire {
         near: UnixDatagram,
+        clock: Arc<AtomicI64>,
+    }
+
+    /// What the far end of a [`PairWire`] writes: a reply (kind 0) or a send stamp (kind 1) of `seq` at `at`.
+    fn heard(kind: u8, seq: u16, at: Nanos) -> [u8; 11] {
+        let mut b = [0u8; 11];
+        b[0] = kind;
+        b[1..3].copy_from_slice(&seq.to_be_bytes());
+        b[3..].copy_from_slice(&at.to_be_bytes());
+        b
     }
 
     impl Wire for PairWire {
+        fn now(&self) -> Nanos {
+            self.clock.load(Ordering::SeqCst)
+        }
         fn send(&mut self, seq: u16) -> std::io::Result<()> {
             self.near.send(&seq.to_be_bytes()).map(|_| ())
         }
         fn fd(&self) -> BorrowedFd<'_> {
             self.near.as_fd()
         }
-        fn recv(&mut self) -> std::io::Result<Option<u16>> {
-            let mut b = [0u8; 2];
+        fn recv(&mut self) -> std::io::Result<Option<Heard>> {
+            let mut b = [0u8; 11];
             match self.near.recv(&mut b) {
-                Ok(_) => Ok(Some(u16::from_be_bytes(b))),
+                Ok(_) => {
+                    let (seq, at) = (u16::from_be_bytes([b[1], b[2]]), Nanos::from_be_bytes(b[3..].try_into().expect("8 bytes")));
+                    Ok(Some(if b[0] == 0 { Heard::Reply { seq, at } } else { Heard::Sent { seq, at } }))
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
                 Err(e) => Err(e),
             }
         }
     }
 
-    fn pair() -> (PairWire, UnixDatagram) {
+    fn pair() -> (PairWire, UnixDatagram, Arc<AtomicI64>) {
         let (a, b) = UnixDatagram::pair().expect("pair");
         a.set_nonblocking(true).expect("nb");
         b.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
-        (PairWire { near: a }, b)
+        let clock = Arc::new(AtomicI64::new(0));
+        (PairWire { near: a, clock: clock.clone() }, b, clock)
     }
 
     #[test]
@@ -596,6 +777,9 @@ mod tests {
         }
 
         impl Wire for FailingWire {
+            fn now(&self) -> Nanos {
+                0
+            }
             fn send(&mut self, _seq: u16) -> std::io::Result<()> {
                 self.attempts += 1;
                 let _ = self.sent.send(self.attempts);
@@ -604,7 +788,7 @@ mod tests {
             fn fd(&self) -> BorrowedFd<'_> {
                 self.near.as_fd()
             }
-            fn recv(&mut self) -> std::io::Result<Option<u16>> {
+            fn recv(&mut self) -> std::io::Result<Option<Heard>> {
                 Ok(None)
             }
         }
@@ -633,48 +817,82 @@ mod tests {
     }
 
     #[test]
-    fn replies_are_samples_and_an_unanswered_packet_is_a_lost_sample_one_interval_late() {
-        let (wire, far) = pair();
+    fn replies_are_samples_timed_by_the_wire_stamps_and_an_unanswered_packet_is_a_lost_sample_one_interval_late() {
+        let (wire, far, clock) = pair();
         let stop = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
         let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
         let samples = Mutex::new(Samples::new(10));
         let alive = AtomicBool::new(true);
-        // the test's clock: it moves only here, and only after the test has read an echo request, i.e. when the worker has read the
-        // send time of that request and does not read the clock again before its next wake (a reply or a tick)
-        let clock = AtomicU64::new(100f64.to_bits());
-        let set = |t: f64| clock.store(t.to_bits(), Ordering::SeqCst);
-        let summary = |now: f64| samples.lock().expect("lock").summary(now).expect("samples");
+        let s = |sec: f64| (sec * 1e9).round() as Nanos;
+        let reply = |seq: u16, at: f64| far.send(&heard(0, seq, s(at))).map(|_| ()).expect("reply");
+        let stamp = |seq: u16, at: f64| far.send(&heard(1, seq, s(at))).map(|_| ()).expect("send stamp");
+        // the wire's clock is what the worker reads just before a send; the test moves it only before a tick, i.e. while the worker
+        // waits. The samples' clock stands still: the round-trip times must not come from it.
+        clock.store(s(100.0), Ordering::SeqCst);
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| run(wire, &tick, &stop, &samples, &alive, &|| f64::from_bits(clock.load(Ordering::SeqCst))));
+            let worker = scope.spawn(|| run(wire, &tick, &stop, &samples, &alive, &|| 100.0));
             let stop_worker = StopOnDrop(&stop);
             let mut b = [0u8; 2];
             far.recv(&mut b).expect("echo 1");
-            assert_eq!(u16::from_be_bytes(b), 1, "sent at 100.0");
-            set(100.25);
-            far.send(&b).expect("reply 1");
-            // the reply is queued before the tick: the worker takes it first
+            assert_eq!(u16::from_be_bytes(b), 1, "clock read at 100.0");
+            // the kernel stamps the send 10 ms after the thread's read and the reply 250 ms after that
+            stamp(1, 100.010);
+            reply(1, 100.260);
+            clock.store(s(200.0), Ordering::SeqCst);
             interval(&tick);
             far.recv(&mut b).expect("echo 2");
-            assert_eq!(u16::from_be_bytes(b), 2, "sent at 100.25");
-            set(101.0);
+            assert_eq!(u16::from_be_bytes(b), 2, "clock read at 200.0, no send stamp follows");
+            clock.store(s(300.0), Ordering::SeqCst);
             // no reply to 2: the next send records the loss first
             interval(&tick);
             far.recv(&mut b).expect("echo 3");
-            assert_eq!(u16::from_be_bytes(b), 3);
-            let s = summary(101.0);
-            assert_eq!((s.now, s.median, s.lost, s.loss, s.fresh), (None, Some(Num::Float(250.0)), 1, 50, true), "{s:?}");
-            // a late reply to 2 is still a sample, as `ping` printed it: 1.25 s after its send
-            set(101.5);
-            far.send(&2u16.to_be_bytes()).expect("late reply");
+            assert_eq!(u16::from_be_bytes(b), 3, "clock read at 300.0");
+            // two send stamps (the packet scheduler, then the driver, read in the other order): the later one counts
+            stamp(3, 300.002);
+            stamp(3, 300.001);
+            reply(3, 300.102);
+            // a late reply to 2 is still a sample, as `ping` printed it: timed from the clock read before its send
+            reply(2, 201.25);
+            // a duplicate is not a sample, a stamp of a request never sent changes nothing
+            reply(3, 300.5);
+            stamp(9, 300.0);
             interval(&tick);
             far.recv(&mut b).expect("echo 4");
             assert_eq!(u16::from_be_bytes(b), 4);
-            let s = summary(101.5);
-            assert_eq!((s.now, s.median, s.lost, s.loss), (None, Some(Num::Float(750.0)), 2, 50), "{s:?}");
+            let got: Vec<Option<f64>> = samples.lock().expect("lock").items.iter().map(|(_, r)| *r).collect();
+            assert_eq!(got, [Some(250.0), None, Some(100.0), Some(1250.0)]);
+            let s = samples.lock().expect("lock").summary(100.0).expect("samples");
+            assert_eq!((s.now, s.median, s.lost, s.loss, s.fresh), (Some(Num::Float(1250.0)), Some(Num::Float(250.0)), 1, 25, true), "{s:?}");
             drop(stop_worker);
             worker.join().expect("worker ends");
         });
         assert!(!alive.load(Ordering::SeqCst), "the worker says it ended");
+    }
+
+    #[test]
+    fn the_icmp_socket_gives_the_kernels_send_stamps_before_the_reply_on_loopback() {
+        let Ok(mut wire) = IcmpWire::connect(Ipv4Addr::LOCALHOST) else {
+            eprintln!("SKIP: unprivileged ICMP sockets are not allowed here");
+            return;
+        };
+        assert!(wire.stamped, "the kernel takes SO_TIMESTAMPING on the ICMP socket");
+        let before = wire.now();
+        wire.send(7).expect("send");
+        let mut heard = Vec::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && !heard.iter().any(|h| matches!(h, Heard::Reply { .. })) {
+            let mut fds = [PollFd::new(&wire.fd, PollFlags::IN)];
+            poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 100_000_000 })).expect("poll");
+            while let Some(h) = wire.recv().expect("recv") {
+                heard.push(h);
+            }
+        }
+        let after = wire.now();
+        // lo: the scheduler's and the driver's stamp, then the reply; all on the wire's clock, between the reads around them
+        let sent: Vec<Nanos> = heard.iter().filter_map(|h| if let Heard::Sent { seq: 7, at } = h { Some(*at) } else { None }).collect();
+        let Some(Heard::Reply { seq: 7, at: received }) = heard.last().copied() else { panic!("no reply last: {heard:?}") };
+        assert_eq!(sent.len(), 2, "{heard:?}");
+        assert!(before <= sent[0] && sent[0] <= sent[1] && sent[1] <= received && received <= after, "{before} {heard:?} {after}");
     }
 
     #[test]
@@ -709,6 +927,9 @@ mod tests {
         }
 
         impl Wire for BlockingWire {
+            fn now(&self) -> Nanos {
+                0
+            }
             fn send(&mut self, _seq: u16) -> std::io::Result<()> {
                 self.in_send.store(true, Ordering::SeqCst);
                 let start = Instant::now();
@@ -720,7 +941,7 @@ mod tests {
             fn fd(&self) -> BorrowedFd<'_> {
                 self.pair.as_fd()
             }
-            fn recv(&mut self) -> std::io::Result<Option<u16>> {
+            fn recv(&mut self) -> std::io::Result<Option<Heard>> {
                 Ok(None)
             }
         }

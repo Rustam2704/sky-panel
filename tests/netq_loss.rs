@@ -275,16 +275,21 @@ struct PairWire {
 }
 
 impl Wire for PairWire {
+    // the wire's clock: the samples' clock in nanoseconds; a reply is stamped when it is read, as the ICMP socket does without
+    // kernel stamps
+    fn now(&self) -> sky_panel::data::ping::Nanos {
+        (mono() * 1e9) as sky_panel::data::ping::Nanos
+    }
     fn send(&mut self, seq: u16) -> std::io::Result<()> {
         self.near.send(&seq.to_be_bytes()).map(|_| ())
     }
     fn fd(&self) -> BorrowedFd<'_> {
         self.near.as_fd()
     }
-    fn recv(&mut self) -> std::io::Result<Option<u16>> {
+    fn recv(&mut self) -> std::io::Result<Option<sky_panel::data::ping::Heard>> {
         let mut b = [0u8; 2];
         match self.near.recv(&mut b) {
-            Ok(_) => Ok(Some(u16::from_be_bytes(b))),
+            Ok(_) => Ok(Some(sky_panel::data::ping::Heard::Reply { seq: u16::from_be_bytes(b), at: self.now() })),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),
         }
