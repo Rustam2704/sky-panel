@@ -47,7 +47,8 @@ run_scenario() {
     local cx=$((px + 6 + 22)) cy=$((py + 6 + 22)) sl
     # --- left click on the icon: token first, then Activate ----------------------------------------------------------------------------------
     sl=$(wc -l <"$L"); n=$(log_n); finput left "$cx" "$cy"; sleep 1.5
-    expect_ev "$n" 'event=tray-click item=bench-visible key=[^ ]+ button=left cell=0' 1 'left click on the icon' || rc=1
+    # the clicked cell is named by its item (cell 0 holds bench-visible); the log has no cell index since the inline view shares the path (af1adf42)
+    expect_ev "$n" 'event=tray-click item=bench-visible key=[^ ]+ button=left( |$)' 1 'left click on cell 0 (bench-visible)' || rc=1
     expect_ev "$n" 'event=tray-token state=done ' 1 'an activation token was obtained' || rc=1
     expect_ev "$n" 'event=tray-act key=[^ ]+ action=Activate token=yes' 1 'Activate goes with the token' || rc=1
     local calls; calls=$(tail -n +"$((sl + 1))" "$L" | grep -a '^item2 ' | awk '{ print $2 }' | tr '\n' ' ')
