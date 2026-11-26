@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::app::App;
@@ -510,11 +511,18 @@ impl App {
 
     pub(crate) fn launch(&mut self, at: usize, plan: runapp::Plan) {
         let surface = self.panels.get(at).map(|p| p.surface().clone());
-        let seat = self.seat.pointer_seat().cloned();
-        let serial = self.seat.press_serial;
+        let serial = self.seat.pointer_seat().cloned().map(|seat| (self.seat.press_serial, seat));
+        self.launch_from(serial, surface, plan);
+    }
+
+    /// Launch a `runapp::Plan` with the activation token of the input event `serial` (on its seat) that went to `surface`. KWin grants a
+    /// token to a client that is not plasmashell only for a serial not older than the seat's last press or key
+    /// (`XdgActivationV1Integration::requestToken`: `lastInteractionSerial() <= serial`), else it answers `not-granted-666` and the
+    /// launched window stays behind (`Workspace::mayActivate`).
+    pub(crate) fn launch_from(&mut self, serial: Option<(u32, WlSeat)>, surface: Option<WlSurface>, plan: runapp::Plan) {
         let app_id = plan.app_id.clone();
         match self.windows.as_mut() {
-            Some(client) => client.launch_token(&self.qh, Some(&app_id), seat.as_ref().map(|s| (serial, s)), surface.as_ref(), Box::new(move |token| runapp::spawn(&plan, token.as_deref()))),
+            Some(client) => client.launch_token(&self.qh, Some(&app_id), serial.as_ref().map(|(n, s)| (*n, s)), surface.as_ref(), Box::new(move |token| runapp::spawn(&plan, token.as_deref()))),
             None => runapp::spawn(&plan, None),
         }
     }
@@ -949,8 +957,11 @@ impl App {
 
     /// `onUrlsDropped` (`main.qml:403-418`) on the slot of panel `at` whose application URL is `app_url`: URLs that are all application
     /// desktop files each become a launcher (`addLauncher`); else `requestOpenUrls(hoveredItem, urls)` → `runApp(appData, urls)`: the
-    /// slot's application started with the URLs (launcher, single task and group alike), through the launch path of a click.
-    pub(crate) fn dock_open_urls(&mut self, at: usize, app_url: &str, urls: &[String]) {
+    /// slot's application started with the URLs (launcher, single task and group alike), through the launch path of a click. The token
+    /// is asked for the drop's own input event (`drop`: the `wl_data_device.enter` serial of the offer on its seat and the panel surface
+    /// it entered), not for the last click on the panel: the drag began with a press in another window, so the panel's last press
+    /// serial is older than KWin's last interaction and its token is refused.
+    pub(crate) fn dock_open_urls(&mut self, app_url: &str, urls: &[String], drop: ((u32, WlSeat), WlSurface)) {
         if urls.is_empty() {
             return;
         }
@@ -962,8 +973,9 @@ impl App {
             return;
         }
         log::info("dock-request", &[("action", "open-urls"), ("app", app_url), ("urls", &urls.join(" "))]);
+        let (serial, surface) = drop;
         for plan in runapp::plans_with_urls(self.dock.db(), app_url, urls) {
-            self.launch(at, plan);
+            self.launch_from(Some(serial.clone()), Some(surface.clone()), plan);
         }
     }
 

@@ -5,7 +5,9 @@
 # order before / after). C: the wire: an offer is taken (text/uri-list, copy) only over the slot, refused elsewhere.
 # DND2: D: two windows of the pinned program (a group): a stay over the slot activates nothing (stock opens the group dialog), a stay
 # over row 2 of the list activates that row's window. E: a drop on the slot opens the URL with the slot's application (main.qml
-# onUrlsDropped -> requestOpenUrls): the pinned entry's Exec is lib-made `drop-sink %F`, which only writes its arguments to a file.
+# onUrlsDropped -> requestOpenUrls): the pinned entry's Exec is lib-made `drop-sink %F`, which writes its arguments to a file.
+# DND3: the sink also writes the XDG_ACTIVATION_TOKEN it got and opens a window with it; KWin runs at focus stealing prevention Medium,
+# so that window comes to the front only if KWin granted the panel's token (the drop's wl_data_device.enter serial).
 # Own launchers.json (P167): the pinned launcher runs the sink, nothing real starts.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 APP=org.qt-project.qml6
@@ -13,10 +15,28 @@ P=rust-bench-pin
 scenario_prepare() {
     local apps="$XDG_DATA_HOME/applications"
     mkdir -p "$apps" "$XDG_CONFIG_HOME/sky-desktop"
-    printf '#!/bin/sh\nprintf "%%s\\n" "$@" >>"%s/drop-args.txt"\n' "$PANEL_BENCH_DIR" >"$PANEL_BENCH_DIR/drop-sink"
+    # DND3: the sink also records the activation token it got and opens a window with it (Qt hands XDG_ACTIVATION_TOKEN to
+    # xdg_activation_v1.activate on the first show), so step 6 sees whether KWin brings the launched window to the front
+    cat >"$PANEL_BENCH_DIR/win-rust-bench-dropped.qml" <<'QML'
+import QtQuick
+import QtQuick.Window
+Window { visible: true; title: "rust-bench-dropped"; width: 400; height: 250; color: "#305030"
+    Timer { interval: 60000; running: true; onTriggered: Qt.quit() } }
+QML
+    cat >"$PANEL_BENCH_DIR/drop-sink" <<SINK
+#!/bin/sh
+printf "%s\\n" "\$@" >>"$PANEL_BENCH_DIR/drop-args.txt"
+printf "%s\\n" "\${XDG_ACTIVATION_TOKEN:-none}" >"$PANEL_BENCH_DIR/drop-token.txt"
+echo \$\$ >"$PANEL_BENCH_DIR/drop-pid.txt"
+QT_QPA_PLATFORM=wayland exec qml6 "$PANEL_BENCH_DIR/win-rust-bench-dropped.qml"
+SINK
     chmod +x "$PANEL_BENCH_DIR/drop-sink"
     printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=%s %%F\nStartupWMClass=%s\n' "$PANEL_BENCH_DIR/drop-sink" "$APP" >"$apps/$P.desktop"
     printf '%s\n' "[\"applications:$P.desktop\"]" >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"
+    # DND3: focus stealing prevention Medium in the bench KWin. At Low (the default and the owner's kwinrc) KWin activates every NEW
+    # window even without a token (workspace.cpp:957-961); at Medium a new window is activated only with a token KWin granted
+    # (activation.cpp mayActivate), as a program that is already running and raises its window with the token always is
+    printf '[Windows]\nFocusStealingPreventionLevel=2\n' >"$XDG_CONFIG_HOME/kwinrc"
 }
 active_caption() { kwin_print "active-$1" 'var w = workspace.activeWindow; print("@TAG@ " + (w ? w.caption : "none"))'; }
 stacking() {
@@ -48,6 +68,9 @@ run_scenario() {
     read -r slot sx sy <<<"$line"
     [[ $slot == dock-* ]] || { echo 'FAIL step 1: no dock area'; python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0; return 1; }
     echo "OK   step 1: source centre $cx,$cy; slot $slot at $sx,$sy; dock areas: $(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | grep -c '^dock-')"
+    # at Medium the second window (no token) is not activated on its own: the drag source is put in front, as before steps 3, 5, 6
+    kwin_print raise0 'var ws = workspace.windowList(); for (var i = 0; i < ws.length; i++) if (ws[i].caption == "rust-bench-drag") workspace.activeWindow = ws[i]; print("@TAG@ ok")' >/dev/null
+    sleep .5; read -r cx cy <<<"$(geometry_of rust-bench-drag)"
     before=$(active_caption a0); echo "INFO active before: $before; stacking: $(stacking s0)"
     [[ $before == rust-bench-drag ]] || { echo "FAIL step 1: the drag source is not the active window ($before)"; rc=1; }
 
@@ -116,6 +139,14 @@ run_scenario() {
     [[ $got == '/etc/hostname ' ]] && echo "OK   step 6: drop-sink got: $got" || { echo "FAIL step 6: drop-sink got: '$got'"; rc=1; }
     echo "INFO source log: $(tr '\n' ' ' <"$PANEL_BENCH_DIR/dnd-source.log")"
     grep -aE 'wl_data_offer[@#][0-9]+\.(receive|finish)\(' "$PANEL_WIRE" | tail -2 | sed 's/^/     /'
+    # DND3: the launched window comes to the front (KWin granted the token: `kwin-N`, not `not-granted-666`)
+    sleep 2
+    local tok; tok=$(cat "$PANEL_BENCH_DIR/drop-token.txt" 2>/dev/null)
+    grep -aE 'xdg_activation_token_v1[@#][0-9]+\.(set_serial|set_surface|done)\(' "$PANEL_WIRE" | tail -3 | sed 's/^/     /'
+    after=$(active_caption a7); echo "INFO stacking after the drop: $(stacking s7)"
+    [[ $tok == kwin-* ]] && echo "OK   step 6: the launched program got token $tok" || { echo "FAIL step 6: the launched program got token '$tok'"; rc=1; }
+    [[ $after == rust-bench-dropped ]] && echo "OK   step 6: launched window active ($after)" || { echo "FAIL step 6: launched window not active (active: $after)"; rc=1; }
+    local dpid; dpid=$(cat "$PANEL_BENCH_DIR/drop-pid.txt" 2>/dev/null); [[ $dpid =~ ^[0-9]+$ ]] && kill "$dpid" 2>/dev/null || :
     kill "$src_pid" 2>/dev/null || :
     return "$rc"
 }

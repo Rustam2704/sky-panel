@@ -143,8 +143,8 @@ pub struct DockDnd {
     surface: Option<WlSurface>,
     hover: DragHover,
     timer: Option<RegistrationToken>,
-    /// what the current offer was last answered: `Some((panel index, application URL))` = taken as `text/uri-list` / copy
-    taken: Option<Option<(usize, String)>>,
+    /// what the current offer was last answered: `Some(application URL)` = taken as `text/uri-list` / copy
+    taken: Option<Option<String>>,
 }
 
 impl DockDnd {
@@ -200,7 +200,7 @@ impl App {
         let Some(offer) = self.dnd_offer() else { return };
         let urls = offer.with_mime_types(offers_urls);
         let want = match cell {
-            Some(Cell::Slot { panel, area_key }) if urls => self.dnd_slot(*panel, area_key).and_then(|(at, target, slot)| drop_app(self.dock.rows_of(&target), slot.as_ref()).map(|u| (at, u))),
+            Some(Cell::Slot { panel, area_key }) if urls => self.dnd_slot(*panel, area_key).and_then(|(_, target, slot)| drop_app(self.dock.rows_of(&target), slot.as_ref())),
             _ => None,
         };
         if self.dnd.taken.as_ref() == Some(&want) {
@@ -290,8 +290,11 @@ impl App {
     }
 
     /// The drop on a slot that took the offer: the URL list is read from the offer's pipe on the loop (one `read` per readiness, so the
-    /// loop never waits on the source), then the offer is finished and the URLs go to [`App::dock_open_urls`].
-    fn dnd_drop(&mut self, offer: DragOffer, at: usize, app_url: String) {
+    /// loop never waits on the source), then the offer is finished and the URLs go to [`App::dock_open_urls`] with the drop's input event:
+    /// the offer's `enter` serial on `seat` and the panel surface it entered. That serial is newer than the press that began the drag in
+    /// the other window (KWin's last interaction serial; the release of the drop sets none), so KWin grants the launch's token for it.
+    fn dnd_drop(&mut self, offer: DragOffer, seat: wl_seat::WlSeat, app_url: String) {
+        let drop = ((offer.serial, seat), offer.surface.clone());
         let pipe = match offer.receive(URI_LIST.to_string()) {
             Ok(p) => p,
             Err(e) => {
@@ -311,7 +314,7 @@ impl App {
                     offer.destroy();
                     let urls = parse_uri_list(&buf);
                     log::info("dock-drop", &[("app", &app_url), ("urls", &urls.len().to_string())]);
-                    app.dock_open_urls(at, &app_url, &urls);
+                    app.dock_open_urls(&app_url, &urls, drop.clone());
                     Ok(PostAction::Remove)
                 }
                 Ok(n) => {
@@ -353,9 +356,10 @@ impl DataDeviceHandler for App {
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
         let taken = self.dnd.taken.clone().flatten();
         let offer = self.dnd_offer();
+        let seat = self.dnd.device.as_ref().map(|(_, s)| s.clone());
         self.dnd_end();
-        if let (Some((at, app_url)), Some(offer)) = (taken, offer) {
-            self.dnd_drop(offer, at, app_url);
+        if let (Some(app_url), Some(offer), Some(seat)) = (taken, offer, seat) {
+            self.dnd_drop(offer, seat, app_url);
         }
     }
 }

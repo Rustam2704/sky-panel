@@ -979,6 +979,10 @@ mod tests {
         assert!(hit.any && hit.writing && !hit.closed, "{hit:?}");
         assert!(!pending(&ino));
         drop(w);
+        // CLOSE_WRITE comes with the last reference to the open file, not with this close: a test running in parallel that forks a
+        // child (`date` in `clock::tests`) gives the child a copy of `w` until its exec closes it (O_CLOEXEC), so the event can follow
+        // the close. The drain waits for it on the inotify descriptor, as the watcher's `run` does (`poll` without a timeout)
+        wait_event(&ino);
         let hit = drain_inotify(&ino, &name);
         assert_eq!(hit, Hit { any: true, closed: true, writing: false });
         // a rename puts a finished file at the name: no writer at work, even after a MODIFY of the old one in the same batch
@@ -1007,6 +1011,13 @@ mod tests {
         assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), b"");
         assert_eq!(store.refresh(true), None, "and it was delivered once");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Block until the inotify descriptor has an event; the bound only turns a missing event into a failure instead of a hang.
+    fn wait_event(ino: &OwnedFd) {
+        let mut fds = [PollFd::new(ino, PollFlags::IN)];
+        let ready = poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 30, tv_nsec: 0 }));
+        assert!(matches!(ready, Ok(n) if n > 0), "no inotify event within 30 s: {ready:?}");
     }
 
     fn broken_dir(name: &str) -> (PathBuf, Store) {
