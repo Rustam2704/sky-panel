@@ -272,9 +272,9 @@ fn a_stopped_and_restarted_server_is_recovered_without_restarting_the_worker() {
 
     // it comes back (new process, new socket, no sink yet): the connection is made by itself; the sink appears -> events -> available
     st.start_pulse();
+    // the worker may find the new server before pactl has set the volume (first state 100): wait for the state asked for
     st.pactl(&["set-sink-volume", "t1", "30%"]);
-    let up = expect(&rx, "available again", 10, |s| s.available);
-    assert_eq!(up.volume, 30);
+    expect(&rx, "available again at 30", 10, |s| s.available && s.volume == 30);
 
     // and once more with the whole of PipeWire (core socket and pulse) killed
     st.stop_pulse(true);
@@ -282,8 +282,7 @@ fn a_stopped_and_restarted_server_is_recovered_without_restarting_the_worker() {
     expect(&rx, "unavailable after SIGKILL of both", 5, |s| !s.available);
     st.start();
     st.pactl(&["set-sink-volume", "t1", "20%"]);
-    let up = expect(&rx, "available after the full restart", 10, |s| s.available);
-    assert_eq!(up.volume, 20);
+    expect(&rx, "available after the full restart at 20", 10, |s| s.available && s.volume == 20);
 }
 
 // parity: G1-088 (a SIGKILLed server leaves a stale socket file: connecting is refused; the restart's new socket still wakes the worker)
@@ -298,8 +297,7 @@ fn a_killed_server_with_a_stale_socket_is_recovered() {
     assert!(st.socket().exists(), "SIGKILL leaves the socket file behind: the stale case");
     st.start_pulse();
     st.pactl(&["set-sink-volume", "t1", "64%"]);
-    let up = expect(&rx, "available again", 10, |s| s.available);
-    assert_eq!(up.volume, 64);
+    expect(&rx, "available again at 64", 10, |s| s.available && s.volume == 64);
 }
 
 // parity: G1-086 G1-088 (the panel starts before the server exists, even its directory: unavailable first, then found)

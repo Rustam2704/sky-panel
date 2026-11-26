@@ -114,6 +114,8 @@ struct Item {
     activate_fails: bool,
     /// `Activate` waits on this lock: an item that never answers while the test holds it
     hang: Option<Arc<Mutex<()>>>,
+    /// a property read (`GetAll`) waits on this lock: the test holds it to keep the item's answer back
+    read_gate: Option<Arc<Mutex<()>>>,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -145,6 +147,9 @@ impl Item {
 
     #[zbus(property)]
     fn id(&self) -> String {
+        if let Some(g) = &self.read_gate {
+            drop(g.lock().unwrap());
+        }
         self.id.clone()
     }
 
@@ -229,11 +234,12 @@ struct Spec {
     activate_fails: bool,
     about_to_show_fails: bool,
     hang: Option<Arc<Mutex<()>>>,
+    read_gate: Option<Arc<Mutex<()>>>,
 }
 
 impl Spec {
     fn new(id: &'static str) -> Spec {
-        Spec { id, token_method: true, activate_fails: false, about_to_show_fails: false, hang: None }
+        Spec { id, token_method: true, activate_fails: false, about_to_show_fails: false, hang: None, read_gate: None }
     }
 }
 
@@ -248,7 +254,7 @@ impl App {
             let (ic, mc): (Calls, Calls) = (Arc::default(), Arc::default());
             let (path, menu) = (format!("/Item{i}"), format!("/Item{i}Menu"));
             b = b
-                .serve_at(path.clone(), Item { id: s.id.into(), menu: menu.clone(), calls: ic.clone(), token_method: s.token_method, activate_fails: s.activate_fails, hang: s.hang })
+                .serve_at(path.clone(), Item { id: s.id.into(), menu: menu.clone(), calls: ic.clone(), token_method: s.token_method, activate_fails: s.activate_fails, hang: s.hang, read_gate: s.read_gate })
                 .unwrap()
                 .serve_at(menu.clone(), Menu { calls: mc.clone(), about_to_show_fails: s.about_to_show_fails })
                 .unwrap();
@@ -476,14 +482,22 @@ fn dbusmenu_signals_are_attributed_by_sender_and_menu_path() {
 fn a_burst_of_item_signals_is_read_at_most_twice() {
     let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
-    let app = App::start(&d, None, vec![Spec::new("dw")]);
+    // The item's answer is held back while the five signals go out, so that all of them are on the wire before the first
+    // reply whatever the load: a sender descheduled between two signals used to let a whole read finish in the gap, and
+    // the later signals then rightly started a third one (P313).
+    let gate = Arc::new(Mutex::new(()));
+    let mut spec = Spec::new("dw");
+    spec.read_gate = Some(gate.clone());
+    let app = App::start(&d, None, vec![spec]);
     let rig = host(&d, "org.kde.StatusNotifierHost-test-p117");
     rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
     w.registered(&app.keys[0]);
     rig.item(&app.keys[0]);
+    let held = gate.lock().unwrap();
     for member in ["NewIcon", "NewAttentionIcon", "NewToolTip", "NewTitle", "NewStatus"] {
         app.signal("/Item0", ITEM_IFACE, member);
     }
+    drop(held);
     let item = |e: &HostEvent| matches!(e, HostEvent::Item(d) if d.key == app.keys[0]).then_some(());
     rig.wait("first read of the burst", item);
     // the signals queued during the first call collapse into ONE more read; a third never comes
