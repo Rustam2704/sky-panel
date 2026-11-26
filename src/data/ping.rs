@@ -260,6 +260,9 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                 settled_last = true;
             }
             let try_seq = seq.wrapping_add(1);
+            // the send time is the moment before the packet leaves: read after `send`, it would be late by however long this thread
+            // waited for the CPU between the two calls, and the round-trip time short by as much (the reply may already be queued)
+            let sent_at = mono_now();
             match wire.send(try_seq) {
                 Ok(()) => {
                     if send_error.take().is_some() {
@@ -267,7 +270,7 @@ fn run<W: Wire>(mut wire: W, tick: &OwnedFd, stop: &OwnedFd, samples: &Mutex<Sam
                     }
                     seq = try_seq;
                     settled_last = false;
-                    sent.insert(seq, mono_now());
+                    sent.insert(seq, sent_at);
                     sent.retain(|k, _| seq.wrapping_sub(*k) < 64);
                 }
                 // no route, buffer full, ...: nothing was sent, nothing is recorded; the next tick tries again
@@ -488,6 +491,17 @@ mod tests {
         rustix::io::write(tick, &1u64.to_ne_bytes()).expect("tick");
     }
 
+    /// The stop of a worker a test drives inside `thread::scope`, on every way out of the test body: a failed check unwinds out of
+    /// the body and the scope then joins the worker, which waits on its descriptors until `stop` is written (the hang of REGISTER
+    /// P262). Dropping the guard is the test's only stop.
+    struct StopOnDrop<'a>(&'a OwnedFd);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = rustix::io::write(self.0, &1u64.to_ne_bytes());
+        }
+    }
+
     #[test]
     fn python_float_text() {
         let got: Vec<String> = [25.0, 3.5, 0.045, 1e-5, 1.5e-7, 1e16, 123456789.5, 0.0, -2.5].iter().map(|v| py_float(*v)).collect();
@@ -604,13 +618,14 @@ mod tests {
         let alive = AtomicBool::new(true);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| run(FailingWire { near, attempts: 0, sent }, &tick, &stop, &samples, &alive, &mono));
+            let stop_worker = StopOnDrop(&stop);
             for expected in 1..=4 {
                 assert_eq!(attempts.recv_timeout(Duration::from_secs(5)).expect("send attempt"), expected);
                 if expected < 4 {
                     interval(&tick);
                 }
             }
-            rustix::io::write(&stop, &1u64.to_ne_bytes()).expect("stop");
+            drop(stop_worker);
             worker.join().expect("worker ends");
         });
         let samples = samples.lock().expect("lock");
@@ -624,12 +639,14 @@ mod tests {
         let tick = eventfd(0, EventfdFlags::CLOEXEC).expect("eventfd");
         let samples = Mutex::new(Samples::new(10));
         let alive = AtomicBool::new(true);
-        // the test's clock: it moves only here, and only while the worker waits for the next datagram or tick
+        // the test's clock: it moves only here, and only after the test has read an echo request, i.e. when the worker has read the
+        // send time of that request and does not read the clock again before its next wake (a reply or a tick)
         let clock = AtomicU64::new(100f64.to_bits());
         let set = |t: f64| clock.store(t.to_bits(), Ordering::SeqCst);
         let summary = |now: f64| samples.lock().expect("lock").summary(now).expect("samples");
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| run(wire, &tick, &stop, &samples, &alive, &|| f64::from_bits(clock.load(Ordering::SeqCst))));
+            let stop_worker = StopOnDrop(&stop);
             let mut b = [0u8; 2];
             far.recv(&mut b).expect("echo 1");
             assert_eq!(u16::from_be_bytes(b), 1, "sent at 100.0");
@@ -654,7 +671,7 @@ mod tests {
             assert_eq!(u16::from_be_bytes(b), 4);
             let s = summary(101.5);
             assert_eq!((s.now, s.median, s.lost, s.loss), (None, Some(Num::Float(750.0)), 2, 50), "{s:?}");
-            rustix::io::write(&stop, &1u64.to_ne_bytes()).expect("stop");
+            drop(stop_worker);
             worker.join().expect("worker ends");
         });
         assert!(!alive.load(Ordering::SeqCst), "the worker says it ended");
