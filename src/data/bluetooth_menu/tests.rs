@@ -43,6 +43,9 @@ impl BtBus for Fake {
     }
     fn action(&self, action: BtAction) -> Result<(), String> {
         let failed = self.fail.lock().unwrap().as_ref().filter(|(matches, _)| matches(&action)).map(|(_, error)| error.clone());
+        if failed.is_none() && let BtAction::SetReceive(mode) = action {
+            self.data.lock().unwrap().receive = Some(mode);
+        }
         self.actions.lock().unwrap().push(action);
         failed.map_or(Ok(()), Err)
     }
@@ -57,7 +60,23 @@ fn device(name: &str, paired: bool, connected: bool) -> BtDevice {
 }
 
 fn fixture() -> BtData {
-    BtData { available: true, adapter: Some("/org/bluez/hci0".into()), powered: true, discovering: false, devices: vec![device("Mouse", false, false), device("keyboard", true, false), device("Headphones", true, true), device("Zed", true, true)] }
+    BtData { available: true, adapter: Some("/org/bluez/hci0".into()), powered: true, discovering: false, devices: vec![device("Mouse", false, false), device("keyboard", true, false), device("Headphones", true, true), device("Zed", true, true)], receive: None }
+}
+
+#[test]
+fn receive_mode_is_published_changed_and_absent_when_unavailable() {
+    let mut data = fixture();
+    data.receive = Some(ReceiveMode::Trusted);
+    let (fake, handle) = open(data);
+    assert_eq!(wait_for(&handle, |s| s.receive == Some(ReceiveMode::Trusted)).receive, Some(ReceiveMode::Trusted));
+    handle.command(BtCommand::SetReceive(ReceiveMode::Always));
+    assert_eq!(wait_actions(&fake, 1), [BtAction::SetReceive(ReceiveMode::Always)]);
+    assert_eq!(wait_for(&handle, |s| s.receive == Some(ReceiveMode::Always)).receive, Some(ReceiveMode::Always));
+    fake.change(fixture());
+    assert_eq!(wait_for(&handle, |s| s.receive.is_none()).receive, None);
+    handle.command(BtCommand::SetReceive(ReceiveMode::Trusted));
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(fake.actions().len(), 1, "an unavailable receiver cannot be changed");
 }
 
 fn open(data: BtData) -> (Arc<Fake>, BtHandle) {

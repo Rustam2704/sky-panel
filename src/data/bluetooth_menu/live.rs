@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-use super::{Answer, BLOCKED, BtAction, BtBus, BtData, BtDevice, BtEvent, BtPrompt, DeviceMethod, ReplyFn, answer_channel};
+use super::{Answer, BLOCKED, BtAction, BtBus, BtData, BtDevice, BtEvent, BtPrompt, DeviceMethod, ReplyFn, answer_channel, receive};
 use crate::log;
 
 const BLUEZ: &str = "org.bluez";
@@ -180,6 +180,7 @@ impl BtBus for SystemBluez {
                 data.devices.push(BtDevice { path: path.to_string(), name, icon, paired: flag(props, "Paired"), connected: flag(props, "Connected") });
             }
         }
+        data.receive = receive::read();
         data
     }
 
@@ -203,6 +204,7 @@ impl BtBus for SystemBluez {
                 let device = ObjectPath::try_from(path.as_str()).map_err(err)?;
                 self.proxy(&adapter, ADAPTER)?.call("RemoveDevice", &(&device,)).map_err(err)
             }
+            BtAction::SetReceive(mode) => receive::write(mode),
         }
     }
 

@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod live;
+mod receive;
 pub use live::SystemBluez;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,13 @@ pub struct BtDevice {
     pub connected: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveMode {
+    Ask,
+    Trusted,
+    Always,
+}
+
 /// What BlueZ says, as read by one `GetManagedObjects`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BtData {
@@ -42,6 +50,7 @@ pub struct BtData {
     pub powered: bool,
     pub discovering: bool,
     pub devices: Vec<BtDevice>,
+    pub receive: Option<ReceiveMode>,
 }
 
 /// `device_rows`: connected, then paired, then discovered; by name inside each.
@@ -81,6 +90,7 @@ pub enum BtAction {
     Forget { adapter: String, path: String },
     /// `sudo -n systemctl start bluetooth`.
     StartService,
+    SetReceive(ReceiveMode),
 }
 
 /// The pairing agent's line (`_agent_call`).
@@ -159,6 +169,7 @@ pub struct BtSnapshot {
     /// What the switch shows: the user's wish while BlueZ has not confirmed it, else the adapter's state.
     pub powered: bool,
     pub devices: Vec<BtDevice>,
+    pub receive: Option<ReceiveMode>,
     pub status: BtStatus,
     pub prompt: Option<BtPrompt>,
 }
@@ -173,6 +184,7 @@ pub enum BtCommand {
     /// Confirm (with the typed PIN / passkey) or Cancel of the agent's line.
     Reply { accepted: bool, text: String },
     StartService,
+    SetReceive(ReceiveMode),
 }
 
 pub struct BtHandle {
@@ -410,6 +422,11 @@ impl Worker {
                 self.status = BtStatus::Waiting;
                 self.spawn(Did::Service, vec![BtAction::StartService]);
             }
+            BtCommand::SetReceive(mode) => {
+                if adapter.is_some() && self.data.receive.is_some() && self.data.receive != Some(mode) {
+                    self.spawn(Did::Other, vec![BtAction::SetReceive(mode)]);
+                }
+            }
         }
     }
 
@@ -419,6 +436,7 @@ impl Worker {
             adapter: self.data.adapter.is_some(),
             powered: self.power_wish.unwrap_or(self.data.powered),
             devices: if self.data.powered { self.data.devices.clone() } else { Vec::new() },
+            receive: self.data.receive,
             status: self.status.clone(),
             prompt: self.prompt.as_ref().map(|(p, _)| p.clone()),
         };

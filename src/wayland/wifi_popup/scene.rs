@@ -8,7 +8,7 @@
 
 use super::kit::{R, inside};
 use super::{Edit, Expanded};
-use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus};
+use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, ReceiveMode};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState};
 
@@ -59,6 +59,7 @@ pub enum Hit {
     Other,
     BtSwitch,
     BtRefresh,
+    BtReceive(ReceiveMode),
     BtStart,
     BtDevice(String),
     BtForget(String),
@@ -385,6 +386,18 @@ fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
     let mut top = PAGE_TOP + LINE_H + GAP;
     scene.fixed.push(Item { rect: (MARGIN, top, INNER, 20.0), draw: Draw::Label { text: bluetooth_status(bt, s), tone: Tone::Normal, small: false }, hit: None });
     top += 20.0 + GAP;
+    if ready && let Some(selected) = bt.receive {
+        // widths hold the longest translation of each choice (ru: «Спрашивать», «Доверенные»)
+        let buttons = [(ReceiveMode::Ask, "net.bt.receive.ask", 100.0), (ReceiveMode::Trusted, "net.bt.receive.trusted", 100.0), (ReceiveMode::Always, "net.bt.receive.always", 72.0)];
+        let width: f64 = buttons.iter().map(|(_, _, width)| width).sum::<f64>() + 2.0 * 6.0;
+        scene.fixed.push(label(s.t("net.bt.receive"), (MARGIN, top, INNER - width - GAP, ROW_H)));
+        let mut x = MARGIN + INNER - width;
+        for (mode, key, width) in buttons {
+            scene.fixed.push(Item { rect: (x, top, width, ROW_H), draw: Draw::Tab { label: s.t(key).to_string(), checked: selected == mode }, hit: Some(Hit::BtReceive(mode)) });
+            x += width + 6.0;
+        }
+        top += ROW_H + GAP;
+    }
     if !bt.available {
         let start_w = 140.0;
         scene.fixed.push(label(s.t("net.bt.service_off"), (MARGIN, top, INNER - start_w - GAP, ROW_H)));

@@ -1,6 +1,6 @@
 use super::scene::{Draw, build, listed};
 use super::*;
-use crate::data::bluetooth_menu::BtSnapshot;
+use crate::data::bluetooth_menu::{BtAction, BtBus, BtData, BtEvent, BtHandle, BtSnapshot, ReceiveMode};
 use crate::data::wifi_menu::{HotspotRow, WifiRow};
 
 fn row(name: &str) -> WifiRow {
@@ -173,6 +173,78 @@ fn the_bluetooth_page_has_the_python_tabs_controls() {
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtPin)));
     let shown = BtSnapshot { prompt: Some(BtPrompt::Passkey(123456)), ..bt_on(Vec::new()) };
     assert!(bt_scene(&shown, &Edit::default()).fixed.iter().all(|i| !matches!(i.hit, Some(Hit::BtConfirm | Hit::BtCancel))));
+}
+
+#[test]
+fn receive_row_uses_the_tab_selection_and_moves_only_the_device_list() {
+    let devices = vec![bt_device("Headphones", "audio-headset", true, true), bt_device("Mouse", "input-mouse", false, false)];
+    let before = bt_scene(&bt_on(devices.clone()), &Edit::default());
+    let unavailable = BtSnapshot { receive: None, ..bt_on(devices.clone()) };
+    assert_eq!(bt_scene(&unavailable, &Edit::default()), before);
+    let scene = bt_scene(&BtSnapshot { receive: Some(ReceiveMode::Trusted), ..bt_on(devices) }, &Edit::default());
+    assert!(scene.fixed.iter().any(|item| matches!(&item.draw, Draw::Label { text, .. } if text == "Receive files")));
+    let mut choices = Vec::new();
+    for mode in [ReceiveMode::Ask, ReceiveMode::Trusted, ReceiveMode::Always] {
+        let hit = Hit::BtReceive(mode);
+        assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()));
+        let item = scene.fixed.iter().find(|item| item.hit == Some(hit.clone())).unwrap();
+        let Draw::Tab { checked, .. } = &item.draw else { panic!("receive choice did not use the tab drawing") };
+        choices.push(*checked);
+        assert!(item.rect.1 + item.rect.3 < scene.list.1);
+    }
+    assert_eq!(choices, [false, true, false]);
+    assert!(scene.list.1 > before.list.1);
+    assert_eq!(scene.rows, before.rows, "the device rows keep their own layout");
+}
+
+#[test]
+fn receive_click_sends_only_a_changed_choice() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+    struct Capture { sent: Arc<Mutex<Vec<BtAction>>> }
+    impl BtBus for Capture {
+        fn read(&self) -> BtData {
+            BtData { available: true, adapter: Some("/adapter".into()), powered: true, receive: Some(ReceiveMode::Trusted), ..BtData::default() }
+        }
+        fn action(&self, action: BtAction) -> Result<(), String> {
+            self.sent.lock().unwrap().push(action);
+            Ok(())
+        }
+        fn subscribe(&self, _events: mpsc::Sender<BtEvent>) -> Result<(), String> { Ok(()) }
+    }
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let handle = BtHandle::new(Arc::new(Capture { sent: Arc::clone(&sent) }), Box::new(|| {}));
+    handle.set_visible(true);
+    let mut menu = WifiPopup::default();
+    for _ in 0..200 {
+        if handle.snapshot().receive == Some(ReceiveMode::Trusted) { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(handle.snapshot().receive, Some(ReceiveMode::Trusted));
+    menu.bt_snapshot = handle.snapshot();
+    menu.bluetooth = Some(handle);
+    assert!(matches!(menu.activate(Hit::BtReceive(ReceiveMode::Always)), After::Nothing));
+    for _ in 0..200 {
+        if !sent.lock().unwrap().is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*sent.lock().unwrap(), [BtAction::SetReceive(ReceiveMode::Always)]);
+    menu.activate(Hit::BtReceive(ReceiveMode::Trusted));
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "writes an off-screen picture for BTROW review"]
+fn bt_receive_picture() {
+    use crate::data::sessionconfig::SessionConfig;
+    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
+    let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", false, false)];
+    let scene = bt_scene(&BtSnapshot { receive: Some(ReceiveMode::Ask), ..bt_on(devices) }, &Edit::default());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target/btrow/bt-receive.png");
+    std::fs::create_dir_all(path.parent().unwrap()).expect("picture directory");
+    paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(&path).expect("save picture");
 }
 
 #[test]
