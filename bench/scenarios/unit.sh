@@ -13,12 +13,11 @@
 # slows the loop, the unit is never `failed` (start-limit-hit) and comes back by itself with both docks, OnFailure ran.
 # StartLimitIntervalSec / StartLimitBurst are read from the unit file under test, never repeated here (REGISTER P188).
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
-UNIT_REL=desktop-hosts/spectre/config/systemd/user/sky-panel.service
+UNIT_REL=units/sky-panel.service
 scenario_prepare() {   # outside the bench: the private manager and its control server (nothing of the live manager is used)
-    local sd=$PANEL_BENCH_DIR/sd real
+    local sd=$PANEL_BENCH_DIR/sd
     mkdir -p -m 700 "$sd/rt" "$sd/cfg/systemd/user" "$sd/plog"
-    real=$(dirname "$(readlink -f "$repo/tools")")
-    cp "$real/$UNIT_REL" "$sd/cfg/systemd/user/sky-panel.service"
+    cp "$proj/$UNIT_REL" "$sd/cfg/systemd/user/sky-panel.service"
     # an empty target as the manager's default: the stock default.target would start pipewire, dbus-broker, gpg-agent ... of the session
     printf '[Unit]\nDescription=panel-rust bench: nothing but the unit under test\n' >"$sd/cfg/systemd/user/bench.target"
     # the unit's OnFailure=desk-notify@%%n.service: a stub that records the failed unit's name instead of notify-send

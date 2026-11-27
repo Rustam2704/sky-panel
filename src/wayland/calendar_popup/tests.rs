@@ -3,7 +3,7 @@ use crate::data::calendar::{Era, Mode, title_rects};
 use crate::data::sessionconfig::SessionConfig;
 
 fn ui() -> Ui {
-    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
     Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font")
 }
 
@@ -120,7 +120,7 @@ fn picture(name: &str, dpr: f64, setup: impl FnOnce(&mut CalendarMenu)) {
     let mut ui = ui();
     let mut menu = menu(&mut ui);
     setup(&mut menu);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").join("target/own-menu-pictures").join(name);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures").join(name);
     std::fs::create_dir_all(path.parent().expect("picture directory")).expect("create picture directory");
     menu.render(&mut ui, dpr).expect("picture").save_png(&path).expect("save png");
 }

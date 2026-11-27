@@ -512,10 +512,10 @@ mod tests {
     }
 
     fn item() -> BatteryItem {
-        let theme = BatteryTheme::from_json(include_str!("../../../../desktop/share/sky-desktop/theme.json")).expect("theme");
+        let theme = BatteryTheme::from_json(include_str!("../../../setup/desktop/share/sky-desktop/theme.json")).expect("theme");
         let glyphs = Glyphs::diablo(
-            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf")),
-            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf")),
         )
         .expect("fonts");
         BatteryItem::new(LRect { x: 100.0, y: 8.0, w: 86.0 / 1.4, h: 44.0 / 1.4 }, 1.4, theme, glyphs, 144.0)
@@ -527,10 +527,10 @@ mod tests {
 
     #[test]
     fn charging_bolt_runs_through_99_percent_and_stops_at_100() {
-        let theme = BatteryTheme::from_json(include_str!("../../../../desktop/share/sky-desktop/theme.json")).expect("theme");
+        let theme = BatteryTheme::from_json(include_str!("../../../setup/desktop/share/sky-desktop/theme.json")).expect("theme");
         let mut glyphs = Glyphs::diablo(
-            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf")),
-            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf")),
         )
         .expect("fonts");
         for pct in [1, 59, 60, 80, 96, 97, 99] {

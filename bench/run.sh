@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Bench driver for the Rust panel (plan step 0.8): runs the built `sky-panel` inside tools/kwin-bench ONLY.
-#   tests/panel_rust_bench/run.sh <scenario> [--outputs 1|2]
+#   bench/run.sh <scenario> [--outputs 1|2]
 # Scenarios: smoke layer surface outputs idle input fullscreen kickoff tooltip rclick cost touch pen probe-* (see README.md)
 # Safety (live-desktop control): the driver refuses to run without tools/kwin-bench, never starts kwin_wayland/plasmashell
 # itself outside that boundary, never uses the live bus, never pkills by name, and compares the live plasmashell pid list
 # before and after (a bench plasmashell lives in a kwin-bench-*.scope cgroup and is not counted).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-repo=$(cd "$here/../.." && pwd -P)
+# repo = the setup tree (kwin-bench, the desktop files, the other daemons); proj = this project (the panel, its fixtures, its unit)
+proj=$(cd "$here/.." && pwd -P)
+repo=$(cd "$proj/../setup" && pwd -P)
 self="$here/run.sh"
 SCENARIOS='osk-wifi-key smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks shortcuts windows telegram dock dock-list-close dock-dnd ping-menu weather-menu calendar-menu time-menu strip sni identity popup idle memgrow input fullscreen kickoff tooltip tooltip-live tooltip-follow rclick cost touch pen probe-desk-host probe-svc-panel probe-notify-look kickoff-host unit wifi-menu probe-shot probe-shot-dbus osd-badge probe-osd-old devnotifier-host'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
@@ -21,7 +23,7 @@ live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin
 }
 
 if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
-    usage() { echo "usage: tests/panel_rust_bench/run.sh {${SCENARIOS// /|}} [--outputs 1|2]" >&2; exit 2; }
+    usage() { echo "usage: bench/run.sh {${SCENARIOS// /|}} [--outputs 1|2]" >&2; exit 2; }
     [[ -n $scenario && " $SCENARIOS " == *" $scenario "* ]] || usage
     bench="$repo/tools/kwin-bench"
     [[ -x $bench ]] || { echo "panel-rust bench: $bench is required (bench boundary); refusing to run" >&2; exit 2; }
@@ -77,7 +79,7 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
         chmod +x "$run_dir/bin/$f"
     done
     cp "$memory_bin" "$run_dir/bin/sky-window-memory"
-    panel_bin=${PANEL_RUST_BIN:-$repo/rust/target/debug/sky-panel}
+    panel_bin=${PANEL_RUST_BIN:-$proj/target/debug/sky-panel}
     if [[ -x $panel_bin ]]; then cp "$panel_bin" "$run_dir/bin/sky-panel"
     elif [[ ${PANEL_RUST_REQUIRE_BIN:-} == 1 ]]; then echo "panel-rust bench: no built sky-panel at $panel_bin (PANEL_RUST_REQUIRE_BIN=1)" >&2; exit 2
     fi
@@ -183,7 +185,7 @@ if [[ -x $PANEL_BENCH_DIR/bin/sky-panel ]]; then
     sleep "${PANEL_RUST_SETTLE:-3}"
     kill -0 "$panel_pid" 2>/dev/null || { echo 'FAIL: sky-panel exited at start'; tail -20 "$PANEL_LOG" "$PANEL_WIRE"; exit 1; }
 else
-    echo 'SKY_PANEL=missing: no built binary (rust/target/debug/sky-panel); panel assertions are SKIPped, infrastructure still runs'
+    echo 'SKY_PANEL=missing: no built binary (target/debug/sky-panel); panel assertions are SKIPped, infrastructure still runs'
 fi
 panel_alive() { [[ -n $panel_pid ]] && kill -0 "$panel_pid" 2>/dev/null; }
 export panel_pid shell_pid

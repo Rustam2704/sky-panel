@@ -944,7 +944,7 @@ mod tests {
     }
 
     fn engine() -> crate::render::text::TextEngine {
-        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
+        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts");
         let (d, c) = (
             format!("{fonts}/Diablo.ttf"),
             format!("{fonts}/DiabloCyr.ttf"),

@@ -383,7 +383,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
-    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {

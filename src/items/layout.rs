@@ -236,9 +236,9 @@ mod tests {
     use super::*;
     use crate::layout::Rect as LRect;
 
-    const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
-    const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
-    const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+    const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf");
+    const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf");
+    const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
 
     fn setup() -> (BadgeTheme, Glyphs) {
         let theme = BadgeTheme::from_json(THEME).expect("theme");

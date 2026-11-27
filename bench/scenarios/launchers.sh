@@ -30,7 +30,7 @@ LA='11111111-2222-3333-4444-555555555555'; LB='66666666-7777-8888-9999-aaaaaaaaa
 scenario_prepare() {
     scene_fakes    # fresh weather cache (no fetch), fake proc/gpu/power: the panel starts with every source, nothing needs the network
     mkdir -p -m 700 "$XDG_CONFIG_HOME/sky-desktop"
-    cp "$here/../../rust/sky-panel/tests/fixtures/launchers-owner-live.json" "$XDG_CONFIG_HOME/sky-desktop/launchers.json" || { echo 'FAIL: the recorded owner file (fixture) is missing'; exit 2; }
+    cp "$proj/tests/fixtures/launchers-owner-live.json" "$XDG_CONFIG_HOME/sky-desktop/launchers.json" || { echo 'FAIL: the recorded owner file (fixture) is missing'; exit 2; }
     sha256sum <"$XDG_CONFIG_HOME/sky-desktop/launchers.json" | cut -d' ' -f1 >"$PANEL_BENCH_DIR/launchers.owner.sha"
     export SKY_BENCH_LAUNCHERS_OPS="known:$LA,$LB,$LC;add:applications:bench-new.desktop;addto:$LA:applications:bench-act.desktop;addto:$LB:applications:bench-act.desktop;move:0:3;remove:applications:rustdesk.desktop;removefrom:$LA:applications:bench-act.desktop"
 }
@@ -68,7 +68,7 @@ run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
     local rc=0 owner_list n sha_before sha_after LJSON=$XDG_CONFIG_HOME/sky-desktop/launchers.json
-    owner_list=$(python3 -c 'import json,sys; print("|".join(json.load(open(sys.argv[1]))))' "$here/../../rust/sky-panel/tests/fixtures/launchers-owner-live.json")
+    owner_list=$(python3 -c 'import json,sys; print("|".join(json.load(open(sys.argv[1]))))' "$proj/tests/fixtures/launchers-owner-live.json")
     echo "GENMOND_MIRROR_IN_BENCH=absent (no sky-genmond is started here; XDG_CONFIG_HOME=$XDG_CONFIG_HOME is private, not $HOME/.config)"
     [[ $XDG_CONFIG_HOME != "$HOME/.config" ]] || { echo 'FAIL: the bench config directory is the live one'; return 1; }
     sleep 2
@@ -79,7 +79,7 @@ run_scenario() {
     # (2) the panel writes (six operations of the seam)
     expect_ev 0 'event=launchers-write op=[a-z]+.* wrote=true external=false' 6 'six operations wrote, none on a foreign picture' || rc=1
     expect_ev 0 'event=launchers-write-failed' 0 'no operation failed' || rc=1
-    python3 - "$here/../../rust/sky-panel/tests/fixtures/launchers-owner-live.json" "$LA" "$LB" "$PANEL_BENCH_DIR/launchers.expected" <<'PY'
+    python3 - "$proj/tests/fixtures/launchers-owner-live.json" "$LA" "$LB" "$PANEL_BENCH_DIR/launchers.expected" <<'PY'
 import json, sys
 l = json.load(open(sys.argv[1]))                      # the owner's list
 a, b = sys.argv[2], sys.argv[3]

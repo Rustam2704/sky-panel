@@ -12,7 +12,6 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[1]
 LIB = HERE / "lib"
 sys.path.insert(0, str(LIB))
 import wlcheck  # noqa: E402
@@ -26,12 +25,12 @@ class DriverGuardTest(unittest.TestCase):
 
     def copy_tree(self, with_bench):
         root = Path(self.temp.name) / "repo"
-        shutil.copytree(HERE, root / "tests" / "panel_rust_bench", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(HERE, root / "sky-panel" / "bench", ignore=shutil.ignore_patterns("__pycache__"))
+        (root / "setup" / "tools").mkdir(parents=True)
         if with_bench:
-            (root / "tools").mkdir()
-            (root / "tools" / "kwin-bench").write_text("#!/bin/sh\nexit 0\n")
-            (root / "tools" / "kwin-bench").chmod(0o755)
-        return root / "tests" / "panel_rust_bench" / "run.sh"
+            (root / "setup" / "tools" / "kwin-bench").write_text("#!/bin/sh\nexit 0\n")
+            (root / "setup" / "tools" / "kwin-bench").chmod(0o755)
+        return root / "sky-panel" / "bench" / "run.sh"
 
     def run_driver(self, script, *args, env=None):
         return subprocess.run([str(script), *args], capture_output=True, text=True, timeout=20,
@@ -51,7 +50,7 @@ class DriverGuardTest(unittest.TestCase):
                 self.assertIn("usage:", result.stderr)
 
     def test_inner_refuses_outside_the_boundary(self):
-        script = REPO / "tests" / "panel_rust_bench" / "run.sh"
+        script = HERE / "run.sh"
         base = dict(os.environ, PANEL_BENCH_INSIDE="1", PANEL_BENCH_SCENARIO="smoke")
         live = dict(base, DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{os.getuid()}/bus")
         result = self.run_driver(script, env=live)

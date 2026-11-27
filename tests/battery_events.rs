@@ -28,9 +28,9 @@ use zbus::blocking::connection::Builder;
 use zbus::zvariant::{ObjectPath, Value};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
-const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
-const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
+const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf");
+const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf");
 
 /// 2025-... an even second: the blink is on at T0, off at T0 + 1000.
 const T0: i64 = 1_700_000_000_000;

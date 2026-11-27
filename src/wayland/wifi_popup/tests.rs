@@ -238,11 +238,11 @@ fn receive_click_sends_only_a_changed_choice() {
 #[ignore = "writes an off-screen picture for BTROW review"]
 fn bt_receive_picture() {
     use crate::data::sessionconfig::SessionConfig;
-    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
     let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
     let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", false, false)];
     let scene = bt_scene(&BtSnapshot { receive: Some(ReceiveMode::Ask), ..bt_on(devices) }, &Edit::default());
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target/btrow/bt-receive.png");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/btrow/bt-receive.png");
     std::fs::create_dir_all(path.parent().unwrap()).expect("picture directory");
     paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(&path).expect("save picture");
 }
@@ -319,9 +319,9 @@ fn the_click_that_closed_the_menu_does_not_reopen_it_and_the_keyboard_goes_back(
 #[ignore = "writes pictures for review"]
 fn pictures() {
     use crate::data::sessionconfig::SessionConfig;
-    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
     let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
-    let root = std::path::Path::new("../../work/2026-11-11-wifi-rust/shots");
+    let root = std::path::Path::new("../setup/work/2026-11-11-wifi-rust/shots");
     std::fs::create_dir_all(root).expect("shots directory");
     let mut home = saved("Home Wi-Fi");
     home.state = WifiState::Connected;
@@ -426,9 +426,9 @@ fn the_key_line_keeps_its_place_and_is_absent_without_a_key() {
 fn key_line_picture() {
     use crate::data::sessionconfig::SessionConfig;
     use crate::data::wifi_menu::SavedKey;
-    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
     let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
-    let root = std::path::Path::new("../../work/2026-11-25-setup83/shots");
+    let root = std::path::Path::new("../setup/work/2026-11-25-setup83/shots");
     std::fs::create_dir_all(root).expect("shots directory");
     for (name, key) in [("WIFI-key", SavedKey::Known("test-password-123".into())), ("WIFI-key-open", SavedKey::None)] {
         let home = connected_home(key);

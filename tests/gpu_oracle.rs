@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 use sky_panel::render::vector::gpu::{View, render};
 
-const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/gpu");
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/gpu");
 
 fn f2(v: &Value) -> (f64, f64) {
     (v[0].as_f64().expect("a"), v[1].as_f64().expect("b"))

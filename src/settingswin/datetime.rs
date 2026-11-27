@@ -338,7 +338,7 @@ mod tests {
     use std::time::Duration;
     use tiny_skia::Pixmap;
 
-    const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+    const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
 
     fn en() -> Strings {
         Strings::english()
@@ -577,7 +577,7 @@ mod tests {
     #[ignore = "writes work/2026-11-18-time-menu/new/time-settings*.png"]
     fn datetime_picture() {
         let mut ui = ui();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work/2026-11-18-time-menu/new");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../setup/work/2026-11-18-time-menu/new");
         std::fs::create_dir_all(&dir).expect("dir");
         for (ntp, name) in [(true, "time-settings.png"), (false, "time-settings-manual.png")] {
             let (mut w, _rx) = fake_window(Some("Europe/Kyiv"));

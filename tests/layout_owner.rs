@@ -12,7 +12,7 @@ use sky_panel::settings::pyvalue::{self, Value};
 use sky_panel::settings::{DesktopDirs, Env, FcFailure, FcMatch, effective, load_file};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
 
 struct NoFc;
 impl FcMatch for NoFc {

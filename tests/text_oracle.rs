@@ -12,8 +12,8 @@ use sky_panel::render::text::ft::HintStyle;
 use sky_panel::render::text::{Raster, TextEngine, TextStyle};
 use tiny_skia::Pixmap;
 
-const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
-const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
+const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf");
+const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf");
 
 fn engine() -> TextEngine {
     TextEngine::new(&[Path::new(DIABLO), Path::new(CYR)]).expect("fonts")

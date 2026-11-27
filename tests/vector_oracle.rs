@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde_json::Value as J;
 use sky_panel::render::vector::image::render_image;
 
-const ORACLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle");
+const ORACLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle");
 
 /// The premultiplied Qt reference of `oracle/raw` (see oracle/make-raw.py): little endian ARGB32P words.
 fn read_raw(id: &str, scale: &str, w: i32, h: i32) -> Vec<u32> {

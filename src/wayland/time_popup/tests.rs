@@ -40,7 +40,7 @@ fn wait(menu: &mut TimeMenu, wake: &mpsc::Receiver<()>) -> Refresh {
 }
 
 fn ui() -> Ui {
-    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
     Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font")
 }
 

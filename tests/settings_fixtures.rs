@@ -13,7 +13,7 @@ use sky_panel::settings::{
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
 
 fn fixture(name: &str) -> J {
     // serde_json's default float parser is not round-trip exact; the loader's parser is

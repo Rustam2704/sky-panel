@@ -8,8 +8,8 @@ use serde_json::Value as J;
 use sky_panel::render::glyphs::{Glyphs, TabularAt, outline};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
-const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/DiabloCyr.ttf");
+const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf");
+const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf");
 const DSEG7: &str = "/usr/share/fonts/TTF/DSEG7Classic-BoldItalic.ttf";
 
 fn sha256_hex(data: &[u8]) -> String {

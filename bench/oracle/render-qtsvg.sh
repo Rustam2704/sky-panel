@@ -23,7 +23,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-ROOT=$(cd "$HERE/../../.." && pwd)
+ROOT=$(cd "$HERE/../../../setup" && pwd)
 WORK=$ROOT/work/2026-11-04-panel-rust
 OUT=$WORK/oracle/pictures
 MODE=render
@@ -228,8 +228,8 @@ import hashlib, importlib.machinery, importlib.util, json, math, os, re, struct,
 from pathlib import Path
 
 ROOT = Path(os.environ["ORACLE_ROOT"])
-FIX = ROOT / "rust/sky-panel/tests/fixtures"
-THRESH = ROOT / "tests/panel_rust_bench/oracle/thresholds.json"
+FIX = ROOT.parent / "sky-panel/tests/fixtures"
+THRESH = ROOT.parent / "sky-panel/bench/oracle/thresholds.json"
 DPRS = ["1.0", "1.4"]
 REF = 1.4
 ICONS = Path("/usr/share/icons")

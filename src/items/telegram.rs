@@ -783,7 +783,7 @@ mod tests {
     }
 
     fn repo() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../setup")
     }
 
     fn icons() -> PathBuf {

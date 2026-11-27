@@ -1,0 +1,7 @@
+# Builds of this workspace share the owner's working machine (22 threads, 32 GB) with his browser and calls.
+# Unlimited, one `cargo test -p sky-panel` ran 22 compilers and then five linkers of 1.2 GB each at once: load 71,
+# "io full" pressure 40-50 %, and Firefox stood 1.4 s waiting for memory and 0.8 s for the disk within 25 seconds
+# (measured 15.11.2026 18:21, work/2026-11-15-night-small/seek-probe/psi.log; the owner the same day: the video
+# freezes on seek). Speed of agent builds is not a goal here (CLAUDE.md, Delegation); the desktop staying smooth is.
+[build]
+jobs = 6

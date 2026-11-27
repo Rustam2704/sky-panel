@@ -5,7 +5,7 @@ use super::*;
 use crate::data::sessionconfig::SessionConfig;
 
 fn ui() -> Ui {
-    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
     Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font")
 }
 
@@ -78,7 +78,7 @@ fn picture() {
     let (mut menu, _) = menu();
     let mut ui = ui();
     menu.size(&mut ui);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").join("target/own-menu-pictures/session@1.4.png");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures/session@1.4.png");
     std::fs::create_dir_all(path.parent().expect("picture directory")).expect("create picture directory");
     menu.render(&mut ui, 1.4).expect("picture").save_png(&path).expect("save png");
 }

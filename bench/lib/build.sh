@@ -1,7 +1,7 @@
 #!/bin/sh
 # build.sh <outdir>: generate the fake_input client stub from tools/spectre/fake-input/fake-input.xml and compile fake-input.
 set -e
-here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd); out=${1:?outdir}
+here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../../setup" && pwd); out=${1:?outdir}
 mkdir -p "$out"
 xml="$repo/tools/spectre/fake-input/fake-input.xml"
 wayland-scanner client-header "$xml" "$out/fake-input-client.h"

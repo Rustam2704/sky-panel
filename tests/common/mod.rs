@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tiny_skia::Pixmap;
 
-pub const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures");
+pub const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures");
 
 pub fn load(rel: &str) -> Pixmap {
     Pixmap::load_png(PathBuf::from(PICS).join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
@@ -81,7 +81,7 @@ pub fn diff(a: &Pixmap, b: &Pixmap, blur: bool) -> Option<Diff> {
 /// `render::vector` the way the plasmoid's `Image` is drawn (sourceSize from the manifest rule, item size `w/1.4 x h/1.4` logical,
 /// opacity of the entry) against the premultiplied bytes Qt produced (`oracle/raw/<id>@<scale>.argb32p`, verified against the PNGs by
 /// `oracle/make-raw.py`; the PNG writer's unpremultiply is hardware dependent, so the PNGs are not the reference).
-pub const RAW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/raw");
+pub const RAW: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/raw");
 
 /// How many bytes of the picture differ from Qt's (0 = byte-equal); a different size counts as all bytes.
 pub fn qt_diff(p: &serde_json::Value, scale: &str, svg: &str) -> usize {

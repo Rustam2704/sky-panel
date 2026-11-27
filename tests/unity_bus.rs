@@ -89,7 +89,7 @@ impl Presence for Fixed {
 }
 
 fn art() -> Option<Rc<TelegramArt>> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../setup");
     TelegramArt::load(&root.join("desktop/share/panel-icons"), Rgb(0x0d, 0x8e, 0xcb), root.join("desktop/share/fonts/consolab.ttf"), Hint::Light).map(Rc::new)
 }
 

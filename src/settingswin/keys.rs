@@ -21,7 +21,7 @@ const IFACE: &str = "org.sky.Keys";
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 660;
 #[cfg(test)]
-const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
 
 // This window has no matching Strings keys yet; keep its English copy together.
 const TITLE: &str = "Shortcuts";
@@ -297,7 +297,7 @@ mod tests {
     use crate::wayland::surfaces::Ui;
     use tiny_skia::Pixmap;
 
-    const FIXTURE: &str = include_str!("../../../../work/2026-11-19-setup78/keys/kglobalshortcutsrc.live");
+    const FIXTURE: &str = include_str!("../../../setup/work/2026-11-19-setup78/keys/kglobalshortcutsrc.live");
 
     #[test]
     fn keys_search_matches_every_word_across_action_and_keys() {
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     #[ignore = "writes fixture previews to work/2026-11-19-setup78/keys"]
     fn keys_picture() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/2026-11-19-setup78/keys");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../setup/work/2026-11-19-setup78/keys");
         let empty = std::env::temp_dir().join(format!("sky-keys-picture-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
         let env = |key: &str| (key == "XDG_DATA_HOME").then(|| empty.to_string_lossy().into_owned());
@@ -362,7 +362,7 @@ mod tests {
             out.fill(Color::BLACK);
             out.draw_pixmap(0, 0, pixmap.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
             if let Err(error) = out.save_png(dir.join(name)) {
-                let fallback = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target-keys/keys-previews");
+                let fallback = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/keys-previews");
                 std::fs::create_dir_all(&fallback).expect("fallback preview directory");
                 eprintln!("preview destination is not writable ({error}); writing {}", fallback.join(name).display());
                 out.save_png(fallback.join(name)).expect("fallback preview PNG");

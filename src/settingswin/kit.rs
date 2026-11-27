@@ -669,7 +669,7 @@ mod tests {
 
     #[test]
     fn palette_reads_the_repo_theme() {
-        let text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
         let p = Pal::from_theme(text);
         assert_eq!(p.window, [0x12, 0x17, 0x1a, 255]);
         assert_eq!(p.accent, [0x0d, 0x8e, 0xcb, 255]);
@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn clipped_scratch_pixmap_is_reused_across_passes() {
-        let text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
         let pal = Pal::from_theme(text);
         let mut gst = GuiState::default();
         let mut pm = Pixmap::new(200, 200).expect("pixmap");

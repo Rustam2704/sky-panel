@@ -494,7 +494,7 @@ impl HintStyle {
 mod tests {
     use super::*;
 
-    const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts/Diablo.ttf");
+    const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf");
 
     #[test]
     fn fallback_candidates_contain_the_char() {

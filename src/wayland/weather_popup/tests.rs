@@ -73,7 +73,7 @@ fn setup(cached: bool, fails: bool) -> (WeatherMenu, Temp, mpsc::Receiver<()>, A
 }
 
 fn ui() -> Ui {
-    let theme = include_str!("../../../../../desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
     Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font")
 }
 
@@ -225,10 +225,10 @@ fn buttons_and_location_events() {
 fn picture() {
     let (mut menu, _temp, _, _) = setup(true, false);
     menu.icons_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root")
-        .join("../desktop/share/sky-desktop/weather"));
+        .join("setup/desktop/share/sky-desktop/weather"));
     menu.refresh(); menu.opened();
     let mut ui = ui();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").join("target/own-menu-pictures");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures");
     fs::create_dir_all(&path).expect("picture directory");
     menu.render(&mut ui, 1.4).expect("weather picture").save_png(path.join("weather@1.4.png")).expect("save weather");
     menu.busy = true;

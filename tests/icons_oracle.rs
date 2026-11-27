@@ -13,9 +13,9 @@ use sky_panel::settings::pyvalue;
 mod common;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
-const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
-const SKY_DIALOG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");
+const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
+const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+const SKY_DIALOG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");
 
 fn json(path: &str) -> J {
     pyvalue::parse(&std::fs::read_to_string(path).expect("read")).expect("parse").to_serde()
@@ -136,7 +136,7 @@ fn dialog_frame_is_the_theme_background_nine_patch() {
 #[test]
 fn panel_background_is_a_flat_bar() {
     let theme = pyvalue::parse(&std::fs::read_to_string(THEME).expect("theme")).expect("theme json");
-    let svg = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop-hosts/spectre/share/plasma/desktoptheme/sky/widgets/panel-background.svg");
+    let svg = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop-hosts/spectre/share/plasma/desktoptheme/sky/widgets/panel-background.svg");
     let text = substitute_tokens(&std::fs::read_to_string(svg).expect("svg"), &theme);
     let np = NinePatch::from_svg(&text).expect("frame");
     assert_eq!(np.content_margins(), (0.0, 0.0, 0.0, 0.0));

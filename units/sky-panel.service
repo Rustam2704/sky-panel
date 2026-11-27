@@ -39,6 +39,6 @@ Slice=session.slice
 # no watchdog and no cleanup unit: the panel resets the files it publishes itself at every start (step 1.8)
 TimeoutStopSec=5
 
-# Installed and enabled by `make apply` (desktop-hosts/spectre/units.txt)
+# Installed and enabled by `make install` of this project
 [Install]
 WantedBy=graphical-session.target

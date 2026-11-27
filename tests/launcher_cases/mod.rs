@@ -13,7 +13,7 @@ use sky_panel::layout::Rect as LRect;
 use sky_panel::render::icons::{IconThemes, FALLBACK_ICON};
 use sky_panel::render::vector::gpu::View;
 
-pub const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/launchers");
+pub const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/launchers");
 /// The icon theme of the bench profile's kdeglobals (the owner's: `Sky-Dark-Icons`, inheriting Papirus-Dark).
 pub const THEME: &str = "Sky-Dark-Icons";
 

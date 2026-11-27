@@ -159,7 +159,7 @@ pub fn load() -> std::io::Result<Vec<Group>> {
 mod tests {
     use super::*;
 
-    const FIXTURE: &str = include_str!("../../../../work/2026-11-19-setup78/keys/kglobalshortcutsrc.live");
+    const FIXTURE: &str = include_str!("../../../setup/work/2026-11-19-setup78/keys/kglobalshortcutsrc.live");
 
     #[test]
     fn shortcuts_fixture_is_active_only_and_grouped() {

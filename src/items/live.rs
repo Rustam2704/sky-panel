@@ -587,10 +587,10 @@ mod tests {
     #[test]
     fn live_make_item_reuses_parsed_glyphs() {
         let env: Env2 = |k| match k {
-            "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts").into()),
+            "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts").into()),
             _ => None,
         };
-        let theme_text = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+        let theme_text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
         let live = Live::load(env, theme_text, "breeze");
         assert!(live.glyphs.is_some(), "Live must cache parsed Glyphs");
 

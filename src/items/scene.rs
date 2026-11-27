@@ -541,7 +541,7 @@ mod tests {
     use crate::settings::Config;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
+    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
 
     struct Scratch(PathBuf);
     impl Scratch {
@@ -728,7 +728,7 @@ mod tests {
     // parity: STR-012 (no glyph is rasterised per tick: the digits are drawn once into the static layer)
     #[test]
     fn ticks_do_not_rasterise_the_digits_again() {
-        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
+        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts");
         let (d, c) = (format!("{fonts}/Diablo.ttf"), format!("{fonts}/DiabloCyr.ttf"));
         let (_dir, fire) = fire_dir();
         let mut inp = inputs(fire);

@@ -2,7 +2,7 @@
 name = "sky-panel"
 version = "0.1.0"
 edition = "2024"
-description = "Top panel of the Sky desktop in Rust (translation of the Plasma panel + Sky plasmoids; work/2026-11-04-panel-rust)"
+description = "Top panel of the Sky desktop in Rust (translation of the Plasma panel + Sky plasmoids; setup/work/2026-11-04-panel-rust)"
 
 [lib]
 name = "sky_panel"
@@ -32,7 +32,7 @@ zbus = "5"
 libpulse-binding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sky-strings = { path = "../sky-strings" }
+sky-strings = { path = "../setup/rust/sky-strings" }
 # 1.5 (M8): timerfd on CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the wall-second clock
 rustix = { version = "1", features = ["time", "net", "fs", "event", "process"] }
 # ping (data/ping.rs): the kernel's send/receive stamps of the ICMP socket (SO_TIMESTAMPING, sendmsg/recvmsg control data),
@@ -47,8 +47,26 @@ xkbcommon = "0.8"
 # step 2.R: tests/vector_oracle.rs reads the oracle PNGs as raw (unpremultiplied) RGBA to compare bytes; png is already in Cargo.lock (tiny-skia)
 [dev-dependencies]
 png = "0.18"
-sky-testbus = { path = "../sky-testbus" }
+sky-testbus = { path = "../setup/rust/sky-testbus" }
 
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# The project is its own workspace (moved out of setup/rust on 27.11.2026); the profiles are the ones it was built with there.
+[workspace]
+resolver = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# debug builds: line tables only (review 19.11, step 2.9): panics and backtraces keep file:line
+[profile.dev]
+debug = "line-tables-only"
+
+# debug builds: memchr optimised (the byte searches of the text paths)
+[profile.dev.package.memchr]
+opt-level = 3

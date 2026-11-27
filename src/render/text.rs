@@ -1078,7 +1078,7 @@ mod tests {
         assert_eq!(py_round_div(7, 3), 2);
     }
 
-    const REPO_FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/fonts");
+    const REPO_FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts");
 
     fn style_of(family: &str, bold: bool) -> TextStyle {
         TextStyle {

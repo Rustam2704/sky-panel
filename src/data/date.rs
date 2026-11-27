@@ -109,7 +109,7 @@ pub fn tooltip(strings: &mut Strings, lang: &str, day: Civil) -> String {
 mod tests {
     use super::*;
 
-    const STRINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/strings");
+    const STRINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/strings");
 
     #[test]
     fn the_language_is_the_stripped_file_text_or_english() {

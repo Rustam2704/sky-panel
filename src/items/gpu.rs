@@ -481,10 +481,10 @@ mod tests {
     use serde_json::Value as J;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-    const MASK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop-hosts/spectre/share/sky-desktop/gpu/catgirl-mask-1024.png");
-    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../desktop/share/sky-desktop/theme.json");
-    const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-04-panel-rust/oracle/pictures");
-    const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/panel_rust_bench/oracle/thresholds.json");
+    const MASK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop-hosts/spectre/share/sky-desktop/gpu/catgirl-mask-1024.png");
+    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+    const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures");
+    const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/oracle/thresholds.json");
 
     fn theme() -> Value {
         crate::settings::pyvalue::parse(&std::fs::read_to_string(THEME).expect("theme")).expect("theme json")

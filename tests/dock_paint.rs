@@ -87,7 +87,7 @@ fn unity_update(state: &mut UnityState, id: &str, properties: UnityProperties) {
 #[test]
 fn firefox_badge_progress_and_sender_exit_damage_only_its_slot() {
     let dir = theme_dir();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../setup");
     let art = TelegramArt::load(&root.join("desktop/share/panel-icons"), Rgb(0x0d, 0x8e, 0xcb), root.join("desktop/share/fonts/consolab.ttf"), Hint::Light).map(Rc::new).expect("badge art");
     let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.clone()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##), Some(art)));
     let mut it = DockItem::new(Geometry { dock: Rect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), 2);

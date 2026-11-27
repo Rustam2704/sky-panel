@@ -167,7 +167,7 @@ pub fn bold_font_file(family: &str) -> Option<PathBuf> {
 
 /// `dialogs/background.svg` of the Sky Plasma theme (tokens `@COLOUR_SURFACE@`, `@COLOUR_BORDER@`); the installer substitutes them from
 /// `theme.json`, here they are substituted the same way from the text the panel already read.
-const FRAME_SVG: &str = include_str!("../../../../desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");
+const FRAME_SVG: &str = include_str!("../../../setup/desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");
 
 /// Resolve the dialog frame SVG from installed Plasma themes: `<data dir>/plasma/desktoptheme/<theme_name>/dialogs/background.svg`,
 /// falling back to the `"default"` theme. Returns the path and SVG file contents.
@@ -1227,7 +1227,7 @@ mod tests {
 
     use super::*;
 
-    const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+    const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
 
     fn ui() -> Ui {
         let session = SessionConfig {

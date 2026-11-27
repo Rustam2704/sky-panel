@@ -12,7 +12,7 @@ use super::shell::Shell;
 use crate::settingswin::geom::Rect;
 use crate::wayland::surfaces::Ui;
 
-const THEME: &str = include_str!("../../../../desktop/share/sky-desktop/theme.json");
+const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
 const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
 
 struct H {
