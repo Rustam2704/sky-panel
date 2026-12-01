@@ -17,20 +17,29 @@ use super::input::{Ev, Key};
 use super::kit::{Align, Gui, T, with_alpha};
 use super::pages::{IconsPage, LookPage};
 use super::session::Runner;
+#[cfg(feature = "update")]
+use super::updates::UpdatesPage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageId {
     Icons,
     Look,
+    #[cfg(feature = "update")]
+    Updates,
 }
 
 impl PageId {
+    #[cfg(feature = "update")]
+    pub const ALL: [PageId; 3] = [PageId::Icons, PageId::Look, PageId::Updates];
+    #[cfg(not(feature = "update"))]
     pub const ALL: [PageId; 2] = [PageId::Icons, PageId::Look];
 
     pub fn name(self) -> &'static str {
         match self {
             PageId::Icons => "Icons",
             PageId::Look => "Look",
+            #[cfg(feature = "update")]
+            PageId::Updates => "Updates",
         }
     }
 
@@ -38,6 +47,8 @@ impl PageId {
         match self {
             PageId::Icons => "preferences-desktop-icons",
             PageId::Look => "preferences-desktop-color",
+            #[cfg(feature = "update")]
+            PageId::Updates => "system-software-update",
         }
     }
 }
@@ -45,6 +56,8 @@ impl PageId {
 enum Page {
     Icons(Box<IconsPage>),
     Look(Box<LookPage>),
+    #[cfg(feature = "update")]
+    Updates(Box<UpdatesPage>),
 }
 
 impl Page {
@@ -52,13 +65,17 @@ impl Page {
         match self {
             Page::Icons(_) => PageId::Icons,
             Page::Look(_) => PageId::Look,
+            #[cfg(feature = "update")]
+            Page::Updates(_) => PageId::Updates,
         }
     }
 
-    fn session(&mut self) -> &mut super::session::Session {
+    fn session(&mut self) -> Option<&mut super::session::Session> {
         match self {
-            Page::Icons(p) => &mut p.session,
-            Page::Look(p) => &mut p.session,
+            Page::Icons(p) => Some(&mut p.session),
+            Page::Look(p) => Some(&mut p.session),
+            #[cfg(feature = "update")]
+            Page::Updates(_) => None,
         }
     }
 
@@ -66,6 +83,8 @@ impl Page {
         match self {
             Page::Icons(p) => p.modal_open(),
             Page::Look(p) => p.modal_open(),
+            #[cfg(feature = "update")]
+            Page::Updates(p) => p.modal_open(),
         }
     }
 }
@@ -75,6 +94,8 @@ type Prompt = Option<PageId>;
 
 pub struct Shell {
     factory: Box<dyn Fn() -> Runner>,
+    #[cfg(feature = "update")]
+    waker: super::wl::Waker,
     page: Page,
     /// the Apply button's enabled state (`wasConfigurationChangedSignalSent`)
     pub apply_enabled: bool,
@@ -96,8 +117,14 @@ pub fn size_rule(available: Option<(u32, u32)>) -> (u32, u32) {
 
 impl Shell {
     pub fn new(factory: Box<dyn Fn() -> Runner>) -> Shell {
+        Self::with_waker(factory, std::sync::Arc::new(|| {}))
+    }
+
+    pub fn with_waker(factory: Box<dyn Fn() -> Runner>, waker: super::wl::Waker) -> Shell {
         let page = Page::Icons(Box::new(IconsPage::open(factory())));
-        Shell { factory, page, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
+        #[cfg(not(feature = "update"))]
+        let _ = waker;
+        Shell { factory, page, #[cfg(feature = "update")] waker, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
     }
 
     pub fn current(&self) -> PageId {
@@ -106,10 +133,12 @@ impl Shell {
 
     /// `open(item)` (:118-150): the old page goes away (its session restores unsaved changes), the new one starts from the file.
     fn open_page(&mut self, id: PageId) {
-        self.page.session().close();
+        if let Some(session) = self.page.session() { session.close(); }
         self.page = match id {
             PageId::Icons => Page::Icons(Box::new(IconsPage::open((self.factory)()))),
             PageId::Look => Page::Look(Box::new(LookPage::open((self.factory)()))),
+            #[cfg(feature = "update")]
+            PageId::Updates => Page::Updates(Box::new(UpdatesPage::open(self.waker.clone()))),
         };
         self.apply_enabled = false;
         self.seen_runs = 0;
@@ -117,7 +146,7 @@ impl Shell {
 
     /// `applyAction`: `saveConfig()`, the button is disabled again.
     fn apply(&mut self) {
-        self.page.session().save();
+        if let Some(session) = self.page.session() { session.save(); }
         self.apply_enabled = false;
     }
 
@@ -144,14 +173,16 @@ impl Shell {
 
     /// The window is going away: unsaved changes of the page's session are restored (`Component.onDestruction`).
     pub fn shutdown(&mut self) {
-        self.page.session().close();
+        if let Some(session) = self.page.session() { session.close(); }
     }
 
     fn sync_changes(&mut self) {
-        let runs = self.page.session().runs;
-        if runs != self.seen_runs {
-            self.seen_runs = runs;
-            self.apply_enabled = true;
+        if let Some(session) = self.page.session() {
+            let runs = session.runs;
+            if runs != self.seen_runs {
+                self.seen_runs = runs;
+                self.apply_enabled = true;
+            }
         }
     }
 
@@ -176,6 +207,8 @@ impl Shell {
         match &mut self.page {
             Page::Icons(p) => p.frame(g, content),
             Page::Look(p) => p.frame(g, content),
+            #[cfg(feature = "update")]
+            Page::Updates(p) => p.frame(g, content),
         }
         self.sync_changes();
 
@@ -220,6 +253,8 @@ impl Shell {
             match &mut self.page {
                 Page::Icons(p) => p.modal_frame(g, win),
                 Page::Look(p) => p.modal_frame(g, win),
+                #[cfg(feature = "update")]
+                Page::Updates(p) => p.modal_frame(g, win),
             }
         }
         self.sync_changes();
@@ -348,12 +383,27 @@ impl super::wl::Content for Shell {
         Shell::request_close(self);
     }
 
+    fn woken(&mut self) {
+        #[cfg(feature = "update")]
+        if let Page::Updates(page) = &mut self.page { page.woken(); }
+    }
+
     fn exit_code(&self) -> Option<i32> {
         self.quit.then_some(0)
     }
 
     fn shutdown(&mut self) {
         Shell::shutdown(self);
+    }
+}
+
+#[cfg(all(test, feature = "update"))]
+impl Shell {
+    pub(super) fn show_updates_for_picture(&mut self, page: UpdatesPage) {
+        if let Some(session) = self.page.session() { session.close(); }
+        self.page = Page::Updates(Box::new(page));
+        self.apply_enabled = false;
+        self.seen_runs = 0;
     }
 }
 

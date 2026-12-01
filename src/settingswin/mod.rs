@@ -28,6 +28,8 @@ pub mod session;
 pub mod shell;
 pub mod textarea;
 pub mod textedit;
+#[cfg(feature = "update")]
+mod updates;
 pub mod wl;
 
 use std::fs::{File, OpenOptions};
@@ -99,7 +101,7 @@ pub fn settings_main() -> i32 {
     };
     // the window before this one may have been killed with trial edits in `panel.json`; this process holds the lock, so it is the only one
     restore_logged(&crate::settings::config_dir(|k| std::env::var(k).ok()));
-    match wl::run(|_| Box::new(shell::Shell::new(Box::new(session::system_runner)))) {
+    match wl::run(|waker| Box::new(shell::Shell::with_waker(Box::new(session::system_runner), waker))) {
         Ok(code) => code,
         Err(e) => {
             log::error("settings-start", &[("error", &e.to_string())]);

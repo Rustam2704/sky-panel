@@ -224,7 +224,11 @@ fn the_add_dialog_makes_a_command_item_and_selects_it() {
 fn tab_walks_the_widgets_and_space_activates_a_button() {
     let mut h = H::new();
     h.click(LOOK_CAT.0, LOOK_CAT.1);
-    // the category has the focus; the next widgets in call order: the font button, then the spin box's minus and plus buttons
+    // the category has the focus; the next widgets in call order: the categories below it (Updates, with the feature
+    // `update`), the font button, then the spin box's minus and plus buttons
+    if cfg!(feature = "update") {
+        h.key(Key::Tab);
+    }
     h.key(Key::Tab);
     h.key(Key::Tab);
     h.key(Key::Tab);
