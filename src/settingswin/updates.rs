@@ -184,8 +184,9 @@ fn read_facts() -> Facts {
     let env = |name: &str| std::env::var_os(name);
     let exe = std::env::current_exe().ok();
     let dirs = layout::Dirs::from_env(&crate::update::APP, &env).ok();
+    // only a release updates itself (`command::updates_itself`): a build of `make install` is a developer build
     let managed = dirs.as_ref().zip(exe.as_ref()).is_some_and(|(dirs, exe)| {
-        matches!(layout::origin(dirs, exe), layout::Origin::Managed { .. })
+        matches!(layout::origin(dirs, exe), layout::Origin::Managed { release: true, .. })
     });
     let previous = dirs.as_ref().and_then(layout::previous).map(|id| {
         dirs.as_ref().and_then(|dirs| layout::build_of(dirs, &id)).map_or(id, |build| build.label())
