@@ -727,6 +727,7 @@ mod tests {
 
     // parity: STR-012 (no glyph is rasterised per tick: the digits are drawn once into the static layer)
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn ticks_do_not_rasterise_the_digits_again() {
         let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts");
         let (d, c) = (format!("{fonts}/Diablo.ttf"), format!("{fonts}/DiabloCyr.ttf"));

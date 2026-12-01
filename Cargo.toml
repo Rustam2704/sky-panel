@@ -48,6 +48,12 @@ xkbcommon = "0.8"
 png = "0.18"
 sky-testbus = { path = "vendor/setup/rust/sky-testbus" }
 
+# The tests that read what only the owner's machine has beside this project (../setup: the oracle pictures under work/, the
+# Consolas font, the GPU mask) run with this feature; `make test` turns it on. Without it they are listed as ignored, so a build
+# where setup is absent (GitHub) runs the rest.
+[features]
+owner-samples = []
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

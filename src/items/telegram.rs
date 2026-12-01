@@ -765,6 +765,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn telegram_badge_is_composed_and_cached_at_each_output_size() {
         let art = Rc::new(art());
         let logical = (45.0 / 1.4, 37.0 / 1.4);
@@ -837,6 +838,7 @@ mod tests {
 
     // The off PNG is faded at load time; the running picture keeps its original pixels.
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn the_plain_states_are_the_png_files() {
         let a = art();
         let off = a.picture(&Art::Off).unwrap();
@@ -884,6 +886,7 @@ mod tests {
     // pixels = over black; the Qt reference is the software scene graph, the item draws the GPU model. The oracle's LAST row (y = 36) is empty where the PNG
     // has a faint edge (alpha 5..143): the software renderer cut the 37.0 px picture one row short; the GPU quad covers all 37 rows, as the file does)
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn the_item_draws_the_png_one_to_one_like_qt() {
         let a = Rc::new(art());
         let mut it = item(Some(a));
@@ -900,6 +903,7 @@ mod tests {
 
     // the damage rule: only a change of the art state answers a rectangle; the count behind the same art, or the same fact again, none
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn only_a_change_of_art_repaints() {
         let mut it = item(Some(Rc::new(art())));
         let s = |count, running| TelegramState { count, running };
@@ -933,6 +937,7 @@ mod tests {
     // owner's Consolas Bold); the older telegram-badge-*.png of the 0.7 fixture set were made in a sandbox without the font (a fallback face) and are not the
     // panel's look
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn extents_equal_cairo() {
         // pycairo 1.29 / cairo 1.18, Consolas Bold, the owner's fontconfig
         for (text, size, want) in [("1", 11.0, (0.0, -8.0, 6.0, 8.0)), ("42", 11.0, (0.0, -8.0, 12.0, 8.0)), ("99+", 9.0, (0.0, -6.0, 15.0, 6.0))] {
@@ -943,6 +948,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn the_badge_pictures_equal_the_originals() {
         let a = art();
         let mut report = Vec::new();
@@ -961,6 +967,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn telegram_art_reuses_cached_fonts_across_badge_updates() {
         let a = art();
         let pm1 = a.picture(&Art::Badge("1".into())).expect("badge 1");

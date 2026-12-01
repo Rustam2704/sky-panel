@@ -265,6 +265,7 @@ fn oracle(item: &str) -> (usize, Vec<String>) {
 
 // parity: ITM-009, ITM-010 ORACLE (0.6 pictures, QtSvg references): byte-equal to Qt, no threshold (step 2.R)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn pictures_are_byte_equal_to_the_qtsvg_references() {
     for item in ["cpu", "memory"] {
         let (n, bad) = oracle(item);

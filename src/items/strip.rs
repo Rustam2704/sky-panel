@@ -747,6 +747,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn every_digit_ink_has_the_shared_height_and_cell_centre() {
         let mut text = engine();
         for dpr in [1.0, 1.4] {
@@ -1073,6 +1074,7 @@ mod tests {
 
     // parity: STR-004 parity: INP-026
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn redrawing_only_the_changed_digits_gives_the_picture_of_a_full_paint() {
         let mut text = engine();
         let size = (

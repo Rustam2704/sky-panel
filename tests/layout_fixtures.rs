@@ -113,6 +113,7 @@ fn svg_for_label(label: &str, cases: &[(String, J, String)]) -> String {
 
 // parity: ITM-015 LAY-007 ORACLE (0.6 pictures, QtSvg references at DPR 1.0 and 1.4): byte-equal to Qt, no threshold
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn pictures_are_byte_equal_to_the_qtsvg_references() {
     let (theme, mut g) = (theme(), glyphs());
     let rendered: BTreeMap<String, String> = panel_markup_cases().iter().map(|(n, input, _)| (n.clone(), render_case(input, &theme, &mut g))).collect();
@@ -139,6 +140,7 @@ fn pictures_are_byte_equal_to_the_qtsvg_references() {
 
 // parity: LAY-003 LAY-007 (artMeasure: the layout needs the natural size; at DPR 1.4 the reference is that size)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_natural_size_is_the_reference_size_at_dpr_1_4() {
     let (theme, mut g) = (theme(), glyphs());
     let manifest = json(MANIFEST);
@@ -164,6 +166,7 @@ fn the_natural_size_is_the_reference_size_at_dpr_1_4() {
 
 // the rendered SVG of every fixture label is also what the oracle manifest lists (no label of the oracle is left unreplayed)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn every_oracle_label_has_a_replayed_case() {
     let cases = panel_markup_cases();
     let manifest = json(MANIFEST);

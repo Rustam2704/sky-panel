@@ -282,6 +282,7 @@ fn svg_of(entry: &J, fixtures: &mut std::collections::HashMap<String, J>) -> Str
 
 /// The pictures against the Qt references, byte for byte (no thresholds: `render::vector` is a translation of the Qt path).
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn clock_and_date_pictures_are_byte_equal_to_the_qtsvg_references() {
     let manifest = json(MANIFEST);
     let mut fixtures = std::collections::HashMap::new();

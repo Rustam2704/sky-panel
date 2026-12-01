@@ -156,6 +156,7 @@ fn glyph_pictures(items: &[&str]) -> Result<Vec<Compared>, Box<dyn Error>> {
 
 /// The picture at full light (opacity 1.0: apple "active", power "static") is the item's own SVG drawing: byte-equal to Qt.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn apple_and_power_lit_pictures_are_byte_equal_to_the_qt_references() -> R {
     let all = glyph_pictures(&["apple", "power"])?;
     let lit: Vec<_> = all.iter().filter(|r| r.4).collect();
@@ -186,6 +187,7 @@ fn software_fade(v: u8) -> u8 {
 /// original-panel crop of an idle apple exists. What is proven exactly: (1) the reference IS the software rule applied to Qt's own lit
 /// picture (the oracle is self-consistent), (2) the item IS the GPU rule applied to that same lit picture.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn apple_idle_picture_is_the_gpu_fade_of_the_qt_lit_picture() -> R {
     let manifest = json(MANIFEST)?;
     let mut n = 0;
@@ -242,12 +244,14 @@ fn launcher_state(app: &str) -> R {
 
 /// A named icon uses the P77 source at 22 or 31 device pixels, at the original snapped quad.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn launcher_named_icon_picture_is_byte_equal_to_the_original() -> R {
     launcher_state("firefox-developer-edition")
 }
 
 /// No desktop file: `Icon=` empty, the item shows `application-x-executable` (critique #19).
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn launcher_default_icon_picture_is_byte_equal_to_the_original() -> R {
     launcher_state("r2-no-such-app")
 }
@@ -268,6 +272,7 @@ fn command_style(dpr: f64) -> TextStyle {
 
 /// The oracle's wrapper: `Item { width: ceil(implicitWidth) + 2; height: ceil(implicitHeight) + 2 }`, the Text at (1, 1).
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn command_text_through_render_text_is_byte_equal_to_the_qt_pictures() -> R {
     let mut e = engine()?;
     for (item, string) in [("fallback-cmd-output", "hello 42"), ("fallback-text-88", "88")] {
@@ -290,6 +295,7 @@ fn command_text_through_render_text_is_byte_equal_to_the_qt_pictures() -> R {
 
 /// `Natural::of` (the layout's `Text.implicitWidth`) is the width the oracle wrapper was sized from: `ceil(width) + 2` px logical.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn command_natural_width_is_the_oracle_pictures_text_width() -> R {
     let text_engine = CommandText { engine: std::cell::RefCell::new(engine()?), colour: [0x48, 0xda, 0xf9, 255] };
     for (item, string) in [("fallback-cmd-output", "hello 42"), ("fallback-text-88", "88")] {
@@ -387,6 +393,7 @@ fn run_replays_panel_x_cases() -> R {
 /// (`<size>` added to the markup: SVG intrinsic size rounded up, PNG header unless the markup has a `<size>`) is what the hub publishes
 /// as `Done::picture.size` / `Done::png`. The markup is printed by a real `sh -c` run of the hub, the pictures are written to a private dir.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn publish_sizes_replay_the_picture_cases() -> R {
     let fx = fixture("genmond")?;
     let base = sky_testbus::ScratchDir::new("items_static_oracle");
@@ -595,6 +602,7 @@ fn panel_live_tick_delays_are_when_the_next_run_is_due() -> R {
 
 // ---- keep the shared constants of common/ referenced ----
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn oracle_directories_exist() {
     assert!(Path::new(PICS).is_dir(), "{PICS}");
     assert!(Path::new(RAW).is_dir(), "{RAW}");

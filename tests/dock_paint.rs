@@ -85,6 +85,7 @@ fn unity_update(state: &mut UnityState, id: &str, properties: UnityProperties) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn firefox_badge_progress_and_sender_exit_damage_only_its_slot() {
     let dir = theme_dir();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../setup");

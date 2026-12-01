@@ -127,6 +127,7 @@ fn current_expectation(original: &str, state: &AudioState, colors: &AudioColors)
 
 // parity: D2-190..D2-201 D2-203..D2-207 (the picture and the tooltip of every state of the fixture)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn svg_for_state_and_markup_equal_the_originals() {
     let style = default_style();
     let mut n = 0;
@@ -145,6 +146,7 @@ fn svg_for_state_and_markup_equal_the_originals() {
 
 // parity: D2-191 (the "cross" variant of MUTE_MARK)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_cross_variant_of_the_mute_mark() {
     let all = cases();
     let c = case(&all, "mute-mark-cross-variant");
@@ -156,6 +158,7 @@ fn the_cross_variant_of_the_mute_mark() {
 
 // parity: D2-202 (the sound menu's speaker shares the body with the panel icon)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_menu_speaker_equals_the_originals() {
     let all = cases();
     let c = case(&all, "speaker_svg/menu-variant");
@@ -210,6 +213,7 @@ fn replies_of(answers: &J) -> Replies {
 
 // parity: G1-097..G1-100 G1-106 D2-208 (scripted pactl answers -> the files genmond wrote)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn genmond_render_cases_give_the_same_picture_and_tooltip() {
     let all = cases();
     let style = default_style();
@@ -244,6 +248,7 @@ fn genmond_render_cases_give_the_same_picture_and_tooltip() {
 
 // parity: G1-101..G1-104 (look("audio") of panel.json: accent/light/muted/text, the item colour, other kinds ignored, broken file)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn look_cases_give_the_same_colours() {
     let all = cases();
     let quiet = state_of(&replies_of(&case(&all, "genmond-render/all-quiet")["input"]["pactl_answers"]));
@@ -267,6 +272,7 @@ fn look_cases_give_the_same_colours() {
 
 // parity: G1-105 (deviation M-2.2d-4: the original's lru_cache ignored the colours, `identical: true`; here the new look repaints)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn a_look_change_repaints_where_the_original_kept_the_stale_picture() {
     let all = cases();
     let c = case(&all, "genmond-render-look/stale-svg-cache-after-look-change");
@@ -280,6 +286,7 @@ fn a_look_change_repaints_where_the_original_kept_the_stale_picture() {
 
 // parity: ITM-014 (the oracle pictures: byte-equal to Qt, no threshold)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn pictures_are_byte_equal_to_the_qtsvg_references() {
     let manifest = json(MANIFEST);
     let all = cases();
@@ -307,6 +314,7 @@ fn pictures_are_byte_equal_to_the_qtsvg_references() {
 
 // parity: ITM-014 (the item draws the same pixels as the Qt Image path makes of the fixture text at the layout's rectangle, both scales)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_item_paints_what_the_oracle_picture_is() {
     use sky_panel::items::Item;
     use sky_panel::layout::Rect;

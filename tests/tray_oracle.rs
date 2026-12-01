@@ -60,6 +60,7 @@ fn entry() -> TrayEntry {
 
 // parity: LAY-017 parity: PJS-005
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn tray_slot_rect_is_the_mockups_and_no_other_slot_moved() {
     let rects = json(RECTS);
     let lay = layout_at(2057.0);

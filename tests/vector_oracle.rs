@@ -41,6 +41,7 @@ fn svg_bytes(p: &J) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn svg_pictures_are_byte_equal_to_qt_at_device_scale_1_0_and_1_4() {
     let manifest: J = serde_json::from_str(&std::fs::read_to_string(PathBuf::from(ORACLE).join("pictures/manifest.json")).expect("manifest")).expect("json");
     let mut per_item: BTreeMap<String, Cmp> = BTreeMap::new();
@@ -108,6 +109,7 @@ fn svg_pictures_are_byte_equal_to_qt_at_device_scale_1_0_and_1_4() {
 /// The wifi pictures without their text (`notext`) and with the text replaced by plain rectangles, one of them masked
 /// (`maskrect`): everything of the wifi pictures except the glyphs (see oracle/make-variants.py), byte-equal to Qt.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn wifi_variants_without_glyphs_are_byte_equal_to_qt() {
     for variant in ["notext", "maskrect"] {
         let dir = PathBuf::from(ORACLE).join("variants").join(variant);
@@ -137,6 +139,7 @@ fn wifi_variants_without_glyphs_are_byte_equal_to_qt() {
 /// `render_svg` and compared byte for byte with Qt's QImageReader result (oracle/make-icons.py). An icon that needs a Qt feature
 /// the port does not have (`<use>`, `<style>`, dash arrays ...) must be REPORTED as unsupported, never drawn differently.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn icon_theme_files_are_byte_equal_to_qt_or_reported() {
     let dir = PathBuf::from(ORACLE).join("icons");
     let idx: J = serde_json::from_str(&std::fs::read_to_string(dir.join("index.json")).expect("index")).expect("json");

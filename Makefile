@@ -20,7 +20,7 @@ vendor:
 	@echo "vendor/setup: $$(wc -l < vendor/setup/FILES) files of setup $$(cut -c1-8 vendor/setup/ORIGIN)"
 
 test: bench-check
-	cargo test --locked
+	cargo test --locked --features owner-samples
 	cargo clippy --locked --all-targets -- -D warnings
 
 build:

@@ -585,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn live_make_item_reuses_parsed_glyphs() {
         let env: Env2 = |k| match k {
             "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts").into()),

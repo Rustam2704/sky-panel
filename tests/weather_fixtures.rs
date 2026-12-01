@@ -332,6 +332,7 @@ fn saved_pictures(fx: &J) -> BTreeMap<String, (Rc<WeatherArt>, Shown)> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn pictures_equal_the_cairo_pngs_within_the_oracle_thresholds() {
     let fx = fixture();
     let th = threshold();
@@ -354,6 +355,7 @@ fn pictures_equal_the_cairo_pngs_within_the_oracle_thresholds() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn look_cases_scale_text_scale_and_font_override() {
     let fx = fixture();
     let pics = saved_pictures(&fx);
@@ -375,6 +377,7 @@ fn look_cases_scale_text_scale_and_font_override() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn pictures_are_inside_the_qt_oracle_at_both_scales() {
     let fx = fixture();
     let th = threshold();
@@ -414,6 +417,7 @@ fn pictures_are_inside_the_qt_oracle_at_both_scales() {
 /// The two stages of Qt Quick's image path alone, applied to the cairo PNG itself, against what Qt drew at DPR 1.0 (the oracle scales the
 /// same PNG): the picture a 92 x 56 PNG becomes at a logical size of `92 / 1.4` x `56 / 1.4`.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn qt_image_path_equals_the_oracle_at_dpr_one() {
     let manifest = json(&format!("{PICS}/manifest.json"));
     let mut n = 0;

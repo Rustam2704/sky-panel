@@ -462,6 +462,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn gpu_picture_is_composed_and_cached_at_each_output_size() {
         let art = Rc::new(art());
         let logical = ICON_PX / 1.4;
@@ -516,6 +517,7 @@ mod tests {
 
     /// The pictures equal the Pillow PNGs of the 0.7 fixtures pixel for pixel (premultiplied the way the PNG loader does).
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn pictures_are_bit_equal_to_pillow() {
         let art = art();
         let mut n = 0;
@@ -628,6 +630,7 @@ mod tests {
     /// The panel's pictures against what Qt drew (oracle 0.6) at both scales: DPR 1.4 draws the PNG 1:1, DPR 1.0 has Qt
     /// scale it to `round(size / 1.4)` px.
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn pictures_are_inside_the_oracle_thresholds() {
         let th = &json(THRESHOLDS)["items"]["gpu"]["threshold"];
         let (t_mae, t_max, t_bad) = (th["mae"].as_f64().expect("mae"), th["max_delta"].as_f64().expect("max"), th["bad_fraction_gt32"].as_f64().expect("bad"));
@@ -672,6 +675,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn a_reading_changes_pixels_only_when_the_level_changes() {
         let mut it = item(1.4, Some(Rc::new(art())));
         let r = |level, p| Reading { level, percent: Some(p), present: true };
@@ -684,6 +688,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn the_picture_is_drawn_at_the_compact_opacity_and_lit() {
         let mut it = item(1.4, Some(Rc::new(art())));
         it.apply(Reading { level: 4, percent: Some(90.0), present: true });
@@ -702,6 +707,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn painting_is_limited_to_the_clip() {
         let mut it = item(1.4, Some(Rc::new(art())));
         it.apply(Reading { level: 3, percent: Some(60.0), present: true });

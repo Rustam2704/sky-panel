@@ -350,6 +350,7 @@ fn bolt_frames_and_the_blink_picture_differ_where_the_original_differs() {
 
 // parity: ITM-013 ORACLE (0.6 pictures, QtSvg references): byte-equal to Qt, no threshold (step 2.R + integration)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn pictures_are_byte_equal_to_the_qtsvg_references() {
     let (labels, changed) = replay_renderer();
     let manifest = json(MANIFEST);

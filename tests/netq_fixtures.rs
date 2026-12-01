@@ -712,6 +712,7 @@ fn oracle(item: &str) -> (usize, Vec<String>) {
 
 // parity: ITM-005 / ITM-006 ORACLE (0.6 pictures, QtSvg references): every picture is byte-equal to Qt's, no threshold (step 2.R)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn pictures_are_byte_equal_to_the_qtsvg_references() {
     for (item, count) in [("wifi", 74), ("ping", 28)] {
         let (n, bad) = oracle(item);

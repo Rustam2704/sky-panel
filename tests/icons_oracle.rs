@@ -58,6 +58,7 @@ fn unknown_name_falls_back_to_the_executable_icon() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_default_launcher_icon_is_the_oracle_file() {
     let manifest = json(MANIFEST);
     let want = manifest["pictures"].as_array().expect("pictures").iter().find(|p| p["id"].as_str().is_some_and(|i| i.starts_with("launcher/default-icon"))).expect("default icon picture");
@@ -68,6 +69,7 @@ fn the_default_launcher_icon_is_the_oracle_file() {
 
 /// Apple and power are Qt Quick `Image` items showing a theme SVG: `render::vector` draws them byte for byte like Qt (no threshold).
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn apple_and_power_pictures_are_byte_equal_to_the_qtsvg_references() {
     let manifest = json(MANIFEST);
     let (mut n, mut bad) = (0, Vec::new());

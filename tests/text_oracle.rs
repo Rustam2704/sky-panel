@@ -57,6 +57,7 @@ fn render_command(e: &mut TextEngine, text: &str, dpr: f64, raster: Raster) -> P
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn command_fallback_text_matches_the_qt_pictures() {
     let mut e = engine();
     assert_eq!(e.families(), ["Diablo", "Diablo Cyr"]);
@@ -112,6 +113,7 @@ const STRIP_STATES: [(&str, [u8; 4], bool, f64); 4] = [
 ];
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn strip_digits_match_the_qt_pictures() {
     let mut e = engine();
     for dpr in [1.0, 1.4] {

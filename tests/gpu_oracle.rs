@@ -16,6 +16,7 @@ fn f2(v: &Value) -> (f64, f64) {
 
 // parity: ITM-001..ITM-017 (P64: the pictures sit at the node's real device origin on the GPU scene graph)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_gpu_model_makes_the_original_panels_pixels() {
     let mut names = Vec::new();
     for e in std::fs::read_dir(DIR).expect("oracle/gpu") {

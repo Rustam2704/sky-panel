@@ -22,8 +22,9 @@ cargo build --release --locked
 
 ## Tests
 
-`make test` runs the bench's own checks, `cargo test` and `cargo clippy -D warnings`. Part of the tests compares pictures
-with samples recorded on the owner's machine and needs the Consolas font; those run only there.
+`cargo test --locked` runs what needs nothing but this repository. `make test` adds the bench's own checks, `cargo clippy
+-D warnings` and, through the feature `owner-samples`, the tests that compare pictures with samples recorded on the owner's
+machine or need the Consolas font; without the feature those are listed as ignored.
 
 ## What is where
 

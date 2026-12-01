@@ -14,6 +14,7 @@ fn env(k: &str) -> Option<String> {
 
 // parity: ITM-019
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn every_launcher_is_byte_equal_to_the_original_panel() {
     let all = cases();
     assert!(all.len() >= 16, "{} cases", all.len());
@@ -35,6 +36,7 @@ fn every_launcher_is_byte_equal_to_the_original_panel() {
 
 /// The generator reads `Icon=` in Python, the item side through `DesktopDirs` (what `settings::effective` uses): the same name.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_desktop_file_icon_of_the_oracle_is_what_the_settings_resolve() {
     let desktop = DesktopDirs::from_env(env);
     for c in cases().iter().filter(|c| c.dpr > 1.0) {
