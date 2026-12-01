@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 30 30">
+<rect id="center" x="1" y="1" width="28" height="28" fill="@COLOUR_BACKGROUND@"/>
+<rect id="top" x="1" y="0" width="28" height="1" fill="@COLOUR_BACKGROUND@"/>
+<rect id="bottom" x="1" y="29" width="28" height="1" fill="@COLOUR_BACKGROUND@"/>
+<rect id="left" x="0" y="1" width="1" height="28" fill="@COLOUR_BACKGROUND@"/>
+<rect id="right" x="29" y="1" width="1" height="28" fill="@COLOUR_BACKGROUND@"/>
+<rect id="topleft" x="0" y="0" width="1" height="1" fill="@COLOUR_BACKGROUND@"/>
+<rect id="topright" x="29" y="0" width="1" height="1" fill="@COLOUR_BACKGROUND@"/>
+<rect id="bottomleft" x="0" y="29" width="1" height="1" fill="@COLOUR_BACKGROUND@"/>
+<rect id="bottomright" x="29" y="29" width="1" height="1" fill="@COLOUR_BACKGROUND@"/>
+<rect id="hint-top-margin" width="0" height="0"/>
+<rect id="hint-bottom-margin" width="0" height="0"/>
+<rect id="hint-left-margin" width="0" height="0"/>
+<rect id="hint-right-margin" width="0" height="0"/>
+</svg>

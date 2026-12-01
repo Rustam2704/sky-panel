@@ -620,7 +620,7 @@ mod tests {
         assert_eq!(list_position((2860, 2, 44, 44), (312, 46), SCREEN).0, 2880 - 312, "and at the right edge");
     }
 
-    const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+    const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
 
     fn test_ui() -> Ui {
         let session = crate::data::sessionconfig::SessionConfig {

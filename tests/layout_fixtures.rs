@@ -18,9 +18,9 @@ mod common;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/layout.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
-const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
-const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf");
-const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf");
+const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
+const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf");
+const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/DiabloCyr.ttf");
 
 fn json(path: &str) -> J {
     serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json")

@@ -4,7 +4,7 @@
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_NEEDS_PLASMASHELL=1
 scenario_prepare() {
     mkdir -p "$XDG_DATA_HOME/plasma/desktoptheme"
-    cp -a "/home/user/ai/claude/setup/.build/desktop/share/plasma/desktoptheme/sky" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
+    cp -a "$repo/.build/desktop/share/plasma/desktoptheme/sky" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
     printf '[Theme]\nname=sky\n' >"$XDG_CONFIG_HOME/plasmarc"
     printf '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" viewBox="0 0 8 8"><rect id="center" x="0" y="0" width="8" height="8" fill="none"/></svg>\n' \
         >"$XDG_DATA_HOME/plasma/desktoptheme/sky/widgets/background.svg"

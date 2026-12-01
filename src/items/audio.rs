@@ -382,13 +382,13 @@ mod tests {
     use crate::settings::pyvalue;
 
     fn theme() -> Value {
-        pyvalue::parse(include_str!("../../../setup/desktop/share/sky-desktop/theme.json")).expect("theme")
+        pyvalue::parse(include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json")).expect("theme")
     }
 
     fn glyphs() -> Glyphs {
         Glyphs::diablo(
-            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf")),
-            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/DiabloCyr.ttf")),
         )
         .expect("fonts")
     }

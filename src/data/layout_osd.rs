@@ -344,7 +344,7 @@ impl Model {
 mod tests {
     use super::*;
 
-    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
     const EN: [u8; 3] = [0x3b, 0x7d, 0xdd];
     const RU: [u8; 3] = [0x8f, 0x5b, 0x2e];
     const UA: [u8; 3] = [0xff, 0xd4, 0x47];

@@ -1,0 +1,8 @@
+[package]
+name = "sky-testbus"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Test-only helpers of the workspace: a private dbus-daemon that can activate nothing, and a scratch directory removed on drop"
+
+[dependencies]

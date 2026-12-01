@@ -98,7 +98,7 @@ fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,
 }
 #[test] #[ignore = "writes pictures for review"] fn pictures_audio_popup() {
     use crate::data::sessionconfig::SessionConfig;
-    let theme=include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
+    let theme=include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
     let mut ui=Ui::load(&|key|std::env::var(key).ok(),theme,&SessionConfig::default()).expect("theme and font");
     let root=std::path::Path::new("../setup/work/2026-11-14-menus/new"); std::fs::create_dir_all(root).expect("picture directory");
     let mut m=menu();

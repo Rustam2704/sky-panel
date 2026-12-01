@@ -83,7 +83,7 @@ pub fn palette_from_json(text: &str) -> Result<Palette, ThemeError> {
 }
 
 /// The theme the panel was built with: the repo's `theme.json` at build time.
-pub const BUILT_IN: &str = include_str!("../../setup/desktop/share/sky-desktop/theme.json");
+pub const BUILT_IN: &str = include_str!("../vendor/setup/desktop/share/sky-desktop/theme.json");
 
 /// The palette of [`BUILT_IN`] (the literal is what the repo file holds today; a test keeps the two equal).
 pub fn built_in_palette() -> Palette {
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn repo_theme_json_background() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
         let text = std::fs::read_to_string(path).unwrap();
         // value of the `background` token in the repo file today: #000000 (panel-background.svg is this colour)
         assert_eq!(background_from_json(&text).ok(), Some(Rgb(0, 0, 0)));
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn palette_reads_the_tokens_and_defaults_the_missing_ones() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
         let p = palette_from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!((p.background, p.text, p.dim, p.accent), (Rgb(0, 0, 0), Rgb(0xc6, 0xd0, 0xd9), Rgb(0x3f, 0x4a, 0x52), Rgb(0x0d, 0x8e, 0xcb)));
         let only_bg = palette_from_json(r##"{"background": "#12171a"}"##).unwrap();

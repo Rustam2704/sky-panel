@@ -311,7 +311,7 @@ impl Item for WifiItem {
 mod tests {
     use super::*;
 
-    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+    const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
 
     fn colors() -> NetColors {
         NetColors::from_theme(&std::fs::read_to_string(THEME).expect("theme")).expect("colours")

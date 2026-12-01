@@ -590,7 +590,7 @@ mod tests {
             "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts").into()),
             _ => None,
         };
-        let theme_text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+        let theme_text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
         let live = Live::load(env, theme_text, "breeze");
         assert!(live.glyphs.is_some(), "Live must cache parsed Glyphs");
 

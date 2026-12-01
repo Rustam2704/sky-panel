@@ -8,9 +8,9 @@ use crate::data::layout_osd::OsdTheme;
 use crate::render::text::TextEngine;
 use crate::wayland::output::Role;
 
-const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/Diablo.ttf");
-const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts/DiabloCyr.ttf");
-const THEME: &str = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
+const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf");
+const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/DiabloCyr.ttf");
+const THEME: &str = include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
 const WAVE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-19-wave/");
 
 /// The engine with the panel's faces, the theme, and the family the badge is drawn in.

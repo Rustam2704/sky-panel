@@ -1703,7 +1703,7 @@ mod app_tests {
     use std::time::Duration;
 
     const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
-    const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+    const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
 
     #[test]
     fn function_keys_reach_apps_only() {

@@ -1291,7 +1291,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sky-strings",
  "sky-testbus",
  "smithay-client-toolkit",
  "tiny-skia",
@@ -1302,13 +1301,6 @@ dependencies = [
  "wayland-scanner",
  "xkbcommon",
  "zbus",
-]
-
-[[package]]
-name = "sky-strings"
-version = "0.1.0"
-dependencies = [
- "serde_json",
 ]
 
 [[package]]

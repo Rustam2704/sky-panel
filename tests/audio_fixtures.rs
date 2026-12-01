@@ -24,7 +24,7 @@ use sky_panel::settings::{Env, FcFailure, FcMatch, LookOf, load_text, look};
 mod common;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/audio.json");
-const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 const FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts");
 

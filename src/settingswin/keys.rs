@@ -21,7 +21,7 @@ const IFACE: &str = "org.sky.Keys";
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 660;
 #[cfg(test)]
-const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
 
 // This window has no matching Strings keys yet; keep its English copy together.
 const TITLE: &str = "Shortcuts";

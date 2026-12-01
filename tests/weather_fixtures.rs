@@ -27,9 +27,9 @@ mod common;
 use common::{diff, load};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const SHARE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop");
+const SHARE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop");
 const FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts");
-const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/sky-desktop/theme.json");
+const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
 const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/oracle/thresholds.json");
 const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures");
 const W_NOW: f64 = 1_800_000_000.0;
@@ -419,7 +419,10 @@ fn qt_image_path_equals_the_oracle_at_dpr_one() {
     let mut n = 0;
     let mut worst = 0u8;
     for e in manifest["pictures"].as_array().expect("pictures").iter().filter(|e| e["item"] == "weather") {
-        let src = Pixmap::load_png(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../setup").join(e["fixture_png"].as_str().expect("png"))).expect("fixture png");
+        // The manifest was written while the panel was `rust/sky-panel` of setup (until 27.11.2026): its own fixtures are named from there.
+        let named = e["fixture_png"].as_str().expect("png");
+        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src = Pixmap::load_png(named.strip_prefix("rust/sky-panel/").map_or_else(|| project.join("../setup").join(named), |own| project.join(own))).expect("fixture png");
         let want = load(e["scales"]["1.0"]["file"].as_str().expect("file"));
         let got = sky_panel::items::weather::device_picture(&src, f64::from(src.width()) / 1.4, f64::from(src.height()) / 1.4, 1.0).expect("scaled");
         let d = diff(&got, &want, false).expect("diff");

@@ -576,7 +576,7 @@ mod tests {
 
     impl Rig {
         fn new() -> Rig {
-            let text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+            let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
             let env = |k: &str| std::env::var(k).ok();
             let session = crate::data::sessionconfig::SessionConfig::read(&env);
             Rig { ui: Ui::load(&env, text, &session).expect("ui"), st: GuiState::default(), pal: Pal::from_theme(text) }

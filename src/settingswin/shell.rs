@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn category_pressed_state_differs_from_hover() {
-        let text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+        let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
         let pal = Pal::from_theme(text);
         let env = |k: &str| std::env::var(k).ok();
         let session = crate::data::sessionconfig::SessionConfig::read(&env);
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn prompt_frame_applies_on_enter_key() {
-        let text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+        let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
         let pal = Pal::from_theme(text);
         let env = |k: &str| std::env::var(k).ok();
         let session = crate::data::sessionconfig::SessionConfig::read(&env);
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn footer_and_prompt_buttons_evaluate_left_to_right_for_tab_order() {
-        let text = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+        let text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
         let pal = Pal::from_theme(text);
         let env = |k: &str| std::env::var(k).ok();
         let session = crate::data::sessionconfig::SessionConfig::read(&env);

@@ -125,7 +125,7 @@ fn changed_height_closes() {
 #[ignore = "writes pictures for review"]
 fn pictures() {
     use crate::data::sessionconfig::SessionConfig;
-    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
     let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
     let root = std::path::Path::new("../setup/work/2026-11-14-menus/new");
     std::fs::create_dir_all(root).expect("picture directory");
@@ -145,9 +145,9 @@ fn mode_descriptions_come_from_the_tlp_keys_of_every_language() {
     let descriptions: Vec<_> = scene.items.iter().filter_map(|i| if let scene::Draw::Mode { description, .. } = &i.draw { Some(description.as_str()) } else { None }).collect();
     assert_eq!(descriptions, ["Performance on the charger, power saver on battery", "Full speed, turbo on", "Balanced speed and power use", "No turbo, CPU capped at 60 %, deepest PCIe power saving"]);
     for (lang, text) in [
-        ("en", include_str!("../../../../setup/desktop/share/sky-desktop/strings/en.json")),
-        ("ua", include_str!("../../../../setup/desktop/share/sky-desktop/strings/ua.json")),
-        ("ru", include_str!("../../../../setup/desktop/share/sky-desktop/strings/ru.json")),
+        ("en", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/en.json")),
+        ("ua", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ua.json")),
+        ("ru", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ru.json")),
     ] {
         let dict: std::collections::HashMap<String, serde_json::Value> = serde_json::from_str(text).expect("strings file");
         for (_, _, key) in scene::MODES {

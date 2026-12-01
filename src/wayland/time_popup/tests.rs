@@ -40,7 +40,7 @@ fn wait(menu: &mut TimeMenu, wake: &mpsc::Receiver<()>) -> Refresh {
 }
 
 fn ui() -> Ui {
-    let theme = include_str!("../../../../setup/desktop/share/sky-desktop/theme.json");
+    let theme = include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
     Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font")
 }
 
@@ -231,7 +231,7 @@ fn picture_menu(hhmmss: &str) -> TimeMenu {
 #[test]
 #[ignore = "writes the clock menu's pictures for the comparison with the old menu"]
 fn time_popup_pictures() {
-    let dir = Path::new("/home/user/ai/claude/setup/work/2026-11-18-time-menu/new");
+    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-18-time-menu/new"));
     std::fs::create_dir_all(dir).expect("picture directory");
     let mut ui = ui();
     let mut menu = picture_menu("224442");

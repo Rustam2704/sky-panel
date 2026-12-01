@@ -12,12 +12,16 @@
   `systemctl --user restart sky-panel.service`; перезапуск — только по слову владельца.
 
 ## Связи с setup (`../setup`, папки лежат рядом)
-- Отсюда читается из setup: `rust/sky-strings`, `rust/sky-testbus` (зависимости по пути), тема
-  `desktop/share/sky-desktop/theme.json` (вшита в программу), шрифты, значки, переводы, картинки-образцы в `work/`.
-  Стенду нужны `tools/kwin-bench` и сборки соседних демонов в `setup/rust/target`. Эти файлы принадлежат setup:
-  менять их — задача сессии setup.
+- Программа собирается без setup (с 01.12.2026, для сборки на GitHub): файлы setup, с которыми она строится, лежат копиями в
+  `vendor/setup/` — тема `theme.json`, переводы, шрифты Diablo, рамка диалогов, картинки погоды, крейт `sky-testbus` (список —
+  `vendor/setup/FILES`, коммит setup — `vendor/setup/ORIGIN`). Хозяин этих файлов — setup: менять их там, сюда брать `make vendor`;
+  тест `tests/vendor_fresh.rs` падает, пока копия отстала. Читалка переводов — свой модуль `src/data/strings.rs` (у setup свой
+  крейт `sky-strings`; общий у них только формат файлов).
+- Только на машине владельца, из `../setup`: образцы тестов в `work/…` (картинки-оракулы, снимки настроек), шрифт Consolas
+  (`desktop/share/fonts`, в открытый репозиторий не кладётся), маска значка GPU. Стенду нужны `tools/kwin-bench` и сборки соседних
+  демонов в `setup/rust/target`.
 - Библиотеку `sky_panel` по пути берут: календарь `../light-year` и два крейта setup — `rust/sky-genmond`,
   `rust/open-path`. Смена публичных функций `settingswin`, `settings`, `dbus`, `render::text`,
-  `wayland::{surfaces,protocols}` ломает их сборку; смена зависимостей в `Cargo.toml` требует обновить `Cargo.lock`
+  `wayland::{surfaces,protocols}`, `data::{strings,sessionconfig}`, `theme::BUILT_IN` ломает их сборку; смена зависимостей в `Cargo.toml` требует обновить `Cargo.lock`
   в `setup/rust` и в `light-year` (там сборка идёт с `--locked`). О такой правке сообщать этим проектам.
 - Общий реестр находок и вопросов — `../setup/REGISTER.md`.

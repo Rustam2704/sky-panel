@@ -928,7 +928,7 @@ mod tests {
     const DEJAVU: &str = "/usr/share/fonts/TTF/DejaVuSans.ttf";
 
     fn fallback_fixture() -> Option<(TextEngine, TextStyle, PathBuf)> {
-        let dir = Path::new("/home/user/ai/claude/setup/desktop/share/fonts");
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts"));
         if !Path::new(DEJAVU).exists() || !dir.exists() {
             eprintln!("fallback test skipped: required font directory or DejaVu Sans is missing");
             return None;

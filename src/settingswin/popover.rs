@@ -423,7 +423,7 @@ mod tests {
     use crate::settingswin::kit::{GuiState, Pass};
     use tiny_skia::Pixmap;
 
-    const THEME: &str = include_str!("../../../setup/desktop/share/sky-desktop/theme.json");
+    const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
 
     struct Rig {
         ui: Ui,

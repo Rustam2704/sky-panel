@@ -1,0 +1,38 @@
+{
+  "_": "Single source of style. Configs use @COLOUR_KEY@ / @RGB_KEY@ / @HEX_KEY@ / @FONT@ tokens, Python reads THEME.",
+
+  "background": "#000000",
+  "surface": "#12171a",
+  "surface_raised": "#1b2329",
+  "border": "#1e262c",
+  "foreground": "#dfe8ee",
+  "text": "#c6d0d9",
+  "muted": "#5b6b76",
+  "dim": "#3f4a52",
+
+  "accent": "#0d8ecb",
+  "light": "#48daf9",
+  "fan_dark": "#21343d",
+  "orange": "#e0772a",
+  "violet": "#8a4dff",
+  "terminal_blue": "#348CD2",
+  "blood": "#b3141a",
+
+  "warning": "#febc2e",
+  "danger": "#ff5f57",
+  "success": "#28c840",
+  "success_dark": "#22a838",
+  "highlight": "#ffd166",
+
+  "_star_tints": "sky-stars: white, faint blue-white, warm white, faint yellow, faint orange - all near white on purpose; tune here",
+  "star_tints": ["#dfe8ee", "#d2e0f2", "#eee8e0", "#f0e8ce", "#f2dfc6"],
+
+  "layouts": {"EN": "#3b7ddd", "RU": "#8f5b2e", "UA": "#ffd447"},
+
+  "font": "Consolas",
+  "mono_font": "JetBrainsMono Nerd Font",
+  "panel_font": "Diablo 18",
+  "panel_gap": 12,
+  "panel_gap_inner": 6,
+  "icons": {"latency": "󰓅", "cpu": "", "memory": ""}
+}
