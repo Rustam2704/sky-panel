@@ -5,3 +5,9 @@
 # freezes on seek). Speed of agent builds is not a goal here (CLAUDE.md, Delegation); the desktop staying smooth is.
 [build]
 jobs = 6
+
+# The published build is named x86_64-v3-linux-gnu (the update engine's platform key for x86-64), so it is built as
+# one: AVX2, BMI2, FMA. A binary built with it stops with SIGILL on a CPU without them; install.sh checks before it
+# installs. A RUSTFLAGS variable overrides this line.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

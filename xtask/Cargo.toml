@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+description = "sky-panel's release tool: install, dist, keygen, manifest, publish (the shared rustam-release with the panel's names)"
+publish = false
+
+[dependencies]
+# The shared release tool (a crate of rustam), pinned to the same commit as the update engine.
+rustam-release = { git = "https://github.com/Rustam2704/rustam", rev = "0a260bba82b9a2fa297dc2d664b22e9f6d65c05d" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

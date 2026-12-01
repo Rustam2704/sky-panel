@@ -39,6 +39,6 @@ Slice=session.slice
 # no watchdog and no cleanup unit: the panel resets the files it publishes itself at every start (step 1.8)
 TimeoutStopSec=5
 
-# Installed and enabled by `make install` of this project
+# Part of every build (dist/ -> share/systemd/user/ of the package); `sky-panel install` and `update` put it in ~/.local/share/systemd/user and enable it
 [Install]
 WantedBy=graphical-session.target

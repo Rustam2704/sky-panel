@@ -17,8 +17,25 @@ sudo pacman -S --needed base-devel pkgconf freetype2 libpulse libxkbcommon wayla
 cargo build --release --locked
 ```
 
-`make install` builds the release, puts the program into `~/.local/bin/sky-panel` and installs the systemd user unit
-`sky-panel.service`. The running panel is replaced only by `systemctl --user restart sky-panel.service`.
+`make install` builds the release and installs it as a build of its own under `~/.local/share/sky-panel/versions/`, with
+the link `~/.local/bin/sky-panel` and the systemd user unit `sky-panel.service`. The running panel is replaced only by
+`systemctl --user restart sky-panel.service`.
+
+## Releases and updates
+
+A published build is installed with
+
+```sh
+curl -fsSL https://github.com/Rustam2704/sky-panel/releases/latest/download/install.sh | sh
+```
+
+and updates itself: `sky-panel update` downloads the newest release, checks its signature against the keys compiled into
+the program (`src/update-keys.txt`), installs it next to the running build and restarts the panel on it; a build that does
+not come up is taken back. `sky-panel update --check` only looks, `sky-panel update --back` returns to the build before.
+The update code is the shared engine of [rustam](https://github.com/Rustam2704/rustam).
+
+A release is built by GitHub (`.github/workflows/release.yml`: x86-64 with AVX2 and ARM64, left as a draft) and signed and
+published from the owner's machine with `cargo run -p xtask -- publish`.
 
 ## Tests
 
@@ -35,4 +52,5 @@ machine or need the Consolas font; without the feature those are listed as ignor
 - `protocols/` — Wayland protocol descriptions of KDE Plasma (LGPL-2.1-or-later) and wlroots (MIT); `protocols/SOURCES.txt`
   names where each comes from.
 - `bench/` — scenarios that drive the panel on a separate KWin.
-- `units/sky-panel.service` — the systemd user unit.
+- `dist/sky-panel.service` — the systemd user unit, part of every build.
+- `xtask/` — the release tool (`cargo run -p xtask -- --help`); `install.sh` — the first install of a published build.

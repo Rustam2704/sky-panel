@@ -13,7 +13,7 @@
 # slows the loop, the unit is never `failed` (start-limit-hit) and comes back by itself with both docks, OnFailure ran.
 # StartLimitIntervalSec / StartLimitBurst are read from the unit file under test, never repeated here (REGISTER P188).
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
-UNIT_REL=units/sky-panel.service
+UNIT_REL=dist/sky-panel.service
 scenario_prepare() {   # outside the bench: the private manager and its control server (nothing of the live manager is used)
     local sd=$PANEL_BENCH_DIR/sd
     mkdir -p -m 700 "$sd/rt" "$sd/cfg/systemd/user" "$sd/plog"

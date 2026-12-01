@@ -70,6 +70,8 @@ expect_used = "deny"
 
 # The project is its own workspace (moved out of setup/rust on 27.11.2026); the profiles are the ones it was built with there.
 [workspace]
+# xtask is the release tool (install, dist, keygen, manifest, publish); `cargo build` and `cargo test` here stay the panel's
+members = [".", "xtask"]
 resolver = "3"
 
 [profile.release]

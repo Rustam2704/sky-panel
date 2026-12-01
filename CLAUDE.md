@@ -6,10 +6,18 @@
 ## Что где
 - `src/`, `tests/`, `examples/`, `protocols/` — крейт (библиотека `sky_panel` + программа `sky-panel`).
 - `bench/` — стенд панели на отдельном KWin (`bench/run.sh <сценарий>`, описание в `bench/README.md`).
-- `units/sky-panel.service` — юнит; ставит его `make install` этого проекта.
-- `make test` — проверки стенда без экрана, `cargo test`, `cargo clippy -D warnings`. `make install` — сборка release,
-  программа в `~/.local/bin/sky-panel` (прежняя — в `.backup/<время>/`), юнит. Работающая панель остаётся старой до
-  `systemctl --user restart sky-panel.service`; перезапуск — только по слову владельца.
+- `dist/sky-panel.service` — юнит, часть каждой сборки. `xtask/` — инструмент установки и релиза, `install.sh` — первая установка
+  опубликованной сборки, `.github/workflows/release.yml` — сборка релиза на GitHub (черновик).
+- `make test` — проверки стенда без экрана, `cargo test` с образцами владельца (`--features owner-samples`), `cargo clippy
+  -D warnings`. `make install` — сборка release и установка отдельной сборкой в `~/.local/share/sky-panel/versions/<сборка>/`
+  (ссылки `current`, `previous`, `~/.local/bin/sky-panel`; юнит — в `~/.local/share/systemd/user/`). Работающая панель остаётся
+  старой до `systemctl --user restart sky-panel.service`; перезапуск — только по слову владельца.
+- Обновление — общий движок rustam (`rustam-update`, `rustam-build`, `rustam-release` из `github.com/Rustam2704/rustam` по
+  номеру коммита; правки движка — в проекте rustam). Сторона панели — `src/update.rs`: `sky-panel update [--check|--back]`
+  переключает сборку и перезапускает службу, не поднявшуюся сборку возвращает; `install` не перезапускает никогда. Код за
+  feature `update` (по умолчанию включена; тем, кто берёт библиотеку, — `default-features = false`).
+- Релиз: ветка `release/<что угодно>` или запуск workflow вручную → черновик на GitHub → на машине владельца
+  `cargo run -p xtask -- publish --version <V> --key secrets/<ключ>` (подпись, публикация). Ключи релизов — только в `secrets/`.
 
 ## Открытый репозиторий (с 02.12.2026)
 - `https://github.com/Rustam2704/sky-panel`, публикуется только `master` (и ветки `release/*` для сборки релиза). История
