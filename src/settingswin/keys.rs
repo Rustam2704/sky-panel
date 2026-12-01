@@ -297,7 +297,7 @@ mod tests {
     use crate::wayland::surfaces::Ui;
     use tiny_skia::Pixmap;
 
-    const FIXTURE: &str = include_str!("../../../setup/work/2026-11-19-setup78/keys/kglobalshortcutsrc.live");
+    const FIXTURE: &str = include_str!("../../tests/fixtures/kglobalshortcutsrc.live");
 
     #[test]
     fn keys_search_matches_every_word_across_action_and_keys() {
