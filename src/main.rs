@@ -5,6 +5,9 @@
 fn main() {
     sky_panel::notify::take_from_environment();
     let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = sky_panel::update::main(&args[1..]) {
+        std::process::exit(code);
+    }
     if args.get(1).map(String::as_str) == Some("set") {
         std::process::exit(sky_panel::cli::set_main(&args[2..]));
     }
@@ -27,7 +30,7 @@ fn main() {
     // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
     if let Some(word) = args.get(1) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel weather-locate         find the place (Wi-Fi, else IP), store it, refresh the forecast; print the place");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel weather-locate         find the place (Wi-Fi, else IP), store it, refresh the forecast; print the place\n       sky-panel --version              print the build version\n       sky-panel platform               print the update platform\n       sky-panel package <dir>          seal a package and print its id\n       sky-panel install <dir> [--prefix <P>] install a package\n       sky-panel update [--check|--back] check, install, or go back");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }

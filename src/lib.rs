@@ -21,3 +21,4 @@ pub mod start;
 pub mod theme;
 pub mod tray;
 pub mod wayland;
+#[cfg(feature = "update")] pub mod update;

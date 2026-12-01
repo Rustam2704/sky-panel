@@ -1,0 +1,590 @@
+//! Install, update, and go back through the shared update library.
+use rustam_build::Build;
+use rustam_update::app::App;
+use rustam_update::command::{self, Back, Newer, NotHere};
+use rustam_update::feed::{self, Check};
+use rustam_update::fetch::{self, Stage};
+use rustam_update::layout::{self, Dirs, Lock, Package, Step};
+use rustam_update::net::Net;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const UNIT_FILE: &str = "share/systemd/user/sky-panel.service";
+pub const UNIT: &str = "sky-panel.service";
+pub const APP: App = App {
+    name: "sky-panel",
+    binaries: &["sky-panel"],
+    window: "sky-panel",
+    answers: "sky-panel",
+    feed: "https://github.com/Rustam2704/sky-panel/releases/latest/download/update.json",
+    feed_variable: "SKY_PANEL_UPDATE_FEED",
+    keys: include_str!("update-keys.txt"),
+    desktop: false,
+    icons: false,
+    files: &[UNIT_FILE],
+    may_hold: (
+        "expected the program sky-panel or its unit under share/",
+        "expected the program sky-panel or share/systemd/user/sky-panel.service",
+    ),
+};
+
+pub fn own() -> Build { rustam_build::own!() }
+pub fn version_line() -> String { own().line("sky-panel") }
+
+pub trait Manager {
+    fn daemon_reload(&mut self) -> Result<(), String>;
+    fn is_active(&mut self, unit: &str) -> bool;
+    fn restart(&mut self, unit: &str) -> Result<(), String>;
+    fn enable(&mut self, unit: &str) -> Result<(), String>;
+    fn inside(&self, unit: &str) -> bool;
+}
+
+pub struct Systemctl;
+
+fn systemctl(args: &[&str]) -> Result<(), String> {
+    let output = Command::new("systemctl").arg("--user").args(args)
+        .stdin(Stdio::null()).output()
+        .map_err(|error| format!("systemctl --user {}: {error}", args.join(" ")))?;
+    if output.status.success() { return Ok(()); }
+    let start = output.stderr.len().saturating_sub(300);
+    let detail = String::from_utf8_lossy(&output.stderr[start..]);
+    let detail = detail.trim();
+    if detail.is_empty() {
+        Err(format!("systemctl --user {}: {}", args.join(" "), output.status))
+    } else {
+        Err(format!("systemctl --user {}: {detail}", args.join(" ")))
+    }
+}
+
+impl Manager for Systemctl {
+    fn daemon_reload(&mut self) -> Result<(), String> { systemctl(&["daemon-reload"]) }
+    fn is_active(&mut self, unit: &str) -> bool { systemctl(&["is-active", "--quiet", unit]).is_ok() }
+    fn restart(&mut self, unit: &str) -> Result<(), String> { systemctl(&["restart", unit]) }
+    fn enable(&mut self, unit: &str) -> Result<(), String> { systemctl(&["reenable", unit]) }
+    fn inside(&self, unit: &str) -> bool {
+        fs::read_to_string("/proc/self/cgroup").is_ok_and(|text| cgroup_names(&text, unit))
+    }
+}
+
+fn cgroup_names(text: &str, unit: &str) -> bool {
+    let segment = format!("/{unit}");
+    text.lines().filter_map(|line| line.splitn(3, ':').nth(2))
+        .any(|path| path.ends_with(&segment) || path.contains(&format!("{segment}/")))
+}
+
+pub fn package(dir: &Path) -> Result<String, String> {
+    Package::seal(&APP, dir, &own()).map(|package| package.id).map_err(|error| error.to_string())
+}
+
+pub fn retire_old_unit(config_home: &Path, dirs: &Dirs) -> io::Result<bool> {
+    let new = dirs.data.join("systemd/user").join(UNIT);
+    let old = config_home.join("systemd/user").join(UNIT);
+    if !new.is_file() { return Ok(false); }
+    match fs::symlink_metadata(&old) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            fs::remove_file(old)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Placed { label: String, fresh: bool },
+    Current { label: String, changed: bool },
+    File { path: PathBuf, changed: bool },
+    OldUnitRemoved(PathBuf),
+    Reloaded,
+    Enabled,
+    NotRunning,
+    Restarting,
+    Restarted { label: String },
+    CameBack { label: String, why: String },
+    StillDown { why: String },
+    Checking,
+    UpToDate { label: String },
+    Available { version: String },
+    Stage(String),
+    NoBuild { version: String },
+    Note(String),
+}
+
+impl Event {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Placed { label, fresh: true } => format!("placed {label}"),
+            Self::Placed { label, fresh: false } => format!("already placed {label}"),
+            Self::Current { label, changed: true } => format!("current build is {label}"),
+            Self::Current { label, changed: false } => format!("current build remains {label}"),
+            Self::File { path, changed: true } => format!("installed {}", path.display()),
+            Self::File { path, changed: false } => format!("unchanged {}", path.display()),
+            Self::OldUnitRemoved(path) => format!("removed old unit {}", path.display()),
+            Self::Reloaded => "reloaded systemd user units".into(),
+            Self::Enabled => format!("enabled {UNIT}"),
+            Self::NotRunning => "the panel is not running: nothing restarted".into(),
+            Self::Restarting => format!("restarting {UNIT}"),
+            Self::Restarted { label } => format!("running sky-panel {label}"),
+            Self::CameBack { label, why } => format!("the new build did not come up; the panel is back on {label}: {why}"),
+            Self::StillDown { why } => format!("the panel is still down: {why}"),
+            Self::Checking => "checking for updates".into(),
+            Self::UpToDate { label } => format!("sky-panel {label} is up to date"),
+            Self::Available { version } => format!("sky-panel {version} is available"),
+            Self::Stage(text) | Self::Note(text) => text.clone(),
+            Self::NoBuild { version } => format!("no build for this platform in {version}"),
+        }
+    }
+}
+
+fn unit_changed(steps: &[Step]) -> bool {
+    steps.iter().any(|step| step.changed && step.path.ends_with("systemd/user/sky-panel.service"))
+}
+
+fn unit_ready(
+    dirs: &Dirs, config_home: Option<&Path>, steps: &[Step],
+    manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let Some(config_home) = config_home else { return Ok(()) };
+    let old = config_home.join("systemd/user").join(UNIT);
+    let removed = retire_old_unit(config_home, dirs).map_err(|error| error.to_string())?;
+    if removed { tell(Event::OldUnitRemoved(old)); }
+    if removed || unit_changed(steps) {
+        manager.daemon_reload()?;
+        tell(Event::Reloaded);
+        manager.enable(UNIT)?;
+        tell(Event::Enabled);
+    }
+    Ok(())
+}
+
+fn label(dirs: &Dirs, id: &str) -> String {
+    layout::build_of(dirs, id).map_or_else(|| id.to_owned(), |build| build.label())
+}
+
+pub fn install(
+    dirs: &Dirs, config_home: Option<&Path>, dir: &Path,
+    manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
+    let placed = command::place(dirs, &lock, dir).map_err(|error| error.to_string())?;
+    tell(Event::Placed { label: placed.label.clone(), fresh: placed.fresh });
+    let current = command::make_current(dirs, &lock, &placed.id).map_err(|error| error.to_string())?;
+    tell(Event::Current { label: placed.label, changed: current.changed });
+    for step in &current.steps {
+        tell(Event::File { path: step.path.clone(), changed: step.changed });
+    }
+    unit_ready(dirs, config_home, &current.steps, manager, tell)?;
+    if config_home.is_some() && manager.is_active(UNIT) {
+        tell(Event::Note("the running panel is the old one until: systemctl --user restart sky-panel.service".into()));
+    }
+    Ok(())
+}
+
+/// Makes `id` the installed build and the running panel; a build that does not come up is taken back.
+pub fn go_to(
+    dirs: &Dirs, config_home: Option<&Path>, id: &str,
+    manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
+    let was = layout::current(dirs);
+    let current = command::make_current(dirs, &lock, id).map_err(|error| error.to_string())?;
+    let new_label = label(dirs, id);
+    tell(Event::Current { label: new_label.clone(), changed: current.changed });
+    for step in &current.steps {
+        tell(Event::File { path: step.path.clone(), changed: step.changed });
+    }
+    unit_ready(dirs, config_home, &current.steps, manager, tell)?;
+    if !manager.is_active(UNIT) {
+        tell(Event::NotRunning);
+        layout::clear_failed(dirs, &lock).map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    tell(Event::Restarting);
+    match manager.restart(UNIT) {
+        Ok(()) => {
+            layout::clear_failed(dirs, &lock).map_err(|error| error.to_string())?;
+            tell(Event::Restarted { label: new_label });
+            Ok(())
+        }
+        Err(why) => {
+            let _undone = layout::undo_switch(dirs, &lock, id).map_err(|error| error.to_string())?;
+            layout::mark_failed(dirs, &lock, id).map_err(|error| error.to_string())?;
+            let steps = layout::make_true(dirs, &lock).map_err(|error| error.to_string())?;
+            if unit_changed(&steps) {
+                manager.daemon_reload()?;
+                tell(Event::Reloaded);
+            }
+            match manager.restart(UNIT) {
+                Ok(()) => {
+                    let old_label = was.as_deref().map_or_else(|| "unknown".into(), |old| label(dirs, old));
+                    tell(Event::CameBack { label: old_label, why: why.clone() });
+                    Err(format!("sky-panel {new_label} did not come up: {why}"))
+                }
+                Err(second) => {
+                    tell(Event::StillDown { why: second.clone() });
+                    Err(format!("sky-panel {new_label} did not come up: {why}; restart of previous build failed: {second}"))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Update, Check, Back }
+
+fn config_home(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
+    if let Some(path) = env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        return Ok(path);
+    }
+    env("HOME").map(PathBuf::from).map(|path| path.join(".config"))
+        .ok_or_else(|| "HOME is not set".into())
+}
+
+pub fn update(
+    mode: Mode, env: &dyn Fn(&str) -> Option<OsString>, exe: &Path,
+    manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    if mode != Mode::Check && manager.inside(UNIT) {
+        return Err("this command restarts the panel, so it cannot run inside sky-panel.service; run it from a terminal or as a unit of its own".into());
+    }
+    let dirs = Dirs::from_env(&APP, env).map_err(|error| error.to_string())?;
+    let cache = fetch::cache_dir(&APP, env).map_err(|error| error.to_string())?;
+    let origin = layout::origin(&dirs, exe);
+    let net = Net::new(&APP.user_agent(&own()));
+    let check = || feed::check(&net, &feed::address(&APP, env), &APP.keys(), &own(), feed::platform());
+    match mode {
+        Mode::Check => {
+            tell(Event::Checking);
+            match check() {
+                Check::UpToDate => tell(Event::UpToDate { label: own().label() }),
+                Check::Available(release) => tell(Event::Available { version: release.version }),
+                Check::NoBuildForThisPlatform { version } => tell(Event::NoBuild { version }),
+                Check::Failed(why) => return Err(why.text(&APP)),
+            }
+            Ok(())
+        }
+        Mode::Update => {
+            let events = RefCell::new(tell);
+            let last_percent = Cell::new(None);
+            let mut available = |release: &feed::Release| {
+                (events.borrow_mut())(Event::Available { version: release.version.clone() });
+            };
+            let mut progress = |stage: Stage| {
+                let text = match stage {
+                    Stage::Downloading { done, total } => {
+                        let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                        if last_percent.replace(Some(percent)) == Some(percent) { return; }
+                        format!("downloading {percent} %")
+                    }
+                    Stage::Checking => "checking".into(),
+                    Stage::Unpacking => "unpacking".into(),
+                    Stage::Adding => "installing".into(),
+                };
+                (events.borrow_mut())(Event::Stage(text));
+            };
+            let result = command::newer(&dirs, &cache, &origin, &check, &net, &mut available, &mut progress);
+            let tell = events.into_inner();
+            match result {
+                Newer::NotHere(NotHere::Developer) => Err("this is a developer build: it is replaced by 'make install', not by an update".into()),
+                Newer::NotHere(NotHere::Outside) => Err("this sky-panel does not run from its install folder (~/.local/share/sky-panel/versions): install a release first".into()),
+                Newer::Busy => Err("another update is running".into()),
+                Newer::NoLock(why) => Err(why),
+                Newer::UpToDate => { tell(Event::UpToDate { label: own().label() }); Ok(()) }
+                Newer::NoBuildForThisPlatform { version } => { tell(Event::NoBuild { version }); Ok(()) }
+                Newer::CheckFailed(why) => Err(why.text(&APP)),
+                Newer::FetchFailed(why) => Err(why.text()),
+                Newer::Fetched { fetched, one: _one, .. } => {
+                    go_to(&dirs, Some(&config_home(env)?), &fetched.id, manager, tell)
+                }
+            }
+        }
+        Mode::Back => match command::back(&dirs, &cache) {
+            Back::Busy => Err("another update is running".into()),
+            Back::NoLock(why) => Err(why),
+            Back::NoPrevious => Err("there is no previous build to go back to".into()),
+            Back::Previous { id, one: _one } => go_to(&dirs, Some(&config_home(env)?), &id, manager, tell),
+        },
+    }
+}
+
+fn usage() -> i32 {
+    eprintln!("usage: sky-panel --version | platform | package <dir> | install <dir> [--prefix <P>] | update [--check|--back]");
+    2
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let mut manager = Systemctl;
+    let mut tell = |event: Event| println!("{}", event.text());
+    let env = |name: &str| std::env::var_os(name);
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") if args.len() == 1 => {
+            println!("{}", version_line());
+            Ok(())
+        }
+        Some("platform") if args.len() == 1 => {
+            println!("{}", feed::platform());
+            Ok(())
+        }
+        Some("package") if args.len() == 2 => {
+            println!("{}", package(Path::new(&args[1]))?);
+            Ok(())
+        }
+        Some("install") => {
+            let mut dir = None;
+            let mut prefix = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--prefix" {
+                    if prefix.is_some() || i + 1 >= args.len() { return Err("usage".into()); }
+                    prefix = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else if dir.is_none() && !args[i].starts_with('-') {
+                    dir = Some(PathBuf::from(&args[i]));
+                    i += 1;
+                } else {
+                    return Err("usage".into());
+                }
+            }
+            let Some(dir) = dir else { return Err("usage".into()) };
+            if let Some(prefix) = prefix {
+                let prefix = if prefix.is_absolute() { prefix } else {
+                    std::env::current_dir().map_err(|error| error.to_string())?.join(prefix)
+                };
+                install(&Dirs::under(&APP, &prefix), None, &dir, &mut manager, &mut tell)
+            } else {
+                let dirs = Dirs::from_env(&APP, &env).map_err(|error| error.to_string())?;
+                install(&dirs, Some(&config_home(&env)?), &dir, &mut manager, &mut tell)
+            }
+        }
+        Some("update") => {
+            let mode = match args.get(1).map(String::as_str) {
+                None => Mode::Update,
+                Some("--check") if args.len() == 2 => Mode::Check,
+                Some("--back") if args.len() == 2 => Mode::Back,
+                _ => return Err("usage".into()),
+            };
+            let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+            update(mode, &env, &exe, &mut manager, &mut tell)
+        }
+        _ => Err("usage".into()),
+    }
+}
+
+pub fn main(args: &[String]) -> Option<i32> {
+    let word = args.first()?.as_str();
+    if !matches!(word, "--version" | "-V" | "platform" | "package" | "install" | "update") {
+        return None;
+    }
+    if matches!(word, "--version" | "-V" | "platform") && args.len() != 1 { return Some(usage()); }
+    if word == "package" && args.len() != 2 { return Some(usage()); }
+    match run(args) {
+        Ok(()) => Some(0),
+        Err(error) if error == "usage" => Some(usage()),
+        Err(error) => {
+            eprintln!("sky-panel: {error}");
+            Some(1)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("sky-panel-update-{}-{name}", std::process::id()));
+            if path.exists() { fs::remove_dir_all(&path).unwrap(); }
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path { &self.0 }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        calls: Vec<String>,
+        active: bool,
+        inside: bool,
+        restarts: VecDeque<Result<(), String>>,
+    }
+    impl Manager for Fake {
+        fn daemon_reload(&mut self) -> Result<(), String> {
+            self.calls.push("daemon_reload".into());
+            Ok(())
+        }
+        fn is_active(&mut self, _unit: &str) -> bool {
+            self.calls.push("is_active".into());
+            self.active
+        }
+        fn restart(&mut self, _unit: &str) -> Result<(), String> {
+            self.calls.push("restart".into());
+            self.restarts.pop_front().unwrap_or(Ok(()))
+        }
+        fn enable(&mut self, _unit: &str) -> Result<(), String> {
+            self.calls.push("enable".into());
+            Ok(())
+        }
+        fn inside(&self, _unit: &str) -> bool { self.inside }
+    }
+
+    fn sealed(parent: &Path, name: &str, version: &str) -> Package {
+        let dir = parent.join(name);
+        fs::create_dir_all(dir.join("share/systemd/user")).unwrap();
+        fs::write(dir.join("sky-panel"), name).unwrap();
+        fs::set_permissions(dir.join("sky-panel"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join(UNIT_FILE), format!("[Unit]\nDescription={name}\n")).unwrap();
+        Package::seal(&APP, &dir, &Build {
+            version: version.into(), release: true, commit: None, commit_time: None, dirty: false,
+        }).unwrap()
+    }
+
+    fn add(dirs: &Dirs, package: &Package) {
+        let lock = Lock::take(dirs).unwrap();
+        let _placed = command::place(dirs, &lock, &package.dir).unwrap();
+    }
+
+    #[test]
+    fn prefix_install_never_calls_manager() {
+        let temp = Temp::new("prefix-install");
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let package = sealed(temp.path(), "one", "1.0");
+        let mut fake = Fake::default();
+        install(&dirs, None, &package.dir, &mut fake, &mut |_| {}).unwrap();
+        assert_eq!(layout::current(&dirs).as_deref(), Some(package.id.as_str()));
+        assert!(fs::symlink_metadata(temp.path().join("prefix/bin/sky-panel")).unwrap().file_type().is_symlink());
+        assert!(temp.path().join("prefix/share/systemd/user/sky-panel.service").is_file());
+        assert!(fake.calls.is_empty());
+    }
+
+    #[test]
+    fn old_unit_is_retired_once() {
+        let temp = Temp::new("old-unit");
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let package = sealed(temp.path(), "one", "1.0");
+        let config = temp.path().join("config");
+        fs::create_dir_all(config.join("systemd/user")).unwrap();
+        let old = config.join("systemd/user").join(UNIT);
+        fs::write(&old, "old").unwrap();
+        let mut fake = Fake { active: true, ..Fake::default() };
+        install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
+        assert!(!old.exists());
+        assert_eq!(fake.calls, ["daemon_reload", "enable", "is_active"]);
+        fake.calls.clear();
+        install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
+        assert_eq!(fake.calls, ["is_active"]);
+    }
+
+    #[test]
+    fn go_to_restarts_new_build() {
+        let temp = Temp::new("restart-ok");
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let old = sealed(temp.path(), "old", "1.0");
+        let new = sealed(temp.path(), "new", "2.0");
+        install(&dirs, None, &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
+        add(&dirs, &new);
+        let mut fake = Fake { active: true, ..Fake::default() };
+        go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
+        assert_eq!(layout::current(&dirs).as_deref(), Some(new.id.as_str()));
+        assert_eq!(layout::previous(&dirs).as_deref(), Some(old.id.as_str()));
+        assert_eq!(fake.calls.last().map(String::as_str), Some("restart"));
+        assert!(layout::failed(&dirs).is_none());
+    }
+
+    #[test]
+    fn failed_restart_restores_previous_build() {
+        let temp = Temp::new("restart-rollback");
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let old = sealed(temp.path(), "old", "1.0");
+        let new = sealed(temp.path(), "new", "2.0");
+        install(&dirs, None, &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
+        add(&dirs, &new);
+        let mut fake = Fake { active: true, restarts: VecDeque::from([Err("not READY".into()), Ok(())]), ..Fake::default() };
+        let mut events = Vec::new();
+        let result = go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |event| events.push(event));
+        assert!(result.is_err());
+        assert_eq!(layout::current(&dirs).as_deref(), Some(old.id.as_str()));
+        assert_eq!(layout::failed(&dirs).map(|failed| failed.id), Some(new.id));
+        assert_eq!(fake.calls.iter().filter(|call| call.as_str() == "restart").count(), 2);
+        assert!(events.iter().any(|event| matches!(event, Event::CameBack { .. })));
+    }
+
+    #[test]
+    fn stopped_panel_is_not_restarted() {
+        let temp = Temp::new("stopped");
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let old = sealed(temp.path(), "old", "1.0");
+        let new = sealed(temp.path(), "new", "2.0");
+        install(&dirs, None, &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
+        add(&dirs, &new);
+        let mut fake = Fake::default();
+        go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
+        assert_eq!(layout::current(&dirs).as_deref(), Some(new.id.as_str()));
+        assert!(!fake.calls.contains(&"restart".into()));
+    }
+
+    #[test]
+    fn inside_unit_stops_before_creating_directories() {
+        let temp = Temp::new("inside");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let cache = temp.path().join("cache");
+        let config = temp.path().join("config");
+        let env = |key: &str| match key {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "XDG_DATA_HOME" => Some(data.as_os_str().to_os_string()),
+            "XDG_CACHE_HOME" => Some(cache.as_os_str().to_os_string()),
+            "XDG_CONFIG_HOME" => Some(config.as_os_str().to_os_string()),
+            _ => None,
+        };
+        let mut fake = Fake { inside: true, ..Fake::default() };
+        assert!(update(Mode::Update, &env, Path::new("/nonexistent"), &mut fake, &mut |_| {}).is_err());
+        assert!(!home.exists() && !data.exists() && !cache.exists() && !config.exists());
+    }
+
+    #[test]
+    fn retirement_keeps_links_and_requires_new_unit() {
+        let temp = Temp::new("retire");
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let config = temp.path().join("config");
+        fs::create_dir_all(config.join("systemd/user")).unwrap();
+        let old = config.join("systemd/user").join(UNIT);
+        let target = temp.path().join("target");
+        fs::write(&target, "old").unwrap();
+        symlink(&target, &old).unwrap();
+        assert!(!retire_old_unit(&config, &dirs).unwrap());
+        fs::create_dir_all(dirs.data.join("systemd/user")).unwrap();
+        fs::write(dirs.data.join("systemd/user").join(UNIT), "new").unwrap();
+        assert!(!retire_old_unit(&config, &dirs).unwrap());
+        assert!(fs::symlink_metadata(old).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn app_and_cgroup_description() {
+        assert_eq!(APP.check(), Ok(()));
+        assert!(cgroup_names("0::/user.slice/user-1000.slice/user@1000.service/session.slice/sky-panel.service", UNIT));
+        assert!(!cgroup_names("0::/user.slice/app.slice/app-kitty-123.scope", UNIT));
+        assert!(cgroup_names("0::/sky-panel.service/child", UNIT));
+    }
+
+    #[test]
+    fn command_line_forms() {
+        let words = |args: &[&str]| args.iter().map(|word| (*word).into()).collect::<Vec<String>>();
+        assert_eq!(main(&[]), None);
+        assert_eq!(main(&words(&["set", "get"])), None);
+        assert_eq!(main(&words(&["update", "--check", "--back"])), Some(2));
+        assert_eq!(main(&words(&["install"])), Some(2));
+        assert_eq!(main(&words(&["platform", "x"])), Some(2));
+    }
+}
