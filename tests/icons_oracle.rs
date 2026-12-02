@@ -26,6 +26,7 @@ fn env(k: &str) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn owner_launchers_resolve_to_icon_files() {
     let ids: Vec<String> = json(&format!("{FIXTURES}/launchers-owner.json")).as_array().expect("array").iter().map(|v| v.as_str().expect("s").to_string()).collect();
     assert_eq!(ids.len(), 7);
@@ -47,6 +48,7 @@ fn owner_launchers_resolve_to_icon_files() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn unknown_name_falls_back_to_the_executable_icon() {
     let mut themes = IconThemes::from_env(env);
     let p = themes.launcher_icon(&["Papirus-Dark"], "no-such-icon-xyz", 48, 1).expect("fallback");
@@ -99,6 +101,7 @@ fn apple_and_power_pictures_are_byte_equal_to_the_qtsvg_references() {
 /// exactly the requested size is searched first), `.png` before `.svg` inside one theme, a name's last `-word` cut off in every theme before
 /// the next theme is looked at.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn the_kde_loader_picks_the_file_kirigami_draws() {
     let mut themes = IconThemes::from_env(env);
     let loader = themes.kde_loader(&["Sky-Dark-Icons"]);

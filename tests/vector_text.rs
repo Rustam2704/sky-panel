@@ -41,6 +41,7 @@ fn compare(name: &str, w: i32, h: i32) -> (Diff, Vec<String>) {
 
 /// Every case of the manifest. Cases the port declares unsupported (`Painter::unsupported`) are listed, never counted as exact.
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn text_is_byte_equal_to_qt() {
     let manifest: J = serde_json::from_str(&std::fs::read_to_string(dir().join("manifest.json")).expect("manifest")).expect("json");
     let cases = manifest.as_array().expect("array");
@@ -75,6 +76,7 @@ fn huge_text_is_reported_unsupported() {
 /// -97 in Consolas Bold 13 px: width 3 * 457/64, ascent 765/64, descent 208/64; `text-anchor` middle puts the line at
 /// `fromReal(-0.5 * 21.421875)` = -685/64 (Qt: QTextLine::setPosition, truncating QFixed::fromReal).
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn natural_text_rect_of_the_wifi_number() {
     use sky_panel::render::vector::engine::{Image, Painter};
     use sky_panel::render::vector::svgtext::{Anchor, FontSpec, TextNode, draw_helper};

@@ -84,6 +84,7 @@ fn clock_style(case: &J) -> ClockStyle {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn clockface_svg_equals_the_original_for_every_case() {
     let fx = fixture("clock");
     let mut n = 0;
@@ -187,6 +188,7 @@ fn utc_hhmm(epoch: i64) -> String {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn clock_wrapper_sequence_decisions() {
     in_utc("clock_wrapper_sequence_decisions");
     if std::env::var_os("SKY_TEST_IN_UTC").is_none() {
@@ -308,6 +310,7 @@ fn clock_and_date_pictures_are_byte_equal_to_the_qtsvg_references() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn the_default_picture_sizes_of_the_owner_panel_are_the_layouts_placeholders() {
     // `items::placeholder_picture` (0.5 oracle: clock 121x44, date 235x44) are the pictures of the faces at the owner's 144 dpi:
     // today's date block is 234.6 px wide (live `panel-date.svg`), the clock 120.24 px

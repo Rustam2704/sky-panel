@@ -27,6 +27,7 @@ fn style(size_px: f32, colour: [u8; 4], tnum: bool, bold: bool, dpr: f64, opacit
 /// `hintstyle 1` (slight), `antialias`, `autohint false`, no `rgba`. The engine reads that through `FcFontMatch` like Qt: slight
 /// hinting at DPR 1.0, none at DPR 1.4 (`isDprScaling`).
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn oracle_hint_styles_come_from_fontconfig() {
     let mut e = engine();
     let a = e.engine_settings(&style(24.0, [0; 4], false, false, 1.0, 1.0)).expect("Diablo is loaded");

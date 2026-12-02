@@ -123,6 +123,7 @@ fn num_matches_the_fixture() {
 
 // parity: D1-125, D1-127, D1-128
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn outlines_match_the_fixture() {
     let c = case("outlines");
     let icons = icons();
@@ -137,6 +138,7 @@ fn outlines_match_the_fixture() {
 
 // parity: D1-125, D1-126, D1-129..D1-132 (the SVG TEXT is the picture: equal as strings)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn every_svg_text_equals_the_originals() {
     let (icons, colors) = (icons(), colors());
     let mut n = 0;
@@ -190,6 +192,7 @@ fn memory_matches_the_fixture() {
 
 // parity: D1-118, D1-120 (the tooltip texts; the click string both items give)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn tooltips_and_the_click_string_match_the_markup_fixture() {
     let c = case("sysqd/markup");
     let want: Vec<&str> = c["expected"]["text"].as_array().expect("text").iter().map(|t| t.as_str().expect("str")).collect();
@@ -210,6 +213,7 @@ fn tooltips_and_the_click_string_match_the_markup_fixture() {
 
 // parity: D1-115..D1-123 (the daemon's loop replayed pass by pass on the fake /proc texts)
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn the_daemon_loop_replays_pass_by_pass() {
     let (icons, colors) = (icons(), colors());
     let sha = |k: Kind, pct: i64| sha256_hex(icons.svg(k, pct as f64, &colors).as_bytes());
@@ -280,6 +284,7 @@ fn pixels(p: &Pixmap) -> Vec<u8> {
 
 // parity: D1-121 (the picture changes with the band count only), ITM-009
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn the_cpu_item_damages_the_picture_when_the_band_count_changes_and_not_for_a_tooltip() {
     let (icons, colors) = (icons(), colors());
     let picture = Rect { x: 100.0, y: 10.0, w: 36.0 / 1.4, h: 44.0 / 1.4 };
@@ -300,6 +305,7 @@ fn the_cpu_item_damages_the_picture_when_the_band_count_changes_and_not_for_a_to
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn the_memory_item_follows_the_reading_and_paints_at_the_items_opacity() {
     let (icons, colors) = (icons(), colors());
     let picture = Rect { x: 4.0, y: 3.0, w: 38.0 / 1.4, h: 44.0 / 1.4 };
