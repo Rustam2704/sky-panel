@@ -91,11 +91,37 @@ pub struct SeatDevices {
     touch: Option<(WlTouch, wl_seat::WlSeat)>,
     primary: Option<TouchPoint>,
     pub tablet: TabletDevices,
-    /// Step 2.5b: the serial of the last button press (the menu's `xdg_popup.grab` needs it)
+    /// The last pointer, touch, or tablet press (the menu's `xdg_popup.grab` needs it).
     pub press_serial: u32,
+    /// The last pointer, touch, tablet, or key press, for launch activation tokens (KWin's `lastInteractionSerial`).
+    pub interaction_serial: u32,
+    /// Whether that last interaction was a key press (its seat is then the keyboard's).
+    interaction_keyed: bool,
 }
 
 impl SeatDevices {
+    pub(crate) fn pressed(&mut self, serial: u32) {
+        self.press_serial = serial;
+        self.interaction_serial = serial;
+        self.interaction_keyed = false;
+    }
+
+    fn keyed(&mut self, serial: u32) {
+        self.interaction_serial = serial;
+        self.interaction_keyed = true;
+    }
+
+    pub(crate) fn interaction_seat(&self) -> Option<&wl_seat::WlSeat> {
+        let keyboard = self.keyboard.as_ref().map(|(_, seat)| seat);
+        let pointer = self.pointer_seat();
+        let touch = self.touch.as_ref().map(|(_, seat)| seat);
+        if self.interaction_keyed {
+            keyboard.or(pointer).or(touch)
+        } else {
+            pointer.or(keyboard).or(touch)
+        }
+    }
+
     pub fn force_new(&self) -> bool {
         self.modifiers.ctrl || self.modifiers.shift
     }
@@ -423,7 +449,7 @@ impl PointerHandler for App {
                 PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
                     let down = matches!(e.kind, PointerEventKind::Press { .. });
                     if let PointerEventKind::Press { serial, .. } = e.kind {
-                        self.seat.press_serial = serial;
+                        self.seat.pressed(serial);
                         self.tray_serial(serial);
                     }
                     if let Some(button) = Button::from_pointer(button) {
@@ -455,7 +481,11 @@ impl KeyboardHandler for App {
         self.keyboard_focus_lost();
     }
 
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); } }
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
+        self.seat.keyed(serial);
+        self.tray_serial(serial);
+        if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); }
+    }
 
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); } }
 
@@ -474,7 +504,7 @@ impl TouchHandler for App {
         if self.seat.primary.is_some() {
             return;
         }
-        self.seat.press_serial = serial;
+        self.seat.pressed(serial);
         self.tray_serial(serial);
         self.seat.primary = Some(TouchPoint { id, surface: surface.clone(), pos: position });
         self.deliver(&surface, Source::Touch, Ev::Motion(position));
@@ -536,6 +566,18 @@ mod tests {
         assert_eq!(seat.pointer_seat(), None);
         assert_eq!(seat.press_serial, 0, "initial press serial must be zero");
         seat.press_serial = 1234;
+        assert_eq!(seat.press_serial, 1234);
+    }
+
+    #[test]
+    fn key_press_updates_interaction_without_changing_popup_grab_serial() {
+        let mut seat = SeatDevices::default();
+        seat.pressed(1234);
+        assert_eq!(seat.press_serial, 1234);
+        assert_eq!(seat.interaction_serial, 1234);
+
+        seat.keyed(1235);
+        assert_eq!(seat.interaction_serial, 1235);
         assert_eq!(seat.press_serial, 1234);
     }
 

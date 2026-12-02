@@ -458,10 +458,9 @@ impl WindowsClient {
     }
 }
 
-/// The environment a launched process gets so the compositor can match its first window to the click that started it:
-/// `XDG_ACTIVATION_TOKEN` (xdg-activation-v1, "the client should set it in the environment of the launched process") and
-/// `DESKTOP_STARTUP_ID` (the startup-notification name Qt and GTK still read). Whether KIO's `ApplicationLauncherJob` sets both
-/// is «не проверено» (KIO is not among the cloned sources).
+/// The environment a launched process gets so the compositor can match its first window to the interaction that started it.
+/// KIO on Wayland sets only `XDG_ACTIVATION_TOKEN` (`kprocessrunner.cpp:323-338`). The panel also sets
+/// `DESKTOP_STARTUP_ID` for toolkits that still read only that startup-notification variable.
 pub fn launch_env(token: &str) -> [(&'static str, String); 2] {
     [("XDG_ACTIVATION_TOKEN", token.to_string()), ("DESKTOP_STARTUP_ID", token.to_string())]
 }
