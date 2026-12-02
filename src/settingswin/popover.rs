@@ -69,11 +69,16 @@ pub struct Placed {
 /// notch between them; flipped above when it does not fit below and does fit above; slid sideways to stay inside `win`; the notch
 /// follows the anchor's centre but stays clear of the rounded corners.
 pub fn place_popover(anchor: Rect, size: (f64, f64), win: Rect, radius: f64) -> Placed {
+    place_popover_tail(anchor, size, win, radius, TAIL_H)
+}
+
+/// [`place_popover`] with a notch `tail_h` high (GTK 3 draws 12 px; [`TAIL_H`] is the kit's).
+pub fn place_popover_tail(anchor: Rect, size: (f64, f64), win: Rect, radius: f64, tail_h: f64) -> Placed {
     let (w, h) = (size.0.min(win.w), size.1);
     let cx = anchor.x + anchor.w / 2.0;
     let x = (cx - w / 2.0).min(win.right() - w).max(win.x);
-    let below_y = anchor.bottom() + TAIL_H;
-    let above_y = anchor.y - TAIL_H - h;
+    let below_y = anchor.bottom() + tail_h;
+    let above_y = anchor.y - tail_h - h;
     let below = below_y + h <= win.bottom() || above_y < win.y;
     let edge = radius + TAIL_W / 2.0;
     let tip_x = if w >= 2.0 * edge { cx.clamp(x + edge, x + w - edge) } else { x + w / 2.0 };
@@ -128,9 +133,21 @@ pub fn dropdown_popup(parent: SurfaceId, field: Rect, active: usize) -> Role {
     Role::Popup { parent, anchor: rect_px(field), place: Place::Over { dy: dy.round() as i32 }, grab: true }
 }
 
+/// [`dropdown_popup`] for rows `row_h` high; the half of the field's spare height is cut to whole px as GTK 3 does (integer
+/// division), where [`dropdown_popup`] rounds it.
+pub fn dropdown_popup_rows(parent: SurfaceId, field: Rect, active: usize, row_h: f64) -> Role {
+    let dy = ((field.h - row_h) / 2.0).trunc() - MENU_PAD - active as f64 * row_h;
+    Role::Popup { parent, anchor: rect_px(field), place: Place::Over { dy: dy.round() as i32 }, grab: true }
+}
+
 /// The size of a drop-down's list of `rows` for `field` (for `App::size`): as wide as the field, the rows and the padding high.
 pub fn dropdown_size(field: Rect, rows: usize) -> (u32, u32) {
-    (field.w.ceil().max(1.0) as u32, (2.0 * MENU_PAD + rows as f64 * MENU_ROW_H).ceil() as u32)
+    dropdown_size_rows(field, rows, MENU_ROW_H)
+}
+
+/// [`dropdown_size`] for rows `row_h` high.
+pub fn dropdown_size_rows(field: Rect, rows: usize, row_h: f64) -> (u32, u32) {
+    (field.w.ceil().max(1.0) as u32, (2.0 * MENU_PAD + rows as f64 * row_h).ceil() as u32)
 }
 
 /// The lines of a tooltip's text (wrapped at [`TOOLTIP_MAX_W`], a `\n` starts a line), the widest line's width and the line height.
@@ -164,9 +181,14 @@ impl Gui<'_> {
     /// with its frame, `win` = the surface. Call it after the page (drawn last, on top) and before its content; the content's
     /// widgets go into `body` of the result. A press outside it or Escape gives `close` and is eaten.
     pub fn popover(&mut self, anchor: Rect, size: (f64, f64), win: Rect, look: &PopoverLook) -> PopoverOut {
-        let p = place_popover(anchor, size, win, look.radius);
-        let tail_y = if p.below { p.tip.1 } else { p.tip.1 - TAIL_H };
-        let tail = Rect::new(p.tip.0 - TAIL_W / 2.0, tail_y, TAIL_W, TAIL_H);
+        self.popover_tail(anchor, size, win, look, TAIL_H)
+    }
+
+    /// [`popover`](Self::popover) with a notch `tail_h` high (GTK 3: 12); `size` does not include the notch.
+    pub fn popover_tail(&mut self, anchor: Rect, size: (f64, f64), win: Rect, look: &PopoverLook, tail_h: f64) -> PopoverOut {
+        let p = place_popover_tail(anchor, size, win, look.radius, tail_h);
+        let tail_y = if p.below { p.tip.1 } else { p.tip.1 - tail_h };
+        let tail = Rect::new(p.tip.0 - TAIL_W / 2.0, tail_y, TAIL_W, tail_h);
         let inside = |pt: (f64, f64)| p.body.contains(pt) || tail.contains(pt);
         let close = match &self.ev {
             Some(Ev::Down(x, y) | Ev::Press { x, y, .. }) => !inside((*x, *y)),
@@ -179,23 +201,23 @@ impl Gui<'_> {
         if self.paint {
             self.fill(p.body, look.radius, look.bg);
             self.stroke(p.body, look.radius, look.border, 1.0);
-            self.notch(p.tip, p.below, look);
+            self.notch(p.tip, p.below, look, tail_h);
         }
         PopoverOut { body: p.body.inset(1.0), close }
     }
 
     /// The notch: filled in rows of one device pixel from the tip to one px into the body (over the body's edge in the gap), then
     /// its two edges.
-    fn notch(&mut self, tip: (f64, f64), below: bool, look: &PopoverLook) {
+    fn notch(&mut self, tip: (f64, f64), below: bool, look: &PopoverLook, tail_h: f64) {
         let step = 1.0 / self.dpr.max(1.0);
-        let rows = ((TAIL_H + 1.0) / step).round() as usize;
+        let rows = ((tail_h + 1.0) / step).round() as usize;
         for k in 0..rows {
             let t = k as f64 * step;
-            let half = TAIL_W / 2.0 * ((t + step) / TAIL_H).min(1.0);
+            let half = TAIL_W / 2.0 * ((t + step) / tail_h).min(1.0);
             let y = if below { tip.1 + t } else { tip.1 - t - step };
             self.fill(Rect::new(tip.0 - half, y, 2.0 * half, step), 0.0, look.bg);
         }
-        let base = if below { tip.1 + TAIL_H } else { tip.1 - TAIL_H };
+        let base = if below { tip.1 + tail_h } else { tip.1 - tail_h };
         self.polyline(&[(tip.0 - TAIL_W / 2.0, base), tip, (tip.0 + TAIL_W / 2.0, base)], look.border, 1.0);
     }
 
@@ -250,6 +272,11 @@ impl Gui<'_> {
     /// The pointer over a row lights it; a press and release on a row or Enter / Space choose the lit row; Up / Down / Home / End
     /// move the light; Escape closes. Open the list with `*cursor` = the active item.
     pub fn menu_list(&mut self, win: Rect, items: &[&str], cursor: &mut usize, look: &PopoverLook) -> ListOut {
+        self.menu_list_rows(win, items, cursor, look, MENU_ROW_H)
+    }
+
+    /// [`menu_list`](Self::menu_list) with rows `row_h` high (the surface is [`dropdown_size_rows`]).
+    pub fn menu_list_rows(&mut self, win: Rect, items: &[&str], cursor: &mut usize, look: &PopoverLook, row_h: f64) -> ListOut {
         let mut out = ListOut::default();
         let n = items.len();
         if self.paint {
@@ -257,7 +284,7 @@ impl Gui<'_> {
             self.stroke(win, look.radius, look.border, 1.0);
         }
         for (i, item) in items.iter().enumerate() {
-            let row = Rect::new(win.x + 1.0, win.y + MENU_PAD + i as f64 * MENU_ROW_H, (win.w - 2.0).max(0.0), MENU_ROW_H);
+            let row = Rect::new(win.x + 1.0, win.y + MENU_PAD + i as f64 * row_h, (win.w - 2.0).max(0.0), row_h);
             let rid = id_of(&format!("sky-menu-list.{i}"));
             let hit = self.hit(row);
             match self.ev.clone() {
@@ -448,6 +475,22 @@ mod tests {
     }
 
     const WIN: Rect = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+
+    #[test]
+    fn the_notch_and_the_list_rows_are_the_callers_choice_and_the_old_calls_keep_the_kit_values() {
+        let anchor = Rect::new(100.0, 100.0, 50.0, 20.0);
+        let old = place_popover(anchor, (200.0, 150.0), WIN, 6.0);
+        let same = place_popover_tail(anchor, (200.0, 150.0), WIN, 6.0, TAIL_H);
+        assert_eq!((old.body.y, old.tip), (same.body.y, same.tip));
+        // GTK 3's 12 px notch: the body 6 px lower, above too
+        let gtk = place_popover_tail(anchor, (200.0, 150.0), WIN, 6.0, 12.0);
+        assert_eq!((gtk.body.y, gtk.tip), (132.0, (125.0, 120.0)));
+        let gtk = place_popover_tail(Rect::new(100.0, 500.0, 50.0, 20.0), (200.0, 150.0), WIN, 6.0, 12.0);
+        assert_eq!((gtk.body.y, gtk.below), (338.0, false));
+        let field = Rect::new(16.0, 0.0, 300.0, 34.0);
+        assert_eq!(dropdown_size(field, 3), dropdown_size_rows(field, 3, MENU_ROW_H));
+        assert_eq!(dropdown_size_rows(field, 3, 25.0), (300, 83));
+    }
 
     #[test]
     fn a_popover_goes_below_its_anchor_flips_above_and_slides_inside_the_window() {
