@@ -231,7 +231,9 @@ impl App {
             Refresh::Same => {}
         }
     }
-    fn own_menu_paint(&mut self) {
+    pub(crate) fn own_menu_paint(&mut self) {
+        // A body's action or a worker result may switch the weather page.
+        self.sync_text_input();
         let Some((kind, dpr)) = self.own_menus.open.as_ref().map(|o| (o.0, o.1.dpr)) else { return };
         let Some(ui) = self.surfaces.menu_mut().1 else { return };
         let body = self.own_menus.body(kind);
@@ -340,6 +342,7 @@ impl App {
             return;
         };
         self.own_menus.open = Some((kind, window, id));
+        self.sync_text_input();
         self.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + panel_size.1))));
         // the open clock menu wants the wall second (`sync_timers` counts it)
         if kind == MenuKind::Time { self.sync_timers(); }
@@ -367,6 +370,7 @@ impl App {
     pub(crate) fn close_own_menu(&mut self) {
         let Some((kind, window, id)) = self.own_menus.open.take() else { return };
         self.own_menus.body(kind).closed();
+        self.sync_text_input();
         window.close();
         self.panel_menu(None);
         if let Some(panel) = self.panels.iter().find(|p| p.id == id) {

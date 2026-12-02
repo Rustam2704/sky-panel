@@ -365,3 +365,41 @@ fn picture() {
     menu.status = menu.strings.t("weather.updating_location").into();
     menu.render(&mut ui, 1.4).expect("status picture").save_png(path.join("weather-status@1.4.png")).expect("save status");
 }
+
+
+#[test]
+fn input_method_letters_follow_the_same_search_path_as_keys() {
+    let mut keys = WeatherMenu::default();
+    let mut input_method = WeatherMenu::default();
+    keys.activate(Hit::Location);
+    input_method.activate(Hit::Location);
+
+    for letter in ['P', 'a', 'r'] {
+        assert!(keys.key(MenuKey::Char(letter)).0);
+        assert!(input_method.text(&[Change::Insert(letter.to_string())]));
+        assert_eq!(input_method.search.value, keys.search.value);
+        assert_eq!(input_method.search.cursor, keys.search.cursor);
+        assert_eq!(input_method.generation, keys.generation);
+        assert_eq!(input_method.search_request(), keys.search_request());
+    }
+    assert_eq!(input_method.search_request(), Some(("Par".to_string(), 3)));
+}
+
+#[test]
+fn input_method_delete_and_insert_update_the_same_query() {
+    let mut keys = WeatherMenu::default();
+    let mut input_method = WeatherMenu::default();
+    keys.activate(Hit::Location);
+    input_method.activate(Hit::Location);
+    for letter in ['P', 'a', 'x'] {
+        keys.key(MenuKey::Char(letter));
+        input_method.text(&[Change::Insert(letter.to_string())]);
+    }
+    keys.key(MenuKey::BackSpace);
+    keys.key(MenuKey::Char('r'));
+    assert!(input_method.text(&[Change::Delete { before: 1, after: 0 }, Change::Insert("r".into())]));
+    assert_eq!(input_method.search.value, keys.search.value);
+    assert_eq!(input_method.search.cursor, keys.search.cursor);
+    assert_eq!(input_method.generation, keys.generation);
+    assert_eq!(input_method.search_request(), keys.search_request());
+}

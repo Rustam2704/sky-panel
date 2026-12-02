@@ -1,5 +1,5 @@
-//! `zwp_text_input_v3`: the panel tells the compositor that a line of text is being typed in the network menu (the key of a new
-//! network, the PIN of a Bluetooth agent). Without it KWin never wakes the input method for the panel: its `InputMethod` goes
+//! `zwp_text_input_v3`: the panel tells the compositor when the Wi-Fi menu's secret line (a network key or Bluetooth PIN),
+//! or the weather menu's plain city search line, is being typed. Without it KWin never wakes the input method: its `InputMethod` goes
 //! active only for a client that has ENABLED a text input (`inputmethod.cpp`, `textInputInterfaceV3EnabledChanged`), so in
 //! tablet mode the on-screen keyboard (`sky-osk`) did not appear and a key could not be typed (owner's decision 10 of
 //! 11.11.2026; bench `osk-wifi-key`).
@@ -9,9 +9,10 @@
 //! What the input method types comes back as `commit_string` (letters) and is applied at `done`, in the protocol's order;
 //! Backspace and Enter of `sky-osk` are key symbols, which KWin delivers as ordinary `wl_keyboard` keys (`forwardKeySym`).
 //!
+//! Secret lines use `HiddenText | SensitiveData` and `Password`; the city search uses no hints and `Normal`.
 //! Not done: a preedit string (text still being composed) is not drawn — `sky-osk` commits whole letters; an input method
-//! that composes (pinyin, dead keys of its own) would show its text only when it commits. The surrounding text is never
-//! sent: the line is a secret.
+//! that composes (pinyin, dead keys of its own) would show its text only when it commits. Surrounding text is never sent,
+//! since the active line may be secret.
 
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -69,6 +70,30 @@ pub fn wanted(focused: bool, typing: bool) -> bool {
     focused && typing
 }
 
+/// The line currently accepting input-method text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Typed {
+    #[default]
+    Nothing,
+    Secret,
+    Plain,
+}
+
+impl Typed {
+    fn content_type(self) -> Option<(ContentHint, ContentPurpose)> {
+        match self {
+            Self::Nothing => None,
+            Self::Secret => Some((ContentHint::HiddenText | ContentHint::SensitiveData, ContentPurpose::Password)),
+            Self::Plain => Some((ContentHint::None, ContentPurpose::Normal)),
+        }
+    }
+}
+
+fn needs_sync(focused: bool, enabled: bool, current: Typed, typing: Typed) -> bool {
+    let want = wanted(focused, typing != Typed::Nothing);
+    want != enabled || (want && current != typing)
+}
+
 /// The seat's text input object and what the compositor was told.
 #[derive(Default)]
 pub struct TextInput {
@@ -77,6 +102,8 @@ pub struct TextInput {
     focus: Option<WlSurface>,
     /// what the compositor was told last (`enable` / `disable` + `commit`)
     enabled: bool,
+    /// Content type sent in the most recent enable transaction.
+    kind: Typed,
     pending: Pending,
 }
 
@@ -94,6 +121,7 @@ impl TextInput {
         }
         self.focus = None;
         self.enabled = false;
+        self.kind = Typed::Nothing;
         self.pending = Pending::default();
     }
 
@@ -106,25 +134,26 @@ impl TextInput {
     fn left(&mut self) {
         self.focus = None;
         self.enabled = false;
+        self.kind = Typed::Nothing;
         self.pending = Pending::default();
     }
 
     /// The single writer of the enabled state.
-    pub fn sync(&mut self, typing: bool) {
-        let want = wanted(self.focus.is_some(), typing);
-        if want == self.enabled {
+    pub fn sync(&mut self, typing: Typed) {
+        let want = wanted(self.focus.is_some(), typing != Typed::Nothing);
+        if !needs_sync(self.focus.is_some(), self.enabled, self.kind, typing) {
             return;
         }
         let Some(o) = &self.object else { return };
         if want {
-            o.enable();
-            // a key or a PIN: the input method must neither show nor remember it
-            o.set_content_type(ContentHint::HiddenText | ContentHint::SensitiveData, ContentPurpose::Password);
+            if !self.enabled { o.enable(); }
+            if let Some((hint, purpose)) = typing.content_type() { o.set_content_type(hint, purpose); }
         } else {
             o.disable();
         }
         o.commit();
         self.enabled = want;
+        self.kind = if want { typing } else { Typed::Nothing };
         log::info("text-input", &[("state", if want { "enabled" } else { "disabled" })]);
     }
 }
@@ -146,7 +175,7 @@ impl Dispatch2<ZwpTextInputV3, App> for TextInputData {
                 let changes = app.text_input.pending.take();
                 // a text that arrives while nothing is typed (the line closed in between) has nowhere to go
                 if app.text_input.enabled && !changes.is_empty() {
-                    app.wifi_text(&changes);
+                    app.input_method_text(&changes);
                 }
             }
             // PreeditString: not drawn (see the module text)
@@ -197,10 +226,23 @@ mod tests {
     #[test]
     fn without_an_object_nothing_is_claimed_enabled() {
         let mut t = TextInput::default();
-        t.sync(true);
+        t.sync(Typed::Secret);
         assert!(!t.enabled, "no focus yet");
         t.left();
-        t.sync(false);
+        t.sync(Typed::Nothing);
         assert!(!t.enabled);
+    }
+
+    #[test]
+    fn typed_lines_choose_enablement_and_content_type() {
+        assert_eq!(Typed::Nothing.content_type(), None);
+        assert_eq!(Typed::Secret.content_type(), Some((ContentHint::HiddenText | ContentHint::SensitiveData, ContentPurpose::Password)));
+        assert_eq!(Typed::Plain.content_type(), Some((ContentHint::None, ContentPurpose::Normal)));
+        assert!(!needs_sync(false, false, Typed::Nothing, Typed::Secret));
+        assert!(needs_sync(true, false, Typed::Nothing, Typed::Secret));
+        assert!(!needs_sync(true, true, Typed::Secret, Typed::Secret));
+        assert!(needs_sync(true, true, Typed::Secret, Typed::Plain), "changing content type needs a commit");
+        assert!(needs_sync(true, true, Typed::Plain, Typed::Secret));
+        assert!(needs_sync(true, true, Typed::Plain, Typed::Nothing));
     }
 }
