@@ -22,17 +22,20 @@ pub struct FieldLook {
     /// true: a field that does not have the focus (another widget, or a popover over a blocked window, took it) keeps painting its
     /// selection, as a GTK 3 entry does; false: the selection is painted only while the field is focused
     pub unfocused_selection: bool,
+    /// the selection's fill and the colour of the selected text; `None` = the accent at 0.55 under the text's own colour (a GTK 3
+    /// entry paints `selection` in the theme's selected colours)
+    pub selection: Option<(Rgba, Rgba)>,
 }
 
 impl FieldLook {
     /// The kit's field (settings window).
     pub fn kit(pal: &Pal) -> FieldLook {
-        FieldLook { radius: 3.0, pad: 6.0, bg: pal.field, bg_disabled: pal.field, fg_disabled: None, edge_focus_accent: true, caret: pal.fg, unfocused_selection: false }
+        FieldLook { radius: 3.0, pad: 6.0, bg: pal.field, bg_disabled: pal.field, fg_disabled: None, edge_focus_accent: true, caret: pal.fg, unfocused_selection: false, selection: None }
     }
 
     /// `.sky-menu entry`: radius 6, the text 10 px in, the surface when enabled, black with muted text when not.
     pub fn sky(pal: &Pal) -> FieldLook {
-        FieldLook { radius: 6.0, pad: 10.0, bg: pal.raised, bg_disabled: pal.field, fg_disabled: Some(pal.muted), edge_focus_accent: false, caret: pal.light, unfocused_selection: false }
+        FieldLook { radius: 6.0, pad: 10.0, bg: pal.raised, bg_disabled: pal.field, fg_disabled: Some(pal.muted), edge_focus_accent: false, caret: pal.light, unfocused_selection: false, selection: None }
     }
 }
 
@@ -168,11 +171,18 @@ impl Gui<'_> {
         let (accent, fg) = (self.pal.accent, look.caret);
         let x0 = inner.x - es.scroll_x;
         self.clipped(inner, |g| {
-            if (focused || look.unfocused_selection) && a != b {
-                g.fill(Rect::new(x0 + xa, ty, xb - xa, th), 0.0, with_alpha(accent, 0.55));
+            let selected = (focused || look.unfocused_selection) && a != b;
+            if selected {
+                g.fill(Rect::new(x0 + xa, ty, xb - xa, th), 0.0, look.selection.map_or(with_alpha(accent, 0.55), |(fill, _)| fill));
             }
             if text.is_empty() && !placeholder.is_empty() && !focused {
                 g.text(x0, ty, placeholder, T::NORMAL.dim(0.5).disabled(enabled));
+            } else if let (true, Some((_, on))) = (selected, look.selection) {
+                let chars: Vec<char> = text.chars().collect();
+                let part = |from: usize, to: usize| chars[from.min(chars.len())..to.min(chars.len())].iter().collect::<String>();
+                g.text(x0, ty, &part(0, a), t);
+                g.text(x0 + xa, ty, &part(a, b), T { colour: Some(on), ..t });
+                g.text(x0 + xb, ty, &part(b, chars.len()), t);
             } else {
                 g.text(x0, ty, text, t);
             }

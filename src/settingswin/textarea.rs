@@ -408,15 +408,25 @@ impl Gui<'_> {
                 if y + lh < view.y || y > view.bottom() {
                     continue;
                 }
+                let mut on_text = None;
                 if focused && a != b && a <= l.end && b > l.start {
-                    let xa = g.text_w(&seg(&chars, l.start, a.max(l.start)), t);
+                    let (sa, sb) = (a.max(l.start), b.min(l.end));
+                    let xa = g.text_w(&seg(&chars, l.start, sa), t);
                     // a selection that goes on past the line's end is painted to the wrap width (GTK 3 [from memory])
                     let xb = if b > l.end { wrap_w.max(xa) } else { g.text_w(&seg(&chars, l.start, b), t) };
                     if xb > xa {
-                        g.fill(Rect::new(tx + xa, y, xb - xa, lh), 0.0, with_alpha(accent, 0.55));
+                        g.fill(Rect::new(tx + xa, y, xb - xa, lh), 0.0, look.field.selection.map_or(with_alpha(accent, 0.55), |(fill, _)| fill));
                     }
+                    on_text = look.field.selection.map(|(_, on)| (sa, sb, on, xa));
                 }
-                g.text(tx, y, &seg(&chars, l.start, l.end), t);
+                if let Some((sa, sb, on, xa)) = on_text.filter(|(sa, sb, ..)| sb > sa) {
+                    let xb = g.text_w(&seg(&chars, l.start, sb), t);
+                    g.text(tx, y, &seg(&chars, l.start, sa), t);
+                    g.text(tx + xa, y, &seg(&chars, sa, sb), T { colour: Some(on), ..t });
+                    g.text(tx + xb, y, &seg(&chars, sb, l.end), t);
+                } else {
+                    g.text(tx, y, &seg(&chars, l.start, l.end), t);
+                }
                 if focused && i == caret_line {
                     let x = g.text_w(&seg(&chars, l.start, te.cursor), t);
                     g.fill(Rect::new(tx + x, y, 1.0, lh), 0.0, caret_c);
