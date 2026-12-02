@@ -30,7 +30,7 @@ run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
     local rc=0 sd=$PANEL_BENCH_DIR/sd i unit=sky-panel.service uc="python3 $here/lib/unitcheck.py" before after json home uid sock base kill_ms mid
-    uid=$(id -u); home=$(readlink -f "$HOME")
+    uid=$(id -u); home=$(readlink -f "$BENCH_OWNER_HOME")
     sdctl() { $uc ctl "$sd/ctl.sock" "$@"; }
     for ((i=0; i<100; ++i)); do [[ -S $sd/ctl.sock ]] && break; sleep .2; done
     [[ -S $sd/ctl.sock ]] || { echo 'FAIL: the control server of the private manager is not up'; tail -5 "$sd/server.log" "$sd/manager.log" 2>&1; return 1; }

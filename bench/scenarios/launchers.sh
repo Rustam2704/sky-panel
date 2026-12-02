@@ -69,8 +69,8 @@ run_scenario() {
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
     local rc=0 owner_list n sha_before sha_after LJSON=$XDG_CONFIG_HOME/sky-desktop/launchers.json
     owner_list=$(python3 -c 'import json,sys; print("|".join(json.load(open(sys.argv[1]))))' "$proj/tests/fixtures/launchers-owner-live.json")
-    echo "GENMOND_MIRROR_IN_BENCH=absent (no sky-genmond is started here; XDG_CONFIG_HOME=$XDG_CONFIG_HOME is private, not $HOME/.config)"
-    [[ $XDG_CONFIG_HOME != "$HOME/.config" ]] || { echo 'FAIL: the bench config directory is the live one'; return 1; }
+    echo "GENMOND_MIRROR_IN_BENCH=absent (no sky-genmond is started here; XDG_CONFIG_HOME=$XDG_CONFIG_HOME is private, not $BENCH_OWNER_HOME/.config)"
+    [[ $XDG_CONFIG_HOME != "$BENCH_OWNER_HOME/.config" ]] || { echo 'FAIL: the bench config directory is the live one'; return 1; }
     sleep 2
     # (1) import at start
     expect_ev 0 'event=launchers-model origin=start state=list count=8 ' 1 'import at start: 8 entries' || rc=1

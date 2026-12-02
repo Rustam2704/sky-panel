@@ -39,7 +39,7 @@ w = Gtk.Window(title="osd-white"); w.connect("destroy", Gtk.main_quit); w.fullsc
 
     echo 'STEP B2: the OLD program (installed ~/.local/bin/sky-osd) with SKY_OSD_HIDE_MS=6000, its runtime dir <private>/old'
     env -u DISPLAY GDK_BACKEND=wayland WAYLAND_DISPLAY="$wl" XDG_RUNTIME_DIR="$old_run" SKY_OSD_HIDE_MS=6000 \
-        python3 "$HOME/.local/bin/sky-osd" >"$PANEL_BENCH_DIR/old-osd.log" 2>&1 &
+        python3 "$BENCH_OWNER_HOME/.local/bin/sky-osd" >"$PANEL_BENCH_DIR/old-osd.log" 2>&1 &
     old_pid=$!; sleep 2
     if ! kill -0 "$old_pid" 2>/dev/null; then
         echo 'NOT RUN B2: the old program exited at start; it printed:'; sed 's/^/     /' "$PANEL_BENCH_DIR/old-osd.log" | tail -20

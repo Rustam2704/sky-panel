@@ -40,7 +40,7 @@ start_genmond() {
     local bin=${GENMOND_BIN:-$repo/rust/target/debug/sky-genmond}
     [[ -x $bin ]] || { echo "FAIL: no built sky-genmond at $bin (cargo build -p sky-genmond, or set GENMOND_BIN)"; return 1; }
     SKY_PANEL_BIN="$PANEL_BENCH_DIR/bin:$repo/desktop-hosts/spectre/bin" SKY_DESKTOP_SHARE="$repo/desktop/share/sky-desktop" \
-        SKY_WALLPAPER_SCRIPT="$HOME/.local/share/sky-desktop/sky-wallpaper-state.js" \
+        SKY_WALLPAPER_SCRIPT="$BENCH_OWNER_HOME/.local/share/sky-desktop/sky-wallpaper-state.js" \
         "$bin" >>"$PANEL_BENCH_DIR/genmond.log" 2>&1 &
     genmond_pid=$!
     local i
