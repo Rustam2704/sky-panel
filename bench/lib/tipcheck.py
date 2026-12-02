@@ -279,7 +279,11 @@ def rclick(log, wire_path, marks_path, output):
         size = ints(pos.get("set_size", "0,0"))
         row(size == [192, 37], f"{k}: positioner size {size} = the locked menu 192x37 (S1 section 4)")
         ar = ints(pos.get("set_anchor_rect", "0,0,0,0"))
-        row(ar[1:] == [23, 1, 1] or ar[1:] == [24, 1, 1] or ar[1:3] in ([23, 1], [24, 1]), f"{k}: anchor_rect {ar} = (x, 23|24, 1, 1)")
+        if k == "blank":
+            # a blank point is aimed wherever the bar is empty: the anchor is the click itself, inside the bar
+            row(len(ar) == 4 and 0 <= ar[1] < 47 and ar[2:] == [1, 1], f"{k}: anchor_rect {ar} = (x, the click's y, 1, 1)")
+        else:
+            row(ar[1:] == [23, 1, 1] or ar[1:] == [24, 1, 1] or ar[1:3] in ([23, 1], [24, 1]), f"{k}: anchor_rect {ar} = (x, 23|24, 1, 1)")
         row(ints(pos.get("set_anchor", "0"))[0] == 7 and ints(pos.get("set_gravity", "0"))[0] == 8, f"{k}: anchor 7 (bottom right), gravity 8 (bottom right)")
         row(ints(pos.get("set_constraint_adjustment", "0"))[0] == 3, f"{k}: constraint adjustment 3")
         want_x = min(int(areas[k][0] + areas[k][2] / 2) if k in areas else ar[0], screen_w - 192) if screen_w else ar[0]
