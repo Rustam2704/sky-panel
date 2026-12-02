@@ -392,6 +392,7 @@ mod tests {
 
     /// `panel.json` through the real loader: the item's font file and `text_scale` reach the drawing rules.
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_look_takes_the_font_file_and_text_scale_from_panel_json() {
         struct Fc;
         impl FcMatch for Fc {

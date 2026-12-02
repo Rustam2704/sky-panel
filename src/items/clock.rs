@@ -436,6 +436,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn a_second_changes_the_picture_only_when_the_state_changes() {
         let mut c = item();
         let bounds = c.bounds();
@@ -453,6 +454,7 @@ mod tests {
 
     // parity: M8 (critique #30)
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn a_time_jump_is_shown_at_the_next_tick() {
         let mut c = item();
         c.on_second(1_700_000_000.0);
@@ -462,6 +464,7 @@ mod tests {
 
     // parity: LAY-012
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_clock_is_dim_until_lit_and_a_change_of_light_damages_its_picture() {
         let alpha = |c: &mut ClockItem| {
             let mut pm = Pixmap::new(2900, 66).expect("pixmap");
@@ -480,6 +483,7 @@ mod tests {
 
     // parity: ITM-017
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_picture_is_drawn_inside_the_bounds_and_the_colon_blinks() {
         let mut c = item();
         let draw = |c: &mut ClockItem, secs: f64| {
@@ -508,6 +512,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn minute_rollover_rasterization_occurs_in_on_second_not_paint_dynamic() {
         let mut c = item();
         let mut pm = Pixmap::new(2900, 66).expect("pixmap");
@@ -536,6 +541,7 @@ mod tests {
 
     /// The item draws exactly what the rasteriser makes of the SVG at the device size (lit: opacity 1): no second pipeline.
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_item_draws_the_rasterised_svg_at_its_bounds() {
         let face = ClockFace::load(&style(144.0)).expect("face");
         let mut c = item();
@@ -557,6 +563,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn damage_clip_limits_the_drawing() {
         let mut c = item();
         c.on_second(1_700_000_000.0);
@@ -578,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_natural_picture_is_the_ceil_of_the_canvas() {
         let face = ClockFace::load(&style(144.0)).expect("face");
         assert_eq!(face.picture(), Picture { w: 121.0, h: 44.0, svg: true });

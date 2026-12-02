@@ -82,6 +82,7 @@ fn the_scene_is_the_old_menus_geometry() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn the_face_has_seconds_at_288_dpi() {
     let face = face();
     assert!((face.scale() - 0.072).abs() < 1e-12);

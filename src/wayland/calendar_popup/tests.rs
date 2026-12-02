@@ -33,6 +33,7 @@ fn title(menu: &CalendarMenu) -> (Option<calendar::R>, calendar::R) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
 fn measured_cell_and_window() {
     let mut ui = ui();
     let mut menu = menu(&mut ui);

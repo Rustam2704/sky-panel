@@ -784,6 +784,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn weather_picture_is_composed_at_each_output_size() {
         let env = |k: &str| std::env::var(k).ok();
         let icons = icons_dir(&env).expect("weather icons");

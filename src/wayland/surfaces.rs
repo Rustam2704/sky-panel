@@ -1243,6 +1243,7 @@ mod tests {
 
     // The widths Qt 6.12 measures (QML `Text.contentWidth`, `qml6` offscreen, Noto Sans, `pixelSize` as Qt rounds it): kerning included.
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_text_widths_equal_qts_to_the_26_6_unit() {
         let mut ui = ui();
         for (text, factor, width) in [
@@ -1263,6 +1264,7 @@ mod tests {
     // `QFontEngine::ascent() / descent()` of Qt 6.12 = the font's hhea / OS/2 values, line height = their sum rounded up (QML FontMetrics
     // and `Text.contentHeight` of Noto Sans, offscreen): 13 px -> 13.890625 + 3.796875, content 18; 15 px -> 16.03125 + 4.390625, 21.
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_line_metrics_are_the_fonts_tables_not_freetypes_rounding() {
         let mut ui = ui();
         for (size, ascent, height) in [(1.0, 13.890625, 18.0), (1.15, 16.03125, 21.0)] {
@@ -1275,6 +1277,7 @@ mod tests {
 
     // parity: TIP-002 (S1 section 3 / probes/tooltip: clock 243x45, gpu 134x129 at scale 1.0)
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_tooltip_sizes_equal_the_originals() {
         let mut ui = ui();
         let clock = tooltip::layout(&mut ui, "Wednesday 04 November 2026", 1.0);
@@ -1285,6 +1288,7 @@ mod tests {
 
     // parity: CTX-002 (S1 section 4: the locked menu 192x37)
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_locked_menu_is_192_by_37() {
         let mut ui = ui();
         let lay = popup::layout(&mut ui, 1.0);
@@ -1301,6 +1305,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn ui_icon_caches_rasterized_icons_and_missing_icons() {
         let mut ui = ui();
         assert!(ui.icon_cache.is_empty());

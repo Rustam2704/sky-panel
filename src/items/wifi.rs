@@ -345,6 +345,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_phone_has_no_picture_and_a_fallback_text() {
         let c = colors();
         let mut item = WifiItem::new(LRect { x: 100.0, y: 4.0, w: 52.0 / 1.4, h: 30.0 / 1.4 }, 1.4, c.clone(), None);

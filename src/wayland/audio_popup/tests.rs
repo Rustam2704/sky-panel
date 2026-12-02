@@ -14,7 +14,7 @@ fn menu() -> AudioMenu {
 }
 fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect("rect"); let pos=(r.0+r.2/2.0,r.1+r.3/2.0); m.input(Ev::Button { button:Button::Left,down:true,pos }); m.input(Ev::Button { button:Button::Left,down:false,pos }).1 }
 #[test] fn layout() { let s=menu().scene(); assert_eq!(s.rect(&Hit::Picture(0)),Some((16.0,16.0,91.0,48.0))); assert_eq!(s.rect(&Hit::Slider(0)),Some((121.0,16.0,480.0,48.0))); assert_eq!(s.rect(&Hit::Mute(0)),Some((615.0,16.0,58.0,48.0))); assert_eq!(s.rect(&Hit::Combo(0)),Some((121.0,76.0,552.0,38.0))); assert_eq!(s.rect(&Hit::Picture(1)),Some((16.0,126.0,91.0,48.0))); assert_eq!(s.rect(&Hit::Combo(1)),Some((121.0,186.0,552.0,38.0))); assert_eq!(s.rect(&Hit::Keysound),Some((16.0,236.0,657.0,38.0))); assert_eq!(s.rect(&Hit::Echo),Some((16.0,286.0,657.0,38.0))); assert_eq!(s.rect(&Hit::Mixer),Some((16.0,336.0,615.0,38.0))); assert_eq!(s.rect(&Hit::Gear),Some((639.0,336.0,34.0,38.0))); }
-#[test] fn picture_state_and_mutes() {
+#[test] #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")] fn picture_state_and_mutes() {
     let mut m=menu();
     let style=style();
     assert!(m.set_state(Some(style.clone()),Some(state())));
