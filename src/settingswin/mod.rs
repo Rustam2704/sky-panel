@@ -61,6 +61,14 @@ pub fn acquire(path: &std::path::Path) -> std::io::Result<Option<File>> {
     }
 }
 
+/// Takes the lock, waiting while another window holds it: a window opened with the result of an update waits for the window that
+/// started the update to finish closing (the kernel wakes it when that lock goes).
+pub fn acquire_waiting(path: &std::path::Path) -> std::io::Result<File> {
+    let file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    flock(&file, FlockOperation::LockExclusive)?;
+    Ok(file)
+}
+
 /// Restores `panel.json` from the snapshot of a settings window that did not end cleanly (`session::restore_trial_backup`), and says so.
 fn restore_logged(dir: &std::path::Path) {
     match session::restore_trial_backup(dir) {
@@ -82,13 +90,49 @@ pub fn restore_after_dead_window(env: impl Fn(&str) -> Option<String>) {
     }
 }
 
+struct SettingsArgs {
+    page: shell::PageId,
+    note: Option<String>,
+}
+
+fn parse_settings_args(args: &[String]) -> Result<SettingsArgs, String> {
+    let mut parsed = SettingsArgs { page: shell::PageId::Icons, note: None };
+    let mut page_seen = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--page" if !page_seen && i + 1 < args.len() => {
+                parsed.page = match args[i + 1].as_str() {
+                    "icons" => shell::PageId::Icons,
+                    "look" => shell::PageId::Look,
+                    #[cfg(feature = "update")]
+                    "updates" => shell::PageId::Updates,
+                    _ => return Err("unknown settings page".into()),
+                };
+                page_seen = true;
+            }
+            "--note" if parsed.note.is_none() && i + 1 < args.len() => {
+                parsed.note = Some(args[i + 1].clone());
+            }
+            _ => return Err("usage: sky-panel settings [--page icons|look|updates] [--note <text>]".into()),
+        }
+        i += 2;
+    }
+    Ok(parsed)
+}
+
 /// `sky-panel settings`: returns the process exit code.
-pub fn settings_main() -> i32 {
+pub fn settings_main(args: &[String]) -> i32 {
+    let parsed = match parse_settings_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => { eprintln!("sky-panel: {error}"); return 2; }
+    };
     let Some(path) = lock_path(|k| std::env::var(k).ok()) else {
         log::error("settings-start", &[("error", "XDG_RUNTIME_DIR is not set")]);
         return 1;
     };
-    let _lock = match acquire(&path) {
+    let taken = if parsed.note.is_some() { acquire_waiting(&path).map(Some) } else { acquire(&path) };
+    let _lock = match taken {
         Ok(Some(f)) => f,
         Ok(None) => {
             log::info("settings-already-open", &[]);
@@ -101,7 +145,7 @@ pub fn settings_main() -> i32 {
     };
     // the window before this one may have been killed with trial edits in `panel.json`; this process holds the lock, so it is the only one
     restore_logged(&crate::settings::config_dir(|k| std::env::var(k).ok()));
-    match wl::run(|waker| Box::new(shell::Shell::with_waker(Box::new(session::system_runner), waker))) {
+    match wl::run(|waker| Box::new(shell::Shell::with_options(Box::new(session::system_runner), waker, parsed.page, parsed.note.clone()))) {
         Ok(code) => code,
         Err(e) => {
             log::error("settings-start", &[("error", &e.to_string())]);
@@ -113,6 +157,26 @@ pub fn settings_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_arguments_select_page_and_note() {
+        let args = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+        let plain = parse_settings_args(&[]).unwrap();
+        assert_eq!(plain.page, shell::PageId::Icons);
+        assert!(plain.note.is_none());
+        let look = parse_settings_args(&args(&["--page", "look"])).unwrap();
+        assert_eq!(look.page, shell::PageId::Look);
+        #[cfg(feature = "update")]
+        {
+            let updates = parse_settings_args(&args(&["--note", "Updated to 0.1.2", "--page", "updates"])).unwrap();
+            assert_eq!(updates.page, shell::PageId::Updates);
+            assert_eq!(updates.note.as_deref(), Some("Updated to 0.1.2"));
+        }
+        assert!(parse_settings_args(&args(&["--page", "other"])).is_err());
+        assert!(parse_settings_args(&args(&["--note"])).is_err());
+        assert!(parse_settings_args(&args(&["--page", "icons", "--page", "look"])).is_err());
+        assert!(parse_settings_args(&args(&["unexpected"])).is_err());
+    }
 
     #[test]
     fn a_second_start_finds_the_lock_taken() {

@@ -314,8 +314,48 @@ pub fn update(
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: sky-panel --version | platform | package <dir> | install <dir> [--prefix <P>] | update [--check|--back]");
+    eprintln!("usage: sky-panel --version | platform | package <dir> | install <dir> [--prefix <P>] | update [--check|--back] [--reopen-settings]");
     2
+}
+
+fn result_note(mode: Mode, events: &[Event], result: &Result<(), String>) -> String {
+    if let Err(error) = result {
+        let one_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        return format!("Update failed: {}", one_line.chars().take(200).collect::<String>());
+    }
+    if events.iter().any(|event| matches!(event, Event::UpToDate { .. })) {
+        return "Already up to date".into();
+    }
+    if let Some(version) = events.iter().find_map(|event| match event {
+        Event::NoBuild { version } => Some(version),
+        _ => None,
+    }) {
+        return format!("Update failed: no build for this platform in {version}");
+    }
+    if let Some(label) = events.iter().rev().find_map(|event| match event {
+        Event::Current { label, .. } => Some(label),
+        _ => None,
+    }) {
+        let version = label.split_whitespace().next().unwrap_or(label);
+        return format!("{} {version}", if mode == Mode::Back { "Back to" } else { "Updated to" });
+    }
+    "Update failed: no result was reported".into()
+}
+
+fn reopen_settings(env: &dyn Fn(&str) -> Option<OsString>, note: &str) -> Result<(), String> {
+    // the window that started the update may still be closing: the new one waits for its lock (`settings --note`), no polling here
+    // The link installed in ~/.local/bin follows the current build, including after a rollback.
+    let home = env("HOME").ok_or_else(|| "HOME is not set".to_owned())?;
+    let program = PathBuf::from(home).join(".local/bin/sky-panel");
+    let output = Command::new("systemd-run")
+        .args(["--user", "--collect", "--quiet", "--unit=sky-panel-settings-reopen"])
+        .arg(program).args(["settings", "--page", "updates", "--note", note])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
+        .output().map_err(|error| error.to_string())?;
+    if output.status.success() { return Ok(()); }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    Err(if detail.is_empty() { output.status.to_string() } else { detail.to_owned() })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -363,14 +403,31 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         Some("update") => {
-            let mode = match args.get(1).map(String::as_str) {
-                None => Mode::Update,
-                Some("--check") if args.len() == 2 => Mode::Check,
-                Some("--back") if args.len() == 2 => Mode::Back,
-                _ => return Err("usage".into()),
-            };
-            let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-            update(mode, &env, &exe, &mut manager, &mut tell)
+            let mut mode = Mode::Update;
+            let mut reopen = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--check" if mode == Mode::Update => mode = Mode::Check,
+                    "--back" if mode == Mode::Update => mode = Mode::Back,
+                    "--reopen-settings" if !reopen => reopen = true,
+                    _ => return Err("usage".into()),
+                }
+            }
+            if mode == Mode::Check && reopen { return Err("usage".into()); }
+            let mut events = Vec::new();
+            let result = std::env::current_exe().map_err(|error| error.to_string()).and_then(|exe| {
+                update(mode, &env, &exe, &mut manager, &mut |event| {
+                    println!("{}", event.text());
+                    events.push(event);
+                })
+            });
+            if reopen {
+                let note = result_note(mode, &events, &result);
+                if let Err(error) = reopen_settings(&env, &note) {
+                    crate::log::warn("update-reopen", &[("error", &error)]);
+                }
+            }
+            result
         }
         _ => Err("usage".into()),
     }
@@ -397,6 +454,19 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn result_notes_cover_update_back_current_and_failure() {
+        let current = Event::Current { label: "0.1.2 (abc123, 2026-12-02)".into(), changed: true };
+        assert_eq!(result_note(Mode::Update, &[current], &Ok(())), "Updated to 0.1.2");
+        let previous = Event::Current { label: "0.1.1 (def456, 2026-12-01)".into(), changed: true };
+        assert_eq!(result_note(Mode::Back, &[previous], &Ok(())), "Back to 0.1.1");
+        assert_eq!(result_note(Mode::Update, &[Event::UpToDate { label: "0.1.2".into() }], &Ok(())), "Already up to date");
+        assert_eq!(result_note(Mode::Update, &[Event::NoBuild { version: "0.1.3".into() }], &Ok(())), "Update failed: no build for this platform in 0.1.3");
+        assert_eq!(result_note(Mode::Update, &[], &Err("network\nfailed".into())), "Update failed: network failed");
+        let long = "é".repeat(210);
+        assert_eq!(result_note(Mode::Update, &[], &Err(long)), format!("Update failed: {}", "é".repeat(200)));
+    }
 
     struct Temp(PathBuf);
     impl Temp {
