@@ -825,6 +825,9 @@ fn log_effect(i: &Interaction, e: &Effect) {
                 log::info("unaccepted", &[("item", &a.key), ("button", button.as_str()), ("source", source.as_str()), ("goes-to", "stock-context-menu")]);
             }
         }
+        Effect::Background { button, source } => {
+            log::info("unaccepted", &[("item", "panel"), ("button", button.as_str()), ("source", source.as_str()), ("goes-to", "stock-context-menu")]);
+        }
         Effect::Wheel { area: a, steps } => {
             if let Some(a) = area(*a) {
                 log::info("wheel", &[("item", &a.key), ("steps", &steps.to_string()), ("direction", if *steps > 0.0 { "up" } else { "down" })]);

@@ -9,7 +9,10 @@
 #     zwlr_layer_surface_v1.get_popup; positioner set_anchor_rect(x, 23|24, 1, 1), anchor 7, gravity 8, size 192x37 (one entry
 #     "Configure Sky Panel..."), constraint adjustment 3; KWin places it at (x + 1, 47); the client shifts the anchor left to keep it on
 #     the output (the clock: width_of_output - 192; oracle 2688 = 2880 - 192);
-#   * telegram (its own right-click action) and a blank point: no menu;
+#   * telegram (its own right-click action): no menu; a blank point of the bar: the same menu (owner 02.12: a right press on any
+#     empty place gives "Configure");
+#   * a right press on another item while the menu is open: the open menu goes before the new one is made (one menu at a time,
+#     owner 02.12: two menus could be open at once);
 #   * a click elsewhere dismisses (popup_done -> xdg_popup.destroy, xdg_surface.destroy);
 #   * a click on the entry runs the action: here the stub `event=settings-open` (the settings window is step 4.2).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
@@ -44,13 +47,25 @@ run_scenario() {
         sleep 1.2
         mark "dismissed $k"
     done
-    # blank point of the bar: no menu
+    # blank point of the bar: the same menu
     finput move 1500 700; sleep 1
     mark "rclick blank"
     finput right "$bx" "$by"; sleep 1.5
     mark "rclick blank +1.5s"
-    finput left 1500 700; sleep 1
+    shotm "rclick-blank"
+    finput left 1500 700; sleep 1.2
     mark "dismissed blank"
+    # one menu at a time: the clock's menu is open, a right press on the gpu ends it and opens the gpu's
+    local cx cy gx gy
+    read -r _ cx cy <<<"$(grep -E '^clock ' <<<"$aim")"
+    read -r _ gx gy <<<"$(grep -E '^gpu ' <<<"$aim")"
+    finput move 1500 700; sleep 1
+    finput right "$cx" "$cy"; sleep 1.5
+    mark "chain"
+    finput right "$gx" "$gy"; sleep 1.5
+    mark "chain end"
+    shotm "rclick-chain"
+    finput left 1500 700; sleep 1.2
     # the action of the entry: open the clock's menu again and click the entry (the menu is placed at the logged x, y)
     read -r _ x y <<<"$(grep -E '^clock ' <<<"$aim")"
     n=$(log_n)

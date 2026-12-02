@@ -260,7 +260,7 @@ def rclick(log, wire_path, marks_path, output):
     menus = [e for e in wire.events if e[1] == "->" and e[2].iface == "xdg_popup" and e[3] == "grab"]
     info(f"xdg_popup.grab requests in the whole trace: {len(menus)}")
     placed = [l.strip() for l in open(log, errors="replace") if "event=menu" in l and "state=placed" in l]
-    cases = [l[len("rclick "):] for _, l in marks if l.startswith("rclick ") and not l.endswith("+1.5s") and l[len("rclick "):] not in ("telegram", "spacer", "strip", "blank")]
+    cases = [l[len("rclick "):] for _, l in marks if l.startswith("rclick ") and not l.endswith("+1.5s") and l[len("rclick "):] not in ("telegram", "spacer", "strip")]
     placed_for = dict(zip(cases, placed))
     for t, label in marks:
         if not label.startswith("rclick ") or label.endswith("+1.5s"):
@@ -270,9 +270,9 @@ def rclick(log, wire_path, marks_path, output):
         c0, c1 = wire.clock(t), wire.clock(t_end)
         reqs = wire.requests(c0, c1)
         grabs = [r for r in reqs if r[1] == "xdg_popup" and r[2] == "grab"]
-        has_menu = k not in ("telegram", "spacer", "strip", "blank")
+        has_menu = k not in ("telegram", "spacer", "strip")
         if not has_menu:
-            row(not grabs and not any(r[1] == "xdg_wm_base" and r[2] == "create_positioner" for r in reqs), f"{k}: no menu (telegram right-click = the item's own action, none for blank space)")
+            row(not grabs and not any(r[1] == "xdg_wm_base" and r[2] == "create_positioner" for r in reqs), f"{k}: no menu (telegram right-click = the item's own action)")
             continue
         row(len(grabs) == 1, f"{k}: one xdg_popup.grab (got {len(grabs)})")
         pos = {m: a for t2, i, m, a in reqs if i == "xdg_positioner"}
@@ -298,6 +298,14 @@ def rclick(log, wire_path, marks_path, output):
             dreq = wire.requests(wire.clock(t_end), wire.clock(t_dis) + 0.5)
             names = [(i, m) for t2, i, m, a in dreq if (i, m) in (("xdg_popup", "destroy"), ("xdg_surface", "destroy"), ("wl_surface", "destroy"))]
             row(("xdg_popup", "destroy") in names and ("xdg_surface", "destroy") in names, f"{k}: dismissed by a click elsewhere: xdg_popup.destroy, xdg_surface.destroy ({names})")
+    # one menu at a time: between "chain" (the clock's menu open) and "chain end" a right press on the gpu destroyed that popup
+    # BEFORE it grabbed the new one, and no other menu was left open
+    t0, t1 = mark_t(marks, "chain"), mark_t(marks, "chain end")
+    if t0 and t1:
+        names = [(i, m) for t2, i, m, a in wire.requests(wire.clock(t0), wire.clock(t1)) if (i, m) in (("xdg_popup", "destroy"), ("xdg_popup", "grab"))]
+        row(names == [("xdg_popup", "destroy"), ("xdg_popup", "grab")], f"chain: a right press on another item with the menu open ends it, then opens one menu ({names})")
+    else:
+        row(False, "chain marks missing")
     print("TIPCHECK " + ("PASS" if not FAILED else "FAIL"))
     return 0 if not FAILED else 1
 

@@ -210,6 +210,8 @@ pub enum Effect {
     Click { area: usize, button: Button, source: Source },
     /// A button the area does not accept: the stock applet's context menu gets it (step 2.5b).
     Unaccepted { area: usize, button: Button, source: Source },
+    /// A right press on no item (a gap of the panel): the panel's own context menu opens, as the containment's does.
+    Background { button: Button, source: Source },
     /// `onWheel` accepted (audio only).
     Wheel { area: usize, steps: f64 },
 }
@@ -385,6 +387,9 @@ impl Interaction {
             // nothing under the press: recorded all the same (see [`Pressed::target`]); one held button per source
             if self.pressed[i].is_none() {
                 self.pressed[i] = Some(Pressed { target: None, button, optimistic: None });
+            }
+            if button == Button::Right {
+                fx.push(Effect::Background { button, source: src });
             }
             return;
         };
@@ -724,6 +729,10 @@ mod tests {
             fx.extend(i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p }));
             fx.extend(i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p }));
             assert!(fx.is_empty(), "{x}: {fx:?}");
+            // the right button there opens the panel's own context menu (owner 02.12: a right press on any empty place)
+            let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Right, down: true, pos: p });
+            assert_eq!(fx, [Effect::Background { button: Button::Right, source: Source::Pointer }], "{x}");
+            assert!(i.handle(Source::Pointer, Ev::Button { button: Button::Right, down: false, pos: p }).is_empty(), "{x}");
         }
     }
 

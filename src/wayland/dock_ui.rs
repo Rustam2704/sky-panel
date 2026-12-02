@@ -839,14 +839,14 @@ impl App {
     }
 
     /// Close the slot's menu and the row's menu. `notify`: tell the list that the row menu ended (`onStatusChanged: Closed -> windowMenuEnded`).
-    fn dock_close_menus(&mut self, notify: bool) {
+    pub(crate) fn dock_close_menus(&mut self, notify: bool) {
         let row_menu = self.dock_drop_menus();
         if notify && let Some(target) = row_menu {
             self.dock_window_menu_ended(&target);
         }
     }
 
-    fn dock_close_window_menu(&mut self, notify: bool) {
+    pub(crate) fn dock_close_window_menu(&mut self, notify: bool) {
         let Some(target) = self.dock_drop_window_menu() else { return };
         if notify {
             self.dock_window_menu_ended(&target);

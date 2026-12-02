@@ -646,6 +646,12 @@ impl App {
         // by taking the keyboard away, `KeyboardHandler::leave`); the click on the Wi-Fi item itself then must not open it again
         let mut close_after_press = false;
         if let Ev::Button { button, down: true, pos } = ev {
+            // the panel's other menus are xdg_popups of this program too: the compositor ends a grab only for a press on another
+            // program's surface, so a press on the panel ends them here, as Qt ends its open popup on a press outside it. A right
+            // press then opens its own menu: one menu at a time.
+            self.surfaces.menu.close();
+            self.dock_close_menus(true);
+            self.dock_close_window_menu(true);
             self.wifi_open_at_press = self.wifi_popup.is_open();
             self.own_menus.open_at_press = self.own_menus.kind();
             close_after_press = (self.wifi_open_at_press || self.own_menus.open_at_press.is_some())

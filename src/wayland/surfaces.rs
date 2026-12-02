@@ -878,7 +878,7 @@ impl Surfaces {
                 let acts = self.model.press();
                 self.run(acts, cx);
             }
-            Effect::Unaccepted { button, .. } => {
+            Effect::Unaccepted { button, .. } | Effect::Background { button, .. } => {
                 let acts = self.model.press();
                 self.run(acts, cx);
                 if *button == Button::Right {
@@ -1042,7 +1042,7 @@ impl App {
     /// The effects of one input event of panel `id` reach the tooltip and the menu.
     pub(crate) fn surfaces_effects(&mut self, id: u32, fx: &[super::input::Effect], ev: super::input::Ev) {
         use super::input::Effect;
-        if fx.iter().all(|e| !matches!(e, Effect::Hover { .. } | Effect::Press { .. } | Effect::Unaccepted { .. })) {
+        if fx.iter().all(|e| !matches!(e, Effect::Hover { .. } | Effect::Press { .. } | Effect::Unaccepted { .. } | Effect::Background { .. })) {
             return;
         }
         let now = self.inputs.now();
