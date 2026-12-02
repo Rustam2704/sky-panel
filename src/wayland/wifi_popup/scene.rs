@@ -173,8 +173,15 @@ pub fn listed(row: &WifiRow) -> bool {
     !row.ap_path.is_empty() && row.ap_path != "/" || row.is_active || !matches!(row.state, WifiState::Disconnected)
 }
 
+/// A network a key is typed for (WEP, WPA-PSK, SAE) and not in use: its open key line stays open through the retries of a
+/// failing saved profile (Connecting, Failed, Disconnected), and goes when the network is in use.
+pub fn takes_key(row: &WifiRow) -> bool {
+    matches!(row.security, SecurityType::Wep | SecurityType::WpaPsk | SecurityType::Sae) && !row.is_active && row.state != WifiState::Connected
+}
+
 pub fn needs_key(row: &WifiRow) -> bool {
-    row.saved_connection_path.is_none() && matches!(row.security, SecurityType::Wep | SecurityType::WpaPsk | SecurityType::Sae)
+    matches!(row.security, SecurityType::Wep | SecurityType::WpaPsk | SecurityType::Sae)
+        && (row.saved_connection_path.is_none() || matches!(row.state, WifiState::Connecting | WifiState::Failed(_)))
 }
 
 /// The line under the network in use: its address, band and speed, as the model's details have them.
@@ -301,6 +308,10 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
                 let valid = view.edit.valid(row.security);
                 scene.rows.push(Item { rect: (entry_w + show_w + 2.0 * GAP, y, connect_w, ROW_H), draw: Draw::Button { label: String::new(), raised: true, icon: Some(ICON_CONNECT), enabled: valid }, hit: valid.then_some(Hit::Connect) });
                 y += ROW_H + ROW_GAP;
+                if row.saved_connection_path.is_some() && row.state == WifiState::Connecting {
+                    scene.rows.push(Item { rect: (INNER - ICON_BUTTON, y, ICON_BUTTON, ROW_H), draw: Draw::Button { label: String::new(), raised: true, icon: Some(ICON_DISCONNECT), enabled: true }, hit: Some(Hit::Disconnect(key.clone())) });
+                    y += ROW_H + ROW_GAP;
+                }
             }
             Some(Expanded::Active(k)) if k == key => {
                 // what the connection is (address, band, speed) on the left, the way out of it on the right

@@ -322,7 +322,7 @@ impl WifiPopup {
         let stale = self.expanded.as_ref().is_some_and(|e| match self.snapshot.rows.iter().find(|r| &r.key == e.key()) {
             None => true,
             Some(row) => match e {
-                Expanded::Password(_) => !scene::needs_key(row),
+                Expanded::Password(_) => !scene::takes_key(row),
                 Expanded::Active(_) => !(row.is_active || matches!(row.state, WifiState::Connecting | WifiState::Deactivating)),
                 Expanded::Note(_) => false,
             },
@@ -389,15 +389,15 @@ impl WifiPopup {
     }
 
     /// A click on a network's row (`ConnectionItem.qml` `changeState`, with this menu's lines in place of the stock applet's
-    /// expanding item): a saved or an open network is connected at once; a new secured one opens its key line; the one in use,
-    /// or one on its way, opens "Disconnect". A second click on the row closes its line.
+    /// expanding item): a saved or an open network is connected at once; a new secured one or a failing saved secured one
+    /// opens its key line; the one in use or deactivating opens "Disconnect". A second click closes its line.
     fn row_clicked(&mut self, key: WifiRowKey) {
         let Some(row) = self.snapshot.rows.iter().find(|r| r.key == key).cloned() else { return };
         if self.expanded.as_ref().is_some_and(|e| e.key() == &key) {
             self.collapse();
             return;
         }
-        if row.is_active || matches!(row.state, WifiState::Connecting | WifiState::Deactivating) {
+        if row.is_active || row.state == WifiState::Deactivating || row.state == WifiState::Connecting && !scene::needs_key(&row) {
             self.expand(Expanded::Active(key));
         } else if scene::needs_key(&row) {
             self.expand(Expanded::Password(key));
@@ -416,9 +416,10 @@ impl WifiPopup {
         let Some(Expanded::Password(key)) = self.expanded.clone() else { return };
         let Some(row) = self.snapshot.rows.iter().find(|r| r.key == key) else { return };
         if self.edit.valid(row.security) {
+            let saved = row.saved_connection_path.is_some();
             let psk = std::mem::take(&mut self.edit.value);
             self.collapse();
-            self.command(WifiCommand::AddAndActivate { key, psk });
+            self.command(if saved { WifiCommand::Rekey { key, psk } } else { WifiCommand::AddAndActivate { key, psk } });
         }
     }
 

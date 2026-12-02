@@ -327,6 +327,15 @@ impl NmBus for SystemNmBus {
                     .map_err(err)?;
                 started = active.to_string();
             }
+            NmAction::Rekey { connection, device, psk } => {
+                let profile = self.proxy(&connection, PROFILE)?;
+                let mut settings: Settings = profile.call("GetSettings", &()).map_err(err)?;
+                rekey_settings(&mut settings, &psk)?;
+                let _: HashMap<String, OwnedValue> = profile.call("Update2", &(settings, 0x1u32, HashMap::<String, OwnedValue>::new())).map_err(err)?;
+                let root = self.proxy(ROOT_PATH, NM_IFACE)?;
+                let active: OwnedObjectPath = root.call("ActivateConnection", &(path(&connection)?, path(&device)?, path("/")?)).map_err(err)?;
+                started = active.to_string();
+            }
             NmAction::Disconnect { device } => {
                 let p = self.proxy(&device, DEVICE)?;
                 let _: () = p.call("Disconnect", &()).map_err(err)?;
@@ -384,6 +393,18 @@ impl NmBus for SystemNmBus {
         let mut secrets: Settings = p.call("GetSecrets", &("802-11-wireless-security",)).map_err(err)?;
         Ok(secrets.remove("802-11-wireless-security").unwrap_or_default())
     }
+}
+
+/// GetSettings omits secrets; replace only the key belonging to this saved profile.
+pub(super) fn rekey_settings(settings: &mut Settings, psk: &str) -> Result<(), String> {
+    let security = settings.get_mut("802-11-wireless-security").ok_or_else(|| "Saved network has no wireless security settings".to_string())?;
+    let key = match setting_string(security, "key-mgmt").as_str() {
+        "none" => "wep-key0",
+        "wpa-psk" | "wpa-none" | "sae" => "psk",
+        _ => return Err("Saved network does not use a typed key".into()),
+    };
+    security.insert(key.into(), value(psk.to_string()));
+    Ok(())
 }
 
 /// The model's one bus listener: NetworkManager's signals, BlueZ's (airplane mode is "Wi-Fi off and Bluetooth off", whoever
