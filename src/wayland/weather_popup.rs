@@ -11,6 +11,7 @@ use tiny_skia::Pixmap;
 use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
+use super::text_input::Change;
 use crate::data::strings::Strings;
 use crate::data::weather::Fetched;
 use crate::data::weather_menu::{self, City, Event, Row, Service, UpdateError};
@@ -50,6 +51,22 @@ impl Default for WeatherMenu {
 }
 
 impl WeatherMenu {
+    /// The Location page keeps the search line focused while it is shown.
+    pub fn typing(&self) -> bool { self.page == Page::Location }
+
+    /// Apply a committed input-method batch in protocol order through the same query path as keys.
+    pub fn text(&mut self, changes: &[Change]) -> bool {
+        if !self.typing() { return false; }
+        let mut changed = false;
+        for change in changes {
+            changed |= match change {
+                Change::Delete { before, after } => self.edit_search(|line| line.delete_around(*before as usize, *after as usize)),
+                Change::Insert(text) => self.edit_key(Key::Text, text),
+            };
+        }
+        changed
+    }
+
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
         if self.service.is_some() { return; }
         self.strings = Strings::load(&|key| std::env::var(key).ok());
@@ -148,20 +165,29 @@ impl WeatherMenu {
         changed
     }
 
-    fn edit_key(&mut self, key: Key, text: &str) -> bool {
+    fn search_request(&self) -> Option<(String, u64)> {
+        self.searching.then(|| (self.search.value.clone(), self.generation))
+    }
+
+    fn edit_search(&mut self, edit: impl FnOnce(&mut Edit)) -> bool {
         let before = self.search.value.clone();
         let cursor = self.search.cursor;
-        self.search.key(key, text);
+        edit(&mut self.search);
         if self.search.value != before {
             self.generation = self.generation.wrapping_add(1);
             self.cities.clear(); self.search_error = None;
             self.focus = None;
             self.searching = self.search.value.trim().chars().count() >= 2;
-            if self.searching && let Some(service) = &self.service {
-                service.search(self.search.value.clone(), self.generation);
+            if let Some((query, generation)) = self.search_request()
+                && let Some(service) = &self.service {
+                service.search(query, generation);
             }
             true
         } else { self.search.cursor != cursor }
+    }
+
+    fn edit_key(&mut self, key: Key, text: &str) -> bool {
+        self.edit_search(|line| line.key(key, text))
     }
 }
 
@@ -349,3 +375,4 @@ impl MenuBody for WeatherMenu {
 
 #[cfg(test)]
 mod tests;
+

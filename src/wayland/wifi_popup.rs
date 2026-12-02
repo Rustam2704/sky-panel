@@ -676,16 +676,27 @@ impl App {
         self.wifi_paint();
         self.sync_text_input();
     }
-    /// Tell the compositor whether a line is being typed. Called after everything that can open or close such a line: an
-    /// input event, a key, fresh data (the Bluetooth agent's question comes and goes with it), the menu closing, and the
-    /// text focus arriving.
-    pub(crate) fn sync_text_input(&mut self) {
-        self.text_input.sync(self.wifi_popup.typing());
+    /// The one fact sent to the seat's text input: which active menu line accepts typed text.
+    fn typed_line(&self) -> super::text_input::Typed {
+        use super::text_input::Typed;
+        if self.wifi_popup.typing() { Typed::Secret }
+        else if self.own_menus.kind() == Some(super::own_menu::MenuKind::Weather) && self.own_menus.weather.typing() { Typed::Plain }
+        else { Typed::Nothing }
     }
-    /// What the input method typed.
-    pub(crate) fn wifi_text(&mut self, changes: &[super::text_input::Change]) {
-        if self.wifi_popup.text(changes) {
-            self.wifi_paint();
+    /// Tell the compositor which line is being typed after an input event, key, fresh data, menu transition, or focus arrival.
+    pub(crate) fn sync_text_input(&mut self) {
+        self.text_input.sync(self.typed_line());
+    }
+    /// Route committed input-method text to the line currently being typed.
+    pub(crate) fn input_method_text(&mut self, changes: &[super::text_input::Change]) {
+        match self.typed_line() {
+            super::text_input::Typed::Secret => {
+                if self.wifi_popup.text(changes) { self.wifi_paint(); }
+            }
+            super::text_input::Typed::Plain => {
+                if self.own_menus.weather.text(changes) { self.own_menu_paint(); }
+            }
+            super::text_input::Typed::Nothing => {}
         }
     }
     fn wifi_paint(&mut self) {
