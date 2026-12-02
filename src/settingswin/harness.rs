@@ -63,6 +63,14 @@ impl H {
     fn json(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(self.dir.join("sky-desktop/panel.json")).unwrap_or_default()).unwrap_or(Value::Null)
     }
+
+    fn save_picture(&mut self, dpr: f64, path: &std::path::Path) {
+        let mut pm = Pixmap::new((900.0 * dpr).ceil() as u32, (700.0 * dpr).ceil() as u32).expect("pixmap");
+        let mut g = Gui::new(&mut self.ui, &mut pm, &mut self.gst, &self.pal, Pass { dpr, ev: None, mods: NO, paint: true });
+        self.shell.frame(&mut g, Rect::new(0.0, 0.0, 900.0, 700.0));
+        g.finish();
+        pm.save_png(path).expect("settings picture");
+    }
 }
 
 impl Drop for H {
@@ -71,8 +79,8 @@ impl Drop for H {
     }
 }
 
-// the Look page: the category (0, 56..112), Text size row at y 54, spin x 333..465 (minus 333..359, field 359..439, plus 439..465)
-const LOOK_CAT: (f64, f64) = (85.0, 84.0);
+// the Look page: the category (5..165, 49..89), Text size row at y 54, spin x 333..465 (minus 333..359, field 359..439, plus 439..465)
+const LOOK_CAT: (f64, f64) = (85.0, 69.0);
 const TEXT_PLUS: (f64, f64) = (452.0, 69.0);
 const TEXT_FIELD: (f64, f64) = (400.0, 69.0);
 
@@ -253,6 +261,12 @@ fn both_pages_paint_something() {
     let look = painted_pixels(&h);
     assert!(icons > 20_000, "icons page painted {icons} px");
     assert!(look > 5_000, "look page painted {look} px");
+    if let Some(dir) = std::env::var_os("SKY_SETTINGS_PICTURE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("picture directory");
+        h.save_picture(1.0, &dir.join("settings-after@1.png"));
+        h.save_picture(1.4, &dir.join("settings-after@1.4.png"));
+    }
 }
 
 // the accent row of the Look page: y 144; swatch x 333..381, text, Default button x 487..579

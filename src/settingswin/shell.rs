@@ -196,7 +196,7 @@ impl Shell {
 
         // ---- categories
         for (i, id) in PageId::ALL.iter().enumerate() {
-            let r = Rect::new(win.x, win.y + i as f64 * 56.0, side_w, 56.0);
+            let r = Rect::new(win.x + 5.0, win.y + 6.0 + i as f64 * 43.0, side_w - 10.0, 40.0);
             if category(g, &format!("cat.{}", id.name()), r, id.icon(), id.name(), *id == self.page.id()) {
                 self.open_category(*id);
             }
@@ -343,17 +343,18 @@ fn category(g: &mut Gui, id: &str, r: Rect, icon: &str, name: &str, selected: bo
     let pressed = g.pressed(sid) && hit;
     if selected {
         let alpha = if pressed { 0.55 } else { 0.45 };
-        g.fill(r, 0.0, with_alpha(g.pal.accent, alpha));
+        g.fill(r, 5.0, with_alpha(g.pal.accent, alpha));
     } else if pressed {
-        g.fill(r, 0.0, with_alpha(g.pal.accent, 0.35));
+        g.fill(r, 5.0, with_alpha(g.pal.accent, 0.35));
     } else if hit {
-        g.fill(r, 0.0, with_alpha(g.pal.accent, 0.15));
+        g.fill(r, 5.0, with_alpha(g.pal.accent, 0.15));
     }
     if g.focused(sid) {
         g.stroke(r.inset(2.0), 3.0, g.pal.accent, 2.0);
     }
-    g.icon(icon, 22, r.x + 14.0, r.y + 8.0, 1.0);
-    g.text_in(Rect::new(r.x, r.y + 32.0, r.w, 20.0), name, T::NORMAL, Align::Centre);
+    g.icon(icon, 24, r.x + 12.0, r.y + (r.h - 24.0) / 2.0, 1.0);
+    let label_x = r.x + 12.0 + 24.0 + 10.0;
+    g.text_in(Rect::new(label_x, r.y, r.right() - 12.0 - label_x, r.h), name, T::NORMAL, Align::Left);
     clicked
 }
 
@@ -431,15 +432,15 @@ mod tests {
         let session = crate::data::sessionconfig::SessionConfig::read(&env);
         let mut ui = Ui::load(&env, text, &session).expect("ui");
 
-        let r = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let r = Rect::new(5.0, 6.0, 160.0, 40.0);
 
         // Hover pass: pointer is inside r, but not down
-        let mut pm_hover = Pixmap::new(100, 50).expect("pm");
+        let mut pm_hover = Pixmap::new(170, 52).expect("pm");
         let mut gst_hover = GuiState::default();
         {
             let mut g = Gui::new(&mut ui, &mut pm_hover, &mut gst_hover, &pal, Pass {
                 dpr: 1.0,
-                ev: Some(Ev::Move(50.0, 25.0)),
+                ev: Some(Ev::Move(85.0, 26.0)),
                 mods: Mods::default(),
                 paint: true,
             });
@@ -448,12 +449,12 @@ mod tests {
         }
 
         // Pressed pass: pointer down on the category
-        let mut pm_press = Pixmap::new(100, 50).expect("pm");
+        let mut pm_press = Pixmap::new(170, 52).expect("pm");
         let mut gst_press = GuiState::default();
         {
             let mut g = Gui::new(&mut ui, &mut pm_press, &mut gst_press, &pal, Pass {
                 dpr: 1.0,
-                ev: Some(Ev::Down(50.0, 25.0)),
+                ev: Some(Ev::Down(85.0, 26.0)),
                 mods: Mods::default(),
                 paint: true,
             });
