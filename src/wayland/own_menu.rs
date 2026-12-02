@@ -1,5 +1,7 @@
 //! Shared Wayland window and application glue for the panel's own menus.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::shm::slot::Buffer;
@@ -60,7 +62,7 @@ impl MenuWindow {
         });
         let xdg = wm.get_xdg_surface(&surface, env.qh, SurfaceData { generation });
         let positioner = Self::positioner(env, wm, anchor, panel_size, size);
-        let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation });
+        let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation, placed: AtomicBool::new(false) });
         positioner.destroy();
         layer.get_popup(&popup);
         xdg.set_window_geometry(0, 0, size.0, size.1);
@@ -205,11 +207,14 @@ impl Dispatch2<XdgSurface, App> for SurfaceData {
         }
     }
 }
-pub struct PopupData { generation: u32 }
+pub struct PopupData { generation: u32, placed: AtomicBool }
 impl Dispatch2<XdgPopup, App> for PopupData {
     fn event(&self, app: &mut App, _: &XdgPopup, event: xdg_popup::Event, _: &Connection, _: &QueueHandle<App>) {
         match event {
-            xdg_popup::Event::Configure { x, y, width, height } => log::info("own-menu", &[("state", "placed"), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{width}x{height}"))]),
+            xdg_popup::Event::Configure { x, y, width, height } => {
+                let state = if self.placed.swap(true, Ordering::Relaxed) { "resized" } else { "placed" };
+                log::info("own-menu", &[("state", state), ("x", &x.to_string()), ("y", &y.to_string()), ("size", &format!("{width}x{height}"))]);
+            }
             xdg_popup::Event::PopupDone if app.own_menus.open.as_ref().is_some_and(|o| o.1.generation == self.generation) => app.close_own_menu(),
             _ => {}
         }
