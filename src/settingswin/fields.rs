@@ -19,17 +19,20 @@ pub struct FieldLook {
     /// true: a focused field has a 2 px accent edge and a hovered one a half-accent edge; false: both have a 1 px light edge
     pub edge_focus_accent: bool,
     pub caret: Rgba,
+    /// true: a field that does not have the focus (another widget, or a popover over a blocked window, took it) keeps painting its
+    /// selection, as a GTK 3 entry does; false: the selection is painted only while the field is focused
+    pub unfocused_selection: bool,
 }
 
 impl FieldLook {
     /// The kit's field (settings window).
     pub fn kit(pal: &Pal) -> FieldLook {
-        FieldLook { radius: 3.0, pad: 6.0, bg: pal.field, bg_disabled: pal.field, fg_disabled: None, edge_focus_accent: true, caret: pal.fg }
+        FieldLook { radius: 3.0, pad: 6.0, bg: pal.field, bg_disabled: pal.field, fg_disabled: None, edge_focus_accent: true, caret: pal.fg, unfocused_selection: false }
     }
 
     /// `.sky-menu entry`: radius 6, the text 10 px in, the surface when enabled, black with muted text when not.
     pub fn sky(pal: &Pal) -> FieldLook {
-        FieldLook { radius: 6.0, pad: 10.0, bg: pal.raised, bg_disabled: pal.field, fg_disabled: Some(pal.muted), edge_focus_accent: false, caret: pal.light }
+        FieldLook { radius: 6.0, pad: 10.0, bg: pal.raised, bg_disabled: pal.field, fg_disabled: Some(pal.muted), edge_focus_accent: false, caret: pal.light, unfocused_selection: false }
     }
 }
 
@@ -165,7 +168,7 @@ impl Gui<'_> {
         let (accent, fg) = (self.pal.accent, look.caret);
         let x0 = inner.x - es.scroll_x;
         self.clipped(inner, |g| {
-            if focused && a != b {
+            if (focused || look.unfocused_selection) && a != b {
                 g.fill(Rect::new(x0 + xa, ty, xb - xa, th), 0.0, with_alpha(accent, 0.55));
             }
             if text.is_empty() && !placeholder.is_empty() && !focused {
@@ -422,7 +425,51 @@ impl Gui<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{combo_lost_focus, parse_int_prefix, toggle_combo};
+    use super::{FieldLook, combo_lost_focus, parse_int_prefix, toggle_combo};
+    use crate::settingswin::geom::Rect;
+    use crate::settingswin::input::{Ev, Mods};
+    use crate::settingswin::kit::{Gui, GuiState, Pal, Pass};
+    use crate::wayland::surfaces::Ui;
+    use tiny_skia::Pixmap;
+
+    /// A field in a window blocked by a popover (so it is not focused), with the whole text selected or with nothing selected: how
+    /// many pixels the selection changed.
+    fn selection_pixels(unfocused_selection: bool) -> usize {
+        const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, THEME, &session).expect("ui");
+        let pal = Pal::from_theme(THEME);
+        let look = FieldLook { unfocused_selection, ..FieldLook::sky(&pal) };
+        let (mut st, mut text) = (GuiState::default(), String::from("Standup"));
+        let r = Rect::new(10.0, 10.0, 200.0, 34.0);
+        let mut pass = |st: &mut GuiState, ev: Option<Ev>, blocked: bool| {
+            let mut pm = Pixmap::new(240, 60).expect("pixmap");
+            let mut g = Gui::new(&mut ui, &mut pm, st, &pal, Pass { dpr: 1.0, ev, mods: Mods::default(), paint: true });
+            g.blocked = blocked;
+            g.entry("t", r, &mut text, "", true, &look);
+            g.finish();
+            pm
+        };
+        pass(&mut st, Some(Ev::Down(100.0, 20.0)), false);
+        pass(&mut st, Some(Ev::Up(100.0, 20.0)), false);
+        let mut blocked = |st: &mut GuiState, from: usize, to: usize| {
+            st.edits.values_mut().for_each(|e| {
+                e.te.anchor = from;
+                e.te.cursor = to;
+            });
+            pass(st, None, true)
+        };
+        let selected = blocked(&mut st, 0, 7);
+        let none = blocked(&mut st, 7, 7);
+        selected.data().chunks(4).zip(none.data().chunks(4)).filter(|(a, b)| a != b).count()
+    }
+
+    #[test]
+    fn an_unfocused_field_paints_its_selection_only_when_its_look_asks_for_it() {
+        assert_eq!(selection_pixels(false), 0, "the kit's fields drop the selection with the focus");
+        assert!(selection_pixels(true) > 100, "the GTK 3 entry keeps it");
+    }
 
     #[test]
     fn parse_int_is_js_parse_int() {
