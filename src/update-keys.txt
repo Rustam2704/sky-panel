@@ -1,2 +1,3 @@
 # Public keys of the panel's releases, one per line.
-# None yet.
+RWRRnwjpdSnXNp5+0ZNKZ4k85yo/mnUf41UGTvtgy0r5SHyGds3QOQBo
+RWQ+Mu+b1mL/1ims61+IBE8asZQWGDMgOpsQbWhginuCScC4L1GKL4Zp
