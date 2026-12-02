@@ -135,6 +135,7 @@ pub struct HotspotRow {
 pub enum WifiCommand {
     Activate { key: WifiRowKey },
     AddAndActivate { key: WifiRowKey, psk: String },
+    Rekey { key: WifiRowKey, psk: String },
     Deactivate { key: WifiRowKey },
     SetWireless(bool),
     RequestScan,
@@ -237,6 +238,12 @@ pub enum NmAction {
         settings: Settings,
         device: String,
         ap: String,
+    },
+    /// Update the saved profile's key on disk, then activate it on the device.
+    Rekey {
+        connection: String,
+        device: String,
+        psk: String,
     },
     Disconnect {
         device: String,

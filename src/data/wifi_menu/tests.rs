@@ -24,6 +24,7 @@ struct Fake {
     /// profiles it was asked for
     secrets: Mutex<HashMap<String, FakeSecrets>>,
     secrets_asked: Mutex<Vec<String>>,
+    rekey_error: Option<String>,
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: fake bus, never live NM.
@@ -44,6 +45,7 @@ impl Fake {
             reads_seen: (Mutex::new(Vec::new()), Condvar::new()),
             secrets: Mutex::new(HashMap::new()),
             secrets_asked: Mutex::new(Vec::new()),
+            rekey_error: None,
         }
     }
     /// `handler.cpp:207`: hold the first fake reply until the next choice arrives.
@@ -105,6 +107,7 @@ impl NmBus for Fake {
     }
     /// `handler.cpp:207-751`: record a fake action.
     fn action(&self, action: NmAction) -> Result<String, String> {
+        let rekey = matches!(action, NmAction::Rekey { .. });
         let mut actions = self.actions.lock().unwrap();
         let scan = matches!(action, NmAction::RequestScan { .. });
         actions.push(action);
@@ -124,6 +127,9 @@ impl NmBus for Fake {
                 ready = self.gate.1.wait(ready).unwrap();
             }
             return Err("old reply".into());
+        }
+        if rekey && let Some(error) = &self.rekey_error {
+            return Err(error.clone());
         }
         Ok(String::from("/A/new"))
     }
@@ -331,6 +337,44 @@ fn new_psk_settings() {
             .unwrap()
             .contains_key("ssid")
     );
+}
+
+#[test]
+fn rekey_saved_sae_updates_the_psk_and_starts_the_profile() {
+    let mut data = fixture();
+    data.profiles[0].security = SecurityType::Sae;
+    data.devices[0].aps[0].rsn_flags = 0x400;
+    let fake = Arc::new(Fake::new(data));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    let row = wait_for(&handle, |s| s.rows.iter().any(|r| r.key.connection_path == "/C/1"))
+        .rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
+    handle.command(WifiCommand::Rekey { key: row.key, psk: "correct-key-123".into() });
+    let actions = wait_actions(&fake, 1);
+    assert!(matches!(&actions[..], [NmAction::Rekey { connection, device, psk }]
+        if connection == "/C/1" && device == "/D/1" && psk == "correct-key-123"));
+
+    // The live action reads this saved setting, updates the named secret and then activates the profile.
+    let mut settings = Settings::from([("802-11-wireless-security".into(), HashMap::from([
+        ("key-mgmt".into(), value("sae".to_string())),
+        ("psk-flags".into(), value(0u32)),
+    ]))]);
+    live::rekey_settings(&mut settings, "correct-key-123").unwrap();
+    let security = &settings["802-11-wireless-security"];
+    assert_eq!(setting(security, "psk"), "correct-key-123");
+    assert_eq!(setting(security, "key-mgmt"), "sae");
+    assert_eq!(u32::try_from(security["psk-flags"].try_clone().unwrap()).unwrap(), 0);
+}
+
+#[test]
+fn rekey_update_failure_ends_as_row_failure() {
+    let fake = Arc::new(Fake { rekey_error: Some("Update2: permission denied".into()), ..Fake::new(fixture()) });
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    let row = wait_for(&handle, |s| s.rows.iter().any(|r| r.key.connection_path == "/C/1"))
+        .rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
+    handle.command(WifiCommand::Rekey { key: row.key, psk: "correct-key-123".into() });
+    wait_actions(&fake, 1);
+    let failed = wait_for(&handle, |s| s.rows.iter().any(|r| r.key.connection_path == "/C/1" && matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(alpha(&failed).unwrap().state, WifiState::Failed("Update2: permission denied".into()));
 }
 /// `handler.cpp:293-371`: decode string D-Bus setting.
 fn setting(map: &HashMap<String, OwnedValue>, key: &str) -> String {

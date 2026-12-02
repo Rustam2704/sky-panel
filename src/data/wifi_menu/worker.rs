@@ -342,7 +342,7 @@ impl Worker {
                 }
                 Err(error) => self.global_error = Some(error),
             },
-            WifiCommand::Activate { ref key } | WifiCommand::AddAndActivate { ref key, .. } | WifiCommand::Deactivate { ref key } => {
+            WifiCommand::Activate { ref key } | WifiCommand::AddAndActivate { ref key, .. } | WifiCommand::Rekey { ref key, .. } | WifiCommand::Deactivate { ref key } => {
                 let key = key.clone();
                 let Some(row) = build_rows(&self.raw, "", &self.errors, &self.pending).into_iter().find(|r| r.key == key) else { return };
                 let device = row.device_path.clone();
@@ -512,6 +512,13 @@ fn command_action(command: &WifiCommand, row: &WifiRow, raw: &NmData) -> Result<
             }
             let ap = raw.devices.iter().find(|d| d.path == row.device_path).and_then(|d| d.aps.iter().find(|a| a.path == row.ap_path)).ok_or_else(|| "Access point disappeared".to_string())?;
             Ok(NmAction::AddAndActivate { settings: new_connection_settings(&ap.ssid, row.security, ap.mode, psk)?, device: row.device_path.clone(), ap: row.ap_path.clone() })
+        }
+        WifiCommand::Rekey { psk, .. } => {
+            if !matches!(row.security, SecurityType::Wep | SecurityType::WpaPsk | SecurityType::Sae) {
+                return Err("Network does not use a typed key".into());
+            }
+            let connection = row.saved_connection_path.as_ref().ok_or_else(|| "Network is not saved".to_string())?;
+            Ok(NmAction::Rekey { connection: connection.clone(), device: row.device_path.clone(), psk: psk.clone() })
         }
         WifiCommand::Deactivate { .. } => {
             if !row.is_active && row.state != WifiState::Connecting && row.state != WifiState::Deactivating {

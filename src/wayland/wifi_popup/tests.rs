@@ -1,7 +1,59 @@
 use super::scene::{Draw, build, listed};
 use super::*;
 use crate::data::bluetooth_menu::{BtAction, BtBus, BtData, BtEvent, BtHandle, BtSnapshot, ReceiveMode};
-use crate::data::wifi_menu::{HotspotRow, WifiRow};
+use crate::data::wifi_menu::{HotspotRow, NmAction, NmAp, NmBus, NmData, NmDevice, NmEvent, NmProfile, WifiRow};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
+
+struct CaptureWifi { name: &'static str, security: SecurityType, actions: Mutex<Vec<NmAction>> }
+
+impl NmBus for CaptureWifi {
+    fn read(&self) -> Result<NmData, String> {
+        let flags = match self.security {
+            SecurityType::Sae => 0x400,
+            SecurityType::WpaPsk => 0x100,
+            _ => 0,
+        };
+        Ok(NmData {
+            wireless_enabled: true,
+            hardware_enabled: true,
+            devices: vec![NmDevice { path: "/d".into(), available_connections: vec![format!("/profile/{}", self.name)], aps: vec![NmAp { path: format!("/ap/{}", self.name), ssid: self.name.as_bytes().to_vec(), rsn_flags: flags, ..NmAp::default() }], ..NmDevice::default() }],
+            profiles: vec![NmProfile { path: format!("/profile/{}", self.name), uuid: "u1".into(), id: self.name.into(), ssid: self.name.as_bytes().to_vec(), security: self.security, ..NmProfile::default() }],
+            ..NmData::default()
+        })
+    }
+    fn action(&self, action: NmAction) -> Result<String, String> {
+        self.actions.lock().unwrap().push(action);
+        Ok("/active/1".into())
+    }
+    fn subscribe(&self, _events: mpsc::Sender<NmEvent>) -> Result<(), String> {
+        loop { std::thread::park(); }
+    }
+    fn security_secrets(&self, _connection: &str) -> Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>, String> { Ok(Default::default()) }
+}
+
+fn captured_menu(name: &'static str, security: SecurityType) -> (WifiPopup, Arc<CaptureWifi>) {
+    let capture = Arc::new(CaptureWifi { name, security, actions: Mutex::new(Vec::new()) });
+    let handle = WifiHandle::new(capture.clone(), Box::new(|| {}));
+    for _ in 0..100 {
+        if !handle.snapshot().rows.is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut menu = WifiPopup::default();
+    menu.snapshot = handle.snapshot();
+    menu.order = menu.snapshot.rows.iter().map(|row| row.key.clone()).collect();
+    menu.handle = Some(handle);
+    (menu, capture)
+}
+
+fn captured_actions(capture: &CaptureWifi) -> Vec<NmAction> {
+    for _ in 0..100 {
+        let actions = capture.actions.lock().unwrap().clone();
+        if !actions.is_empty() { return actions; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the Wi-Fi worker sent no action");
+}
 
 fn row(name: &str) -> WifiRow {
     WifiRow {
@@ -124,6 +176,70 @@ fn the_key_of_a_new_network_is_typed_in_its_own_line_and_connect_needs_a_valid_k
     let leave = Expanded::Active(snapshot.rows[0].key.clone());
     let scene = scene_of(&snapshot, Some(&leave), &Edit::default());
     assert_eq!(icon_of(&scene, Hit::Disconnect(snapshot.rows[0].key.clone())), Some(super::scene::ICON_DISCONNECT));
+}
+
+#[test]
+fn saved_secured_connecting_and_failed_rows_open_an_empty_key_line() {
+    for state in [WifiState::Connecting, WifiState::Failed("reason:53".into())] {
+        let mut network = saved("Home");
+        network.state = state.clone();
+        let key = network.key.clone();
+        let mut menu = WifiPopup { snapshot: on(vec![network]), order: vec![key.clone()], ..WifiPopup::default() };
+        menu.row_clicked(key.clone());
+        assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())));
+        assert_eq!(menu.edit.value, "");
+        let scene = menu.scene();
+        assert!(scene.rows.iter().any(|item| matches!(&item.draw, Draw::Entry { placeholder, shown, .. } if !placeholder.is_empty() && shown.is_empty())));
+        let disconnect = Hit::Disconnect(key);
+        assert_eq!(scene.rows.iter().any(|item| item.hit == Some(disconnect.clone())), state == WifiState::Connecting);
+        if state == WifiState::Connecting {
+            assert_eq!(scene.hit(centre(&scene, &disconnect)), Some(disconnect));
+        }
+    }
+}
+
+#[test]
+fn the_key_line_of_a_failing_saved_network_stays_open_through_its_retries_and_goes_when_it_connects() {
+    let network = { let mut n = saved("Home"); n.state = WifiState::Failed("reason:53".into()); n };
+    let key = network.key.clone();
+    let mut menu = WifiPopup { snapshot: on(vec![network.clone()]), order: vec![key.clone()], ..WifiPopup::default() };
+    menu.row_clicked(key.clone());
+    for state in [WifiState::Disconnected, WifiState::Connecting, WifiState::Failed("reason:53".into())] {
+        let mut n = network.clone();
+        n.state = state.clone();
+        menu.snapshot = on(vec![n]);
+        menu.refresh();
+        assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())), "{state:?}");
+    }
+    let mut n = network;
+    n.state = WifiState::Connected;
+    n.is_active = true;
+    menu.snapshot = on(vec![n]);
+    menu.refresh();
+    assert_eq!(menu.expanded, None);
+}
+
+#[test]
+fn saved_open_failed_row_activates_without_a_key_line() {
+    let (mut menu, capture) = captured_menu("Cafe", SecurityType::Open);
+    menu.snapshot.rows[0].state = WifiState::Failed("reason:53".into());
+    let key = menu.snapshot.rows[0].key.clone();
+    menu.row_clicked(key);
+    assert!(menu.expanded.is_none());
+    assert!(!super::scene::needs_key(&menu.snapshot.rows[0]));
+    assert!(matches!(&captured_actions(&capture)[..], [NmAction::Activate { connection, .. }] if connection == "/profile/Cafe"));
+}
+
+#[test]
+fn connect_on_saved_key_line_sends_rekey() {
+    let (mut menu, capture) = captured_menu("Home", SecurityType::Sae);
+    let key = menu.snapshot.rows[0].key.clone();
+    menu.snapshot.rows[0].state = WifiState::Failed("reason:53".into());
+    menu.row_clicked(key);
+    menu.edit.key(Key::Text, "correct-key-123");
+    menu.connect_typed();
+    assert!(matches!(&captured_actions(&capture)[..], [NmAction::Rekey { connection, device, psk }]
+        if connection == "/profile/Home" && device == "/d" && psk == "correct-key-123"));
 }
 
 #[test]
