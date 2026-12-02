@@ -256,6 +256,14 @@ fn keep_receive_stamps(fd: BorrowedFd<'_>) -> &'static str {
     }
 }
 
+/// A successful plain send identifies the id message as the cause of EINVAL.
+fn plain_send_after_invalid_id(sent: std::io::Result<usize>) -> (bool, std::io::Result<()>) {
+    match sent {
+        Ok(_) => (true, Ok(())),
+        Err(e) => (false, Err(e)),
+    }
+}
+
 /// Arm the clock-step descriptor: an absolute `CLOCK_REALTIME` deadline with `CANCEL_ON_SET`, so the kernel makes it readable
 /// (`read` fails with `ECANCELED`) when the clock is set (the same flags as the panel's wall-second clock, `render/frameloop.rs`).
 fn arm_steps(fd: BorrowedFd<'_>) -> rustix::io::Result<()> {
@@ -429,12 +437,17 @@ impl Wire for IcmpWire {
         if self.stamped {
             match self.send_with_id(&mut packet, seq) {
                 Ok(()) => return Ok(()),
-                // a kernel that takes SO_TIMESTAMPING but not the id message (Linux < 6.13) refuses every such sendmsg alike: the
-                // send stamps go off for good (the receive stamps stay) and this request leaves by the plain send below
+                // Retry without the id message: only a successful plain send shows that the message caused EINVAL.
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                    self.stamped = false;
-                    let kept = keep_receive_stamps(self.fd.as_fd());
-                    log::error("ping-stamps", &[("error", &e.to_string()), ("send-stamps", "off"), ("kept", kept)]);
+                    let (disable_stamps, sent) = plain_send_after_invalid_id(
+                        net::sendto(&self.fd, &packet, SendFlags::empty(), &self.to).map_err(Into::into),
+                    );
+                    if disable_stamps {
+                        self.stamped = false;
+                        let kept = keep_receive_stamps(self.fd.as_fd());
+                        log::error("ping-stamps", &[("error", &e.to_string()), ("send-stamps", "off"), ("kept", kept)]);
+                    }
+                    return sent;
                 }
                 Err(e) => return Err(e),
             }
@@ -828,6 +841,17 @@ mod tests {
     fn python_float_text() {
         let got: Vec<String> = [25.0, 3.5, 0.045, 1e-5, 1.5e-7, 1e16, 123456789.5, 0.0, -2.5].iter().map(|v| py_float(*v)).collect();
         assert_eq!(got, ["25.0", "3.5", "0.045", "1e-05", "1.5e-07", "1e+16", "123456789.5", "0.0", "-2.5"]);
+    }
+
+    #[test]
+    fn plain_send_decides_whether_invalid_id_disables_stamps() {
+        let (disable, sent) = plain_send_after_invalid_id(Ok(56));
+        assert!(disable);
+        assert!(sent.is_ok());
+
+        let (disable, sent) = plain_send_after_invalid_id(Err(std::io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!disable);
+        assert_eq!(sent.unwrap_err().raw_os_error(), Some(libc::EINVAL));
     }
 
     // parity: D1-063..D1-070 (the numbers of Pinger.summary)
