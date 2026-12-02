@@ -155,7 +155,8 @@ impl MenuBody for WeatherMenu {
                     self.busy = false;
                     self.status = self.strings.t1("weather.location_updated", &place);
                 }
-                Event::Located(Err(text)) => { self.busy = false; self.status = text; }
+                Event::Located(Err(error)) => { self.busy = false; self.status = error.to_string(); }
+                Event::Cities(..) => {}
             }
         }
         let changed = self.reload();

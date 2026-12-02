@@ -37,3 +37,5 @@ pub mod zone_auto;
 pub mod calendar;
 pub mod layout_osd;
 pub mod shortcuts;
+
+pub mod wloc;

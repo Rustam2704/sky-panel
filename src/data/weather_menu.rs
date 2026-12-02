@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::data::clock;
 use crate::data::strings::Strings;
+use crate::data::{time_menu::SystemRunner, wloc, zone_auto};
 use crate::data::weather::{self, Fetched, Http, Paths, UreqHttp};
 use crate::settings::pyvalue::{py_float_repr, round_half_even};
 
@@ -122,6 +123,66 @@ pub fn icon_px(reference: f64) -> i32 { round_half_even(1.5 * 48.0 / reference) 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Located { pub lat: f64, pub lon: f64, pub place: String }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unlocated { pub reason: String, pub ip_place: Option<String> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateError { Unlocated(Unlocated), Failure(String) }
+
+impl From<&str> for UpdateError { fn from(reason: &str) -> Self { Self::Failure(reason.into()) } }
+impl From<String> for UpdateError { fn from(reason: String) -> Self { Self::Failure(reason) } }
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unlocated(error) => match &error.ip_place {
+                Some(place) => write!(f, "Exact place not found (by IP: {place})"),
+                None => write!(f, "{}", error.reason),
+            },
+            Self::Failure(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct City {
+    pub name: String, pub admin: Option<String>, pub country: String,
+    pub lat: f64, pub lon: f64, pub zone: Option<String>,
+}
+
+impl City {
+    pub fn place(&self) -> String { format!("{}, {}", self.name, self.country) }
+    pub fn label(&self) -> String {
+        match self.admin.as_deref().filter(|admin| !admin.is_empty() && *admin != self.name) {
+            Some(admin) => format!("{}, {admin}, {}", self.name, self.country),
+            None => self.place(),
+        }
+    }
+}
+
+pub fn search_url(query: &str, language: &str) -> String {
+    let language = match language { "ru" => "ru", "ua" | "uk" => "uk", _ => "en" };
+    format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language={language}&format=json", quote_plus(query.trim()))
+}
+
+pub fn parse_cities(answer: &Value) -> Vec<City> {
+    answer.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|item| {
+        let name = item.get("name")?.as_str()?.trim();
+        let country = item.get("country")?.as_str()?.trim();
+        if name.is_empty() || country.is_empty() { return None; }
+        let lat = coordinate(item, "latitude", -90.0, 90.0)?;
+        let lon = coordinate(item, "longitude", -180.0, 180.0)?;
+        let admin = item.get("admin1").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let zone = item.get("timezone").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        Some(City { name: name.into(), admin, country: country.into(), lat, lon, zone })
+    }).collect()
+}
+
+pub fn search(net: &dyn Net, query: &str, language: &str) -> Result<Vec<City>, String> {
+    if query.trim().chars().count() < 2 { return Ok(Vec::new()); }
+    json_body(net.get(&search_url(query, language), Some("sky-desktop weather"), Duration::from_secs(8))?).map(|answer| parse_cities(&answer))
+}
+
 fn coordinate(data: &Value, key: &str, min: f64, max: f64) -> Option<f64> {
     data.get(key).filter(|v| v.is_number()).and_then(Value::as_f64).filter(|v| v.is_finite() && (min..=max).contains(v))
 }
@@ -137,10 +198,22 @@ pub fn parse_location(data: &Value) -> Result<Located, String> {
 
 pub fn access_points(nmcli_stdout: &str) -> Vec<(String, i64)> {
     nmcli_stdout.lines().filter_map(|line| {
-        let unescaped = line.replace("\\:", ":");
-        let (mac, signal) = unescaped.rsplit_once(':')?;
-        if mac.is_empty() || signal.is_empty() || !signal.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        Some((mac.to_ascii_lowercase(), signal.parse::<i64>().ok()? / 2 - 100))
+        let mut fields = vec![String::new()];
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' if matches!(chars.peek(), Some(':' | '\\')) => fields.last_mut()?.push(chars.next()?),
+                ':' => fields.push(String::new()),
+                _ => fields.last_mut()?.push(ch),
+            }
+        }
+        if fields.len() != 3 || fields[2].ends_with("_nomap") { return None; }
+        let octets: Vec<_> = fields[0].split(':').map(|part| {
+            (part.len() == 2).then(|| u8::from_str_radix(part, 16).ok()).flatten()
+        }).collect();
+        if octets.len() != 6 || octets.iter().any(Option::is_none) || octets[0]? & 0x02 != 0 { return None; }
+        let signal = fields[1].parse::<i64>().ok()?;
+        Some((fields[0].to_ascii_lowercase(), signal / 2 - 100))
     }).collect()
 }
 
@@ -176,13 +249,16 @@ pub trait Net: Send + Sync {
     fn wifi_list(&self) -> Result<String, String>;
     fn get(&self, url: &str, user_agent: Option<&str>, timeout: Duration) -> Result<Vec<u8>, String>;
     fn post_json(&self, url: &str, body: &str, user_agent: &str, timeout: Duration) -> Result<Vec<u8>, String>;
+    fn post_bytes(&self, _url: &str, _body: &[u8], _headers: &[(&str, &str)], _timeout: Duration) -> Result<Vec<u8>, String> {
+        Err("Binary POST is unavailable".into())
+    }
 }
 
 pub struct SystemNet;
 
 impl Net for SystemNet {
     fn wifi_list(&self) -> Result<String, String> {
-        let output = Command::new("nmcli").args(["-w", "8", "-t", "-f", "BSSID,SIGNAL", "device", "wifi", "list", "--rescan", "no"])
+        let output = Command::new("nmcli").args(["-w", "8", "-t", "-f", "BSSID,SIGNAL,SSID", "device", "wifi", "list", "--rescan", "no"])
             .stdin(Stdio::null()).stdout(Stdio::piped()).output().map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -196,8 +272,14 @@ impl Net for SystemNet {
     }
 
     fn post_json(&self, url: &str, body: &str, user_agent: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.post_bytes(url, body.as_bytes(), &[("User-Agent", user_agent), ("Content-Type", "application/json")], timeout)
+    }
+
+    fn post_bytes(&self, url: &str, body: &[u8], headers: &[(&str, &str)], timeout: Duration) -> Result<Vec<u8>, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).build().into();
-        let mut response = agent.post(url).header("User-Agent", user_agent).header("Content-Type", "application/json")
+        let mut request = agent.post(url);
+        for &(key, value) in headers { request = request.header(key, value); }
+        let mut response = request
             .send(body).map_err(|e| e.to_string())?;
         response.body_mut().read_to_vec().map_err(|e| e.to_string())
     }
@@ -205,17 +287,45 @@ impl Net for SystemNet {
 
 fn json_body(bytes: Vec<u8>) -> Result<Value, String> { serde_json::from_slice(&bytes).map_err(|e| e.to_string()) }
 
-pub fn locate(net: &dyn Net) -> Result<Located, String> {
-    let wifi = (|| {
-        let aps = access_points(&net.wifi_list()?);
+pub fn locate(net: &dyn Net) -> Result<Located, Unlocated> {
+    let aps = match net.wifi_list() {
+        Ok(output) => access_points(&output),
+        Err(reason) => return Err(Unlocated { reason: format!("Wi-Fi scan failed: {reason}"), ip_place: ip_guess(net) }),
+    };
+    let reverse = |lat, lon| -> Result<Located, String> {
+        let answer = json_body(net.get(&reverse_url(lat, lon), Some("sky-desktop weather"), Duration::from_secs(8))?)?;
+        town(&answer, lat, lon)
+    };
+    let apple = (|| -> Result<Located, String> {
+        if aps.is_empty() { return Err("No usable Wi-Fi networks around".into()); }
+        let macs: Vec<_> = aps.iter().map(|(mac, _)| mac.clone()).collect();
+        let answer = net.post_bytes("https://gs-loc.apple.com/clls/wloc", &wloc::request(&macs),
+            &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "*/*"),
+              ("User-Agent", "locationd/1753.17 CFNetwork/889.9 Darwin/17.2.0")], Duration::from_secs(10))?;
+        let spots = wloc::parse(&answer)?;
+        let (lat, lon) = wloc::fix(&aps, &spots).ok_or("Wi-Fi networks around are not in the location databases")?;
+        reverse(lat, lon)
+    })();
+    if let Ok(found) = apple { return Ok(found); }
+    let beacon = (|| -> Result<Located, String> {
         if aps.len() < 2 { return Err("Too few Wi-Fi networks around".into()); }
         let answer = json_body(net.post_json("https://api.beacondb.net/v1/geolocate", &geolocate_body(&aps), "sky-desktop", Duration::from_secs(10))?)?;
         let (lat, lon) = wifi_fix(&answer)?;
-        let answer = json_body(net.get(&reverse_url(lat, lon), Some("sky-desktop weather"), Duration::from_secs(8))?)?;
-        town(&answer, lat, lon)
+        reverse(lat, lon)
     })();
-    if let Ok(found) = wifi { return Ok(found); }
-    parse_location(&json_body(net.get("https://ipwho.is/", None, Duration::from_secs(8))?)?)
+    if let Ok(found) = beacon { return Ok(found); }
+    let reason = if aps.is_empty() { "No usable Wi-Fi networks around" }
+        else if aps.len() == 1 { "Wi-Fi network around is not in the location database" }
+        else { "Wi-Fi networks around are not in the location databases" };
+    Err(Unlocated { reason: reason.into(), ip_place: ip_guess(net) })
+}
+
+fn ip_guess(net: &dyn Net) -> Option<String> {
+    let answer = json_body(net.get("https://ipwho.is/", None, Duration::from_secs(8)).ok()?).ok()?;
+    if answer.get("success") != Some(&Value::Bool(true)) { return None; }
+    let city = answer.get("city")?.as_str()?.trim();
+    let country = answer.get("country")?.as_str()?.trim();
+    (!city.is_empty() && !country.is_empty()).then(|| format!("{city}, {country}"))
 }
 
 /// The coordinates, then the place name, each through the crate's one replace-a-file writer: its temporary file is the writer's
@@ -226,13 +336,25 @@ pub fn store_location(paths: &Paths, located: &Located) -> std::io::Result<()> {
     crate::atomic::replace(&place_path(&paths.location), format!("{}\n", located.place).as_bytes())
 }
 
-pub fn update_location(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
-    let located = locate(net)?;
+fn settle(paths: &Paths, located: Located, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
     store_location(paths, &located).map_err(|e| e.to_string())?;
     match weather::fetch_now(paths, http, now, true) {
-        Ok(Fetched::Done) => Ok(located.place),
+        Ok(Fetched::Done) => {
+            let followed = zone_auto::follow(paths, &SystemRunner);
+            crate::log::info("weather-menu-zone-follow", &[("result", &format!("{followed:?}"))]);
+            Ok(located.place)
+        }
         _ => Err("Weather refresh failed".into()),
     }
+}
+
+pub fn update_location(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, UpdateError> {
+    let located = locate(net).map_err(UpdateError::Unlocated)?;
+    settle(paths, located, http, now).map_err(UpdateError::Failure)
+}
+
+pub fn choose(paths: &Paths, city: &City, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
+    settle(paths, Located { lat: city.lat, lon: city.lon, place: city.place() }, http, now)
 }
 
 /// `sky-panel weather-locate` (the star-time wallpaper's «Find my place», once `panel-weather --locate`): the menu's "Update
@@ -241,7 +363,7 @@ pub fn locate_command(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn F
     let one_line = |text: String| format!("{}\n", text.replace(['\r', '\n'], " "));
     match update_location(paths, net, http, now) {
         Ok(place) => (0, one_line(place), String::new()),
-        Err(reason) => (1, String::new(), one_line(reason)),
+        Err(reason) => (1, String::new(), one_line(reason.to_string())),
     }
 }
 
@@ -257,11 +379,12 @@ pub fn locate_main() -> i32 {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Event { Fetch(Fetched), Located(Result<String, String>) }
+pub enum Event { Fetch(Fetched), Located(Result<String, UpdateError>), Cities(u64, Result<Vec<City>, String>) }
 
 pub struct Service {
     paths: Paths,
     runtime: PathBuf,
+    config_home: PathBuf,
     inbox: Arc<Mutex<Vec<Event>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     http: Arc<dyn Fn() -> Box<dyn Http> + Send + Sync>,
@@ -270,13 +393,18 @@ pub struct Service {
 
 impl Service {
     pub fn new(env: &dyn Fn(&str) -> Option<String>, wake: Arc<dyn Fn() + Send + Sync>) -> Service {
-        Service::with(Paths::from_env(env), PathBuf::from(env("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into())),
-            wake, Arc::new(|| Box::new(UreqHttp::new())), Arc::new(SystemNet))
+        let config_home = env("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(env("HOME").unwrap_or_default()).join(".config")
+        });
+        let mut service = Service::with(Paths::from_env(env), PathBuf::from(env("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into())),
+            wake, Arc::new(|| Box::new(UreqHttp::new())), Arc::new(SystemNet));
+        service.config_home = config_home;
+        service
     }
 
     pub fn with(paths: Paths, runtime: PathBuf, wake: Arc<dyn Fn() + Send + Sync>,
         http: Arc<dyn Fn() -> Box<dyn Http> + Send + Sync>, net: Arc<dyn Net>) -> Service {
-        Service { paths, runtime, inbox: Arc::new(Mutex::new(Vec::new())), wake, http, net }
+        Service { paths, config_home: runtime.clone(), runtime, inbox: Arc::new(Mutex::new(Vec::new())), wake, http, net }
     }
 
     pub fn cache(&self) -> Option<Value> { weather::load_cache(&self.paths.cache) }
@@ -308,7 +436,8 @@ impl Service {
         let failure = strings.t("weather.location_failed").to_string();
         if let Err(e) = std::thread::Builder::new().name("weather-menu-locate".into()).spawn(move || {
             let client = (http)();
-            let result = update_location(&paths, net.as_ref(), client.as_ref(), &weather::wall_now).map_err(|reason| {
+            let result = update_location(&paths, net.as_ref(), client.as_ref(), &weather::wall_now);
+            if let Err(UpdateError::Failure(reason)) = &result {
                 let text = format!("{failure}: {reason}");
                 match crate::dbus::connect_session() {
                     Ok(bus) => if let Err(e) = crate::dbus::notify_person::send(&bus, &title, &text) {
@@ -316,14 +445,32 @@ impl Service {
                     },
                     Err(e) => crate::log::warn("weather-menu-bus-failed", &[("error", &e.to_string())]),
                 }
-                text
-            });
+            }
             inbox.lock().unwrap_or_else(PoisonError::into_inner).push(Event::Located(result));
             wake();
         }) { crate::log::warn("weather-menu-locate-thread-failed", &[("error", &e.to_string())]); }
     }
 
     pub fn take(&self) -> Vec<Event> { std::mem::take(&mut *self.inbox.lock().unwrap_or_else(PoisonError::into_inner)) }
+
+    pub fn search(&self, query: String, generation: u64) {
+        let (inbox, wake, net, config_home) = (Arc::clone(&self.inbox), Arc::clone(&self.wake), Arc::clone(&self.net), self.config_home.clone());
+        if let Err(e) = std::thread::Builder::new().name("weather-menu-search".into()).spawn(move || {
+            let result = search(net.as_ref(), &query, crate::data::strings::language(&config_home));
+            inbox.lock().unwrap_or_else(PoisonError::into_inner).push(Event::Cities(generation, result));
+            wake();
+        }) { crate::log::warn("weather-menu-search-thread-failed", &[("error", &e.to_string())]); }
+    }
+
+    pub fn choose(&self, city: City) {
+        let (paths, inbox, wake, http) = (self.paths.clone(), Arc::clone(&self.inbox), Arc::clone(&self.wake), Arc::clone(&self.http));
+        if let Err(e) = std::thread::Builder::new().name("weather-menu-choose".into()).spawn(move || {
+            let client = (http)();
+            let result = choose(&paths, &city, client.as_ref(), &weather::wall_now).map_err(UpdateError::Failure);
+            inbox.lock().unwrap_or_else(PoisonError::into_inner).push(Event::Located(result));
+            wake();
+        }) { crate::log::warn("weather-menu-choose-thread-failed", &[("error", &e.to_string())]); }
+    }
 }
 
 #[cfg(test)]
@@ -434,10 +581,11 @@ mod tests {
             bad = good.clone(); bad["city"] = city;
             assert_eq!(parse_location(&bad), Err("Location name is missing".into()));
         }
-        let aps = access_points("AA\\:BB\\:CC\\:DD\\:EE\\:FF:72\n\\:x\n11\\:22\\:33\\:44\\:55\\:66:abc\n");
-        assert_eq!(aps, vec![("aa:bb:cc:dd:ee:ff".into(), -64)]);
+        let aps = access_points("10\\:20\\:30\\:40\\:50\\:60:72:Network\\:One\n12\\:20\\:30\\:40\\:50\\:60:80:Hotspot\n10\\:20\\:30\\:40\\:50\\:62:64:Hidden_nomap\n10\\:20\\:30\\:40\\:50\\:64:70:Slash\\\\Name\n");
+        assert_eq!(aps, vec![("10:20:30:40:50:60".into(), -64), ("10:20:30:40:50:64".into(), -65)]);
         assert_eq!(serde_json::from_str::<Value>(&geolocate_body(&aps)).expect("JSON body"),
-            json!({ "wifiAccessPoints": [{ "macAddress": "aa:bb:cc:dd:ee:ff", "signalStrength": -64 }], "considerIp": false }));
+            json!({ "wifiAccessPoints": [{ "macAddress": "10:20:30:40:50:60", "signalStrength": -64 },
+                { "macAddress": "10:20:30:40:50:64", "signalStrength": -65 }], "considerIp": false }));
         let answer = json!({ "location": { "lat": 50.0, "lng": 28.0 }, "accuracy": 20000 });
         assert_eq!(wifi_fix(&answer), Ok((50.0, 28.0)));
         assert_eq!(wifi_fix(&json!({ "location": { "lat": 50.0, "lng": 28.0 }, "accuracy": 20001 })), Err("Wi-Fi location too rough".into()));
@@ -450,9 +598,29 @@ mod tests {
         assert_eq!(town(&json!({ "address": { "country": "Ukraine" } }), 50.0, 28.0), Err("Location name is missing".into()));
     }
 
-    struct FakeNet { wifi: String, post_fails: bool, ip_fails: bool, urls: Mutex<Vec<String>> }
+    fn fake_apple_answer() -> Vec<u8> {
+        fn varint(mut value: u64, out: &mut Vec<u8>) {
+            while value >= 128 { out.push(value as u8 | 0x80); value >>= 7; }
+            out.push(value as u8);
+        }
+        fn field(number: u64, data: &[u8], out: &mut Vec<u8>) {
+            varint(number << 3 | 2, out); varint(data.len() as u64, out); out.extend_from_slice(data);
+        }
+        let mut coordinates = Vec::new();
+        for (number, value) in [(1, 4_750_000_000_i64), (2, 1_000_000_000), (3, 20)] {
+            varint(number << 3, &mut coordinates); varint(value as u64, &mut coordinates);
+        }
+        let mut point = Vec::new();
+        field(1, b"10:20:30:40:50:60", &mut point);
+        field(2, &coordinates, &mut point);
+        let mut answer = vec![0; 10];
+        field(2, &point, &mut answer);
+        answer
+    }
+
+    struct FakeNet { wifi: String, apple_fails: bool, beacon_fails: bool, ip_fails: bool, urls: Mutex<Vec<String>> }
     impl FakeNet {
-        fn new(wifi: &str) -> Self { Self { wifi: wifi.into(), post_fails: false, ip_fails: false, urls: Mutex::new(Vec::new()) } }
+        fn new(wifi: &str) -> Self { Self { wifi: wifi.into(), apple_fails: false, beacon_fails: false, ip_fails: false, urls: Mutex::new(Vec::new()) } }
         fn urls(&self) -> Vec<String> { self.urls.lock().expect("URLs lock").clone() }
     }
     impl Net for FakeNet {
@@ -461,33 +629,40 @@ mod tests {
             self.urls.lock().expect("URLs lock").push(url.into());
             if url == "https://ipwho.is/" {
                 if self.ip_fails { Err("IP failed".into()) }
-                else { Ok(json!({ "success": true, "latitude": 49.0, "longitude": 30.0,
-                    "city": "Kyiv", "country": "Ukraine" }).to_string().into_bytes()) }
-            } else { Ok(json!({ "address": { "city": "Zhytomyr", "country": "Ukraine" } }).to_string().into_bytes()) }
+                else { Ok(json!({ "success": true, "latitude": 48.0, "longitude": 11.0,
+                    "city": "Example City", "country": "Example Country" }).to_string().into_bytes()) }
+            } else { Ok(json!({ "address": { "city": "Sample Town", "country": "Sample Country" } }).to_string().into_bytes()) }
         }
         fn post_json(&self, url: &str, _: &str, _: &str, _: Duration) -> Result<Vec<u8>, String> {
             self.urls.lock().expect("URLs lock").push(url.into());
-            if self.post_fails { Err("POST failed".into()) }
-            else { Ok(json!({ "location": { "lat": 50.2547, "lng": 28.6587 }, "accuracy": 100 }).to_string().into_bytes()) }
+            if self.beacon_fails { Err("POST failed".into()) }
+            else { Ok(json!({ "location": { "lat": 47.5, "lng": 10.0 }, "accuracy": 100 }).to_string().into_bytes()) }
+        }
+        fn post_bytes(&self, url: &str, _: &[u8], _: &[(&str, &str)], _: Duration) -> Result<Vec<u8>, String> {
+            self.urls.lock().expect("URLs lock").push(url.into());
+            if self.apple_fails { Err("Apple lookup failed".into()) } else { Ok(fake_apple_answer()) }
         }
     }
 
-    const TWO_APS: &str = "AA\\:BB\\:CC\\:DD\\:EE\\:FF:72\n11\\:22\\:33\\:44\\:55\\:66:80\n";
+    const TWO_APS: &str = "10\\:20\\:30\\:40\\:50\\:60:72:Sample One\n14\\:22\\:33\\:44\\:55\\:66:80:Sample Two\n";
 
     #[test]
     fn location_sequence_and_files() {
         let wifi = FakeNet::new(TWO_APS);
-        assert_eq!(locate(&wifi).expect("Wi-Fi fix").place, "Zhytomyr, Ukraine");
+        assert_eq!(locate(&wifi).expect("Wi-Fi fix").place, "Sample Town, Sample Country");
         assert!(!wifi.urls().contains(&"https://ipwho.is/".into()));
-        let one = FakeNet::new("AA\\:BB\\:CC\\:DD\\:EE\\:FF:72\n");
-        assert_eq!(locate(&one).expect("IP fallback").place, "Kyiv, Ukraine");
-        assert_eq!(one.urls(), ["https://ipwho.is/"]);
+        assert_eq!(wifi.urls()[0], "https://gs-loc.apple.com/clls/wloc");
+        let mut beacon = FakeNet::new(TWO_APS);
+        beacon.apple_fails = true;
+        assert_eq!(locate(&beacon).expect("beacondb fix").place, "Sample Town, Sample Country");
+        assert!(beacon.urls().contains(&"https://api.beacondb.net/v1/geolocate".into()));
         let mut failed_post = FakeNet::new(TWO_APS);
-        failed_post.post_fails = true;
-        assert_eq!(locate(&failed_post).expect("IP fallback").place, "Kyiv, Ukraine");
+        failed_post.apple_fails = true;
+        failed_post.beacon_fails = true;
+        assert_eq!(locate(&failed_post).expect_err("unlocated").ip_place.as_deref(), Some("Example City, Example Country"));
         assert_eq!(failed_post.urls().last().map(String::as_str), Some("https://ipwho.is/"));
         failed_post.ip_fails = true;
-        assert_eq!(locate(&failed_post), Err("IP failed".into()));
+        assert_eq!(locate(&failed_post).expect_err("unlocated").ip_place, None);
 
         let temp = Temp::new();
         let paths = temp.paths();
@@ -497,6 +672,41 @@ mod tests {
         assert_eq!(fs::read_to_string(place_path(&paths.location)).expect("place"), "Zhytomyr, Ukraine\n");
         let files: Vec<_> = fs::read_dir(paths.location.parent().expect("config dir")).expect("config dir").flatten().collect();
         assert_eq!(files.len(), 2, "no temporary file left: {files:?}");
+    }
+
+    #[test]
+    fn city_search_and_unlocated_never_write_ip_place() {
+        assert_eq!(search_url("  New Town  ", "ua"),
+            "https://geocoding-api.open-meteo.com/v1/search?name=New+Town&count=10&language=uk&format=json");
+        assert_eq!(search_url(" Test ", "ru"),
+            "https://geocoding-api.open-meteo.com/v1/search?name=Test&count=10&language=ru&format=json");
+        let cities = parse_cities(&json!({ "results": [
+            { "name": "Sample City", "admin1": "Example Region", "country": "Sample Country",
+                "latitude": 47.5, "longitude": 10.0, "timezone": "Etc/UTC" },
+            { "name": "Bad", "country": "Sample Country" },
+            { "name": "Same", "admin1": "Same", "country": "Sample Country", "latitude": 48.0, "longitude": 11.0 }
+        ] }));
+        assert_eq!(cities.len(), 2);
+        assert_eq!(cities[0].label(), "Sample City, Example Region, Sample Country");
+        assert_eq!(cities[0].place(), "Sample City, Sample Country");
+        assert_eq!(cities[0].zone.as_deref(), Some("Etc/UTC"));
+        assert_eq!(cities[1].label(), "Same, Sample Country");
+        assert!(parse_cities(&json!({})).is_empty());
+        let net = FakeNet::new("");
+        assert_eq!(search(&net, " a ", "en"), Ok(Vec::new()));
+        assert!(net.urls().is_empty());
+
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let previous = Located { lat: 47.5, lon: 10.0, place: "Previous Place, Sample Country".into() };
+        store_location(&paths, &previous).expect("previous location");
+        let mut nowhere = FakeNet::new(TWO_APS);
+        nowhere.apple_fails = true;
+        nowhere.beacon_fails = true;
+        assert!(matches!(update_location(&paths, &nowhere, &FakeHttp { fails: false }, &|| 1.0),
+            Err(UpdateError::Unlocated(Unlocated { ip_place: Some(_), .. }))));
+        assert_eq!(fs::read_to_string(&paths.location).expect("coordinates"), "47.5 10.0\n");
+        assert_eq!(fs::read_to_string(place_path(&paths.location)).expect("place"), "Previous Place, Sample Country\n");
     }
 
     /// S2-5: the panel's menu and `sky-panel weather-locate` (another process) store the location at the same moment: every
@@ -536,15 +746,16 @@ mod tests {
         let temp = Temp::new();
         let wifi = FakeNet::new(TWO_APS);
         assert_eq!(locate_command(&temp.paths(), &wifi, &FakeHttp { fails: false }, &|| 1_700_000_000.0),
-            (0, "Zhytomyr, Ukraine\n".to_string(), String::new()));
-        assert_eq!(fs::read_to_string(place_path(&temp.paths().location)).expect("place"), "Zhytomyr, Ukraine\n");
+            (0, "Sample Town, Sample Country\n".to_string(), String::new()));
+        assert_eq!(fs::read_to_string(place_path(&temp.paths().location)).expect("place"), "Sample Town, Sample Country\n");
         let other = Paths::new(temp.0.join("other/cache.json"), temp.0.join("other/weather"));
         assert_eq!(locate_command(&other, &wifi, &FakeHttp { fails: true }, &|| 1_700_000_000.0),
             (1, String::new(), "Weather refresh failed\n".to_string()));
-        let mut nowhere = FakeNet::new("");
-        nowhere.ip_fails = true;
+        let nowhere = FakeNet::new("");
         assert_eq!(locate_command(&other, &nowhere, &FakeHttp { fails: false }, &|| 1_700_000_000.0),
-            (1, String::new(), "IP failed\n".to_string()));
+            (1, String::new(), "Exact place not found (by IP: Example City, Example Country)\n".to_string()));
+        assert_eq!(fs::read_to_string(&other.location).expect("coordinates unchanged"), "47.5 10.0\n");
+        assert_eq!(fs::read_to_string(place_path(&other.location)).expect("place unchanged"), "Sample Town, Sample Country\n");
     }
 
     #[test]
@@ -552,11 +763,11 @@ mod tests {
         let temp = Temp::new();
         let paths = temp.paths();
         let wifi = FakeNet::new(TWO_APS);
-        assert_eq!(update_location(&paths, &wifi, &FakeHttp { fails: false }, &|| 1_700_000_000.0), Ok("Zhytomyr, Ukraine".into()));
+        assert_eq!(update_location(&paths, &wifi, &FakeHttp { fails: false }, &|| 1_700_000_000.0), Ok("Sample Town, Sample Country".into()));
         assert!(paths.cache.exists());
         let fail_paths = Paths::new(temp.0.join("other/cache.json"), temp.0.join("other/weather"));
         assert_eq!(update_location(&fail_paths, &wifi, &FakeHttp { fails: true }, &|| 1_700_000_000.0),
-            Err("Weather refresh failed".into()));
+            Err(UpdateError::Failure("Weather refresh failed".into())));
         assert!(fail_paths.location.exists());
         assert!(place_path(&fail_paths.location).exists());
 
