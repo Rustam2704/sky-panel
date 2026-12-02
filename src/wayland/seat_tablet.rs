@@ -149,6 +149,14 @@ impl Dispatch2<ZwpTabletPadGroupV2, App> for PadGroupData {
 impl Dispatch2<ZwpTabletToolV2, App> for ToolData {
     fn event(&self, app: &mut App, tool: &ZwpTabletToolV2, event: ToolEvent, _: &Connection, qh: &QueueHandle<App>) {
         let cursor_manager = app.globals.cursor_shape.clone();
+        let pressed = match &event {
+            ToolEvent::Down { serial } | ToolEvent::Button { serial, state: WEnum::Value(ButtonState::Pressed), .. } => Some(*serial),
+            _ => None,
+        };
+        if let Some(serial) = pressed {
+            app.seat.pressed(serial);
+            app.tray.serial = serial;
+        }
         let t = app.seat.tablet.tool(self.id, tool);
         match event {
             ToolEvent::ProximityIn { serial, surface, .. } => {
@@ -162,18 +170,12 @@ impl Dispatch2<ZwpTabletToolV2, App> for ToolData {
                 }
             }
             ToolEvent::ProximityOut => t.state.pending.surface = None,
-            ToolEvent::Down { serial } => {
-                app.seat.press_serial = serial;
-                app.tray.serial = serial;
+            ToolEvent::Down { .. } => {
                 t.state.pending.down = true;
             }
             ToolEvent::Up => t.state.pending.down = false,
             ToolEvent::Motion { x, y } => t.state.pending.pos = (x, y),
-            ToolEvent::Button { serial, button, state: WEnum::Value(state), .. } => {
-                if state == ButtonState::Pressed {
-                    app.seat.press_serial = serial;
-                    app.tray.serial = serial;
-                }
+            ToolEvent::Button { button, state: WEnum::Value(state), .. } => {
                 if let Some(b) = Button::from_tablet(button) {
                     t.state.set_button(b, state == ButtonState::Pressed);
                 }

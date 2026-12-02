@@ -1224,7 +1224,7 @@ impl App {
         self.tray.token_done(request, token);
     }
 
-    /// The serial of the last press or touch down: the popups' grab and the activation tokens are given it.
+    /// The serial of the last pointer, touch, tablet, or key press for tray activation tokens.
     pub(crate) fn tray_serial(&mut self, serial: u32) {
         self.tray.serial = serial;
     }

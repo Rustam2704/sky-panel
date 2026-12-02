@@ -489,14 +489,14 @@ impl App {
         }
     }
 
-    /// `runApp(appData)`: start the application of a launcher URL with the activation token of the click (`press_serial` of the seat, the
-    /// panel's surface), as KIO's `ApplicationLauncherJob` does.
+    /// `runApp(appData)`: start the application of a launcher URL with the activation token of the last interaction
+    /// (its serial and seat, plus the panel's surface), as KIO's `ApplicationLauncherJob` does.
     fn dock_new_instance(&mut self, at: usize, url: &str) {
         let Some(plan) = runapp::plan(self.dock.db(), url) else { return };
         self.launch(at, plan);
     }
 
-    /// Launch a `runapp::Plan` with the activation token of the click at panel `at`.
+    /// Launch a `runapp::Plan` with the activation token of the last interaction at panel `at`.
     /// The Telegram toggle's result (lines 69-72 of the original): `none` or no answer starts Telegram through the launch path (its own
     /// transient unit, an activation token for the panel `at` that was clicked); `shown` / `hid` were done by KWin.
     pub(crate) fn telegram_toggled(&mut self, at: usize, toggled: Toggled) {
@@ -511,7 +511,8 @@ impl App {
 
     pub(crate) fn launch(&mut self, at: usize, plan: runapp::Plan) {
         let surface = self.panels.get(at).map(|p| p.surface().clone());
-        let serial = self.seat.pointer_seat().cloned().map(|seat| (self.seat.press_serial, seat));
+        // The keyboard and pointer normally share a seat; prefer the device that supplied the last interaction.
+        let serial = self.seat.interaction_seat().cloned().map(|seat| (self.seat.interaction_serial, seat));
         self.launch_from(serial, surface, plan);
     }
 
