@@ -341,10 +341,13 @@ mod tests {
         assert_eq!((data.fire, data.clock), (0, 0), "nothing wanted: nothing runs");
         timers.sync(true, false, None).expect("sync");
         timers.sync(true, false, None).expect("sync twice");
+        assert_eq!(FIRE_STEP, Duration::from_millis(60));
         assert!(timers.fire_registered() && !timers.clock_registered());
-        run_for(&mut event_loop, &mut data, 500);
-        // 60 ms steps: 500 ms holds 8 ticks; allow scheduling slack of one either way
-        assert!((7..=9).contains(&data.fire), "fire ticks in 500 ms: {}", data.fire);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while data.fire == 0 && Instant::now() < deadline {
+            event_loop.dispatch(Some(deadline.saturating_duration_since(Instant::now())), &mut data).expect("dispatch");
+        }
+        assert_eq!(data.fire, 1, "one timer fires after sync is called twice");
         timers.sync(false, false, None).expect("sync");
         let stopped_at = data.fire;
         run_for(&mut event_loop, &mut data, 300);

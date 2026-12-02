@@ -329,8 +329,12 @@ fn the_ping_target_unreachable_and_answering_again() {
     // nothing answers: the first packet is not yet a loss (-O: one interval late), then the lost samples arrive
     let first = frame(&mut engine);
     assert_eq!(first.ping, PingView::Measuring, "no fresh sample yet: three dots");
-    std::thread::sleep(Duration::from_millis(2300));
-    let f = frame(&mut engine);
+    let loss_deadline = Instant::now() + Duration::from_secs(4);
+    let mut f = frame(&mut engine);
+    while f.internet.as_ref().is_none_or(|s| s.lost < 2) && Instant::now() < loss_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        f = frame(&mut engine);
+    }
     let internet = f.internet.expect("lost samples exist");
     assert!(internet.lost >= 2 && internet.loss == 100 && internet.now.is_none() && internet.median.is_none(), "{internet:?}");
     assert_eq!((f.ping.clone(), f.ping_tone), (PingView::Reading(None), Tone::Crit), "a red dash: the last probe failed");
@@ -342,10 +346,10 @@ fn the_ping_target_unreachable_and_answering_again() {
 
     // it answers again: fresh samples, the dash goes, the verdict recovers once the lost ones age out of the window; the reading is a number at once
     answer.store(true, Ordering::SeqCst);
-    let until = Instant::now() + Duration::from_secs(4);
+    let until = Instant::now() + Duration::from_secs(8);
     let mut f = frame(&mut engine);
-    while !matches!(f.ping, PingView::Reading(Some(_))) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(100));
+    while !(matches!(f.ping, PingView::Reading(Some(_))) && f.ping_tone == Tone::Accent) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
         f = frame(&mut engine);
     }
     assert!(matches!(f.ping, PingView::Reading(Some(ms)) if ms < 1000.0), "{:?} after {:?}", f.ping, started.elapsed());

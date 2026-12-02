@@ -39,7 +39,15 @@ fn every_launcher_is_byte_equal_to_the_original_panel() {
 #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn the_desktop_file_icon_of_the_oracle_is_what_the_settings_resolve() {
     let desktop = DesktopDirs::from_env(env);
+    let mut checked = 0;
     for c in cases().iter().filter(|c| c.dpr > 1.0) {
+        let file = format!("{}.desktop", c.app);
+        if !desktop.dirs.iter().any(|dir| dir.join("applications").join(&file).is_file()) {
+            eprintln!("skipping launcher {}: {} is not installed", c.id, file);
+            continue;
+        }
+        checked += 1;
         assert_eq!(desktop.icon_of(&c.app), c.icon, "{}", c.app);
     }
+    assert!(checked > 0, "every recorded launcher was skipped");
 }
