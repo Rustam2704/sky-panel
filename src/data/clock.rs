@@ -375,8 +375,7 @@ mod tests {
 
     #[test]
     fn dpi_is_the_xresources_value_else_96() {
-        let dir = std::env::temp_dir().join(format!("sky-clock-dpi-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::scratch::ScratchDir::new("clock-378");
         std::fs::write(dir.join(".Xresources"), "Xft.dpi: 144\n").expect("write");
         let home = dir.display().to_string();
         let env = move |k: &str| (k == "HOME").then(|| home.clone());
@@ -387,7 +386,6 @@ mod tests {
         let mut lines = Vec::new();
         assert_eq!(system_dpi(&env, &mut |l| lines.push(l.to_string())), 96.0);
         assert_eq!(lines.len(), 1, "one line says why: {lines:?}");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `panel.json` through the real loader: the item's font file and `text_scale` reach the drawing rules.

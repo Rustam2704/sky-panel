@@ -27,13 +27,9 @@ pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sky-atomic-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temporary directory");
-        dir
+    fn temp_dir(tag: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::new(tag)
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -55,7 +51,6 @@ mod tests {
         assert_eq!(names(&dir), ["weather"], "a temporary file was left behind");
         let text = fs::read_to_string(&target).expect("target");
         assert!(["50.2547 28.6587\n", "49.0 30.0\n"].contains(&text.as_str()), "{text:?}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -67,6 +62,5 @@ mod tests {
         assert!(replace(&target, b"{}\n").is_err());
         assert_eq!(names(&dir), ["panel.json"], "the temporary file was removed");
         assert!(target.is_dir());
-        let _ = fs::remove_dir_all(&dir);
     }
 }

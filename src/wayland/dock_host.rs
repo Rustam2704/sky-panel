@@ -221,11 +221,8 @@ mod tests {
     use crate::data::windows::{state, Event, WindowEvent};
     use std::fs;
 
-    fn desktop_dir() -> (ServiceDb, PathBuf) {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("sp32-host-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn desktop_dir() -> (ServiceDb, crate::scratch::ScratchDir) {
+        let root = crate::scratch::ScratchDir::new("src-wayland-dock-host-227");
         let apps = root.join("applications");
         fs::create_dir_all(&apps).expect("mkdir");
         for (id, name) in [("kitty", "kitty"), ("firefox", "Firefox"), ("org.kde.dolphin", "Dolphin"), ("gimp", "GIMP")] {
@@ -257,7 +254,7 @@ mod tests {
     // parity: DCK-001 DCK-002
     #[test]
     fn launchers_then_windows_then_a_startup_through_the_real_window_model() {
-        let (db, root) = desktop_dir();
+        let (db, _root) = desktop_dir();
         let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
         assert!(host.set_launchers(&State::List(vec!["applications:kitty.desktop".into(), "applications:firefox.desktop".into(), "applications:org.kde.dolphin.desktop".into()])));
         let mut m = Model::new();
@@ -277,14 +274,13 @@ mod tests {
         m.apply(Event::Startup(crate::data::windows::StartupEvent::AppId { seq: 1, app_id: "kitty".into() }), 0);
         let feed = host.update(&m, &screens(), &panels()).expect("feed");
         assert_eq!(order(&feed, "Virtual-0")[0], "S:kitty", "the startup row stands where the launcher was");
-        let _ = fs::remove_dir_all(root);
     }
 
     // owner 08.11: by default (`by_screen` off) the copy panel lists every screen's windows, so a click on a running app
     // activates it instead of starting a second instance
     #[test]
     fn every_panel_lists_every_screens_windows_when_by_screen_is_off() {
-        let (db, root) = desktop_dir();
+        let (db, _root) = desktop_dir();
         let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
         assert!(host.set_launchers(&State::List(vec!["applications:kitty.desktop".into(), "applications:firefox.desktop".into()])));
         let panels = vec![PanelRef { output: "Virtual-0".into(), by_screen: false }, PanelRef { output: "Virtual-1".into(), by_screen: false }];
@@ -294,13 +290,12 @@ mod tests {
         let feed = host.update(&m, &screens(), &panels).expect("feed");
         assert_eq!(order(&feed, "Virtual-0"), ["L:kitty", "W:firefox", "W:gimp"]);
         assert_eq!(order(&feed, "Virtual-1"), order(&feed, "Virtual-0"), "the copy panel shows the same list as the main one");
-        let _ = fs::remove_dir_all(root);
     }
 
     // step 3.3: the Telegram indicator's model has the same windows and no launchers; the slot it chooses is its Telegram row
     #[test]
     fn the_telegram_model_has_its_own_rows_and_chooses_the_telegram_window() {
-        let (db, root) = desktop_dir();
+        let (db, _root) = desktop_dir();
         let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
         host.set_launchers(&State::List(vec!["applications:kitty.desktop".into()]));
         let mut m = Model::new();
@@ -315,24 +310,22 @@ mod tests {
         let key = host.telegram_key().expect("a telegram row");
         assert!(rows.iter().any(|r| r.key == key && r.app_id == "telegram"));
         assert_eq!(host.rows_of(&TargetId::Dock("Virtual-0".into())).len(), 3, "the dock has the launcher and the two windows");
-        let _ = fs::remove_dir_all(root);
     }
 
     // parity: DCK-003
     #[test]
     fn an_absent_file_is_the_built_in_list_and_an_invalid_one_changes_nothing() {
-        let (db, root) = desktop_dir();
+        let (db, _root) = desktop_dir();
         let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
         assert!(host.set_launchers(&State::Absent));
         assert_eq!(host.launcher_list().len(), 4);
         assert!(!host.set_launchers(&State::Invalid("not a list".into())));
         assert_eq!(host.launcher_list().len(), 4);
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn a_window_that_closes_or_a_panel_that_goes_is_forgotten() {
-        let (db, root) = desktop_dir();
+        let (db, _root) = desktop_dir();
         let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
         host.set_launchers(&State::List(vec!["applications:kitty.desktop".into()]));
         let mut m = Model::new();
@@ -346,14 +339,13 @@ mod tests {
         assert_eq!(feed.views.len(), 1);
         assert!(host.models().get("Virtual-1").is_none(), "the model of a panel that went away is dropped (one model per surface)");
         let _ = state::ACTIVE;
-        let _ = fs::remove_dir_all(root);
     }
 
     // S1-7: a feed that differs only in a field the summary does not show (here a window's title) prints no `dock-model` line;
     // a new window prints one line for each output whose summary it changes
     #[test]
     fn the_dock_model_line_is_printed_only_when_its_summary_changes() {
-        let (db, root) = desktop_dir();
+        let (db, _root) = desktop_dir();
         let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
         host.set_launchers(&State::List(vec!["applications:kitty.desktop".into()]));
         let mut m = Model::new();
@@ -375,7 +367,6 @@ mod tests {
         let one = vec![PanelRef { output: "Virtual-0".into(), by_screen: false }];
         assert!(model_lines(&mut logged, &host.update(&m, &screens(), &one).expect("a panel went").views).is_empty());
         assert_eq!(model_lines(&mut logged, &more.views).len(), 1, "a panel that went and came back prints again");
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -392,6 +383,5 @@ mod tests {
         assert!(feed.open.is_empty());
         assert_eq!(feed.views, host.last.views);
         assert_eq!(fs::read_to_string(&dump).expect("read dump"), "sentinel");
-        let _ = fs::remove_dir_all(root);
     }
 }

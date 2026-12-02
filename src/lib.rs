@@ -15,6 +15,7 @@ pub mod layout;
 pub mod log;
 pub mod notify;
 pub mod render;
+#[cfg(test)] pub(crate) mod scratch;
 pub mod settings;
 pub mod settingswin;
 pub mod start;

@@ -339,8 +339,7 @@ mod tests {
     #[ignore = "writes fixture previews to work/2026-11-19-setup78/keys"]
     fn keys_picture() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../setup/work/2026-11-19-setup78/keys");
-        let empty = std::env::temp_dir().join(format!("sky-keys-picture-{}", std::process::id()));
-        std::fs::create_dir_all(&empty).unwrap();
+        let empty = crate::scratch::ScratchDir::new("keys-342");
         let env = |key: &str| (key == "XDG_DATA_HOME").then(|| empty.to_string_lossy().into_owned());
         let groups = shortcuts::parse(FIXTURE, &env);
         let ui_env = |key: &str| std::env::var(key).ok();
@@ -368,6 +367,5 @@ mod tests {
                 out.save_png(fallback.join(name)).expect("fallback preview PNG");
             }
         }
-        std::fs::remove_dir_all(empty).unwrap();
     }
 }

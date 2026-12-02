@@ -592,8 +592,7 @@ mod tests {
 
     #[test]
     fn launcher_png_keeps_theme_precedence_over_closer_size() {
-        let tmp = std::env::temp_dir().join(format!("kicon-launcher-png-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = crate::scratch::ScratchDir::new("kicontheme-595");
         let mut links = Vec::new();
         for (name, size) in [("first", 48u32), ("second", 32u32)] {
             let path = tmp.join(name);
@@ -606,7 +605,6 @@ mod tests {
         }
         let loader = KIconLoader { links, generic: GenericIcons::default() };
         assert!(loader.launcher_file("test", 24).expect("png").ends_with("first/test.png"));
-        std::fs::remove_dir_all(tmp).expect("rm");
     }
 
     fn fixed(size: i32) -> Dir {
@@ -636,7 +634,7 @@ mod tests {
     #[test]
     fn best_match_prefers_the_exact_directory_then_downsampling() {
         // files do not exist: icon_path() is the only filesystem touch, so build a real tree
-        let tmp = std::env::temp_dir().join(format!("kicon-test-{}", std::process::id()));
+        let tmp = crate::scratch::ScratchDir::new("kicontheme-639");
         let mut dirs = Vec::new();
         for s in [16, 22, 32, 48] {
             let d = fixed(s);
@@ -651,12 +649,11 @@ mod tests {
         assert_eq!(want(22, 1.4).as_deref(), Some("32x32"));
         assert_eq!(want(40, 1.0).as_deref(), Some("48x48"), "rather downsample than upsample");
         assert_eq!(want(100, 1.0).as_deref(), Some("48x48"), "only smaller ones: the largest");
-        std::fs::remove_dir_all(&tmp).expect("rm");
     }
 
     #[test]
     fn name_truncation_runs_inside_each_theme() {
-        let tmp = std::env::temp_dir().join(format!("kicon-test2-{}", std::process::id()));
+        let tmp = crate::scratch::ScratchDir::new("kicontheme-659");
         let icons = tmp.join("icons");
         for (theme, inherits, file) in [("A", "B", "firefox.svg"), ("B", "", "firefox-developer-edition.svg")] {
             let root = icons.join(theme);
@@ -669,6 +666,5 @@ mod tests {
         // theme A has `firefox`, theme B has the exact name: A wins because the truncated name is tried in A before B is looked at
         let p = loader.find_matching("firefox-developer-edition", 22, 1.0).expect("found");
         assert!(p.ends_with("A/s/firefox.svg"), "{}", p.display());
-        std::fs::remove_dir_all(&tmp).expect("rm");
     }
 }

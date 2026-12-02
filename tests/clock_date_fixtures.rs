@@ -233,7 +233,7 @@ fn date_wrapper_sequence_decisions() {
     }
     let fx = fixture("date");
     let case = fx["cases"].as_array().expect("cases").iter().find(|c| c["name"] == "panel-date/wrapper-sequence").expect("case");
-    let home = std::env::temp_dir().join(format!("sky-date-seq-{}", std::process::id()));
+    let home = common::scratch::ScratchDir::new("clock-date-fixtures-236");
     let lang_dir = home.join("sky-desktop");
     std::fs::create_dir_all(&lang_dir).expect("dir");
     let look = Look::from_parts("date", theme(), None);
@@ -270,7 +270,6 @@ fn date_wrapper_sequence_decisions() {
         checked += 1;
     }
     assert_eq!(checked, 12);
-    std::fs::remove_dir_all(&home).ok();
 }
 
 /// The SVG of a picture of the manifest: the fixture text the oracle pictures were rendered from.

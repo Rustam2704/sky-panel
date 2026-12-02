@@ -618,14 +618,12 @@ mod tests {
 
     #[test]
     fn write_token_replaces_the_file_through_tmp() {
-        let dir = std::env::temp_dir().join(format!("sky-panel-osd-token-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::scratch::ScratchDir::new("layout-osd-621");
         let paths = Paths::from_env(&|k| (k == "XDG_RUNTIME_DIR").then(|| dir.display().to_string()));
         std::fs::write(&paths.armed, "old\n").expect("old");
         write_token(&paths, "t").expect("write");
         assert_eq!(std::fs::read_to_string(&paths.armed).expect("read"), "t\n");
         let left: Vec<_> = std::fs::read_dir(&dir).expect("ls").map(|e| e.expect("entry").file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("sky-layout-armed")], "no .tmp left");
-        std::fs::remove_dir_all(&dir).expect("rm");
     }
 }

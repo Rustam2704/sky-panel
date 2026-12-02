@@ -396,8 +396,8 @@ mod tests {
         DateItem::with_renderer(LRect { x: 1500.0, y: 8.0, w: 167.5, h: 31.43 }, 1.4, Some(rendering()), Box::new(env))
     }
 
-    fn temp(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("sky-date-{name}-{}", std::process::id()));
+    fn temp(name: &str) -> crate::scratch::ScratchDir {
+        let d = crate::scratch::ScratchDir::new(name);
         std::fs::create_dir_all(d.join("config/sky-desktop")).expect("dir");
         d
     }

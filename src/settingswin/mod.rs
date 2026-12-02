@@ -180,15 +180,13 @@ mod tests {
 
     #[test]
     fn a_second_start_finds_the_lock_taken() {
-        let dir = std::env::temp_dir().join(format!("sky-settings-lock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap_or_default();
+        let dir = crate::scratch::ScratchDir::new("mod-119");
         let path = dir.join("sky-panel-settings.lock");
         let first = acquire(&path);
         assert!(matches!(first, Ok(Some(_))));
         assert!(matches!(acquire(&path), Ok(None)));
         drop(first);
         assert!(matches!(acquire(&path), Ok(Some(_))));
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -200,13 +198,13 @@ mod tests {
 
     #[test]
     fn a_dead_windows_trial_edits_are_undone_but_a_living_windows_are_not() {
-        let dir = std::env::temp_dir().join(format!("sky-settings-dead-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("mod-139");
         let cfg = dir.join("config/sky-desktop");
         std::fs::create_dir_all(&cfg).unwrap_or_default();
         std::fs::create_dir_all(dir.join("run")).unwrap_or_default();
         std::fs::write(cfg.join("panel.json"), "trial\n").unwrap_or_default();
         std::fs::write(cfg.join("panel.json.before-trial"), b"Foriginal\n").unwrap_or_default();
-        let root = dir.clone();
+        let root = dir.path().to_path_buf();
         let env = move |k: &str| match k {
             "XDG_RUNTIME_DIR" => Some(root.join("run").to_string_lossy().into_owned()),
             "XDG_CONFIG_HOME" => Some(root.join("config").to_string_lossy().into_owned()),
@@ -220,6 +218,5 @@ mod tests {
         restore_after_dead_window(&env);
         assert_eq!(std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default(), "original\n");
         assert!(!cfg.join("panel.json.before-trial").exists());
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 }

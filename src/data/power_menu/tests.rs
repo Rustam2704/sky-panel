@@ -174,7 +174,7 @@ fn touchpad_state_and_writes() {
 
 #[test]
 fn battery_health_energy_and_charge() {
-    let dir = std::env::temp_dir().join(format!("sky-power-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let dir = crate::scratch::ScratchDir::new("tests-177");
     fs_test::create(&dir, "energy_full", "80");
     fs_test::create(&dir, "energy_full_design", "101");
     assert_eq!(live::battery_at(&dir).health, Some(79));
@@ -182,11 +182,9 @@ fn battery_health_energy_and_charge() {
     fs_test::create(&dir, "charge_full", "7");
     fs_test::create(&dir, "charge_full_design", "8");
     assert_eq!(live::battery_at(&dir).health, Some(87));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 mod fs_test {
     pub fn create(dir: &std::path::Path, name: &str, value: &str) {
-        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(name), value).unwrap();
     }
 }

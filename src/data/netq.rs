@@ -517,7 +517,7 @@ mod tests {
     // parity: D1-002, D1-059
     #[test]
     fn the_speed_file_is_below_home_and_missing_files_are_empty_readings() {
-        let dir = std::env::temp_dir().join(format!("sky-netq-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("netq-520");
         let env = |k: &str| match k {
             "HOME" => Some("/home/x".to_string()),
             _ => None,

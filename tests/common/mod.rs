@@ -2,6 +2,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 #![allow(dead_code)]
 
+pub mod scratch;
+
 use std::path::PathBuf;
 
 use tiny_skia::Pixmap;

@@ -257,19 +257,15 @@ impl Session {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static N: AtomicU32 = AtomicU32::new(0);
-
     /// A session over a private config directory (the real `run_set`, real files).
-    pub fn temp_session(initial: Option<&str>) -> (Session, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("sky-settingswin-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    pub(crate) fn temp_session(initial: Option<&str>) -> (Session, crate::scratch::ScratchDir) {
+        let dir = crate::scratch::ScratchDir::new("settingswin");
         let cfg = dir.join("sky-desktop");
         std::fs::create_dir_all(&cfg).unwrap_or_default();
         if let Some(text) = initial {
             std::fs::write(cfg.join("panel.json"), text).unwrap_or_default();
         }
-        let root = dir.clone();
+        let root = dir.path().to_path_buf();
         let runner = Runner::new(cfg.clone(), move |args: &[String]| {
             let home = root.to_string_lossy().into_owned();
             let env = move |k: &str| match k {
@@ -283,14 +279,14 @@ pub mod tests {
     }
 
     /// A factory of runners over one private config directory (the shell opens a session per page).
-    pub fn temp_factory(initial: Option<&str>) -> (Box<dyn Fn() -> Runner>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("sky-settingswin-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    pub(crate) fn temp_factory(initial: Option<&str>) -> (Box<dyn Fn() -> Runner>, crate::scratch::ScratchDir) {
+        let dir = crate::scratch::ScratchDir::new("settingswin");
         let cfg = dir.join("sky-desktop");
         std::fs::create_dir_all(&cfg).unwrap_or_default();
         if let Some(text) = initial {
             std::fs::write(cfg.join("panel.json"), text).unwrap_or_default();
         }
-        let root = dir.clone();
+        let root = dir.path().to_path_buf();
         let factory = move || -> Runner {
             let root = root.clone();
             Runner::new(root.join("sky-desktop"), move |args: &[String]| {
@@ -321,7 +317,6 @@ pub mod tests {
         assert_eq!(read_json(&dir)["look"]["text_scale"], serde_json::json!(1.15));
         s.close();
         assert_eq!(read_json(&dir)["look"]["text_scale"], serde_json::json!(1.0), "the close restores the snapshot (the default scale) too");
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     // P8-4: one value of the wrong type makes the whole file the built-in panel; the first write keeps the person's file beside
@@ -335,7 +330,6 @@ pub mod tests {
         assert_eq!(s.error, None);
         assert_eq!(std::fs::read_to_string(&kept).unwrap_or_default(), broken);
         assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#112233"));
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     // P8-2: a tray item's id has dots of its own; the property is the last segment of the path
@@ -347,7 +341,6 @@ pub mod tests {
         let items = read_json(&dir)["items"].as_array().cloned().unwrap_or_default();
         let item = items.iter().find(|it| it["id"] == serde_json::json!("io.github.fanatic.DemonWatcher"));
         assert_eq!(item.map(|it| it["visible"].clone()), Some(serde_json::json!(false)));
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -367,7 +360,6 @@ pub mod tests {
         assert_eq!(s.look()["text_scale"], serde_json::json!(1.15));
         assert!(s.dirty);
         assert_eq!(read_json(&dir)["look"]["text_scale"], serde_json::json!(1.15));
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -377,7 +369,6 @@ pub mod tests {
         assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#112233"));
         s.close();
         assert_eq!(read_json(&dir)["look"]["accent"], Value::Null);
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -391,16 +382,14 @@ pub mod tests {
         let j = read_json(&dir);
         assert_eq!(j["look"]["accent"], serde_json::json!("#112233"));
         assert_eq!(j["look"]["light"], Value::Null);
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
     fn a_refused_write_keeps_the_file_state_and_reports() {
-        let (mut s, dir) = temp_session(None);
+        let (mut s, _dir) = temp_session(None);
         s.set(&[("look.accent".into(), Some("red".into()))]);
         assert!(s.error.as_deref().is_some_and(|e| e.contains("invalid colour")));
         assert!(s.look()["accent"].is_null());
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -412,7 +401,6 @@ pub mod tests {
         assert!(!s.dirty);
         assert_eq!(s.runs, runs);
         assert!(!backup_file(&dir).exists());
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -421,7 +409,6 @@ pub mod tests {
         let before = std::fs::metadata(dir.join("sky-desktop/panel.json")).is_ok();
         s.close();
         assert_eq!(std::fs::metadata(dir.join("sky-desktop/panel.json")).is_ok(), before);
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     fn backup_file(dir: &std::path::Path) -> std::path::PathBuf {
@@ -448,7 +435,6 @@ pub mod tests {
         assert!(!backup_file(&dir).exists());
         assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(false), "a second restore does nothing");
         assert_eq!(std::fs::read_to_string(&cfg).unwrap_or_default(), original);
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -462,7 +448,6 @@ pub mod tests {
         assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(true));
         assert!(!cfg.exists());
         assert!(!backup_file(&dir).exists());
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -472,7 +457,6 @@ pub mod tests {
         assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(false));
         assert_eq!(std::fs::read(dir.join("sky-desktop/panel.json")).unwrap_or_default(), before);
         drop(s);
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -488,7 +472,6 @@ pub mod tests {
         s.close();
         assert!(!backup_file(&dir).exists(), "Cancel settles the edits");
         assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#112233"));
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]
@@ -500,6 +483,5 @@ pub mod tests {
         assert!(!backup_file(&dir).exists());
         assert_eq!(std::fs::read(dir.join("sky-desktop/panel.json")).unwrap_or_default(), before);
         drop(s);
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 }

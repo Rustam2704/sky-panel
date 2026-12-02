@@ -378,8 +378,7 @@ mod tests {
             if !(name.starts_with("sequence/") || name.starts_with("look/")) {
                 continue;
             }
-            let root = std::env::temp_dir().join(format!("sky-gpu-test-{}-{}", std::process::id(), name.replace('/', "_")));
-            let _ = fs::remove_dir_all(&root);
+            let root = crate::scratch::ScratchDir::new("src-data-gpu-381");
             let gt = |card: &str| root.join(card).join("gt/gt0");
             if let Some(extra) = c["input"]["extra_gt_card_without_rc6"].as_str() {
                 fs::create_dir_all(gt(extra)).expect("mkdir");
@@ -411,7 +410,6 @@ mod tests {
                 assert_eq!(r.tooltip(), want_tool, "{name} t={}", step["t_ms"]);
                 assert_eq!(file.as_deref(), w["state_file"].as_str(), "{name} t={}", step["t_ms"]);
             }
-            let _ = fs::remove_dir_all(&root);
             ran += 1;
         }
         assert!(ran >= 22, "{ran} sequences");
@@ -419,8 +417,7 @@ mod tests {
 
     #[test]
     fn first_card_with_a_readable_counter_wins() {
-        let root = std::env::temp_dir().join(format!("sky-gpu-test-cards-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::scratch::ScratchDir::new("src-data-gpu-422");
         for card in ["card0", "card1", "card1-eDP-1"] {
             fs::create_dir_all(root.join(card).join("gt/gt0")).expect("mkdir");
         }
@@ -428,7 +425,7 @@ mod tests {
         let pat = format!("{}/card*/gt/gt0", root.display());
         assert_eq!(find_gt(&pat), Some(root.join("card1/gt/gt0")));
         assert_eq!(read_rc6(&root.join("card1/gt/gt0")), Some(5));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(root.path()).expect("remove cards");
         assert_eq!(find_gt(&pat), None);
     }
 

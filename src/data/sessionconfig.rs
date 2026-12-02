@@ -240,8 +240,7 @@ mod tests {
 
     #[test]
     fn session_config_read_from_config_files() {
-        let dir = std::env::temp_dir().join(format!("sky-panel-sessionconfig-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::scratch::ScratchDir::new("sessionconfig-243");
         let _ = std::fs::write(
             dir.join("kdeglobals"),
             "[General]\nfont=Inter,11,-1,5,50,0,0,0,0,0\n[Icons]\nTheme=Sky-Dark-Icons\n",
@@ -270,7 +269,6 @@ mod tests {
             }
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

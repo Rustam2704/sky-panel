@@ -21,7 +21,7 @@ struct H {
     gst: GuiState,
     pm: Pixmap,
     shell: Shell,
-    dir: std::path::PathBuf,
+    dir: crate::scratch::ScratchDir,
 }
 
 impl H {
@@ -70,12 +70,6 @@ impl H {
         self.shell.frame(&mut g, Rect::new(0.0, 0.0, 900.0, 700.0));
         g.finish();
         pm.save_png(path).expect("settings picture");
-    }
-}
-
-impl Drop for H {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).unwrap_or_default();
     }
 }
 

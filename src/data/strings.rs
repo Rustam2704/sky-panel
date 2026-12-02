@@ -108,12 +108,11 @@ mod tests {
 
     #[test]
     fn the_language_file_picks_a_known_code_only() {
-        let dir = std::env::temp_dir().join(format!("sky-strings-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("strings-111");
         std::fs::create_dir_all(dir.join("sky-desktop")).unwrap();
         std::fs::write(dir.join("sky-desktop/lang"), "ru\n").unwrap();
         assert_eq!(language(&dir), "ru");
         std::fs::write(dir.join("sky-desktop/lang"), "de").unwrap();
         assert_eq!(language(&dir), "en");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -218,22 +218,10 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// A fresh directory under the test temp dir, removed on drop.
-    struct Scratch(PathBuf);
+    struct Scratch(crate::scratch::ScratchDir);
     impl Scratch {
-        fn new() -> Scratch {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!("sky-panel-start-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            std::fs::create_dir_all(&dir).expect("scratch dir");
-            Scratch(dir)
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        fn new() -> Scratch { Scratch(crate::scratch::ScratchDir::new("start")) }
     }
 
     fn env_of(pairs: &[(&str, String)]) -> impl Fn(&str) -> Option<String> + use<> {

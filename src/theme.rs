@@ -138,8 +138,7 @@ mod tests {
     fn the_built_in_theme_is_the_repo_file_and_stands_in_for_a_broken_one() {
         assert_eq!(palette_from_json(BUILT_IN).ok(), Some(built_in_palette()));
         assert_eq!(built_in_palette().background, Rgb(0, 0, 0));
-        let dir = std::env::temp_dir().join(format!("sky-panel-theme-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::ScratchDir::new("theme-141");
         for (name, text) in [("broken.json", "{\"background\": "), ("colour.json", "{\"background\": \"black\"}"), ("token.json", "{\"text\": \"#ffffff\"}")] {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
@@ -153,7 +152,6 @@ mod tests {
         std::fs::write(&good, "{\"background\": \"#102030\"}").unwrap();
         let path = good.display().to_string();
         assert_eq!(load(&|k| (k == "SKY_THEME").then(|| path.clone())).1.background, Rgb(0x10, 0x20, 0x30));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

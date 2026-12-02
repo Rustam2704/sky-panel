@@ -340,8 +340,7 @@ mod tests {
 
     #[test]
     fn the_live_tip_sampler_reads_the_share_since_its_previous_tick() {
-        let dir = std::env::temp_dir().join(format!("sky-test-tip-sampler-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::scratch::ScratchDir::new("proc-343");
         std::fs::write(dir.join("meminfo"), "MemTotal: 16000000 kB\nMemFree: 8000000 kB\nMemAvailable: 12000000 kB\n").expect("meminfo");
         std::fs::write(dir.join("stat"), "cpu 100 0 0 100 0\n").expect("stat");
         let root = dir.to_string_lossy().to_string();
@@ -361,7 +360,6 @@ mod tests {
         assert_eq!(mem, Some(TipSample::Memory(Memory { pct: 25, used_mb: 3906, total_mb: 15625 })));
         assert_eq!(mem.map(|m| m.reserve()).as_deref(), Some("Memory: 15625 of 15625 MB (100%)"));
         assert_eq!(s.sample(LiveKind::Gpu), Some(TipSample::Gpu(crate::data::gpu::Reading::ABSENT)));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! for the owner's; the numbers are the QML's: slot 44 x 44 at x = right edge - 44 * (n + 1), y = 2, icon scale 1.16, opacity 0.62 / 1.0,
 //! launcher icons 0.8, bar 30 / 42 x 3 at the bottom, attention mark 6 x 3 five above it.
 
+mod common;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -18,10 +19,8 @@ use sky_panel::render::icons::IconThemes;
 use sky_panel::render::vector::gpu::View;
 use tiny_skia::{Color, Pixmap};
 
-fn theme_dir() -> PathBuf {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!("sp32-dockpaint-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let _ = std::fs::remove_dir_all(&dir);
+fn theme_dir() -> common::scratch::ScratchDir {
+    let dir = common::scratch::ScratchDir::new("tests-dock-paint-23");
     let apps = dir.join("hicolor/scalable/apps");
     std::fs::create_dir_all(&apps).expect("mkdir");
     std::fs::write(dir.join("hicolor/index.theme"), "[Icon Theme]\nName=hicolor\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nType=Scalable\n").expect("index");
@@ -57,9 +56,9 @@ fn row(index: usize, kind: &str, app: &str) -> TopRow {
     }
 }
 
-fn item(rows: Vec<TopRow>) -> (DockItem, std::path::PathBuf) {
+fn item(rows: Vec<TopRow>) -> (DockItem, common::scratch::ScratchDir) {
     let dir = theme_dir();
-    let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.clone()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##), None));
+    let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.path().to_path_buf()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##), None));
     let shown = rows.len();
     let mut it = DockItem::new(Geometry { dock: Rect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), shown);
     let mut feed = DockFeed::default();
@@ -90,7 +89,7 @@ fn firefox_badge_progress_and_sender_exit_damage_only_its_slot() {
     let dir = theme_dir();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../setup");
     let art = TelegramArt::load(&root.join("desktop/share/panel-icons"), Rgb(0x0d, 0x8e, 0xcb), root.join("desktop/share/fonts/consolab.ttf"), Hint::Light).map(Rc::new).expect("badge art");
-    let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.clone()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##), Some(art)));
+    let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.path().to_path_buf()]), vec!["hicolor".into()], DockColours::from_theme(r##"{"light":"#48daf9","muted":"#5b6b76"}"##), Some(art)));
     let mut it = DockItem::new(Geometry { dock: Rect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), 2);
     let mut dock = DockFeed::default();
     dock.views.insert("Virtual-0".into(), vec![row(0, "launcher", "kitty"), row(1, "launcher", "firefox")]);
@@ -111,7 +110,6 @@ fn firefox_badge_progress_and_sender_exit_damage_only_its_slot() {
     unity.apply(UnityEvent::SenderGone { sender: ":1.5".into() });
     assert_eq!(it.feed(&Feed::Unity(Box::new(unity)), 0), Some(IRect::covering(312.0, 2.0, 44.0, 44.0, 1.0)));
     assert_eq!(canvas(&mut it).data(), base.data(), "sender exit clears the progress");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn near(a: u8, want: f64, tol: f64, what: &str) {
@@ -138,7 +136,7 @@ fn red_bbox(c: &Pixmap, x0: u32, x1: u32) -> (u32, u32, u32, u32) {
 // parity: DCK-009 DCK-010: icon 44 box scaled 1.16 about the slot centre, launcher rows at 0.8, the dock at 0.62 until hovered
 #[test]
 fn the_icon_is_scaled_about_the_slot_centre_dimmed_and_lit_by_the_pointer() {
-    let (mut it, dir) = item(vec![row(0, "launcher", "a"), row(1, "launcher", "b")]);
+    let (mut it, _dir) = item(vec![row(0, "launcher", "a"), row(1, "launcher", "b")]);
     let c = canvas(&mut it);
     // slot 0 (rightmost): x 356..400, y 2..46; the 48 px square is drawn at the rounded 32 px size (Kirigami) and scaled 1.16: 37 px
     let (x0, y0, x1, y1) = red_bbox(&c, 356, 400);
@@ -155,24 +153,22 @@ fn the_icon_is_scaled_about_the_slot_centre_dimmed_and_lit_by_the_pointer() {
     near(px(&c, 378, 24)[0], 255.0 * 0.62 * 0.8, 3.0, "the other one stays dim");
     assert!(it.set_lit_cell(0, true).is_none(), "no change, no damage");
     assert!(it.set_lit_cell(0, false).is_some());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 // parity: DCK-010: an open list lights its slot
 #[test]
 fn an_open_list_or_menu_lights_its_slot() {
-    let (mut it, dir) = item(vec![row(0, "window", "a")]);
+    let (mut it, _dir) = item(vec![row(0, "window", "a")]);
     near(px(&canvas(&mut it), 378, 24)[0], 255.0 * 0.62, 3.0, "unlit window icon");
     assert!(it.set_open(Some("k0".into())).is_some());
     near(px(&canvas(&mut it), 378, 24)[0], 255.0, 3.0, "list open");
     assert!(it.set_open(None).is_some());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 // parity: DCK-011: one bar: 30 muted, 42 light when active; two windows: the gradient strip at its right end
 #[test]
 fn the_bar_is_30_wide_muted_or_42_wide_light_when_active_with_a_strip_for_two_windows() {
-    let (mut it, dir) = item(vec![row(0, "window", "a"), row(1, "group", "b")]);
+    let (mut it, _dir) = item(vec![row(0, "window", "a"), row(1, "group", "b")]);
     let c = canvas(&mut it);
     // slot 0: bar y 43..46, 30 wide, x 356 + 22 - 15 = 363..393; muted 5b6b76 at 0.62
     near(px(&c, 378, 44)[0], 91.0 * 0.62, 3.0, "muted bar, red");
@@ -192,7 +188,6 @@ fn the_bar_is_30_wide_muted_or_42_wide_light_when_active_with_a_strip_for_two_wi
     near(px(&c, 378, 44)[1], 218.0 * 0.62, 3.0, "light bar, green");
     near(px(&c, 358, 44)[1], 218.0 * 0.62, 3.0, "42 wide: 356 + 22 - 21 = 357..399");
     assert_eq!(px(&c, 355, 44)[1], 0);
-    let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
 }
 
@@ -201,13 +196,12 @@ fn the_bar_is_30_wide_muted_or_42_wide_light_when_active_with_a_strip_for_two_wi
 fn a_demanding_window_gets_the_attention_mark() {
     let mut urgent = row(0, "window", "a");
     urgent.demanding = true;
-    let (mut it, dir) = item(vec![urgent]);
+    let (mut it, _dir) = item(vec![urgent]);
     let c = canvas(&mut it);
     // y = 2 + 44 - 5 - 3 = 38..41, x = 356 + 22 - 3 = 375..381, COLOUR_LIGHT at 0.62 (over the red icon: only the light's green and blue count)
     assert!(px(&c, 378, 39)[1] > 100, "mark: {:?}", px(&c, 378, 39));
     near(px(&c, 378, 39)[2], 249.0 * 0.62, 4.0, "mark blue");
     assert_eq!(px(&c, 373, 39)[2], 0, "left of the mark");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 // parity: DCK-004 DCK-005: a hidden slot (Telegram) and a folded one take no room and draw nothing
@@ -217,20 +211,19 @@ fn hidden_and_folded_slots_take_no_room() {
     tg.launcher_url = "applications:org.telegram.desktop.desktop".into();
     let mut urgent = row(2, "window", "a");
     urgent.demanding = true;
-    let (mut it, dir) = item(vec![tg, row(1, "window", "a"), urgent]);
+    let (mut it, _dir) = item(vec![tg, row(1, "window", "a"), urgent]);
     assert_eq!(it.shown(), 1, "telegram hidden, the urgent window folded onto its app's slot");
     let c = canvas(&mut it);
     near(px(&c, 378, 24)[0], 255.0 * 0.62, 3.0, "the one shown slot is the rightmost");
     assert_eq!(px(&c, 334, 24), [0, 0, 0, 255], "nothing left of it");
     // two windows on the slot now: the plain one and the folded urgent one
     assert_eq!(it.states().iter().find(|s| s.row == 1).map(|s| s.window_count), Some(2));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 // parity: DCK-022: the row count the layout was made for decides whether the panel needs a new layout
 #[test]
 fn a_changed_slot_count_asks_for_a_new_layout() {
-    let (mut it, dir) = item(vec![row(0, "launcher", "a")]);
+    let (mut it, _dir) = item(vec![row(0, "launcher", "a")]);
     assert!(!it.needs_relayout());
     let mut feed = DockFeed::default();
     feed.views.insert("Virtual-0".into(), vec![row(0, "launcher", "a"), row(1, "launcher", "b")]);
@@ -241,5 +234,4 @@ fn a_changed_slot_count_asks_for_a_new_layout() {
     other.views.insert("Virtual-9".into(), vec![]);
     other.views.insert("Virtual-0".into(), vec![row(0, "launcher", "a"), row(1, "launcher", "b")]);
     assert!(it.feed(&Feed::Dock(Box::new(other)), 0).is_none(), "same rows: no damage");
-    let _ = std::fs::remove_dir_all(dir);
 }
