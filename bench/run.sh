@@ -67,6 +67,11 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     export XDG_STATE_HOME=$run_dir/state
     export HOME=$run_dir/home
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$HOME" "$run_dir/bin"
+    # the fire sheets the panel reads from ~/.local/share/sky-desktop/fire (sky-genmond cuts them on the owner's machine): a copy, so
+    # the private HOME has them and nothing in the bench can write into the owner's
+    if [[ -d $BENCH_OWNER_HOME/.local/share/sky-desktop/fire ]]; then
+        mkdir -p "$HOME/.local/share/sky-desktop" && cp -r "$BENCH_OWNER_HOME/.local/share/sky-desktop/fire" "$HOME/.local/share/sky-desktop/"
+    fi
     # the dock's Telegram click runs the panel's own toggle (src/dbus/telegram_toggle.rs) unless SKY_TELEGRAM_TOGGLE names a program:
     # in EVERY scenario that is a stand-in that only logs the call (the bench never reaches a real KWin script or the owner's Telegram)
     printf '#!/bin/sh\necho "sky-telegram-toggle $*" >>"%s/spawn.log"\n' "$run_dir" >"$run_dir/bin/fake-telegram-toggle"
