@@ -70,8 +70,14 @@ run_scenario() {
         # aim first, so the enter/exit of the item it was on before is not counted (it is not an event of this point)
         finput move "$x" "$y"; sleep "$pause"
         n=$(log_n)
-        finput left "$x" "$y"; sleep "$pause"; finput middle "$x" "$y"; sleep "$pause"; finput right "$x" "$y"; sleep "$pause"; finput tap "$x" "$y" 120; sleep "$pause"
-        expect_ev "$n" 'event=(click|press|hover|light|unaccepted|underline)' 0 "no mouse area at ($pt): nothing happens" || rc=1
+        finput left "$x" "$y"; sleep "$pause"; finput middle "$x" "$y"; sleep "$pause"
+        expect_ev "$n" 'event=(click|press|hover|light|unaccepted|underline)' 0 "no mouse area at ($pt): left and middle do nothing" || rc=1
+        # a right press on no item gives the panel's own menu, as the containment's did (c880920); the tap after it, on the
+        # panel, ends that menu and is no click
+        n=$(log_n); finput right "$x" "$y"; sleep "$pause"
+        expect_ev "$n" 'event=unaccepted item=panel button=right source=pointer' 1 "no mouse area at ($pt): right gives the panel's menu" || rc=1
+        n=$(log_n); finput tap "$x" "$y" 120; sleep "$pause"
+        expect_ev "$n" 'event=(click|press|hover|light|unaccepted|underline)' 0 "no mouse area at ($pt): a tap does nothing" || rc=1
     done
     # --- hover: lit while the device is over the item, dim when it goes ---------------------------------------------------------------
     read -r k x y <<<"$(head -1 <<<"$aim")"
