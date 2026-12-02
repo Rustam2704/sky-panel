@@ -176,13 +176,12 @@ mod tests {
 
     #[test]
     fn shortcuts_service_launch_uses_desktop_name() {
-        let dir = std::env::temp_dir().join(format!("sky-keys-data-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("shortcuts-179");
         std::fs::create_dir_all(dir.join("applications")).unwrap();
         std::fs::write(dir.join("applications/sky-kitty.desktop"), "[Desktop Entry]\nName=Kitty Terminal\n").unwrap();
         let groups = parse(FIXTURE, &|key| (key == "XDG_DATA_HOME").then(|| dir.to_string_lossy().into_owned()));
         let app = groups.iter().find(|g| g.title == "Apps").unwrap().rows.iter().find(|r| r.action == "Kitty Terminal").unwrap();
         assert_eq!(app.keys, vec![vec!["Meta", "Enter"]]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

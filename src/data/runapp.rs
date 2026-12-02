@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_single_file_application_is_started_once_per_url_and_a_remote_url_needs_url_support() {
-        let dir = std::env::temp_dir().join(format!("runapp-urls-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("runapp-657");
         let apps = dir.join("applications");
         fs::create_dir_all(&apps).unwrap();
         fs::write(apps.join("one.desktop"), "[Desktop Entry]\nType=Application\nName=One\nExec=one %f\n").unwrap();
@@ -670,7 +670,6 @@ mod tests {
         assert!(try_plans_with_urls(&db, "applications:many.desktop", &remote).is_ok());
         assert!(is_application(&db, &format!("file://{}", apps.join("one.desktop").display())));
         assert!(!is_application(&db, "file:///etc/hostname"));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -697,8 +696,7 @@ mod tests {
 
     #[test]
     fn a_plan_reads_exec_path_and_refuses_terminal_apps() {
-        let root = std::env::temp_dir().join(format!("sp33-runapp-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::scratch::ScratchDir::new("runapp-700");
         let apps = root.join("applications");
         fs::create_dir_all(&apps).expect("mkdir");
         fs::write(apps.join("kitty.desktop"), "[Desktop Entry]\nType=Application\nName=kitty\nExec=kitty --single-instance %U\nPath=/tmp\n").expect("write");
@@ -712,7 +710,6 @@ mod tests {
         assert_eq!(try_plan(&db, "applications:nothing.desktop"), Err(Refusal { name: "nothing".into(), reason: Reason::NoEntry }));
         let by_file = plan(&db, &format!("file://{}", apps.join("kitty.desktop").display())).expect("file url");
         assert_eq!(by_file.argv[0], "kitty");
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -742,7 +739,7 @@ mod tests {
     #[test]
     fn a_bare_program_name_is_resolved_in_the_given_path_and_the_unit_is_collected() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("sp-runapp-{}-find", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("runapp-745");
         let (empty, bin) = (dir.join("empty"), dir.join("bin"));
         std::fs::create_dir_all(&empty).expect("mkdir");
         std::fs::create_dir_all(&bin).expect("mkdir");
@@ -761,7 +758,6 @@ mod tests {
         let exec = props.iter().find(|(k, _)| *k == "ExecStart").map(|(_, v)| format!("{v:?}")).expect("ExecStart");
         assert!(exec.contains("/sh\""), "the program is an absolute path: {exec}");
         assert!(exec.contains("echo $$HOME 100%"), "arguments: `$` doubled, `%` as it is: {exec}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -814,8 +810,7 @@ mod tests {
 
     #[test]
     fn plan_does_not_read_from_disk_after_scan() {
-        let root = std::env::temp_dir().join(format!("sp33-runapp-nodisk-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::scratch::ScratchDir::new("runapp-817");
         let apps = root.join("applications");
         fs::create_dir_all(&apps).expect("mkdir");
         fs::write(apps.join("app.desktop"), "[Desktop Entry]\nType=Application\nName=App\nExec=app --run\nPath=/custom/cwd\nX-KDE-AliasFor=aliased-app\n").expect("write");
@@ -836,13 +831,11 @@ mod tests {
         // Terminal=true must still be detected and refused from pre-cached ServiceDb
         assert!(try_plan(&db, "applications:term.desktop").is_err());
 
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn a_refusal_names_the_program_and_the_reason_the_person_is_told() {
-        let root = std::env::temp_dir().join(format!("p35-runapp-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = crate::scratch::ScratchDir::new("runapp-844");
         let apps = root.join("applications");
         fs::create_dir_all(&apps).expect("mkdir");
         fs::write(apps.join("blank.desktop"), "[Desktop Entry]\nType=Application\nName=Blank\nExec=%U\n").expect("write");
@@ -859,6 +852,5 @@ mod tests {
         }
         assert_eq!(Reason::Terminal.key(), None);
         assert_ne!(strings.t("launch.title"), "launch.title");
-        let _ = fs::remove_dir_all(root);
     }
 }

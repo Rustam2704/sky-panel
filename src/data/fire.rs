@@ -236,11 +236,8 @@ mod tests {
         assert_eq!(sheet_name(9), "flame3-digit9.png");
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sky-panel-fire-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).expect("dir");
-        d
+    fn scratch(name: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::new(name)
     }
 
     #[test]
@@ -249,7 +246,6 @@ mod tests {
         assert_eq!(read_index(&d), FireIndex::default());
         fs::write(d.join("index.json"), INDEX).expect("write");
         assert!(read_index(&d).has_sheets());
-        fs::remove_dir_all(&d).expect("rm");
     }
 
     // parity: STR-010 parity: STR-011
@@ -287,7 +283,6 @@ mod tests {
         assert!(matches!(SpriteSheet::load(&d, "huge.png", 1, 10, 4), Err(SheetError::Decode(_, why)) if why.contains("20000x20000")));
         fs::write(d.join("bad.png"), b"not a png").expect("write");
         assert!(matches!(SpriteSheet::load(&d, "bad.png", 1, 1, 1), Err(SheetError::Decode(..))));
-        fs::remove_dir_all(&d).expect("rm");
     }
 
     #[test]

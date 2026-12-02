@@ -200,8 +200,7 @@ mod tests {
     fn the_log_file_is_appended_to_and_unset_or_empty_means_stderr() {
         assert!(open_log_file(None).is_none());
         assert!(open_log_file(Some(OsStr::new(""))).is_none());
-        let dir = std::env::temp_dir().join(format!("sky-panel-log-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = crate::scratch::ScratchDir::new("log-203");
         let path = dir.join("panel.log");
         std::fs::write(&path, "earlier\n").expect("earlier line");
         let mut file = open_log_file(Some(path.as_os_str())).expect("log file opens");
@@ -209,6 +208,5 @@ mod tests {
         write_line(&mut file, "sky-panel: event=two").expect("second");
         assert_eq!(std::fs::read_to_string(&path).expect("log text"), "earlier\nsky-panel: event=one\nsky-panel: event=two\n");
         assert!(open_log_file(Some(dir.join("missing/panel.log").as_os_str())).is_none(), "a file that cannot be opened is stderr");
-        std::fs::remove_dir_all(&dir).expect("temp dir removed");
     }
 }

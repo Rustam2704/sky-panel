@@ -476,21 +476,15 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    struct Temp(PathBuf);
+    struct Temp(crate::scratch::ScratchDir);
     impl Temp {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("weather-menu-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            fs::create_dir_all(&path).expect("temporary directory");
-            Temp(path)
+            Temp(crate::scratch::ScratchDir::new("weather-menu"))
         }
         fn paths(&self) -> Paths { Paths::new(self.0.join("cache/panel-weather.json"), self.0.join("config/weather")) }
     }
-    impl Drop for Temp { fn drop(&mut self) { fs::remove_dir_all(&self.0).expect("remove temporary directory"); } }
 
     fn forecast() -> Value {
         let times: Vec<_> = (0..24).map(|i| format!("2026-11-{:02}T{:02}:00", 17 + (4 + i) / 24, (4 + i) % 24)).collect();
@@ -772,7 +766,7 @@ mod tests {
         assert!(place_path(&fail_paths.location).exists());
 
         let (sender, receiver) = mpsc::channel();
-        let service = Service::with(Paths::new(temp.0.join("service/cache.json"), temp.0.join("service/weather")), temp.0.clone(),
+        let service = Service::with(Paths::new(temp.0.join("service/cache.json"), temp.0.join("service/weather")), temp.0.path().to_path_buf(),
             Arc::new(move || { let _ = sender.send(()); }), Arc::new(|| Box::new(FakeHttp { fails: false })), Arc::new(FakeNet::new("")));
         assert_eq!(service.icon_px(), 72);
         fs::create_dir_all(temp.0.join("sky-genmon")).expect("screen directory");

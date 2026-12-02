@@ -998,9 +998,7 @@ mod tests {
 
     #[test]
     fn an_empty_file_is_a_writer_in_progress_unless_its_close_write_said_so() {
-        let dir = std::env::temp_dir().join(format!("sky-launchers-empty-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("dir");
+        let dir = crate::scratch::ScratchDir::new("src-data-launchers-1001");
         let store = Store::new(Paths { file: dir.join("launchers.json") });
         fs::write(store.paths().file.as_path(), b"[\"applications:a.desktop\"]\n").expect("seed");
         assert!(matches!(store.import(), State::List(_)));
@@ -1010,7 +1008,6 @@ mod tests {
         assert_eq!(store.refresh(true), Some(State::List(Store::defaults())), "0 bytes at CLOSE_WRITE is what the writer meant");
         assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), b"");
         assert_eq!(store.refresh(true), None, "and it was delivered once");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Block until the inotify descriptor has an event; the bound only turns a missing event into a failure instead of a hang.
@@ -1020,10 +1017,8 @@ mod tests {
         assert!(matches!(ready, Ok(n) if n > 0), "no inotify event within 30 s: {ready:?}");
     }
 
-    fn broken_dir(name: &str) -> (PathBuf, Store) {
-        let dir = std::env::temp_dir().join(format!("sky-launchers-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("dir");
+    fn broken_dir(name: &str) -> (crate::scratch::ScratchDir, Store) {
+        let dir = crate::scratch::ScratchDir::new(name);
         let store = Store::new(Paths { file: dir.join("launchers.json") });
         (dir, store)
     }
@@ -1039,7 +1034,6 @@ mod tests {
         assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK, "the former .broken is replaced");
         assert_eq!(fs::read_to_string(&store.paths().file).expect("seeded"), dumps(&Store::defaults()));
         assert_eq!(store.seen(), Some(State::List(Store::defaults())));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1057,7 +1051,6 @@ mod tests {
         assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK);
         assert_eq!(fs::read_to_string(&store.paths().file).expect("seeded"), dumps(&Store::defaults()));
         assert_eq!(store.refresh(true), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1070,7 +1063,6 @@ mod tests {
         assert_eq!((got.list.clone(), got.wrote), (want.clone(), true));
         assert_eq!(fs::read_to_string(&store.paths().file).expect("file"), dumps(&want));
         assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1081,7 +1073,6 @@ mod tests {
         assert!(matches!(store.set_if_unchanged(&s(&["x"])), Err(WriteError::Conflict(State::List(l))) if l == Store::defaults()));
         assert_eq!(fs::read_to_string(&store.paths().file).expect("file"), dumps(&Store::defaults()));
         assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1094,7 +1085,6 @@ mod tests {
         assert!(matches!(store.import(), State::Invalid(_)));
         assert!(matches!(store.update(|l| add(l, "applications:new.desktop", &[NULL_UUID], &[])), Err(WriteError::Invalid(_))));
         assert_eq!(fs::read(&store.paths().file).expect("untouched"), JUNK);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

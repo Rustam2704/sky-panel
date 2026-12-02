@@ -495,8 +495,7 @@ mod tests {
 
     #[test]
     fn picture_loader_prefers_vector_then_largest_original() {
-        let dir = std::env::temp_dir().join(format!("sky-picture-source-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("directory");
+        let dir = crate::scratch::ScratchDir::new("icons-498");
         let small = dir.join("picture.png");
         let large = dir.join("picture-64.png");
         let mut red = Pixmap::new(16, 16).unwrap();
@@ -511,7 +510,6 @@ mod tests {
         std::fs::write(dir.join("picture.svg"), b"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='#00ff00'/></svg>").unwrap();
         let got = load_png_scaled(&small, 48, 48).unwrap();
         assert_eq!(got.pixel(24, 24).unwrap().green(), 255);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn base64(data: &[u8]) -> String {
@@ -528,8 +526,7 @@ mod tests {
 
     #[test]
     fn an_image_href_naming_a_file_is_not_read_and_embedded_data_is_drawn() {
-        let dir = std::env::temp_dir().join(format!("sky-svg-href-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("directory");
+        let dir = crate::scratch::ScratchDir::new("icons-531");
         let png = dir.join("red.png");
         let mut red = Pixmap::new(8, 8).unwrap();
         red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
@@ -544,7 +541,6 @@ mod tests {
         let embedded = format!("data:image/png;base64,{}", base64(&std::fs::read(&png).unwrap()));
         let got = rasterize_svg(svg(&embedded).as_bytes(), 8, 8).expect("embedded");
         assert_eq!((got.pixel(4, 4).unwrap().red(), got.pixel(4, 4).unwrap().alpha()), (255, 255), "embedded data stays drawn");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -558,13 +554,11 @@ mod tests {
         assert!(rasterize_svg(svg(SVG_MAX_BYTES).as_bytes(), 8, 8).is_some(), "exactly the limit is read");
         assert!(rasterize_svg(svg(SVG_MAX_BYTES + 1).as_bytes(), 8, 8).is_none());
         assert!(rasterize_svg_fit(svg(SVG_MAX_BYTES + 1).as_bytes(), (8, 8)).is_none());
-        let dir = std::env::temp_dir().join(format!("sky-svg-limit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("directory");
+        let dir = crate::scratch::ScratchDir::new("icons-561");
         let big = dir.join("big.svg");
         std::fs::write(&big, svg(SVG_MAX_BYTES + 1)).unwrap();
         assert!(rasterize_svg_file(&big, 8, 8).is_none());
         assert!(read_svg(&big).is_err(), "the reader stops at the limit");
-        std::fs::remove_dir_all(dir).unwrap();
         // a gzip stream (an `.svgz` body) is not decompressed: its expanded size is not bounded by its length
         assert!(rasterize_svg(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3], 8, 8).is_none());
     }

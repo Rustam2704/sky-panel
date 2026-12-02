@@ -302,9 +302,7 @@ mod tlp_watch_tests {
     #[test]
     fn the_tlp_file_is_an_event_once_its_directory_has_arrived() {
         // P200 (e): the profile shown did not move when only this file changed.
-        let base = std::env::temp_dir().join(format!("sky-panel-tlp-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let base = crate::scratch::ScratchDir::new("live-305");
         let file = base.join("tlp").join("last_pwr");
         let watch = FileWatch::new(&file).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -314,7 +312,6 @@ mod tlp_watch_tests {
         rx.recv_timeout(Duration::from_secs(3)).expect("the directory's arrival");
         std::fs::write(&file, "2 0\n").unwrap();
         rx.recv_timeout(Duration::from_secs(3)).expect("the write of the file");
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

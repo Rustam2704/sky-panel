@@ -188,8 +188,7 @@ mod tests {
 
     #[test]
     fn the_file_holds_the_text_is_private_and_goes_on_drop() {
-        let dir = std::env::temp_dir().join(format!("kwin-oneshot-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::ScratchDir::new("kwin-oneshot-191");
         let file = ScriptFile::write(&dir, "print(1);\n").unwrap();
         let path = file.path().to_path_buf();
         assert_eq!(path.parent(), Some(dir.as_path()));

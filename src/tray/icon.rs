@@ -166,11 +166,8 @@ pub fn render_with_overlay(set: &IconSet, overlay: &IconSet, px: u32, dpr: f64) 
 mod tests {
     use super::*;
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sky-tray-icon-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("tmp");
-        d
+    fn tmp(tag: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::new(tag)
     }
 
     #[test]

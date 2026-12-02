@@ -660,25 +660,10 @@ mod tests {
     use super::*;
     use crate::data::fire::FireIndex;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    struct Scratch(PathBuf);
+    struct Scratch(crate::scratch::ScratchDir);
     impl Scratch {
-        fn new() -> Scratch {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "sky-panel-strip-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).expect("dir");
-            Scratch(dir)
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        fn new() -> Scratch { Scratch(crate::scratch::ScratchDir::new("strip")) }
     }
 
     /// A fire directory with a 35x61 digit-1 sheet (15 frames stacked, frame k filled with a colour that tells k apart) and a
@@ -705,7 +690,7 @@ mod tests {
             r#"{"frames":15,"spin":{"size":26},"sheets":{"flame1-digit1.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28},"flame3-digit3.png":{"width":35,"height":61,"above":30,"hole_x":10,"digit_width":10,"digit_height":28}}}"#,
         );
         let assets = FireAssets {
-            dir: dir.0.clone(),
+            dir: dir.0.path().to_path_buf(),
             index,
         };
         (dir, assets)

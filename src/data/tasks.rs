@@ -1191,9 +1191,8 @@ mod tests {
 
     #[test]
     fn source_startup_metadata_is_cached_and_reloaded() {
-        let temp_dir = std::env::temp_dir().join(format!("sky-test-startup-{}", std::process::id()));
+        let temp_dir = crate::scratch::ScratchDir::new("tasks-1194");
         let apps = temp_dir.join("applications");
-        let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&apps).unwrap();
         let desktop_file = apps.join("demo.desktop");
         std::fs::write(&desktop_file, "[Desktop Entry]\nType=Application\nName=DemoApp\nIcon=demoicon\n").unwrap();
@@ -1216,7 +1215,6 @@ mod tests {
         let db2 = ServiceDb::scan(vec![apps], vec![]);
         src.reload(db2);
         assert!(src.startup_row(&s2).is_none());
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

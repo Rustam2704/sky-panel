@@ -487,14 +487,14 @@ mod tests {
 
     #[test]
     fn battery_worker_offloads_sysfs_read_off_calling_thread() {
-        let dir = std::env::temp_dir().join(format!("sky-test-battery-worker-{}", std::process::id()));
+        let dir = crate::scratch::ScratchDir::new("sources-490");
         let bat = dir.join("BAT0");
         let _ = std::fs::create_dir_all(&bat);
         std::fs::write(bat.join("status"), "Discharging\n").expect("write");
         std::fs::write(bat.join("capacity"), "88\n").expect("write");
 
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let trigger = spawn_battery_worker(dir.clone(), move |reading| {
+        let trigger = spawn_battery_worker(dir.path().to_path_buf(), move |reading| {
             let _ = reply_tx.send(reading);
         })
         .expect("spawn");
@@ -506,6 +506,5 @@ mod tests {
         assert!(!reading.plugged);
 
         drop(trigger);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

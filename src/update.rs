@@ -398,18 +398,12 @@ mod tests {
     use std::collections::VecDeque;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    struct Temp(PathBuf);
+    struct Temp(crate::scratch::ScratchDir);
     impl Temp {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("sky-panel-update-{}-{name}", std::process::id()));
-            if path.exists() { fs::remove_dir_all(&path).unwrap(); }
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(crate::scratch::ScratchDir::new(name))
         }
         fn path(&self) -> &Path { &self.0 }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
     }
 
     #[derive(Default)]

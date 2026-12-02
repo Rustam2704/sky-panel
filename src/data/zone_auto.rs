@@ -85,11 +85,10 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    struct Temp(PathBuf);
+    struct Temp(crate::scratch::ScratchDir);
     impl Temp {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("zone-auto-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
+            let path = crate::scratch::ScratchDir::new(name);
             fs::create_dir_all(path.join("zoneinfo/Europe")).expect("dir");
             fs::write(path.join("zoneinfo/Europe/Warsaw"), b"TZif").expect("zone file");
             fs::write(path.join("zoneinfo/Europe/Kyiv"), b"TZif").expect("zone file");
@@ -97,7 +96,6 @@ mod tests {
         }
         fn paths(&self) -> Paths { Paths::new(self.0.join("cache/panel-weather.json"), self.0.join("config/weather")) }
     }
-    impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
     /// `timedatectl show` says `zone`; every command is recorded.
     struct Fake { zone: &'static str, ran: Mutex<Vec<Vec<String>>> }

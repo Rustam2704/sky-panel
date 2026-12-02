@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -11,14 +11,10 @@ use crate::data::sessionconfig::SessionConfig;
 use crate::data::weather::{Http, Paths};
 use crate::data::weather_menu::Net;
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-struct Temp(PathBuf);
+struct Temp(crate::scratch::ScratchDir);
 impl Temp {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("sky-weather-popup-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        fs::create_dir_all(&path).expect("temporary directory");
-        Self(path)
+        Self(crate::scratch::ScratchDir::new("weather-popup"))
     }
     fn paths(&self) -> Paths { Paths::new(self.0.join("cache/weather.json"), self.0.join("config/weather")) }
     fn store(&self, value: &Value) {
@@ -26,7 +22,6 @@ impl Temp {
         fs::write(self.0.join("cache/weather.json"), value.to_string()).expect("cache file");
     }
 }
-impl Drop for Temp { fn drop(&mut self) { fs::remove_dir_all(&self.0).expect("remove temporary directory"); } }
 
 fn forecast() -> Value {
     let times: Vec<_> = (0..24).map(|i| format!("2026-11-{:02}T{:02}:00", 17 + (4 + i) / 24, (4 + i) % 24)).collect();
@@ -66,7 +61,7 @@ fn setup(cached: bool, fails: bool) -> (WeatherMenu, Temp, mpsc::Receiver<()>, A
     let (tx, rx) = mpsc::channel();
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
-    let service = Service::with(temp.paths(), temp.0.clone(), Arc::new(move || { let _ = tx.send(()); }),
+    let service = Service::with(temp.paths(), temp.0.path().to_path_buf(), Arc::new(move || { let _ = tx.send(()); }),
         Arc::new(move || Box::new(FakeHttp { fails, calls: Arc::clone(&counter) })), Arc::new(FakeNet));
     let menu = WeatherMenu { service: Some(service), ..WeatherMenu::default() };
     (menu, temp, rx, calls)
@@ -262,7 +257,7 @@ fn setup_location(empty_wifi: bool) -> (WeatherMenu, Temp, mpsc::Receiver<()>, A
     let (mut menu, temp, _old_wake, _) = setup(true, false);
     let (tx, rx) = mpsc::channel();
     let calls = Arc::new(AtomicUsize::new(0));
-    menu.service = Some(Service::with(temp.paths(), temp.0.clone(), Arc::new(move || { let _ = tx.send(()); }),
+    menu.service = Some(Service::with(temp.paths(), temp.0.path().to_path_buf(), Arc::new(move || { let _ = tx.send(()); }),
         Arc::new(|| Box::new(FakeHttp { fails: false, calls: Arc::new(AtomicUsize::new(0)) })),
         Arc::new(LocationNet { calls: Arc::clone(&calls), empty_wifi })));
     (menu, temp, rx, calls)

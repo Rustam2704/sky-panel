@@ -311,17 +311,7 @@ fn restart<D: 'static>(
 mod tests {
     #[test]
     fn two_dirs_watched_and_debounced() {
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!("sky-panel-test-watch-{now}"));
-        std::fs::create_dir_all(&base).unwrap();
-        let _guard = TempDir(base.clone());
+        let base = crate::scratch::ScratchDir::new("watch-two-dirs");
 
         let dir1 = base.join("dir1");
         let dir2 = base.join("dir2");
@@ -380,19 +370,13 @@ mod tests {
     }
     use super::*;
     use crate::settings::SystemFcMatch;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
     const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
 
-    struct Scratch(std::path::PathBuf);
+    struct Scratch(crate::scratch::ScratchDir);
     impl Scratch {
-        fn new() -> Scratch {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!("sky-panel-watch-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            std::fs::create_dir_all(&dir).expect("dir");
-            Scratch(dir)
-        }
+        fn new() -> Scratch { Scratch(crate::scratch::ScratchDir::new("watch")) }
         fn file(&self) -> std::path::PathBuf {
             self.0.join("panel.json")
         }
@@ -401,11 +385,6 @@ mod tests {
             let tmp = self.0.join("panel.json.tmp");
             std::fs::write(&tmp, text).expect("write");
             std::fs::rename(&tmp, self.file()).expect("rename");
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -423,15 +402,13 @@ mod tests {
 
     #[test]
     fn a_missing_settings_directory_is_created_so_the_watch_holds() {
-        let base = std::env::temp_dir().join(format!("sky-watch-missing-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let path = base.join("deep").join("panel.json");
+        let base = crate::scratch::ScratchDir::new("watch-missing");
+        let path = base.join("missing/deep/panel.json");
         let w = DirWatch::open_file(&path).expect("the watch is armed on a directory that did not exist");
         assert!(path.parent().expect("parent").is_dir(), "the directory was made");
         std::fs::write(&path, "{}").expect("write");
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(w.drain(), "the file appearing in the new directory is an event");
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

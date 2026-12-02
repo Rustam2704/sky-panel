@@ -183,11 +183,8 @@ mod tests {
             .collect()
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sky-panel-strip-files-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("dir");
-        d
+    fn scratch(tag: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::new(tag)
     }
 
     // parity: STR-013
@@ -265,7 +262,6 @@ mod tests {
         // an unnamed screen uses the QML's "screen" fallback
         assert_eq!(p.publish_digits("", &r).expect("write"), Wrote::Yes);
         assert!(d.join("cache/sky-windows/digits.screen.json").is_file());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     // parity: STR-014
@@ -283,6 +279,5 @@ mod tests {
         assert_eq!(p.publish_digits("x", &rows(&cells(), (0, 0))).expect("w"), Wrote::NoDir);
         let none = Publisher::new(&RuntimeDirs { genmon: None, windows_cache: None });
         assert_eq!(none.panel_screen_path(), None);
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

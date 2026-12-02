@@ -140,7 +140,7 @@ mod hidden_override_tests {
 
     #[test]
     fn hidden_home_entry_masks_system_entry() {
-        let root = std::env::temp_dir().join(format!("sky-panel-hidden-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = crate::scratch::ScratchDir::new("src-data-appdata-143");
         let home = root.join("home");
         let system = root.join("system");
         fs::create_dir_all(&home).unwrap();
@@ -149,7 +149,6 @@ mod hidden_override_tests {
         fs::write(system.join("same.desktop"), "[Desktop Entry]\nType=Application\nName=Visible\n").unwrap();
         let db = ServiceDb::scan(vec![home, system], Vec::new());
         assert!(db.by_menu_id("same.desktop").is_none());
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -553,13 +552,8 @@ pub fn launcher_urls_match(db: &ServiceDb, a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("sp32-appdata-{}-{n}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("mkdir");
-        dir
+    fn tmp(name: &str) -> crate::scratch::ScratchDir {
+        crate::scratch::ScratchDir::new(name)
     }
 
     fn write(dir: &Path, rel: &str, text: &str) {
@@ -571,15 +565,14 @@ mod tests {
     #[test]
     fn a_command_line_that_is_only_the_interpreter_ends_instead_of_recursing() {
         // P3-1: `perl` alone has no "rest of the line" to look up; this used to call itself with the same string until the stack ran out
-        let (db, root) = db();
+        let (db, _root) = db();
         assert!(services_from_cmd_line(&db, "perl").is_empty());
         assert!(services_from_cmd_line(&db, "/usr/bin/perl").is_empty());
         assert!(services_from_cmd_line(&db, "perl ").is_empty(), "a trailing space leaves an empty rest");
         assert!(services_from_cmd_line(&db, "perl /usr/bin/no-such-script-for-this-test").is_empty(), "the rest is looked up, once");
-        let _ = fs::remove_dir_all(root);
     }
 
-    fn db() -> (ServiceDb, PathBuf) {
+    fn db() -> (ServiceDb, crate::scratch::ScratchDir) {
         let root = tmp("db");
         let apps = root.join("applications");
         write(&apps, "kitty.desktop", "[Desktop Entry]\nType=Application\nName=kitty\nGenericName=Terminal emulator\nIcon=kitty\nExec=kitty\nStartupWMClass=kitty\n");
@@ -598,32 +591,29 @@ mod tests {
     // parity: DCK-004 (the app id and launcher URL the hidden list is matched against come from here)
     #[test]
     fn the_scan_takes_menu_ids_from_the_path_and_leaves_hidden_entries_and_links_out() {
-        let (db, root) = db();
+        let (db, _root) = db();
         let ids: Vec<&str> = db.services().iter().map(|s| s.menu_id.as_str()).collect();
         assert_eq!(ids, vec!["firefox-developer-edition.desktop", "kde-sub.desktop", "kitty.desktop", "org.kde.dolphin.desktop"]);
         assert_eq!(db.by_desktop_name("org.kde.dolphin").map(|s| s.menu_id.as_str()), Some("org.kde.dolphin.desktop"));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn an_applications_url_gives_name_id_icon_and_caption() {
-        let (db, root) = db();
+        let (db, _root) = db();
         let d = app_data_from_url(&db, "applications:kitty.desktop", Some("unknown"));
         assert_eq!((d.url.as_str(), d.name.as_str(), d.id.as_str(), d.generic_name.as_str()), ("applications:kitty.desktop", "kitty", "kitty", "Terminal emulator"));
         assert_eq!(d.icon.as_deref(), Some("kitty"));
         // a service without a generic name takes the comment (none here): empty
         let d = app_data_from_url(&db, "applications:kde-sub.desktop", None);
         assert_eq!((d.id.as_str(), d.generic_name.as_str()), ("sub", ""));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn an_unknown_launcher_keeps_its_url_names_itself_by_the_file_and_takes_the_fallback_icon() {
-        let (db, root) = db();
+        let (db, _root) = db();
         let d = app_data_from_url(&db, "applications:nothing.desktop", Some("unknown"));
         assert_eq!((d.id.as_str(), d.name.as_str(), d.icon.as_deref()), ("", "nothing.desktop", Some("unknown")));
         assert_eq!(d.url, "applications:nothing.desktop");
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -634,7 +624,6 @@ mod tests {
         assert_eq!((d.url.as_str(), d.id.as_str()), ("applications:kitty.desktop", "kitty"));
         assert!(launcher_urls_match(&db, &file_url(&file), "applications:kitty.desktop?iconData=x"));
         assert!(!launcher_urls_match(&db, "applications:kitty.desktop", "applications:firefox-developer-edition.desktop"));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -645,13 +634,12 @@ mod tests {
         let d = app_data_from_url(&db, &file_url(&file), Some("unknown"));
         assert_eq!((d.name.as_str(), d.id.as_str(), d.icon.as_deref()), ("Odd", "odd", Some("/opt/odd/odd.png")));
         assert_eq!(d.url, file_url(&file));
-        let _ = fs::remove_dir_all(root);
     }
 
     // The order of serviceFromMetadata: StartupWMClass(resource name), StartupWMClass(app id), desktop-entry name, Name, command line.
     #[test]
     fn a_window_finds_its_service_by_class_then_entry_name_then_name_then_command_line() {
-        let (db, root) = db();
+        let (db, _root) = db();
         let url = |app: &str, pid: u32, res: &str| window_url_from_metadata(&db, app, pid, res, &no_proc);
         assert_eq!(url("kitty", 0, ""), "applications:kitty.desktop", "StartupWMClass == app id");
         assert_eq!(url("Org.KDE.Dolphin", 0, ""), "applications:org.kde.dolphin.desktop", "desktop-entry name, case-insensitive");
@@ -660,7 +648,6 @@ mod tests {
         assert_eq!(url("whatever", 0, "kitty"), "applications:kitty.desktop", "StartupWMClass == X class wins first");
         let proc = |pid: u32| (pid == 77).then(|| ("/usr/bin/dolphin --new".to_string(), "dolphin".to_string()));
         assert_eq!(window_url_from_metadata(&db, "unknown-app", 77, "", &proc), "applications:org.kde.dolphin.desktop", "Exec == the command line without the path and arguments");
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -672,7 +659,6 @@ mod tests {
         assert_eq!(ru.by_menu_id("ff.desktop").map(|s| s.name.as_str()), Some("Файрфокс РФ"));
         let en = ServiceDb::scan(vec![apps], locales(&|k| (k == "LANG").then(|| "en_US.UTF-8".to_string())));
         assert_eq!(en.by_menu_id("ff.desktop").map(|s| s.name.as_str()), Some("Firefox"));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -680,6 +666,5 @@ mod tests {
         let (db, root) = db();
         assert_eq!(db.locate("kitty.desktop"), Some(root.join("applications/kitty.desktop")));
         assert_eq!(db.locate("nope.desktop"), None);
-        let _ = fs::remove_dir_all(root);
     }
 }

@@ -69,8 +69,7 @@ mod tests {
 
     #[test]
     fn saved_switch_defaults_values_and_atomic_write() {
-        let dir = std::env::temp_dir().join(format!("sky-panel-audio-menu-{}-{:?}", std::process::id(), std::thread::current().id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::ScratchDir::new("live-72");
         let keysound = dir.join("keysound");
         let echo = dir.join("echo-cancel");
         assert!(SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap());
@@ -83,6 +82,5 @@ mod tests {
         assert!(SystemAudioBus::read_state_at(&keysound, "keysound", true).unwrap());
         assert!(SystemAudioBus::read_state_at(&echo, "echo-cancel", false).unwrap());
         assert!(!keysound.with_extension("tmp").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 }

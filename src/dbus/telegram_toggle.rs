@@ -179,23 +179,14 @@ mod tests {
     use super::super::kwin_oneshot::fake::FakeScripting;
     use super::*;
     use std::cell::Cell;
-    use std::path::PathBuf;
 
-    struct TempDir(PathBuf);
+    struct TempDir(crate::scratch::ScratchDir);
     impl TempDir {
         fn new(tag: &str) -> TempDir {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let p = std::env::temp_dir().join(format!("telegram-toggle-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            std::fs::create_dir_all(&p).unwrap();
-            TempDir(p)
+            TempDir(crate::scratch::ScratchDir::new(tag))
         }
         fn leftovers(&self) -> Vec<String> {
             std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
