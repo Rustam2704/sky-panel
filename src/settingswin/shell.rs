@@ -96,6 +96,8 @@ pub struct Shell {
     factory: Box<dyn Fn() -> Runner>,
     #[cfg(feature = "update")]
     waker: super::wl::Waker,
+    #[cfg(feature = "update")]
+    updates_note: Option<String>,
     page: Page,
     /// the Apply button's enabled state (`wasConfigurationChangedSignalSent`)
     pub apply_enabled: bool,
@@ -121,10 +123,19 @@ impl Shell {
     }
 
     pub fn with_waker(factory: Box<dyn Fn() -> Runner>, waker: super::wl::Waker) -> Shell {
-        let page = Page::Icons(Box::new(IconsPage::open(factory())));
+        Self::with_options(factory, waker, PageId::Icons, None)
+    }
+
+    pub fn with_options(factory: Box<dyn Fn() -> Runner>, waker: super::wl::Waker, initial: PageId, note: Option<String>) -> Shell {
+        let page = match initial {
+            PageId::Icons => Page::Icons(Box::new(IconsPage::open(factory()))),
+            PageId::Look => Page::Look(Box::new(LookPage::open(factory()))),
+            #[cfg(feature = "update")]
+            PageId::Updates => Page::Updates(Box::new(UpdatesPage::open(waker.clone(), note.clone()))),
+        };
         #[cfg(not(feature = "update"))]
-        let _ = waker;
-        Shell { factory, page, #[cfg(feature = "update")] waker, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
+        let _ = (waker, note);
+        Shell { factory, page, #[cfg(feature = "update")] waker, #[cfg(feature = "update")] updates_note: note, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
     }
 
     pub fn current(&self) -> PageId {
@@ -138,7 +149,7 @@ impl Shell {
             PageId::Icons => Page::Icons(Box::new(IconsPage::open((self.factory)()))),
             PageId::Look => Page::Look(Box::new(LookPage::open((self.factory)()))),
             #[cfg(feature = "update")]
-            PageId::Updates => Page::Updates(Box::new(UpdatesPage::open(self.waker.clone()))),
+            PageId::Updates => Page::Updates(Box::new(UpdatesPage::open(self.waker.clone(), self.updates_note.clone()))),
         };
         self.apply_enabled = false;
         self.seen_runs = 0;
@@ -256,6 +267,10 @@ impl Shell {
                 #[cfg(feature = "update")]
                 Page::Updates(p) => p.modal_frame(g, win),
             }
+        }
+        #[cfg(feature = "update")]
+        if let Page::Updates(page) = &self.page && page.launch_started() {
+            self.quit = true;
         }
         self.sync_changes();
         g.draw_popups();

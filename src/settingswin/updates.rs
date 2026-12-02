@@ -38,16 +38,19 @@ pub struct UpdatesPage {
     choice: Option<Choice>,
     start_error: Option<String>,
     started: bool,
+    note: Option<String>,
 }
 
 impl UpdatesPage {
     pub fn new(facts: Facts, check: Check) -> Self {
-        Self { facts, check, receiver: None, starter: Box::new(start_unit), choice: None, start_error: None, started: false }
+        Self { facts, check, receiver: None, starter: Box::new(start_unit), choice: None, start_error: None, started: false, note: None }
     }
 
-    pub fn open(waker: Waker) -> Self {
+    pub fn open(waker: Waker, note: Option<String>) -> Self {
         let facts = read_facts();
-        Self::open_with(facts, waker, check_release)
+        let mut page = Self::open_with(facts, waker, check_release);
+        page.note = note;
+        page
     }
 
     fn open_with(facts: Facts, waker: Waker, checker: impl FnOnce() -> Check + Send + 'static) -> Self {
@@ -72,54 +75,63 @@ impl UpdatesPage {
 
     pub fn modal_open(&self) -> bool { self.choice.is_some() }
 
+    pub fn launch_started(&self) -> bool { self.started }
+
     pub fn frame(&mut self, g: &mut Gui, area: Rect) {
         let x = area.x + 16.0;
         let value_x = x + 170.0;
         let value_w = (area.right() - 16.0 - value_x).max(0.0);
         let row = |y| Rect::new(x, y, 160.0, 30.0);
         let value = |y| Rect::new(value_x, y, value_w, 30.0);
-
-        g.text_in(row(area.y + 24.0), "Installed:", T::NORMAL, Align::Left);
-        g.text_in(value(area.y + 24.0), &self.facts.installed, T::NORMAL, Align::Left);
-
-        g.text_in(row(area.y + 76.0), "Updates:", T::NORMAL, Align::Left);
-        let status = self.status_text();
         let line_h = g.text_h(T::NORMAL);
+        let offset = if let Some(note) = &self.note {
+            let lines = g.wrap(note, T::NORMAL, area.w - 32.0);
+            for (i, line) in lines.iter().enumerate() {
+                g.text(x, area.y + 28.0 + i as f64 * line_h, line, T::NORMAL);
+            }
+            lines.len() as f64 * line_h + 18.0
+        } else { 0.0 };
+
+        g.text_in(row(area.y + 24.0 + offset), "Installed:", T::NORMAL, Align::Left);
+        g.text_in(value(area.y + 24.0 + offset), &self.facts.installed, T::NORMAL, Align::Left);
+
+        g.text_in(row(area.y + 76.0 + offset), "Updates:", T::NORMAL, Align::Left);
+        let status = self.status_text();
         for (i, line) in g.wrap(&status, T::NORMAL, value_w).iter().enumerate() {
-            g.text(value_x, area.y + 82.0 + i as f64 * line_h, line, T::NORMAL);
+            g.text(value_x, area.y + 82.0 + offset + i as f64 * line_h, line, T::NORMAL);
         }
 
         if let Check::Available(version) = &self.check && self.facts.managed {
             let label = format!("Update to {version}");
-            if g.button("upd.update", Rect::new(value_x, area.y + 143.0, 230.0, 30.0), Some("system-software-update"), &label, !self.started) {
+            if g.button("upd.update", Rect::new(value_x, area.y + 143.0 + offset, 230.0, 30.0), Some("system-software-update"), &label, !self.started) {
                 self.choice = Some(Choice::Update);
                 self.start_error = None;
             }
         }
 
-        g.text_in(row(area.y + 218.0), "Previous build:", T::NORMAL, Align::Left);
+        g.text_in(row(area.y + 218.0 + offset), "Previous build:", T::NORMAL, Align::Left);
         let previous = self.facts.previous.as_deref().unwrap_or("none");
-        g.text_in(value(area.y + 218.0), previous, T::NORMAL, Align::Left);
+        g.text_in(value(area.y + 218.0 + offset), previous, T::NORMAL, Align::Left);
         if self.facts.managed && self.facts.previous.is_some()
-            && g.button("upd.back", Rect::new(value_x, area.y + 263.0, 230.0, 30.0), Some("edit-undo"), "Go back", !self.started)
+            && g.button("upd.back", Rect::new(value_x, area.y + 263.0 + offset, 230.0, 30.0), Some("edit-undo"), "Go back", !self.started)
         {
             self.choice = Some(Choice::Back);
             self.start_error = None;
         }
 
         if let Some(failed) = &self.facts.failed {
-            g.text(x, area.y + 331.0, &format!("Build {failed} did not start and was taken back."), T::NORMAL);
+            g.text(x, area.y + 331.0 + offset, &format!("Build {failed} did not start and was taken back."), T::NORMAL);
         }
         if let Some(error) = &self.start_error {
-            g.fill(Rect::new(x, area.y + 360.0, area.w - 32.0, 46.0), 4.0, [95, 28, 35, 255]);
+            g.fill(Rect::new(x, area.y + 360.0 + offset, area.w - 32.0, 46.0), 4.0, [95, 28, 35, 255]);
             for (i, line) in g.wrap(&format!("Could not start: {error}"), T::NORMAL, area.w - 48.0).iter().enumerate() {
-                g.text(x + 8.0, area.y + 366.0 + i as f64 * line_h, line, T::NORMAL);
+                g.text(x + 8.0, area.y + 366.0 + offset + i as f64 * line_h, line, T::NORMAL);
             }
         }
         if self.started {
-            g.text(x, area.y + 420.0, "Updating… the panel restarts in a moment.", T::NORMAL);
+            g.text(x, area.y + 420.0 + offset, "Updating… the panel restarts in a moment.", T::NORMAL);
         }
-        g.text(x, area.bottom() - 28.0, "The panel restarts on the chosen build; this window closes.", T::SMALL.dim(0.65));
+        g.text(x, area.bottom() - 28.0, "The panel restarts on the chosen build; this window opens again with the result.", T::SMALL.dim(0.65));
     }
 
     fn status_text(&self) -> String {
@@ -163,7 +175,7 @@ impl UpdatesPage {
             }
         }
         if yes || enter {
-            let args: &[&str] = match choice { Choice::Update => &["update"], Choice::Back => &["update", "--back"] };
+            let args: &[&str] = match choice { Choice::Update => &["update", "--reopen-settings"], Choice::Back => &["update", "--back", "--reopen-settings"] };
             match (self.starter)(args) {
                 Ok(()) => { self.started = true; self.start_error = None; }
                 Err(error) => { self.start_error = Some(last_chars(error.trim(), 200)); }
@@ -260,6 +272,22 @@ mod tests {
         state
     }
 
+    fn painted(page: &mut UpdatesPage) -> Pixmap {
+        let theme = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let env = |_: &str| None;
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, theme, &session).expect("ui");
+        let pal = Pal::from_theme(theme);
+        let mut pixmap = Pixmap::new(900, 700).expect("pixmap");
+        let mut state = GuiState::default();
+        let mut g = Gui::new(&mut ui, &mut pixmap, &mut state, &pal, Pass {
+            dpr: 1.0, ev: None, mods: Mods::default(), paint: true,
+        });
+        page.frame(&mut g, Rect::new(171.0, 0.0, 729.0, 648.0));
+        g.finish();
+        pixmap
+    }
+
     fn has(state: &GuiState, id: &str) -> bool { state.order.contains(&id_of(id)) }
 
     #[test]
@@ -280,11 +308,18 @@ mod tests {
         }
         let mut page = UpdatesPage::new(facts(true, false), Check::UpToDate);
         assert!(!has(&draw(&mut page, None), "upd.back"));
+
+        let mut noted = UpdatesPage::new(facts(true, false), Check::UpToDate);
+        noted.note = Some("Updated to 0.1.2".into());
+        let first = painted(&mut noted);
+        noted.note = Some("Updated to 0.1.3".into());
+        let second = painted(&mut noted);
+        assert_ne!(first.data(), second.data(), "the note is drawn above the facts");
     }
 
     #[test]
     fn confirmation_starts_exact_command_and_handles_cancel_or_failure() {
-        for (choice, expected) in [(Choice::Update, vec!["update"]), (Choice::Back, vec!["update", "--back"])] {
+        for (choice, expected) in [(Choice::Update, vec!["update", "--reopen-settings"]), (Choice::Back, vec!["update", "--back", "--reopen-settings"])] {
             let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
             let logged = Arc::clone(&calls);
             let mut page = UpdatesPage::new(facts(true, true), Check::Available("0.2.0".into()));
@@ -316,6 +351,27 @@ mod tests {
         assert_eq!(failed.start_error.as_deref(), Some("a failed unit"));
         let state = draw(&mut failed, None);
         assert!(has(&state, "upd.update") && has(&state, "upd.back"));
+    }
+
+    #[test]
+    fn launched_update_closes_the_original_settings_window() {
+        let mut page = UpdatesPage::new(facts(true, false), Check::UpToDate);
+        page.started = true;
+        let mut shell = Shell::new(Box::new(system_runner));
+        shell.show_updates_for_picture(page);
+        let theme = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let env = |_: &str| None;
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, theme, &session).expect("ui");
+        let pal = Pal::from_theme(theme);
+        let mut pixmap = Pixmap::new(900, 700).expect("pixmap");
+        let mut state = GuiState::default();
+        let mut g = Gui::new(&mut ui, &mut pixmap, &mut state, &pal, Pass {
+            dpr: 1.0, ev: None, mods: Mods::default(), paint: false,
+        });
+        shell.frame(&mut g, Rect::new(0.0, 0.0, 900.0, 700.0));
+        g.finish();
+        assert!(shell.quit);
     }
 
     #[test]

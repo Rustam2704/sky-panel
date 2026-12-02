@@ -13,7 +13,7 @@ fn main() {
     }
     // step 4.2: the settings window is a process of its own
     if args.get(1).map(String::as_str) == Some("settings") {
-        std::process::exit(sky_panel::settingswin::settings_main());
+        std::process::exit(sky_panel::settingswin::settings_main(&args[2..]));
     }
     // the date-and-time settings window of the clock menu (`timemenu.py` `DateTimeSettings`): exit 10 = "Change…" (the zones page)
     if args.get(1).map(String::as_str) == Some("datetime") {
@@ -30,7 +30,7 @@ fn main() {
     // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
     if let Some(word) = args.get(1) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings               open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel weather-locate         find the place by Wi-Fi (Apple, then beacondb), store it, refresh the forecast; print the place\n       sky-panel --version              print the build version\n       sky-panel platform               print the update platform\n       sky-panel package <dir>          seal a package and print its id\n       sky-panel install <dir> [--prefix <P>] install a package\n       sky-panel update [--check|--back] check, install, or go back");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings [--page icons|look|updates] [--note <text>] open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel weather-locate         find the place by Wi-Fi (Apple, then beacondb), store it, refresh the forecast; print the place\n       sky-panel --version              print the build version\n       sky-panel platform               print the update platform\n       sky-panel package <dir>          seal a package and print its id\n       sky-panel install <dir> [--prefix <P>] install a package\n       sky-panel update [--check|--back] [--reopen-settings] check, install, or go back");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }
