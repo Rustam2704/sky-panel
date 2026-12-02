@@ -191,10 +191,11 @@ fn cache_and_fetch_lifecycle() {
 fn buttons_and_location_events() {
     let (mut menu, _temp, _, _) = setup(true, false);
     menu.refresh(); menu.opened(); menu.size(&mut ui());
-    let update = menu.scene.as_ref().expect("scene").update;
+    let location = menu.scene.as_ref().expect("scene").update;
     let more = menu.scene.as_ref().expect("scene").more;
-    let p1 = (update.0 + 5.0, update.1 + 5.0);
+    let p1 = (location.0 + 5.0, location.1 + 5.0);
     let p2 = (more.0 + 5.0, more.1 + 5.0);
+    assert_eq!(menu.scene.as_ref().expect("scene").texts.update, "Location");
     assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
     menu.input(Ev::Button { button: Button::Left, down: true, pos: p2 });
     match menu.input(Ev::Button { button: Button::Left, down: false, pos: p2 }).1 {
@@ -203,21 +204,150 @@ fn buttons_and_location_events() {
     }
     menu.input(Ev::Button { button: Button::Left, down: true, pos: p1 });
     assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: p2 }).1, After::Nothing));
-    menu.busy = true;
-    menu.status = menu.strings.t("weather.updating_location").into();
-    menu.size(&mut ui());
     menu.input(Ev::Button { button: Button::Left, down: true, pos: p1 });
     assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: p1 }).1, After::Nothing));
+    assert_eq!(menu.page, Page::Location);
+    assert_eq!(menu.size(&mut ui()), (552, 222));
+    let scene = menu.scene.as_ref().expect("scene");
+    let page = scene.location.as_ref().expect("location page");
+    assert_eq!(page.entry, (16.0, 42.0, 520.0, 38.0));
+    assert_eq!(page.update, (16.0, 92.0, 520.0, 38.0));
+    assert_eq!(page.message, Some((16.0, 142.0, 520.0, 14.0)));
+    assert_eq!(page.message_text, "Type at least two letters of a city");
+    assert_eq!(page.back, (16.0, 168.0, location.2, 38.0));
+    assert_eq!(page.update_text, "Update (by Wi-Fi)");
+    assert_eq!(page.back_text, "Back");
+    assert_eq!(scene.list, None);
+    assert!(!menu.input(Ev::Wheel { steps: -1.0, pos: (40.0, 150.0) }).0);
+    assert_eq!(menu.scroll, 0.0);
     menu.key(MenuKey::Tab);
-    assert_eq!(menu.focus, Some(Hit::More));
+    assert_eq!(menu.focus, Some(Hit::WifiUpdate));
+    menu.key(MenuKey::Tab);
+    assert_eq!(menu.focus, Some(Hit::Back));
+    assert!(matches!(menu.key(MenuKey::Escape).1, After::Nothing));
+    assert_eq!(menu.page, Page::Main);
+    menu.size(&mut ui());
     menu.test_events.push(Event::Located(Ok("Zhytomyr, Ukraine".into())));
     assert_eq!(menu.refresh(), Refresh::Repaint);
     assert!(!menu.busy);
     assert_eq!(menu.status, menu.strings.t1("weather.location_updated", "Zhytomyr, Ukraine"));
-    menu.test_events.push(Event::Located(Err("Location failed".into())));
+    menu.test_events.push(Event::Located(Err(UpdateError::Failure("Location failed".into()))));
     assert_eq!(menu.refresh(), Refresh::Repaint);
     assert_eq!(menu.status, "Location failed");
-    assert!(matches!(menu.key(MenuKey::Escape).1, After::Close));
+    assert_eq!(menu.page, Page::Location);
+}
+
+struct LocationNet { calls: Arc<AtomicUsize>, empty_wifi: bool }
+impl Net for LocationNet {
+    fn wifi_list(&self) -> Result<String, String> {
+        if self.empty_wifi { Ok(String::new()) } else { Err("unused".into()) }
+    }
+    fn get(&self, url: &str, _: Option<&str>, _: Duration) -> Result<Vec<u8>, String> {
+        if url.starts_with("https://geocoding-api.open-meteo.com/v1/search?name=") {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({"results": [
+                {"name":"Sampleburg", "admin1":"North District", "country":"Example Country",
+                    "latitude":12.0, "longitude":34.0, "timezone":"Etc/UTC"},
+                {"name":"Sampleton", "admin1":"South District", "country":"Example Country",
+                    "latitude":13.0, "longitude":35.0, "timezone":"Etc/UTC"}
+            ]}).to_string().into_bytes())
+        } else if url == "https://ipwho.is/" {
+            Ok(json!({"success":true,"city":"Example City","country":"Example Country"}).to_string().into_bytes())
+        } else { Err(format!("unexpected URL: {url}")) }
+    }
+    fn post_json(&self, _: &str, _: &str, _: &str, _: Duration) -> Result<Vec<u8>, String> { Err("unused".into()) }
+}
+
+fn setup_location(empty_wifi: bool) -> (WeatherMenu, Temp, mpsc::Receiver<()>, Arc<AtomicUsize>) {
+    let (mut menu, temp, _old_wake, _) = setup(true, false);
+    let (tx, rx) = mpsc::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    menu.service = Some(Service::with(temp.paths(), temp.0.clone(), Arc::new(move || { let _ = tx.send(()); }),
+        Arc::new(|| Box::new(FakeHttp { fails: false, calls: Arc::new(AtomicUsize::new(0)) })),
+        Arc::new(LocationNet { calls: Arc::clone(&calls), empty_wifi })));
+    (menu, temp, rx, calls)
+}
+
+fn open_location(menu: &mut WeatherMenu) {
+    menu.refresh(); menu.opened(); menu.size(&mut ui());
+    assert!(matches!(menu.activate(Hit::Location), After::Nothing));
+    menu.size(&mut ui());
+}
+
+#[test]
+fn search_city_and_ignore_old_generation() {
+    let (mut menu, _temp, wake, calls) = setup_location(false);
+    open_location(&mut menu);
+    menu.key(MenuKey::Char('W'));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    menu.key(MenuKey::Char('a'));
+    let old_generation = menu.generation;
+    assert!(menu.searching);
+    assert_eq!(menu.scene.as_ref().and_then(|s| s.location.as_ref()).expect("page").message_text,
+        "Type at least two letters of a city");
+    menu.size(&mut ui());
+    assert_eq!(menu.scene.as_ref().and_then(|s| s.location.as_ref()).expect("page").message_text, "Searching…");
+    wake.recv_timeout(Duration::from_secs(5)).expect("search wake");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    menu.size(&mut ui());
+    let page = menu.scene.as_ref().and_then(|s| s.location.as_ref()).expect("page");
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0].0.label(), "Sampleburg, North District, Example Country");
+    assert_eq!(page.rows[0].1, (16.0, 142.0, 520.0, 38.0));
+    assert_eq!(page.rows[1].1, (16.0, 186.0, 520.0, 38.0));
+
+    menu.key(MenuKey::Char('t'));
+    assert_eq!(menu.generation, old_generation + 1);
+    assert!(menu.cities.is_empty());
+    menu.test_events.push(Event::Cities(old_generation, Ok(vec![City {
+        name: "Stale City".into(), admin: None, country: "Example Country".into(),
+        lat: 1.0, lon: 2.0, zone: None,
+    }])));
+    menu.refresh();
+    assert!(menu.cities.iter().all(|city| city.name != "Stale City"));
+    wake.recv_timeout(Duration::from_secs(5)).expect("second search wake");
+    menu.refresh();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(menu.cities.len(), 2);
+}
+
+#[test]
+fn choose_city_updates_place_and_returns_to_main() {
+    let (mut menu, temp, wake, _) = setup_location(false);
+    open_location(&mut menu);
+    menu.key(MenuKey::Char('W')); menu.key(MenuKey::Char('a'));
+    wake.recv_timeout(Duration::from_secs(5)).expect("search wake");
+    menu.refresh(); menu.size(&mut ui());
+    let row = menu.scene.as_ref().and_then(|s| s.location.as_ref()).expect("page").rows[0].1;
+    let pos = (row.0 + 5.0, row.1 + 5.0);
+    menu.input(Ev::Button { button: Button::Left, down: true, pos });
+    menu.input(Ev::Button { button: Button::Left, down: false, pos });
+    assert!(menu.busy);
+    assert_eq!(menu.status, menu.strings.t("weather.updating_location"));
+    wake.recv_timeout(Duration::from_secs(5)).expect("choose wake");
+    menu.refresh();
+    assert_eq!(menu.page, Page::Main);
+    assert!(!menu.busy);
+    assert_eq!(menu.status, "Location updated: Sampleburg, Example Country");
+    assert!(menu.search.value.is_empty());
+    assert_eq!(fs::read_to_string(temp.0.join("config/weather-place")).expect("saved place").trim(),
+        "Sampleburg, Example Country");
+}
+
+#[test]
+fn wifi_update_with_ip_guess_keeps_saved_place() {
+    let (mut menu, temp, wake, _) = setup_location(true);
+    open_location(&mut menu);
+    let before = fs::read_to_string(temp.0.join("config/weather-place")).expect("original place");
+    assert!(matches!(menu.activate(Hit::WifiUpdate), After::Nothing));
+    assert!(menu.busy);
+    wake.recv_timeout(Duration::from_secs(5)).expect("location wake");
+    menu.refresh();
+    assert_eq!(menu.page, Page::Location);
+    assert!(!menu.busy);
+    assert_eq!(menu.status, "Not found by Wi-Fi (IP says Example City, Example Country). Choose a city:");
+    assert_eq!(fs::read_to_string(temp.0.join("config/weather-place")).expect("unchanged place"), before);
 }
 
 #[test]
