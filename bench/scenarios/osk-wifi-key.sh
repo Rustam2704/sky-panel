@@ -23,9 +23,10 @@ run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"; source "$here/lib/popup.sh"
     local rc=0 n wx wy px py o pause="${PANEL_RUST_INPUT_PAUSE:-0.7}" osk="$PANEL_BENCH_DIR/osk.log"
-    # logical screen 2057 x 1286 (2880x1800 at 1.4). sky-osk: the arrow is 76x46 at the bottom centre; the keyboard is 280 high
-    # at the bottom, four rows of 70; the first row is q w e r t y u i o p, the last ends with Enter (75-90 %) and Hide.
-    local ax=1028 ay=1263 qx=103 wkx=309 ky=1041 ex=1697 ey=1251
+    # logical screen 2057 x 1286 (2880x1800 at 1.4). sky-osk: the arrow is 76x46 at the bottom centre; the keyboard is 350 high
+    # at the bottom, five rows of 70 (service row Esc..Right first, then q w e r t y u i o p at y 1006-1076); the last row ends
+    # with Hide (75-85 %) and Enter (85-100 %).
+    local ax=1028 ay=1263 qx=103 wkx=309 ky=1041 ex=1900 ey=1251
     osk_n() { wc -l <"$osk" 2>/dev/null || echo 0; }
     osk_since() { tail -n +"$(( $1 + 1 ))" "$osk" 2>/dev/null || :; }
     osk_has() { osk_since "$1" | grep -ac -- "$2" || :; }
