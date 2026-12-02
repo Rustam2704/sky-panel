@@ -191,6 +191,17 @@ pub fn success_text(strings: &Strings, job: &Job) -> String {
     }
 }
 
+/// The menu's status line after "Auto" was switched on.
+pub fn auto_status(strings: &Strings, followed: &crate::data::zone_auto::Followed) -> String {
+    use crate::data::zone_auto::Followed;
+    match followed {
+        Followed::Set(zone) | Followed::Same(zone) => strings.t1("clock.tz.auto", zone),
+        Followed::NoZone => strings.t("clock.tz.auto_no_place").to_string(),
+        Followed::Failed(text) => text.clone(),
+        Followed::Off => String::new(),
+    }
+}
+
 /// The menu's status line after a job (`timemenu.py:226`): a sync is "Last sync: …" with the success or the error; any other
 /// job its success text or the error.
 pub fn menu_status(strings: &Strings, done: &Finished) -> String {
@@ -210,6 +221,8 @@ pub enum Event {
     /// `timemenu.py:322-329`: `Ok(stdout == "yes")` on exit 0; `Err(trimmed stderr, possibly empty)` on another exit, or the
     /// spawn/timeout text.
     Ntp(Result<bool, String>),
+    /// "Auto" was switched on and the zone followed the weather place; then a state read.
+    Auto(crate::data::zone_auto::Followed, State),
 }
 
 /// What one command gave: the exit code (-1 when a signal ended it), stdout and stderr (lossy UTF-8).
@@ -321,6 +334,19 @@ impl Service {
 
     /// The job, then a state read -> [`Event::Finished`].
     pub fn start(&self, job: Job) { self.spawn("time-menu-job", move |runner| Event::Finished(run_job(runner, job))); }
+
+    /// "Auto" on: the flag file, then the zone of the weather place ([`zone_auto::follow`](crate::data::zone_auto::follow)), then
+    /// a state read -> [`Event::Auto`]. A failed flag write is [`Followed::Failed`](crate::data::zone_auto::Followed::Failed).
+    pub fn auto_on(&self, paths: crate::data::weather::Paths) {
+        use crate::data::zone_auto::{self, Followed};
+        self.spawn("time-menu-auto", move |runner| {
+            let followed = match zone_auto::set(&paths, true) {
+                Ok(()) => zone_auto::follow(&paths, runner),
+                Err(e) => Followed::Failed(e.to_string()),
+            };
+            Event::Auto(followed, read_state(runner))
+        });
+    }
 
     /// The NTP read of the settings window -> [`Event::Ntp`].
     pub fn read_ntp(&self) { self.spawn("time-menu-ntp", |runner| Event::Ntp(read_ntp(runner))); }

@@ -33,6 +33,7 @@ pub mod audio_menu;
 pub mod session_menu;
 pub mod speedtest;
 pub mod time_menu;
+pub mod zone_auto;
 pub mod calendar;
 pub mod layout_osd;
 pub mod shortcuts;

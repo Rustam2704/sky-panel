@@ -20,7 +20,7 @@ pub enum Page { Main, Zones }
 
 /// What a row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action { SyncNow, TimeZone, Calendar, Settings, Zone(&'static str), OtherZone, Back }
+pub enum Action { SyncNow, TimeZone, Calendar, Settings, Auto, Zone(&'static str), OtherZone, Back }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row { pub rect: R, pub icon: R, pub label: R, pub action: Action, pub text: String, pub icon_name: &'static str, pub marked: bool }
@@ -34,7 +34,8 @@ impl Scene {
 
 const ZONE_ICON: &str = "preferences-system-time-symbolic";
 
-pub fn build(page: Page, strings: &Strings, current_zone: Option<&str>) -> Scene {
+/// `auto`: the zone follows the weather place ("Auto", the first row of the zones page, is marked).
+pub fn build(page: Page, strings: &Strings, current_zone: Option<&str>, auto: bool) -> Scene {
     let entries: Vec<(Action, String, &'static str, bool)> = match page {
         Page::Main => vec![
             (Action::SyncNow, strings.t("clock.btn.sync_now").to_string(), "view-refresh-symbolic", false),
@@ -42,8 +43,8 @@ pub fn build(page: Page, strings: &Strings, current_zone: Option<&str>) -> Scene
             (Action::Calendar, strings.t("clock.btn.calendar").to_string(), "x-office-calendar-symbolic", false),
             (Action::Settings, strings.t("clock.btn.datetime_settings").to_string(), ZONE_ICON, false),
         ],
-        Page::Zones => zone_rows(current_zone).into_iter()
-            .map(|(zone, marked)| (Action::Zone(zone), zone.to_string(), ZONE_ICON, marked))
+        Page::Zones => std::iter::once((Action::Auto, strings.t("clock.btn.zone_auto").to_string(), "find-location-symbolic", auto))
+            .chain(zone_rows(current_zone).into_iter().map(|(zone, marked)| (Action::Zone(zone), zone.to_string(), ZONE_ICON, marked)))
             .chain([(Action::OtherZone, strings.t("clock.btn.other_zone").to_string(), "utilities-terminal-symbolic", false),
                 (Action::Back, strings.t("common.back").to_string(), "go-previous-symbolic", false)])
             .collect(),

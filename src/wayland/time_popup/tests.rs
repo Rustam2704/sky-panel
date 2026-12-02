@@ -63,7 +63,7 @@ fn click(menu: &mut TimeMenu, i: usize) -> After {
 #[test]
 fn the_scene_is_the_old_menus_geometry() {
     let strings = Strings::english();
-    let main = scene::build(Page::Main, &strings, Some("Europe/Kyiv"));
+    let main = scene::build(Page::Main, &strings, Some("Europe/Kyiv"), false);
     assert_eq!(main.rows.iter().map(|r| r.rect).collect::<Vec<_>>(),
         [178.0, 228.0, 278.0, 328.0].map(|y| (16.0, y, 397.0, 38.0)).to_vec());
     assert_eq!(main.rows[0].icon, (29.0, 185.0, 24.0, 24.0));
@@ -72,13 +72,13 @@ fn the_scene_is_the_old_menus_geometry() {
     assert_eq!((scene::WIDTH, main.height), (432, 407));
     assert_eq!(main.rows.iter().map(|r| r.icon_name).collect::<Vec<_>>(), ["view-refresh-symbolic",
         "preferences-system-time-symbolic", "x-office-calendar-symbolic", "preferences-system-time-symbolic"]);
-    let zones = scene::build(Page::Zones, &strings, Some("Asia/Tbilisi"));
-    assert_eq!(zones.rows.len(), 10);
-    assert_eq!(zones.status, (16.0, 678.0, 397.0, 13.0));
-    assert_eq!(zones.height, 707);
+    let zones = scene::build(Page::Zones, &strings, Some("Asia/Tbilisi"), false);
+    assert_eq!(zones.rows.len(), 11);
+    assert_eq!(zones.status, (16.0, 728.0, 397.0, 13.0));
+    assert_eq!(zones.height, 757);
     assert_eq!(zones.rows.iter().filter(|r| r.marked).map(|r| r.action).collect::<Vec<_>>(), [Action::Zone("Asia/Tbilisi")]);
-    assert_eq!((zones.rows[8].action, zones.rows[9].action), (Action::OtherZone, Action::Back));
-    assert_eq!((zones.rows[8].icon_name, zones.rows[9].icon_name), ("utilities-terminal-symbolic", "go-previous-symbolic"));
+    assert_eq!((zones.rows[9].action, zones.rows[10].action), (Action::OtherZone, Action::Back));
+    assert_eq!((zones.rows[9].icon_name, zones.rows[10].icon_name), ("utilities-terminal-symbolic", "go-previous-symbolic"));
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn pages_zone_rows_and_the_other_rows() {
     let mut ui = ui();
     assert_eq!(menu.size(&mut ui), (432, 407));
     click(&mut menu, 1);
-    assert_eq!(menu.size(&mut ui), (432, 707));
+    assert_eq!(menu.size(&mut ui), (432, 757));
     let tbilisi = menu.scene.as_ref().expect("scene").rows.iter().position(|r| r.action == Action::Zone("Asia/Tbilisi")).expect("row");
     click(&mut menu, tbilisi);
     assert!(menu.busy);
@@ -164,8 +164,8 @@ fn pages_zone_rows_and_the_other_rows() {
     assert_eq!(menu.page, Page::Zones, "the page stays");
     menu.size(&mut ui);
     assert!(menu.scene.as_ref().expect("scene").rows[tbilisi].marked);
-    match click(&mut menu, 8) { After::Run(argv) => assert_eq!(argv, time_menu::other_zone_argv()), _ => panic!("other zone runs") }
-    click(&mut menu, 9);
+    match click(&mut menu, 9) { After::Run(argv) => assert_eq!(argv, time_menu::other_zone_argv()), _ => panic!("other zone runs") }
+    click(&mut menu, 10);
     assert_eq!(menu.size(&mut ui), (432, 407));
     click(&mut menu, 1);
     menu.closed(); menu.opened();
@@ -185,7 +185,7 @@ fn pages_zone_rows_and_the_other_rows() {
     assert_eq!(menu.focus, Some(0));
     menu.key(MenuKey::Down);
     assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
-    assert_eq!(menu.size(&mut ui), (432, 707));
+    assert_eq!(menu.size(&mut ui), (432, 757));
     assert!(matches!(menu.key(MenuKey::Escape).1, After::Close));
 }
 
@@ -200,7 +200,7 @@ fn exit_code_10_brings_the_menu_back_on_its_zones_page() {
     let mut menu = TimeMenu::default();
     menu.open_on_zones(true);
     menu.opened();
-    assert_eq!(menu.size(&mut ui()), (432, 707));
+    assert_eq!(menu.size(&mut ui()), (432, 757));
     menu.closed(); menu.opened();
     assert_eq!(menu.size(&mut ui()), (432, 407), "only the one opening");
     menu.open_on_zones(true);
@@ -244,4 +244,39 @@ fn time_popup_pictures() {
     menu.status = menu.strings.t("clock.sync.working").into();
     menu.render(&mut ui, 1.0).expect("busy").save_png(dir.join("time-main-busy.png")).expect("save busy");
     eprintln!("date family {:?} of {:?}", menu.date_family, ui.engine.families());
+}
+
+/// "Auto": the first row of the zones page; it writes the flag beside the weather place, sets the place's zone and is
+/// marked; a zone chosen by hand ends it.
+#[test]
+fn auto_follows_the_weather_place_and_a_hand_choice_ends_it() {
+    let dir = std::env::temp_dir().join(format!("time-menu-auto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let place = weather::Paths::new(dir.join("cache/panel-weather.json"), dir.join("config/weather"));
+    std::fs::create_dir_all(dir.join("cache")).expect("dir");
+    std::fs::write(&place.cache, r#"{"timezone":"Europe/Warsaw","fetched":1.0,"current":{"weather_code":3,"temperature_2m":1.0,"apparent_temperature":0.0},"daily":{"temperature_2m_min":[0.0],"temperature_2m_max":[2.0]}}"#).expect("cache");
+    let (mut menu, fake, wake) = setup(false);
+    menu.place = Some(place.clone());
+    menu.opened();
+    wait(&mut menu, &wake);
+    let mut ui = ui();
+    menu.size(&mut ui);
+    click(&mut menu, 1);
+    menu.size(&mut ui);
+    assert_eq!(menu.scene.as_ref().expect("scene").rows[0].action, Action::Auto);
+    click(&mut menu, 0);
+    assert!(menu.busy);
+    wait(&mut menu, &wake);
+    assert!(zone_auto::is_on(&place));
+    assert_eq!(fake.zone.lock().expect("zone").as_str(), "Europe/Warsaw");
+    assert_eq!(menu.status, "Time zone: Auto (Europe/Warsaw)");
+    menu.size(&mut ui);
+    let marked: Vec<Action> = menu.scene.as_ref().expect("scene").rows.iter().filter(|r| r.marked).map(|r| r.action).collect();
+    assert_eq!(marked, [Action::Auto, Action::Zone("Europe/Warsaw")]);
+    let tbilisi = menu.scene.as_ref().expect("scene").rows.iter().position(|r| r.action == Action::Zone("Asia/Tbilisi")).expect("row");
+    click(&mut menu, tbilisi);
+    wait(&mut menu, &wake);
+    assert!(!zone_auto::is_on(&place));
+    assert!(!menu.auto);
+    let _ = std::fs::remove_dir_all(&dir);
 }

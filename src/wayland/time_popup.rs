@@ -17,6 +17,7 @@ use super::surfaces::Ui;
 use crate::data::clock::{self, Civil, Look};
 use crate::data::strings::{self, Strings};
 use crate::data::time_menu::{self, Event, Job, Service, State};
+use crate::data::{weather, zone_auto};
 use crate::items::clock::{ClockFace, ClockStyle, Placed, Raster, SECONDS_DPI, picture_box};
 use crate::layout::Rect as LRect;
 use crate::log;
@@ -56,6 +57,10 @@ pub struct TimeMenu {
     /// the panel font's family wanted for the date (`panel_font` without its size; `Diablo Cyr` for a non-English language)
     date_family: String,
     reopen: Option<Sender<At>>,
+    /// the weather place's files: "Auto" (the zone follows the place) is a file beside them (`zone_auto`)
+    place: Option<weather::Paths>,
+    /// "Auto" is on (read at each opening and after each change)
+    auto: bool,
     #[cfg(test)] fixed: Option<Moment>,
     #[cfg(test)] test_events: Vec<Event>,
 }
@@ -66,7 +71,7 @@ impl Default for TimeMenu {
         let status = time_menu::initial_status(&strings);
         Self { strings, service: None, state: State::unknown(), status, page: Page::Main, busy: false, zones_next: false,
             scene: None, hover: None, pressed: None, focus: None, face: None, face_cache: None, date_family: "Diablo".into(),
-            reopen: None, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
+            reopen: None, place: None, auto: false, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
     }
 }
 
@@ -95,6 +100,7 @@ impl TimeMenu {
         let env = |key: &str| std::env::var(key).ok();
         self.strings = Strings::load(&env);
         self.status = time_menu::initial_status(&self.strings);
+        self.place = Some(weather::Paths::from_env(&env));
         let (tx, rx): (_, Channel<()>) = channel::channel();
         if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut super::app::App| {
             if let channel::Event::Msg(()) = event { app.own_menu_woke(); }
@@ -171,7 +177,15 @@ impl TimeMenu {
         self.scene.as_ref().and_then(|s| s.hit(pos))
     }
 
-    fn rows(&self) -> usize { self.scene.as_ref().map_or_else(|| scene::build(self.page, &self.strings, None).rows.len(), |s| s.rows.len()) }
+    fn rows(&self) -> usize { self.scene.as_ref().map_or_else(|| scene::build(self.page, &self.strings, None, self.auto).rows.len(), |s| s.rows.len()) }
+
+    /// A zone chosen by hand ends "Auto": the place no longer sets the zone.
+    fn auto_off(&mut self) {
+        if let Some(place) = &self.place && let Err(e) = zone_auto::set(place, false) {
+            log::warn("zone-auto-off-failed", &[("error", &e.to_string())]);
+        }
+        self.auto = false;
+    }
 
     fn action(&self, i: usize) -> Option<Action> { self.scene.as_ref().and_then(|s| s.rows.get(i)).map(|row| row.action) }
 
@@ -185,7 +199,7 @@ impl TimeMenu {
     fn turn(&mut self, page: Page) {
         self.page = page;
         self.hover = None; self.pressed = None; self.focus = None;
-        self.scene = Some(scene::build(page, &self.strings, self.state.zone.as_deref()));
+        self.scene = Some(scene::build(page, &self.strings, self.state.zone.as_deref(), self.auto));
     }
 
     fn activate(&mut self, action: Action) -> After {
@@ -193,8 +207,17 @@ impl TimeMenu {
         match action {
             Action::SyncNow => { self.start(Job::SyncNow); After::Nothing }
             Action::TimeZone => { self.turn(Page::Zones); After::Nothing }
-            Action::Zone(zone) => { self.start(Job::SetZone(zone.to_string())); After::Nothing }
-            Action::OtherZone => After::Run(time_menu::other_zone_argv()),
+            Action::Auto => {
+                let (Some(service), Some(place)) = (&self.service, self.place.clone()) else { return After::Nothing };
+                self.busy = true;
+                self.hover = None; self.pressed = None; self.focus = None;
+                self.auto = true;
+                self.status = self.strings.t("clock.sync.working").to_string();
+                service.auto_on(place);
+                After::Nothing
+            }
+            Action::Zone(zone) => { self.auto_off(); self.start(Job::SetZone(zone.to_string())); After::Nothing }
+            Action::OtherZone => { self.auto_off(); After::Run(time_menu::other_zone_argv()) }
             Action::Back => { self.turn(Page::Main); After::Nothing }
             Action::Calendar => After::Own(MenuKind::Calendar),
             Action::Settings => After::Window(datetime_args(&self.state)),
@@ -221,7 +244,7 @@ fn clock_ghost() -> &'static str { crate::items::clock::SECONDS_GHOST }
 
 impl MenuBody for TimeMenu {
     fn size(&mut self, _ui: &mut Ui) -> (i32, i32) {
-        let scene = scene::build(self.page, &self.strings, self.state.zone.as_deref());
+        let scene = scene::build(self.page, &self.strings, self.state.zone.as_deref(), self.auto);
         let size = (scene::WIDTH, scene.height);
         self.scene = Some(scene);
         size
@@ -229,6 +252,7 @@ impl MenuBody for TimeMenu {
     fn opened(&mut self) {
         self.page = if std::mem::take(&mut self.zones_next) { Page::Zones } else { Page::Main };
         self.hover = None; self.pressed = None; self.focus = None;
+        self.auto = self.place.as_ref().is_some_and(zone_auto::is_on);
         if let Some(service) = &self.service { service.read(); }
     }
     fn closed(&mut self) {
@@ -237,7 +261,7 @@ impl MenuBody for TimeMenu {
     fn refresh(&mut self) -> Refresh {
         let events = self.service.as_ref().map_or_else(Vec::new, Service::take);
         #[cfg(test)] let events = events.into_iter().chain(std::mem::take(&mut self.test_events)).collect::<Vec<_>>();
-        let old = (self.state.clone(), self.status.clone(), self.busy);
+        let old = (self.state.clone(), self.status.clone(), self.busy, self.auto);
         for event in events {
             match event {
                 Event::State(state) => self.state = state,
@@ -246,10 +270,16 @@ impl MenuBody for TimeMenu {
                     self.state = done.state;
                     self.busy = false;
                 }
+                Event::Auto(followed, state) => {
+                    self.status = time_menu::auto_status(&self.strings, &followed);
+                    self.state = state;
+                    self.auto = self.place.as_ref().is_some_and(zone_auto::is_on);
+                    self.busy = false;
+                }
                 Event::Ntp(_) => {}
             }
         }
-        if old == (self.state.clone(), self.status.clone(), self.busy) { Refresh::Same } else { Refresh::Repaint }
+        if old == (self.state.clone(), self.status.clone(), self.busy, self.auto) { Refresh::Same } else { Refresh::Repaint }
     }
     fn input(&mut self, ev: Ev) -> (bool, After) {
         match ev {
