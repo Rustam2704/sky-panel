@@ -46,8 +46,8 @@ xkbcommon = "0.8"
 
 # The shared install-and-update library of rustam (versions/current/previous, the signed update list, download and check):
 # the panel is installed and updated by the same code as rustam and the calendar. Pinned by commit of the public repository.
-rustam-update = { git = "https://github.com/Rustam2704/rustam", rev = "0a260bba82b9a2fa297dc2d664b22e9f6d65c05d", optional = true }
-rustam-build = { git = "https://github.com/Rustam2704/rustam", rev = "0a260bba82b9a2fa297dc2d664b22e9f6d65c05d", optional = true }
+rustam-update = { git = "https://github.com/Rustam2704/rustam", rev = "ebeb433995187ef0f438ddefc888fe30b964a58f", optional = true }
+rustam-build = { git = "https://github.com/Rustam2704/rustam", rev = "ebeb433995187ef0f438ddefc888fe30b964a58f", optional = true }
 
 # step 2.R: tests/vector_oracle.rs reads the oracle PNGs as raw (unpremultiplied) RGBA to compare bytes; png is already in Cargo.lock (tiny-skia)
 [dev-dependencies]

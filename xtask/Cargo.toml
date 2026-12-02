@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 # The shared release tool (a crate of rustam), pinned to the same commit as the update engine.
-rustam-release = { git = "https://github.com/Rustam2704/rustam", rev = "0a260bba82b9a2fa297dc2d664b22e9f6d65c05d" }
+rustam-release = { git = "https://github.com/Rustam2704/rustam", rev = "ebeb433995187ef0f438ddefc888fe30b964a58f" }
 
 [lints.clippy]
 unwrap_used = "deny"

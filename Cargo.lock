@@ -1267,16 +1267,16 @@ dependencies = [
 
 [[package]]
 name = "rustam-build"
-version = "0.2.2"
-source = "git+https://github.com/Rustam2704/rustam?rev=0a260bba82b9a2fa297dc2d664b22e9f6d65c05d#0a260bba82b9a2fa297dc2d664b22e9f6d65c05d"
+version = "0.3.1"
+source = "git+https://github.com/Rustam2704/rustam?rev=ebeb433995187ef0f438ddefc888fe30b964a58f#ebeb433995187ef0f438ddefc888fe30b964a58f"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "rustam-release"
-version = "0.2.2"
-source = "git+https://github.com/Rustam2704/rustam?rev=0a260bba82b9a2fa297dc2d664b22e9f6d65c05d#0a260bba82b9a2fa297dc2d664b22e9f6d65c05d"
+version = "0.3.1"
+source = "git+https://github.com/Rustam2704/rustam?rev=ebeb433995187ef0f438ddefc888fe30b964a58f#ebeb433995187ef0f438ddefc888fe30b964a58f"
 dependencies = [
  "flate2",
  "minisign",
@@ -1290,8 +1290,8 @@ dependencies = [
 
 [[package]]
 name = "rustam-update"
-version = "0.2.2"
-source = "git+https://github.com/Rustam2704/rustam?rev=0a260bba82b9a2fa297dc2d664b22e9f6d65c05d#0a260bba82b9a2fa297dc2d664b22e9f6d65c05d"
+version = "0.3.1"
+source = "git+https://github.com/Rustam2704/rustam?rev=ebeb433995187ef0f438ddefc888fe30b964a58f#ebeb433995187ef0f438ddefc888fe30b964a58f"
 dependencies = [
  "flate2",
  "minisign-verify",
