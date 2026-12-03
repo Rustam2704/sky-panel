@@ -5,7 +5,7 @@
 use tiny_skia::{BlendMode, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
 use crate::render::text::{Raster, TextStyle};
-use crate::wayland::surfaces::{Ui, qt_pixel_size};
+use crate::wayland::surfaces::{Sky, Ui, qt_pixel_size};
 
 /// `x, y, width, height` in logical px.
 pub type R = (f64, f64, f64, f64);
@@ -61,6 +61,56 @@ pub fn boxed(pm: &mut Pixmap, r: R, radius: f64, background: [u8; 3], alpha: f64
     }
     if let Some(path) = rounded(inset(r, 1.0), radius - 1.0, dpr) {
         pm.fill_path(&path, &paint_of(background, alpha, true), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Look { pub hover: bool, pub pressed: bool, pub focus: bool, pub enabled: bool }
+
+impl Default for Look {
+    fn default() -> Self { Self { hover: false, pressed: false, focus: false, enabled: true } }
+}
+
+/// A control's resting fill and border, with pointer and keyboard feedback.
+pub fn control(pm: &mut Pixmap, r: R, radius: f64, background: [u8; 3], look: Look, sky: &Sky, dpr: f64) {
+    let border = if look.enabled && (look.hover || look.pressed || look.focus) { sky.light } else { sky.border };
+    let opacity = if look.enabled { 1.0 } else { 0.5 };
+    if let Some(path) = rounded(r, radius, dpr) {
+        pm.fill_path(&path, &paint_of(border, opacity, false), FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(path) = rounded(inset(r, 1.0), radius - 1.0, dpr) {
+        pm.fill_path(&path, &paint_of(background, opacity, false), FillRule::Winding, Transform::identity(), None);
+    }
+    if look.enabled && (look.hover || look.pressed) {
+        fill(pm, inset(r, 1.0), radius - 1.0, sky.light, if look.pressed { 0.20 } else { 0.10 }, dpr);
+    }
+}
+
+/// A borderless hit area, including its keyboard focus outline.
+pub fn pad(pm: &mut Pixmap, r: R, radius: f64, look: Look, sky: &Sky, dpr: f64) {
+    if !look.enabled { return; }
+    if look.hover || look.pressed {
+        fill(pm, r, radius, sky.light, if look.pressed { 0.16 } else { 0.08 }, dpr);
+    }
+    if look.focus && let Some(path) = rounded(inset(r, 0.5), radius - 0.5, dpr) {
+        let stroke = Stroke { width: dpr as f32, ..Stroke::default() };
+        pm.stroke_path(&path, &paint_of(sky.light, 1.0, false), &stroke, Transform::identity(), None);
+    }
+}
+
+/// Content space for a switch row: 12 px on the left, 12 px around its switch on the right.
+pub fn switch_label_rect(r: R) -> R { (r.0 + 12.0, r.1, r.2 - 86.0, r.3) }
+
+/// A small stroked check mark centred at `centre`.
+pub fn check(pm: &mut Pixmap, centre: (f64, f64), rgb: [u8; 3], dpr: f64) {
+    let (x, y) = ((centre.0 * dpr) as f32, (centre.1 * dpr) as f32);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x - (5.0 * dpr) as f32, y);
+    pb.line_to(x - (1.0 * dpr) as f32, y + (4.0 * dpr) as f32);
+    pb.line_to(x + (5.0 * dpr) as f32, y - (4.0 * dpr) as f32);
+    if let Some(path) = pb.finish() {
+        let stroke = Stroke { width: (1.8 * dpr) as f32, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+        pm.stroke_path(&path, &paint_of(rgb, 1.0, false), &stroke, Transform::identity(), None);
     }
 }
 
@@ -193,19 +243,20 @@ pub fn switch(ui: &Ui, pm: &mut Pixmap, r: R, on: bool, enabled: bool, dpr: f64)
 /// the last 40 px of the box (`value_pos RIGHT`). The thumb's centre runs from `r.0 + SLIDER_LEFT` over `r.2 - SLIDER_TRAVEL_LESS`.
 pub const SLIDER_LEFT: f64 = 15.0;
 pub const SLIDER_TRAVEL_LESS: f64 = 75.0;
-
+/// Hover and keyboard focus light the trough; hover and a drag grow the thumb to 24 px, a drag adds a halo under it.
 #[allow(clippy::too_many_arguments)]
-pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &str, focused: bool, mark: Option<f64>, dpr: f64) {
+pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &str, look: Look, dragging: bool, mark: Option<f64>, dpr: f64) {
     let sky = ui.sky.clone();
     let trough = (r.0 + 11.0, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
-    boxed(pm, trough, 4.0, sky.surface, 1.0, if focused { sky.light } else { sky.border }, dpr);
+    boxed(pm, trough, 4.0, sky.surface, 1.0, if look.hover || look.focus || dragging { sky.light } else { sky.border }, dpr);
     if let Some(mark) = mark {
         let x = trough.0 + 4.0 + (trough.2 - 8.0) * mark.clamp(0.0, 1.0);
         fill(pm, (x - 1.0, trough.1 + trough.3 + 3.0, 2.0, 5.0), 1.0, sky.muted, 1.0, dpr);
     }
     let centre = trough.0 + 4.0 + (trough.2 - 8.0) * fraction.clamp(0.0, 1.0);
     fill(pm, (trough.0 + 1.0, trough.1 + 1.0, (centre - trough.0 - 1.0).max(0.0), 6.0), 3.0, sky.light, 1.0, dpr);
-    disc(pm, (centre, r.1 + r.3 / 2.0), 11.0, sky.foreground, dpr);
+    if dragging { fill(pm, (centre - 17.0, r.1 + r.3 / 2.0 - 17.0, 34.0, 34.0), 17.0, sky.light, 0.20, dpr); }
+    disc(pm, (centre, r.1 + r.3 / 2.0), if look.hover || dragging { 12.0 } else { 11.0 }, sky.foreground, dpr);
     let style = style(ui, 10.0, sky.foreground, dpr);
     text(ui, pm, value_text, (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
 }

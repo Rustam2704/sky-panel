@@ -146,9 +146,9 @@ impl MenuBody for PowerMenu {
             Ev::Cancel => { self.dragging = None; self.pressed = None; self.hover = None; (true, After::Nothing) }
             Ev::Button { button: Button::Left, down: true, pos } => {
                 let hit = self.scene().hit(pos);
-                if let Some(Hit::Slider(index)) = hit { self.dragging = Some((index, raw_to_percent(self.snapshot.displays[index].brightness, self.snapshot.displays[index].max))); return (self.slider_at(index, pos.0), After::Nothing); }
+                if let Some(Hit::Slider(index)) = hit { self.dragging = Some((index, raw_to_percent(self.snapshot.displays[index].brightness, self.snapshot.displays[index].max))); self.slider_at(index, pos.0); return (true, After::Nothing); }
                 self.pressed = hit;
-                (false, After::Nothing)
+                (true, After::Nothing)
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
                 if let Some((index, percent)) = self.dragging.take() {
@@ -156,8 +156,9 @@ impl MenuBody for PowerMenu {
                     return (true, After::Nothing);
                 }
                 let hit = self.pressed.take();
+                let was_pressed = hit.is_some();
                 if let Some(hit) = hit.filter(|hit| self.scene().hit(pos).as_ref() == Some(hit)) { return (true, self.activate(hit)); }
-                (false, After::Nothing)
+                (was_pressed, After::Nothing)
             }
             Ev::Wheel { steps, pos } => {
                 if let Some(Hit::Slider(index)) = self.scene().hit(pos) {
@@ -197,7 +198,7 @@ impl MenuBody for PowerMenu {
     fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<Pixmap> {
         let scene = self.scene();
         let focused = self.focus.and_then(|i| scene.focus.get(i));
-        paint::render(ui, &scene, self.hover.as_ref(), focused, dpr)
+        paint::render(ui, &scene, self.hover.as_ref(), self.pressed.as_ref(), focused, self.dragging.map(|(index,_)|index), dpr)
     }
 }
 

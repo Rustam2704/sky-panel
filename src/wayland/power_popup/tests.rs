@@ -122,19 +122,35 @@ fn changed_height_closes() {
 }
 
 #[test]
+fn switch_text_and_switch_keep_their_insets() {
+    let scene=menu(1,Some(true)).scene();
+    for hit in [Hit::Touchpad,Hit::Touchscreen] {
+        let r=scene.rect(&hit).expect("switch row");
+        let label=crate::wayland::kit::switch_label_rect(r);
+        assert!(label.0-r.0>=12.0);
+        assert_eq!(r.0+r.2-(r.0+r.2-62.0+50.0),12.0);
+    }
+}
+
+#[test]
 #[ignore = "writes pictures for review"]
 fn pictures() {
     use crate::data::sessionconfig::SessionConfig;
     let theme = include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
     let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
-    let root = std::path::Path::new("../setup/work/2026-11-14-menus/new");
-    std::fs::create_dir_all(root).expect("picture directory");
+    let stage = std::env::var("PICTURES_STAGE").unwrap_or_else(|_| "after".into());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures").join(stage);
+    std::fs::create_dir_all(&root).expect("picture directory");
     let mut one = menu(1, Some(true));
     let mut warning = menu(1, Some(false));
     warning.warning = Some(Hit::Touchpad);
     let mut two = menu(2, Some(true));
     for (name, menu) in [("power-one", &mut one), ("power-warning", &mut warning), ("power-two", &mut two)] {
         menu.render(&mut ui, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+    }
+    for (name, hit) in [("power-mode-hover",Hit::Mode(Mode::Performance)),("power-chosen-hover",Hit::Mode(Mode::Auto)),("power-touchpad-hover",Hit::Touchpad)] {
+        one.hover=Some(hit);
+        one.render(&mut ui,1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
     }
 }
 
