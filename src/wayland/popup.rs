@@ -14,7 +14,7 @@
 //! x 38); the frame and colours are the Sky theme's.
 
 use smithay_client_toolkit::shm::slot::Buffer;
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 use wayland_client::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
@@ -111,12 +111,43 @@ fn row_x() -> (f64, f64) {
     (icon, text)
 }
 
-pub fn paint(ui: &mut Ui, lay: &MenuLayout, dpr: f64) -> Option<Pixmap> {
+fn focus_row(pm: &mut Pixmap, row: (f64, f64, f64, f64), dpr: f64, focus: [u8; 3], text: [u8; 4], pressed: bool) {
+    let (x, y, w, h) = (row.0 * dpr, row.1 * dpr, row.2 * dpr, row.3 * dpr);
+    let radius = 3.0 * dpr;
+    let mut path = PathBuilder::new();
+    path.move_to((x + radius) as f32, y as f32);
+    path.line_to((x + w - radius) as f32, y as f32);
+    path.quad_to((x + w) as f32, y as f32, (x + w) as f32, (y + radius) as f32);
+    path.line_to((x + w) as f32, (y + h - radius) as f32);
+    path.quad_to((x + w) as f32, (y + h) as f32, (x + w - radius) as f32, (y + h) as f32);
+    path.line_to((x + radius) as f32, (y + h) as f32);
+    path.quad_to(x as f32, (y + h) as f32, x as f32, (y + h - radius) as f32);
+    path.line_to(x as f32, (y + radius) as f32);
+    path.quad_to(x as f32, y as f32, (x + radius) as f32, y as f32);
+    path.close();
+    let Some(path) = path.finish() else { return };
+    let mut fill = Paint::default();
+    fill.set_color(Color::from_rgba8(focus[0], focus[1], focus[2], if pressed { 255 } else { 77 }));
+    fill.anti_alias = true;
+    pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+    let outline = if pressed { focus } else {
+        std::array::from_fn(|i| (f64::from(focus[i]) * 0.85 + f64::from(text[i]) * 0.15).round() as u8)
+    };
+    let mut pen = Paint::default();
+    pen.set_color(Color::from_rgba8(outline[0], outline[1], outline[2], 255));
+    pen.anti_alias = true;
+    pm.stroke_path(&path, &pen, &Stroke { width: dpr as f32, ..Stroke::default() }, Transform::identity(), None);
+}
+
+pub fn paint(ui: &mut Ui, lay: &MenuLayout, dpr: f64, pointer: &Pointer) -> Option<Pixmap> {
     let (w, h) = lay.size;
     let mut pm = ui.frame(((f64::from(w)) * dpr).ceil() as u32, ((f64::from(h)) * dpr).ceil() as u32, dpr)?;
     let style = ui.style(1.0, dpr);
     let (icon_x, text_x) = row_x();
-    for (e, row) in ENTRIES.iter().zip(&lay.rows) {
+    for (i, (e, row)) in ENTRIES.iter().zip(&lay.rows).enumerate() {
+        if pointer.pressed_row == Some(i) || pointer.hovered_row == Some(i) {
+            focus_row(&mut pm, *row, dpr, ui.sky.accent, ui.fg, pointer.pressed_row == Some(i));
+        }
         if let Some(icon) = ui.icon(e.icon, ICON_BOX, dpr) {
             let ix = (icon_x * dpr).round() as i32;
             // the icon column is centred in the contents height (integer halves), the icon in the column
@@ -147,6 +178,7 @@ pub fn row_at(lay: &MenuLayout, p: (f64, f64)) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Nothing,
+    Redraw,
     /// the entry (index of [`ENTRIES`]) was activated: its action runs and the menu closes
     Activate(usize),
 }
@@ -154,26 +186,34 @@ pub enum Outcome {
 /// The pointer on the menu: a press that started inside and a release on the same row activates it (Qt `MenuItem` = a `AbstractButton`).
 #[derive(Debug, Default)]
 pub struct Pointer {
+    hovered_row: Option<usize>,
     pressed_row: Option<usize>,
 }
 
 impl Pointer {
     pub fn handle(&mut self, lay: &MenuLayout, ev: Ev) -> Outcome {
         match ev {
+            Ev::Enter(pos) | Ev::Motion(pos) => {
+                let hovered = row_at(lay, pos);
+                if std::mem::replace(&mut self.hovered_row, hovered) != hovered { Outcome::Redraw } else { Outcome::Nothing }
+            }
             Ev::Button { button: Button::Left, down: true, pos } => {
-                self.pressed_row = row_at(lay, pos);
-                Outcome::Nothing
+                let pressed = row_at(lay, pos);
+                if std::mem::replace(&mut self.pressed_row, pressed) != pressed { Outcome::Redraw } else { Outcome::Nothing }
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
                 let started = self.pressed_row.take();
                 match (started, row_at(lay, pos)) {
                     (Some(a), Some(b)) if a == b => Outcome::Activate(a),
+                    (Some(_), _) => Outcome::Redraw,
                     _ => Outcome::Nothing,
                 }
             }
             Ev::Leave | Ev::Cancel => {
-                self.pressed_row = None;
-                Outcome::Nothing
+                let hover_changed = self.hovered_row.take().is_some();
+                let pressed_changed = self.pressed_row.take().is_some();
+                let changed = hover_changed || pressed_changed;
+                if changed { Outcome::Redraw } else { Outcome::Nothing }
             }
             _ => Outcome::Nothing,
         }
@@ -189,6 +229,7 @@ struct Open {
     viewport: WpViewport,
     blur: Option<ExtBackgroundEffectSurfaceV1>,
     shadow: Option<OrgKdeKwinShadow>,
+    dpr: f64,
     lay: MenuLayout,
     content: Option<Pixmap>,
     buffer: Option<Buffer>,
@@ -230,7 +271,8 @@ impl Menu {
         let Some(wm) = env.globals.wm_base.as_ref() else { return };
         let dpr = geom.dpr();
         let lay = layout(ui, dpr);
-        let content = paint(ui, &lay, dpr);
+        let pointer = Pointer::default();
+        let content = paint(ui, &lay, dpr, &pointer);
         let (w, h) = lay.size;
         let surface = env.compositor.create_surface(env.qh);
         let viewport = env.globals.viewporter.get_viewport(&surface, env.qh, Plain);
@@ -266,11 +308,12 @@ impl Menu {
             viewport,
             blur,
             shadow,
+            dpr,
             lay,
             content,
             buffer: None,
             configured: false,
-            pointer: Pointer::default(),
+            pointer,
         });
     }
 
@@ -285,6 +328,11 @@ impl Menu {
     pub fn configured(&mut self, env: &mut Env<'_>) {
         let Some(o) = self.open.as_mut() else { return };
         o.configured = true;
+        self.present(env);
+    }
+
+    fn present(&mut self, env: &mut Env<'_>) {
+        let Some(o) = self.open.as_mut().filter(|o| o.configured) else { return };
         let (w, h) = o.lay.size;
         let Some(pm) = o.content.as_ref() else { return };
         let Some(buffer) = super::surfaces::buffer_of(env.pool, pm) else { return };
@@ -303,10 +351,15 @@ impl Menu {
     }
 
     /// An event of the pointer on the menu surface; `Activate` is returned to the caller, which runs the action and closes.
-    pub fn input(&mut self, ev: Ev) -> Outcome {
+    pub fn input(&mut self, env: &mut Env<'_>, ui: Option<&mut Ui>, ev: Ev) -> Outcome {
         let Some(o) = self.open.as_mut() else { return Outcome::Nothing };
-        let lay = o.lay.clone();
-        o.pointer.handle(&lay, ev)
+        let outcome = o.pointer.handle(&o.lay, ev);
+        if outcome == Outcome::Redraw
+            && let Some(ui) = ui {
+            o.content = paint(ui, &o.lay, o.dpr, &o.pointer);
+            self.present(env);
+        }
+        outcome
     }
 
     /// `xdg_popup.popup_done` (the grab ended: a click elsewhere): the menu goes.
@@ -364,7 +417,7 @@ mod tests {
     fn a_left_press_and_release_on_the_row_activates_it_and_anything_else_does_not() {
         let mut p = Pointer::default();
         let on = (50.0, 10.0);
-        assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Left, down: true, pos: on }), Outcome::Nothing);
+        assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Left, down: true, pos: on }), Outcome::Redraw);
         assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Left, down: false, pos: on }), Outcome::Activate(0));
         // a release without a press inside (the opening right click's button, a press on the border)
         assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Left, down: false, pos: on }), Outcome::Nothing);
@@ -374,8 +427,43 @@ mod tests {
         p.handle(&lay(), Ev::Button { button: Button::Left, down: true, pos: on });
         assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Right, down: false, pos: on }), Outcome::Nothing);
         // the pointer leaving cancels the press
-        p.handle(&lay(), Ev::Leave);
+        assert_eq!(p.handle(&lay(), Ev::Leave), Outcome::Redraw);
         assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Left, down: false, pos: on }), Outcome::Nothing);
+    }
+
+    #[test]
+    fn hover_and_press_redraw_only_when_the_pointer_state_changes() {
+        let mut p = Pointer::default();
+        let on = (50.0, 10.0);
+        let off = (2.0, 10.0);
+        assert_eq!(p.handle(&lay(), Ev::Enter(on)), Outcome::Redraw);
+        assert_eq!(p.handle(&lay(), Ev::Motion(on)), Outcome::Nothing);
+        assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Left, down: true, pos: on }), Outcome::Redraw);
+        assert_eq!(p.handle(&lay(), Ev::Motion(off)), Outcome::Redraw);
+        assert_eq!(p.handle(&lay(), Ev::Button { button: Button::Left, down: false, pos: off }), Outcome::Redraw);
+        assert_eq!(p.handle(&lay(), Ev::Leave), Outcome::Nothing);
+        assert_eq!(p.handle(&lay(), Ev::Enter(on)), Outcome::Redraw);
+        assert_eq!(p.handle(&lay(), Ev::Cancel), Outcome::Redraw);
+        assert_eq!(p.handle(&lay(), Ev::Cancel), Outcome::Nothing);
+    }
+
+    #[test]
+    fn hovered_row_changes_its_centre_pixel() {
+        let session = super::super::surfaces::SessionConfig {
+            font_family: "Noto Sans".into(), font_pt: 10.0, icon_theme: "breeze".into(),
+            theme_name: "default".into(), tooltip_delay_ms: 700, startup: Default::default(),
+        };
+        let theme = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let mut ui = Ui::load(&|_| None, theme, &session).expect("font and theme");
+        let lay = layout(&mut ui, 1.0);
+        let mut pointer = Pointer::default();
+        let plain = paint(&mut ui, &lay, 1.0, &pointer).expect("plain paint");
+        pointer.handle(&lay, Ev::Enter((50.0, 10.0)));
+        let hovered = paint(&mut ui, &lay, 1.0, &pointer).expect("hover paint");
+        assert_ne!(plain.pixel(170, 18), hovered.pixel(170, 18));
+        pointer.handle(&lay, Ev::Button { button: Button::Left, down: true, pos: (50.0, 10.0) });
+        let pressed = paint(&mut ui, &lay, 1.0, &pointer).expect("pressed paint");
+        assert_ne!(hovered.pixel(170, 18), pressed.pixel(170, 18));
     }
 
     #[test]

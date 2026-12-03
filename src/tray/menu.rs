@@ -204,12 +204,17 @@ pub struct MenuView {
     root: MenuItem,
     /// ids of the submenus entered, outermost first
     stack: Vec<i32>,
+    rows: Vec<Row>,
+    /// Elided labels for the current rows and logical width.
+    labels: Option<(u64, Vec<Option<String>>)>,
     hover: Option<usize>,
 }
 
 impl MenuView {
     pub fn new(root: MenuItem) -> MenuView {
-        MenuView { root, stack: Vec::new(), hover: None }
+        let mut view = MenuView { root, stack: Vec::new(), rows: Vec::new(), labels: None, hover: None };
+        view.rebuild_rows();
+        view
     }
 
     fn node<'a>(root: &'a MenuItem, stack: &[i32]) -> &'a MenuItem {
@@ -249,12 +254,13 @@ impl MenuView {
         while !self.stack.is_empty() && Self::node(&self.root, &self.stack).id != *self.stack.last().unwrap_or(&0) {
             self.stack.pop();
         }
-        if self.hover.is_some_and(|h| h >= self.rows().len()) {
+        self.rebuild_rows();
+        if self.hover.is_some_and(|h| h >= self.rows.len()) {
             self.hover = None;
         }
     }
 
-    pub fn rows(&self) -> Vec<Row> {
+    fn rebuild_rows(&mut self) {
         let cur = self.current();
         let mut rows = Vec::new();
         if !self.stack.is_empty() {
@@ -275,7 +281,17 @@ impl MenuView {
         if matches!(rows.last(), Some(Row::Separator)) {
             rows.pop();
         }
-        rows
+        self.rows = rows;
+        self.labels = None;
+    }
+
+    /// The fonts changed: the labels are elided again at the next paint.
+    pub fn forget_labels(&mut self) {
+        self.labels = None;
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
     }
 
     pub fn depth(&self) -> usize {
@@ -309,7 +325,7 @@ impl MenuView {
 
     pub fn row_at(&self, y: f64) -> Option<usize> {
         let rows = self.rows();
-        Self::row_boxes(&rows).iter().position(|(top, h)| y >= *top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
+        Self::row_boxes(rows).iter().position(|(top, h)| y >= *top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
     }
 
     pub fn hover(&self) -> Option<usize> {
@@ -334,12 +350,15 @@ impl MenuView {
             Some(Row::Back(_)) => {
                 self.stack.pop();
                 self.hover = None;
+                self.rebuild_rows();
                 Pick::Back
             }
             Some(Row::Item(m)) if m.enabled && m.submenu => {
-                self.stack.push(m.id);
+                let id = m.id;
+                self.stack.push(id);
                 self.hover = None;
-                Pick::Enter(m.id)
+                self.rebuild_rows();
+                Pick::Enter(id)
             }
             Some(Row::Item(m)) if m.enabled => Pick::Click(m.id),
             _ => Pick::Nothing,
@@ -351,7 +370,7 @@ impl MenuView {
         let rows = self.rows();
         let mut widest = 0.0f64;
         if let Some(f) = fonts {
-            for r in &rows {
+            for r in rows {
                 let label = match r {
                     Row::Back(t) => format!("‹  {t}"),
                     Row::Item(m) => m.label.clone(),
@@ -458,12 +477,32 @@ fn stroke_path(pm: &mut Pixmap, path: &tiny_skia::Path, rgb: (u8, u8, u8), alpha
 }
 
 impl MenuView {
+    fn cache_labels(&mut self, width: f64, fonts: &mut Fonts) {
+        if self.labels.as_ref().is_some_and(|(cached, _)| *cached == width.to_bits()) {
+            return;
+        }
+        let inner_w = width - 2.0 * PAD;
+        let labels = self.rows.iter().map(|row| match row {
+            Row::Back(title) => Some(fonts.elide(title, inner_w - LEFT - MARK_W - RIGHT)),
+            Row::Item(item) => {
+                let room = inner_w - LEFT - MARK_W - RIGHT - if item.submenu { ARROW_W } else { 0.0 };
+                Some(fonts.elide(&item.label, room))
+            }
+            Row::Separator => None,
+        }).collect();
+        self.labels = Some((width.to_bits(), labels));
+    }
+
     /// Paint the whole list into `pm` (device px; `size` is the logical size the popup has). Background, 1 device px border, rows.
-    pub fn paint(&self, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, fonts: Option<&mut Fonts>) {
+    pub fn paint(&mut self, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, fonts: Option<&mut Fonts>) {
+        let mut fonts = fonts;
+        if let Some(f) = fonts.as_deref_mut() {
+            self.cache_labels(size.0, f);
+        }
         look.paint_frame(pm);
         let rows = self.rows();
-        let boxes = Self::row_boxes(&rows);
-        let mut fonts = fonts;
+        let boxes = Self::row_boxes(rows);
+        let labels = self.labels.as_ref().map(|(_, labels)| labels.as_slice());
         let d = |v: f64| v * dpr;
         let text = [look.text.0, look.text.1, look.text.2, 255];
         let light = (look.light.0, look.light.1, look.light.2);
@@ -478,7 +517,7 @@ impl MenuView {
                 Row::Separator => {
                     fill_rect(pm, d(PAD + 2.0), d(top + (h - 1.0) / 2.0).round(), d(inner_w - 4.0), (dpr).round().max(1.0), (look.border.0, look.border.1, look.border.2), 1.0);
                 }
-                Row::Back(title) => {
+                Row::Back(_) => {
                     if hovered {
                         fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, 0.22);
                     }
@@ -490,9 +529,9 @@ impl MenuView {
                     if let Some(path) = p.finish() {
                         stroke_path(pm, &path, ink, 0.8, (1.6 * dpr) as f32);
                     }
-                    if let Some(f) = fonts.as_deref_mut() {
-                        let label = f.elide(title, inner_w - LEFT - MARK_W - RIGHT);
-                        f.draw_centered(pm, &label, text, dpr, PAD + LEFT + MARK_W, top, h, 0.8);
+                    if let Some(f) = fonts.as_deref_mut()
+                        && let Some(label) = labels.and_then(|labels| labels[i].as_deref()) {
+                        f.draw_centered(pm, label, text, dpr, PAD + LEFT + MARK_W, top, h, 0.8);
                     }
                 }
                 Row::Item(m) => {
@@ -521,10 +560,9 @@ impl MenuView {
                         }
                         _ => {}
                     }
-                    if let Some(f) = fonts.as_deref_mut() {
-                        let room = inner_w - LEFT - MARK_W - RIGHT - if m.submenu { ARROW_W } else { 0.0 };
-                        let label = f.elide(&m.label, room);
-                        f.draw_centered(pm, &label, text, dpr, PAD + LEFT + MARK_W, top, h, f64::from(alpha));
+                    if let Some(f) = fonts.as_deref_mut()
+                        && let Some(label) = labels.and_then(|labels| labels[i].as_deref()) {
+                        f.draw_centered(pm, label, text, dpr, PAD + LEFT + MARK_W, top, h, f64::from(alpha));
                     }
                     if m.submenu {
                         let (ax, ay) = (d(PAD + inner_w - RIGHT - 6.0), d(top + h / 2.0));
@@ -628,6 +666,7 @@ mod tests {
     #[test]
     fn picks_click_enter_back_and_ignore_disabled() {
         let mut v = MenuView::new(sample());
+        let root_rows = v.rows().to_vec();
         assert_eq!(v.pick(0), Pick::Click(2));
         assert_eq!(v.pick(1), Pick::Nothing, "a separator");
         assert_eq!(v.pick(2), Pick::Enter(10));
@@ -637,6 +676,7 @@ mod tests {
         assert_eq!(v.pick(2), Pick::Click(12));
         assert_eq!(v.pick(0), Pick::Back);
         assert_eq!(v.depth(), 0);
+        assert_eq!(v.rows(), root_rows, "Back restores the root's filtered rows");
         let mut m = sample();
         m.children[1].enabled = false;
         let mut v = MenuView::new(m);
@@ -649,8 +689,8 @@ mod tests {
 
     #[test]
     fn geometry_follows_the_dock_list_rows() {
-        let rows = MenuView::new(sample()).rows();
-        let boxes = MenuView::row_boxes(&rows);
+        let view = MenuView::new(sample());
+        let boxes = MenuView::row_boxes(view.rows());
         assert_eq!(boxes[0], (6.0, 34.0));
         assert_eq!(boxes[1], (42.0, 9.0), "a separator after a 36 px step");
         assert_eq!(boxes[2], (42.0 + 9.0 + 2.0, 34.0));
@@ -669,9 +709,20 @@ mod tests {
         v.pick(2); // enter More
         v.apply(10, MenuItem { id: 10, label: "More".into(), enabled: true, visible: true, children: vec![leaf(13, "Only")], ..MenuItem::default() });
         assert_eq!(v.depth(), 1, "still inside More");
-        assert!(v.rows().iter().any(|r| matches!(r, Row::Item(i) if i.label == "Only")));
+        assert_eq!(v.rows(), [Row::Back("More".into()), Row::Item(leaf(13, "Only"))]);
         v.apply(0, MenuItem { id: 0, enabled: true, visible: true, children: vec![leaf(2, "Open")], ..MenuItem::default() });
         assert_eq!(v.depth(), 0, "the submenu is gone: back to the top");
+        assert_eq!(v.rows(), [Row::Item(leaf(2, "Open"))]);
+    }
+
+    #[test]
+    fn hovering_keeps_the_same_rows() {
+        let mut v = MenuView::new(sample());
+        let rows = v.rows().as_ptr();
+        assert!(v.set_hover(Some(0)));
+        assert_eq!(v.rows().as_ptr(), rows);
+        assert!(v.set_hover(None));
+        assert_eq!(v.rows().as_ptr(), rows);
     }
 
     fn dict(entries: Vec<(&str, Value<'static>)>) -> Value<'static> {
@@ -716,13 +767,15 @@ mod tests {
         let look = Look::default();
         let mut v = MenuView::new(sample());
         let rows = v.rows();
-        let size = (v.width(fonts.as_mut()), MenuView::height(&rows));
+        let size = (v.width(fonts.as_mut()), MenuView::height(rows));
         let dpr = 1.4;
         let mut pm = Pixmap::new((size.0 * dpr).ceil() as u32, (size.1 * dpr).ceil() as u32).expect("pixmap");
         v.paint(&mut pm, dpr, size, &look, fonts.as_mut());
+        let cached_label = v.labels.as_ref().map(|(_, labels)| labels[0].as_ref().map(|s| s.as_ptr()));
         let plain: Vec<u8> = pm.data().to_vec();
         v.set_hover(Some(0));
         v.paint(&mut pm, dpr, size, &look, fonts.as_mut());
+        assert_eq!(v.labels.as_ref().map(|(_, labels)| labels[0].as_ref().map(|s| s.as_ptr())), cached_label);
         assert_ne!(plain, pm.data(), "the hovered row is lit");
         // a row's centre inside the lit row is no longer the surface colour
         let at = pm.pixel((12.0 * dpr) as u32, (23.0 * dpr) as u32).expect("pixel");

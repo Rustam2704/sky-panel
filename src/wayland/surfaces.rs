@@ -1126,13 +1126,18 @@ impl App {
 
     /// A pointer event on the menu surface.
     pub(crate) fn menu_input(&mut self, ev: super::input::Ev) {
-        if let popup::Outcome::Activate(i) = self.surfaces.menu.input(ev) {
-            let Some(entry) = popup::ENTRIES.get(i) else { return };
-            // the action of "Configure Sky Panel…" starts `sky-panel settings` (step 4.2); the event is what the bench asserts
-            log::info("settings-open", &[("source", "context-menu"), ("entry", entry.id)]);
-            crate::settingswin::launch::start_window();
-            log::info("menu", &[("state", "closed"), ("reason", "entry")]);
-            self.surfaces.menu.close();
+        let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
+        let (menu, ui) = self.surfaces.menu_mut();
+        match menu.input(&mut env, ui, ev) {
+            popup::Outcome::Activate(i) => {
+                let Some(entry) = popup::ENTRIES.get(i) else { return };
+                // the action of "Configure Sky Panel…" starts `sky-panel settings` (step 4.2); the event is what the bench asserts
+                log::info("settings-open", &[("source", "context-menu"), ("entry", entry.id)]);
+                crate::settingswin::launch::start_window();
+                log::info("menu", &[("state", "closed"), ("reason", "entry")]);
+                menu.close();
+            }
+            popup::Outcome::Nothing | popup::Outcome::Redraw => {}
         }
     }
 
