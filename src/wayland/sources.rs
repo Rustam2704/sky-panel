@@ -223,9 +223,12 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     };
     insert_channel(handle, rx, "launchers", move |app, update| {
         launchers::log_update(&update);
+        if let (launchers::Origin::Own { op }, Some(result)) = (update.origin, &update.result) {
+            launchers::log_write(op, result);
+        }
         // step 3.2: the dock's launcher rows follow the file
         app.launchers_changed(&update.state);
-        if update.origin == launchers::Origin::Start
+        if matches!(update.origin, launchers::Origin::Start)
             && let (Some(ops), Some(h)) = (pending_ops.take(), app.sources.launchers.as_ref())
         {
             launchers::run_ops(h, &ops);
