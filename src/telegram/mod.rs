@@ -1,8 +1,11 @@
-//! Account login and a one-shot unread scan; the live panel badge is a later step.
+//! Account login, one-shot unread scan, and the live panel badge.
 
 pub mod count;
+mod book;
+pub mod live;
 mod scan;
 mod session;
+mod wake;
 
 use std::env;
 use std::error::Error;
@@ -18,7 +21,7 @@ use grammers_mtsender::SenderPool;
 use self::count::{Folder, Kind};
 use self::session::FileSession;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 struct ApiKey { id: i32, hash: String }
 
@@ -116,10 +119,10 @@ async fn login(client: &Client, hash: &str) -> Result<()> {
     Err("login did not complete".into())
 }
 
-async fn count_command(client: &Client, list: bool) -> Result<()> {
+async fn count_command(client: &Client, session: &FileSession, list: bool) -> Result<()> {
     if !client.is_authorized().await? { return Err(NotLoggedIn.into()); }
     let defaults = scan::scope_defaults(client).await?;
-    let dialogs = scan::scan(client).await?;
+    let dialogs = scan::scan(client, session).await?;
     let now = i32::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()).unwrap_or(i32::MAX);
     if list {
         for item in &dialogs {
@@ -164,9 +167,9 @@ pub fn cli(args: &[String]) -> i32 {
         _ => { eprintln!("usage: sky-panel telegram login|count [--list]|logout"); return 2; }
     };
     let path = session_path();
-    if matches!(action, Action::Count { .. }) && !path.exists() { eprintln!("sky-panel telegram: {NotLoggedIn}"); return 3; }
+    if !matches!(action, Action::Login) && !path.exists() { eprintln!("sky-panel telegram: {NotLoggedIn}"); return 3; }
     let api = match read_api_key(&api_path()) { Ok(api) => api, Err(error) => { eprintln!("sky-panel telegram: {error}"); return 1; } };
-    let session = match FileSession::load(path.clone()) { Ok(s) => Arc::new(s), Err(error) => { eprintln!("sky-panel telegram: {}: {error}", path.display()); return 1; } };
+    let session = match if matches!(action, Action::Login) { FileSession::load(path.clone()) } else { FileSession::load_read_only(path.clone()) } { Ok(s) => Arc::new(s), Err(error) => { eprintln!("sky-panel telegram: {}: {error}", path.display()); return 1; } };
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt, Err(error) => { eprintln!("sky-panel telegram: {error}"); return 1; }
     };
@@ -176,7 +179,7 @@ pub fn cli(args: &[String]) -> i32 {
         let task = tokio::spawn(runner.run());
         let result = match action {
             Action::Login => login(&client, &api.hash).await,
-            Action::Count { list } => count_command(&client, list).await,
+            Action::Count { list } => count_command(&client, &session, list).await,
             Action::Logout => async {
                 client.sign_out().await?;
                 session.delete()?;

@@ -269,6 +269,27 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         log::error("source-failed", &[("source", "unity"), ("error", &e.to_string())]);
     }
 
+    #[cfg(feature = "telegram")]
+    {
+        let (tx, rx): (_, Channel<crate::telegram::live::Live>) = channel::channel();
+        insert_channel(handle, rx, "telegram", move |app, event| {
+            let fed = match event {
+                crate::telegram::live::Live::Count(count) => {
+                    log::info("telegram-own", &[("state", "on"), ("count", &count.to_string())]);
+                    app.telegram.set_own(Some(count))
+                }
+                crate::telegram::live::Live::Off(why) => {
+                    log::info("telegram-own", &[("state", "off"), ("why", why)]);
+                    app.telegram.set_own(None)
+                }
+            };
+            app.telegram_fed(fed);
+        });
+        if let Err(error) = crate::telegram::live::spawn(Box::new(move |event| { let _ = tx.send(event); })) {
+            log::error("source-failed", &[("source", "telegram"), ("error", &error.to_string())]);
+        }
+    }
+
     // popup state (2.4b): the model lives in the loop (`Sources::popup`). The KWin script's `Set` is born on the service's worker
     // thread and comes through this channel; the panel's own menu windows are born on the loop and tell the model directly
     // (`App::panel_menu`), in the same step as the open or close itself

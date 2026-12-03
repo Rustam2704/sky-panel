@@ -81,6 +81,7 @@ pub trait Presence {
 #[derive(Clone, Debug)]
 pub struct TelegramFacts {
     count: i64,
+    own: Option<i64>,
     windows: Option<bool>,
     client: Option<bool>,
     fed: TelegramState,
@@ -88,7 +89,7 @@ pub struct TelegramFacts {
 
 impl Default for TelegramFacts {
     fn default() -> TelegramFacts {
-        TelegramFacts { count: 0, windows: None, client: None, fed: TelegramState::START }
+        TelegramFacts { count: 0, own: None, windows: None, client: None, fed: TelegramState::START }
     }
 }
 
@@ -104,7 +105,7 @@ impl Presence for TelegramFacts {
 
 impl TelegramFacts {
     fn moved(&mut self) -> Option<TelegramState> {
-        let now = TelegramState::of(self.count, &*self);
+        let now = TelegramState::of(self.own.unwrap_or(self.count), &*self);
         (now != self.fed).then(|| {
             self.fed = now;
             now
@@ -115,6 +116,11 @@ impl TelegramFacts {
     pub fn set_unity(&mut self, count: i64, client: Option<bool>) -> Option<TelegramState> {
         self.count = count;
         self.client = client;
+        self.moved()
+    }
+
+    pub fn set_own(&mut self, count: Option<i64>) -> Option<TelegramState> {
+        self.own = count;
         self.moved()
     }
 
@@ -1067,5 +1073,17 @@ mod tests {
         assert_eq!(s.art(), Art::Off);
         f.set_windows(true);
         assert_eq!(f.set_unity(5, Some(false)).map(|s| s.art()), Some(Art::Badge("5".into())));
+    }
+
+    #[test]
+    fn own_count_overrides_unity_and_falls_back_without_changing_presence() {
+        let mut f = TelegramFacts::default();
+        f.set_windows(false);
+        f.set_unity(4, Some(true));
+        assert_eq!(f.set_own(Some(2)), Some(TelegramState { count: 2, running: Running::Yes }));
+        assert_eq!(f.set_unity(7, Some(true)), None);
+        assert_eq!(f.set_own(Some(0)), Some(TelegramState { count: 0, running: Running::Yes }));
+        assert_eq!(f.set_own(None), Some(TelegramState { count: 7, running: Running::Yes }));
+        assert_eq!(f.client(), Some(true));
     }
 }

@@ -4,14 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 
 use grammers_client::Client;
+use grammers_session::Session;
 use grammers_tl_types as tl;
 
 use super::count::{Dialog, Folder, Kind, ScopeDefaults};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Clone)]
 pub struct ScannedDialog {
+    pub key: Key,
     pub count: Dialog,
     pub title: String,
     pub silent: bool,
@@ -20,10 +22,10 @@ pub struct ScannedDialog {
     pub mentions: i32,
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-enum Key { User(i64), Chat(i64), Channel(i64) }
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) enum Key { User(i64), Chat(i64), Channel(i64) }
 
-fn key(peer: &tl::enums::Peer) -> Key {
+pub(super) fn key(peer: &tl::enums::Peer) -> Key {
     match peer {
         tl::enums::Peer::User(p) => Key::User(p.user_id),
         tl::enums::Peer::Chat(p) => Key::Chat(p.chat_id),
@@ -31,7 +33,7 @@ fn key(peer: &tl::enums::Peer) -> Key {
     }
 }
 
-fn title_and_kind(peer: &tl::enums::Peer, users: &[tl::enums::User], chats: &[tl::enums::Chat]) -> Result<(String, Kind)> {
+pub(super) fn title_and_kind(peer: &tl::enums::Peer, users: &[tl::enums::User], chats: &[tl::enums::Chat]) -> Result<(String, Kind)> {
     match key(peer) {
         Key::User(id) => {
             let user = users.iter().find(|u| u.id() == id).ok_or("dialog user missing from response")?;
@@ -95,7 +97,7 @@ pub async fn scope_defaults(client: &Client) -> Result<ScopeDefaults> {
     })
 }
 
-pub async fn scan(client: &Client) -> Result<Vec<ScannedDialog>> {
+pub async fn scan(client: &Client, session: &super::session::FileSession) -> Result<Vec<ScannedDialog>> {
     let mut output = Vec::new();
     for (folder_id, folder) in [(0, Folder::Main), (1, Folder::Archive)] {
         let mut seen = HashSet::new();
@@ -113,6 +115,7 @@ pub async fn scan(client: &Client) -> Result<Vec<ScannedDialog>> {
                 tl::enums::messages::Dialogs::Slice(page) => (page.dialogs, page.messages, page.chats, page.users, Some(page.count)),
                 tl::enums::messages::Dialogs::NotModified(_) => return Err("dialogs unexpectedly not modified".into()),
             };
+            session.cache_peers(users.iter().map(Into::into).chain(chats.iter().map(Into::into)).collect()).await?;
             let page_len = dialogs.len();
             let mut last = None;
             let message_dates: HashMap<_, _> = messages.iter().filter_map(message_date).map(|(id, peer, date)| ((key(peer), id), date)).collect();
@@ -126,6 +129,7 @@ pub async fn scan(client: &Client) -> Result<Vec<ScannedDialog>> {
                 let forum = matches!(key(&dialog.peer), Key::Channel(id) if chats.iter().any(|c| matches!(c, tl::enums::Chat::Channel(ch) if ch.id == id && ch.forum)));
                 let tl::enums::PeerNotifySettings::Settings(settings) = dialog.notify_settings;
                 output.push(ScannedDialog {
+                    key: key(&dialog.peer),
                     count: Dialog { folder, kind, unread_count: dialog.unread_count, unread_mark: dialog.unread_mark, mute_until: settings.mute_until },
                     title, silent: settings.silent == Some(true), forum, mentions: dialog.unread_mentions_count,
                 });

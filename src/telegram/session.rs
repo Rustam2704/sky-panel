@@ -40,16 +40,25 @@ impl From<StoredSession> for SessionData {
 pub struct FileSession {
     path: PathBuf,
     data: Mutex<SessionData>,
+    read_only: bool,
+    written: std::sync::atomic::AtomicBool,
 }
 
 impl FileSession {
     pub fn load(path: PathBuf) -> io::Result<Self> {
-        let data = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<StoredSession>(&bytes).map(SessionData::from).map_err(io::Error::other)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => SessionData::default(),
+        let (data, existed) = match fs::read(&path) {
+            Ok(bytes) => (serde_json::from_slice::<StoredSession>(&bytes).map(SessionData::from).map_err(io::Error::other)?, true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (SessionData::default(), false),
             Err(e) => return Err(e),
         };
-        Ok(Self { path, data: Mutex::new(data) })
+        Ok(Self { path, data: Mutex::new(data), read_only: false, written: std::sync::atomic::AtomicBool::new(existed) })
+    }
+
+    pub fn load_read_only(path: PathBuf) -> io::Result<Self> {
+        fs::metadata(&path)?;
+        let mut session = Self::load(path)?;
+        session.read_only = true;
+        Ok(session)
     }
 
     pub fn delete(&self) -> io::Result<()> { fs::remove_file(&self.path) }
@@ -65,6 +74,10 @@ impl FileSession {
     }
 
     fn persist(&self, data: &SessionData) -> io::Result<()> {
+        if self.read_only { return Ok(()); }
+        if self.written.load(Ordering::Relaxed) && !self.path.exists() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "session file was removed"));
+        }
         let parent = self.path.parent().ok_or_else(|| io::Error::other("session path has no parent"))?;
         fs::create_dir_all(parent)?;
         let bytes = serde_json::to_vec(&StoredSession::from(data)).map_err(io::Error::other)?;
@@ -75,9 +88,13 @@ impl FileSession {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
             file.write_all(&bytes)?;
             file.sync_all()?;
+            if self.written.load(Ordering::Relaxed) && !self.path.exists() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "session file was removed"));
+            }
             fs::rename(&temp, &self.path)
         })();
         if result.is_err() { let _ = fs::remove_file(&temp); }
+        if result.is_ok() { self.written.store(true, Ordering::Relaxed); }
         result
     }
 }
@@ -141,6 +158,38 @@ mod tests {
             let loaded = FileSession::load(path.clone()).expect("load");
             assert_eq!(loaded.home_dc_id().expect("dc"), 3);
             assert_eq!(fs::read_dir(&dir).expect("directory").count(), 1);
+        });
+    }
+
+    #[test]
+    fn read_only_changes_stay_in_memory() {
+        let dir = crate::scratch::ScratchDir::new("telegram-read-only");
+        let path = dir.join("telegram.session");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let writer = FileSession::load(path.clone()).expect("writer");
+            writer.set_home_dc_id(2).await.expect("write");
+            let before = fs::read(&path).expect("bytes");
+            let reader = FileSession::load_read_only(path.clone()).expect("reader");
+            reader.set_home_dc_id(3).await.expect("memory change");
+            assert_eq!(reader.home_dc_id().expect("memory"), 3);
+            assert_eq!(fs::read(&path).expect("bytes"), before);
+            assert_eq!(fs::read_dir(&dir).expect("directory").count(), 1);
+        });
+    }
+
+    #[test]
+    fn deleted_session_is_not_recreated() {
+        let dir = crate::scratch::ScratchDir::new("telegram-deleted-session");
+        let path = dir.join("telegram.session");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let writer = FileSession::load(path.clone()).expect("writer");
+            writer.set_home_dc_id(2).await.expect("write");
+            fs::remove_file(&path).expect("delete");
+            assert_eq!(writer.set_home_dc_id(3).await.expect_err("must fail").kind(), io::ErrorKind::NotFound);
+            assert!(!path.exists());
+            assert_eq!(fs::read_dir(&dir).expect("directory").count(), 0);
         });
     }
 }

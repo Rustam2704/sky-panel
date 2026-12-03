@@ -1,4 +1,4 @@
-//! Pure unread-count rules shared by the command and the future badge.
+//! Pure unread-count rules shared by the command and live badge.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Folder { Main, Archive }
