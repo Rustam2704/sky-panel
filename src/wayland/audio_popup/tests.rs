@@ -96,15 +96,63 @@ fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,
     assert_eq!(m.sent.last(),Some(&AudioCommand::SetSink("sink-6".into())));
     assert!(m.combo.is_none());
 }
+#[test]
+#[cfg_attr(not(feature = "owner-samples"), ignore = "uses the owner's menu fonts")]
+fn picture_hover_changes_only_its_hit_rect() {
+    use crate::data::sessionconfig::SessionConfig;
+    let theme=include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
+    let mut ui=Ui::load(&|key|std::env::var(key).ok(),theme,&SessionConfig::default()).expect("theme and font");
+    let mut m=menu(); m.style=Some(style());
+    let normal=m.render(&mut ui,1.4).expect("normal");
+    m.hover=Some(Hit::Picture(0));
+    let hovered=m.render(&mut ui,1.4).expect("hovered");
+    let r=m.scene().rect(&Hit::Picture(0)).expect("picture rect");
+    let mut changed=0;
+    for (index,(before,after)) in normal.data().as_chunks::<4>().0.iter().zip(hovered.data().as_chunks::<4>().0.iter()).enumerate() {
+        if before != after {
+            let x=(f64::from(index as u32 % normal.width())+0.5) / 1.4;
+            let y=(f64::from(index as u32 / normal.width())+0.5) / 1.4;
+            assert!(x >= r.0 && x < r.0+r.2 && y >= r.1 && y < r.1+r.3,"changed outside picture: {x}, {y}");
+            changed+=1;
+        }
+    }
+    assert!(changed>0);
+}
+#[test]
+fn switch_text_has_twelve_pixel_inset() {
+    for hit in [Hit::Keysound,Hit::Echo] {
+        let r=menu().scene().rect(&hit).expect("switch row");
+        let label=crate::wayland::kit::switch_label_rect(r);
+        assert!(label.0-r.0>=12.0);
+        assert_eq!(r.0+r.2-(r.0+r.2-62.0+50.0),12.0);
+    }
+}
 #[test] #[ignore = "writes pictures for review"] fn pictures_audio_popup() {
     use crate::data::sessionconfig::SessionConfig;
     let theme=include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
     let mut ui=Ui::load(&|key|std::env::var(key).ok(),theme,&SessionConfig::default()).expect("theme and font");
-    let root=std::path::Path::new("../setup/work/2026-11-14-menus/new"); std::fs::create_dir_all(root).expect("picture directory");
+    let stage=std::env::var("PICTURES_STAGE").unwrap_or_else(|_|"after".into());
+    let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures").join(stage);
+    std::fs::create_dir_all(&root).expect("picture directory");
     let mut m=menu();
     m.style=Some(style());
     for (name, mut state, combo) in [("audio-normal",state(),false),("audio-muted-mic",AudioState { mic_muted:true,..state() },false),("audio-recording",AudioState { recording:Recording::Yes,..state() },false),("audio-combo-open",state(),true)] {
         state.volume=65; m.state=Some(state); m.combo=combo.then_some((0,0,0));
         m.render(&mut ui,1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
     }
+    m.combo=None;
+    for (name, hover, pressed, focus, dragging) in [
+        ("audio-picture-hover",Some(Hit::Picture(0)),None,None,None),
+        ("audio-keysound-hover",Some(Hit::Keysound),None,None,None),
+        ("audio-mute-pressed",Some(Hit::Mute(0)),Some(Hit::Mute(0)),None,None),
+        ("audio-combo-focus",None,None,Some(5),None),
+        ("audio-slider-dragging",Some(Hit::Slider(0)),None,None,Some((0,65))),
+    ] {
+        m.hover=hover; m.pressed=pressed; m.focus=focus; m.dragging=dragging;
+        m.render(&mut ui,1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
+    }
+    m.hover=Some(Hit::Device(0,1)); m.pressed=None; m.focus=None; m.dragging=None;
+    m.snapshot.sinks=(0..5).map(|i|AudioDevice { name:format!("sink-{i}"),description:format!("Device {i}") }).collect();
+    m.snapshot.default_sink="sink-0".into(); m.combo=Some((0,0,1));
+    m.render(&mut ui,1.4).expect("picture").save_png(root.join("audio-combo-five-hover@1.4.png")).expect("save png");
 }

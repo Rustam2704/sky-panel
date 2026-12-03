@@ -120,8 +120,7 @@ impl AudioMenu {
     }
     fn scroll_combo(&mut self, steps: f64) -> bool {
         let Some((kind,offset,selected))=self.combo else { return false };
-        let y = if kind == 0 { 114.0 } else { 224.0 };
-        let visible = ((374.0-y)/34.0) as usize;
+        let (_, visible) = scene::combo_layout(kind);
         let max = self.devices(kind).len().saturating_sub(visible);
         let new = (offset as i64 - steps.round() as i64).clamp(0,max as i64) as usize;
         let selected = selected.clamp(new, (new + visible.saturating_sub(1)).min(self.devices(kind).len().saturating_sub(1)));
@@ -137,7 +136,7 @@ impl MenuBody for AudioMenu {
         if self.combo.is_some() {
             match ev {
                 Ev::Wheel { steps,.. } => return (self.scroll_combo(steps),After::Nothing),
-                Ev::Button { button: Button::Left, down: true, pos } => { self.pressed=self.scene().hit(pos); return (false,After::Nothing) }
+                Ev::Button { button: Button::Left, down: true, pos } => { self.pressed=self.scene().hit(pos); return (true,After::Nothing) }
                 Ev::Button { button: Button::Left, down: false, pos } => {
                     let hit=self.scene().hit(pos);
                     if let Some(Hit::Device(kind,index))=hit.filter(|h| self.pressed.as_ref()==Some(h)) { self.choose(kind,index); }
@@ -158,15 +157,16 @@ impl MenuBody for AudioMenu {
                     // A new gesture starts from what the slider shows; answers to earlier commands are not its answers.
                     let from=self.value(row).unwrap_or(0); self.hold=None;
                     self.ack_base=self.snapshot.settled[row].map_or(0,|s| s.serial);
-                    self.dragging=Some((row,from)); return (self.slider_at(row,pos.0),After::Nothing);
+                    self.dragging=Some((row,from)); self.slider_at(row,pos.0); return (true,After::Nothing);
                 }
-                self.pressed=hit; (false,After::Nothing)
+                self.pressed=hit; (true,After::Nothing)
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
                 if let Some((row,value))=self.dragging.take() { self.hold=Some(Hold { row,value,settled:false }); self.follow(); return (true,After::Nothing); }
                 let hit=self.pressed.take();
+                let was_pressed=hit.is_some();
                 if let Some(hit)=hit.filter(|h| self.scene().hit(pos).as_ref()==Some(h)) { return (true,self.activate(hit)); }
-                (false,After::Nothing)
+                (was_pressed,After::Nothing)
             }
             Ev::Wheel { steps,pos } => {
                 if let Some(Hit::Slider(row))=self.scene().hit(pos) { self.step_slider(row,(steps*2.0).round() as i64); }
@@ -182,8 +182,7 @@ impl MenuBody for AudioMenu {
                 MenuKey::Escape => { self.combo=None; return (true,After::Nothing); }
                 MenuKey::Up | MenuKey::Down if len>0 => {
                     let selected=if key==MenuKey::Up { selected.saturating_sub(1) } else { (selected+1).min(len-1) };
-                    let y=if kind==0 {114.0} else {224.0};
-                    let visible=((374.0-y)/34.0) as usize;
+                    let (_,visible)=scene::combo_layout(kind);
                     let offset=if selected<offset { selected } else if selected>=offset+visible { selected+1-visible } else { offset };
                     self.combo=Some((kind,offset,selected)); return (true,After::Nothing);
                 }
@@ -204,7 +203,7 @@ impl MenuBody for AudioMenu {
         }
         (matches!(key,MenuKey::Tab|MenuKey::Down|MenuKey::BackTab|MenuKey::Up),After::Nothing)
     }
-    fn render(&mut self,ui:&mut Ui,dpr:f64)->Option<Pixmap> { let scene=self.scene(); let focused=self.focus.and_then(|i|scene.focus.get(i)); paint::render(ui,&scene,self.state,self.hover.as_ref(),focused,dpr) }
+    fn render(&mut self,ui:&mut Ui,dpr:f64)->Option<Pixmap> { let scene=self.scene(); let focused=self.focus.and_then(|i|scene.focus.get(i)); paint::render(ui,&scene,self.state,self.hover.as_ref(),self.pressed.as_ref(),focused,self.dragging.map(|(row,_)|row),dpr) }
 }
 #[cfg(test)] mod tests;
 

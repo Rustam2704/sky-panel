@@ -10,7 +10,7 @@ pub const HEIGHT: i32 = 390;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit { Picture(usize), Slider(usize), Mute(usize), Combo(usize), Device(usize, usize), Keysound, Echo, Mixer, Gear }
 #[derive(Clone, Debug)]
-pub enum Draw { Picture(usize, Option<String>), Slider(u32), Mute(bool, String), Label(String, f64), Combo(String), Device(String, bool), Switch(String, bool), Button(String), Gear }
+pub enum Draw { Picture(usize, Option<String>), Slider(u32), Mute(bool, String), Label(String, f64), Combo(String), Device(String, bool, bool), Switch(String, bool), Button(String), Gear }
 #[derive(Clone, Debug)]
 pub struct Item { pub rect: R, pub draw: Draw, pub hit: Option<Hit> }
 pub struct Scene { pub items: Vec<Item>, pub focus: Vec<Hit> }
@@ -19,12 +19,17 @@ impl Scene {
     pub fn rect(&self, hit: &Hit) -> Option<R> { self.items.iter().find(|i| i.hit.as_ref() == Some(hit)).map(|i| i.rect) }
 }
 pub struct View<'a> { pub snapshot: &'a AudioMenuSnapshot, pub style: Option<&'a AudioStyle>, pub state: Option<AudioState>, pub dragging: Option<(usize, u32)>, pub combo: Option<(usize, usize, usize)> }
+pub const DEVICE_ROW_HEIGHT: f64 = 34.0;
+pub fn combo_layout(kind: usize) -> (f64, usize) {
+    let y = if kind == 0 { 114.0 } else { 224.0 };
+    (y, ((374.0 - y) / DEVICE_ROW_HEIGHT) as usize)
+}
 pub fn build(v: &View<'_>, s: &Strings) -> Scene {
     let mut items = Vec::new();
     let mut focus = Vec::new();
     let enabled = v.state.is_some_and(|a| a.available);
     for (i, y) in [(0, 16.0), (1, 126.0)] {
-        let active = i == 1 || enabled;
+        let active = if i == 0 { enabled } else { v.state.is_some_and(|a| a.source_available) };
         let value = v.dragging.filter(|(row, _)| *row == i).map(|(_, p)| p).or_else(|| v.state.map(|a| if i == 0 { a.volume } else { a.mic })).unwrap_or(0);
         let muted = v.state.is_some_and(|a| if i == 0 { a.muted } else { a.mic_muted });
         let svg = v.style.zip(v.state).map(|(style, state)| if i == 0 {
@@ -54,14 +59,13 @@ pub fn build(v: &View<'_>, s: &Strings) -> Scene {
     items.push(Item { rect: (16.0,336.0,615.0,38.0), draw: Draw::Button(s.t("audio.mixer").to_string()), hit: Some(Hit::Mixer) });
     items.push(Item { rect: (639.0,336.0,34.0,38.0), draw: Draw::Gear, hit: Some(Hit::Gear) });
     focus.extend([Hit::Mixer,Hit::Gear]);
-    if let Some((kind, offset, _)) = v.combo {
+    if let Some((kind, offset, selected)) = v.combo {
         let devices = if kind == 0 { &v.snapshot.sinks } else { &v.snapshot.sources };
         let current = if kind == 0 { &v.snapshot.default_sink } else { &v.snapshot.default_source };
-        let y = if kind == 0 { 114.0 } else { 224.0 };
-        let visible = ((374.0 - y) / 34.0) as usize;
+        let (y, visible) = combo_layout(kind);
         for (index, device) in devices.iter().enumerate().skip(offset).take(visible) {
             let row = index - offset;
-            items.push(Item { rect: (121.0,y + row as f64 * 34.0,552.0,34.0), draw: Draw::Device(device.description.clone(),device.name == *current), hit: Some(Hit::Device(kind,index)) });
+            items.push(Item { rect: (121.0,y + row as f64 * DEVICE_ROW_HEIGHT,552.0,DEVICE_ROW_HEIGHT), draw: Draw::Device(device.description.clone(),device.name == *current,index == selected), hit: Some(Hit::Device(kind,index)) });
         }
     }
     Scene { items, focus }
