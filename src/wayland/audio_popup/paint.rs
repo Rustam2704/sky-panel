@@ -18,11 +18,9 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
             Draw::Picture(row, svg) => {
                 kit::pad(&mut pm,r,8.0,look,&sky,dpr);
                 if let (Some(svg),Some(s)) = (svg,state) {
-                    let (w, h, x, y) = if *row == 0 {
-                        (64.0,48.0,r.0+(r.2-64.0)/2.0,r.1)
-                    } else {
-                        (85.0,85.0,r.0+(r.2-85.0)/2.0,r.1-17.0)
-                    };
+                    // 10 % under the size that filled the hover pad edge to edge (owner, 03.12): the light pad shows round the picture
+                    let (w, h, centre_y) = if *row == 0 { (64.0*0.9,48.0*0.9,r.1+24.0) } else { (85.0*0.9,85.0*0.9,r.1+25.5) };
+                    let (x, y) = (r.0+(r.2-w)/2.0, centre_y-h/2.0);
                     if let Some(icon) = rasterise(svg,(w*dpr).round() as u32,(h*dpr).round() as u32) {
                         pm.draw_pixmap((x*dpr).round() as i32,(y*dpr).round() as i32,icon.as_ref(),&PixmapPaint { opacity: if *row == 0 && !s.available { 0.5 } else { 1.0 }, ..PixmapPaint::default() },Transform::identity(),None);
                     }
@@ -32,7 +30,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 let is_dragging = matches!(item.hit,Some(Hit::Slider(row)) if dragging == Some(row));
                 kit::slider(ui,&mut pm,r,f64::from(*value)/150.0,&value.to_string(),look,is_dragging,Some(100.0/150.0),dpr);
             }
-            Draw::Mute(on,label) => { kit::control(&mut pm,r,7.0,if *on { sky.accent } else { sky.surface },look,&sky,dpr); let t=kit::style(ui,10.0,if *on { sky.background } else { sky.foreground },dpr); kit::text(ui,&mut pm,label,(r.0+8.0,r.1,r.2-16.0,r.3),Align::Centre,&t); }
+            Draw::Mute(on,label) => { kit::control(&mut pm,r,7.0,if *on { sky.danger } else { sky.surface },look,&sky,dpr); let t=kit::style(ui,10.0,sky.foreground,dpr); kit::text(ui,&mut pm,label,(r.0+8.0,r.1,r.2-16.0,r.3),Align::Centre,&t); }
             Draw::Label(text,pt) => { let t=kit::style(ui,*pt,sky.muted,dpr); kit::text(ui,&mut pm,text,r,Align::Left,&t); }
             Draw::Combo(text) => { kit::control(&mut pm,r,7.0,sky.surface,look,&sky,dpr); let t=kit::style(ui,10.0,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
             Draw::Switch(text,on) => { kit::pad(&mut pm,r,8.0,look,&sky,dpr); let t=kit::style(ui,10.0,sky.foreground,dpr); kit::text(ui,&mut pm,text,kit::switch_label_rect(r),Align::Left,&t); kit::switch(ui,&mut pm,(r.0+r.2-62.0,r.1+6.0,50.0,26.0),*on,true,dpr); }
