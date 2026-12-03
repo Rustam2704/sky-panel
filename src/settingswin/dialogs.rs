@@ -4,6 +4,8 @@
 use super::geom::Rect;
 use super::input::{Ev, Key};
 use super::kit::{Align, Gui, T, with_alpha};
+use super::wl::Waker;
+use std::sync::mpsc::{self, Receiver};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogOut {
@@ -149,7 +151,10 @@ impl ColourDialog {
 /// The font chooser.
 pub struct FontDialog {
     pub title: String,
-    pub families: Vec<String>,
+    families: Vec<(String, String)>,
+    shown: Vec<usize>,
+    shown_filter: String,
+    receiver: Option<Receiver<Vec<String>>>,
     pub filter: String,
     pub selected: String,
 }
@@ -157,20 +162,59 @@ pub struct FontDialog {
 impl FontDialog {
     /// `current`: the family shown selected (the current font, or the application's default font family).
     pub fn new(title: &str, families: Vec<String>, current: &str) -> FontDialog {
-        FontDialog { title: title.to_string(), families, filter: String::new(), selected: current.to_string() }
+        let mut dialog = FontDialog {
+            title: title.to_string(), families: Vec::new(), shown: Vec::new(), shown_filter: String::new(), receiver: None,
+            filter: String::new(), selected: current.to_string(),
+        };
+        dialog.set_families(families);
+        dialog
     }
 
-    fn shown(&self) -> Vec<&String> {
-        let n = self.filter.to_lowercase();
-        self.families.iter().filter(|f| n.is_empty() || f.to_lowercase().contains(&n)).collect()
+    pub fn open_with(title: &str, current: &str, waker: Waker, loader: impl FnOnce() -> Vec<String> + Send + 'static) -> FontDialog {
+        let mut dialog = FontDialog::new(title, Vec::new(), current);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(loader());
+            waker();
+        });
+        dialog.receiver = Some(receiver);
+        dialog
+    }
+
+    pub fn woken(&mut self) {
+        if let Some(receiver) = &self.receiver && let Ok(families) = receiver.try_recv() {
+            self.set_families(families);
+            self.receiver = None;
+        }
+    }
+
+    fn set_families(&mut self, families: Vec<String>) {
+        self.families = families.into_iter().map(|name| {
+            let lower = name.to_lowercase();
+            (name, lower)
+        }).collect();
+        self.rebuild_shown();
+    }
+
+    fn rebuild_shown(&mut self) {
+        self.shown_filter = self.filter.clone();
+        let needle = self.filter.to_lowercase();
+        self.shown = self.families.iter().enumerate().filter_map(|(i, (_, lower))| lower.contains(&needle).then_some(i)).collect();
+    }
+
+    fn sync_shown(&mut self) -> bool {
+        if self.filter == self.shown_filter { return false; }
+        self.rebuild_shown();
+        true
     }
 
     pub fn frame(&mut self, g: &mut Gui, win: Rect) -> DialogOut {
         let f = g.dialog_frame(win, (460.0, 460.0), &self.title);
         let x = f.x + 16.0;
         g.text_field("dlg.font.filter", Rect::new(x, f.y + 52.0, f.w - 32.0, 28.0), &mut self.filter, "Search", true);
+        self.sync_shown();
         let list = Rect::new(x, f.y + 90.0, f.w - 32.0, f.h - 90.0 - 56.0);
-        let shown: Vec<String> = self.shown().into_iter().cloned().collect();
+        let shown = &self.shown;
         let row_h = 26.0;
         let id = g.id("dlg.font.list");
         g.focusable(id, true);
@@ -181,19 +225,19 @@ impl FontDialog {
                 g.st.focus = Some(id);
                 let i = ((y - list.y + off) / row_h).floor();
                 if i >= 0.0 && (i as usize) < shown.len() {
-                    self.selected = shown[i as usize].clone();
+                    self.selected = self.families[shown[i as usize]].0.clone();
                 }
             }
             Some(Ev::Key(k @ (Key::Up | Key::Down), _)) if g.focused(id) => {
                 g.consume();
-                let at = shown.iter().position(|s| *s == self.selected);
+                let at = shown.iter().position(|&i| self.families[i].0 == self.selected);
                 let to = match (k, at) {
                     (Key::Up, Some(i)) => i.saturating_sub(1),
                     (Key::Down, Some(i)) => (i + 1).min(shown.len().saturating_sub(1)),
                     _ => 0,
                 };
-                if let Some(s) = shown.get(to) {
-                    self.selected = s.clone();
+                if let Some(&i) = shown.get(to) {
+                    self.selected = self.families[i].0.clone();
                     // keep the row visible
                     let top = to as f64 * row_h;
                     let cur = g.st.scroll.get(&(id ^ 0x11)).copied().unwrap_or(0.0);
@@ -209,15 +253,15 @@ impl FontDialog {
         g.fill(list, 3.0, g.pal.field);
         g.stroke(list, 3.0, if g.focused(id) { g.pal.accent } else { g.pal.border }, 1.0);
         let hover = g.hit(list).then(|| ((g.st.pointer.1 - list.y + off) / row_h).floor());
-        let selected = self.selected.clone();
         g.clipped(list.inset(1.0), |g| {
-            for (i, s) in shown.iter().enumerate() {
+            for (i, &index) in shown.iter().enumerate() {
+                let s = &self.families[index].0;
                 let y = list.y + 1.0 + i as f64 * row_h - off;
                 if y + row_h < list.y || y > list.bottom() {
                     continue;
                 }
                 let row = Rect::new(list.x + 1.0, y, list.w - 2.0, row_h);
-                if *s == selected {
+                if *s == self.selected {
                     g.fill(row, 0.0, with_alpha(g.pal.accent, 0.6));
                 } else if hover == Some(i as f64) {
                     g.fill(row, 0.0, with_alpha(g.pal.accent, 0.2));
@@ -235,6 +279,7 @@ impl FontDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, mpsc};
 
     #[test]
     fn hex_round_trip() {
@@ -274,5 +319,31 @@ mod tests {
         let enter = Ev::Key(Key::Enter, Default::default());
         assert_eq!(dialog_key_out(Some(&enter), true, true), DialogOut::Accept);
         assert_eq!(dialog_key_out(Some(&enter), true, false), DialogOut::None);
+    }
+
+    #[test]
+    fn font_filter_matches_case_insensitively_and_reuses_shown_indices() {
+        let mut dialog = FontDialog::new("Fonts", vec!["Noto Sans".into(), "Fira Code".into(), "Sans Serif".into()], "Noto Sans");
+        dialog.filter = "sAnS".into();
+        assert!(dialog.sync_shown());
+        assert_eq!(dialog.shown, vec![0, 2]);
+        let indices = dialog.shown.as_ptr();
+        assert!(!dialog.sync_shown());
+        assert_eq!(dialog.shown.as_ptr(), indices);
+        dialog.filter = "CODE".into();
+        assert!(dialog.sync_shown());
+        assert_eq!(dialog.shown, vec![1]);
+    }
+
+    #[test]
+    fn font_worker_result_arrives_on_woken() {
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut dialog = FontDialog::open_with("Fonts", "Current", Arc::new(move || { wake_tx.send(()).unwrap(); }), || vec!["Loaded".into()]);
+        assert_eq!(dialog.selected, "Current");
+        wake_rx.recv().unwrap();
+        assert!(dialog.shown.is_empty());
+        dialog.woken();
+        assert_eq!(dialog.families[dialog.shown[0]].0, "Loaded");
+        assert_eq!(dialog.selected, "Current");
     }
 }

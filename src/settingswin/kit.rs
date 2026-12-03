@@ -85,6 +85,8 @@ pub struct EditState {
     pub te: super::textedit::TextEdit,
     /// the text a spin box shows while it has the focus (`None` = the formatted value)
     pub buf: Option<String>,
+    /// fractional wheel notches held by this spin box
+    pub wheel: f64,
     pub had_focus: bool,
     pub scroll_x: f64,
 }

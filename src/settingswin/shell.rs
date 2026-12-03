@@ -94,7 +94,6 @@ type Prompt = Option<PageId>;
 
 pub struct Shell {
     factory: Box<dyn Fn() -> Runner>,
-    #[cfg(feature = "update")]
     waker: super::wl::Waker,
     #[cfg(feature = "update")]
     updates_note: Option<String>,
@@ -128,14 +127,14 @@ impl Shell {
 
     pub fn with_options(factory: Box<dyn Fn() -> Runner>, waker: super::wl::Waker, initial: PageId, note: Option<String>) -> Shell {
         let page = match initial {
-            PageId::Icons => Page::Icons(Box::new(IconsPage::open(factory()))),
-            PageId::Look => Page::Look(Box::new(LookPage::open(factory()))),
+            PageId::Icons => Page::Icons(Box::new(IconsPage::open(factory(), factory(), waker.clone()))),
+            PageId::Look => Page::Look(Box::new(LookPage::open(factory(), waker.clone()))),
             #[cfg(feature = "update")]
             PageId::Updates => Page::Updates(Box::new(UpdatesPage::open(waker.clone(), note.clone()))),
         };
         #[cfg(not(feature = "update"))]
-        let _ = (waker, note);
-        Shell { factory, page, #[cfg(feature = "update")] waker, #[cfg(feature = "update")] updates_note: note, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
+        let _ = note;
+        Shell { factory, page, waker, #[cfg(feature = "update")] updates_note: note, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
     }
 
     pub fn current(&self) -> PageId {
@@ -146,8 +145,8 @@ impl Shell {
     fn open_page(&mut self, id: PageId) {
         if let Some(session) = self.page.session() { session.close(); }
         self.page = match id {
-            PageId::Icons => Page::Icons(Box::new(IconsPage::open((self.factory)()))),
-            PageId::Look => Page::Look(Box::new(LookPage::open((self.factory)()))),
+            PageId::Icons => Page::Icons(Box::new(IconsPage::open((self.factory)(), (self.factory)(), self.waker.clone()))),
+            PageId::Look => Page::Look(Box::new(LookPage::open((self.factory)(), self.waker.clone()))),
             #[cfg(feature = "update")]
             PageId::Updates => Page::Updates(Box::new(UpdatesPage::open(self.waker.clone(), self.updates_note.clone()))),
         };
@@ -400,8 +399,12 @@ impl super::wl::Content for Shell {
     }
 
     fn woken(&mut self) {
-        #[cfg(feature = "update")]
-        if let Page::Updates(page) = &mut self.page { page.woken(); }
+        match &mut self.page {
+            Page::Icons(page) => page.woken(),
+            Page::Look(page) => page.woken(),
+            #[cfg(feature = "update")]
+            Page::Updates(page) => page.woken(),
+        }
     }
 
     fn exit_code(&self) -> Option<i32> {

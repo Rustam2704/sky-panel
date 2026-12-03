@@ -192,7 +192,8 @@ impl Gui<'_> {
                     if is_sel {
                         g.fill(rr, 0.0, with_alpha(g.pal.accent, if focused { 0.55 } else { 0.4 }));
                     } else if hover {
-                        g.fill(rr, 0.0, with_alpha(g.pal.accent, 0.15));
+                        let alpha = if g.st.list.press == Some(i) { 0.3 } else { 0.15 };
+                        g.fill(rr, 0.0, with_alpha(g.pal.accent, alpha));
                     }
                     if dragging && g.st.list.drag.as_ref().is_some_and(|d| d.from == i) {
                         g.fill(rr, 0.0, with_alpha(g.pal.accent, 0.3));
