@@ -25,7 +25,7 @@ use super::{Feed, Item, StaticCx};
 use crate::data::command::{Done, Hub};
 use crate::layout::{Picture, Rect as LRect, SLOT_H};
 use crate::render::frame::{blit_over, IRect};
-use crate::render::text::{Raster as TextRaster, TextEngine, TextStyle};
+use crate::render::text::{Run, TextEngine, TextStyle};
 
 /// `font.family: "Diablo"`, `font.pointSize: 18` (96 dpi: 24 logical px).
 pub const FAMILY: &str = "Diablo";
@@ -173,37 +173,19 @@ pub fn text_origin(slot: &LRect, run_width: f64, run_height: f64, centre_off: f6
     (f64::from(slot.x as f32) + f64::from(local_x as f32), f64::from(slot.y as f32) + f64::from(local_y as f32))
 }
 
-/// The text over a flat background as one picture of exactly `bounds` (device px): the text engine draws at its real window position
-/// into a scratch picture that starts at the window origin, so the glyph positions (subpixel phase) are those of the panel.
-pub fn render_text(engine: &mut TextEngine, text: &str, style: &TextStyle, origin: (f64, f64), bounds: IRect, background: [u8; 4]) -> Option<Pixmap> {
-    let (w, h) = (u32::try_from(bounds.x1.max(1)).ok()?, u32::try_from(bounds.y1.max(1)).ok()?);
+/// The text over a flat background as one picture of exactly `bounds` (device px of the window): the engine places the glyphs at
+/// their real window position (`origin`, logical) and only shifts them by the whole pixels of `bounds`' corner, so the glyph
+/// positions and subpixel phases are those of the panel (`run` is the shaped `text_picture` run).
+pub fn render_text(engine: &mut TextEngine, run: &Run, style: &TextStyle, origin: (f64, f64), bounds: IRect, background: [u8; 4]) -> Option<Pixmap> {
+    let (w, h) = (u32::try_from(bounds.width()).ok()?, u32::try_from(bounds.height()).ok()?);
     let mut scratch = Pixmap::new(w, h)?;
     if background != [0, 0, 0, 0] {
         for px in scratch.data_mut().as_chunks_mut::<4>().0 {
             *px = background;
         }
     }
-    let run = engine.shape(text, style);
-    engine.draw(&mut scratch, &run, style, origin.0, origin.1, TextRaster::Freetype);
-    let (bw, bh) = (u32::try_from(bounds.width()).ok()?, u32::try_from(bounds.height()).ok()?);
-    let mut out = Pixmap::new(bw.max(1), bh.max(1))?;
-    let stride = w as usize * 4;
-    for y in 0..bh as i32 {
-        let sy = bounds.y0 + y;
-        if sy < 0 || sy >= scratch.height() as i32 {
-            continue;
-        }
-        for x in 0..bw as i32 {
-            let sx = bounds.x0 + x;
-            if sx < 0 || sx >= scratch.width() as i32 {
-                continue;
-            }
-            let s = sy as usize * stride + sx as usize * 4;
-            let d = (y as usize * bw as usize + x as usize) * 4;
-            out.data_mut()[d..d + 4].copy_from_slice(&scratch.data()[s..s + 4]);
-        }
-    }
-    Some(out)
+    engine.draw_freetype_at(&mut scratch, run, style, origin.0, origin.1, (i64::from(bounds.x0), i64::from(bounds.y0)));
+    Some(scratch)
 }
 
 /// The settings of one command item that the scene knows (`EffItem` + the command's `Config` row).
@@ -302,7 +284,7 @@ impl CommandItem {
             let mut engine = text.engine.borrow_mut();
             let run = engine.shape(&self.shown_text, &style);
             let origin = text_origin(&self.slot, run.width, run.height, self.setup.centre_off);
-            let pixmap = render_text(&mut engine, &self.shown_text, &style, origin, self.bounds, self.background)?;
+            let pixmap = render_text(&mut engine, &run, &style, origin, self.bounds, self.background)?;
             self.ready = Some((self.lit, pixmap));
         }
         self.ready.as_ref().map(|r| &r.1)
@@ -410,6 +392,60 @@ impl Item for CommandItem {
 mod tests {
     use super::*;
     use crate::data::command::Markup;
+
+    fn render_text_from_window_origin(engine: &mut TextEngine, text: &str, style: &TextStyle, origin: (f64, f64), bounds: IRect, background: [u8; 4]) -> Option<Pixmap> {
+        let (w, h) = (u32::try_from(bounds.x1.max(1)).ok()?, u32::try_from(bounds.y1.max(1)).ok()?);
+        let mut scratch = Pixmap::new(w, h)?;
+        if background != [0, 0, 0, 0] {
+            for px in scratch.data_mut().as_chunks_mut::<4>().0 {
+                *px = background;
+            }
+        }
+        let run = engine.shape(text, style);
+        engine.draw(&mut scratch, &run, style, origin.0, origin.1, crate::render::text::Raster::Freetype);
+        let (bw, bh) = (u32::try_from(bounds.width()).ok()?, u32::try_from(bounds.height()).ok()?);
+        let mut out = Pixmap::new(bw.max(1), bh.max(1))?;
+        let stride = w as usize * 4;
+        for y in 0..bh as i32 {
+            let sy = bounds.y0 + y;
+            if sy < 0 || sy >= scratch.height() as i32 {
+                continue;
+            }
+            for x in 0..bw as i32 {
+                let sx = bounds.x0 + x;
+                if sx < 0 || sx >= scratch.width() as i32 {
+                    continue;
+                }
+                let s = sy as usize * stride + sx as usize * 4;
+                let d = (y as usize * bw as usize + x as usize) * 4;
+                out.data_mut()[d..d + 4].copy_from_slice(&scratch.data()[s..s + 4]);
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn text_at_far_right_matches_window_origin_scratch() {
+        let font = ["/usr/share/fonts/inter/Inter.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.exists())
+            .expect("a system font for the pixel comparison");
+        let mut engine = TextEngine::new(&[font]).expect("text engine");
+        let family = if font.to_string_lossy().contains("Inter") { "Inter" } else { "DejaVu Sans" };
+        let style = TextStyle { family: family.into(), size_px: FONT_PX, colour: [72, 218, 249, 255], tabular_figures: false, bold: false, dpr: 1.4, opacity: 1.0 };
+        let text = "hello 42";
+        // `origin` is logical (x 1430.3 = device 2002.42: a fractional phase), `bounds` device px of the window
+        let origin = (1430.3, 8.0);
+        let bounds = IRect::new(2000, 0, 2130, 60);
+        let run = engine.shape(text, &style);
+        assert!(run.width > 0.0, "the run must have glyphs");
+        let actual = render_text(&mut engine, &run, &style, origin, bounds, [0, 0, 0, 255]).expect("item picture");
+        let old = render_text_from_window_origin(&mut engine, text, &style, origin, bounds, [0, 0, 0, 255]).expect("reference picture");
+        assert_eq!((actual.width(), actual.height()), (130, 60));
+        assert!(actual.data().as_chunks::<4>().0.iter().any(|px| *px != [0, 0, 0, 255]), "the comparison must include glyph pixels");
+        assert_eq!(actual.data().iter().zip(old.data()).filter(|(a, b)| a != b).count(), 0, "first difference: {:?}", actual.data().iter().zip(old.data()).enumerate().find(|(_, (a, b))| a != b));
+    }
 
     // P3-8: lone `<` and bare `&` are text, and a long run of them costs its length (the old code looked ahead from each one)
     #[test]

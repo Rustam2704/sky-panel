@@ -439,9 +439,17 @@ impl TextEngine {
         raster: Raster,
     ) {
         match raster {
-            Raster::Freetype => self.draw_freetype(pixmap, run, style, x, y),
+            Raster::Freetype => self.draw_freetype(pixmap, run, style, x, y, (0, 0)),
             Raster::Outline => self.draw_outline(pixmap, run, style, x, y),
         }
+    }
+
+    /// [`Raster::Freetype`] drawing of a run at the window's LOGICAL position `(x, y)` onto a `pixmap` that holds only part of the
+    /// window: its top-left is the window's device pixel `origin`. Glyph positions, subpixel phases and the node clip are computed in
+    /// window device pixels exactly as [`TextEngine::draw`] onto the whole window, then shifted by whole pixels: the bytes inside
+    /// the part are the same.
+    pub fn draw_freetype_at(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64, origin: (i64, i64)) {
+        self.draw_freetype(pixmap, run, style, x, y, origin);
     }
 
     /// Device-pixel ink bounds of the exact FreeType glyphs that `draw_freetype` paints.
@@ -503,7 +511,7 @@ impl TextEngine {
         }
     }
 
-    fn draw_freetype(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64) {
+    fn draw_freetype(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle, x: f64, y: f64, origin: (i64, i64)) {
         if run.font == usize::MAX {
             return;
         }
@@ -517,14 +525,15 @@ impl TextEngine {
         self.for_each_freetype_glyph(run, style, x, y, |bx, by, bmp| {
             let data = pixmap.data_mut();
             for my in 0..bmp.rows as i64 {
+                // window device pixel (py, px); the pixmap's pixel is that minus `origin`
                 let py = by + my;
-                if py < 0 || py >= ph {
+                if py - origin.1 < 0 || py - origin.1 >= ph {
                     continue;
                 }
                 for mx in 0..bmp.width as i64 {
                     let px = bx + mx;
-                    if px < 0
-                        || px >= pw
+                    if px - origin.0 < 0
+                        || px - origin.0 >= pw
                         || px < clip.0
                         || px >= clip.2
                         || py < clip.1
@@ -544,7 +553,7 @@ impl TextEngine {
                     if cov == 0 {
                         continue;
                     }
-                    let o = py as usize * stride + px as usize * 4;
+                    let o = (py - origin.1) as usize * stride + (px - origin.0) as usize * 4;
                     // tiny-skia stores premultiplied RGBA; Qt's blend_pixel runs on the same bytes in any channel order
                     let mut d = [data[o + 2], data[o + 1], data[o], data[o + 3]];
                     blend_pixel(&mut d, src, cov);
