@@ -475,17 +475,21 @@ impl App {
         }
     }
 
-    /// `tasks.requestAddLauncher(url)` / `requestRemoveLauncher(url)` through the launcher store (step 3.6, the single writer); the dock's
-    /// launcher rows follow the list the store holds afterwards (a write by us is not reported by the file watcher).
+    /// Show the requested pin or unpin immediately; the launcher worker reconciles the dock with the file after the write.
     pub(crate) fn dock_launcher_write(&mut self, op: &str, url: &str, add: bool) {
         let Some(handle) = self.sources.launchers.as_ref() else {
             log::warn("dock-launcher-write-skipped", &[("op", op), ("reason", "no launcher store")]);
             return;
         };
-        let result = if add { handle.add(url, &[]) } else { handle.remove(url, &[]) };
-        launchers::log_write(op, &result);
-        if let Ok(committed) = result {
-            self.launchers_changed(&State::List(committed.list));
+        let mut list = self.dock.launcher_list().to_vec();
+        let changed = if add {
+            launchers::add(&mut list, url, &[launchers::NULL_UUID], &[])
+        } else {
+            launchers::remove(&mut list, url, &[launchers::NULL_UUID], &[])
+        };
+        if add { handle.queue_pin(url) } else { handle.queue_unpin(url) };
+        if changed {
+            self.launchers_changed(&State::List(list));
         }
     }
 
@@ -1221,13 +1225,7 @@ impl App {
             log::warn("dock-launcher-write-skipped", &[("op", "reorder"), ("reason", "no launcher store")]);
             return;
         };
-        let result = handle.store().set_if_unchanged(&list);
-        launchers::log_write("reorder", &result);
-        match result {
-            Ok(committed) => self.launchers_changed(&State::List(committed.list)),
-            Err(launchers::WriteError::Conflict(newer)) => self.launchers_changed(&newer),
-            Err(_) => {}
-        }
+        handle.queue_reorder(list);
     }
 
     // ----------------------------------------------------------------------------------------------------- the model changed

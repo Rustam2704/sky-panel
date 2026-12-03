@@ -28,7 +28,7 @@
 //! Not copied from the original: the appletsrc parse (G1-192..G1-197) and "adopt the dock that changed" (G1-203): after the flip there
 //! is no second copy of the list to reconcile.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -655,33 +655,65 @@ pub enum Origin {
     Start,
     /// somebody else wrote the file (genmond's mirror until 5.2, the owner's editor, `sky-panel-apply`)
     External,
+    /// a dock write completed on the launcher worker
+    Own { op: &'static str },
 }
 
 impl Origin {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Origin::Start => "start",
             Origin::External => "external",
+            Origin::Own { .. } => "own",
         }
     }
 }
 
 /// A fact for the dock: the file holds this now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Update {
     pub origin: Origin,
     pub state: State,
+    /// Present for a queued dock write, including conflicts and write errors.
+    pub result: Option<Result<Committed, WriteError>>,
+}
+
+enum Request {
+    Pin(String),
+    Unpin(String),
+    Reorder(Vec<String>),
 }
 
 /// The worker: one thread asleep in `poll(2)` on an inotify descriptor of the file's directory and an eventfd.
 pub struct Handle {
     store: Arc<Store>,
+    requests: Arc<Mutex<VecDeque<Request>>>,
     wake: Arc<OwnedFd>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Handle {
+    fn enqueue(&self, request: Request) {
+        lock_ignore_poison(&self.requests).push_back(request);
+        let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
+    }
+
+    /// Queue a dock pin without waiting for the file lock or its write.
+    pub fn queue_pin(&self, url: &str) {
+        self.enqueue(Request::Pin(url.to_string()));
+    }
+
+    /// Queue a dock unpin without waiting for the file lock or its write.
+    pub fn queue_unpin(&self, url: &str) {
+        self.enqueue(Request::Unpin(url.to_string()));
+    }
+
+    /// Queue a dock reorder, preserving the store's stale-list conflict rule.
+    pub fn queue_reorder(&self, list: Vec<String>) {
+        self.enqueue(Request::Reorder(list));
+    }
+
     /// The file protocol (the dock's writes go through it).
     pub fn store(&self) -> &Store {
         &self.store
@@ -783,9 +815,10 @@ pub fn spawn(paths: Paths, notify: Box<dyn Fn(Update) + Send>) -> io::Result<Han
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
     let store = Arc::new(Store::new(paths));
-    let (s, w, st) = (Arc::clone(&store), Arc::clone(&wake), Arc::clone(&stop));
-    let join = std::thread::Builder::new().name("launchers".into()).spawn(move || run(&s, notify, &ino, &w, &st))?;
-    Ok(Handle { store, wake, stop, join: Some(join) })
+    let requests = Arc::new(Mutex::new(VecDeque::new()));
+    let (s, q, w, st) = (Arc::clone(&store), Arc::clone(&requests), Arc::clone(&wake), Arc::clone(&stop));
+    let join = std::thread::Builder::new().name("launchers".into()).spawn(move || run(&s, &q, notify, &ino, &w, &st))?;
+    Ok(Handle { store, requests, wake, stop, join: Some(join) })
 }
 
 /// Events wait on the inotify descriptor: something happened in the directory after the last drain.
@@ -794,9 +827,9 @@ fn pending(ino: &OwnedFd) -> bool {
     matches!(poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 0 })), Ok(n) if n > 0)
 }
 
-fn run(store: &Store, notify: Box<dyn Fn(Update) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool) {
+fn run(store: &Store, requests: &Mutex<VecDeque<Request>>, notify: Box<dyn Fn(Update) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool) {
     let name = file_name(&store.paths.file);
-    notify(Update { origin: Origin::Start, state: store.import() });
+    notify(Update { origin: Origin::Start, state: store.import(), result: None });
     // a read that a newer event raced: the next drain reads again even when its events name other files (the event of the write
     // that raced the read may have been the last one for the list file); `closed` of the raced batch is carried with it
     let mut reread: Option<bool> = None;
@@ -813,6 +846,22 @@ fn run(store: &Store, notify: Box<dyn Fn(Update) + Send>, ino: &OwnedFd, wake: &
         if fds[1].revents().contains(PollFlags::IN) {
             let mut buf = [0u8; 8];
             let _ = rustix::io::read(wake, &mut buf);
+        }
+        while let Some(request) = lock_ignore_poison(requests).pop_front() {
+            let (op, result) = match request {
+                Request::Pin(url) => ("pin", store.update(|list| add(list, &url, &[NULL_UUID], &[]))),
+                Request::Unpin(url) => ("unpin", store.update(|list| remove(list, &url, &[NULL_UUID], &[]))),
+                Request::Reorder(list) => ("reorder", store.set_if_unchanged(&list)),
+            };
+            let state = match &result {
+                Ok(committed) => State::List(committed.list.clone()),
+                Err(WriteError::Conflict(newer)) => newer.clone(),
+                Err(_) => store.seen().unwrap_or(State::Absent),
+            };
+            if result.is_ok() || matches!(result, Err(WriteError::Conflict(_))) {
+                store.deliver(state.clone());
+            }
+            notify(Update { origin: Origin::Own { op }, state, result: Some(result) });
         }
         if fds[0].revents().contains(PollFlags::IN) {
             let hit = drain_inotify(ino, &name);
@@ -833,7 +882,7 @@ fn run(store: &Store, notify: Box<dyn Fn(Update) + Send>, ino: &OwnedFd, wake: &
                 continue;
             }
             if let Some(state) = store.accept(state, closed) {
-                notify(Update { origin: Origin::External, state });
+                notify(Update { origin: Origin::External, state, result: None });
             }
         }
     }
@@ -948,6 +997,8 @@ pub fn run_ops(handle: &Handle, ops: &[Op]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::Duration;
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|i| i.to_string()).collect()
@@ -956,6 +1007,70 @@ mod tests {
     const A: &str = "11111111-2222-3333-4444-555555555555";
     const B: &str = "66666666-7777-8888-9999-aaaaaaaaaaaa";
     const C: &str = "cccccccc-dddd-eeee-ffff-000000000000";
+
+    fn worker(name: &str, initial: &[String]) -> (crate::scratch::ScratchDir, Handle, Receiver<Update>) {
+        let dir = crate::scratch::ScratchDir::new(name);
+        let paths = Paths::new(dir.join("launchers.json"));
+        fs::write(&paths.file, dumps(initial)).expect("seed");
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn(paths, Box::new(move |update| tx.send(update).expect("receiver"))).expect("worker");
+        let start = rx.recv_timeout(Duration::from_secs(5)).expect("start");
+        assert!(matches!(start.origin, Origin::Start));
+        assert_eq!(start.state, State::List(initial.to_vec()));
+        (dir, handle, rx)
+    }
+
+    fn own(rx: &Receiver<Update>, op: &str) -> Update {
+        let update = rx.recv_timeout(Duration::from_secs(5)).expect("write outcome");
+        assert!(matches!(&update.origin, Origin::Own { op: actual, .. } if *actual == op), "{update:?}");
+        update
+    }
+
+    #[test]
+    fn queued_pin_is_written_and_reports_the_committed_list() {
+        let initial = s(&["applications:a.desktop"]);
+        let (dir, handle, rx) = worker("queued-pin", &initial);
+        handle.queue_pin("applications:b.desktop");
+        let update = own(&rx, "pin");
+        let expected = s(&["applications:a.desktop", "applications:b.desktop"]);
+        assert_eq!(update.state, State::List(expected.clone()));
+        assert!(matches!(update.result, Some(Ok(Committed { wrote: true, .. }))));
+        assert_eq!(fs::read_to_string(dir.join("launchers.json")).expect("file"), dumps(&expected));
+        handle.stop();
+    }
+
+    #[test]
+    fn queued_reorder_reports_a_newer_file_as_conflict() {
+        let initial = s(&["applications:a.desktop", "applications:b.desktop"]);
+        let (dir, handle, rx) = worker("queued-reorder-conflict", &initial);
+        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(handle.store().paths().lock()).expect("lock file");
+        flock(&lock, FlockOperation::LockExclusive).expect("hold lock");
+        handle.queue_reorder(s(&["applications:b.desktop", "applications:a.desktop"]));
+        let newer = s(&["applications:a.desktop", "applications:c.desktop"]);
+        fs::write(dir.join("launchers.json"), dumps(&newer)).expect("external write");
+        drop(lock);
+        let update = own(&rx, "reorder");
+        assert_eq!(update.state, State::List(newer.clone()));
+        assert!(matches!(update.result, Some(Err(WriteError::Conflict(State::List(list)))) if list == newer));
+        assert_eq!(fs::read_to_string(dir.join("launchers.json")).expect("file"), dumps(&newer));
+        handle.stop();
+    }
+
+    #[test]
+    fn queued_requests_execute_in_order() {
+        let (dir, handle, rx) = worker("queued-order", &[]);
+        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(handle.store().paths().lock()).expect("lock file");
+        flock(&lock, FlockOperation::LockExclusive).expect("hold lock");
+        handle.queue_pin("applications:a.desktop");
+        handle.queue_pin("applications:b.desktop");
+        handle.queue_unpin("applications:a.desktop");
+        drop(lock);
+        assert_eq!(own(&rx, "pin").state, State::List(s(&["applications:a.desktop"])));
+        assert_eq!(own(&rx, "pin").state, State::List(s(&["applications:a.desktop", "applications:b.desktop"])));
+        assert_eq!(own(&rx, "unpin").state, State::List(s(&["applications:b.desktop"])));
+        assert_eq!(fs::read_to_string(dir.join("launchers.json")).expect("file"), dumps(&s(&["applications:b.desktop"])));
+        handle.stop();
+    }
 
     #[test]
     fn dumps_is_compact_ascii_json_with_a_newline() {
