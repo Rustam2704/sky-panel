@@ -1,13 +1,13 @@
 # time-menu (P196 item 1: the clock menu behind the clock item is the panel's own window): a real click on the clock item opens the
-# own menu (432x407, no call to the Python menu daemon, the seconds tick); "Time zone…" grows it in place to the zones page (432x707),
+# own menu (432x407, no call to the Python menu daemon, the seconds tick); "Time zone…" grows it in place to the zones page (432x757),
 # "Back" shrinks it; "Calendar" swaps it for the calendar (384x328); "Date & time settings" starts `sky-panel datetime` (toplevel
 # app id sky-panel-datetime, 410x274) and its "Change…" ends that process with code 10, the panel opens the zones page.
 # The commands the menu and the settings window run are the bench's stand-ins (run.sh, lib/fake-timedatectl.sh, lib/fake-sudo.sh:
 # REGISTER P242 (3)); the scenario asserts on their argv log (system-argv.log): one `timedatectl show` state read per open, the
 # stand-in's zone (Asia/Tokyo) reaching the settings window's command line, that window's NTP read, and no write command at all.
-# SAFETY: "Sync now" (row 0), the zone rows (zones page 0..7), "Other… (Settings)" (zones page 8), the datetime window's switch and
+# SAFETY: "Sync now" (row 0), "Auto" (zones page 0), the zone rows (zones page 1..8), "Other… (Settings)" (zones page 9), the datetime window's switch and
 # "Apply" are write commands: they are not clicked (they would only reach the stand-ins now, but the bench's rule is no such click).
-# A row is clicked only when the panel's last placed line says the page it belongs to (main = 432x407, zones = 432x707) and the row
+# A row is clicked only when the panel's last placed line says the page it belongs to (main = 432x407, zones = 432x757) and the row
 # is on the allowed list; otherwise the step FAILs unsent.
 # The screenshots go to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-time-menu-out).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1920x1200 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
@@ -17,7 +17,7 @@ scenario_prepare() { scene_fakes; }
 
 # placed_since <n>: `x y w h` of the last own-menu placed line after log line n (empty if none)
 placed_since() {
-    ev_since "$1" | grep -a 'event=own-menu state=placed' | tail -1 |
+    ev_since "$1" | grep -aE 'event=own-menu state=(placed|resized)' | tail -1 |
         sed -n 's/.* x=\(-\?[0-9]*\) y=\(-\?[0-9]*\) size=\([0-9]*\)x\([0-9]*\).*/\1 \2 \3 \4/p'
 }
 # argv log of the stand-ins (run.sh): argv_n = its line count now; expect_argv <n> <ERE> <count> <label>: exactly <count> lines
@@ -64,18 +64,18 @@ run_scenario() {
     if [[ $kind == clock && $px =~ ^[0-9]+([.][0-9]+)?$ ]]; then echo "OK   clock item at $px,$py"; else echo 'FAIL no clock area found'; return 1; fi
     read -r kind dx dy <<<"$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | grep '^date ' | head -1)"
     if [[ $kind == date && $dx =~ ^[0-9]+([.][0-9]+)?$ ]]; then echo "OK   date item at $dx,$dy"; else echo 'FAIL no date area found'; return 1; fi
-    # take_page <n> <label>: the window and its page from the last placed line after n (main = 432x407, zones = 432x707)
+    # take_page <n> <label>: the window and its page from the last placed line after n (main = 432x407, zones = 432x757)
     take_page() {
         local p; p=$(placed_since "$1")
         if [[ -z $p ]]; then echo "     $2: no placed line since $1 (page stays '$page')"; return 1; fi
         read -r wx wy ww wh <<<"$p"
-        case "${ww}x$wh" in 432x407) page=main;; 432x707) page=zones;; 384x328) page=calendar;; *) page=unknown;; esac
+        case "${ww}x$wh" in 432x407) page=main;; 432x757) page=zones;; 384x328) page=calendar;; *) page=unknown;; esac
         echo "     $2: window ($wx,$wy) ${ww}x$wh page=$page"
     }
     # row <label> <i> <page>: click row i of the clock menu, ONLY on the allowed list and only when the known page matches
     row() {
         local ok=0
-        case "$3:$2" in main:1|main:2|main:3|zones:9) ok=1;; esac
+        case "$3:$2" in main:1|main:2|main:3|zones:10) ok=1;; esac
         if [[ $ok != 1 ]]; then echo "FAIL REFUSED $1: row $2 of page $3 is not an allowed click"; return 1; fi
         if [[ $page != "$3" ]]; then echo "FAIL REFUSED $1: the known page is '$page', not '$3' (window ${ww}x$wh at $wx,$wy): click NOT sent"; return 1; fi
         cx=$(( wx + 16 + 198 )); cy=$(( wy + 178 + 50 * $2 + 19 ))
@@ -99,11 +99,11 @@ run_scenario() {
         echo 'OK   step 1: the menu picture changed within 2 s (the seconds tick)'
     else echo 'FAIL step 1: the menu picture did not change within 2 s'; rc=1; fi
 
-    echo 'STEP 2: "Time zone…" -> the zones page, 432x707 in place'
+    echo 'STEP 2: "Time zone…" -> the zones page, 432x757 in place'
     local x0=$wx y0=$wy
     n=$(log_n)
     if row 'Time zone…' 1 main; then
-        expect_ev "$n" 'event=own-menu state=placed .* size=432x707' 1 'step 2: the window is 432x707 now' || rc=1
+        expect_ev "$n" 'event=own-menu state=resized .* size=432x757' 1 'step 2: the window is 432x757 now' || rc=1
         take_page "$n" 'step 2' || rc=1
         if [[ $wx == "$x0" && $wy == "$y0" ]]; then echo "OK   step 2: in place ($wx,$wy)"; else echo "FAIL step 2: moved from ($x0,$y0) to ($wx,$wy)"; rc=1; fi
     else rc=1; fi
@@ -111,8 +111,8 @@ run_scenario() {
 
     echo 'STEP 3: "Back" -> the main page, 432x407'
     n=$(log_n)
-    if row 'Back' 9 zones; then
-        expect_ev "$n" 'event=own-menu state=placed .* size=432x407' 1 'step 3: the window is 432x407 again' || rc=1
+    if row 'Back' 10 zones; then
+        expect_ev "$n" 'event=own-menu state=resized .* size=432x407' 1 'step 3: the window is 432x407 again' || rc=1
         take_page "$n" 'step 3' || { page=none; rc=1; }
     else rc=1; fi
     shotm time-3-main
@@ -165,7 +165,7 @@ run_scenario() {
         n=$(log_n); finput move "$cx" "$cy"; finput left "$cx" "$cy"; sleep 2
         if [[ -n $dpid ]] && kill -0 "$dpid" 2>/dev/null; then echo "FAIL step 6: the datetime process $dpid is still running"; rc=1
         else echo 'OK   step 6: the datetime process ended'; fi
-        expect_ev "$n" 'event=own-menu state=placed .* size=432x707' 1 'step 6: the clock menu opened on its zones page, 432x707' || rc=1
+        expect_ev "$n" 'event=own-menu state=placed .* size=432x757' 1 'step 6: the clock menu opened on its zones page, 432x757' || rc=1
         take_page "$n" 'step 6' || rc=1
     else
         echo "NOT RUN step 6: the datetime window's place/size is not known as 410x274 (got '$gx $gy $gw $gh'): Change… not clicked"; rc=1
