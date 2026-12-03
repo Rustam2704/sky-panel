@@ -6,6 +6,16 @@ use super::input::{Ev, Key};
 use super::kit::{Align, Gui, Id, Pal, Rgba, T, mix, with_alpha};
 use super::textedit::TextEdit;
 
+/// Keep fractional wheel movement until one complete notch reaches a spin box.
+fn spin_wheel_step(remainder: &mut f64, wheel: f64) -> i32 {
+    if wheel == 0.0 { return 0; }
+    if remainder.signum() != wheel.signum() { *remainder = 0.0; }
+    *remainder += wheel;
+    let notches = remainder.trunc() as i32;
+    *remainder -= f64::from(notches);
+    -notches
+}
+
 /// How a field is painted: the kit's QQC2 field, or the `.sky-menu` entry of the date-and-time window.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldLook {
@@ -263,18 +273,17 @@ impl Gui<'_> {
             es_buf = None;
         }
         // the keys and the wheel of a focused / hovered spin box
+        let hover = enabled && self.hit(r);
+        if !hover && let Some(e) = self.st.edits.get_mut(&sid) { e.wheel = 0.0; }
         if enabled {
             let focused = self.focused(sid);
-            let hover = self.hit(r);
             let dir = match self.ev {
                 Some(Ev::Key(Key::Up, _)) if focused => 1,
                 Some(Ev::Key(Key::Down, _)) if focused => -1,
                 Some(Ev::Wheel(w)) if hover => {
-                    if w < 0.0 {
-                        1
-                    } else {
-                        -1
-                    }
+                    self.consume();
+                    let remainder = &mut self.st.edits.entry(sid).or_default().wheel;
+                    spin_wheel_step(remainder, w)
                 }
                 _ => 0,
             };
@@ -435,7 +444,7 @@ impl Gui<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FieldLook, combo_lost_focus, parse_int_prefix, toggle_combo};
+    use super::{FieldLook, combo_lost_focus, parse_int_prefix, spin_wheel_step, toggle_combo};
     use crate::settingswin::geom::Rect;
     use crate::settingswin::input::{Ev, Mods};
     use crate::settingswin::kit::{Gui, GuiState, Pal, Pass};
@@ -490,6 +499,18 @@ mod tests {
         assert_eq!(parse_int_prefix(""), None);
         assert_eq!(parse_int_prefix("-"), None);
         assert_eq!(parse_int_prefix("12abc3"), Some(12));
+    }
+
+    #[test]
+    fn spin_wheel_waits_for_a_whole_notch() {
+        let mut remainder = 0.0;
+        for _ in 0..3 { assert_eq!(spin_wheel_step(&mut remainder, -0.125), 0); }
+        for _ in 3..7 { assert_eq!(spin_wheel_step(&mut remainder, -0.125), 0); }
+        assert_eq!(spin_wheel_step(&mut remainder, -0.125), 1);
+        assert_eq!(spin_wheel_step(&mut remainder, -1.0), 1);
+        assert_eq!(spin_wheel_step(&mut remainder, 0.125), 0);
+        assert_eq!(spin_wheel_step(&mut remainder, -0.125), 0);
+        assert_eq!(remainder, -0.125);
     }
 
     #[test]

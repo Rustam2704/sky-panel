@@ -8,6 +8,8 @@ use super::kit::{Align, Gui, T};
 use super::list::ListOut;
 use super::models::{self, AddForm, AppEntry, OwnFields};
 use super::session::{Runner, Session};
+use super::wl::Waker;
+use std::sync::mpsc::{self, Receiver};
 
 /// Kirigami `Units.gridUnit` of the window's default font (the line height of Noto Sans 10).
 const LABEL_W: f64 = 130.0;
@@ -35,10 +37,14 @@ impl Chooser {
         Chooser::Colour { target, dlg: ColourDialog::new(title, &dialog_start(value, shown_default)) }
     }
 
-    fn font(g: &Gui, target: Target, family: &str) -> Chooser {
+    fn font(g: &Gui, target: Target, family: &str, waker: Waker) -> Chooser {
         // `Qt.font({family: field.family !== "" ? field.family : Qt.application.font.family})` (SkyFontField.qml:22)
         let current = if family.is_empty() { g.default_family() } else { family.to_string() };
-        Chooser::Font { target, dlg: FontDialog::new("Choose font", installed_families(), &current) }
+        Chooser::Font { target, dlg: FontDialog::open_with("Choose font", &current, waker, installed_families) }
+    }
+
+    fn woken(&mut self) {
+        if let Chooser::Font { dlg, .. } = self { dlg.woken(); }
     }
 }
 
@@ -85,11 +91,16 @@ fn chooser_frame(chooser: &mut Option<Chooser>, g: &mut Gui, win: Rect, session:
 pub struct LookPage {
     pub session: Session,
     chooser: Option<Chooser>,
+    waker: Waker,
 }
 
 impl LookPage {
-    pub fn open(runner: Runner) -> LookPage {
-        LookPage { session: Session::open(runner), chooser: None }
+    pub fn open(runner: Runner, waker: Waker) -> LookPage {
+        LookPage { session: Session::open(runner), chooser: None, waker }
+    }
+
+    pub fn woken(&mut self) {
+        if let Some(chooser) = &mut self.chooser { chooser.woken(); }
     }
 
     pub fn modal_open(&self) -> bool {
@@ -107,7 +118,7 @@ impl LookPage {
         label(g, y, "Font:");
         let family = models::font_family(&look["font"]).to_string();
         match g.font_field("look.font", fx, y, &family, enabled) {
-            Act::Open => self.chooser = Some(Chooser::font(g, Target::Look("font"), &family)),
+            Act::Open => self.chooser = Some(Chooser::font(g, Target::Look("font"), &family, self.waker.clone())),
             Act::Reset => self.session.set(&models::look_call("font", None)),
             Act::None => {}
         }
@@ -167,6 +178,8 @@ pub struct IconsPage {
     loaded_key: Option<String>,
     own: OwnFields,
     apps: Vec<AppEntry>,
+    apps_receiver: Option<Receiver<Vec<AppEntry>>>,
+    waker: Waker,
     chooser: Option<Chooser>,
     add: Option<AddForm>,
 }
@@ -174,12 +187,36 @@ pub struct IconsPage {
 const DETAILS_H: f64 = 372.0;
 
 impl IconsPage {
-    pub fn open(runner: Runner) -> IconsPage {
-        let mut session = Session::open(runner);
-        // Icons:381-385 `sky-panel set apps` at page start
-        let out = session.run_raw(&["apps".to_string()]);
-        let apps = if out.code == 0 { models::parse_apps(&out.stdout) } else { Vec::new() };
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps, chooser: None, add: None }
+    /// `apps_runner` (a second runner of the page's factory) runs `sky-panel set apps` (Icons:381-385, at page start) on a worker.
+    pub fn open(runner: Runner, apps_runner: Runner, waker: Waker) -> IconsPage {
+        let mut apps_runner = apps_runner;
+        Self::open_with(runner, waker, move || {
+            let out = apps_runner.invoke(&["apps".to_string()]);
+            if out.code == 0 { models::parse_apps(&out.stdout) } else { Vec::new() }
+        })
+    }
+
+    fn open_with(runner: Runner, waker: Waker, loader: impl FnOnce() -> Vec<AppEntry> + Send + 'static) -> IconsPage {
+        let session = Session::open(runner);
+        let (sender, receiver) = mpsc::channel();
+        let wake = waker.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(loader());
+            wake();
+        });
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None }
+    }
+
+    pub fn woken(&mut self) {
+        if let Some(receiver) = &self.apps_receiver && let Ok(apps) = receiver.try_recv() {
+            let old_app = self.loaded_key.as_ref().map(|_| models::own_fields(self.sel(), &self.apps).app);
+            self.apps = apps;
+            self.apps_receiver = None;
+            if old_app.as_ref() == Some(&self.own.app) {
+                self.own.app = models::own_fields(self.sel(), &self.apps).app;
+            }
+        }
+        if let Some(chooser) = &mut self.chooser { chooser.woken(); }
     }
 
     pub fn modal_open(&self) -> bool {
@@ -251,7 +288,7 @@ impl IconsPage {
         y += 34.0;
         label(g, y, "Font:");
         match g.font_field("icons.font", fx, y, &d.font, form && d.size_enabled) {
-            Act::Open => self.chooser = Some(Chooser::font(g, Target::Item(key.clone()), &d.font)),
+            Act::Open => self.chooser = Some(Chooser::font(g, Target::Item(key.clone()), &d.font, self.waker.clone())),
             Act::Reset => self.session.set(&models::item_call(&key, "font", None)),
             Act::None => {}
         }
@@ -400,5 +437,22 @@ impl IconsPage {
             DialogOut::Cancel => {}
             DialogOut::None => self.add = Some(form),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn icons_worker_result_arrives_on_woken() {
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut page = IconsPage::open_with(super::super::session::system_runner(), Arc::new(move || { wake_tx.send(()).unwrap(); }), Vec::new);
+        assert!(page.apps_receiver.is_some());
+        wake_rx.recv().unwrap();
+        page.woken();
+        assert!(page.apps_receiver.is_none());
+        assert!(page.apps.is_empty());
     }
 }

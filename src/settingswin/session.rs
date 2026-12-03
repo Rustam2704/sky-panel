@@ -38,7 +38,8 @@ const TAG_FILE: u8 = b'F';
 /// First (and only) byte of the snapshot when there was no `panel.json`.
 const TAG_ABSENT: u8 = b'A';
 
-type RunFn = Box<dyn FnMut(&[String]) -> Outcome>;
+/// `Send`: the Icons page runs `apps` on a worker thread with a runner of the same factory.
+type RunFn = Box<dyn FnMut(&[String]) -> Outcome + Send>;
 
 /// Runs one `sky-panel set` command line (the arguments after `set`); knows the config directory it writes into, where the snapshot
 /// of the trial edits lives.
@@ -48,11 +49,11 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn new(config_dir: PathBuf, run: impl FnMut(&[String]) -> Outcome + 'static) -> Runner {
+    pub fn new(config_dir: PathBuf, run: impl FnMut(&[String]) -> Outcome + Send + 'static) -> Runner {
         Runner { run: Box::new(run), config_dir }
     }
 
-    fn invoke(&mut self, args: &[String]) -> Outcome {
+    pub(super) fn invoke(&mut self, args: &[String]) -> Outcome {
         (self.run)(args)
     }
 }
