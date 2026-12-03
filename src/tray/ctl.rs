@@ -257,6 +257,10 @@ impl TrayCtl {
             self.font_family = session.font_family.clone();
             self.fonts = None;
             self.load_fonts();
+            // the open menu's elided labels were measured with the old family
+            if let Some(m) = self.menu.as_mut() {
+                m.view.forget_labels();
+            }
         }
         let mut refreshed = 0;
         if self.icon_theme != session.icon_theme {
@@ -531,7 +535,7 @@ impl TrayCtl {
     fn draw_menu(&mut self, env: &mut Env<'_>) {
         let Some(m) = self.menu.as_mut() else { return };
         let size = m.surface.size();
-        let (view, look, fonts) = (&m.view, &self.look, &mut self.fonts);
+        let (view, look, fonts) = (&mut m.view, &self.look, &mut self.fonts);
         if let Err(e) = m.surface.present(env.pool, |pm, dpr| view.paint(pm, dpr, (f64::from(size.0), f64::from(size.1)), look, fonts.as_mut())) {
             log::error("tray-paint-failed", &[("popup", "menu"), ("error", &e)]);
         }
@@ -836,7 +840,7 @@ impl TrayCtl {
     fn menu_size(&mut self, view: &MenuView) -> (u32, u32) {
         let rows = view.rows();
         let w = view.width(self.fonts.as_mut());
-        (w.ceil() as u32, MenuView::height(&rows).ceil() as u32)
+        (w.ceil() as u32, MenuView::height(rows).ceil() as u32)
     }
 
     fn open_menu(&mut self, env: &mut Env<'_>, pending: PendingMenu, layout: super::menu::MenuItem) {
