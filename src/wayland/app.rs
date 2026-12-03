@@ -652,6 +652,7 @@ impl App {
             self.surfaces.menu.close();
             self.dock_close_menus(true);
             self.dock_close_window_menu(true);
+            self.tray_panel_press(at, button, pos);
             self.wifi_open_at_press = self.wifi_popup.is_open();
             self.own_menus.open_at_press = self.own_menus.kind();
             close_after_press = (self.wifi_open_at_press || self.own_menus.open_at_press.is_some())
@@ -662,6 +663,7 @@ impl App {
                 }
                 self.close_own_menu();
             }
+            self.press_ends_shell_popup(at, button, pos);
         }
         let id = self.panels[at].id;
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
@@ -688,6 +690,30 @@ impl App {
             self.wifi_open_at_press = false;
             self.own_menus.open_at_press = None;
         }
+    }
+
+    /// A press on panel `at` while a popup of plasmashell holds the keyboard (the launcher, the notification centre, the clipboard
+    /// history, the device notifier: `Model::shell_popup_active`): the panel takes the activation for this press, as a press on
+    /// another program's window does, and plasmashell hides its popup itself on losing it (`PopupPlasmaWindow`,
+    /// hideOnWindowDeactivate). KWin activates a top-layer surface the moment its keyboard interactivity stops being none
+    /// (`LayerShellV1Window::handleAcceptsFocusChanged`); the second commit gives the panel its resting interactivity back, so it
+    /// keeps no keyboard. A left press on the apple is left alone: its click toggles the launcher, and a launcher hidden by the
+    /// press would open again.
+    fn press_ends_shell_popup(&mut self, at: usize, button: super::input::Button, pos: (f64, f64)) {
+        if !self.windows.as_ref().is_some_and(|c| c.model.shell_popup_active()) {
+            return;
+        }
+        let panel = &self.panels[at];
+        if button == super::input::Button::Left && panel.kind_at(pos) == Some("apple") {
+            return;
+        }
+        let keeps_keyboard = self.wifi_popup.panel() == Some(panel.id) || self.own_menus.panel() == Some(panel.id);
+        let (layer, surface) = (panel.layer(), panel.surface());
+        layer.set_keyboard_interactivity(super::wifi_popup::interactivity(true));
+        surface.commit();
+        layer.set_keyboard_interactivity(super::wifi_popup::interactivity(keeps_keyboard));
+        surface.commit();
+        log::info("shell-popup", &[("state", "deactivated"), ("panel", &panel.id.to_string()), ("button", button.as_str())]);
     }
 
     /// Global logical position of a panel's output (`xdg_output`); (0, 0) while the compositor has not said.

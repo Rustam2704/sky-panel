@@ -336,6 +336,8 @@ impl Default for Filter {
 
 /// `NULL_UUID` of `launchertasksmodel_p.h:17`: a window "on all activities".
 pub const NULL_ACTIVITY: &str = "00000000-0000-0000-0000-000000000000";
+/// plasmashell's app id (`desktopFileName`) on its toplevels.
+pub const SHELL_APP_ID: &str = "org.kde.plasmashell";
 
 #[derive(Clone, Debug, Default)]
 pub struct Model {
@@ -409,6 +411,14 @@ impl Model {
 
     pub fn active_window(&self) -> Option<&str> {
         self.active.as_deref()
+    }
+
+    /// The active window is a popup of plasmashell: the launcher (the apple, Meta), the notification centre, the clipboard history,
+    /// the device notifier. plasmashell's desktop and panels are layer surfaces, outside this list; its popups are toplevels with
+    /// its app id and no taskbar entry (measured 03.12 on the launcher: `desktopFileName` org.kde.plasmashell, window type 18
+    /// AppletPopup, skipTaskbar, active). Its settings windows have a taskbar entry and are not popups.
+    pub fn shell_popup_active(&self) -> bool {
+        self.active_window().and_then(|u| self.window(u)).is_some_and(|w| w.app_id == SHELL_APP_ID && self.skip_taskbar(w))
     }
 
     /// `SkipTaskbar`: the flag, or the window is a transient (has a leader) (:996).
@@ -1134,6 +1144,21 @@ mod tests {
         ev(&mut m, "{a}", WindowEvent::Unmapped);
         assert!(ev(&mut m, "{a}", WindowEvent::InitialState).is_empty());
         assert!(m.windows().is_empty());
+    }
+
+    #[test]
+    fn a_popup_of_plasmashell_is_told_by_its_app_id_and_no_taskbar_entry() {
+        let mut m = Model::new();
+        assert!(!m.shell_popup_active(), "no active window");
+        win(&mut m, "{launcher}", SHELL_APP_ID, state::SKIPTASKBAR);
+        win(&mut m, "{config}", SHELL_APP_ID, 0);
+        win(&mut m, "{tool}", "foot", state::SKIPTASKBAR);
+        ev(&mut m, "{launcher}", WindowEvent::State(state::SKIPTASKBAR | state::ACTIVE));
+        assert!(m.shell_popup_active());
+        ev(&mut m, "{config}", WindowEvent::State(state::ACTIVE));
+        assert!(!m.shell_popup_active(), "plasmashell's settings window has a taskbar entry");
+        ev(&mut m, "{tool}", WindowEvent::State(state::SKIPTASKBAR | state::ACTIVE));
+        assert!(!m.shell_popup_active(), "another program's window without a taskbar entry");
     }
 
     #[test]

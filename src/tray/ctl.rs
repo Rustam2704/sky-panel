@@ -477,6 +477,17 @@ impl TrayCtl {
         Outcome { closed_panel: Some(panel), tips }
     }
 
+    /// A press on a panel: the grid and the menu close (the menu also when it hangs from the panel without the grid), as Qt ends
+    /// its open popup on a press outside it; they are popups of this program, which the compositor ends only for a press on
+    /// another program. `on_open_chevron`: the press is on the chevron of the open grid, whose click closes it (`tray_click`):
+    /// closed here, the same click would open it again.
+    pub fn panel_press(&mut self, on_open_chevron: bool) -> Outcome {
+        if on_open_chevron {
+            return Outcome::default();
+        }
+        self.close_grid("panel-press")
+    }
+
     /// The tooltip facts of a hover change from cell `before` to cell `now` (`ToolTipArea`: the old area's leave, the new one's enter).
     fn tip_changes(&self, before: Option<usize>, now: Option<usize>) -> Vec<TipChange> {
         let Some(g) = self.grid.as_ref() else { return Vec::new() };
@@ -1191,6 +1202,14 @@ impl App {
             // nothing to show (the last icon left between the press and the release): the underline goes out again
             self.tray_outcome(Outcome { closed_panel: Some(panel), tips: Vec::new() });
         }
+    }
+
+    /// A press of `button` at `pos` on panel `at` (not on a popup): the tray's popups close, unless it is the chevron's own toggle.
+    pub(crate) fn tray_panel_press(&mut self, at: usize, button: Button, pos: (f64, f64)) {
+        let id = self.panels[at].id;
+        let on_open_chevron = self.tray.grid.as_ref().is_some_and(|g| g.panel == id) && self.panels[at].press_on_underlined_item(button, pos);
+        let out = self.tray.panel_press(on_open_chevron);
+        self.tray_outcome(out);
     }
 
     /// R-16: a panel is being removed (its output went): the tray's popups hung from it close first. Called by `remove_panel`.
