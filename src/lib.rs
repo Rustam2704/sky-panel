@@ -19,6 +19,7 @@ pub mod render;
 pub mod settings;
 pub mod settingswin;
 pub mod start;
+#[cfg(feature = "telegram")] pub mod telegram;
 pub mod theme;
 pub mod tray;
 pub mod wayland;
