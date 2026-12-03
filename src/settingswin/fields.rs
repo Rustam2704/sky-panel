@@ -314,6 +314,11 @@ impl Gui<'_> {
         let (field_r, arrow_r) = r.split_right(26.0);
         let look = FieldLook::kit(self.pal);
         let mut out = self.edit_core(cid, field_r, text, "", enabled, false, &look);
+        let released = if matches!(self.ev, Some(Ev::Up(..))) && self.st.combo_press.is_some_and(|(id, _)| id == cid) {
+            self.st.combo_press.take()
+        } else {
+            None
+        };
         let open = self.st.combo_open == Some(cid);
         if self.button(&format!("{id}.arrow"), arrow_r, None, if open { "▴" } else { "▾" }, enabled) {
             self.st.combo_open = toggle_combo(self.st.combo_open, cid);
@@ -330,6 +335,9 @@ impl Gui<'_> {
         if matches!(self.ev, Some(Ev::Key(Key::Escape, _))) && self.st.combo_open == Some(cid) {
             self.st.combo_open = None;
             self.consume();
+        }
+        if self.st.combo_open != Some(cid) && self.st.combo_press.is_some_and(|(id, _)| id == cid) {
+            self.st.combo_press = None;
         }
         if self.st.combo_open == Some(cid) {
             let needle = text.to_lowercase();
@@ -350,11 +358,22 @@ impl Gui<'_> {
                     let y = self.st.pointer.1 - list.y - 1.0 + off;
                     let i = (y / row_h).floor();
                     if i >= 0.0 && (i as usize) < shown.len() {
-                        chosen = Some(shown[i as usize].clone());
+                        self.st.combo_press = Some((cid, i as usize));
                     }
                     self.consume();
                 }
-                self.popups.push(PopupDraw { list, shown: shown.iter().map(|s| (*s).clone()).collect(), off, row_h });
+                if let Some((_, pressed)) = released
+                    && hit_list
+                {
+                    let y = self.st.pointer.1 - list.y - 1.0 + off;
+                    let i = (y / row_h).floor();
+                    if i >= 0.0 && i as usize == pressed && pressed < shown.len() {
+                        chosen = Some(shown[pressed].clone());
+                    }
+                    self.consume();
+                }
+                let pressed = self.st.combo_press.and_then(|(id, i)| (id == cid).then_some(i));
+                self.popups.push(PopupDraw { list, shown: shown.iter().map(|s| (*s).clone()).collect(), off, row_h, pressed });
                 if let Some(c) = chosen {
                     *text = c;
                     out.finished = true;
@@ -396,6 +415,7 @@ pub struct PopupDraw {
     pub shown: Vec<String>,
     pub off: f64,
     pub row_h: f64,
+    pub pressed: Option<usize>,
 }
 
 impl Gui<'_> {
@@ -432,8 +452,8 @@ impl Gui<'_> {
                         continue;
                     }
                     let row = Rect::new(inner.x, y, inner.w, p.row_h);
-                    if hover == Some(i as f64) {
-                        g.fill(row, 0.0, with_alpha(g.pal.accent, 0.6));
+                    if p.pressed == Some(i) || hover == Some(i as f64) {
+                        g.fill(row, 0.0, with_alpha(g.pal.accent, if p.pressed == Some(i) { 0.75 } else { 0.6 }));
                     }
                     g.text_in(Rect::new(row.x + 6.0, row.y, row.w - 12.0, row.h), s, T::NORMAL, Align::Left);
                 }
@@ -446,7 +466,7 @@ impl Gui<'_> {
 mod tests {
     use super::{FieldLook, combo_lost_focus, parse_int_prefix, spin_wheel_step, toggle_combo};
     use crate::settingswin::geom::Rect;
-    use crate::settingswin::input::{Ev, Mods};
+    use crate::settingswin::input::{Ev, Key, Mods};
     use crate::settingswin::kit::{Gui, GuiState, Pal, Pass};
     use crate::wayland::surfaces::Ui;
     use tiny_skia::Pixmap;
@@ -521,5 +541,64 @@ mod tests {
         assert!(!combo_lost_focus(open, cid, Some(arrow_id), arrow_id));
         open = toggle_combo(open, cid);
         assert_eq!(open, None);
+    }
+
+    fn combo_pass(st: &mut GuiState, text: &mut String, ev: Option<Ev>) -> super::FieldOut {
+        const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        let mut ui = Ui::load(&env, THEME, &session).expect("ui");
+        let pal = Pal::from_theme(THEME);
+        let mut pm = Pixmap::new(240, 140).expect("pixmap");
+        let mut g = Gui::new(&mut ui, &mut pm, st, &pal, Pass { dpr: 1.0, ev, mods: Mods::default(), paint: true });
+        let out = g.combo("choice", Rect::new(10.0, 10.0, 200.0, 34.0), text, &["Alpha".into(), "Beta".into()], true);
+        g.finish();
+        out
+    }
+
+    fn open_combo(st: &mut GuiState, text: &mut String) {
+        combo_pass(st, text, Some(Ev::Down(195.0, 25.0)));
+        combo_pass(st, text, Some(Ev::Up(195.0, 25.0)));
+        assert!(st.combo_open.is_some());
+    }
+
+    #[test]
+    fn combo_chooses_row_only_on_matching_release() {
+        let (mut st, mut text) = (GuiState::default(), String::new());
+        open_combo(&mut st, &mut text);
+        let down = combo_pass(&mut st, &mut text, Some(Ev::Down(30.0, 50.0)));
+        assert!(!down.finished && !down.changed);
+        assert_eq!(text, "");
+        assert!(st.combo_press.is_some());
+        let up = combo_pass(&mut st, &mut text, Some(Ev::Up(30.0, 50.0)));
+        assert!(up.finished && up.changed);
+        assert_eq!(text, "Alpha");
+        assert!(st.combo_open.is_none());
+        assert!(st.combo_press.is_none());
+    }
+
+    #[test]
+    fn combo_release_on_another_row_chooses_nothing() {
+        let (mut st, mut text) = (GuiState::default(), String::new());
+        open_combo(&mut st, &mut text);
+        combo_pass(&mut st, &mut text, Some(Ev::Down(30.0, 50.0)));
+        let up = combo_pass(&mut st, &mut text, Some(Ev::Up(30.0, 76.0)));
+        assert!(!up.finished && !up.changed);
+        assert_eq!(text, "");
+        assert!(st.combo_open.is_some());
+        assert!(st.combo_press.is_none());
+    }
+
+    #[test]
+    fn combo_escape_cancels_press_and_later_release() {
+        let (mut st, mut text) = (GuiState::default(), String::new());
+        open_combo(&mut st, &mut text);
+        combo_pass(&mut st, &mut text, Some(Ev::Down(30.0, 50.0)));
+        combo_pass(&mut st, &mut text, Some(Ev::Key(Key::Escape, Mods::default())));
+        assert!(st.combo_open.is_none());
+        assert!(st.combo_press.is_none());
+        let up = combo_pass(&mut st, &mut text, Some(Ev::Up(30.0, 50.0)));
+        assert!(!up.finished && !up.changed);
+        assert_eq!(text, "");
     }
 }

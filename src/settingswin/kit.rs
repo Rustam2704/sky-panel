@@ -142,6 +142,8 @@ pub struct GuiState {
     pub list: super::list::ListState,
     /// the combo box whose list is open
     pub combo_open: Option<Id>,
+    /// combo popup row where the current pointer press began
+    pub combo_press: Option<(Id, usize)>,
     /// scratch pixmap reused by `clipped` to avoid heap allocations on every paint pass
     pub scratch: Option<Pixmap>,
     /// the pointer shape the widgets of the last pass asked for ([`Gui::set_cursor`]; `None` = the default arrow). Every pass
