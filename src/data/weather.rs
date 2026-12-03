@@ -84,13 +84,46 @@ impl Paths {
     }
 }
 
-/// `LAT, LON` of the location file: the first two whitespace separated fields as floats; anything wrong keeps the default.
-pub fn read_lat_lon(location: &Path) -> (f64, f64) {
-    let Ok(text) = std::fs::read_to_string(location) else { return DEFAULT_LAT_LON };
+/// Read coordinates and the optional place from one snapshot of `weather`.
+pub fn read_location(location: &Path) -> ((f64, f64), Option<String>) {
+    let Ok(text) = std::fs::read_to_string(location) else { return (DEFAULT_LAT_LON, None) };
     let mut fields = text.split_whitespace();
-    match (fields.next().map(str::parse::<f64>), fields.next().map(str::parse::<f64>)) {
+    let lat_lon = match (fields.next().map(str::parse::<f64>), fields.next().map(str::parse::<f64>)) {
         (Some(Ok(lat)), Some(Ok(lon))) => (lat, lon),
         _ => DEFAULT_LAT_LON,
+    };
+    let place = text.lines().nth(1).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    (lat_lon, place)
+}
+
+/// `LAT, LON` from the first two whitespace fields of `weather`; anything wrong keeps the default.
+pub fn read_lat_lon(location: &Path) -> (f64, f64) {
+    read_location(location).0
+}
+
+/// Fold the old place file into `weather` once, preserving its coordinate line.
+pub fn migrate_old_place(location: &Path) -> io::Result<bool> {
+    let text = match std::fs::read_to_string(location) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut lines = text.lines();
+    let coordinates = lines.next().unwrap_or_default();
+    if lines.next().is_some_and(|place| !place.trim().is_empty()) { return Ok(false); }
+    let old_place = super::weather_menu::old_place_path(location);
+    let place = match std::fs::read_to_string(&old_place) {
+        Ok(place) => place,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let place = place.trim().replace(['\r', '\n'], " ");
+    if place.is_empty() { return Ok(false); }
+    crate::atomic::replace(location, format!("{coordinates}\n{place}\n").as_bytes())?;
+    match std::fs::remove_file(old_place) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
     }
 }
 
@@ -589,6 +622,13 @@ pub struct Source {
 /// Start the worker. `notify` gets the first snapshot at once and every later change (a new reading, the offline note, the dim). The
 /// cache directory is created (`os.makedirs`) and watched BEFORE the first read, so a write cannot fall between.
 pub fn spawn(source: Source, notify: Box<dyn Fn(Snapshot) + Send>) -> io::Result<Handle> {
+    // the old two-file location (`weather` + `weather-place`) becomes one file, once; a failure keeps the old files (the place
+    // then falls back to the timezone) and never stops the weather
+    match migrate_old_place(&source.paths.location) {
+        Ok(true) => crate::log::info("weather-place-migrated", &[]),
+        Ok(false) => {}
+        Err(e) => crate::log::warn("weather-place-migrate-failed", &[("error", &e.to_string())]),
+    }
     std::fs::create_dir_all(source.paths.cache_dir())?;
     let ino = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
     inotify::add_watch(

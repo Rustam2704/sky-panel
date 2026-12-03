@@ -77,7 +77,7 @@ pub fn hourly_rows(strings: &Strings, cache: Option<&Value>) -> Vec<Row> {
     rows
 }
 
-pub fn place_path(location: &Path) -> PathBuf { location.with_file_name("weather-place") }
+pub fn old_place_path(location: &Path) -> PathBuf { location.with_file_name("weather-place") }
 
 pub fn place_name(place_file: Option<&str>, cache: Option<&Value>, lat_lon: (f64, f64)) -> String {
     if let Some(place) = place_file.map(str::trim).filter(|s| !s.is_empty()) { return place.into(); }
@@ -328,12 +328,17 @@ fn ip_guess(net: &dyn Net) -> Option<String> {
     (!city.is_empty() && !country.is_empty()).then(|| format!("{city}, {country}"))
 }
 
-/// The coordinates, then the place name, each through the crate's one replace-a-file writer: its temporary file is the writer's
-/// own, so the panel's menu and `sky-panel weather-locate` storing at the same moment never rename each other's file (S2-5).
+/// Store coordinates and place in one replacement of `weather`, then remove the obsolete place file.
 pub fn store_location(paths: &Paths, located: &Located) -> std::io::Result<()> {
     if let Some(parent) = paths.location.parent() { fs::create_dir_all(parent)?; }
-    crate::atomic::replace(&paths.location, format!("{} {}\n", py_float_repr(located.lat), py_float_repr(located.lon)).as_bytes())?;
-    crate::atomic::replace(&place_path(&paths.location), format!("{}\n", located.place).as_bytes())
+    let place = located.place.replace(['\r', '\n'], " ");
+    crate::atomic::replace(&paths.location,
+        format!("{} {}\n{place}\n", py_float_repr(located.lat), py_float_repr(located.lon)).as_bytes())?;
+    match fs::remove_file(old_place_path(&paths.location)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn settle(paths: &Paths, located: Located, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
@@ -410,8 +415,8 @@ impl Service {
     pub fn cache(&self) -> Option<Value> { weather::load_cache(&self.paths.cache) }
 
     pub fn place(&self, cache: Option<&Value>) -> String {
-        let place = fs::read_to_string(place_path(&self.paths.location)).ok();
-        place_name(place.as_deref(), cache, weather::read_lat_lon(&self.paths.location))
+        let (lat_lon, place) = weather::read_location(&self.paths.location);
+        place_name(place.as_deref(), cache, lat_lon)
     }
 
     pub fn icon_px(&self) -> i32 {
@@ -547,7 +552,7 @@ mod tests {
         assert_eq!(quote_plus("Zhytomyr, Ukraine weather"), "Zhytomyr%2C+Ukraine+weather");
         assert_eq!(quote_plus("Київ"), "%D0%9A%D0%B8%D1%97%D0%B2");
         assert_eq!(more_argv("Zhytomyr, Ukraine")[2], "https://www.google.com/search?q=Zhytomyr%2C+Ukraine+weather");
-        assert_eq!(place_path(Path::new("/tmp/weather")), Path::new("/tmp/weather-place"));
+        assert_eq!(old_place_path(Path::new("/tmp/weather")), Path::new("/tmp/weather-place"));
     }
 
     #[test]
@@ -660,12 +665,45 @@ mod tests {
 
         let temp = Temp::new();
         let paths = temp.paths();
+        fs::create_dir_all(paths.location.parent().expect("config dir")).expect("config dir");
+        fs::write(old_place_path(&paths.location), "Obsolete Place\n").expect("old place");
         let found = Located { lat: 50.2547, lon: 28.6587, place: "Zhytomyr, Ukraine".into() };
         store_location(&paths, &found).expect("store location");
-        assert_eq!(fs::read_to_string(&paths.location).expect("coordinates"), "50.2547 28.6587\n");
-        assert_eq!(fs::read_to_string(place_path(&paths.location)).expect("place"), "Zhytomyr, Ukraine\n");
+        assert_eq!(fs::read_to_string(&paths.location).expect("location"), "50.2547 28.6587\nZhytomyr, Ukraine\n");
+        assert_eq!(weather::read_location(&paths.location), ((50.2547, 28.6587), Some("Zhytomyr, Ukraine".into())));
         let files: Vec<_> = fs::read_dir(paths.location.parent().expect("config dir")).expect("config dir").flatten().collect();
-        assert_eq!(files.len(), 2, "no temporary file left: {files:?}");
+        assert_eq!(files.len(), 1, "only weather remains: {files:?}");
+        assert!(!old_place_path(&paths.location).exists());
+    }
+
+    #[test]
+    fn location_line_two_does_not_change_coordinates() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        fs::create_dir_all(paths.location.parent().expect("config dir")).expect("config dir");
+        fs::write(&paths.location, "52.22977 21.01178\n123 Main Street\n").expect("location");
+        assert_eq!(weather::read_lat_lon(&paths.location), (52.22977, 21.01178));
+        assert_eq!(weather::read_location(&paths.location).1.as_deref(), Some("123 Main Street"));
+        let found = Located { lat: 47.5, lon: 10.0, place: "12th\nStreet".into() };
+        store_location(&paths, &found).expect("store location");
+        assert_eq!(fs::read_to_string(&paths.location).expect("location"), "47.5 10.0\n12th Street\n");
+    }
+
+    #[test]
+    fn old_place_migrates_once_and_existing_place_wins() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        fs::create_dir_all(paths.location.parent().expect("config dir")).expect("config dir");
+        fs::write(&paths.location, "52.22977 21.01178\n").expect("coordinates");
+        fs::write(old_place_path(&paths.location), "Warsaw, Poland\n").expect("old place");
+        assert!(weather::migrate_old_place(&paths.location).expect("migration"));
+        assert_eq!(fs::read_to_string(&paths.location).expect("combined location"), "52.22977 21.01178\nWarsaw, Poland\n");
+        assert!(!old_place_path(&paths.location).exists());
+        assert!(!weather::migrate_old_place(&paths.location).expect("second migration"));
+        fs::write(old_place_path(&paths.location), "Stale Place\n").expect("stale place");
+        assert!(!weather::migrate_old_place(&paths.location).expect("existing place"));
+        assert_eq!(weather::read_location(&paths.location).1.as_deref(), Some("Warsaw, Poland"));
+        assert_eq!(fs::read_to_string(old_place_path(&paths.location)).expect("untouched old place"), "Stale Place\n");
     }
 
     #[test]
@@ -699,13 +737,12 @@ mod tests {
         nowhere.beacon_fails = true;
         assert!(matches!(update_location(&paths, &nowhere, &FakeHttp { fails: false }, &|| 1.0),
             Err(UpdateError::Unlocated(Unlocated { ip_place: Some(_), .. }))));
-        assert_eq!(fs::read_to_string(&paths.location).expect("coordinates"), "47.5 10.0\n");
-        assert_eq!(fs::read_to_string(place_path(&paths.location)).expect("place"), "Previous Place, Sample Country\n");
+        assert_eq!(fs::read_to_string(&paths.location).expect("location"), "47.5 10.0\nPrevious Place, Sample Country\n");
     }
 
     /// S2-5: the panel's menu and `sky-panel weather-locate` (another process) store the location at the same moment: every
-    /// write succeeds (no rename of a temporary file the other writer already renamed away, ENOENT), the files hold one whole
-    /// answer each and no temporary file is left.
+    /// write succeeds (no rename of a temporary file the other writer already renamed away, ENOENT), the file holds one whole
+    /// answer and no temporary file is left.
     #[test]
     fn two_writers_of_the_location_at_once_never_fail_and_leave_no_temporary() {
         let temp = Temp::new();
@@ -721,11 +758,9 @@ mod tests {
         let mut files: Vec<String> = fs::read_dir(paths.location.parent().expect("config dir")).expect("config dir").flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         files.sort();
-        assert_eq!(files, ["weather", "weather-place"], "a temporary file was left behind");
-        let coordinates = fs::read_to_string(&paths.location).expect("coordinates");
-        assert!(["50.2547 28.6587\n", "49.0 30.0\n"].contains(&coordinates.as_str()), "{coordinates:?}");
-        let place = fs::read_to_string(place_path(&paths.location)).expect("place");
-        assert!(["Zhytomyr, Ukraine\n", "Kyiv, Ukraine\n"].contains(&place.as_str()), "{place:?}");
+        assert_eq!(files, ["weather"], "a temporary file was left behind");
+        let location = fs::read_to_string(&paths.location).expect("location");
+        assert!(["50.2547 28.6587\nZhytomyr, Ukraine\n", "49.0 30.0\nKyiv, Ukraine\n"].contains(&location.as_str()), "{location:?}");
     }
 
     struct FakeHttp { fails: bool }
@@ -741,15 +776,14 @@ mod tests {
         let wifi = FakeNet::new(TWO_APS);
         assert_eq!(locate_command(&temp.paths(), &wifi, &FakeHttp { fails: false }, &|| 1_700_000_000.0),
             (0, "Sample Town, Sample Country\n".to_string(), String::new()));
-        assert_eq!(fs::read_to_string(place_path(&temp.paths().location)).expect("place"), "Sample Town, Sample Country\n");
+        assert_eq!(weather::read_location(&temp.paths().location).1.as_deref(), Some("Sample Town, Sample Country"));
         let other = Paths::new(temp.0.join("other/cache.json"), temp.0.join("other/weather"));
         assert_eq!(locate_command(&other, &wifi, &FakeHttp { fails: true }, &|| 1_700_000_000.0),
             (1, String::new(), "Weather refresh failed\n".to_string()));
         let nowhere = FakeNet::new("");
         assert_eq!(locate_command(&other, &nowhere, &FakeHttp { fails: false }, &|| 1_700_000_000.0),
             (1, String::new(), "Exact place not found (by IP: Example City, Example Country)\n".to_string()));
-        assert_eq!(fs::read_to_string(&other.location).expect("coordinates unchanged"), "47.5 10.0\n");
-        assert_eq!(fs::read_to_string(place_path(&other.location)).expect("place unchanged"), "Sample Town, Sample Country\n");
+        assert_eq!(fs::read_to_string(&other.location).expect("location unchanged"), "47.5 10.0\nSample Town, Sample Country\n");
     }
 
     #[test]
@@ -763,7 +797,7 @@ mod tests {
         assert_eq!(update_location(&fail_paths, &wifi, &FakeHttp { fails: true }, &|| 1_700_000_000.0),
             Err(UpdateError::Failure("Weather refresh failed".into())));
         assert!(fail_paths.location.exists());
-        assert!(place_path(&fail_paths.location).exists());
+        assert!(!old_place_path(&fail_paths.location).exists());
 
         let (sender, receiver) = mpsc::channel();
         let service = Service::with(Paths::new(temp.0.join("service/cache.json"), temp.0.join("service/weather")), temp.0.path().to_path_buf(),
