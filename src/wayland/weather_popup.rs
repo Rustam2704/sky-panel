@@ -113,7 +113,7 @@ impl WeatherMenu {
 
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
-            Hit::Location => {
+            Hit::Location if !self.busy => {
                 self.page = Page::Location;
                 self.hover = None; self.pressed = None; self.focus = None;
                 After::Nothing
@@ -144,7 +144,8 @@ impl WeatherMenu {
     }
 
     fn hit(&self, pos: (f64, f64)) -> Option<Hit> {
-        self.scene.as_ref().and_then(|s| s.hit(pos)).filter(|h| !self.busy || !matches!(h, Hit::WifiUpdate | Hit::City(_)))
+        self.scene.as_ref().and_then(|s| s.hit(pos))
+            .filter(|h| !self.busy || !matches!(h, Hit::Location | Hit::WifiUpdate | Hit::City(_)))
     }
 
     fn focus_step(&mut self, forward: bool) -> bool {
@@ -301,7 +302,11 @@ impl MenuBody for WeatherMenu {
                 (changed || move_scroll, After::Nothing)
             }
             Ev::Leave => (self.hover.take().is_some(), After::Nothing),
-            Ev::Cancel => { self.drag = None; self.pressed = None; (false, After::Nothing) }
+            Ev::Cancel => {
+                let repaint = self.pressed.take().is_some() || matches!(self.drag, Some(Drag::Bar { .. }));
+                self.drag = None;
+                (repaint, After::Nothing)
+            }
             Ev::Wheel { steps, pos } => {
                 if self.scene.as_ref().and_then(|s| s.list).is_some_and(|r| super::kit::inside(r, pos)) {
                     (self.set_scroll(self.scroll - steps * 73.0), After::Nothing)
@@ -316,22 +321,23 @@ impl MenuBody for WeatherMenu {
                                 let offset = if super::kit::inside(slider, pos) { pos.1 - slider.1 } else { slider.3 / 2.0 };
                                 self.drag = Some(Drag::Bar { offset });
                                 let max = scene.max_scroll();
-                                let changed = self.set_scroll((pos.1 - offset - list.1) * max / (list.3 - slider.3));
-                                return (changed, After::Nothing);
+                                self.set_scroll((pos.1 - offset - list.1) * max / (list.3 - slider.3));
+                                return (true, After::Nothing);
                         }
                     }
-                    Some(hit) => self.pressed = Some(hit),
+                    Some(hit) => { self.pressed = Some(hit); return (true, After::Nothing); }
                     None => self.pressed = None,
                 }
                 (false, After::Nothing)
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
-                self.drag = None;
+                let bar_drag = matches!(self.drag.take(), Some(Drag::Bar { .. }));
                 let hit = self.hit(pos);
-                if self.pressed.take().is_some_and(|pressed| Some(pressed) == hit) {
+                let was_pressed = self.pressed.take();
+                if was_pressed.is_some_and(|pressed| Some(pressed) == hit) {
                     return (true, self.activate(hit.unwrap_or(Hit::Viewport)));
                 }
-                (false, After::Nothing)
+                (was_pressed.is_some() || bar_drag, After::Nothing)
             }
             _ => (false, After::Nothing),
         }
@@ -366,7 +372,7 @@ impl MenuBody for WeatherMenu {
     }
     fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<Pixmap> {
         self.size(ui);
-        paint::render(ui, self.scene.as_ref()?, &self.search, self.hover, self.focus, self.busy,
+        paint::render(ui, self.scene.as_ref()?, &self.search, self.hover, self.pressed, self.focus, self.busy,
             matches!(self.drag, Some(Drag::Bar { .. })), dpr, self.icons_dir.as_deref(), &mut self.icons)
     }
     /// The status line and the list come and go while the menu is open: the window follows.
