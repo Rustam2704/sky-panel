@@ -232,6 +232,35 @@ fn buttons_and_location_events() {
     assert_eq!(menu.page, Page::Location);
 }
 
+#[test]
+fn cancelled_more_press_repaints_without_activation() {
+    let (mut menu, _temp, _, _) = setup(true, false);
+    menu.refresh(); menu.opened(); menu.size(&mut ui());
+    let more = menu.scene.as_ref().expect("scene").more;
+    let pos = (more.0 + 5.0, more.1 + 5.0);
+    let (repaint, after) = menu.input(Ev::Button { button: Button::Left, down: true, pos });
+    assert!(repaint);
+    assert!(matches!(after, After::Nothing));
+    assert_eq!(menu.pressed, Some(Hit::More));
+    let (repaint, after) = menu.input(Ev::Button { button: Button::Left, down: false, pos: (0.0, 0.0) });
+    assert!(repaint);
+    assert!(matches!(after, After::Nothing));
+    assert_eq!(menu.pressed, None);
+    assert_eq!(menu.page, Page::Main);
+}
+
+#[test]
+fn busy_location_cannot_be_activated() {
+    let (mut menu, _temp, _, _) = setup(true, false);
+    menu.refresh(); menu.opened(); menu.size(&mut ui());
+    let location = menu.scene.as_ref().expect("scene").update;
+    menu.busy = true;
+    let pos = (location.0 + 5.0, location.1 + 5.0);
+    assert_eq!(menu.hit(pos), None);
+    assert!(matches!(menu.activate(Hit::Location), After::Nothing));
+    assert_eq!(menu.page, Page::Main);
+}
+
 struct LocationNet { calls: Arc<AtomicUsize>, empty_wifi: bool }
 impl Net for LocationNet {
     fn wifi_list(&self) -> Result<String, String> {
@@ -346,19 +375,44 @@ fn wifi_update_with_ip_guess_keeps_saved_place() {
 }
 
 #[test]
-#[ignore = "writes two weather pictures for review"]
+#[ignore = "writes weather pictures for review"]
 fn picture() {
     let (mut menu, _temp, _, _) = setup(true, false);
-    menu.icons_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root")
-        .join("setup/desktop/share/sky-desktop/weather"));
+    menu.icons_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("vendor/setup/desktop/share/sky-desktop/weather"));
     menu.refresh(); menu.opened();
     let mut ui = ui();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures");
+    let stage = std::env::var("PICTURES_STAGE").unwrap_or_else(|_| "after".into());
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures").join(stage);
     fs::create_dir_all(&path).expect("picture directory");
     menu.render(&mut ui, 1.4).expect("weather picture").save_png(path.join("weather@1.4.png")).expect("save weather");
+    menu.hover = Some(Hit::More);
+    menu.render(&mut ui, 1.4).expect("more hover picture").save_png(path.join("weather-more-hover@1.4.png")).expect("save more hover");
+    menu.hover = None;
+    menu.pressed = Some(Hit::Location);
+    menu.render(&mut ui, 1.4).expect("location press picture").save_png(path.join("weather-location-pressed@1.4.png")).expect("save location press");
+    menu.pressed = None;
+    menu.set_scroll(248.0);
+    menu.hover = Some(Hit::Bar);
+    menu.render(&mut ui, 1.4).expect("bar hover picture").save_png(path.join("weather-bar-hover@1.4.png")).expect("save bar hover");
+    menu.hover = None;
+    menu.scroll = 0.0;
     menu.busy = true;
     menu.status = menu.strings.t("weather.updating_location").into();
     menu.render(&mut ui, 1.4).expect("status picture").save_png(path.join("weather-status@1.4.png")).expect("save status");
+    menu.busy = false;
+    menu.status.clear();
+    menu.activate(Hit::Location);
+    menu.cities = [
+        ("Sampleburg", "North District", 12.0),
+        ("Sampleton", "South District", 13.0),
+        ("Example City", "Central District", 14.0),
+    ].into_iter().map(|(name, admin, lat)| City {
+        name: name.into(), admin: Some(admin.into()), country: "Example Country".into(),
+        lat, lon: 34.0, zone: None,
+    }).collect();
+    menu.hover = Some(Hit::City(1));
+    menu.render(&mut ui, 1.4).expect("city hover picture").save_png(path.join("weather-city-hover@1.4.png")).expect("save city hover");
 }
 
 
