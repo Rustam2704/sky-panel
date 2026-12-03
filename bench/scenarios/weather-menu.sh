@@ -55,13 +55,13 @@ run_scenario() {
 
     echo 'STEP 3: the forecast file loses its hourly part: the open window becomes the short one'
     n=$(log_n); weather_cache plain 11.0; sleep 1.5
-    expect_ev "$n" 'event=own-menu state=placed .* size=552x147' 1 'step 3: the open window is 552x147 now' || rc=1
+    expect_ev "$n" 'event=own-menu state=resized .* size=552x147' 1 'step 3: the open window is 552x147 now' || rc=1
     expect_ev "$n" 'event=weather-fetch' 0 'step 3: no forecast request started by the change' || rc=1
     shotm weather-menu-short
 
     echo 'STEP 4: the hourly part is back: the open window is the list again'
     n=$(log_n); weather_cache hourly 4.0; sleep 1.5
-    expect_ev "$n" 'event=own-menu state=placed .* size=552x753' 1 'step 4: the open window is 552x753 again' || rc=1
+    expect_ev "$n" 'event=own-menu state=resized .* size=552x753' 1 'step 4: the open window is 552x753 again' || rc=1
     shotm weather-menu-again
 
     echo 'STEP 5: a second click on the item closes it'
