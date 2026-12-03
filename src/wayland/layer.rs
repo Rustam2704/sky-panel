@@ -27,7 +27,7 @@ use crate::geometry::{self, Placement};
 use crate::items::{Feed, FireAssets, Scene, SceneInputs};
 use crate::log;
 use crate::dbus::popupstate;
-use crate::render::frame::{merge, BufferError, Canvas, Damage, IRect};
+use crate::render::frame::{BufferError, Canvas, Damage, IRect};
 use super::surfaces::{AreaInfo, AreaRef};
 use super::input::{opacity, press_flips_underline, Area, Button, Effect, Ev, HitTable, Interaction, Source};
 use crate::items::tray::{TrayChange, TrayEntry, TrayEvent};
@@ -448,18 +448,18 @@ impl Panel {
         if !self.draw.visible {
             return;
         }
-        if let Some(d) = self.draw.scene.as_mut().and_then(Scene::on_fire_tick) {
-            self.commit_damage(d, env);
+        if let Some(d) = self.draw.scene.as_mut().map(Scene::on_fire_tick).filter(|d| !d.is_empty()) {
+            self.commit_damages(&d, env);
         }
     }
 
-    /// A wall second: damage of the clock's picture only (nothing when the picture did not change).
+    /// A wall second: damage of each clock-driven picture that changed.
     pub fn clock_tick(&mut self, now: f64, env: &mut DrawEnv<'_>) {
         if !self.draw.visible {
             return;
         }
-        if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.on_second(now)) {
-            self.commit_damage(d, env);
+        if let Some(d) = self.draw.scene.as_mut().map(|s| s.on_second(now)).filter(|d| !d.is_empty()) {
+            self.commit_damages(&d, env);
         }
         // a new day can change the date's width: the panel is laid out again
         self.relayout_if_needed(env);
@@ -475,15 +475,13 @@ impl Panel {
         }
     }
 
-    /// A fact from a data source (the caller has already given it to `env.inputs.live`). The picture that changed is committed; a
+    /// A fact from a data source (the caller has already given it to `env.inputs.live`). The pictures that changed are committed; a
     /// hidden panel (screen off, fullscreen) keeps the damage for when it is shown. When the fact changes a natural picture the
     /// panel is laid out again and drawn whole.
     pub fn feed(&mut self, feed: &Feed, now_ms: i64, env: &mut DrawEnv<'_>) {
         let Some(scene) = self.draw.scene.as_mut() else { return };
         let mut damage = scene.feed(feed, now_ms);
-        if let Some(r) = scene.repaint_static(env.inputs.text.as_mut()) {
-            damage.add(r);
-        }
+        damage.add_all(&scene.repaint_static(env.inputs.text.as_mut()));
         if scene.needs_relayout(&env.inputs.live) {
             self.draw.built_for = None;
             self.present(env);
@@ -538,9 +536,9 @@ impl Panel {
             return;
         }
         let now = env.inputs.now();
-        let moved = self.draw.scene.as_mut().and_then(|s| s.on_second(now));
+        let moved = self.draw.scene.as_mut().map(|s| s.on_second(now));
         if let Some(d) = moved {
-            self.draw.pending.add(d);
+            self.draw.pending.add_all(&d);
         }
         if !self.draw.pending.is_empty() {
             self.flush(env);
@@ -549,9 +547,9 @@ impl Panel {
 
     /// A new fire index / directory: sprites that were drawn may be gone, new ones may appear.
     pub fn set_fire(&mut self, assets: &FireAssets, env: &mut DrawEnv<'_>) {
-        if let Some(d) = self.draw.scene.as_mut().and_then(|s| s.set_fire(assets)) {
+        if let Some(d) = self.draw.scene.as_mut().map(|s| s.set_fire(assets)).filter(|d| !d.is_empty()) {
             self.log_scene();
-            self.commit_damage(d, env);
+            self.commit_damages(&d, env);
         }
     }
 
@@ -665,11 +663,11 @@ impl Panel {
 
     fn apply_input(&mut self, fx: &[Effect], env: &mut DrawEnv<'_>) -> Vec<PanelAction> {
         let (Some(i), Some(scene)) = (self.draw.interaction.as_ref(), self.draw.scene.as_mut()) else { return Vec::new() };
-        let mut damage = None;
+        let mut damage = Damage::new();
         let mut actions = Vec::new();
         for e in fx {
             log_effect(i, e);
-            damage = merge(damage, visual(scene, e));
+            damage.add_all(&visual(scene, e));
             // step 3.5: a click on a digit asks for that desktop (`QueueSwitch(<this output>, n)`, IND:714)
             if let Effect::Click { area, button: Button::Left, .. } = e
                 && let Some(a) = i.table().areas.get(*area)
@@ -679,9 +677,9 @@ impl Panel {
                 actions.push(PanelAction::SwitchDesktop(n));
             }
         }
-        damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
-        if let Some(d) = damage {
-            self.commit_damage(d, env);
+        damage.add_all(&scene.repaint_static(env.inputs.text.as_mut()));
+        if !damage.is_empty() {
+            self.commit_damages(&damage, env);
         }
         actions
     }
@@ -690,10 +688,10 @@ impl Panel {
     pub fn output_named(&mut self, env: &mut DrawEnv<'_>) {
         self.draw.strip_dirty = true;
         let Some(scene) = self.draw.scene.as_mut() else { return };
-        let damage = scene.set_output(self.output_name.as_deref());
-        let damage = merge(damage, scene.repaint_static(env.inputs.text.as_mut()));
-        if let Some(d) = damage {
-            self.commit_damage(d, env);
+        let mut damage = scene.set_output(self.output_name.as_deref());
+        damage.add_all(&scene.repaint_static(env.inputs.text.as_mut()));
+        if !damage.is_empty() {
+            self.commit_damages(&damage, env);
         }
     }
 
@@ -775,12 +773,12 @@ impl Panel {
 }
 
 /// What an effect changes in the picture (the light of an item, the popup underline); everything else is only logged.
-fn visual(scene: &mut Scene, e: &Effect) -> Option<IRect> {
+fn visual(scene: &mut Scene, e: &Effect) -> Damage {
     match e {
-        Effect::Lit { area, on } => scene.set_lit(*area, *on),
+        Effect::Lit { area, on } => scene.set_lit(*area, *on).map_or_else(Damage::new, Damage::of),
         Effect::Underline { area, on: true } => scene.set_underline(Some(*area)),
         Effect::Underline { area, on: false } if scene.underline() == Some(*area) => scene.set_underline(None),
-        _ => None,
+        _ => Damage::new(),
     }
 }
 

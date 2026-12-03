@@ -18,7 +18,7 @@ use super::live::{Dynamic, Feed, Live};
 use super::{Item, Placeholder, StaticCx};
 use crate::data::fire::FireIndex;
 use crate::layout::{self, Params, Slot, SlotKind, TrayWidths};
-use crate::render::frame::{copy_rect, merge, Damage, IRect};
+use crate::render::frame::{copy_rect, Damage, IRect};
 use crate::render::text::TextEngine;
 use crate::settings::pyvalue::{self, Value};
 use crate::settings::{self, Config, DesktopDirs, EffItem, Env, SystemFcMatch};
@@ -414,18 +414,26 @@ impl Scene {
     }
 
     /// Step 3.5: the connector name of this scene's output reaches the items that look themselves up by it (the strip).
-    pub fn set_output(&mut self, name: Option<&str>) -> Option<IRect> {
-        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.set_output(name)))
+    pub fn set_output(&mut self, name: Option<&str>) -> Damage {
+        let mut damage = Damage::new();
+        for item in &mut self.items {
+            if let Some(r) = item.set_output(name) {
+                damage.add(r);
+            }
+        }
+        damage
     }
 
-    /// Step 3.5: items whose static part changed (digits of the strip) draw it again into the static layer; the changed rectangle.
+    /// Step 3.5: items whose static part changed (digits of the strip) draw it again into the static layer; the changed rectangles.
     /// Call before committing any damage that came from a fact or a light change.
-    pub fn repaint_static(&mut self, text: Option<&mut TextEngine>) -> Option<IRect> {
+    pub fn repaint_static(&mut self, text: Option<&mut TextEngine>) -> Damage {
         let mut text = text;
-        let mut damage = None;
+        let mut damage = Damage::new();
         for item in &mut self.items {
             let mut cx = StaticCx { layer: &mut self.base, dpr: self.dpr, text: text.as_deref_mut() };
-            damage = merge(damage, item.repaint_static(&mut cx));
+            if let Some(r) = item.repaint_static(&mut cx) {
+                damage.add(r);
+            }
         }
         damage
     }
@@ -446,22 +454,29 @@ impl Scene {
         self.underline
     }
 
-    /// The popup underline moved (`None` = no popup): old and new rectangle.
-    pub fn set_underline(&mut self, area: Option<usize>) -> Option<IRect> {
+    /// The popup underline moved (`None` = no popup): old and new rectangles.
+    pub fn set_underline(&mut self, area: Option<usize>) -> Damage {
         if self.underline == area {
-            return None;
+            return Damage::new();
         }
         let old = self.underline_rect();
         let old_area = self.underline;
         self.underline = area;
         // the tray's underline is its own (`TrayButton::set_open`), the others' is drawn by `paint_rect`
         let tray = |s: &Scene, a: Option<usize>| a.and_then(|a| s.hits.areas.get(a)).is_some_and(|a| a.kind == "tray");
-        let mut damage = merge(old, self.underline_rect());
+        let mut damage = Damage::new();
+        if let Some(r) = old {
+            damage.add(r);
+        }
+        if let Some(r) = self.underline_rect() {
+            damage.add(r);
+        }
         for (a, open) in [(old_area, false), (area, true)] {
             if tray(self, a)
                 && let Some(t) = &self.tray
+                && let Some(r) = t.button.borrow_mut().set_open(open)
             {
-                damage = merge(damage, t.button.borrow_mut().set_open(open));
+                damage.add(r);
             }
         }
         damage
@@ -501,14 +516,26 @@ impl Scene {
         self.dynamic != live.dynamic() || self.items.iter().any(|i| i.needs_relayout())
     }
 
-    /// A wall second: the rectangle that changed.
-    pub fn on_second(&mut self, unix_secs: f64) -> Option<IRect> {
-        self.items.iter_mut().filter(|i| i.wants_clock()).fold(None, |acc, i| merge(acc, i.on_second(unix_secs)))
+    /// A wall second: the rectangles that changed.
+    pub fn on_second(&mut self, unix_secs: f64) -> Damage {
+        let mut damage = Damage::new();
+        for item in self.items.iter_mut().filter(|i| i.wants_clock()) {
+            if let Some(r) = item.on_second(unix_secs) {
+                damage.add(r);
+            }
+        }
+        damage
     }
 
-    /// One 60 ms fire step: the rectangle that changed.
-    pub fn on_fire_tick(&mut self) -> Option<IRect> {
-        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.on_fire_tick()))
+    /// One 60 ms fire step: the rectangles that changed.
+    pub fn on_fire_tick(&mut self) -> Damage {
+        let mut damage = Damage::new();
+        for item in &mut self.items {
+            if let Some(r) = item.on_fire_tick() {
+                damage.add(r);
+            }
+        }
+        damage
     }
 
     pub fn wants_clock(&self) -> bool {
@@ -523,10 +550,16 @@ impl Scene {
         self.items.iter_mut().for_each(|i| i.set_fire_visible(visible));
     }
 
-    /// New fire index / directory: the rectangle whose picture may differ now.
-    pub fn set_fire(&mut self, assets: &FireAssets) -> Option<IRect> {
+    /// New fire index / directory: the rectangles whose pictures may differ now.
+    pub fn set_fire(&mut self, assets: &FireAssets) -> Damage {
         let dpr = self.dpr;
-        self.items.iter_mut().fold(None, |acc, i| merge(acc, i.set_fire(assets, dpr)))
+        let mut damage = Damage::new();
+        for item in &mut self.items {
+            if let Some(r) = item.set_fire(assets, dpr) {
+                damage.add(r);
+            }
+        }
+        damage
     }
 
     /// How often the digits were drawn into the static layer (not per tick); test and bench observable.
@@ -630,11 +663,10 @@ mod tests {
             let mut damage_total = Damage::new();
             for step in 1..=40u32 {
                 // the two inputs arrive as separate events and are added to the pending damage separately
-                let fire_damage = scene.on_fire_tick().expect("a fire tick always changes something");
-                let clock_damage = (step % 5 == 0).then(|| scene.on_second(100.0 + f64::from(step / 5))).flatten();
-                let mut pending = Damage::of(fire_damage);
-                if let Some(c) = clock_damage {
-                    pending.add(c);
+                let mut pending = scene.on_fire_tick();
+                assert!(!pending.is_empty(), "a fire tick always changes something");
+                if step % 5 == 0 {
+                    pending.add_all(&scene.on_second(100.0 + f64::from(step / 5)));
                 }
                 damage_total.add_all(&pending);
                 for r in pending.rects() {
@@ -666,6 +698,12 @@ mod tests {
         fn on_tick(&mut self, _now_ms: i64) -> Option<IRect> {
             Some(self.0)
         }
+        fn wants_clock(&self) -> bool {
+            true
+        }
+        fn on_second(&mut self, _unix_secs: f64) -> Option<IRect> {
+            Some(self.0)
+        }
     }
 
     /// P93: ONE event (or one tick) that changes two far-apart items damages two small rectangles, not the box between them.
@@ -688,6 +726,32 @@ mod tests {
         assert_eq!(scene.feed(&Feed::Layout(None), 0).rects().len(), 1);
     }
 
+    #[test]
+    fn one_second_that_changes_two_far_apart_items_gives_two_rectangles() {
+        let (_d, fire) = fire_dir();
+        let (mut scene, _) = build(1.4, fire);
+        let (left, right) = (IRect::new(100, 8, 140, 40), IRect::new(1500, 8, 1540, 40));
+        scene.items = vec![Box::new(Changer(left)), Box::new(Changer(right))];
+        let damage = scene.on_second(0.0);
+        assert_eq!(damage.rects(), &[left, right]);
+        assert!(damage.area() * 10 < i64::from(left.union(right).width()) * i64::from(left.union(right).height()));
+    }
+
+    #[test]
+    fn moving_underline_between_far_apart_items_gives_two_rectangles() {
+        let (_d, fire) = fire_dir();
+        let (mut scene, _) = build(1.4, fire);
+        let areas = &scene.hit_table().areas;
+        let (left, _) = areas.iter().enumerate().filter_map(|(i, a)| a.underline.map(|r| (i, r.x))).min_by(|a, b| a.1.total_cmp(&b.1)).expect("left underline");
+        let (right, _) = areas.iter().enumerate().filter_map(|(i, a)| a.underline.map(|r| (i, r.x))).max_by(|a, b| a.1.total_cmp(&b.1)).expect("right underline");
+        scene.set_underline(Some(left));
+        let old = scene.underline_rect().expect("old underline");
+        let damage = scene.set_underline(Some(right));
+        let new = scene.underline_rect().expect("new underline");
+        assert!(new.x0 - old.x1 > 100, "underlines should be far apart: {old:?}, {new:?}");
+        assert_eq!(damage.rects(), &[old, new]);
+    }
+
     // parity: LIF-007
     #[test]
     fn a_hidden_fire_leaves_nothing_to_tick_and_the_second_is_the_only_input() {
@@ -695,9 +759,9 @@ mod tests {
         let (mut scene, _) = build(1.4, fire);
         scene.set_fire_visible(false);
         assert!(!scene.fire_running());
-        assert_eq!(scene.on_fire_tick(), None);
-        let first = scene.on_second(10.0).expect("first second");
-        assert_eq!(scene.on_second(10.4), None);
+        assert!(scene.on_fire_tick().is_empty());
+        let first = scene.on_second(10.0);
+        assert!(scene.on_second(10.4).is_empty());
         assert!(!first.is_empty());
         scene.set_fire_visible(true);
         assert!(scene.fire_running());
@@ -707,8 +771,8 @@ mod tests {
     fn the_clock_damage_is_the_clock_picture_and_the_fire_damage_lies_inside_the_strip_column() {
         let (_d, fire) = fire_dir();
         let (mut scene, _) = build(1.4, fire);
-        let fire_rect = scene.on_fire_tick().expect("fire");
-        let clock_rect = scene.on_second(5.0).expect("clock");
+        let fire_rect = scene.on_fire_tick().rects()[0];
+        let clock_rect = scene.on_second(5.0).rects()[0];
         assert!(fire_rect.intersect(clock_rect).is_empty());
         let cell = scene.strip_cells().expect("strip")[0];
         assert!(fire_rect.x0 >= (cell.x * 1.4) as i32 - 12 && fire_rect.x1 <= (cell.right() * 1.4) as i32 + 12, "{fire_rect:?}");
@@ -735,13 +799,13 @@ mod tests {
         }).count();
         assert!(lit(&canvas) > 100, "the digits are in the picture");
         for step in 0..60u32 {
-            if let Some(d) = scene.on_fire_tick() {
+            for &d in scene.on_fire_tick().rects() {
                 scene.paint_rect(&mut canvas, d);
             }
-            if step % 4 == 0
-                && let Some(d) = scene.on_second(f64::from(step))
-            {
-                scene.paint_rect(&mut canvas, d);
+            if step % 4 == 0 {
+                for &d in scene.on_second(f64::from(step)).rects() {
+                    scene.paint_rect(&mut canvas, d);
+                }
             }
         }
         assert_eq!(scene.static_paints(), 2, "60 fire ticks and 15 seconds drew no glyph");
@@ -798,8 +862,11 @@ mod tests {
         assert_ne!(canvas.data(), &rest[..], "lit is brighter than the 0.62 rest");
         let fx = inter.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
         assert!(fx.iter().any(|e| matches!(e, Effect::Press { .. })) && fx.iter().any(|e| matches!(e, Effect::Underline { on: true, .. })), "{fx:?}");
-        let d = scene.set_underline(inter.underline()).expect("underline damage");
-        scene.paint_rect(&mut canvas, d);
+        let d = scene.set_underline(inter.underline());
+        assert!(!d.is_empty(), "underline damage");
+        for &r in d.rects() {
+            scene.paint_rect(&mut canvas, r);
+        }
         let tray_px = scene.tray_mut().expect("handle").underline_px();
         let at = ((tray_px.y0 + 1) as usize * canvas.width() as usize + (tray_px.x0 + 5) as usize) * 4;
         assert_eq!(&canvas.data()[at..at + 3], &[0x39, 0xa3, 0xda], "underline row of the tray");
@@ -822,12 +889,13 @@ mod tests {
             let before = canvas.clone();
             let area = scene.hit_table().areas.iter().position(|a| a.kind == "wifi").expect("wifi area");
             let pic = scene.hit_table().areas[area].underline.expect("wifi picture");
-            let damage = scene.set_underline(Some(area)).expect("underline damage");
-            scene.paint_rect(&mut canvas, damage);
+            let damage = scene.set_underline(Some(area));
+            assert_eq!(damage.rects().len(), 1, "underline damage");
+            scene.paint_rect(&mut canvas, damage.rects()[0]);
             // the rectangle: the picture's width, 4/1.4 logical px high, ending at the slot's bottom (43)
             let (x0, x1) = ((pic.x * dpr).round() as i32, ((pic.x + pic.w) * dpr).round() as i32);
             let (y0, y1) = (((43.0 - 4.0 / 1.4) * dpr).round() as i32, (43.0 * dpr).round() as i32);
-            assert_eq!(damage, IRect::new(x0, y0, x1, y1), "dpr {dpr}");
+            assert_eq!(damage.rects(), &[IRect::new(x0, y0, x1, y1)], "dpr {dpr}");
             let px = |c: &Pixmap, x: i32, y: i32| {
                 let p = c.pixel(x as u32, y as u32).expect("pixel");
                 (p.red(), p.green(), p.blue(), p.alpha())
@@ -845,12 +913,17 @@ mod tests {
             assert_eq!(canvas.data(), full.data(), "dpr {dpr}");
             // moving it: both rectangles are damage; clearing restores the picture
             let other = scene.hit_table().areas.iter().position(|a| a.kind == "audio").expect("audio area");
-            let moved = scene.set_underline(Some(other)).expect("moved");
-            assert!(moved.contains(&damage));
-            scene.paint_rect(&mut canvas, moved);
-            let cleared = scene.set_underline(None).expect("cleared");
-            scene.paint_rect(&mut canvas, cleared);
-            assert_eq!(scene.set_underline(None), None, "idempotent");
+            let moved = scene.set_underline(Some(other));
+            assert!(moved.rects().iter().any(|r| r.contains(&damage.rects()[0])));
+            for &r in moved.rects() {
+                scene.paint_rect(&mut canvas, r);
+            }
+            let cleared = scene.set_underline(None);
+            assert!(!cleared.is_empty(), "cleared");
+            for &r in cleared.rects() {
+                scene.paint_rect(&mut canvas, r);
+            }
+            assert!(scene.set_underline(None).is_empty(), "idempotent");
             assert_eq!(canvas.data(), before.data(), "no trace of the underline is left");
         }
     }
