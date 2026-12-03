@@ -72,6 +72,11 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     if [[ -d $BENCH_OWNER_HOME/.local/share/sky-desktop/fire ]]; then
         mkdir -p "$HOME/.local/share/sky-desktop" && cp -r "$BENCH_OWNER_HOME/.local/share/sky-desktop/fire" "$HOME/.local/share/sky-desktop/"
     fi
+    # the user fonts the panel loads from ~/.local/share/fonts (Consolas, Diablo: setup installs them on the owner's machine): a copy,
+    # for the same reason; without them the items drawn in those fonts are left out of the scene (scenario scene)
+    if [[ -d $BENCH_OWNER_HOME/.local/share/fonts ]]; then
+        mkdir -p "$HOME/.local/share" && cp -r "$BENCH_OWNER_HOME/.local/share/fonts" "$HOME/.local/share/"
+    fi
     # the dock's Telegram click runs the panel's own toggle (src/dbus/telegram_toggle.rs) unless SKY_TELEGRAM_TOGGLE names a program:
     # in EVERY scenario that is a stand-in that only logs the call (the bench never reaches a real KWin script or the owner's Telegram)
     printf '#!/bin/sh\necho "sky-telegram-toggle $*" >>"%s/spawn.log"\n' "$run_dir" >"$run_dir/bin/fake-telegram-toggle"
