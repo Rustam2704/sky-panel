@@ -56,7 +56,7 @@ fn setup(cached: bool, fails: bool) -> (WeatherMenu, Temp, mpsc::Receiver<()>, A
     fs::create_dir_all(temp.0.join("sky-genmon")).expect("screen directory");
     fs::write(temp.0.join("sky-genmon/panel-screen.json"), r#"{"reference":1.4}"#).expect("screen scale");
     fs::create_dir_all(temp.0.join("config")).expect("config directory");
-    fs::write(temp.0.join("config/weather-place"), "Zhytomyr, Ukraine\n").expect("place");
+    fs::write(temp.0.join("config/weather"), "50.2547 28.6587\nZhytomyr, Ukraine\n").expect("location");
     if cached { temp.store(&forecast()); }
     let (tx, rx) = mpsc::channel();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -326,15 +326,15 @@ fn choose_city_updates_place_and_returns_to_main() {
     assert!(!menu.busy);
     assert_eq!(menu.status, "Location updated: Sampleburg, Example Country");
     assert!(menu.search.value.is_empty());
-    assert_eq!(fs::read_to_string(temp.0.join("config/weather-place")).expect("saved place").trim(),
-        "Sampleburg, Example Country");
+    assert_eq!(fs::read_to_string(temp.0.join("config/weather")).expect("saved location"),
+        "12.0 34.0\nSampleburg, Example Country\n");
 }
 
 #[test]
 fn wifi_update_with_ip_guess_keeps_saved_place() {
     let (mut menu, temp, wake, _) = setup_location(true);
     open_location(&mut menu);
-    let before = fs::read_to_string(temp.0.join("config/weather-place")).expect("original place");
+    let before = fs::read_to_string(temp.0.join("config/weather")).expect("original location");
     assert!(matches!(menu.activate(Hit::WifiUpdate), After::Nothing));
     assert!(menu.busy);
     wake.recv_timeout(Duration::from_secs(5)).expect("location wake");
@@ -342,7 +342,7 @@ fn wifi_update_with_ip_guess_keeps_saved_place() {
     assert_eq!(menu.page, Page::Location);
     assert!(!menu.busy);
     assert_eq!(menu.status, "Not found by Wi-Fi (IP says Example City, Example Country). Choose a city:");
-    assert_eq!(fs::read_to_string(temp.0.join("config/weather-place")).expect("unchanged place"), before);
+    assert_eq!(fs::read_to_string(temp.0.join("config/weather")).expect("unchanged location"), before);
 }
 
 #[test]

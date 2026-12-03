@@ -2,7 +2,8 @@
 //! renamed over it, so a reader never sees a half-written target. The temporary file is the writer's own (`<name>.tmp.<pid>.<n>`:
 //! the process and a counter of this process), so two writers of the same target - two processes, or two threads of one (the
 //! panel's weather menu and `sky-panel weather-locate`, S2-5) - never write into or rename away each other's file; it is removed
-//! when the write or the rename failed. Which writer's text stays is the order of their renames.
+//! when the write or the rename failed. Weather coordinates and place share one target, so each rename publishes a complete pair.
+//! Which writer's text stays is the order of their renames.
 
 use std::fs;
 use std::io;
