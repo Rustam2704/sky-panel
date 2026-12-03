@@ -26,11 +26,15 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("weather-locate") {
         std::process::exit(sky_panel::data::weather_menu::locate_main());
     }
+    #[cfg(feature = "telegram")]
+    if args.get(1).map(String::as_str) == Some("telegram") {
+        std::process::exit(sky_panel::telegram::cli(&args[2..]));
+    }
     // Any other word is a mistake, not a panel start: a second live panel over the running one is never what was meant
     // (05.11: `sky-panel --help` started one). Usage goes out, nothing is drawn.
     if let Some(word) = args.get(1) {
         let help = matches!(word.as_str(), "--help" | "-h" | "help");
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings [--page icons|look|updates] [--note <text>] open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel weather-locate         find the place by Wi-Fi (Apple, then beacondb), store it, refresh the forecast; print the place\n       sky-panel --version              print the build version\n       sky-panel platform               print the update platform\n       sky-panel package <dir>          seal a package and print its id\n       sky-panel install <dir> [--prefix <P>] install a package\n       sky-panel update [--check|--back] [--reopen-settings] check, install, or go back");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings [--page icons|look|updates] [--note <text>] open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel weather-locate         find the place by Wi-Fi (Apple, then beacondb), store it, refresh the forecast; print the place\n       sky-panel telegram login         authorize the Telegram account\n       sky-panel telegram count [--list] print the unread total and optional per-chat details\n       sky-panel telegram logout        sign out and delete the session\n       sky-panel --version              print the build version\n       sky-panel platform               print the update platform\n       sky-panel package <dir>          seal a package and print its id\n       sky-panel install <dir> [--prefix <P>] install a package\n       sky-panel update [--check|--back] [--reopen-settings] check, install, or go back");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }

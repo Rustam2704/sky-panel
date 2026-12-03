@@ -33,6 +33,11 @@ zbus = "5"
 libpulse-binding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+grammers-client = { version = "0.12", optional = true, default-features = false }
+grammers-session = { version = "0.12", optional = true, default-features = false, features = ["serde"] }
+grammers-mtsender = { version = "0.12", optional = true }
+grammers-tl-types = { version = "0.12", optional = true }
+tokio = { version = "1", optional = true, features = ["rt", "time", "sync", "macros"] }
 # 1.5 (M8): timerfd on CLOCK_REALTIME with TFD_TIMER_CANCEL_ON_SET for the wall-second clock
 rustix = { version = "1", features = ["time", "net", "fs", "event", "process"] }
 # ping (data/ping.rs): the kernel's send/receive stamps of the ICMP socket (SO_TIMESTAMPING, sendmsg/recvmsg control data),
@@ -58,11 +63,13 @@ sky-testbus = { path = "vendor/setup/rust/sky-testbus" }
 # Consolas font, the GPU mask) run with this feature; `make test` turns it on. Without it they are listed as ignored, so a build
 # where setup is absent (GitHub) runs the rest.
 [features]
-default = ["update"]
+default = ["update", "telegram"]
 # `sky_panel::update` and the program's install/update commands. The programs that take the library by path (the calendar,
 # setup's sky-genmond and open-path) can leave it out with `default-features = false`.
 update = ["dep:rustam-update", "dep:rustam-build"]
 owner-samples = []
+# The panel's own Telegram client (`sky_panel::telegram`): the unread badge counted over all not-muted chats, archive included.
+telegram = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender", "dep:grammers-tl-types", "dep:tokio"]
 
 [lints.clippy]
 unwrap_used = "deny"
