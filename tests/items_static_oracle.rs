@@ -282,7 +282,7 @@ fn command_text_through_render_text_is_byte_equal_to_the_qt_pictures() -> R {
             let style = command_style(dpr);
             let run = e.shape(string, &style);
             let (w, h) = (((run.width.ceil() + 2.0) * dpr).round() as i32, ((run.height.ceil() + 2.0) * dpr).round() as i32);
-            let got = sky_panel::items::command::render_text(&mut e, string, &style, (1.0, 1.0), IRect::new(0, 0, w, h), [0, 0, 0, 0]).ok_or("render_text")?;
+            let got = sky_panel::items::command::render_text(&mut e, &run, &style, (1.0, 1.0), IRect::new(0, 0, w, h), [0, 0, 0, 0]).ok_or("render_text")?;
             assert_eq!((got.width(), got.height()), (want.width(), want.height()), "size {rel}");
             let worst = got.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
             let differing = got.data().iter().zip(want.data()).filter(|(a, b)| a != b).count();
