@@ -124,16 +124,19 @@ async fn count_command(client: &Client, list: bool) -> Result<()> {
     if list {
         for item in &dialogs {
             let d = &item.count;
-            if d.unread_count <= 0 && !d.unread_mark { continue; }
             let muted = count::is_muted(d, defaults, now);
-            let why = if d.mute_until.is_some() { "own mute_until" }
-                else if defaults.for_kind(d.kind).is_some() { "scope default" }
-                else if item.silent { "silent-only" } else { "none" };
+            if d.unread_count <= 0 && !d.unread_mark && !(item.forum && !muted) { continue; }
+            let why = match (d.mute_until, defaults.for_kind(d.kind)) {
+                (Some(until), _) => format!("own mute_until={until}"),
+                (None, Some(until)) => format!("scope default mute_until={until}"),
+                (None, None) if item.silent => "silent-only".to_string(),
+                (None, None) => "none".to_string(),
+            };
             let title = item.title.replace(['\n', '\r', '\t'], " ");
-            println!("{}\t{}\t{}\tunread_count={}\tunread_mark={}\tmuted={} ({})",
+            println!("{}\t{}{}\t{}\tunread_count={}\tunread_mark={}\tmentions={}\tmuted={} ({})",
                 match d.folder { Folder::Main => "main", Folder::Archive => "archive" },
-                match d.kind { Kind::User => "user", Kind::Group => "group", Kind::Channel => "channel" },
-                title, d.unread_count, d.unread_mark, if muted { "yes" } else { "no" }, why);
+                match d.kind { Kind::User => "user", Kind::Group => "group", Kind::Channel => "channel" }, if item.forum { "/forum" } else { "" },
+                title, d.unread_count, d.unread_mark, item.mentions, if muted { "yes" } else { "no" }, why);
         }
     }
     println!("{}", count::count(dialogs.iter().map(|d| d.count), defaults, now));

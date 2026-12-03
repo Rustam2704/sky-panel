@@ -15,6 +15,9 @@ pub struct ScannedDialog {
     pub count: Dialog,
     pub title: String,
     pub silent: bool,
+    /// A supergroup with topics: Telegram keeps its unread state per topic.
+    pub forum: bool,
+    pub mentions: i32,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -120,10 +123,11 @@ pub async fn scan(client: &Client) -> Result<Vec<ScannedDialog>> {
                 }
                 if !seen.insert(key(&dialog.peer)) { continue; }
                 let (title, kind) = title_and_kind(&dialog.peer, &users, &chats)?;
+                let forum = matches!(key(&dialog.peer), Key::Channel(id) if chats.iter().any(|c| matches!(c, tl::enums::Chat::Channel(ch) if ch.id == id && ch.forum)));
                 let tl::enums::PeerNotifySettings::Settings(settings) = dialog.notify_settings;
                 output.push(ScannedDialog {
                     count: Dialog { folder, kind, unread_count: dialog.unread_count, unread_mark: dialog.unread_mark, mute_until: settings.mute_until },
-                    title, silent: settings.silent == Some(true),
+                    title, silent: settings.silent == Some(true), forum, mentions: dialog.unread_mentions_count,
                 });
             }
             if page_len < 100 || expected.is_some_and(|total| seen.len() >= total.max(0) as usize) { break; }
