@@ -1,6 +1,6 @@
 [package]
 name = "sky-panel"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Top panel of the Sky desktop in Rust (translation of the Plasma panel + Sky plasmoids; setup/work/2026-11-04-panel-rust)"
 
