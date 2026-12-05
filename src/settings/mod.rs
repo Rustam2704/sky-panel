@@ -69,10 +69,6 @@ pub fn default_items_raw() -> Vec<Value> {
         .map(|&(kind, gap, tray, fixed)| {
             let mut o: Vec<(String, Value)> =
                 vec![("kind".into(), Value::Str(kind.into())), ("visible".into(), Value::Bool(true)), ("gap".into(), Value::Int(gap))];
-            if kind == "sni" {
-                o.push(("id".into(), Value::Str("io.github.fanatic.DemonWatcher".into())));
-                o.push(("desktop_id".into(), Value::Str("io.github.fanatic.DemonWatcher".into())));
-            }
             if let Some(t) = tray {
                 o.push(("tray".into(), Value::Int(t)));
             }
@@ -199,7 +195,7 @@ impl Item {
         let &(k, gap, tray, fixed) = default_row(kind)?;
         Some(Item {
             kind: Kind::Builtin(k.to_string()),
-            id: (kind == "sni").then(|| "io.github.fanatic.DemonWatcher".to_string()),
+            id: None,
             visible: true,
             gap,
             scale: 1.0,
@@ -210,7 +206,7 @@ impl Item {
             exec: None,
             period: None,
             click: None,
-            app: (kind == "sni").then(|| "io.github.fanatic.DemonWatcher".to_string()),
+            app: None,
             width: None,
             by_screen: false,
         })
@@ -248,7 +244,9 @@ impl Item {
             }
             Kind::Builtin(_) => {
                 if self.kind.name() == "sni" {
-                    o.push(("id".into(), Value::Str(self.id.clone().unwrap_or_default())));
+                    if let Some(id) = &self.id {
+                        o.push(("id".into(), Value::Str(id.clone())));
+                    }
                     if let Some(desktop_id) = &self.app {
                         o.push(("desktop_id".into(), Value::Str(desktop_id.clone())));
                     }
@@ -680,7 +678,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
             };
             items.push(Item {
                 kind: Kind::Builtin(kind.to_string()),
-                id: (kind == "sni").then(|| obj_get(item, "id").map(Value::py_str).unwrap_or_else(|| "io.github.fanatic.DemonWatcher".to_string())),
+                id: (kind == "sni").then(|| obj_get(item, "id").map(Value::py_str)).flatten(),
                 visible,
                 gap,
                 scale,
@@ -691,12 +689,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 exec: None,
                 period: None,
                 click: None,
-                app: (kind == "sni").then(|| {
-                    obj_get(item, "desktop_id").map(Value::py_str).or_else(|| {
-                        (obj_get(item, "id").is_none_or(|id| id.as_str() == Some("io.github.fanatic.DemonWatcher")))
-                            .then(|| "io.github.fanatic.DemonWatcher".to_string())
-                    })
-                }).flatten(),
+                app: (kind == "sni").then(|| obj_get(item, "desktop_id").map(Value::py_str)).flatten(),
                 width: None,
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
             });
@@ -1199,6 +1192,18 @@ pub fn effective_line(rows: &[EffItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_sni_has_no_removed_hub_identity() {
+        let item = Item::builtin_default("sni").expect("sni default");
+        assert_eq!(item.id, None);
+        assert_eq!(item.app, None);
+        assert!(obj_get(&item.to_value(), "id").is_none());
+        let raw = default_items_raw();
+        let sni = raw.iter().find(|item| obj_get(item, "kind").and_then(Value::as_str) == Some("sni")).expect("raw sni default");
+        assert!(obj_get(sni, "id").is_none());
+        assert!(obj_get(sni, "desktop_id").is_none());
+    }
 
     // the one test of the process-wide FC_CACHE (a second one would race it: tests run in parallel); it ends with the clear
     // `session_looks_changed` makes before `Ui::load`, which must leave nothing behind

@@ -618,6 +618,9 @@ mod tests {
     fn application_sni_uses_the_dock_icon_size_and_keeps_its_slot() {
         let (_d, fire) = fire_dir();
         let mut inp = inputs(fire);
+        let sni = inp.items.iter_mut().find(|i| i.kind == "sni").expect("sni item");
+        sni.sni_id = Some("org.example.Item".into());
+        sni.app = Some("org.example.Item".into());
         let (logical, size) = ((2057, 47), (2880, 66));
         let empty = Scene::build_with_sni(&mut inp, logical, size, 1.4, &HashMap::new()).expect("scene");
         assert!(empty.sni_present());
@@ -629,7 +632,7 @@ mod tests {
         assert!(empty_sni.slot.w >= dock_size);
         assert!((f64::from(art.y0 + art.y1) / 2.0 - f64::from(size.1) / 2.0).abs() <= 0.5);
 
-        let data = ItemData { key: ":1.2/SNI".into(), id: "io.github.fanatic.DemonWatcher".into(), title: "Demon Watcher".into(), ..ItemData::default() };
+        let data = ItemData { key: ":1.2/SNI".into(), id: "org.example.Item".into(), title: "Example Item".into(), ..ItemData::default() };
         let records = HashMap::from([(data.key.clone(), data)]);
         let present = Scene::build_with_sni(&mut inp, logical, size, 1.4, &records).expect("scene");
         let sni = present.hit_table().areas.iter().find(|a| a.kind == "sni").expect("inline area");
@@ -637,7 +640,7 @@ mod tests {
         assert_eq!(sni.slot.w, empty_sni.slot.w);
         assert_eq!(present.sni.as_ref().expect("indicator").borrow().bounds(), art);
         assert!(sni.slot.right() <= telegram.slot.x);
-        assert_eq!(present.tooltip_of(present.hit_table().areas.iter().position(|a| a.kind == "sni").expect("index"), 0.0).as_deref(), Some("Demon Watcher"));
+        assert_eq!(present.tooltip_of(present.hit_table().areas.iter().position(|a| a.kind == "sni").expect("index"), 0.0).as_deref(), Some("Example Item"));
 
         inp.items.iter_mut().find(|i| i.kind == "sni").expect("sni").app = None;
         let unbound = Scene::build_with_sni(&mut inp, logical, size, 1.4, &HashMap::new()).expect("scene");

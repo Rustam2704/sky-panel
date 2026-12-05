@@ -15,6 +15,7 @@ pub mod telegram_toggle;
 pub mod windowmemory;
 
 use std::os::unix::net::UnixStream;
+use std::sync::OnceLock;
 
 use zbus::address::transport::{Transport, UnixSocket};
 use zbus::blocking::connection::Builder;
@@ -91,6 +92,20 @@ impl Live {
 /// Two sessions in a row that lived shorter than this mean there is no bus to hold on to.
 const SHORT_SESSION: std::time::Duration = std::time::Duration::from_secs(2);
 
+type BusLost = Box<dyn Fn(&'static str, &str) + Send + Sync>;
+static BUS_LOST: OnceLock<BusLost> = OnceLock::new();
+
+/// Install the panel's one bus-loss receiver before starting any listeners.
+pub fn set_bus_lost(callback: impl Fn(&'static str, &str) + Send + Sync + 'static) {
+    assert!(BUS_LOST.set(Box::new(callback)).is_ok(), "bus-loss receiver already installed");
+}
+
+fn report_bus_lost(worker: &'static str, reason: &str) {
+    if let Some(callback) = BUS_LOST.get() {
+        callback(worker, reason);
+    }
+}
+
 /// The ONE rule for a thread that listens to a bus:
 /// 1. a session = `connect()` + `session(conn, &live)` (subscribe, read the start state, loop over `live.messages(&conn)`);
 /// 2. the end of a session (an error or the end of the stream) is an event for the owner, `lost(reason)`, and a `dbus-worker-ended`
@@ -100,7 +115,8 @@ const SHORT_SESSION: std::time::Duration = std::time::Duration::from_secs(2);
 ///    once, the source comes back by itself (`dbus-worker-restarted`). Not "took at least one message": a listener of rare
 ///    signals (settings changes) is silent for hours on a healthy connection;
 /// 4. if it never got to listen (no connection, no subscription, no bus) or two sessions in a row lived under two seconds, there
-///    is no bus: the thread ends (`dbus-worker-stopped`) and the owner keeps what `lost` told it. No timers, no polling;
+///    is no bus: the thread ends (`dbus-worker-stopped`) and reports the loss to the panel, which exits cleanly for systemd to restart.
+///    No timers, no polling;
 /// 5. a session that called [`Live::owner_gone`] (the receiver of its news was dropped) ends the worker quietly: no `lost`, no
 ///    reconnect, one `dbus-worker-done` info line - the end of the worker's owner is not a lost bus.
 pub fn listen(
@@ -138,15 +154,39 @@ fn listen_with<C>(
         log::error("dbus-worker-ended", &[("worker", worker), ("error", &reason), ("messages", &seen.to_string())]);
         if !live.open.get() {
             log::error("dbus-worker-stopped", &[("worker", worker), ("why", "the session never got to listen")]);
+            report_bus_lost(worker, &reason);
             return;
         }
         short_in_a_row = if started.elapsed() < short { short_in_a_row + 1 } else { 0 };
         if short_in_a_row >= 2 {
             log::error("dbus-worker-stopped", &[("worker", worker), ("why", "two short sessions in a row")]);
+            report_bus_lost(worker, &reason);
             return;
         }
         log::warn("dbus-worker-restarted", &[("worker", worker)]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_connect_reports_bus_loss_once_but_owner_gone_does_not() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let owner_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let owner_counted = owner_calls.clone();
+    set_bus_lost(move |worker, _| {
+        if worker == "always-fails" {
+            counted.fetch_add(1, Ordering::SeqCst);
+        } else if worker == "owner-gone" {
+            owner_counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    listen_with("always-fails", SHORT_SESSION, || Err::<(), _>(zbus::Error::Failure("no bus".into())), |_, _| Ok(()), |_| {});
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    listen_with("owner-gone", SHORT_SESSION, || Ok(()), |_, live| { live.owner_gone(); Ok(()) }, |_| {});
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(owner_calls.load(Ordering::SeqCst), 0);
 }
 
 /// A blocking connection to the session bus.

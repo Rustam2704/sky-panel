@@ -220,6 +220,7 @@ pub struct App {
     /// F5a: the background readings of `panel.json` (`settings_live::start`)
     pub(crate) settings_reload: Option<super::settings_live::SettingsReload>,
     pub(crate) exit: bool,
+    bus_lost: bool,
     pub(crate) session: crate::data::sessionconfig::SessionConfig,
 }
 
@@ -298,6 +299,7 @@ impl App {
             coalesce_armed: false,
             settings_reload: None,
             exit: false,
+            bus_lost: false,
             session: start.session,
         })
     }
@@ -508,6 +510,11 @@ impl App {
     /// `KConfigWatcher::configChanged`: the files are read again through the one owner; what differs is applied here (tooltip delay,
     /// startup timeout) or by the consumers that step 2b-2 connects (font, icon theme) — the log names every field that changed.
     pub(crate) fn session_config_changed(&mut self, ev: crate::dbus::kconfig::Changed) {
+        let kde_icons = ev.file == crate::dbus::kconfig::File::KdeGlobals && ev.groups.iter().any(|g| g == "Icons");
+        let kde_general = ev.file == crate::dbus::kconfig::File::KdeGlobals && ev.groups.iter().any(|g| g == "General");
+        if kde_general {
+            crate::settings::SystemFcMatch::clear_cache();
+        }
         let new = crate::data::sessionconfig::SessionConfig::read(&|k| std::env::var(k).ok());
         let mut changed = Vec::new();
         if new.font_family != self.session.font_family || new.font_pt != self.session.font_pt {
@@ -534,7 +541,7 @@ impl App {
             &[("file", ev.file.name()), ("groups", &ev.groups.join(",")), ("changed", &changed.join(","))],
         );
         self.session = new;
-        if changed.iter().any(|c| matches!(*c, "font" | "icon_theme" | "theme")) {
+        if kde_icons || changed.iter().any(|c| matches!(*c, "font" | "icon_theme" | "theme")) {
             self.session_looks_changed();
         }
     }
@@ -557,7 +564,7 @@ impl App {
         log::info("session-looks-applied", &[("font", &format!("{} {}", self.session.font_family, self.session.font_pt)), ("icon_theme", &self.session.icon_theme)]);
     }
 
-    /// `KSycoca::databaseChanged` after the 100 ms timer: the `.desktop` directories are scanned again, the cached application data is
+    /// `KSycoca::notifyDatabaseChanged` or a local `.desktop` filesystem event: the cached application data is
     /// dropped and every dock follows (launchertasksmodel.cpp:104, waylandtasksmodel.cpp:510).
     pub(crate) fn services_changed(&mut self) {
         // The .desktop database changed: drop the negative (and stale positive) cache so a newly
@@ -1223,11 +1230,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to the Wayland compositor: {e}"))?;
     let (globals, event_queue) = registry_queue_init::<App>(&conn).map_err(|e| format!("registry: {e}"))?;
     let qh = event_queue.handle();
-    let mut app = App::new(&globals, &qh, start)?;
-    app.load_fire_index();
-
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
+    let (bus_tx, bus_rx): (_, Channel<(&'static str, String)>) = channel::channel();
+    handle
+        .insert_source(bus_rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg((worker, reason)) = event {
+                log::error("bus-lost", &[("worker", worker), ("reason", &reason)]);
+                app.bus_lost = true;
+                app.exit = true;
+            }
+        })
+        .map_err(|e| format!("bus-loss channel: {e}"))?;
+    let bus_reported = std::sync::atomic::AtomicBool::new(false);
+    crate::dbus::set_bus_lost(move |worker, reason| {
+        if !bus_reported.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = bus_tx.send((worker, reason.to_string()));
+        }
+    });
+    let mut app = App::new(&globals, &qh, start)?;
+    app.load_fire_index();
     app.timers = Some(Timers::new(handle.clone()));
     app.surfaces.set_loop(handle.clone());
     app.dock.set_loop(handle.clone());
@@ -1279,6 +1301,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     // step 2b-1: session config notifications from KConfigWatcher
     let (tx, rx): (_, Channel<crate::dbus::kconfig::Changed>) = channel::channel();
+    let (services_tx, services_rx): (_, Channel<()>) = channel::channel();
+    handle
+        .insert_source(services_rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(()) = event {
+                app.services_changed();
+            }
+        })
+        .map_err(|e| format!("services channel: {e}"))?;
     handle
         .insert_source(rx, |event, _, app: &mut App| {
             if let channel::Event::Msg(ev) = event {
@@ -1286,9 +1316,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         })
         .map_err(|e| format!("kconfig channel: {e}"))?;
-    if let Err(e) = crate::dbus::kconfig::spawn(Box::new(move |ev| {
+    if let Err(e) = crate::dbus::kconfig::spawn_with_services(Box::new(move |ev| {
         let _ = tx.send(ev);
-    })) {
+    }), Box::new(move || { let _ = services_tx.send(()); })) {
         log::error("dbus-worker-failed", &[("worker", "kconfig"), ("error", &e.to_string())]);
     }
     // the dock's Telegram click without a listed window: a toggle thread per click, its result comes back here (the loop starts Telegram)
@@ -1330,6 +1360,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     for panel in std::mem::take(&mut app.panels) {
         panel.destroy(&app.globals);
     }
-    log::info("stop", &[("reason", "signal")]);
-    Ok(())
+    log::info("stop", &[("reason", if app.bus_lost { "bus-lost" } else { "signal" })]);
+    if app.bus_lost { Err("session bus lost".into()) } else { Ok(()) }
 }

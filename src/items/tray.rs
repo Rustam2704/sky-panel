@@ -494,8 +494,8 @@ mod tests {
     #[test]
     fn pinned_id_is_inline_only_and_does_not_light_the_chevron() {
         let mut b = button();
-        b.set_pinned(&["io.github.fanatic.DemonWatcher".into()]);
-        b.apply(TrayEvent::Added(entry("io.github.fanatic.DemonWatcher", ":1.2/SNI")));
+        b.set_pinned(&["org.example.Item".into()]);
+        b.apply(TrayEvent::Added(entry("org.example.Item", ":1.2/SNI")));
         assert!(b.model().is_empty());
         assert_eq!(b.hit(), None);
         b.apply(TrayEvent::Added(entry("Steam", ":1.3/SNI")));

@@ -12,6 +12,8 @@ use zbus::MatchRule;
 
 pub const NOTIFY_IFACE: &str = "org.kde.kconfig.notify";
 pub const CONFIG_CHANGED: &str = "ConfigChanged";
+const SYCOCA_IFACE: &str = "org.kde.KSycoca";
+const DATABASE_CHANGED: &str = "notifyDatabaseChanged";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum File {
@@ -51,16 +53,29 @@ pub fn spawn(emit: Emit) -> std::io::Result<JoinHandle<()>> {
     spawn_with(super::connect_session, emit)
 }
 
+/// Also deliver application database changes to the dock's cache owner.
+pub fn spawn_with_services(emit: Emit, services_changed: Box<dyn Fn() + Send>) -> std::io::Result<JoinHandle<()>> {
+    spawn_inner(super::connect_session, emit, services_changed)
+}
+
 /// Start the worker on the connection `connect` makes (inside the thread: connecting waits for the bus).
 pub fn spawn_with(
     connect: impl Fn() -> zbus::Result<Connection> + Send + 'static,
     emit: Emit,
 ) -> std::io::Result<JoinHandle<()>> {
+    spawn_inner(connect, emit, Box::new(|| {}))
+}
+
+fn spawn_inner(
+    connect: impl Fn() -> zbus::Result<Connection> + Send + 'static,
+    emit: Emit,
+    services_changed: Box<dyn Fn() + Send>,
+) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name("kconfig".into()).spawn(move || {
         super::listen(
             "kconfig",
             connect,
-            |conn, live| run(conn, live, &*emit),
+            |conn, live| run(conn, live, &*emit, &*services_changed),
             // nothing to show: a change notice is an event, there is no state of the source that the owner could mark as unknown
             |_| {},
         );
@@ -71,7 +86,7 @@ fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
     builder.build().to_owned()
 }
 
-fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(Changed)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(Changed), services_changed: &dyn Fn()) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     for file in [File::KdeGlobals, File::PlasmaRc, File::KLaunchRc] {
         dbus.add_match_rule(rule(
@@ -82,16 +97,26 @@ fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(Changed)) -> zbus::Re
                 .path(file.path())?,
         ))?;
     }
+    dbus.add_match_rule(rule(
+        MatchRule::builder().msg_type(Type::Signal).interface(SYCOCA_IFACE)?.member(DATABASE_CHANGED)?.path("/")?,
+    ))?;
     for msg in live.messages(&conn) {
         if msg.header().message_type() == Type::Signal {
-            handle_signal(&msg, emit);
+            handle_signal(&msg, emit, services_changed);
         }
     }
     Ok(())
 }
 
-fn handle_signal(msg: &Message, emit: &dyn Fn(Changed)) {
+fn handle_signal(msg: &Message, emit: &dyn Fn(Changed), services_changed: &dyn Fn()) {
     let header = msg.header();
+    if header.interface().map(|i| i.as_str()) == Some(SYCOCA_IFACE)
+        && header.member().map(|m| m.as_str()) == Some(DATABASE_CHANGED)
+        && header.path().map(|p| p.as_str()) == Some("/")
+    {
+        services_changed();
+        return;
+    }
     if header.interface().map(|i| i.as_str()) != Some(NOTIFY_IFACE)
         || header.member().map(|m| m.as_str()) != Some(CONFIG_CHANGED)
     {
