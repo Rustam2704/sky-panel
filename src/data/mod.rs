@@ -30,6 +30,7 @@ pub mod strip_files;
 pub mod strings;
 pub mod power_menu;
 pub mod audio_menu;
+pub mod mute;
 pub mod session_menu;
 pub mod speedtest;
 pub mod time_menu;

@@ -237,21 +237,19 @@ impl Worker {
                 let percent = format!("{}%", value.min(150));
                 let _ = self.run_command("set-volume", "pactl", &["set-sink-volume", "@DEFAULT_SINK@", &percent]);
                 self.settle(0, value.min(150), "get-sink-volume", "@DEFAULT_SINK@");
+                self.mute_by_volume(false, Some(value.min(150)));
             }
             AudioCommand::SetMicVolume(value) => {
                 let percent = format!("{}%", value.min(150));
                 let _ = self.run_command("set-mic-volume", "wpctl", &["set-volume", "@DEFAULT_AUDIO_SOURCE@", &percent]);
                 self.settle(1, value.min(150), "get-source-volume", "@DEFAULT_SOURCE@");
+                self.mute_by_volume(true, Some(value.min(150)));
             }
             // The sound server adds the step to its own value and keeps the slider's range (0 - 150 %) in the same call.
-            AudioCommand::StepVolume(by) => self.step("step-volume", "@DEFAULT_AUDIO_SINK@", by),
-            AudioCommand::StepMicVolume(by) => self.step("step-mic-volume", "@DEFAULT_AUDIO_SOURCE@", by),
-            AudioCommand::SetMute(on) => {
-                let _ = self.run_command("set-mute", "pactl", &["set-sink-mute", "@DEFAULT_SINK@", if on { "1" } else { "0" }]);
-            }
-            AudioCommand::SetMicMute(on) => {
-                let _ = self.run_command("set-mic-mute", "pactl", &["set-source-mute", "@DEFAULT_SOURCE@", if on { "1" } else { "0" }]);
-            }
+            AudioCommand::StepVolume(by) => self.step(false, by),
+            AudioCommand::StepMicVolume(by) => self.step(true, by),
+            AudioCommand::SetMute(on) => self.set_mute(false, on),
+            AudioCommand::SetMicMute(on) => self.set_mute(true, on),
             AudioCommand::SetSink(sink) => {
                 // `apply_sink`: change the default, then move each existing playback stream. The streams go to "the default device",
                 // not to this device by name: a stream moved to a name stops following the default (a Bluetooth speaker, the dock
@@ -292,6 +290,17 @@ impl Worker {
         }
     }
 
+    /// Mute of the output (`mic` false) or of the microphone: set on the default device. The Mute keys are the panel's own
+    /// (`data::mute`) and decide by the device too, so whatever mutes it, the key and this button both undo it.
+    fn set_mute(&mut self, mic: bool, on: bool) {
+        let value = if on { "1" } else { "0" };
+        if mic {
+            let _ = self.run_command("set-mic-mute", "pactl", &["set-source-mute", "@DEFAULT_SOURCE@", value]);
+        } else {
+            let _ = self.run_command("set-mute", "pactl", &["set-sink-mute", "@DEFAULT_SINK@", value]);
+        }
+    }
+
     /// The answer to one executed slider command: what the server holds now, in the percent the panel's own copy uses
     /// (`pactl` prints `pulse::percent_of`). A command the server did not take (a locked microphone) shows here.
     fn settle(&mut self, row: usize, asked: u32, query: &'static str, device: &str) {
@@ -300,10 +309,22 @@ impl Worker {
         self.snapshot.settled[row] = Some(Settled { asked, now, serial });
     }
 
-    fn step(&mut self, what: &'static str, device: &str, by: i32) {
+    fn step(&mut self, mic: bool, by: i32) {
         if by == 0 { return; }
         let amount = format!("{}%{}", by.unsigned_abs().min(150), if by > 0 { '+' } else { '-' });
-        let _ = self.run_command(what, "wpctl", &["set-volume", "-l", "1.5", device, &amount]);
+        let (what, device) = if mic { ("step-mic-volume", "@DEFAULT_AUDIO_SOURCE@") } else { ("step-volume", "@DEFAULT_AUDIO_SINK@") };
+        if self.run_command(what, "wpctl", &["set-volume", "-l", "1.5", device, &amount]).is_none() { return; }
+        let (query, device) = if mic { ("get-source-volume", "@DEFAULT_SOURCE@") } else { ("get-sink-volume", "@DEFAULT_SINK@") };
+        let now = self.run_command(query, "pactl", &[query, device]).and_then(|text| first_percent(&text));
+        self.mute_by_volume(mic, now);
+    }
+
+    /// A volume set by the menu mutes the device at 0 and unmutes it above, as the stock applet's slider
+    /// (`ListItemBase.qml` `onMoved`: `Muted = value === 0`) and plasma-pa's volume keys (`changeVolumePercent`:
+    /// `setMuted(newPercent == 0)`) do. Without it a device muted elsewhere (pavucontrol, a program) stayed silent
+    /// while the slider moved. An unknown new volume changes nothing.
+    fn mute_by_volume(&mut self, mic: bool, percent: Option<u32>) {
+        if let Some(percent) = percent { self.set_mute(mic, percent == 0); }
     }
 
     fn publish(&self) {
@@ -320,7 +341,7 @@ impl Worker {
 mod tests;
 
 /// The first `NN%` of `pactl get-sink-volume` / `get-source-volume`: the first channel, as the panel's own copy reads it.
-fn first_percent(text: &str) -> Option<u32> {
+pub(crate) fn first_percent(text: &str) -> Option<u32> {
     let before = &text[..text.find('%')?];
     let digits = before.len() - before.bytes().rev().take_while(u8::is_ascii_digit).count();
     before[digits..].parse().ok()

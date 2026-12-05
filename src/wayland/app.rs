@@ -796,28 +796,30 @@ impl App {
 
     /// Step 2.6: one of the panel's own keys was pressed.
     pub(crate) fn shortcut(&mut self, binding: &'static kglobalaccel::Binding) {
+        // the mute keys are done on the shortcut worker; only menus come here
+        let kglobalaccel::Does::Menu { menu, item } = binding.does else { return };
         // every menu of a key is the panel's own window: the key toggles it at the item, like a click
-        let own_kind = match binding.menu {
+        let own_kind = match menu {
             "power" => Some(super::own_menu::MenuKind::Power),
             "audio" => Some(super::own_menu::MenuKind::Audio),
             "session" => Some(super::own_menu::MenuKind::Session),
             _ => None,
         };
-        if binding.menu != "wifi" && own_kind.is_none() {
-            log::warn("shortcut-no-menu", &[("action", binding.action), ("menu", binding.menu)]);
+        if menu != "wifi" && own_kind.is_none() {
+            log::warn("shortcut-no-menu", &[("action", binding.action), ("menu", menu)]);
             return;
         }
         let at = self.panels.iter().position(|p| p.role == Role::Main).or(if self.panels.is_empty() { None } else { Some(0) });
-        let anchor = at.and_then(|at| self.panels[at].areas().iter().find(|a| a.kind == binding.item).and_then(|a| a.anchor_x));
+        let anchor = at.and_then(|at| self.panels[at].areas().iter().find(|a| a.kind == item).and_then(|a| a.anchor_x));
         match (at, anchor) {
             (Some(at), Some(anchor)) => {
-                log::info("action", &[("shortcut", binding.action), ("do", if binding.menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
+                log::info("action", &[("shortcut", binding.action), ("do", if menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
                 self.wifi_open_at_press = false;
                 self.own_menus.open_at_press = None;
-                if binding.menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
+                if menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
                 else if let Some(kind) = own_kind { self.toggle_own_menu(kind, at, anchor.round() as i32); }
             }
-            _ => log::warn("shortcut-no-item", &[("action", binding.action), ("item", binding.item)]),
+            _ => log::warn("shortcut-no-item", &[("action", binding.action), ("item", item)]),
         }
     }
 
@@ -1196,6 +1198,11 @@ impl WindowsHost for App {
 /// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout unless a visible panel has a
 /// running fire (60 ms) or a clock (wall second): nothing else wakes the loop.
 pub fn run() -> Result<(), Box<dyn Error>> {
+    // First, before any thread exists: `Signals` blocks SIGINT/SIGTERM in the calling thread only, and every thread inherits
+    // the mask it is created with. Made after `App::new` (as until 04.12.2026), the threads already running (zbus's
+    // `async-io`, libpulse's `threaded-ml`, `netlink`, `panel-calls`) kept SIGTERM unblocked, the kernel handed it to one of
+    // them and its default action killed the process: no `stop` line, no `setInactive`, no mute keys given back (P365).
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
     let _instance = match crate::instance::claim() {
         Ok(crate::instance::Claim::Ours(g)) => g,
         Ok(crate::instance::Claim::Taken { pid }) => {
@@ -1225,7 +1232,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.surfaces.set_loop(handle.clone());
     app.dock.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
     handle
         .insert_source(signals, |_, _, app: &mut App| app.exit = true)
         .map_err(|e| format!("signal source: {e}"))?;

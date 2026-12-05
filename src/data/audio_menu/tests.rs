@@ -92,6 +92,7 @@ fn all_setters_use_the_python_argv_and_switches_write() {
     let mut worker = Worker::new(bus.clone(), latest, Box::new(|| {}));
     worker.command(AudioCommand::SetVolume(160));
     worker.command(AudioCommand::SetMicVolume(73));
+    worker.command(AudioCommand::SetVolume(0));
     worker.command(AudioCommand::SetMute(true));
     worker.command(AudioCommand::SetMute(false));
     worker.command(AudioCommand::SetMicMute(true));
@@ -100,8 +101,13 @@ fn all_setters_use_the_python_argv_and_switches_write() {
     assert_eq!(bus.calls(), argv(&[
         &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "150%"],
         &["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
         &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "73%"],
         &["pactl", "get-source-volume", "@DEFAULT_SOURCE@"],
+        &["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "0"],
+        &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "0%"],
+        &["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
         &["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "1"],
@@ -184,12 +190,19 @@ fn queued_steps_of_one_slider_add_up_and_stay_in_the_slider_range() {
     handle.command(AudioCommand::StepMicVolume(-1));
     handle.command(AudioCommand::StepVolume(-2));
     handle.command(AudioCommand::StepMicVolume(-1));
+    bus.answer(&["pactl", "get-sink-volume", "@DEFAULT_SINK@"], "Volume: front-left: 26214 /  40% / -23.88 dB");
+    bus.answer(&["pactl", "get-source-volume", "@DEFAULT_SOURCE@"], "Volume: mono: 0 /   0% / -inf dB");
     release_tx.send(()).unwrap();
-    bus.wait_for(3);
+    bus.wait_for(7);
+    // each step reads the new volume back and sets the mute by it: unmuted above 0, muted at 0
     assert_eq!(bus.calls(), argv(&[
         &["pactl", "list", "short", "modules"],
         &["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "4%+"],
+        &["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
         &["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SOURCE@", "2%-"],
+        &["pactl", "get-source-volume", "@DEFAULT_SOURCE@"],
+        &["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "1"],
     ]));
 }
 
@@ -212,14 +225,16 @@ fn queued_sliders_coalesce_across_mute_and_wake_only_on_change() {
     // the last command only marks the end: when its call is seen, everything before it has been published
     handle.command(AudioCommand::SetMute(false));
     release_tx.send(()).unwrap();
-    bus.wait_for(7);
+    bus.wait_for(9);
     assert_eq!(bus.calls(), argv(&[
         &["pactl", "list", "short", "modules"],
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"],
         &["pactl", "set-sink-volume", "@DEFAULT_SINK@", "20%"],
         &["pactl", "get-sink-volume", "@DEFAULT_SINK@"],
+        &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
         &["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", "40%"],
         &["pactl", "get-source-volume", "@DEFAULT_SOURCE@"],
+        &["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "0"],
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
     ]));
     assert!(handle.snapshot().keysound);

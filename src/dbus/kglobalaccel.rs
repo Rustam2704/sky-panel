@@ -31,6 +31,13 @@
 //! -> `reRegisterAll`, kglobalaccel.cpp:507-516). On a clean stop each action is set inactive (`setInactive`, what the library does when
 //! its action is destroyed), so the keys are free and the settings keep them.
 //!
+//! # The mute keys (owner 04.12.2026, REGISTER P365)
+//! Volume Mute and Mic Mute / Meta+Volume Mute belong to plasma-pa (`kmix` `mute`, `mic_mute`), whose key never unmutes a
+//! device it did not mute itself. While the panel runs it answers for them ([`Does::Mute`], `data::mute`): every registration
+//! takes them from the stock actions (`setForeignShortcutKeys`, the other keys of those actions kept) and sets them on the
+//! panel's own with `NoAutoloading`; the clean stop clears them from the panel's actions and gives them back, so without the
+//! panel Plasma's keys are as shipped. A press is handled on this worker thread, not on the event loop.
+//!
 //! One worker thread, one blocking connection, no timer: it sleeps reading the bus.
 
 use std::thread::{self, JoinHandle};
@@ -40,6 +47,8 @@ use zbus::message::Type;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::MatchRule;
 
+use crate::data::audio_menu::SystemAudioBus;
+use crate::data::mute::Device;
 use crate::log;
 
 pub const NAME: &str = "org.kde.kglobalaccel";
@@ -96,10 +105,11 @@ const CTRL: i32 = 0x0400_0000;
 const ALT: i32 = 0x0800_0000;
 const KEY_F1: i32 = 0x0100_0030;
 const KEY_E: i32 = 0x45;
+const KEY_VOLUME_MUTE: i32 = 0x0100_0071;
+const KEY_MIC_MUTE: i32 = 0x0100_0113;
 /// `SetShortcutFlag` of kglobalaccel_p.h.
 const SET_PRESENT: u32 = 2;
-/// Not used by the registration any more (R-22: the stored keys win); kept to name what the old flags were.
-#[cfg(test)]
+/// The keys given are set even on an action the service already knows (only the mute keys: [`Does::Mute`]).
 const NO_AUTOLOADING: u32 = 4;
 const IS_DEFAULT: u32 = 8;
 /// The flags of the two `setShortcutKeys` calls of one action (`updateGlobalShortcut`: active then default).
@@ -110,24 +120,42 @@ pub const DEFAULT_FLAGS: u32 = IS_DEFAULT;
 pub const COMPONENT: &str = "sky-panel";
 pub const COMPONENT_FRIENDLY: &str = "Sky Panel";
 
-/// One shortcut of the panel opens `menu` at the panel item of kind `item`.
+/// One shortcut of the panel: its keys (the first is the one a log line names) and what a press does.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Binding {
     pub action: &'static str,
     pub friendly: &'static str,
-    pub key: i32,
-    pub menu: &'static str,
-    pub item: &'static str,
+    pub keys: &'static [i32],
+    pub does: Does,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Does {
+    /// open `menu` at the panel item of kind `item` (on the event loop)
+    Menu { menu: &'static str, item: &'static str },
+    /// toggle the default device's mute (`data::mute`, on the worker thread). The keys are plasma-pa's (`kmix` `stock`):
+    /// taken from it at every registration, given back on a clean stop. kglobalacceld gives a key to no second action
+    /// while one holds it, active or not (`Component::isShortcutAvailable`), hence the taking.
+    Mute { device: Device, stock: &'static str, stock_friendly: &'static str },
 }
 
 /// F1 Wi-Fi (was the networkmanagement applet, applet id 449), F2 sound (volume, 493), F3 power (battery, 500; LIF-009).
-/// Meta+Shift+E opens the session menu at the power button.
-pub const BINDINGS: [Binding; 4] = [
-    Binding { action: "wifi-menu", friendly: "Open the Wi-Fi menu", key: META | CTRL | ALT | KEY_F1, menu: "wifi", item: "wifi" },
-    Binding { action: "audio-menu", friendly: "Open the sound menu", key: META | CTRL | ALT | (KEY_F1 + 1), menu: "audio", item: "audio" },
-    Binding { action: "power-menu", friendly: "Open the power menu", key: META | CTRL | ALT | (KEY_F1 + 2), menu: "power", item: "battery" },
-    Binding { action: "session-menu", friendly: "Open the session menu", key: META | SHIFT | KEY_E, menu: "session", item: "power" },
+/// Meta+Shift+E opens the session menu at the power button. Volume Mute, and Mic Mute or Meta+Volume Mute, are plasma-pa's
+/// stock keys (`kmix` `mute`, `mic_mute`); the panel answers for them while it runs (owner 04.12.2026, P365).
+pub const BINDINGS: [Binding; 6] = [
+    Binding { action: "wifi-menu", friendly: "Open the Wi-Fi menu", keys: &[META | CTRL | ALT | KEY_F1], does: Does::Menu { menu: "wifi", item: "wifi" } },
+    Binding { action: "audio-menu", friendly: "Open the sound menu", keys: &[META | CTRL | ALT | (KEY_F1 + 1)], does: Does::Menu { menu: "audio", item: "audio" } },
+    Binding { action: "power-menu", friendly: "Open the power menu", keys: &[META | CTRL | ALT | (KEY_F1 + 2)], does: Does::Menu { menu: "power", item: "battery" } },
+    Binding { action: "session-menu", friendly: "Open the session menu", keys: &[META | SHIFT | KEY_E], does: Does::Menu { menu: "session", item: "power" } },
+    Binding { action: "mute", friendly: "Mute", keys: &[KEY_VOLUME_MUTE],
+        does: Does::Mute { device: Device::Output, stock: "mute", stock_friendly: "Mute" } },
+    Binding { action: "mic-mute", friendly: "Mute the microphone", keys: &[KEY_MIC_MUTE, META | KEY_VOLUME_MUTE],
+        does: Does::Mute { device: Device::Microphone, stock: "mic_mute", stock_friendly: "Mute Microphone" } },
 ];
+
+/// plasma-pa's component (`audioshortcutsservice`: `componentName` `kmix`, display name "Audio Volume").
+pub const STOCK_COMPONENT: &str = "kmix";
+const STOCK_COMPONENT_FRIENDLY: &str = "Audio Volume";
 
 /// The object path of a component (kglobalacceld `Component::dbusPath`).
 pub fn component_path(unique: &str) -> String {
@@ -140,9 +168,49 @@ pub fn action_id(b: &Binding) -> Vec<&'static str> {
     vec![COMPONENT, b.action, COMPONENT_FRIENDLY, b.friendly]
 }
 
-/// `QList<QKeySequence>` on the wire: one sequence of `[key, 0, 0, 0]`.
+/// `QList<QKeySequence>` on the wire: one sequence of `[key, 0, 0, 0]` per key.
 pub fn key_sequences(b: &Binding) -> Vec<(Vec<i32>,)> {
-    vec![(vec![b.key, 0, 0, 0],)]
+    b.keys.iter().map(|k| (vec![*k, 0, 0, 0],)).collect()
+}
+
+/// The flags of the active-keys call: the stored keys win (R-22), except for the mute keys, which are set every time (the
+/// clean stop cleared them to give them back).
+fn active_flags(b: &Binding) -> u32 {
+    match b.does {
+        Does::Menu { .. } => ACTIVE_FLAGS,
+        Does::Mute { .. } => ACTIVE_FLAGS | NO_AUTOLOADING,
+    }
+}
+
+/// The stock action's keys without the panel's (`take`) or with them added (`give back`); `None` when nothing changes.
+pub fn stock_keys(held: &[(Vec<i32>,)], b: &Binding, take: bool) -> Option<Vec<(Vec<i32>,)>> {
+    let ours = |s: &(Vec<i32>,)| s.0.first().is_some_and(|k| b.keys.contains(k));
+    if take {
+        held.iter().any(ours).then(|| held.iter().filter(|s| !ours(s)).cloned().collect())
+    } else {
+        let mut keys = held.to_vec();
+        for k in b.keys {
+            if !held.iter().any(|s| s.0.first() == Some(k)) {
+                keys.push((vec![*k, 0, 0, 0],));
+            }
+        }
+        (keys.len() != held.len()).then_some(keys)
+    }
+}
+
+/// Take the mute keys from plasma-pa (`take`) or give them back: `shortcutKeys` of the stock action, then
+/// `setForeignShortcutKeys` (what System Settings does on a reassignment; kglobalacceld stores it). A service that does
+/// not know the stock action answers with no keys: nothing to take.
+fn move_stock_keys(conn: &Connection, b: &Binding, take: bool) -> zbus::Result<()> {
+    let Does::Mute { stock, stock_friendly, .. } = b.does else { return Ok(()) };
+    let id = vec![STOCK_COMPONENT, stock, STOCK_COMPONENT_FRIENDLY, stock_friendly];
+    let reply = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "shortcutKeys", &(&id,))?;
+    let held: Vec<(Vec<i32>,)> = reply.body().deserialize()?;
+    if let Some(keys) = stock_keys(&held, b, take) {
+        conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setForeignShortcutKeys", &(&id, keys))?;
+        log::info(if take { "shortcut-taken" } else { "shortcut-given-back" }, &[("action", b.action), ("from", stock)]);
+    }
+    Ok(())
 }
 
 pub fn binding_for(component: &str, action: &str) -> Option<&'static Binding> {
@@ -165,8 +233,11 @@ pub enum Held {
 
 /// The first non-zero key of the reply, compared with the binding's default.
 pub fn classify(b: &Binding, given: &[(Vec<i32>,)]) -> Held {
+    // the service may list several keys in its own order: the default is held when it is among them
+    if given.iter().any(|s| s.0.first() == b.keys.first()) {
+        return Held::Default;
+    }
     match given.iter().filter_map(|s| s.0.first().copied()).find(|k| *k != 0) {
-        Some(k) if k == b.key => Held::Default,
         Some(k) => Held::Other(k),
         None => Held::None,
     }
@@ -176,12 +247,15 @@ pub fn classify(b: &Binding, given: &[(Vec<i32>,)]) -> Held {
 pub fn register_all(conn: &Connection) -> zbus::Result<()> {
     for b in &BINDINGS {
         let id = action_id(b);
+        if let Err(e) = move_stock_keys(conn, b, true) {
+            log::warn("shortcut-take-failed", &[("action", b.action), ("error", &e.to_string())]);
+        }
         conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "doRegister", &(&id,))?;
-        let reply = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setShortcutKeys", &(&id, key_sequences(b), ACTIVE_FLAGS))?;
+        let reply = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setShortcutKeys", &(&id, key_sequences(b), active_flags(b)))?;
         let given: Vec<(Vec<i32>,)> = reply.body().deserialize()?;
         // the default is set after the active keys, as the library does (its reply carries nothing)
         conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setShortcutKeys", &(&id, key_sequences(b), DEFAULT_FLAGS))?;
-        let default = format!("{:#x}", b.key);
+        let default = format!("{:#x}", b.keys[0]);
         match classify(b, &given) {
             Held::Default => log::info("shortcut-registered", &[("action", b.action), ("key", &default)]),
             Held::Other(k) => log::info("shortcut-registered", &[("action", b.action), ("key", &format!("{k:#x}")), ("default", &default)]),
@@ -198,8 +272,17 @@ pub fn register_all(conn: &Connection) -> zbus::Result<()> {
     Ok(())
 }
 
-/// `setInactive` of every binding (clean stop). Errors are only reported.
+/// The clean stop: the mute keys go back to plasma-pa (cleared from the panel's action first, or the service would refuse
+/// them to the stock one), then every binding is set inactive. Errors are only reported.
 pub fn set_inactive_all(conn: &Connection) {
+    for b in BINDINGS.iter().filter(|b| matches!(b.does, Does::Mute { .. })) {
+        let id = action_id(b);
+        let none: Vec<(Vec<i32>,)> = Vec::new();
+        let cleared = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setShortcutKeys", &(&id, none, ACTIVE_FLAGS | NO_AUTOLOADING));
+        if let Err(e) = cleared.map(|_| ()).and_then(|()| move_stock_keys(conn, b, false)) {
+            log::warn("shortcut-give-back-failed", &[("action", b.action), ("error", &e.to_string())]);
+        }
+    }
     for b in &BINDINGS {
         let id = action_id(b);
         if let Err(e) = conn.call_method(Some(NAME), MANAGER_PATH, Some(MANAGER_IFACE), "setInactive", &(&id,)) {
@@ -280,7 +363,10 @@ fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(&'static Binding)) ->
                 let Ok((component, action, _timestamp)) = msg.body().deserialize::<(String, String, i64)>() else { continue };
                 if let Some(b) = binding_for(&component, &action) {
                     log::info("shortcut-pressed", &[("action", b.action)]);
-                    emit(b);
+                    match b.does {
+                        Does::Menu { .. } => emit(b),
+                        Does::Mute { device, .. } => crate::data::mute::press(&conn, &SystemAudioBus::new(), device),
+                    }
                 }
             }
             _ => {}
@@ -302,9 +388,10 @@ mod tests {
     // parity: LIF-009 (Meta+Ctrl+Alt+F1/F2/F3 as Qt combines them: Meta 0x10000000, Ctrl 0x04000000, Alt 0x08000000, Key_F1.. 0x01000030..)
     #[test]
     fn the_four_keys_open_their_menus() {
-        let keys: Vec<i32> = BINDINGS.iter().map(|b| b.key).collect();
-        assert_eq!(keys, [0x1d00_0030, 0x1d00_0031, 0x1d00_0032, 0x1200_0045]);
-        assert_eq!(BINDINGS.iter().map(|b| (b.menu, b.item)).collect::<Vec<_>>(), [("wifi", "wifi"), ("audio", "audio"), ("power", "battery"), ("session", "power")]);
+        let keys: Vec<i32> = BINDINGS.iter().map(|b| b.keys[0]).collect();
+        assert_eq!(keys[..4], [0x1d00_0030, 0x1d00_0031, 0x1d00_0032, 0x1200_0045]);
+        let menus: Vec<_> = BINDINGS.iter().filter_map(|b| match b.does { Does::Menu { menu, item } => Some((menu, item)), Does::Mute { .. } => None }).collect();
+        assert_eq!(menus, [("wifi", "wifi"), ("audio", "audio"), ("power", "battery"), ("session", "power")]);
     }
 
     // parity: LIF-009 (the 4-string action id, [key,0,0,0]); R-22: the active call autoloads (the stored keys win), the default call is
@@ -323,10 +410,11 @@ mod tests {
     #[test]
     fn the_held_key_is_the_default_the_owners_or_none() {
         let b = &BINDINGS[0];
-        assert_eq!(classify(b, &[(vec![b.key, 0, 0, 0],)]), Held::Default);
+        assert_eq!(classify(b, &[(vec![b.keys[0], 0, 0, 0],)]), Held::Default);
         assert_eq!(classify(b, &[(vec![0x1d00_0034, 0, 0, 0],)]), Held::Other(0x1d00_0034));
         assert_eq!(classify(b, &[(vec![0, 0, 0, 0],)]), Held::None);
         assert_eq!(classify(b, &[]), Held::None);
+        assert_eq!(classify(&BINDINGS[5], &[(vec![0x1100_0071, 0, 0, 0],), (vec![0x0100_0113, 0, 0, 0],)]), Held::Default);
     }
 
     // parity: LIF-009 (kglobalacceld component.cpp:142-159)
@@ -339,9 +427,28 @@ mod tests {
 
     #[test]
     fn a_press_maps_to_its_binding_only_for_this_component() {
-        assert_eq!(binding_for("sky-panel", "audio-menu").map(|b| b.menu), Some("audio"));
+        assert_eq!(binding_for("sky-panel", "audio-menu").map(|b| &b.does), Some(&Does::Menu { menu: "audio", item: "audio" }));
         assert_eq!(binding_for("sky-panel", "nothing"), None);
         assert_eq!(binding_for("kmix", "audio-menu"), None);
+    }
+
+    // P365: plasma-pa's stock keys (kmix mute = Volume Mute; mic_mute = Microphone Mute, Meta+Volume Mute: Qt 0x01000071,
+    // 0x01000113), forced at every registration, taken from the stock action and given back with the other keys it holds kept
+    #[test]
+    fn the_mute_keys_are_taken_from_plasma_pa_and_given_back() {
+        let mute = &BINDINGS[4];
+        let mic = &BINDINGS[5];
+        assert_eq!(key_sequences(mute), vec![(vec![0x0100_0071, 0, 0, 0],)]);
+        assert_eq!(key_sequences(mic), vec![(vec![0x0100_0113, 0, 0, 0],), (vec![0x1100_0071, 0, 0, 0],)]);
+        assert_eq!(active_flags(mute), 6);
+        assert_eq!(active_flags(&BINDINGS[0]), 2);
+        let other = (vec![0x0100_0030, 0, 0, 0],);
+        let held = vec![(vec![0x0100_0113, 0, 0, 0],), other.clone(), (vec![0x1100_0071, 0, 0, 0],)];
+        assert_eq!(stock_keys(&held, mic, true), Some(vec![other.clone()]));
+        assert_eq!(stock_keys(std::slice::from_ref(&other), mic, true), None);
+        assert_eq!(stock_keys(std::slice::from_ref(&other), mic, false), Some(vec![other.clone(), (vec![0x0100_0113, 0, 0, 0],), (vec![0x1100_0071, 0, 0, 0],)]));
+        assert_eq!(stock_keys(&held, mic, false), None);
+        assert_eq!(binding_for("sky-panel", "mic-mute").map(|b| &b.does), Some(&Does::Mute { device: Device::Microphone, stock: "mic_mute", stock_friendly: "Mute Microphone" }));
     }
 
     // parity: INP-016 (steps = angleDelta.y / 120: the sign picks the action, zero does nothing)
