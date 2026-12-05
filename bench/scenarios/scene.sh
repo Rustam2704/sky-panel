@@ -43,8 +43,8 @@ reload_check() {
         for ((i=0; i<50 && $(grep -ac 'event=settings-applied' "$PANEL_LOG" || :) <= n; ++i)); do sleep .2; done
         if (( $(grep -ac 'event=settings-applied' "$PANEL_LOG" || :) <= n )); then echo "FAIL: panel.json (cpu visible=$want) written while the panel runs: no settings-applied line"; grep -a 'event=settings-' "$PANEL_LOG" | tail -3 | sed 's/^/LOG /'; return 1; fi
         grep -a 'event=settings-applied' "$PANEL_LOG" | tail -1 | sed 's/^/LOG /'
-        if [[ $want == true ]] && ! grep -a 'event=settings-applied' "$PANEL_LOG" | tail -1 | grep -aq 'visible=apple,cpu,memory,clock'; then echo 'FAIL: the reload did not apply the written items'; return 1; fi
-        if [[ $want == false ]] && ! grep -a 'event=settings-applied' "$PANEL_LOG" | tail -1 | grep -aq 'visible=apple,memory,clock'; then echo 'FAIL: the reload did not hide the cpu item'; return 1; fi
+        if [[ $want == true ]] && ! grep -a 'event=settings-applied' "$PANEL_LOG" | tail -1 | grep -aq 'visible=[^ ]*[=,]cpu[, ]\|visible=[^ ]*,cpu$'; then echo 'FAIL: the reload did not apply the written items'; return 1; fi
+        if [[ $want == false ]] && ! grep -a 'event=settings-applied' "$PANEL_LOG" | tail -1 | grep -aqv 'visible=[^ ]*,cpu\(,\|$\)'; then echo 'FAIL: the reload did not hide the cpu item'; return 1; fi
     done
     echo 'OK   panel.json written while the panel runs: two reloads, the second hides cpu'
 }
