@@ -847,7 +847,12 @@ fn run(store: &Store, requests: &Mutex<VecDeque<Request>>, notify: Box<dyn Fn(Up
             let mut buf = [0u8; 8];
             let _ = rustix::io::read(wake, &mut buf);
         }
-        while let Some(request) = lock_ignore_poison(requests).pop_front() {
+        // The queue's lock is taken only to pop: in `while let` the guard of the condition would live through the body, and a
+        // request waits for `launchers.json.lock` there, so a pin queued meanwhile (the event loop) blocked behind a lock that
+        // another process held (seen as the test `queued_requests_execute_in_order` hanging).
+        loop {
+            let next = lock_ignore_poison(requests).pop_front();
+            let Some(request) = next else { break };
             let (op, result) = match request {
                 Request::Pin(url) => ("pin", store.update(|list| add(list, &url, &[NULL_UUID], &[]))),
                 Request::Unpin(url) => ("unpin", store.update(|list| remove(list, &url, &[NULL_UUID], &[]))),
