@@ -212,6 +212,8 @@ pub struct ItemProps {
     pub icon: Vec<Argb>,
     pub attention: Vec<Argb>,
     pub overlay: Vec<Argb>,
+    /// `ToolTip`'s title and text; its icon pixmaps are skipped as slices, never read (the tray shows no tooltip icon)
+    pub tooltip: (String, String),
 }
 
 impl zbus::zvariant::Type for ItemProps {
@@ -233,6 +235,10 @@ impl<'de> serde::Deserialize<'de> for ItemProps {
                         "IconPixmap" => &mut out.icon,
                         "AttentionIconPixmap" => &mut out.attention,
                         "OverlayIconPixmap" => &mut out.overlay,
+                        "ToolTip" => {
+                            out.tooltip = map.next_value::<TooltipVariant>()?.0;
+                            continue;
+                        }
                         _ => {
                             let value = map.next_value::<OwnedValue>()?;
                             out.values.insert(key, value);
@@ -282,8 +288,44 @@ impl<'de> serde::Deserialize<'de> for PixmapVariant {
     }
 }
 
-fn tooltip_of(v: Option<&OwnedValue>) -> (String, String) {
-    let Some(Value::Structure(s)) = v.map(|v| menu::unwrap_variant(v)) else { return (String::new(), String::new()) };
+/// The variant of `ToolTip`: `(sa(iiay)ss)` (the specification's type) is read typed, the icon's bytes as borrowed slices
+/// (as a generic value each byte of its `ay` was a value of its own, on every `NewToolTip`); another structure value by
+/// value; anything else holds no tooltip.
+struct TooltipVariant((String, String));
+
+impl<'de> serde::Deserialize<'de> for TooltipVariant {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Variant;
+        impl<'de> serde::de::Visitor<'de> for Variant {
+            type Value = TooltipVariant;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a variant")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<TooltipVariant, A::Error> {
+                use serde::de::Error;
+                use zbus::zvariant::{DynamicDeserialize, Signature, Structure, Type};
+                type Spec<'a> = (&'a str, Vec<(i32, i32, &'a [u8])>, &'a str, &'a str);
+                let signature: Signature = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let missing = || A::Error::invalid_length(1, &"a variant");
+                if &signature == <(String, Vec<(i32, i32, Vec<u8>)>, String, String) as Type>::SIGNATURE {
+                    let (_, _, title, text): Spec<'de> = seq.next_element()?.ok_or_else(missing)?;
+                    return Ok(TooltipVariant((title.to_owned(), text.to_owned())));
+                }
+                if matches!(signature, Signature::Structure(_)) {
+                    let seed = Structure::deserializer_for_signature(&signature).map_err(A::Error::custom)?;
+                    let s = seq.next_element_seed(seed)?.ok_or_else(missing)?;
+                    return Ok(TooltipVariant(tooltip_fields(&s)));
+                }
+                seq.next_element::<serde::de::IgnoredAny>()?.ok_or_else(missing)?;
+                Ok(TooltipVariant((String::new(), String::new())))
+            }
+        }
+        deserializer.deserialize_struct("Variant", &["signature", "value"], Variant)
+    }
+}
+
+/// Title and text of a `ToolTip` structure (fields 2 and 3).
+fn tooltip_fields(s: &zbus::zvariant::Structure<'_>) -> (String, String) {
     let fields = s.fields();
     let text = |i: usize| match fields.get(i).map(menu::unwrap_variant) {
         Some(Value::Str(s)) => s.to_string(),
@@ -294,9 +336,8 @@ fn tooltip_of(v: Option<&OwnedValue>) -> (String, String) {
 
 /// The record of a `GetAll("org.kde.StatusNotifierItem")` reply (`StatusNotifierItemSource::performRefresh` second half).
 pub fn parse_props(key: &str, props: ItemProps) -> ItemData {
-    let ItemProps { values, icon, attention, overlay } = props;
+    let ItemProps { values, icon, attention, overlay, tooltip: (tooltip_title, tooltip_text) } = props;
     let get = |k: &str| values.get(k);
-    let (tooltip_title, tooltip_text) = tooltip_of(get("ToolTip"));
     let mut title = string_of(get("Title"));
     if title.is_empty() && !tooltip_title.is_empty() {
         title = tooltip_title.clone();
@@ -953,7 +994,11 @@ mod tests {
         let mut values: HashMap<String, OwnedValue> = data.deserialize().expect("a{sv}").0;
         let mut take = |k: &str| values.remove(k).map(|v| pixmaps_of(&v)).unwrap_or_default();
         let (icon, attention, overlay) = (take("IconPixmap"), take("AttentionIconPixmap"), take("OverlayIconPixmap"));
-        ItemProps { values, icon, attention, overlay }
+        let tooltip = match values.remove("ToolTip").as_deref().map(menu::unwrap_variant) {
+            Some(Value::Structure(s)) => tooltip_fields(s),
+            _ => (String::new(), String::new()),
+        };
+        ItemProps { values, icon, attention, overlay, tooltip }
     }
 
     #[test]
@@ -983,6 +1028,21 @@ mod tests {
         assert_eq!(d.icon, vec![Argb { w: 1, h: 1, data: vec![0x30; 4] }]);
         assert!(d.attention.is_empty());
         assert_eq!(string_of(d.values.get("Id")), "x", "the property after a skipped one is still read");
+    }
+
+    // P306 (1): a tooltip with an icon is read typed (the icon's bytes are skipped); a structure of another signature by value
+    #[test]
+    fn a_tooltip_with_an_icon_keeps_title_and_text() {
+        let mut p: HashMap<String, OwnedValue> = HashMap::new();
+        let icon = vec![(2i32, 2i32, vec![7u8; 16])];
+        p.insert("ToolTip".into(), ov(Value::Structure(Structure::from(("app", icon, "Title", "Body")))));
+        assert_eq!(decode(&p).tooltip, ("Title".to_string(), "Body".to_string()));
+        let mut q: HashMap<String, OwnedValue> = HashMap::new();
+        q.insert("ToolTip".into(), ov(Value::Structure(Structure::from(("app", 0u32, "T2", "B2")))));
+        assert_eq!(decode(&q).tooltip, ("T2".to_string(), "B2".to_string()));
+        let mut r: HashMap<String, OwnedValue> = HashMap::new();
+        r.insert("ToolTip".into(), ov("not a tooltip"));
+        assert_eq!(decode(&r).tooltip, (String::new(), String::new()));
     }
 
     /// Time per decode of the captured reply: `cargo test -p sky-panel --release -- --ignored --nocapture decode_time`.
