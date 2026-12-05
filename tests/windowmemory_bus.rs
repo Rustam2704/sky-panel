@@ -159,7 +159,14 @@ fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again()
     let d = TestBus::start();
     // no helper yet: the Get fails (nobody can be activated here); the worker survives and says so
     let (client, rx) = worker(&d);
-    std::thread::sleep(Duration::from_millis(300));
+    // the worker is up when it has heard that nobody owns the name (its answer to the first question, sent before its `Get`)
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Event::Owner(false)) => break,
+            Ok(_) => {}
+            Err(_) => panic!("the worker did not report that the helper is absent"),
+        }
+    }
     assert!(client.queue_switch("A", 1).is_ok(), "a send to nobody is the bus's error reply, not ours");
     let helper = FakeHelper::start(&d, r#"{"current":{"A":4}}"#, false);
     let t = next_desktops(&rx, "Get after the helper appeared");
@@ -176,7 +183,13 @@ fn a_helper_that_appears_after_the_panel_is_asked_and_a_restart_is_asked_again()
         }
     }
     let helper2 = FakeHelper::start(&d, r#"{"current":{"A":6}}"#, false);
-    let t = next_desktops(&rx, "Get after the restart");
+    // the new helper's value, whatever the old one's answers still queued before it (the bus orders them, the test cannot)
+    let t = loop {
+        let t = next_desktops(&rx, "Get after the restart");
+        if t.contains(r#""A":6"#) {
+            break t;
+        }
+    };
     assert_eq!(active_cell(&Desktops::parse(&t), "A", 6, Some(0)), Some(5));
     client.queue_switch("A", 2).expect("send");
     wait_for("QueueSwitch to the new helper", || (!helper2.memory.switches.lock().unwrap().is_empty()).then_some(()));
