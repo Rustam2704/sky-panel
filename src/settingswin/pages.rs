@@ -185,6 +185,17 @@ pub struct IconsPage {
 }
 
 const DETAILS_H: f64 = 372.0;
+const ICONS_LIST_MIN_H: f64 = 80.0;
+
+pub(super) fn icons_min_content_height() -> f64 {
+    DETAILS_H + ICONS_LIST_MIN_H
+}
+
+fn icons_layout(area: Rect) -> (Rect, Rect) {
+    let list = Rect::new(area.x, area.y, area.w, (area.h - DETAILS_H).max(ICONS_LIST_MIN_H));
+    let details = Rect::new(area.x, list.bottom(), area.w, DETAILS_H);
+    (list, details)
+}
 
 impl IconsPage {
     /// `apps_runner` (a second runner of the page's factory) runs `sky-panel set apps` (Icons:381-385, at page start) on a worker.
@@ -252,7 +263,7 @@ impl IconsPage {
         let enabled = self.session.ready();
 
         // ---- the list (Icons:122-181)
-        let list_r = Rect::new(area.x, area.y, area.w, (area.h - DETAILS_H).max(80.0));
+        let (list_r, details_r) = icons_layout(area);
         for out in g.row_list("icons.list", list_r, &rows, &self.sel_key) {
             match out {
                 ListOut::Select(k) => self.sel_key = k,
@@ -262,7 +273,7 @@ impl IconsPage {
         }
 
         // ---- the details block (Icons:183-376)
-        let top = list_r.bottom();
+        let top = details_r.y;
         g.fill(Rect::new(area.x, top, area.w, 1.0), 0.0, g.pal.border);
         let sel = self.sel().cloned();
         let title = sel.as_ref().map_or_else(|| "Select an item to change its size, colour, font and gap".to_string(), models::label_of);
@@ -390,10 +401,11 @@ impl IconsPage {
         }
         let (fx, fw) = (x + 126.0, f.w - 32.0 - 126.0);
         let mut y = f.y + 100.0;
+        let mut field_finished = false;
         match form.kind {
             0 => {
                 g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Command:", T::NORMAL, Align::Left);
-                g.text_field("add.exec", Rect::new(fx, y, fw, FIELD_H), &mut form.exec, "prints <txt>text</txt>", true);
+                field_finished |= g.text_field("add.exec", Rect::new(fx, y, fw, FIELD_H), &mut form.exec, "prints <txt>text</txt>", true).finished;
                 y += 38.0;
                 g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Every (seconds):", T::NORMAL, Align::Left);
                 if let Some(v) = g.spin("add.period", Rect::new(fx, y, SPIN_W, FIELD_H), form.period, 1, 3600, 1, &|v| v.to_string(), true) {
@@ -401,12 +413,12 @@ impl IconsPage {
                 }
                 y += 38.0;
                 g.text_in(Rect::new(x, y, 126.0, FIELD_H), "On click:", T::NORMAL, Align::Left);
-                g.text_field("add.click", Rect::new(fx, y, fw, FIELD_H), &mut form.click, "command to run", true);
+                field_finished |= g.text_field("add.click", Rect::new(fx, y, fw, FIELD_H), &mut form.click, "command to run", true).finished;
             }
             1 => {
                 g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Application:", T::NORMAL, Align::Left);
                 let names: Vec<String> = self.apps.iter().map(|a| a.name.clone()).collect();
-                g.combo("add.app", Rect::new(fx, y, fw, FIELD_H), &mut form.app, &names, true);
+                field_finished = g.combo("add.app", Rect::new(fx, y, fw, FIELD_H), &mut form.app, &names, true).finished;
             }
             _ => {
                 g.text_in(Rect::new(x, y, 126.0, FIELD_H), "Width (px):", T::NORMAL, Align::Left);
@@ -417,7 +429,7 @@ impl IconsPage {
         }
         let valid = form.valid(&self.apps);
         let out = match g.dialog_buttons(f, valid) {
-            DialogOut::None => g.dialog_keys(valid),
+            DialogOut::None => g.dialog_keys_after_field(valid, field_finished),
             o => o,
         };
         g.draw_popups();
@@ -444,6 +456,17 @@ impl IconsPage {
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn icons_layout_keeps_list_and_details_apart_at_minimum_and_taller() {
+        for height in [icons_min_content_height(), 648.0] {
+            let area = Rect::new(171.0, 0.0, 389.0, height);
+            let (list, details) = icons_layout(area);
+            assert!(list.h >= ICONS_LIST_MIN_H);
+            assert!(list.bottom() <= details.y);
+            assert!(details.bottom() <= area.bottom());
+        }
+    }
 
     #[test]
     fn icons_worker_result_arrives_on_woken() {

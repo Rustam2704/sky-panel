@@ -54,6 +54,10 @@ use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_s
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
 use wayland_protocols::xdg::shell::client::{xdg_positioner, xdg_surface};
 use xkbcommon::xkb;
@@ -554,6 +558,39 @@ impl<I: Proxy> Dispatch2<I, Win> for Plain {
     fn event(&self, _: &mut Win, _: &I, _: <I as Proxy>::Event, _: &Connection, _: &QueueHandle<Win>) {}
 }
 
+struct FractionalData;
+
+impl Dispatch2<WpFractionalScaleV1, Win> for FractionalData {
+    fn event(&self, win: &mut Win, fractional: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &Connection, _: &QueueHandle<Win>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale > 0
+            && let Some(s) = win.surfs.iter_mut().find(|s| s.fractional.as_ref().is_some_and(|(_, f)| f == fractional))
+            && s.scale120 != scale
+        {
+            s.scale120 = scale;
+            s.dirty = true;
+        }
+    }
+}
+
+fn surface_dpr(fractional_scale120: Option<u32>, int_scale: i32) -> f64 {
+    fractional_scale120.map_or_else(|| f64::from(int_scale.max(1)), |scale| f64::from(scale) / 120.0)
+}
+
+/// Pixel size and optional viewport destination for a logical surface.
+fn buffer_geometry(logical: (u32, u32), fractional_scale120: Option<u32>, int_scale: i32) -> ((u32, u32), Option<(i32, i32)>) {
+    match fractional_scale120 {
+        Some(scale) => {
+            let pixels = |n: u32| ((u64::from(n) * u64::from(scale) + 60) / 120).max(1) as u32;
+            ((pixels(logical.0), pixels(logical.1)), Some((logical.0 as i32, logical.1 as i32)))
+        }
+        None => {
+            let scale = int_scale.max(1) as u32;
+            ((logical.0 * scale, logical.1 * scale), None)
+        }
+    }
+}
+
 /// The shell role of a live surface.
 enum Shell {
     Top(Window),
@@ -595,6 +632,8 @@ struct Surf {
     /// logical size
     size: (u32, u32),
     scale: i32,
+    fractional: Option<(WpViewport, WpFractionalScaleV1)>,
+    scale120: u32,
     buffer: Option<Buffer>,
     dirty: bool,
     /// the first frame went out (logged once)
@@ -605,6 +644,16 @@ struct Surf {
     pm: Pixmap,
     /// the minimum size last sent to the compositor
     min_sent: Option<(u32, u32)>,
+}
+
+impl Surf {
+    fn fractional_scale120(&self) -> Option<u32> {
+        self.fractional.as_ref().map(|_| self.scale120)
+    }
+
+    fn dpr(&self) -> f64 {
+        surface_dpr(self.fractional_scale120(), self.scale)
+    }
 }
 
 /// An event for the passes of one surface; `phys` = the key's character in the first layout (`Gui::phys`).
@@ -621,6 +670,8 @@ struct Win {
     shm: Shm,
     compositor: CompositorState,
     xdg_shell: XdgShell,
+    viewporter: Option<WpViewporter>,
+    fractional_manager: Option<WpFractionalScaleManagerV1>,
     exit: bool,
     pool: SlotPool,
     surfs: Vec<Surf>,
@@ -709,6 +760,8 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
 
     let compositor = CompositorState::bind(&globals, &qh).map_err(|e| format!("wl_compositor: {e}"))?;
     let xdg_shell = XdgShell::bind(&globals, &qh).map_err(|e| format!("xdg_wm_base: {e}"))?;
+    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, Plain).ok();
+    let fractional_manager = globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Plain).ok();
     let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm: {e}"))?;
     let bytes: u32 = app
         .surfaces()
@@ -726,6 +779,8 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
         shm,
         compositor,
         xdg_shell,
+        viewporter,
+        fractional_manager,
         exit: false,
         pool,
         surfs: Vec::new(),
@@ -812,6 +867,10 @@ impl Win {
             let Some(i) = self.index(id) else { continue };
             // dropping the `Window` / `Popup` destroys the role object and its surface
             let s = self.surfs.remove(i);
+            if let Some((viewport, fractional)) = &s.fractional {
+                fractional.destroy();
+                viewport.destroy();
+            }
             let popup = matches!(s.shell, Shell::Pop { .. });
             drop(s);
             if self.pointer_on == Some(id) {
@@ -946,6 +1005,13 @@ impl Win {
         // the fields of a surface take the clipboard keys when this client can carry them out
         let mut gst = GuiState::default();
         gst.clipboard = self.data_manager.is_some();
+        let fractional = match (&self.viewporter, &self.fractional_manager) {
+            (Some(v), Some(m)) => {
+                let surface = shell.wl_surface();
+                Some((v.get_viewport(surface, &self.qh, Plain), m.get_fractional_scale(surface, &self.qh, FractionalData)))
+            }
+            _ => None,
+        };
         self.surfs.push(Surf {
             id: spec.id,
             shell,
@@ -955,6 +1021,8 @@ impl Win {
             configured: false,
             size,
             scale,
+            fractional,
+            scale120: 120,
             buffer: None,
             dirty: false,
             drawn: false,
@@ -1042,7 +1110,7 @@ impl Win {
         if matches!(ev, Some(Ev::Leave)) {
             s.gst.down = false;
         }
-        let dpr = f64::from(s.scale.max(1));
+        let dpr = s.dpr();
         let win = Rect::new(0.0, 0.0, f64::from(s.size.0), f64::from(s.size.1));
         let mut gui = Gui::new(&mut self.ui, &mut s.pm, &mut s.gst, &self.pal, Pass { dpr, ev, mods: self.mods, paint });
         gui.phys = phys;
@@ -1195,8 +1263,8 @@ impl Win {
             }
         }
         let s = &mut self.surfs[i];
-        let dpr = f64::from(s.scale.max(1));
-        let (pw, ph) = ((f64::from(s.size.0) * dpr).round() as u32, (f64::from(s.size.1) * dpr).round() as u32);
+        let (pixels, destination) = buffer_geometry(s.size, s.fractional_scale120(), s.scale);
+        let (pw, ph) = pixels;
         if (s.pm.width(), s.pm.height()) != (pw, ph) {
             match Pixmap::new(pw.max(1), ph.max(1)) {
                 Some(p) => s.pm = p,
@@ -1213,7 +1281,14 @@ impl Win {
             return;
         };
         let surface = s.shell.wl_surface();
-        surface.set_buffer_scale(s.scale.max(1));
+        if let Some((w, h)) = destination {
+            surface.set_buffer_scale(1);
+            if let Some((viewport, _)) = &s.fractional {
+                viewport.set_destination(w, h);
+            }
+        } else {
+            surface.set_buffer_scale(s.scale.max(1));
+        }
         surface.damage_buffer(0, 0, pw as i32, ph as i32);
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         s.frame_pending = true;
@@ -1241,6 +1316,7 @@ impl Win {
 impl CompositorHandler for Win {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, new_factor: i32) {
         if let Some(i) = self.by_surface(surface)
+            && self.surfs[i].fractional.is_none()
             && new_factor != self.surfs[i].scale
         {
             self.surfs[i].scale = new_factor;
@@ -1631,6 +1707,18 @@ mod tests {
     use super::*;
 
     const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
+
+    #[test]
+    fn fractional_buffer_uses_rounded_pixels_and_logical_destination() {
+        assert_eq!(buffer_geometry((560, 420), Some(168), 2), ((784, 588), Some((560, 420))));
+        assert_eq!(surface_dpr(Some(168), 2), 1.4);
+    }
+
+    #[test]
+    fn integer_buffer_fallback_keeps_integer_scale() {
+        assert_eq!(buffer_geometry((560, 420), None, 2), ((1120, 840), None));
+        assert_eq!(surface_dpr(None, 2), 2.0);
+    }
 
     #[test]
     fn named_keys_and_text() {

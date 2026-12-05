@@ -15,7 +15,7 @@
 use super::geom::Rect;
 use super::input::{Ev, Key};
 use super::kit::{Align, Gui, T, with_alpha};
-use super::pages::{IconsPage, LookPage};
+use super::pages::{IconsPage, LookPage, icons_min_content_height};
 use super::session::Runner;
 #[cfg(feature = "update")]
 use super::updates::UpdatesPage;
@@ -105,6 +105,22 @@ pub struct Shell {
     prompt: Option<Prompt>,
     /// the window should go away
     pub quit: bool,
+}
+
+const FOOT_H: f64 = 52.0;
+
+fn minimum_window_size() -> (u32, u32) {
+    (560, (icons_min_content_height() + FOOT_H).ceil() as u32)
+}
+
+#[cfg(test)]
+mod minimum_tests {
+    use super::*;
+
+    #[test]
+    fn icons_page_sets_minimum_window_height() {
+        assert_eq!(minimum_window_size(), (560, 504));
+    }
 }
 
 /// SkyDialogSize.qml:13-23: the window opens at 900 x 700, at most the screen's available area; a size the owner set by resizing is left
@@ -200,7 +216,7 @@ impl Shell {
         g.fill(win, 0.0, g.pal.window);
         let blocked = self.prompt.is_some() || self.page.modal_open();
         let side_w = 170.0;
-        let foot_h = 52.0;
+        let foot_h = FOOT_H;
         let content = Rect::new(win.x + side_w + 1.0, win.y, win.w - side_w - 1.0, win.h - foot_h);
         g.blocked = blocked;
 
@@ -387,7 +403,7 @@ impl super::wl::Content for Shell {
     }
 
     fn min_size(&mut self, _: &mut crate::wayland::surfaces::Ui, _: u32) -> Option<(u32, u32)> {
-        Some((560, 420))
+        Some(minimum_window_size())
     }
 
     fn frame(&mut self, g: &mut Gui, win: Rect) {
