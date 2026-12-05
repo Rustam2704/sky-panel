@@ -7,6 +7,8 @@ use std::thread;
 use serde_json::Value;
 
 use crate::log;
+use crate::data::mute::Kind;
+use crate::data::pulse::MuteControl;
 
 mod live;
 pub use live::SystemAudioBus;
@@ -50,7 +52,7 @@ pub trait AudioBus: Send + Sync {
 }
 
 pub struct AudioMenuHandle { tx: mpsc::Sender<Message>, latest: Arc<Mutex<AudioMenuSnapshot>> }
-enum Message { Command(AudioCommand), Visible(bool), DevicesChanged }
+enum Message { Command(AudioCommand), Visible(bool), DevicesChanged, MuteControl(MuteControl) }
 
 impl AudioMenuHandle {
     pub fn new(bus: Arc<dyn AudioBus>, wake: Box<dyn Fn() + Send>) -> Self {
@@ -65,6 +67,7 @@ impl AudioMenuHandle {
         self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    pub fn set_mute_control(&self, control: MuteControl) { let _ = self.tx.send(Message::MuteControl(control)); }
     pub fn command(&self, c: AudioCommand) { let _ = self.tx.send(Message::Command(c)); }
     pub fn set_visible(&self, visible: bool) { let _ = self.tx.send(Message::Visible(visible)); }
     /// The sound server's device set or defaults changed (`pulse::AudioState::devices` moved): the lists are read again
@@ -102,13 +105,13 @@ struct Worker {
     bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>,
     wake: Box<dyn Fn() + Send>, snapshot: AudioMenuSnapshot,
     errors: HashMap<&'static str, String>, visible: bool,
-    previous_sink: Option<String>, previous_source: Option<String>,
+    previous_sink: Option<String>, previous_source: Option<String>, mute_control: Option<MuteControl>,
 }
 
 impl Worker {
     fn new(bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>, wake: Box<dyn Fn() + Send>) -> Self {
         Self { bus, latest, wake, snapshot: AudioMenuSnapshot::default(), errors: HashMap::new(), visible: false,
-            previous_sink: None, previous_source: None }
+            previous_sink: None, previous_source: None, mute_control: None }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
@@ -226,6 +229,7 @@ impl Worker {
             Message::Visible(false) => self.visible = false,
             Message::DevicesChanged if self.visible => self.read_devices(),
             Message::DevicesChanged => {}
+            Message::MuteControl(control) => self.mute_control = Some(control),
             Message::Command(command) => self.command(command),
         }
     }
@@ -248,8 +252,8 @@ impl Worker {
             // The sound server adds the step to its own value and keeps the slider's range (0 - 150 %) in the same call.
             AudioCommand::StepVolume(by) => self.step(false, by),
             AudioCommand::StepMicVolume(by) => self.step(true, by),
-            AudioCommand::SetMute(on) => self.set_mute(false, on),
-            AudioCommand::SetMicMute(on) => self.set_mute(true, on),
+            AudioCommand::SetMute(on) => self.button_mute(false, on),
+            AudioCommand::SetMicMute(on) => self.button_mute(true, on),
             AudioCommand::SetSink(sink) => {
                 // `apply_sink`: change the default, then move each existing playback stream. The streams go to "the default device",
                 // not to this device by name: a stream moved to a name stops following the default (a Bluetooth speaker, the dock
@@ -290,8 +294,11 @@ impl Worker {
         }
     }
 
-    /// Mute of the output (`mic` false) or of the microphone: set on the default device. The Mute keys are the panel's own
-    /// (`data::mute`) and decide by the device too, so whatever mutes it, the key and this button both undo it.
+    /// The button uses the Pulse worker's global mode. Tests without a control keep the old pactl seam.
+    fn button_mute(&mut self, mic: bool, on: bool) {
+        if let Some(control) = &self.mute_control { control.set(if mic { Kind::Microphone } else { Kind::Output }, on); }
+        else { self.set_mute(mic, on); }
+    }
     fn set_mute(&mut self, mic: bool, on: bool) {
         let value = if on { "1" } else { "0" };
         if mic {

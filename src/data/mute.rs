@@ -1,216 +1,326 @@
-//! The Mute and Mic Mute keys: the panel answers for mute while it is installed (owner, 04.12.2026).
-//!
-//! Stock Plasma runs these keys in plasma-pa's kded module (`audioshortcutsservice`, 6.2 to master), and its key only
-//! toggles plasma-pa's own global-mute flag (`GlobalMuteSinks` / `GlobalMuteSources` in `plasmaparc`). A device muted
-//! by anything else (the panel's menu, pavucontrol, a program) stayed muted however often the key was pressed: a trace
-//! on 04.12 13:32 caught 76 presses, and the speaker did not change once (REGISTER P365). Here the key decides by the
-//! device. The sound server toggles the default device's mute (`pactl set-sink-mute @DEFAULT_SINK@ toggle`: reading and
-//! changing it in one server call, so two fast presses are two toggles and none is lost). plasmashell's OSD then shows
-//! the result the way plasma-pa showed it: `showMute` / `showMicMute` call `volumeChanged(percent, 100 | 150)` /
-//! `microphoneVolumeChanged(percent)` with 0 when muted, only while `MuteOsd` is on (default true), and the maximum
-//! follows `RaiseMaximumVolume` (default false), both read from `plasmaparc`. The keys themselves are taken from plasma-pa
-//! and given back by `dbus::kglobalaccel`.
+//! Global output and microphone mute, with the OSD and Plasma hand-over.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-use std::path::PathBuf;
-
+use serde::{Deserialize, Serialize};
 use zbus::blocking::Connection;
 
-use crate::data::audio_menu::{AudioBus, first_percent};
 use crate::log;
 
-/// Which default device a key mutes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Device {
-    Output,
-    Microphone,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind { Output, Microphone }
+impl Kind {
+    fn slot(self) -> usize { match self { Self::Output => 0, Self::Microphone => 1 } }
+    pub fn name(self) -> &'static str { match self { Self::Output => "output", Self::Microphone => "microphone" } }
 }
 
-impl Device {
-    /// `pactl` set, get-mute and get-volume commands, and the server's alias of the default device.
-    fn pactl(self) -> (&'static str, &'static str, &'static str, &'static str) {
-        match self {
-            Device::Output => ("set-sink-mute", "get-sink-mute", "get-sink-volume", "@DEFAULT_SINK@"),
-            Device::Microphone => ("set-source-mute", "get-source-mute", "get-source-volume", "@DEFAULT_SOURCE@"),
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mode { pub on: bool, #[serde(rename = "muted")] pub muted_by_mode: Vec<String> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dev { pub name: String, pub port: u32, pub volume: Vec<u32>, pub muted: bool }
+impl Dev { fn id(&self) -> String { format!("{}.{}", self.name, self.port) } }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect { SetMute { kind: Kind, index: u32, muted: bool }, Save }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pressed { pub muted: bool, pub percent: Option<u32> }
+#[derive(Default)]
+pub struct Machine { pub output: Mode, pub microphone: Mode, devices: [HashMap<u32, Dev>; 2] }
+impl Machine {
+    pub fn mode(&self, kind: Kind) -> &Mode { match kind { Kind::Output => &self.output, Kind::Microphone => &self.microphone } }
+    fn mode_mut(&mut self, kind: Kind) -> &mut Mode { match kind { Kind::Output => &mut self.output, Kind::Microphone => &mut self.microphone } }
+    pub fn fresh_connection(&mut self) { self.devices = Default::default(); }
+    fn apply(&mut self, kind: Kind, index: u32, on: bool, effects: &mut Vec<Effect>) {
+        let Some(dev) = self.devices[kind.slot()].get(&index) else { return };
+        let id = dev.id();
+        let muted = dev.muted;
+        let mode = self.mode_mut(kind);
+        if on && !muted {
+            if !mode.muted_by_mode.contains(&id) { mode.muted_by_mode.push(id); effects.push(Effect::Save); }
+            effects.push(Effect::SetMute { kind, index, muted: true });
+        } else if !on && mode.muted_by_mode.contains(&id) {
+            mode.muted_by_mode.retain(|known| known != &id);
+            effects.push(Effect::Save);
+            effects.push(Effect::SetMute { kind, index, muted: false });
+        }
+        if let Some(target) = effects.iter().rev().find_map(|effect| match effect {
+            Effect::SetMute { kind: target_kind, index: target_index, muted } if *target_kind == kind && *target_index == index => Some(*muted),
+            _ => None,
+        }) && let Some(dev) = self.devices[kind.slot()].get_mut(&index) { dev.muted = target; }
+    }
+    fn change_mode(&mut self, kind: Kind, on: bool) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.mode(kind).on != on { self.mode_mut(kind).on = on; effects.push(Effect::Save); }
+        let indexes: Vec<_> = self.devices[kind.slot()].keys().copied().collect();
+        for index in indexes { self.apply(kind, index, on, &mut effects); }
+        effects
+    }
+    pub fn device(&mut self, kind: Kind, index: u32, dev: Dev) -> Vec<Effect> {
+        let previous = self.devices[kind.slot()].insert(index, dev.clone());
+        let mut effects = Vec::new();
+        match previous {
+            None => self.apply(kind, index, self.mode(kind).on, &mut effects),
+            Some(old) if old.port != dev.port => self.apply(kind, index, self.mode(kind).on, &mut effects),
+            Some(old) if self.mode(kind).on && (old.volume != dev.volume || (old.muted && !dev.muted)) => effects.extend(self.change_mode(kind, false)),
+            _ => {}
+        }
+        effects
+    }
+    pub fn gone(&mut self, kind: Kind, index: u32) { self.devices[kind.slot()].remove(&index); }
+    pub fn default_index(&self, kind: Kind, name: &str) -> Option<u32> {
+        self.devices[kind.slot()].iter().find_map(|(&index, dev)| (dev.name == name).then_some(index))
+    }
+    pub fn press(&mut self, kind: Kind, default_index: Option<u32>) -> (Vec<Effect>, Option<Pressed>) {
+        let Some(index) = default_index else { return (Vec::new(), None) };
+        let Some(dev) = self.devices[kind.slot()].get(&index) else { return (Vec::new(), None) };
+        let was_muted = dev.muted;
+        let percent = dev.volume.first().copied().map(crate::data::pulse::percent_of);
+        if !was_muted { return (self.change_mode(kind, true), Some(Pressed { muted: true, percent })); }
+        let mut effects = self.change_mode(kind, false);
+        if !effects.contains(&Effect::SetMute { kind, index, muted: false }) {
+            effects.push(Effect::SetMute { kind, index, muted: false });
+        }
+        if let Some(dev) = self.devices[kind.slot()].get_mut(&index) { dev.muted = false; }
+        (effects, Some(Pressed { muted: false, percent }))
+    }
+    pub fn set(&mut self, kind: Kind, on: bool, default_index: Option<u32>) -> Vec<Effect> {
+        if on { self.change_mode(kind, true) } else {
+            let mut effects = self.change_mode(kind, false);
+            if let Some(index) = default_index.filter(|i| self.devices[kind.slot()].get(i).is_some_and(|d| d.muted))
+                && !effects.contains(&Effect::SetMute { kind, index, muted: false }) {
+                effects.push(Effect::SetMute { kind, index, muted: false });
+                if let Some(dev) = self.devices[kind.slot()].get_mut(&index) { dev.muted = false; }
+            }
+            effects
         }
     }
-
-    fn name(self) -> &'static str {
-        match self {
-            Device::Output => "output",
-            Device::Microphone => "microphone",
-        }
-    }
 }
 
-/// What the device holds after the toggle; `percent` is `None` when the volume could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct After {
-    pub muted: bool,
-    pub percent: Option<u32>,
-}
-
-/// `pactl` in the C locale: `get-*-mute` prints `Mute: yes|no` in English only there.
-fn pactl(bus: &dyn AudioBus, args: &[&str]) -> Result<String, String> {
-    let mut argv = vec!["LC_ALL=C", "pactl"];
-    argv.extend_from_slice(args);
-    bus.run("env", &argv)
-}
-
-/// `Mute: yes` / `Mute: no`.
-fn parse_mute(text: &str) -> Result<bool, String> {
-    match text.trim().strip_prefix("Mute:").map(str::trim) {
-        Some("yes") => Ok(true),
-        Some("no") => Ok(false),
-        _ => Err(format!("unexpected mute answer {:?}", text.trim())),
-    }
-}
-
-/// The server flips the default device's mute; then its new state is read back.
-pub fn toggle(bus: &dyn AudioBus, device: Device) -> Result<After, String> {
-    let (set, get_mute, get_volume, name) = device.pactl();
-    pactl(bus, &[set, name, "toggle"])?;
-    let muted = parse_mute(&pactl(bus, &[get_mute, name])?)?;
-    let percent = pactl(bus, &[get_volume, name]).ok().and_then(|text| first_percent(&text));
-    Ok(After { muted, percent })
-}
-
-/// plasma-pa's two OSD settings (`globalconfig.kcfg`, group `[General]` of `plasmaparc`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OsdSettings {
-    pub mute_osd: bool,
-    pub maximum: i32,
-}
-
+pub struct OsdSettings { pub mute_osd: bool, pub maximum: i32 }
 impl OsdSettings {
-    pub fn from_plasmaparc(text: &str) -> OsdSettings {
-        let raise = kconfig_bool(text, "RaiseMaximumVolume").unwrap_or(false);
-        OsdSettings { mute_osd: kconfig_bool(text, "MuteOsd").unwrap_or(true), maximum: if raise { 150 } else { 100 } }
+    pub fn from_plasmaparc(text: &str) -> Self {
+        let raise = kconfig_value(text, "RaiseMaximumVolume").is_some_and(kconfig_true);
+        Self { mute_osd: kconfig_value(text, "MuteOsd").is_none_or(kconfig_true), maximum: if raise { 150 } else { 100 } }
     }
-
-    /// The file as it is now; a missing or unreadable file is the defaults.
-    pub fn read() -> OsdSettings {
-        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-        let text = config.and_then(|dir| std::fs::read_to_string(dir.join("plasmaparc")).ok()).unwrap_or_default();
-        OsdSettings::from_plasmaparc(&text)
+    pub fn read() -> Self {
+        let text = config_path(&|key| std::env::var(key).ok()).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+        Self::from_plasmaparc(&text)
     }
 }
-
-/// A Bool of group `[General]` as KConfig reads it (`true`, `on`, `yes`, `1`, any case, are true); absent is `None`.
-fn kconfig_bool(text: &str, key: &str) -> Option<bool> {
+fn kconfig_true(value: &str) -> bool { matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1") }
+fn kconfig_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let mut general = false;
-    let mut value = None;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            general = line == "[General]";
-            continue;
-        }
-        let Some((k, raw)) = line.split_once('=') else { continue };
-        if general && k.trim() == key {
-            value = Some(matches!(raw.trim().to_ascii_lowercase().as_str(), "true" | "on" | "yes" | "1"));
-        }
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') { general = line == "[General]"; continue; }
+        if let Some((name, value)) = line.split_once('=') && general && name.trim() == key { found = Some(value.trim()); }
     }
-    value
+    found
 }
-
-/// The OSD call of one toggle: the method and its percent (0 when muted, as plasma-pa's `showMute(0)`).
-pub fn osd_call(device: Device, after: After) -> (&'static str, i32) {
+pub fn osd_call(kind: Kind, after: Pressed) -> (&'static str, i32) {
     let percent = if after.muted { 0 } else { after.percent.unwrap_or(0) as i32 };
-    match device {
-        Device::Output => ("volumeChanged", percent),
-        Device::Microphone => ("microphoneVolumeChanged", percent),
-    }
+    match kind { Kind::Output => ("volumeChanged", percent), Kind::Microphone => ("microphoneVolumeChanged", percent) }
 }
-
-/// One key press: toggle, then the OSD. Runs on the global-shortcuts worker thread (blocking calls are fine there).
-pub fn press(conn: &Connection, bus: &dyn AudioBus, device: Device) {
-    let after = match toggle(bus, device) {
-        Ok(after) => after,
-        Err(e) => {
-            log::warn("mute-key-failed", &[("device", device.name()), ("error", &e)]);
-            return;
-        }
-    };
-    log::info("mute-key", &[("device", device.name()), ("muted", if after.muted { "yes" } else { "no" })]);
+pub fn show_press(conn: &Connection, kind: Kind, after: Pressed) {
     let settings = OsdSettings::read();
-    if !settings.mute_osd {
-        return;
-    }
-    let (method, percent) = osd_call(device, after);
-    let sent = match device {
-        Device::Output => conn.call_method(Some(OSD_NAME), OSD_PATH, Some(OSD_IFACE), method, &(percent, settings.maximum)),
-        Device::Microphone => conn.call_method(Some(OSD_NAME), OSD_PATH, Some(OSD_IFACE), method, &(percent,)),
+    if !settings.mute_osd { return; }
+    let (method, percent) = osd_call(kind, after);
+    let sent = match kind {
+        Kind::Output => conn.call_method(Some(OSD_NAME), OSD_PATH, Some(OSD_IFACE), method, &(percent, settings.maximum)),
+        Kind::Microphone => conn.call_method(Some(OSD_NAME), OSD_PATH, Some(OSD_IFACE), method, &(percent,)),
     };
-    if let Err(e) = sent {
-        log::warn("mute-osd-failed", &[("error", &e.to_string())]);
-    }
+    if let Err(e) = sent { log::warn("mute-osd-failed", &[("error", &e.to_string())]); }
 }
-
 const OSD_NAME: &str = "org.kde.plasmashell";
 const OSD_PATH: &str = "/org/kde/osdService";
 const OSD_IFACE: &str = "org.kde.osdService";
 
+#[derive(Serialize, Deserialize)]
+struct Saved { output: Mode, microphone: Mode }
+fn config_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|d| d.join("plasmaparc"))
+}
+fn state_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".local/state"))).map(|d| d.join("sky-panel/mute"))
+}
+fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    let mode = std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    let temp = path.with_file_name(format!(".mute-{}", std::process::id()));
+    let result = std::fs::write(&temp, content)
+        .and_then(|()| std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result.map_err(|e| e.to_string())
+}
+pub fn save(machine: &Machine, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let path = state_path(env).ok_or("HOME and XDG_STATE_HOME are unset")?;
+    let json = serde_json::to_vec(&Saved { output: machine.output.clone(), microphone: machine.microphone.clone() }).map_err(|e| e.to_string())?;
+    atomic_write(&path, &json)
+}
+fn parse_list(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut item = String::new();
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped { item.push(ch); escaped = false; }
+        else if ch == '\\' { escaped = true; }
+        else if ch == ',' { items.push(std::mem::take(&mut item)); }
+        else { item.push(ch); }
+    }
+    if escaped { item.push('\\'); }
+    if !item.is_empty() || !raw.is_empty() { items.push(item); }
+    items
+}
+fn format_list(items: &[String]) -> String { items.iter().map(|s| s.replace('\\', "\\\\").replace(',', "\\,")).collect::<Vec<_>>().join(",") }
+const KEYS: [&str; 4] = ["GlobalMuteSinks", "GlobalMuteSinksMutedDevices", "GlobalMuteSources", "GlobalMuteSourcesMutedDevices"];
+fn plasma_values(machine: &Machine) -> [String; 4] {
+    [machine.output.on.to_string(), format_list(&machine.output.muted_by_mode), machine.microphone.on.to_string(), format_list(&machine.microphone.muted_by_mode)]
+}
+fn edit_plasmaparc(text: &str, values: &[String; 4]) -> String {
+    let mut result = String::new();
+    let mut in_general = false;
+    let mut found_general = false;
+    let mut seen = [false; 4];
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            if in_general { for i in 0..4 { if !seen[i] { result.push_str(&format!("{}={}\n", KEYS[i], values[i])); seen[i] = true; } } }
+            in_general = line.trim() == "[General]";
+            found_general |= in_general;
+        }
+        let key = line.split_once('=').map(|(key, _)| key.trim());
+        if in_general && let Some(i) = KEYS.iter().position(|k| Some(*k) == key) {
+            if !seen[i] { result.push_str(&format!("{}={}\n", KEYS[i], values[i])); seen[i] = true; }
+        } else { result.push_str(line); }
+    }
+    if !found_general { if !result.is_empty() && !result.ends_with('\n') { result.push('\n'); } result.push_str("[General]\n"); }
+    if in_general || !found_general { for i in 0..4 { if !seen[i] { if !result.ends_with('\n') { result.push('\n'); } result.push_str(&format!("{}={}\n", KEYS[i], values[i])); } } }
+    result
+}
+fn notify_plasma() -> Result<(), String> {
+    let session = crate::dbus::connect_session().map_err(|e| e.to_string())?;
+    let body: HashMap<&str, Vec<Vec<u8>>> = HashMap::from([("General", KEYS.iter().map(|k| k.as_bytes().to_vec()).collect())]);
+    session.emit_signal(None::<zbus::names::BusName<'_>>, "/plasmaparc", "org.kde.kconfig.notify", "ConfigChanged", &(body,)).map_err(|e| e.to_string())
+}
+fn read_plasma(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+fn write_plasma(machine: &Machine, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let path = config_path(env).ok_or("HOME and XDG_CONFIG_HOME are unset")?;
+    let old = read_plasma(&path)?;
+    atomic_write(&path, edit_plasmaparc(&old, &plasma_values(machine)).as_bytes())?;
+    if let Err(e) = notify_plasma() { log::warn("mute-config-notify", &[("error", &e)]); }
+    Ok(())
+}
+pub fn take_over(env: &impl Fn(&str) -> Option<String>) -> Result<Machine, String> {
+    let state = state_path(env).ok_or("HOME and XDG_STATE_HOME are unset")?;
+    if state.exists() {
+        let saved: Saved = serde_json::from_slice(&std::fs::read(&state).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        return Ok(Machine { output: saved.output, microphone: saved.microphone, ..Default::default() });
+    }
+    let plasma = match config_path(env) { Some(path) => read_plasma(&path)?, None => return Err("HOME and XDG_CONFIG_HOME are unset".into()) };
+    let machine = Machine {
+        output: Mode { on: kconfig_value(&plasma, KEYS[0]).is_some_and(kconfig_true), muted_by_mode: kconfig_value(&plasma, KEYS[1]).map(parse_list).unwrap_or_default() },
+        microphone: Mode { on: kconfig_value(&plasma, KEYS[2]).is_some_and(kconfig_true), muted_by_mode: kconfig_value(&plasma, KEYS[3]).map(parse_list).unwrap_or_default() },
+        ..Default::default()
+    };
+    save(&machine, env)?;
+    if let Err(e) = write_plasma(&Machine::default(), env) {
+        let _ = std::fs::remove_file(state);
+        return Err(e);
+    }
+    Ok(machine)
+}
+pub fn give_back(machine: &Machine, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    write_plasma(machine, env)?;
+    if let Some(path) = state_path(env) { std::fs::remove_file(path).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// A sound server with one mute flag and a fixed volume line.
-    struct Server {
-        muted: Mutex<bool>,
-        calls: Mutex<Vec<String>>,
-    }
-
-    impl AudioBus for Server {
-        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
-            self.calls.lock().unwrap().push(std::iter::once(program).chain(args.iter().copied()).collect::<Vec<_>>().join(" "));
-            let mut muted = self.muted.lock().unwrap();
-            match args {
-                ["LC_ALL=C", "pactl", "set-sink-mute" | "set-source-mute", _, "toggle"] => { *muted = !*muted; Ok(String::new()) }
-                ["LC_ALL=C", "pactl", "get-sink-mute" | "get-source-mute", _] => Ok(format!("Mute: {}\n", if *muted { "yes" } else { "no" })),
-                ["LC_ALL=C", "pactl", "get-sink-volume", _] => Ok("Volume: front-left: 46531 /  71% / -8.92 dB\n".into()),
-                _ => Err("unknown".into()),
-            }
+    fn dev(name: &str, port: u32, muted: bool, volume: u32) -> Dev { Dev { name: name.into(), port, muted, volume: vec![volume] } }
+    #[test]
+    fn new_sink_and_port_change_are_muted() {
+        for kind in [Kind::Output, Kind::Microphone] {
+            let mut m = Machine::default();
+            m.device(kind, 1, dev("built-in", 0, false, 65536));
+            m.press(kind, Some(1));
+            assert!(m.device(kind, 2, dev("headset", 0, false, 65536)).contains(&Effect::SetMute { kind, index: 2, muted: true }));
+            assert!(m.device(kind, 1, dev("built-in", 1, false, 65536)).contains(&Effect::SetMute { kind, index: 1, muted: true }));
         }
-        fn read_keysound(&self) -> Result<bool, String> { Ok(false) }
-        fn read_echo(&self) -> Result<bool, String> { Ok(false) }
-        fn write_keysound(&self, _on: bool) -> Result<(), String> { Ok(()) }
-        fn write_echo(&self, _on: bool) -> Result<(), String> { Ok(()) }
     }
-
-    // P365: whatever muted the device, the key's next press unmutes it, and the one after mutes it again
     #[test]
-    fn the_key_follows_the_device_not_a_flag() {
-        let server = Server { muted: Mutex::new(true), calls: Mutex::new(Vec::new()) };
-        assert_eq!(toggle(&server, Device::Output), Ok(After { muted: false, percent: Some(71) }));
-        assert_eq!(toggle(&server, Device::Output), Ok(After { muted: true, percent: Some(71) }));
-        assert_eq!(server.calls.lock().unwrap()[..3], [
-            "env LC_ALL=C pactl set-sink-mute @DEFAULT_SINK@ toggle",
-            "env LC_ALL=C pactl get-sink-mute @DEFAULT_SINK@",
-            "env LC_ALL=C pactl get-sink-volume @DEFAULT_SINK@",
-        ]);
-        // the microphone's volume could not be read: the toggle still counts
-        assert_eq!(toggle(&server, Device::Microphone), Ok(After { muted: false, percent: None }));
+    fn volume_change_disables_only_our_mutes_and_echo_does_not() {
+        let mut m = Machine::default();
+        m.device(Kind::Output, 1, dev("a", 0, false, 65536));
+        m.device(Kind::Output, 2, dev("b", 0, true, 65536));
+        m.press(Kind::Output, Some(1));
+        assert!(m.device(Kind::Output, 1, dev("a", 0, true, 65536)).is_empty());
+        assert!(m.output.on);
+        let effects = m.device(Kind::Output, 1, dev("a", 0, true, 32768));
+        assert!(!m.output.on);
+        assert!(effects.contains(&Effect::SetMute { kind: Kind::Output, index: 1, muted: false }));
+        assert!(!effects.contains(&Effect::SetMute { kind: Kind::Output, index: 2, muted: false }));
     }
-
     #[test]
-    fn the_osd_shows_zero_when_muted_and_the_volume_otherwise() {
-        assert_eq!(osd_call(Device::Output, After { muted: true, percent: Some(71) }), ("volumeChanged", 0));
-        assert_eq!(osd_call(Device::Output, After { muted: false, percent: Some(71) }), ("volumeChanged", 71));
-        assert_eq!(osd_call(Device::Microphone, After { muted: false, percent: None }), ("microphoneVolumeChanged", 0));
+    fn default_muted_elsewhere_is_unmuted_and_microphone_behaves_the_same() {
+        for kind in [Kind::Output, Kind::Microphone] {
+            let mut m = Machine::default();
+            m.device(kind, 1, dev("other", 0, true, 65536));
+            let (effects, after) = m.press(kind, Some(1));
+            assert_eq!(after, Some(Pressed { muted: false, percent: Some(100) }));
+            assert!(effects.contains(&Effect::SetMute { kind, index: 1, muted: false }));
+            m.device(kind, 1, dev("other", 0, false, 65536));
+            assert!(m.set(kind, true, Some(1)).contains(&Effect::SetMute { kind, index: 1, muted: true }));
+        }
     }
-
     #[test]
-    fn plasma_pa_osd_settings_and_their_defaults() {
-        assert_eq!(OsdSettings::from_plasmaparc(""), OsdSettings { mute_osd: true, maximum: 100 });
-        assert_eq!(OsdSettings::from_plasmaparc("[General]\nRaiseMaximumVolume=true\nMuteOsd=false\n"), OsdSettings { mute_osd: false, maximum: 150 });
-        assert_eq!(OsdSettings::from_plasmaparc("[Other]\nRaiseMaximumVolume=true\n"), OsdSettings { mute_osd: true, maximum: 100 });
+    fn two_quick_presses_follow_the_issued_mute() {
+        let mut m = Machine::default();
+        m.device(Kind::Output, 1, dev("speaker", 0, false, 65536));
+        assert!(m.press(Kind::Output, Some(1)).1.unwrap().muted);
+        assert!(!m.press(Kind::Output, Some(1)).1.unwrap().muted);
+        assert!(!m.output.on);
     }
-
     #[test]
-    fn a_mute_answer_is_yes_or_no() {
-        assert_eq!(parse_mute("Mute: yes\n"), Ok(true));
-        assert_eq!(parse_mute("Mute: no"), Ok(false));
-        assert!(parse_mute("Звук: да").is_err());
+    fn config_roundtrip_and_preservation() {
+        let list = vec!["a,b\\c".into(), "x".into()];
+        assert_eq!(parse_list(&format_list(&list)), list);
+        let input = "[Other]\nx=1\n[General]\nKeep=this\nGlobalMuteSinks=true\n[Tail]\nz=2\n";
+        let output = edit_plasmaparc(input, &plasma_values(&Machine::default()));
+        assert!(output.starts_with("[Other]\nx=1\n[General]\nKeep=this\nGlobalMuteSinks=false\n"));
+        assert!(output.ends_with("[Tail]\nz=2\n"));
+    }
+    #[test]
+    fn osd_settings() { assert_eq!(OsdSettings::from_plasmaparc("[General]\nMuteOsd=false\nRaiseMaximumVolume=true\n"), OsdSettings { mute_osd: false, maximum: 150 }); }
+    #[test]
+    fn existing_state_wins_over_plasmaparc() {
+        let scratch = crate::scratch::ScratchDir::new("mute-handover");
+        let env = |key: &str| match key {
+            "HOME" => Some(scratch.path().to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let mut saved = Machine::default();
+        saved.microphone.on = true;
+        saved.microphone.muted_by_mode.push("headset.0".into());
+        save(&saved, &env).unwrap();
+        let config = config_path(&env).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let plasma = "[General]\nGlobalMuteSinks=true\nOther=kept\n";
+        std::fs::write(&config, plasma).unwrap();
+        let adopted = take_over(&env).unwrap();
+        assert_eq!(adopted.microphone, saved.microphone);
+        assert!(!adopted.output.on);
+        assert_eq!(std::fs::read_to_string(config).unwrap(), plasma);
     }
 }

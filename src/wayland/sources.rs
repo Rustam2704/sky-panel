@@ -92,6 +92,7 @@ impl PopupModel {
 }
 
 impl Sources {
+    pub fn mute_control(&self) -> Option<pulse::MuteControl> { self._pulse.as_ref().map(pulse::Handle::mute) }
     /// Read the environment (the bench seams) and build the sources that need no loop. Nothing runs yet.
     pub fn new(env: &dyn Fn(&str) -> Option<String>) -> Sources {
         let net = match netq::system(env) {
@@ -174,7 +175,7 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     match pulse::spawn(pulse::Config::from_env(), Box::new(move |s| {
         let _ = tx.send(s);
     })) {
-        Ok(h) => app.sources._pulse = Some(h),
+        Ok(h) => { app.own_menus.audio.set_mute_control(h.mute()); app.sources._pulse = Some(h); },
         Err(e) => log::error("source-failed", &[("source", "pulse"), ("error", &e.to_string())]),
     }
 
