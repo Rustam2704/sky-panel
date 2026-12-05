@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn application_indicator_launches_when_absent_and_uses_window_toggle_when_running() {
-        let id = "io.github.fanatic.DemonWatcher";
+        let id = "org.example.Item";
         let rows = vec![win(0, id, false, false)];
         let mut selected = None;
         assert_eq!(application_click(&rows, &[], &mut selected, id, false), Some(Request::NewInstance { url: format!("applications:{id}.desktop") }));
