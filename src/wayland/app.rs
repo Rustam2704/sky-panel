@@ -1341,9 +1341,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         })
         .map_err(|e| format!("shortcut channel: {e}"))?;
+    let mute_control = app.sources.mute_control();
     match kglobalaccel::spawn(Box::new(move |binding| {
         let _ = tx.send(binding);
-    })) {
+    }), mute_control) {
         Ok(s) => app.shortcuts = Some(s),
         Err(e) => log::error("dbus-worker-failed", &[("worker", "global-shortcuts"), ("error", &e.to_string())]),
     }

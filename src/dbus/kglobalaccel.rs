@@ -47,8 +47,8 @@ use zbus::message::Type;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::MatchRule;
 
-use crate::data::audio_menu::SystemAudioBus;
-use crate::data::mute::Device;
+use crate::data::mute::Kind;
+use crate::data::pulse::MuteControl;
 use crate::log;
 
 pub const NAME: &str = "org.kde.kglobalaccel";
@@ -133,10 +133,10 @@ pub struct Binding {
 pub enum Does {
     /// open `menu` at the panel item of kind `item` (on the event loop)
     Menu { menu: &'static str, item: &'static str },
-    /// toggle the default device's mute (`data::mute`, on the worker thread). The keys are plasma-pa's (`kmix` `stock`):
+    /// change the global mute mode (`data::mute`, on the Pulse worker). The keys are plasma-pa's (`kmix` `stock`):
     /// taken from it at every registration, given back on a clean stop. kglobalacceld gives a key to no second action
     /// while one holds it, active or not (`Component::isShortcutAvailable`), hence the taking.
-    Mute { device: Device, stock: &'static str, stock_friendly: &'static str },
+    Mute { device: Kind, stock: &'static str, stock_friendly: &'static str },
 }
 
 /// F1 Wi-Fi (was the networkmanagement applet, applet id 449), F2 sound (volume, 493), F3 power (battery, 500; LIF-009).
@@ -148,9 +148,9 @@ pub const BINDINGS: [Binding; 6] = [
     Binding { action: "power-menu", friendly: "Open the power menu", keys: &[META | CTRL | ALT | (KEY_F1 + 2)], does: Does::Menu { menu: "power", item: "battery" } },
     Binding { action: "session-menu", friendly: "Open the session menu", keys: &[META | SHIFT | KEY_E], does: Does::Menu { menu: "session", item: "power" } },
     Binding { action: "mute", friendly: "Mute", keys: &[KEY_VOLUME_MUTE],
-        does: Does::Mute { device: Device::Output, stock: "mute", stock_friendly: "Mute" } },
+        does: Does::Mute { device: Kind::Output, stock: "mute", stock_friendly: "Mute" } },
     Binding { action: "mic-mute", friendly: "Mute the microphone", keys: &[KEY_MIC_MUTE, META | KEY_VOLUME_MUTE],
-        does: Does::Mute { device: Device::Microphone, stock: "mic_mute", stock_friendly: "Mute Microphone" } },
+        does: Does::Mute { device: Kind::Microphone, stock: "mic_mute", stock_friendly: "Mute Microphone" } },
 ];
 
 /// plasma-pa's component (`audioshortcutsservice`: `componentName` `kmix`, display name "Audio Volume").
@@ -310,16 +310,20 @@ impl Drop for Shortcuts {
 }
 
 /// Start the worker on the session bus.
-pub fn spawn(emit: Emit) -> std::io::Result<Shortcuts> {
-    spawn_with(super::connect_session, emit)
+pub fn spawn(emit: Emit, mute: Option<MuteControl>) -> std::io::Result<Shortcuts> {
+    spawn_with_mute(super::connect_session, emit, mute)
 }
 
 pub fn spawn_with(connect: fn() -> zbus::Result<Connection>, emit: Emit) -> std::io::Result<Shortcuts> {
+    spawn_with_mute(connect, emit, None)
+}
+
+fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, emit: Emit, mute: Option<MuteControl>) -> std::io::Result<Shortcuts> {
     let thread = thread::Builder::new().name("global-shortcuts".into()).spawn(move || {
         super::listen(
             "global-shortcuts",
             connect,
-            |conn, live| run(conn, live, &*emit),
+            |conn, live| run(conn, live, &*emit, mute.as_ref()),
             // nothing to show: a key press is an event, and a new session registers the shortcuts again
             |_| {},
         );
@@ -331,7 +335,7 @@ fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
     builder.build().to_owned()
 }
 
-fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(&'static Binding)) -> zbus::Result<()> {
+fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(&'static Binding), mute: Option<&MuteControl>) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, register second: a press between the two is not lost
     dbus.add_match_rule(rule(
@@ -365,7 +369,9 @@ fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(&'static Binding)) ->
                     log::info("shortcut-pressed", &[("action", b.action)]);
                     match b.does {
                         Does::Menu { .. } => emit(b),
-                        Does::Mute { device, .. } => crate::data::mute::press(&conn, &SystemAudioBus::new(), device),
+                        Does::Mute { device, .. } => {
+                            if let Some(after) = mute.and_then(|control| control.press(device)) { crate::data::mute::show_press(&conn, device, after); }
+                        },
                     }
                 }
             }
@@ -448,7 +454,7 @@ mod tests {
         assert_eq!(stock_keys(std::slice::from_ref(&other), mic, true), None);
         assert_eq!(stock_keys(std::slice::from_ref(&other), mic, false), Some(vec![other.clone(), (vec![0x0100_0113, 0, 0, 0],), (vec![0x1100_0071, 0, 0, 0],)]));
         assert_eq!(stock_keys(&held, mic, false), None);
-        assert_eq!(binding_for("sky-panel", "mic-mute").map(|b| &b.does), Some(&Does::Mute { device: Device::Microphone, stock: "mic_mute", stock_friendly: "Mute Microphone" }));
+        assert_eq!(binding_for("sky-panel", "mic-mute").map(|b| &b.does), Some(&Does::Mute { device: Kind::Microphone, stock: "mic_mute", stock_friendly: "Mute Microphone" }));
     }
 
     // parity: INP-016 (steps = angleDelta.y / 120: the sign picks the action, zero does nothing)

@@ -41,6 +41,7 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::fs::inotify;
 
 use crate::log;
+use crate::data::mute::{self, Kind, Machine, Dev, Effect, Pressed};
 
 /// `GLib.timeout_add(150, self.flush)`: a burst of events is one refresh.
 pub const BATCH: Duration = Duration::from_millis(150);
@@ -269,6 +270,11 @@ enum Msg {
     Ctx(u64),
     Event(u64, bool),
     Part(u64, Part),
+    MuteEvent(u64, Kind, Operation, u32),
+    /// a device's info; the last field is [`Conn::sets`] when its query was sent
+    MuteDevice(u64, Kind, u32, Dev, u64),
+    MuteCommand(Kind, Option<bool>, Option<Sender<Option<Pressed>>>),
+    MuteDefault(u64, Kind, Option<bool>, Option<Sender<Option<Pressed>>>, Option<String>),
     Stop,
 }
 
@@ -311,6 +317,12 @@ struct Conn {
     tx: Sender<Msg>,
     sink: String,
     source: String,
+    /// Mute commands sent on this connection so far, and the count after the last one sent to each device. The server
+    /// answers in the order it was asked: an info reply to a query sent before a device's last mute command shows the
+    /// device as it was before that command; the machine already holds the commanded value, and that old reply read as
+    /// "someone unmuted it" would end the mode. Such a reply is dropped: the command's own change event brings a fresh one.
+    sets: u64,
+    last_set: std::collections::HashMap<(Kind, u32), u64>,
 }
 
 impl Conn {
@@ -325,7 +337,7 @@ impl Conn {
         ml.lock();
         let connected = ctx.connect(cfg.server.as_deref(), FlagSet::NOAUTOSPAWN, None);
         ml.unlock();
-        let mut conn = Conn { ctx, ml, id, tx: tx.clone(), sink: cfg.sink.clone(), source: cfg.source.clone() };
+        let mut conn = Conn { ctx, ml, id, tx: tx.clone(), sink: cfg.sink.clone(), source: cfg.source.clone(), sets: 0, last_set: std::collections::HashMap::new() };
         connected.map_err(|e| OpenError::Failed(e.to_string().unwrap_or_default()))?;
         conn.ml.start().map_err(|e| OpenError::Failed(e.to_string().unwrap_or_default()))?;
         loop {
@@ -358,12 +370,15 @@ impl Conn {
     fn subscribe(&mut self) {
         let (tx, id) = (self.tx.clone(), self.id);
         self.ml.lock();
-        self.ctx.set_subscribe_callback(Some(Box::new(move |facility, operation, _| {
+        self.ctx.set_subscribe_callback(Some(Box::new(move |facility, operation, index| {
             // The lists of the sound menu change when a device comes or goes and when the server's defaults change. A
             // `changed` sink or source is its volume or mute: every step of a dragged slider is one, and re-reading the lists
             // (four `pactl` runs) for each would stand in the queue before the slider's own commands.
             let devices = matches!((facility, operation), (Some(Facility::Sink | Facility::Source), Some(Operation::New | Operation::Removed)) | (Some(Facility::Server), _));
             let _ = tx.send(Msg::Event(id, devices));
+            if let (Some(kind), Some(operation)) = (match facility { Some(Facility::Sink) => Some(Kind::Output), Some(Facility::Source) => Some(Kind::Microphone), _ => None }, operation) {
+                let _ = tx.send(Msg::MuteEvent(id, kind, operation, index));
+            }
         })));
         let _ = self.ctx.subscribe(interest(), |_| {});
         self.ml.unlock();
@@ -413,6 +428,72 @@ impl Conn {
         });
         self.ml.unlock();
     }
+
+    fn mute_list(&mut self) {
+        self.ml.lock();
+        let intro = self.ctx.introspect();
+        let (id, tx, sent) = (self.id, self.tx.clone(), self.sets);
+        let _ = intro.get_sink_info_list(move |r| {
+            if let ListResult::Item(i) = r { let _ = tx.send(Msg::MuteDevice(id, Kind::Output, i.index, sink_dev(i), sent)); }
+        });
+        let (id, tx) = (self.id, self.tx.clone());
+        let _ = intro.get_source_info_list(move |r| {
+            if let ListResult::Item(i) = r && i.monitor_of_sink.is_none() { let _ = tx.send(Msg::MuteDevice(id, Kind::Microphone, i.index, source_dev(i), sent)); }
+        });
+        self.ml.unlock();
+    }
+    fn mute_index(&mut self, kind: Kind, index: u32) {
+        self.ml.lock();
+        let intro = self.ctx.introspect();
+        let (id, tx, sent) = (self.id, self.tx.clone(), self.sets);
+        match kind {
+            Kind::Output => { let _ = intro.get_sink_info_by_index(index, move |r| {
+                if let ListResult::Item(i) = r { let _ = tx.send(Msg::MuteDevice(id, kind, i.index, sink_dev(i), sent)); }
+            }); }
+            Kind::Microphone => { let _ = intro.get_source_info_by_index(index, move |r| {
+                if let ListResult::Item(i) = r && i.monitor_of_sink.is_none() { let _ = tx.send(Msg::MuteDevice(id, kind, i.index, source_dev(i), sent)); }
+            }); }
+        }
+        self.ml.unlock();
+    }
+    fn mute_default(&mut self, kind: Kind, on: Option<bool>, reply: Option<Sender<Option<Pressed>>>) {
+        self.ml.lock();
+        let (id, tx) = (self.id, self.tx.clone());
+        let _ = self.ctx.introspect().get_server_info(move |info| {
+            let name = match kind { Kind::Output => info.default_sink_name.as_ref(), Kind::Microphone => info.default_source_name.as_ref() }.map(|s| s.to_string());
+            let _ = tx.send(Msg::MuteDefault(id, kind, on, reply.clone(), name));
+        });
+        self.ml.unlock();
+    }
+    fn mute_effects(&mut self, effects: &[Effect], machine: &Machine, env: &impl Fn(&str) -> Option<String>) {
+        for effect in effects {
+            if let Effect::SetMute { kind, index, .. } = *effect {
+                self.sets += 1;
+                self.last_set.insert((kind, index), self.sets);
+            }
+            match *effect {
+                Effect::SetMute { kind: Kind::Output, index, muted } => {
+                    self.ml.lock(); let _ = self.ctx.introspect().set_sink_mute_by_index(index, muted, None); self.ml.unlock();
+                }
+                Effect::SetMute { kind: Kind::Microphone, index, muted } => {
+                    self.ml.lock(); let _ = self.ctx.introspect().set_source_mute_by_index(index, muted, None); self.ml.unlock();
+                }
+                Effect::Save => {}
+            }
+        }
+        if effects.contains(&Effect::Save) && let Err(e) = mute::save(machine, env) { log::warn("mute-save", &[("error", &e)]); }
+    }
+}
+
+fn sink_dev(i: &libpulse_binding::context::introspect::SinkInfo<'_>) -> Dev {
+    Dev { name: i.name.as_deref().unwrap_or_default().to_string(),
+        port: i.active_port.as_ref().and_then(|a| i.ports.iter().position(|p| p.name == a.name)).map_or(u32::MAX, |p| p as u32),
+        volume: i.volume.get().iter().map(|v| v.0).collect(), muted: i.mute }
+}
+fn source_dev(i: &libpulse_binding::context::introspect::SourceInfo<'_>) -> Dev {
+    Dev { name: i.name.as_deref().unwrap_or_default().to_string(),
+        port: i.active_port.as_ref().and_then(|a| i.ports.iter().position(|p| p.name == a.name)).map_or(u32::MAX, |p| p as u32),
+        volume: i.volume.get().iter().map(|v| v.0).collect(), muted: i.mute }
 }
 
 impl Drop for Conn {
@@ -439,10 +520,12 @@ pub struct Handle {
     tx: Sender<Msg>,
     wake: Arc<OwnedFd>,
     stop: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Handle {
+    pub fn mute(&self) -> MuteControl { MuteControl { tx: self.tx.clone(), connected: Arc::clone(&self.connected) } }
     fn signal(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Msg::Stop);
@@ -461,7 +544,20 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.signal();
+        if let Some(j) = self.join.take() { let _ = j.join(); }
     }
+}
+
+#[derive(Clone)]
+pub struct MuteControl { tx: Sender<Msg>, connected: Arc<AtomicBool> }
+impl MuteControl {
+    pub fn press(&self, kind: Kind) -> Option<Pressed> {
+        if !self.connected.load(Ordering::SeqCst) { return None; }
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Msg::MuteCommand(kind, None, Some(tx))).ok()?;
+        rx.recv().ok().flatten()
+    }
+    pub fn set(&self, kind: Kind, on: bool) { let _ = self.tx.send(Msg::MuteCommand(kind, Some(on), None)); }
 }
 
 /// Start the worker. `emit` gets the first state as soon as it is known (also "unavailable" when there is no server) and then every
@@ -469,10 +565,12 @@ impl Drop for Handle {
 pub fn spawn(cfg: Config, emit: Emit) -> io::Result<Handle> {
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
+    let connected = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (w, s, t) = (Arc::clone(&wake), Arc::clone(&stop), tx.clone());
-    let join = std::thread::Builder::new().name("pulse".into()).spawn(move || run(&cfg, &emit, &t, &rx, &w, &s))?;
-    Ok(Handle { tx, wake, stop, join: Some(join) })
+    let c = Arc::clone(&connected);
+    let join = std::thread::Builder::new().name("pulse".into()).spawn(move || run(&cfg, &emit, &t, &rx, &w, &s, &c))?;
+    Ok(Handle { tx, wake, stop, connected, join: Some(join) })
 }
 
 /// `emit` only for a state that differs from the last one handed out.
@@ -499,7 +597,12 @@ enum Outcome {
     Lost,
 }
 
-fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &OwnedFd, stop: &AtomicBool) {
+fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &OwnedFd, stop: &AtomicBool, connected: &AtomicBool) {
+    let env = |key: &str| cfg.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let (mut machine, owned) = match mute::take_over(&env) {
+        Ok(m) => (m, true),
+        Err(e) => { log::warn("mute-take-over", &[("error", &e)]); (Machine::default(), false) }
+    };
     let path = cfg.socket_path();
     let mut out = Publisher { emit, last: None };
     let mut id = 0u64;
@@ -510,15 +613,16 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
         let watcher = path.as_deref().and_then(|p| Watcher::new(p).ok());
         id += 1;
         match Conn::open(cfg, id, tx, rx) {
-            Ok(conn) => match serve(conn, id, &mut devices, &mut out, rx, stop) {
-                Outcome::Stop => return,
+            Ok(conn) => match serve(conn, id, &mut devices, &mut out, rx, stop, connected, &mut machine, &env, owned) {
+                Outcome::Stop => break,
                 Outcome::Lost => {
+                    connected.store(false, Ordering::SeqCst);
                     log::warn("pulse-lost", &[]);
                     out.publish(AudioState::unavailable());
                     settle = SETTLE_TRIES;
                 }
             },
-            Err(OpenError::Stopped) => return,
+            Err(OpenError::Stopped) => break,
             Err(OpenError::Failed(why)) => {
                 if out.last != Some(AudioState::unavailable()) {
                     log::warn("pulse-unavailable", &[("error", &why)]);
@@ -538,10 +642,15 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
             }
         }
     }
+    connected.store(false, Ordering::SeqCst);
+    if owned && let Err(e) = mute::give_back(&machine, &env) { log::warn("mute-give-back", &[("error", &e)]); }
 }
 
-fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, stop: &AtomicBool) -> Outcome {
+#[allow(clippy::too_many_arguments)] // The existing publisher and scheduler arguments are independent of mute ownership.
+fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, stop: &AtomicBool, connected: &AtomicBool, machine: &mut Machine, env: &impl Fn(&str) -> Option<String>, owned: bool) -> Outcome {
     conn.subscribe();
+    if owned { machine.fresh_connection(); conn.mute_list(); }
+    connected.store(owned, Ordering::SeqCst);
     // a new connection is a new device set for whoever listed the old one
     *devices += 1;
     let mut sched = Scheduler::default();
@@ -581,6 +690,28 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
                 if set_changed { *devices += 1; }
                 sched.on_event(Instant::now());
             }
+            Msg::MuteEvent(g, kind, operation, index) if g == id && owned => match operation {
+                Operation::Removed => { machine.gone(kind, index); conn.last_set.remove(&(kind, index)); }
+                Operation::New | Operation::Changed => conn.mute_index(kind, index),
+            },
+            Msg::MuteDevice(g, kind, index, _, sent) if g == id && owned && conn.last_set.get(&(kind, index)).is_some_and(|&last| sent < last) => {}
+            Msg::MuteDevice(g, kind, index, dev, _) if g == id && owned => {
+                let before = machine.mode(kind).on;
+                let effects = machine.device(kind, index, dev);
+                conn.mute_effects(&effects, machine, env);
+                log_mode_change(machine, kind, before);
+            }
+            Msg::MuteCommand(kind, on, reply) if owned => conn.mute_default(kind, on, reply),
+            Msg::MuteCommand(_, _, Some(reply)) => { let _ = reply.send(None); }
+            Msg::MuteCommand(_, _, None) => {}
+            Msg::MuteDefault(g, kind, on, reply, name) if g == id && owned => {
+                let index = name.as_deref().and_then(|name| machine.default_index(kind, name));
+                let before = machine.mode(kind).on;
+                let (effects, pressed) = match on { Some(on) => (machine.set(kind, on, index), None), None => machine.press(kind, index) };
+                conn.mute_effects(&effects, machine, env);
+                log_mode_change(machine, kind, before);
+                if let Some(reply) = reply { let _ = reply.send(pressed); }
+            }
             Msg::Part(g, p) if g == id => {
                 round.add(p);
                 if let Some(mut state) = round.take() {
@@ -594,6 +725,10 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
             _ => {}
         }
     }
+}
+fn log_mode_change(machine: &Machine, kind: Kind, before: bool) {
+    let mode = machine.mode(kind);
+    if mode.on != before { log::info("mute-mode", &[("kind", kind.name()), ("on", if mode.on { "true" } else { "false" }), ("devices", &mode.muted_by_mode.len().to_string())]); }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

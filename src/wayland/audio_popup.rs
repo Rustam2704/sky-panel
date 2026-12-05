@@ -7,7 +7,7 @@ use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
 use crate::data::audio_menu::{AudioCommand, AudioMenuHandle, AudioMenuSnapshot, SystemAudioBus};
-use crate::data::pulse::AudioState;
+use crate::data::pulse::{AudioState, MuteControl};
 use crate::data::strings::Strings;
 use crate::items::audio::AudioStyle;
 use crate::log;
@@ -26,11 +26,14 @@ pub struct AudioMenu {
     handle: Option<AudioMenuHandle>, snapshot: AudioMenuSnapshot, strings: Strings,
     style: Option<Rc<AudioStyle>>, state: Option<AudioState>, dragging: Option<(usize,u32)>,
     hold: Option<Hold>, ack_base: u64,
+    /// the global mute mode's control (the Pulse worker); kept here because the menu's worker starts at the first opening,
+    /// later than the Pulse worker, and gets it then
+    mute_control: Option<MuteControl>,
     combo: Option<(usize,usize,usize)>, hover: Option<Hit>, pressed: Option<Hit>, focus: Option<usize>,
     #[cfg(test)] sent: Vec<AudioCommand>,
 }
 impl Default for AudioMenu {
-    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, combo: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
+    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
 }
 impl AudioMenu {
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
@@ -40,7 +43,13 @@ impl AudioMenu {
         if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut super::app::App| {
             if let channel::Event::Msg(()) = event { app.own_menu_woke(); }
         }) { log::error("audio-menu",&[("state","wake-failed"),("error",&e.to_string())]); return; }
-        self.handle = Some(AudioMenuHandle::new(Arc::new(SystemAudioBus::new()),Box::new(move || { let _ = tx.send(()); })));
+        let handle = AudioMenuHandle::new(Arc::new(SystemAudioBus::new()),Box::new(move || { let _ = tx.send(()); }));
+        if let Some(control) = &self.mute_control { handle.set_mute_control(control.clone()); }
+        self.handle = Some(handle);
+    }
+    pub fn set_mute_control(&mut self, control: MuteControl) {
+        if let Some(handle) = &self.handle { handle.set_mute_control(control.clone()); }
+        self.mute_control = Some(control);
     }
     pub fn set_state(&mut self, style: Option<Rc<AudioStyle>>, state: Option<AudioState>) -> bool {
         let changed = self.style != style || self.state != state;
