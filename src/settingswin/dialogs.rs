@@ -14,11 +14,31 @@ pub enum DialogOut {
     Cancel,
 }
 
-fn dialog_key_out(ev: Option<&Ev>, consumed: bool, ok_enabled: bool) -> DialogOut {
+fn dialog_key_out(ev: Option<&Ev>, consumed: bool, field_finished: bool, ok_enabled: bool) -> DialogOut {
     match ev {
-        Some(Ev::Key(Key::Enter, _)) if ok_enabled => DialogOut::Accept,
+        Some(Ev::Key(Key::Enter, _)) if ok_enabled && (!consumed || field_finished) => DialogOut::Accept,
         Some(Ev::Key(Key::Escape, _)) if !consumed => DialogOut::Cancel,
         _ => DialogOut::None,
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use super::super::input::Mods;
+
+    #[test]
+    fn single_line_enter_accepts_only_with_enabled_ok() {
+        let enter = Ev::Key(Key::Enter, Mods::default());
+        // The field consumes Enter after reporting that editing finished.
+        assert_eq!(dialog_key_out(Some(&enter), true, true, true), DialogOut::Accept);
+        assert_eq!(dialog_key_out(Some(&enter), true, true, false), DialogOut::None);
+    }
+
+    #[test]
+    fn textarea_enter_stays_a_newline() {
+        let enter = Ev::Key(Key::Enter, Mods::default());
+        assert_eq!(dialog_key_out(Some(&enter), true, false, true), DialogOut::None);
     }
 }
 
@@ -86,9 +106,14 @@ impl Gui<'_> {
         DialogOut::None
     }
 
-    /// Escape / Enter of a dialog, to call after its widgets. A field may consume Enter to finish editing.
+    /// Escape / Enter of a dialog, to call after its widgets.
     pub fn dialog_keys(&mut self, ok_enabled: bool) -> DialogOut {
-        let out = dialog_key_out(self.ev.as_ref(), self.consumed_already(), ok_enabled);
+        self.dialog_keys_after_field(ok_enabled, false)
+    }
+
+    /// Like [`Self::dialog_keys`], with a single-line field's `finished` result from this pass.
+    pub fn dialog_keys_after_field(&mut self, ok_enabled: bool, field_finished: bool) -> DialogOut {
+        let out = dialog_key_out(self.ev.as_ref(), self.consumed_already(), field_finished, ok_enabled);
         if out != DialogOut::None {
             self.consume();
         }
@@ -142,7 +167,7 @@ impl ColourDialog {
             self.hex = hex_of(self.rgb);
         }
         match g.dialog_buttons(f, true) {
-            DialogOut::None => g.dialog_keys(true),
+            DialogOut::None => g.dialog_keys_after_field(true, out.finished),
             o => o,
         }
     }
@@ -211,7 +236,7 @@ impl FontDialog {
     pub fn frame(&mut self, g: &mut Gui, win: Rect) -> DialogOut {
         let f = g.dialog_frame(win, (460.0, 460.0), &self.title);
         let x = f.x + 16.0;
-        g.text_field("dlg.font.filter", Rect::new(x, f.y + 52.0, f.w - 32.0, 28.0), &mut self.filter, "Search", true);
+        let filter_finished = g.text_field("dlg.font.filter", Rect::new(x, f.y + 52.0, f.w - 32.0, 28.0), &mut self.filter, "Search", true).finished;
         self.sync_shown();
         let list = Rect::new(x, f.y + 90.0, f.w - 32.0, f.h - 90.0 - 56.0);
         let shown = &self.shown;
@@ -270,7 +295,7 @@ impl FontDialog {
             }
         });
         match g.dialog_buttons(f, !self.selected.is_empty()) {
-            DialogOut::None => g.dialog_keys(!self.selected.is_empty()),
+            DialogOut::None => g.dialog_keys_after_field(!self.selected.is_empty(), filter_finished),
             o => o,
         }
     }
@@ -317,8 +342,8 @@ mod tests {
     #[test]
     fn consumed_field_enter_accepts_dialog() {
         let enter = Ev::Key(Key::Enter, Default::default());
-        assert_eq!(dialog_key_out(Some(&enter), true, true), DialogOut::Accept);
-        assert_eq!(dialog_key_out(Some(&enter), true, false), DialogOut::None);
+        assert_eq!(dialog_key_out(Some(&enter), true, true, true), DialogOut::Accept);
+        assert_eq!(dialog_key_out(Some(&enter), true, true, false), DialogOut::None);
     }
 
     #[test]
