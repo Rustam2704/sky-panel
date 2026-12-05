@@ -1,0 +1,209 @@
+//! The ordered, comment-preserving favorites file and XDG autostart copies.
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::appdata::{Service, ServiceDb};
+
+static TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Favorite {
+    pub section: String,
+    pub class: String,
+    pub desktop: Option<String>,
+    pub workspace: u32,
+}
+
+pub fn config_path(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    let home = env("HOME").unwrap_or_default();
+    env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map_or_else(|| PathBuf::from(home).join(".config"), PathBuf::from).join("sky-desktop/favorites.conf")
+}
+
+pub fn autostart_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    config_path(env).parent().and_then(Path::parent).unwrap_or(Path::new(".")).join("autostart")
+}
+
+fn sections(text: &str) -> Vec<(String, usize, usize)> {
+    let mut found: Vec<(String, usize, usize)> = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some(name) = line.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(last) = found.last_mut() { last.2 = at; }
+            found.push((name.to_string(), at, text.len()));
+        }
+        at += line.len();
+    }
+    found
+}
+
+fn value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    body.lines().skip(1).take_while(|line| !line.trim_start().starts_with('[')).filter_map(|line| line.split_once('=')).find_map(|(k, v)| (k.trim() == key).then_some(v.trim()))
+}
+
+pub fn parse(text: &str) -> Vec<Favorite> {
+    sections(text).into_iter().map(|(section, start, end)| {
+        let body = &text[start..end];
+        Favorite {
+            section,
+            class: value(body, "class").unwrap_or("").to_string(),
+            desktop: value(body, "desktop").filter(|s| !s.is_empty()).map(str::to_string),
+            workspace: value(body, "workspace").filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse().ok()).unwrap_or(0),
+        }
+    }).collect()
+}
+
+pub fn read(path: &Path) -> io::Result<Vec<Favorite>> {
+    match fs::read_to_string(path) { Ok(text) => Ok(parse(&text)), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()), Err(e) => Err(e) }
+}
+
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".favorites.conf.{}.{}", std::process::id(), TEMP.fetch_add(1, Ordering::Relaxed)));
+    let result = (|| {
+        fs::write(&temp, text)?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
+}
+
+fn edit(path: &Path, f: impl FnOnce(&mut String)) -> io::Result<()> {
+    let mut text = match fs::read_to_string(path) { Ok(text) => text, Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(), Err(e) => return Err(e) };
+    f(&mut text);
+    write_atomic(path, &text)
+}
+
+pub fn add(path: &Path, service: &Service) -> io::Result<()> {
+    edit(path, |text| {
+        let id = service.menu_id.trim_end_matches(".desktop");
+        let class = if service.startup_wm_class.is_empty() { id } else { &service.startup_wm_class };
+        if parse(text).iter().any(|f| f.desktop.as_deref().is_some_and(|existing| existing.eq_ignore_ascii_case(id))
+            || f.class.eq_ignore_ascii_case(class)) { return; }
+        if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+        if !text.is_empty() && !text.ends_with("\n\n") { text.push('\n'); }
+        let name = service.name.replace(['[', ']', '\n', '\r'], " ");
+        text.push_str(&format!("[{name}]\nclass = {class}\nworkspace = 0\ndesktop = {id}\n"));
+    })
+}
+
+pub fn remove(path: &Path, index: usize) -> io::Result<()> {
+    edit(path, |text| {
+        if let Some((_, start, end)) = sections(text).get(index) { text.replace_range(*start..*end, ""); }
+    })
+}
+
+pub fn set_workspace(path: &Path, index: usize, workspace: u32) -> io::Result<()> {
+    edit(path, |text| {
+        let Some((_, start, end)) = sections(text).get(index).cloned() else { return };
+        let body = &text[start..end];
+        let mut offset = start;
+        for line in body.split_inclusive('\n') {
+            if line.split_once('=').is_some_and(|(key, _)| key.trim() == "workspace") {
+                let key_end = line.find('=').unwrap_or(0) + 1;
+                let tail = if line.ends_with("\r\n") { "\r\n" } else if line.ends_with('\n') { "\n" } else { "" };
+                text.replace_range(offset + key_end..offset + line.len(), &format!(" {workspace}{tail}"));
+                return;
+            }
+            offset += line.len();
+        }
+        let insert = if body.ends_with('\n') { String::new() } else { "\n".to_string() };
+        text.insert_str(end, &format!("{insert}workspace = {workspace}\n"));
+    })
+}
+
+pub fn service_for<'a>(favorite: &Favorite, db: &'a ServiceDb) -> Option<&'a Service> {
+    if let Some(id) = &favorite.desktop {
+        let id = format!("{id}.desktop");
+        if let Some(service) = db.services().iter().find(|s| s.menu_id.eq_ignore_ascii_case(&id)) { return Some(service); }
+    }
+    db.services().iter().find(|s| !s.startup_wm_class.is_empty() && s.startup_wm_class.eq_ignore_ascii_case(&favorite.class))
+        .or_else(|| db.services().iter().find(|s| s.entry_name.eq_ignore_ascii_case(&favorite.class) || s.menu_id.trim_end_matches(".desktop").eq_ignore_ascii_case(&favorite.class)))
+}
+
+pub fn autostart_on(dir: &Path, service: &Service) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join(&service.menu_id)) else { return false };
+    !text.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "Hidden" && v.trim().eq_ignore_ascii_case("true")))
+}
+
+pub fn managed_autostart(dir: &Path, service: &Service) -> bool {
+    fs::read_to_string(dir.join(&service.menu_id)).is_ok_and(|text| text.lines().any(|line| line.trim() == "X-Sky-Panel-Favorite=true"))
+}
+
+const MARK: &[u8] = b"X-Sky-Panel-Favorite=true\n";
+
+/// The .desktop file byte-for-byte with the menu's mark as the first key of `[Desktop Entry]` (a key appended at the end
+/// would land in a trailing `[Desktop Action …]` group).
+fn marked_copy(source: &[u8]) -> Vec<u8> {
+    let mut at = 0;
+    for line in source.split_inclusive(|b| *b == b'\n') {
+        at += line.len();
+        if line.trim_ascii() == b"[Desktop Entry]" {
+            let mut out = source[..at].to_vec();
+            if !out.ends_with(b"\n") { out.push(b'\n'); }
+            out.extend_from_slice(MARK);
+            out.extend_from_slice(&source[at..]);
+            return out;
+        }
+    }
+    let mut out = source.to_vec();
+    if !out.is_empty() && !out.ends_with(b"\n") { out.push(b'\n'); }
+    out.extend_from_slice(MARK);
+    out
+}
+
+pub fn set_autostart(dir: &Path, service: &Service, on: bool) -> io::Result<()> {
+    let dest = dir.join(&service.menu_id);
+    if on {
+        fs::create_dir_all(dir)?;
+        fs::write(dest, marked_copy(&fs::read(&service.entry_path)?))
+    } else {
+        match fs::remove_file(dest) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::ScratchDir;
+    fn db(root: &Path) -> ServiceDb {
+        let apps = root.join("applications"); fs::create_dir_all(&apps).unwrap();
+        fs::write(apps.join("one.desktop"), "[Desktop Entry]\nType=Application\nName=One\nIcon=one\nStartupWMClass=Special\nExec=one\n").unwrap();
+        fs::write(apps.join("special.desktop"), "[Desktop Entry]\nType=Application\nName=Special\nExec=special\n").unwrap();
+        ServiceDb::scan(vec![apps], vec![])
+    }
+    #[test]
+    fn round_trip_keeps_comments_unknown_keys_and_order() {
+        let root = ScratchDir::new("favorites-roundtrip"); let path = root.join("favorites.conf");
+        let original = "# owner\n# keep\n\n[First]\nclass = Special\nodd = yes\nworkspace = 2\n\n[Second]\nclass = Other\nworkspace = 0\n";
+        fs::write(&path, original).unwrap();
+        assert_eq!(parse(original).iter().map(|f| f.section.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
+        set_workspace(&path, 0, 3).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original.replace("workspace = 2", "workspace = 3"));
+    }
+    #[test]
+    fn add_remove_and_resolve_class() {
+        let root = ScratchDir::new("favorites-edit"); let db = db(&root); let path = root.join("favorites.conf");
+        let service = db.by_menu_id("one.desktop").unwrap();
+        add(&path, service).unwrap();
+        let favorites = read(&path).unwrap();
+        assert_eq!((&favorites[0].class, favorites[0].desktop.as_deref(), favorites[0].workspace), (&"Special".to_string(), Some("one"), 0));
+        let legacy = Favorite { desktop: None, ..favorites[0].clone() };
+        assert_eq!(service_for(&legacy, &db).unwrap().menu_id, "one.desktop");
+        set_workspace(&path, 0, 4).unwrap(); assert_eq!(read(&path).unwrap()[0].workspace, 4);
+        remove(&path, 0).unwrap(); assert!(read(&path).unwrap().is_empty());
+    }
+    #[test]
+    fn autostart_copy_off_and_hidden() {
+        let root = ScratchDir::new("favorites-autostart"); let db = db(&root); let service = db.by_menu_id("one.desktop").unwrap(); let dir = root.join("config/autostart");
+        set_autostart(&dir, service, true).unwrap(); assert!(autostart_on(&dir, service));
+        let copy = String::from_utf8(fs::read(dir.join("one.desktop")).unwrap()).unwrap();
+        assert_eq!(copy.replacen("X-Sky-Panel-Favorite=true\n", "", 1), fs::read_to_string(&service.entry_path).unwrap());
+        assert!(copy.starts_with("[Desktop Entry]\nX-Sky-Panel-Favorite=true\n"));
+        assert!(managed_autostart(&dir, service));
+        fs::write(dir.join("one.desktop"), "[Desktop Entry]\nHidden=true\n").unwrap(); assert!(!autostart_on(&dir, service));
+        set_autostart(&dir, service, false).unwrap(); assert!(!dir.join("one.desktop").exists());
+    }
+}

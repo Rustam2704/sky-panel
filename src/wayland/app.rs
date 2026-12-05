@@ -1260,6 +1260,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.own_menus.power.ensure_worker(&handle);
     app.own_menus.audio.ensure_worker(&handle);
     app.own_menus.weather.ensure_worker(&handle);
+    app.own_menus.favorites.ensure_worker(&handle);
     app.own_menus.time.ensure_worker(&handle);
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok(), app.session.startup) {

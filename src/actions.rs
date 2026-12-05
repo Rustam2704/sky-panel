@@ -78,7 +78,7 @@ pub fn btop() -> Vec<String> {
 pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
     let _ = button;
     match kind {
-        "apple" => Do::Launcher,
+        "apple" => Do::Own(MenuKind::Favorites),
         // `runApp(applications:<appId>.desktop)`: an empty/missing appId does nothing
         "launcher" => match target.app.as_deref() {
             Some(id) if !id.is_empty() => {
@@ -141,6 +141,8 @@ impl Actions<Bus> {
 }
 
 impl<S: Sink> Actions<S> {
+    /// Open Plasma's launcher through the same action used by the click table.
+    pub fn launcher(&self) { self.sink.launcher(); }
     pub fn with_sink(items: &[EffItem], sink: S) -> Actions<S> {
         Actions { targets: targets_of(items), sink, wheel_delta: Cell::new(0.0) }
     }
@@ -301,7 +303,7 @@ mod tests {
     fn the_click_table_has_a_row_for_every_item_kind() {
         let none = Target::default();
         let rows: [(&str, Do); 14] = [
-            ("apple", Do::Launcher),
+            ("apple", Do::Own(MenuKind::Favorites)),
             ("wifi", Do::Wifi),
             ("ping", Do::Own(MenuKind::Ping)),
             ("cpu", Do::Spawn(btop())),
@@ -408,12 +410,12 @@ mod tests {
         assert_eq!(rec.0.borrow().len(), 0);
     }
 
-    // parity: INP-005 (the apple opens the stock launcher)
+    // The apple opens the panel's own Favorites menu.
     #[test]
-    fn the_apple_opens_the_launcher() {
+    fn the_apple_opens_favorites() {
         let rec = Rec::default();
-        actions(&rec).click(&click("apple", "apple", L));
-        assert_eq!(*rec.0.borrow(), ["launcher"]);
+        assert_eq!(actions(&rec).click(&click("apple", "apple", L)), Do::Own(MenuKind::Favorites));
+        assert!(rec.0.borrow().is_empty());
     }
 
     // parity: INP-006 INP-007 INP-015 INP-008 (click returns the Do; the caller launches; layout and nothing go through the sink)

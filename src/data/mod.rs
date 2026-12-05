@@ -5,6 +5,7 @@ pub mod clock;
 pub mod command;
 pub mod date;
 pub mod fire;
+pub mod favorites;
 pub mod screen;
 pub mod state;
 pub mod gpu;
