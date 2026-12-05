@@ -16,11 +16,10 @@
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/fakes.sh"
 scenario_prepare() { scene_fakes; export SKY_FIXED_TIME=1793805726.0; }
-scenario_pre_panel() {   # the keyboard service the layout badge asks (as in `scene`)
-    python3 "$here/lib/fake-keyboard.py" >>"$PANEL_BENCH_DIR/keyboard.log" 2>&1 &
-    keyboard_pid=$!
+scenario_pre_panel() {   # KWin's keyboard service, which the layout badge asks
+    # the bench KWin owns org.kde.keyboard itself (P261): the panel's layout badge asks it
     local i; for ((i=0; i<50; ++i)); do bus_has org.kde.keyboard && return 0; sleep .2; done
-    echo 'FAIL: the keyboard stand-in did not take its name'; return 1
+    echo 'FAIL: the bench KWin has no org.kde.keyboard'; return 1
 }
 run_scenario() {
     need_panel || return $?
@@ -69,7 +68,6 @@ run_scenario() {
     mark end
     grep -a 'event=tooltip' "$PANEL_LOG" | sed 's/^/LOG /'
     python3 "$here/lib/tipcheck.py" tooltip "$PANEL_LOG" "$PANEL_WIRE" "$PANEL_BENCH_DIR/marks.txt" "$out" || rc=1
-    kill "${keyboard_pid:-0}" 2>/dev/null || :
     panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"
 }

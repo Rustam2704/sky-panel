@@ -209,7 +209,4 @@ fn a_click_without_the_service_is_an_error_not_a_hang() {
     let d = TestBus::start();
     let err = keyboard::switch_next_on(&connect(&d)).expect_err("no service");
     assert!(err.to_string().to_lowercase().contains("service") || err.to_string().contains("keyboard"), "{err}");
-    // the thread form returns at once and the failure is a log line
-    let address = d.address().to_owned();
-    keyboard::switch_to_next_layout_with(move || sky_panel::dbus::connect(&address.parse()?));
 }

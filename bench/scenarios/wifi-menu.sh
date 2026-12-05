@@ -13,9 +13,9 @@ scenario_pre_panel() {
     python3 "$here/lib/fake-nm.py" >"$PANEL_BENCH_DIR/fake-nm.log" 2>&1 &
     for ((i=0; i<50; ++i)); do grep -q 'fake-nm ready' "$PANEL_BENCH_DIR/fake-nm.log" 2>/dev/null && break; sleep .1; done
     grep -q 'fake-nm ready' "$PANEL_BENCH_DIR/fake-nm.log" || { echo 'FAIL: the NetworkManager stand-in did not start'; cat "$PANEL_BENCH_DIR/fake-nm.log"; return 1; }
-    python3 "$here/lib/fake-keyboard.py" >>"$PANEL_BENCH_DIR/keyboard.log" 2>&1 &
+    # the bench KWin owns org.kde.keyboard itself (P261): the panel's layout badge asks it
     for ((i=0; i<50; ++i)); do bus_has org.kde.keyboard && return 0; sleep .2; done
-    echo 'FAIL: the keyboard stand-in did not take its name'; return 1
+    echo 'FAIL: the bench KWin has no org.kde.keyboard'; return 1
 }
 nm_count() { grep -c -- "$1" "$PANEL_BENCH_DIR/fake-nm.log" || :; }
 expect_nm() { local got; got=$(nm_count "$1"); if [[ $got == "$2" ]]; then echo "OK   $3 ($got x /$1/)"; else echo "FAIL $3: want $2 x /$1/, got $got"; sed 's/^/     /' "$PANEL_BENCH_DIR/fake-nm.log" | grep -v RequestScan | tail -8; return 1; fi; }

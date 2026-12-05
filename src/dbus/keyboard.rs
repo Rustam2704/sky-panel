@@ -17,7 +17,7 @@
 //!
 //! One worker thread owns one blocking connection and reads ONE ordered stream (signals, owner changes, replies to its own calls),
 //! the pattern of `dbus::genmon_state`: a reply can never be overtaken by an older signal, nothing in the thread is a timer, it
-//! sleeps in `recv`. The click's call is a separate short thread ([`switch_to_next_layout`]); clicks are human rate.
+//! sleeps in `recv`. The click's call is not made here: it goes through the panel's one call node (`actions::Bus`, `layout-switch`).
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -207,23 +207,6 @@ fn run(conn: Connection, live: &super::Live, emit: &dyn Fn(Event)) -> zbus::Resu
 pub fn switch_next_on(conn: &Connection) -> zbus::Result<()> {
     conn.call_method(Some(NAME), PATH, Some(IFACE), "switchToNextLayout", &())?;
     Ok(())
-}
-
-/// A click on the layout item: the call runs on its own short thread (the event loop never waits for the bus) and a failure is a
-/// log line, the indicator's console warning.
-pub fn switch_to_next_layout() {
-    switch_to_next_layout_with(super::connect_session);
-}
-
-pub fn switch_to_next_layout_with(connect: impl FnOnce() -> zbus::Result<Connection> + Send + 'static) {
-    let started = thread::Builder::new().name("keyboard-switch".into()).spawn(move || {
-        if let Err(e) = connect().and_then(|conn| switch_next_on(&conn)) {
-            log::warn("layout-switch-unavailable", &[("error", &e.to_string())]);
-        }
-    });
-    if let Err(e) = started {
-        log::warn("layout-switch-unavailable", &[("error", &e.to_string())]);
-    }
 }
 
 #[cfg(test)]
