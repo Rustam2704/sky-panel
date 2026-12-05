@@ -336,11 +336,11 @@ pub mod tests {
     // P8-2: a tray item's id has dots of its own; the property is the last segment of the path
     #[test]
     fn an_item_whose_id_has_dots_is_set_by_its_whole_id() {
-        let (mut s, dir) = temp_session(None);
-        s.set(&[("item.io.github.fanatic.DemonWatcher.visible".into(), Some("false".into()))]);
+        let (mut s, dir) = temp_session(Some(r#"{"items": [{"kind": "sni", "id": "org.example.Dotted.Item"}]}"#));
+        s.set(&[("item.org.example.Dotted.Item.visible".into(), Some("false".into()))]);
         assert_eq!(s.error, None);
         let items = read_json(&dir)["items"].as_array().cloned().unwrap_or_default();
-        let item = items.iter().find(|it| it["id"] == serde_json::json!("io.github.fanatic.DemonWatcher"));
+        let item = items.iter().find(|it| it["id"] == serde_json::json!("org.example.Dotted.Item"));
         assert_eq!(item.map(|it| it["visible"].clone()), Some(serde_json::json!(false)));
     }
 
