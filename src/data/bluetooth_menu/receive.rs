@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use zbus::blocking::{Connection, Proxy};
+use zbus::blocking::Proxy;
 
 use super::ReceiveMode;
 
@@ -84,7 +84,8 @@ fn path() -> Result<PathBuf, String> {
 }
 
 fn obex_available() -> bool {
-    let Ok(bus) = Connection::session() else { return false };
+    // the panel's own session connection: zbus's Connection::session() leaves a pool thread that wakes every 500 ms (dbus::connect_session)
+    let Ok(bus) = crate::dbus::connect_session() else { return false };
     let Ok(proxy) = Proxy::new(&bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus") else { return false };
     let owner: bool = proxy.call("NameHasOwner", &(OBEX,)).unwrap_or(false);
     if owner { return true; }
