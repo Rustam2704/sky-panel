@@ -1,12 +1,14 @@
-//! Step 5.4: the script plasmashell evaluates for the launcher host (`dbus::plasmashell::ENSURE_KICKOFF_JS`), run by `node` against a model of
-//! plasmashell's scripting objects (`screenForConnector`, `screenGeometry`, `desktops()`, `panels()`, `Containment.widgets/addWidget/screen`).
-//! The model records every write: the promises are idempotence, "any kickoff of the screen counts, panel or desktop", "only desktops are
-//! written", "a kickoff of another screen does not count". The service applets (`ENSURE_SERVICE_JS`) follow below. Skipped (with a line) when
-//! `node` is not installed.
+//! Step 5.4 / 05.12: the script plasmashell evaluates for the launcher host (`dbus::plasmashell::ENSURE_KICKOFF_JS`), run by `node` against a
+//! model of plasmashell's scripting objects (`screenForConnector`, `screenGeometry`, `desktops()`, `panels()`, `new Panel`,
+//! `Containment.widgets/addWidget/screen`, `Widget.readConfig/remove`). The model records every write: the promises are idempotence,
+//! "the kickoff lives in the TOP `org.sky.svc` panel of its screen", "only the host's own desktop copy (its blank icon) is retired",
+//! "a kickoff of another screen or another panel does not count". The service applets (`ENSURE_SERVICE_JS`) follow below. Skipped (with a
+//! line) when `node` is not installed.
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use sky_panel::dbus::plasmashell::{ENSURE_KICKOFF_JS, LEVER_H, LEVER_W, LEVER_X, LEVER_Y, ensure_kickoff_script};
+use sky_panel::dbus::plasmashell::{ENSURE_KICKOFF_JS, ensure_kickoff_script};
+use sky_panel::geometry::EXCLUSIVE_ZONE;
 
 const ICON: &str = "/share/plasma/blank.svg";
 
@@ -32,15 +34,31 @@ var lines = [];
 function print(s) { lines.push(s); }
 "#;
 
-/// Run the fragment against `setup` and the given call arguments (JS literals); `None` when node is missing.
-fn run(setup: &str, names: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+/// A desktop containment whose kickoff applets carry these `General/icon` values (readable, removable).
+const DESKTOP_MODEL: &str = r#"
+function dk(id, screen, icons) {
+    var d = { id: id, screen: screen, ks: [] };
+    icons.forEach(function (icon) {
+        var w = { icon: icon, group: null, gone: false };
+        Object.defineProperty(w, "currentConfigGroup", { get: function () { return this.group; }, set: function (v) { this.group = v; } });
+        w.readConfig = function (k) { return this.group && this.group.join("/") === "General" && k === "icon" ? this.icon : ""; };
+        w.remove = function () { writes.push("REMOVE d" + id + " icon=" + this.icon); this.gone = true; };
+        d.ks.push(w);
+    });
+    d.widgets = function (t) { return t === "org.kde.plasma.kickoff" ? d.ks.filter(function (w) { return !w.gone; }) : []; };
+    d.addWidget = function () { writes.push("DESKTOP ADD d" + id); return null; };
+    return d;
+}
+"#;
+
+/// Run `body` after the models, `setup` and `fragment`; `None` when node is missing. The writes end with one `PANEL` row per panel.
+fn run_js(setup: &str, fragment: &str, body: &str) -> Option<(Vec<String>, Vec<String>)> {
     let mut script = String::from(MODEL);
+    script.push_str(SERVICE_MODEL);
+    script.push_str(DESKTOP_MODEL);
     script.push_str(setup);
-    script.push_str(&format!("\n{ENSURE_KICKOFF_JS}\n"));
-    for n in names {
-        script.push_str(&format!("skyEnsureKickoff({n}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"{ICON}\");\n"));
-    }
-    script.push_str("console.log(JSON.stringify({lines: lines, writes: writes}));\n");
+    script.push_str(&format!("\n{fragment}\n{body}\n"));
+    script.push_str("console.log(JSON.stringify({lines: lines, writes: writes, panel: P.map(function (p) { return [p.type, p.screen, p.location, p.alignment, p.hiding, p.floating, p.lengthMode, p.minimumLength, p.maximumLength, p.height, p.w.join('+')].join(' '); })}));\n");
     let mut child = match Command::new("node").arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -55,41 +73,83 @@ fn run(setup: &str, names: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
     assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
-    Some((list("lines"), list("writes")))
+    let mut writes = list("writes");
+    writes.extend(list("panel").into_iter().map(|p| format!("PANEL {p}")));
+    Some((list("lines"), writes))
+}
+
+/// The launcher fragment, one call per name (JS literals).
+fn run(setup: &str, names: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+    let body: String = names.iter().map(|n| format!("skyEnsureKickoff({n}, \"{ICON}\", {EXCLUSIVE_ZONE});\n")).collect();
+    run_js(setup, ENSURE_KICKOFF_JS, &body)
 }
 
 #[test]
-fn first_call_adds_to_the_desktop_second_finds_it() {
-    let setup = "D.push(mk('d', 1, 0, [])); D.push(mk('d', 2, 1, [])); P.push(mk('p', 9, 0, ['org.kde.plasma.panelspacer']));";
+fn first_call_creates_the_top_launcher_panel_second_finds_it() {
+    let setup = "D.push(dk(1, 0, [])); D.push(dk(2, 1, [])); P.push(mk('p', 9, 0, ['org.kde.plasma.panelspacer']));";
     let Some((lines, writes)) = run(setup, &["\"Virtual-1\"", "\"Virtual-1\""]) else { return };
     assert_eq!(lines, ["added 2880,0,2057,1286", "present 2880,0,2057,1286"]);
-    // the only writes: the new applet on the desktop of Virtual-1 and its blank icon
+    // the only writes: the panel, the applet in it and its blank icon; nothing on a desktop
     assert_eq!(
         writes,
-        [format!("d2.addWidget(org.kde.plasma.kickoff,{LEVER_X},{LEVER_Y},{LEVER_W},{LEVER_H})"), format!("config General icon={ICON}"), "reload".to_string()]
+        [
+            "new Panel(org.sky.svc)".to_string(),
+            "p101.addWidget(org.kde.plasma.kickoff,,,,)".to_string(),
+            format!("config General icon={ICON}"),
+            "reload".to_string(),
+            "PANEL  0         org.kde.plasma.panelspacer".to_string(),
+            format!("PANEL org.sky.svc 1 top left windowsgobelow false custom 10 10 {EXCLUSIVE_ZONE} org.kde.plasma.kickoff"),
+        ]
     );
 }
 
 #[test]
-fn a_kickoff_in_a_panel_of_the_screen_counts_and_nothing_is_written() {
-    let Some((lines, writes)) = run("D.push(mk('d', 1, 0, [])); P.push(mk('p', 9, 0, ['org.kde.plasma.kickoff']));", &["\"Virtual-0\""]) else { return };
-    assert_eq!(lines, ["present 0,0,2880,1800"]);
-    assert!(writes.is_empty(), "{writes:?}");
+fn a_kickoff_in_another_panel_does_not_count() {
+    // a stock panel's kickoff and a kickoff in the bottom service panel are not the launcher host: the top panel is made
+    let setup = "D.push(dk(1, 0, [])); P.push(mk('p', 9, 0, ['org.kde.plasma.kickoff'])); P.push(svc(8, 0, ['org.kde.plasma.kickoff'])); P[1].location = 'bottom';";
+    let Some((lines, writes)) = run(setup, &["\"Virtual-0\""]) else { return };
+    assert_eq!(lines, ["added 0,0,2880,1800"]);
+    assert_eq!(writes[0], "new Panel(org.sky.svc)");
+    assert!(!writes.iter().any(|w| w.starts_with("REMOVE")), "{writes:?}");
 }
 
 #[test]
-fn a_kickoff_of_another_screen_does_not_count() {
-    let Some((lines, writes)) = run("D.push(mk('d', 1, 0, ['org.kde.plasma.kickoff'])); D.push(mk('d', 2, 1, []));", &["\"Virtual-1\"", "\"Virtual-0\""]) else { return };
-    assert_eq!(lines, ["added 2880,0,2057,1286", "present 0,0,2880,1800"]);
-    assert_eq!(writes.len(), 3);
-    assert!(writes[0].starts_with("d2.addWidget("));
+fn a_present_top_host_writes_nothing_and_a_kickoff_of_another_screen_does_not_count() {
+    let setup = "D.push(dk(1, 0, [])); D.push(dk(2, 1, [])); P.push(svc(7, 0, ['org.kde.plasma.kickoff'])); P[0].location = 'top';";
+    let Some((lines, writes)) = run(setup, &["\"Virtual-0\"", "\"Virtual-1\""]) else { return };
+    assert_eq!(lines, ["present 0,0,2880,1800", "added 2880,0,2057,1286"]);
+    assert_eq!(writes[0], "new Panel(org.sky.svc)");
+    assert_eq!(writes.iter().filter(|w| w.contains("addWidget")).count(), 1);
 }
 
 #[test]
-fn unknown_screen_and_screen_without_desktop_do_nothing() {
-    let Some((lines, writes)) = run("D.push(mk('d', 1, 0, [])); P.push(mk('p', 9, 2, []));", &["\"Virtual-7\"", "\"Virtual-2\"", "\"x\\\"y\""]) else { return };
-    assert_eq!(lines, ["no-screen 0,0,0,0", "no-desktop 5000,0,100,100", "no-screen 0,0,0,0"]);
+fn only_the_hosts_own_desktop_copy_is_retired_and_only_on_its_screen() {
+    // desktop 1 (Virtual-0): the old host's copy (exact blank icon) and a user's kickoff; desktop 2 (Virtual-1): the old host's copy
+    let setup = &format!("D.push(dk(1, 0, ['{ICON}', 'start-here-kde'])); D.push(dk(2, 1, ['{ICON}']));");
+    let Some((lines, writes)) = run(setup, &["\"Virtual-0\""]) else { return };
+    assert_eq!(lines, ["added 0,0,2880,1800"]);
+    let removed: Vec<&String> = writes.iter().filter(|w| w.starts_with("REMOVE")).collect();
+    assert_eq!(removed, [&format!("REMOVE d1 icon={ICON}")]);
+    // the copy goes only after the panel's applet exists
+    let added = writes.iter().position(|w| w.contains("addWidget(org.kde.plasma.kickoff"));
+    let gone = writes.iter().position(|w| w.starts_with("REMOVE"));
+    assert!(added < gone, "{writes:?}");
+    // with the top host present (a later start), a copy still on the desktop is retired too; absent + add=false retires nothing
+    let setup = &format!("D.push(dk(1, 0, ['{ICON}'])); P.push(svc(7, 0, ['org.kde.plasma.kickoff'])); P[0].location = 'top'; D.push(dk(2, 1, ['{ICON}']));");
+    let body = format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});\nskyEnsureKickoff(\"Virtual-1\", \"{ICON}\", {EXCLUSIVE_ZONE}, false);\n");
+    let Some((lines, writes)) = run_js(setup, ENSURE_KICKOFF_JS, &body) else { return };
+    assert_eq!(lines, ["present 0,0,2880,1800", "absent 2880,0,2057,1286"]);
+    assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).collect::<Vec<_>>(), [&format!("REMOVE d1 icon={ICON}")]);
+}
+
+#[test]
+fn unknown_screen_and_unknown_package_do_nothing() {
+    let Some((lines, writes)) = run("D.push(dk(1, 0, []));", &["\"Virtual-7\"", "\"x\\\"y\""]) else { return };
+    assert_eq!(lines, ["no-screen 0,0,0,0", "no-screen 0,0,0,0"]);
     assert!(writes.is_empty(), "{writes:?}");
+    let Some((lines, writes)) = run(&format!("knownPanelTypes = ['org.kde.panel']; D.push(dk(1, 0, ['{ICON}']));"), &["\"Virtual-0\""]) else { return };
+    assert_eq!(lines, ["no-package 0,0,2880,1800"]);
+    assert!(writes.is_empty(), "the desktop copy stays while there is no panel host: {writes:?}");
 }
 
 #[test]
@@ -98,18 +158,9 @@ fn the_generated_call_has_the_shape_the_model_runs() {
     let script = ensure_kickoff_script("Virtual-0", ICON, true);
     let call = script.lines().rev().find(|l| l.starts_with("skyEnsureKickoff(")).unwrap_or("");
     assert!(call.contains("\"Virtual-0\"") && call.contains(ICON), "{call}");
-    let mut full = String::from(MODEL);
-    full.push_str("D.push(mk('d', 1, 0, []));\n");
-    full.push_str(&script);
-    full.push_str("console.log(JSON.stringify({lines: lines, writes: writes}));\n");
-    let Ok(mut child) = Command::new("node").arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else { return };
-    let Some(mut stdin) = child.stdin.take() else { return };
-    assert!(stdin.write_all(full.as_bytes()).is_ok());
-    drop(stdin);
-    let Ok(out) = child.wait_with_output() else { return };
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    assert_eq!(v["lines"][0], "added 0,0,2880,1800");
-    assert_eq!(v["writes"].as_array().map(Vec::len), Some(3));
+    let Some((lines, writes)) = run_js("D.push(dk(1, 0, []));", "", &script) else { return };
+    assert_eq!(lines, ["added 0,0,2880,1800"]);
+    assert_eq!(writes.iter().filter(|w| !w.starts_with("PANEL")).count(), 4);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
