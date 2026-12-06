@@ -85,7 +85,17 @@ pub fn add(path: &Path, service: &Service) -> io::Result<()> {
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
         if !text.is_empty() && !text.ends_with("\n\n") { text.push('\n'); }
         let name = service.name.replace(['[', ']', '\n', '\r'], " ");
-        text.push_str(&format!("[{name}]\nclass = {class}\nworkspace = 0\ndesktop = {id}\n"));
+        let name = if name.trim().is_empty() { id.to_string() } else { name };
+        // Duplicate INI section names make sky-window-memory reject the whole file.
+        let taken = sections(text).into_iter().map(|(name, _, _)| name).collect::<Vec<_>>();
+        let name = if taken.contains(&name) { format!("{name} ({id})") } else { name };
+        let mut unique = name.clone();
+        let mut n = 2;
+        while taken.contains(&unique) {
+            unique = format!("{name} {n}");
+            n += 1;
+        }
+        text.push_str(&format!("[{unique}]\nclass = {class}\nworkspace = 0\ndesktop = {id}\n"));
     })
 }
 
@@ -120,7 +130,7 @@ pub fn service_for<'a>(favorite: &Favorite, db: &'a ServiceDb) -> Option<&'a Ser
         if let Some(service) = db.services().iter().find(|s| s.menu_id.eq_ignore_ascii_case(&id)) { return Some(service); }
     }
     db.services().iter().find(|s| !s.startup_wm_class.is_empty() && s.startup_wm_class.eq_ignore_ascii_case(&favorite.class))
-        .or_else(|| db.services().iter().find(|s| s.entry_name.eq_ignore_ascii_case(&favorite.class) || s.menu_id.trim_end_matches(".desktop").eq_ignore_ascii_case(&favorite.class)))
+        .or_else(|| db.services().iter().find(|s| s.menu_id.trim_end_matches(".desktop").eq_ignore_ascii_case(&favorite.class)))
 }
 
 pub fn autostart_on(dir: &Path, service: &Service) -> bool {
@@ -129,7 +139,17 @@ pub fn autostart_on(dir: &Path, service: &Service) -> bool {
 }
 
 pub fn managed_autostart(dir: &Path, service: &Service) -> bool {
-    fs::read_to_string(dir.join(&service.menu_id)).is_ok_and(|text| text.lines().any(|line| line.trim() == "X-Sky-Panel-Favorite=true"))
+    managed_autostart_id(dir, &service.menu_id)
+}
+
+fn managed_autostart_id(dir: &Path, id: &str) -> bool {
+    id.ends_with(".desktop") && Path::new(id).file_name().is_some_and(|name| name == id)
+        && fs::read_to_string(dir.join(id)).is_ok_and(|text| text.lines().any(|line| line.trim() == "X-Sky-Panel-Favorite=true"))
+}
+
+/// Remove a copy made by this menu, even if its source application was uninstalled later.
+pub fn remove_managed_autostart(dir: &Path, id: &str) -> io::Result<()> {
+    if managed_autostart_id(dir, id) { fs::remove_file(dir.join(id)) } else { Ok(()) }
 }
 
 const MARK: &[u8] = b"X-Sky-Panel-Favorite=true\n";
@@ -205,5 +225,44 @@ mod tests {
         assert!(managed_autostart(&dir, service));
         fs::write(dir.join("one.desktop"), "[Desktop Entry]\nHidden=true\n").unwrap(); assert!(!autostart_on(&dir, service));
         set_autostart(&dir, service, false).unwrap(); assert!(!dir.join("one.desktop").exists());
+    }
+
+    #[test]
+    fn legacy_class_uses_desktop_id_only_after_startup_class() {
+        let root = ScratchDir::new("favorites-class-order"); let db = db(&root);
+        let legacy = Favorite { section: "Legacy".into(), class: "Special".into(), desktop: None, workspace: 0 };
+        assert_eq!(service_for(&legacy, &db).unwrap().menu_id, "one.desktop");
+        let by_id = Favorite { class: "special".into(), ..legacy };
+        let apps = root.join("applications");
+        fs::remove_file(apps.join("one.desktop")).unwrap();
+        let db = ServiceDb::scan(vec![apps], vec![]);
+        assert_eq!(service_for(&by_id, &db).unwrap().menu_id, "special.desktop");
+    }
+
+    #[test]
+    fn duplicate_app_names_get_distinct_ini_sections() {
+        let root = ScratchDir::new("favorites-duplicate-name"); let apps = root.join("applications");
+        fs::create_dir_all(&apps).unwrap();
+        for id in ["one", "two"] {
+            fs::write(apps.join(format!("{id}.desktop")), format!("[Desktop Entry]\nType=Application\nName=Same\nExec={id}\n")).unwrap();
+        }
+        let db = ServiceDb::scan(vec![apps], vec![]); let path = root.join("favorites.conf");
+        add(&path, db.by_menu_id("one.desktop").unwrap()).unwrap();
+        add(&path, db.by_menu_id("two.desktop").unwrap()).unwrap();
+        assert_eq!(read(&path).unwrap().iter().map(|f| f.section.as_str()).collect::<Vec<_>>(), ["Same", "Same (two)"]);
+    }
+
+    #[test]
+    fn removal_only_cleans_a_menu_created_autostart_copy() {
+        let root = ScratchDir::new("favorites-autostart-remove"); let db = db(&root);
+        let service = db.by_menu_id("one.desktop").unwrap(); let dir = root.join("autostart");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("one.desktop"), "[Desktop Entry]\nName=Owner's copy\n").unwrap();
+        remove_managed_autostart(&dir, "one.desktop").unwrap();
+        assert!(dir.join("one.desktop").exists());
+        set_autostart(&dir, service, true).unwrap();
+        remove_managed_autostart(&dir, "one.desktop").unwrap();
+        assert!(!dir.join("one.desktop").exists());
+        remove_managed_autostart(&dir, "../other.desktop").unwrap();
     }
 }

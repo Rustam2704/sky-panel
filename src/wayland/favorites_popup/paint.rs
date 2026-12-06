@@ -22,7 +22,8 @@ pub fn render(menu: &FavoritesMenu, ui: &mut Ui, scene: &Scene, dpr: f64) -> Opt
                 kit::pad(&mut pm, item.rect, 7.0, look, &sky, dpr);
                 if let Some(row) = menu.rows.get(i) {
                     if let Some(service) = &row.service { kit::icon(ui, &mut pm, None, &service.icon, item.icon?, 28, dpr); }
-                    kit::text(ui, &mut pm, row.service.as_ref().map_or(row.favorite.section.as_str(), |s| s.name.as_str()), item.label, Align::Left, &normal);
+                    let name = row.service.as_ref().map(|s| s.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&row.favorite.section);
+                    kit::text(ui, &mut pm, name, item.label, Align::Left, &normal);
                 }
             }
             Hit::Autostart(i) => {

@@ -145,9 +145,10 @@ impl FavoritesMenu {
                 self.focus = None; After::Nothing
             }
             Hit::Remove(i) => {
-                if let Some(row) = self.rows.get(i) && let Some(service) = &row.service
-                    && favorites::managed_autostart(&self.autostart_dir, service) {
-                    let _ = favorites::set_autostart(&self.autostart_dir, service, false);
+                if let Some(id) = self.rows.get(i).and_then(|row| row.service.as_ref().map(|s| s.menu_id.clone())
+                    .or_else(|| row.favorite.desktop.as_ref().map(|id| format!("{id}.desktop"))))
+                    && let Err(e) = favorites::remove_managed_autostart(&self.autostart_dir, &id) {
+                    log::warn("favorites-menu", &[("state", "autostart-remove-failed"), ("error", &e.to_string())]);
                 }
                 if let Err(e) = favorites::remove(&self.path, i) { log::warn("favorites-menu", &[("state", "remove-failed"), ("error", &e.to_string())]); }
                 self.reload_rows(); self.scroll = self.scroll.min(self.rows.len().saturating_sub(scene::VISIBLE));
@@ -241,6 +242,7 @@ impl MenuBody for FavoritesMenu {
         match key {
             MenuKey::Tab | MenuKey::Down => (self.focus_step(true), After::Nothing),
             MenuKey::BackTab | MenuKey::Up => (self.focus_step(false), After::Nothing),
+            MenuKey::Space if self.page == Page::Add && self.focus.is_none() => (self.edit_search(Key::Text, " "), After::Nothing),
             MenuKey::Enter | MenuKey::Space => self.focus.map_or((false, After::Nothing), |hit| (true, self.activate(hit))),
             MenuKey::Char(c) if self.page == Page::Add => (self.edit_search(Key::Text, &c.to_string()), After::Nothing),
             MenuKey::BackSpace if self.page == Page::Add => (self.edit_search(Key::Backspace, ""), After::Nothing),

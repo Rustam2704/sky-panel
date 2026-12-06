@@ -61,6 +61,26 @@ fn keyboard_tab_enter_escape() {
 }
 
 #[test]
+fn add_page_accepts_spaces_in_a_search_without_a_selected_row() {
+    let (mut menu, _root) = menu();
+    menu.activate(Hit::Add);
+    menu.key(MenuKey::Char('T'));
+    menu.key(MenuKey::Space);
+    assert_eq!(menu.search.value, "T ");
+}
+
+#[test]
+fn removing_an_uninstalled_favorite_cleans_its_managed_autostart() {
+    let (mut menu, _root) = menu();
+    menu.activate(Hit::Autostart(0));
+    assert!(menu.autostart_dir.join("one.desktop").exists());
+    menu.db = None;
+    menu.reload_rows();
+    menu.activate(Hit::Remove(0));
+    assert!(!menu.autostart_dir.join("one.desktop").exists());
+}
+
+#[test]
 #[ignore = "writes pictures for review"]
 fn pictures() {
     let (mut menu, _root) = menu(); let mut ui = ui(); let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/own-menu-pictures");
