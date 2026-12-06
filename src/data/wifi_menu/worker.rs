@@ -39,8 +39,10 @@ enum Message {
     Event(NmEvent),
     /// A connect/disconnect was answered.
     Done { device: String, key: WifiRowKey, generation: u64, result: Result<String, String> },
-    /// A switch (radio, airplane, hotspot) was answered.
-    Switched(Result<(), String>),
+    /// A switch (radio, airplane, hotspot) was answered; the number is the one its command got.
+    Switched(u64, Result<(), String>),
+    /// An action the worker started by itself (a deadline's deactivation, a save, an autoconnect block) was answered.
+    Ran(Result<(), String>),
     /// A scan request was answered; `asked` is when it was sent.
     ScanDone { device: String, asked: Instant, result: Result<String, String> },
     /// NetworkManager answered GetSecrets for this profile: the key, or none.
@@ -161,6 +163,8 @@ struct Worker {
     scan_in_flight: HashSet<String>,
     /// Scans NetworkManager accepted and has not finished yet: device -> when it was asked.
     scan_wait: HashMap<String, Instant>,
+    /// Devices whose running scan answers the user's refresh (sent for it, or already running when it was pressed).
+    user_scans: HashSet<String>,
     global_error: Option<String>,
     /// A command named a network that is no longer in the list; said until the user does something else.
     gone: Option<String>,
@@ -169,6 +173,9 @@ struct Worker {
     /// The connected network whose details the menu shows (`WifiCommand::ShowSavedKey`).
     key_shown: Option<WifiRowKey>,
     key: KeyState,
+    /// The last switch the user moved and its number, until its call is answered (an older switch's answer leaves it).
+    switching: Option<(u64, Switching)>,
+    switches: u64,
 }
 
 impl Worker {
@@ -201,11 +208,14 @@ impl Worker {
             last_requested: HashMap::new(),
             scan_in_flight: HashSet::new(),
             scan_wait: HashMap::new(),
+            user_scans: HashSet::new(),
             global_error: None,
             gone: None,
             bluetooth_was_on: true,
             key_shown: None,
             key: KeyState::Idle,
+            switching: None,
+            switches: 0,
         }
     }
 
@@ -246,6 +256,8 @@ impl Worker {
             }
             self.saved_key();
             self.scan_wait.retain(|_, asked| asked.elapsed() < SCAN_WAIT);
+            let (in_flight, wait) = (&self.scan_in_flight, &self.scan_wait);
+            self.user_scans.retain(|d| in_flight.contains(d) || wait.contains_key(d));
             if self.visible && !self.editing && (self.scan_now || Instant::now() >= self.next_scan) {
                 self.scan();
             }
@@ -312,7 +324,16 @@ impl Worker {
                 }
                 self.changed = true;
             }
-            Message::Switched(result) => {
+            Message::Switched(number, result) => {
+                if self.switching.is_some_and(|(n, _)| n == number) {
+                    self.switching = None;
+                }
+                match result {
+                    Ok(()) => self.changed = true,
+                    Err(error) => self.global_error = Some(error),
+                }
+            }
+            Message::Ran(result) => {
                 match result {
                     Ok(()) => self.changed = true,
                     Err(error) => self.global_error = Some(error),
@@ -383,7 +404,7 @@ impl Worker {
                     self.scan_now = true;
                 }
             }
-            WifiCommand::SetWireless(enabled) => self.switch(vec![NmAction::SetWireless(enabled)]),
+            WifiCommand::SetWireless(enabled) => self.switch(Switching::Wireless(enabled), vec![NmAction::SetWireless(enabled)]),
             WifiCommand::SetAirplane(on) => {
                 // `build_airplane_commands`: on = every radio and Bluetooth off; off = Wi-Fi on, and Bluetooth if it was on before
                 let actions = if on {
@@ -400,14 +421,15 @@ impl Worker {
                     }
                     all
                 };
-                self.switch(actions);
+                self.switch(Switching::Airplane(on), actions);
             }
             WifiCommand::ShowSavedKey(key) => self.key_shown = key,
             WifiCommand::SetHotspot(wanted) => match hotspot::plan(&self.raw, wanted, hotspot::new_password) {
                 Ok(steps) => {
+                    let number = self.switched(Switching::Hotspot(wanted));
                     let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
                     thread::spawn(move || {
-                        let _ = tx.send(Message::Switched(hotspot::run(bus.as_ref(), steps)));
+                        let _ = tx.send(Message::Switched(number, hotspot::run(bus.as_ref(), steps)));
                     });
                 }
                 Err(error) => self.global_error = Some(error),
@@ -447,8 +469,16 @@ impl Worker {
         }
     }
 
+    /// The user moved a switch: it is what the status line says until its call is answered.
+    fn switched(&mut self, switching: Switching) -> u64 {
+        self.switches += 1;
+        self.switching = Some((self.switches, switching));
+        self.switches
+    }
+
     /// Send switch-like actions in order on their own thread; the first failure is the menu's error line.
-    fn switch(&mut self, actions: Vec<NmAction>) {
+    fn switch(&mut self, switching: Switching, actions: Vec<NmAction>) {
+        let number = self.switched(switching);
         let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
         thread::spawn(move || {
             let mut result = Ok(());
@@ -459,13 +489,13 @@ impl Worker {
                     result = Err(error);
                 }
             }
-            let _ = tx.send(Message::Switched(result));
+            let _ = tx.send(Message::Switched(number, result));
         });
     }
 
     fn run_action(&self, action: NmAction) {
         let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
-        thread::spawn(move || { let _ = tx.send(Message::Switched(bus.action(action).map(|_| ()))); });
+        thread::spawn(move || { let _ = tx.send(Message::Ran(bus.action(action).map(|_| ()))); });
     }
 
     fn record_failure(&mut self, profile: Option<String>, failure: WifiFailure) {
@@ -706,7 +736,14 @@ impl Worker {
         let mut scheduled = Instant::now() + SCAN_INTERVAL;
         if self.raw.wireless_enabled && self.raw.hardware_enabled {
             for device in &self.raw.devices {
-                if device.state == 20 || self.scan_in_flight.contains(&device.path) {
+                if device.state == 20 {
+                    continue;
+                }
+                if self.scan_in_flight.contains(&device.path) {
+                    // the request already on its way answers the refresh
+                    if forced {
+                        self.user_scans.insert(device.path.clone());
+                    }
                     continue;
                 }
                 let now = Instant::now();
@@ -720,6 +757,9 @@ impl Worker {
                 }
                 self.last_requested.insert(device.path.clone(), now);
                 self.scan_in_flight.insert(device.path.clone());
+                if forced {
+                    self.user_scans.insert(device.path.clone());
+                }
                 let (bus, tx, path) = (Arc::clone(&self.bus), self.tx.clone(), device.path.clone());
                 thread::spawn(move || {
                     let result = bus.action(NmAction::RequestScan { device: path.clone() });
@@ -741,6 +781,8 @@ impl Worker {
         let mut snapshot = snapshot_of(&self.raw, &self.filter, &errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &self.global_error);
         snapshot.last_failure = self.last_failure.clone();
         snapshot.nm_down = self.nm_down;
+        snapshot.switching = self.switching.map(|(_, switching)| switching);
+        snapshot.refreshing = snapshot.scanning && !self.user_scans.is_empty();
         if let Some(name) = &self.gone { snapshot.error = Some(format!("gone:{name}")); }
         with_saved_key(&mut snapshot, &self.key);
         let mut lock = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -781,11 +823,13 @@ pub(super) fn snapshot_of(raw: &NmData, filter: &str, errors: &HashMap<WifiRowKe
         airplane: Some(!raw.wireless_enabled && raw.bluetooth_powered != Some(true)),
         rows: build_rows(raw, filter, errors, pending),
         scanning,
+        refreshing: false,
         error: error.clone(),
         nm_down: false,
         device_state: raw.devices.first().map_or(30, |d| d.state),
         last_failure: None,
         hotspot: hotspot::row(raw),
+        switching: None,
     }
 }
 

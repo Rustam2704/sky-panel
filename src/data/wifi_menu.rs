@@ -114,12 +114,37 @@ pub struct WifiSnapshot {
     pub airplane: Option<bool>,
     pub rows: Vec<WifiRow>,
     pub scanning: bool,
+    /// The scan running now is one the user asked for (the refresh button), not the menu's own cadence.
+    pub refreshing: bool,
     pub error: Option<String>,
     pub nm_down: bool,
     pub device_state: u32,
     pub last_failure: Option<WifiFailure>,
     /// The hotspot row of the owner's menu (`netmenu.py` `hotspot_row`); `None` hides it.
     pub hotspot: Option<HotspotRow>,
+    /// A switch the user moved whose call NetworkManager (or BlueZ) has not answered yet.
+    pub switching: Option<Switching>,
+}
+
+/// What a switch of the menu was asked to become: the radio, airplane mode, the hotspot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switching {
+    Wireless(bool),
+    Airplane(bool),
+    Hotspot(bool),
+}
+
+impl Switching {
+    pub fn status_key(self) -> &'static str {
+        match self {
+            Switching::Wireless(true) => "net.status.wifi_on",
+            Switching::Wireless(false) => "net.status.wifi_off",
+            Switching::Airplane(true) => "net.status.airplane_on",
+            Switching::Airplane(false) => "net.status.airplane_off",
+            Switching::Hotspot(true) => "net.status.hotspot_on",
+            Switching::Hotspot(false) => "net.status.hotspot_off",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,7 +169,10 @@ impl WifiFailure {
     }
 }
 
-/// A translation key and its optional argument, derived only from the published picture.
+/// A translation key and its optional argument, derived only from the published picture. What is happening now comes before
+/// what is: a switch on its way, a connection on its way (the one the user started, even before NetworkManager's device moves), a
+/// scan the user asked for; only then the settled state (connected, the hotspot running, the last failure). The menu's own
+/// scans every few seconds are not news: they would hide a failure the user has to read.
 pub fn status_line(snapshot: &WifiSnapshot) -> (&'static str, Option<String>) {
     if snapshot.nm_down { return ("net.status.nm_down", None); }
     if let Some(error) = &snapshot.error {
@@ -152,17 +180,21 @@ pub fn status_line(snapshot: &WifiSnapshot) -> (&'static str, Option<String>) {
         return ("net.status.error", Some(error.clone()));
     }
     if !snapshot.hardware_enabled { return ("net.status.hw_off", None); }
+    if let Some(switching) = snapshot.switching { return (switching.status_key(), None); }
     if !snapshot.wireless_enabled { return ("net.status.off", None); }
-    let active = snapshot.rows.iter().find(|r| matches!(r.state, WifiState::Connected | WifiState::Connecting | WifiState::Deactivating));
-    let state = active.map_or(snapshot.device_state, |r| r.device_state);
-    let name = active.map(|r| r.ssid.clone());
-    match state {
+    let row = |state: fn(&WifiState) -> bool| snapshot.rows.iter().find(|r| state(&r.state));
+    if let Some(r) = row(|s| *s == WifiState::Connecting) {
+        let key = match r.device_state { 60 => "net.status.auth", 70..=90 => "net.status.address", _ => "net.status.connecting" };
+        return (key, Some(r.ssid.clone()));
+    }
+    if let Some(r) = row(|s| *s == WifiState::Deactivating) { return ("net.status.disconnecting", Some(r.ssid.clone())); }
+    let hotspot = snapshot.hotspot.as_ref().is_some_and(|h| h.active);
+    if hotspot && (40..=90).contains(&snapshot.device_state) { return ("net.status.hotspot_starting", None); }
+    if snapshot.refreshing { return ("net.status.scanning", None); }
+    if let Some(r) = row(|s| *s == WifiState::Connected).filter(|r| r.is_active) { return ("net.status.connected", Some(r.ssid.clone())); }
+    if hotspot { return ("net.status.hotspot_running", None); }
+    match snapshot.device_state {
         20 => ("net.status.unavailable", None),
-        40 | 50 => ("net.status.connecting", name),
-        60 => ("net.status.auth", name),
-        70..=90 => ("net.status.address", name),
-        100 if active.is_some_and(|r| r.is_active) => ("net.status.connected", name),
-        110 => ("net.status.disconnecting", name),
         _ => snapshot.last_failure.as_ref().map_or(("net.status.disconnected", None), |f| (f.status_key(), Some(f.ssid.clone()))),
     }
 }

@@ -482,6 +482,27 @@ fn ap_removed_visible() {
     assert!(!s.rows.iter().any(|r| r.ssid == "Cafe"));
 }
 
+/// A moved switch is what the status line says from the click until NetworkManager answers the call, then the picture speaks.
+#[test]
+fn a_switch_is_news_until_its_call_is_answered() {
+    let fake = Arc::new(Fake::blocked(fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.rows.len() == 3);
+    handle.command(WifiCommand::SetWireless(false));
+    let s = wait_for(&handle, |s| s.switching.is_some());
+    assert_eq!(s.switching, Some(Switching::Wireless(false)));
+    assert_eq!(status_line(&s).0, "net.status.wifi_off");
+    fake.release();
+    let s = wait_for(&handle, |s| s.switching.is_none());
+    assert_eq!(status_line(&s), ("net.status.error", Some("old reply".to_string())), "the call's answer, here a refusal");
+    let mut raw = fixture();
+    raw.wireless_enabled = false;
+    fake.change(raw);
+    let s = wait_for(&handle, |s| !s.wireless_enabled);
+    assert_eq!(status_line(&s).0, "net.status.off");
+}
+
 /// `handler.cpp:600-607`: radio toggle maps to WirelessEnabled.
 #[test]
 fn wireless_off() {
@@ -695,6 +716,35 @@ fn scanning_lasts_until_the_device_reports_a_newer_scan() {
     raw.devices[0].last_scan_ms = 0;
     fake.change(raw);
     wait_for(&handle, |s| !s.scanning);
+}
+
+/// The menu's own scan is not the status line's news; the refresh button's scan is, until the device reports it done.
+#[test]
+fn a_refresh_is_news_until_its_scan_is_done() {
+    let mut raw = fixture();
+    raw.devices[0].last_scan_ms = 60_000;
+    let fake = Arc::new(Fake::new(raw.clone()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    let s = wait_for(&handle, |s| s.scanning);
+    assert!(!s.refreshing, "the menu's own scan on opening");
+    assert_eq!(fake.wait_scans(1), 1);
+    raw.devices[0].last_scan_ms = 0;
+    fake.change(raw.clone());
+    wait_for(&handle, |s| !s.scanning);
+    handle.command(WifiCommand::RequestScan);
+    let s = wait_for(&handle, |s| s.refreshing);
+    assert_eq!(status_line(&s).0, "net.status.scanning");
+    assert_eq!(fake.wait_scans(2), 2);
+    // NetworkManager's next read still shows the scan before the request; then the newer one
+    raw.devices[0].last_scan_ms = 60_000;
+    fake.change(raw.clone());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(handle.snapshot().refreshing);
+    raw.devices[0].last_scan_ms = 0;
+    fake.change(raw);
+    let s = wait_for(&handle, |s| !s.scanning && !s.refreshing);
+    assert_ne!(status_line(&s).0, "net.status.scanning");
 }
 
 /// The answer to the scan request arrives after NetworkManager already reported the newer scan (the order is fixed here: the
@@ -1027,14 +1077,45 @@ fn the_status_line_says_what_is_happening() {
     assert_eq!(text(&s).0, "net.status.off");
     assert_eq!(text(&snapshot_in(20)).0, "net.status.unavailable");
     assert_eq!(text(&snapshot_in(30)).0, "net.status.disconnected");
-    for (device, key) in [(40, "net.status.connecting"), (50, "net.status.connecting"), (60, "net.status.auth"), (70, "net.status.address"), (80, "net.status.address"), (110, "net.status.disconnecting")] {
+    // a connection on its way, by the device's step; before the device moves (it still holds the old network, or is letting it go)
+    // the network the user chose is named
+    for (device, key) in [(30, "net.status.connecting"), (40, "net.status.connecting"), (50, "net.status.connecting"), (60, "net.status.auth"), (70, "net.status.address"), (80, "net.status.address"), (100, "net.status.connecting"), (110, "net.status.connecting")] {
         let mut s = snapshot_in(device);
         s.rows.push(row_active(WifiState::Connecting, device, false));
         assert_eq!(text(&s), (key, "Alpha".to_string()), "state {device}");
     }
+    let mut s = snapshot_in(110);
+    s.rows.push(row_active(WifiState::Deactivating, 110, false));
+    assert_eq!(text(&s), ("net.status.disconnecting", "Alpha".to_string()));
     let mut s = snapshot_in(100);
     s.rows.push(row_active(WifiState::Connected, 100, true));
     assert_eq!(text(&s), ("net.status.connected", "Alpha".to_string()));
+    // a scan the user asked for is news over the settled "connected" (the menu's own scans are not); a connection on its way is
+    // news over a scan
+    s.scanning = true;
+    assert_eq!(text(&s).0, "net.status.connected");
+    s.refreshing = true;
+    assert_eq!(text(&s).0, "net.status.scanning");
+    let mut busy = snapshot_in(50);
+    busy.scanning = true;
+    busy.refreshing = true;
+    busy.rows.push(row_active(WifiState::Connecting, 50, false));
+    assert_eq!(text(&busy).0, "net.status.connecting");
+    // a switch on its way, over everything but a broken NetworkManager or the hardware switch
+    s.switching = Some(Switching::Wireless(false));
+    assert_eq!(text(&s).0, "net.status.wifi_off");
+    let mut off = snapshot_in(20);
+    off.wireless_enabled = false;
+    off.switching = Some(Switching::Airplane(false));
+    assert_eq!(text(&off).0, "net.status.airplane_off");
+    off.switching = None;
+    assert_eq!(text(&off).0, "net.status.off");
+    // the hotspot: starting while the device prepares it, then on
+    let mut hot = snapshot_in(70);
+    hot.hotspot = Some(HotspotRow { active: true, ..HotspotRow::default() });
+    assert_eq!(text(&hot).0, "net.status.hotspot_starting");
+    hot.device_state = 100;
+    assert_eq!(text(&hot).0, "net.status.hotspot_running");
     // the last failure, by what is known of the key
     let failed = |reason, key_proven| { let mut s = snapshot_in(30); s.last_failure = Some(WifiFailure { reason, ssid: "Alpha".into(), key_proven, auth_rejected: false, timeout: false }); s };
     assert_eq!(text(&failed(53, false)), ("net.status.check_key", "Alpha".to_string()));
