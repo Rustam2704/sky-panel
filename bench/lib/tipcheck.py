@@ -121,8 +121,33 @@ def tip_events(log):
     for l in open(log, errors="replace"):
         m = re.search(r"event=tooltip (.*)$", l)
         if m:
-            out.append(dict(re.findall(r'(\w+)=("[^"]*"|\S+)', m.group(1))))
+            event = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', m.group(1)))
+            stamp = re.match(r"\[\s*(\d+(?:\.\d+)?)\]", l)
+            event["time"] = float(stamp.group(1)) / 1000 if stamp else None
+            out.append(event)
     return out
+
+
+def show_requests(wire, tip, show, until):
+    """The first tooltip surface commit for this logged show, including its position and geometry."""
+    if show["time"] is None:
+        return None, None
+    reqs = wire.requests(show["time"], until, tip)
+    position = next((r for r in reqs if r[1:3] == ("org_kde_plasma_surface", "set_position")), None)
+    if position is None:
+        return None, None
+    attached = False
+    geometry = None
+    for r in reqs:
+        if r[0] < position[0]:
+            continue
+        if r[1:3] == ("xdg_surface", "set_window_geometry"):
+            geometry = r
+        elif r[1:3] == ("wl_surface", "attach"):
+            attached = not _null(r[3])
+        elif r[1:3] == ("wl_surface", "commit") and attached:
+            return position, geometry
+    return position, None
 
 
 def expected_x(rect, w, screen_w):
@@ -140,6 +165,7 @@ def tooltip(log, wire_path, marks_path, output):
     screen_w = wire.panel_width()
     info(f"panel window width {screen_w} logical px; {len(areas)} mouse areas")
     tips = wire.surfaces_with_role(5)
+    tooltip_events = tip_events(log)
     row(len(set(tips)) == 1, f"exactly one wl_surface is the tooltip (org_kde_plasma_surface.set_role(5)): {sorted(set(tips))}")
     tip = tips[0] if tips else None
     row(not any(m == "destroy" and i == "wl_surface" for _, i, m, _ in wire.requests(0, 1e12, tip)) if tip else False,
@@ -176,23 +202,26 @@ def tooltip(log, wire_path, marks_path, output):
         have = {m for _, i, m, _ in reqs}
         row({"set_role", "set_position"} <= have or any(r[2] == "set_position" for r in reqs),
             f"{k}: org_kde_plasma_surface.set_position is sent (requests: {sorted(have)})")
-        pos = [ints(a) for t, i, m, a in reqs if i == "org_kde_plasma_surface" and m == "set_position"]
-        geo = [ints(a) for t, i, m, a in reqs if i == "xdg_surface" and m == "set_window_geometry"]
-        logged = [e for e in tip_events(log) if e.get("state") == "show" and e.get("item") == k]
+        logged = [e for e in tooltip_events if e.get("state") == "show" and e.get("item") == k
+                  and e["time"] is not None and c0 <= e["time"] < c1]
         row(bool(logged), f"{k}: the panel logs event=tooltip state=show")
-        if pos and logged:
-            x, y = pos[-1]
-            lx, ly = int(logged[-1]["x"]), int(logged[-1]["y"])
-            w, h = (int(v) for v in logged[-1]["size"].split("x"))
-            row((x, y) == (lx, ly) and y == 47, f"{k}: set_position {pos[-1]} = the logged place ({lx},{ly}) and y = 47 (the panel's height)")
+        if logged:
+            show = logged[0]
+            next_event = next((e["time"] for e in tooltip_events if e["time"] is not None and e["time"] > show["time"]), c1)
+            pos_req, geo_req = show_requests(wire, tip, show, min(c1, next_event))
+            pos = ints(pos_req[3]) if pos_req else None
+            geo = ints(geo_req[3]) if geo_req else None
+            lx, ly = int(show["x"]), int(show["y"])
+            w, h = (int(v) for v in show["size"].split("x"))
+            x, y = pos if pos else (None, None)
+            row(pos == [lx, ly] and y == 47, f"{k}: set_position {pos} = the logged place ({lx},{ly}) and y = 47 (the panel's height)")
             ex = expected_x(areas[k], w, screen_w)
             info(f"{k}: tooltip {w}x{h} at x={x}; centred under the item gives x={ex}")
-            row(abs(x - ex) <= 1 or k in ("wifi", "battery", "audio"), f"{k}: x follows the placement rule (centred under the item, kept on the output) within 1 px")
-            if geo:
-                row(geo[-1][2:] == [w, h], f"{k}: xdg_surface.set_window_geometry {geo[-1]} = the size {w}x{h}")
+            row((x is not None and abs(x - ex) <= 1) or (x is not None and k in ("wifi", "battery", "audio")), f"{k}: x follows the placement rule (centred under the item, kept on the output) within 1 px")
+            row(geo is not None and geo[2:] == [w, h], f"{k}: xdg_surface.set_window_geometry {geo} = the size {w}x{h}")
             if k == "clock":
                 row((w, h) == (243, 45), f"clock: size {w}x{h} = the oracle's 243x45 (TIP-002)")
-                row(x + w == screen_w, f"clock: the tooltip ends at the right edge of the output ({x} + {w} = {screen_w}; oracle: 2637 + 243 = 2880)")
+                row(x is not None and x + w == screen_w, f"clock: the tooltip ends at the right edge of the output ({x} + {w} = {screen_w}; oracle: 2637 + 243 = 2880)")
         # the hide path after the pointer leaves
         if t_leave is not None:
             leave_reqs = wire.requests(wire.clock(t_end), wire.clock(t_leave) + 0.6)
@@ -201,6 +230,19 @@ def tooltip(log, wire_path, marks_path, output):
             seq = [n for n in names if n[0] != "wl_surface" or n[1] != "attach"] + ([("wl_surface", "attach")] if attach_nil else [])
             row(seq == [("xdg_toplevel", "destroy"), ("xdg_surface", "destroy"), ("wl_surface", "attach")],
                 f"{k}: hide = xdg_toplevel.destroy, xdg_surface.destroy, wl_surface.attach(nil) after the pointer left (got {seq})")
+    # Also check shows outside the single-item hovers (the quick pair and the final clock hold).
+    # The same item can have a different live width on its next show.
+    for index, show in enumerate(tooltip_events):
+        if show.get("state") != "show" or show["time"] is None or tip is None:
+            continue
+        until = next((e["time"] for e in tooltip_events[index + 1:] if e["time"] is not None), 1e12)
+        pos_req, geo_req = show_requests(wire, tip, show, until)
+        place = [int(show["x"]), int(show["y"])]
+        size = [int(v) for v in show["size"].split("x")]
+        pos = ints(pos_req[3]) if pos_req else None
+        geo = ints(geo_req[3]) if geo_req else None
+        row(pos == place and geo is not None and geo[2:] == size,
+            f"{show['item']} show at {show['time']:.3f}: committed tooltip position {pos}, geometry {geo}; logged {place}, {size}")
     tb0, tb1 = mark_t(marks, "hover blank"), mark_t(marks, "hover blank +2.2s")
     if tb0 is not None and tb1 is not None and tip:
         blank_attach = [r for r in wire.requests(wire.clock(tb0), wire.clock(tb1), tip) if r[1] == "wl_surface" and r[2] == "attach" and not _null(r[3])]
