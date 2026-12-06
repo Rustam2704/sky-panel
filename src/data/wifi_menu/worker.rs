@@ -399,7 +399,7 @@ impl Worker {
             WifiCommand::Activate { ref key } | WifiCommand::AddAndActivate { ref key, .. } | WifiCommand::Rekey { ref key, .. } | WifiCommand::Deactivate { ref key } => {
                 let key = key.clone();
                 let Some(row) = build_rows(&self.raw, "", &self.errors, &self.pending).into_iter().find(|r| r.key == key) else {
-                    let name = self.latest.lock().unwrap().rows.iter().find(|r| r.key == key).map(|r| r.ssid.clone()).unwrap_or_else(|| key.ap_path.split('%').next().unwrap_or("Network").to_string());
+                    let name = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rows.iter().find(|r| r.key == key).map(|r| r.ssid.clone()).unwrap_or_else(|| key.ap_path.split('%').next().unwrap_or("Network").to_string());
                     self.gone = Some(name);
                     return;
                 };
@@ -471,12 +471,18 @@ impl Worker {
         if matches!(new, 20 | 30 | 40 | 120) && self.attempts.get(&device).is_some_and(|a| a.timed_out) {
             self.attempts.remove(&device);
         }
-        if new == 40 {
+        if matches!(new, 20 | 30 | 110) {
+            self.tracked.remove(&device);
+        }
+        // which profile is activating is read when the device enters prepare (and again at a later step if that read found
+        // nothing): the property is gone as soon as the activation ends
+        if new == 40 || ((41..=90).contains(&new) && !self.tracked.contains_key(&device)) {
             let activating = self.bus.activating(&device).ok().flatten();
             if let Some((active, profile)) = &activating {
                 self.tracked.insert(device.clone(), (active.clone(), profile.clone()));
             }
-            if let Some(attempt) = self.attempts.get_mut(&device)
+            if new == 40
+                && let Some(attempt) = self.attempts.get_mut(&device)
                 && !attempt.started
                 && activating.as_ref().is_none_or(|(active, _)| attempt.active.as_ref().is_none_or(|a| a == active))
             {

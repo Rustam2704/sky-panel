@@ -25,6 +25,8 @@ struct Fake {
     secrets: Mutex<HashMap<String, FakeSecrets>>,
     secrets_asked: Mutex<Vec<String>>,
     rekey_error: Option<String>,
+    /// how many times the worker asked which profile a device is activating
+    activating_asked: std::sync::atomic::AtomicUsize,
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: fake bus, never live NM.
@@ -46,6 +48,7 @@ impl Fake {
             secrets: Mutex::new(HashMap::new()),
             secrets_asked: Mutex::new(Vec::new()),
             rekey_error: None,
+            activating_asked: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     /// `handler.cpp:207`: hold the first fake reply until the next choice arrives.
@@ -166,6 +169,7 @@ impl NmBus for Fake {
         }
     }
     fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
+        self.activating_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && matches!(a.state, 1 | 2)).map(|a| (a.path.clone(), a.connection_path.clone())))
     }
     fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String> {
@@ -1041,3 +1045,22 @@ fn the_status_line_says_what_is_happening() {
     s.error = Some("gone:Alpha".into());
     assert_eq!(text(&s), ("net.status.gone", "Alpha".to_string()));
 }
+
+/// A failure that happens while the menu is closed is there when it opens.
+#[test]
+fn a_failure_while_the_menu_is_closed_is_shown_on_the_next_open() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    wait_for(&handle, |s| s.rows.len() == 3);
+    fake.state(trying(fixture(), "Beta").tap(|d| d.actives[0].connection_path = "/C/2".into()), 40, 30, 0);
+    // the worker looks at what is activating when the device enters prepare, before the failure replaces the picture
+    while fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+    fake.fail(fixture(), 5);
+    std::thread::sleep(Duration::from_millis(50));
+    handle.set_visible(true);
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:no_address".into()));
+}
+
+trait Tap: Sized { fn tap(mut self, f: impl FnOnce(&mut Self)) -> Self { f(&mut self); self } }
+impl Tap for NmData {}

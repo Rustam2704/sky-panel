@@ -556,3 +556,41 @@ fn key_line_picture() {
         paint::render(&mut ui, &scene, None, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
     }
 }
+
+/// A network that would not take its key gets its key line open at once, and once per failure: closing it is respected.
+#[test]
+fn a_failure_that_asks_for_the_key_opens_the_key_line_once() {
+    let mut network = row("Gamma");
+    network.state = WifiState::Failed("status:check_key".into());
+    let key = network.key.clone();
+    let mut menu = WifiPopup { snapshot: on(vec![network.clone()]), ..WifiPopup::default() };
+    menu.refresh();
+    assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())));
+    menu.collapse();
+    menu.refresh();
+    assert_eq!(menu.expanded, None, "the user closed it");
+    menu.snapshot = on(vec![row("Gamma")]);
+    menu.refresh();
+    menu.snapshot = on(vec![network]);
+    menu.refresh();
+    assert_eq!(menu.expanded, Some(Expanded::Password(key)), "a new failure asks again");
+}
+
+/// The line being typed keeps its row, its place and its network's name when the network vanishes, and says so.
+#[test]
+fn the_key_line_stays_when_its_network_vanishes() {
+    let (a, b) = (row("Alpha"), row("Beta"));
+    let key = b.key.clone();
+    let mut menu = WifiPopup { snapshot: on(vec![a.clone(), b]), order: vec![a.key.clone(), key.clone()], ..WifiPopup::default() };
+    menu.row_clicked(key.clone());
+    assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())));
+    // the model's picture no longer has Beta (its handle's snapshot is what refresh takes)
+    let handle = WifiHandle::new(Arc::new(CaptureWifi { name: "Alpha", security: SecurityType::WpaPsk, actions: Mutex::new(Vec::new()) }), Box::new(|| {}));
+    for _ in 0..100 { if !handle.snapshot().rows.is_empty() { break; } std::thread::sleep(Duration::from_millis(10)); }
+    menu.handle = Some(handle);
+    menu.refresh();
+    assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())));
+    let beta = menu.snapshot.rows.iter().find(|r| r.key == key).expect("the edited row is kept");
+    assert_eq!(beta.state, WifiState::Failed("status:gone".into()));
+    assert!(menu.order.contains(&key));
+}
