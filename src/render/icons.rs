@@ -3,7 +3,7 @@
 //! tiny-skia.
 //!
 //! The panel needs icons for: the apple (`/usr/share/icons/Papirus/48x48/apps/basilisk2.svg`), the power glyph
-//! (`.../Papirus-Dark/48x48/categories/system-shutdown.svg`), launcher indicators (`Icon=` of the `.desktop` file, fallback
+//! (`.../Papirus-Dark/64x64/apps/system-shutdown.svg`), launcher indicators (`Icon=` of the `.desktop` file, fallback
 //! `application-x-executable`: critique #19) and the dock's window and launcher icons (name or path from the task model).
 //! Qt/Kirigami resolve names through the active theme (`kdeglobals [Icons] Theme=Sky-Dark-Icons`, which inherits
 //! Papirus-Dark); the chain is a parameter here so tests pin it.

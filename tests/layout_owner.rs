@@ -180,6 +180,17 @@ fn pictures_of(which: &str) {
         let name = kind_name(slot);
         let got = got.unwrap_or_else(|| panic!("{name}: no picture rect"));
         let (wx, wy, ww, wh) = (p["x"].as_f64().expect("x"), p["y"].as_f64().expect("y"), p["w"].as_f64().expect("w"), p["h"].as_f64().expect("h"));
+        if name == "power" {
+            // the 64 px drawing instead of the oracle's 48 px one (`items::power`): a px(60) box whose right edge stands px(3) left
+            // of the oracle's px(65) box, so the disc keeps its size and place; centred like every glyph
+            let side = 60.0 / 1.4;
+            assert!((got.w - side).abs() < 1e-9 && (got.h - side).abs() < 1e-9, "power: size {}x{}", got.w, got.h);
+            assert!((got.x + got.w - (wx + ww - 3.0 / 1.4)).abs() < 1e-9, "{which} power: right edge {} vs oracle {}", got.x + got.w, wx + ww);
+            let centre = slot.rect.y + layout::qgrid::q_round(slot.rect.h / 2.0) - layout::qgrid::q_round(got.h / 2.0);
+            assert!((got.y - centre).abs() < 1e-9, "{which} power: y {} vs {centre}", got.y);
+            checked += 1;
+            continue;
+        }
         assert!((got.w - ww).abs() < 1e-9 && (got.h - wh).abs() < 1e-9, "{name}: size {}x{} vs {ww}x{wh}", got.w, got.h);
         if name == "apple" {
             let centre = slot.rect.y + layout::qgrid::q_round(slot.rect.h / 2.0) - layout::qgrid::q_round(got.h / 2.0);

@@ -138,7 +138,7 @@ pub struct Slot {
     pub stretch: bool,
     /// The drawn picture (art slot).
     pub picture: Option<Rect>,
-    /// Fixed glyph image: apple (70 ref px box over a 62 slot), power (65 ref px, overflows right), launcher icon.
+    /// Fixed glyph image: apple (70 ref px box over a 62 slot), power (60 ref px, overflows right), launcher icon.
     pub glyph: Option<Rect>,
     /// Where a click is taken (`MouseArea`).
     pub hit: Option<Rect>,
@@ -501,8 +501,10 @@ fn finish_slot(d: &mut Draft, p: &Params) {
             d.slot.hit = Some(r);
         }
         "power" => {
-            let side = m.px(65.0) / REF;
-            let right_margin = m.px(-9.0) / REF;
+            // the disc of the 64 px drawing fills 58/64 of its box (the 48 px one of the original: 40/48 of a px(65) box with
+            // rightMargin px(-9)); this box keeps the disc's size and right edge
+            let side = m.px(60.0) / REF;
+            let right_margin = m.px(-6.0) / REF;
             d.slot.glyph = Some(Rect { x: r.right() - side - right_margin, y: centre_y(side), w: side, h: side });
             d.slot.hit = Some(r);
         }
