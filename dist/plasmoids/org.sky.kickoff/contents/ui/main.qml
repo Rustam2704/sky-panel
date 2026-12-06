@@ -70,7 +70,7 @@ PlasmoidItem {
         highlightNewlyInstalledApps: Plasmoid.configuration.highlightNewlyInstalledApps
 
         Component.onCompleted: {
-            favoritesModel.initForClient("org.kde.plasma.kickoff.favorites.instance-" + Plasmoid.id)
+            favoritesModel.initForClient(Plasmoid.configuration.favoritesClientId || ("org.kde.plasma.kickoff.favorites.instance-" + Plasmoid.id))
 
             if (!Plasmoid.configuration.favoritesPortedToKAstats) {
                 if (favoritesModel.count < 1) {

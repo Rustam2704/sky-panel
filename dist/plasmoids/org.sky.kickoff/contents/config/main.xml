@@ -21,6 +21,10 @@
             <label>List of general favorites. Supported values are menu id's (usually .desktop file names), special URLs that expand into default applications (e.g. preferred://browser), document URLs and KPeople contact URIs.</label>
             <default>preferred://browser,org.kde.kontact.desktop,systemsettings.desktop,org.kde.dolphin.desktop,org.kde.discover.desktop</default>
         </entry>
+        <entry name="favoritesClientId" type="String">
+            <label>Client ID for the shared Kickoff favorites model.</label>
+            <default></default>
+        </entry>
         <entry name="systemFavorites" type="StringList">
             <label>List of system action favorites.</label>
             <default>suspend,hibernate,reboot,shutdown</default>
