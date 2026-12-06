@@ -186,6 +186,7 @@ pub struct WifiPopup {
     order: Vec<WifiRowKey>,
     expanded: Option<Expanded>,
     edit: Edit,
+    held_row: Option<crate::data::wifi_menu::WifiRow>,
     scroll: f64,
 }
 
@@ -208,7 +209,7 @@ struct Open {
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), scroll: 0.0 }
+        Self { handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, scroll: 0.0 }
     }
 }
 
@@ -300,6 +301,7 @@ impl WifiPopup {
             }
             Err(e) => {
                 self.snapshot.error = Some(e.clone());
+                self.snapshot.nm_down = true;
                 log::error("wifi-menu", &[("state", "bus-failed"), ("error", &e)]);
             }
         }
@@ -307,9 +309,19 @@ impl WifiPopup {
 
     /// Take the model's newest picture. The open line follows its network: gone with it, and closed once it no longer applies.
     fn refresh(&mut self) {
+        if let Some(Expanded::Password(key)) = &self.expanded {
+            self.held_row = self.snapshot.rows.iter().find(|r| &r.key == key).cloned().or_else(|| self.held_row.clone());
+        }
         if let Some(h) = &self.handle {
             self.snapshot = h.snapshot();
         }
+        if let Some(Expanded::Password(key)) = &self.expanded
+            && !self.snapshot.rows.iter().any(|r| &r.key == key)
+            && let Some(mut row) = self.held_row.clone() {
+                row.state = WifiState::Failed("status:gone".into());
+                row.last_error = Some("status:gone".into());
+                self.snapshot.rows.push(row);
+            }
         if let Some(h) = &self.bluetooth {
             self.bt_snapshot = h.snapshot();
         }
@@ -329,6 +341,11 @@ impl WifiPopup {
         });
         if stale {
             self.collapse();
+        }
+        if self.expanded.is_none() {
+            if let Some(key) = self.snapshot.rows.iter().find(|r| r.state == WifiState::Failed("status:check_key".into())).map(|r| r.key.clone()) {
+                self.expand(Expanded::Password(key));
+            }
         }
     }
 
@@ -366,6 +383,7 @@ impl WifiPopup {
             }
         }
         self.expanded = None;
+        self.held_row = None;
         self.edit = Edit::default();
     }
 

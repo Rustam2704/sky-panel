@@ -31,7 +31,7 @@ enum Message {
     Editing(bool),
     Filter(String),
     /// NetworkManager (or BlueZ) signalled a change.
-    Event,
+    Event(NmEvent),
     /// A connect/disconnect was answered.
     Done { device: String, key: WifiRowKey, generation: u64, result: Result<String, String> },
     /// A switch (radio, airplane, hotspot) was answered.
@@ -40,6 +40,19 @@ enum Message {
     ScanDone { device: String, asked: Instant, result: Result<String, String> },
     /// NetworkManager answered GetSecrets for this profile: the key, or none.
     SavedKey { connection: String, result: Result<Option<String>, String> },
+}
+
+#[derive(Clone)]
+enum AttemptKind { Saved, Trial, Rekey }
+
+struct Attempt {
+    key: WifiRowKey,
+    ssid: String,
+    profile: Option<String>,
+    active: Option<String>,
+    kind: AttemptKind,
+    deadline: Option<Instant>,
+    timed_out: bool,
 }
 
 /// The saved key of the shown network, by its profile's path. It lives only while that network's details are shown.
@@ -66,7 +79,7 @@ impl WifiHandle {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
         let (worker_latest, worker_tx) = (Arc::clone(&latest), tx.clone());
-        thread::spawn(move || Worker::new(bus, worker_tx, worker_latest, wake).run(rx));
+        thread::spawn(move || Worker::new(bus, worker_tx, worker_latest, wake, Duration::from_secs(15)).run(rx));
         Self { tx, latest }
     }
 
@@ -92,6 +105,15 @@ impl WifiHandle {
     pub fn set_filter(&self, filter: String) {
         let _ = self.tx.send(Message::Filter(filter));
     }
+
+    #[cfg(test)]
+    pub fn new_with_timeout(bus: Arc<dyn NmBus>, wake: Box<dyn Fn() + Send>, timeout: Duration) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
+        let (worker_latest, worker_tx) = (Arc::clone(&latest), tx.clone());
+        thread::spawn(move || Worker::new(bus, worker_tx, worker_latest, wake, timeout).run(rx));
+        Self { tx, latest }
+    }
 }
 
 struct Worker {
@@ -107,6 +129,12 @@ struct Worker {
     /// NetworkManager changed since the last read.
     changed: bool,
     errors: HashMap<WifiRowKey, String>,
+    failures: HashMap<String, WifiFailure>,
+    last_failure: Option<WifiFailure>,
+    tracked: HashMap<String, (String, String)>,
+    attempts: HashMap<String, Attempt>,
+    activation_timeout: Duration,
+    nm_down: bool,
     pending: HashSet<WifiRowKey>,
     pending_by_device: HashMap<String, WifiRowKey>,
     generations: HashMap<String, u64>,
@@ -126,7 +154,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<WifiSnapshot>>, wake: Box<dyn Fn() + Send>) -> Worker {
+    fn new(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<WifiSnapshot>>, wake: Box<dyn Fn() + Send>, activation_timeout: Duration) -> Worker {
         Worker {
             bus,
             tx,
@@ -139,6 +167,12 @@ impl Worker {
             editing: false,
             changed: false,
             errors: HashMap::new(),
+            failures: HashMap::new(),
+            last_failure: None,
+            tracked: HashMap::new(),
+            attempts: HashMap::new(),
+            activation_timeout,
+            nm_down: false,
             pending: HashSet::new(),
             pending_by_device: HashMap::new(),
             generations: HashMap::new(),
@@ -167,8 +201,8 @@ impl Worker {
             }
         });
         thread::spawn(move || {
-            while event_rx.recv().is_ok() {
-                if event_tx.send(Message::Event).is_err() {
+            while let Ok(event) = event_rx.recv() {
+                if event_tx.send(Message::Event(event)).is_err() {
                     break;
                 }
             }
@@ -185,6 +219,7 @@ impl Worker {
             while let Ok(message) = rx.try_recv() {
                 self.handle(message);
             }
+            self.expire_attempts();
             if self.changed && self.visible {
                 self.read();
             }
@@ -193,21 +228,18 @@ impl Worker {
             if self.visible && !self.editing && (self.scan_now || Instant::now() >= self.next_scan) {
                 self.scan();
             }
-            if !self.editing {
-                self.publish();
-            }
+            self.publish();
         }
     }
 
     /// How long the thread may sleep: until the next scan or the end of a scan's wait while the menu is open; else until a message.
     fn sleep(&self) -> Duration {
-        if !self.visible {
-            return Duration::from_secs(3600);
-        }
         let now = Instant::now();
+        let deadline = self.attempts.values().filter_map(|a| a.deadline).map(|d| d.saturating_duration_since(now)).min().unwrap_or(Duration::from_secs(3600));
+        if !self.visible { return deadline; }
         let scan = if self.editing { Duration::from_secs(3600) } else { self.next_scan.saturating_duration_since(now) };
         let wait = self.scan_wait.values().map(|asked| (*asked + SCAN_WAIT).saturating_duration_since(now)).min().unwrap_or(Duration::from_secs(3600));
-        scan.min(wait)
+        scan.min(wait).min(deadline)
     }
 
     fn handle(&mut self, message: Message) {
@@ -221,8 +253,6 @@ impl Worker {
                 self.visible = false;
                 self.scan_now = false;
                 self.scan_wait.clear();
-                self.errors.clear();
-                self.global_error = None;
                 self.key_shown = None;
             }
             Message::Editing(editing) => {
@@ -232,21 +262,38 @@ impl Worker {
                 }
             }
             Message::Filter(filter) => self.filter = filter,
-            Message::Event => self.changed = true,
+            Message::Event(event) => {
+                if let NmEvent::DeviceState { device, new, old, reason } = event {
+                    self.device_state(device, new, old, reason);
+                }
+                self.changed = true;
+            }
             Message::Command(command) => self.command(command),
             Message::Done { device, key, generation, result } => {
                 if self.generations.get(&device).copied() == Some(generation) {
                     self.pending.remove(&key);
                     self.pending_by_device.remove(&device);
-                    if let Err(error) = result {
-                        self.errors.insert(key, error);
+                    match result {
+                        Ok(active) if !active.is_empty() => {
+                            if let Some(attempt) = self.attempts.get_mut(&device) {
+                                if attempt.timed_out { self.run_action(NmAction::Deactivate { active }); }
+                                else { attempt.active = Some(active); }
+                            }
+                        }
+                        Err(error) => {
+                            self.attempts.remove(&device);
+                            self.errors.insert(key, error);
+                        }
+                        _ => {}
                     }
                 }
                 self.changed = true;
             }
             Message::Switched(result) => {
-                self.global_error = result.err();
-                self.changed = true;
+                match result {
+                    Ok(()) => self.changed = true,
+                    Err(error) => self.global_error = Some(error),
+                }
             }
             Message::ScanDone { device, asked, result } => {
                 self.scan_in_flight.remove(&device);
@@ -344,11 +391,18 @@ impl Worker {
             },
             WifiCommand::Activate { ref key } | WifiCommand::AddAndActivate { ref key, .. } | WifiCommand::Rekey { ref key, .. } | WifiCommand::Deactivate { ref key } => {
                 let key = key.clone();
-                let Some(row) = build_rows(&self.raw, "", &self.errors, &self.pending).into_iter().find(|r| r.key == key) else { return };
+                let Some(row) = build_rows(&self.raw, "", &self.errors, &self.pending).into_iter().find(|r| r.key == key) else {
+                    let name = self.latest.lock().unwrap().rows.iter().find(|r| r.key == key).map(|r| r.ssid.clone()).unwrap_or_else(|| key.ap_path.split('%').next().unwrap_or("Network").to_string());
+                    self.global_error = Some(format!("gone:{name}"));
+                    return;
+                };
                 let device = row.device_path.clone();
                 let generation = *self.generations.entry(device.clone()).and_modify(|n| *n += 1).or_insert(1);
                 // the user starts something else: what failed before is no longer the news
-                self.errors.clear();
+                self.errors.remove(&key);
+                self.failures.remove(&row.key.connection_path);
+                self.failures.remove(&row.ssid);
+                if self.last_failure.as_ref().is_some_and(|f| f.ssid == row.ssid) { self.last_failure = None; }
                 if let Some(previous) = self.pending_by_device.insert(device.clone(), key.clone()) {
                     self.pending.remove(&previous);
                 }
@@ -356,6 +410,10 @@ impl Worker {
                     self.pending.insert(key.clone());
                 }
                 let action = command_action(&command, &row, &self.raw);
+                if !matches!(command, WifiCommand::Deactivate { .. }) {
+                    let kind = match command { WifiCommand::AddAndActivate { .. } => AttemptKind::Trial, WifiCommand::Rekey { .. } => AttemptKind::Rekey, _ => AttemptKind::Saved };
+                    self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), profile: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), timed_out: false });
+                }
                 let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
                 thread::spawn(move || {
                     let result = action.and_then(|action| bus.action(action));
@@ -381,39 +439,102 @@ impl Worker {
         });
     }
 
+    fn run_action(&self, action: NmAction) {
+        let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
+        thread::spawn(move || { let _ = tx.send(Message::Switched(bus.action(action).map(|_| ()))); });
+    }
+
+    fn record_failure(&mut self, profile: Option<String>, failure: WifiFailure) {
+        let key = profile.unwrap_or_else(|| failure.ssid.clone());
+        self.failures.insert(key, failure.clone());
+        self.last_failure = Some(failure);
+    }
+
+    fn device_state(&mut self, device: String, new: u32, _old: u32, reason: u32) {
+        if new == 40 {
+            if let Ok(Some((active, profile))) = self.bus.activating(&device) {
+                self.tracked.insert(device.clone(), (active.clone(), profile.clone()));
+                if let Some(attempt) = self.attempts.get_mut(&device) {
+                    attempt.active = Some(active);
+                    attempt.profile = Some(profile);
+                }
+            }
+        }
+        if new >= 70 && new < 120 {
+            if let Some(attempt) = self.attempts.get_mut(&device) { attempt.deadline = None; }
+        }
+        if new == 100 {
+            let profile = self.tracked.get(&device).map(|(_, p)| p.clone());
+            if let Some(profile) = &profile { self.failures.remove(profile); }
+            if let Some(attempt) = self.attempts.remove(&device) {
+                self.failures.remove(&attempt.ssid);
+                if self.last_failure.as_ref().is_some_and(|f| f.ssid == attempt.ssid) { self.last_failure = None; }
+                if matches!(attempt.kind, AttemptKind::Trial | AttemptKind::Rekey) {
+                    if let Some(profile) = attempt.profile.or(profile) { self.run_action(NmAction::Persist { connection: profile }); }
+                }
+            }
+            self.tracked.remove(&device);
+        }
+        if new == 120 {
+            let attempt = self.attempts.remove(&device);
+            let tracked = self.tracked.remove(&device);
+            let profile = attempt.as_ref().and_then(|a| a.profile.clone()).or_else(|| tracked.map(|(_, p)| p));
+            let saved = profile.as_ref().and_then(|p| self.raw.profiles.iter().find(|r| &r.path == p));
+            let ssid = attempt.as_ref().map(|a| a.ssid.clone()).or_else(|| saved.map(|p| String::from_utf8_lossy(&p.ssid).into_owned())).unwrap_or_default();
+            if !ssid.is_empty() && is_failure(reason) {
+                let key_proven = attempt.as_ref().is_none_or(|a| matches!(a.kind, AttemptKind::Saved)) && saved.is_some_and(|p| p.timestamp > 0);
+                let failed = WifiFailure { reason, ssid, key_proven, auth_rejected: false, timeout: false };
+                if matches!(attempt.as_ref().map(|a| &a.kind), Some(AttemptKind::Trial)) { self.record_failure(None, failed); }
+                else { self.record_failure(profile.clone(), failed); }
+            }
+            if let Some(attempt) = attempt {
+                self.pending.remove(&attempt.key);
+                if matches!(attempt.kind, AttemptKind::Rekey) {
+                    if let Some(connection) = attempt.profile { self.run_action(NmAction::RestoreKey { connection }); }
+                }
+            }
+        }
+    }
+
+    fn expire_attempts(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<String> = self.attempts.iter().filter(|(_, a)| a.deadline.is_some_and(|d| d <= now)).map(|(d, _)| d.clone()).collect();
+        for device in expired {
+            let Some(attempt) = self.attempts.get_mut(&device) else { continue };
+            attempt.deadline = None;
+            attempt.timed_out = true;
+            let active = attempt.active.clone().or_else(|| self.tracked.get(&device).map(|(a, _)| a.clone()));
+            let profile = attempt.profile.clone();
+            let kind = attempt.kind.clone();
+            let ssid = attempt.ssid.clone();
+            let key = attempt.key.clone();
+            self.pending.remove(&key);
+            self.record_failure(if matches!(kind, AttemptKind::Trial) { None } else { profile.clone() }, WifiFailure { reason: 0, ssid, key_proven: false, auth_rejected: false, timeout: true });
+            if let Some(active) = active { self.run_action(NmAction::Deactivate { active }); }
+            if matches!(kind, AttemptKind::Rekey) {
+                if let Some(connection) = profile { self.run_action(NmAction::RestoreKey { connection }); }
+            }
+        }
+    }
+
     /// Ask NetworkManager for its picture and draw the conclusions a change allows.
     fn read(&mut self) {
         self.changed = false;
-        let before = std::mem::take(&mut self.raw);
         match self.bus.read() {
             Ok(data) => self.raw = data,
             Err(error) => {
-                self.raw = before;
                 // said once per text: the menu keeps the last picture it could read, and the journal says why
                 if self.global_error.as_deref() != Some(error.as_str()) {
                     log::error("wifi-menu", &[("state", "read-failed"), ("error", &error)]);
                 }
                 self.global_error = Some(error);
+                self.nm_down = self.global_error.as_ref().is_some_and(|e| e.contains("ServiceUnknown") || e.contains("NameHasNoOwner") || e.contains("Disconnected") || e.contains("Connection refused"));
                 return;
             }
         }
+        self.nm_down = false;
+        self.global_error = None;
         self.read_at = Instant::now();
-        // an activation that was on its way and is gone without becoming active has failed: the device says why
-        for gone in before.actives.iter().filter(|a| a.state == 1 && !self.raw.actives.iter().any(|now| now.path == a.path)) {
-            let reason = self.raw.devices.iter().find(|d| d.path == gone.device_path).map_or(0, |d| d.reason);
-            if !is_failure(reason) {
-                continue;
-            }
-            if let Some(row) = build_rows(&before, "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.saved_connection_path.as_deref() == Some(&gone.connection_path) && r.device_path == gone.device_path) {
-                self.errors.insert(row.key, reason_code(reason));
-            }
-        }
-        // a network that is connected has no failure to show
-        let connected: Vec<WifiRowKey> = build_rows(&self.raw, "", &HashMap::new(), &HashSet::new()).into_iter().filter(|r| r.state == WifiState::Connected).map(|r| r.key).collect();
-        for key in connected {
-            self.errors.remove(&key);
-            self.pending.remove(&key);
-        }
         // a scan is over when the device's last scan is newer than the request
         let (raw, read_at) = (&self.raw, self.read_at);
         self.scan_wait.retain(|path, asked| raw.devices.iter().any(|d| &d.path == path) && !scan_over(raw, read_at, path, *asked));
@@ -452,7 +573,15 @@ impl Worker {
 
     /// Publish a new snapshot and wake the menu, when it differs from the last one.
     fn publish(&self) {
-        let mut snapshot = snapshot_of(&self.raw, &self.filter, &self.errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &self.global_error);
+        let mut errors = self.errors.clone();
+        for row in build_rows(&self.raw, "", &HashMap::new(), &HashSet::new()) {
+            if let Some(failure) = self.failures.get(&row.key.connection_path).or_else(|| self.failures.get(&row.ssid)) {
+                errors.insert(row.key, format!("status:{}", failure.status_key().trim_start_matches("net.status.")));
+            }
+        }
+        let mut snapshot = snapshot_of(&self.raw, &self.filter, &errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &self.global_error);
+        snapshot.last_failure = self.last_failure.clone();
+        snapshot.nm_down = self.nm_down;
         with_saved_key(&mut snapshot, &self.key);
         let mut lock = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *lock != snapshot {
@@ -493,6 +622,9 @@ pub(super) fn snapshot_of(raw: &NmData, filter: &str, errors: &HashMap<WifiRowKe
         rows: build_rows(raw, filter, errors, pending),
         scanning,
         error: error.clone(),
+        nm_down: false,
+        device_state: raw.devices.first().map_or(30, |d| d.state),
+        last_failure: None,
         hotspot: hotspot::row(raw),
     }
 }

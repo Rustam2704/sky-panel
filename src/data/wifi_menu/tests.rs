@@ -72,6 +72,26 @@ impl Fake {
         let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
         event.as_ref().expect("the worker never subscribed").send(NmEvent::Changed).unwrap();
     }
+    fn state(&self, data: NmData, new: u32, old: u32, reason: u32) {
+        *self.data.lock().unwrap() = data;
+        let event = self.event.lock().unwrap();
+        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
+        event.as_ref().unwrap().send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
+    }
+    /// NM emits FAILED with the cause, then DISCONNECTED with reason NONE before a full read completes.
+    fn fail(&self, mut data: NmData, reason: u32) {
+        data.devices[0].state = 30;
+        data.devices[0].reason = 0;
+        data.profiles.retain(|p| p.path != "/C/trial");
+        data.devices[0].available_connections.retain(|p| p != "/C/trial");
+        data.actives.retain(|a| a.connection_path != "/C/trial");
+        *self.data.lock().unwrap() = data;
+        let event = self.event.lock().unwrap();
+        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
+        let tx = event.as_ref().unwrap();
+        tx.send(NmEvent::DeviceState { device: "/D/1".into(), new: 120, old: 50, reason }).unwrap();
+        tx.send(NmEvent::DeviceState { device: "/D/1".into(), new: 30, old: 120, reason: 0 }).unwrap();
+    }
     /// Block until `n` scan requests reached the fake (the request is sent by a thread of its own, after the snapshot that
     /// says "scanning"); the bound only turns a missing request into a failure.
     fn wait_scans(&self, n: usize) -> usize {
@@ -141,6 +161,9 @@ impl NmBus for Fake {
         loop {
             std::thread::park();
         }
+    }
+    fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
+        Ok(self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && a.state == 1).map(|a| (a.path.clone(), a.connection_path.clone())))
     }
     fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String> {
         self.secrets_asked.lock().unwrap().push(connection.to_string());
@@ -466,9 +489,9 @@ fn wireless_off() {
     assert!(s.rows.is_empty());
 }
 
-/// `networkmodel.cpp:172-202`, `handler.cpp:686-751`: editing freezes rows and scan cadence.
+/// Editing keeps the live picture moving even while the scan cadence is held.
 #[test]
-fn editing_defers_updates() {
+fn editing_keeps_updates() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
     wait_for(&handle, |s| s.rows.len() == 3);
@@ -477,11 +500,9 @@ fn editing_defers_updates() {
     let mut raw = fixture();
     raw.devices[0].aps.retain(|a| a.path != "/AP/3");
     fake.change(raw);
-    std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(handle.snapshot().rows.len(), 3);
+    wait_for(&handle, |s| s.rows.len() == 2);
     assert_eq!(fake.scans(), 0, "no scan while a key is typed");
     handle.set_editing(false);
-    wait_for(&handle, |s| s.rows.len() == 2);
 }
 
 /// `networkmodel.cpp:202`: explicit read-only live diagnostic.
@@ -599,7 +620,7 @@ fn airplane_mode_switches_radios_and_remembers_bluetooth() {
     wait_for(&handle, |s| s.airplane == Some(false) && !s.wireless_enabled);
 }
 
-/// A failure stays on its row until the user starts something else; closing the menu forgets it.
+/// The failed signal carries the reason even though the next disconnected signal resets it.
 #[test]
 fn a_failed_activation_keeps_its_reason_on_the_row() {
     let fake = Arc::new(Fake::new(fixture()));
@@ -609,21 +630,19 @@ fn a_failed_activation_keeps_its_reason_on_the_row() {
     let mut trying = fixture();
     trying.devices[0].state = 50;
     trying.actives.push(NmActive { path: "/A/1".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
-    fake.change(trying);
+    fake.state(trying, 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
-    let mut failed = fixture();
-    failed.devices[0].state = 30;
-    failed.devices[0].reason = 7;
-    fake.change(failed.clone());
+    let failed = fixture();
+    fake.fail(failed.clone(), 7);
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
-    assert_eq!(s.rows.iter().find(|r| r.name == "Alpha").unwrap().state, WifiState::Failed("reason:7".into()));
+    assert_eq!(s.rows.iter().find(|r| r.name == "Alpha").unwrap().state, WifiState::Failed("status:auth".into()));
     // more signals with the device long back to idle: the row still says why
-    failed.devices[0].reason = 0;
     fake.change(failed);
     std::thread::sleep(Duration::from_millis(50));
     assert!(handle.snapshot().rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     handle.set_visible(false);
-    wait_for(&handle, |s| !s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
 }
 
 /// A closed menu does not read NetworkManager on its signals; opening it reads once.

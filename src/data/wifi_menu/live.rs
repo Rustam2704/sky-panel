@@ -2,6 +2,7 @@
 use super::*;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::OwnedObjectPath;
+use std::sync::Mutex;
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const ROOT_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -20,6 +21,7 @@ type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVal
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: socket-first system bus.
 pub struct SystemNmBus {
     connection: Connection,
+    rekey_files: Mutex<HashMap<String, String>>,
 }
 
 /// `networkmodel.cpp:202-345`: read-only model and explicit NM operations.
@@ -29,7 +31,7 @@ impl SystemNmBus {
     /// answer an activation.
     pub fn connect() -> Result<Self, String> {
         let address = zbus::Address::system().map_err(err)?;
-        Ok(Self { connection: crate::dbus::connect_with_timeout(&address, std::time::Duration::from_secs(30)).map_err(err)? })
+        Ok(Self { connection: crate::dbus::connect_with_timeout(&address, std::time::Duration::from_secs(30)).map_err(err)?, rekey_files: Mutex::new(HashMap::new()) })
     }
 
     /// `networkmodel.cpp:202-228`: one-shot read-only diagnostic snapshot.
@@ -319,22 +321,41 @@ impl NmBus for SystemNmBus {
                 ap,
             } => {
                 let p = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let (_, active): (OwnedObjectPath, OwnedObjectPath) = p
+                let (_, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) = p
                     .call(
-                        "AddAndActivateConnection",
-                        &(settings, path(&device)?, path(&ap)?),
+                        "AddAndActivateConnection2",
+                        &(settings, path(&device)?, path(&ap)?, HashMap::from([("persist", Value::from("volatile"))])),
                     )
                     .map_err(err)?;
                 started = active.to_string();
             }
             NmAction::Rekey { connection, device, psk } => {
                 let profile = self.proxy(&connection, PROFILE)?;
+                let filename: String = profile.get_property("Filename").map_err(err)?;
+                if filename.is_empty() { return Err("Saved profile has no disk file".into()); }
                 let mut settings: Settings = profile.call("GetSettings", &()).map_err(err)?;
                 rekey_settings(&mut settings, &psk)?;
-                let _: HashMap<String, OwnedValue> = profile.call("Update2", &(settings, 0x1u32, HashMap::<String, OwnedValue>::new())).map_err(err)?;
+                let _: HashMap<String, OwnedValue> = profile.call("Update2", &(settings, 0x2u32 | 0x20u32, HashMap::<String, OwnedValue>::new())).map_err(err)?;
+                self.rekey_files.lock().unwrap().insert(connection.clone(), filename);
                 let root = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let active: OwnedObjectPath = root.call("ActivateConnection", &(path(&connection)?, path(&device)?, path("/")?)).map_err(err)?;
+                let active: OwnedObjectPath = match root.call("ActivateConnection", &(path(&connection)?, path(&device)?, path("/")?)) {
+                    Ok(active) => active,
+                    Err(error) => { self.action(NmAction::RestoreKey { connection: connection.clone() })?; return Err(err(error)); }
+                };
                 started = active.to_string();
+            }
+            NmAction::Persist { connection } => {
+                let profile = self.proxy(&connection, PROFILE)?;
+                let _: () = profile.call("Save", &()).map_err(err)?;
+                self.rekey_files.lock().unwrap().remove(&connection);
+            }
+            NmAction::RestoreKey { connection } => {
+                let filename = self.rekey_files.lock().unwrap().remove(&connection);
+                if let Some(filename) = filename {
+                    let settings = self.proxy("/org/freedesktop/NetworkManager/Settings", SETTINGS)?;
+                    let (ok, failures): (bool, Vec<String>) = settings.call("LoadConnections", &(vec![filename],)).map_err(err)?;
+                    if !ok { return Err(format!("Could not restore saved key: {failures:?}")); }
+                }
             }
             NmAction::Disconnect { device } => {
                 let p = self.proxy(&device, DEVICE)?;
@@ -385,6 +406,15 @@ impl NmBus for SystemNmBus {
         Ok(())
     }
 
+    fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
+        let p = self.proxy(device, DEVICE)?;
+        let active: OwnedObjectPath = p.get_property("ActiveConnection").map_err(err)?;
+        if active.as_str() == "/" { return Ok(None); }
+        let a = self.proxy(active.as_str(), ACTIVE)?;
+        let connection: OwnedObjectPath = a.get_property("Connection").map_err(err)?;
+        Ok(Some((active.to_string(), connection.to_string())))
+    }
+
     /// `handler.cpp:262` `connection->secrets("802-11-wireless-security")`, on the model's own system-bus connection.
     /// NetworkManager answers it after polkit's `settings.modify.system` (an active local session gets it) or the agent of the
     /// session for an agent-owned key.
@@ -399,7 +429,7 @@ impl NmBus for SystemNmBus {
 pub(super) fn rekey_settings(settings: &mut Settings, psk: &str) -> Result<(), String> {
     let security = settings.get_mut("802-11-wireless-security").ok_or_else(|| "Saved network has no wireless security settings".to_string())?;
     let key = match setting_string(security, "key-mgmt").as_str() {
-        "none" => "wep-key0",
+        "none" => return { let index = setting_u32(security, "wep-tx-keyidx").min(3); security.insert(format!("wep-key{index}"), value(psk.to_string())); Ok(()) },
         "wpa-psk" | "wpa-none" | "sae" => "psk",
         _ => return Err("Saved network does not use a typed key".into()),
     };
@@ -444,7 +474,13 @@ fn session(conn: &Connection, live: &crate::dbus::Live, events: &mpsc::Sender<Nm
         if header.sender().is_some_and(|s| s.as_str() == BUS) && header.member().is_none_or(|m| m.as_str() != "NameOwnerChanged") {
             continue;
         }
-        if events.send(NmEvent::Changed).is_err() {
+        let event = if header.interface().is_some_and(|i| i.as_str() == DEVICE) && header.member().is_some_and(|m| m.as_str() == "StateChanged") {
+            match (header.path(), msg.body().deserialize::<(u32, u32, u32)>()) {
+                (Some(path), Ok((new, old, reason))) => NmEvent::DeviceState { device: path.to_string(), new, old, reason },
+                _ => NmEvent::Changed,
+            }
+        } else { NmEvent::Changed };
+        if events.send(event).is_err() {
             live.owner_gone();
             return Ok(());
         }
