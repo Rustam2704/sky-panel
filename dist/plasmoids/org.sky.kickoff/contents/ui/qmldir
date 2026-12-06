@@ -1,0 +1,3 @@
+singleton ActionMenu 1.0 ActionMenu.qml
+singleton KickoffSingleton 1.0 KickoffSingleton.qml
+singleton AutostartService 1.0 AutostartService.qml
