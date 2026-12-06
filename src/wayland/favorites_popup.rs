@@ -86,7 +86,7 @@ impl FavoritesMenu {
         let Some(sender) = self.sender.clone() else { return };
         let generation = self.generation;
         std::thread::spawn(move || {
-            let count = zbus::blocking::Connection::session().ok().and_then(|conn| {
+            let count = crate::dbus::connect_session().ok().and_then(|conn| {
                 zbus::blocking::Proxy::new(&conn, "org.kde.KWin", "/VirtualDesktopManager", "org.kde.KWin.VirtualDesktopManager").ok()
                     .and_then(|proxy| proxy.get_property::<u32>("count").ok())
             }).unwrap_or(1).max(1);
