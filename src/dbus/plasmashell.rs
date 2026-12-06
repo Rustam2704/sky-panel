@@ -1,6 +1,10 @@
 //! The stock applet host (plan step 5.4, decision V2; inventory LIF-008, WIN-011, ITM-002): keeps one stock `org.kde.plasma.kickoff` applet
-//! in the DESKTOP containment of every output, so that the Meta key and the apple click keep opening the launcher after the panel
-//! containments (which held the kickoff in the original) are gone. Only the public scripting interface of plasmashell is used,
+//! in a TOP-LEFT LAUNCHER PANEL of every output (a panel containment of the own type `org.sky.svc`, the least length PanelView takes,
+//! [`crate::geometry::EXCLUSIVE_ZONE`] thick, `windowsgobelow`, not floating), so that the launcher popup opens at
+//! (output.x, output.y + 47), right under the bar. A popup of a top-edge panel applet opens under the panel's whole mask
+//! (`CompactApplet.qml`: TopEdge -> popup BottomEdge), whatever the popup's height; a desktop applet's popup opens above the applet
+//! and flips below it, which made its place depend on the grid row, the popup's height and the theme (owner 05.12: popup at y 219).
+//! Only the public scripting interface of plasmashell is used,
 //! `org.kde.PlasmaShell.evaluateScript` (no private API, no config-file edits).
 //! It also keeps one notifications and one clipboard applet per output (N1 11.11, P143), in the SERVICE PANEL of that output: a panel
 //! containment of the own type `org.sky.svc` (`desktop-hosts/spectre/share/plasma/plasmoids/org.sky.svc`), about 10 x 2 px in the bottom
@@ -24,13 +28,13 @@
 //! # Why a host at all
 //! `ShellCorona::activateLauncherMenu(screen)` (plasma-workspace `shell/shellcorona.cpp:2958-2985`, tag v6.8.2) walks the containments of
 //! plasmashell and activates the first applet whose plugin says `X-Plasma-Provides=org.kde.plasma.launchermenu`. KGlobalAccel's action
-//! `activate application launcher` (Meta, Alt+F1) ends there; so does `invokeShortcut` from the apple (`dbus::kglobalaccel`).
+//! `activate application launcher` (Meta, Alt+F1) ends there. The sky-panel apple opens its own menu.
 //! The popup is the applet's own, so it needs an applet that lives in some containment of plasmashell.
 //!
 //! # Does every output need a host? (source + bench `kickoff-host`, work/2026-11-04-panel-rust/50-done-5-4.md)
 //! Sorting rule (`shellcorona.cpp:2967-2979`): containments of the active output first, panels before desktops, then by id. With one
 //! host only, Meta on the other output still opens the launcher, but on the host's output (the active output has no applet, the loop
-//! falls through to the next containment). The popup follows its applet, so the popup appears under the apple of the WRONG
+//! falls through to the next containment). The popup follows its applet, so the popup appears on the WRONG
 //! output. One host per output is what makes the popup appear on the output the pointer is on, as the original did. The comparator
 //! is not a strict weak ordering when containments of other outputs are present (off-screen vs on-screen desktops fall to the id
 //! comparison): the bench measured the pick with one host per output, see the done file.
@@ -40,15 +44,12 @@
 //! when plasmashell itself appears on the bus (it may start after the panel; this is the same "start" seen from the other side). No
 //! timer: the worker thread sleeps on a channel; the second thread sleeps on `NameOwnerChanged`. The available rect follows the output:
 //! every change of its logical geometry (move, rescale, mode) re-declares it (review R-14), de-duplicated by (name, rect).
-//! Each applet is probed before an add. For kickoff, the host declares the panel's available rect (the strut) before adding it.
-//! Declaring the strut before adding the applet ensures a fresh plasmashell lays the applet into a desktop grid that already knows the bar, preventing the popup from opening one 16 px grid row too high (P109).
+//! Each applet is probed before an add. The available rect still keeps desktop widgets below the Rust bar.
 //!
 //! # What it never does
-//! It reads `panels()` (to see a kickoff that still lives in a Sky panel containment during the migration). The launcher is written to
-//! `desktops()` only: `addWidget` into the desktop containment of the output. The service applets are written to the service panel
-//! of the output only, which the host creates when the output has none. It never removes anything, never touches any other panel
-//! containment, and never adds an applet already present (the launcher: in the containments of that output; a service applet: in the
-//! service panel of that output).
+//! The launcher is written only to a top `org.sky.svc` panel on its output. The service applets stay in a separate bottom panel
+//! of the same type. The host removes only a desktop kickoff whose `General/icon` exactly matches its blank icon, after the top
+//! host exists. Other desktop applets and other panel types are never removed or changed.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -58,7 +59,7 @@ use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::Type;
 use zbus::MatchRule;
 
-use crate::log;
+use crate::{geometry::EXCLUSIVE_ZONE, log};
 
 pub const SERVICE: &str = "org.kde.plasmashell";
 pub const PATH: &str = "/PlasmaShell";
@@ -67,17 +68,17 @@ pub const KICKOFF_PLUGIN: &str = "org.kde.plasma.kickoff";
 const NOTIFICATIONS_PLUGIN: &str = "org.kde.plasma.notifications";
 const CLIPBOARD_PLUGIN: &str = "org.kde.plasma.clipboard";
 const DEVICENOTIFIER_PLUGIN: &str = "org.kde.plasma.devicenotifier";
-/// The own panel containment of the service applets (a QML package, the host demands QML: it places the applet items and lets nothing
+/// The own panel containment of the launcher and service applets (a QML package, the host demands QML: it places the applet items and lets nothing
 /// be seen or clicked). Installed with the share of the host; [`ENSURE_SERVICE_JS`] names it as a literal.
 pub const SERVICE_PANEL_PLUGIN: &str = "org.sky.svc";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
-/// Where an applet goes inside the desktop containment of its output. Every applet is kept once per output; only the place differs.
+/// Where an applet goes on its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
-    /// at the lever rect ([`LEVER_X`]..), the available rect declared first: the launcher, whose popup is anchored on the applet
-    Lever,
+    /// in the top launcher panel, whose bottom edge anchors the popup
+    LauncherPanel,
     /// in the service panel of the output ([`SERVICE_PANEL_PLUGIN`]): the applets kept for the services they start
     ServicePanel,
 }
@@ -91,7 +92,7 @@ struct Applet {
 }
 
 const APPLETS: [Applet; 4] = [
-    Applet { plugin: KICKOFF_PLUGIN, placement: Placement::Lever, key: "" },
+    Applet { plugin: KICKOFF_PLUGIN, placement: Placement::LauncherPanel, key: "" },
     // Meta+N opens the notification centre (owner 12.11); the clipboard history has Klipper's own Meta+V
     Applet { plugin: NOTIFICATIONS_PLUGIN, placement: Placement::ServicePanel, key: "Meta+N" },
     Applet { plugin: CLIPBOARD_PLUGIN, placement: Placement::ServicePanel, key: "" },
@@ -102,36 +103,12 @@ const APPLETS: [Applet; 4] = [
 /// The service applets: every applet of [`APPLETS`] after the launcher.
 const SERVICE_APPLETS: usize = APPLETS.len() - 1;
 
-/// Request of `Containment.addWidget(plugin, x, y, w, h)` (containment-item px = logical px of the output). The desktop layout puts the
-/// applet CONTAINER at `16 * round(y / 16)` (cell grid, `GridLayoutManager::cellBasedGeometry`, cell = `iconSizes.small` = 16) below the
-/// top of its layout area; the applet item (the popup's anchor) lies `p` px lower inside the container (top margin of the theme's
-/// `widgets/background`; 0 with the transparent one of the sky theme, see below). `LEVER_Y = 512` is the row 32 of that grid.
-pub const LEVER_X: i32 = 14;
-pub const LEVER_Y: i32 = 512;
-pub const LEVER_W: i32 = 39;
-pub const LEVER_H: i32 = 39;
-
-/// P59 (launcher popup +3 px): the top of the available screen rect the panel declares to plasmashell for each output, in px below the
-/// top of the output. The popup of an applet in a desktop containment sits ABOVE the applet (`CompactApplet.qml:183-199`,
-/// `Plasmoid.location` = Floating), its bottom edge on the applet's top (`popupplasmawindow.cpp:135-184`, margin 0). So
-/// `popup top = STRUT_TOP + 16 * row + p - H`, H = height of the popup window (content 487 + the dialog theme's margins). Parity needs
-/// `top = 47` (the original's popup under the panel). Measured in the bench (`kickoff-lever`, `kickoff-look2`):
-/// * stock theme (p = 14, H = 523): `STRUT_TOP = 47` (the bar's own zone, [`crate::geometry::EXCLUSIVE_ZONE`]) gives tops 34, 50, 66: +3 px
-///   (P59); `STRUT_TOP = 44` gives 47 exactly on both outputs (scales 1.0 and 1.4);
-/// * sky theme + the transparent `widgets/background.svg` of `work/2026-11-04-panel-rust/50-done-5-4-assets/` (p = 0, H = 508): 43.
-///
-/// The value is therefore a measured alignment constant of the owner's theme, not a law: it is `47 + H - p` modulo the 16 px grid. The bench
-/// scenario `kickoff-host` asserts the popup position (origin + (0, 47) +-1) with the sky theme, so a theme change that moves H or p fails
-/// there instead of silently moving the popup. The rect is declared through plasmashell's public `/StrutManager` (`strutmanager.cpp`,
-/// intersected with plasmashell's own rect, so it can only shrink the area); it also makes desktop widgets avoid the Rust bar, which the
-/// original got from its panel containment. The declaration belongs to the panel's bus connection: plasmashell drops it when the panel
-/// exits (`QDBusServiceWatcher`, strutmanager.cpp:29-38).
-pub const STRUT_TOP: i32 = 43;
+/// The public `/StrutManager` declaration keeps desktop widgets below the Rust bar. It belongs to the panel's bus connection;
+/// plasmashell drops it when the panel exits (`QDBusServiceWatcher`, strutmanager.cpp:29-38).
 pub const STRUT_PATH: &str = "/StrutManager";
 pub const STRUT_IFACE: &str = "org.kde.PlasmaShell.StrutManager";
 
-/// What the host is made of besides the constants: the blank icon the original kickoff had (`General/icon` of the panel applet in
-/// `plasma-org.kde.plasma.desktop-appletsrc`), so that the applet draws nothing on the desktop.
+/// The blank icon used by the launcher and by the legacy desktop host; an exact match identifies a desktop copy we can retire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// absolute path of `blank.svg`
@@ -150,47 +127,74 @@ impl Config {
 }
 
 /// Reusable script fragment defining
-/// `skyEnsureKickoff(name, x, y, w, h, icon, add)`.
+/// `skyEnsureKickoff(name, icon, height, add)`.
 /// Each call prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
 /// (global logical px) as plasmashell has it and `<status>` is
 /// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
-/// * `no-desktop` the screen exists, but it has no desktop containment (yet): nothing was done;
-/// * `present`    a kickoff already lives in a containment (desktop OR panel) of that screen: nothing was done;
-/// * `absent`     the screen and its desktop exist, no kickoff yet, nothing added;
-/// * `added`      a kickoff was added to the desktop containment of that screen and given the blank `icon` (a desktop applet draws its
-///   icon: the default one would show on the wallpaper; the frame is the theme's business, see [`STRUT_TOP`]).
+/// * `present`    the top launcher panel already has a kickoff;
+/// * `absent`     no top launcher panel kickoff exists, nothing added;
+/// * `no-package` plasmashell does not know the `org.sky.svc` package;
+/// * `added`      a kickoff was added to the top launcher panel of that screen (the panel was created first when the screen had
+///   none) and given the blank `icon` (the panel is transparent; the icon must not show either).
 ///
-/// Idempotent by construction (the `present` test comes first); it reads `panels()` and never writes to them. The kickoff counts as
-/// present only in the containments of the named output (the containment of an unplugged output has no view: its applets do not run). A caller can append
-/// `skyEnsureKickoff("<connector>", LEVER_X, LEVER_Y, LEVER_W, LEVER_H, "<blank.svg>");` per output (the numbers are the constants
-/// above; the panel must declare [`STRUT_TOP`] for the placement to be exact).
+/// The launcher panel is the service panel's sibling (same package `org.sky.svc`, told apart by `location`): top edge, left end,
+/// custom length 10 (the least `PanelView` takes, `MINSIZE`), `height` = the bar's exclusive zone, so its bottom edge is the bar's
+/// bottom edge and the popup of its applet opens there (`CompactApplet.qml`: TopEdge -> popup BottomEdge, anchored on the whole mask
+/// of a non-floating panel); `windowsgobelow` = exclusive zone -1, no second reservation. `ShellCorona::activateLauncherMenu` sorts
+/// panels before desktops on the active output, so Meta / Alt+F1 pick this applet.
+///
+/// Migration: once the screen's launcher panel has its kickoff (`present` or `added`), a kickoff in the DESKTOP containment of the same
+/// screen whose `General/icon` is exactly `icon` is removed: that is the copy the earlier desktop host added (it wrote that icon on
+/// add; a user's own kickoff does not carry the panel's private blank.svg). Any other desktop kickoff is left alone; it does not
+/// take Meta from the panel's one (panels come first).
 pub const ENSURE_KICKOFF_JS: &str = r#"
-function skyEnsureKickoff(name, x, y, w, h, icon, add) {
+function skyRetireDesktopKickoff(idx, icon) {
+    var ds = desktops();
+    for (var i = 0; i < ds.length; ++i) {
+        if (ds[i].screen !== idx) { continue; }
+        var ws = ds[i].widgets("org.kde.plasma.kickoff");
+        for (var j = 0; j < ws.length; ++j) {
+            ws[j].currentConfigGroup = ["General"];
+            if (ws[j].readConfig("icon") === icon) { ws[j].remove(); }
+        }
+    }
+}
+function skyEnsureKickoff(name, icon, height, add) {
     if (add === undefined) { add = true; }
     var plugin = "org.kde.plasma.kickoff";
     var idx = screenForConnector(name);
     if (idx < 0) { print("no-screen 0,0,0,0"); return; }
     var g = screenGeometry(idx);
     var geom = g.x + "," + g.y + "," + g.width + "," + g.height;
-    var all = desktops().concat(panels());
-    var desktop = null;
-    var have = 0;
-    for (var i = 0; i < all.length; ++i) {
-        var c = all[i];
-        if (c.screen !== idx) { continue; }
-        have += c.widgets(plugin).length;
+    var host = null;
+    var ps = panels();
+    for (var i = 0; i < ps.length; ++i) {
+        if (ps[i].screen === idx && ps[i].type === "org.sky.svc" && ps[i].location === "top") { host = ps[i]; break; }
     }
-    var ds = desktops();
-    for (var j = 0; j < ds.length; ++j) {
-        if (ds[j].screen === idx) { desktop = ds[j]; break; }
+    if (host !== null && host.widgets(plugin).length > 0) {
+        skyRetireDesktopKickoff(idx, icon);
+        print("present " + geom); return;
     }
-    if (have > 0) { print("present " + geom); return; }
-    if (desktop === null) { print("no-desktop " + geom); return; }
     if (!add) { print("absent " + geom); return; }
-    var widget = desktop.addWidget(plugin, x, y, w, h);
+    if (host === null) {
+        if (knownPanelTypes.indexOf("org.sky.svc") < 0) { print("no-package " + geom); return; }
+        host = new Panel("org.sky.svc");
+        host.screen = idx;
+        host.location = "top";
+        host.hiding = "windowsgobelow";
+        host.floating = false;
+        host.lengthMode = "custom";
+        host.alignment = "left";
+        host.offset = 0;
+        host.minimumLength = 10;
+        host.maximumLength = 10;
+        host.height = height;
+    }
+    var widget = host.addWidget(plugin);
     widget.currentConfigGroup = ["General"];
     widget.writeConfig("icon", icon);
     widget.reloadConfig();
+    skyRetireDesktopKickoff(idx, icon);
     print("added " + geom);
 }
 "#;
@@ -218,7 +222,7 @@ function skyServiceKey(idx, plugin, widget, key) {
     if (key === "") { return; }
     var ps = panels();
     for (var i = 0; i < ps.length; ++i) {
-        if (ps[i].type !== "org.sky.svc" || ps[i].screen === 0) { continue; }
+        if (ps[i].type !== "org.sky.svc" || ps[i].location === "top" || ps[i].screen === 0) { continue; }
         var ws = ps[i].widgets(plugin);
         for (var j = 0; j < ws.length; ++j) {
             if (ws[j].globalShortcut !== "") { ws[j].globalShortcut = ""; }
@@ -234,7 +238,7 @@ function skyEnsureService(name, plugin, add, key) {
     var host = null;
     var ps = panels();
     for (var i = 0; i < ps.length; ++i) {
-        if (ps[i].screen === idx && ps[i].type === "org.sky.svc") { host = ps[i]; break; }
+        if (ps[i].screen === idx && ps[i].type === "org.sky.svc" && ps[i].location !== "top") { host = ps[i]; break; }
     }
     if (host !== null && host.widgets(plugin).length > 0) {
         skyServiceKey(idx, plugin, host.widgets(plugin)[0], key);
@@ -263,7 +267,7 @@ function skyEnsureService(name, plugin, add, key) {
 
 /// The whole script for one output: the fragment and the call. `screen` and `icon` are quoted for JS string literals.
 pub fn ensure_kickoff_script(screen: &str, icon: &str, add: bool) -> String {
-    format!("{ENSURE_KICKOFF_JS}\nskyEnsureKickoff({}, {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, {}, {add});\n", js_string(screen), js_string(icon))
+    format!("{ENSURE_KICKOFF_JS}\nskyEnsureKickoff({}, {}, {EXCLUSIVE_ZONE}, {add});\n", js_string(screen), js_string(icon))
 }
 
 /// The whole script of one service applet for one output.
@@ -273,7 +277,7 @@ pub fn ensure_service_script(screen: &str, plugin: &str, add: bool, key: &str) -
 
 fn ensure_applet_script(applet: Applet, screen: &str, icon: &str, add: bool) -> String {
     match applet.placement {
-        Placement::Lever => ensure_kickoff_script(screen, icon, add),
+        Placement::LauncherPanel => ensure_kickoff_script(screen, icon, add),
         Placement::ServicePanel => ensure_service_script(screen, applet.plugin, add, applet.key),
     }
 }
@@ -367,7 +371,7 @@ pub enum Event {
     /// the logical geometry of an output the panel already announced (xdg_output: start, move, rescale, mode change); told again with
     /// the same rect it is not news
     OutputGeometry(String, Rect),
-    /// the output went away; the host stays in its desktop containment (plasmashell keeps the containment for the screen)
+    /// the output went away; the host stays in its launcher panel (plasmashell keeps the containment for the screen)
     OutputRemoved(String),
     /// `org.kde.plasmashell` has an owner on the bus
     ShellUp,
@@ -537,9 +541,9 @@ impl Shell for BusShell {
     }
 }
 
-/// The rect to declare for an output whose geometry plasmashell reported: the screen minus [`STRUT_TOP`] at the top.
+/// The rect to declare for an output whose geometry plasmashell reported: the screen minus the Rust bar's exclusive zone.
 pub fn available_rect(screen: [i32; 4]) -> [i32; 4] {
-    [screen[0], screen[1] + STRUT_TOP, screen[2], (screen[3] - STRUT_TOP).max(0)]
+    [screen[0], screen[1] + EXCLUSIVE_ZONE, screen[2], (screen[3] - EXCLUSIVE_ZONE).max(0)]
 }
 
 /// What one `ensure` did.
@@ -558,8 +562,8 @@ pub fn ensure(shell: &mut dyn Shell, config: &Config, screen: &str, rect: Option
 }
 
 fn ensure_applet(shell: &mut dyn Shell, config: &Config, applet: Applet, screen: &str, rect: Option<Rect>) -> Option<Ensured> {
-    let event = if applet.placement == Placement::Lever { "kickoff-host" } else { "stock-applet-host" };
-    let failed_event = if applet.placement == Placement::Lever { "kickoff-host-failed" } else { "stock-applet-host-failed" };
+    let event = if applet.placement == Placement::LauncherPanel { "kickoff-host" } else { "stock-applet-host" };
+    let failed_event = if applet.placement == Placement::LauncherPanel { "kickoff-host-failed" } else { "stock-applet-host-failed" };
     let fields = |status: &str, strut: &str| {
         log::info(event, &[("output", screen), ("plugin", applet.plugin), ("status", status), ("strut", strut)]);
     };
@@ -584,7 +588,7 @@ fn ensure_applet(shell: &mut dyn Shell, config: &Config, applet: Applet, screen:
         fields(probe.status.as_str(), "-");
         return Some(Ensured { outcome: probe, declared: None });
     }
-    let declared = if applet.placement == Placement::Lever {
+    let declared = if applet.placement == Placement::LauncherPanel {
         let from = rect.unwrap_or(probe.screen);
         if let Err(e) = shell.set_available_rect(screen, available_rect(from)) {
             fields(probe.status.as_str(), &format!("failed:{e}"));
@@ -640,7 +644,7 @@ pub fn run_loop(rx: &Receiver<Event>, shell: &mut dyn Shell, config: &Config) {
                 Action::Ensure(screen, rect) => {
                     for (index, applet) in APPLETS.into_iter().enumerate() {
                         let result = ensure_applet(shell, config, applet, &screen, rect);
-                        if applet.placement == Placement::Lever {
+                        if applet.placement == Placement::LauncherPanel {
                             host.ensured(&screen, result.as_ref());
                         } else {
                             host.service_ensured(&screen, index - 1, result.as_ref());
@@ -775,30 +779,27 @@ mod tests {
     }
 
     #[test]
-    fn script_calls_the_fragment_once_with_the_lever() {
+    fn script_calls_the_fragment_once_with_the_bar_height() {
         let s = ensure_kickoff_script("DP-3", "/share/plasma/blank.svg", true);
         assert!(s.contains("function skyEnsureKickoff("));
-        assert!(s.trim_end().ends_with(&format!("skyEnsureKickoff(\"DP-3\", {LEVER_X}, {LEVER_Y}, {LEVER_W}, {LEVER_H}, \"/share/plasma/blank.svg\", true);")));
+        assert!(s.trim_end().ends_with(&format!("skyEnsureKickoff(\"DP-3\", \"/share/plasma/blank.svg\", {EXCLUSIVE_ZONE}, true);")));
         assert_eq!(s.matches("skyEnsureKickoff(").count(), 2); // the definition and the one call
     }
 
     #[test]
-    fn script_only_adds_to_desktops_and_never_removes() {
-        // the launcher is written only to a desktop; the fragment neither removes nor writes to panels
+    fn script_creates_a_top_panel_and_retires_only_a_marked_desktop_copy() {
         let js = ENSURE_KICKOFF_JS;
         assert_eq!(js.matches("addWidget(").count(), 1);
-        assert!(js.contains("desktop.addWidget(plugin, x, y, w, h)"));
-        // presence is counted in the containments of the named output only (N1: an applet in the containment of an unplugged output
-        // is in the config and starts nothing)
-        assert!(js.contains("        if (c.screen !== idx) { continue; }\n        have += c.widgets(plugin).length;"));
-        assert!(!js.contains("scope"));
-        assert!(js.contains("c.widgets(plugin).length"));
-        for forbidden in [".remove(", "location", "height =", "hiding", "new Panel", "destroy"] {
-            assert!(!js.contains(forbidden), "{forbidden} must not appear");
+        assert!(js.contains("host.addWidget(plugin)"));
+        assert!(js.contains("ps[i].screen === idx && ps[i].type === \"org.sky.svc\" && ps[i].location === \"top\""));
+        for wanted in ["host.location = \"top\"", "host.alignment = \"left\"", "host.hiding = \"windowsgobelow\"", "host.floating = false", "host.lengthMode = \"custom\"", "host.maximumLength = 10", "host.height = height"] {
+            assert!(js.contains(wanted), "{wanted}");
         }
-        // the only config write is the blank icon of the applet it has just added
+        assert!(js.find("knownPanelTypes") < js.find("new Panel("));
+        assert!(js.contains("if (ws[j].readConfig(\"icon\") === icon) { ws[j].remove(); }"));
+        assert!(js.find("host.addWidget(plugin)") < js.rfind("skyRetireDesktopKickoff(idx, icon)"));
         assert_eq!(js.matches("writeConfig(").count(), 1);
-        assert!(js.find("addWidget(") < js.find("writeConfig("));
+        assert_eq!(js.matches(".remove()").count(), 1);
     }
 
     #[test]
@@ -811,7 +812,7 @@ mod tests {
         assert!(js.find("ws[j].globalShortcut = \"\"") < js.find("widget.globalShortcut = key"));
         assert!(js.contains("if (idx === 0 && widget.globalShortcut !== key)"));
         assert!(js.contains("if (key === \"\") { return; }"));
-        assert!(js.contains(&format!("ps[i].screen === idx && ps[i].type === \"{SERVICE_PANEL_PLUGIN}\"")));
+        assert!(js.contains(&format!("ps[i].screen === idx && ps[i].type === \"{SERVICE_PANEL_PLUGIN}\" && ps[i].location !== \"top\"")));
         assert_eq!(js.matches("new Panel(").count(), 1);
         assert!(js.contains(&format!("new Panel(\"{SERVICE_PANEL_PLUGIN}\")")));
         // a panel is created only for a package plasmashell knows, and only when adding
@@ -944,19 +945,15 @@ mod tests {
         let mut fake = Fake::new(Err("no bus".into()));
         run(vec![Event::OutputAdded("Virtual-0".into()), Event::ShellUp, Event::OutputAdded("Virtual-1".into())], &mut fake);
         assert_eq!(fake.scripts.len(), 2);
-        assert!(fake.scripts[0].contains(&format!("skyEnsureKickoff(\"Virtual-0\", {LEVER_X}, ")));
+        assert!(fake.scripts[0].contains(&format!("skyEnsureKickoff(\"Virtual-0\", \"/i/blank.svg\", {EXCLUSIVE_ZONE}, ")));
         assert!(fake.scripts[0].contains("\"/i/blank.svg\""));
-        assert!(fake.scripts[1].contains(&format!("skyEnsureKickoff(\"Virtual-1\", {LEVER_X}, ")));
+        assert!(fake.scripts[1].contains(&format!("skyEnsureKickoff(\"Virtual-1\", \"/i/blank.svg\", {EXCLUSIVE_ZONE}, ")));
     }
 
     #[test]
-    fn the_declared_rect_leaves_the_bar_minus_three_pixels() {
-        assert_eq!(STRUT_TOP, 43);
-        assert_eq!(available_rect([0, 0, 2880, 1800]), [0, 43, 2880, 1757]);
-        // the lever arithmetic of the doc comment: popup top = STRUT_TOP + row + p - H; sky theme with the transparent background (p 0, H 508)
-        assert_eq!(STRUT_TOP + 16 * (LEVER_Y / 16) - 508, 47);
-        // the stock theme (p 14, H 523) needs 44: the same formula
-        assert_eq!(44 + 16 * (LEVER_Y / 16) + 14 - 523, 47);
+    fn the_declared_rect_uses_the_bars_real_zone() {
+        assert_eq!(EXCLUSIVE_ZONE, 47);
+        assert_eq!(available_rect([0, 0, 2880, 1800]), [0, 47, 2880, 1753]);
     }
 
     #[test]
@@ -971,7 +968,7 @@ mod tests {
         assert!(fake.scripts[0].trim_end().ends_with(", false);"));
         assert!(fake.scripts[1].trim_end().ends_with(", true);"));
         assert_eq!(fake.order, ["script", "rect", "script"]);
-        assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 43, 2057, 1243])]);
+        assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 47, 2057, 1239])]);
         fake.replies = vec![Ok("present 0,0,2880,1800".into())];
         ensure(&mut fake, &cfg, "Virtual-0", None);
         assert_eq!(fake.rects.len(), 2);
@@ -1100,7 +1097,7 @@ mod tests {
         let cfg = Config { icon: "/i/blank.svg".into() };
         let mut fake = Fake::new(Ok("present 2880,0,2057,1286".into()));
         let got = ensure(&mut fake, &cfg, "Virtual-1", Some([2880, 300, 2057, 1286]));
-        assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 343, 2057, 1243])]);
+        assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 347, 2057, 1239])]);
         assert_eq!(got.and_then(|e| e.declared), Some([2880, 300, 2057, 1286]));
     }
 
@@ -1126,10 +1123,10 @@ mod tests {
         assert_eq!(
             fake.rects,
             [
-                ("Virtual-1".to_string(), [2880, 43, 2057, 1243]),
-                ("Virtual-1".to_string(), [2880, 343, 2057, 1243]),
-                ("Virtual-1".to_string(), [2880, 343, 1440, 857]),
-                ("Virtual-1".to_string(), [2880, 43, 2057, 1243]),
+                ("Virtual-1".to_string(), [2880, 47, 2057, 1239]),
+                ("Virtual-1".to_string(), [2880, 347, 2057, 1239]),
+                ("Virtual-1".to_string(), [2880, 347, 1440, 853]),
+                ("Virtual-1".to_string(), [2880, 47, 2057, 1239]),
             ]
         );
     }
@@ -1205,7 +1202,7 @@ mod tests {
             &mut fake,
         );
         assert_eq!(fake.scripts.len(), 9, "no-screen, then all four applets added");
-        assert_eq!(fake.rects, [("DP-3".to_string(), [0, 43, 1920, 1037])]);
+        assert_eq!(fake.rects, [("DP-3".to_string(), [0, 47, 1920, 1033])]);
     }
 
     #[test]
