@@ -13,7 +13,7 @@ Per live panel layer surface (namespace from wlcheck: SKY_PANEL_NAMESPACE or R5'
   6. shadow: org_kde_kwin_shadow attach_bottom (and no other edge), offsets 0,0,0,10, commit;
   7. slide: org_kde_kwin_slide set_location(1), set_offset(-1), commit.
 --expect-scales: sorted scale120 values of the live panels must equal this list (one per output).
---expect-cursor: wp_cursor_shape_device_v1.set_shape(serial, 1) after a wl_pointer.enter with that serial.
+--expect-cursor: after every wl_pointer.enter, wl_pointer.set_cursor uses that enter's serial and a surface with a committed buffer.
 Exit 1 on any FAIL."""
 import collections, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,7 +33,11 @@ def analyse(path):
     st = collections.defaultdict(lambda: {
         'attach': None, 'blur': None, 'scale_events': [], 'configure': None, 'set_source': 0, 'get_layer': 0,
         'shadow_attach': [], 'shadow_offsets': {}, 'shadow_commit': 0, 'slide': {}, 'slide_commit': 0})
-    enters, shapes = set(), []
+    enters, pending, committed, attached = [], {}, {}, {}
+    surfaces = collections.defaultdict(list)
+    for obj in objs:
+        if obj.iface == 'wl_surface':
+            surfaces[obj.id].append(obj)
     for t, d, o, meth, args, q, disc in events:
         if disc:
             continue
@@ -49,8 +53,12 @@ def analyse(path):
                 bufsize[int(m.group(1))] = (int(m.group(3)), int(m.group(4)))
         elif d == '->' and o.iface == 'wl_surface' and meth == 'attach':
             m = re.search(r'wl_buffer#(\d+)', args)
+            attached[o.key()] = bool(m)
             if m and int(m.group(1)) in bufsize:
                 st[skey]['attach'] = bufsize[int(m.group(1))]
+        elif d == '->' and o.iface == 'wl_surface' and meth == 'commit':
+            if o.key() in attached:
+                committed[o.key()] = attached[o.key()]
         elif d == '->' and o.iface == 'wl_surface' and meth == 'get_layer_surface':
             pass
         elif o.iface == 'wl_compositor' or o.iface == 'zwlr_layer_shell_v1':
@@ -83,10 +91,17 @@ def analyse(path):
             elif meth == 'commit':
                 st[skey]['slide_commit'] += 1
         elif o.iface == 'wl_pointer' and d == '<-' and meth == 'enter':
-            enters.add(ints(args)[0])
-        elif o.iface == 'wp_cursor_shape_device_v1' and d == '->' and meth == 'set_shape':
-            shapes.append(ints(args))
-    return st, enters, shapes
+            pending[o.key()] = len(enters)
+            enters.append({'serial': ints(args)[0], 'cursor': None})
+        elif o.iface == 'wl_pointer' and d == '->' and meth == 'set_cursor':
+            idx = pending.get(o.key())
+            m = re.search(r'wl_surface#(\d+)', args)
+            if idx is not None and enters[idx]['cursor'] is None:
+                surface = next((s for s in surfaces[int(m.group(1))]
+                                if s.born <= t and (s.died is None or t <= s.died)), None) if m else None
+                enters[idx]['cursor'] = (ints(args)[0] == enters[idx]['serial']
+                                         and surface is not None and committed.get(surface.key(), False))
+    return st, enters
 
 
 def main(argv):
@@ -111,7 +126,7 @@ def main(argv):
     ok &= rc == 0
     ns = os.environ.get('SKY_PANEL_NAMESPACE') or 'dock'
     live = [d for d in wlcheck.layer_surfaces(path) if d['namespace'] == ns and not d['destroyed']]
-    st, enters, shapes = analyse(path)
+    st, enters = analyse(path)
     scales = []
     for d in live:
         n, s = d['object'], st[d['surface']]
@@ -138,8 +153,8 @@ def main(argv):
     if want_scales is not None:
         row('panels', 'sorted scale120 per output', want_scales, sorted(scales), sorted(scales) == want_scales)
     if want_cursor:
-        row('cursor', 'set_shape(serial, 1) after wl_pointer.enter', '>=1 with enter serial', shapes,
-            bool(shapes) and all(len(x) == 2 and x[1] == 1 and x[0] in enters for x in shapes))
+        row('cursor', 'set_cursor after every enter with enter serial and committed-buffer surface',
+            'every enter matched', enters, bool(enters) and all(e['cursor'] is True for e in enters))
     print('SURFACECHECK ' + ('PASS' if ok else 'FAIL'))
     return 0 if ok else 1
 
