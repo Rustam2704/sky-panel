@@ -79,7 +79,10 @@ impl Fake {
         event.as_ref().unwrap().send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
     }
     /// NM emits FAILED with the cause, then DISCONNECTED with reason NONE before a full read completes.
-    fn fail(&self, mut data: NmData, reason: u32) {
+    fn fail(&self, data: NmData, reason: u32) {
+        self.fail_from(data, 50, reason);
+    }
+    fn fail_from(&self, mut data: NmData, old: u32, reason: u32) {
         data.devices[0].state = 30;
         data.devices[0].reason = 0;
         data.profiles.retain(|p| p.path != "/C/trial");
@@ -89,7 +92,7 @@ impl Fake {
         let event = self.event.lock().unwrap();
         let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
         let tx = event.as_ref().unwrap();
-        tx.send(NmEvent::DeviceState { device: "/D/1".into(), new: 120, old: 50, reason }).unwrap();
+        tx.send(NmEvent::DeviceState { device: "/D/1".into(), new: 120, old, reason }).unwrap();
         tx.send(NmEvent::DeviceState { device: "/D/1".into(), new: 30, old: 120, reason: 0 }).unwrap();
     }
     /// Block until `n` scan requests reached the fake (the request is sent by a thread of its own, after the snapshot that
@@ -163,7 +166,7 @@ impl NmBus for Fake {
         }
     }
     fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
-        Ok(self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && a.state == 1).map(|a| (a.path.clone(), a.connection_path.clone())))
+        Ok(self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && matches!(a.state, 1 | 2)).map(|a| (a.path.clone(), a.connection_path.clone())))
     }
     fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String> {
         self.secrets_asked.lock().unwrap().push(connection.to_string());
@@ -798,4 +801,243 @@ fn live_saved_key() {
         let answer = profile.secret_key.as_ref().map(|name| bus.security_secrets(&profile.path).map(|s| secret_value(&s, name).map_or(0, |k| k.chars().count())));
         println!("profile={} security={:?} key-name={:?} key-length={:?}", profile.path, profile.security, profile.secret_key, answer);
     }
+}
+
+/// The fixture with a secured network that is not saved, "Gamma".
+fn with_gamma() -> NmData {
+    let mut data = fixture();
+    data.devices[0].aps.push(NmAp { path: "/AP/4".into(), ssid: b"Gamma".to_vec(), signal: 70, rsn_flags: 0x100, ..NmAp::default() });
+    data
+}
+
+/// What NetworkManager shows while the trial profile "/C/trial" is being activated (state 50, active "/A/new").
+fn trying(mut data: NmData, name: &str) -> NmData {
+    data.devices[0].state = 50;
+    data.devices[0].available_connections.push("/C/trial".into());
+    data.profiles.push(NmProfile { path: "/C/trial".into(), uuid: "u-trial".into(), id: name.into(), ssid: name.as_bytes().to_vec(), security: SecurityType::WpaPsk, ..NmProfile::default() });
+    data.actives.push(NmActive { path: "/A/new".into(), connection_path: "/C/trial".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    data
+}
+
+fn connected(mut data: NmData) -> NmData {
+    data.devices[0].state = 100;
+    for active in &mut data.actives { active.state = 2; }
+    data
+}
+
+fn row_named<'a>(s: &'a WifiSnapshot, name: &str) -> &'a WifiRow {
+    s.rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no row {name}: {s:?}"))
+}
+
+fn gamma_key(handle: &WifiHandle) -> WifiRowKey {
+    row_named(&wait_for(handle, |s| s.rows.iter().any(|r| r.name == "Gamma")), "Gamma").key.clone()
+}
+
+/// No further action reaches the fake in a short while (the menu does not retry by itself).
+fn assert_quiet(fake: &Fake, count: usize) {
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(fake.actions().len(), count, "{:?}", fake.actions());
+}
+
+/// A new network gets a trial profile; a wrong key ends in "check the password" and nothing is left behind or retried.
+#[test]
+fn a_wrong_key_on_a_new_network_leaves_no_profile_and_asks_for_the_key_again() {
+    let fake = Arc::new(Fake::new(with_gamma()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    let key = gamma_key(&handle);
+    handle.command(WifiCommand::AddAndActivate { key, psk: "wrong-key-123".into() });
+    let actions = wait_actions(&fake, 1);
+    assert!(matches!(&actions[0], NmAction::AddAndActivate { device, .. } if device == "/D/1"));
+    fake.state(trying(with_gamma(), "Gamma"), 40, 30, 0);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    // NetworkManager: failed (ssid-not-found), disconnected (none) in one burst; the volatile profile goes with the activation
+    fake.fail(with_gamma(), 53);
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(row_named(&s, "Gamma").state, WifiState::Failed("status:check_key".into()));
+    assert!(row_named(&s, "Gamma").saved_connection_path.is_none(), "the trial profile is gone");
+    assert_eq!(status_line(&s), ("net.status.check_key", Some("Gamma".to_string())));
+    assert_quiet(&fake, 1);
+    // closed and reopened: the failure is still there (it is the connection's, not the menu's)
+    handle.set_visible(false);
+    handle.set_visible(true);
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Gamma"));
+    assert_eq!(row_named(&s, "Gamma").state, WifiState::Failed("status:check_key".into()));
+    // a new try on it clears the old failure
+    let key = row_named(&s, "Gamma").key.clone();
+    handle.command(WifiCommand::AddAndActivate { key, psk: "other-key-123".into() });
+    wait_for(&handle, |s| !s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+}
+
+#[test]
+fn a_new_network_that_connects_is_made_permanent() {
+    let fake = Arc::new(Fake::new(with_gamma()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    let key = gamma_key(&handle);
+    handle.command(WifiCommand::AddAndActivate { key, psk: "right-key-123".into() });
+    wait_actions(&fake, 1);
+    let trial = trying(with_gamma(), "Gamma");
+    fake.state(trial.clone(), 40, 30, 0);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    assert_quiet(&fake, 1);
+    fake.state(connected(trial), 100, 90, 0);
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[1], NmAction::Persist { connection, replace: None } if connection == "/C/trial"), "{actions:?}");
+}
+
+/// A key typed for a saved network is tried on a volatile clone; the saved profile is replaced only when it worked.
+#[test]
+fn a_new_key_for_a_saved_network_replaces_the_old_only_after_it_worked() {
+    for works in [false, true] {
+        let fake = Arc::new(Fake::new(fixture()));
+        let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+        handle.set_visible(true);
+        let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+        handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+        wait_actions(&fake, 1);
+        let trial = trying(fixture(), "Alpha");
+        fake.state(trial.clone(), 40, 30, 0);
+        wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+        if works {
+            fake.state(connected(trial), 100, 90, 0);
+            let actions = wait_actions(&fake, 2);
+            assert!(matches!(&actions[1], NmAction::Persist { connection, replace: Some(old) } if connection == "/C/trial" && old == "/C/1"), "{actions:?}");
+        } else {
+            fake.fail(fixture(), 53);
+            let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+            // the saved key had worked before (timestamp), the new one never has
+            assert_eq!(row_named(&s, "Alpha").state, WifiState::Failed("status:check_key".into()));
+            assert_eq!(row_named(&s, "Alpha").saved_connection_path.as_deref(), Some("/C/1"));
+            assert_quiet(&fake, 1);
+            assert!(matches!(&fake.actions()[0], NmAction::Rekey { .. }));
+        }
+    }
+}
+
+/// The trial profile is a clone: a new identity and the new key, nothing of the old one's history.
+#[test]
+fn the_trial_clone_has_a_new_identity_and_the_new_key() {
+    let mut settings = Settings::from([
+        ("connection".into(), HashMap::from([("uuid".into(), value("old".to_string())), ("id".into(), value("Alpha".to_string())), ("timestamp".into(), value(5u64))])),
+        ("802-11-wireless-security".into(), HashMap::from([("key-mgmt".into(), value("none".to_string())), ("wep-tx-keyidx".into(), value(2u32))])),
+    ]);
+    live::rekey_settings(&mut settings, "abcde").unwrap();
+    assert_eq!(setting(&settings["802-11-wireless-security"], "wep-key2"), "abcde");
+    assert!(!settings["802-11-wireless-security"].contains_key("wep-key0"));
+    let clone = live::trial_clone(settings);
+    assert_ne!(setting(&clone["connection"], "uuid"), "old");
+    assert_eq!(setting(&clone["connection"], "id"), "Alpha");
+    assert!(!clone["connection"].contains_key("timestamp"));
+}
+
+/// The owner's limit: a command that has not reached ip-config in time is given up on, that active connection only.
+#[test]
+fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_millis(80));
+    handle.set_visible(true);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
+    handle.command(WifiCommand::Activate { key });
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    // Beta's key has worked before: not a password question
+    assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:failed".into()));
+    assert_quiet(&fake, 2);
+}
+
+#[test]
+fn reaching_ip_config_cancels_the_deadline() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_millis(600));
+    handle.set_visible(true);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
+    handle.command(WifiCommand::Activate { key });
+    wait_actions(&fake, 1);
+    let mut going = fixture();
+    going.devices[0].state = 70;
+    going.actives.push(NmActive { path: "/A/new".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    fake.state(going.clone(), 40, 30, 0);
+    fake.state(going, 70, 60, 0);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(fake.actions().len(), 1, "{:?}", fake.actions());
+}
+
+/// A key being typed does not stop the states or the rows from following NetworkManager.
+#[test]
+fn editing_keeps_states_live() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.rows.len() == 3);
+    handle.set_editing(true);
+    fake.change(trying(fixture(), "Alpha"));
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+}
+
+#[test]
+fn a_command_for_a_network_that_vanished_says_so() {
+    let fake = Arc::new(Fake::new(with_gamma()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    let key = gamma_key(&handle);
+    fake.change(fixture());
+    wait_for(&handle, |s| s.rows.len() == 3);
+    handle.command(WifiCommand::AddAndActivate { key, psk: "some-key-123".into() });
+    let s = wait_for(&handle, |s| s.error.is_some());
+    assert_eq!(status_line(&s), ("net.status.gone", Some("Gamma".to_string())));
+    assert_quiet(&fake, 0);
+}
+
+fn snapshot_in(state: u32) -> WifiSnapshot {
+    WifiSnapshot { wireless_enabled: true, hardware_enabled: true, device_state: state, ..WifiSnapshot::default() }
+}
+
+fn row_active(state: WifiState, device_state: u32, is_active: bool) -> WifiRow {
+    let mut raw = fixture();
+    raw.devices[0].state = device_state;
+    raw.actives.push(NmActive { path: "/A/1".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: if is_active { 2 } else { 1 }, ..NmActive::default() });
+    let mut row = build_rows(&raw, "", &HashMap::new(), &HashSet::new()).into_iter().find(|r| r.name == "Alpha").unwrap();
+    row.state = state;
+    row
+}
+
+#[test]
+fn the_status_line_says_what_is_happening() {
+    let text = |s: &WifiSnapshot| { let (key, name) = status_line(s); (key, name.unwrap_or_default()) };
+    let mut s = snapshot_in(30);
+    s.nm_down = true;
+    assert_eq!(text(&s).0, "net.status.nm_down");
+    let mut s = snapshot_in(30);
+    s.hardware_enabled = false;
+    assert_eq!(text(&s).0, "net.status.hw_off");
+    let mut s = snapshot_in(30);
+    s.wireless_enabled = false;
+    assert_eq!(text(&s).0, "net.status.off");
+    assert_eq!(text(&snapshot_in(20)).0, "net.status.unavailable");
+    assert_eq!(text(&snapshot_in(30)).0, "net.status.disconnected");
+    for (device, key) in [(40, "net.status.connecting"), (50, "net.status.connecting"), (60, "net.status.auth"), (70, "net.status.address"), (80, "net.status.address"), (110, "net.status.disconnecting")] {
+        let mut s = snapshot_in(device);
+        s.rows.push(row_active(WifiState::Connecting, device, false));
+        assert_eq!(text(&s), (key, "Alpha".to_string()), "state {device}");
+    }
+    let mut s = snapshot_in(100);
+    s.rows.push(row_active(WifiState::Connected, 100, true));
+    assert_eq!(text(&s), ("net.status.connected", "Alpha".to_string()));
+    // the last failure, by what is known of the key
+    let failed = |reason, key_proven| { let mut s = snapshot_in(30); s.last_failure = Some(WifiFailure { reason, ssid: "Alpha".into(), key_proven, auth_rejected: false, timeout: false }); s };
+    assert_eq!(text(&failed(53, false)), ("net.status.check_key", "Alpha".to_string()));
+    assert_eq!(text(&failed(53, true)), ("net.status.out_of_range", "Alpha".to_string()));
+    assert_eq!(text(&failed(7, true)).0, "net.status.auth");
+    assert_eq!(text(&failed(15, true)).0, "net.status.no_address");
+    assert_eq!(text(&failed(1, true)).0, "net.status.failed");
+    let mut s = failed(53, true);
+    s.last_failure.as_mut().unwrap().auth_rejected = true;
+    assert_eq!(text(&s).0, "net.status.wrong_key");
+    let mut s = snapshot_in(30);
+    s.error = Some("boom".into());
+    assert_eq!(text(&s), ("net.status.error", "boom".to_string()));
+    s.error = Some("gone:Alpha".into());
+    assert_eq!(text(&s), ("net.status.gone", "Alpha".to_string()));
 }

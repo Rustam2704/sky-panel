@@ -133,7 +133,7 @@ pub struct WifiFailure {
 impl WifiFailure {
     pub fn status_key(&self) -> &'static str {
         if self.auth_rejected { "net.status.wrong_key" }
-        else if !self.key_proven || self.timeout { "net.status.check_key" }
+        else if !self.key_proven { "net.status.check_key" }
         else { match self.reason {
             7 => "net.status.auth",
             53 => "net.status.out_of_range",
@@ -287,14 +287,16 @@ pub enum NmAction {
         device: String,
         ap: String,
     },
-    /// Update the saved profile's key on disk, then activate it on the device.
+    /// Try a new key for a saved profile without touching the profile: a volatile clone with the new key is activated
+    /// (`AddAndActivateConnection2`, persist = volatile); the saved profile and its key on disk stay as they were.
     Rekey {
         connection: String,
         device: String,
         psk: String,
     },
-    Persist { connection: String },
-    RestoreKey { connection: String },
+    /// The trial profile worked: `Connection.Save` writes it to disk and clears its volatile flag; `replace` (the saved profile
+    /// the new key was tried for) is deleted afterwards.
+    Persist { connection: String, replace: Option<String> },
     Disconnect {
         device: String,
     },

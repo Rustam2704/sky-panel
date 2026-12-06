@@ -2,7 +2,6 @@
 use super::*;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::OwnedObjectPath;
-use std::sync::Mutex;
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const ROOT_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -21,7 +20,6 @@ type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVal
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: socket-first system bus.
 pub struct SystemNmBus {
     connection: Connection,
-    rekey_files: Mutex<HashMap<String, String>>,
 }
 
 /// `networkmodel.cpp:202-345`: read-only model and explicit NM operations.
@@ -31,7 +29,7 @@ impl SystemNmBus {
     /// answer an activation.
     pub fn connect() -> Result<Self, String> {
         let address = zbus::Address::system().map_err(err)?;
-        Ok(Self { connection: crate::dbus::connect_with_timeout(&address, std::time::Duration::from_secs(30)).map_err(err)?, rekey_files: Mutex::new(HashMap::new()) })
+        Ok(Self { connection: crate::dbus::connect_with_timeout(&address, std::time::Duration::from_secs(30)).map_err(err)? })
     }
 
     /// `networkmodel.cpp:202-228`: one-shot read-only diagnostic snapshot.
@@ -330,31 +328,24 @@ impl NmBus for SystemNmBus {
                 started = active.to_string();
             }
             NmAction::Rekey { connection, device, psk } => {
+                // the key on disk is replaced only after the new one has worked (`Persist`): the trial is a volatile clone, which
+                // NetworkManager deletes when its activation ends (`nm-manager.c:917-966`)
                 let profile = self.proxy(&connection, PROFILE)?;
-                let filename: String = profile.get_property("Filename").map_err(err)?;
-                if filename.is_empty() { return Err("Saved profile has no disk file".into()); }
                 let mut settings: Settings = profile.call("GetSettings", &()).map_err(err)?;
                 rekey_settings(&mut settings, &psk)?;
-                let _: HashMap<String, OwnedValue> = profile.call("Update2", &(settings, 0x2u32 | 0x20u32, HashMap::<String, OwnedValue>::new())).map_err(err)?;
-                self.rekey_files.lock().unwrap().insert(connection.clone(), filename);
+                let clone = trial_clone(settings);
                 let root = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let active: OwnedObjectPath = match root.call("ActivateConnection", &(path(&connection)?, path(&device)?, path("/")?)) {
-                    Ok(active) => active,
-                    Err(error) => { self.action(NmAction::RestoreKey { connection: connection.clone() })?; return Err(err(error)); }
-                };
+                let (_, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) = root
+                    .call("AddAndActivateConnection2", &(clone, path(&device)?, path("/")?, HashMap::from([("persist", Value::from("volatile"))])))
+                    .map_err(err)?;
                 started = active.to_string();
             }
-            NmAction::Persist { connection } => {
+            NmAction::Persist { connection, replace } => {
                 let profile = self.proxy(&connection, PROFILE)?;
                 let _: () = profile.call("Save", &()).map_err(err)?;
-                self.rekey_files.lock().unwrap().remove(&connection);
-            }
-            NmAction::RestoreKey { connection } => {
-                let filename = self.rekey_files.lock().unwrap().remove(&connection);
-                if let Some(filename) = filename {
-                    let settings = self.proxy("/org/freedesktop/NetworkManager/Settings", SETTINGS)?;
-                    let (ok, failures): (bool, Vec<String>) = settings.call("LoadConnections", &(vec![filename],)).map_err(err)?;
-                    if !ok { return Err(format!("Could not restore saved key: {failures:?}")); }
+                if let Some(old) = replace {
+                    let old = self.proxy(&old, PROFILE)?;
+                    let _: () = old.call("Delete", &()).map_err(err)?;
                 }
             }
             NmAction::Disconnect { device } => {
@@ -426,14 +417,25 @@ impl NmBus for SystemNmBus {
 }
 
 /// GetSettings omits secrets; replace only the key belonging to this saved profile.
+/// The settings of a trial profile for a saved one's new key: the same network under a new identity, without the old one's
+/// history, so that the saved profile and the trial can both exist until the trial has worked.
+pub(super) fn trial_clone(mut settings: Settings) -> Settings {
+    if let Some(connection) = settings.get_mut("connection") {
+        connection.insert("uuid".into(), value(new_uuid()));
+        connection.remove("timestamp");
+    }
+    settings
+}
+
 pub(super) fn rekey_settings(settings: &mut Settings, psk: &str) -> Result<(), String> {
     let security = settings.get_mut("802-11-wireless-security").ok_or_else(|| "Saved network has no wireless security settings".to_string())?;
     let key = match setting_string(security, "key-mgmt").as_str() {
-        "none" => return { let index = setting_u32(security, "wep-tx-keyidx").min(3); security.insert(format!("wep-key{index}"), value(psk.to_string())); Ok(()) },
-        "wpa-psk" | "wpa-none" | "sae" => "psk",
+        // WEP keeps four keys; the one in use is `wep-tx-keyidx`
+        "none" => format!("wep-key{}", setting_u32(security, "wep-tx-keyidx").min(3)),
+        "wpa-psk" | "wpa-none" | "sae" => "psk".to_string(),
         _ => return Err("Saved network does not use a typed key".into()),
     };
-    security.insert(key.into(), value(psk.to_string()));
+    security.insert(key, value(psk.to_string()));
     Ok(())
 }
 
