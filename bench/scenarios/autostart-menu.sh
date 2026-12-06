@@ -1,0 +1,73 @@
+# The panel hosts its OWN launcher package org.sky.kickoff (src/dbus/kickoff_package.rs) and the launcher's Autostart section talks to the
+# panel's org.sky.Autostart: a private plasmashell (panels removed) + the built panel, a fixture favorites.conf of three entries in the
+# private XDG config. The panel writes the package into the private XDG_DATA_HOME, the host adds org.sky.kickoff to the top panel, the
+# launcher is opened (the plasmashell global action, as Meta does), screenshots are taken on Favorites and on Autostart.
+# Asserted: `kickoff-package state=written`, the top panel has one org.sky.kickoff and no stock kickoff, a call of org.sky.Autostart.Get was seen
+# on the private bus (dbus-monitor). Screenshots land in PANEL_BENCH_OUT (default /tmp/panel-rust-bench-autostart-menu-out; the run dir is removed after a PASS).
+SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_NEEDS_PLASMASHELL=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
+scenario_prepare() {
+    local theme=$repo/desktop-hosts/spectre/share/plasma/desktoptheme/sky
+    local pkg=$repo/desktop-hosts/spectre/share/plasma/plasmoids/org.sky.svc
+    [[ -f $theme/widgets/background.svg && -f $pkg/contents/ui/main.qml ]] || { echo 'FAIL: Sky Plasma theme or service containment is missing'; exit 2; }
+    mkdir -p "$XDG_DATA_HOME/plasma/desktoptheme" "$XDG_DATA_HOME/plasma/plasmoids" "$XDG_CONFIG_HOME/sky-desktop"
+    cp -a "$theme" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
+    cp -a "$pkg" "$XDG_DATA_HOME/plasma/plasmoids/org.sky.svc"
+    printf '[Theme]\nname=sky\n' >"$XDG_CONFIG_HOME/plasmarc"
+    # the fixture: the format of src/data/favorites.rs (a section per entry: class, workspace, desktop)
+    printf '[Dolphin]\nclass = dolphin\nworkspace = 0\ndesktop = org.kde.dolphin\n\n[Kate]\nclass = kate\nworkspace = 2\ndesktop = org.kde.kate\n\n[Konsole]\nclass = konsole\nworkspace = 0\ndesktop = org.kde.konsole\n' >"$XDG_CONFIG_HOME/sky-desktop/favorites.conf"
+}
+am_top() {   # what the top launcher panel holds: sky=<own kickoff> stock=<stock kickoff>
+    evaluate 'var s=0,k=0; panels().forEach(function(p){ if(p.type==="org.sky.svc" && p.location==="top"){ s+=p.widgets("org.sky.kickoff").length; k+=p.widgets("org.kde.plasma.kickoff").length } }); print("sky="+s+" stock="+k)' 2>/dev/null
+}
+am_shot() {   # name: the screenshot, copied next to the evidence
+    shotm "$1"; cp "$PANEL_BENCH_DIR/$1.png" "$AM_OUT/" 2>/dev/null || echo "NO_SHOT $1"
+}
+run_scenario() {
+    need_panel || return $?
+    AM_OUT=${PANEL_BENCH_OUT:-/tmp/panel-rust-bench-autostart-menu-out}
+    mkdir -p "$AM_OUT"
+    local rc=0 n top monitor_pid
+    dbus-monitor --session "interface='org.sky.Autostart'" >"$AM_OUT/autostart-monitor.txt" 2>&1 & monitor_pid=$!
+    # the package is written at the panel's start, AFTER this plasmashell loaded its applet list: it answers no-package (the stock applet,
+    # if any, stays) until it restarts - as on the owner's desktop after an update. Restart it, the way kickoff-host.sh does for its cold start.
+    for n in $(seq 40); do grep -aq 'event=kickoff-package ' "$PANEL_LOG" && break; sleep .5; done
+    echo "KNOWN_BEFORE_RESTART $(evaluate 'print(knownWidgetTypes.indexOf("org.sky.kickoff") >= 0 ? "own-package-known" : "own-package-unknown")' 2>/dev/null) host=$(grep -a 'event=kickoff-host ' "$PANEL_LOG" | sed 's/.*status=\(\S*\).*/\1/' | tr '\n' ' ')" | tee "$AM_OUT/known-before-restart.txt"
+    local sid
+    sid=$(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$repo/desktop-hosts/spectre/share/kwin/scripts/sky-desktop-ready/contents/code/main.js" sky-desktop-ready) || { echo 'FAIL: cannot load sky-desktop-ready'; return 1; }
+    qdbus6 org.kde.KWin "/Scripting/Script$sid" org.kde.kwin.Script.run >/dev/null 2>&1 || { echo 'FAIL: cannot run sky-desktop-ready'; return 1; }
+    kill -TERM "$shell_pid" 2>/dev/null; wait "$shell_pid" 2>/dev/null || :
+    sleep 1
+    WAYLAND_DEBUG=1 plasmashell --no-respawn >"$PANEL_BENCH_DIR/plasmashell-restart.log" 2>&1 & shell_pid=$!
+    export shell_pid
+    for n in $(seq 80); do am_top | grep -q 'sky=1' && break; sleep .5; done
+    sleep 2
+    top=$(am_top); echo "TOP $top" | tee "$AM_OUT/top.txt"
+    [[ $top == 'sky=1 stock=0' ]] || { echo "FAIL: the top panel does not hold exactly one org.sky.kickoff ($top)"; rc=1; }
+    grep -a 'event=kickoff-package' "$PANEL_LOG" | sed 's/^.*sky-panel: //' | tee "$AM_OUT/package-log.txt"
+    grep -aq 'event=kickoff-package .*state=written' "$PANEL_LOG" || { echo 'FAIL: no kickoff-package state=written in the panel log'; rc=1; }
+    [[ -f $XDG_DATA_HOME/plasma/plasmoids/org.sky.kickoff/metadata.json ]] || { echo 'FAIL: the package is not on disk'; rc=1; }
+    ls -l "$XDG_DATA_HOME/plasma/plasmoids/org.sky.kickoff/contents/locale" 2>&1 | head -5 | sed 's/^/LOCALE /'
+    # open the launcher: the pointer on the screen (the popup follows the active output), then the global action
+    finput move 20 20; sleep .4
+    finput move 1440 800; sleep 1
+    mark 'OPEN launcher'
+    qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut 'activate application launcher' >/dev/null
+    sleep 3
+    am_shot am-favorites
+    # the sidebar's Autostart row (third row, under Favorites and All Applications; the keyboard goes to the footer from the search
+    # field, so a click): 1.4 scale, logical px; AM_CLICK overrides
+    finput move ${AM_CLICK:-82 208}; sleep .6
+    finput left ${AM_CLICK:-82 208}; sleep .6
+    sleep 1.5
+    am_shot am-autostart
+    mark 'CLOSE launcher'
+    qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut 'activate application launcher' >/dev/null
+    sleep 1
+    kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null || :
+    grep -a 'member=' "$AM_OUT/autostart-monitor.txt" | sed 's/.*member=//' | sort | uniq -c | sed 's/^/AUTOSTART_CALL /'
+    grep -aq 'member=Get' "$AM_OUT/autostart-monitor.txt" || { echo 'FAIL: no org.sky.Autostart.Get call was seen on the private bus'; rc=1; }
+    grep -a 'event=kickoff-host' "$PANEL_LOG" | sed 's/^.*sky-panel: //' >"$AM_OUT/host-log.txt" || :
+    ! grep -aq 'kickoff-host-failed' "$AM_OUT/host-log.txt" || { echo 'FAIL: an ensure call failed'; rc=1; }
+    panel_alive || rc=1
+    return "$rc"
+}
