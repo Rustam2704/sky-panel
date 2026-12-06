@@ -10,6 +10,15 @@
 //! [`StateModel::fire_visible`] per output. Two inputs go beyond the original, both as "direct event source first, the
 //! genmond copy as fallback" (deviations M-22 .. M-25): the screen lock comes from `org.freedesktop.ScreenSaver` itself, the
 //! screen-off flag of an output from the compositor (`data::screen`).
+//!
+//! The verdict stops the whole panel of an output (fire, clock, pictures of facts: `wayland::layer`), so it must mean "this panel
+//! is not on screen" and nothing weaker. For a fullscreen window that is `fullscreen_outputs` alone: KWin's script lists an output
+//! there only while a fullscreen window is stacked ABOVE that output's panel (star-time `kwin/sky-wallpaper-state.js`). The plain
+//! `fullscreen` flag of the document is the wallpaper's fact ("a fullscreen window exists", at any depth; before the script's first
+//! report: genmond's startup snapshot of every output together) and is not read here: the original fell back to it without the
+//! list, which stopped every panel for a window that covered none of them, for as long as the script stayed unloaded. No list =
+//! nothing is known to cover the panel = it runs (05.12.2026: the panel above an inactive fullscreen window stood still, its
+//! clock minutes behind the other screen's).
 
 use std::path::PathBuf;
 
@@ -35,8 +44,8 @@ pub enum Input {
 pub struct JsonState {
     pub locked: bool,
     pub screen_off: bool,
-    pub fullscreen: bool,
-    /// `None` when the key is absent or not an array (the original then falls back to `fullscreen`)
+    /// the outputs whose panel is under a fullscreen window; `None` when the key is absent or not an array (nothing is known
+    /// to cover any panel)
     pub fullscreen_outputs: Option<Vec<String>>,
 }
 
@@ -77,17 +86,13 @@ impl JsonState {
         Parsed::State(JsonState {
             locked: truthy(get("locked")),
             screen_off: truthy(get("screen_off")),
-            fullscreen: truthy(get("fullscreen")),
             fullscreen_outputs,
         })
     }
 
-    /// `isFullscreen` of the original for the panel on `output` (`Screen.name`; an unknown name is `""`).
+    /// The panel on `output` (`Screen.name`; an unknown name is `""`) is under a fullscreen window: the output is in the list.
     pub fn fullscreen_on(&self, output: &str) -> bool {
-        match &self.fullscreen_outputs {
-            Some(list) => list.iter().any(|n| n == output),
-            None => self.fullscreen,
-        }
+        self.fullscreen_outputs.as_ref().is_some_and(|list| list.iter().any(|n| n == output))
     }
 }
 
@@ -293,14 +298,15 @@ mod tests {
             (r#"{"locked":false,"screen_off":false,"fullscreen":false}"#, "eDP-1", true),
             (r#"{"locked":true}"#, "eDP-1", false),
             (r#"{"screen_off":true}"#, "eDP-1", false),
-            (r#"{"fullscreen":true}"#, "eDP-1", false),
-            // fullscreen_outputs present: per output, the plain `fullscreen` flag is not consulted (IND:73-74)
+            // fullscreen_outputs: per output; the plain `fullscreen` flag is the wallpaper's and is never consulted
             (r#"{"fullscreen":true,"fullscreen_outputs":["DP-1"]}"#, "eDP-1", true),
             (r#"{"fullscreen":true,"fullscreen_outputs":["DP-1"]}"#, "DP-1", false),
             (r#"{"fullscreen":false,"fullscreen_outputs":["DP-1","eDP-1"]}"#, "eDP-1", false),
             (r#"{"fullscreen":true,"fullscreen_outputs":[]}"#, "eDP-1", true),
-            // a non-array falls back to `fullscreen`
-            (r#"{"fullscreen":true,"fullscreen_outputs":"eDP-1"}"#, "DP-1", false),
+            // no list (genmond's startup snapshot, the script not loaded) or a non-array: nothing is known to cover a panel,
+            // it runs (the original, IND:73-74, fell back to `fullscreen` here and stopped every panel)
+            (r#"{"fullscreen":true}"#, "eDP-1", true),
+            (r#"{"fullscreen":true,"fullscreen_outputs":"eDP-1"}"#, "DP-1", true),
             (r#"{"fullscreen":false,"fullscreen_outputs":null}"#, "DP-1", true),
             // JavaScript truthiness: 1, "x", [] and {} are true; 0, "" and null are false
             (r#"{"locked":1}"#, "x", false),
@@ -403,11 +409,11 @@ mod tests {
     #[test]
     fn the_order_of_reasons_is_lock_then_screen_then_fullscreen() {
         let mut m = StateModel::new("/h");
-        m.apply(Input::StateJson(r#"{"locked":true,"screen_off":true,"fullscreen":true}"#.into()));
+        m.apply(Input::StateJson(r#"{"locked":true,"screen_off":true,"fullscreen_outputs":["A"]}"#.into()));
         assert_eq!(m.paused("A", None), Some(Paused::Locked));
-        m.apply(Input::StateJson(r#"{"screen_off":true,"fullscreen":true}"#.into()));
+        m.apply(Input::StateJson(r#"{"screen_off":true,"fullscreen_outputs":["A"]}"#.into()));
         assert_eq!(m.paused("A", None), Some(Paused::ScreenOff));
-        m.apply(Input::StateJson(r#"{"fullscreen":true}"#.into()));
+        m.apply(Input::StateJson(r#"{"fullscreen_outputs":["A"]}"#.into()));
         assert_eq!(m.paused("A", None), Some(Paused::Fullscreen));
     }
 

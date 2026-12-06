@@ -82,7 +82,8 @@ struct Draw {
     pacer: Pacer,
     /// the last `take` failed (all buffers busy or the pool failed): logged once on the way in, not on every retry
     buffer_failed: bool,
-    /// `fireVisible` of step 1.7 for this panel: false = locked, screen off or a fullscreen window on this output
+    /// `fireVisible` of step 1.7 for this panel: false = it is not on screen (locked, screen off, or under a fullscreen window:
+    /// `data::state`); everything it draws waits for the verdict to turn
     visible: bool,
     /// commits made (observable in the bench log: `commit` events are counted by the checker from the wire, this one is for tests)
     commits: u64,

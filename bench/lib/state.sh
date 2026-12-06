@@ -34,13 +34,14 @@ thread_switches() {
 # ---- producers of the state inputs (the ORIGINALS stay: genmond's wallpaper half + the star-time KWin script; a stand-in only
 # where the bench has none: the screen locker) ----
 # start_genmond: the real sky-genmond (the Rust binary GENMOND_BIN, default rust/target/debug/sky-genmond) on the private bus; it
-# loads the real sky-wallpaper-state.js into the bench KWin and publishes /org/sky/Genmon/state and /fire. SKY_PANEL_BIN is only where
+# loads the real sky-wallpaper-state.js (the installed one; BENCH_WALLPAPER_SCRIPT names another copy, e.g. star-time's tree before
+# its install) into the bench KWin and publishes /org/sky/Genmon/state and /fire. SKY_PANEL_BIN is only where
 # it looks for sky-fire-digits: the tree's copy is on it (the Python daemon found that copy next to itself).
 start_genmond() {
     local bin=${GENMOND_BIN:-$repo/rust/target/debug/sky-genmond}
     [[ -x $bin ]] || { echo "FAIL: no built sky-genmond at $bin (cargo build -p sky-genmond, or set GENMOND_BIN)"; return 1; }
     SKY_PANEL_BIN="$PANEL_BENCH_DIR/bin:$repo/desktop-hosts/spectre/bin" SKY_DESKTOP_SHARE="$repo/desktop/share/sky-desktop" \
-        SKY_WALLPAPER_SCRIPT="$BENCH_OWNER_HOME/.local/share/sky-desktop/sky-wallpaper-state.js" \
+        SKY_WALLPAPER_SCRIPT="${BENCH_WALLPAPER_SCRIPT:-$BENCH_OWNER_HOME/.local/share/sky-desktop/sky-wallpaper-state.js}" \
         "$bin" >>"$PANEL_BENCH_DIR/genmond.log" 2>&1 &
     genmond_pid=$!
     local i
@@ -70,6 +71,13 @@ set_fullscreen() {
     kwin_print "$1" 'var done = "no";
 var ws = workspace.windowList();
 for (var i = 0; i < ws.length; i++) { if (ws[i].caption == "'"$2"'") { ws[i].fullScreen = '"$3"'; done = "yes" } }
+print("@TAG@ " + done)'
+}
+# activate_window <tag> <caption>: make it the active window (KWin then decides which windows stand above the panels)
+activate_window() {
+    kwin_print "$1" 'var done = "no";
+var ws = workspace.windowList();
+for (var i = 0; i < ws.length; i++) { if (ws[i].caption == "'"$2"'") { workspace.activeWindow = ws[i]; done = "yes" } }
 print("@TAG@ " + done)'
 }
 # dock_layers <tag>: `class=sky-panel@Virtual-0:3 class=sky-panel@Virtual-1:3` (layer of each dock window)

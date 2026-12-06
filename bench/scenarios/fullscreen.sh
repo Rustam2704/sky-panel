@@ -25,6 +25,7 @@ run_scenario() {
     start_window rust-bench-fs
     move_window fs-move rust-bench-fs Virtual-1 >/dev/null; sleep 2
     # windowed: nothing pauses
+    shotm fs-windowed
     n=$(log_n)
     echo "WINDOWED: $(window_info fs-w rust-bench-fs)  docks: $(dock_layers fs-dw)  work areas: $(work_areas fs-wa)"
     echo "STATE: $(genmon_state)"
@@ -48,6 +49,30 @@ run_scenario() {
     [[ $out == *"output=Virtual-1 fullScreen=true layer=5" ]] || { echo "FAIL: fullscreen window not on Virtual-1 at layer 5: $out"; rc=1; }
     [[ $la == "sky-panel@Virtual-0:3 sky-panel@Virtual-1:3" ]] || { echo "FAIL: panels must stay at layer 3 under it: $la"; rc=1; }
     [[ $wa == 'Virtual-0=47+853 Virtual-1=47+595.85'* ]] || { echo "FAIL: exclusive zone must stay 47 on both outputs: $wa"; rc=1; }
+    # another window of the same output becomes active: KWin drops the fullscreen one under the panels (layer 2 < 3), the panel is on
+    # screen again and must run; active again, the fullscreen window covers the panel and it pauses (05.12.2026: the panel of such an
+    # output stood still, its clock minutes behind the other screen's)
+    local fs_pid=$win_pid top_pid
+    n=$(log_n); mark 'another window active above the fullscreen one'
+    start_window rust-bench-top; top_pid=$win_pid; win_pid=$fs_pid
+    move_window top-move rust-bench-top Virtual-1 >/dev/null
+    activate_window top-act rust-bench-top >/dev/null
+    wait_until 10 test "$(last_verdict "$n" Virtual-1)" = true || true
+    out=$(window_info fs-under rust-bench-fs)
+    echo "UNDER: $out  docks: $(dock_layers fs-du)  STATE: $(genmon_state)"
+    [[ $out == *"output=Virtual-1 fullScreen=true layer=2" ]] || { echo "FAIL: the inactive fullscreen window must be at layer 2, under the panels: $out"; rc=1; }
+    [[ $(last_verdict "$n" Virtual-1) == true ]] || { echo 'FAIL: the panel above an inactive fullscreen window must run'; rc=1; }
+    mark 'under window start'; sleep 4; mark 'under window end'
+    oc=$(python3 "$here/lib/idlecheck.py" "$PANEL_LOG" "$PANEL_WIRE" "$(mark_time 'under window start')" "$(mark_time 'under window end')" --count-full | sed -n 's/^OUTPUT_COMMITS //p')
+    echo "UNDER_WINDOW commits per output: $oc"
+    [[ $oc != *"Virtual-1=0"* && $oc != *"Virtual-0=0"* ]] || { echo "FAIL: both panels are on screen and must keep drawing: $oc"; rc=1; }
+    shotm fs-under
+    n=$(log_n); mark 'the fullscreen window active again'
+    activate_window fs-act rust-bench-fs >/dev/null
+    wait_until 10 test "$(last_verdict "$n" Virtual-1)" = false || true
+    [[ $(last_verdict "$n" Virtual-1) == false ]] || { echo "FAIL: the active fullscreen window covers the panel again, it must pause: $(window_info fs-again rust-bench-fs)"; rc=1; }
+    kill "$top_pid" 2>/dev/null || :
+    sleep 1
     # the window moves to the other output while fullscreen
     n=$(log_n); mark 'fullscreen moves to Virtual-0'
     move_window fs-move2 rust-bench-fs Virtual-0 >/dev/null
