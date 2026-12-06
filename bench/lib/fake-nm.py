@@ -92,7 +92,8 @@ def call(_bus, _sender, path, iface, method, params, invocation):
         settings = args[0]
         security = settings.get("802-11-wireless-security", {})
         say(f"{method} ssid={bytes(settings['802-11-wireless']['ssid']).decode()} key-mgmt={security.get('key-mgmt', '-')} "
-            f"psk={security.get('psk', '-')} device={args[1]} ap={args[2]}")
+            f"psk={security.get('psk', '-')} device={args[1]} ap={args[2]}"
+            + (f" persist={args[3].get('persist', '-')}" if method == "AddAndActivateConnection2" else ""))
         out = (ROOT + "/Settings/9", ROOT + "/ActiveConnection/9")
         invocation.return_value(GLib.Variant("(oo)", out) if method == "AddAndActivateConnection" else GLib.Variant("(ooa{sv})", out + ({},)))
     elif method == "RequestScan":

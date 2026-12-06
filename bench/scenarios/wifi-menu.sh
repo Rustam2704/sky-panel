@@ -1,7 +1,7 @@
 # wifi-menu: the panel's own network menu (src/wayland/wifi_popup.rs) driven by real pointer and KEYBOARD input in the bench
 # KWin, on a private "system" bus with a stand-in NetworkManager (lib/fake-nm.py) — the owner's network is never touched.
 # Proves what a unit test cannot: while the menu (an xdg_popup of the panel's layer surface, no grab since 12.11.2026) is open
-# the panel gets the keyboard (the key of a new network is typed in its row and reaches AddAndActivateConnection), a saved
+# the panel gets the keyboard (the key of a new network is typed in its row and reaches AddAndActivateConnection2 as a volatile trial profile), a saved
 # network is activated by its exact objects, Escape and a click on another program's window close the menu (that window
 # takes the keyboard: lib/input-probe.c stands in for it), the click that closed it does not reopen it, the next click does.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
@@ -51,7 +51,7 @@ run_scenario() {
     finput key 48 18 49 46 35 25 30 31 31 2; sleep "$pause"     # b e n c h p a s s 1
     shotm wifi-menu-key
     finput key 28; sleep "$pause"                                # Enter
-    expect_nm 'AddAndActivateConnection ssid=Bench Cafe key-mgmt=wpa-psk psk=benchpass1 device=/org/freedesktop/NetworkManager/Devices/1 ap=/org/freedesktop/NetworkManager/AccessPoint/2' 1 'the typed key reached NetworkManager with the exact device and access point' || rc=1
+    expect_nm 'AddAndActivateConnection2 ssid=Bench Cafe key-mgmt=wpa-psk psk=benchpass1 device=/org/freedesktop/NetworkManager/Devices/1 ap=/org/freedesktop/NetworkManager/AccessPoint/2 persist=volatile' 1 'the typed key reached NetworkManager with the exact device and access point, as a trial profile (P388)' || rc=1
     [[ $(ev_since "$n" | grep -ac 'benchpass1') == 0 ]] && echo 'OK   the key is not in the journal' || { echo 'FAIL the key is in the journal'; rc=1; }
     # --- Escape closes ------------------------------------------------------------------------------------------------------------------
     mark 'escape'; n=$(log_n)
