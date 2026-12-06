@@ -1261,6 +1261,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.own_menus.audio.ensure_worker(&handle);
     app.own_menus.weather.ensure_worker(&handle);
     app.own_menus.time.ensure_worker(&handle);
+    // The Wi-Fi model lives from the start, not from the menu's first opening: a refused password or a failure has to be acted on
+    // while the menu was never opened (live run 06.12: NetworkManager retried a changed key and asked Plasma's agent, nobody heard it).
+    app.wifi_popup.ensure_worker(&handle);
     // step 3.1: the window model; the compositor without window management is a log line, not a failure
     match WindowsClient::bind::<App>(&globals, &qh, &|k| std::env::var(k).ok(), app.session.startup) {
         Ok(client) => app.windows = Some(client),
