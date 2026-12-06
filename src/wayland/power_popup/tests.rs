@@ -113,12 +113,14 @@ fn drag_and_keyboard() {
 }
 
 #[test]
-fn changed_height_closes() {
+fn a_changed_height_resizes_the_open_window() {
     let mut menu = menu(1, Some(true));
+    let before = menu.size_now();
     menu.snapshot = sample(2, Some(true));
-    assert_ne!(menu.size_now(), menu.open_size.expect("open size"));
-    // The worker refresh path compares the new scene with the opening size.
-    assert_eq!(menu.refresh(), Refresh::Close);
+    assert_ne!(menu.size_now(), before);
+    // the open shell follows the body's size (reposition) instead of closing the menu
+    assert!(menu.follows_size());
+    assert_eq!(menu.refresh(), Refresh::Same, "no worker: nothing new");
 }
 
 #[test]

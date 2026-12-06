@@ -25,14 +25,13 @@ pub struct PowerMenu {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<usize>,
-    open_size: Option<(i32, i32)>,
     #[cfg(test)]
     sent: Vec<PowerCommand>,
 }
 
 impl Default for PowerMenu {
     fn default() -> Self {
-        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, open_size: None, #[cfg(test)] sent: Vec::new() }
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() }
     }
 }
 
@@ -53,9 +52,6 @@ impl PowerMenu {
 
     fn scene(&self) -> Scene {
         scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging }, &self.strings)
-    }
-    fn check_size(&self) -> Refresh {
-        if self.open_size.is_some_and(|size| size != self.size_now()) { Refresh::Close } else { Refresh::Repaint }
     }
     fn send(&mut self, command: PowerCommand) {
         #[cfg(test)] self.sent.push(command.clone());
@@ -108,13 +104,16 @@ impl PowerMenu {
 
 impl MenuBody for PowerMenu {
     fn size(&mut self, _: &mut Ui) -> (i32, i32) { self.size_now() }
+    /// The window takes the scene's height in place (`xdg_popup.reposition`): the first opening after the panel starts shows the menu
+    /// before the worker's first answer, and the answer makes it taller (owner 06.12: the battery menu opened and closed at once, and
+    /// opened only at the second click — it closed on every change of height, a rule from before the windows could be resized).
+    fn follows_size(&self) -> bool { true }
     fn opened(&mut self) {
         self.warning = None;
         self.dragging = None;
         self.hover = None;
         self.pressed = None;
         self.focus = None;
-        self.open_size = Some(self.size_now());
         if let Some(handle) = &self.handle { handle.set_visible(true); }
     }
     fn closed(&mut self) {
@@ -123,15 +122,14 @@ impl MenuBody for PowerMenu {
         self.hover = None;
         self.pressed = None;
         self.focus = None;
-        self.open_size = None;
         if let Some(handle) = &self.handle { handle.set_visible(false); }
     }
     fn refresh(&mut self) -> Refresh {
-        let Some(handle) = &self.handle else { return if self.check_size() == Refresh::Close { Refresh::Close } else { Refresh::Same } };
+        let Some(handle) = &self.handle else { return Refresh::Same };
         let next = handle.snapshot();
         if next == self.snapshot { return Refresh::Same; }
         self.snapshot = next;
-        self.check_size()
+        Refresh::Repaint
     }
     fn input(&mut self, ev: Ev) -> (bool, After) {
         match ev {
