@@ -18,6 +18,7 @@ use super::input::Ev;
 use super::power_popup::PowerMenu;
 use super::audio_popup::AudioMenu;
 use super::session_popup::SessionMenu;
+use super::favorites_popup::FavoritesMenu;
 use super::ping_popup::PingMenu;
 use super::weather_popup::WeatherMenu;
 use super::calendar_popup::CalendarMenu;
@@ -129,13 +130,15 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power, Audio, Session, Ping, Weather, Calendar, Time }
+pub enum MenuKind { Power, Audio, Session, Favorites, Ping, Weather, Calendar, Time }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, BackSpace, Char(char), Other }
 pub enum After {
     Nothing,
     Close,
     Run(Vec<String>),
+    App(String),
+    Launcher,
     /// The menu closes and this own menu opens under the same anchor on the same panel.
     Own(MenuKind),
     /// The menu closes and the panel's own binary starts with these arguments as a window process (the clock menu's
@@ -168,6 +171,7 @@ pub struct OwnMenus {
     pub power: PowerMenu,
     pub audio: AudioMenu,
     pub session: SessionMenu,
+    pub favorites: FavoritesMenu,
     pub ping: PingMenu,
     pub weather: WeatherMenu,
     pub calendar: CalendarMenu,
@@ -181,7 +185,7 @@ impl OwnMenus {
     pub fn anchor(&self) -> Option<i32> { self.open.as_ref().map(|o| o.1.anchor()) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather, MenuKind::Calendar => &mut self.calendar, MenuKind::Time => &mut self.time }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Favorites => &mut self.favorites, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather, MenuKind::Calendar => &mut self.calendar, MenuKind::Time => &mut self.time }
     }
 }
 
@@ -282,6 +286,12 @@ impl App {
                 self.close_own_menu();
                 if let (Some(at), Some(plan)) = (at, crate::data::runapp::command(argv)) { self.launch(at, plan); }
             }
+            After::App(id) => {
+                let at = self.own_menus.panel().and_then(|id| self.panels.iter().position(|p| p.id == id));
+                self.close_own_menu();
+                if let Some(at) = at && let Some(plan) = crate::data::runapp::plan(self.dock.db(), &format!("applications:{id}")) { self.launch(at, plan); }
+            }
+            After::Launcher => { self.close_own_menu(); self.actions.launcher(); }
             After::Own(kind) => {
                 let at = self.own_menus.panel().and_then(|id| self.panels.iter().position(|p| p.id == id));
                 let anchor = self.own_menus.anchor();
