@@ -24,6 +24,7 @@ am_shot() {   # name: the screenshot, copied next to the evidence
 }
 run_scenario() {
     need_panel || return $?
+    source "$here/lib/outputs.sh"
     AM_OUT=${PANEL_BENCH_OUT:-/tmp/panel-rust-bench-autostart-menu-out}
     mkdir -p "$AM_OUT"
     local rc=0 n top monitor_pid
@@ -63,6 +64,20 @@ run_scenario() {
     mark 'CLOSE launcher'
     qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut 'activate application launcher' >/dev/null
     sleep 1
+    # migration, live: the own widget is replaced by a stock kickoff with a config of its own; the panel restarts, its first ensure must
+    # replace it (config copied, the stock favorites client id derived from the old widget id) and leave exactly one own widget
+    local old_id
+    old_id=$(evaluate 'var id=0; panels().forEach(function(p){ if(p.type==="org.sky.svc" && p.location==="top"){ p.widgets("org.sky.kickoff").forEach(function(w){w.remove()}); var w=p.addWidget("org.kde.plasma.kickoff"); w.currentConfigGroup=["General"]; w.writeConfig("favorites",["a.desktop","b.desktop"]); w.writeConfig("paneSwap",true); w.reloadConfig(); id=w.id } }); print(id)' 2>/dev/null)
+    echo "MIGRATION stock widget id=$old_id added: $(am_top)" | tee "$AM_OUT/migration.txt"
+    kill "$panel_pid" 2>/dev/null; wait "$panel_pid" 2>/dev/null || :
+    start_panel "$PANEL_BENCH_DIR/panel2.log" || return 1
+    for n in $(seq 40); do am_top | grep -q 'sky=1 stock=0' && break; sleep .5; done
+    echo "MIGRATION after restart: $(am_top)" | tee -a "$AM_OUT/migration.txt"
+    am_top | grep -q 'sky=1 stock=0' || { echo 'FAIL: the stock kickoff was not replaced by exactly one org.sky.kickoff'; rc=1; }
+    local cfg
+    cfg=$(evaluate 'var o=""; panels().forEach(function(p){ if(p.type==="org.sky.svc" && p.location==="top"){ p.widgets("org.sky.kickoff").forEach(function(w){ w.currentConfigGroup=["General"]; o="client="+w.readConfig("favoritesClientId","")+" favorites="+w.readConfig("favorites","")+" paneSwap="+w.readConfig("paneSwap","")+" icon="+w.readConfig("icon","") }) } }); print(o)' 2>/dev/null)
+    echo "MIGRATION config: $cfg" | tee -a "$AM_OUT/migration.txt"
+    [[ $cfg == *"client=org.kde.plasma.kickoff.favorites.instance-$old_id "* && $cfg == *"favorites=a.desktop,b.desktop"* && $cfg == *"paneSwap=true"* && $cfg == *blank.svg ]] || { echo 'FAIL: the stock widget config was not carried over'; rc=1; }
     kill "$monitor_pid" 2>/dev/null; wait "$monitor_pid" 2>/dev/null || :
     grep -a 'member=' "$AM_OUT/autostart-monitor.txt" | sed 's/.*member=//' | sort | uniq -c | sed 's/^/AUTOSTART_CALL /'
     grep -aq 'member=Get' "$AM_OUT/autostart-monitor.txt" || { echo 'FAIL: no org.sky.Autostart.Get call was seen on the private bus'; rc=1; }
