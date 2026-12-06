@@ -97,6 +97,10 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     fi
     if declare -F scenario_prepare >/dev/null; then scenario_prepare; fi   # a scenario's fakes (env of the panel), made before the bench starts
     "$here/lib/build.sh" "$run_dir/bin" >"$run_dir/build-fake-input.log" 2>&1 || { cat "$run_dir/build-fake-input.log" >&2; exit 2; }
+    # KWin alone sees this transient plugin path. The session script drops it before starting other clients.
+    if [[ $scenario == pen && -f $run_dir/bin/kwin/plugins/skybenchpen.so ]]; then
+        export QT_PLUGIN_PATH="$run_dir/bin"
+    fi
     export PATH="$run_dir/bin:$PATH" PANEL_BENCH_INSIDE=1
     export SKY_THEME=${SKY_THEME:-$repo/desktop/share/sky-desktop/theme.json}   # the private XDG_DATA_HOME has no installed copy
     # the share the items read (strings, icons, mask, ethernet.svg): what tools/desktop.py installs = desktop/share + the host's, as symlinks
@@ -134,6 +138,7 @@ case ${DBUS_SESSION_BUS_ADDRESS:-} in unix:path=/tmp/*) ;; *) echo 'panel-rust b
     echo 'panel-rust bench: tools/kwin-bench boundary required' >&2; exit 125;
 }
 [[ ! -e /run/user/$(id -u)/bus ]] || { echo 'panel-rust bench: live bus is visible' >&2; exit 125; }
+unset QT_PLUGIN_PATH
 # bus_has <name>: is the well-known name on the private bus (no `| grep -q` under pipefail: grep closes early, qdbus6 gets SIGPIPE)
 bus_has() { local names; names=$(timeout 3 qdbus6 org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null) || :; grep -qx "$1" <<<"$names"; }
 mark() { printf '%s %s\n' "$(date +%s.%N)" "$1" >>"$PANEL_BENCH_DIR/marks.txt"; echo "MARK $1"; }

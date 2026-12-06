@@ -17,8 +17,7 @@
 #   the spacer and any blank point: no area (no event at all);
 #   a touch tap (down+up) = ONE Left click with source=touch; hover lights the item under the pointer (light opacity=1.00) and dims it when
 #   the device goes (0.62); a press on a popup kind flips the underline (event=underline); the wheel over audio is `event=wheel`.
-# Pen (zwp_tablet_tool_v2): not injectable here (scenarios/pen.sh: «готового не нашёл», P57); the pen path is proven by CARGO (input.rs
-# `ToolState` frames) and stays a live row of 5.8.
+# Pen (zwp_tablet_tool_v2) is exercised separately by scenarios/pen.sh with a bench-only KWin plugin.
 # The dock has NO launchers here (a private empty launchers.json, as in `clicks`, REGISTER P167): without the file the panel seeds its
 # default list (data/launchers.rs DEFAULT_LAUNCHERS) and the matrix's clicks on a slot would start the REAL program with the owner's HOME.
 # The dock's own clicks are scenario `dock`.
