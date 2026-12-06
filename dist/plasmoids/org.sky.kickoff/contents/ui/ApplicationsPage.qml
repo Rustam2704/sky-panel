@@ -6,6 +6,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQml.Models
 import QtQuick.Templates as T
 import org.kde.plasma.private.kicker as Kicker
 import org.kde.kirigami as Kirigami
@@ -50,50 +51,116 @@ BasePage {
     sideBarComponent: KickoffListView {
         id: sideBar
         focus: true // needed for Loaders
-        model: kickoff.rootModel
+        model: sideBar.rowsModel
         isSidebar: true
         // needed otherwise app displayed at top-level will show a first character as group.
         section.property: ""
-        delegate: KickoffListDelegate {
-            id: sideBarDelegate
-            width: view.availableWidth
-            isCategoryListItem: true
-            background: PlasmaExtras.Highlight {
-                // I have to do this for it to actually fill the item for some reason
-                anchors.fill: parent
-                active: false
-                hovered: sideBarDelegate.mouseArea.containsMouse || (flashFavoriteAnimation.running && sideBarDelegate.index === 0) || ((dropAreaLoader.item as DropArea)?.containsAcceptableDrag ?? false) || sideBarDelegate.ListView.isCurrentItem
-                visible: !sideBarDelegate.isSeparator && hovered
-                opacity: flashFavoriteAnimation.running && sideBarDelegate.index === 0 ? root.flashFavorite : 1
-            }
 
-            component FavoritesDropArea: DropArea {
-                // should be  "as AbstractKickoffItemDelegate", but the type system gets confused when changing view style at runtime
-                readonly property Item draggedItem: kickoff.dragSource.sourceItem
-                readonly property bool acceptableDrag: draggedItem && !kickoff.rootModel.favoritesModel.isFavorite(draggedItem.model.favoriteId)
-                readonly property bool containsAcceptableDrag:  acceptableDrag && containsDrag
-                function evaluateEvent(event: DragEvent) : void {
-                    if (acceptableDrag) {
-                        event.accept(Qt.CopyAction)
-                    } else {
-                        event.accept(Qt.IgnoreAction)
+        // The sidebar shows the rows of rootModel plus one extra row, Autostart, directly
+        // after "All Applications". A DelegateModel over rootModel carries the extra row
+        // as an item that is not backed by the model. Such an item cannot be removed
+        // again and survives a model reset, so the DelegateModel is never edited after
+        // it is built: it is replaced by a fresh one whenever rootModel is refreshed or
+        // the Autostart title changes.
+        property DelegateModel rowsModel: null
+
+        function rebuild() {
+            const previous = rowsModel
+            rowsModel = rowsModelComponent.createObject(sideBar)
+            previous?.destroy()
+        }
+
+        Component.onCompleted: rebuild()
+
+        Connections {
+            target: kickoff.rootModel
+            function onRefreshed() { sideBar.rebuild(); }
+        }
+
+        Connections {
+            target: AutostartService
+            function onTitleChanged() { sideBar.rebuild(); }
+        }
+
+        Component {
+            id: rowsModelComponent
+
+            DelegateModel {
+                id: sideBarModel
+                model: kickoff.rootModel
+                readonly property var favoritesModel: kickoff.rootModel.favoritesModel
+                readonly property int autostartRow: 2
+
+                // After the model has settled: it resets right after it is created, and a
+                // reset would push the extra row to the top.
+                Component.onCompleted: Qt.callLater(insertAutostart)
+
+                function insertAutostart() {
+                    if (items.count >= autostartRow) {
+                        items.insert(autostartRow, {
+                            display: AutostartService.title,
+                            compactName: AutostartService.title,
+                            decoration: "system-run",
+                            description: "",
+                            url: "",
+                            isMultilineText: false,
+                            isSeparator: false,
+                            disabled: false,
+                            favoriteId: null
+                        });
                     }
                 }
-            }
 
-            Loader {
-                id: dropAreaLoader
-                anchors.fill: parent
-                active: sideBarDelegate.index === 0 && !!kickoff.dragSource.sourceItem
-                sourceComponent: FavoritesDropArea {
-                    onPositionChanged: event => evaluateEvent(event)
-                    onEntered: event =>  evaluateEvent(event)
-                    onDropped: event => {
-                        if (acceptableDrag && !sideBarDelegate.ListView.isCurrentItem) {
-                            kickoff.rootModel.favoritesModel.addFavorite(draggedItem.model.favoriteId, sideBar.model.favoritesModel.count)
-                            event.accept(Qt.CopyAction)
-                        } else {
-                            event.accept(Qt.IgnoreAction)
+                // `row` is a position in `items`; rootModel does not know the Autostart row.
+                function trigger(row, actionId, argument) {
+                    if (row === autostartRow) {
+                        return false;
+                    }
+                    return kickoff.rootModel.trigger(row > autostartRow ? row - 1 : row, actionId, argument);
+                }
+
+                delegate: KickoffListDelegate {
+                    id: sideBarDelegate
+                    width: sideBar.view.availableWidth
+                    isCategoryListItem: true
+                    background: PlasmaExtras.Highlight {
+                        // I have to do this for it to actually fill the item for some reason
+                        anchors.fill: parent
+                        active: false
+                        hovered: sideBarDelegate.mouseArea.containsMouse || (flashFavoriteAnimation.running && sideBarDelegate.index === 0) || ((dropAreaLoader.item as DropArea)?.containsAcceptableDrag ?? false) || sideBarDelegate.ListView.isCurrentItem
+                        visible: !sideBarDelegate.isSeparator && hovered
+                        opacity: flashFavoriteAnimation.running && sideBarDelegate.index === 0 ? root.flashFavorite : 1
+                    }
+
+                    component FavoritesDropArea: DropArea {
+                        // should be  "as AbstractKickoffItemDelegate", but the type system gets confused when changing view style at runtime
+                        readonly property Item draggedItem: kickoff.dragSource.sourceItem
+                        readonly property bool acceptableDrag: draggedItem && !kickoff.rootModel.favoritesModel.isFavorite(draggedItem.model.favoriteId)
+                        readonly property bool containsAcceptableDrag:  acceptableDrag && containsDrag
+                        function evaluateEvent(event: DragEvent) : void {
+                            if (acceptableDrag) {
+                                event.accept(Qt.CopyAction)
+                            } else {
+                                event.accept(Qt.IgnoreAction)
+                            }
+                        }
+                    }
+
+                    Loader {
+                        id: dropAreaLoader
+                        anchors.fill: parent
+                        active: sideBarDelegate.index === 0 && !!kickoff.dragSource.sourceItem
+                        sourceComponent: FavoritesDropArea {
+                            onPositionChanged: event => evaluateEvent(event)
+                            onEntered: event =>  evaluateEvent(event)
+                            onDropped: event => {
+                                if (acceptableDrag && !sideBarDelegate.ListView.isCurrentItem) {
+                                    kickoff.rootModel.favoritesModel.addFavorite(draggedItem.model.favoriteId, sideBar.model.favoritesModel.count)
+                                    event.accept(Qt.CopyAction)
+                                } else {
+                                    event.accept(Qt.IgnoreAction)
+                                }
+                            }
                         }
                     }
                 }
@@ -233,6 +300,14 @@ BasePage {
         }
 
         Component {
+            id: autostartPageComponent
+            AutostartPage {
+                objectName: "autostartPage"
+                focus: true
+            }
+        }
+
+        Component {
             id: listOfGridsViewComponent
 
             ListOfGridsView {
@@ -258,7 +333,7 @@ BasePage {
             }
         }
         onPreferredAppsViewComponentChanged: {
-            if (root.sideBarItem !== null && root.sideBarItem.currentIndex > 1) {
+            if (root.sideBarItem !== null && root.sideBarItem.currentIndex > 2) {
                 stackView.replace(stackView.preferredAppsViewComponent)
             }
         }
@@ -268,8 +343,9 @@ BasePage {
             function onCurrentIndexChanged() {
                 // Only update row index if the condition is met.
                 // The 0 index modelForRow isn't supposed to be used. That's just how it works.
-                if (root.sideBarItem.currentIndex > 0) {
-                    stackView.appsModelRow = root.sideBarItem.currentIndex
+                if (root.sideBarItem.currentIndex > 0 && root.sideBarItem.currentIndex !== 2) {
+                    stackView.appsModelRow = root.sideBarItem.currentIndex > 2
+                        ? root.sideBarItem.currentIndex - 1 : root.sideBarItem.currentIndex
                 }
                 if (root.sideBarItem.currentIndex === 0
                     && stackView.currentItem.objectName !== stackView.preferredFavoritesViewObjectName) {
@@ -277,7 +353,10 @@ BasePage {
                 } else if (root.sideBarItem.currentIndex === 1
                     && stackView.currentItem.objectName !== stackView.preferredAllAppsViewObjectName) {
                     stackView.replace(stackView.preferredAllAppsViewComponent)
-                } else if (root.sideBarItem.currentIndex > 1
+                } else if (root.sideBarItem.currentIndex === 2
+                    && stackView.currentItem.objectName !== "autostartPage") {
+                    stackView.replace(autostartPageComponent)
+                } else if (root.sideBarItem.currentIndex > 2
                     && stackView.currentItem.objectName !== stackView.preferredAppsViewObjectName) {
                     stackView.replace(stackView.preferredAppsViewComponent)
                 }

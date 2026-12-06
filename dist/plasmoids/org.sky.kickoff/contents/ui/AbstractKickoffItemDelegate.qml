@@ -13,6 +13,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQml.Models
 import QtQuick.Templates as T
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.components as PC3
@@ -34,6 +35,9 @@ T.ItemDelegate {
     // model properties
     required property var model
     required property int index
+    // Position of this delegate in the view. Equal to index, except in a view that
+    // shows rows which are not in its source model (the sidebar's Autostart row).
+    readonly property int viewIndex: DelegateModel.itemsIndex
     required property url url
     required property var decoration
     required property string description
@@ -137,9 +141,9 @@ T.ItemDelegate {
             if ((!root.activeFocus && !root.isSearchResult) || dragHandler.active || touchDragHandler.active) {
                 return;
             }
-            root.view.currentIndex = root.index
+            root.view.currentIndex = root.viewIndex
             // if successfully triggered, close popup
-            if (root.view.model.trigger && root.view.model.trigger(root.index, "", null)) {
+            if (root.view.model.trigger && root.view.model.trigger(root.viewIndex, "", null)) {
                 if (kickoff.hideOnWindowDeactivate) {
                     kickoff.expanded = false;
                 }
@@ -224,11 +228,11 @@ T.ItemDelegate {
             }
             // No need to check currentIndex first because it's
             // built into QQuickListView::setCurrentIndex() already
-            root.view.currentIndex = root.index
+            root.view.currentIndex = root.viewIndex
         }
         onPressed: mouse => {
             // Select and focus on press to improve responsiveness and touch feedback
-            root.view.currentIndex = root.index
+            root.view.currentIndex = root.viewIndex
             root.forceActiveFocus(Qt.MouseFocusReason)
 
             // We normally try to open right click menus on press like Qt Widgets
