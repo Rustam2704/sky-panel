@@ -14,12 +14,22 @@ const ICON: &str = "/share/plasma/blank.svg";
 
 const MODEL: &str = r#"
 var writes = [];
+function plugin_of(x) { return typeof x === "string" ? x : x.plugin; }
+function newWidget(plugin, owner) {
+    var w = { plugin: plugin, id: 500 + writes.length, cfg: {}, group: null, toString: function () { return plugin; } };
+    Object.defineProperty(w, "currentConfigGroup", { get: function () { return this.group; }, set: function (v) { this.group = v; } });
+    w.readConfig = function (k, d) { return k in this.cfg ? this.cfg[k] : (d === undefined ? "" : d); };
+    w.writeConfig = function (k, v) { this.cfg[k] = v; writes.push("config " + this.group.join("/") + " " + k + "=" + v); };
+    w.reloadConfig = function () { writes.push("reload"); };
+    w.remove = function () { writes.push("REMOVE " + plugin + "@" + this.id); owner.w = owner.w.filter(function (x) { return x !== w; }); };
+    return w;
+}
 function mk(kind, id, screen, widgets) {
     return { kind: kind, id: id, screen: screen, w: widgets.slice(),
-        widgets: function (t) { var self = this; return self.w.filter(function (x) { return x === t; }); },
+        widgets: function (t) { return this.w.filter(function (x) { return plugin_of(x) === t; }); },
         addWidget: function (t, x, y, w, h) {
-            writes.push(kind + id + ".addWidget(" + [t, x, y, w, h].join(",") + ")"); this.w.push(t);
-            return { currentConfigGroup: null, writeConfig: function (k, v) { writes.push("config " + this.currentConfigGroup.join("/") + " " + k + "=" + v); }, reloadConfig: function () { writes.push("reload"); } };
+            writes.push(kind + id + ".addWidget(" + [t, x, y, w, h].join(",") + ")");
+            var nw = newWidget(t, this); this.w.push(nw); return nw;
         },
         remove: function () { writes.push("REMOVE"); } };
 }
@@ -32,6 +42,18 @@ function desktops() { return D.slice(); }
 function panels() { return P.slice(); }
 var lines = [];
 function print(s) { lines.push(s); }
+"#;
+
+/// A stock kickoff widget of a panel with this id and `General` config (`favoritesClientId` among it or not): readable, copyable, removable.
+const STOCK_MODEL: &str = r#"
+function stock(id, cfg, owner) {
+    var w = newWidget("org.kde.plasma.kickoff", owner);
+    w.id = id;
+    w.cfg = JSON.parse(JSON.stringify(cfg));
+    Object.defineProperty(w, "configKeys", { get: function () { return Object.keys(this.cfg); } });
+    return w;
+}
+function withStock(panel, id, cfg) { panel.w.push(stock(id, cfg, panel)); return panel; }
 "#;
 
 /// A desktop containment whose kickoff applets carry these `General/icon` values (readable, removable).
@@ -56,6 +78,7 @@ fn run_js(setup: &str, fragment: &str, body: &str) -> Option<(Vec<String>, Vec<S
     let mut script = String::from(MODEL);
     script.push_str(SERVICE_MODEL);
     script.push_str(DESKTOP_MODEL);
+    script.push_str(STOCK_MODEL);
     script.push_str(setup);
     script.push_str(&format!("\n{fragment}\n{body}\n"));
     script.push_str("console.log(JSON.stringify({lines: lines, writes: writes, panel: P.map(function (p) { return [p.type, p.screen, p.location, p.alignment, p.hiding, p.floating, p.lengthMode, p.minimumLength, p.maximumLength, p.height, p.w.join('+')].join(' '); })}));\n");
@@ -94,11 +117,11 @@ fn first_call_creates_the_top_launcher_panel_second_finds_it() {
         writes,
         [
             "new Panel(org.sky.svc)".to_string(),
-            "p101.addWidget(org.kde.plasma.kickoff,,,,)".to_string(),
+            "p101.addWidget(org.sky.kickoff,,,,)".to_string(),
             format!("config General icon={ICON}"),
             "reload".to_string(),
             "PANEL  0         org.kde.plasma.panelspacer".to_string(),
-            format!("PANEL org.sky.svc 1 top left windowsgobelow false custom 10 10 {EXCLUSIVE_ZONE} org.kde.plasma.kickoff"),
+            format!("PANEL org.sky.svc 1 top left windowsgobelow false custom 10 10 {EXCLUSIVE_ZONE} org.sky.kickoff"),
         ]
     );
 }
@@ -106,7 +129,7 @@ fn first_call_creates_the_top_launcher_panel_second_finds_it() {
 #[test]
 fn a_kickoff_in_another_panel_does_not_count() {
     // a stock panel's kickoff and a kickoff in the bottom service panel are not the launcher host: the top panel is made
-    let setup = "D.push(dk(1, 0, [])); P.push(mk('p', 9, 0, ['org.kde.plasma.kickoff'])); P.push(svc(8, 0, ['org.kde.plasma.kickoff'])); P[1].location = 'bottom';";
+    let setup = "D.push(dk(1, 0, [])); P.push(mk('p', 9, 0, ['org.sky.kickoff'])); P.push(svc(8, 0, ['org.sky.kickoff'])); P[1].location = 'bottom';";
     let Some((lines, writes)) = run(setup, &["\"Virtual-0\""]) else { return };
     assert_eq!(lines, ["added 0,0,2880,1800"]);
     assert_eq!(writes[0], "new Panel(org.sky.svc)");
@@ -115,11 +138,12 @@ fn a_kickoff_in_another_panel_does_not_count() {
 
 #[test]
 fn a_present_top_host_writes_nothing_and_a_kickoff_of_another_screen_does_not_count() {
-    let setup = "D.push(dk(1, 0, [])); D.push(dk(2, 1, [])); P.push(svc(7, 0, ['org.kde.plasma.kickoff'])); P[0].location = 'top';";
+    let setup = "D.push(dk(1, 0, [])); D.push(dk(2, 1, [])); P.push(svc(7, 0, ['org.sky.kickoff'])); P[0].location = 'top';";
     let Some((lines, writes)) = run(setup, &["\"Virtual-0\"", "\"Virtual-1\""]) else { return };
     assert_eq!(lines, ["present 0,0,2880,1800", "added 2880,0,2057,1286"]);
     assert_eq!(writes[0], "new Panel(org.sky.svc)");
     assert_eq!(writes.iter().filter(|w| w.contains("addWidget")).count(), 1);
+    assert!(!writes.iter().any(|w| w.starts_with("REMOVE")), "{writes:?}");
 }
 
 #[test]
@@ -131,11 +155,11 @@ fn only_the_hosts_own_desktop_copy_is_retired_and_only_on_its_screen() {
     let removed: Vec<&String> = writes.iter().filter(|w| w.starts_with("REMOVE")).collect();
     assert_eq!(removed, [&format!("REMOVE d1 icon={ICON}")]);
     // the copy goes only after the panel's applet exists
-    let added = writes.iter().position(|w| w.contains("addWidget(org.kde.plasma.kickoff"));
+    let added = writes.iter().position(|w| w.contains("addWidget(org.sky.kickoff"));
     let gone = writes.iter().position(|w| w.starts_with("REMOVE"));
     assert!(added < gone, "{writes:?}");
     // with the top host present (a later start), a copy still on the desktop is retired too; absent + add=false retires nothing
-    let setup = &format!("D.push(dk(1, 0, ['{ICON}'])); P.push(svc(7, 0, ['org.kde.plasma.kickoff'])); P[0].location = 'top'; D.push(dk(2, 1, ['{ICON}']));");
+    let setup = &format!("D.push(dk(1, 0, ['{ICON}'])); P.push(svc(7, 0, ['org.sky.kickoff'])); P[0].location = 'top'; D.push(dk(2, 1, ['{ICON}']));");
     let body = format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});\nskyEnsureKickoff(\"Virtual-1\", \"{ICON}\", {EXCLUSIVE_ZONE}, false);\n");
     let Some((lines, writes)) = run_js(setup, ENSURE_KICKOFF_JS, &body) else { return };
     assert_eq!(lines, ["present 0,0,2880,1800", "absent 2880,0,2057,1286"]);
@@ -161,6 +185,89 @@ fn the_generated_call_has_the_shape_the_model_runs() {
     let Some((lines, writes)) = run_js("D.push(dk(1, 0, []));", "", &script) else { return };
     assert_eq!(lines, ["added 0,0,2880,1800"]);
     assert_eq!(writes.iter().filter(|w| !w.starts_with("PANEL")).count(), 4);
+    assert!(script.contains("org.sky.kickoff"));
+}
+
+/// The line, the writes and the panel rows of ONE call per name, with a stock kickoff (`id`, config as a JS object) added to panel 7 first.
+const TOP_PANEL: &str = "var top = svc(7, 0, []); top.location = 'top'; P.push(top); D.push(dk(1, 0, []));";
+
+#[test]
+fn a_stock_only_panel_is_migrated_in_place_with_its_favorites_client() {
+    // stock Kickoff without a client id of its own (its default, empty): the id it used is derived from the widget id
+    let setup = format!("{TOP_PANEL} withStock(top, 41, {{icon: 'x.svg', favorites: ['a.desktop'], paneSwap: true}});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE}, false);\nskyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});\nskyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});")) else { return };
+    assert_eq!(lines, ["absent 0,0,2880,1800", "added 0,0,2880,1800", "present 0,0,2880,1800"]);
+    let keys = |prefix: &str| writes.iter().filter(|w| w.starts_with(prefix)).cloned().collect::<Vec<_>>();
+    assert_eq!(writes.iter().filter(|w| w.contains("addWidget")).count(), 1, "{writes:?}");
+    assert_eq!(
+        keys("config"),
+        [
+            "config General icon=x.svg".to_string(),
+            "config General favorites=a.desktop".to_string(),
+            "config General paneSwap=true".to_string(),
+            "config General favoritesClientId=org.kde.plasma.kickoff.favorites.instance-41".to_string(),
+            format!("config General icon={ICON}"),
+        ]
+    );
+    // the old widget goes after the new one is written and reloaded, and is the only thing removed; one widget stays
+    let reload = writes.iter().position(|w| w == "reload");
+    let removed = writes.iter().position(|w| w.starts_with("REMOVE"));
+    assert!(reload < removed && reload.is_some(), "{writes:?}");
+    assert_eq!(keys("REMOVE"), ["REMOVE org.kde.plasma.kickoff@41"]);
+    assert!(writes.last().is_some_and(|row| row.ends_with(" org.sky.kickoff")), "{writes:?}");
+}
+
+#[test]
+fn a_stock_client_id_is_kept_and_the_probe_writes_nothing() {
+    let setup = format!("{TOP_PANEL} withStock(top, 41, {{favoritesClientId: 'mine'}}); withStock(top, 42, {{}});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE}, false);")) else { return };
+    assert_eq!(lines, ["absent 0,0,2880,1800"]);
+    assert!(writes.iter().all(|w| w.starts_with("PANEL")), "a probe changes nothing: {writes:?}");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});")) else { return };
+    assert_eq!(lines, ["added 0,0,2880,1800"]);
+    assert!(writes.contains(&"config General favoritesClientId=mine".to_string()), "{writes:?}");
+    // two stock widgets: the first one's config is copied, both go, one own widget stays
+    assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).count(), 2, "{writes:?}");
+    assert!(writes.last().is_some_and(|row| row.ends_with(" org.sky.kickoff")), "{writes:?}");
+}
+
+#[test]
+fn both_present_after_a_crash_finishes_the_job_without_a_second_widget() {
+    // the new widget already carries the marker: nothing is copied again, the old one is removed, nothing is added
+    let setup = format!("{TOP_PANEL} var n = top.addWidget('org.sky.kickoff'); n.currentConfigGroup = ['General']; n.writeConfig('favoritesClientId', 'kept'); writes.length = 0; withStock(top, 41, {{favorites: ['old']}});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE}, false);\nskyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});\nskyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});")) else { return };
+    assert_eq!(lines, ["absent 0,0,2880,1800", "added 0,0,2880,1800", "present 0,0,2880,1800"]);
+    assert!(!writes.iter().any(|w| w.contains("addWidget") || w.contains("favorites=") || w.contains("favoritesClientId")), "{writes:?}");
+    assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).collect::<Vec<_>>(), ["REMOVE org.kde.plasma.kickoff@41"]);
+    // the new widget lacks the marker (the crash came while copying): the copy is done again, then the old one goes
+    let setup = format!("{TOP_PANEL} var n = top.addWidget('org.sky.kickoff'); n.currentConfigGroup = ['General']; n.writeConfig('favorites', ['half']); writes.length = 0; withStock(top, 41, {{favorites: ['old']}});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});")) else { return };
+    assert_eq!(lines, ["added 0,0,2880,1800"]);
+    assert!(!writes.iter().any(|w| w.contains("addWidget")), "{writes:?}");
+    assert!(writes.contains(&"config General favoritesClientId=org.kde.plasma.kickoff.favorites.instance-41".to_string()), "{writes:?}");
+    assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).count(), 1);
+}
+
+#[test]
+fn a_panel_with_only_the_own_kickoff_is_left_alone() {
+    let setup = format!("{TOP_PANEL} top.addWidget('org.sky.kickoff'); writes.length = 0;");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE}, false);\nskyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});")) else { return };
+    assert_eq!(lines, ["present 0,0,2880,1800", "present 0,0,2880,1800"]);
+    assert!(writes.iter().all(|w| w.starts_with("PANEL")), "{writes:?}");
+}
+
+#[test]
+fn an_unknown_own_package_changes_nothing_and_the_stock_applet_stays() {
+    // a panel with a stock kickoff: nothing is added, copied or removed
+    let setup = format!("knownWidgetTypes = ['org.kde.plasma.kickoff']; {TOP_PANEL} withStock(top, 41, {{favorites: ['a']}});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});")) else { return };
+    assert_eq!(lines, ["no-package 0,0,2880,1800"]);
+    assert!(writes.iter().all(|w| w.starts_with("PANEL")), "{writes:?}");
+    // a screen without a launcher panel: no panel is created for an applet that cannot be put in it
+    let setup = "knownWidgetTypes = []; D.push(dk(1, 0, []));";
+    let Some((lines, writes)) = run_js(setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});")) else { return };
+    assert_eq!(lines, ["no-package 0,0,2880,1800"]);
+    assert!(writes.is_empty(), "{writes:?}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -169,6 +276,7 @@ fn the_generated_call_has_the_shape_the_model_runs() {
 
 const SERVICE_MODEL: &str = r#"
 var knownPanelTypes = ["org.kde.panel", "org.sky.svc"];
+var knownWidgetTypes = ["org.kde.plasma.kickoff", "org.sky.kickoff", "org.kde.plasma.notifications"];
 function Panel(type) {
     var p = mk('p', 100 + P.length, -1, []);
     p.type = type;

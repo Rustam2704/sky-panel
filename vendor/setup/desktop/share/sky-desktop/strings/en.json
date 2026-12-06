@@ -491,7 +491,7 @@
   "menu.autostart.at_login": "At login",
   "menu.autostart.desktop": "Desktop",
   "menu.autostart.search": "Search applications…",
-  "menu.autostart.add": "+ Add an application",
+  "menu.autostart.add": "Add an application",
   "net.password": "Wi-Fi password",
   "net.saved_key": "Password",
   "net.cancel": "Cancel",

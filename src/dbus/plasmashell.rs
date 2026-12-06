@@ -1,5 +1,6 @@
-//! The stock applet host (plan step 5.4, decision V2; inventory LIF-008, WIN-011, ITM-002): keeps one stock `org.kde.plasma.kickoff` applet
-//! in a TOP-LEFT LAUNCHER PANEL of every output (a panel containment of the own type `org.sky.svc`, the least length PanelView takes,
+//! The applet host (plan step 5.4, decision V2; inventory LIF-008, WIN-011, ITM-002): keeps one launcher applet, the panel's own
+//! `org.sky.kickoff` (a copy of stock Kickoff with an Autostart section, [`super::kickoff_package`]; before 06.12 the stock
+//! `org.kde.plasma.kickoff`), in a TOP-LEFT LAUNCHER PANEL of every output (a panel containment of the own type `org.sky.svc`, the least length PanelView takes,
 //! [`crate::geometry::EXCLUSIVE_ZONE`] thick, `windowsgobelow`, not floating), so that the launcher popup opens at
 //! (output.x, output.y + 47), right under the bar. A popup of a top-edge panel applet opens under the panel's whole mask
 //! (`CompactApplet.qml`: TopEdge -> popup BottomEdge), whatever the popup's height; a desktop applet's popup opens above the applet
@@ -47,7 +48,8 @@
 //! Each applet is probed before an add. The available rect still keeps desktop widgets below the Rust bar.
 //!
 //! # What it never does
-//! The launcher is written only to a top `org.sky.svc` panel on its output. The service applets stay in a separate bottom panel
+//! The launcher is written only to a top `org.sky.svc` panel on its output. A stock `org.kde.plasma.kickoff` in that panel is
+//! replaced by `org.sky.kickoff` with its config (the favorites client id included) copied, and only then removed. The service applets stay in a separate bottom panel
 //! of the same type. The host removes only a desktop kickoff whose `General/icon` exactly matches its blank icon, after the top
 //! host exists. Other desktop applets and other panel types are never removed or changed.
 
@@ -64,7 +66,9 @@ use crate::{geometry::EXCLUSIVE_ZONE, log};
 pub const SERVICE: &str = "org.kde.plasmashell";
 pub const PATH: &str = "/PlasmaShell";
 pub const IFACE: &str = "org.kde.PlasmaShell";
-pub const KICKOFF_PLUGIN: &str = "org.kde.plasma.kickoff";
+pub const KICKOFF_PLUGIN: &str = "org.sky.kickoff";
+/// The stock launcher the host used before its own package: a copy of it in the launcher panel is migrated to [`KICKOFF_PLUGIN`].
+pub const STOCK_KICKOFF_PLUGIN: &str = "org.kde.plasma.kickoff";
 const NOTIFICATIONS_PLUGIN: &str = "org.kde.plasma.notifications";
 const CLIPBOARD_PLUGIN: &str = "org.kde.plasma.clipboard";
 const DEVICENOTIFIER_PLUGIN: &str = "org.kde.plasma.devicenotifier";
@@ -113,6 +117,8 @@ pub const STRUT_IFACE: &str = "org.kde.PlasmaShell.StrutManager";
 pub struct Config {
     /// absolute path of `blank.svg`
     pub icon: String,
+    /// where the launcher package is written before the first `ensure`; `None` writes nothing (the tests)
+    pub package: Option<super::kickoff_package::Place>,
 }
 
 impl Config {
@@ -122,7 +128,7 @@ impl Config {
             Some(s) => s,
             None => format!("{}/.local/share/sky-desktop", env("HOME").unwrap_or_default()),
         };
-        Config { icon: format!("{share}/plasma/blank.svg") }
+        Config { icon: format!("{share}/plasma/blank.svg"), package: Some(super::kickoff_package::Place::from_env(env)) }
     }
 }
 
@@ -131,22 +137,33 @@ impl Config {
 /// Each call prints ONE line, `<status> <sx>,<sy>,<sw>,<sh>`, where the numbers are the screen geometry
 /// (global logical px) as plasmashell has it and `<status>` is
 /// * `no-screen`  plasmashell does not know a screen of that connector name (yet): nothing was done;
-/// * `present`    the top launcher panel already has a kickoff;
-/// * `absent`     no top launcher panel kickoff exists, nothing added;
-/// * `no-package` plasmashell does not know the `org.sky.svc` package;
-/// * `added`      a kickoff was added to the top launcher panel of that screen (the panel was created first when the screen had
-///   none) and given the blank `icon` (the panel is transparent; the icon must not show either).
+/// * `present`    the top launcher panel has an `org.sky.kickoff` and no stock kickoff (nothing to migrate);
+/// * `absent`     the top launcher panel has no `org.sky.kickoff`, or still has a stock kickoff next to it; nothing was written;
+/// * `no-package` plasmashell does not know the `org.sky.svc` package (no panel to put it in), or does not know the `org.sky.kickoff`
+///   package ([`super::kickoff_package`] has not been written, or plasmashell has not been restarted since): nothing was
+///   changed, a stock kickoff in the panel keeps working;
+/// * `added`      the top launcher panel (created first when the screen had none) now has an `org.sky.kickoff` with the blank `icon`
+///   (the panel is transparent; the icon must not show either), and no stock kickoff.
 ///
 /// The launcher panel is the service panel's sibling (same package `org.sky.svc`, told apart by `location`): top edge, left end,
 /// custom length 10 (the least `PanelView` takes, `MINSIZE`), `height` = the bar's exclusive zone, so its bottom edge is the bar's
 /// bottom edge and the popup of its applet opens there (`CompactApplet.qml`: TopEdge -> popup BottomEdge, anchored on the whole mask
 /// of a non-floating panel); `windowsgobelow` = exclusive zone -1, no second reservation. `ShellCorona::activateLauncherMenu` sorts
-/// panels before desktops on the active output, so Meta / Alt+F1 pick this applet.
+/// panels before desktops on the active output, and the own package provides `org.kde.plasma.launchermenu` like the stock one, so
+/// Meta / Alt+F1 pick this applet.
 ///
-/// Migration: once the screen's launcher panel has its kickoff (`present` or `added`), a kickoff in the DESKTOP containment of the same
-/// screen whose `General/icon` is exactly `icon` is removed: that is the copy the earlier desktop host added (it wrote that icon on
-/// add; a user's own kickoff does not carry the panel's private blank.svg). Any other desktop kickoff is left alone; it does not
-/// take Meta from the panel's one (panels come first).
+/// Migration, in the SAME panel: a stock `org.kde.plasma.kickoff` of the launcher panel is replaced by the own applet. Order: the new
+/// widget is added (or the one already there is taken); when it has no `favoritesClientId` yet, every key of the old one's `General`
+/// group is copied, and `favoritesClientId` is written LAST (the old one's, or the client id stock Kickoff itself used,
+/// `org.kde.plasma.kickoff.favorites.instance-<old id>`, so the user's Kickoff favorites stay): its presence says the copy is whole.
+/// Then `icon` = the blank icon, `reloadConfig`, and only THEN the old widgets are removed. A crash between the add and the remove
+/// leaves both: the next call sees the new one, copies only if the marker is missing, and finishes the removal; it never adds a
+/// second one. The `absent` probe (`add` false) writes nothing in any of these cases.
+///
+/// Desktop copies: once the screen's launcher panel has its kickoff (`present` or `added`), a stock kickoff in the DESKTOP
+/// containment of the same screen whose `General/icon` is exactly `icon` is removed: that is the copy the earlier desktop host added (it
+/// wrote that icon on add; a user's own kickoff does not carry the panel's private blank.svg). Any other desktop kickoff is left alone;
+/// it does not take Meta from the panel's one (panels come first).
 pub const ENSURE_KICKOFF_JS: &str = r#"
 function skyRetireDesktopKickoff(idx, icon) {
     var ds = desktops();
@@ -159,9 +176,24 @@ function skyRetireDesktopKickoff(idx, icon) {
         }
     }
 }
+function skyCopyKickoffConfig(widget, old) {
+    widget.currentConfigGroup = ["General"];
+    old.currentConfigGroup = ["General"];
+    var keys = old.configKeys;
+    for (var k = 0; k < keys.length; ++k) {
+        if (keys[k] === "favoritesClientId") { continue; }
+        widget.writeConfig(keys[k], old.readConfig(keys[k]));
+    }
+    var client = old.readConfig("favoritesClientId");
+    if (client === undefined || client === null || client === "") {
+        client = "org.kde.plasma.kickoff.favorites.instance-" + old.id;
+    }
+    widget.writeConfig("favoritesClientId", client);
+}
 function skyEnsureKickoff(name, icon, height, add) {
     if (add === undefined) { add = true; }
-    var plugin = "org.kde.plasma.kickoff";
+    var plugin = "org.sky.kickoff";
+    var stock = "org.kde.plasma.kickoff";
     var idx = screenForConnector(name);
     if (idx < 0) { print("no-screen 0,0,0,0"); return; }
     var g = screenGeometry(idx);
@@ -171,11 +203,14 @@ function skyEnsureKickoff(name, icon, height, add) {
     for (var i = 0; i < ps.length; ++i) {
         if (ps[i].screen === idx && ps[i].type === "org.sky.svc" && ps[i].location === "top") { host = ps[i]; break; }
     }
-    if (host !== null && host.widgets(plugin).length > 0) {
+    var have = host === null ? [] : host.widgets(plugin);
+    var olds = host === null ? [] : host.widgets(stock);
+    if (have.length > 0 && olds.length === 0) {
         skyRetireDesktopKickoff(idx, icon);
         print("present " + geom); return;
     }
     if (!add) { print("absent " + geom); return; }
+    if (have.length === 0 && knownWidgetTypes.indexOf(plugin) < 0) { print("no-package " + geom); return; }
     if (host === null) {
         if (knownPanelTypes.indexOf("org.sky.svc") < 0) { print("no-package " + geom); return; }
         host = new Panel("org.sky.svc");
@@ -190,10 +225,15 @@ function skyEnsureKickoff(name, icon, height, add) {
         host.maximumLength = 10;
         host.height = height;
     }
-    var widget = host.addWidget(plugin);
+    var widget = have.length > 0 ? have[0] : host.addWidget(plugin);
+    widget.currentConfigGroup = ["General"];
+    if (olds.length > 0 && widget.readConfig("favoritesClientId", "") === "") {
+        skyCopyKickoffConfig(widget, olds[0]);
+    }
     widget.currentConfigGroup = ["General"];
     widget.writeConfig("icon", icon);
     widget.reloadConfig();
+    for (var o = 0; o < olds.length; ++o) { olds[o].remove(); }
     skyRetireDesktopKickoff(idx, icon);
     print("added " + geom);
 }
@@ -310,7 +350,7 @@ pub enum Status {
     Absent,
     Present,
     Added,
-    /// a service applet only: plasmashell does not know the package of the service panel
+    /// plasmashell does not know a package the add needs: the service panel (`org.sky.svc`) or the launcher (`org.sky.kickoff`)
     NoPackage,
 }
 
@@ -718,8 +758,19 @@ pub fn spawn_with(config: Config, connect: impl Fn() -> zbus::Result<Connection>
             },
         );
     })?;
-    let join = thread::Builder::new().name("kickoff-host".into()).spawn(move || run_loop(&rx, &mut BusShell { session }, &config))?;
+    let join = thread::Builder::new().name("kickoff-host".into()).spawn(move || {
+        // the package goes to disk before the first `ensure` asks plasmashell for it, and nowhere else
+        if let Some(place) = &config.package {
+            super::kickoff_package::install(place, shell_running);
+        }
+        run_loop(&rx, &mut BusShell { session }, &config)
+    })?;
     Ok((Handle { tx }, join))
+}
+
+/// Does `org.kde.plasmashell` own its name on the session bus right now? (Asked once, only to word one log line.)
+fn shell_running() -> bool {
+    super::connect_session().and_then(|conn| DBusProxy::new(&conn)?.name_has_owner(SERVICE.try_into()?).map_err(Into::into)).unwrap_or(false)
 }
 
 /// One session of the listener. The object and the name come BEFORE the question about plasmashell: a desktop window that appears
@@ -791,6 +842,8 @@ mod tests {
         let js = ENSURE_KICKOFF_JS;
         assert_eq!(js.matches("addWidget(").count(), 1);
         assert!(js.contains("host.addWidget(plugin)"));
+        assert!(js.contains("var plugin = \"org.sky.kickoff\""));
+        assert_eq!(KICKOFF_PLUGIN, "org.sky.kickoff");
         assert!(js.contains("ps[i].screen === idx && ps[i].type === \"org.sky.svc\" && ps[i].location === \"top\""));
         for wanted in ["host.location = \"top\"", "host.alignment = \"left\"", "host.hiding = \"windowsgobelow\"", "host.floating = false", "host.lengthMode = \"custom\"", "host.maximumLength = 10", "host.height = height"] {
             assert!(js.contains(wanted), "{wanted}");
@@ -798,8 +851,14 @@ mod tests {
         assert!(js.find("knownPanelTypes") < js.find("new Panel("));
         assert!(js.contains("if (ws[j].readConfig(\"icon\") === icon) { ws[j].remove(); }"));
         assert!(js.find("host.addWidget(plugin)") < js.rfind("skyRetireDesktopKickoff(idx, icon)"));
-        assert_eq!(js.matches("writeConfig(").count(), 1);
-        assert_eq!(js.matches(".remove()").count(), 1);
+        // the copy loop, the client id marker, the blank icon
+        assert_eq!(js.matches("writeConfig(").count(), 3);
+        // a desktop copy, and the stock widgets of the launcher panel after the new one is written
+        assert_eq!(js.matches(".remove()").count(), 2);
+        assert!(js.find("widget.reloadConfig()") < js.find("olds[o].remove()"));
+        assert!(js.find("skyCopyKickoffConfig(widget, olds[0])") < js.find("widget.writeConfig(\"icon\", icon)"));
+        assert!(js.contains("knownWidgetTypes.indexOf(plugin) < 0"));
+        assert!(js.find("knownWidgetTypes") < js.find("new Panel("), "no panel is made for a package plasmashell does not know");
     }
 
     #[test]
@@ -850,6 +909,7 @@ mod tests {
         assert_eq!(parse_outcome("present 0,0,2880,1800").map(|o| o.status), Some(Status::Present));
         assert_eq!(parse_outcome("absent 1,2,3,4").map(|o| o.status), Some(Status::Absent));
         assert_eq!(parse_outcome("no-screen 0,0,0,0").map(|o| o.status), Some(Status::NoScreen));
+        assert_eq!(parse_outcome("no-package 0,0,10,10").map(|o| o.status), Some(Status::NoPackage));
         assert_eq!(parse_outcome("no-desktop 0,0,10,10").map(|o| o.status), Some(Status::NoDesktop));
         assert_eq!(parse_outcome("0,0,10,10"), None);
         assert_eq!(parse_outcome("added 1,2,3"), None);
@@ -937,7 +997,7 @@ mod tests {
             tx.send(e).unwrap_or_else(|_| panic!("send"));
         }
         drop(tx);
-        run_loop(&rx, fake, &Config { icon: "/i/blank.svg".into() });
+        run_loop(&rx, fake, &Config { icon: "/i/blank.svg".into(), package: None });
     }
 
     #[test]
@@ -958,7 +1018,7 @@ mod tests {
 
     #[test]
     fn ensure_reports_the_outcome() {
-        let cfg = Config { icon: "/i/blank.svg".into() };
+        let cfg = Config { icon: "/i/blank.svg".into(), package: None };
         let mut fake = Fake::new(Ok("absent 2880,0,2057,1286".into()));
         fake.replies = vec![Ok("absent 2880,0,2057,1286".into()), Ok("added 2880,0,2057,1286\n".into())];
         let got = ensure(&mut fake, &cfg, "Virtual-1", None);
@@ -982,7 +1042,7 @@ mod tests {
 
     #[test]
     fn ensure_probe_present_declares_without_add() {
-        let cfg = Config { icon: "/i/blank.svg".into() };
+        let cfg = Config { icon: "/i/blank.svg".into(), package: None };
         let mut fake = Fake::new(Ok("present 0,0,2880,1800".into()));
         let got = ensure(&mut fake, &cfg, "Virtual-0", None);
         assert_eq!(got.map(|e| e.outcome.status), Some(Status::Present));
@@ -995,7 +1055,7 @@ mod tests {
     fn service_applet_present_is_only_probed() {
         for applet in &APPLETS[1..] {
             let mut fake = Fake::new(Ok("present 0,0,1920,1080".into()));
-            let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into() }, *applet, "A", None);
+            let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into(), package: None }, *applet, "A", None);
             assert_eq!(got.map(|r| r.outcome.status), Some(Status::Present));
             assert_eq!(fake.scripts.len(), 1);
             assert!(fake.scripts[0].trim_end().ends_with(&format!("skyEnsureService(\"A\", \"{}\", false, \"{}\");", applet.plugin, applet.key)));
@@ -1029,7 +1089,7 @@ mod tests {
         for applet in &APPLETS[1..] {
             let mut fake = Fake::new(Ok("absent 0,0,1920,1080".into()));
             fake.replies = vec![Ok("absent 0,0,1920,1080".into()), Ok("added 0,0,1920,1080".into())];
-            let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into() }, *applet, "A", None);
+            let got = ensure_applet(&mut fake, &Config { icon: "/i/blank.svg".into(), package: None }, *applet, "A", None);
             assert_eq!(got.map(|r| r.outcome.status), Some(Status::Added));
             assert_eq!(fake.scripts.len(), 2);
             assert!(fake.scripts[0].contains(", false, \""));
@@ -1079,7 +1139,7 @@ mod tests {
 
     #[test]
     fn ensure_probe_absent_with_rect_error_does_not_add() {
-        let cfg = Config { icon: "/i/blank.svg".into() };
+        let cfg = Config { icon: "/i/blank.svg".into(), package: None };
         let mut fake = Fake::new(Ok("absent 2880,0,2057,1286".into()));
         fake.rect_error = Some("failed to set strut".into());
         let got = ensure(&mut fake, &cfg, "Virtual-1", None);
@@ -1094,7 +1154,7 @@ mod tests {
     fn ensure_builds_the_rect_from_the_panels_geometry_when_it_has_one() {
         // plasmashell may not have caught up with a move yet; the panel's own rect is current, and the strut is intersected with
         // plasmashell's rect only when it is used
-        let cfg = Config { icon: "/i/blank.svg".into() };
+        let cfg = Config { icon: "/i/blank.svg".into(), package: None };
         let mut fake = Fake::new(Ok("present 2880,0,2057,1286".into()));
         let got = ensure(&mut fake, &cfg, "Virtual-1", Some([2880, 300, 2057, 1286]));
         assert_eq!(fake.rects, [("Virtual-1".to_string(), [2880, 347, 2057, 1239])]);
