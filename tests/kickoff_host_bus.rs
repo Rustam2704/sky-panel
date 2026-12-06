@@ -34,7 +34,7 @@ fn the_listener_returns_on_the_bus_that_replaces_its_own() {
     let b = TestBus::start();
     let address = Arc::new(Mutex::new(a.address().to_owned()));
     let for_worker = Arc::clone(&address);
-    let (handle, _join) = plasmashell::spawn_with(Config { icon: "/nonexistent/blank.svg".into() }, move || {
+    let (handle, _join) = plasmashell::spawn_with(Config { icon: "/nonexistent/blank.svg".into(), package: None }, move || {
         let current = for_worker.lock().expect("address lock").clone();
         sky_panel::dbus::connect(&current.parse()?)
     })
