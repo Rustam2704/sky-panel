@@ -1235,3 +1235,24 @@ fn a_refusal_of_a_key_that_never_worked_blocks_nothing() {
     idle_beta(&fake, data);
     assert_eq!(row_named(&wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_)))), "Beta").state, WifiState::Failed("status:wrong_key".into()));
 }
+
+/// Live run 06.12 (virtual radio): NetworkManager retried a saved SAE profile with an old key while the menu had not been opened since
+/// that profile appeared; the refusal found neither the profile nor its device in the last picture and was dropped. Now the event reads
+/// NetworkManager once and the retry is ended and blocked as with the menu open.
+#[test]
+fn a_refusal_while_the_menu_is_closed_reads_what_the_last_picture_lacks() {
+    let mut start = sae_beta();
+    start.devices[0].interface = "wlan9".into();
+    start.profiles.retain(|p| p.path != "/C/2");
+    let fake = Arc::new(Fake::new(start));
+    let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
+    wait_for(&handle, |s| !s.rows.is_empty());
+    fake.state(beta_going(40), 40, 30, 0);
+    while fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+    fake.wpa(WpaFact::State("authenticating".into()));
+    fake.wpa(WpaFact::AuthStatus(0));
+    fake.wpa(WpaFact::AuthStatus(1));
+    let actions = wait_actions(&fake, 2);
+    assert!(actions.iter().any(|a| matches!(a, NmAction::Deactivate { active } if active == "/A/new")), "{actions:?}");
+    assert!(actions.iter().any(|a| matches!(a, NmAction::BlockAutoconnect { connection } if connection == "/C/2")), "{actions:?}");
+}

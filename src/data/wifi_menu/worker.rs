@@ -485,6 +485,16 @@ impl Worker {
         self.raw.profiles.iter().find(|p| p.path == path).map(|p| (String::from_utf8_lossy(&p.ssid).into_owned(), p.timestamp > 0))
     }
 
+    /// The picture is read only while the menu is open (and at start), but a failure or a refused password is handled whether the
+    /// menu is open or not: an event about a device or profile that the last read does not hold reads NetworkManager once now.
+    /// (Live run 06.12, virtual radio: the menu had not been opened since the device and its profile appeared, the refusal found
+    /// neither and was dropped, and NetworkManager went on retrying the old key.)
+    fn know(&mut self, known: impl Fn(&NmData) -> bool) {
+        if !known(&self.raw) {
+            self.read();
+        }
+    }
+
     /// `Device.StateChanged(new, old, reason)`: the one place that knows why an activation failed, because NetworkManager moves
     /// failed -> disconnected(none) within a millisecond and a later read sees only the second. Runs with the menu open or closed.
     fn device_state(&mut self, device: String, new: u32, old: u32, reason: u32) {
@@ -555,6 +565,9 @@ impl Worker {
         let attempt = if ours { self.attempts.remove(device) } else { None };
         if let Some(attempt) = &attempt { self.pending.remove(&attempt.key); }
         let saved_path = attempt.as_ref().map_or_else(|| tracked.as_ref().map(|(_, p)| p.clone()), |a| a.origin.clone());
+        if let Some(path) = saved_path.clone() {
+            self.know(|raw| raw.profiles.iter().any(|p| p.path == path));
+        }
         let saved = saved_path.as_deref().and_then(|p| self.saved_profile(p));
         let ssid = attempt.as_ref().map(|a| a.ssid.clone()).or_else(|| saved.as_ref().map(|(ssid, _)| ssid.clone())).unwrap_or_default();
         if ssid.is_empty() || !is_failure(reason) { return; }
@@ -618,20 +631,17 @@ impl Worker {
     /// password: NetworkManager's own retries of it stop too (`NmAction::BlockAutoconnect`), until it is activated by hand.
     /// `sae_rule`: the fact is an SAE confirm rejection, which counts only for a profile with `key-mgmt=sae`.
     fn password_refused(&mut self, ifname: &str, sae_rule: bool) {
+        self.know(|raw| raw.devices.iter().any(|d| d.interface == ifname));
         let Some(device) = self.raw.devices.iter().find(|d| d.interface == ifname).map(|d| (d.path.clone(), d.state)) else { return };
         let (device, read_state) = device;
         if !(40..=60).contains(&self.device_states.get(&device).copied().unwrap_or(read_state)) {
             return;
         }
         let Some((active, profile)) = self.tracked.get(&device).cloned().or_else(|| self.bus.activating(&device).ok().flatten()) else { return };
-        if sae_rule {
-            // the profile of an attempt the menu has just started may be newer than the last read
-            if !self.raw.profiles.iter().any(|p| p.path == profile) {
-                self.read();
-            }
-            if !self.raw.profiles.iter().any(|p| p.path == profile && p.security == SecurityType::Sae) {
-                return;
-            }
+        // the profile (of an attempt the menu has just started, or one NetworkManager retries by itself) may be newer than the last read
+        self.know(|raw| raw.profiles.iter().any(|p| p.path == profile));
+        if sae_rule && !self.raw.profiles.iter().any(|p| p.path == profile && p.security == SecurityType::Sae) {
+            return;
         }
         if self.attempts.get(&device).is_some_and(|a| a.timed_out) {
             return;
