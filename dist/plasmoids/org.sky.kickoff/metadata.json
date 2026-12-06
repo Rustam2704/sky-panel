@@ -1,0 +1,28 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "plasma-devel@kde.org",
+                "Name": "Martin Graesslin"
+            },
+            {
+                "Email": "mikel5764@gmail.com",
+                "Name": "Mikel Johnson"
+            }
+        ],
+        "BugReportUrl": "https://bugs.kde.org/enter_bug.cgi?product=plasmashell&component=Application%20Launcher%20(Kickoff)%20widget",
+        "Category": "Application Launchers",
+        "Description": "Launcher to start applications",
+        "EnabledByDefault": true,
+        "Icon": "start-here-kde",
+        "License": "GPL-2.0+",
+        "Name": "Sky Kickoff",
+        "Website": "https://userbase.kde.org/Plasma/Kickoff",
+        "Id": "org.sky.kickoff"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.launchermenu"
+    ],
+    "KPackageStructure": "Plasma/Applet"
+}
