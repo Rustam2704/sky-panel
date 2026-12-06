@@ -663,6 +663,22 @@ struct Queued {
     phys: Option<char>,
 }
 
+/// Queues `q`, a pointer move replacing the move it directly follows on the same surface (motion compression, as GDK and Qt do): a
+/// pass reads only where the pointer is now (hover, a drag, a selection are all taken from the current position), and a mouse sends
+/// hundreds of moves a second, so one logic pass per move fell behind the painting and the hover showed a second late (light-year 06.12).
+/// A move after any other event (a press, a release, a leave) is kept: the order of the gestures stays as it came.
+fn enqueue(events: &mut Vec<Queued>, q: Queued) {
+    if let Ev::Move(..) = q.ev
+        && let Some(last) = events.last_mut()
+        && last.id == q.id
+        && matches!(last.ev, Ev::Move(..))
+    {
+        *last = q;
+        return;
+    }
+    events.push(q);
+}
+
 struct Win {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -919,7 +935,7 @@ impl Win {
     }
 
     fn push(&mut self, id: SurfaceId, ev: Ev) {
-        self.events.push(Queued { id, ev, phys: None });
+        enqueue(&mut self.events, Queued { id, ev, phys: None });
     }
 
     /// Brings the surfaces to [`App::surfaces`] and the timer to [`App::deadline`].
@@ -1327,11 +1343,10 @@ impl CompositorHandler for Win {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
-        let Some(i) = self.by_surface(surface) else { return };
-        self.surfs[i].frame_pending = false;
-        let s = &self.surfs[i];
-        if Self::can_draw(s.dirty, s.configured, s.frame_pending) {
-            self.draw(i);
+        // the draw waits for `process`, which runs after every dispatch: it applies the events read with this callback first, so the
+        // picture shows where the pointer is now and not where it was one batch ago
+        if let Some(i) = self.by_surface(surface) {
+            self.surfs[i].frame_pending = false;
         }
     }
 
@@ -1922,6 +1937,26 @@ mod app_tests {
         fn exit_code(&self) -> Option<i32> {
             self.exit
         }
+    }
+
+    #[test]
+    fn a_run_of_moves_on_one_surface_is_one_move() {
+        let q = |id: SurfaceId, ev: Ev| Queued { id, ev, phys: None };
+        let mut events = Vec::new();
+        for ev in [Ev::Move(1.0, 1.0), Ev::Move(2.0, 2.0), Ev::Move(3.0, 3.0)] {
+            enqueue(&mut events, q(1, ev));
+        }
+        enqueue(&mut events, q(2, Ev::Move(9.0, 9.0)));
+        enqueue(&mut events, q(2, Ev::Move(8.0, 8.0)));
+        enqueue(&mut events, q(2, Ev::Down(8.0, 8.0)));
+        enqueue(&mut events, q(2, Ev::Move(7.0, 7.0)));
+        enqueue(&mut events, q(2, Ev::Move(6.0, 6.0)));
+        enqueue(&mut events, q(2, Ev::Up(6.0, 6.0)));
+        let got: Vec<(SurfaceId, Ev)> = events.into_iter().map(|q| (q.id, q.ev)).collect();
+        assert_eq!(
+            got,
+            vec![(1, Ev::Move(3.0, 3.0)), (2, Ev::Move(8.0, 8.0)), (2, Ev::Down(8.0, 8.0)), (2, Ev::Move(6.0, 6.0)), (2, Ev::Up(6.0, 6.0))]
+        );
     }
 
     #[test]
