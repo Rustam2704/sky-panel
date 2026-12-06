@@ -38,6 +38,12 @@ run_scenario() {
     expect_ev 0 'event=underline item=wifi on=true' 1 'the item is underlined while its menu is open' || rc=1
     expect_ev 0 'event=underline item=wifi on=false' 0 'and stays underlined' || rc=1
     shotm wifi-menu-open
+    # --- the refresh button: the status line says the scan is running (scene.rs: the button is 50x38 at 16 px, its top 323 px down
+    # above airplane mode and the hotspot; the fake's LastScan stays -1, so the scan is shown for the whole 15 s wait) --------------
+    mark 'refresh'; n=$(log_n)
+    finput left $(( px + 41 )) $(( py + 342 )); sleep "$pause"
+    expect_ev "$n" 'event=wifi-menu click=rescan' 1 'the refresh button is clicked' || rc=1
+    shotm wifi-menu-refresh
     # --- a saved network: one click, the exact profile, device and access point --------------------------------------------------------
     mark 'saved network'; n=$(log_n)
     finput left $(row 0); sleep "$pause"
