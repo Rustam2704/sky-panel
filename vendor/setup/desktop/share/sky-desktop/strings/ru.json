@@ -491,7 +491,7 @@
   "menu.autostart.at_login": "При входе",
   "menu.autostart.desktop": "Рабочий стол",
   "menu.autostart.search": "Поиск приложений…",
-  "menu.autostart.add": "+ Добавить приложение",
+  "menu.autostart.add": "Добавить приложение",
   "net.password": "Пароль Wi-Fi",
   "net.saved_key": "Пароль",
   "net.cancel": "Отмена",
