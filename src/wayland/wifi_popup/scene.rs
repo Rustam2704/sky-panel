@@ -10,7 +10,7 @@ use super::kit::{R, inside};
 use super::{Edit, Expanded};
 use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, ReceiveMode};
 use crate::data::strings::Strings;
-use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState};
+use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState, status_line};
 
 /// The menu's size: the width of `popmenu.py`'s (`stack.set_size_request(410, 390)` + the grid's margins); the height is 66 px
 /// more than the Python menu's, so the list holds five networks with the hotspot row shown (it held three) — deviation D-1,
@@ -205,7 +205,8 @@ fn key_line(key: &SavedKey, s: &Strings) -> Option<String> {
 
 /// The words of a failure: NetworkManager's reason (`reason:<n>` of the model) in the owner's strings, anything else (a bus
 /// error) as it came.
-pub fn failure_text(reason: &str, s: &Strings) -> String {
+pub fn failure_text(reason: &str, name: &str, s: &Strings) -> String {
+    if let Some(key) = reason.strip_prefix("status:") { return s.t1(&format!("net.status.{key}"), name); }
     let Some(code) = reason.strip_prefix("reason:") else { return reason.to_string() };
     let key = format!("net.reason.{code}");
     let known = s.t(&key);
@@ -261,6 +262,9 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
     let snap = view.snapshot;
     let on = snap.wireless_enabled && snap.hardware_enabled;
     scene.fixed.push(label("Wi-Fi", (MARGIN, PAGE_TOP, INNER - SWITCH.0 - GAP, LINE_H)));
+    let (status_key, status_name) = status_line(snap);
+    let status = status_name.map_or_else(|| s.t(status_key).to_string(), |name| s.t1(status_key, &name));
+    scene.fixed.push(Item { rect: (MARGIN + 52.0, PAGE_TOP, INNER - SWITCH.0 - GAP - 52.0, LINE_H), draw: Draw::Label { text: status, tone: Tone::Muted, small: true }, hit: None });
     scene.fixed.push(switch_at(PAGE_TOP, on, snap.hardware_enabled, Hit::WifiSwitch));
 
     // from the bottom up: "Other network…", the hotspot, airplane mode, the actions; the list takes what is left
@@ -327,7 +331,7 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
             _ => {}
         }
         let note = match &row.state {
-            WifiState::Failed(reason) if !reason.is_empty() => Some(failure_text(reason, s)),
+            WifiState::Failed(reason) if !reason.is_empty() => Some(failure_text(reason, &row.ssid, s)),
             _ if row.security == SecurityType::Enterprise && row.saved_connection_path.is_none() && matches!(view.expanded, Some(Expanded::Note(k)) if k == key) => Some(s.t("net.enterprise").to_string()),
             _ => None,
         };

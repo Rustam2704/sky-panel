@@ -186,6 +186,10 @@ pub struct WifiPopup {
     order: Vec<WifiRowKey>,
     expanded: Option<Expanded>,
     edit: Edit,
+    /// The row whose key line is open, as it was last seen: kept when its network vanishes, so the line does not jump or close.
+    held_row: Option<crate::data::wifi_menu::WifiRow>,
+    /// Rows whose key line was opened by the menu itself for a failure ("check the password"); once per failure.
+    key_asked: Vec<WifiRowKey>,
     scroll: f64,
 }
 
@@ -208,7 +212,7 @@ struct Open {
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), scroll: 0.0 }
+        Self { handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0 }
     }
 }
 
@@ -300,6 +304,7 @@ impl WifiPopup {
             }
             Err(e) => {
                 self.snapshot.error = Some(e.clone());
+                self.snapshot.nm_down = true;
                 log::error("wifi-menu", &[("state", "bus-failed"), ("error", &e)]);
             }
         }
@@ -307,9 +312,19 @@ impl WifiPopup {
 
     /// Take the model's newest picture. The open line follows its network: gone with it, and closed once it no longer applies.
     fn refresh(&mut self) {
+        if let Some(Expanded::Password(key)) = &self.expanded {
+            self.held_row = self.snapshot.rows.iter().find(|r| &r.key == key).cloned().or_else(|| self.held_row.clone());
+        }
         if let Some(h) = &self.handle {
             self.snapshot = h.snapshot();
         }
+        if let Some(Expanded::Password(key)) = &self.expanded
+            && !self.snapshot.rows.iter().any(|r| &r.key == key)
+            && let Some(mut row) = self.held_row.clone() {
+                row.state = WifiState::Failed("status:gone".into());
+                row.last_error = Some("status:gone".into());
+                self.snapshot.rows.push(row);
+            }
         if let Some(h) = &self.bluetooth {
             self.bt_snapshot = h.snapshot();
         }
@@ -329,6 +344,16 @@ impl WifiPopup {
         });
         if stale {
             self.collapse();
+        }
+        // a network that would not take the key it was given (or that said so: wpa_supplicant's word) gets its key line at once,
+        // once per failure
+        let check: Vec<WifiRowKey> = self.snapshot.rows.iter().filter(|r| matches!(&r.state, WifiState::Failed(status) if status == "status:check_key" || status == "status:wrong_key")).map(|r| r.key.clone()).collect();
+        self.key_asked.retain(|k| check.contains(k));
+        if self.expanded.is_none()
+            && let Some(key) = check.into_iter().find(|k| !self.key_asked.contains(k))
+        {
+            self.key_asked.push(key.clone());
+            self.expand(Expanded::Password(key));
         }
     }
 
@@ -366,6 +391,7 @@ impl WifiPopup {
             }
         }
         self.expanded = None;
+        self.held_row = None;
         self.edit = Edit::default();
     }
 
@@ -576,6 +602,7 @@ impl WifiPopup {
         self.panel = Some(panel);
         self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
         self.scroll = 0.0;
+        self.key_asked.clear();
         self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
         self.open = Some(Open { generation: self.generation, surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, scene: self.scene(), hover: None, pressed: None, over_list: false });
         if let Some(h) = &self.handle {

@@ -10,6 +10,7 @@ use zbus::zvariant::{OwnedValue, Value};
 
 pub mod hotspot;
 mod live;
+mod wpa;
 mod worker;
 pub use hotspot::HotspotConfig;
 pub use live::SystemNmBus;
@@ -114,8 +115,56 @@ pub struct WifiSnapshot {
     pub rows: Vec<WifiRow>,
     pub scanning: bool,
     pub error: Option<String>,
+    pub nm_down: bool,
+    pub device_state: u32,
+    pub last_failure: Option<WifiFailure>,
     /// The hotspot row of the owner's menu (`netmenu.py` `hotspot_row`); `None` hides it.
     pub hotspot: Option<HotspotRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiFailure {
+    pub reason: u32,
+    pub ssid: String,
+    pub key_proven: bool,
+    pub auth_rejected: bool,
+    pub timeout: bool,
+}
+
+impl WifiFailure {
+    pub fn status_key(&self) -> &'static str {
+        if self.auth_rejected { "net.status.wrong_key" }
+        else if !self.key_proven { "net.status.check_key" }
+        else { match self.reason {
+            7 => "net.status.auth",
+            53 => "net.status.out_of_range",
+            5 | 15 | 16 | 17 => "net.status.no_address",
+            _ => "net.status.failed",
+        }}
+    }
+}
+
+/// A translation key and its optional argument, derived only from the published picture.
+pub fn status_line(snapshot: &WifiSnapshot) -> (&'static str, Option<String>) {
+    if snapshot.nm_down { return ("net.status.nm_down", None); }
+    if let Some(error) = &snapshot.error {
+        if let Some(name) = error.strip_prefix("gone:") { return ("net.status.gone", Some(name.to_string())); }
+        return ("net.status.error", Some(error.clone()));
+    }
+    if !snapshot.hardware_enabled { return ("net.status.hw_off", None); }
+    if !snapshot.wireless_enabled { return ("net.status.off", None); }
+    let active = snapshot.rows.iter().find(|r| matches!(r.state, WifiState::Connected | WifiState::Connecting | WifiState::Deactivating));
+    let state = active.map_or(snapshot.device_state, |r| r.device_state);
+    let name = active.map(|r| r.ssid.clone());
+    match state {
+        20 => ("net.status.unavailable", None),
+        40 | 50 => ("net.status.connecting", name),
+        60 => ("net.status.auth", name),
+        70..=90 => ("net.status.address", name),
+        100 if active.is_some_and(|r| r.is_active) => ("net.status.connected", name),
+        110 => ("net.status.disconnecting", name),
+        _ => snapshot.last_failure.as_ref().map_or(("net.status.disconnected", None), |f| (f.status_key(), Some(f.ssid.clone()))),
+    }
 }
 
 /// `netmenu.py` `hotspot_row` + `show_hotspot`: what the hotspot line shows.
@@ -239,12 +288,16 @@ pub enum NmAction {
         device: String,
         ap: String,
     },
-    /// Update the saved profile's key on disk, then activate it on the device.
+    /// Try a new key for a saved profile without touching the profile: a volatile clone with the new key is activated
+    /// (`AddAndActivateConnection2`, persist = volatile); the saved profile and its key on disk stay as they were.
     Rekey {
         connection: String,
         device: String,
         psk: String,
     },
+    /// The trial profile worked: `Connection.Save` writes it to disk and clears its volatile flag; `replace` (the saved profile
+    /// the new key was tried for) is deleted afterwards.
+    Persist { connection: String, replace: Option<String> },
     Disconnect {
         device: String,
     },
@@ -261,6 +314,11 @@ pub enum NmAction {
     Deactivate {
         active: String,
     },
+    /// `Settings.Connection.Update2({}, BLOCK_AUTOCONNECT, {})`: NetworkManager stops retrying this saved profile by itself until
+    /// it is activated by hand (`nm-settings.c:1146`: the in-memory reason USER_REQUEST); the settings are not changed.
+    BlockAutoconnect {
+        connection: String,
+    },
     /// `WwanEnabled` (airplane mode: `nmcli radio all off`).
     SetWwan(bool),
     /// BlueZ `Adapter1.Powered` of every adapter (airplane mode).
@@ -275,6 +333,22 @@ pub enum NmAction {
 #[derive(Clone, Debug)]
 pub enum NmEvent {
     Changed,
+    DeviceState { device: String, new: u32, old: u32, reason: u32 },
+    /// What wpa_supplicant said about the interface `ifname` (read-only source, see `wpa.rs`).
+    Wpa { ifname: String, fact: WpaFact },
+}
+
+/// One thing wpa_supplicant told about an interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WpaFact {
+    /// Signal `PskMismatch`: the 4-way handshake failed on the first connection (`events.c:5140-5150`).
+    PskMismatch,
+    /// Signal `SaePasswordMismatch`: the AP rejected the SAE confirm with status 15 (`sme.c:3968-3972`).
+    SaePasswordMismatch,
+    /// Property `AuthStatusCode` of an authentication frame (`events.c:6817-6819`; one per frame, changed or not).
+    AuthStatus(i32),
+    /// Property `State` (`authenticating`, `associating`, `disconnected`, ...).
+    State(String),
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: bus boundary for fake tests.
@@ -286,6 +360,8 @@ pub trait NmBus: Send + Sync + 'static {
     fn action(&self, action: NmAction) -> Result<String, String>;
     /// `networkmodel.cpp:228-345`: publish NM signal notifications, without polling.
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String>;
+    /// Resolve Device.ActiveConnection -> ActiveConnection.Connection at prepare(40).
+    fn activating(&self, device: &str) -> Result<Option<(String, String)>, String>;
     /// `Settings.Connection.GetSecrets("802-11-wireless-security")` of a saved profile (`handler.cpp:262`): that setting's
     /// secrets. Called only while the profile's details are shown.
     fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String>;

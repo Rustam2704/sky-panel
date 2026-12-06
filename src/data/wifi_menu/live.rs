@@ -13,6 +13,8 @@ const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
 const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// `NM_SETTINGS_UPDATE2_FLAG_BLOCK_AUTOCONNECT` (`nm-dbus-interface.h:1231`).
+const BLOCK_AUTOCONNECT: u32 = 0x20;
 const BLUEZ: &str = "org.bluez";
 const ADAPTER: &str = "org.bluez.Adapter1";
 type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
@@ -319,22 +321,34 @@ impl NmBus for SystemNmBus {
                 ap,
             } => {
                 let p = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let (_, active): (OwnedObjectPath, OwnedObjectPath) = p
+                let (_, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) = p
                     .call(
-                        "AddAndActivateConnection",
-                        &(settings, path(&device)?, path(&ap)?),
+                        "AddAndActivateConnection2",
+                        &(settings, path(&device)?, path(&ap)?, HashMap::from([("persist", Value::from("volatile"))])),
                     )
                     .map_err(err)?;
                 started = active.to_string();
             }
             NmAction::Rekey { connection, device, psk } => {
+                // the key on disk is replaced only after the new one has worked (`Persist`): the trial is a volatile clone, which
+                // NetworkManager deletes when its activation ends (`nm-manager.c:917-966`)
                 let profile = self.proxy(&connection, PROFILE)?;
                 let mut settings: Settings = profile.call("GetSettings", &()).map_err(err)?;
                 rekey_settings(&mut settings, &psk)?;
-                let _: HashMap<String, OwnedValue> = profile.call("Update2", &(settings, 0x1u32, HashMap::<String, OwnedValue>::new())).map_err(err)?;
+                let clone = trial_clone(settings);
                 let root = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let active: OwnedObjectPath = root.call("ActivateConnection", &(path(&connection)?, path(&device)?, path("/")?)).map_err(err)?;
+                let (_, active, _): (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>) = root
+                    .call("AddAndActivateConnection2", &(clone, path(&device)?, path("/")?, HashMap::from([("persist", Value::from("volatile"))])))
+                    .map_err(err)?;
                 started = active.to_string();
+            }
+            NmAction::Persist { connection, replace } => {
+                let profile = self.proxy(&connection, PROFILE)?;
+                let _: () = profile.call("Save", &()).map_err(err)?;
+                if let Some(old) = replace {
+                    let old = self.proxy(&old, PROFILE)?;
+                    let _: () = old.call("Delete", &()).map_err(err)?;
+                }
             }
             NmAction::Disconnect { device } => {
                 let p = self.proxy(&device, DEVICE)?;
@@ -362,6 +376,13 @@ impl NmBus for SystemNmBus {
                 let p = self.proxy(ROOT_PATH, NM_IFACE)?;
                 let _: () = p.call("DeactivateConnection", &(path(&active)?,)).map_err(err)?;
             }
+            NmAction::BlockAutoconnect { connection } => {
+                // `Update2(settings = {}, flags = BLOCK_AUTOCONNECT, args = {})`: no settings, so the profile itself is not changed
+                // (`nm-settings-connection.c:1696-1699`); NetworkManager only stops starting it by itself until it is activated by
+                // hand (`nm-settings.c:1146-1150`, cleared by `nm-manager.c:1450-1456`)
+                let p = self.proxy(&connection, PROFILE)?;
+                let _: HashMap<String, OwnedValue> = p.call("Update2", &(Settings::new(), BLOCK_AUTOCONNECT, HashMap::<String, OwnedValue>::new())).map_err(err)?;
+            }
             NmAction::SetWwan(enabled) => {
                 let p = self.proxy(ROOT_PATH, PROPERTIES)?;
                 let _: () = p.call("Set", &(NM_IFACE, "WwanEnabled", Value::from(enabled))).map_err(err)?;
@@ -381,8 +402,21 @@ impl NmBus for SystemNmBus {
     /// (`dbus::listen`, P156 P7-2) on a system-bus connection of its own; this call stays in it for as long as the rule
     /// keeps the listener.
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String> {
+        // wpa_supplicant's signals come on a connection and a thread of their own: the supplicant may be absent or refuse the
+        // panel (no policy), which must change nothing here
+        let wpa_events = events.clone();
+        std::thread::Builder::new().name("wifi-menu-wpa".into()).spawn(move || wpa::listen(crate::dbus::connect_system, &wpa_events)).map_err(err)?;
         listen(crate::dbus::connect_system, &events);
         Ok(())
+    }
+
+    fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
+        let p = self.proxy(device, DEVICE)?;
+        let active: OwnedObjectPath = p.get_property("ActiveConnection").map_err(err)?;
+        if active.as_str() == "/" { return Ok(None); }
+        let a = self.proxy(active.as_str(), ACTIVE)?;
+        let connection: OwnedObjectPath = a.get_property("Connection").map_err(err)?;
+        Ok(Some((active.to_string(), connection.to_string())))
     }
 
     /// `handler.cpp:262` `connection->secrets("802-11-wireless-security")`, on the model's own system-bus connection.
@@ -396,14 +430,25 @@ impl NmBus for SystemNmBus {
 }
 
 /// GetSettings omits secrets; replace only the key belonging to this saved profile.
+/// The settings of a trial profile for a saved one's new key: the same network under a new identity, without the old one's
+/// history, so that the saved profile and the trial can both exist until the trial has worked.
+pub(super) fn trial_clone(mut settings: Settings) -> Settings {
+    if let Some(connection) = settings.get_mut("connection") {
+        connection.insert("uuid".into(), value(new_uuid()));
+        connection.remove("timestamp");
+    }
+    settings
+}
+
 pub(super) fn rekey_settings(settings: &mut Settings, psk: &str) -> Result<(), String> {
     let security = settings.get_mut("802-11-wireless-security").ok_or_else(|| "Saved network has no wireless security settings".to_string())?;
     let key = match setting_string(security, "key-mgmt").as_str() {
-        "none" => "wep-key0",
-        "wpa-psk" | "wpa-none" | "sae" => "psk",
+        // WEP keeps four keys; the one in use is `wep-tx-keyidx`
+        "none" => format!("wep-key{}", setting_u32(security, "wep-tx-keyidx").min(3)),
+        "wpa-psk" | "wpa-none" | "sae" => "psk".to_string(),
         _ => return Err("Saved network does not use a typed key".into()),
     };
-    security.insert(key.into(), value(psk.to_string()));
+    security.insert(key, value(psk.to_string()));
     Ok(())
 }
 
@@ -444,7 +489,13 @@ fn session(conn: &Connection, live: &crate::dbus::Live, events: &mpsc::Sender<Nm
         if header.sender().is_some_and(|s| s.as_str() == BUS) && header.member().is_none_or(|m| m.as_str() != "NameOwnerChanged") {
             continue;
         }
-        if events.send(NmEvent::Changed).is_err() {
+        let event = if header.interface().is_some_and(|i| i.as_str() == DEVICE) && header.member().is_some_and(|m| m.as_str() == "StateChanged") {
+            match (header.path(), msg.body().deserialize::<(u32, u32, u32)>()) {
+                (Some(path), Ok((new, old, reason))) => NmEvent::DeviceState { device: path.to_string(), new, old, reason },
+                _ => NmEvent::Changed,
+            }
+        } else { NmEvent::Changed };
+        if events.send(event).is_err() {
             live.owner_gone();
             return Ok(());
         }
@@ -484,6 +535,28 @@ mod listener_tests {
         drop(daemon);
         next("the end of the session");
         listener.join().unwrap();
+    }
+
+    /// The blocking of a profile's autoconnect is `Update2` with no settings, the flag 0x20 and no arguments, to that profile.
+    #[test]
+    fn blocking_autoconnect_is_an_update2_with_no_settings() {
+        struct Profile(std::sync::Arc<std::sync::Mutex<Vec<(usize, u32, usize)>>>);
+        #[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
+        impl Profile {
+            fn update2(&self, settings: Settings, flags: u32, args: HashMap<String, OwnedValue>) -> HashMap<String, OwnedValue> {
+                self.0.lock().unwrap().push((settings.len(), flags, args.len()));
+                HashMap::new()
+            }
+        }
+        let daemon = TestBus::start();
+        let address: zbus::Address = daemon.address().parse().unwrap();
+        let nm = crate::dbus::connect(&address).unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        nm.object_server().at("/org/freedesktop/NetworkManager/Settings/2", Profile(calls.clone())).unwrap();
+        nm.request_name(NM).unwrap();
+        let bus = SystemNmBus { connection: crate::dbus::connect_with_timeout(&address, Duration::from_secs(5)).unwrap() };
+        bus.action(NmAction::BlockAutoconnect { connection: "/org/freedesktop/NetworkManager/Settings/2".into() }).unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![(0, 0x20, 0)]);
     }
 
     /// A5 (review 19.11): the model dropped its receiver - the worker ends at its next news, quietly, and does not open a new
