@@ -8,6 +8,9 @@ scenario_prepare() {
     mkdir -p "$XDG_DATA_HOME/plasma/desktoptheme" "$XDG_DATA_HOME/plasma/plasmoids"
     cp -a "$theme" "$XDG_DATA_HOME/plasma/desktoptheme/sky"
     cp -a "$pkg" "$XDG_DATA_HOME/plasma/plasmoids/org.sky.svc"
+    # the host's launcher is the panel's own package; it is on disk before plasmashell starts so that plasmashell knows it (the panel
+    # writes it too, from the binary; scenario autostart-menu is the one that proves that write)
+    cp -a "$proj/dist/plasmoids/org.sky.kickoff" "$XDG_DATA_HOME/plasma/plasmoids/org.sky.kickoff"
     printf '[Theme]\nname=sky\n' >"$XDG_CONFIG_HOME/plasmarc"
 }
 kh_outputs() {   # connector, logical x y width height, scale
@@ -20,7 +23,7 @@ for o in json.load(sys.stdin)["outputs"]:
     if o.get("enabled") and o.get("connected"): print(o["name"],o["scale"])')
 }
 kh_count() {
-    evaluate 'var i=screenForConnector("'"$1"'"); var d=0,t=0,b=0; desktops().forEach(function(c){ if(c.screen===i) d+=c.widgets("org.kde.plasma.kickoff").length }); panels().forEach(function(c){ if(c.screen!==i) return; var n=c.widgets("org.kde.plasma.kickoff").length; if(c.type==="org.sky.svc" && c.location==="top") t+=n; else b+=n }); print("desk="+d+" top="+t+" other="+b)' 2>/dev/null
+    evaluate 'var i=screenForConnector("'"$1"'"); var d=0,t=0,b=0; desktops().forEach(function(c){ if(c.screen===i) d+=c.widgets("org.sky.kickoff").length }); panels().forEach(function(c){ if(c.screen!==i) return; var n=c.widgets("org.sky.kickoff").length; if(c.type==="org.sky.svc" && c.location==="top") t+=n; else b+=n }); print("desk="+d+" top="+t+" other="+b)' 2>/dev/null
 }
 kh_check_counts() {
     local label=$1 n x y w h sc c rc=0
@@ -33,7 +36,7 @@ kh_check_counts() {
     return "$rc"
 }
 kh_panel_state() {
-    evaluate 'var a=[]; panels().forEach(function(p){ if(p.type!=="org.sky.svc") return; a.push("PANEL screen="+p.screen+" location="+p.location+" alignment="+p.alignment+" length="+p.length+" min="+p.minimumLength+" max="+p.maximumLength+" height="+p.height+" hiding="+p.hiding+" floating="+p.floating+" kickoff="+p.widgets("org.kde.plasma.kickoff").length) }); print(a.join("\n"))' 2>/dev/null
+    evaluate 'var a=[]; panels().forEach(function(p){ if(p.type!=="org.sky.svc") return; a.push("PANEL screen="+p.screen+" location="+p.location+" alignment="+p.alignment+" length="+p.length+" min="+p.minimumLength+" max="+p.maximumLength+" height="+p.height+" hiding="+p.hiding+" floating="+p.floating+" kickoff="+p.widgets("org.sky.kickoff").length) }); print(a.join("\n"))' 2>/dev/null
 }
 kh_panel_rects() {   # KWin frame geometry of the top Plasma panel windows, in logical px
     local label=$1 rows
@@ -104,7 +107,7 @@ run_scenario() {
     kh_open_all host-after-replug
 
     # Remove the top Kickoff in the private shell; the next output event must restore just that applet.
-    evaluate 'var i=screenForConnector("Virtual-1"); panels().forEach(function(p){ if(p.screen===i && p.type==="org.sky.svc" && p.location==="top") p.widgets("org.kde.plasma.kickoff").forEach(function(w){w.remove()}) }); print("removed")' >/dev/null
+    evaluate 'var i=screenForConnector("Virtual-1"); panels().forEach(function(p){ if(p.screen===i && p.type==="org.sky.svc" && p.location==="top") p.widgets("org.sky.kickoff").forEach(function(w){w.remove()}) }); print("removed")' >/dev/null
     output_cmd disable Virtual-1 || return 1; sleep 3
     output_cmd enable Virtual-1 || return 1; sleep 6
     kh_check_counts fresh-replug || rc=1

@@ -8,6 +8,7 @@ pub mod genmon_state;
 pub mod kconfig;
 pub mod keyboard;
 pub mod kglobalaccel;
+pub mod kickoff_package;
 pub mod kwin_oneshot;
 pub mod notify_person;
 pub mod plasmashell;
