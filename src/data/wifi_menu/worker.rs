@@ -6,7 +6,12 @@
 //!   is taken first; one read answers them all). A closed menu costs nothing: the signals are only remembered as "changed".
 //! - One connect/disconnect per device is the current one (a generation number): the answer of an older one changes nothing.
 //! - What NetworkManager says about a connection wins over what the menu asked for.
-//! - A failure stays on its row until the user starts something else, the network connects, or the menu closes.
+//! - A failure is the connection's, not the menu's: it is recorded from `Device.StateChanged(new, old, reason)` whether the menu is
+//!   open or closed, and stays until the user starts something else on that network or it connects.
+//! - A new network, and a new key for a saved one, are tried on a volatile profile that NetworkManager deletes when the activation
+//!   ends; only a trial that reached "activated" is written to disk (`NmAction::Persist`).
+//! - A command the user started has one deadline (`activation_timeout`): not at ip-config in time, its active connection is
+//!   deactivated and the failure recorded. The thread sleeps until that deadline; nothing is polled.
 //! - "Scanning" lasts from the request until the device reports a scan newer than the request (or [`SCAN_WAIT`]); the request's
 //!   time is when it was sent, and its answer is checked against the last read (which may already show the newer scan).
 
@@ -100,7 +105,7 @@ impl WifiHandle {
         let _ = self.tx.send(Message::Visible(visible));
     }
 
-    /// A key is being typed: the rows and the scan stand still (`networkmodel.cpp:172-202`).
+    /// A key is being typed: the scan stands still; states and rows keep following NetworkManager (the menu holds their order).
     pub fn set_editing(&self, editing: bool) {
         let _ = self.tx.send(Message::Editing(editing));
     }
