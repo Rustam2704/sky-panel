@@ -1,6 +1,11 @@
 # helpers of the state-input scenarios (plan step 1.7: fullscreen, screen-off, state-loss); sourced inside the bench, never alone.
-PANEL_LOG="${PANEL_LOG:-$PANEL_BENCH_DIR/panel.log}"
-PANEL_WIRE="${PANEL_WIRE:-$PANEL_BENCH_DIR/panel.wl.log}"
+# Identity of windows created by start_window. The copied QML runtime supplies the
+# final component; QML sets the domain before it creates the Wayland toplevel.
+BENCH_WINDOW_APP=org.sky.bench-window
+if [[ -n ${PANEL_BENCH_DIR:-} ]]; then
+    PANEL_LOG="${PANEL_LOG:-$PANEL_BENCH_DIR/panel.log}"
+    PANEL_WIRE="${PANEL_WIRE:-$PANEL_BENCH_DIR/panel.wl.log}"
+fi
 # log_n: number of lines of the panel log now (a position to ask "what happened since")
 log_n() { wc -l <"$PANEL_LOG"; }
 # ev_since <n>: the panel's own `sky-panel: event=` lines after line n
@@ -89,13 +94,32 @@ print("@TAG@ " + p.sort().join(" "))'
 }
 # bench client window with a caption: shown on the default output, left running; `win_pid` is its pid
 start_window() {
+    local app_name=${BENCH_WINDOW_APP##*.} app_domain=${BENCH_WINDOW_APP%.*} domain='' runtime="$PANEL_BENCH_DIR/bin/${BENCH_WINDOW_APP##*.}"
+    while [[ $app_domain == *.* ]]; do
+        domain="${domain:+$domain.}${app_domain##*.}"
+        app_domain=${app_domain%.*}
+    done
+    domain="${domain:+$domain.}$app_domain"
+    if [[ ! -x $runtime ]]; then
+        cp "$(readlink -f "$(command -v qml6)")" "$runtime" || return 1
+        chmod +x "$runtime" || return 1
+    fi
     cat >"$PANEL_BENCH_DIR/win-$1.qml" <<QML
 import QtQuick
 import QtQuick.Window
-Window { visible: true; title: "$1"; width: 500; height: 300; color: "#303030"
-    Timer { interval: 170000; running: true; onTriggered: Qt.quit() } }
+QtObject {
+    property Component windowFactory: Component {
+        Window { visible: true; title: "$1"; width: 500; height: 300; color: "#303030"
+            Timer { interval: 170000; running: true; onTriggered: Qt.quit() } }
+    }
+    Component.onCompleted: {
+        Qt.application.name = "$app_name"
+        Qt.application.domain = "$domain"
+        windowFactory.createObject(null)
+    }
+}
 QML
-    QT_QPA_PLATFORM=wayland qml6 "$PANEL_BENCH_DIR/win-$1.qml" >"$PANEL_BENCH_DIR/win-$1.log" 2>&1 &
+    QT_QPA_PLATFORM=wayland "$runtime" "$PANEL_BENCH_DIR/win-$1.qml" >"$PANEL_BENCH_DIR/win-$1.log" 2>&1 &
     win_pid=$!
     sleep 3
 }

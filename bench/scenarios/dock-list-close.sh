@@ -4,7 +4,7 @@
 # the rows (the window takes the list's size), the last window closed (the list goes). B: two windows, the last row closed, the pointer
 # leaves (the list hides). Screenshots A3/A4/A5 go to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-dock-list-close-out).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
-APP=${PANEL_RUST_DOCK_APP:-org.qt-project.qml6}
+source "$here/lib/state.sh"
 P=rust-bench-pin; O=rust-bench-other; T=rust-bench-third
 scenario_prepare() {
     local apps="$XDG_DATA_HOME/applications" id
@@ -12,7 +12,7 @@ scenario_prepare() {
     for id in "$O" "$T"; do
         printf '[Desktop Entry]\nType=Application\nName=%s\nIcon=application-x-executable\nExec=true\n' "$id" >"$apps/$id.desktop"
     done
-    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=true\nStartupWMClass=%s\n' "$APP" >"$apps/$P.desktop"
+    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=true\nStartupWMClass=%s\n' "$BENCH_WINDOW_APP" >"$apps/$P.desktop"
     printf '%s\n' "[\"applications:$P.desktop\",\"applications:$O.desktop\",\"applications:$T.desktop\"]" >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"
     export SKY_DUMP_DOCK="$PANEL_BENCH_DIR/dock-dump.json"
     rm -f "$SKY_DUMP_DOCK"
