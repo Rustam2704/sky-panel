@@ -13,6 +13,8 @@ const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
 const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// `NM_SETTINGS_UPDATE2_FLAG_BLOCK_AUTOCONNECT` (`nm-dbus-interface.h:1231`).
+const BLOCK_AUTOCONNECT: u32 = 0x20;
 const BLUEZ: &str = "org.bluez";
 const ADAPTER: &str = "org.bluez.Adapter1";
 type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
@@ -374,6 +376,13 @@ impl NmBus for SystemNmBus {
                 let p = self.proxy(ROOT_PATH, NM_IFACE)?;
                 let _: () = p.call("DeactivateConnection", &(path(&active)?,)).map_err(err)?;
             }
+            NmAction::BlockAutoconnect { connection } => {
+                // `Update2(settings = {}, flags = BLOCK_AUTOCONNECT, args = {})`: no settings, so the profile itself is not changed
+                // (`nm-settings-connection.c:1696-1699`); NetworkManager only stops starting it by itself until it is activated by
+                // hand (`nm-settings.c:1146-1150`, cleared by `nm-manager.c:1450-1456`)
+                let p = self.proxy(&connection, PROFILE)?;
+                let _: HashMap<String, OwnedValue> = p.call("Update2", &(Settings::new(), BLOCK_AUTOCONNECT, HashMap::<String, OwnedValue>::new())).map_err(err)?;
+            }
             NmAction::SetWwan(enabled) => {
                 let p = self.proxy(ROOT_PATH, PROPERTIES)?;
                 let _: () = p.call("Set", &(NM_IFACE, "WwanEnabled", Value::from(enabled))).map_err(err)?;
@@ -393,6 +402,10 @@ impl NmBus for SystemNmBus {
     /// (`dbus::listen`, P156 P7-2) on a system-bus connection of its own; this call stays in it for as long as the rule
     /// keeps the listener.
     fn subscribe(&self, events: mpsc::Sender<NmEvent>) -> Result<(), String> {
+        // wpa_supplicant's signals come on a connection and a thread of their own: the supplicant may be absent or refuse the
+        // panel (no policy), which must change nothing here
+        let wpa_events = events.clone();
+        std::thread::Builder::new().name("wifi-menu-wpa".into()).spawn(move || wpa::listen(crate::dbus::connect_system, &wpa_events)).map_err(err)?;
         listen(crate::dbus::connect_system, &events);
         Ok(())
     }
@@ -522,6 +535,28 @@ mod listener_tests {
         drop(daemon);
         next("the end of the session");
         listener.join().unwrap();
+    }
+
+    /// The blocking of a profile's autoconnect is `Update2` with no settings, the flag 0x20 and no arguments, to that profile.
+    #[test]
+    fn blocking_autoconnect_is_an_update2_with_no_settings() {
+        struct Profile(std::sync::Arc<std::sync::Mutex<Vec<(usize, u32, usize)>>>);
+        #[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
+        impl Profile {
+            fn update2(&self, settings: Settings, flags: u32, args: HashMap<String, OwnedValue>) -> HashMap<String, OwnedValue> {
+                self.0.lock().unwrap().push((settings.len(), flags, args.len()));
+                HashMap::new()
+            }
+        }
+        let daemon = TestBus::start();
+        let address: zbus::Address = daemon.address().parse().unwrap();
+        let nm = crate::dbus::connect(&address).unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        nm.object_server().at("/org/freedesktop/NetworkManager/Settings/2", Profile(calls.clone())).unwrap();
+        nm.request_name(NM).unwrap();
+        let bus = SystemNmBus { connection: crate::dbus::connect_with_timeout(&address, Duration::from_secs(5)).unwrap() };
+        bus.action(NmAction::BlockAutoconnect { connection: "/org/freedesktop/NetworkManager/Settings/2".into() }).unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![(0, 0x20, 0)]);
     }
 
     /// A5 (review 19.11): the model dropped its receiver - the worker ends at its next news, quietly, and does not open a new

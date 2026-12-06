@@ -81,6 +81,12 @@ impl Fake {
         let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
         event.as_ref().unwrap().send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
     }
+    /// wpa_supplicant says something about the interface `wlan0`.
+    fn wpa(&self, fact: WpaFact) {
+        let event = self.event.lock().unwrap();
+        let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
+        event.as_ref().unwrap().send(NmEvent::Wpa { ifname: "wlan0".into(), fact }).unwrap();
+    }
     /// NM emits FAILED with the cause, then DISCONNECTED with reason NONE before a full read completes.
     fn fail(&self, data: NmData, reason: u32) {
         self.fail_from(data, 50, reason);
@@ -1064,3 +1070,168 @@ fn a_failure_while_the_menu_is_closed_is_shown_on_the_next_open() {
 
 trait Tap: Sized { fn tap(mut self, f: impl FnOnce(&mut Self)) -> Self { f(&mut self); self } }
 impl Tap for NmData {}
+
+/// W2: the fixture's device is `wlan0`, and the profile of Beta (saved, its key has worked) is an SAE one.
+fn sae_beta() -> NmData {
+    let mut data = fixture();
+    data.devices[0].interface = "wlan0".into();
+    data.profiles[1].security = SecurityType::Sae;
+    data
+}
+
+/// NetworkManager activating Beta's profile (device state `state`, active "/A/new").
+fn beta_going(state: u32) -> NmData {
+    let mut data = sae_beta();
+    data.devices[0].state = state;
+    data.actives.push(NmActive { path: "/A/new".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    data
+}
+
+/// NetworkManager has ended the activation (deactivated: disconnected, no failure of its own).
+fn idle_beta(fake: &Fake, mut data: NmData) {
+    data.devices[0].state = 30;
+    fake.state(data, 30, 50, 0);
+}
+
+/// Starts Beta from the menu and brings the device to prepare(40) for it.
+fn start_beta(fake: &Arc<Fake>, timeout: Duration) -> WifiHandle {
+    let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), timeout);
+    handle.set_visible(true);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
+    handle.command(WifiCommand::Activate { key });
+    wait_actions(fake, 1);
+    fake.state(beta_going(40), 40, 30, 0);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    handle
+}
+
+/// A refusal ends the attempt at once, says "the password did not fit", opens the key line's failure and, for a saved profile whose key
+/// had worked, stops NetworkManager's own retries (an `Update2` with no settings).
+fn assert_refused(fake: &Fake, handle: &WifiHandle) {
+    let actions = wait_actions(fake, 3);
+    // each goes out on a thread of its own: the order between them is not promised
+    assert!(actions.iter().any(|a| matches!(a, NmAction::Deactivate { active } if active == "/A/new")), "{actions:?}");
+    assert!(actions.iter().any(|a| matches!(a, NmAction::BlockAutoconnect { connection } if connection == "/C/2")), "{actions:?}");
+    idle_beta(fake, sae_beta());
+    let s = wait_for(handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:wrong_key".into()));
+    assert_eq!(status_line(&s), ("net.status.wrong_key", Some("Beta".to_string())));
+}
+
+/// PskMismatch is the answer at once: no deadline, no read, one event.
+#[test]
+fn a_psk_mismatch_ends_the_attempt_within_one_event() {
+    let fake = Arc::new(Fake::new(with_gamma().tap(|d| d.devices[0].interface = "wlan0".into())));
+    let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
+    handle.set_visible(true);
+    let key = gamma_key(&handle);
+    handle.command(WifiCommand::AddAndActivate { key, psk: "wrong-key-123".into() });
+    wait_actions(&fake, 1);
+    let trial = trying(with_gamma().tap(|d| d.devices[0].interface = "wlan0".into()), "Gamma");
+    fake.state(trial, 40, 30, 0);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    fake.wpa(WpaFact::PskMismatch);
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
+    // a new network has no saved profile whose retries could be stopped; NetworkManager ends the activation
+    fake.state(with_gamma().tap(|d| { d.devices[0].interface = "wlan0".into(); d.devices[0].state = 30; }), 30, 50, 0);
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(row_named(&s, "Gamma").state, WifiState::Failed("status:wrong_key".into()));
+    assert_eq!(status_line(&s), ("net.status.wrong_key", Some("Gamma".to_string())));
+    assert_quiet(&fake, 2);
+    assert_eq!(row_named(&handle.snapshot(), "Gamma").state, WifiState::Failed("status:wrong_key".into()));
+}
+
+/// SAE: the AP accepted the commit (status 0) and then rejected the confirm: the password. The saved profile's key had worked, so its
+/// retries stop; the word NetworkManager finds for the same end (failed, ssid-not-found) does not replace the better one.
+#[test]
+fn an_sae_confirm_rejected_after_an_accepted_commit_is_the_password() {
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let handle = start_beta(&fake, Duration::from_secs(30));
+    fake.wpa(WpaFact::State("authenticating".into()));
+    fake.wpa(WpaFact::AuthStatus(0));
+    assert_quiet(&fake, 1);
+    fake.wpa(WpaFact::AuthStatus(1));
+    fake.wpa(WpaFact::State("disconnected".into()));
+    assert_refused(&fake, &handle);
+    fake.fail(sae_beta(), 53);
+    assert_quiet(&fake, 3);
+    assert_eq!(row_named(&handle.snapshot(), "Beta").state, WifiState::Failed("status:wrong_key".into()));
+    // the user starts it again by hand: the old failure is no longer the news
+    let key = row_named(&handle.snapshot(), "Beta").key.clone();
+    handle.command(WifiCommand::Activate { key });
+    wait_for(&handle, |s| !s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+}
+
+/// The signals of wpa_supplicant that are not a refusal of the password change nothing: the AP rejecting the commit itself, no answer at
+/// all, a rejection after another authentication began, a PSK profile's AuthStatusCode. Only the deadline of W ends the attempt.
+#[test]
+fn what_is_not_a_refused_password_is_left_to_the_deadline() {
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let handle = start_beta(&fake, Duration::from_millis(600));
+    // rejected at the commit: no accepted commit before it
+    fake.wpa(WpaFact::State("authenticating".into()));
+    fake.wpa(WpaFact::AuthStatus(1));
+    // an accepted commit of an earlier authentication does not count after the supplicant went through another state
+    fake.wpa(WpaFact::AuthStatus(0));
+    fake.wpa(WpaFact::State("scanning".into()));
+    fake.wpa(WpaFact::State("authenticating".into()));
+    fake.wpa(WpaFact::AuthStatus(1));
+    // another interface's refusal is not this device's
+    let event = fake.event.lock().unwrap().clone().unwrap();
+    event.send(NmEvent::Wpa { ifname: "wlan9".into(), fact: WpaFact::PskMismatch }).unwrap();
+    assert_quiet(&fake, 1);
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[1], NmAction::Deactivate { active } if active == "/A/new"), "{actions:?}");
+    idle_beta(&fake, sae_beta());
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:failed".into()));
+    assert_quiet(&fake, 2);
+}
+
+/// An SAE-looking sequence on a profile that is not SAE, and facts outside an activation, are not a refusal.
+#[test]
+fn the_sae_rule_needs_an_sae_profile_and_an_activation() {
+    // Beta is a plain PSK profile here
+    let fake = Arc::new(Fake::new(fixture().tap(|d| d.devices[0].interface = "wlan0".into())));
+    let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
+    handle.set_visible(true);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
+    // no activation yet: nothing to end
+    fake.wpa(WpaFact::PskMismatch);
+    handle.command(WifiCommand::Activate { key });
+    wait_actions(&fake, 1);
+    let mut going = beta_going(40);
+    going.profiles[1].security = SecurityType::WpaPsk;
+    fake.state(going, 40, 30, 0);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    fake.wpa(WpaFact::AuthStatus(0));
+    fake.wpa(WpaFact::AuthStatus(1));
+    assert_quiet(&fake, 1);
+    // PskMismatch before the activation: the first fact above was dropped; now it counts
+    fake.wpa(WpaFact::PskMismatch);
+    wait_actions(&fake, 2);
+}
+
+/// The failure of a saved profile whose key never worked is refused, but nothing is blocked (its key may simply be new).
+#[test]
+fn a_refusal_of_a_key_that_never_worked_blocks_nothing() {
+    let mut data = sae_beta();
+    data.profiles[1].timestamp = 0;
+    let fake = Arc::new(Fake::new(data.clone()));
+    let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
+    handle.set_visible(true);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
+    handle.command(WifiCommand::Activate { key });
+    wait_actions(&fake, 1);
+    let mut going = beta_going(50);
+    going.profiles[1].timestamp = 0;
+    fake.state(going, 40, 30, 0);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    fake.wpa(WpaFact::SaePasswordMismatch);
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[1], NmAction::Deactivate { .. }), "{actions:?}");
+    assert_quiet(&fake, 2);
+    idle_beta(&fake, data);
+    assert_eq!(row_named(&wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_)))), "Beta").state, WifiState::Failed("status:wrong_key".into()));
+}

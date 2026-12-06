@@ -10,6 +10,7 @@ use zbus::zvariant::{OwnedValue, Value};
 
 pub mod hotspot;
 mod live;
+mod wpa;
 mod worker;
 pub use hotspot::HotspotConfig;
 pub use live::SystemNmBus;
@@ -313,6 +314,11 @@ pub enum NmAction {
     Deactivate {
         active: String,
     },
+    /// `Settings.Connection.Update2({}, BLOCK_AUTOCONNECT, {})`: NetworkManager stops retrying this saved profile by itself until
+    /// it is activated by hand (`nm-settings.c:1146`: the in-memory reason USER_REQUEST); the settings are not changed.
+    BlockAutoconnect {
+        connection: String,
+    },
     /// `WwanEnabled` (airplane mode: `nmcli radio all off`).
     SetWwan(bool),
     /// BlueZ `Adapter1.Powered` of every adapter (airplane mode).
@@ -328,6 +334,21 @@ pub enum NmAction {
 pub enum NmEvent {
     Changed,
     DeviceState { device: String, new: u32, old: u32, reason: u32 },
+    /// What wpa_supplicant said about the interface `ifname` (read-only source, see `wpa.rs`).
+    Wpa { ifname: String, fact: WpaFact },
+}
+
+/// One thing wpa_supplicant told about an interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WpaFact {
+    /// Signal `PskMismatch`: the 4-way handshake failed on the first connection (`events.c:5140-5150`).
+    PskMismatch,
+    /// Signal `SaePasswordMismatch`: the AP rejected the SAE confirm with status 15 (`sme.c:3968-3972`).
+    SaePasswordMismatch,
+    /// Property `AuthStatusCode` of an authentication frame (`events.c:6817-6819`; one per frame, changed or not).
+    AuthStatus(i32),
+    /// Property `State` (`authenticating`, `associating`, `disconnected`, ...).
+    State(String),
 }
 
 /// `networkmodel.cpp:202-345`, `handler.cpp:207-751`: bus boundary for fake tests.

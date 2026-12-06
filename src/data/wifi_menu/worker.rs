@@ -60,7 +60,10 @@ struct Attempt {
     kind: AttemptKind,
     deadline: Option<Instant>,
     started: bool,
+    /// The attempt was given up on (deadline, or the network refused the key); its late answers only clean up.
     timed_out: bool,
+    /// `DeactivateConnection` was sent for it: a late answer of the start must not send it again.
+    deactivated: bool,
 }
 
 /// The saved key of the shown network, by its profile's path. It lives only while that network's details are shown.
@@ -140,6 +143,11 @@ struct Worker {
     failures: HashMap<String, WifiFailure>,
     last_failure: Option<WifiFailure>,
     tracked: HashMap<String, (String, String)>,
+    /// The state each Wi-Fi device was last told to be in (`Device.StateChanged`).
+    device_states: HashMap<String, u32>,
+    /// Interfaces whose AP accepted an SAE commit in the current authentication (`AuthStatusCode` 0, not yet followed by a state
+    /// other than `authenticating`): a refusal after it is the confirm's.
+    sae_commit_accepted: HashSet<String>,
     attempts: HashMap<String, Attempt>,
     activation_timeout: Duration,
     nm_down: bool,
@@ -180,6 +188,8 @@ impl Worker {
             failures: HashMap::new(),
             last_failure: None,
             tracked: HashMap::new(),
+            device_states: HashMap::new(),
+            sae_commit_accepted: HashSet::new(),
             attempts: HashMap::new(),
             activation_timeout,
             nm_down: false,
@@ -274,6 +284,7 @@ impl Worker {
                 }
             }
             Message::Filter(filter) => self.filter = filter,
+            Message::Event(NmEvent::Wpa { ifname, fact }) => self.wpa_fact(&ifname, fact),
             Message::Event(event) => {
                 if let NmEvent::DeviceState { device, new, old, reason } = event {
                     self.device_state(device, new, old, reason);
@@ -288,7 +299,7 @@ impl Worker {
                     match result {
                         Ok(active) if !active.is_empty() => {
                             if let Some(attempt) = self.attempts.get_mut(&device) {
-                                if attempt.timed_out { self.run_action(NmAction::Deactivate { active }); }
+                                if attempt.timed_out && !attempt.deactivated { attempt.deactivated = true; self.run_action(NmAction::Deactivate { active }); }
                                 else { attempt.active = Some(active); }
                             }
                         }
@@ -425,7 +436,7 @@ impl Worker {
                 let action = command_action(&command, &row, &self.raw);
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
                     let kind = match command { WifiCommand::AddAndActivate { .. } => AttemptKind::Trial, WifiCommand::Rekey { .. } => AttemptKind::Rekey, _ => AttemptKind::Saved };
-                    self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, timed_out: false });
+                    self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, timed_out: false, deactivated: false });
                 }
                 let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
                 thread::spawn(move || {
@@ -459,6 +470,11 @@ impl Worker {
 
     fn record_failure(&mut self, profile: Option<String>, failure: WifiFailure) {
         let key = profile.unwrap_or_else(|| failure.ssid.clone());
+        // what the network itself said (the password was refused) is not replaced by the vaguer word NetworkManager finds for the
+        // same end; only the user's next command or a connection clears it
+        if !failure.auth_rejected && self.failures.get(&key).is_some_and(|old| old.auth_rejected && old.ssid == failure.ssid) {
+            return;
+        }
         self.failures.insert(key, failure.clone());
         self.last_failure = Some(failure);
     }
@@ -472,6 +488,11 @@ impl Worker {
     /// `Device.StateChanged(new, old, reason)`: the one place that knows why an activation failed, because NetworkManager moves
     /// failed -> disconnected(none) within a millisecond and a later read sees only the second. Runs with the menu open or closed.
     fn device_state(&mut self, device: String, new: u32, old: u32, reason: u32) {
+        self.device_states.insert(device.clone(), new);
+        if new == 40 && let Some(interface) = self.interface_of(&device) {
+            // a new activation starts a new authentication story
+            self.sae_commit_accepted.remove(&interface);
+        }
         // an attempt that was cut short by its deadline is over once the device goes idle or starts something else
         if matches!(new, 20 | 30 | 40 | 120) && self.attempts.get(&device).is_some_and(|a| a.timed_out) {
             self.attempts.remove(&device);
@@ -561,6 +582,88 @@ impl Worker {
             self.record_failure(origin, WifiFailure { reason: 0, ssid, key_proven: !tried_new_key && worked, auth_rejected: false, timeout: true });
             if let Some(active) = active { self.run_action(NmAction::Deactivate { active }); }
         }
+    }
+
+    /// The interface name (`wlan0`) of a Wi-Fi device of the last read.
+    fn interface_of(&self, device: &str) -> Option<String> {
+        self.raw.devices.iter().find(|d| d.path == device).map(|d| d.interface.clone()).filter(|i| !i.is_empty())
+    }
+
+    /// What wpa_supplicant said about an interface (`wpa.rs`). The AP's SAE answers: the commit is accepted with status 0 (an
+    /// `AuthStatusCode` of 0), the confirm that follows is rejected with another status when the password is wrong (`events.c:6817`
+    /// notifies every authentication frame; `sme.c:2996-2998` ends a confirm of any status but 0). A rejection with no accepted commit
+    /// before it in the same authentication (the state stayed `authenticating`) is not the password's: the AP refused to start.
+    fn wpa_fact(&mut self, ifname: &str, fact: WpaFact) {
+        match fact {
+            WpaFact::State(state) => {
+                if state != "authenticating" {
+                    self.sae_commit_accepted.remove(ifname);
+                }
+            }
+            WpaFact::AuthStatus(0) => {
+                self.sae_commit_accepted.insert(ifname.to_string());
+            }
+            WpaFact::AuthStatus(_) => {
+                if self.sae_commit_accepted.remove(ifname) {
+                    self.password_refused(ifname, true);
+                }
+            }
+            WpaFact::PskMismatch | WpaFact::SaePasswordMismatch => self.password_refused(ifname, false),
+        }
+    }
+
+    /// The network refused the password while the device was activating a profile (states prepare..need-auth, 40-60): the
+    /// failure is "the password did not fit" at once, and the activation is ended like a deadline ends it (`Manager.
+    /// DeactivateConnection` of that active connection). A saved profile whose key had worked before has a router with a new
+    /// password: NetworkManager's own retries of it stop too (`NmAction::BlockAutoconnect`), until it is activated by hand.
+    /// `sae_rule`: the fact is an SAE confirm rejection, which counts only for a profile with `key-mgmt=sae`.
+    fn password_refused(&mut self, ifname: &str, sae_rule: bool) {
+        let Some(device) = self.raw.devices.iter().find(|d| d.interface == ifname).map(|d| (d.path.clone(), d.state)) else { return };
+        let (device, read_state) = device;
+        if !(40..=60).contains(&self.device_states.get(&device).copied().unwrap_or(read_state)) {
+            return;
+        }
+        let Some((active, profile)) = self.tracked.get(&device).cloned().or_else(|| self.bus.activating(&device).ok().flatten()) else { return };
+        if sae_rule {
+            // the profile of an attempt the menu has just started may be newer than the last read
+            if !self.raw.profiles.iter().any(|p| p.path == profile) {
+                self.read();
+            }
+            if !self.raw.profiles.iter().any(|p| p.path == profile && p.security == SecurityType::Sae) {
+                return;
+            }
+        }
+        if self.attempts.get(&device).is_some_and(|a| a.timed_out) {
+            return;
+        }
+        let ours = self.attempts.get(&device).is_some_and(|a| a.started || a.active.as_deref() == Some(active.as_str()));
+        let (origin, tried_new_key, ssid) = match self.attempts.get(&device).filter(|_| ours) {
+            Some(a) => (a.origin.clone(), matches!(a.kind, AttemptKind::Trial | AttemptKind::Rekey), a.ssid.clone()),
+            None => {
+                let ssid = self.raw.profiles.iter().find(|p| p.path == profile).map(|p| String::from_utf8_lossy(&p.ssid).into_owned()).unwrap_or_default();
+                (Some(profile.clone()), false, ssid)
+            }
+        };
+        if ssid.is_empty() {
+            return;
+        }
+        let worked = origin.as_deref().and_then(|p| self.saved_profile(p)).is_some_and(|(_, worked)| worked);
+        let key_proven = !tried_new_key && worked;
+        if let Some(attempt) = self.attempts.get_mut(&device).filter(|_| ours) {
+            attempt.deadline = None;
+            attempt.timed_out = true;
+            attempt.deactivated = true;
+            let key = attempt.key.clone();
+            self.pending.remove(&key);
+        }
+        let saved = origin.clone().filter(|_| key_proven);
+        log::info("wifi-menu", &[("state", "password-refused"), ("ssid", &ssid), ("proven", &key_proven.to_string())]);
+        self.record_failure(origin, WifiFailure { reason: 0, ssid, key_proven, auth_rejected: true, timeout: false });
+        self.run_action(NmAction::Deactivate { active });
+        if let Some(connection) = saved {
+            self.run_action(NmAction::BlockAutoconnect { connection });
+        }
+        self.changed = true;
     }
 
     /// Ask NetworkManager for its picture and draw the conclusions a change allows.

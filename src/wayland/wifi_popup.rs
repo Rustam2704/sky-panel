@@ -345,8 +345,9 @@ impl WifiPopup {
         if stale {
             self.collapse();
         }
-        // a network that would not take the key it was given gets its key line at once, once per failure
-        let check: Vec<WifiRowKey> = self.snapshot.rows.iter().filter(|r| r.state == WifiState::Failed("status:check_key".into())).map(|r| r.key.clone()).collect();
+        // a network that would not take the key it was given (or that said so: wpa_supplicant's word) gets its key line at once,
+        // once per failure
+        let check: Vec<WifiRowKey> = self.snapshot.rows.iter().filter(|r| matches!(&r.state, WifiState::Failed(status) if status == "status:check_key" || status == "status:wrong_key")).map(|r| r.key.clone()).collect();
         self.key_asked.retain(|k| check.contains(k));
         if self.expanded.is_none()
             && let Some(key) = check.into_iter().find(|k| !self.key_asked.contains(k))
