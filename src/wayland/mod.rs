@@ -18,7 +18,6 @@ pub mod osd;
 pub mod power_popup;
 pub mod audio_popup;
 pub mod session_popup;
-pub mod favorites_popup;
 pub mod ping_popup;
 pub mod weather_popup;
 pub mod calendar_popup;

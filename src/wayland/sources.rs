@@ -25,7 +25,7 @@ use calloop::{Interest, LoopHandle, Mode, PostAction};
 
 use super::app::App;
 use crate::data::{self, command, gpu, launchers, netq, proc, pulse, sysfs, unity, upower, weather};
-use crate::dbus::{keyboard, plasmashell, popupstate};
+use crate::dbus::{autostart, keyboard, plasmashell, popupstate};
 use crate::items::telegram::TelegramState;
 use crate::items::Feed;
 use crate::log;
@@ -306,6 +306,10 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
             insert_channel(handle, rx, "popup", |app, input| app.popup_input(input));
         }
         Err(e) => log::error("source-failed", &[("source", "popup"), ("error", &e.to_string())]),
+    }
+
+    if let Err(e) = autostart::spawn() {
+        log::error("source-failed", &[("source", "autostart"), ("error", &e.to_string())]);
     }
 
     // keyboard layout: the worker always runs (the layout OSD follows KWin whatever panel.json shows)

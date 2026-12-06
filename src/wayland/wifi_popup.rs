@@ -681,8 +681,7 @@ impl App {
     fn typed_line(&self) -> super::text_input::Typed {
         use super::text_input::Typed;
         if self.wifi_popup.typing() { Typed::Secret }
-        else if (self.own_menus.kind() == Some(super::own_menu::MenuKind::Weather) && self.own_menus.weather.typing())
-            || (self.own_menus.kind() == Some(super::own_menu::MenuKind::Favorites) && self.own_menus.favorites.typing()) { Typed::Plain }
+        else if self.own_menus.kind() == Some(super::own_menu::MenuKind::Weather) && self.own_menus.weather.typing() { Typed::Plain }
         else { Typed::Nothing }
     }
     /// Tell the compositor which line is being typed after an input event, key, fresh data, menu transition, or focus arrival.
@@ -696,8 +695,7 @@ impl App {
                 if self.wifi_popup.text(changes) { self.wifi_paint(); }
             }
             super::text_input::Typed::Plain => {
-                let changed = if self.own_menus.kind() == Some(super::own_menu::MenuKind::Favorites) { self.own_menus.favorites.text(changes) }
-                    else { self.own_menus.weather.text(changes) };
+                let changed = self.own_menus.weather.text(changes);
                 if changed { self.own_menu_paint(); }
             }
             super::text_input::Typed::Nothing => {}
