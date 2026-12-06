@@ -576,6 +576,20 @@ fn a_failure_that_asks_for_the_key_opens_the_key_line_once() {
     assert_eq!(menu.expanded, Some(Expanded::Password(key)), "a new failure asks again");
 }
 
+/// The network itself said the password did not fit (wpa_supplicant): the same key line, once.
+#[test]
+fn a_refused_password_opens_the_key_line_once() {
+    let mut network = row("Gamma");
+    network.state = WifiState::Failed("status:wrong_key".into());
+    let key = network.key.clone();
+    let mut menu = WifiPopup { snapshot: on(vec![network]), ..WifiPopup::default() };
+    menu.refresh();
+    assert_eq!(menu.expanded, Some(Expanded::Password(key)));
+    menu.collapse();
+    menu.refresh();
+    assert_eq!(menu.expanded, None, "the user closed it");
+}
+
 /// The line being typed keeps its row, its place and its network's name when the network vanishes, and says so.
 #[test]
 fn the_key_line_stays_when_its_network_vanishes() {

@@ -94,10 +94,10 @@ fn session(conn: &Connection, events: &mpsc::Sender<NmEvent>, reported: &mut boo
     // subscribe first, then listen, then read the names: nothing that happens between them is lost
     dbus.add_match_rule(MatchRule::builder().msg_type(Type::Signal).sender(WPA)?.build().to_owned())?;
     dbus.add_match_rule(MatchRule::builder().msg_type(Type::Signal).sender(BUS)?.interface(BUS)?.member("NameOwnerChanged")?.path("/org/freedesktop/DBus")?.add_arg(WPA)?.build().to_owned())?;
-    let mut stream = zbus::blocking::MessageIterator::from(conn);
+    let stream = zbus::blocking::MessageIterator::from(conn);
     let mut names = Names { conn, by_path: HashMap::new(), reported };
     names.load();
-    while let Some(next) = stream.next() {
+    for next in stream {
         let msg = match next {
             Ok(msg) => msg,
             Err(zbus::Error::InputOutput(_)) => return Ok(()),
