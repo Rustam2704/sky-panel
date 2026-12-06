@@ -22,7 +22,7 @@
 # NOT in this bench: a startup row (needs a launcher that sends activation feedback) - covered by CARGO (`launchers_then_windows_then_a_startup_
 # through_the_real_window_model`); the urgent window outside its group (a window must be urgent when it enters: CARGO `data::tasks`, `items::dock`).
 SCENARIO_OUTPUTS=2 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
-APP=${PANEL_RUST_DOCK_APP:-org.qt-project.qml6}
+source "$here/lib/state.sh"
 P=rust-bench-pin; O=rust-bench-other; T=rust-bench-third
 scenario_prepare() {
     local apps="$XDG_DATA_HOME/applications" id
@@ -30,8 +30,8 @@ scenario_prepare() {
     for id in "$O" "$T"; do
         printf '[Desktop Entry]\nType=Application\nName=%s\nIcon=application-x-executable\nExec=true\n' "$id" >"$apps/$id.desktop"
     done
-    # the pinned app's entry names the class the qml6 clients have (StartupWMClass is matched against the app id first)
-    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=true\nStartupWMClass=%s\n' "$APP" >"$apps/$P.desktop"
+    # StartupWMClass is matched against the app id before KWin runs.
+    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=true\nStartupWMClass=%s\n' "$BENCH_WINDOW_APP" >"$apps/$P.desktop"
     printf '%s\n' "[\"applications:$P.desktop\",\"applications:$O.desktop\",\"applications:$T.desktop\"]" >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"
     export SKY_DUMP_DOCK="$PANEL_BENCH_DIR/dock-dump.json"
     rm -f "$SKY_DUMP_DOCK"

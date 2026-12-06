@@ -10,7 +10,7 @@
 # so that window comes to the front only if KWin granted the panel's token (the drop's wl_data_device.enter serial).
 # Own launchers.json (P167): the pinned launcher runs the sink, nothing real starts.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
-APP=org.qt-project.qml6
+source "$here/lib/state.sh"
 P=rust-bench-pin
 scenario_prepare() {
     local apps="$XDG_DATA_HOME/applications"
@@ -31,7 +31,7 @@ echo \$\$ >"$PANEL_BENCH_DIR/drop-pid.txt"
 QT_QPA_PLATFORM=wayland exec qml6 "$PANEL_BENCH_DIR/win-rust-bench-dropped.qml"
 SINK
     chmod +x "$PANEL_BENCH_DIR/drop-sink"
-    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=%s %%F\nStartupWMClass=%s\n' "$PANEL_BENCH_DIR/drop-sink" "$APP" >"$apps/$P.desktop"
+    printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=%s %%F\nStartupWMClass=%s\n' "$PANEL_BENCH_DIR/drop-sink" "$BENCH_WINDOW_APP" >"$apps/$P.desktop"
     printf '%s\n' "[\"applications:$P.desktop\"]" >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"
     # DND3: focus stealing prevention Medium in the bench KWin. At Low (the default and the owner's kwinrc) KWin activates every NEW
     # window even without a token (workspace.cpp:957-961); at Medium a new window is activated only with a token KWin granted
