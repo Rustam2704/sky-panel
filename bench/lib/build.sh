@@ -12,3 +12,11 @@ wayland-scanner client-header "$xdgxml" "$out/xdg-shell-client.h"
 wayland-scanner private-code "$xdgxml" "$out/xdg-shell-protocol.c"
 gcc -O1 -Wall -I"$out" -o "$out/input-probe" "$here/input-probe.c" "$out/xdg-shell-protocol.c" $(pkg-config --cflags --libs wayland-client)
 gcc -O1 -Wall -I"$out" -o "$out/fake-input" "$here/fake-input.c" "$out/fake-input-protocol.c" $(pkg-config --cflags --libs wayland-client)
+if [ "${PANEL_BENCH_SCENARIO:-}" = pen ]; then
+    if [ -f /usr/include/kwin/core/inputdevice.h ] && [ -f /usr/include/kwin/input.h ] && [ -f /usr/include/kwin/plugin.h ]; then
+        cmake -S "$here/kwin-pen" -B "$out/kwin-pen-build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$out"
+        cmake --build "$out/kwin-pen-build" -j2
+    else
+        echo 'PEN_BUILD_SKIPPED=missing KWin development headers'
+    fi
+fi

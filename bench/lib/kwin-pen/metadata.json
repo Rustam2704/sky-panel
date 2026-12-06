@@ -1,0 +1,7 @@
+{
+  "KPlugin": {
+    "Id": "skybenchpen",
+    "Name": "Sky bench pen",
+    "EnabledByDefault": false
+  }
+}
