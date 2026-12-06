@@ -35,9 +35,18 @@ EmptyPage {
     // Header's search field forwards keys to the content area's view.
     readonly property Item view: AutostartService.adding ? candidatesView : rowsView
 
-    // "—" (no desktop) and 1..N, one list for all rows
-    readonly property var desktopChoices: ["—"].concat(
-        Array.from({length: AutostartService.state?.desktops || 1}, (_, i) => String(i + 1)))
+    // Column widths shared by the header and every row, so the switches and the desktop boxes line up.
+    readonly property real atLoginWidth: Math.max(atLoginHeader.implicitWidth, switchProbe.implicitWidth)
+    readonly property real desktopWidth: Math.max(desktopHeader.implicitWidth, Kirigami.Units.gridUnit * 4)
+    readonly property real removeWidth: Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 4
+
+    // "—" (no desktop) and 1..N; a row whose desktop is above KWin's count still shows its own number
+    function desktopChoices(desktop: int): var {
+        const count = Math.max(AutostartService.state?.desktops || 1, desktop);
+        return ["—"].concat(Array.from({length: count}, (_, i) => String(i + 1)));
+    }
+
+    PC3.Switch { id: switchProbe; visible: false }
 
     contentItem: Item {
         PC3.Label {
@@ -83,6 +92,28 @@ EmptyPage {
                 }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !AutostartService.adding && (AutostartService.state?.rows?.length ?? 0) > 0
+                spacing: Kirigami.Units.smallSpacing
+                Item { Layout.fillWidth: true }
+                PC3.Label {
+                    id: atLoginHeader
+                    Layout.preferredWidth: root.atLoginWidth
+                    horizontalAlignment: Text.AlignHCenter
+                    text: AutostartService.atLoginLabel
+                    opacity: 0.7
+                }
+                PC3.Label {
+                    id: desktopHeader
+                    Layout.preferredWidth: root.desktopWidth
+                    horizontalAlignment: Text.AlignHCenter
+                    text: AutostartService.desktopLabel
+                    opacity: 0.7
+                }
+                Item { Layout.preferredWidth: root.removeWidth }
+            }
+
             ListView {
                 id: rowsView
                 Layout.fillWidth: true
@@ -117,22 +148,27 @@ EmptyPage {
                             }
                         }
                     }
-                    PC3.Switch {
-                        checked: rowDelegate.modelData.at_login
-                        enabled: rowDelegate.modelData.can_autostart
-                        text: AutostartService.atLoginLabel
-                        onToggled: AutostartService.setAtLogin(rowDelegate.index, checked)
-                    }
-                    PC3.Label {
-                        text: AutostartService.desktopLabel
+                    Item {
+                        Layout.preferredWidth: root.atLoginWidth
+                        implicitHeight: atLoginSwitch.implicitHeight
+                        PC3.Switch {
+                            id: atLoginSwitch
+                            anchors.centerIn: parent
+                            checked: rowDelegate.modelData.at_login
+                            enabled: rowDelegate.modelData.can_autostart
+                            Accessible.name: AutostartService.atLoginLabel + " " + rowDelegate.modelData.name
+                            onToggled: AutostartService.setAtLogin(rowDelegate.index, checked)
+                        }
                     }
                     PC3.ComboBox {
-                        id: desktopCombo
-                        model: root.desktopChoices
+                        Layout.preferredWidth: root.desktopWidth
+                        model: root.desktopChoices(rowDelegate.modelData.desktop)
                         currentIndex: rowDelegate.modelData.desktop
+                        Accessible.name: AutostartService.desktopLabel + " " + rowDelegate.modelData.name
                         onActivated: index => AutostartService.setDesktop(rowDelegate.index, index)
                     }
                     PC3.ToolButton {
+                        Layout.preferredWidth: root.removeWidth
                         icon.name: "list-remove"
                         Accessible.name: "Remove " + rowDelegate.modelData.name
                         onClicked: AutostartService.remove(rowDelegate.index)
