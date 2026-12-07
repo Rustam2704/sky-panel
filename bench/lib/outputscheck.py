@@ -113,7 +113,7 @@ def fingerprint(argv):
         wire_path = cut.name
     live = [d for d in live if d['ns'] == 'dock']
     layers = [d for d in wlcheck.layer_surfaces(wire_path) if d['namespace'] == 'dock' and not d['destroyed']]
-    st, _, _ = surfacecheck.analyse(wire_path)
+    st, _ = surfacecheck.analyse(wire_path)
     out = {}
     for w, l in zip(live, layers):
         s = st[l['surface']]

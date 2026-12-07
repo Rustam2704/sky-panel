@@ -35,7 +35,7 @@ Each panel run writes its own events to `<base>.log` and its Wayland wire trace 
 | scenario | what | result rules |
 |---|---|---|
 | `smoke` | bench boots, helper + `sky-windows` on the private bus, panel (if built) matches R5 rows on 1 output | PASS; panel part SKIPped without binary |
-| `surface` | plan 1.1: R5 rows + first request final + fractional scale, buffer by formula (checker computes it from the trace), viewport, blur, shadow, slide, cursor shape; 2 outputs at 1.0 and 1.4 (`lib/surfacecheck.py`) | needs binary |
+| `surface` | plan 1.1: R5 rows + first request final + fractional scale, buffer by formula (checker computes it from the trace), viewport, blur, shadow, slide, glove cursor after every enter (`set_cursor`, committed surface); 2 outputs at 1.0 and 1.4 (`lib/surfacecheck.py`) | needs binary |
 | `layer` | R5 section 2.1 rows (2 outputs, scale 1.4) + idle commit rate | needs binary |
 | `outputs` | plan 1.2: disable/enable Virtual-1, then Virtual-0 (internal via `SKY_FAKE_INTERNAL_OUTPUT`), then a fast double flap of each, then a client window that follows Virtual-1 away and back (unchanged sky-windows script); after every step live panels from three sources (wire `wl_output.name` of each layer surface's output, `panel-add/remove` lines, roster line) == kscreen-doctor's enabled outputs with the roles of the original rule, R5 + 1.1 rows hold (`lib/outputscheck.py`, `lib/outputs.sh`) | needs binary |
 | `clamshell` | plan 1.2 (OUT-006): internal output off -> only a copy panel, `clamshell=true`; panel cold start with only the external output; internal back -> main again | needs binary |

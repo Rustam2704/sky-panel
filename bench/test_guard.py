@@ -141,7 +141,8 @@ class ParserTest(unittest.TestCase):
 
 
 class SurfaceCheckTest(unittest.TestCase):
-    """surfacecheck.py (plan 1.1) on a real sky-panel trace captured in the bench (2 outputs, scale 1.0 and 1.4)."""
+    """surfacecheck.py (plan 1.1) on a real sky-panel trace captured in the bench (2 outputs, scale 1.0 and 1.4). Captured again 07.12.2026
+    (`bench/run.sh surface`, cut before the bench's teardown): the trace of 04.11 predates the glove cursor (set_shape, no set_cursor)."""
     FIXTURE = LIB / "fixtures" / "sky-panel-1.1-surface.wl.log"
 
     def run_check(self, path, *extra):
