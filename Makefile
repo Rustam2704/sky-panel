@@ -19,6 +19,8 @@ vendor:
 test: bench-check
 	cargo test --locked --features owner-samples
 	cargo clippy --locked --workspace --all-targets -- -D warnings
+	# the Telegram client is off by default; it still has to build
+	cargo clippy --locked --all-targets --features telegram -- -D warnings
 
 build:
 	cargo build --release --locked

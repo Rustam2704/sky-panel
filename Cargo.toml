@@ -63,12 +63,14 @@ sky-testbus = { path = "vendor/setup/rust/sky-testbus" }
 # Consolas font, the GPU mask) run with this feature; `make test` turns it on. Without it they are listed as ignored, so a build
 # where setup is absent (GitHub) runs the rest.
 [features]
-default = ["update", "telegram"]
+default = ["update"]
 # `sky_panel::update` and the program's install/update commands. The programs that take the library by path (the calendar,
 # setup's sky-genmond and open-path) can leave it out with `default-features = false`.
 update = ["dep:rustam-update", "dep:rustam-build"]
 owner-samples = []
 # The panel's own Telegram client (`sky_panel::telegram`): the unread badge counted over all not-muted chats, archive included.
+# Off by default since 07.12.2026 (owner): a session of a personal account on this machine is access to that account. Without it
+# the badge is Telegram Desktop's own count (Unity LauncherEntry): every account logged in there, archive and muted chats out.
 telegram = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender", "dep:grammers-tl-types", "dep:tokio"]
 
 [lints.clippy]
