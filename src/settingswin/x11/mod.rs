@@ -12,6 +12,8 @@
 //! - presenting an existing window ([`App::activation`]) is `_NET_ACTIVE_WINDOW` with source 2 (a pager: i3 switches to it);
 //! - the clipboard is the `CLIPBOARD` selection (`clip.rs`).
 //!
+//! `SKY_X11_TRACE=1` prints every X event the runner reads to stderr (pointer events with their window and position).
+//!
 //! The loop sleeps until the X connection, a worker's [`Waker`], the app's one deadline or a signal wakes it; nothing is polled.
 //! Every event read is applied in a logic pass (a run of pointer moves on one window is one move, as on Wayland), then the windows
 //! that changed are painted once; a window whose last picture the server has not taken yet (`ShmCompletion`) waits for it.
@@ -449,7 +451,13 @@ impl X {
 
     fn handle(&mut self, ev: Event) {
         if self.trace {
-            eprintln!("x11 event {ev:?}");
+            match &ev {
+                Event::ButtonPress(e) | Event::ButtonRelease(e) => {
+                    eprintln!("x11 event button {} {} win 0x{:x} at {},{} root {},{}", e.response_type, e.detail, e.event, e.event_x, e.event_y, e.root_x, e.root_y);
+                }
+                Event::MotionNotify(e) => eprintln!("x11 event motion win 0x{:x} at {},{}", e.event, e.event_x, e.event_y),
+                other => eprintln!("x11 event {other:?}"),
+            }
         }
         match ev {
             Event::Expose(e) if e.count == 0 => {

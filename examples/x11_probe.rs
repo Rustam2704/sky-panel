@@ -6,13 +6,16 @@
 //!   title="…" transient=<id|0> type=<atom name>`;
 //! - `x11_probe shot <file.png> [<window id>]` — the root (or the window) as an RGB PNG; prints `colours=<n distinct>`;
 //! - `x11_probe key <keycode>... [--ctrl] [--shift]` — presses and releases each key with the modifiers held;
+//! - `x11_probe input-rects <window id>` — the number of rectangles of the window's SHAPE input region (0 = no input);
 //! - `x11_probe group <n>` — locks XKB group `n` (0 = the first layout);
+//! - `x11_probe panel <h>` — a dock window `h` px high along the top with its `_NET_WM_STRUT_PARTIAL`, until killed;
 //! - `x11_probe click <x> <y> [button]` / `x11_probe move <x> <y>` — the pointer on the root, by XTEST.
 
 use std::collections::HashSet;
 use std::error::Error;
 
 use x11rb::connection::Connection;
+use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, ImageFormat};
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -139,10 +142,36 @@ fn main() -> R<()> {
             c.xkb_latch_lock_state(core, 0u16.into(), 0u16.into(), true, g, 0u16.into(), false, 0)?;
             c.sync()?;
         }
+        Some("input-rects") => {
+            let win = u32::from_str_radix(args.get(1).ok_or("no window")?.trim_start_matches("0x"), 16)?;
+            let r = c.shape_get_rectangles(win, shape::SK::INPUT)?.reply()?;
+            println!("input-rects={}", r.rectangles.len());
+        }
+        Some("panel") => {
+            // a stand-in for the owner's top panel: a dock window `h` px high across the screen, with its strut
+            let h = u32::try_from(num(1)?)?;
+            let screen = &c.setup().roots[screen];
+            let w = u32::from(screen.width_in_pixels);
+            let win = c.generate_id()?;
+            let aux = xproto::CreateWindowAux::new().background_pixel(0x0012_171a);
+            c.create_window(0, win, root, 0, 0, w as u16, h as u16, 0, xproto::WindowClass::INPUT_OUTPUT, 0, &aux)?;
+            let (ty, dock, strut) = (atom(&c, "_NET_WM_WINDOW_TYPE")?, atom(&c, "_NET_WM_WINDOW_TYPE_DOCK")?, atom(&c, "_NET_WM_STRUT_PARTIAL")?);
+            c.change_property32(xproto::PropMode::REPLACE, win, ty, AtomEnum::ATOM, &[dock])?;
+            c.change_property32(xproto::PropMode::REPLACE, win, strut, AtomEnum::CARDINAL, &[0, 0, h, 0, 0, 0, 0, 0, 0, w - 1, 0, 0])?;
+            c.change_property8(xproto::PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"test-panel\0test-panel\0")?;
+            c.map_window(win)?;
+            c.flush()?;
+            println!("panel=0x{win:x}");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
         Some("move") => fake(&c, xproto::MOTION_NOTIFY_EVENT, 0, root, num(1)? as i16, num(2)? as i16)?,
         Some("click") => {
             let button = if args.len() > 3 { num(3)? as u8 } else { 1 };
             fake(&c, xproto::MOTION_NOTIFY_EVENT, 0, root, num(1)? as i16, num(2)? as i16)?;
+            // a hand rests a moment between moving and pressing
+            std::thread::sleep(std::time::Duration::from_millis(50));
             fake(&c, xproto::BUTTON_PRESS_EVENT, button, root, 0, 0)?;
             fake(&c, xproto::BUTTON_RELEASE_EVENT, button, root, 0, 0)?;
         }

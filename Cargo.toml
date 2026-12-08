@@ -51,7 +51,7 @@ xkbcommon = "0.8"
 # The kit's X11 runner (`settingswin::x11`, feature `x11`): the X protocol in pure Rust (no libxcb, no Xlib), with MIT-SHM for the
 # pictures, XKB for the keyboard's state events, RandR for the monitors, SHAPE for the tooltip's empty input region, the Xcursor
 # theme and the X resource database (Xft.dpi)
-x11rb = { version = "0.13", optional = true, features = ["shm", "xkb", "randr", "shape", "cursor", "resource_manager", "render", "xinput", "xtest"] }
+x11rb = { version = "0.13", optional = true, features = ["shm", "xkb", "randr", "shape", "cursor", "resource_manager", "render", "xtest"] }
 
 # The shared install-and-update library of rustam (versions/current/previous, the signed update list, download and check):
 # the panel is installed and updated by the same code as rustam and the calendar. Pinned by commit of the public repository.
