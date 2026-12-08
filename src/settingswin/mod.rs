@@ -35,6 +35,8 @@ pub mod ui;
 #[cfg(feature = "update")]
 mod updates;
 pub mod wl;
+#[cfg(feature = "x11")]
+pub mod x11;
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
