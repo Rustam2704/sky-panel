@@ -136,6 +136,14 @@ pub fn popup_origin(role: &Role, size: (u32, u32), parent: (i32, i32), scale: f6
     }
 }
 
+/// Where to ask for a toplevel of `px` device px so that it and its window-manager frame (`[left, right, top, bottom]`) are
+/// centred in the work area `area`: the frame's top-left (with NorthWest gravity the position asked for is the frame's, ICCCM
+/// 4.1.2.3), never left of or above the area.
+pub fn frame_origin(area: [i32; 4], px: (u32, u32), frame: [i32; 4]) -> (i32, i32) {
+    let (w, h) = (px.0 as i32 + frame[0] + frame[1], px.1 as i32 + frame[2] + frame[3]);
+    (area[0] + (area[2] - w).max(0) / 2, area[1] + (area[3] - h).max(0) / 2)
+}
+
 /// The monitor (`[x, y, w, h]`) of `monitors` that holds the point `at`, else the one nearest to it, else the whole `screen`.
 pub fn monitor_at(monitors: &[[i32; 4]], at: (i32, i32), screen: [i32; 4]) -> [i32; 4] {
     let inside = |m: &[i32; 4]| at.0 >= m[0] && at.0 < m[0] + m[2] && at.1 >= m[1] && at.1 < m[1] + m[3];
@@ -365,6 +373,15 @@ mod tests {
         // a strut that eats everything is ignored
         let huge = Strut::from_values(&[0, 0, 5000, 0]).expect("strut");
         assert_eq!(work_area([0, 0, 800, 600], (800, 600), &[huge]), [0, 0, 800, 600]);
+    }
+
+    #[test]
+    fn the_frame_is_centred_in_the_work_area() {
+        // the laptop under a 66 px panel, i3's frame 3, 3, 32, 3: a 2250 x 1462 window and its frame fill the height exactly
+        assert_eq!(frame_origin([0, 66, 2560, 1534], (2250, 1499), [3, 3, 32, 3]), (152, 66));
+        assert_eq!(frame_origin([0, 66, 2560, 1534], (960, 600), [3, 3, 32, 3]), (797, 66 + (1534 - 635) / 2));
+        // larger than the area: at its top-left
+        assert_eq!(frame_origin([0, 66, 800, 600], (2000, 2000), [0; 4]), (0, 66));
     }
 
     #[test]

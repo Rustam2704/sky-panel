@@ -75,6 +75,8 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE_TOOLTIP,
         _NET_ACTIVE_WINDOW,
         _NET_WORKAREA,
+        _NET_FRAME_EXTENTS,
+        _NET_REQUEST_FRAME_EXTENTS,
         _NET_WM_STRUT,
         _NET_WM_STRUT_PARTIAL,
         _XKB_RULES_NAMES,
@@ -170,6 +172,8 @@ pub(super) struct X {
     loop_handle: LoopHandle<'static, X>,
     timer: Option<(Instant, RegistrationToken)>,
     fired: Option<Instant>,
+    /// the window manager's frame around a toplevel ([`X::frame_extents`])
+    extents: Option<[u32; 4]>,
     /// `SKY_X11_TRACE` is set: every X event is printed to stderr
     trace: bool,
 }
@@ -292,6 +296,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
         loop_handle: handle,
         timer: None,
         fired: None,
+        extents: None,
         trace: env("SKY_X11_TRACE").is_some(),
     };
     x.load_keymap();
@@ -826,20 +831,24 @@ impl X {
     fn create_toplevel(&mut self, spec: &SurfaceSpec, parent: Option<SurfaceId>) -> Option<(xproto::Window, Kind, (u32, u32), (u32, u32), Option<(u32, u32)>)> {
         let pointer = self.conn.query_pointer(self.root).ok().and_then(|c| c.reply().ok()).map_or((0, 0), |r| (i32::from(r.root_x), i32::from(r.root_y)));
         let area = self.work_area_at(pointer);
-        let bounds = (to_logical(area[2].max(1) as u32, self.scale), to_logical(area[3].max(1) as u32, self.scale));
-        let (w, h) = self.app.size(spec.id, Some(bounds));
-        let min = self.app.min_size(spec.id, &mut self.ui, w);
-        let (mw, mh) = min.unwrap_or((1, 1));
-        let size = (w.max(mw).max(1), h.max(mh).max(1));
-        let px = (to_px(size.0, self.scale), to_px(size.1, self.scale));
-        let x = area[0] + (area[2] - px.0 as i32).max(0) / 2;
-        let y = area[1] + (area[3] - px.1 as i32).max(0) / 2;
         let attrs = CreateWindowAux::new()
             .background_pixel(self.background)
             .bit_gravity(xproto::Gravity::NORTH_WEST)
             .event_mask(Self::event_mask(false))
             .cursor(self.cursor(Cursor::Default));
-        let win = self.new_window(x, y, px, &attrs)?;
+        let win = self.new_window(area[0], area[1], (1, 1), &attrs)?;
+        // the window manager's frame around it (title bar, borders): the app's bounds are the work area without it
+        let [fl, fr, ft, fb] = self.frame_extents(win).unwrap_or([0; 4]).map(|v| v as i32);
+        let bounds = (to_logical((area[2] - fl - fr).max(1) as u32, self.scale), to_logical((area[3] - ft - fb).max(1) as u32, self.scale));
+        let (w, h) = self.app.size(spec.id, Some(bounds));
+        let min = self.app.min_size(spec.id, &mut self.ui, w);
+        let (mw, mh) = min.unwrap_or((1, 1));
+        let size = (w.max(mw).max(1), h.max(mh).max(1));
+        let px = (to_px(size.0, self.scale), to_px(size.1, self.scale));
+        // the frame centred in the work area: with NorthWest gravity the position asked for is the frame's (ICCCM 4.1.2.3)
+        let (x, y) = logic::frame_origin(area, px, [fl, fr, ft, fb]);
+        let aux = ConfigureWindowAux::new().x(x).y(y).width(px.0).height(px.1);
+        let _ = self.conn.configure_window(win, &aux);
         let a = &self.atoms;
         let c = &self.conn;
         self.set_title(win, &spec.title);
@@ -858,6 +867,34 @@ impl X {
         self.set_parent(win, pw);
         let _ = c.map_window(win);
         Some((win, Kind::Top { parent }, size, px, min))
+    }
+
+    /// The frame the window manager puts around a toplevel, `[left, right, top, bottom]` device px: asked once with
+    /// `_NET_REQUEST_FRAME_EXTENTS` for a window not yet mapped (i3 answers with `_NET_FRAME_EXTENTS`; up to 100 ms are given
+    /// to it) and kept for later toplevels. `None` from a window manager that does not answer.
+    fn frame_extents(&mut self, win: xproto::Window) -> Option<[u32; 4]> {
+        if self.extents.is_some() {
+            return self.extents;
+        }
+        let ask = ClientMessageEvent::new(32, win, self.atoms._NET_REQUEST_FRAME_EXTENTS, [0, 0, 0, 0, 0]);
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        self.conn.send_event(false, self.root, mask, ask).ok()?;
+        self.conn.flush().ok()?;
+        for _ in 0..20 {
+            let got = self
+                .conn
+                .get_property(false, win, self.atoms._NET_FRAME_EXTENTS, AtomEnum::CARDINAL, 0, 4)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().map(|v| v.collect::<Vec<u32>>()))
+                .filter(|v| v.len() == 4);
+            if let Some(v) = got {
+                self.extents = Some([v[0], v[1], v[2], v[3]]);
+                return self.extents;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
     }
 
     /// An override-redirect window for a popup or tooltip of `parent`, placed by [`popup_origin`] on the monitor of its anchor;
