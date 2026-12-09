@@ -659,10 +659,10 @@ impl X {
             Event::SelectionNotify(e) => self.selection_notify(&e),
             Event::SelectionClear(e) => self.selection_clear(&e),
             Event::ShmCompletion(e) => {
-                if let Some(i) = self.by_win(e.drawable) {
-                    if put_matches(self.surfs[i].put, e.sequence) {
-                        self.surfs[i].put = None;
-                    }
+                if let Some(i) = self.by_win(e.drawable)
+                    && put_matches(self.surfs[i].put, e.sequence)
+                {
+                    self.surfs[i].put = None;
                 }
             }
             Event::Error(e) => {
