@@ -137,7 +137,7 @@ struct Surf {
 
 /// The runner's state.
 pub(super) struct X {
-    conn: RustConnection,
+    conn: Rc<RustConnection>,
     atoms: Atoms,
     root: xproto::Window,
     root_size: (u32, u32),
@@ -230,6 +230,8 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
     let log_name = app.log_name();
 
     let (conn, screen_num) = x11rb::connect(None)?;
+    let conn = Rc::new(conn);
+    let mut grab_guard = GrabGuard { conn: Rc::clone(&conn), released: false };
     let atoms = Atoms::new(&conn)?.reply()?;
     let setup = conn.setup();
     let screen = setup.roots.get(screen_num).ok_or("no such X screen")?;
@@ -347,6 +349,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
             break;
         }
     }
+    grab_guard.release();
     x.app.shutdown();
     for s in std::mem::take(&mut x.surfs) {
         x.release(s);
@@ -359,6 +362,29 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
 /// The kit's modifiers of an X event state.
 fn mods_of(state: u16) -> Mods {
     Mods { shift: state & 1 != 0, ctrl: state & 4 != 0, alt: state & 8 != 0 }
+}
+
+/// Releases both server grabs on normal exit, early returns and panic unwind.
+struct GrabGuard {
+    conn: Rc<RustConnection>,
+    released: bool,
+}
+
+impl GrabGuard {
+    fn release(&mut self) {
+        if !self.released {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            let _ = self.conn.flush();
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for GrabGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 fn trace_enabled(value: Option<&str>) -> bool {
