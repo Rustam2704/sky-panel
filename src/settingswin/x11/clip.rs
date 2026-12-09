@@ -22,7 +22,13 @@ use crate::log;
 pub(super) struct Paste {
     pub(super) id: SurfaceId,
     pub(super) target: xproto::Atom,
+    pub(super) time: xproto::Timestamp,
     pub(super) incr: Option<Vec<u8>>,
+}
+
+fn matches_paste(p: &Paste, e: &SelectionNotifyEvent, requestor: xproto::Window, selection: xproto::Atom, property: xproto::Atom) -> bool {
+    e.requestor == requestor && e.selection == selection && e.target == p.target && e.time == p.time
+        && (e.property == property || e.property == x11rb::NONE)
 }
 
 /// The text of a selection property of `kind` (`UTF8_STRING` and the MIME type are UTF-8, `STRING` is Latin-1).
@@ -57,7 +63,7 @@ impl X {
         }
         let target = self.atoms.UTF8_STRING;
         if self.request_paste(target).is_some() {
-            self.pasting = Some(Paste { id, target, incr: None });
+            self.pasting = Some(Paste { id, target, time: self.time, incr: None });
         }
     }
 
@@ -80,10 +86,10 @@ impl X {
     /// The owner answered a paste: the property is read (and deleted, which is also the go of an `INCR` transfer); no property =
     /// the owner could not give that type, UTF-8 is tried once more as `STRING`.
     pub(super) fn selection_notify(&mut self, e: &SelectionNotifyEvent) {
-        if e.requestor != self.clip_win || e.selection != self.atoms.CLIPBOARD {
+        let Some(p) = self.pasting.as_mut() else { return };
+        if !matches_paste(p, e, self.clip_win, self.atoms.CLIPBOARD, self.atoms.SKY_CLIP) {
             return;
         }
-        let Some(p) = self.pasting.as_mut() else { return };
         if e.property == x11rb::NONE {
             if p.target == self.atoms.UTF8_STRING {
                 p.target = AtomEnum::STRING.into();
@@ -185,7 +191,24 @@ impl X {
 
 #[cfg(test)]
 mod tests {
-    use super::decode;
+    use super::*;
+
+    #[test]
+    fn selection_notify_must_match_the_pending_request() {
+        let p = Paste { id: 1, target: 10, time: 123, incr: None };
+        let mut e = SelectionNotifyEvent { response_type: xproto::SELECTION_NOTIFY_EVENT, sequence: 0, time: 123, requestor: 2, selection: 3, target: 10, property: 4 };
+        assert!(matches_paste(&p, &e, 2, 3, 4));
+        e.time = 122;
+        assert!(!matches_paste(&p, &e, 2, 3, 4));
+        e.time = 123;
+        e.target = 11;
+        assert!(!matches_paste(&p, &e, 2, 3, 4));
+        e.target = 10;
+        e.property = 5;
+        assert!(!matches_paste(&p, &e, 2, 3, 4));
+        e.property = x11rb::NONE;
+        assert!(matches_paste(&p, &e, 2, 3, 4));
+    }
 
     #[test]
     fn a_pasted_property_is_utf8_or_latin1() {
