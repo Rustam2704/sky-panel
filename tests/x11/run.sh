@@ -28,7 +28,8 @@ if [ "${1:-}" != "--inside" ]; then
   XVFB=$!
   for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
   export DISPLAY=":$N" HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK/run" XDG_CONFIG_HOME="$WORK/home/.config"
-  unset WAYLAND_DISPLAY
+  # the caller's i3 / sway socket must not reach the private i3: with the desktop's I3SOCK it refuses to start
+  unset WAYLAND_DISPLAY I3SOCK SWAYSOCK
   echo 'Xft.dpi: 144' | xrdb -nocpp -merge
   printf 'font pango:monospace 10\nfor_window [all] floating enable, border normal 2\nfocus_follows_mouse no\n' >"$WORK/i3.config"
   i3 -c "$WORK/i3.config" >"$WORK/i3.log" 2>&1 &
