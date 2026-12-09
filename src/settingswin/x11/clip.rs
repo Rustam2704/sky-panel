@@ -18,6 +18,12 @@ use super::super::surface::SurfaceId;
 use super::X;
 use crate::log;
 
+const MAX_PASTE: usize = 16 * 1024 * 1024;
+
+fn fits_paste(existing: usize, chunk: usize, bytes_after: u32) -> bool {
+    bytes_after == 0 && existing.checked_add(chunk).is_some_and(|n| n <= MAX_PASTE)
+}
+
 /// A paste on its way: the surface it goes to, the type asked for, the pieces of an `INCR` transfer.
 pub(super) struct Paste {
     pub(super) id: SurfaceId,
@@ -43,6 +49,10 @@ fn decode(bytes: &[u8], latin: bool) -> String {
 impl X {
     fn clip_error(&self, error: &str) {
         log::error(&format!("{}-clipboard", self.log_name), &[("error", error)]);
+    }
+
+    fn clip_too_large(&self) {
+        log::warn(&format!("{}-clipboard", self.log_name), &[("error", "paste exceeds 16 MiB")]);
     }
 
     /// Ctrl+C / Ctrl+X in a field: the runner's window owns `CLIPBOARD` with `text` from now on.
@@ -135,14 +145,24 @@ impl X {
                 self.pasted(id, &decode(&bytes, latin));
             }
         } else if let Some(Paste { incr: Some(bytes), .. }) = self.pasting.as_mut() {
-            bytes.extend_from_slice(&reply.value);
+            if fits_paste(bytes.len(), reply.value.len(), 0) {
+                bytes.extend_from_slice(&reply.value);
+            } else {
+                self.pasting = None;
+                self.clip_too_large();
+            }
         }
     }
 
     fn read_clip_property(&self) -> Option<xproto::GetPropertyReply> {
-        let cookie = self.conn.get_property(true, self.clip_win, self.atoms.SKY_CLIP, AtomEnum::ANY, 0, u32::MAX / 4);
+        let cookie = self.conn.get_property(true, self.clip_win, self.atoms.SKY_CLIP, AtomEnum::ANY, 0, (MAX_PASTE / 4 + 1) as u32);
         match cookie.map_err(|e| e.to_string()).and_then(|c| c.reply().map_err(|e| e.to_string())) {
-            Ok(r) => Some(r),
+            Ok(r) if fits_paste(0, r.value.len(), r.bytes_after) => Some(r),
+            Ok(_) => {
+                let _ = self.conn.delete_property(self.clip_win, self.atoms.SKY_CLIP);
+                self.clip_too_large();
+                None
+            }
             Err(e) => {
                 self.clip_error(&format!("read: {e}"));
                 None
@@ -192,6 +212,15 @@ impl X {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_limit_covers_one_property_and_all_incr_chunks() {
+        assert!(fits_paste(0, MAX_PASTE, 0));
+        assert!(!fits_paste(0, MAX_PASTE + 1, 0));
+        assert!(!fits_paste(0, 1, 1));
+        assert!(fits_paste(MAX_PASTE - 1, 1, 0));
+        assert!(!fits_paste(MAX_PASTE - 1, 2, 0));
+    }
 
     #[test]
     fn selection_notify_must_match_the_pending_request() {
