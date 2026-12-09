@@ -818,7 +818,7 @@ impl X {
     fn new_window(&self, x: i32, y: i32, px: (u32, u32), attrs: &CreateWindowAux) -> Option<xproto::Window> {
         let win = self.conn.generate_id().ok()?;
         let clamp16 = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        let (w, h) = (px.0.min(u32::from(u16::MAX)) as u16, px.1.min(u32::from(u16::MAX)) as u16);
+        let (w, h) = (px.0 as u16, px.1 as u16);
         let made = self.conn.create_window(self.depth, win, self.root, clamp16(x), clamp16(y), w, h, 0, WindowClass::INPUT_OUTPUT, self.visual, attrs);
         if let Err(e) = made {
             self.warn("window", &e.to_string());

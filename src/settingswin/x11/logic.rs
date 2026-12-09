@@ -20,9 +20,10 @@ pub fn scale_choice(sky_scale: Option<&str>, xsettings_dpi: Option<f64>, xft_dpi
     (s * 120.0).round() / 120.0
 }
 
-/// Logical px to device px at `scale` (at least 1).
+/// Logical px to the physical X window size at `scale` (1..=u16::MAX). This is the single size clamp shared by window,
+/// pixmap, SHM segment and PutImage.
 pub fn to_px(logical: u32, scale: f64) -> u32 {
-    ((f64::from(logical) * scale).round() as u32).max(1)
+    ((f64::from(logical) * scale).round() as u32).clamp(1, u32::from(u16::MAX))
 }
 
 /// Device px to logical px at `scale` (at least 1).
@@ -272,6 +273,13 @@ pub fn rows_per_request(width: u32, max_bytes: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_window_size_fits_the_x_protocol() {
+        assert_eq!(to_px(0, 1.0), 1);
+        assert_eq!(to_px(640, 1.5), 960);
+        assert_eq!(to_px(u32::MAX, 4.0), u32::from(u16::MAX));
+    }
 
     #[test]
     fn work_area_uses_the_current_desktop_and_bounds_checks_it() {
