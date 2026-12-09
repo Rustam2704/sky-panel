@@ -1148,13 +1148,24 @@ impl X {
             let fire = move |_: Instant, _: &mut (), x: &mut X| {
                 x.timer = None;
                 x.fired = Some(at);
-                let now = Instant::now();
+                // the timer may wake a little before its deadline: what was due at `at` is due now
+                let now = Instant::now().max(at);
                 if clip::incr_expired(x.pasting.as_ref().and_then(|p| p.deadline), now) {
                     x.pasting = None;
                     x.warn("clipboard", "INCR paste timed out");
                 }
-                if x.surfs.iter().any(|s| s.put.is_some_and(|(_, deadline)| deadline <= now)) {
-                    x.fallback_from_shm("ShmCompletion timed out");
+                // a completion that never came (a server too slow or a lost event) frees its surface for the next picture; MIT-SHM
+                // stays on: only an X error of a put turns it off (`fallback_from_shm`)
+                let mut stale = false;
+                for s in &mut x.surfs {
+                    if s.put.is_some_and(|(_, deadline)| deadline <= now) {
+                        s.put = None;
+                        s.dirty = true;
+                        stale = true;
+                    }
+                }
+                if stale {
+                    x.warn("shm", "ShmCompletion timed out");
                 }
                 if x.app.deadline().is_some_and(|deadline| deadline <= now) {
                     x.app.timer();
