@@ -108,7 +108,9 @@ impl X {
         }
         if e.property == x11rb::NONE {
             if p.target == self.atoms.UTF8_STRING {
+                // the second request carries the time of now (a key release may have moved it): its answer must match that
                 p.target = AtomEnum::STRING.into();
+                p.time = self.time;
                 if self.request_paste(AtomEnum::STRING.into()).is_none() {
                     self.pasting = None;
                 }
