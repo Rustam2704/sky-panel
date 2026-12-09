@@ -16,7 +16,20 @@ use super::surface::App;
 /// (a plain X11 or Wayland session) starts with [`crate::theme::BUILT_IN`] rather than without a window.
 pub fn theme_text() -> String {
     let path = crate::theme::theme_path(|k| std::env::var(k).ok());
-    path.and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| serde_json::from_str::<serde_json::Value>(t).is_ok()).unwrap_or_else(|| crate::theme::BUILT_IN.to_string())
+    let fallback = |path: &str, reason: &str| {
+        eprintln!("theme-fallback path={path} reason={reason}");
+        crate::theme::BUILT_IN.to_string()
+    };
+    let Some(path) = path else { return fallback("none", "missing") };
+    let name = path.display().to_string();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(_) => text,
+            Err(e) => fallback(&name, &format!("invalid json: {e}")),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fallback(&name, "missing"),
+        Err(e) => fallback(&name, &format!("unreadable: {e}")),
+    }
 }
 
 /// A key as the kit's events: Ctrl+letter is `Key::Char`, named keys are `Key`s, other text is `Ev::Text`.
