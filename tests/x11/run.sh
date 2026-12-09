@@ -57,6 +57,7 @@ check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; f
 # waits up to 10 s for a command to succeed
 wait_for() { for _ in $(seq 50); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 line() { "$P" tree | grep -- "$1" | head -1; }
+window_gone() { local tree; tree=$("$P" tree) || return 1; ! grep -q -- "$1" <<<"$tree"; }
 field() { echo "$1" | awk -v n="$2" '{print $n}'; }
 # device px of a logical offset at scale 1.5
 px() { python3 -c "print(round(($*) * 1.5))"; }
@@ -109,7 +110,7 @@ DLG=$(line 'title="Demo dialog"')
 check "the dialog is a second window, transient for the main one" grep -q "transient=$(field "$MAIN" 1) type=_NET_WM_WINDOW_TYPE_DIALOG" <<<"$DLG"
 "$P" shot "$SHOTS/demo-dialog.png" >/dev/null
 "$P" key 9
-check "Escape closes the dialog" wait_for bash -c "! '$P' tree | grep -q 'title=\"Demo dialog\"'"
+check "Escape closes the dialog" wait_for window_gone 'title="Demo dialog"'
 
 # the menu: a grabbing popup under its button, closed by a press outside the app and by a press on the main window
 "$P" click $((X + $(px 250))) $((Y + $(px 117)))
@@ -119,11 +120,11 @@ check "the menu opens under its button ($(field "$MENU" 4),$(field "$MENU" 5))" 
 "$P" shot "$SHOTS/demo-menu.png" >/dev/null
 "$P" click 20 1580
 check "a press outside the app closes the menu (popup_done)" wait_for grep -qx 'popup-done 2' "$WORK/demo.out"
-check "no popup window is left" wait_for bash -c "! '$P' tree | grep -q 'POPUP_MENU'"
+check "no popup window is left" wait_for window_gone 'POPUP_MENU'
 "$P" click $((X + $(px 250))) $((Y + $(px 117)))
 wait_for bash -c "'$P' tree | grep -q 'POPUP_MENU'"
 "$P" key 9
-check "Escape closes the menu" wait_for bash -c "! '$P' tree | grep -q 'POPUP_MENU'"
+check "Escape closes the menu" wait_for window_gone 'POPUP_MENU'
 "$P" click $((X + $(px 250))) $((Y + $(px 117)))
 wait_for bash -c "'$P' tree | grep -q 'POPUP_MENU'"; sleep 0.5
 # the middle of the second row: the menu's top + its 4 px pad + one 26 px row + half a row
