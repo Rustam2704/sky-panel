@@ -147,6 +147,7 @@ pub(super) struct X {
     scale: f64,
     /// MIT-SHM is used (the server attached a segment of this process)
     shm: bool,
+    shape: bool,
     background: u32,
     surfs: Vec<Surf>,
     /// the toplevel with the X input focus, and the grabbing popup the pointer and keyboard are grabbed for
@@ -244,6 +245,10 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
     let (xsettings, xft) = session_dpi(&conn, &atoms, screen_num);
     let scale = scale_choice(env("SKY_SCALE").as_deref(), xsettings, xft);
     let shm = env("SKY_X11_SHM").as_deref() != Some("0") && conn.shm_query_version().ok().and_then(|c| c.reply().ok()).is_some();
+    let shape = conn.shape_query_version().ok().and_then(|c| c.reply().ok()).is_some();
+    if !shape {
+        log::warn(&format!("{log_name}-x11"), &[("error", "SHAPE unavailable; tooltips disabled")]);
+    }
     // the group of every key event (state bits 13-14) is the XKB one only for a client that uses the extension
     match conn.xkb_use_extension(1, 0).map_err(|e| e.to_string()).and_then(|c| c.reply().map_err(|e| e.to_string())) {
         Ok(reply) if reply.supported => {
@@ -282,6 +287,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
         msb,
         scale,
         shm,
+        shape,
         background,
         surfs: Vec::new(),
         x_focus: None,
@@ -919,6 +925,9 @@ impl X {
     /// a tooltip gets an empty input region. The grab follows in [`regrab`](Self::regrab).
     #[allow(clippy::type_complexity)]
     fn create_popup(&mut self, spec: &SurfaceSpec, parent: SurfaceId, grab: bool, tooltip: bool) -> Option<(xproto::Window, Kind, (u32, u32), (u32, u32), Option<(u32, u32)>)> {
+        if tooltip && !self.shape {
+            return None;
+        }
         let j = self.index(parent).filter(|_| parent != spec.id)?;
         let (w, h) = self.app.size(spec.id, None);
         let (w, h) = match self.app.min_size(spec.id, &mut self.ui, w) {
