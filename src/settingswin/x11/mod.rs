@@ -403,9 +403,10 @@ impl X {
         }
     }
 
-    /// Handles every event the connection has now (without waiting).
+    /// Handles a bounded batch, then gives the app a pass. The outer loop checks x11rb's buffered events before sleeping.
     fn pump(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Some(ev) = self.conn.poll_for_event()? {
+        for _ in 0..256 {
+            let Some(ev) = self.conn.poll_for_event()? else { break };
             self.handle(ev);
         }
         Ok(())
