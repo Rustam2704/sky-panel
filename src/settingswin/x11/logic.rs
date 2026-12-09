@@ -30,6 +30,13 @@ pub fn to_logical(px: u32, scale: f64) -> u32 {
     ((f64::from(px) / scale).round() as u32).max(1)
 }
 
+/// Select the current desktop's EWMH work area, falling back to desktop zero for invalid indices.
+pub fn desktop_work_area(values: &[u32], desktop: u32) -> Option<[i32; 4]> {
+    let first = values.get(0..4)?;
+    let area = usize::try_from(desktop).ok().and_then(|n| n.checked_mul(4)).and_then(|n| values.get(n..n + 4)).unwrap_or(first);
+    Some([area[0] as i32, area[1] as i32, area[2] as i32, area[3] as i32])
+}
+
 /// The `Xft/DPI` of an `_XSETTINGS_SETTINGS` property (the XSETTINGS manager's settings), in dots per inch (`None` when absent or
 /// the data is not XSETTINGS). The value is an integer in 1/1024 dpi.
 pub fn xsettings_dpi(data: &[u8]) -> Option<f64> {
@@ -265,6 +272,15 @@ pub fn rows_per_request(width: u32, max_bytes: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_area_uses_the_current_desktop_and_bounds_checks_it() {
+        let values = [0, 20, 100, 80, 0, 30, 100, 70];
+        assert_eq!(desktop_work_area(&values, 1), Some([0, 30, 100, 70]));
+        assert_eq!(desktop_work_area(&values, 2), Some([0, 20, 100, 80]));
+        assert_eq!(desktop_work_area(&values, u32::MAX), Some([0, 20, 100, 80]));
+        assert_eq!(desktop_work_area(&[], 0), None);
+    }
 
     #[test]
     fn the_scale_comes_from_sky_scale_then_xsettings_then_xft_dpi() {

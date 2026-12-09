@@ -75,6 +75,7 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE_TOOLTIP,
         _NET_ACTIVE_WINDOW,
         _NET_WORKAREA,
+        _NET_CURRENT_DESKTOP,
         _NET_FRAME_EXTENTS,
         _NET_REQUEST_FRAME_EXTENTS,
         _NET_WM_STRUT,
@@ -720,12 +721,15 @@ impl X {
         let monitor = monitor_at(&self.monitors(), at, screen);
         let published = self
             .conn
-            .get_property(false, self.root, self.atoms._NET_WORKAREA, AtomEnum::CARDINAL, 0, 4)
+            .get_property(false, self.root, self.atoms._NET_WORKAREA, AtomEnum::CARDINAL, 0, 1024)
             .ok()
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|v| v.collect::<Vec<u32>>()))
-            .filter(|v| v.len() == 4)
-            .map(|v| [v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32]);
+            .and_then(|v| {
+                let desktop = self.conn.get_property(false, self.root, self.atoms._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, 0, 1)
+                    .ok().and_then(|c| c.reply().ok()).and_then(|r| r.value32().and_then(|mut v| v.next())).unwrap_or(0);
+                logic::desktop_work_area(&v, desktop)
+            });
         if let Some(w) = published {
             let (l, t) = (w[0].max(monitor[0]), w[1].max(monitor[1]));
             let (r, b) = ((w[0] + w[2]).min(monitor[0] + monitor[2]), (w[1] + w[3]).min(monitor[1] + monitor[3]));
