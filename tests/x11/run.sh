@@ -60,7 +60,7 @@ pss_kb() { awk '/^Pss:/ {print $2}' "/proc/$1/smaps_rollup"; }
 setxkbmap -layout us,ru
 "$P" group 0
 
-SKY_X11_TRACE=${SKY_X11_TRACE:-} "$DEMO" >"$WORK/demo.out" 2>"$WORK/demo.err" &
+"$DEMO" >"$WORK/demo.out" 2>"$WORK/demo.err" &
 APP=$!
 wait_for grep -q 'kit-demo-window state=drawn' "$WORK/demo.err"
 MAIN=$(line 'title="Sky kit demo"')

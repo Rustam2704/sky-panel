@@ -297,7 +297,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
         timer: None,
         fired: None,
         extents: None,
-        trace: env("SKY_X11_TRACE").is_some(),
+        trace: trace_enabled(env("SKY_X11_TRACE").as_deref()),
     };
     x.load_keymap();
     log::info(&format!("{log_name}-x11"), &[("scale", &scale.to_string()), ("shm", if shm { "yes" } else { "no" })]);
@@ -343,6 +343,10 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
 /// The kit's modifiers of an X event state.
 fn mods_of(state: u16) -> Mods {
     Mods { shift: state & 1 != 0, ctrl: state & 4 != 0, alt: state & 8 != 0 }
+}
+
+fn trace_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 impl Drop for Segment {
@@ -1274,6 +1278,14 @@ fn hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_requires_a_nonzero_nonempty_value() {
+        assert!(!trace_enabled(None));
+        assert!(!trace_enabled(Some("")));
+        assert!(!trace_enabled(Some("0")));
+        assert!(trace_enabled(Some("1")));
+    }
 
     #[test]
     fn the_x_state_is_the_kits_modifiers() {
