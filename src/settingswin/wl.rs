@@ -79,7 +79,7 @@ pub use super::ui::Ui;
 const BTN_LEFT: u32 = 0x110;
 
 impl From<Shape> for Cursor {
-    /// The kit's shape of a `wp_cursor_shape_v1` shape: the ones the kit draws with; every other is the arrow.
+    /// The kit's shape of a `wp_cursor_shape_v1` shape: text and pointer are mapped; every other shape becomes the arrow.
     fn from(shape: Shape) -> Cursor {
         match shape {
             Shape::Text => Cursor::Text,

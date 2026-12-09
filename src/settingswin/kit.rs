@@ -256,7 +256,7 @@ impl<'a> Gui<'a> {
 
     /// Asks for the pointer shape `shape` in this pass (an I-beam over a field, ...): a widget calls it while the pointer is over it
     /// (`hit`); the last call of the pass wins, a pass without a call means the default arrow (`GuiState::cursor`).
-    /// Takes a [`Cursor`] or, as before, a `wp_cursor_shape_v1` shape (`Shape::Text`).
+    /// Takes a [`Cursor`] or a `wp_cursor_shape_v1` shape. Only text and pointer shapes are mapped; other shapes become the arrow.
     pub fn set_cursor(&mut self, shape: impl Into<Cursor>) {
         self.st.cursor = Some(shape.into());
     }
