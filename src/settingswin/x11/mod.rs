@@ -795,9 +795,27 @@ impl X {
         };
         let gc = match self.conn.generate_id() {
             Ok(gc) => gc,
-            Err(e) => return self.warn("draw", &e.to_string()),
+            Err(e) => {
+                let _ = self.conn.destroy_window(win);
+                self.warn("draw", &e.to_string());
+                if matches!(kind, Kind::Pop { .. }) {
+                    self.dismissed.push(spec.id);
+                    self.app.popup_done(spec.id);
+                    self.dirty_all();
+                }
+                return;
+            }
         };
-        let _ = self.conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
+        if let Err(e) = self.conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0)).map_err(|e| e.to_string()).and_then(|c| c.check().map_err(|e| e.to_string())) {
+            let _ = self.conn.destroy_window(win);
+            self.warn("draw", &e.to_string());
+            if matches!(kind, Kind::Pop { .. }) {
+                self.dismissed.push(spec.id);
+                self.app.popup_done(spec.id);
+                self.dirty_all();
+            }
+            return;
+        }
         let mut gst = GuiState::default();
         gst.clipboard = true;
         self.surfs.push(Surf {
@@ -835,9 +853,11 @@ impl X {
         let win = self.conn.generate_id().ok()?;
         let clamp16 = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         let (w, h) = (px.0 as u16, px.1 as u16);
-        let made = self.conn.create_window(self.depth, win, self.root, clamp16(x), clamp16(y), w, h, 0, WindowClass::INPUT_OUTPUT, self.visual, attrs);
+        let made = self.conn.create_window(self.depth, win, self.root, clamp16(x), clamp16(y), w, h, 0, WindowClass::INPUT_OUTPUT, self.visual, attrs)
+            .map_err(|e| e.to_string()).and_then(|c| c.check().map_err(|e| e.to_string()));
         if let Err(e) = made {
             self.warn("window", &e.to_string());
+            let _ = self.conn.destroy_window(win);
             return None;
         }
         Some(win)
