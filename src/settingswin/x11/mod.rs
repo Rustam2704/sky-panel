@@ -38,6 +38,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
+use x11rb::protocol::xkb as xkb_proto;
 use x11rb::protocol::xkb::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
@@ -244,8 +245,16 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
     let scale = scale_choice(env("SKY_SCALE").as_deref(), xsettings, xft);
     let shm = env("SKY_X11_SHM").as_deref() != Some("0") && conn.shm_query_version().ok().and_then(|c| c.reply().ok()).is_some();
     // the group of every key event (state bits 13-14) is the XKB one only for a client that uses the extension
-    if let Err(e) = conn.xkb_use_extension(1, 0).map_err(|e| e.to_string()).and_then(|c| c.reply().map_err(|e| e.to_string())) {
-        log::warn(&format!("{log_name}-keyboard"), &[("error", &format!("XKB: {e}"))]);
+    match conn.xkb_use_extension(1, 0).map_err(|e| e.to_string()).and_then(|c| c.reply().map_err(|e| e.to_string())) {
+        Ok(reply) if reply.supported => {
+            let core = xkb_proto::DeviceSpec::from(u16::from(xkb_proto::ID::USE_CORE_KBD));
+            let events = xkb_proto::EventType::NEW_KEYBOARD_NOTIFY | xkb_proto::EventType::MAP_NOTIFY;
+            if let Err(e) = conn.xkb_select_events(core, 0u16.into(), events, 0u16.into(), 0u16.into(), &xkb_proto::SelectEventsAux::default()) {
+                log::warn(&format!("{log_name}-keyboard"), &[("error", &format!("XKB select: {e}"))]);
+            }
+        }
+        Ok(_) => log::warn(&format!("{log_name}-keyboard"), &[("error", "XKB unsupported")]),
+        Err(e) => log::warn(&format!("{log_name}-keyboard"), &[("error", &format!("XKB: {e}"))]),
     }
     // the keymap follows setxkbmap (the root's `_XKB_RULES_NAMES`)
     conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE))?;
@@ -599,7 +608,7 @@ impl X {
                 }
             }
             Event::MappingNotify(e) if e.request == xproto::Mapping::KEYBOARD => self.load_keymap(),
-            Event::XkbNewKeyboardNotify(_) => self.load_keymap(),
+            Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => self.load_keymap(),
             Event::SelectionRequest(e) => self.selection_request(&e),
             Event::SelectionNotify(e) => self.selection_notify(&e),
             Event::SelectionClear(e) => self.selection_clear(&e),
