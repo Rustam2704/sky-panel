@@ -9,6 +9,7 @@
 //! - `x11_probe input-rects <window id>` — the number of rectangles of the window's SHAPE input region (0 = no input);
 //! - `x11_probe group <n>` — locks XKB group `n` (0 = the first layout);
 //! - `x11_probe panel <h>` — a dock window `h` px high along the top with its `_NET_WM_STRUT_PARTIAL`, until killed;
+//! - `x11_probe hold-pointer` — holds a pointer grab until killed; `grab-keyboard` probes and releases a keyboard grab;
 //! - `x11_probe click <x> <y> [button]` / `x11_probe move <x> <y>` — the pointer on the root, by XTEST.
 
 use std::collections::HashSet;
@@ -166,6 +167,22 @@ fn main() -> R<()> {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
         }
+        Some("hold-pointer") => {
+            let status = c.grab_pointer(false, root, xproto::EventMask::BUTTON_PRESS, xproto::GrabMode::ASYNC, xproto::GrabMode::ASYNC,
+                x11rb::NONE, x11rb::NONE, x11rb::CURRENT_TIME)?.reply()?.status;
+            println!("pointer={status:?}");
+            std::io::Write::flush(&mut std::io::stdout())?;
+            if status != xproto::GrabStatus::SUCCESS { return Err("pointer grab failed".into()) }
+            loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
+        }
+        Some("grab-keyboard") => {
+            let status = c.grab_keyboard(false, root, x11rb::CURRENT_TIME, xproto::GrabMode::ASYNC, xproto::GrabMode::ASYNC)?.reply()?.status;
+            println!("keyboard={status:?}");
+            if status == xproto::GrabStatus::SUCCESS {
+                c.ungrab_keyboard(x11rb::CURRENT_TIME)?;
+                c.flush()?;
+            }
+        }
         Some("move") => fake(&c, xproto::MOTION_NOTIFY_EVENT, 0, root, num(1)? as i16, num(2)? as i16)?,
         Some("click") => {
             let button = if args.len() > 3 { num(3)? as u8 } else { 1 };
@@ -175,7 +192,7 @@ fn main() -> R<()> {
             fake(&c, xproto::BUTTON_PRESS_EVENT, button, root, 0, 0)?;
             fake(&c, xproto::BUTTON_RELEASE_EVENT, button, root, 0, 0)?;
         }
-        _ => return Err("usage: x11_probe tree | shot <file> [win] | key <codes> [--ctrl] [--shift] | group <n> | move <x> <y> | click <x> <y> [b]".into()),
+        _ => return Err("usage: x11_probe tree | shot <file> [win] | key <codes> [--ctrl] [--shift] | group <n> | move <x> <y> | click <x> <y> [b] | hold-pointer | grab-keyboard".into()),
     }
     Ok(())
 }

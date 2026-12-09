@@ -131,6 +131,20 @@ wait_for bash -c "'$P' tree | grep -q 'POPUP_MENU'"; sleep 0.5
 "$P" click $((X + $(px 250))) $((Y + $(px 134 + 4 + 26 + 13)))
 check "a row of the menu is chosen" wait_for grep -qx 'menu chose Second' "$WORK/demo.out"
 
+# A foreign pointer grab must not leave the demo holding the keyboard or an undismissable menu.
+BEFORE=$(grep -xc 'popup-done 2' "$WORK/demo.out" || true)
+"$P" hold-pointer >"$WORK/holder.out" 2>"$WORK/holder.err" &
+HOLDER=$!
+check "a second client holds the pointer" wait_for grep -qx 'pointer=SUCCESS' "$WORK/holder.out"
+"$P" key 68 # F2 opens the same menu as its button without a pointer click
+popup_done_after() { local n; n=$(grep -xc 'popup-done 2' "$WORK/demo.out" || true); [ "$n" -gt "$BEFORE" ]; }
+check "failed pointer grab dismisses the popup through popup_done" wait_for popup_done_after
+check "failed grab leaves no popup window" wait_for window_gone 'POPUP_MENU'
+keyboard_free() { local out; out=$("$P" grab-keyboard) || return 1; [ "$out" = 'keyboard=SUCCESS' ]; }
+check "failed grab releases the keyboard" keyboard_free
+check "demo remains alive after a failed grab" kill -0 "$APP"
+kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+
 # idle: the pointer away, nothing to do for 20 s
 "$P" move 2500 1500; sleep 1
 T0=$(cpu_ticks "$APP"); sleep 20; T1=$(cpu_ticks "$APP")

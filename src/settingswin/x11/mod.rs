@@ -1046,13 +1046,30 @@ impl X {
         match want {
             Some((id, win)) => {
                 let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW;
-                let pointer = self.conn.grab_pointer(true, win, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, x11rb::CURRENT_TIME);
-                let keyboard = self.conn.grab_keyboard(false, win, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
                 let status = |r: Option<GrabStatus>| r.map_or_else(|| "no reply".to_string(), |s| format!("{s:?}"));
-                let p = pointer.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
-                let k = keyboard.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
+                let start = Instant::now();
+                let (p, k) = loop {
+                    let pointer = self.conn.grab_pointer(true, win, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, x11rb::CURRENT_TIME);
+                    let keyboard = self.conn.grab_keyboard(false, win, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
+                    let p = pointer.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
+                    let k = keyboard.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
+                    if p == Some(GrabStatus::SUCCESS) && k == Some(GrabStatus::SUCCESS) {
+                        break (p, k);
+                    }
+                    let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                    let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+                    let _ = self.conn.flush();
+                    if start.elapsed() >= std::time::Duration::from_millis(100) {
+                        break (p, k);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
                 if p != Some(GrabStatus::SUCCESS) || k != Some(GrabStatus::SUCCESS) {
                     self.warn("grab", &format!("pointer {}, keyboard {}", status(p), status(k)));
+                    self.grabbed = Some(SurfaceId::MAX);
+                    let order = close_order(&self.tree(), &[id]);
+                    self.destroy(&order, &[]);
+                    return;
                 }
                 self.grabbed = Some(id);
             }

@@ -93,7 +93,8 @@ impl App for Demo {
                     say("dialog open");
                 }
                 self.menu_button = Rect::new(180.0, 100.0, 140.0, 34.0);
-                if g.button("demo.menu", self.menu_button, None, "Menu", true) {
+                let menu_clicked = g.button("demo.menu", self.menu_button, None, "Menu", true);
+                if menu_clicked || matches!(g.ev, Some(Ev::Key(Key::F(2), _))) {
                     self.menu_open = !self.menu_open;
                 }
                 g.text_in(Rect::new(20.0, 150.0, 400.0, 24.0), &format!("Chosen: {}", self.chosen), T::NORMAL, Align::Left);
