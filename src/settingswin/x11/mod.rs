@@ -1245,13 +1245,15 @@ impl X {
                 libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
                 return Err(format!("shmat: {}", std::io::Error::last_os_error()));
             }
+            // Linux shmctl(2): a segment marked IPC_RMID can still be attached while an attachment keeps it alive.
+            // Mark it before the server round trip, so even a killed client leaves no orphaned segment.
+            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
             // owned from here: every way out detaches it (`Drop`)
             let mut segment = Segment { seg: 0, addr: addr.cast(), len };
             let attached = self.conn.generate_id().map_err(|e| e.to_string()).and_then(|seg| {
                 self.conn.shm_attach(seg, shmid as u32, true).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
                 Ok(seg)
             });
-            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
             segment.seg = attached?;
             Ok(segment)
         }
