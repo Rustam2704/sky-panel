@@ -5,6 +5,7 @@
 //! when the owner sends it `INCR`. Nothing waits: every step is an event of the runner's loop.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::RequestConnection;
 use x11rb::protocol::xproto::{
@@ -30,6 +31,11 @@ pub(super) struct Paste {
     pub(super) target: xproto::Atom,
     pub(super) time: xproto::Timestamp,
     pub(super) incr: Option<Vec<u8>>,
+    pub(super) deadline: Option<Instant>,
+}
+
+pub(super) fn incr_expired(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|at| at <= now)
 }
 
 fn matches_paste(p: &Paste, e: &SelectionNotifyEvent, requestor: xproto::Window, selection: xproto::Atom, property: xproto::Atom) -> bool {
@@ -73,7 +79,7 @@ impl X {
         }
         let target = self.atoms.UTF8_STRING;
         if self.request_paste(target).is_some() {
-            self.pasting = Some(Paste { id, target, time: self.time, incr: None });
+            self.pasting = Some(Paste { id, target, time: self.time, incr: None, deadline: None });
         }
     }
 
@@ -118,6 +124,7 @@ impl X {
         if reply.type_ == self.atoms.INCR {
             if let Some(p) = self.pasting.as_mut() {
                 p.incr = Some(Vec::new());
+                p.deadline = Some(Instant::now() + Duration::from_secs(5));
             }
             return;
         }
@@ -147,6 +154,9 @@ impl X {
         } else if let Some(Paste { incr: Some(bytes), .. }) = self.pasting.as_mut() {
             if fits_paste(bytes.len(), reply.value.len(), 0) {
                 bytes.extend_from_slice(&reply.value);
+                if let Some(p) = self.pasting.as_mut() {
+                    p.deadline = Some(Instant::now() + Duration::from_secs(5));
+                }
             } else {
                 self.pasting = None;
                 self.clip_too_large();
@@ -214,6 +224,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incr_deadline_expires_only_after_five_seconds_without_a_chunk() {
+        let now = Instant::now();
+        let at = now + Duration::from_secs(5);
+        assert!(!incr_expired(None, now + Duration::from_secs(10)));
+        assert!(!incr_expired(Some(at), now + Duration::from_secs(4)));
+        assert!(incr_expired(Some(at), at));
+    }
+
+    #[test]
     fn paste_limit_covers_one_property_and_all_incr_chunks() {
         assert!(fits_paste(0, MAX_PASTE, 0));
         assert!(!fits_paste(0, MAX_PASTE + 1, 0));
@@ -224,7 +243,7 @@ mod tests {
 
     #[test]
     fn selection_notify_must_match_the_pending_request() {
-        let p = Paste { id: 1, target: 10, time: 123, incr: None };
+        let p = Paste { id: 1, target: 10, time: 123, incr: None, deadline: None };
         let mut e = SelectionNotifyEvent { response_type: xproto::SELECTION_NOTIFY_EVENT, sequence: 0, time: 123, requestor: 2, selection: 3, target: 10, property: 4 };
         assert!(matches_paste(&p, &e, 2, 3, 4));
         e.time = 122;

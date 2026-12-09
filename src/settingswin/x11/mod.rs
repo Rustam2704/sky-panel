@@ -1092,9 +1092,14 @@ impl X {
         loaded
     }
 
-    /// Arms, moves or removes the one timer of [`App::deadline`].
+    /// Arms, moves or removes the one timer shared by the app and an INCR paste.
     fn arm_timer(&mut self) {
-        let Some(want) = timer_change(self.timer.as_ref().map(|t| t.0), self.fired, self.app.deadline()) else {
+        let clip_deadline = self.pasting.as_ref().and_then(|p| p.deadline);
+        let want_at = match (self.app.deadline(), clip_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(want) = timer_change(self.timer.as_ref().map(|t| t.0), self.fired, want_at) else {
             return;
         };
         if let Some((_, token)) = self.timer.take() {
@@ -1104,8 +1109,15 @@ impl X {
             let fire = move |_: Instant, _: &mut (), x: &mut X| {
                 x.timer = None;
                 x.fired = Some(at);
-                x.app.timer();
-                x.dirty_all();
+                let now = Instant::now();
+                if clip::incr_expired(x.pasting.as_ref().and_then(|p| p.deadline), now) {
+                    x.pasting = None;
+                    x.warn("clipboard", "INCR paste timed out");
+                }
+                if x.app.deadline().is_some_and(|deadline| deadline <= now) {
+                    x.app.timer();
+                    x.dirty_all();
+                }
                 TimeoutAction::Drop
             };
             match self.loop_handle.insert_source(Timer::from_deadline(at), fire) {
