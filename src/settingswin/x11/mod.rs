@@ -123,8 +123,8 @@ struct Surf {
     /// the picture is to be painted again / only shown again (an `Expose`)
     dirty: bool,
     expose: bool,
-    /// the server has not taken the last MIT-SHM picture yet (`ShmCompletion`)
-    busy: bool,
+    /// Sequence and deadline of the MIT-SHM request awaiting `ShmCompletion`.
+    put: Option<(u16, Instant)>,
     drawn: bool,
     /// to be activated once on screen
     activate: bool,
@@ -391,6 +391,10 @@ fn trace_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+fn put_matches(pending: Option<(u16, Instant)>, sequence: u16) -> bool {
+    pending.is_some_and(|(seq, _)| seq == sequence)
+}
+
 impl Drop for Segment {
     fn drop(&mut self) {
         // SAFETY: `addr` is the address `shmat` returned for this segment and nothing else holds it
@@ -431,6 +435,16 @@ impl X {
 
     fn warn(&self, what: &str, error: &str) {
         log::warn(&format!("{}-{what}", self.log_name), &[("error", error)]);
+    }
+
+    fn fallback_from_shm(&mut self, reason: &str) {
+        self.warn("shm", reason);
+        self.shm = false;
+        for s in &mut self.surfs {
+            if s.put.take().is_some() {
+                s.dirty = true;
+            }
+        }
     }
 
     /// Whether the connection holds events read but not handled yet (a reply's round trip reads the events before it).
@@ -646,10 +660,17 @@ impl X {
             Event::SelectionClear(e) => self.selection_clear(&e),
             Event::ShmCompletion(e) => {
                 if let Some(i) = self.by_win(e.drawable) {
-                    self.surfs[i].busy = false;
+                    if put_matches(self.surfs[i].put, e.sequence) {
+                        self.surfs[i].put = None;
+                    }
                 }
             }
-            Event::Error(e) => self.warn("x11", &format!("{:?} (request {}.{})", e.error_kind, e.major_opcode, e.minor_opcode)),
+            Event::Error(e) => {
+                if self.surfs.iter().any(|s| put_matches(s.put, e.sequence)) {
+                    self.fallback_from_shm("ShmPutImage failed");
+                }
+                self.warn("x11", &format!("{:?} (request {}.{})", e.error_kind, e.major_opcode, e.minor_opcode));
+            }
             _ => {}
         }
     }
@@ -855,7 +876,7 @@ impl X {
             px,
             dirty: true,
             expose: false,
-            busy: false,
+            put: None,
             drawn: false,
             activate: false,
             gst,
@@ -1092,13 +1113,14 @@ impl X {
         loaded
     }
 
-    /// Arms, moves or removes the one timer shared by the app and an INCR paste.
+    /// Arms, moves or removes the one timer shared by the app, INCR paste and SHM puts.
     fn arm_timer(&mut self) {
         let clip_deadline = self.pasting.as_ref().and_then(|p| p.deadline);
+        let put_deadline = self.surfs.iter().filter_map(|s| s.put.map(|(_, at)| at)).min();
         let want_at = match (self.app.deadline(), clip_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        };
+        }.into_iter().chain(put_deadline).min();
         let Some(want) = timer_change(self.timer.as_ref().map(|t| t.0), self.fired, want_at) else {
             return;
         };
@@ -1113,6 +1135,9 @@ impl X {
                 if clip::incr_expired(x.pasting.as_ref().and_then(|p| p.deadline), now) {
                     x.pasting = None;
                     x.warn("clipboard", "INCR paste timed out");
+                }
+                if x.surfs.iter().any(|s| s.put.is_some_and(|(_, deadline)| deadline <= now)) {
+                    x.fallback_from_shm("ShmCompletion timed out");
                 }
                 if x.app.deadline().is_some_and(|deadline| deadline <= now) {
                     x.app.timer();
@@ -1193,7 +1218,7 @@ impl X {
         }
         for i in 0..self.surfs.len() {
             let s = &self.surfs[i];
-            if s.mapped && !s.busy && (s.dirty || s.expose) {
+            if s.mapped && s.put.is_none() && (s.dirty || s.expose) {
                 self.draw(i);
             }
         }
@@ -1203,6 +1228,7 @@ impl X {
                 self.activate(self.surfs[i].win);
             }
         }
+        self.arm_timer();
     }
 
     /// `_NET_ACTIVE_WINDOW` for `win` with source 2 (a pager): i3 shows the window's workspace and focuses it whatever its
@@ -1281,14 +1307,14 @@ impl X {
         }
         let msb = self.msb;
         let s = &mut self.surfs[i];
-        if let Some(seg) = &s.segment {
+        if let Some(seg) = &s.segment && self.shm {
             // SAFETY: the segment is `len` bytes long, mapped for this process and written only here, while the server is not
-            // reading it (`busy` is false until the `ShmCompletion` of the last put)
+            // reading it (no put remains pending until its `ShmCompletion`)
             let dst = unsafe { std::slice::from_raw_parts_mut(seg.addr, seg.len) };
             write_pixels(&s.pm, dst, msb);
             let put = self.conn.shm_put_image(s.win, s.gc, w as u16, h as u16, 0, 0, w as u16, h as u16, 0, 0, self.depth, ImageFormat::Z_PIXMAP.into(), true, seg.seg, 0);
             match put {
-                Ok(_) => s.busy = true,
+                Ok(cookie) => s.put = Some((cookie.sequence_number() as u16, Instant::now() + std::time::Duration::from_secs(1))),
                 Err(e) => log::error(&format!("{}-draw", self.log_name), &[("error", &e.to_string())]),
             }
             return;
@@ -1361,6 +1387,14 @@ fn hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shm_error_only_releases_the_matching_put() {
+        let pending = Some((65535, Instant::now()));
+        assert!(put_matches(pending, 65535));
+        assert!(!put_matches(pending, 0));
+        assert!(!put_matches(None, 65535));
+    }
 
     #[test]
     fn trace_requires_a_nonzero_nonempty_value() {
