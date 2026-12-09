@@ -60,206 +60,43 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
 use wayland_protocols::xdg::shell::client::{xdg_positioner, xdg_surface};
-use xkbcommon::xkb;
-
+use super::cursor::Cursor;
 use super::geom::Rect;
-use super::input::{Ev, Key, Mods};
+use super::input::{Ev, Mods};
 use super::kit::{Gui, GuiState, Pal, Pass};
+use super::runner::{Node, Queued, admit, close_order, enqueue, outside_press, surface_diff, timer_change};
+use super::surface::ContentApp;
 use super::textedit::Clip;
 use crate::log;
-use crate::wayland::surfaces::{Ui, buffer_of};
+use crate::wayland::surfaces::buffer_of;
+
+// The backend-neutral contract and helpers, under the paths the kit's clients have always used (`wl::App`, `wl::Role`, ...).
+pub use super::runner::{app_key_events, function_key, key_events, latin_ctrl, phys_table, theme_text};
+pub use super::surface::{APP_ID, App, Content, Place, Role, SurfaceId, SurfaceSpec, Waker, WindowSpec, legacy_event};
+pub use super::ui::Ui;
 
 /// `BTN_LEFT`
 const BTN_LEFT: u32 = 0x110;
-/// The window's `app_id` (not `sky-panel`: the panel's own KWin rules match that class).
-pub const APP_ID: &str = "sky-panel-settings";
 
-/// Wakes the window's loop from a worker thread (a calloop ping: several calls before the loop runs are one wake).
-pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
-
-/// What the toplevel is called: its title, its `app_id`, the prefix of its log events (`{log_name}-draw`, `{log_name}-closed`, ...).
-pub struct WindowSpec {
-    pub title: String,
-    pub app_id: &'static str,
-    pub log_name: &'static str,
-}
-
-/// What a window process draws in this client: the settings window (`Shell`) or the date-and-time window (`DateTime`).
-pub trait Content {
-    fn spec(&self) -> WindowSpec;
-    /// The palette, read once at start.
-    fn palette(&self, theme: &str) -> Pal;
-    /// The size at start, and on a configure without a size (`bounds` = the compositor's suggested bounds).
-    fn size(&self, bounds: Option<(u32, u32)>) -> (u32, u32);
-    /// The minimum size for the window `width` wide, asked before every paint; a change is sent and the window grows to it.
-    fn min_size(&mut self, ui: &mut Ui, width: u32) -> Option<(u32, u32)>;
-    fn frame(&mut self, g: &mut Gui, win: Rect);
-    /// The compositor's close button.
-    fn request_close(&mut self);
-    /// A worker thread called the [`Waker`].
-    fn woken(&mut self) {}
-    /// `Some(code)`: the window ends and the process exits with `code`.
-    fn exit_code(&self) -> Option<i32>;
-    /// Every way out of the loop ends here.
-    fn shutdown(&mut self) {}
-}
-
-/// The app's own name for one of its surfaces: chosen by the app, the same for as long as the surface exists.
-pub type SurfaceId = u32;
-
-/// What kind of surface a [`SurfaceSpec`] asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    /// An `xdg_toplevel` with server-side decorations. `parent`: sent as `xdg_toplevel.set_parent` while that surface exists (a
-    /// dialog over its main window: the compositor keeps it above and centres it); `None`, or the parent gone, = no parent.
-    Toplevel { parent: Option<SurfaceId> },
-    /// An `xdg_popup` of surface `parent` (a toplevel or a grabbing popup; listed after it in [`App::surfaces`]): the time list, the
-    /// drop-down's list. `anchor` = `[x, y, w, h]` in the parent's logical px; `place` says where the popup goes against it, and the
-    /// compositor slides it inside the screen. Its size is [`App::size`] grown to [`App::min_size`] (which has the `Ui` to measure).
-    /// `grab`: an `xdg_popup.grab` with the serial of the last press, key or touch (the popup gets the keyboard; a press on any other
-    /// surface, the app's own included, dismisses it). A dismissed popup ends in [`App::popup_done`]. The title is not used.
-    Popup { parent: SurfaceId, anchor: [i32; 4], place: Place, grab: bool },
-    /// A tooltip: an `xdg_popup` of `parent` without a grab and without input (the pointer goes through it), centred below the
-    /// `anchor` box (the pointer's cursor box, `popover::Tooltip::role`), flipped above it at the bottom of the screen.
-    Tooltip { parent: SurfaceId, anchor: [i32; 4] },
-}
-
-/// Where a [`Role::Popup`] goes against its anchor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    /// its top-left at the anchor's bottom-left (a list under its field)
-    Below,
-    /// its top-left at the anchor's top-left moved down by `dy` px (negative = up): a drop-down's list whose active row covers the
-    /// field (`popover::dropdown_popup`)
-    Over { dy: i32 },
-}
-
-/// One surface the app wants to exist now ([`App::surfaces`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SurfaceSpec {
-    pub id: SurfaceId,
-    pub role: Role,
-    /// the toplevel's title; a change is sent to the existing toplevel
-    pub title: String,
-    /// the toplevel's `app_id`, set once when the surface is created
-    pub app_id: &'static str,
-}
-
-/// A window process with any number of surfaces, run by [`run_app`]. Every surface has its own pixmap and its own [`GuiState`]
-/// (focus, pointer, text fields), created with the surface and dropped with it.
-pub trait App {
-    /// The prefix of the client's log events: `{log_name}-window` (a surface's first frame), `{log_name}-draw` (a paint error),
-    /// `{log_name}-closed` (the end of the loop), `{log_name}-keyboard` / `-pointer` / `-touch` / `-timer` (setup errors).
-    fn log_name(&self) -> &'static str;
-    /// The palette, read once at start.
-    fn palette(&self, theme: &str) -> Pal;
-    /// The surfaces that should exist now. Asked once at start and after every turn of the loop (events, a wake, the deadline, a
-    /// close): an id not yet there is created; an id left out is destroyed with its pixmap and kit state; a changed title or parent
-    /// is sent. Hiding the main window = leaving its id out; showing it again = giving the id again (a new toplevel, fresh kit state).
-    fn surfaces(&mut self) -> Vec<SurfaceSpec>;
-    /// The size of surface `id` when it is created, and on a configure without a size (`bounds` = the compositor's suggested bounds).
-    fn size(&self, id: SurfaceId, bounds: Option<(u32, u32)>) -> (u32, u32);
-    /// The minimum size of surface `id` when it is `width` wide, asked at creation and before every paint; a change is sent and the
-    /// surface grows to it.
-    fn min_size(&mut self, id: SurfaceId, ui: &mut Ui, width: u32) -> Option<(u32, u32)>;
-    /// One pass over surface `id` (`win` = its rectangle in logical px): an event pass (`g.paint == false`) or the paint.
-    fn frame(&mut self, id: SurfaceId, g: &mut Gui, win: Rect);
-    /// The compositor's close button of toplevel `id`; nothing is destroyed by the client (the app leaves the id out of
-    /// [`surfaces`](Self::surfaces) to hide it, or sets [`exit_code`](Self::exit_code)).
-    fn request_close(&mut self, id: SurfaceId);
-    /// Popup `id` (a [`Role::Popup`] or [`Role::Tooltip`]) was dismissed and is already destroyed: by the compositor
-    /// (`xdg_popup.popup_done`: a press on another client), by a press on another surface of the app while it grabs, or because its
-    /// parent went away. The app drops its state of the popup here. An id dismissed is not created again until the app has left it
-    /// out of [`surfaces`](Self::surfaces) once. A popup the app leaves out itself does not get this call; toplevels never do.
-    fn popup_done(&mut self, _id: SurfaceId) {}
-    /// Surface `id` lost the keyboard focus (`wl_keyboard.leave`; a grabbing popup that opens takes it from its parent): an
-    /// in-surface popover closes here, as GTK's does.
-    fn focus_out(&mut self, _id: SurfaceId) {}
-    /// A token to present a surface with (`xdg_activation_v1.activate`): the `activation-token` of the D-Bus platform data, or
-    /// `XDG_ACTIVATION_TOKEN` on a cold start. Asked after every turn of the loop; return each token once. The client activates the
-    /// surface as soon as it has its first frame on screen (at once when it has one already); a token for an id that does not exist
-    /// is dropped with a log line.
-    fn activation(&mut self) -> Option<(SurfaceId, String)> {
-        None
-    }
-    /// Whether event `ev` reaches the app's passes at all (default: every event). The adapter of [`run`] takes only the events the
-    /// one-window client always gave ([`legacy_event`]), so the settings and date-and-time windows run the passes they always ran.
-    fn wants(&self, _ev: &Ev) -> bool {
-        true
-    }
-    /// A worker thread called the [`Waker`]; every surface is repainted after it.
-    fn woken(&mut self) {}
-    /// The one instant at which [`timer`](Self::timer) is to be called (a tooltip delay, a reload deadline), asked after every turn of
-    /// the loop; `None` = no timer. A deadline fires once: the same instant again after its call does not fire twice.
-    fn deadline(&self) -> Option<Instant> {
-        None
-    }
-    /// The [`deadline`](Self::deadline) was reached; every surface is repainted after it.
-    fn timer(&mut self) {}
-    /// Asked after every event pass: `true` = the event changed what another surface shows, every surface is repainted (by default
-    /// only the surface of the event is).
-    fn repaint_all(&mut self) -> bool {
-        false
-    }
-    /// `Some(code)`: the loop ends and the process exits with `code`. Checked after every event pass and every turn of the loop.
-    fn exit_code(&self) -> Option<i32>;
-    /// Every way out of the loop ends here.
-    fn shutdown(&mut self) {}
-}
-
-/// A key as the kit's events: Ctrl+letter is `Key::Char`, named keys are `Key`s, other text is `Ev::Text`.
-pub fn key_events(keysym: Keysym, utf8: Option<&str>, mods: Mods) -> Vec<Ev> {
-    let named = match keysym {
-        Keysym::Left => Some(Key::Left),
-        Keysym::Right => Some(Key::Right),
-        Keysym::Up => Some(Key::Up),
-        Keysym::Down => Some(Key::Down),
-        Keysym::Home => Some(Key::Home),
-        Keysym::End => Some(Key::End),
-        Keysym::Page_Up => Some(Key::PageUp),
-        Keysym::Page_Down => Some(Key::PageDown),
-        Keysym::BackSpace => Some(Key::Backspace),
-        Keysym::Delete => Some(Key::Delete),
-        Keysym::Return | Keysym::KP_Enter => Some(Key::Enter),
-        Keysym::Escape => Some(Key::Escape),
-        Keysym::ISO_Left_Tab => Some(Key::ShiftTab),
-        Keysym::Tab => Some(if mods.shift { Key::ShiftTab } else { Key::Tab }),
-        Keysym::space => Some(Key::Space),
-        _ => None,
-    };
-    if let Some(k) = named {
-        let mut out = vec![Ev::Key(k, mods)];
-        // a space is also text for a field that has the focus
-        if k == Key::Space && !mods.ctrl && !mods.alt {
-            out.push(Ev::Text(" ".to_string()));
+impl From<Shape> for Cursor {
+    /// The kit's shape of a `wp_cursor_shape_v1` shape: text and pointer are mapped; every other shape becomes the arrow.
+    fn from(shape: Shape) -> Cursor {
+        match shape {
+            Shape::Text => Cursor::Text,
+            Shape::Pointer => Cursor::Pointer,
+            _ => Cursor::Default,
         }
-        return out;
-    }
-    if mods.ctrl
-        && let Some(c) = keysym.key_char()
-    {
-        return vec![Ev::Key(Key::Char(c.to_ascii_lowercase()), mods)];
-    }
-    match utf8 {
-        Some(t) if !mods.ctrl && !mods.alt && !t.is_empty() && !t.chars().any(char::is_control) => vec![Ev::Text(t.to_string())],
-        _ => Vec::new(),
     }
 }
 
-/// The number of a function key F1..F24 (`None` for any other key).
-pub fn function_key(keysym: Keysym) -> Option<u8> {
-    let (raw, f1) = (keysym.raw(), Keysym::F1.raw());
-    (f1..f1 + 24).contains(&raw).then(|| (raw - f1 + 1) as u8)
-}
-
-/// A key as the events of [`run_app`]: a function key is `Key::F(n)` (with the modifiers), everything else as [`key_events`].
-pub fn app_key_events(keysym: Keysym, utf8: Option<&str>, mods: Mods) -> Vec<Ev> {
-    match function_key(keysym) {
-        Some(n) => vec![Ev::Key(Key::F(n), mods)],
-        None => key_events(keysym, utf8, mods),
+/// The `wp_cursor_shape_v1` shape of a kit cursor.
+fn wl_shape(cursor: Cursor) -> Shape {
+    match cursor {
+        Cursor::Default => Shape::Default,
+        Cursor::Text => Shape::Text,
+        Cursor::Pointer => Shape::Pointer,
     }
 }
-
 /// The step count of a wheel event: `value120` / 120, else the discrete steps, else 15 px per step.
 pub fn wheel_steps(value120: i32, discrete: i32, absolute: f64) -> f64 {
     if value120 != 0 {
@@ -286,45 +123,6 @@ pub fn scroll_event(horizontal: &AxisScroll, vertical: &AxisScroll, source: Opti
     let (dx, dy) = (delta(horizontal), delta(vertical));
     let stop = horizontal.stop || vertical.stop;
     (dx != 0.0 || dy != 0.0 || stop).then_some(Ev::Scroll { dx, dy, smooth, stop })
-}
-
-/// The events the one-window client of [`run`] always gave: everything but `Press` / `Release` (buttons other than the left one),
-/// `Scroll`, `FocusIn` and the function keys.
-pub fn legacy_event(ev: &Ev) -> bool {
-    !matches!(ev, Ev::Press { .. } | Ev::Release { .. } | Ev::Scroll { .. } | Ev::FocusIn | Ev::Key(Key::F(_), _))
-}
-
-/// The character every key gives in the first layout (xkb layout 0, shift level 0) of the keymap text the compositor sent, by evdev
-/// code (the xkb keycode - 8, `KeyEvent::raw_code`): the source of `Gui::phys`. Keys without a printable character are left out; a
-/// keymap that does not compile gives an empty table.
-pub fn phys_table(keymap_text: &str) -> HashMap<u32, char> {
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let Some(km) = xkb::Keymap::new_from_string(&ctx, keymap_text.to_string(), xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS) else {
-        return HashMap::new();
-    };
-    let mut out = HashMap::new();
-    for code in km.min_keycode().raw().max(8)..=km.max_keycode().raw() {
-        let sym = km.key_get_syms_by_level(xkb::Keycode::new(code), 0, 0).first().copied();
-        if let Some(c) = sym.and_then(|s| s.key_char())
-            && !c.is_control()
-        {
-            out.insert(code - 8, c);
-        }
-    }
-    out
-}
-
-/// Ctrl + a letter of a non-Latin layout (Ctrl+ф on the Russian layout) as the letter of the same key in the first layout (Ctrl+A on
-/// us,ru), as GTK and Qt match shortcuts (REGISTER RU-5): a `Key::Char` of a non-ASCII character becomes `Key::Char(phys)` when the
-/// first layout gives an ASCII letter there. Everything else, typed text included, is unchanged.
-fn latin_ctrl(evs: Vec<Ev>, phys: Option<char>) -> Vec<Ev> {
-    let latin = phys.filter(char::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase());
-    evs.into_iter()
-        .map(|ev| match (ev, latin) {
-            (Ev::Key(Key::Char(c), m), Some(l)) if !c.is_ascii() => Ev::Key(Key::Char(l), m),
-            (ev, _) => ev,
-        })
-        .collect()
 }
 
 /// The text types the kit offers when it copies and takes when it pastes, best first; all of them are UTF-8 (sctk's example list
@@ -417,137 +215,6 @@ fn positioning(role: &Role, size: (u32, u32)) -> Option<Positioning> {
             offset: (0, 0),
             adjust: ConstraintAdjustment::FlipY | ConstraintAdjustment::SlideX,
         }),
-    }
-}
-
-/// One live surface as the popup bookkeeping sees it: its parent (popups only) and whether it grabs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Node {
-    id: SurfaceId,
-    parent: Option<SurfaceId>,
-    grab: bool,
-}
-
-/// The surfaces to destroy with `roots`: the roots and every popup under them, children before their parents (`tree` is in creation
-/// order, where a parent always comes before its popups; a popup is destroyed before the surface it hangs on).
-fn close_order(tree: &[Node], roots: &[SurfaceId]) -> Vec<SurfaceId> {
-    let mut gone: Vec<SurfaceId> = Vec::new();
-    for n in tree {
-        if roots.contains(&n.id) || n.parent.is_some_and(|p| gone.contains(&p)) {
-            gone.push(n.id);
-        }
-    }
-    gone.reverse();
-    gone
-}
-
-/// What a press on surface `on` dismisses (in [`close_order`]): every grabbing popup that is neither `on` nor above it in its chain
-/// of parents, with the popups under it. A press on a popup's parent popup closes only the popups above that parent.
-fn outside_press(tree: &[Node], on: SurfaceId) -> Vec<SurfaceId> {
-    let mut chain = vec![on];
-    let mut at = on;
-    while let Some(p) = tree.iter().find(|n| n.id == at).and_then(|n| n.parent) {
-        if chain.contains(&p) {
-            break;
-        }
-        chain.push(p);
-        at = p;
-    }
-    let roots: Vec<SurfaceId> = tree.iter().filter(|n| n.grab && !chain.contains(&n.id)).map(|n| n.id).collect();
-    close_order(tree, &roots)
-}
-
-/// Keeps a dismissed popup closed while the app still lists it (it learnt of the dismissal in `popup_done` and leaves it out on its
-/// next turn): `dismissed` forgets an id the app no longer lists, `want` loses the ids still dismissed.
-fn admit(dismissed: &mut Vec<SurfaceId>, want: &mut Vec<SurfaceSpec>) {
-    dismissed.retain(|d| want.iter().any(|w| w.id == *d));
-    want.retain(|w| !dismissed.contains(&w.id));
-}
-
-/// What [`Win::reconcile`] does to go from the surfaces that exist (`have`: id and title) to the ones the app wants.
-#[derive(Debug, Default, PartialEq)]
-struct Diff {
-    /// ids to destroy
-    destroy: Vec<SurfaceId>,
-    /// indexes into `want` to create, in the app's order
-    create: Vec<usize>,
-    /// indexes into `want` of existing surfaces whose title changed
-    retitle: Vec<usize>,
-}
-
-fn surface_diff(have: &[(SurfaceId, &str)], want: &[SurfaceSpec]) -> Diff {
-    let mut d = Diff { destroy: have.iter().map(|h| h.0).filter(|id| !want.iter().any(|w| w.id == *id)).collect(), ..Diff::default() };
-    for (i, w) in want.iter().enumerate() {
-        // a repeated id counts once (the first spec)
-        if want[..i].iter().any(|v| v.id == w.id) {
-            continue;
-        }
-        match have.iter().find(|h| h.0 == w.id) {
-            None => d.create.push(i),
-            Some(h) if h.1 != w.title => d.retitle.push(i),
-            Some(_) => {}
-        }
-    }
-    d
-}
-
-/// The timer to arm after a turn of the loop: `Some(new)` when it changes (`Some(None)` = remove the armed one). `armed` = the
-/// instant of the armed timer, `fired` = the instant that fired last, `want` = [`App::deadline`].
-fn timer_change(armed: Option<Instant>, fired: Option<Instant>, want: Option<Instant>) -> Option<Option<Instant>> {
-    let want = want.filter(|w| Some(*w) != fired);
-    (want != armed).then_some(want)
-}
-
-/// The adapter of [`run`]: one toplevel, id 0, the [`Content`]'s events as the one-window client gave them.
-struct ContentApp {
-    content: Box<dyn Content>,
-    spec: WindowSpec,
-}
-
-impl App for ContentApp {
-    fn log_name(&self) -> &'static str {
-        self.spec.log_name
-    }
-
-    fn palette(&self, theme: &str) -> Pal {
-        self.content.palette(theme)
-    }
-
-    fn surfaces(&mut self) -> Vec<SurfaceSpec> {
-        vec![SurfaceSpec { id: 0, role: Role::Toplevel { parent: None }, title: self.spec.title.clone(), app_id: self.spec.app_id }]
-    }
-
-    fn size(&self, _: SurfaceId, bounds: Option<(u32, u32)>) -> (u32, u32) {
-        self.content.size(bounds)
-    }
-
-    fn min_size(&mut self, _: SurfaceId, ui: &mut Ui, width: u32) -> Option<(u32, u32)> {
-        self.content.min_size(ui, width)
-    }
-
-    fn frame(&mut self, _: SurfaceId, g: &mut Gui, win: Rect) {
-        self.content.frame(g, win);
-    }
-
-    fn request_close(&mut self, _: SurfaceId) {
-        // `closing()`: with unapplied changes the prompt opens instead
-        self.content.request_close();
-    }
-
-    fn wants(&self, ev: &Ev) -> bool {
-        legacy_event(ev)
-    }
-
-    fn woken(&mut self) {
-        self.content.woken();
-    }
-
-    fn exit_code(&self) -> Option<i32> {
-        self.content.exit_code()
-    }
-
-    fn shutdown(&mut self) {
-        self.content.shutdown();
     }
 }
 
@@ -656,29 +323,6 @@ impl Surf {
     }
 }
 
-/// An event for the passes of one surface; `phys` = the key's character in the first layout (`Gui::phys`).
-struct Queued {
-    id: SurfaceId,
-    ev: Ev,
-    phys: Option<char>,
-}
-
-/// Queues `q`, a pointer move replacing the move it directly follows on the same surface (motion compression, as GDK and Qt do): a
-/// pass reads only where the pointer is now (hover, a drag, a selection are all taken from the current position), and a mouse sends
-/// hundreds of moves a second, so one logic pass per move fell behind the painting and the hover showed a second late (light-year 06.12).
-/// A move after any other event (a press, a release, a leave) is kept: the order of the gestures stays as it came.
-fn enqueue(events: &mut Vec<Queued>, q: Queued) {
-    if let Ev::Move(..) = q.ev
-        && let Some(last) = events.last_mut()
-        && last.id == q.id
-        && matches!(last.ev, Ev::Move(..))
-    {
-        *last = q;
-        return;
-    }
-    events.push(q);
-}
-
 struct Win {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -731,11 +375,6 @@ struct Win {
     timer: Option<(Instant, RegistrationToken)>,
     fired: Option<Instant>,
     qh: QueueHandle<Win>,
-}
-
-pub fn theme_text() -> String {
-    let path = crate::theme::theme_path(|k| std::env::var(k).ok());
-    path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
 }
 
 /// Runs the window `make` builds until it is closed; returns the content's exit code (0 after a signal). Errors are those of
@@ -1135,7 +774,7 @@ impl Win {
         let (id, clip) = (s.id, s.gst.clip.take());
         // the shape the widgets asked for, when the pointer is over this surface and the shape differs from the one sent
         if self.pointer_on == Some(s.id) {
-            let want = s.gst.cursor.unwrap_or(Shape::Default);
+            let want = wl_shape(s.gst.cursor.unwrap_or_default());
             if self.cursor_sent != Some(want) {
                 if let Some(d) = &self.shape {
                     d.set_shape(self.enter_serial, want);
@@ -1517,7 +1156,7 @@ impl PointerHandler for Win {
             match e.kind {
                 PointerEventKind::Enter { serial } => {
                     // the cursor of a client is the client's to set on enter: the shape this surface's last pass asked for
-                    let want = self.surfs[i].gst.cursor.unwrap_or(Shape::Default);
+                    let want = wl_shape(self.surfs[i].gst.cursor.unwrap_or_default());
                     if let Some(d) = &self.shape {
                         d.set_shape(serial, want);
                     }
@@ -1720,6 +1359,7 @@ smithay_client_toolkit::delegate_dispatch2!(Win);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::input::Key;
 
     const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
 
@@ -1803,6 +1443,9 @@ mod tests {
 #[cfg(test)]
 mod app_tests {
     use super::*;
+    use super::super::input::Key;
+    use super::super::runner::Diff;
+    use xkbcommon::xkb;
     use std::time::Duration;
 
     const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
@@ -1989,7 +1632,7 @@ mod app_tests {
             g.set_cursor(Shape::Text);
             g.finish();
         }
-        assert_eq!(gst.cursor, Some(Shape::Text));
+        assert_eq!(gst.cursor, Some(Cursor::Text));
         {
             let g = Gui::new(&mut ui, &mut pm, &mut gst, &pal, Pass { dpr: 1.0, ev: None, mods: NO, paint: false });
             g.finish();
@@ -2002,6 +1645,8 @@ mod app_tests {
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+    use super::super::input::Key;
+    use xkbcommon::xkb;
 
     const NO: Mods = Mods { shift: false, ctrl: false, alt: false };
 

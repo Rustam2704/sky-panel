@@ -10,12 +10,12 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
 use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
 use crate::render::text::Raster;
-use crate::wayland::surfaces::Ui;
+use super::cursor::Cursor;
+use super::ui::Ui;
 
 pub type Id = u64;
 
@@ -147,8 +147,8 @@ pub struct GuiState {
     /// scratch pixmap reused by `clipped` to avoid heap allocations on every paint pass
     pub scratch: Option<Pixmap>,
     /// the pointer shape the widgets of the last pass asked for ([`Gui::set_cursor`]; `None` = the default arrow). Every pass
-    /// starts it at `None`; `wl.rs` sends it when it differs from the shape on screen and the pointer is over this surface
-    pub cursor: Option<Shape>,
+    /// starts it at `None`; the runner sends it when it differs from the shape on screen and the pointer is over this surface
+    pub cursor: Option<Cursor>,
     /// the clipboard request of the last pass (Ctrl+C / Ctrl+X / Ctrl+V in a text field, [`super::textedit::Clip`]): every pass starts
     /// it at `None`; `wl.rs` takes it after the pass and carries it out
     pub clip: Option<super::textedit::Clip>,
@@ -256,8 +256,9 @@ impl<'a> Gui<'a> {
 
     /// Asks for the pointer shape `shape` in this pass (an I-beam over a field, ...): a widget calls it while the pointer is over it
     /// (`hit`); the last call of the pass wins, a pass without a call means the default arrow (`GuiState::cursor`).
-    pub fn set_cursor(&mut self, shape: Shape) {
-        self.st.cursor = Some(shape);
+    /// Takes a [`Cursor`] or a `wp_cursor_shape_v1` shape. Only text and pointer shapes are mapped; other shapes become the arrow.
+    pub fn set_cursor(&mut self, shape: impl Into<Cursor>) {
+        self.st.cursor = Some(shape.into());
     }
 
     /// Ends the pass: Tab moves the focus when no widget took the key, a released pointer ends every press, the popups of this pass become

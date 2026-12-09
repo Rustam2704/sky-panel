@@ -7,6 +7,7 @@
 //! the first window's client and is not done (see the done file).
 
 pub mod composite;
+pub mod cursor;
 pub mod datetime;
 pub mod dialogs;
 pub mod fields;
@@ -23,14 +24,19 @@ pub mod models;
 pub mod pages;
 pub mod popover;
 pub mod popup_wl;
+pub mod runner;
 pub mod scrollbar;
 pub mod session;
 pub mod shell;
+pub mod surface;
 pub mod textarea;
 pub mod textedit;
+pub mod ui;
 #[cfg(feature = "update")]
 mod updates;
 pub mod wl;
+#[cfg(feature = "x11")]
+pub mod x11;
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;

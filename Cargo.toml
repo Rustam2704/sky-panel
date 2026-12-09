@@ -48,6 +48,10 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 # K1 (light-year): the key's character in the first layout (`wl::phys_table`) from the keymap text sctk hands to `update_keymap`;
 # the same xkbcommon 0.8 smithay-client-toolkit links, already in Cargo.lock
 xkbcommon = "0.8"
+# The kit's X11 runner (`settingswin::x11`, feature `x11`): the X protocol in pure Rust (no libxcb, no Xlib), with MIT-SHM for the
+# pictures, XKB for the keyboard's state events, RandR for the monitors, SHAPE for the tooltip's empty input region, the Xcursor
+# theme and the X resource database (Xft.dpi)
+x11rb = { version = "0.13", optional = true, features = ["shm", "xkb", "randr", "shape", "cursor", "resource_manager", "render", "xtest"] }
 
 # The shared install-and-update library of rustam (versions/current/previous, the signed update list, download and check):
 # the panel is installed and updated by the same code as rustam and the calendar. Pinned by commit of the public repository.
@@ -55,6 +59,15 @@ rustam-update = { git = "https://github.com/Rustam2704/rustam", rev = "ebeb43399
 rustam-build = { git = "https://github.com/Rustam2704/rustam", rev = "ebeb433995187ef0f438ddefc888fe30b964a58f", optional = true }
 
 # step 2.R: tests/vector_oracle.rs reads the oracle PNGs as raw (unpremultiplied) RGBA to compare bytes; png is already in Cargo.lock (tiny-skia)
+# the X11 runner's demo window and the X test helper of tests/x11/run.sh
+[[example]]
+name = "x11_kit_demo"
+required-features = ["x11"]
+
+[[example]]
+name = "x11_probe"
+required-features = ["x11"]
+
 [dev-dependencies]
 png = "0.18"
 sky-testbus = { path = "vendor/setup/rust/sky-testbus" }
@@ -63,11 +76,13 @@ sky-testbus = { path = "vendor/setup/rust/sky-testbus" }
 # Consolas font, the GPU mask) run with this feature; `make test` turns it on. Without it they are listed as ignored, so a build
 # where setup is absent (GitHub) runs the rest.
 [features]
-default = ["update"]
+default = ["update", "x11"]
 # `sky_panel::update` and the program's install/update commands. The programs that take the library by path (the calendar,
 # setup's sky-genmond and open-path) can leave it out with `default-features = false`.
 update = ["dep:rustam-update", "dep:rustam-build"]
 owner-samples = []
+# The X11 runner of the window kit (`settingswin::x11::run_app`): on by default; `--no-default-features` builds the Wayland-only kit.
+x11 = ["dep:x11rb"]
 # The panel's own Telegram client (`sky_panel::telegram`): the unread badge counted over all not-muted chats, archive included.
 # Off by default since 07.12.2026 (owner): a session of a personal account on this machine is access to that account. Without it
 # the badge is Telegram Desktop's own count (Unity LauncherEntry): every account logged in there, archive and muted chats out.
