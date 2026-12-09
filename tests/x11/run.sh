@@ -35,10 +35,16 @@ if [ "${1:-}" != "--inside" ]; then
   I3=$!
   sleep 1
   export TARGET
+  export SKY_X11_TEST_INSIDE=1
   dbus-run-session -- "$0" --inside
   rc=$?
   kill "$I3" "$XVFB" 2>/dev/null; wait "$I3" "$XVFB" 2>/dev/null
   exit $rc
+fi
+
+if [ "${SKY_X11_TEST_INSIDE:-}" != 1 ] || [ -z "${DISPLAY:-}" ] || [ "$DISPLAY" = :0 ] || [ "$HOME" != "$WORK/home" ]; then
+  echo "FAIL --inside requires the private Xvfb and WORK home"
+  exit 2
 fi
 
 # ---- inside the private session ---------------------------------------------------------------------------------------------
