@@ -31,6 +31,8 @@ pub const ICON_PX: f64 = 40.0;
 /// supersampling factor, then LANCZOS down (render.py of the design handoff)
 const SS: usize = 8;
 
+type PictureKey = (u32, u8, Option<u8>);
+
 /// `max(1, int(round(ICON_PX * scale)))` (Python's round: half to even).
 pub fn size_for_scale(scale: f64) -> u32 {
     (round_half_even(ICON_PX * scale) as i64).max(1) as u32
@@ -97,7 +99,7 @@ pub struct GpuArt {
     mask: GpuMask,
     colors: GpuColors,
     shapes: RefCell<HashMap<u32, Rc<Vec<u8>>>>,
-    pictures: RefCell<HashMap<(u32, u8), Rc<Pixmap>>>,
+    pictures: RefCell<HashMap<PictureKey, Rc<Pixmap>>>,
 }
 
 impl GpuArt {
@@ -110,6 +112,13 @@ impl GpuArt {
         let size = size.max(1) as usize;
         let shape = self.shape(size as u32);
         icon_rgba(&shape, size, lit.min(4) as usize, &self.colors)
+    }
+
+    pub fn render_rgba_split(&self, size: u32, left_lit: u8, right: Option<u8>) -> Vec<u8> {
+        let Some(right) = right else { return self.render_rgba(size, left_lit) };
+        let size = size.max(1) as usize;
+        let shape = self.shape(size as u32);
+        icon_rgba_split(&shape, size, left_lit.min(4) as usize, right.min(4) as usize, &self.colors)
     }
 
     fn shape(&self, size: u32) -> Rc<Vec<u8>> {
@@ -132,15 +141,57 @@ impl GpuArt {
     /// The picture of `lit` bands (0..4) at `size` px as a premultiplied pixmap (the straight PNG premultiplied the way a
     /// PNG loader does it).
     pub fn picture(&self, size: u32, lit: u8) -> Option<Rc<Pixmap>> {
-        let key = (size.max(1), lit.min(4));
+        self.picture_split(size, lit, None)
+    }
+
+    pub fn picture_split(&self, size: u32, left_lit: u8, right: Option<u8>) -> Option<Rc<Pixmap>> {
+        let key = (size.max(1), left_lit.min(4), right.map(|n| n.min(4)));
         if let Some(p) = self.pictures.borrow().get(&key) {
             return Some(Rc::clone(p));
         }
-        let rgba = self.render_rgba(key.0, key.1);
+        let rgba = self.render_rgba_split(key.0, key.1, key.2);
         let pm = Rc::new(pixmap_from_straight(&rgba, key.0, key.0)?);
         self.pictures.borrow_mut().insert(key, Rc::clone(&pm));
         Some(pm)
     }
+}
+
+fn icon_rgba_split(shape: &[u8], size: usize, left_lit: usize, right_lit: usize, colors: &GpuColors) -> Vec<u8> {
+    let big = size * SS;
+    let mut rgb = vec![0u8; big * big * 3];
+    let band = big as f64 / 4.0;
+    let mut gap = big as f64 / 26.0;
+    if size < 26 { gap = gap.max(SS as f64 * 0.5); }
+    for i in 0..4 {
+        let bottom = big as f64 - i as f64 * band;
+        let top = bottom - band;
+        let (y0, y1) = ((top + if i < 3 { gap } else { 0.0 }) as i64, bottom as i64);
+        for (x0, x1, lit) in [(0, big / 2, left_lit), (big / 2, big, right_lit)] {
+            let Rgb(r, g, b) = if i < lit { colors.bands[i] } else { colors.muted };
+            for y in y0.max(0)..=y1.min(big as i64 - 1) {
+                for x in x0..x1 {
+                    let o = (y as usize * big + x) * 3;
+                    rgb[o..o + 3].copy_from_slice(&[r, g, b]);
+                }
+            }
+        }
+    }
+    let width = gap as usize;
+    let x0 = (big - width) / 2;
+    for y in 0..big {
+        for x in x0..x0 + width {
+            rgb[(y * big + x) * 3..(y * big + x) * 3 + 3].fill(0);
+        }
+    }
+    let mut out = vec![0u8; big * big * 4];
+    for (i, &m) in shape.iter().enumerate() {
+        let m = u32::from(m);
+        for c in 0..3 {
+            out[i * 4 + c] = pillow::div255(u32::from(rgb[i * 3 + c]) * m) as u8;
+        }
+        out[i * 4 + 3] = pillow::div255(255 * m) as u8;
+    }
+    pillow::resize_rgba(&out, big, big, size, size)
 }
 
 /// A premultiplied pixmap from straight RGBA bytes (tiny-skia's rounding, the one `Pixmap::load_png` applies).
@@ -363,14 +414,14 @@ impl GpuItem {
             lit: false,
             paints: 0,
         };
-        item.drawn = item.make_picture(0);
+        item.drawn = item.make_picture(0, None);
         item
     }
 
-    fn make_picture(&self, level: u8) -> Option<Pixmap> {
+    fn make_picture(&self, level: u8, right: Option<u8>) -> Option<Pixmap> {
         let art = self.art.as_ref()?;
         let device = crate::render::icons::picture_device_size(self.logical, self.dpr).0;
-        Some(art.picture(device, level)?.as_ref().clone())
+        Some(art.picture_split(device, level, right)?.as_ref().clone())
     }
 
     /// The panel's scale used for the layout (kept for tests).
@@ -388,13 +439,15 @@ impl GpuItem {
 
     /// A new poll result. The device rectangle that looks different now: the picture rectangle when the level changed.
     pub fn apply(&mut self, reading: Reading) -> Option<IRect> {
-        let changed = reading.level != self.reading.level;
+        let changed = reading.level != self.reading.level
+            || reading.dgpu.picture_level() != self.reading.dgpu.picture_level()
+            || std::mem::discriminant(&reading.dgpu) != std::mem::discriminant(&self.reading.dgpu);
         self.reading = reading;
         self.tip = None;
         if !changed {
             return None;
         }
-        self.drawn = self.make_picture(self.reading.level.clamp(0, 4) as u8);
+        self.drawn = self.make_picture(self.reading.level.clamp(0, 4) as u8, self.reading.dgpu.picture_level());
         Some(self.bounds)
     }
 
@@ -462,6 +515,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_picture_uses_independent_bands_and_a_black_centre() {
+        let colors = GpuColors { bands: [Rgb(12, 150, 220), Rgb(20, 200, 40), Rgb(240, 180, 30), Rgb(250, 50, 60)], muted: Rgb(80, 90, 100) };
+        let art = GpuArt::new(GpuMask { alpha: vec![255], w: 1, h: 1, vector: None }, colors);
+        let size = 208;
+        let rgba = art.render_rgba_split(size, 4, Some(0));
+        let pixel = |x: usize, y: usize| &rgba[(y * size as usize + x) * 4..(y * size as usize + x) * 4 + 4];
+        assert_eq!(pixel(52, 180), &[12, 150, 220, 255]);
+        assert_eq!(pixel(156, 180), &[80, 90, 100, 255]);
+        assert_eq!(pixel(104, 180), &[0, 0, 0, 255]);
+        assert_eq!(art.render_rgba_split(40, 3, None), art.render_rgba(40, 3));
+    }
+
+    #[test]
+    fn split_item_redraws_for_picture_state_changes_only() {
+        let colors = GpuColors { bands: [Rgb(12, 150, 220); 4], muted: Rgb(80, 90, 100) };
+        let art = Rc::new(GpuArt::new(GpuMask { alpha: vec![255], w: 1, h: 1, vector: None }, colors));
+        let mut item = item(1.4, Some(art));
+        let reading = |percent, dgpu| Reading { level: 2, percent: Some(percent), present: true, dgpu };
+        assert!(item.apply(reading(30.0, crate::data::gpu::Dgpu::Sleeping)).is_some());
+        assert!(item.apply(reading(31.0, crate::data::gpu::Dgpu::NoData)).is_some());
+        assert!(item.apply(reading(31.0, crate::data::gpu::Dgpu::Load { percent: 40.0, level: 2 })).is_some());
+        assert_eq!(item.apply(reading(31.0, crate::data::gpu::Dgpu::Load { percent: 41.0, level: 2 })), None);
+        assert!(item.apply(reading(31.0, crate::data::gpu::Dgpu::None)).is_some());
+    }
+
+    #[test]
     #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn gpu_picture_is_composed_and_cached_at_each_output_size() {
         let art = Rc::new(art());
@@ -505,6 +584,23 @@ mod tests {
 
     fn art() -> GpuArt {
         GpuArt::new(GpuMask::load(Path::new(MASK)).expect("mask"), colors())
+    }
+
+    /// The split icon for review (owner 16.12): `target/gpu-split-pictures/`, one row per right-half state, left lit 0..4.
+    #[test]
+    #[ignore = "writes pictures for review"]
+    fn split_pictures() {
+        let art = art();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/gpu-split-pictures");
+        std::fs::create_dir_all(&root).expect("picture directory");
+        for right in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+            for left in 0..=4 {
+                let rgba = art.render_rgba_split(128, left, right);
+                let png = tiny_skia::Pixmap::from_vec(rgba, tiny_skia::IntSize::from_wh(128, 128).expect("size")).expect("pixmap");
+                let name = right.map_or_else(|| format!("igpu-only-{left}.png"), |r| format!("left-{left}-right-{r}.png"));
+                png.save_png(root.join(name)).expect("save png");
+            }
+        }
     }
 
     #[test]
@@ -646,7 +742,7 @@ mod tests {
                     let want = Pixmap::load_png(&file).expect("png");
                     let side = f64::from(size) / 1.4;
                     let mut item = GpuItem::new(LRect { x: 100.0, y: 10.0, w: side, h: side }, dpr, f64::from(size) / ICON_PX, Some(Rc::clone(&art)));
-                    item.apply(Reading { level: lit, percent: Some(50.0), present: true });
+                    item.apply(Reading { level: lit, percent: Some(50.0), present: true, dgpu: crate::data::gpu::Dgpu::None });
                     let got = item.drawn().expect("drawn");
                     // The reference of DPR 1.4 at size 30 (item scale 0.75, 21.43 logical px) lacks its last row and column: Qt snapped
                     // the fractional rectangle of the grabbed item to 29 px (fractional placement is not part of the oracle, 0.6
@@ -678,7 +774,7 @@ mod tests {
     #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn a_reading_changes_pixels_only_when_the_level_changes() {
         let mut it = item(1.4, Some(Rc::new(art())));
-        let r = |level, p| Reading { level, percent: Some(p), present: true };
+        let r = |level, p| Reading { level, percent: Some(p), present: true, dgpu: crate::data::gpu::Dgpu::None };
         assert_eq!(it.apply(Reading::ABSENT), None, "level 0 -> 0: same picture");
         let rect = it.apply(r(2, 30.0)).expect("level 2 draws");
         assert_eq!(rect, it.bounds());
@@ -691,7 +787,7 @@ mod tests {
     #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn the_picture_is_drawn_at_the_compact_opacity_and_lit() {
         let mut it = item(1.4, Some(Rc::new(art())));
-        it.apply(Reading { level: 4, percent: Some(90.0), present: true });
+        it.apply(Reading { level: 4, percent: Some(90.0), present: true, dgpu: crate::data::gpu::Dgpu::None });
         let b = it.bounds();
         let mut canvas = Pixmap::new(300, 100).expect("canvas");
         it.paint_dynamic(&mut canvas, b);
@@ -710,7 +806,7 @@ mod tests {
     #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
     fn painting_is_limited_to_the_clip() {
         let mut it = item(1.4, Some(Rc::new(art())));
-        it.apply(Reading { level: 3, percent: Some(60.0), present: true });
+        it.apply(Reading { level: 3, percent: Some(60.0), present: true, dgpu: crate::data::gpu::Dgpu::None });
         let b = it.bounds();
         let clip = IRect::new(b.x0 + 5, b.y0 + 5, b.x0 + 15, b.y0 + 15);
         let mut canvas = Pixmap::new(300, 100).expect("canvas");
@@ -728,7 +824,7 @@ mod tests {
     #[test]
     fn without_a_mask_nothing_is_drawn() {
         let mut it = item(1.4, None);
-        it.apply(Reading { level: 3, percent: Some(60.0), present: true });
+        it.apply(Reading { level: 3, percent: Some(60.0), present: true, dgpu: crate::data::gpu::Dgpu::None });
         let mut canvas = Pixmap::new(300, 100).expect("canvas");
         it.paint_dynamic(&mut canvas, it.bounds());
         assert!(canvas.pixels().iter().all(|p| p.alpha() == 0));

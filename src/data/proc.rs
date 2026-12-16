@@ -192,9 +192,14 @@ impl TipSample {
         match self {
             TipSample::Cpu(_) => cpu_tooltip(100),
             TipSample::Memory(m) => Memory { pct: 100, used_mb: m.total_mb, ..*m }.tooltip(),
+            TipSample::Gpu(r) if r.dgpu != super::gpu::Dgpu::None => {
+                let sleeping = "iGPU 100 % · dGPU sleeping";
+                let loaded = "iGPU 100 % · dGPU 100 %";
+                if sleeping.chars().count() >= loaded.chars().count() { sleeping } else { loaded }.to_string()
+            }
             TipSample::Gpu(r) if !r.present => r.tooltip(),
             // `GPU: measuring` (a counter that went back) is a moment's text: its width is not kept for the whole show
-            TipSample::Gpu(_) => super::gpu::Reading { level: 4, percent: Some(100.0), present: true }.tooltip(),
+            TipSample::Gpu(_) => super::gpu::Reading { level: 4, percent: Some(100.0), present: true, dgpu: super::gpu::Dgpu::None }.tooltip(),
         }
     }
 }
@@ -205,6 +210,7 @@ impl TipSample {
 pub struct TipSampler {
     proc_root: PathBuf,
     gpu_pattern: String,
+    dgpu: std::sync::Arc<super::gpu::DgpuWatch>,
     cpu: Option<(i64, i64)>,
     /// `(monotonic ms, rc6 ms)` of the previous read
     gpu: Option<(f64, i64)>,
@@ -213,7 +219,8 @@ pub struct TipSampler {
 impl TipSampler {
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> TipSampler {
         let gpu_pattern = env("SKY_GPU_GT").filter(|p| !p.is_empty()).unwrap_or_else(|| super::gpu::DEFAULT_GT_GLOB.to_string());
-        TipSampler { proc_root: root_from_env(env), gpu_pattern, cpu: None, gpu: None }
+        let dgpu = super::gpu::DgpuWatch::shared(&super::gpu::dgpu_root(&env));
+        TipSampler { proc_root: root_from_env(env), gpu_pattern, dgpu, cpu: None, gpu: None }
     }
 
     /// A new live tooltip of `kind` is up: the previous counters are forgotten and read anew. The reading returned holds what the
@@ -239,11 +246,14 @@ impl TipSampler {
                 memory(&text).ok().map(TipSample::Memory)
             }
             LiveKind::Gpu => {
+                let dgpu = self.dgpu.latest();
                 let Some(rc6) = super::gpu::find_gt(&self.gpu_pattern).and_then(|gt| super::gpu::read_rc6(&gt)) else {
                     self.gpu = None;
-                    return Some(TipSample::Gpu(super::gpu::Reading::ABSENT));
+                    return Some(TipSample::Gpu(super::gpu::Reading { dgpu, ..super::gpu::Reading::ABSENT }));
                 };
-                Some(TipSample::Gpu(self.gpu_reading(super::gpu::monotonic_ms(), rc6)))
+                let mut reading = self.gpu_reading(super::gpu::monotonic_ms(), rc6);
+                reading.dgpu = dgpu;
+                Some(TipSample::Gpu(reading))
             }
         }
     }
@@ -256,7 +266,7 @@ impl TipSampler {
             (wall > 0.0 && idle >= 0).then(|| (100.0 * (1.0 - idle as f64 / wall)).clamp(0.0, 100.0))
         });
         self.gpu = Some((now_ms, rc6));
-        super::gpu::Reading { level: percent.map_or(0, super::gpu::level_for), percent, present: true }
+        super::gpu::Reading { level: percent.map_or(0, super::gpu::level_for), percent, present: true, dgpu: super::gpu::Dgpu::None }
     }
 }
 
@@ -339,6 +349,39 @@ mod tests {
     }
 
     #[test]
+    fn gpu_tip_reserves_the_widest_text_for_each_device_layout() {
+        use crate::data::gpu::{Dgpu, Reading};
+        assert_eq!(TipSample::Gpu(Reading::ABSENT).reserve(), "GPU: n/a");
+        let mut reading = Reading { present: true, ..Reading::ABSENT };
+        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "GPU 100 %");
+        reading.dgpu = Dgpu::Sleeping;
+        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU sleeping");
+        reading.dgpu = Dgpu::Load { percent: 100.0, level: 4 };
+        assert_eq!(TipSample::Gpu(reading).reserve(), "iGPU 100 % · dGPU sleeping");
+    }
+
+    #[test]
+    fn live_gpu_tip_reports_a_sleeping_card_without_an_igpu_counter() {
+        use crate::data::gpu::{Dgpu, Reading};
+        let root = crate::scratch::ScratchDir::new("proc-gpu-dgpu-tip");
+        let pci = root.join("pci");
+        let card = pci.join("0000:01:00.0");
+        std::fs::create_dir_all(card.join("power")).expect("power dir");
+        std::fs::write(card.join("class"), "0x030000\n").expect("class");
+        std::fs::write(card.join("vendor"), "0x10de\n").expect("vendor");
+        std::fs::write(card.join("power/runtime_status"), "suspended\n").expect("status");
+        std::os::unix::fs::symlink("/drivers/nvidia", card.join("driver")).expect("driver");
+        let mut tip = TipSampler::from_env(&|key| match key {
+            "SKY_GPU_GT" => Some(root.join("no-igpu").to_string_lossy().into_owned()),
+            "SKY_DGPU_PCI_ROOT" => Some(pci.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        assert_eq!(tip.prime(LiveKind::Gpu), Some(TipSample::Gpu(Reading { dgpu: Dgpu::Sleeping, ..Reading::ABSENT })));
+        std::fs::remove_dir_all(card).expect("remove card");
+        assert_eq!(tip.sample(LiveKind::Gpu), Some(TipSample::Gpu(Reading::ABSENT)));
+    }
+
+    #[test]
     fn the_live_tip_sampler_reads_the_share_since_its_previous_tick() {
         let dir = crate::scratch::ScratchDir::new("proc-343");
         std::fs::write(dir.join("meminfo"), "MemTotal: 16000000 kB\nMemFree: 8000000 kB\nMemAvailable: 12000000 kB\n").expect("meminfo");
@@ -347,6 +390,7 @@ mod tests {
         let env = |k: &str| match k {
             "SKY_FAKE_PROC" => Some(root.clone()),
             "SKY_GPU_GT" => Some(format!("{root}/no-gpu")),
+            "SKY_DGPU_PCI_ROOT" => Some(format!("{root}/no-pci")),
             _ => None,
         };
         let mut s = TipSampler::from_env(&env);
@@ -364,7 +408,7 @@ mod tests {
 
     #[test]
     fn the_live_gpu_share_is_the_rc6_residency_over_the_tick() {
-        let mut s = TipSampler::from_env(&|_| None);
+        let mut s = TipSampler::from_env(&|key| (key == "SKY_DGPU_PCI_ROOT").then(|| "/nonexistent/pci".to_string()));
         assert_eq!(s.gpu_reading(1000.0, 400).percent, None, "first read: measuring");
         let r = s.gpu_reading(1500.0, 525);
         assert_eq!((r.percent, r.level), (Some(75.0), 3));
@@ -373,6 +417,18 @@ mod tests {
         assert_eq!(TipSample::Gpu(r).reserve(), "GPU 100 %");
         assert_eq!(LiveKind::of("memory"), Some(LiveKind::Memory));
         assert_eq!(LiveKind::of("clock"), None);
+    }
+
+    #[test]
+    fn dgpu_tip_reserves_the_longer_split_text() {
+        use crate::data::gpu::{Dgpu, Reading};
+        let mut reading = Reading { level: 4, percent: Some(100.0), present: true, dgpu: Dgpu::Sleeping };
+        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU sleeping");
+        reading.dgpu = Dgpu::Load { percent: 100.0, level: 4 };
+        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU sleeping");
+        reading.dgpu = Dgpu::None;
+        assert_eq!(TipSample::Gpu(reading).reserve(), "GPU 100 %");
+        assert_eq!(TipSample::Gpu(Reading::ABSENT).reserve(), "GPU: n/a");
     }
 
     #[test]
