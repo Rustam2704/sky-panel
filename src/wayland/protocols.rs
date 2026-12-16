@@ -47,3 +47,9 @@ pub mod plasma_shell {
 pub mod dpms {
     protocol!("./protocols/dpms.xml", []);
 }
+
+/// `kde_output_device_registry_v2` / `kde_output_device_v2` / `kde_output_device_mode_v2` (26): every output KWin knows, the
+/// switched-off ones included (`wl_output` lists the enabled ones only). Listened to only; see `output_devices.rs`.
+pub mod output_device {
+    protocol!("./protocols/kde-output-device-v2.xml", []);
+}

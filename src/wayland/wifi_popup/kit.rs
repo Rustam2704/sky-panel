@@ -4,6 +4,7 @@
 
 use tiny_skia::{BlendMode, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
+use crate::render::menu_icons;
 use crate::render::text::{Raster, TextStyle};
 use crate::wayland::surfaces::{Sky, Ui, qt_pixel_size};
 
@@ -218,7 +219,7 @@ pub const SLIDER_TRAVEL_LESS: f64 = 75.0;
 #[allow(clippy::too_many_arguments)]
 pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &str, look: Look, dragging: bool, mark: Option<f64>, dpr: f64) {
     let sky = ui.sky.clone();
-    let trough = (r.0 + 11.0, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
+    let trough = (r.0 + scale::TROUGH_INSET, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
     boxed(pm, trough, 4.0, sky.surface, 1.0, if look.hover || look.focus || dragging { sky.light } else { sky.border }, dpr);
     if let Some(mark) = mark {
         let x = trough.0 + 4.0 + (trough.2 - 8.0) * mark.clamp(0.0, 1.0);
@@ -239,6 +240,9 @@ pub mod scale {
     pub const VALUE_PT: f64 = 15.0;
     /// A row's name: a network, a device, a mode, an action.
     pub const TITLE_PT: f64 = 11.0;
+    /// The visible track of a slider starts this far into its box (the knob's room): the column the rows' labels share
+    /// with the tracks and the sound menu's device fields.
+    pub const TROUGH_INSET: f64 = 11.0;
     /// Labels of switches, buttons, numbers beside a slider.
     pub const BODY_PT: f64 = 10.0;
     /// What explains a row: descriptions, states, section names, footers.
@@ -358,4 +362,62 @@ pub fn tinted_icon(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str
     let x = (r.0 + (r.2 - scale::ICON) / 2.0) * dpr;
     let y = (r.1 + (r.3 - scale::ICON) / 2.0) * dpr;
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
+}
+
+/// What a menu row's picture is made of: the stored choice, the glyph that stands when there is none, the row's badge. The
+/// scenes hold it, [`RowIcon::paint`] draws it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowIcon {
+    pub chosen: Option<String>,
+    pub auto: menu_icons::Glyph,
+    pub badge: Option<menu_icons::Badge>,
+}
+
+impl RowIcon {
+    pub fn paint(&self, ui: &mut Ui, pm: &mut Pixmap, r: R, dpr: f64) {
+        row_icon(ui, pm, r, self.chosen.as_deref(), self.auto, self.badge, dpr);
+    }
+}
+
+/// The picture of a menu row, [`scale::ICON`] px centred in `r`: the stored choice `chosen` (a glyph of the panel, a theme
+/// icon or a file, see [`menu_icons::parse`]) or, when there is none or it cannot be made, the `auto` glyph; then the badge
+/// of the row, if any, over a corner cut out of the picture.
+#[allow(clippy::too_many_arguments)]
+/// The picture of a menu row at `box_logical` px: the user's choice (`sky:<glyph>`, a theme icon name, a file), or the `auto`
+/// glyph when there is none or it cannot be made. One source for the menus and the settings window's previews.
+pub fn row_picture(ui: &mut Ui, chosen: Option<&str>, auto: menu_icons::Glyph, box_logical: u32, dpr: f64) -> Option<Pixmap> {
+    resolve_picture(ui, chosen, auto, box_logical, dpr).map(|(picture, _)| picture)
+}
+
+/// [`row_picture`] and the panel glyph it is (`None` for a theme icon or a file).
+fn resolve_picture(ui: &mut Ui, chosen: Option<&str>, auto: menu_icons::Glyph, box_logical: u32, dpr: f64) -> Option<(Pixmap, Option<menu_icons::Glyph>)> {
+    let pal = menu_palette(&ui.sky);
+    let side = (f64::from(box_logical) * dpr).round() as u32;
+    let picked = match chosen.and_then(menu_icons::parse) {
+        Some(menu_icons::Source::Builtin(glyph)) => menu_icons::builtin(glyph, &pal, side).map(|p| (p, Some(glyph))),
+        Some(menu_icons::Source::Theme(name)) => ui.icon_from(None, &name, box_logical, dpr).map(|p| (p, None)),
+        Some(menu_icons::Source::File(path)) => std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| crate::render::icons::rasterize_svg(&bytes, side, side))
+            .or_else(|| crate::render::icons::icon_pixmap(&path, side, side))
+            .map(|p| (p, None)),
+        None => None,
+    };
+    picked.or_else(|| menu_icons::builtin(auto, &pal, side).map(|p| (p, Some(auto))))
+}
+
+/// The glyphs' colours from the menus' palette.
+pub fn menu_palette(sky: &Sky) -> menu_icons::Palette {
+    menu_icons::Palette { light: sky.light, secondary: secondary(sky), foreground: sky.foreground, warning: sky.warning }
+}
+
+pub fn row_icon(ui: &mut Ui, pm: &mut Pixmap, r: R, chosen: Option<&str>, auto: menu_icons::Glyph, badge: Option<menu_icons::Badge>, dpr: f64) {
+    let pal = menu_palette(&ui.sky);
+    let Some((mut picture, glyph)) = resolve_picture(ui, chosen, auto, scale::ICON as u32, dpr) else { return };
+    if let Some(badge) = badge {
+        picture = menu_icons::with_badge(picture, badge, glyph, &pal);
+    }
+    let x = (r.0 + (r.2 - scale::ICON) / 2.0) * dpr;
+    let y = (r.1 + (r.3 - scale::ICON) / 2.0) * dpr;
+    pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 }

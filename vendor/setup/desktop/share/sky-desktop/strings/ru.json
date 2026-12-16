@@ -656,5 +656,13 @@
   "power.input.warning": "Ноутбуком можно будет управлять только с клавиатуры",
   "power.input.turn_off": "Выключить",
   "power.input.cancel": "Отмена",
-  "settings.week_numbers": "Номера недель"
+  "settings.week_numbers": "Номера недель",
+  "power.screen.main": "Основной экран",
+  "power.screen.lower": "Нижний экран",
+  "power.screen.screenpad": "ScreenPad",
+  "settings.menu_icons": "Значки меню",
+  "settings.menu_icons.change": "Сменить…",
+  "settings.menu_icons.reset": "Сбросить",
+  "settings.menu_icons.auto": "Автоматически",
+  "settings.menu_icons.custom": "Значок темы или файл:"
 }

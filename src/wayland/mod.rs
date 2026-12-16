@@ -4,6 +4,7 @@ pub mod app;
 pub mod input;
 pub mod layer;
 pub mod output;
+pub mod output_devices;
 pub mod dock_dnd;
 pub mod dock_host;
 pub mod dock_ui;

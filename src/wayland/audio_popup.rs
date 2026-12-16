@@ -32,11 +32,13 @@ pub struct AudioMenu {
     combo: Option<(usize,usize,usize)>,
     /// The width of the "Audio mixer…" button: its text's, measured with the menu's font (`size`, `render`); the scene has no font.
     mixer_width: f64,
+    /// The audio item's chosen pictures of the switch rows by slot key, set by the application before each opening.
+    pub(crate) icons: std::collections::BTreeMap<String, String>,
     hover: Option<Hit>, pressed: Option<Hit>, focus: Option<usize>,
     #[cfg(test)] sent: Vec<AudioCommand>,
 }
 impl Default for AudioMenu {
-    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, mixer_width: 130.0, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
+    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, mixer_width: 130.0, icons: std::collections::BTreeMap::new(), hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
 }
 impl AudioMenu {
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
@@ -66,7 +68,7 @@ impl AudioMenu {
         self.follow();
         changed
     }
-    fn scene(&self) -> Scene { scene::build(&View { snapshot: &self.snapshot, style: self.style.as_deref(), state: self.state, dragging: self.dragging.or(self.hold.map(|h| (h.row,h.value))), combo: self.combo, mixer_width: self.mixer_width },&self.strings) }
+    fn scene(&self) -> Scene { scene::build(&View { snapshot: &self.snapshot, style: self.style.as_deref(), state: self.state, dragging: self.dragging.or(self.hold.map(|h| (h.row,h.value))), combo: self.combo, mixer_width: self.mixer_width, icons: &self.icons },&self.strings) }
     fn measure(&mut self, ui: &mut Ui) { self.mixer_width=super::kit::text_button_width(ui,self.strings.t("audio.mixer")); }
     fn send(&mut self, command: AudioCommand) { #[cfg(test)] self.sent.push(command.clone()); if let Some(handle)=&self.handle { handle.command(command); } }
     fn state_value(&self, row: usize) -> Option<u32> { self.state.map(|s| if row == 0 { s.volume } else { s.mic }) }

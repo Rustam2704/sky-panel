@@ -67,6 +67,7 @@ use super::input::{Ev, Key, Mods};
 use super::kit::{Gui, GuiState, Pal, Pass};
 use super::textedit::Clip;
 use crate::log;
+use crate::wayland::output_devices::{OutputDevice, OutputDevices, OutputDevicesHost};
 use crate::wayland::surfaces::{Ui, buffer_of};
 
 /// `BTN_LEFT`
@@ -98,6 +99,8 @@ pub trait Content {
     fn request_close(&mut self);
     /// A worker thread called the [`Waker`].
     fn woken(&mut self) {}
+    /// The screens the compositor knows, asked before every pass (what a page lists per screen).
+    fn output_devices(&mut self, _devices: &[OutputDevice]) {}
     /// `Some(code)`: the window ends and the process exits with `code`.
     fn exit_code(&self) -> Option<i32>;
     /// Every way out of the loop ends here.
@@ -189,6 +192,8 @@ pub trait App {
     }
     /// A worker thread called the [`Waker`]; every surface is repainted after it.
     fn woken(&mut self) {}
+    /// The screens the compositor knows (every one of them, switched-off ones included), told before every pass of a surface.
+    fn output_devices(&mut self, _devices: &[OutputDevice]) {}
     /// The one instant at which [`timer`](Self::timer) is to be called (a tooltip delay, a reload deadline), asked after every turn of
     /// the loop; `None` = no timer. A deadline fires once: the same instant again after its call does not fire twice.
     fn deadline(&self) -> Option<Instant> {
@@ -542,6 +547,10 @@ impl App for ContentApp {
         self.content.woken();
     }
 
+    fn output_devices(&mut self, devices: &[OutputDevice]) {
+        self.content.output_devices(devices);
+    }
+
     fn exit_code(&self) -> Option<i32> {
         self.content.exit_code()
     }
@@ -696,6 +705,8 @@ struct Win {
     /// `wp_cursor_shape_manager_v1` (optional: without it the compositor keeps whatever cursor it has)
     shape_manager: Option<WpCursorShapeManagerV1>,
     shape: Option<WpCursorShapeDeviceV1>,
+    /// every screen KWin knows, the switched-off ones too (`kde_output_device_registry_v2`); nothing reads it yet
+    output_devices: Option<OutputDevices>,
     touch: Option<wl_touch::WlTouch>,
     /// the first finger: its touch id and its surface
     touch_on: Option<(i32, SurfaceId)>,
@@ -804,6 +815,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
         pointer: None,
         shape_manager: globals.bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, Plain).ok(),
         shape: None,
+        output_devices: OutputDevices::bind::<Win>(&globals, &qh),
         touch: None,
         touch_on: None,
         pointer_on: None,
@@ -1130,6 +1142,9 @@ impl Win {
         let win = Rect::new(0.0, 0.0, f64::from(s.size.0), f64::from(s.size.1));
         let mut gui = Gui::new(&mut self.ui, &mut s.pm, &mut s.gst, &self.pal, Pass { dpr, ev, mods: self.mods, paint });
         gui.phys = phys;
+        if let Some(devices) = &self.output_devices {
+            self.app.output_devices(&devices.devices());
+        }
         self.app.frame(s.id, &mut gui, win);
         gui.finish();
         let (id, clip) = (s.id, s.gst.clip.take());
@@ -1716,6 +1731,12 @@ impl ProvidesRegistryState for Win {
 }
 
 smithay_client_toolkit::delegate_dispatch2!(Win);
+
+impl OutputDevicesHost for Win {
+    fn output_devices(&mut self) -> Option<&mut OutputDevices> {
+        self.output_devices.as_mut()
+    }
+}
 
 #[cfg(test)]
 mod tests {

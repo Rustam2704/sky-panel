@@ -414,6 +414,12 @@ impl super::wl::Content for Shell {
         Shell::request_close(self);
     }
 
+    fn output_devices(&mut self, devices: &[crate::wayland::output_devices::OutputDevice]) {
+        if let Page::Icons(page) = &mut self.page {
+            page.set_screens(super::models::screen_entries(devices));
+        }
+    }
+
     fn woken(&mut self) {
         match &mut self.page {
             Page::Icons(page) => page.woken(),

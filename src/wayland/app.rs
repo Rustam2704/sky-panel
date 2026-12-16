@@ -40,6 +40,7 @@ use super::surfaces::Surfaces;
 use super::protocols::plasma_shell::client::org_kde_plasma_shell::OrgKdePlasmaShell;
 use super::sources::{self, Sources};
 use super::output::{log_roster, Role, Roster};
+use super::output_devices::{OutputDevices, OutputDevicesHost};
 use super::protocols::dpms::client::org_kde_kwin_dpms::{self, OrgKdeKwinDpms};
 use super::protocols::dpms::client::org_kde_kwin_dpms_manager::OrgKdeKwinDpmsManager;
 use super::protocols::layer_shell::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
@@ -174,6 +175,8 @@ pub struct App {
     gate: FireGate,
     /// the DPMS object of each panel's output (panel id, object)
     dpms: Vec<(u32, OrgKdeKwinDpms)>,
+    /// every screen KWin knows, the switched-off ones too (`kde_output_device_registry_v2`); nothing reads it yet
+    pub(crate) output_devices: Option<OutputDevices>,
     next_panel_id: u32,
     /// Step 1.5: pointer, touch and tablet tools of the seat (devices appear and go at runtime).
     pub(crate) seat: SeatDevices,
@@ -230,6 +233,10 @@ impl App {
         let shm = Shm::bind(globals, qh).map_err(|e| format!("wl_shm: {e}"))?;
         let mut pool = SlotPool::new(1441 * 66 * 4, &shm).map_err(|e| format!("shm pool: {e}"))?;
         let bound = Globals::bind(globals, qh)?;
+        let output_devices = OutputDevices::bind::<App>(globals, qh);
+        if output_devices.is_none() {
+            log::warn("global-missing", &[("global", "kde_output_device_registry_v2"), ("effect", "switched-off screens are unknown")]);
+        }
         let shadow_buffer = make_shadow_buffer(&mut pool);
         let env = |k: &str| std::env::var(k).ok();
         let text = match scene::load_text_engine(&env) {
@@ -273,6 +280,7 @@ impl App {
             power: ScreenPower::new(),
             gate: FireGate::new(),
             dpms: Vec::new(),
+            output_devices,
             next_panel_id: 1,
             seat: SeatDevices::default(),
             sources: Sources::new(&env),
@@ -1113,6 +1121,12 @@ impl App {
             &[("count", &state.count.to_string()), ("running", &format!("{:?}", state.running).to_lowercase()), ("windows", tri(self.telegram.windows())), ("process", tri(self.telegram.client())), ("art", &format!("{:?}", state.art()))],
         );
         self.feed(Feed::Telegram(state));
+    }
+}
+
+impl OutputDevicesHost for App {
+    fn output_devices(&mut self) -> Option<&mut OutputDevices> {
+        self.output_devices.as_mut()
     }
 }
 

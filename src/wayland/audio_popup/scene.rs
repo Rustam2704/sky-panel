@@ -3,7 +3,9 @@ use crate::data::audio_menu::AudioMenuSnapshot;
 use crate::data::pulse::AudioState;
 use crate::data::strings::Strings;
 use crate::items::audio::{AudioStyle, mic_group};
-use crate::wayland::kit::{R, inside, row_plate};
+use std::collections::BTreeMap;
+use crate::render::menu_icons::{Glyph, Slot};
+use crate::wayland::kit::{R, RowIcon, inside, row_plate};
 
 use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, OPTICAL, PAD, ROW};
 
@@ -20,7 +22,7 @@ const SLIDER_END: f64 = WIDTH_F - PAD - SIDE - MUTE_GAP;
 /// The thumb's centre runs from `r.0 + SLIDER_LEFT` over `r.2 - SLIDER_TRAVEL_LESS` (the kit's slider, the power menu's too).
 pub use crate::wayland::kit::{SLIDER_LEFT, SLIDER_TRAVEL_LESS};
 /// The trough starts this far inside the slider's box; the device field starts under the trough, where it starts.
-pub const TROUGH_INSET: f64 = 11.0;
+pub const TROUGH_INSET: f64 = crate::wayland::kit::scale::TROUGH_INSET;
 const FIELD_X: f64 = SLIDER_X + TROUGH_INSET;
 /// A volume row, the device field under it, and the whole group of the two.
 const FIELD_Y: f64 = ROW + GAP;
@@ -34,7 +36,7 @@ pub const HEIGHT: i32 = (FOOTER_Y + BUTTON + PAD) as i32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit { Picture(usize), Slider(usize), Mute(usize), Combo(usize), Device(usize, usize), Keysound, Echo, Mixer, Gear }
 #[derive(Clone, Debug)]
-pub enum Draw { Picture(usize, Option<String>), Slider(u32, bool), Mute(usize, bool), Combo(String), Device(String, bool, bool), Switch(String, bool), Button(String), Gear }
+pub enum Draw { Picture(usize, Option<String>), Slider(u32, bool), Mute(usize, bool), Combo(String), Device(String, bool, bool), Switch(String,bool,RowIcon), Button(String), Gear }
 #[derive(Clone, Debug)]
 pub struct Item { pub rect: R, pub draw: Draw, pub hit: Option<Hit> }
 pub struct Scene { pub items: Vec<Item>, pub focus: Vec<Hit> }
@@ -42,7 +44,7 @@ impl Scene {
     pub fn hit(&self, pos: (f64, f64)) -> Option<Hit> { self.items.iter().rev().find(|i| i.hit.is_some() && inside(i.rect, pos)).and_then(|i| i.hit.clone()) }
     pub fn rect(&self, hit: &Hit) -> Option<R> { self.items.iter().find(|i| i.hit.as_ref() == Some(hit)).map(|i| i.rect) }
 }
-pub struct View<'a> { pub snapshot: &'a AudioMenuSnapshot, pub style: Option<&'a AudioStyle>, pub state: Option<AudioState>, pub dragging: Option<(usize, u32)>, pub combo: Option<(usize, usize, usize)>, pub mixer_width: f64 }
+pub struct View<'a> { pub snapshot: &'a AudioMenuSnapshot, pub style: Option<&'a AudioStyle>, pub state: Option<AudioState>, pub dragging: Option<(usize, u32)>, pub combo: Option<(usize, usize, usize)>, pub mixer_width: f64, pub icons: &'a BTreeMap<String, String> }
 pub const DEVICE_ROW_HEIGHT: f64 = ROW;
 /// The most rows the list shows; more scroll.
 const LIST_ROWS: usize = 6;
@@ -85,8 +87,12 @@ pub fn build(v: &View<'_>, s: &Strings) -> Scene {
     }
     focus.insert(2, Hit::Combo(0));
     focus.push(Hit::Combo(1));
-    for (hit,y,key,on) in [(Hit::Keysound,SWITCH_Y,"audio.keysound",v.snapshot.keysound),(Hit::Echo,SWITCH_Y + ROW + GAP,"audio.echo",v.snapshot.echo)] {
-        items.push(Item { rect: row_plate(WIDTH_F,y,ROW), draw: Draw::Switch(s.t(key).to_string(),on), hit: Some(hit.clone()) });
+    for (hit,y,key,on,slot,auto) in [
+        (Hit::Keysound,SWITCH_Y,"audio.keysound",v.snapshot.keysound,Slot::KeySounds,Glyph::KeySounds),
+        (Hit::Echo,SWITCH_Y + ROW + GAP,"audio.echo",v.snapshot.echo,Slot::EchoCancel,Glyph::EchoCancel),
+    ] {
+        let icon = RowIcon { chosen: v.icons.get(&slot.key()).cloned(), auto, badge: None };
+        items.push(Item { rect: row_plate(WIDTH_F,y,ROW), draw: Draw::Switch(s.t(key).to_string(),on,icon), hit: Some(hit.clone()) });
         focus.push(hit);
     }
     items.push(Item { rect: (PAD,FOOTER_Y,v.mixer_width,BUTTON), draw: Draw::Button(s.t("audio.mixer").to_string()), hit: Some(Hit::Mixer) });

@@ -51,3 +51,9 @@ org-kde-plasma-virtual-desktop.xml    org_kde_plasma_virtual_desktop_management 
     so the unsandboxed panel needs no `X-KDE-Wayland-Interfaces` desktop-file entry (plasmashell.desktop has one).
 febe9d3170d430f2dd81f6e821fb655d5e9eb0cdfb912f07592ecb5478e6f14e  protocols/plasma-window-management.xml
 8551063295644bceaaaca2757aa5f99f3855c6ef50c7200eb74462faab9f3fa9  protocols/org-kde-plasma-virtual-desktop.xml
+
+kde-output-device-v2.xml              kde_output_device_registry_v2 v26, kde_output_device_v2 v26, kde_output_device_mode_v2 v26   (menu icons: the laptop's disabled screens)
+    Source: the system package plasma-wayland-protocols 1.23.0-1 (/usr/share/plasma-wayland-protocols/), byte-for-byte. Licence: MIT-CMU
+    (SPDX header inside the file). KWin advertises the registry at version 26; the client binds 21..=26 (the registry exists since 21).
+    Only listened to (name, enabled, geometry, modes, scale); `kde_output_management_v2` is not used.
+710d2474e846dfcb20dfa8b84ddcac28be24386d2c8910c5c462a88aa2807c06  protocols/kde-output-device-v2.xml
