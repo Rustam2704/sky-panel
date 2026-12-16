@@ -14,9 +14,6 @@ use crate::data::strings::Strings;
 
 mod paint;
 
-/// The calendar sits in the window box with this margin on every side (the old window: 384 x 328 around the 352 x 296 grid).
-pub const MARGIN: f64 = 16.0;
-
 /// The local date now (`crate::data::clock::local`): "today" of every opening.
 fn today_now() -> Option<Day> {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
@@ -51,13 +48,12 @@ const PANGO_LINE_HEIGHT: f64 = 23.0;
 const MEASURED_CHARS: &str = "0123456789 ABCD";
 
 impl Metrics {
-    fn new(ui: &mut Ui, strings: &Strings) -> Metrics {
+    fn new(ui: &mut Ui, strings: &Strings, week_numbers: bool) -> Metrics {
         let style = |ui: &Ui, bold: bool| {
             let mut style = super::kit::style(ui, calendar::FONT_PT, ui.sky.foreground, 1.0);
             style.bold = bold;
             style
         };
-        let grid = Grid::from_text_size(GTK_ZEROS.0, GTK_ZEROS.1);
         let mut words = HashMap::new();
         let mut advances = HashMap::new();
         for bold in [false, true] {
@@ -71,6 +67,13 @@ impl Metrics {
                 advances.insert((c, bold), ui.shape(&c.to_string(), &style).width);
             }
         }
+        // the arrows stand beside the widest title (a month name, a space, four digits, the 4 px the title's rect adds), so they
+        // do not move while the month name changes
+        let widest = (1..=12).map(|month| words[&(strings.t(&format!("date.month_nom.{month}")).to_string(), true)].round()).fold(0.0, f64::max);
+        let year = 4.0 * advances[&('0', true)];
+        let half = ((widest + advances[&(' ', true)] + year) / 2.0).ceil() as i64 + 4;
+        let mut grid = Grid::from_text_size(GTK_ZEROS.0, GTK_ZEROS.1).with_title_half(half);
+        if !week_numbers { grid = grid.without_weeks(); }
         Metrics { grid, words, advances }
     }
 
@@ -83,7 +86,7 @@ impl Metrics {
     }
 
     fn size(&self) -> (i32, i32) {
-        (self.grid.width as i32 + 2 * MARGIN as i32, self.grid.height as i32 + 2 * MARGIN as i32)
+        (self.grid.width as i32, self.grid.height as i32)
     }
 }
 
@@ -92,29 +95,28 @@ pub struct CalendarMenu {
     view: View,
     metrics: Option<Metrics>,
     clock: fn() -> Option<Day>,
+    /// The date item's `week_numbers` (`own_menu` sets it at every opening, from the one place the setting lives).
+    pub week_numbers: bool,
 }
 
 impl Default for CalendarMenu {
     fn default() -> Self {
         let strings = Strings::load(&|key| std::env::var(key).ok());
         let view = View::new(today_now().unwrap_or(Day::of(1970, 1, 1)));
-        Self { strings, view, metrics: None, clock: today_now }
+        Self { strings, view, metrics: None, clock: today_now, week_numbers: true }
     }
 }
 
 impl CalendarMenu {
-    /// A point of the window in the calendar's coordinates.
-    fn inner(pos: (f64, f64)) -> (f64, f64) { (pos.0 - MARGIN, pos.1 - MARGIN) }
-
     fn motion(&mut self, pos: (f64, f64)) -> bool {
         let Some(m) = self.metrics.as_ref() else { return false };
-        let (x, y) = Self::inner(pos);
+        let (x, y) = pos;
         self.view.motion(&m.grid, &self.strings, &|text: &str, bold: bool| m.measure(text, bold), x, y)
     }
 
     fn press(&mut self, pos: (f64, f64)) -> bool {
         let Some(m) = self.metrics.as_ref() else { return false };
-        let (x, y) = Self::inner(pos);
+        let (x, y) = pos;
         self.view.press(&m.grid, &self.strings, &|text: &str, bold: bool| m.measure(text, bold), x, y)
     }
 
@@ -131,7 +133,7 @@ impl CalendarMenu {
 
 impl MenuBody for CalendarMenu {
     fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
-        let metrics = Metrics::new(ui, &self.strings);
+        let metrics = Metrics::new(ui, &self.strings, self.week_numbers);
         let size = metrics.size();
         self.metrics = Some(metrics);
         size

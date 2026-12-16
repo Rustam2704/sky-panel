@@ -655,5 +655,6 @@
   "power.touchscreen": "Сенсорний екран",
   "power.input.warning": "Ноутбуком можна буде керувати лише з клавіатури",
   "power.input.turn_off": "Вимкнути",
-  "power.input.cancel": "Скасувати"
+  "power.input.cancel": "Скасувати",
+  "settings.week_numbers": "Номери тижнів"
 }

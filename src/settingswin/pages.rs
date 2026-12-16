@@ -9,6 +9,7 @@ use super::list::ListOut;
 use super::models::{self, AddForm, AppEntry, OwnFields};
 use super::session::{Runner, Session};
 use super::wl::Waker;
+use crate::data::strings::Strings;
 use std::sync::mpsc::{self, Receiver};
 
 /// Kirigami `Units.gridUnit` of the window's default font (the line height of Noto Sans 10).
@@ -182,6 +183,8 @@ pub struct IconsPage {
     waker: Waker,
     chooser: Option<Chooser>,
     add: Option<AddForm>,
+    /// the window's words (the date item's "Week numbers" switch; the rest of this page is still English literals)
+    strings: Strings,
 }
 
 const DETAILS_H: f64 = 372.0;
@@ -215,7 +218,7 @@ impl IconsPage {
             let _ = sender.send(loader());
             wake();
         });
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None }
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, strings: Strings::load(&|k| std::env::var(k).ok()) }
     }
 
     pub fn woken(&mut self) {
@@ -358,6 +361,15 @@ impl IconsPage {
                 if out.finished {
                     let call = models::commit_app(sel.as_ref(), &self.apps, &self.own.app);
                     self.call(call);
+                }
+            }
+            "date" => {
+                // the calendar behind the date item: its week-number column (an absent key is the default, on)
+                let label = format!("{}:", self.strings.t("settings.week_numbers"));
+                g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &label, T::NORMAL, Align::Right);
+                let on = sel.as_ref().is_none_or(models::week_numbers_of);
+                if let Some(v) = g.checkbox("icons.week_numbers", Rect::new(fx, y, 22.0, FIELD_H), on, form) {
+                    self.session.set(&models::week_numbers_call(&key, v));
                 }
             }
             _ => {}

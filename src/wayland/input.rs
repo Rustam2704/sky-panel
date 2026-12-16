@@ -1213,6 +1213,7 @@ mod tests {
             click: None,
             period: None,
             by_screen: false,
+            week_numbers: true,
         };
         let items: Vec<EffItem> = ["apple", "kickoff", "spacer", "wifi", "gap", "workspace", "clock"].iter().map(|k| item(k)).collect();
         let pic = |k: &str| match k {

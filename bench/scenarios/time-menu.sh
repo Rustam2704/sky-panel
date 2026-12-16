@@ -1,6 +1,6 @@
 # time-menu (P196 item 1: the clock menu behind the clock item is the panel's own window): a real click on the clock item opens the
 # own menu (432x369, no call to the Python menu daemon, the seconds tick); "Time zone…" grows it in place to the zones page (432x649),
-# "Back" shrinks it; "Calendar" swaps it for the calendar (384x328); "Date & time settings" starts `sky-panel datetime` (toplevel
+# "Back" shrinks it; "Calendar" swaps it for the calendar (351x304); "Date & time settings" starts `sky-panel datetime` (toplevel
 # app id sky-panel-datetime, 410x274) and its "Change…" ends that process with code 10, the panel opens the zones page.
 # The commands the menu and the settings window run are the bench's stand-ins (run.sh, lib/fake-timedatectl.sh, lib/fake-sudo.sh:
 # REGISTER P242 (3)); the scenario asserts on their argv log (system-argv.log): one `timedatectl show` state read per open, the
@@ -69,7 +69,7 @@ run_scenario() {
         local p; p=$(placed_since "$1")
         if [[ -z $p ]]; then echo "     $2: no placed line since $1 (page stays '$page')"; return 1; fi
         read -r wx wy ww wh <<<"$p"
-        case "${ww}x$wh" in 432x369) page=main;; 432x649) page=zones;; 384x328) page=calendar;; *) page=unknown;; esac
+        case "${ww}x$wh" in 432x369) page=main;; 432x649) page=zones;; 351x304) page=calendar;; *) page=unknown;; esac
         echo "     $2: window ($wx,$wy) ${ww}x$wh page=$page"
     }
     # row <label> <i> <page>: click row i of the clock menu, ONLY on the allowed list and only when the known page matches
@@ -117,10 +117,10 @@ run_scenario() {
     else rc=1; fi
     shotm time-3-main
 
-    echo 'STEP 4: "Calendar" -> the calendar menu, 384x328'
+    echo 'STEP 4: "Calendar" -> the calendar menu, 351x304'
     n=$(log_n)
     if row 'Calendar' 2 main; then
-        expect_ev "$n" 'event=own-menu state=placed .* size=384x328' 1 'step 4: the open own menu is the calendar, 384x328' || rc=1
+        expect_ev "$n" 'event=own-menu state=placed .* size=351x304' 1 'step 4: the open own menu is the calendar, 351x304' || rc=1
         take_page "$n" 'step 4' || rc=1
     else rc=1; fi
     shotm time-4-calendar
