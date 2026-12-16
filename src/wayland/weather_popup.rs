@@ -9,6 +9,7 @@ use serde_json::Value;
 use tiny_skia::Pixmap;
 
 use super::input::{Button, Ev};
+use super::kit::scale;
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
 use super::text_input::Change;
@@ -30,7 +31,7 @@ enum Page { Main, Location }
 
 pub struct WeatherMenu {
     strings: Strings, service: Option<Service>, cache: Option<Value>, rows: Option<Vec<Row>>, place: String,
-    icon_px: i32, busy: bool, status: String, fetch_started: bool, updated: String,
+    busy: bool, status: String, fetch_started: bool, updated: String,
     page: Page, search: Edit, generation: u64, cities: Vec<City>, searching: bool, search_error: Option<String>,
     scene: Option<Scene>, hover: Option<Hit>, pressed: Option<Hit>, focus: Option<Hit>, drag: Option<Drag>, scroll: f64,
     icons_dir: Option<PathBuf>, icons: HashMap<(String, u32), Option<Pixmap>>,
@@ -41,7 +42,7 @@ impl Default for WeatherMenu {
     fn default() -> Self {
         let strings = Strings::english();
         let updated = weather_menu::updated_text(&strings, None);
-        Self { strings, service: None, cache: None, rows: None, place: String::new(), icon_px: 51,
+        Self { strings, service: None, cache: None, rows: None, place: String::new(),
             busy: false, status: String::new(), fetch_started: false, updated, scene: None, hover: None,
             page: Page::Main, search: Edit { value: String::new(), cursor: 0, show: true },
             generation: 0, cities: Vec::new(), searching: false, search_error: None,
@@ -83,17 +84,16 @@ impl WeatherMenu {
     }
 
     fn reload(&mut self) -> bool {
-        let before = (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status.clone(), self.icon_px, self.busy);
+        let before = (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status.clone(), self.busy);
         if let Some(service) = &self.service {
             self.cache = service.cache();
             let rows = weather_menu::hourly_rows(&self.strings, self.cache.as_ref());
             self.rows = (!rows.is_empty()).then_some(rows);
             self.place = service.place(self.cache.as_ref());
-            self.icon_px = service.icon_px();
             self.updated = weather_menu::updated_text(&self.strings, self.cache.as_ref());
         }
         if self.rows.is_some() && self.status == self.strings.t("weather.unavailable") { self.status.clear(); }
-        before != (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status.clone(), self.icon_px, self.busy)
+        before != (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status.clone(), self.busy)
     }
 
     pub fn weather_changed(&mut self) -> bool {
@@ -194,14 +194,20 @@ impl WeatherMenu {
 
 impl MenuBody for WeatherMenu {
     fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
-        let style = super::kit::style(ui, scene::BASE_PT, ui.sky.foreground, 1.0);
+        let style = super::kit::style(ui, scale::BODY_PT, ui.sky.foreground, 1.0);
         let update = self.strings.t("weather.location").to_string();
         let more = format!("{} ↗", self.strings.t("weather.more"));
         let labels = (ui.shape(&update, &style).width, ui.shape(&more, &style).width);
-        let texts = Texts { title: self.strings.t1("weather.forecast.title", &self.place),
+        // the forecast title is "<place> · <what the list shows>": the place is the heading, the rest its caption
+        let heading = self.strings.t1("weather.forecast.title", &self.place);
+        let (title, caption) = match heading.strip_prefix(self.place.as_str()) {
+            Some(rest) => (self.place.clone(), rest.trim_start_matches([' ', '·']).to_string()),
+            None => (heading, String::new()),
+        };
+        let texts = Texts { title, caption,
             fetching: self.strings.t("weather.fetching").to_string(), footer: self.updated.clone(),
             status: self.status.clone(), update, more };
-        let mut scene = scene::build(self.rows.as_deref(), texts, self.icon_px, self.scroll, labels);
+        let mut scene = scene::build(self.rows.as_deref(), texts, self.scroll, labels);
         if self.page == Page::Location {
             let message = if self.search.value.trim().chars().count() < 2 {
                 self.strings.t("weather.location.hint").to_string()
@@ -217,7 +223,7 @@ impl MenuBody for WeatherMenu {
                 update_text: self.strings.t("weather.location.update").to_string(), message_text: message,
                 status_text: self.status.clone(), back_text: self.strings.t("common.back").to_string(),
                 current_place: self.place.clone(),
-            });
+            }, (ui.shape(self.strings.t("weather.location.update"), &style).width, ui.shape(self.strings.t("common.back"), &style).width));
         }
         self.scroll = scene.scroll;
         let size = (scene::WIDTH, scene.height);
@@ -364,8 +370,8 @@ impl MenuBody for WeatherMenu {
             MenuKey::Escape => (false, After::Close),
             MenuKey::Tab | MenuKey::Right => (self.focus_step(true), After::Nothing),
             MenuKey::BackTab | MenuKey::Left => (self.focus_step(false), After::Nothing),
-            MenuKey::Down => (self.set_scroll(self.scroll + f64::from((self.icon_px + 8).max(60) + 2)), After::Nothing),
-            MenuKey::Up => (self.set_scroll(self.scroll - f64::from((self.icon_px + 8).max(60) + 2)), After::Nothing),
+            MenuKey::Down => (self.set_scroll(self.scroll + scene::STRIDE), After::Nothing),
+            MenuKey::Up => (self.set_scroll(self.scroll - scene::STRIDE), After::Nothing),
             MenuKey::Enter | MenuKey::Space => self.focus.map_or((false, After::Nothing), |h| (true, self.activate(h))),
             _ => (false, After::Nothing),
         }
