@@ -171,6 +171,8 @@ pub enum After {
 }
 
 pub struct WifiPopup {
+    /// The one channel through which the models wake the event loop: its source is inserted once, every model gets a clone.
+    wake: Option<channel::Sender<()>>,
     handle: Option<WifiHandle>,
     snapshot: WifiSnapshot,
     bluetooth: Option<BtHandle>,
@@ -212,7 +214,7 @@ struct Open {
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0 }
+        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0 }
     }
 }
 
@@ -267,6 +269,25 @@ impl WifiPopup {
         self.panel
     }
 
+    /// The sender of the popup's wake channel; the channel and its event-loop source are made at the first call and owned by the
+    /// popup from then on, so a model started again after a failed connection does not add a source.
+    fn wake_sender(&mut self, loop_handle: &calloop::LoopHandle<'static, App>) -> Option<channel::Sender<()>> {
+        if let Some(tx) = &self.wake {
+            return Some(tx.clone());
+        }
+        let (tx, rx): (_, Channel<()>) = channel::channel();
+        if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut App| {
+            if let channel::Event::Msg(()) = event {
+                app.wifi_woke();
+            }
+        }) {
+            log::error("wifi-menu", &[("state", "wake-failed"), ("error", &e.to_string())]);
+            return None;
+        }
+        self.wake = Some(tx.clone());
+        Some(tx)
+    }
+
     /// Start the models of this menu (Wi-Fi and Bluetooth), each on a thread that makes its own system-bus connection: the
     /// Wayland thread does no bus I/O here. Called again at every opening, it starts a model again only when the earlier one
     /// could not connect.
@@ -277,15 +298,7 @@ impl WifiPopup {
             return;
         }
         self.strings = Strings::load(&|key| std::env::var(key).ok());
-        let (tx, rx): (_, Channel<()>) = channel::channel();
-        if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut App| {
-            if let channel::Event::Msg(()) = event {
-                app.wifi_woke();
-            }
-        }) {
-            log::error("wifi-menu", &[("state", "wake-failed"), ("error", &e.to_string())]);
-            return;
-        }
+        let Some(tx) = self.wake_sender(loop_handle) else { return };
         if !bluetooth_alive {
             let wake = tx.clone();
             self.bluetooth = Some(BtHandle::connecting(

@@ -136,15 +136,35 @@ pub fn listen(
 
 /// Did the BUS answer with this error? A reply (method error, refused name, rejected match rule) or a refusal of our own
 /// registration proves the connection is alive, so it is the failure of one worker's setup, not the loss of the bus. Everything
-/// that means the connection is gone (I/O, handshake, address, a disconnect or no server) and every error not known to be a
+/// that means the connection is gone (I/O, handshake, address, a disconnect or no server), a reply that says the bus or its peer is
+/// unhealthy (no reply, timeout, exhausted limits, no memory) and every error not known to be a
 /// reply counts as bus loss, as before.
+const UNHEALTHY_REPLIES: [&str; 4] = [
+    "org.freedesktop.DBus.Error.NoReply",
+    "org.freedesktop.DBus.Error.Timeout",
+    "org.freedesktop.DBus.Error.LimitsExceeded",
+    "org.freedesktop.DBus.Error.NoMemory",
+];
+
 fn bus_answered(e: &zbus::Error) -> bool {
     use zbus::fdo::Error as Fdo;
     match e {
-        zbus::Error::MethodError(..) | zbus::Error::NameTaken | zbus::Error::InvalidMatchRule | zbus::Error::InterfaceExists(..) => true,
+        // a reply that says the bus or the peer behind it is unhealthy (no answer, a timeout, exhausted limits) is no proof of a bus
+        // that is fine
+        zbus::Error::MethodError(name, ..) => !UNHEALTHY_REPLIES.contains(&name.as_str()),
+        zbus::Error::NameTaken | zbus::Error::InvalidMatchRule | zbus::Error::InterfaceExists(..) => true,
         zbus::Error::FDO(f) => match &**f {
             Fdo::ZBus(inner) => bus_answered(inner),
-            Fdo::IOError(_) | Fdo::BadAddress(_) | Fdo::NoServer(_) | Fdo::NoNetwork(_) | Fdo::Disconnected(_) | Fdo::AuthFailed(_) => false,
+            Fdo::IOError(_)
+            | Fdo::BadAddress(_)
+            | Fdo::NoServer(_)
+            | Fdo::NoNetwork(_)
+            | Fdo::Disconnected(_)
+            | Fdo::AuthFailed(_)
+            | Fdo::NoReply(_)
+            | Fdo::Timeout(_)
+            | Fdo::LimitsExceeded(_)
+            | Fdo::NoMemory(_) => false,
             _ => true,
         },
         _ => false,
@@ -241,8 +261,13 @@ use std::time::Duration;
 
 #[cfg(test)]
 fn method_error() -> zbus::Error {
+    method_error_named("org.freedesktop.DBus.Error.AccessDenied")
+}
+
+#[cfg(test)]
+fn method_error_named(name: &'static str) -> zbus::Error {
     let call = zbus::message::Message::method_call("/", "Ping").unwrap().build(&()).unwrap();
-    let reply = zbus::message::Message::error(&call.header(), "org.freedesktop.DBus.Error.AccessDenied").unwrap().build(&("no",)).unwrap();
+    let reply = zbus::message::Message::error(&call.header(), name).unwrap().build(&("no",)).unwrap();
     zbus::Error::from(reply)
 }
 
@@ -272,6 +297,20 @@ fn a_connection_error_before_listening_is_bus_loss() {
     assert_eq!(reported_bus_loss("setup-io-error"), 1);
     listen_with("setup-disconnected", SHORT_SESSION, || Ok(()), |_, _| Err::<(), _>(zbus::fdo::Error::Disconnected("gone".into()).into()), |_| {});
     assert_eq!(reported_bus_loss("setup-disconnected"), 1);
+    // replies that say the bus or its peer is unhealthy are no proof of a healthy bus, as an fdo error or as a method error
+    for (worker, error) in [
+        ("setup-fdo-no-reply", (|| zbus::fdo::Error::NoReply("x".into()).into()) as fn() -> zbus::Error),
+        ("setup-fdo-timeout", || zbus::fdo::Error::Timeout("x".into()).into()),
+        ("setup-fdo-limits", || zbus::fdo::Error::LimitsExceeded("x".into()).into()),
+        ("setup-fdo-no-memory", || zbus::fdo::Error::NoMemory("x".into()).into()),
+        ("setup-method-no-reply", || method_error_named("org.freedesktop.DBus.Error.NoReply")),
+        ("setup-method-timeout", || method_error_named("org.freedesktop.DBus.Error.Timeout")),
+        ("setup-method-limits", || method_error_named("org.freedesktop.DBus.Error.LimitsExceeded")),
+        ("setup-method-no-memory", || method_error_named("org.freedesktop.DBus.Error.NoMemory")),
+    ] {
+        listen_with(worker, SHORT_SESSION, || Ok(()), |_, _| Err::<(), _>(error()), |_| {});
+        assert_eq!(reported_bus_loss(worker), 1, "{worker}");
+    }
     // a failed connect is bus loss whatever the error looks like, even a reply-shaped one
     listen_with("connect-refused", SHORT_SESSION, || Err::<(), _>(zbus::Error::NameTaken), |_, _| Ok(()), |_| {});
     assert_eq!(reported_bus_loss("connect-refused"), 1);
