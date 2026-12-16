@@ -1,39 +1,41 @@
 //! What the network menu shows and where: the owner's menu of `netmenu.py` `build_popup` (two tabs and the settings gear;
-//! the Wi-Fi page: the switch, the list of networks, "Turn Wi-Fi on" / rescan, airplane mode, the hotspot, "Other network…"),
+//! the Wi-Fi page: the state with its rescan and switch, the list of networks, airplane mode, the hotspot, "Other network…"),
 //! with the three things the Python menu could not do: a row says what its network is doing, the key of a new network is typed
 //! in the row's own line, and the network in use can be left.
 //!
 //! One function builds the scene; the painter draws its items and the pointer is tested against the same items, so a picture
 //! and its click target cannot disagree.
 
+
 use super::kit::scale::{BUTTON, GAP, GROUP, PAD, ROW, ROW2};
-use super::kit::{R, inside};
+use super::kit::{ButtonKind, R, inside, row_plate};
 use super::{Edit, Expanded};
 use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, ReceiveMode};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState, status_line};
 
-/// The menu's size (16.12 redesign: the menu of `popmenu.py` was 442 x 538 with a box around every row; rows are bare now, so
-/// it is narrower and shorter): the list holds five networks with the hotspot row shown.
+/// The menu's width (16.12 redesign: rows are bare, so it is narrower than the 442 px of `popmenu.py`). Its height follows the
+/// page: [`Scene::height`].
 pub const WIDTH: i32 = 400;
-pub const HEIGHT: i32 = 500;
-const INNER: f64 = WIDTH as f64 - 2.0 * PAD;
-/// The inside of a row: its text starts and its last control ends this far from the row's edge.
-const INSET: f64 = 12.0;
+const W: f64 = WIDTH as f64;
+/// The width of the text column (the first column starts at `PAD`, the last ends at `W - PAD`).
+const INNER: f64 = W - 2.0 * PAD;
+/// The list shows this much at most, then scrolls (a bit more than five networks, the one in use being two lines).
+const LIST_MAX: f64 = 240.0;
 const TAB_W: f64 = 104.0;
-const STATUS_TOP: f64 = PAD + BUTTON + GROUP;
-const LIST_TOP: f64 = STATUS_TOP + ROW2 + GROUP;
-const PAGE_BOTTOM: f64 = HEIGHT as f64 - PAD;
 const SWITCH: (f64, f64) = (50.0, 26.0);
 /// The icons of the lines under a row (owner, 11.11): the eye shows the key, the crossed eye hides it; the plug connects,
-/// the plug with a cross through its centre disconnects.
+/// the open plug disconnects.
 pub const ICON_SHOW: &str = "view-reveal-symbolic";
 pub const ICON_HIDE: &str = "view-conceal-symbolic";
 pub const ICON_CONNECT: &str = "network-connect-symbolic";
-pub const ICON_DISCONNECT: &str = "sky:disconnect";
+pub const ICON_DISCONNECT: &str = "network-disconnect-symbolic";
 pub const ICON_REFRESH: &str = "view-refresh-symbolic";
-/// The width of the left-aligned text buttons ("Other network…", "Turn Wi-Fi on").
+pub const ICON_GEAR: &str = "preferences-system-symbolic";
+/// The width of the hit area of the left-aligned ghost button ("Other network…"); it is drawn as wide as its text.
 const WIDE_GHOST: f64 = 160.0;
+/// The padding of a text button's label: `kit::text_button_width` is the text and this much on each side.
+const BUTTON_PAD: f64 = 14.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -52,7 +54,6 @@ pub enum Hit {
     Show,
     Connect,
     Disconnect(WifiRowKey),
-    TurnOn,
     Rescan,
     Airplane,
     Hotspot,
@@ -96,23 +97,22 @@ pub enum Tone {
 pub enum Draw {
     /// A tab of the page switch, or a choice of a row of choices: a pill in the accent colour when chosen.
     Tab { label: String, checked: bool },
-    /// `settings_button`.
-    Gear,
+    /// `kit::icon_button`: a borderless 32 x 32 hit area with an icon (settings, refresh, the eye, connect, disconnect).
+    IconButton { icon: &'static str, enabled: bool },
     /// One line of text: BODY, or CAPTION when `small`.
     Label { text: String, tone: Tone, small: bool },
     /// A name over its explanation (the caption is secondary text, and may be empty: the title is then centred); `big` is
     /// a TITLE, otherwise a BODY.
     Head { title: String, caption: String, big: bool },
     Switch { on: bool, enabled: bool },
-    /// `raised` = a bordered button; otherwise a ghost one (no border, the pad on hover): `left` writes its text from the
-    /// row's inset, otherwise it is centred.
-    Button { label: String, raised: bool, icon: Option<&'static str>, enabled: bool, left: bool },
-    /// A network: its name (the one in use is the chosen row, with `caption` under the name), and on the right what it is
-    /// doing or its signal, and the lock.
-    Net { name: String, caption: String, active: bool, right: String, tone: Tone, lock: bool },
-    /// A Bluetooth device: its icon, name, and its state under the name; `reserve` is the width of what lies at the right end
-    /// of the row (the forget button), kept clear of the name.
-    Device { icon: String, name: String, state: String, tone: Tone, reserve: f64 },
+    /// `kit::text_button`; `left` writes a ghost button's text from the column's left edge (`PAD`), not centred in `rect`.
+    Button { label: String, kind: ButtonKind, enabled: bool, left: bool },
+    /// A network on a row plate: its name (the one in use is the chosen row, with `caption` under the name), and on the right
+    /// what it is doing or its signal, and the lock; `reserve` is the width kept clear of the name for a button at the end.
+    Net { name: String, caption: String, caption_tone: Tone, active: bool, right: String, tone: Tone, lock: bool, reserve: f64 },
+    /// A Bluetooth device on a row plate: its icon, name, and its state under the name (the connected one is the chosen row);
+    /// `reserve` is the width of what lies at the right end of the row (the forget button), kept clear of the name.
+    Device { icon: String, name: String, state: String, tone: Tone, connected: bool, reserve: f64 },
     Entry { shown: String, placeholder: String, caret: usize },
 }
 
@@ -125,9 +125,12 @@ pub struct Item {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
+    /// The window's height: the page's content, the list cut at [`LIST_MAX`].
+    pub height: i32,
     /// Items at window coordinates.
     pub fixed: Vec<Item>,
-    /// The scrolling list's window rectangle; `rows` are in the list's own coordinates (before `scroll`).
+    /// The scrolling list's window rectangle (the whole width: its rows' plates reach `INSET` out of the text column); `rows`
+    /// are in the list's own coordinates (before `scroll`), x as in the window.
     pub list: R,
     pub rows: Vec<Item>,
     /// Height of all rows.
@@ -238,29 +241,36 @@ fn head(title: &str, caption: String, big: bool, rect: R) -> Item {
 
 /// A switch at the right end of a row of height `h` that starts at `y`.
 fn switch_at(y: f64, h: f64, on: bool, enabled: bool, hit: Hit) -> Item {
-    Item { rect: (PAD + INNER - INSET - SWITCH.0, y + (h - SWITCH.1) / 2.0, SWITCH.0, SWITCH.1), draw: Draw::Switch { on, enabled }, hit: enabled.then_some(hit) }
+    Item { rect: (W - PAD - SWITCH.0, y + (h - SWITCH.1) / 2.0, SWITCH.0, SWITCH.1), draw: Draw::Switch { on, enabled }, hit: enabled.then_some(hit) }
 }
 
 /// The room a head has beside the switch of its row (and what else sits left of the switch).
 fn head_width(beside: f64) -> f64 {
-    INNER - 2.0 * INSET - SWITCH.0 - beside
+    INNER - SWITCH.0 - beside
 }
 
-fn button(label: &str, raised: bool, enabled: bool, rect: R, hit: Option<Hit>) -> Item {
-    Item { rect, draw: Draw::Button { label: label.to_string(), raised, icon: None, enabled, left: false }, hit }
+fn button(label: &str, kind: ButtonKind, rect: R, hit: Option<Hit>) -> Item {
+    Item { rect, draw: Draw::Button { label: label.to_string(), kind, enabled: true, left: false }, hit }
 }
 
-/// A text button without a border, its text from the row's inset (BODY, light).
-fn ghost_left(label: &str, enabled: bool, rect: R, hit: Option<Hit>) -> Item {
-    Item { rect, draw: Draw::Button { label: label.to_string(), raised: false, icon: None, enabled, left: true }, hit }
+/// A ghost button whose text starts at the column's left edge: its rectangle starts a button padding before it.
+fn ghost_left(label: &str, y: f64, hit: Hit) -> Item {
+    Item { rect: (PAD - BUTTON_PAD, y, WIDE_GHOST, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, left: true }, hit: Some(hit) }
 }
 
 /// A square icon button, `BUTTON` wide.
-fn icon_button(icon: &'static str, raised: bool, enabled: bool, x: f64, y: f64, hit: Option<Hit>) -> Item {
-    Item { rect: (x, y, BUTTON, BUTTON), draw: Draw::Button { label: String::new(), raised, icon: Some(icon), enabled, left: false }, hit }
+fn icon_button(icon: &'static str, enabled: bool, x: f64, y: f64, hit: Option<Hit>) -> Item {
+    Item { rect: (x, y, BUTTON, BUTTON), draw: Draw::IconButton { icon, enabled }, hit }
 }
 
-fn net_row(row: &WifiRow, y: f64, s: &Strings) -> Item {
+/// The plate of a list row at `y` of the list (list x is the window's x).
+fn plate(y: f64, height: f64) -> R {
+    row_plate(W, y, height)
+}
+
+/// A network's row. `details` = its line is open: the details take the place of "Connected" under the name, and the way out
+/// (`Disconnect`) the place of the signal.
+fn net_row(row: &WifiRow, y: f64, details: bool, s: &Strings) -> Item {
     let (right, tone) = match &row.state {
         WifiState::Connecting => (s.t("net.row.connecting").to_string(), Tone::Light),
         WifiState::Deactivating => (s.t("net.row.disconnecting").to_string(), Tone::Muted),
@@ -269,9 +279,17 @@ fn net_row(row: &WifiRow, y: f64, s: &Strings) -> Item {
     };
     let name = if row.ssid.is_empty() { row.name.clone() } else { row.ssid.clone() };
     let active = row.is_active && row.state == WifiState::Connected;
+    let opened = active && details;
+    let line = connection_line(row);
+    let (caption, caption_tone) = match (active, opened && !line.is_empty()) {
+        (false, _) => (String::new(), Tone::Light),
+        (true, true) => (line, Tone::Secondary),
+        (true, false) => (s.t("net.bt.connected").to_string(), Tone::Light),
+    };
+    let secured = !matches!(row.security, SecurityType::Open | SecurityType::Owe);
     Item {
-        rect: (0.0, y, INNER, if active { ROW2 } else { ROW }),
-        draw: Draw::Net { name, caption: if active { s.t("net.bt.connected").to_string() } else { String::new() }, active, right, tone, lock: !matches!(row.security, SecurityType::Open | SecurityType::Owe) },
+        rect: plate(y, if active { ROW2 } else { ROW }),
+        draw: Draw::Net { name, caption, caption_tone, active, right: if opened { String::new() } else { right }, tone, lock: secured && !opened, reserve: if opened { BUTTON + GAP } else { 0.0 } },
         hit: Some(Hit::Row(row.key.clone())),
     }
 }
@@ -288,79 +306,73 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     for (i, (tab, name)) in [(Tab::Wifi, "Wi-Fi"), (Tab::Bluetooth, "Bluetooth")].into_iter().enumerate() {
         scene.fixed.push(Item { rect: (PAD + i as f64 * (TAB_W + GAP), PAD, TAB_W, BUTTON), draw: Draw::Tab { label: name.to_string(), checked: view.tab == tab }, hit: Some(Hit::Tab(tab)) });
     }
-    scene.fixed.push(Item { rect: (PAD + INNER - BUTTON, PAD, BUTTON, BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
-    match view.tab {
+    scene.fixed.push(icon_button(ICON_GEAR, true, W - PAD - BUTTON, PAD, Some(Hit::Gear)));
+    let bottom = match view.tab {
         Tab::Wifi => wifi_page(view, s, &mut scene),
         Tab::Bluetooth => bluetooth_page(view, s, &mut scene),
-    }
+    };
+    scene.height = (bottom + PAD).ceil() as i32;
     scene.scroll = scene.scroll.clamp(0.0, scene.max_scroll());
     scene
 }
 
-fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
+/// The row under the tabs: the page's state in words at the left, the refresh button and the switch at the right end.
+fn state_row(scene: &mut Scene, y: f64, state: &str, refresh: (bool, Hit), switch: (bool, bool, Hit)) {
+    let refresh_x = W - PAD - SWITCH.0 - 2.0 * GAP - BUTTON;
+    scene.fixed.push(head(state, String::new(), true, (PAD, y, refresh_x - GAP - PAD, ROW)));
+    scene.fixed.push(icon_button(ICON_REFRESH, refresh.0, refresh_x, y + (ROW - BUTTON) / 2.0, refresh.0.then_some(refresh.1)));
+    scene.fixed.push(switch_at(y, ROW, switch.0, switch.1, switch.2));
+}
+
+/// Puts the list of `rows` (already in `scene.rows`, `content` high) at `y`, cut at [`LIST_MAX`]; returns the y under it.
+fn place_list(scene: &mut Scene, y: f64) -> f64 {
+    let height = scene.content.min(LIST_MAX);
+    if height <= 0.0 {
+        return y;
+    }
+    scene.list = (0.0, y, W, height);
+    y + height + GROUP
+}
+
+/// Returns the y under the page's last row.
+fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
     let snap = view.snapshot;
     let on = snap.wireless_enabled && snap.hardware_enabled;
     let (status_key, status_name) = status_line(snap);
     let status = status_name.map_or_else(|| s.t(status_key).to_string(), |name| s.t1(status_key, &name));
-    // the state row: the name of the page over its state, the refresh icon and the switch at the right end
-    let refresh_x = PAD + INNER - INSET - SWITCH.0 - 2.0 * GAP - BUTTON;
-    scene.fixed.push(head("Wi-Fi", status, true, (PAD + INSET, STATUS_TOP, head_width(2.0 * GAP + BUTTON), ROW2)));
-    scene.fixed.push(icon_button(ICON_REFRESH, false, on, refresh_x, STATUS_TOP + (ROW2 - BUTTON) / 2.0, on.then_some(Hit::Rescan)));
-    scene.fixed.push(switch_at(STATUS_TOP, ROW2, on, snap.hardware_enabled, Hit::WifiSwitch));
-
-    // from the bottom up: "Other network…", the hotspot, airplane mode; the list takes what is left
-    let mut bottom = PAGE_BOTTOM;
-    scene.fixed.push(ghost_left(s.t("net.other"), true, (PAD, bottom - BUTTON, WIDE_GHOST, BUTTON), Some(Hit::Other)));
-    bottom -= BUTTON + GAP;
-    if let Some(hotspot) = &snap.hotspot {
-        let top = bottom - ROW2;
-        let hint = hotspot_details(hotspot.active, &hotspot.name, &hotspot.password)
-            .unwrap_or_else(|| s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string());
-        scene.fixed.push(head(s.t("net.hotspot"), hint, false, (PAD + INSET, top, head_width(GAP), ROW2)));
-        scene.fixed.push(switch_at(top, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
-        bottom = top - GAP;
-    }
-    let top = bottom - ROW;
-    scene.fixed.push(head(s.t("net.airplane"), String::new(), false, (PAD + INSET, top, head_width(GAP), ROW)));
-    scene.fixed.push(switch_at(top, ROW, snap.airplane == Some(true), snap.airplane.is_some(), Hit::Airplane));
-    bottom = top - GROUP;
-    let mut list_top = LIST_TOP;
-    if !on {
-        // the switch is the way to turn Wi-Fi on; the button says it in words too
-        scene.fixed.push(ghost_left(s.t("net.turn_on"), snap.hardware_enabled, (PAD, list_top, WIDE_GHOST, BUTTON), snap.hardware_enabled.then_some(Hit::TurnOn)));
-        list_top += BUTTON + GAP;
-    }
-    scene.list = (PAD, list_top, INNER, (bottom - list_top).max(0.0));
+    // the state row says the state, not the page's name (the tab above it has that)
+    let status_y = PAD + BUTTON + GROUP;
+    state_row(scene, status_y, &status, (on, Hit::Rescan), (on, snap.hardware_enabled, Hit::WifiSwitch));
 
     let mut y = 0.0;
     let mut shown = 0;
     for key in view.order {
         let Some(row) = snap.rows.iter().find(|r| &r.key == key).filter(|r| on && listed(r)) else { continue };
-        let net = net_row(row, y, s);
+        let details = matches!(view.expanded, Some(Expanded::Active(k)) if k == key);
+        let net = net_row(row, y, details, s);
         y += net.rect.3 + GAP;
         scene.rows.push(net);
         shown += 1;
         match view.expanded {
             Some(Expanded::Password(k)) if k == key => {
                 let entry_w = INNER - 2.0 * BUTTON - 2.0 * GAP;
-                scene.rows.push(Item { rect: (0.0, y, entry_w, BUTTON), draw: Draw::Entry { shown: view.edit.shown(), placeholder: s.t("net.password").to_string(), caret: view.edit.cursor }, hit: Some(Hit::Password) });
-                scene.rows.push(icon_button(if view.edit.show { ICON_HIDE } else { ICON_SHOW }, false, true, entry_w + GAP, y, Some(Hit::Show)));
+                scene.rows.push(Item { rect: (PAD, y, entry_w, BUTTON), draw: Draw::Entry { shown: view.edit.shown(), placeholder: s.t("net.password").to_string(), caret: view.edit.cursor }, hit: Some(Hit::Password) });
+                scene.rows.push(icon_button(if view.edit.show { ICON_HIDE } else { ICON_SHOW }, true, PAD + entry_w + GAP, y, Some(Hit::Show)));
                 let valid = view.edit.valid(row.security);
-                scene.rows.push(icon_button(ICON_CONNECT, true, valid, entry_w + BUTTON + 2.0 * GAP, y, valid.then_some(Hit::Connect)));
+                scene.rows.push(icon_button(ICON_CONNECT, valid, PAD + entry_w + BUTTON + 2.0 * GAP, y, valid.then_some(Hit::Connect)));
                 y += BUTTON + GAP;
                 if row.saved_connection_path.is_some() && row.state == WifiState::Connecting {
-                    scene.rows.push(icon_button(ICON_DISCONNECT, false, true, INNER - BUTTON, y, Some(Hit::Disconnect(key.clone()))));
+                    scene.rows.push(icon_button(ICON_DISCONNECT, true, W - PAD - BUTTON, y, Some(Hit::Disconnect(key.clone()))));
                     y += BUTTON + GAP;
                 }
             }
             Some(Expanded::Active(k)) if k == key => {
-                // what the connection is (address, band, speed) on the left, the way out of it on the right
-                scene.rows.push(Item { rect: (INSET, y, INNER - BUTTON - GAP - INSET, BUTTON), draw: Draw::Label { text: connection_line(row), tone: Tone::Secondary, small: true }, hit: None });
-                scene.rows.push(icon_button(ICON_DISCONNECT, false, true, INNER - BUTTON, y, Some(Hit::Disconnect(key.clone()))));
-                y += BUTTON + GAP;
+                // the way out of the connection, in the row's own plate; its details are the plate's second line
+                let top = scene.rows.last().map_or(0.0, |net| net.rect.1);
+                scene.rows.push(icon_button(ICON_DISCONNECT, true, W - PAD - BUTTON, top + (ROW2 - BUTTON) / 2.0, Some(Hit::Disconnect(key.clone()))));
                 // the saved key under it, in the same look; the line is there from the first frame, its value fills it in
                 if let Some(text) = key_line(&row.saved_key, s) {
-                    scene.rows.push(caption(text, (INSET, y - 2.0, INNER - BUTTON - GAP - INSET, KEY_LINE_H)));
+                    scene.rows.push(caption(text, (PAD, y - 2.0, INNER, KEY_LINE_H)));
                     y += KEY_LINE_H + GAP;
                 }
             }
@@ -372,12 +384,13 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
             _ => None,
         };
         if let Some(text) = note {
-            scene.rows.push(caption(text, (INSET, y - 2.0, INNER - 2.0 * INSET, KEY_LINE_H)));
+            scene.rows.push(caption(text, (PAD, y - 2.0, INNER, KEY_LINE_H)));
             y += KEY_LINE_H + GAP;
         }
     }
+    // Wi-Fi off says so once, in the state row; the switch is the way to turn it on
     let note = if !on {
-        Some(s.t("net.off"))
+        None
     } else if snap.scanning {
         Some(s.t("net.scanning"))
     } else if shown == 0 {
@@ -386,10 +399,25 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
         None
     };
     if let Some(text) = note {
-        scene.rows.push(Item { rect: (INSET, y, INNER - 2.0 * INSET, ROW), draw: Draw::Label { text: text.to_string(), tone: Tone::Secondary, small: false }, hit: None });
+        scene.rows.push(Item { rect: (PAD, y, INNER, ROW), draw: Draw::Label { text: text.to_string(), tone: Tone::Secondary, small: false }, hit: None });
         y += ROW + GAP;
     }
     scene.content = (y - GAP).max(0.0);
+
+    // from the top down: the list, airplane mode, the hotspot, "Other network…"
+    let mut y = place_list(scene, status_y + ROW + GROUP);
+    scene.fixed.push(head(s.t("net.airplane"), String::new(), false, (PAD, y, head_width(GAP), ROW)));
+    scene.fixed.push(switch_at(y, ROW, snap.airplane == Some(true), snap.airplane.is_some(), Hit::Airplane));
+    y += ROW + GAP;
+    if let Some(hotspot) = &snap.hotspot {
+        let hint = hotspot_details(hotspot.active, &hotspot.name, &hotspot.password)
+            .unwrap_or_else(|| s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string());
+        scene.fixed.push(head(s.t("net.hotspot"), hint, false, (PAD, y, head_width(GAP), ROW2)));
+        scene.fixed.push(switch_at(y, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
+        y += ROW2 + GAP;
+    }
+    scene.fixed.push(ghost_left(s.t("net.other"), y, Hit::Other));
+    y + BUTTON
 }
 
 /// The agent's line in words (`_agent_call`).
@@ -404,10 +432,10 @@ pub fn prompt_text(prompt: &BtPrompt, s: &Strings) -> String {
     }
 }
 
-/// `BluetoothTab.update`: the status line under the switch.
+/// `BluetoothTab.update`: the state in words; empty when the adapter is on and idle (the page's own name stands then).
 fn bluetooth_status(bt: &BtSnapshot, s: &Strings) -> String {
     if !bt.available {
-        return s.t(if bt.status == BtStatus::Waiting { "net.bt.waiting" } else { "net.bt.run_start" }).to_string();
+        return s.t(if bt.status == BtStatus::Waiting { "net.bt.waiting" } else { "net.bt.service_off" }).to_string();
     }
     if !bt.adapter {
         return s.t("net.bt.no_adapter").to_string();
@@ -422,78 +450,89 @@ fn bluetooth_status(bt: &BtSnapshot, s: &Strings) -> String {
     }
 }
 
-/// `BluetoothTab`: the switch and the refresh icon with the status under the name, "Start service" without BlueZ, the choice
-/// of receiving, the devices (a click pairs, connects or disconnects; a paired one can be forgotten), and the pairing agent's
-/// line at the bottom.
-fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) {
+/// `BluetoothTab`: the switch and the refresh icon with the state beside them, "Start service" without BlueZ, the choice of
+/// receiving, the devices (a click pairs, connects or disconnects; a paired one can be forgotten), and the pairing agent's
+/// line at the bottom. Returns the y under the page's last row.
+fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
     let bt = view.bluetooth;
     let ready = bt.available && bt.adapter;
     let can_scan = ready && bt.powered;
-    scene.fixed.push(head(s.t("net.bt.title"), bluetooth_status(bt, s), true, (PAD + INSET, STATUS_TOP, head_width(2.0 * GAP + BUTTON), ROW2)));
-    let refresh_x = PAD + INNER - INSET - SWITCH.0 - 2.0 * GAP - BUTTON;
-    scene.fixed.push(icon_button(ICON_REFRESH, false, can_scan, refresh_x, STATUS_TOP + (ROW2 - BUTTON) / 2.0, can_scan.then_some(Hit::BtRefresh)));
-    scene.fixed.push(switch_at(STATUS_TOP, ROW2, bt.powered && ready, ready, Hit::BtSwitch));
-    let mut top = LIST_TOP;
+    let status_y = PAD + BUTTON + GROUP;
+    let state = bluetooth_status(bt, s);
+    // an idle adapter has no state to tell: the row then carries the page's name, as the one word that is true
+    let state = if state.is_empty() { s.t("net.bt.title").to_string() } else { state };
+    state_row(scene, status_y, &state, (can_scan, Hit::BtRefresh), (bt.powered && ready, ready, Hit::BtSwitch));
+    let mut y = status_y + ROW + GROUP;
     if ready && let Some(selected) = bt.receive {
         // widths hold the longest translation of each choice (ru: «Спрашивать», «Доверенные»)
         let buttons = [(ReceiveMode::Ask, "net.bt.receive.ask", 92.0), (ReceiveMode::Trusted, "net.bt.receive.trusted", 92.0), (ReceiveMode::Always, "net.bt.receive.always", 68.0)];
         let width: f64 = buttons.iter().map(|(_, _, width)| width).sum::<f64>() + 2.0 * GAP;
-        scene.fixed.push(label(s.t("net.bt.receive"), (PAD + INSET, top, INNER - width - INSET - GAP, BUTTON)));
-        let mut x = PAD + INNER - width;
+        scene.fixed.push(label(s.t("net.bt.receive"), (PAD, y, INNER - width - GAP, BUTTON)));
+        let mut x = W - PAD - width;
         for (mode, key, width) in buttons {
-            scene.fixed.push(Item { rect: (x, top, width, BUTTON), draw: Draw::Tab { label: s.t(key).to_string(), checked: selected == mode }, hit: Some(Hit::BtReceive(mode)) });
+            scene.fixed.push(Item { rect: (x, y, width, BUTTON), draw: Draw::Tab { label: s.t(key).to_string(), checked: selected == mode }, hit: Some(Hit::BtReceive(mode)) });
             x += width + GAP;
         }
-        top += BUTTON + GAP;
+        y += BUTTON + GROUP;
     }
     if !bt.available {
-        let start_w = 140.0;
-        scene.fixed.push(label(s.t("net.bt.service_off"), (PAD + INSET, top, INNER - start_w - INSET - GAP, BUTTON)));
-        scene.fixed.push(button(s.t("net.bt.start"), true, true, (PAD + INNER - start_w, top, start_w, BUTTON), Some(Hit::BtStart)));
-        top += BUTTON + GAP;
+        // the state row says the service is off; here is how to start it, by hand or by the button
+        if bt.status != BtStatus::Waiting {
+            scene.fixed.push(caption(s.t("net.bt.run_start").to_string(), (PAD, y, INNER, KEY_LINE_H)));
+            y += KEY_LINE_H + GAP;
+        }
+        scene.fixed.push(button(s.t("net.bt.start"), ButtonKind::Filled, (PAD, y, 140.0, BUTTON), Some(Hit::BtStart)));
+        y += BUTTON + GROUP;
     }
-    let mut bottom = PAGE_BOTTOM;
+    if ready && bt.powered {
+        // "Forget" at the right end of a paired device's row, its width held clear of the name
+        let forget_w = 72.0;
+        let mut row_y = 0.0;
+        for device in &bt.devices {
+            let (state, tone) = if device.connected { (s.t("net.bt.connected"), Tone::Light) } else { (s.t(if device.paired { "net.bt.paired" } else { "net.bt.new" }), Tone::Secondary) };
+            let name = if device.name.is_empty() { s.t("net.bt.unknown_device") } else { device.name.as_str() };
+            let reserve = if device.paired { forget_w + GAP } else { 0.0 };
+            scene.rows.push(Item { rect: plate(row_y, ROW2), draw: Draw::Device { icon: device.icon.clone(), name: name.to_string(), state: state.to_string(), tone, connected: device.connected, reserve }, hit: Some(Hit::BtDevice(device.path.clone())) });
+            if device.paired {
+                scene.rows.push(Item { rect: (W - PAD - forget_w, row_y + (ROW2 - BUTTON) / 2.0, forget_w, BUTTON), draw: Draw::Button { label: s.t("net.bt.forget").to_string(), kind: ButtonKind::Ghost, enabled: true, left: false }, hit: Some(Hit::BtForget(device.path.clone())) });
+            }
+            row_y += ROW2 + GAP;
+        }
+        if bt.devices.is_empty() {
+            scene.rows.push(Item { rect: (PAD, row_y, INNER, ROW), draw: Draw::Label { text: s.t("net.bt.no_devices").to_string(), tone: Tone::Secondary, small: false }, hit: None });
+            row_y += ROW + GAP;
+        }
+        scene.content = (row_y - GAP).max(0.0);
+        y = place_list(scene, y);
+    }
     if let Some(prompt) = &bt.prompt {
-        let y = bottom - BUTTON;
         let (confirm_w, cancel_w, pin_w) = (92.0, 80.0, 96.0);
-        let mut right = PAD + INNER;
+        // a typed answer has the question on a line of its own, the field and the buttons under it
+        let question = (PAD, y, INNER, BUTTON);
+        if prompt.typed() {
+            scene.fixed.push(label(&prompt_text(prompt, s), question));
+            y += BUTTON + GAP;
+        }
+        let mut right = W - PAD;
         if prompt.asks() {
             right -= cancel_w;
-            scene.fixed.push(button(s.t("net.cancel"), true, true, (right, y, cancel_w, BUTTON), Some(Hit::BtCancel)));
+            scene.fixed.push(button(s.t("net.cancel"), ButtonKind::Ghost, (right, y, cancel_w, BUTTON), Some(Hit::BtCancel)));
             right -= confirm_w + GAP;
-            scene.fixed.push(button(s.t("net.bt.confirm"), true, true, (right, y, confirm_w, BUTTON), Some(Hit::BtConfirm)));
+            scene.fixed.push(button(s.t("net.bt.confirm"), ButtonKind::Filled, (right, y, confirm_w, BUTTON), Some(Hit::BtConfirm)));
             right -= GAP;
         }
         if prompt.typed() {
-            right -= pin_w;
-            scene.fixed.push(Item { rect: (right, y, pin_w, BUTTON), draw: Draw::Entry { shown: view.pin.value.clone(), placeholder: String::new(), caret: view.pin.cursor }, hit: Some(Hit::BtPin) });
-            right -= GAP;
+            // the field takes what the buttons leave
+            scene.fixed.push(Item { rect: (PAD, y, (right - PAD).max(pin_w), BUTTON), draw: Draw::Entry { shown: view.pin.value.clone(), placeholder: String::new(), caret: view.pin.cursor }, hit: Some(Hit::BtPin) });
+            right = PAD;
         }
-        scene.fixed.push(label(&prompt_text(prompt, s), (PAD + INSET, y, (right - PAD - INSET).max(0.0), BUTTON)));
-        bottom = y - GROUP;
-    }
-    scene.list = (PAD, top, INNER, (bottom - top).max(0.0));
-    if !(ready && bt.powered) {
-        return;
-    }
-    // "Forget" at the right end of a paired device's row, its width held clear of the name
-    let forget_w = 72.0;
-    let mut y = 0.0;
-    for device in &bt.devices {
-        let (state, tone) = if device.connected { (s.t("net.bt.connected"), Tone::Light) } else { (s.t(if device.paired { "net.bt.paired" } else { "net.bt.new" }), Tone::Secondary) };
-        let name = if device.name.is_empty() { s.t("net.bt.unknown_device") } else { device.name.as_str() };
-        let reserve = if device.paired { forget_w + GAP } else { 0.0 };
-        scene.rows.push(Item { rect: (0.0, y, INNER, ROW2), draw: Draw::Device { icon: device.icon.clone(), name: name.to_string(), state: state.to_string(), tone, reserve }, hit: Some(Hit::BtDevice(device.path.clone())) });
-        if device.paired {
-            scene.rows.push(Item { rect: (INNER - INSET / 2.0 - forget_w, y + (ROW2 - BUTTON) / 2.0, forget_w, BUTTON), draw: Draw::Button { label: s.t("net.bt.forget").to_string(), raised: false, icon: None, enabled: true, left: false }, hit: Some(Hit::BtForget(device.path.clone())) });
+        if !prompt.typed() {
+            scene.fixed.push(label(&prompt_text(prompt, s), (PAD, y, (right - PAD).max(0.0), BUTTON)));
         }
-        y += ROW2 + GAP;
+        return y + BUTTON;
     }
-    if bt.devices.is_empty() {
-        scene.rows.push(Item { rect: (INSET, y, INNER - 2.0 * INSET, ROW), draw: Draw::Label { text: s.t("net.bt.no_devices").to_string(), tone: Tone::Secondary, small: false }, hit: None });
-        y += ROW + GAP;
-    }
-    scene.content = (y - GAP).max(0.0);
+    // the page ends where its last group does, without the gap that was left for a next one
+    y - GROUP
 }
 
 #[cfg(test)]
@@ -504,16 +543,16 @@ mod tests {
     fn bluetooth_forget_button_lies_over_the_device_row() {
         let path = "/org/bluez/hci0/device".to_string();
         let scene = Scene {
-            list: (PAD, 100.0, INNER, ROW2),
+            list: (0.0, 100.0, W, ROW2),
             rows: vec![
-                Item { rect: (0.0, 0.0, INNER, ROW2), draw: Draw::Device { icon: "bluetooth".into(), name: "Device".into(), state: "Paired".into(), tone: Tone::Secondary, reserve: 76.0 }, hit: Some(Hit::BtDevice(path.clone())) },
-                Item { rect: (INNER - 6.0 - 72.0, 8.0, 72.0, BUTTON), draw: Draw::Button { label: "Forget".into(), raised: false, icon: None, enabled: true, left: false }, hit: Some(Hit::BtForget(path.clone())) },
+                Item { rect: plate(0.0, ROW2), draw: Draw::Device { icon: "bluetooth".into(), name: "Device".into(), state: "Paired".into(), tone: Tone::Secondary, connected: false, reserve: 76.0 }, hit: Some(Hit::BtDevice(path.clone())) },
+                Item { rect: (W - PAD - 72.0, 8.0, 72.0, BUTTON), draw: Draw::Button { label: "Forget".into(), kind: ButtonKind::Ghost, enabled: true, left: false }, hit: Some(Hit::BtForget(path.clone())) },
             ],
             ..Scene::default()
         };
         assert_eq!(scene.hit((PAD + 3.0, 103.0)), Some(Hit::BtDevice(path.clone())));
         assert_eq!(scene.hit((PAD + 30.0, 124.0)), Some(Hit::BtDevice(path.clone())));
-        assert_eq!(scene.hit((PAD + INNER - 20.0, 124.0)), Some(Hit::BtForget(path)));
+        assert_eq!(scene.hit((W - PAD - 20.0, 124.0)), Some(Hit::BtForget(path)));
     }
 
     #[test]

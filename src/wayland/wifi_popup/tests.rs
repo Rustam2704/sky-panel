@@ -122,13 +122,36 @@ fn every_control_of_the_owners_menu_is_there_and_is_hit_where_it_is_drawn() {
     }
     // nothing lies outside the window, and no two fixed controls overlap
     let hits: Vec<_> = scene.fixed.iter().filter(|i| i.hit.is_some()).collect();
+    // the right edge of every control is the menu's inner edge
+    assert!(hits.iter().all(|i| i.rect.0 + i.rect.2 <= f64::from(WIDTH) - 16.0 + 0.5), "a control reaches past the right padding");
     for (n, a) in hits.iter().enumerate() {
-        assert!(a.rect.0 >= 0.0 && a.rect.1 >= 0.0 && a.rect.0 + a.rect.2 <= f64::from(WIDTH) && a.rect.1 + a.rect.3 <= f64::from(HEIGHT), "{:?}", a.hit);
+        assert!(a.rect.0 >= 0.0 && a.rect.1 >= 0.0 && a.rect.0 + a.rect.2 <= f64::from(WIDTH) && a.rect.1 + a.rect.3 <= f64::from(scene.height), "{:?}", a.hit);
         for b in &hits[n + 1..] {
             let apart = a.rect.0 + a.rect.2 <= b.rect.0 || b.rect.0 + b.rect.2 <= a.rect.0 || a.rect.1 + a.rect.3 <= b.rect.1 || b.rect.1 + b.rect.3 <= a.rect.1;
             assert!(apart, "{:?} overlaps {:?}", a.hit, b.hit);
         }
     }
+}
+
+/// The window is as high as its page: a short list makes a short menu, a long one stops at the cap and scrolls, and the pages of
+/// the two tabs have their own heights.
+#[test]
+fn the_menu_is_as_high_as_its_page_and_a_long_list_scrolls_inside_it() {
+    let few = scene_of(&on(vec![saved("Home")]), None, &Edit::default());
+    let many = scene_of(&on((0..12).map(|n| saved(&format!("Net {n}"))).collect()), None, &Edit::default());
+    assert!(few.height < many.height);
+    assert_eq!(many.list.3, 240.0, "the list stops at its cap");
+    assert!(many.max_scroll() > 0.0 && few.max_scroll() == 0.0);
+    // nothing of the page lies under the window's bottom padding
+    let bottom = |scene: &Scene| scene.fixed.iter().map(|i| i.rect.1 + i.rect.3).fold(scene.list.1 + scene.list.3, f64::max);
+    assert_eq!(bottom(&many) + 16.0, f64::from(many.height));
+    assert_eq!(bottom(&few) + 16.0, f64::from(few.height));
+    let bluetooth = bt_scene(&bt_on(vec![bt_device("Mouse", "input-mouse", true, false)]), &Edit::default());
+    assert_ne!(bluetooth.height, few.height);
+    assert_eq!(bottom(&bluetooth) + 16.0, f64::from(bluetooth.height));
+    // the row plates reach 8 px out of the 16 px text column on both sides
+    let plate = few.rows[0].rect;
+    assert_eq!((plate.0, plate.0 + plate.2), (8.0, f64::from(WIDTH) - 8.0));
 }
 
 #[test]
@@ -165,7 +188,7 @@ fn the_key_of_a_new_network_is_typed_in_its_own_line_and_connect_needs_a_valid_k
     assert_eq!(scene.hit(centre(&scene, &Hit::Connect)), Some(Hit::Connect));
     assert_eq!(edit.shown(), "••••••••");
     // the eye and the plug: icons, not words (owner, 11.11); the eye is crossed while the key is shown
-    let icon_of = |scene: &Scene, hit: Hit| scene.rows.iter().find(|i| i.hit == Some(hit.clone())).and_then(|i| match &i.draw { Draw::Button { icon, label, .. } if label.is_empty() => *icon, _ => None });
+    let icon_of = |scene: &Scene, hit: Hit| scene.rows.iter().find(|i| i.hit == Some(hit.clone())).and_then(|i| match &i.draw { Draw::IconButton { icon, .. } => Some(*icon), _ => None });
     assert_eq!(icon_of(&scene, Hit::Show), Some(super::scene::ICON_SHOW));
     assert_eq!(icon_of(&scene, Hit::Connect), Some(super::scene::ICON_CONNECT));
     edit.show = true;
@@ -244,7 +267,7 @@ fn connect_on_saved_key_line_sends_rekey() {
 }
 
 #[test]
-fn only_networks_in_range_or_in_use_are_listed_and_off_shows_turn_on() {
+fn only_networks_in_range_or_in_use_are_listed_and_off_says_so_once() {
     let mut far = saved("Far");
     far.ap_path = "/".into();
     far.signal = 0;
@@ -253,9 +276,12 @@ fn only_networks_in_range_or_in_use_are_listed_and_off_shows_turn_on() {
     assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "No networks found")));
     let off = WifiSnapshot { wireless_enabled: false, hardware_enabled: true, airplane: Some(false), ..WifiSnapshot::default() };
     let scene = scene_of(&off, None, &Edit::default());
-    assert_eq!(scene.hit(centre(&scene, &Hit::TurnOn)), Some(Hit::TurnOn));
+    // the state row says "Wi-Fi is off" and its switch is the way to turn it on: no button, no second line, no list
+    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Head { title, .. } if title == "Wi-Fi is off")));
+    assert_eq!(scene.hit(centre(&scene, &Hit::WifiSwitch)), Some(Hit::WifiSwitch));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::Rescan)), "no rescan while the radio is off");
-    assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Wi-Fi is off")));
+    assert!(scene.rows.is_empty() && scene.list.3 == 0.0);
+    assert!(scene.height < scene_of(&on(vec![saved("Home")]), None, &Edit::default()).height, "the menu is as high as its content");
 }
 
 #[test]
@@ -272,7 +298,7 @@ fn the_bluetooth_page_has_the_python_tabs_controls() {
     // off: the status says so, nothing to scan, no rows
     let off = BtSnapshot { powered: false, ..bt_on(vec![bt_device("x", "phone", true, false)]) };
     let scene = bt_scene(&off, &Edit::default());
-    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Head { caption, .. } if caption == "Bluetooth is off")));
+    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Head { title, .. } if title == "Bluetooth is off")));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtRefresh)) && scene.rows.is_empty());
     // no service: "Start service"
     let scene = bt_scene(&BtSnapshot::default(), &Edit::default());
@@ -653,4 +679,23 @@ fn gallery() {
     let bluetooth = bt_on(devices);
     let scene = build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: &bluetooth, pin: &Edit::default() }, &strings);
     gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "bluetooth", "devices");
+    // the states a first look misses: a long list scrolled (both edges fade), a hovered row, the pages with little to show
+    let many = WifiSnapshot { rows: (0..12).map(|n| { let mut r = row(&format!("Network {n}")); r.signal = 90 - n * 5; r }).collect(), ..base.clone() };
+    let mut scrolled = wifi(&many, None, &Edit::default());
+    scrolled.scroll = 100.0;
+    gallery::save(paint::render(&mut ui, &scrolled, None, gallery::DPR), "wifi", "many-scrolled");
+    gallery::save(paint::render(&mut ui, &wifi(&base, None, &Edit::default()), Some(&Hit::Row(base.rows[1].key.clone())), gallery::DPR), "wifi", "hover");
+    let key_known = connected_home(SavedKey::Known("test-password-123".into()));
+    let with_key = WifiSnapshot { rows: vec![key_known.clone(), saved("Guest")], ..base.clone() };
+    gallery::save(paint::render(&mut ui, &wifi(&with_key, Some(&Expanded::Active(key_known.key.clone())), &Edit::default()), None, gallery::DPR), "wifi", "details-key");
+    let bt_scene_of = |snapshot: &BtSnapshot, pin: &Edit| build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: snapshot, pin }, &strings);
+    use crate::data::bluetooth_menu::BtPrompt;
+    for (name, snapshot, pin) in [
+        ("off", BtSnapshot { powered: false, ..bt_on(Vec::new()) }, Edit::default()),
+        ("no-service", BtSnapshot::default(), Edit::default()),
+        ("pin", BtSnapshot { prompt: Some(BtPrompt::EnterPin), receive: Some(ReceiveMode::Ask), ..bluetooth.clone() }, Edit { value: "0000".into(), cursor: 4, show: true }),
+        ("confirm", BtSnapshot { prompt: Some(BtPrompt::Confirm(123456)), ..bluetooth.clone() }, Edit::default()),
+    ] {
+        gallery::save(paint::render(&mut ui, &bt_scene_of(&snapshot, &pin), None, gallery::DPR), "bluetooth", name);
+    }
 }
