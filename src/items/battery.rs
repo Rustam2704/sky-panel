@@ -2,14 +2,12 @@
 //! the tooltip. A translation of `desktop-hosts/spectre/bin/panel-battery-render` (the SVG pictures and the state), of the frame
 //! choice of `desktop/bin/panel-battery` (D2-013..D2-016) and of the plasmoid's bolt clock (IND:127-133, 281-284).
 //!
-//! * [`render`] makes the original's SVG texts byte for byte (the 0.7 fixture `battery.json` is the oracle: every case's files
-//!   are compared as strings). They are rasterised by `render::vector` through the Qt Quick `Image` path (`sourceSize` = `round(logical * dpr)`, the
+//! * [`render`] keeps the original's steady and blink SVG texts. Charging frames deliberately have a new animation.
+//!   They are rasterised by `render::vector` through the Qt Quick `Image` path (`sourceSize` = `round(logical * dpr)`, the
 //!   rule of `oracle/pictures`), once per reading, not per tick.
 //! * Time: the wrapper picked the frame from the wall clock at every genmon run, the plasmoid by its animation clock. Here the
-//!   item is told the wall clock by [`BatteryItem::tick`] and shows `(now_ms / 500) % 5` while filling (five frames x 500 ms, the
-//!   wrapper's own formula: ONE clock, no drift) and the picture without digits on odd seconds while blinking (`now % 2`). The
-//!   timer that calls `tick` runs only while [`BatteryItem::tick_period_ms`] says so (500 ms filling, 1000 ms blinking, none else:
-//!   genmond's `interval()`, GM:261-266, with the bolt's 500 ms moved from the plasmoid's animation to the same one timer).
+//!   item is told the wall clock by [`BatteryItem::tick`] and selects one prepared charging frame every 100 ms.
+//!   The picture without digits appears on odd seconds while blinking (`now % 2`).
 //! * Data: `data::sysfs::read_reading` on an event (`data::upower`, M1), no 30 s cache and no `ac_watch` poll.
 
 use tiny_skia::Pixmap;
@@ -30,6 +28,8 @@ const DEAD: &str = "#23404a";
 /// y of the band edges of the bolt, bottom to top.
 const BOLT_CUTS: [f64; 5] = [26.35, 15.6, 14.0, 12.375, 1.65];
 const BOLT_BASE: [(f64, f64); 6] = [(19.0, 2.0), (9.0, 18.0), (15.0, 18.0), (13.0, 29.0), (23.0, 13.0), (17.0, 13.0)];
+const BOLT_FRAME_COUNT: usize = 24;
+const BOLT_FRAME_MS: i64 = 100;
 /// The segments' y from the top (the colours come from the theme: accent `light`, then the window buttons' colours).
 const SEGMENT_Y: [&str; 4] = ["7.0", "11.5", "16.0", "20.5"];
 
@@ -38,6 +38,7 @@ const SEGMENT_Y: [&str; 4] = ["7.0", "11.5", "16.0", "20.5"];
 pub struct BatteryTheme {
     pub text: String,
     pub dim: String,
+    pub muted: String,
     pub background: String,
     pub light: String,
     pub success: String,
@@ -57,6 +58,7 @@ impl BatteryTheme {
         Ok(BatteryTheme {
             text: s("text")?,
             dim: s("dim")?,
+            muted: s("muted")?,
             background: s("background")?,
             light: s("light")?,
             success: s("success")?,
@@ -79,7 +81,7 @@ impl BatteryTheme {
 /// Which of the rendered pictures is on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// charging below 100 %: the bolt's five frames
+    /// charging below 100 %: the bolt's prepared animation frames
     Fill,
     /// under 15 % on battery: the digits blink
     Blink,
@@ -103,10 +105,12 @@ pub struct Rendered {
     pub mode: Mode,
     /// `panel-battery.svg`
     pub steady: String,
+    /// The case, bars and digits without the animated bolt; shared by all charging frames.
+    pub base: Option<String>,
     /// `panel-battery-off.svg` (digits hidden), only in blink mode
     pub off: Option<String>,
-    /// `panel-battery-bolt-0..4.svg`, only in fill mode
-    pub bolt: Option<[String; 5]>,
+    /// Prepared charging SVG frames, only in fill mode.
+    pub bolt: Option<Vec<String>>,
     /// `Battery: N% (Status)` and, when known, `\nHealth: N% of design capacity` (what the wrapper prints in `<tool>`)
     pub tooltip: String,
     /// the picture's width in reference px (its height is 44)
@@ -172,6 +176,103 @@ fn path_d(points: &[(f64, f64)]) -> String {
     format!("M{}z", body.join(" "))
 }
 
+#[derive(Clone, Copy)]
+enum BoltPaint {
+    Steady,
+    Animated(usize),
+    Absent,
+}
+
+#[derive(Clone, Copy)]
+enum BoltEase {
+    Power(f64),
+}
+
+#[derive(Clone, Copy)]
+struct BoltMotion {
+    start: f64,
+    ease: BoltEase,
+    softness: f64,
+    slices: usize,
+    full_tip: bool,
+}
+
+const FINAL_BOLT_MOTION: BoltMotion = BoltMotion { start: 0.19, ease: BoltEase::Power(0.85), softness: 2.4, slices: 6, full_tip: true };
+
+#[derive(Clone, Copy)]
+enum BoltEnding {
+    Wave,
+    #[cfg(test)]
+    Flash,
+    #[cfg(test)]
+    Reverse,
+}
+
+/// Charge rises continuously; an unlit wave then pushes it out through the tip.
+fn animated_bolt(theme: &BatteryTheme, points: &[(f64, f64)], frame: usize) -> String {
+    animated_bolt_with(theme, points, frame, FINAL_BOLT_MOTION, BoltEnding::Wave, true)
+}
+
+fn animated_bolt_with(theme: &BatteryTheme, points: &[(f64, f64)], frame: usize, motion: BoltMotion, ending: BoltEnding, outline: bool) -> String {
+    let path = path_d(points);
+    let (level, opacity) = if frame < 16 {
+        let t = frame as f64 / 15.0;
+        let progress = match motion.ease {
+            BoltEase::Power(power) => t.powf(power),
+        };
+        let eased = motion.start + (1.0 - motion.start) * progress;
+        (BOLT_CUTS[0] - eased * (BOLT_CUTS[0] - BOLT_CUTS[4]), 1.0)
+    } else if frame < 19 {
+        (BOLT_CUTS[4], 1.0)
+    } else {
+        match ending {
+            BoltEnding::Wave => (BOLT_CUTS[4], 1.0),
+            #[cfg(test)]
+            BoltEnding::Flash => (BOLT_CUTS[4], match frame { 19 => 1.0, 20 => 0.67, 21 => 0.33, _ => 0.0 }),
+            #[cfg(test)]
+            BoltEnding::Reverse => (BOLT_CUTS[4], 1.0),
+        }
+    };
+    let mut overlay = String::new();
+    if opacity > 0.0 {
+        let soft = if motion.full_tip && frame >= 15 { 0.0 } else { motion.softness };
+        let solid = (level + soft).min(BOLT_CUTS[0]);
+        let (bottom, top) = match ending {
+            BoltEnding::Wave if frame >= 19 => (match frame { 19 => 19.5, 20 => 11.5, 21 => 4.5, _ => BOLT_CUTS[4] }, BOLT_CUTS[4]),
+            #[cfg(test)]
+            BoltEnding::Reverse if frame >= 19 => (BOLT_CUTS[0], match frame { 19 => 7.0, 20 => 15.0, 21 => 22.0, _ => BOLT_CUTS[0] }),
+            _ => (BOLT_CUTS[0], BOLT_CUTS[4]),
+        };
+        let lit_colour = match ending {
+            #[cfg(test)]
+            BoltEnding::Flash if frame == 19 => &theme.light,
+            _ => &theme.warning,
+        };
+        if solid < bottom && top < bottom {
+            overlay.push_str(&format!("<path d=\"{}\" fill=\"{lit_colour}\" opacity=\"{opacity:.3}\"/>", path_d(&slab(points, solid.max(top), bottom))));
+        }
+        for part in 0..motion.slices {
+            let low = (level + soft * part as f64 / motion.slices as f64).min(BOLT_CUTS[0]);
+            let high = (level + soft * (part + 1) as f64 / motion.slices as f64).min(BOLT_CUTS[0]);
+            if low < high && high > top && low < bottom {
+                let alpha = opacity * (part as f64 + 0.5) / motion.slices as f64;
+                overlay.push_str(&format!("<path d=\"{}\" fill=\"{lit_colour}\" opacity=\"{alpha:.3}\"/>", path_d(&slab(points, low.max(top), high.min(bottom)))));
+            }
+        }
+    }
+    let contour = if outline {
+        format!("<path d=\"{path}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.1\" stroke-linejoin=\"round\"/>", theme.muted)
+    } else {
+        format!("<path d=\"{path}\" fill=\"{}\"/>", theme.dim)
+    };
+    format!("{contour}{overlay}")
+}
+
+fn bolt_layer_svg(theme: &BatteryTheme, width: f64, frame: usize) -> String {
+    let bolt = animated_bolt(theme, &bolt_points(), frame);
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.3}\" height=\"44\" viewBox=\"0 0 {width:.3} 44\"><g transform=\"scale({UNIT:.5}) translate({left} 0)\">{bolt}</g></svg>", left = -CASE_LEFT)
+}
+
 /// How many of the four segments are lit, from the bottom, by quarters: 1..=25 % one, 26..=50 two, 51..=75 three, 76+ four,
 /// 0 for an empty battery (`ceil(pct / 25)`, as the CPU item). Owner 26.11: the original's `round(pct / 25)` showed 35 % as one
 /// red segment.
@@ -210,7 +311,7 @@ impl Pen<'_> {
     }
 
     /// `write_icon`: one picture, every state on the same canvas.
-    fn icon(&self, glyphs: &mut Glyphs, state: &State<'_>, hide_digits: bool, bolt_segments: usize) -> String {
+    fn icon(&self, glyphs: &mut Glyphs, state: &State<'_>, hide_digits: bool, bolt_paint: BoltPaint) -> String {
         let State { pct, plugged, digits, colour } = *state;
         let lit = lit_segments(pct);
         let t = self.theme;
@@ -227,15 +328,17 @@ impl Pen<'_> {
         if plugged {
             let points = bolt_points();
             let bolt_path = path_d(&points);
-            let mut bands = String::new();
-            for i in 0..4 {
-                let fill = if i < bolt_segments { &t.warning } else { &t.dim };
-                bands.push_str(&format!("<path d=\"{}\" fill=\"{fill}\"/>", path_d(&slab(&points, BOLT_CUTS[i + 1], BOLT_CUTS[i]))));
-            }
-            bolt = format!(
-                "<path d=\"{bolt_path}\" fill=\"{}\"/>{bands}<path d=\"{bolt_path}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.1\" stroke-linejoin=\"round\"/>",
-                t.dim, t.background
-            );
+            bolt = match bolt_paint {
+                BoltPaint::Absent => String::new(),
+                BoltPaint::Steady => {
+                    let mut bands = String::new();
+                    for i in 0..4 {
+                        bands.push_str(&format!("<path d=\"{}\" fill=\"{}\"/>", path_d(&slab(&points, BOLT_CUTS[i + 1], BOLT_CUTS[i])), t.warning));
+                    }
+                    format!("<path d=\"{bolt_path}\" fill=\"{}\"/>{bands}<path d=\"{bolt_path}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.1\" stroke-linejoin=\"round\"/>", t.dim, t.background)
+                }
+                BoltPaint::Animated(frame) => animated_bolt(t, &points, frame),
+            };
         }
         let number = if hide_digits {
             String::new()
@@ -259,7 +362,7 @@ pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi:
     let shown = if full { 100 } else { reading.pct };
     let digits = if shown >= 100 { "00".to_string() } else { shown.to_string() };
     let blink = shown < 15 && !reading.plugged;
-    let filling = reading.plugged && shown < 100;
+    let filling = reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
 
     let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(0.0);
     let scale = em_px / f64::from(glyphs.em());
@@ -271,9 +374,10 @@ pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi:
     let colour = pen.digit_colour(shown).to_string();
 
     let state = State { pct: shown, plugged: reading.plugged, digits: &digits, colour: &colour };
-    let steady = pen.icon(glyphs, &state, false, 4);
-    let bolt = filling.then(|| std::array::from_fn(|frame| pen.icon(glyphs, &state, false, frame)));
-    let off = blink.then(|| pen.icon(glyphs, &state, true, 4));
+    let steady = pen.icon(glyphs, &state, false, BoltPaint::Steady);
+    let base = filling.then(|| pen.icon(glyphs, &state, false, BoltPaint::Absent));
+    let bolt = filling.then(|| (0..BOLT_FRAME_COUNT).map(|frame| pen.icon(glyphs, &state, false, BoltPaint::Animated(frame))).collect());
+    let off = blink.then(|| pen.icon(glyphs, &state, true, BoltPaint::Steady));
     let health = reading.health.map(|h| format!("\nHealth: {h}% of design capacity")).unwrap_or_default();
     let mode = if blink {
         Mode::Blink
@@ -282,7 +386,7 @@ pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi:
     } else {
         Mode::Steady
     };
-    Rendered { mode, steady, off, bolt, tooltip: format!("Battery: {shown}% ({}){health}", reading.status), width }
+    Rendered { mode, steady, base, off, bolt, tooltip: format!("Battery: {shown}% ({}){health}", reading.status), width }
 }
 
 /// What the wrapper's frame choice puts on screen at `now_ms` (D2-013..D2-015).
@@ -295,7 +399,7 @@ pub enum Pick {
 
 pub fn pick(mode: Mode, now_ms: i64) -> Pick {
     match mode {
-        Mode::Fill => Pick::Bolt(now_ms.div_euclid(500).rem_euclid(5) as usize),
+        Mode::Fill => Pick::Bolt(now_ms.div_euclid(BOLT_FRAME_MS).rem_euclid(BOLT_FRAME_COUNT as i64) as usize),
         Mode::Blink if now_ms.div_euclid(1000).rem_euclid(2) == 1 => Pick::Off,
         _ => Pick::Steady,
     }
@@ -305,11 +409,48 @@ pub fn pick(mode: Mode, now_ms: i64) -> Pick {
 // the item
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// Both item opacities are prepared with the reading. A timer tick only selects a pixmap.
+struct Prepared {
+    full: Pixmap,
+    compact: Pixmap,
+}
+
+impl Prepared {
+    fn at(&self, lit: bool) -> &Pixmap {
+        if lit { &self.full } else { &self.compact }
+    }
+}
+
 /// The rasterised pictures of one [`Rendered`].
 struct Pictures {
-    steady: Pixmap,
-    off: Option<Pixmap>,
-    bolt: Vec<Pixmap>,
+    steady: Prepared,
+    off: Option<Prepared>,
+    bolt: Vec<Prepared>,
+    bolt_origin: (i32, i32),
+}
+
+/// Crop the prepared animation to the bolt's device-pixel rectangle. Both opacity variants
+/// share the same bounds; the case and digits live in one static pixmap.
+fn bolt_crop(full: &Pixmap, svg_width: f64) -> (u32, u32, u32, u32) {
+    let sx = f64::from(full.width()) / svg_width;
+    let sy = f64::from(full.height()) / HEIGHT;
+    let x0 = ((8.3 - CASE_LEFT) * UNIT * sx).floor().max(0.0) as u32;
+    let x1 = ((24.1 - CASE_LEFT) * UNIT * sx).ceil().min(f64::from(full.width())) as u32;
+    let y0 = (UNIT * sy).floor().max(0.0) as u32;
+    let y1 = (27.2 * UNIT * sy).ceil().min(f64::from(full.height())) as u32;
+    (x0, y0, x1, y1)
+}
+
+fn crop_pixmap(full: &Pixmap, crop: (u32, u32, u32, u32)) -> Option<Pixmap> {
+    let (x0, y0, x1, y1) = crop;
+    let mut part = Pixmap::new(x1 - x0, y1 - y0)?;
+    let width = (x1 - x0) as usize * 4;
+    for y in y0..y1 {
+        let src = ((y * full.width() + x0) * 4) as usize;
+        let dst = ((y - y0) * (x1 - x0) * 4) as usize;
+        part.data_mut()[dst..dst + width].copy_from_slice(&full.data()[src..src + width]);
+    }
+    Some(part)
 }
 
 pub struct BatteryItem {
@@ -321,8 +462,6 @@ pub struct BatteryItem {
     rendered: Option<Rendered>,
     pictures: Option<Pictures>,
     pick: Pick,
-    /// what is drawn now: the picked picture at the item's opacity
-    shown: Option<Pixmap>,
     lit: bool,
 }
 
@@ -331,7 +470,7 @@ impl BatteryItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, rendered: None, pictures: None, pick: Pick::Steady, shown: None, lit: false }
+        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, rendered: None, pictures: None, pick: Pick::Steady, lit: false }
     }
 
     /// A new look at the power supplies (an event of `data::upower`, or the start). `now_ms` is the displayed wall clock. Answers with
@@ -343,7 +482,7 @@ impl BatteryItem {
             return None;
         }
         let same_pictures = match (&new, &self.rendered) {
-            (Some(n), Some(o)) => (&n.steady, &n.off, &n.bolt, n.mode) == (&o.steady, &o.off, &o.bolt, o.mode),
+            (Some(n), Some(o)) => (&n.steady, &n.base, &n.off, &n.bolt, n.mode) == (&o.steady, &o.base, &o.off, &o.bolt, o.mode),
             _ => false,
         };
         if !same_pictures {
@@ -352,30 +491,36 @@ impl BatteryItem {
         let old_pick = self.pick;
         self.rendered = new;
         self.pick = self.rendered.as_ref().map_or(Pick::Steady, |r| pick(r.mode, now_ms));
-        self.refresh();
         // a tooltip that changed alone draws nothing new
         (!same_pictures || old_pick != self.pick).then_some(self.bounds)
     }
 
     fn rasterise(&self, r: &Rendered) -> Option<Pictures> {
-        let one = |svg: &str| self.raster_of.svg(svg);
-        Some(Pictures {
-            steady: one(&r.steady)?,
-            off: r.off.as_deref().and_then(one),
-            bolt: r.bolt.as_ref().map(|b| b.iter().filter_map(|s| one(s)).collect()).unwrap_or_default(),
-        })
-    }
-
-    fn refresh(&mut self) {
-        self.shown = self.pictures.as_ref().map(|p| {
-            let base = match self.pick {
-                Pick::Off => p.off.as_ref(),
-                Pick::Bolt(i) => p.bolt.get(i),
-                Pick::Steady => None,
+        let one = |svg: &str| {
+            let full = self.raster_of.svg(svg)?;
+            let compact = crate::render::vector::fade(&full, crate::wayland::input::opacity(false));
+            Some(Prepared { full, compact })
+        };
+        let steady = one(r.base.as_deref().unwrap_or(&r.steady))?;
+        let mut bolt_origin = (0, 0);
+        let bolt = match &r.bolt {
+            Some(frames) => {
+                let crop = bolt_crop(&steady.full, r.width);
+                bolt_origin = (crop.0 as i32, crop.1 as i32);
+                (0..frames.len()).map(|frame| {
+                    let full = crop_pixmap(&self.raster_of.svg(&bolt_layer_svg(&self.theme, r.width, frame))?, crop)?;
+                    let compact = crate::render::vector::fade(&full, crate::wayland::input::opacity(false));
+                    Some(Prepared { full, compact })
+                }).collect::<Option<Vec<_>>>()?
             }
-            .unwrap_or(&p.steady);
-            crate::render::vector::fade(base, crate::wayland::input::opacity(self.lit))
-        });
+            None => Vec::new(),
+        };
+        Some(Pictures {
+            steady,
+            off: r.off.as_deref().and_then(one),
+            bolt,
+            bolt_origin,
+        })
     }
 
     /// The wall clock moved (the item's own timer, [`Self::tick_period_ms`]): the frame or the blink phase may have changed.
@@ -385,14 +530,13 @@ impl BatteryItem {
             return None;
         }
         self.pick = want;
-        self.refresh();
         Some(self.bounds)
     }
 
-    /// How often the item wants [`Self::tick`] right now: 500 ms while the bolt animates, 1000 ms while blinking, else never.
+    /// How often the item wants [`Self::tick`] right now: 100 ms while charging, 1000 ms while blinking, else never.
     pub fn tick_period_ms(&self) -> Option<u32> {
         match self.rendered.as_ref()?.mode {
-            Mode::Fill => Some(500),
+            Mode::Fill => Some(BOLT_FRAME_MS as u32),
             Mode::Blink => Some(1000),
             Mode::Steady => None,
         }
@@ -416,9 +560,17 @@ impl BatteryItem {
         self.pick
     }
 
-    /// The pixels on screen now (premultiplied RGBA at the item's opacity), for tests and the bench.
+    /// The selected prepared pixmap. While charging it is the cropped bolt; the static case is
+    /// painted separately from `Pictures::steady`.
     pub fn shown(&self) -> Option<&Pixmap> {
-        self.shown.as_ref()
+        let pictures = self.pictures.as_ref()?;
+        let picture = match self.pick {
+            Pick::Off => pictures.off.as_ref(),
+            Pick::Bolt(i) => pictures.bolt.get(i),
+            Pick::Steady => None,
+        }
+        .unwrap_or(&pictures.steady);
+        Some(picture.at(self.lit))
     }
 }
 
@@ -460,13 +612,19 @@ impl Item for BatteryItem {
             return None;
         }
         self.lit = lit;
-        self.refresh();
-        self.shown.is_some().then_some(self.bounds)
+        self.pictures.is_some().then_some(self.bounds)
     }
 
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
-        if let Some(p) = &self.shown {
-            blit_over(canvas, p, self.bounds.x0, self.bounds.y0, clip);
+        if let Some(pictures) = &self.pictures {
+            if let Pick::Bolt(index) = self.pick {
+                blit_over(canvas, pictures.steady.at(self.lit), self.bounds.x0, self.bounds.y0, clip);
+                if let Some(bolt) = pictures.bolt.get(index) {
+                    blit_over(canvas, bolt.at(self.lit), self.bounds.x0 + pictures.bolt_origin.0, self.bounds.y0 + pictures.bolt_origin.1, clip);
+                }
+            } else if let Some(p) = self.shown() {
+                blit_over(canvas, p, self.bounds.x0, self.bounds.y0, clip);
+            }
         }
     }
 }
@@ -475,6 +633,94 @@ impl Item for BatteryItem {
 mod tests {
     use super::*;
     use crate::layout::Rect as LRect;
+
+    /// Draw the actual raster path at the owner's DPR, then assemble a panel contact sheet
+    /// and GIFs at production size and 2x. `BOLT_STAGE` names the output directory;
+    /// `BOLT_ENDING` selects a completion for comparison.
+    #[test]
+    #[ignore = "bolt preview"]
+    fn bolt_preview() {
+        let stage = std::env::var("BOLT_STAGE").unwrap_or_else(|_| "latest".into());
+        let ending = match std::env::var("BOLT_ENDING").as_deref() {
+            Ok("flash") => BoltEnding::Flash,
+            Ok("reverse") => BoltEnding::Reverse,
+            _ => BoltEnding::Wave,
+        };
+        let outline = std::env::var("BOLT_OUTLINE").as_deref() != Ok("old");
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+        let dir = std::path::Path::new(&target).join("bolt").join(stage);
+        std::fs::create_dir_all(&dir).expect("preview dir");
+        let theme = BatteryTheme::from_json(include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json")).expect("theme");
+        let mut glyphs = Glyphs::diablo(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf")),
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/DiabloCyr.ttf")),
+        )
+        .expect("fonts");
+        let rendered = render(&reading(42, true), &theme, &mut glyphs, 144.0);
+        let item = BatteryItem::new(LRect { x: 0.0, y: 0.0, w: rendered.width, h: HEIGHT }, 2.25, theme.clone(), glyphs, 144.0);
+        let frames = rendered.bolt.as_ref().expect("charging frames");
+        let points = bolt_points();
+        let start = std::time::Instant::now();
+        let mut pixels = Vec::with_capacity(frames.len());
+        for (index, frame) in frames.iter().enumerate() {
+            let svg = frame.replacen(&animated_bolt(&theme, &points, index), &animated_bolt_with(&theme, &points, index, FINAL_BOLT_MOTION, ending, outline), 1);
+            let png = item.raster_of.svg(&svg).expect("rasterise frame");
+            pixels.push(png);
+        }
+        let elapsed = start.elapsed();
+        let bytes: usize = pixels.iter().map(|pixmap| pixmap.data().len()).sum();
+        println!("bolt preview: {} frames, {bytes} frame bytes, raster {elapsed:?}, {}x{} device pixels", frames.len(), item.bounds.width(), item.bounds.height());
+        let prepare_start = std::time::Instant::now();
+        let prepared = item.rasterise(&rendered).expect("prepare all opacities");
+        let prepare_time = prepare_start.elapsed();
+        assert_eq!(prepared.bolt.len(), BOLT_FRAME_COUNT);
+        let prepared_bytes = std::iter::once(&prepared.steady)
+            .chain(prepared.bolt.iter())
+            .map(|picture| picture.full.data().len() + picture.compact.data().len())
+            .sum::<usize>();
+        println!("battery preparation: {prepared_bytes} pixel bytes, raster + opacity {prepare_time:?}");
+        assert!(prepared_bytes <= 1024 * 1024, "charging pictures exceed 1 MiB");
+        if matches!(ending, BoltEnding::Wave) && outline {
+            for (index, frame) in pixels.iter_mut().enumerate() {
+                let mut composed = Pixmap::new(frame.width(), frame.height()).expect("composite");
+                let whole = IRect::new(0, 0, frame.width() as i32, frame.height() as i32);
+                blit_over(&mut composed, &prepared.steady.full, 0, 0, whole);
+                blit_over(&mut composed, &prepared.bolt[index].full, prepared.bolt_origin.0, prepared.bolt_origin.1, whole);
+                *frame = composed;
+            }
+        }
+        for (index, png) in pixels.iter().enumerate() {
+            png.save_png(dir.join(format!("frame-{index:02}.png"))).expect("save png");
+        }
+        let script = r#"
+from PIL import Image, ImageDraw
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+frames = [Image.open(root / f'frame-{i:02}.png').convert('RGBA') for i in range(24)]
+panel_h = round(47 * 2.25)
+panels = []
+for frame in frames:
+    panel = Image.new('RGBA', (frame.width + 24, panel_h), (0, 0, 0, 230))
+    panel.alpha_composite(frame, (12, (panel_h - frame.height) // 2))
+    panels.append(panel)
+panels[0].save(root / 'panel-1x.png')
+panels[0].resize((panels[0].width * 2, panels[0].height * 2), Image.Resampling.NEAREST).save(root / 'panel-2x.png')
+scale = 3
+gap = 12
+cell_w, cell_h = panels[0].width * scale, panels[0].height * scale
+strip = Image.new('RGB', (cell_w * 6 + gap * 5, cell_h * 4 + gap * 3), '#151a20')
+for i, panel in enumerate(panels):
+    sheet_frame = panel.resize((cell_w, cell_h), Image.Resampling.NEAREST).convert('RGB')
+    strip.paste(sheet_frame, ((i % 6) * (cell_w + gap), (i // 6) * (cell_h + gap)))
+strip.save(root / 'strip.png')
+panels[0].save(root / 'anim.gif', save_all=True, append_images=panels[1:], duration=100, loop=0, disposal=2)
+double = [panel.resize((panel.width * 2, panel.height * 2), Image.Resampling.NEAREST) for panel in panels]
+double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], duration=100, loop=0, disposal=2)
+"#;
+        let result = std::process::Command::new("python3").args(["-I", "-c", script]).arg(&dir).status().expect("Pillow preview");
+        assert!(result.success(), "assemble preview");
+    }
 
     #[test]
     fn python_g_format() {
@@ -492,17 +738,17 @@ mod tests {
         assert_eq!(edges, [1, 2, 2, 2, 3, 3, 4]);
     }
 
-    // parity: IND-013 G2-171..G2-173 (frame choice of the wrapper, the 500 ms bolt clock)
+    // The charging clock is wall-aligned; the low-battery blink retains second parity.
     #[test]
-    fn the_bolt_steps_every_500_ms_over_five_frames_and_the_blink_by_second_parity() {
+    fn the_bolt_steps_every_100_ms_over_twenty_four_frames_and_the_blink_by_second_parity() {
         let t = 1_700_000_000_000i64;
-        let frames: Vec<Pick> = (0..12).map(|i| pick(Mode::Fill, t + i * 500)).collect();
-        let idx = (t / 500 % 5) as usize;
+        let frames: Vec<Pick> = (0..BOLT_FRAME_COUNT * 2).map(|i| pick(Mode::Fill, t + i as i64 * BOLT_FRAME_MS)).collect();
+        let idx = (t / BOLT_FRAME_MS % BOLT_FRAME_COUNT as i64) as usize;
         for (i, f) in frames.iter().enumerate() {
-            assert_eq!(*f, Pick::Bolt((idx + i) % 5), "step {i}");
+            assert_eq!(*f, Pick::Bolt((idx + i) % BOLT_FRAME_COUNT), "step {i}");
         }
-        assert_eq!(pick(Mode::Fill, t + 499), pick(Mode::Fill, t), "inside one 500 ms step");
-        assert_ne!(pick(Mode::Fill, t + 500), pick(Mode::Fill, t));
+        assert_eq!(pick(Mode::Fill, t + BOLT_FRAME_MS - 1), pick(Mode::Fill, t));
+        assert_ne!(pick(Mode::Fill, t + BOLT_FRAME_MS), pick(Mode::Fill, t));
         // 1_700_000_000 s is even: on, off, on ...
         assert_eq!(pick(Mode::Blink, t), Pick::Steady);
         assert_eq!(pick(Mode::Blink, t + 999), Pick::Steady);
@@ -526,6 +772,25 @@ mod tests {
     }
 
     #[test]
+    fn cropped_bolt_keeps_every_visible_pixel_at_the_small_item_size() {
+        let mut it = item();
+        let rendered = render(&reading(42, true), &it.theme, &mut it.glyphs, it.dpi);
+        let pictures = it.rasterise(&rendered).expect("prepared pictures");
+        let (x0, y0) = pictures.bolt_origin;
+        for frame in 0..BOLT_FRAME_COUNT {
+            let full = it.raster_of.svg(&bolt_layer_svg(&it.theme, rendered.width, frame)).expect("full bolt layer");
+            let cropped = &pictures.bolt[frame].full;
+            let box_end = (x0 + cropped.width() as i32, y0 + cropped.height() as i32);
+            for y in 0..full.height() {
+                for x in 0..full.width() {
+                    let alpha = full.data()[((y * full.width() + x) * 4 + 3) as usize];
+                    assert!(alpha == 0 || (x as i32 >= x0 && x as i32 < box_end.0 && y as i32 >= y0 && y as i32 < box_end.1), "frame {frame}: clipped visible pixel at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn charging_bolt_runs_through_99_percent_and_stops_at_100() {
         let theme = BatteryTheme::from_json(include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json")).expect("theme");
         let mut glyphs = Glyphs::diablo(
@@ -536,9 +801,16 @@ mod tests {
         for pct in [1, 59, 60, 80, 96, 97, 99] {
             let rendered = render(&reading(pct, true), &theme, &mut glyphs, 144.0);
             assert_eq!(rendered.mode, Mode::Fill, "{pct}%");
+            assert_eq!(rendered.bolt.as_ref().map(Vec::len), Some(BOLT_FRAME_COUNT));
             assert_eq!(rendered.tooltip, format!("Battery: {pct}% (Charging)"));
         }
-        assert_eq!(render(&reading(100, true), &theme, &mut glyphs, 144.0).mode, Mode::Steady);
+        let full = render(&reading(100, true), &theme, &mut glyphs, 144.0);
+        assert_eq!(full.mode, Mode::Steady);
+        assert!(full.bolt.is_none());
+        let idle = Reading { status: "Not charging".into(), ..reading(80, true) };
+        let idle = render(&idle, &theme, &mut glyphs, 144.0);
+        assert_eq!(idle.mode, Mode::Steady);
+        assert!(idle.bolt.is_none());
     }
 
     // parity: ITM-013 LAY-012 (the picture sits at its layout rectangle; compact opacity 0.62, lit 1.0)
@@ -569,10 +841,10 @@ mod tests {
         let mut it = item();
         let t = 1_700_000_000_000;
         assert!(it.set_reading(Ok(reading(42, true)), t).is_some());
-        assert_eq!(it.tick_period_ms(), Some(500));
+        assert_eq!(it.tick_period_ms(), Some(100));
         assert_eq!(it.set_reading(Ok(reading(42, true)), t), None, "same reading");
-        assert_eq!(it.tick(t + 1), None, "same 500 ms step");
-        assert_eq!(it.tick(t + 500), Some(it.bounds()), "next frame");
+        assert_eq!(it.tick(t + 1), None, "same 100 ms step");
+        assert_eq!(it.tick(t + 100), Some(it.bounds()), "next frame");
         assert!(it.set_reading(Ok(reading(80, false)), t).is_some());
         assert_eq!(it.tick_period_ms(), None);
         assert_eq!(it.set_reading(Err(NoBattery), t), Some(it.bounds()));
