@@ -45,6 +45,7 @@ fn rows_candidates_and_mutations_preserve_favorite_semantics() {
         serde_json::from_str(&state(&logic, &Strings::english(), 3).unwrap()).unwrap();
     assert_eq!(first["desktops"], 3);
     assert_eq!(first["rows"][0]["name"], "One");
+    assert_eq!(first["rows"][0]["id"], "One");
     assert_eq!(first["rows"][0]["menu_id"], "one.desktop");
     assert_eq!(first["rows"][0]["desktop"], 2);
     assert_eq!(first["rows"][0]["at_login"], false);
@@ -64,7 +65,7 @@ fn rows_candidates_and_mutations_preserve_favorite_semantics() {
 
     logic.add("two.desktop").unwrap();
     assert!(logic.candidates("").unwrap().is_empty());
-    logic.set_at_login(1, true).unwrap();
+    logic.set_at_login("Two", true).unwrap();
     let copy = paths.autostart.join("two.desktop");
     assert!(
         fs::read_to_string(&copy)
@@ -72,19 +73,19 @@ fn rows_candidates_and_mutations_preserve_favorite_semantics() {
             .contains("X-Sky-Panel-Favorite=true")
     );
     assert!(logic.rows().unwrap()[1].autostart);
-    logic.set_at_login(1, false).unwrap();
+    logic.set_at_login("Two", false).unwrap();
     assert!(!copy.exists());
-    logic.set_at_login(1, true).unwrap();
-    logic.set_desktop(1, 3, 3).unwrap();
+    logic.set_at_login("Two", true).unwrap();
+    logic.set_desktop("Two", 3, 3).unwrap();
     assert_eq!(logic.rows().unwrap()[1].favorite.workspace, 3);
     let before = fs::read(&paths.favorites).unwrap();
-    assert!(logic.set_desktop(99, 1, 3).is_err());
-    assert!(logic.set_at_login(99, true).is_err());
-    assert!(logic.remove(99).is_err());
-    assert!(logic.set_desktop(1, 4, 3).is_err());
+    assert!(logic.set_desktop("Gone", 1, 3).is_err());
+    assert!(logic.set_at_login("Gone", true).is_err());
+    assert!(logic.remove("Gone").is_err());
+    assert!(logic.set_desktop("Two", 4, 3).is_err());
     assert_eq!(fs::read(&paths.favorites).unwrap(), before);
     assert!(copy.exists());
-    logic.remove(1).unwrap();
+    logic.remove("Two").unwrap();
     assert!(!copy.exists());
     assert_eq!(logic.rows().unwrap().len(), 1);
     assert!(
@@ -143,13 +144,13 @@ fn private_bus_serves_methods_and_changed() {
         "two.desktop"
     );
     assert!(changed.next().is_some());
-    let on: String = proxy.call("SetAtLogin", &(0u32, true)).unwrap();
+    let on: String = proxy.call("SetAtLogin", &(String::from("Two"), true)).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&on).unwrap()["rows"][0]["at_login"],
         true
     );
     assert!(changed.next().is_some());
-    let removed: String = proxy.call("Remove", &(0u32,)).unwrap();
+    let removed: String = proxy.call("Remove", &(String::from("Two"),)).unwrap();
     assert!(
         serde_json::from_str::<Value>(&removed).unwrap()["rows"]
             .as_array()
@@ -157,4 +158,69 @@ fn private_bus_serves_methods_and_changed() {
             .is_empty()
     );
     assert!(changed.next().is_some());
+    // The row is gone: the same call again is an error reply, not a silent no-op.
+    let again: Result<String, _> = proxy.call("Remove", &(String::from("Two"),));
+    assert!(again.is_err());
+}
+
+#[test]
+fn stale_ids_never_reach_another_row() {
+    let (_root, paths, db) = fixture();
+    let logic = Logic {
+        paths: &paths,
+        db: &db,
+    };
+    logic.add("two.desktop").unwrap();
+    // The view showed [One, Two]; the owner clicks remove on One twice before the first reply replaces the model.
+    // By position the second click (old index 1) would hit whatever is at 1 now; by id it is a refused call.
+    logic.set_at_login("Two", true).unwrap();
+    logic.remove("One").unwrap();
+    let copy = paths.autostart.join("two.desktop");
+    let before = fs::read(&paths.favorites).unwrap();
+    assert_eq!(
+        logic.remove("One").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        logic.set_at_login("One", false).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        logic.set_desktop("One", 1, 3).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read(&paths.favorites).unwrap(), before);
+    assert!(copy.exists());
+    let rows = logic.rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].favorite.section, "Two");
+    // Another row moved to position 0: an id still names the same row.
+    logic.set_desktop("Two", 2, 3).unwrap();
+    assert_eq!(logic.rows().unwrap()[0].favorite.workspace, 2);
+    logic.remove("Two").unwrap();
+    assert!(!copy.exists());
+    assert!(logic.rows().unwrap().is_empty());
+}
+
+#[test]
+fn state_carries_a_stable_id_per_row() {
+    let (_root, paths, db) = fixture();
+    let logic = Logic {
+        paths: &paths,
+        db: &db,
+    };
+    logic.add("two.desktop").unwrap();
+    let ids = |logic: &Logic<'_>| {
+        let state: Value =
+            serde_json::from_str(&state(logic, &Strings::english(), 1).unwrap()).unwrap();
+        state["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&logic), ["One", "Two"]);
+    logic.remove("One").unwrap();
+    assert_eq!(ids(&logic), ["Two"]);
 }

@@ -70,10 +70,23 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     result
 }
 
-fn edit(path: &Path, f: impl FnOnce(&mut String)) -> io::Result<()> {
+/// Read, change and atomically rewrite the file. A closure error leaves the file untouched (and does not create it).
+fn edit(path: &Path, f: impl FnOnce(&mut String) -> io::Result<()>) -> io::Result<()> {
     let mut text = match fs::read_to_string(path) { Ok(text) => text, Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(), Err(e) => return Err(e) };
-    f(&mut text);
+    f(&mut text)?;
     write_atomic(path, &text)
+}
+
+/// The byte range of the section called `id`. A row of the file is addressed by its section name (the key the file itself keeps
+/// unique), never by its position, which moves whenever another row is added or removed. An id that is not in the file is
+/// `NotFound`; a hand-edited file with the name twice is `InvalidData` (no row is guessed).
+fn section_range(text: &str, id: &str) -> io::Result<(usize, usize)> {
+    let mut found = sections(text).into_iter().filter(|(name, _, _)| name == id);
+    match (found.next(), found.next()) {
+        (Some((_, start, end)), None) => Ok((start, end)),
+        (None, _) => Err(io::Error::new(io::ErrorKind::NotFound, format!("No favorite named {id:?}"))),
+        (Some(_), Some(_)) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("Several favorites are named {id:?}"))),
+    }
 }
 
 pub fn add(path: &Path, service: &Service) -> io::Result<()> {
@@ -81,7 +94,7 @@ pub fn add(path: &Path, service: &Service) -> io::Result<()> {
         let id = service.menu_id.trim_end_matches(".desktop");
         let class = if service.startup_wm_class.is_empty() { id } else { &service.startup_wm_class };
         if parse(text).iter().any(|f| f.desktop.as_deref().is_some_and(|existing| existing.eq_ignore_ascii_case(id))
-            || f.class.eq_ignore_ascii_case(class)) { return; }
+            || f.class.eq_ignore_ascii_case(class)) { return Ok(()); }
         if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
         if !text.is_empty() && !text.ends_with("\n\n") { text.push('\n'); }
         let name = service.name.replace(['[', ']', '\n', '\r'], " ");
@@ -96,18 +109,23 @@ pub fn add(path: &Path, service: &Service) -> io::Result<()> {
             n += 1;
         }
         text.push_str(&format!("[{unique}]\nclass = {class}\nworkspace = 0\ndesktop = {id}\n"));
+        Ok(())
     })
 }
 
-pub fn remove(path: &Path, index: usize) -> io::Result<()> {
+/// Remove the row whose section is `id`; an unknown id is an error, never another row.
+pub fn remove(path: &Path, id: &str) -> io::Result<()> {
     edit(path, |text| {
-        if let Some((_, start, end)) = sections(text).get(index) { text.replace_range(*start..*end, ""); }
+        let (start, end) = section_range(text, id)?;
+        text.replace_range(start..end, "");
+        Ok(())
     })
 }
 
-pub fn set_workspace(path: &Path, index: usize, workspace: u32) -> io::Result<()> {
+/// Set the `workspace` of the row whose section is `id`; an unknown id is an error, never another row.
+pub fn set_workspace(path: &Path, id: &str, workspace: u32) -> io::Result<()> {
     edit(path, |text| {
-        let Some((_, start, end)) = sections(text).get(index).cloned() else { return };
+        let (start, end) = section_range(text, id)?;
         let body = &text[start..end];
         let mut offset = start;
         for line in body.split_inclusive('\n') {
@@ -115,12 +133,13 @@ pub fn set_workspace(path: &Path, index: usize, workspace: u32) -> io::Result<()
                 let key_end = line.find('=').unwrap_or(0) + 1;
                 let tail = if line.ends_with("\r\n") { "\r\n" } else if line.ends_with('\n') { "\n" } else { "" };
                 text.replace_range(offset + key_end..offset + line.len(), &format!(" {workspace}{tail}"));
-                return;
+                return Ok(());
             }
             offset += line.len();
         }
         let insert = if body.ends_with('\n') { String::new() } else { "\n".to_string() };
         text.insert_str(end, &format!("{insert}workspace = {workspace}\n"));
+        Ok(())
     })
 }
 
@@ -200,7 +219,7 @@ mod tests {
         let original = "# owner\n# keep\n\n[First]\nclass = Special\nodd = yes\nworkspace = 2\n\n[Second]\nclass = Other\nworkspace = 0\n";
         fs::write(&path, original).unwrap();
         assert_eq!(parse(original).iter().map(|f| f.section.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
-        set_workspace(&path, 0, 3).unwrap();
+        set_workspace(&path, "First", 3).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original.replace("workspace = 2", "workspace = 3"));
     }
     #[test]
@@ -212,8 +231,8 @@ mod tests {
         assert_eq!((&favorites[0].class, favorites[0].desktop.as_deref(), favorites[0].workspace), (&"Special".to_string(), Some("one"), 0));
         let legacy = Favorite { desktop: None, ..favorites[0].clone() };
         assert_eq!(service_for(&legacy, &db).unwrap().menu_id, "one.desktop");
-        set_workspace(&path, 0, 4).unwrap(); assert_eq!(read(&path).unwrap()[0].workspace, 4);
-        remove(&path, 0).unwrap(); assert!(read(&path).unwrap().is_empty());
+        set_workspace(&path, &favorites[0].section, 4).unwrap(); assert_eq!(read(&path).unwrap()[0].workspace, 4);
+        remove(&path, &favorites[0].section).unwrap(); assert!(read(&path).unwrap().is_empty());
     }
     #[test]
     fn autostart_copy_off_and_hidden() {
@@ -264,5 +283,29 @@ mod tests {
         remove_managed_autostart(&dir, "one.desktop").unwrap();
         assert!(!dir.join("one.desktop").exists());
         remove_managed_autostart(&dir, "../other.desktop").unwrap();
+    }
+
+    #[test]
+    fn rows_are_addressed_by_section_name_not_position() {
+        let root = ScratchDir::new("favorites-by-id"); let path = root.join("favorites.conf");
+        let original = "# keep\n[A]\nclass = a\nworkspace = 1\n\n[B]\nclass = b\nworkspace = 2\n\n[C]\nclass = c\nworkspace = 3\n";
+        fs::write(&path, original).unwrap();
+        // The view showed A, B, C. B goes first (index 1 of that view); a second click on the same old index 1 must not hit C.
+        remove(&path, "B").unwrap();
+        assert!(remove(&path, "B").is_err());
+        assert_eq!(read(&path).unwrap().iter().map(|f| f.section.as_str()).collect::<Vec<_>>(), ["A", "C"]);
+        set_workspace(&path, "C", 7).unwrap();
+        assert_eq!(read(&path).unwrap().iter().map(|f| f.workspace).collect::<Vec<_>>(), [1, 7]);
+        // An unknown id changes nothing and creates nothing.
+        let before = fs::read(&path).unwrap();
+        assert_eq!(remove(&path, "Nope").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(set_workspace(&path, "Nope", 1).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let missing = root.join("absent.conf");
+        assert!(remove(&missing, "A").is_err());
+        assert!(!missing.exists());
+        // A hand-edited file that names a section twice is refused, not guessed.
+        fs::write(&path, "[A]\nworkspace = 1\n[A]\nworkspace = 2\n").unwrap();
+        assert_eq!(remove(&path, "A").unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

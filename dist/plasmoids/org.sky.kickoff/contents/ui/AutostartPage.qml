@@ -126,7 +126,6 @@ EmptyPage {
                 delegate: RowLayout {
                     id: rowDelegate
                     required property var modelData
-                    required property int index
                     width: rowsView.width
                     spacing: Kirigami.Units.smallSpacing
 
@@ -157,7 +156,7 @@ EmptyPage {
                             checked: rowDelegate.modelData.at_login
                             enabled: rowDelegate.modelData.can_autostart
                             Accessible.name: AutostartService.atLoginLabel + " " + rowDelegate.modelData.name
-                            onToggled: AutostartService.setAtLogin(rowDelegate.index, checked)
+                            onToggled: AutostartService.setAtLogin(rowDelegate.modelData.id, checked)
                         }
                     }
                     PC3.ComboBox {
@@ -165,13 +164,13 @@ EmptyPage {
                         model: root.desktopChoices(rowDelegate.modelData.desktop)
                         currentIndex: rowDelegate.modelData.desktop
                         Accessible.name: AutostartService.desktopLabel + " " + rowDelegate.modelData.name
-                        onActivated: index => AutostartService.setDesktop(rowDelegate.index, index)
+                        onActivated: index => AutostartService.setDesktop(rowDelegate.modelData.id, index)
                     }
                     PC3.ToolButton {
                         Layout.preferredWidth: root.removeWidth
                         icon.name: "list-remove"
                         Accessible.name: "Remove " + rowDelegate.modelData.name
-                        onClicked: AutostartService.remove(rowDelegate.index)
+                        onClicked: AutostartService.remove(rowDelegate.modelData.id)
                     }
                 }
             }

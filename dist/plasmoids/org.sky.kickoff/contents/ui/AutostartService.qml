@@ -77,16 +77,17 @@ QtObject {
         });
     }
 
-    function setAtLogin(index, on) {
-        mutate("SetAtLogin", "ub", [new DBus.uint32(index), new DBus.bool(on)]);
+    // Rows are addressed by the stable `id` the state carries, never by their position in the list on screen.
+    function setAtLogin(id, on) {
+        mutate("SetAtLogin", "sb", [new DBus.string(id), new DBus.bool(on)]);
     }
 
-    function setDesktop(index, desktop) {
-        mutate("SetDesktop", "uu", [new DBus.uint32(index), new DBus.uint32(desktop)]);
+    function setDesktop(id, desktop) {
+        mutate("SetDesktop", "su", [new DBus.string(id), new DBus.uint32(desktop)]);
     }
 
-    function remove(index) {
-        mutate("Remove", "u", [new DBus.uint32(index)]);
+    function remove(id) {
+        mutate("Remove", "s", [new DBus.string(id)]);
     }
 
     function add(menuId) {
