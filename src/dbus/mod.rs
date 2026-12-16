@@ -116,9 +116,13 @@ fn report_bus_lost(worker: &'static str, reason: &str) {
 ///    taken from us alone (dbus-broker drops a client that exceeds its quota): a new connection and a session from the start at
 ///    once, the source comes back by itself (`dbus-worker-restarted`). Not "took at least one message": a listener of rare
 ///    signals (settings changes) is silent for hours on a healthy connection;
-/// 4. if it never got to listen (no connection, no subscription, no bus) or two sessions in a row lived under two seconds, there
-///    is no bus: the thread ends (`dbus-worker-stopped`) and reports the loss to the panel, which exits cleanly for systemd to restart.
-///    No timers, no polling;
+/// 4. if it never got to listen (no connection, no subscription, no bus) or two sessions in a row lived under two seconds, the
+///    thread ends. WHAT it ends depends on the error itself ([`bus_answered`]): a failed `connect()` or an error that means the
+///    connection is gone (I/O, handshake, address, a disconnect) is the loss of the bus: `dbus-worker-stopped` and a report to the
+///    panel, which exits cleanly for systemd to restart. An error the bus delivered as a reply (a refused name, a method error, a
+///    rejected match rule) proves the bus is alive: only this worker's setup failed, so only this worker ends
+///    (`dbus-worker-failed`, `lost` was called so its owner shows "unavailable"), the panel and every other worker go on. For
+///    the short-sessions rule that holds when every short session ended with such a reply. No timers, no polling;
 /// 5. a session that called [`Live::owner_gone`] (the receiver of its news was dropped) ends the worker quietly: no `lost`, no
 ///    reconnect, one `dbus-worker-done` info line - the end of the worker's owner is not a lost bus.
 pub fn listen(
@@ -130,6 +134,23 @@ pub fn listen(
     listen_with(worker, SHORT_SESSION, connect, session, lost);
 }
 
+/// Did the BUS answer with this error? A reply (method error, refused name, rejected match rule) or a refusal of our own
+/// registration proves the connection is alive, so it is the failure of one worker's setup, not the loss of the bus. Everything
+/// that means the connection is gone (I/O, handshake, address, a disconnect or no server) and every error not known to be a
+/// reply counts as bus loss, as before.
+fn bus_answered(e: &zbus::Error) -> bool {
+    use zbus::fdo::Error as Fdo;
+    match e {
+        zbus::Error::MethodError(..) | zbus::Error::NameTaken | zbus::Error::InvalidMatchRule | zbus::Error::InterfaceExists(..) => true,
+        zbus::Error::FDO(f) => match &**f {
+            Fdo::ZBus(inner) => bus_answered(inner),
+            Fdo::IOError(_) | Fdo::BadAddress(_) | Fdo::NoServer(_) | Fdo::NoNetwork(_) | Fdo::Disconnected(_) | Fdo::AuthFailed(_) => false,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
 fn listen_with<C>(
     worker: &'static str,
     short: std::time::Duration,
@@ -139,15 +160,21 @@ fn listen_with<C>(
 ) {
     use crate::log;
     let mut short_in_a_row = 0u32;
+    let mut short_all_answered = true;
     loop {
         let live = Live::new(worker);
         let started = std::time::Instant::now();
-        let outcome = connect().and_then(|conn| session(conn, &live));
+        let mut connected = true;
+        let outcome = connect()
+            .inspect_err(|_| connected = false)
+            .and_then(|conn| session(conn, &live));
         let seen = live.seen.get();
         if live.owner_gone.get() {
             log::info("dbus-worker-done", &[("worker", worker), ("why", "its owner is gone"), ("messages", &seen.to_string())]);
             return;
         }
+        // the bus is known to be alive only when it answered: a session that failed with its reply (not a failed connect)
+        let answered = connected && matches!(&outcome, Err(e) if bus_answered(e));
         let reason = match outcome {
             Ok(()) => "the message stream ended".to_string(),
             Err(e) => e.to_string(),
@@ -155,40 +182,117 @@ fn listen_with<C>(
         lost(&reason);
         log::error("dbus-worker-ended", &[("worker", worker), ("error", &reason), ("messages", &seen.to_string())]);
         if !live.open.get() {
-            log::error("dbus-worker-stopped", &[("worker", worker), ("why", "the session never got to listen")]);
-            report_bus_lost(worker, &reason);
+            if answered {
+                log::error("dbus-worker-failed", &[("worker", worker), ("error", &reason), ("why", "the bus refused its setup")]);
+            } else {
+                log::error("dbus-worker-stopped", &[("worker", worker), ("why", "the session never got to listen")]);
+                report_bus_lost(worker, &reason);
+            }
             return;
         }
-        short_in_a_row = if started.elapsed() < short { short_in_a_row + 1 } else { 0 };
+        if started.elapsed() < short {
+            short_in_a_row += 1;
+            short_all_answered &= answered;
+        } else {
+            short_in_a_row = 0;
+            short_all_answered = true;
+        }
         if short_in_a_row >= 2 {
-            log::error("dbus-worker-stopped", &[("worker", worker), ("why", "two short sessions in a row")]);
-            report_bus_lost(worker, &reason);
+            if short_all_answered {
+                log::error("dbus-worker-failed", &[("worker", worker), ("error", &reason), ("why", "two short sessions in a row, the bus answered")]);
+            } else {
+                log::error("dbus-worker-stopped", &[("worker", worker), ("why", "two short sessions in a row")]);
+                report_bus_lost(worker, &reason);
+            }
             return;
         }
         log::warn("dbus-worker-restarted", &[("worker", worker)]);
     }
 }
 
+/// The panel's one bus-loss receiver of the test process, installed by whichever test runs first (every test calls this before it
+/// starts a listener): it records the workers that reported, and every test uses its own worker names.
+#[cfg(test)]
+fn bus_loss_receiver() -> &'static std::sync::Mutex<Vec<&'static str>> {
+    use std::sync::{Mutex, Once};
+    static REPORTED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| set_bus_lost(|worker, _| REPORTED.lock().unwrap().push(worker)));
+    &REPORTED
+}
+
+#[cfg(test)]
+fn reported_bus_loss(worker: &str) -> usize {
+    bus_loss_receiver().lock().unwrap().iter().filter(|w| **w == worker).count()
+}
+
 #[cfg(test)]
 #[test]
 fn failed_connect_reports_bus_loss_once_but_owner_gone_does_not() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let calls = std::sync::Arc::new(AtomicUsize::new(0));
-    let counted = calls.clone();
-    let owner_calls = std::sync::Arc::new(AtomicUsize::new(0));
-    let owner_counted = owner_calls.clone();
-    set_bus_lost(move |worker, _| {
-        if worker == "always-fails" {
-            counted.fetch_add(1, Ordering::SeqCst);
-        } else if worker == "owner-gone" {
-            owner_counted.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    bus_loss_receiver();
     listen_with("always-fails", SHORT_SESSION, || Err::<(), _>(zbus::Error::Failure("no bus".into())), |_, _| Ok(()), |_| {});
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reported_bus_loss("always-fails"), 1);
     listen_with("owner-gone", SHORT_SESSION, || Ok(()), |_, live| { live.owner_gone(); Ok(()) }, |_| {});
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(owner_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(reported_bus_loss("owner-gone"), 0);
+}
+
+#[cfg(test)]
+use std::time::Duration;
+
+#[cfg(test)]
+fn method_error() -> zbus::Error {
+    let call = zbus::message::Message::method_call("/", "Ping").unwrap().build(&()).unwrap();
+    let reply = zbus::message::Message::error(&call.header(), "org.freedesktop.DBus.Error.AccessDenied").unwrap().build(&("no",)).unwrap();
+    zbus::Error::from(reply)
+}
+
+#[cfg(test)]
+#[test]
+fn a_reply_error_before_listening_ends_only_that_worker() {
+    bus_loss_receiver();
+    assert!(matches!(method_error(), zbus::Error::MethodError(..)));
+    for (worker, error) in [
+        ("setup-method-error", method_error as fn() -> zbus::Error),
+        ("setup-name-taken", || zbus::Error::NameTaken),
+        ("setup-fdo-reply", || zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied("no".into())))),
+    ] {
+        let losts = std::cell::Cell::new(0);
+        listen_with(worker, SHORT_SESSION, || Ok(()), |_, _| Err(error()), |_| losts.set(losts.get() + 1));
+        assert_eq!(losts.get(), 1, "{worker}: its owner is told once");
+        assert_eq!(reported_bus_loss(worker), 0, "{worker}: the bus is alive, the panel stays");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_connection_error_before_listening_is_bus_loss() {
+    bus_loss_receiver();
+    let io = || zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe)));
+    listen_with("setup-io-error", SHORT_SESSION, || Ok(()), |_, _| Err::<(), _>(io()), |_| {});
+    assert_eq!(reported_bus_loss("setup-io-error"), 1);
+    listen_with("setup-disconnected", SHORT_SESSION, || Ok(()), |_, _| Err::<(), _>(zbus::fdo::Error::Disconnected("gone".into()).into()), |_| {});
+    assert_eq!(reported_bus_loss("setup-disconnected"), 1);
+    // a failed connect is bus loss whatever the error looks like, even a reply-shaped one
+    listen_with("connect-refused", SHORT_SESSION, || Err::<(), _>(zbus::Error::NameTaken), |_, _| Ok(()), |_| {});
+    assert_eq!(reported_bus_loss("connect-refused"), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn short_sessions_that_ended_with_replies_stop_the_worker_alone() {
+    bus_loss_receiver();
+    let sessions = std::cell::Cell::new(0);
+    listen_with(
+        "short-replies",
+        Duration::from_secs(3600),
+        || Ok(()),
+        |_, live| { sessions.set(sessions.get() + 1); live.count_for_test(1); Err::<(), _>(method_error()) },
+        |_| {},
+    );
+    assert_eq!(sessions.get(), 2);
+    assert_eq!(reported_bus_loss("short-replies"), 0);
+    listen_with("short-mixed", Duration::from_secs(3600), || Ok(()), |_, live| { live.count_for_test(1); Ok(()) }, |_| {});
+    assert_eq!(reported_bus_loss("short-mixed"), 1);
 }
 
 /// A blocking connection to the session bus.

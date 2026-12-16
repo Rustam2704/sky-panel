@@ -190,6 +190,8 @@ pub enum BtCommand {
 pub struct BtHandle {
     tx: mpsc::Sender<Message>,
     latest: Arc<Mutex<BtSnapshot>>,
+    /// The model's thread could not connect to its bus and has ended; the owner makes a new handle when it wants another try.
+    gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
 enum Message {
@@ -209,11 +211,30 @@ enum Did {
 
 impl BtHandle {
     pub fn new(bus: Arc<dyn BtBus>, wake: Box<dyn Fn() + Send>) -> BtHandle {
+        Self::connecting(move || Ok(bus), wake)
+    }
+
+    /// Start the model on its own thread, which makes the bus connection first thing: the caller (the Wayland thread) never waits
+    /// for a socket or a handshake. Until the bus is there the snapshot is the empty one and commands wait in the queue; a
+    /// connection that fails is logged, the thread ends and [`Self::is_gone`] tells the owner it may start another handle.
+    pub fn connecting(connect: impl FnOnce() -> Result<Arc<dyn BtBus>, String> + Send + 'static, wake: Box<dyn Fn() + Send>) -> BtHandle {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(BtSnapshot::default()));
-        let (worker_tx, worker_latest) = (tx.clone(), Arc::clone(&latest));
-        thread::spawn(move || Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, power_wish: None, prompt: None, agent: false, scan_until: None }.run(rx));
-        BtHandle { tx, latest }
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (worker_tx, worker_latest, worker_gone) = (tx.clone(), Arc::clone(&latest), Arc::clone(&gone));
+        thread::spawn(move || match connect() {
+            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, power_wish: None, prompt: None, agent: false, scan_until: None }.run(rx),
+            Err(error) => {
+                crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &error)]);
+                worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        BtHandle { tx, latest, gone }
+    }
+
+    /// The bus could not be connected: this handle will never answer.
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn snapshot(&self) -> BtSnapshot {

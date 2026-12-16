@@ -1337,3 +1337,40 @@ fn a_refusal_while_the_menu_is_closed_reads_what_the_last_picture_lacks() {
     assert!(actions.iter().any(|a| matches!(a, NmAction::Deactivate { active } if active == "/A/new")), "{actions:?}");
     assert!(actions.iter().any(|a| matches!(a, NmAction::BlockAutoconnect { connection } if connection == "/C/2")), "{actions:?}");
 }
+
+/// The model's thread makes the bus connection: creating the handle does not wait for it (a stuck system bus must not hold the
+/// caller), and the model starts once the connection is made.
+#[test]
+fn the_model_connects_on_its_own_thread_and_the_caller_does_not_wait() {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let fake = Arc::new(Fake::new(fixture()));
+    let bus = fake.clone();
+    let started = std::time::Instant::now();
+    let handle = WifiHandle::connecting(
+        move || {
+            gate.recv().map_err(|e| e.to_string())?;
+            Ok(bus as Arc<dyn NmBus>)
+        },
+        Box::new(|| {}),
+        Duration::from_secs(15),
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "the constructor returned while the connection is still blocked");
+    assert!(handle.snapshot().rows.is_empty() && !handle.is_gone());
+    release.send(()).unwrap();
+    wait_for(&handle, |s| s.rows.len() == 3);
+}
+
+/// A connection that fails is "NetworkManager unavailable" with the reason, announced by the wake, and the handle says it is gone.
+#[test]
+fn a_failed_connection_is_published_as_network_manager_unavailable() {
+    let woke = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wake = Arc::clone(&woke);
+    let handle = WifiHandle::connecting(|| Err("no system bus".to_string()), Box::new(move || wake.store(true, std::sync::atomic::Ordering::SeqCst)), Duration::from_secs(15));
+    let s = wait_for(&handle, |s| s.nm_down);
+    assert_eq!(s.error.as_deref(), Some("no system bus"));
+    for _ in 0..100 {
+        if handle.is_gone() && woke.load(std::sync::atomic::Ordering::SeqCst) { return; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the handle did not report that it is gone and wake its owner");
+}

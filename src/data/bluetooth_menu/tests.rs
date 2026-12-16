@@ -301,3 +301,32 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
     worker.handle(Message::Done { what: Did::Scan, result: Ok(()) });
     assert_eq!(wait_actions(&fake, 1), [BtAction::StopDiscovery { adapter: "/org/bluez/hci0".into() }]);
 }
+
+/// The model's thread makes the bus connection: creating the handle does not wait for it, the model starts once it is made, and a
+/// connection that fails ends the thread and says so.
+#[test]
+fn the_model_connects_on_its_own_thread_and_the_caller_does_not_wait() {
+    let (release, gate) = mpsc::channel::<()>();
+    let fake = Fake::new(fixture());
+    let bus = fake.clone();
+    let started = Instant::now();
+    let handle = BtHandle::connecting(
+        move || {
+            gate.recv().map_err(|e| e.to_string())?;
+            Ok(bus as Arc<dyn BtBus>)
+        },
+        Box::new(|| {}),
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "the constructor returned while the connection is still blocked");
+    assert!(!handle.is_gone());
+    handle.set_visible(true);
+    release.send(()).unwrap();
+    wait_for(&handle, |s| s.available);
+
+    let failed = BtHandle::connecting(|| Err("no system bus".to_string()), Box::new(|| {}));
+    for _ in 0..200 {
+        if failed.is_gone() { return; }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the handle did not report that it is gone");
+}
