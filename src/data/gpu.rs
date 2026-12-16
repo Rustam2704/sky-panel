@@ -6,7 +6,8 @@
 //! computed the share over a window of about 2 s; here the samples live in the [`Sampler`] (the process is the state: no
 //! state file, no spawn). The level keeps its band until the load is `HYSTERESIS` points beyond the band's edge.
 //!
-//! The source is polled by the panel every [`PERIOD_MS`] (genmond period 2000, not aligned to the wall clock).
+//! The source is polled by the panel every [`PERIOD_MS`] (genmond period 2000; once a second since 16.12, the owner's word;
+//! not aligned to the wall clock).
 
 use std::fs;
 use std::ffi::{CString, c_void};
@@ -17,9 +18,9 @@ use serde_json::Value as J;
 
 use crate::settings::pyvalue::{py_float_repr, round_half_even};
 
-/// genmond period of `panel-gpu` (G1-252): one sample per period.
-pub const PERIOD_MS: u64 = 2000;
-/// busy share over about 2 s
+/// one sample per period (genmond `panel-gpu` had 2000, G1-252; the owner asked for 1 s on 16.12)
+pub const PERIOD_MS: u64 = 1000;
+/// busy share over about 2 s (the original's window, kept with the 1 s period: each poll shows the last 2 s)
 pub const WINDOW_MS: f64 = 2000.0;
 /// samples older than this are dropped
 pub const KEEP_MS: f64 = 4000.0;
@@ -82,6 +83,8 @@ pub struct Reading {
 pub enum Dgpu {
     None,
     Sleeping,
+    /// awake, and the power policy would let it sleep: its load is not asked (an NVML call would keep it awake)
+    Awake,
     NoData,
     Load { percent: f64, level: i64 },
 }
@@ -91,6 +94,7 @@ impl Dgpu {
         match self {
             Dgpu::None => None,
             Dgpu::Sleeping | Dgpu::NoData => Some(0),
+            Dgpu::Awake => Some(1),
             Dgpu::Load { level, .. } => Some((*level).clamp(1, 4) as u8),
         }
     }
@@ -110,6 +114,7 @@ impl Reading {
             let dgpu = match self.dgpu {
                 Dgpu::None => unreachable!(),
                 Dgpu::Sleeping => "sleeping".to_string(),
+                Dgpu::Awake => AWAKE_UNMEASURED.to_string(),
                 Dgpu::NoData => "n/a".to_string(),
                 Dgpu::Load { percent, .. } => format!("{} %", round_half_even(percent) as i64),
             };
@@ -357,6 +362,22 @@ impl DgpuLoad for NvmlLoad {
     }
 }
 
+/// The tooltip's dGPU part while the card is awake but may sleep.
+pub const AWAKE_UNMEASURED: &str = "awake (load not measured in power saver)";
+
+/// Whether the card is kept awake anyway, so asking NVML costs nothing: the kernel does no runtime PM on it (`unsupported`),
+/// or its own or its upstream port's `power/control` is `on` (TLP's performance profile holds the root port on; in power
+/// saver it writes `auto` and the card may sleep). A card that may sleep is never asked: each NVML session is GPU activity
+/// that restarts the driver's idle timer, and polled every period it kept the card awake for good (owner 16.12, greenbook:
+/// emulated power saver, card active for minutes with only Xorg and KWin holding it). Read from sysfs at every poll: the
+/// power profile owns these files and can change them at any time.
+fn held_awake(device: &Path) -> bool {
+    let on = |dir: &Path| fs::read_to_string(dir.join("power/control")).is_ok_and(|s| s.trim() == "on");
+    fs::read_to_string(device.join("power/runtime_status")).is_ok_and(|s| s.trim() == "unsupported")
+        || on(device)
+        || fs::canonicalize(device).ok().and_then(|d| d.parent().map(Path::to_path_buf)).is_some_and(|port| on(&port))
+}
+
 /// The card's power state as the kernel tells it, read before any NVML call: an NVML call wakes a suspended card.
 fn awake(device: &Path) -> bool {
     fs::read_to_string(device.join("power/runtime_status")).is_ok_and(|s| matches!(s.trim(), "active" | "unsupported"))
@@ -400,9 +421,10 @@ impl DgpuWatch {
     pub fn latest(&self) -> Dgpu {
         let Some(device) = find_dgpu(&self.root) else { return Dgpu::None };
         if !awake(&device) { return Dgpu::Sleeping; }
+        if !held_awake(&device) { return Dgpu::Awake; }
         match self.measured.lock().unwrap_or_else(PoisonError::into_inner).clone() {
             measured @ (Dgpu::Load { .. } | Dgpu::NoData) => measured,
-            Dgpu::None | Dgpu::Sleeping => Dgpu::NoData,
+            Dgpu::None | Dgpu::Sleeping | Dgpu::Awake => Dgpu::NoData,
         }
     }
 }
@@ -432,6 +454,7 @@ impl<L: DgpuLoad> DgpuSampler<L> {
             self.previous_bus = Some(bus.to_string());
         }
         if !awake(&device) { return Dgpu::Sleeping; }
+        if !held_awake(&device) { return Dgpu::Awake; }
         let Some(percent) = self.load.busy(bus) else { return Dgpu::NoData };
         let percent = f64::from(percent);
         let level = stable_level(percent, self.previous);
@@ -493,6 +516,8 @@ mod tests {
         fs::write(path.join("class"), class).expect("class");
         fs::write(path.join("vendor"), vendor).expect("vendor");
         fs::write(path.join("power/runtime_status"), status).expect("status");
+        // held on, as TLP's performance profile does (on the real machine through the upstream port)
+        fs::write(path.join("power/control"), "on").expect("control");
         symlink(format!("/drivers/{driver}"), path.join("driver")).expect("driver");
         path
     }
@@ -574,6 +599,30 @@ mod tests {
         assert_eq!(sampler.load.calls, 6);
     }
 
+    // power saver: the card and its port are `auto`, so the card may sleep and NVML is never asked (each call would keep it
+    // awake); the port held `on` (performance) lets the load be measured again
+    #[test]
+    fn a_card_that_may_sleep_is_not_asked_for_its_load() {
+        let dir = crate::scratch::ScratchDir::new("gpu-pci-saver");
+        let port = dir.path().join("0000:00:01.0");
+        fs::create_dir_all(port.join("power")).expect("port");
+        let device = pci_device(&port, "0000:01:00.0", "0x030000", "0x10de", "nvidia", "active");
+        fs::write(device.join("power/control"), "auto").expect("control");
+        fs::write(port.join("power/control"), "auto").expect("port control");
+        let mut sampler = DgpuSampler::new(port.clone(), FakeLoad { values: vec![Some(50)], calls: 0 });
+        assert_eq!(sampler.poll(), Dgpu::Awake);
+        assert_eq!(sampler.load.calls, 0, "no NVML call while the card may sleep");
+        assert_eq!(Dgpu::Awake.picture_level(), Some(1));
+        let watch = DgpuWatch { root: port.clone(), measured: Mutex::new(Dgpu::Load { percent: 50.0, level: 2 }) };
+        assert_eq!(watch.latest(), Dgpu::Awake, "a switch to power saver shows at once");
+        fs::write(port.join("power/control"), "on").expect("port control");
+        assert_eq!(sampler.poll(), Dgpu::Load { percent: 50.0, level: 2 });
+        assert_eq!(sampler.load.calls, 1);
+        fs::write(device.join("power/runtime_status"), "unsupported").expect("status");
+        fs::write(port.join("power/control"), "auto").expect("port control");
+        assert!(held_awake(&device), "no runtime PM: the card never sleeps, measuring costs nothing");
+    }
+
     #[test]
     fn dgpu_tooltips_cover_missing_measuring_sleeping_and_load() {
         assert_eq!(Reading::ABSENT.tooltip(), "GPU: n/a");
@@ -585,6 +634,8 @@ mod tests {
         assert_eq!(r.tooltip(), "iGPU 12 % · dGPU sleeping");
         r.dgpu = Dgpu::NoData;
         assert_eq!(r.tooltip(), "iGPU 12 % · dGPU n/a");
+        r.dgpu = Dgpu::Awake;
+        assert_eq!(r.tooltip(), "iGPU 12 % · dGPU awake (load not measured in power saver)");
         r.dgpu = Dgpu::Load { percent: 39.5, level: 2 };
         assert_eq!(r.tooltip(), "iGPU 12 % · dGPU 40 %");
         r.percent = None;

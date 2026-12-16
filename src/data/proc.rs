@@ -193,9 +193,9 @@ impl TipSample {
             TipSample::Cpu(_) => cpu_tooltip(100),
             TipSample::Memory(m) => Memory { pct: 100, used_mb: m.total_mb, ..*m }.tooltip(),
             TipSample::Gpu(r) if r.dgpu != super::gpu::Dgpu::None => {
-                let sleeping = "iGPU 100 % · dGPU sleeping";
-                let loaded = "iGPU 100 % · dGPU 100 %";
-                if sleeping.chars().count() >= loaded.chars().count() { sleeping } else { loaded }.to_string()
+                let unmeasured = format!("iGPU 100 % · dGPU {}", super::gpu::AWAKE_UNMEASURED);
+                let loaded = "iGPU 100 % · dGPU 100 %".to_string();
+                if unmeasured.chars().count() >= loaded.chars().count() { unmeasured } else { loaded }
             }
             TipSample::Gpu(r) if !r.present => r.tooltip(),
             // `GPU: measuring` (a counter that went back) is a moment's text: its width is not kept for the whole show
@@ -355,9 +355,9 @@ mod tests {
         let mut reading = Reading { present: true, ..Reading::ABSENT };
         assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "GPU 100 %");
         reading.dgpu = Dgpu::Sleeping;
-        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU sleeping");
+        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU awake (load not measured in power saver)");
         reading.dgpu = Dgpu::Load { percent: 100.0, level: 4 };
-        assert_eq!(TipSample::Gpu(reading).reserve(), "iGPU 100 % · dGPU sleeping");
+        assert_eq!(TipSample::Gpu(reading).reserve(), "iGPU 100 % · dGPU awake (load not measured in power saver)");
     }
 
     #[test]
@@ -423,9 +423,9 @@ mod tests {
     fn dgpu_tip_reserves_the_longer_split_text() {
         use crate::data::gpu::{Dgpu, Reading};
         let mut reading = Reading { level: 4, percent: Some(100.0), present: true, dgpu: Dgpu::Sleeping };
-        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU sleeping");
+        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU awake (load not measured in power saver)");
         reading.dgpu = Dgpu::Load { percent: 100.0, level: 4 };
-        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU sleeping");
+        assert_eq!(TipSample::Gpu(reading.clone()).reserve(), "iGPU 100 % · dGPU awake (load not measured in power saver)");
         reading.dgpu = Dgpu::None;
         assert_eq!(TipSample::Gpu(reading).reserve(), "GPU 100 %");
         assert_eq!(TipSample::Gpu(Reading::ABSENT).reserve(), "GPU: n/a");

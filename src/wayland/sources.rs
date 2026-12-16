@@ -3,7 +3,7 @@
 //!
 //! * battery: UPower on the system bus (worker thread -> channel) and the kernel's `power_supply` uevents (netlink fd in the loop);
 //!   either one reads `/sys/class/power_supply` again (`SKY_FAKE_POWER_SUPPLY` replaces the root); no timer;
-//! * gpu: one timer every 2 s (`data::gpu::PERIOD_MS`), not wall-aligned (G1-058);
+//! * gpu: one timer every 1 s (`data::gpu::PERIOD_MS`), not wall-aligned (G1-058);
 //! * cpu and memory: one timer every 2 s (`data::proc::PERIOD_MS`), `SKY_FAKE_PROC` replaces `/proc`;
 //! * audio: the pulse subscription worker (channel); the first message is the state at start;
 //! * weather: the single-fetcher worker (channel); a screen wake nudges it;
