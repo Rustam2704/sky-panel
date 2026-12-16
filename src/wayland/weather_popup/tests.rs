@@ -452,3 +452,21 @@ fn input_method_delete_and_insert_update_the_same_query() {
     assert_eq!(input_method.generation, keys.generation);
     assert_eq!(input_method.search_request(), keys.search_request());
 }
+
+/// The gallery of the dropdown menus (`wayland::gallery`): the hourly list and the page for choosing the place.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::wayland::gallery;
+    let (mut menu, _temp, _, _) = setup(true, false);
+    menu.icons_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/setup/desktop/share/sky-desktop/weather"));
+    menu.strings = gallery::strings();
+    menu.refresh();
+    menu.opened();
+    let mut ui = gallery::ui();
+    gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "hourly");
+    menu.activate(Hit::Location);
+    menu.cities = [("Zhytomyr", "Zhytomyr Oblast", 50.25), ("Zhytomyr", "Kyiv Oblast", 50.1), ("Zhytomyr Raion", "Zhytomyr Oblast", 50.3)].into_iter()
+        .map(|(name, admin, lat)| City { name: name.into(), admin: Some(admin.into()), country: "Ukraine".into(), lat, lon: 28.65, zone: None }).collect();
+    gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "place");
+}

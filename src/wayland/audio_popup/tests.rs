@@ -156,3 +156,14 @@ fn switch_text_has_twelve_pixel_inset() {
     m.snapshot.default_sink="sink-0".into(); m.combo=Some((0,0,1));
     m.render(&mut ui,1.4).expect("picture").save_png(root.join("audio-combo-five-hover@1.4.png")).expect("save png");
 }
+/// The gallery of the dropdown menus (`wayland::gallery`): the usual picture, the microphone off, a device list open.
+#[test] #[ignore = "gallery"] fn gallery() {
+    use crate::wayland::gallery;
+    let mut ui=gallery::ui();
+    let mut m=menu(); m.strings=gallery::strings(); m.style=Some(style());
+    let mut draw=|m:&mut AudioMenu,state:&str| gallery::save(m.render(&mut ui,gallery::DPR),"audio",state);
+    draw(&mut m,"normal");
+    m.state=Some(AudioState { mic_muted:true,..state() }); draw(&mut m,"mic-muted");
+    m.state=Some(state()); m.snapshot.sinks.push(AudioDevice { name:"sink-c".into(),description:"HDMI / DisplayPort".into() });
+    m.combo=Some((0,0,0)); draw(&mut m,"device-list");
+}

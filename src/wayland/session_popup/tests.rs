@@ -82,3 +82,14 @@ fn picture() {
     std::fs::create_dir_all(path.parent().expect("picture directory")).expect("create picture directory");
     menu.render(&mut ui, 1.4).expect("picture").save_png(&path).expect("save png");
 }
+
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::wayland::gallery;
+    let (mut menu, _) = menu();
+    menu.strings = gallery::strings();
+    let mut ui = gallery::ui();
+    menu.size(&mut ui);
+    gallery::save(menu.render(&mut ui, gallery::DPR), "session", "normal");
+}

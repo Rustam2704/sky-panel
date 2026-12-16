@@ -263,3 +263,32 @@ fn the_confirmed_switch_stays_with_the_device_after_a_reorder() {
     assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event8".into(), on: false }]);
     assert!(menu.snapshot.touchscreens.iter().all(|t| !t.on));
 }
+
+/// The gallery of the dropdown menus (`wayland::gallery`): on battery, charging, two screens with touchscreens, the warning.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::data::power_menu::{Battery, BatteryStatus};
+    use crate::wayland::gallery;
+    let mut ui = gallery::ui();
+    let strings = gallery::strings();
+    let battery = |status| Some(Battery { percent: Some(78), status, health: Some(91) });
+    let mut on_battery = menu(1, Some(true));
+    on_battery.snapshot.battery = battery(BatteryStatus::Discharging);
+    on_battery.snapshot.mode = Mode::Auto;
+    on_battery.snapshot.active = Some(Mode::PowerSaver);
+    let mut charging = menu(1, Some(true));
+    charging.snapshot.battery = battery(BatteryStatus::Charging);
+    charging.snapshot.mode = Mode::Auto;
+    charging.snapshot.active = Some(Mode::Performance);
+    let mut two = two_screens(true, true);
+    two.snapshot.battery = battery(BatteryStatus::Discharging);
+    two.snapshot.mode = Mode::Balanced;
+    let mut warning = menu(1, Some(false));
+    warning.snapshot.battery = battery(BatteryStatus::Discharging);
+    warning.warning = Some(Hit::Touchpad);
+    for (name, menu) in [("on-battery", &mut on_battery), ("charging", &mut charging), ("two-screens-touch", &mut two), ("warning", &mut warning)] {
+        menu.strings = strings.clone();
+        gallery::save(menu.render(&mut ui, gallery::DPR), "power", name);
+    }
+}

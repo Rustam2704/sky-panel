@@ -608,3 +608,49 @@ fn the_key_line_stays_when_its_network_vanishes() {
     assert_eq!(beta.state, WifiState::Failed("status:gone".into()));
     assert!(menu.order.contains(&key));
 }
+
+/// The gallery of the dropdown menus (`wayland::gallery`): six networks, a key line open, Wi-Fi off, the Bluetooth page.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::data::wifi_menu::SavedKey;
+    use crate::wayland::gallery;
+    let mut ui = gallery::ui();
+    let strings = gallery::strings();
+    let home = connected_home(SavedKey::None);
+    let mut cafe = saved("Cafe 5G");
+    cafe.signal = 62;
+    let mut flat = saved("Flat 12");
+    flat.signal = 55;
+    let mut neighbour = row("TP-Link 4F2A");
+    neighbour.signal = 66;
+    let mut guest = row("Guest");
+    guest.security = SecurityType::Open;
+    guest.signal = 48;
+    let mut far = row("Kitchen");
+    far.signal = 18;
+    let hotspot = Some(HotspotRow { active: false, sensitive: true, client: true, name: "hotspot".into(), password: "0123456789ABCDEF".into() });
+    let base = WifiSnapshot { hotspot: hotspot.clone(), ..on(vec![home.clone(), cafe, flat, neighbour.clone(), guest, far]) };
+    let typed = Edit { value: "secret-key".into(), cursor: 10, show: false };
+    let wifi = |snapshot: &WifiSnapshot, expanded: Option<&Expanded>, edit: &Edit| {
+        let order: Vec<WifiRowKey> = snapshot.rows.iter().map(|r| r.key.clone()).collect();
+        let mut scene = build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default() }, &strings);
+        if let Some((_, bottom)) = expanded.and_then(|e| scene.row_span(e.key())) { scene.scroll = (bottom - scene.list.3).max(0.0); }
+        scene
+    };
+    let key_line = Expanded::Password(neighbour.key.clone());
+    let details = Expanded::Active(home.key.clone());
+    let off = WifiSnapshot { wireless_enabled: false, hardware_enabled: true, airplane: Some(true), hotspot: Some(HotspotRow::default()), ..WifiSnapshot::default() };
+    for (name, scene) in [
+        ("networks", wifi(&base, None, &Edit::default())),
+        ("key-line", wifi(&base, Some(&key_line), &typed)),
+        ("connected-details", wifi(&base, Some(&details), &Edit::default())),
+        ("off", wifi(&off, None, &Edit::default())),
+    ] {
+        gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "wifi", name);
+    }
+    let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", true, false), bt_device("Phone", "phone", false, false)];
+    let bluetooth = bt_on(devices);
+    let scene = build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: &bluetooth, pin: &Edit::default() }, &strings);
+    gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "bluetooth", "devices");
+}

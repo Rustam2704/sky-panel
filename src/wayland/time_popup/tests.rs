@@ -279,3 +279,17 @@ fn auto_follows_the_weather_place_and_a_hand_choice_ends_it() {
     assert!(!zone_auto::is_on(&place));
     assert!(!menu.auto);
 }
+
+/// The gallery of the dropdown menus (`wayland::gallery`): the main page and the page of the time zones.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::wayland::gallery;
+    let mut ui = gallery::ui();
+    let mut menu = picture_menu("143507");
+    menu.strings = gallery::strings();
+    menu.fixed = Some(("143507".into(), Civil { year: 2026, month: 12, day: 16 }, 120));
+    gallery::save(menu.render(&mut ui, gallery::DPR), "time", "main");
+    menu.page = Page::Zones;
+    gallery::save(menu.render(&mut ui, gallery::DPR), "time", "zones");
+}

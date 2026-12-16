@@ -150,3 +150,16 @@ fn picture_days_hover() {
         menu.input(Ev::Motion(at(cell)));
     });
 }
+
+/// The gallery of the dropdown menus (`wayland::gallery`): the month of the day the menu is opened on.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::wayland::gallery;
+    let mut ui = gallery::ui();
+    let mut menu = CalendarMenu { strings: gallery::strings(), clock: || Some(Day::of(2026, 12, 16)), ..CalendarMenu::default() };
+    let _ = menu.refresh();
+    menu.opened();
+    menu.size(&mut ui);
+    gallery::save(menu.render(&mut ui, gallery::DPR), "calendar", "month");
+}
