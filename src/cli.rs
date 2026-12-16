@@ -262,11 +262,44 @@ fn set_look(d: &mut Value, prop: &str, val: &str, env: &Env) -> R<()> {
     Ok(())
 }
 
+/// `item.<battery|audio>.menu_icon:<slot>=<value>`: the picture of one row of the power or sound menu (a slot is
+/// `screen:<connector>`, `touchpad`, `key_sounds` or `echo_cancel`). An empty value (or the word `null`: what the settings
+/// window's reset sends) takes the slot out, so the row goes back to its own picture.
+fn set_menu_icon(d: &mut Value, mut items: Vec<Value>, idx: usize, target: &str, slot: &str, val: &str) -> R<()> {
+    let kind = items[idx].get("kind").and_then(Value::as_str);
+    if !matches!(kind, Some("battery" | "audio")) {
+        return fail(format!("menu_icon only valid for battery and audio kinds, not {}", kind_repr(&items[idx])));
+    }
+    if crate::render::menu_icons::Slot::from_key(slot).is_none() {
+        return fail(format!("unknown menu_icon slot {} of item {}", py_str_repr(slot), py_str_repr(target)));
+    }
+    let mut map: Vec<(String, Value)> = match items[idx].get("menu_icons") {
+        Some(Value::Object(o)) => o.clone(),
+        _ => Vec::new(),
+    };
+    map.retain(|(k, _)| k != slot);
+    if !(val.is_empty() || is_null_word(val)) {
+        map.push((slot.to_string(), Value::Str(val.to_string())));
+    }
+    if map.is_empty() {
+        if let Value::Object(o) = &mut items[idx] {
+            o.retain(|(k, _)| k != "menu_icons");
+        }
+    } else {
+        dset(&mut items[idx], "menu_icons", Value::Object(map));
+    }
+    dset(d, "items", Value::List(items));
+    Ok(())
+}
+
 fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<()> {
     let mut items = items_vec(d);
     let Some(idx) = items.iter().position(|it| matches_target(it, target)) else {
         return fail(format!("item {} not found", py_str_repr(target)));
     };
+    if let Some(slot) = prop.strip_prefix("menu_icon:") {
+        return set_menu_icon(d, items, idx, target, slot, val);
+    }
     let only = |what: &str, k: &str| -> R<()> {
         if items[idx].get("kind").and_then(Value::as_str) == Some(k) {
             Ok(())
@@ -1078,6 +1111,37 @@ mod tests {
         assert_eq!(py_splitlines("a\r\nb\rc\u{2028}d\n"), vec!["a", "b", "c", "d"]);
         assert_eq!(py_splitlines(""), Vec::<&str>::new());
         assert_eq!(py_splitlines("\n"), vec![""]);
+    }
+
+    #[test]
+    fn the_menu_icons_of_the_battery_and_audio_items_are_written_read_back_and_removed() {
+        let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
+        let mut d = Value::Object(Vec::new());
+        let set = |d: &mut Value, target: &str, slot: &str, val: &str| handle_set(d, &[(format!("item.{target}.menu_icon:{slot}"), val.to_string())], &env);
+        let icons = |cfg: &Config, kind: &str| cfg.items.iter().find(|i| i.kind.name() == kind).expect(kind).menu_icons.clone();
+        let Ok(cfg) = set(&mut d, "battery", "screen:eDP-1", "sky:lower") else { panic!("the battery item takes it") };
+        assert_eq!(icons(&cfg, "battery").get("screen:eDP-1").map(String::as_str), Some("sky:lower"));
+        assert!(icons(&cfg, "audio").is_empty());
+        let Ok(cfg) = set(&mut d, "audio", "touchpad", "input-touchpad") else { panic!("the audio item takes it") };
+        assert_eq!(icons(&cfg, "audio").get("touchpad").map(String::as_str), Some("input-touchpad"));
+        // replacing keeps one entry per slot
+        let Ok(cfg) = set(&mut d, "battery", "screen:eDP-1", "/usr/share/a.svg") else { panic!("replace") };
+        assert_eq!(icons(&cfg, "battery").len(), 1);
+        assert_eq!(icons(&cfg, "battery").get("screen:eDP-1").map(String::as_str), Some("/usr/share/a.svg"));
+        // read back from what was written
+        let back = validate(&d, true, &env).expect("valid");
+        assert_eq!(icons(&back, "battery"), icons(&cfg, "battery"));
+        // an empty value, or `null` (the reset of the settings window), removes the slot; the key goes with the last slot
+        let Ok(cfg) = set(&mut d, "battery", "screen:eDP-1", "") else { panic!("remove") };
+        assert!(icons(&cfg, "battery").is_empty());
+        let battery = items_vec(&mut d).into_iter().find(|i| i.get("kind").and_then(Value::as_str) == Some("battery")).expect("battery");
+        assert!(battery.get("menu_icons").is_none());
+        let Ok(cfg) = set(&mut d, "audio", "touchpad", "null") else { panic!("null removes") };
+        assert!(icons(&cfg, "audio").is_empty());
+        // refused: another kind, an unknown slot
+        assert!(set(&mut d, "date", "touchpad", "sky:touchpad").is_err());
+        assert!(set(&mut d, "battery", "bogus", "sky:lower").is_err());
+        assert!(set(&mut d, "battery", "screen:", "sky:lower").is_err());
     }
 
     #[test]

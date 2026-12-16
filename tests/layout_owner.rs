@@ -279,6 +279,7 @@ fn own_item_widths_follow_the_indicator_expressions() {
         period: None,
         by_screen: false,
         week_numbers: true,
+        menu_icons: Default::default(),
     };
     let none = |_: &str| None;
     let fb = |_: &str| 0.0;

@@ -60,6 +60,7 @@ pub mod frameloop;
 // Step 1.6 (text, fonts, icons, 9-patch): modules owned by the 1.6 delegate.
 pub mod glyphs;
 pub mod icons;
+pub mod menu_icons;
 pub mod ninepatch;
 pub mod text;
 

@@ -7,6 +7,7 @@ pub mod date;
 pub mod fire;
 pub mod favorites;
 pub mod screen;
+pub mod screens;
 pub mod state;
 pub mod gpu;
 pub mod launchers;

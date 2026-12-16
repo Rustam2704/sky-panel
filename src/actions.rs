@@ -372,6 +372,7 @@ mod tests {
             period: None,
             by_screen: false,
             week_numbers: true,
+            menu_icons: Default::default(),
         }
     }
 

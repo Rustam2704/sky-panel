@@ -4,6 +4,7 @@
 
 use tiny_skia::{BlendMode, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
+use crate::render::menu_icons;
 use crate::render::text::{Raster, TextStyle};
 use crate::wayland::surfaces::{Sky, Ui, qt_pixel_size};
 
@@ -358,4 +359,29 @@ pub fn tinted_icon(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str
     let x = (r.0 + (r.2 - scale::ICON) / 2.0) * dpr;
     let y = (r.1 + (r.3 - scale::ICON) / 2.0) * dpr;
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
+}
+
+/// The picture of a menu row, [`scale::ICON`] px centred in `r`: the stored choice `chosen` (a glyph of the panel, a theme
+/// icon or a file, see [`menu_icons::parse`]) or, when there is none or it cannot be made, the `auto` glyph; then the badge
+/// of the row, if any, over a corner cut out of the picture.
+#[allow(clippy::too_many_arguments, dead_code)] // the power and sound menus take it in the next step
+pub fn row_icon(ui: &mut Ui, pm: &mut Pixmap, r: R, chosen: Option<&str>, auto: menu_icons::Glyph, badge: Option<menu_icons::Badge>, dpr: f64) {
+    let pal = menu_icons::Palette { light: ui.sky.light, secondary: secondary(&ui.sky), foreground: ui.sky.foreground, warning: ui.sky.warning };
+    let side = (scale::ICON * dpr).round() as u32;
+    let picked = match chosen.and_then(menu_icons::parse) {
+        Some(menu_icons::Source::Builtin(glyph)) => menu_icons::builtin(glyph, &pal, side),
+        Some(menu_icons::Source::Theme(name)) => ui.icon_from(None, &name, scale::ICON as u32, dpr),
+        Some(menu_icons::Source::File(path)) => std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| crate::render::icons::rasterize_svg(&bytes, side, side))
+            .or_else(|| crate::render::icons::icon_pixmap(&path, side, side)),
+        None => None,
+    };
+    let Some(mut picture) = picked.or_else(|| menu_icons::builtin(auto, &pal, side)) else { return };
+    if let Some(badge) = badge {
+        picture = menu_icons::with_badge(picture, badge, &pal);
+    }
+    let x = (r.0 + (r.2 - scale::ICON) / 2.0) * dpr;
+    let y = (r.1 + (r.3 - scale::ICON) / 2.0) * dpr;
+    pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 }

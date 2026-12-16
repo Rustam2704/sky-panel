@@ -12,7 +12,7 @@
 pub mod pyvalue;
 pub mod watch;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -191,6 +191,9 @@ pub struct Item {
     /// `week_numbers` of the date item: the calendar behind it (and behind the clock menu's date) has the week-number column.
     /// On by default; only a JSON `false` turns it off (anything else is read as the default).
     pub week_numbers: bool,
+    /// `menu_icons` of the battery (power menu) and audio (sound menu) items: the chosen picture of a row, by slot key
+    /// (`screen:<connector>`, `touchpad`, `key_sounds`, `echo_cancel`) → `sky:<glyph>`, a theme icon name or a file.
+    pub menu_icons: BTreeMap<String, String>,
 }
 
 impl Item {
@@ -213,6 +216,7 @@ impl Item {
             width: None,
             by_screen: false,
             week_numbers: true,
+            menu_icons: BTreeMap::new(),
         })
     }
 
@@ -272,9 +276,25 @@ impl Item {
                 if self.kind.name() == "date" && !self.week_numbers {
                     o.push(("week_numbers".into(), Value::Bool(false)));
                 }
+                if !self.menu_icons.is_empty() {
+                    o.push(("menu_icons".into(), menu_icons_value(&self.menu_icons)));
+                }
             }
         }
         Value::Object(o)
+    }
+}
+
+/// The `menu_icons` object of an item as written in the file.
+fn menu_icons_value(map: &BTreeMap<String, String>) -> Value {
+    Value::Object(map.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect())
+}
+
+/// `menu_icons` read leniently: anything that is not an object is no choice; a value that is not a non-empty string is dropped.
+fn menu_icons_of(item: &Value) -> BTreeMap<String, String> {
+    match obj_get(item, "menu_icons") {
+        Some(Value::Object(o)) => o.iter().filter_map(|(k, v)| v.as_str().filter(|s| !s.is_empty()).map(|s| (k.clone(), s.to_string()))).collect(),
+        _ => BTreeMap::new(),
     }
 }
 
@@ -700,6 +720,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: None,
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
                 week_numbers: !(kind == "date" && matches!(obj_get(item, "week_numbers"), Some(Value::Bool(false)))),
+                menu_icons: if matches!(kind, "battery" | "audio") { menu_icons_of(item) } else { BTreeMap::new() },
             });
         } else if kind == "command" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -738,6 +759,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: None,
                 by_screen: false,
                 week_numbers: true,
+                menu_icons: BTreeMap::new(),
             });
         } else if kind == "launcher" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -770,6 +792,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: None,
                 by_screen: false,
                 week_numbers: true,
+                menu_icons: BTreeMap::new(),
             });
         } else if kind == "gap" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -791,6 +814,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: Some(width),
                 by_screen: false,
                 week_numbers: true,
+                menu_icons: BTreeMap::new(),
             });
         }
     }
@@ -1073,6 +1097,8 @@ pub struct EffItem {
     pub by_screen: bool,
     /// date only: the calendar's week-number column (see `Item::week_numbers`).
     pub week_numbers: bool,
+    /// battery and audio only: the chosen pictures of the menu's rows (see `Item::menu_icons`).
+    pub menu_icons: BTreeMap<String, String>,
 }
 
 impl EffItem {
@@ -1111,6 +1137,9 @@ impl EffItem {
         }
         if !self.week_numbers {
             o.push(("week_numbers".into(), Value::Bool(false)));
+        }
+        if !self.menu_icons.is_empty() {
+            o.push(("menu_icons".into(), menu_icons_value(&self.menu_icons)));
         }
         Value::Object(o)
     }
@@ -1159,6 +1188,7 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             period: None,
             by_screen: item.by_screen,
             week_numbers: item.week_numbers,
+            menu_icons: item.menu_icons.clone(),
         };
         if matches!(item.kind, Kind::Command | Kind::Launcher | Kind::Gap) {
             row.key = safe_key(item.id.as_deref().unwrap_or(""));
@@ -1222,6 +1252,40 @@ mod tests {
         let theme = Value::Object(Vec::new());
         let eff = effective(&cfg, &theme, &DesktopDirs { dirs: Vec::new() }).ok().and_then(|rows| rows.into_iter().find(|r| r.kind == "date")).map(|r| r.to_value());
         (date.week_numbers, obj_get(&date.to_value(), "week_numbers").is_some(), eff)
+    }
+
+    /// The items of a panel.json made of `items_json`, read leniently.
+    fn read_items(items_json: &str) -> Vec<Item> {
+        let raw = pyvalue::parse(&format!(r#"{{"items": [{items_json}]}}"#)).expect("json");
+        let env = Env { fc: &SystemFcMatch, cwd: PathBuf::from("/") };
+        validate(&raw, false, &env).expect("valid").items
+    }
+
+    #[test]
+    fn menu_icons_of_the_battery_and_audio_items() {
+        let items = read_items(r#"{"kind": "battery", "menu_icons": {"screen:eDP-1": "sky:lower", "touchpad": 5, "key_sounds": ""}}, {"kind": "audio", "menu_icons": {"echo_cancel": "audio-input-microphone"}}, {"kind": "date", "menu_icons": {"touchpad": "x"}}"#);
+        let by = |k: &str| items.iter().find(|i| i.kind.name() == k).expect(k);
+        // only the string values survive
+        assert_eq!(by("battery").menu_icons.iter().collect::<Vec<_>>(), vec![(&"screen:eDP-1".to_string(), &"sky:lower".to_string())]);
+        assert_eq!(by("audio").menu_icons.get("echo_cancel").map(String::as_str), Some("audio-input-microphone"));
+        assert!(by("date").menu_icons.is_empty(), "the option belongs to the two menus' items");
+        // written back only when there is a choice
+        assert_eq!(obj_get(&by("battery").to_value(), "menu_icons").and_then(|m| obj_get(m, "screen:eDP-1")).and_then(Value::as_str), Some("sky:lower"));
+        assert!(obj_get(&by("date").to_value(), "menu_icons").is_none());
+        // a non-object is no choice, and nothing is written
+        for bad in ["null", "[]", r#""sky:lower""#, "3"] {
+            let items = read_items(&format!(r#"{{"kind": "battery", "menu_icons": {bad}}}"#));
+            assert!(items[0].menu_icons.is_empty(), "{bad}");
+            assert!(obj_get(&items[0].to_value(), "menu_icons").is_none(), "{bad}");
+        }
+        // and it reaches the effective row
+        let items = read_items(r#"{"kind": "audio", "menu_icons": {"touchpad": "sky:touchpad"}}"#);
+        let cfg = Config { items, look: LookCfg::defaults() };
+        let rows = effective(&cfg, &Value::Object(Vec::new()), &DesktopDirs { dirs: Vec::new() }).expect("effective");
+        let audio = rows.iter().find(|r| r.kind == "audio").expect("audio row");
+        assert_eq!(audio.menu_icons.get("touchpad").map(String::as_str), Some("sky:touchpad"));
+        assert!(audio.to_value().get("menu_icons").is_some());
+        assert!(rows.iter().filter(|r| r.kind != "audio").all(|r| r.to_value().get("menu_icons").is_none()));
     }
 
     #[test]
