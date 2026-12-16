@@ -8,9 +8,12 @@ use crate::wayland::kit::{self, Align, Look};
 use crate::wayland::surfaces::Ui;
 
 const THEME: Option<&str> = Some("Sky-Dark-Icons");
+/// The least space between a name and the status on its line.
+const STATUS_GAP: f64 = 12.0;
 
-/// `time`: the zones page's header line (`14:35:07`).
-pub struct Texts<'a> { pub date: &'a str, pub zone: &'a str, pub status: &'a str, pub time: &'a str }
+/// `title`: the zones page's header; `status`: what the last action says, empty when the page has nothing to say (the sync row's
+/// on the main page, the zone change's on the zones page).
+pub struct Texts<'a> { pub date: &'a str, pub zone: &'a str, pub status: &'a str, pub title: &'a str }
 
 /// `face`: the rasterised face and its device position; `date_family`: the panel font's family when the engine has it.
 #[allow(clippy::too_many_arguments)]
@@ -32,12 +35,13 @@ pub fn render(ui: &mut Ui, scene: &Scene, texts: &Texts<'_>, face: Option<(&Pixm
             kit::text(ui, &mut pm, texts.zone, scene.zone, Align::Left, &small);
         }
         (Page::Zones, Some(head)) => {
-            // one line: the time, and the date after it as a caption
-            let mut time = kit::style(ui, TITLE_PT, sky.foreground, dpr);
-            time.tabular_figures = true;
-            let used = kit::text(ui, &mut pm, texts.time, head, Align::Left, &time);
-            let rest = (head.0 + used + 10.0, head.1, (head.2 - used - 10.0).max(0.0), head.3);
-            kit::text(ui, &mut pm, texts.date, rest, Align::Left, &small);
+            // one line: the title after the back glyph, the zone change's status at the right edge
+            let title = kit::style(ui, TITLE_PT, sky.foreground, dpr);
+            let used = kit::text(ui, &mut pm, texts.title, head, Align::Left, &title);
+            if !texts.status.is_empty() {
+                let rest = (head.0 + used + STATUS_GAP, head.1, (head.2 - used - STATUS_GAP).max(0.0), head.3);
+                kit::text(ui, &mut pm, texts.status, rest, Align::Right, &small);
+            }
         }
         (Page::Zones, None) => {}
     }
@@ -51,10 +55,14 @@ pub fn render(ui: &mut Ui, scene: &Scene, texts: &Texts<'_>, face: Option<(&Pixm
         }
         if row.marked { kit::chosen_row(&mut pm, row.rect, &sky, dpr); }
         kit::pad(&mut pm, row.rect, RADIUS, look, &sky, dpr);
-        kit::icon(ui, &mut pm, THEME, row.icon_name, row.icon, ICON as u32, dpr);
+        if !row.icon_name.is_empty() { kit::icon(ui, &mut pm, THEME, row.icon_name, row.icon, ICON as u32, dpr); }
         let label = kit::style(ui, ROW_PT, sky.foreground, dpr);
-        kit::text(ui, &mut pm, &row.text, row.label, Align::Left, &label);
+        let used = kit::text(ui, &mut pm, &row.text, row.label, Align::Left, &label);
+        // the main page's status stands in the row of "Sync now", at the right edge of the column
+        if scene.page == Page::Main && row.action == Action::SyncNow && !texts.status.is_empty() {
+            let rest = (row.label.0 + used + STATUS_GAP, row.label.1, (row.label.2 - used - STATUS_GAP).max(0.0), row.label.3);
+            kit::text(ui, &mut pm, texts.status, rest, Align::Right, &small);
+        }
     }
-    kit::text(ui, &mut pm, texts.status, scene.status, Align::Left, &small);
     Some(pm)
 }

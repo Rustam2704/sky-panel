@@ -13,17 +13,22 @@ pub const ROW_H: f64 = scale::ROW + scale::GAP;
 pub const STRIDE: f64 = ROW_H + scale::GAP;
 /// Rows in view before the list scrolls.
 const VISIBLE: f64 = 9.0;
-/// The scroll bar's strip at the right of the list: the bar is drawn in the `INSET` field right of the numbers (which end at
-/// `WIDTH - PAD`), the whole strip takes the pointer.
-pub const BAR_STRIP: f64 = 10.0;
+/// The scroll bar's strip: the field right of the row plates (which end at `WIDTH - INSET`), where the bar is drawn, and the
+/// 4 px of the plate before it, so that the pointer takes the bar a little before it. The numbers end at `WIDTH - PAD`: the
+/// bar starts 8 px after them.
+pub const BAR_STRIP: f64 = scale::INSET + 4.0;
+/// Where the bar's own drawing starts: right of the plates.
+pub const BAR_X: f64 = WIDTH as f64 - scale::INSET;
 /// The list's own left edge: its row plates reach `INSET` out of the text column.
 const LIST_X: f64 = scale::PAD - scale::INSET;
 /// The list's width: from plate edge to plate edge.
 const LIST_W: f64 = WIDTH as f64 - 2.0 * LIST_X;
 /// The fade at the cut edge of a scrolled list (instead of a half row).
 pub const FADE: f64 = 12.0;
-/// The back button of the place page: it sticks out of the text column so that its icon starts at `PAD`.
-const BACK_X: f64 = scale::PAD - (scale::BUTTON - scale::ICON) / 2.0;
+/// The back button of the place page: it sticks out of the text column so that its glyph starts at `PAD`.
+const BACK_X: f64 = scale::PAD - scale::OPTICAL;
+/// The place page's title starts after the glyph column: `PAD` + the icon column (28 in every menu).
+const TITLE_X: f64 = scale::PAD + 28.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit { Location, More, Viewport, Bar, Search, WifiUpdate, City(usize), Back }
@@ -68,7 +73,7 @@ impl Scene {
         if self.max_scroll() <= 0.0 { return None; }
         let length = (list.3 * list.3 / self.content).max(24.0);
         let y = list.1 + (list.3 - length) * self.scroll / self.max_scroll();
-        Some((list.0 + list.2 - BAR_STRIP, y, BAR_STRIP, length))
+        Some((WIDTH as f64 - BAR_STRIP, y, BAR_STRIP, length))
     }
     pub fn hit(&self, pos: (f64, f64)) -> Option<Hit> {
         if let Some(page) = &self.location {
@@ -81,7 +86,7 @@ impl Scene {
         if inside(self.update, pos) { return Some(Hit::Location); }
         if inside(self.more, pos) { return Some(Hit::More); }
         if let Some(list) = self.list {
-            if inside((list.0 + list.2 - BAR_STRIP, list.1, BAR_STRIP, list.3), pos) { return Some(Hit::Bar); }
+            if inside((WIDTH as f64 - BAR_STRIP, list.1, BAR_STRIP, list.3), pos) { return Some(Hit::Bar); }
             if self.viewport.is_some_and(|r| inside(r, pos)) { return Some(Hit::Viewport); }
         }
         None
@@ -119,7 +124,8 @@ pub fn build(rows: Option<&[Row]>, texts: Texts, scroll: f64, buttons: (f64, f64
     };
     // one line: the footer text (the status of the last Location action takes the place of "updated …") and the two buttons
     let buttons_y = end + scale::GROUP;
-    let more = (scale::PAD + CONTENT - buttons.1, buttons_y, buttons.1, scale::BUTTON);
+    // a ghost button's TEXT stands on the column: its box reaches BUTTON_TEXT_INSET beyond it
+    let more = (scale::PAD + CONTENT + scale::BUTTON_TEXT_INSET - buttons.1, buttons_y, buttons.1, scale::BUTTON);
     let update = (more.0 - scale::GAP - buttons.0, buttons_y, buttons.0, scale::BUTTON);
     let footer = (scale::PAD, buttons_y, (update.0 - scale::GAP - scale::PAD).max(0.0), scale::BUTTON);
     let height = (buttons_y + scale::BUTTON + scale::PAD).ceil() as i32;
@@ -133,13 +139,14 @@ pub fn build(rows: Option<&[Row]>, texts: Texts, scroll: f64, buttons: (f64, f64
 pub fn build_location(mut scene: Scene, mut page: LocationScene, update_w: f64) -> Scene {
     let header = scale::BUTTON;
     page.back = (BACK_X, scale::PAD, scale::BUTTON, scale::BUTTON);
-    let title_x = BACK_X + scale::BUTTON + 4.0;
-    page.title = (title_x, scale::PAD, WIDTH as f64 - scale::PAD - title_x, header);
-    page.entry = (scale::PAD, scale::PAD + header + scale::GROUP, CONTENT, scale::ROW);
-    page.update = (scale::PAD, page.entry.1 + page.entry.3 + scale::GROUP, update_w, scale::BUTTON);
+    page.title = (TITLE_X, scale::PAD, WIDTH as f64 - scale::PAD - TITLE_X, header);
+    // the search field and "Update (by Wi-Fi)" share one line: the button is the field's neighbour, not a plate hanging under it
+    let line = scale::PAD + header + scale::GROUP;
+    page.update = (scale::PAD + CONTENT - update_w, line + (scale::ROW - scale::BUTTON) / 2.0, update_w, scale::BUTTON);
+    page.entry = (scale::PAD, line, (page.update.0 - scale::GAP * 2.0 - scale::PAD).max(0.0), scale::ROW);
     // the status says what came of Update or a choice ("not found by Wi-Fi … choose a city:"): it stands above the list it
     // points to
-    let list_top = page.update.1 + page.update.3 + scale::GROUP;
+    let list_top = page.entry.1 + page.entry.3 + scale::GROUP;
     page.status = (!page.status_text.is_empty()).then_some((scale::PAD, list_top, CONTENT, 14.0));
     let rows_y = page.status.map_or(list_top, |r| r.1 + r.3 + scale::GAP * 2.0);
     for (i, (_, rect)) in page.rows.iter_mut().enumerate() {

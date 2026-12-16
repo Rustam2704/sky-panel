@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
-use super::scene::{FADE, Hit, RowBox, Scene, WIDTH};
+use super::scene::{BAR_X, FADE, Hit, RowBox, Scene, WIDTH};
 use crate::items::weather::Icon;
 use crate::wayland::kit::{self, Align, ButtonKind, Look, scale};
 use crate::wayland::surfaces::Ui;
@@ -61,6 +61,8 @@ fn look(hit: Hit, selection: (Option<Hit>, Option<Hit>, Option<Hit>), enabled: b
 /// of it does not sit on its first letter.
 const FIELD_INSET: f64 = 10.0;
 const HINT_OFFSET: f64 = 4.0;
+/// Between a city's name and its region and country.
+const CITY_GAP: f64 = 8.0;
 
 fn location(ui: &mut Ui, pm: &mut Pixmap, page: &super::scene::LocationScene,
     edit: &Edit, selection: (Option<Hit>, Option<Hit>, Option<Hit>), busy: bool, dpr: f64) {
@@ -95,9 +97,17 @@ fn location(ui: &mut Ui, pm: &mut Pixmap, page: &super::scene::LocationScene,
     for (i, (city, rect)) in page.rows.iter().enumerate() {
         if page.chosen == Some(i) { kit::chosen_row(pm, *rect, &sky, dpr); }
         kit::pad(pm, *rect, scale::RADIUS, look(Hit::City(i), selection, !busy), &sky, dpr);
-        let style = kit::style(ui, scale::TITLE_PT, if busy { sky.muted } else { sky.foreground }, dpr);
-        let label_rect = (scale::PAD, rect.1, rect.0 + rect.2 - scale::INSET - scale::PAD, rect.3);
-        kit::text(ui, pm, &city.label(), label_rect, Align::Left, &style);
+        let label = city.label();
+        // the city is the line's name; the region and the country after it are a caption
+        let (name, rest) = label.split_once(',').map_or((label.as_str(), None), |(name, rest)| (name, Some(rest.trim())));
+        let title = kit::style(ui, scale::TITLE_PT, if busy { sky.muted } else { sky.foreground }, dpr);
+        let text_w = rect.0 + rect.2 - scale::INSET - scale::PAD;
+        let used = kit::text(ui, pm, name, (scale::PAD, rect.1, text_w, rect.3), Align::Left, &title);
+        if let Some(rest) = rest {
+            let caption = kit::style(ui, scale::CAPTION_PT, if busy { sky.muted } else { kit::secondary(&sky) }, dpr);
+            let x = scale::PAD + used + CITY_GAP;
+            kit::text(ui, pm, rest, (x, rect.1, (scale::PAD + text_w - x).max(0.0), rect.3), Align::Left, &caption);
+        }
     }
     let small = kit::style(ui, scale::CAPTION_PT, kit::secondary(&sky), dpr);
     if let Some(r) = page.message { kit::text(ui, pm, &page.message_text, r, Align::Left, &small); }
@@ -147,7 +157,8 @@ pub fn render(ui: &mut Ui, scene: &Scene, edit: &Edit, hover: Option<Hit>, press
             // a thin bar at the right edge of its strip; the pointer or a drag thickens it
             let active = hover == Some(Hit::Bar) || dragging_bar;
             let width = if active { 6.0 } else { 4.0 };
-            let bar = (slider.0 + slider.2 - width - 2.0, slider.1, width, slider.3);
+            // in the field right of the row plates, 8 px after the numbers (which end at WIDTH - PAD)
+            let bar = (BAR_X, slider.1, width, slider.3);
             kit::fill(&mut pm, bar, width / 2.0, if active { sky.light } else { kit::secondary(&sky) }, if active { 1.0 } else { 0.6 }, dpr);
         }
     }
