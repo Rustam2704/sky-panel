@@ -69,19 +69,7 @@ impl Gui<'_> {
 
     /// As the menus take it (`row_icon` of the power and sound menus): the choice, or the `auto` glyph when there is none or it cannot be made.
     fn make_menu_picture(&mut self, chosen: Option<&str>, auto: Glyph, px: u32) -> Option<Pixmap> {
-        let sky = &self.ui.sky;
-        let pal = pictures::Palette { light: sky.light, secondary: crate::wayland::wifi_popup::kit::secondary(sky), foreground: sky.foreground, warning: sky.warning };
-        let side = (f64::from(px) * self.dpr).round() as u32;
-        let picked = match chosen.and_then(pictures::parse) {
-            Some(Source::Builtin(g)) => pictures::builtin(g, &pal, side),
-            Some(Source::Theme(name)) => self.ui.icon_from(None, &name, px, self.dpr),
-            Some(Source::File(path)) => std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| crate::render::icons::rasterize_svg(&bytes, side, side))
-                .or_else(|| crate::render::icons::icon_pixmap(&path, side, side)),
-            None => None,
-        };
-        picked.or_else(|| pictures::builtin(auto, &pal, side))
+        crate::wayland::wifi_popup::kit::row_picture(self.ui, chosen, auto, px, self.dpr)
     }
 
     /// A dark rounded swatch (the menu's black) with a picture centred in it.
