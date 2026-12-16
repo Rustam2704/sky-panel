@@ -100,10 +100,10 @@ impl PowerMenu {
     fn switch(&mut self, hit: Hit, on: bool) {
         match hit {
             Hit::Touchpad => { self.snapshot.touchpad = Some(on); self.send(PowerCommand::SetTouchpad(on)); }
-            Hit::Touchscreen(i) => {
-                let Some(touch) = self.snapshot.touchscreens.get_mut(i) else { return };
+            Hit::Touchscreen(device) => {
+                // the row is named by its device: one that has left the snapshot since the press is not switched
+                let Some(touch) = self.snapshot.touchscreens.iter_mut().find(|t| t.device == device) else { return };
                 touch.on = on;
-                let device = touch.device.clone();
                 self.send(PowerCommand::SetTouchscreen { device, on });
             }
             _ => {}

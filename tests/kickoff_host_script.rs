@@ -190,6 +190,34 @@ fn the_desktop_copy_is_the_source_when_the_launcher_panel_has_no_stock_kickoff()
 }
 
 #[test]
+fn present_panel_finishes_desktop_copy_before_retiring_it() {
+    let setup = format!("{TOP_PANEL} var own = top.addWidget('org.sky.kickoff'); writes.length = 0; D[0] = dkApplet(dk(1, 0, ['{ICON}']), 0, 1798, {{favorites: ['first', 'second']}}, {{popupWidth: 637, popupHeight: 506}});");
+    let body = format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE}, false); skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &body) else { return };
+    assert_eq!(lines, ["present 0,0,2880,1800", "present 0,0,2880,1800"]);
+    let config: Vec<&str> = writes.iter().filter(|w| w.starts_with("config")).map(String::as_str).collect();
+    let icon = format!("config General icon={ICON}");
+    assert_eq!(config, ["config  popupWidth=637", "config  popupHeight=506", icon.as_str(),
+        "config General favorites=first,second", "config General favoritesClientId=org.kde.plasma.kickoff.favorites.instance-1798", icon.as_str()]);
+    assert!(writes.iter().position(|w| w == "reload") < writes.iter().position(|w| w.starts_with("REMOVE")), "{writes:?}");
+    assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).collect::<Vec<_>>(), [&format!("REMOVE d1 icon={ICON}")]);
+
+    let setup = format!("{TOP_PANEL} var own = top.addWidget('org.sky.kickoff'); own.currentConfigGroup = ['General']; own.writeConfig('favoritesClientId', 'kept'); writes.length = 0; D[0] = dkApplet(dk(1, 0, ['{ICON}']), 0, 1798, {{favorites: ['old']}}, {{popupWidth: 637}});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &body) else { return };
+    assert_eq!(lines, ["present 0,0,2880,1800", "present 0,0,2880,1800"]);
+    assert!(!writes.iter().any(|w| w.starts_with("config") || w == "reload"), "{writes:?}");
+    assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).collect::<Vec<_>>(), [&format!("REMOVE d1 icon={ICON}")]);
+}
+
+#[test]
+fn present_probe_keeps_an_uncopied_desktop_kickoff() {
+    let setup = format!("{TOP_PANEL} top.addWidget('org.sky.kickoff'); writes.length = 0; D[0] = dkApplet(dk(1, 0, ['{ICON}']), 0, 1798, {{favorites: ['old']}}, {{popupWidth: 637}});");
+    let Some((lines, writes)) = run_js(&setup, ENSURE_KICKOFF_JS, &format!("skyEnsureKickoff(\"Virtual-0\", \"{ICON}\", {EXCLUSIVE_ZONE}, false);")) else { return };
+    assert_eq!(lines, ["present 0,0,2880,1800"]);
+    assert!(writes.iter().all(|w| w.starts_with("PANEL")), "{writes:?}");
+}
+
+#[test]
 fn unknown_screen_and_unknown_package_do_nothing() {
     let Some((lines, writes)) = run("D.push(dk(1, 0, []));", &["\"Virtual-7\"", "\"x\\\"y\""]) else { return };
     assert_eq!(lines, ["no-screen 0,0,0,0", "no-screen 0,0,0,0"]);
@@ -307,7 +335,16 @@ function Panel(type) {
     P.push(p);
     return p;
 }
-function svc(id, screen, widgets) { var p = mk('p', id, screen, widgets); p.type = "org.sky.svc"; return p; }
+// a widget given by its plugin name is a real model widget; an own kickoff of this model is one whose copy is whole (it has the marker)
+function svc(id, screen, widgets) {
+    var p = mk('p', id, screen, []); p.type = "org.sky.svc";
+    widgets.forEach(function (plugin) {
+        var w = newWidget(plugin, p);
+        if (plugin === "org.sky.kickoff") { w.cfg.favoritesClientId = "kept"; }
+        p.w.push(w);
+    });
+    return p;
+}
 "#;
 
 fn run_service(setup: &str, calls: &[&str]) -> Option<(Vec<String>, Vec<String>)> {

@@ -11,7 +11,10 @@ const MARGIN: f64 = 16.0;
 const INNER: f64 = 540.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Hit { Slider(usize), Mode(Mode), Touchpad, Touchscreen(usize), TurnOff, Cancel, Gear }
+/// What a point of the menu stands for. `Touchscreen` carries the KWin device name of its row, not the row's place in the snapshot:
+/// the worker publishes a new snapshot at any time (a device added, removed, re-mapped), and a press, a confirmation and the command
+/// must stay with the device that was pressed.
+pub enum Hit { Slider(usize), Mode(Mode), Touchpad, Touchscreen(String), TurnOff, Cancel, Gear }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
@@ -48,15 +51,15 @@ pub struct View<'a> {
 /// The input switches in the menu's order with their state: the touchpad, then each touchscreen.
 pub fn inputs(snap: &PowerSnapshot) -> Vec<(Hit, bool)> {
     snap.touchpad.map(|on| (Hit::Touchpad, on)).into_iter()
-        .chain(snap.touchscreens.iter().enumerate().map(|(i, t)| (Hit::Touchscreen(i), t.on))).collect()
+        .chain(snap.touchscreens.iter().map(|t| (Hit::Touchscreen(t.device.clone()), t.on))).collect()
 }
 
 /// A switch's text. With two touchscreens or more each names its screen as the compositor describes it (the same name the
 /// display settings show), the connector when there is no description, the device when it is mapped to no screen.
 fn input_label(hit: &Hit, snap: &PowerSnapshot, screens: &[(String, String)], s: &Strings) -> String {
-    let Hit::Touchscreen(i) = hit else { return s.t("power.touchpad").to_string() };
+    let Hit::Touchscreen(device) = hit else { return s.t("power.touchpad").to_string() };
     let base = s.t("power.touchscreen");
-    let Some(touch) = snap.touchscreens.get(*i).filter(|_| snap.touchscreens.len() >= 2) else { return base.to_string() };
+    let Some(touch) = snap.touchscreens.iter().find(|t| t.device == *device).filter(|_| snap.touchscreens.len() >= 2) else { return base.to_string() };
     let screen = screens.iter().find(|(name, _)| *name == touch.output).map(|(_, description)| description.as_str()).filter(|d| !d.is_empty())
         .unwrap_or(if touch.output.is_empty() { touch.device.as_str() } else { touch.output.as_str() });
     format!("{base} · {screen}")
