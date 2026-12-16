@@ -655,5 +655,6 @@
   "power.touchscreen": "Touchscreen",
   "power.input.warning": "The laptop will be controlled from the keyboard only",
   "power.input.turn_off": "Turn off",
-  "power.input.cancel": "Cancel"
+  "power.input.cancel": "Cancel",
+  "settings.week_numbers": "Week numbers"
 }

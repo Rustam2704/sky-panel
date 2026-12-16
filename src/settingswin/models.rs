@@ -198,6 +198,16 @@ pub fn scale_call(key: &str, pct: i32) -> Vec<(String, Option<String>)> {
     item_call(key, "scale", Some(format!("{:.2}", f64::from(pct) / 100.0)))
 }
 
+/// The date item's `week_numbers` (the key is absent while it is on).
+pub fn week_numbers_of(it: &Value) -> bool {
+    it["week_numbers"].as_bool().unwrap_or(true)
+}
+
+/// The switch of the date item's calendar column: `item.<key>.week_numbers`.
+pub fn week_numbers_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
+    item_call(key, "week_numbers", Some(on.to_string()))
+}
+
 /// `ownPeriod` shows `Math.round(period / 1000)` (Icons:109)
 pub fn period_seconds(it: &Value) -> i32 {
     js_round(num_or(&it["period"], 1000.0) / 1000.0) as i32
@@ -392,6 +402,8 @@ mod tests {
         assert_eq!(scale_call("dock", 115), vec![("item.dock.scale".to_string(), Some("1.15".to_string()))]);
         assert_eq!(visible_call("c1", false), vec![("item.c1.visible".to_string(), Some("false".to_string()))]);
         assert_eq!(item_call("dock", "color", None), vec![("item.dock.color".to_string(), None)]);
+        assert_eq!(week_numbers_call("date", false), vec![("item.date.week_numbers".to_string(), Some("false".to_string()))]);
+        assert!(week_numbers_of(&json!({"kind": "date"})) && !week_numbers_of(&json!({"kind": "date", "week_numbers": false})));
     }
 
     #[test]

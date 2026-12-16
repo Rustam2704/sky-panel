@@ -340,6 +340,10 @@ impl App {
             self.own_menus.power.screens = self.output_state.outputs().filter_map(|output| self.output_state.info(&output))
                 .filter_map(|info| Some((info.name?, info.description.unwrap_or_default()))).collect();
         }
+        // one source for the calendar, whether the date or the clock menu led to it: the date item's `week_numbers`, read at every opening
+        if kind == MenuKind::Calendar {
+            self.own_menus.calendar.week_numbers = self.inputs.items.iter().find(|i| i.kind == "date").is_none_or(|i| i.week_numbers);
+        }
         let body = self.own_menus.body(kind);
         let _ = body.refresh();
         body.opened();
