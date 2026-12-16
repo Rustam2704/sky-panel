@@ -30,7 +30,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<Action>, focus: Option<A
         let shown = if ui.icon_from(THEME, icon, size, dpr).is_some() { icon } else { fallback };
         if item.action == Action::Shutdown {
             // the action that ends everything: its icon is in the danger colour at rest (the name keeps the text colour)
-            danger_icon(ui, &mut pm, shown, item.icon, sky.danger, dpr);
+            kit::tinted_icon(ui, &mut pm, THEME, shown, item.icon, sky.danger, 1.0, dpr);
         } else {
             kit::icon(ui, &mut pm, THEME, shown, item.icon, size, dpr);
         }
@@ -39,13 +39,3 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<Action>, focus: Option<A
     Some(pm)
 }
 
-/// The theme icon `name` in one colour (the icon's own shape, its alpha): the shut-down icon at rest.
-fn danger_icon(ui: &mut Ui, pm: &mut Pixmap, name: &str, r: kit::R, rgb: [u8; 3], dpr: f64) {
-    let Some(mut picture) = ui.icon_from(THEME, name, ICON as u32, dpr) else { return };
-    for px in picture.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u16::from(px[3]);
-        for (channel, value) in px.iter_mut().zip(rgb) { *channel = (u16::from(value) * alpha / 255) as u8; }
-    }
-    let (x, y) = ((r.0 + (r.2 - ICON) / 2.0) * dpr, (r.1 + (r.3 - ICON) / 2.0) * dpr);
-    pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
-}

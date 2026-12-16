@@ -2,7 +2,7 @@ use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use super::scene::{Draw, Hit, Item, Scene, WIDTH, HEIGHT};
 use crate::data::pulse::AudioState;
 use crate::items::audio::rasterise;
-use crate::wayland::kit::scale::{BODY_PT, ICON, INSET, PAD, RADIUS};
+use crate::wayland::kit::scale::{BODY_PT, INSET, PAD, RADIUS};
 use crate::wayland::kit::{self, Align, ButtonKind, Look};
 use crate::wayland::surfaces::Ui;
 
@@ -67,7 +67,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 if *on && look.enabled { kit::fill(&mut pm,r,RADIUS,sky.danger,MUTE_TINT,dpr); }
                 kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
                 let (colour,opacity) = if *on { (sky.danger,1.0) } else { (sky.foreground,if look.enabled { 0.6 } else { 0.5 }) };
-                single_colour_icon(ui,&mut pm,mute_icon(*row),r,colour,opacity,dpr);
+                kit::tinted_icon(ui,&mut pm,Some("Sky-Dark-Icons"),mute_icon(*row),r,colour,opacity,dpr);
             }
             Draw::Combo(text) => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
             Draw::Switch(text,on) => { kit::pad(&mut pm,r,RADIUS,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+INSET,r.1,r.2-2.0*INSET-48.0,r.3),Align::Left,&t); kit::switch(ui,&mut pm,(r.0,r.1,r.2-INSET,r.3),*on,true,dpr); }
@@ -97,19 +97,6 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
         }
     }
     Some(pm)
-}
-
-/// A theme icon of the owner's set has its own colours (the muted speaker is red, the muted microphone grey): on a button that
-/// shows a state only its shape matters, so it is drawn in one colour, `rgb`, at `opacity`.
-fn single_colour_icon(ui: &mut Ui, pm: &mut Pixmap, name: &str, r: kit::R, rgb: [u8;3], opacity: f32, dpr: f64) {
-    let Some(mut picture) = ui.icon_from(Some("Sky-Dark-Icons"),name,ICON as u32,dpr) else { return };
-    for px in picture.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u16::from(px[3]);
-        for (channel, value) in px.iter_mut().zip(rgb) { *channel = (u16::from(value) * alpha / 255) as u8; }
-    }
-    let x = (r.0 + (r.2 - ICON) / 2.0) * dpr;
-    let y = (r.1 + (r.3 - ICON) / 2.0) * dpr;
-    pm.draw_pixmap(x.round() as i32,y.round() as i32,picture.as_ref(),&PixmapPaint { opacity, ..PixmapPaint::default() },Transform::identity(),None);
 }
 
 /// `.sky-menu scale` without its number (the row draws that): the trough, the part left of the thumb in the light colour, the

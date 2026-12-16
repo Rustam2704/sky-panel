@@ -267,7 +267,6 @@ pub mod scale {
     pub const BUTTON_TEXT_INSET: f64 = 14.0;
     /// An ICON-sized glyph sits this far inside a BUTTON box: an icon button whose GLYPH must end on the right column edge
     /// (`width - PAD`) has its box at `width - PAD + OPTICAL - BUTTON` (optical alignment, wave 3).
-    #[allow(dead_code)] // wave 3 places icon buttons by it
     pub const OPTICAL: f64 = (BUTTON - ICON) / 2.0;
     /// The fill of a chosen row: the accent this strong over the menu.
     pub const CHOSEN_ALPHA: f64 = 0.22;
@@ -343,4 +342,20 @@ pub fn icon_button(ui: &mut Ui, pm: &mut Pixmap, r: R, theme: Option<&str>, name
     let sky = ui.sky.clone();
     pad(pm, r, scale::RADIUS, look, &sky, dpr);
     icon_faded(ui, pm, theme, name, r, scale::ICON as u32, if look.enabled { 1.0 } else { 0.5 }, dpr);
+}
+
+/// A theme icon in one colour `rgb` (its own shape, its alpha), [`scale::ICON`] px centred in `r`: an icon whose own colours
+/// would say the wrong thing (the muted speaker of the owner's set is red at rest; the shut-down icon is tinted danger).
+#[allow(clippy::too_many_arguments)]
+pub fn tinted_icon(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str, r: R, rgb: [u8; 3], opacity: f32, dpr: f64) {
+    let Some(mut picture) = ui.icon_from(theme, name, scale::ICON as u32, dpr) else { return };
+    for px in picture.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+        let alpha = u16::from(px[3]);
+        for (channel, value) in px.iter_mut().zip(rgb) {
+            *channel = (u16::from(value) * alpha / 255) as u8;
+        }
+    }
+    let x = (r.0 + (r.2 - scale::ICON) / 2.0) * dpr;
+    let y = (r.1 + (r.3 - scale::ICON) / 2.0) * dpr;
+    pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
 }
