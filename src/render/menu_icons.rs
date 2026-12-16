@@ -223,8 +223,8 @@ mod tests {
     #[test]
     fn the_badge_cuts_a_ring_out_of_the_picture() {
         let plain = builtin(Glyph::Laptop, &PAL, 45).expect("laptop");
-        // (44, 40) of the 64 grid: inside the sun's halo (radius 14 around 51,51), outside its rays, on the laptop's fill
-        let (x, y) = (31, 28);
+        // (43.4, 37.7) of the 64 grid: inside the sun's halo (radius 19 around 48,48), between its rays, on the laptop's fill
+        let (x, y) = (30, 26);
         assert_eq!(alpha_at(&plain, x, y), 255);
         let badged = with_badge(plain.clone(), Badge::Sun, &PAL);
         assert_eq!(alpha_at(&badged, x, y), 0);
