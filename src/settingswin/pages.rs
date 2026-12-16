@@ -6,6 +6,7 @@ use super::dialogs::{ColourDialog, DialogOut, FontDialog, installed_families};
 use super::geom::Rect;
 use super::kit::{Align, Gui, T};
 use super::list::ListOut;
+use super::menu_icons::{self, IconChooser, Out as MenuIconOut};
 use super::models::{self, AddForm, AppEntry, OwnFields};
 use super::session::{Runner, Session};
 use super::wl::Waker;
@@ -183,10 +184,17 @@ pub struct IconsPage {
     waker: Waker,
     chooser: Option<Chooser>,
     add: Option<AddForm>,
+    /// the screens the compositor knows (the rows of the power menu's «Menu icons»), and whether the second screen is an ASUS ScreenPad
+    screens: Vec<models::ScreenEntry>,
+    screenpad: bool,
+    /// the dialog that changes the picture of one row of the power or sound menu
+    menu_icon: Option<IconChooser>,
     /// the window's words (the date item's "Week numbers" switch; the rest of this page is still English literals)
     strings: Strings,
 }
 
+/// The backlight of the ASUS ScreenPad: with it the lower screen is the ScreenPad (`data::screens::name_key`).
+const SCREENPAD_BACKLIGHT: &str = "/sys/class/backlight/asus_screenpad";
 const DETAILS_H: f64 = 372.0;
 const ICONS_LIST_MIN_H: f64 = 80.0;
 
@@ -218,7 +226,7 @@ impl IconsPage {
             let _ = sender.send(loader());
             wake();
         });
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, strings: Strings::load(&|k| std::env::var(k).ok()) }
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()) }
     }
 
     pub fn woken(&mut self) {
@@ -234,7 +242,14 @@ impl IconsPage {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.chooser.is_some() || self.add.is_some()
+        self.chooser.is_some() || self.add.is_some() || self.menu_icon.is_some()
+    }
+
+    /// The screens of the compositor, from the window's connection (asked before every pass).
+    pub fn set_screens(&mut self, screens: Vec<models::ScreenEntry>) {
+        if self.screens != screens {
+            self.screens = screens;
+        }
     }
 
     fn sel(&self) -> Option<&serde_json::Value> {
@@ -377,6 +392,20 @@ impl IconsPage {
 
         // ---- Add… / Remove (Icons:356-376)
         let by = area.bottom() - 40.0;
+
+        // the pictures of the rows of the item's menu: a scrolled region between the fields and the buttons
+        let slots = models::menu_icon_slots(&kind, &self.screens, self.screenpad);
+        if let (false, Some(sel)) = (slots.is_empty(), sel.as_ref()) {
+            let region = Rect::new(area.x, y - 6.0, area.w, (by - 6.0 - (y - 6.0)).max(0.0));
+            match menu_icons::section(g, region, &self.strings, sel, &slots, &self.screens, form) {
+                Some(MenuIconOut::Change { slot, title }) => {
+                    let chosen = models::menu_icon_of(sel, &slot);
+                    self.menu_icon = Some(IconChooser::open(&key, &slot, title, chosen));
+                }
+                Some(MenuIconOut::Reset(slot)) => self.session.set(&models::menu_icon_call(&key, &slot, None)),
+                None => {}
+            }
+        }
         if g.button("icons.add", Rect::new(area.x + 8.0, by, 100.0, FIELD_H), Some("list-add"), "Add…", enabled) {
             self.add = Some(AddForm::default());
         }
@@ -392,6 +421,15 @@ impl IconsPage {
         chooser_frame(&mut self.chooser, g, win, &mut self.session);
         if self.add.is_some() {
             self.add_frame(g, win);
+        }
+        if let Some(mut chooser) = self.menu_icon.take() {
+            let (done, value) = chooser.frame(g, win, &self.strings);
+            if let Some(v) = value {
+                self.session.set(&models::menu_icon_call(&chooser.item, &chooser.slot, Some(&v)));
+            }
+            if !done {
+                self.menu_icon = Some(chooser);
+            }
         }
     }
 

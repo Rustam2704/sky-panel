@@ -26,7 +26,11 @@ struct H {
 
 impl H {
     fn new() -> H {
-        let (factory, dir) = temp_factory(None);
+        Self::with_panel(None)
+    }
+
+    fn with_panel(initial: Option<&str>) -> H {
+        let (factory, dir) = temp_factory(initial);
         let env = |_: &str| None;
         let session = crate::data::sessionconfig::SessionConfig::read(&env);
         let ui = Ui::load(&env, THEME, &session).expect("a font and the theme");
@@ -337,4 +341,121 @@ fn the_font_chooser_sets_a_family() {
     let doc = h.json();
     let family = doc["look"]["font"]["family"].as_str().unwrap_or("");
     assert!(!family.is_empty(), "look.font = {}", doc["look"]["font"]);
+}
+
+// ---- the «Menu icons» section of the battery and sound items
+
+/// The item of that kind in the written `panel.json`.
+fn item_of(h: &H, kind: &str) -> Value {
+    h.json()["items"].as_array().and_then(|a| a.iter().find(|i| i["kind"] == kind)).cloned().unwrap_or(Value::Null)
+}
+
+/// Scrolls the item list to its end (the battery and sound items are among its last rows) and clicks the row `from_end` rows above the end.
+fn select_from_end(h: &mut H, from_end: usize) {
+    h.send(Ev::Move(400.0, 100.0));
+    h.send(Ev::Wheel(20.0));
+    // the list view is 276 px tall; its last row ends at the bottom
+    h.click(400.0, 276.0 - 46.8 * (from_end as f64 + 0.5));
+}
+
+fn device(name: &str, make: &str, model: &str, at: (i32, i32)) -> crate::wayland::output_devices::OutputDevice {
+    crate::wayland::output_devices::OutputDevice { name: name.into(), enabled: true, make: make.into(), model: model.into(), physical_mm: (340, 190), position: at, logical_size: (1920, 1080) }
+}
+
+/// The Icons page with the battery item (the list's sixth row from the end) selected over a laptop and a monitor.
+fn battery_selected() -> H {
+    use super::wl::Content;
+    let mut h = H::new();
+    h.shell.output_devices(&[device("eDP-1", "", "", (0, 0)), device("DP-2", "Dell", "U2720Q", (1920, 0))]);
+    select_from_end(&mut h, 5);
+    h
+}
+
+// the details block of the 900 x 700 window starts at y 276; the section's rows start at y 474, 38 px each; the buttons are at the right
+const MICONS_CHANGE_X: f64 = 760.0;
+const MICONS_RESET_X: f64 = 849.0;
+fn micons_row_y(i: usize) -> f64 {
+    474.0 + 38.0 * i as f64 + 19.0
+}
+// the dialog (416 x 250, centred): the glyph grid at y 279 from x 258 in 56 px steps; the field at y 397; OK
+fn glyph_at(i: usize) -> (f64, f64) {
+    (258.0 + 56.0 * i as f64 + 24.0, 279.0 + 24.0)
+}
+
+#[test]
+fn changing_a_row_to_a_glyph_writes_it_and_reset_takes_it_out() {
+    let mut h = battery_selected();
+    // rows: eDP-1, DP-2, touchpad
+    h.click(MICONS_CHANGE_X, micons_row_y(2));
+    h.click(glyph_at(4).0, glyph_at(4).1);
+    assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("sky:touchpad"));
+    h.click(MICONS_RESET_X, micons_row_y(2));
+    assert!(item_of(&h, "battery").get("menu_icons").is_none_or(Value::is_null), "{}", h.json()["items"][0]);
+}
+
+#[test]
+fn a_typed_theme_name_is_stored_with_ok_and_empty_text_does_nothing() {
+    let mut h = battery_selected();
+    h.click(MICONS_CHANGE_X, micons_row_y(2));
+    // OK is disabled while the field is empty
+    h.click(490.0, 448.0);
+    assert!(item_of(&h, "battery").get("menu_icons").is_none_or(Value::is_null));
+    h.click(400.0, 412.0);
+    h.type_text("input-touchpad");
+    h.click(490.0, 448.0);
+    assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("input-touchpad"));
+    // cancel leaves it as it is
+    h.click(MICONS_CHANGE_X, micons_row_y(2));
+    h.click(620.0, 448.0);
+    assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("input-touchpad"));
+}
+
+#[test]
+fn the_sound_item_has_its_own_two_rows_and_a_screen_row_is_keyed_by_connector() {
+    let mut h = battery_selected();
+    h.click(MICONS_CHANGE_X, micons_row_y(1));
+    h.click(glyph_at(3).0, glyph_at(3).1);
+    assert_eq!(item_of(&h, "battery")["menu_icons"]["screen:DP-2"], serde_json::json!("sky:monitor"));
+    // the audio item (the list's fifth row from the end)
+    select_from_end(&mut h, 4);
+    h.click(MICONS_CHANGE_X, micons_row_y(1));
+    h.click(glyph_at(6).0, glyph_at(6).1);
+    assert_eq!(item_of(&h, "audio")["menu_icons"]["echo_cancel"], serde_json::json!("sky:echo-cancel"));
+}
+
+/// The page with the battery item selected, and with a dialog open, as pictures to look at (`target/gallery/micons-settings/`).
+#[test]
+fn menu_icons_pictures_for_the_eye() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/gallery/micons-settings");
+    std::fs::create_dir_all(&dir).expect("gallery folder");
+    let mut h = battery_selected();
+    h.click(MICONS_CHANGE_X, micons_row_y(1));
+    h.click(glyph_at(3).0, glyph_at(3).1);
+    h.click(MICONS_CHANGE_X, micons_row_y(2));
+    h.click(glyph_at(4).0, glyph_at(4).1);
+    h.save_picture(1.0, &dir.join("battery.png"));
+    h.save_picture(2.0, &dir.join("battery-x2.png"));
+    h.click(MICONS_CHANGE_X, micons_row_y(0));
+    h.save_picture(1.0, &dir.join("chooser.png"));
+}
+
+#[test]
+fn a_long_section_scrolls_with_the_wheel_and_the_last_row_is_reachable() {
+    use super::wl::Content;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/gallery/micons-settings");
+    std::fs::create_dir_all(&dir).expect("gallery folder");
+    let mut h = H::new();
+    let mut duo = [device("eDP-1", "", "", (213, 1080)), device("DP-1", "", "", (213, 2040)), device("DP-2", "Dell", "U2720Q", (0, 0)), device("HDMI-A-1", "LG", "27UL850", (1920, 0))];
+    duo[1].physical_mm = (340, 100);
+    h.shell.output_devices(&duo);
+    select_from_end(&mut h, 5);
+    h.save_picture(1.0, &dir.join("battery-long-top.png"));
+    // 4 screens and the touchpad: 5 rows do not fit; the wheel over the section brings the touchpad row up
+    h.send(Ev::Move(500.0, 500.0));
+    h.send(Ev::Wheel(5.0));
+    h.save_picture(1.0, &dir.join("battery-long-end.png"));
+    // scrolled to the end, the touchpad row is the last one: the region (y 448..602) ends with it, a row is 38 px
+    h.click(MICONS_CHANGE_X, 602.0 - 19.0);
+    h.click(glyph_at(4).0, glyph_at(4).1);
+    assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("sky:touchpad"));
 }

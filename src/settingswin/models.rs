@@ -341,6 +341,81 @@ impl AddForm {
     }
 }
 
+// ---- Icons page: the pictures of the menus' rows -------------------------------------------------------------------------------
+
+/// The name of one row picture: the key of a window string, or a plain text (a monitor has only its own description).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotName {
+    Key(&'static str),
+    Plain(String),
+}
+
+/// The screens as the page keeps them: connector, role, the text a monitor is called by.
+pub type ScreenEntry = (String, crate::data::screens::Role, String);
+
+/// Every output KWin knows with its role in the layout and its description (`make model (connector)`, the connector alone when the
+/// output tells nothing else).
+pub fn screen_entries(devices: &[crate::wayland::output_devices::OutputDevice]) -> Vec<ScreenEntry> {
+    let facts: Vec<crate::data::screens::OutputFacts> = devices
+        .iter()
+        .map(|d| {
+            let said = format!("{} {}", d.make.trim(), d.model.trim()).trim().to_string();
+            let description = if said.is_empty() { d.name.clone() } else { format!("{said} ({})", d.name) };
+            crate::data::screens::OutputFacts { name: d.name.clone(), description, physical_mm: d.physical_mm, position: d.position, size: d.logical_size }
+        })
+        .collect();
+    crate::data::screens::roles(&facts)
+        .into_iter()
+        .zip(facts)
+        .map(|((name, role), f)| (name, role, f.description))
+        .collect()
+}
+
+/// The rows of a menu whose picture can be chosen, in the order of the menu: the power menu (`battery` item) has one per screen,
+/// then the touchpad; the sound menu (`audio`) the key sounds and the echo cancellation; no other item has any.
+pub fn menu_icon_slots(kind: &str, screens: &[ScreenEntry], screenpad: bool) -> Vec<(String, SlotName)> {
+    use crate::render::menu_icons::Slot;
+    match kind {
+        "battery" => screens
+            .iter()
+            .map(|(name, role, description)| {
+                let label = crate::data::screens::name_key(*role, screenpad).map_or_else(|| SlotName::Plain(description.clone()), SlotName::Key);
+                (Slot::Screen(name.clone()).key(), label)
+            })
+            .chain([(Slot::Touchpad.key(), SlotName::Key("power.touchpad"))])
+            .collect(),
+        "audio" => vec![(Slot::KeySounds.key(), SlotName::Key("audio.keysound")), (Slot::EchoCancel.key(), SlotName::Key("audio.echo"))],
+        _ => Vec::new(),
+    }
+}
+
+/// The glyph a row shows while nothing is chosen.
+pub fn auto_glyph(slot: &str, screens: &[ScreenEntry]) -> crate::render::menu_icons::Glyph {
+    use crate::data::screens::Role;
+    use crate::render::menu_icons::{Glyph, Slot};
+    match Slot::from_key(slot) {
+        Some(Slot::Screen(name)) => match screens.iter().find(|(n, ..)| *n == name).map(|(_, r, _)| *r) {
+            Some(Role::Upper) => Glyph::Upper,
+            Some(Role::Lower) => Glyph::Lower,
+            Some(Role::Laptop) => Glyph::Laptop,
+            _ => Glyph::Monitor,
+        },
+        Some(Slot::Touchpad) | None => Glyph::Touchpad,
+        Some(Slot::KeySounds) => Glyph::KeySounds,
+        Some(Slot::EchoCancel) => Glyph::EchoCancel,
+    }
+}
+
+/// What is chosen for a slot of the selected item: `item.<key>.menu_icons.<slot>` (absent = automatic).
+pub fn menu_icon_of<'a>(it: &'a Value, slot: &str) -> Option<&'a str> {
+    it["menu_icons"][slot].as_str().filter(|s| !s.is_empty())
+}
+
+/// `item.<key>.menu_icon:<slot>`: the choice of a row's picture; `None` takes the choice out (`sky-panel set` reads `null` so).
+pub fn menu_icon_call(key: &str, slot: &str, value: Option<&str>) -> Vec<(String, Option<String>)> {
+    item_call(key, &format!("menu_icon:{slot}"), value.map(str::to_string))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +561,73 @@ mod tests {
         assert_eq!(js_round(2.5), 3.0);
         assert_eq!(js_round(-2.5), -2.0);
         assert_eq!(js_round(104.99999999999999), 105.0);
+    }
+
+    fn screen(name: &str, role: crate::data::screens::Role, description: &str) -> ScreenEntry {
+        (name.to_string(), role, description.to_string())
+    }
+
+    #[test]
+    fn the_power_menu_has_a_row_per_screen_and_the_touchpad() {
+        use crate::data::screens::Role;
+        let screens = [screen("DP-2", Role::Monitor, "Dell (DP-2)"), screen("eDP-1", Role::Upper, "x"), screen("DP-1", Role::Lower, "y")];
+        let slots = menu_icon_slots("battery", &screens, true);
+        assert_eq!(
+            slots,
+            vec![
+                ("screen:DP-2".to_string(), SlotName::Plain("Dell (DP-2)".into())),
+                ("screen:eDP-1".to_string(), SlotName::Key("power.screen.main")),
+                ("screen:DP-1".to_string(), SlotName::Key("power.screen.screenpad")),
+                ("touchpad".to_string(), SlotName::Key("power.touchpad")),
+            ]
+        );
+        assert_eq!(menu_icon_slots("battery", &screens, false)[2].1, SlotName::Key("power.screen.lower"));
+        assert_eq!(menu_icon_slots("battery", &[], false), vec![("touchpad".to_string(), SlotName::Key("power.touchpad"))]);
+    }
+
+    #[test]
+    fn the_sound_menu_has_two_rows_and_other_items_none() {
+        let slots = menu_icon_slots("audio", &[], false);
+        assert_eq!(slots, vec![("key_sounds".to_string(), SlotName::Key("audio.keysound")), ("echo_cancel".to_string(), SlotName::Key("audio.echo"))]);
+        for kind in ["date", "wifi", "dock", ""] {
+            assert!(menu_icon_slots(kind, &[screen("eDP-1", crate::data::screens::Role::Laptop, "x")], false).is_empty());
+        }
+    }
+
+    #[test]
+    fn every_slot_key_is_one_the_cli_accepts_and_has_an_automatic_glyph() {
+        use crate::data::screens::Role;
+        use crate::render::menu_icons::{Glyph, Slot};
+        let screens = [screen("eDP-1", Role::Laptop, "x"), screen("DP-1", Role::Monitor, "y")];
+        for kind in ["battery", "audio"] {
+            for (slot, _) in menu_icon_slots(kind, &screens, false) {
+                assert!(Slot::from_key(&slot).is_some(), "{slot}");
+            }
+        }
+        assert_eq!(auto_glyph("screen:eDP-1", &screens), Glyph::Laptop);
+        assert_eq!(auto_glyph("screen:DP-1", &screens), Glyph::Monitor);
+        assert_eq!(auto_glyph("screen:gone", &screens), Glyph::Monitor);
+        assert_eq!(auto_glyph("echo_cancel", &screens), Glyph::EchoCancel);
+    }
+
+    #[test]
+    fn a_menu_icon_call_sets_or_takes_out() {
+        assert_eq!(menu_icon_call("battery", "touchpad", Some("sky:touchpad")), vec![("item.battery.menu_icon:touchpad".to_string(), Some("sky:touchpad".to_string()))]);
+        assert_eq!(menu_icon_call("audio", "echo_cancel", None), vec![("item.audio.menu_icon:echo_cancel".to_string(), None)]);
+        let it = json!({"kind": "battery", "menu_icons": {"touchpad": "sky:touchpad", "key_sounds": ""}});
+        assert_eq!(menu_icon_of(&it, "touchpad"), Some("sky:touchpad"));
+        assert_eq!(menu_icon_of(&it, "key_sounds"), None);
+        assert_eq!(menu_icon_of(&it, "echo_cancel"), None);
+    }
+
+    #[test]
+    fn screens_get_roles_and_descriptions_from_the_devices() {
+        use crate::data::screens::Role;
+        use crate::wayland::output_devices::OutputDevice;
+        let dev = |name: &str, make: &str, model: &str| OutputDevice { name: name.into(), enabled: true, make: make.into(), model: model.into(), physical_mm: (340, 190), position: (0, 0), logical_size: (1920, 1080) };
+        let got = screen_entries(&[dev("eDP-1", "", ""), dev("DP-1", "Dell", "U2720Q ")]);
+        assert_eq!(got[0].1, Role::Laptop);
+        assert_eq!(got[1].2, "Dell U2720Q (DP-1)");
+        assert_eq!(got[0].2, "eDP-1");
     }
 }
