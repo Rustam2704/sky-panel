@@ -22,6 +22,10 @@ OnFailure=desk-notify@%n.service
 Type=notify
 TimeoutStartSec=30s
 ExecStart=%h/.local/bin/sky-panel
+# The panel takes plasma-pa's mute keys while it answers for mute and gives them back when it stops; a death without unwinding
+# (SIGKILL, OOM, abort) leaves them taken. This returns them from the record the take wrote (exit 0 and no work after a clean
+# stop; no session bus is one log line and exit 0; the next start repairs what is left).
+ExecStopPost=%h/.local/bin/sky-panel return-keys
 # any exit is restarted (the panel has no reason to end by itself); the first restart is short, so the work-area flap of a single
 # crash stays short (D-15); each further one waits longer: 0.2 -> 0.45 -> 1 -> 2.2 -> 5 s, then 5 s every time.
 # systemd does not shorten the pause again after a good run (measured: READY + 8 s of work changes nothing): from the 5th automatic

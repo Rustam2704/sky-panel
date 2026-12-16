@@ -142,9 +142,59 @@ fn config_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
         .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|d| d.join("plasmaparc"))
 }
-fn state_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+fn state_dir(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".local/state"))).map(|d| d.join("sky-panel/mute"))
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".local/state"))).map(|d| d.join("sky-panel"))
+}
+fn state_path(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> { state_dir(env).map(|d| d.join("mute")) }
+
+/// The keys the panel took from plasma-pa's stock actions (`kmix` `mute`, `mic_mute`), exactly: the record of the take, written
+/// before kglobalacceld is changed, read by the give-back (the clean stop, the repair at the next start, `sky-panel return-keys`
+/// after a death without unwinding) and deleted when the keys are back. Lives next to the mute state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysRecord { pub taken: Vec<TakenKeys> }
+/// What was removed from one stock action: its name and the key sequences (as the service holds them).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenKeys { pub stock: String, pub stock_friendly: String, pub keys: Vec<Vec<i32>> }
+impl KeysRecord {
+    /// Add `keys` removed from `stock`; a sequence already recorded stays once.
+    pub fn add(&mut self, stock: &str, stock_friendly: &str, keys: &[Vec<i32>]) {
+        let at = match self.taken.iter().position(|t| t.stock == stock) {
+            Some(at) => at,
+            None => { self.taken.push(TakenKeys { stock: stock.into(), stock_friendly: stock_friendly.into(), keys: Vec::new() }); self.taken.len() - 1 }
+        };
+        for key in keys { if !self.taken[at].keys.contains(key) { self.taken[at].keys.push(key.clone()); } }
+    }
+}
+fn keys_record_path(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    state_dir(env).map(|d| d.join("mute-keys.json")).ok_or_else(|| "HOME and XDG_STATE_HOME are unset".to_string())
+}
+/// `Ok(None)` when there is no record; an unreadable one is an error (the caller decides what to do with it).
+pub fn load_keys_record(env: &impl Fn(&str) -> Option<String>) -> Result<Option<KeysRecord>, String> {
+    match std::fs::read(keys_record_path(env)?) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+pub fn save_keys_record(record: &KeysRecord, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let path = keys_record_path(env)?;
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    crate::atomic::replace(&path, &serde_json::to_vec(record).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+/// An unreadable record is moved aside (`mute-keys.json.bad`, an older one there is replaced), never deleted: what it says may be
+/// the only trace of keys that were taken. Returns where it went.
+pub fn set_aside_keys_record(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let path = keys_record_path(env)?;
+    let aside = path.with_file_name("mute-keys.json.bad");
+    std::fs::rename(&path, &aside).map_err(|e| e.to_string())?;
+    Ok(aside)
+}
+pub fn delete_keys_record(env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    match std::fs::remove_file(keys_record_path(env)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
 }
 fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -300,6 +350,24 @@ mod tests {
         let output = edit_plasmaparc(input, &plasma_values(&Machine::default()));
         assert!(output.starts_with("[Other]\nx=1\n[General]\nKeep=this\nGlobalMuteSinks=false\n"));
         assert!(output.ends_with("[Tail]\nz=2\n"));
+    }
+    #[test]
+    fn keys_record_round_trips_merges_and_is_deleted() {
+        let scratch = crate::scratch::ScratchDir::new("keys-record");
+        let env = |key: &str| match key { "HOME" => Some(scratch.path().to_string_lossy().into_owned()), _ => None };
+        assert_eq!(load_keys_record(&env), Ok(None));
+        let mut record = KeysRecord::default();
+        record.add("mic_mute", "Mute Microphone", &[vec![0x0100_0113, 0, 0, 0]]);
+        record.add("mic_mute", "Mute Microphone", &[vec![0x0100_0113, 0, 0, 0], vec![0x1100_0071, 0, 0, 0]]);
+        save_keys_record(&record, &env).unwrap();
+        assert_eq!(load_keys_record(&env), Ok(Some(record.clone())));
+        assert_eq!(record.taken[0].keys.len(), 2);
+        std::fs::write(keys_record_path(&env).unwrap(), b"not json").unwrap();
+        assert!(load_keys_record(&env).is_err());
+        save_keys_record(&record, &env).unwrap();
+        delete_keys_record(&env).unwrap();
+        assert_eq!(load_keys_record(&env), Ok(None));
+        delete_keys_record(&env).unwrap();
     }
     #[test]
     fn osd_settings() { assert_eq!(OsdSettings::from_plasmaparc("[General]\nMuteOsd=false\nRaiseMaximumVolume=true\n"), OsdSettings { mute_osd: false, maximum: 150 }); }
