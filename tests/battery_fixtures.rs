@@ -104,7 +104,7 @@ fn charging_frames(r: &Rendered, at: &str) {
     let frames = r.bolt.as_ref().unwrap_or_else(|| panic!("{at}: charging frames"));
     assert_eq!(frames.len(), 24, "{at}");
     let distinct: std::collections::BTreeSet<&String> = frames.iter().collect();
-    assert_eq!(distinct.len(), 20, "{at}: 24 frames; the hold (4 frames) and the empty pause (2 frames) repeat");
+    assert_eq!(distinct.len(), 21, "{at}: 24 frames; the hold (3 frames) and the empty pause (2 frames) repeat");
     let base = r.base.as_ref().unwrap_or_else(|| panic!("{at}: the picture without the bolt"));
     assert!(!base.contains("<path d=\"M19 "), "{at}: no bolt in the base picture");
     for (i, f) in frames.iter().enumerate() {
@@ -343,7 +343,7 @@ fn bolt_frames_and_the_blink_picture_differ_where_the_original_differs() {
     let frames = r.bolt.as_ref().expect("charging frames");
     for i in 0..22 {
         for j in i + 1..22 {
-            if (15..19).contains(&i) && (15..19).contains(&j) {
+            if (14..17).contains(&i) && (14..17).contains(&j) {
                 assert_eq!(frames[i], frames[j], "the hold repeats: frames {i} and {j}");
             } else {
                 assert_ne!(frames[i], frames[j], "frames {i} and {j}");
@@ -352,7 +352,7 @@ fn bolt_frames_and_the_blink_picture_differ_where_the_original_differs() {
     }
     assert_eq!(frames[22], frames[23], "the empty pause");
     assert_eq!(r.mode, Mode::Fill);
-    assert_ne!(frames[17], r.steady, "the steady picture is the 100 % bolt, not an animation frame");
+    assert_ne!(frames[15], r.steady, "the steady picture is the 100 % bolt, not an animation frame");
     let low = render(&reading(14, false), &theme, &mut g, 144.0);
     assert_eq!(low.mode, Mode::Blink);
     let off = low.off.as_ref().expect("off picture");

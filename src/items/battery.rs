@@ -43,6 +43,8 @@ pub struct BatteryTheme {
     pub light: String,
     pub success: String,
     pub warning: String,
+    /// The outline of the charged part of the bolt.
+    pub orange: String,
     pub danger: String,
     /// `PANEL_GAP_INNER`
     pub gap_inner: f64,
@@ -63,6 +65,7 @@ impl BatteryTheme {
             light: s("light")?,
             success: s("success")?,
             warning: s("warning")?,
+            orange: s("orange")?,
             danger: s("danger")?,
             gap_inner: v.get("panel_gap_inner").and_then(|x| x.as_f64()).ok_or("theme.json: token `panel_gap_inner` missing")?,
             panel_font: s("panel_font")?,
@@ -188,15 +191,15 @@ const BOLT_TOP: f64 = BOLT_CUTS[4];
 const BOLT_BOTTOM: f64 = BOLT_CUTS[0];
 /// Width of the front's transition: 0.7 units is about one logical pixel on the 44 px picture.
 const EDGE: f64 = 0.7;
-/// Frames 0..FILL_FRAMES: the front rises; then it holds full; the last frames push the charge out through the tip.
-const FILL_FRAMES: usize = 16;
-const HOLD_END: usize = 19;
+/// Frames 0..FILL_FRAMES-1: the front rises; FILL_FRAMES-1..HOLD_END: the bolt is full; then the charge leaves through the tip
+/// in `LEAVE_FRAMES` steps; the rest of the 24-frame cycle is the empty pause.
+const FILL_FRAMES: usize = 15;
+const HOLD_END: usize = 17;
+const LEAVE_FRAMES: usize = 5;
 /// Share of the bolt's area that is charged in frame 0 (the thin tip is skipped so the first frame already shows charge).
-const FILL_START: f64 = 0.10;
-/// The charged area follows `1 - (1 - t)^FILL_POWER`: even steps in area at first, easing out near the top.
-const FILL_POWER: f64 = 1.3;
-/// Lower edge of the charge in the three frames that push it out.
-const WAVE_BOTTOM: [f64; 3] = [19.5, 11.5, 4.5];
+const FILL_START: f64 = 0.19;
+/// The charged area follows `1 - (1 - t)^FILL_POWER`: quick at the start, slowing towards the top.
+const FILL_POWER: f64 = 1.5;
 
 /// Area of the polygon (shoelace).
 fn polygon_area(points: &[(f64, f64)]) -> f64 {
@@ -210,48 +213,66 @@ fn area_below(points: &[(f64, f64)], y: f64) -> f64 {
     if part.len() < 3 { 0.0 } else { polygon_area(&part) }
 }
 
+/// The y at which `share` of the bolt's area lies below (found by bisection; y grows downwards).
+fn y_for_area_below(points: &[(f64, f64)], share: f64) -> f64 {
+    let target = share * polygon_area(points);
+    let (mut low, mut high) = (BOLT_TOP, BOLT_BOTTOM);
+    for _ in 0..40 {
+        let mid = (low + high) / 2.0;
+        if area_below(points, mid) > target { low = mid } else { high = mid }
+    }
+    (low + high) / 2.0
+}
+
 /// The charged part of the bolt in `frame` as `(top, bottom)` y of its two soft edges, or `None` when the bolt is empty.
-/// The front is placed by area, not by height: the bolt is thin at its tips, and a front that moves evenly in height would
-/// seem to stand still there.
+/// Both fronts are placed by area, not by height: the bolt is thin at its tips, and a front that moves evenly in height would
+/// seem to stand still there (and the charge would vanish in one step through the tip).
 fn charge_span(frame: usize) -> Option<(f64, f64)> {
     let below = BOLT_BOTTOM + EDGE;
     let above = BOLT_TOP - EDGE;
     if frame < FILL_FRAMES - 1 {
-        let points = bolt_points();
-        let wanted = FILL_START + (1.0 - FILL_START) * (1.0 - (1.0 - frame as f64 / (FILL_FRAMES - 1) as f64).powf(FILL_POWER));
-        let target = wanted * polygon_area(&points);
-        let (mut low, mut high) = (BOLT_TOP, BOLT_BOTTOM);
-        for _ in 0..40 {
-            let mid = (low + high) / 2.0;
-            if area_below(&points, mid) > target { low = mid } else { high = mid }
-        }
-        Some(((low + high) / 2.0, below))
+        let t = frame as f64 / (FILL_FRAMES - 1) as f64;
+        let wanted = FILL_START + (1.0 - FILL_START) * (1.0 - (1.0 - t).powf(FILL_POWER));
+        Some((y_for_area_below(&bolt_points(), wanted), below))
     } else if frame < HOLD_END {
         Some((above, below))
+    } else if frame < HOLD_END + LEAVE_FRAMES {
+        // the charge that is left after this step; the lower edge climbs so that it shrinks evenly in area
+        let left = 1.0 - (frame - HOLD_END + 1) as f64 / (LEAVE_FRAMES + 1) as f64;
+        Some((above, y_for_area_below(&bolt_points(), 1.0 - left)))
     } else {
-        WAVE_BOTTOM.get(frame - HOLD_END).map(|&bottom| (above, bottom))
+        None
     }
 }
 
-/// The animated bolt: an empty bolt is only its outline; the charge is the bolt polygon filled by one vertical gradient whose
-/// two ramps (`EDGE` wide, the same colour with alpha 0 to 1) are the soft front and the soft tail. A single path, no stacked slices.
-/// The outline is drawn last so the shape reads in every frame.
+/// The animated bolt: an empty bolt is only its outline (muted). The charge is the bolt polygon filled by one vertical gradient
+/// whose two ramps (`EDGE` wide, the same colour with alpha 0 to 1) are the soft front and the soft tail; the outline is drawn
+/// a second time in orange by the same ramps, so it burns exactly where the charge is. A path per layer, no stacked slices.
 fn animated_bolt(theme: &BatteryTheme, points: &[(f64, f64)], frame: usize) -> String {
     let path = path_d(points);
-    let mut fill = String::new();
-    if let Some((top, bottom)) = charge_span(frame) {
-        let (from, to) = (BOLT_TOP - 3.0, BOLT_BOTTOM + 3.0);
-        let at = |y: f64| ((y - from) / (to - from)).clamp(0.0, 1.0);
-        let stop = |y: f64, alpha: u8| format!("<stop offset=\"{:.5}\" stop-color=\"{}\" stop-opacity=\"{alpha}\"/>", at(y), theme.warning);
-        fill = format!(
-            "<defs><linearGradient id=\"charge\" gradientUnits=\"userSpaceOnUse\" x1=\"0\" y1=\"{from}\" x2=\"0\" y2=\"{to}\">{}{}{}{}</linearGradient></defs><path d=\"{path}\" fill=\"url(#charge)\"/>",
+    let outline = |paint: &str| format!("<path d=\"{path}\" fill=\"none\" stroke=\"{paint}\" stroke-width=\"1.1\" stroke-linejoin=\"round\"/>");
+    let Some((top, bottom)) = charge_span(frame) else {
+        return outline(&theme.muted);
+    };
+    let (from, to) = (BOLT_TOP - 3.0, BOLT_BOTTOM + 3.0);
+    let at = |y: f64| ((y - from) / (to - from)).clamp(0.0, 1.0);
+    let gradient = |id: &str, colour: &str| {
+        let stop = |y: f64, alpha: u8| format!("<stop offset=\"{:.5}\" stop-color=\"{colour}\" stop-opacity=\"{alpha}\"/>", at(y));
+        format!(
+            "<linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"0\" y1=\"{from}\" x2=\"0\" y2=\"{to}\">{}{}{}{}</linearGradient>",
             stop(top - EDGE / 2.0, 0),
             stop(top + EDGE / 2.0, 1),
             stop(bottom - EDGE / 2.0, 1),
             stop(bottom + EDGE / 2.0, 0),
-        );
-    }
-    format!("{fill}<path d=\"{path}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.1\" stroke-linejoin=\"round\"/>", theme.muted)
+        )
+    };
+    format!(
+        "<defs>{}{}</defs><path d=\"{path}\" fill=\"url(#charge)\"/>{}{}",
+        gradient("charge", &theme.warning),
+        gradient("ember", &theme.orange),
+        outline(&theme.muted),
+        outline("url(#ember)"),
+    )
 }
 
 fn bolt_layer_svg(theme: &BatteryTheme, width: f64, frame: usize) -> String {
@@ -812,20 +833,25 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
         let points = bolt_points();
         let total = polygon_area(&points);
         let shares: Vec<f64> = tops.iter().map(|&y| (area_below(&points, y) / total).min(1.0)).collect();
-        assert!(shares[0] >= 0.08, "charge is visible from the first frame: {}", shares[0]);
-        assert!(shares.windows(2).all(|w| w[1] - w[0] >= 0.02), "the charge never stands still while rising: {shares:?}");
+        assert!((0.17..=0.22).contains(&shares[0]), "charge is visible from the first frame: {}", shares[0]);
+        assert!(shares.windows(2).all(|w| w[1] - w[0] >= 0.012), "the charge never stands still while rising: {shares:?}");
         // the full bolt holds, then the lower edge climbs through the tip, then the bolt is empty for a short pause
         assert!(spans[FILL_FRAMES..HOLD_END].iter().all(|s| s.expect("held").0 < BOLT_TOP));
-        let bottoms: Vec<f64> = spans[HOLD_END..HOLD_END + 3].iter().map(|s| s.expect("leaving").1).collect();
+        let bottoms: Vec<f64> = spans[HOLD_END..HOLD_END + LEAVE_FRAMES].iter().map(|s| s.expect("leaving").1).collect();
         assert!(bottoms.windows(2).all(|w| w[1] < w[0]));
         let pause = spans.iter().skip(HOLD_END).filter(|s| s.is_none()).count();
-        assert!(pause as i64 * BOLT_FRAME_MS <= 300 && pause > 0, "empty for {pause} frames");
+        assert!((1..=2).contains(&pause), "empty for {pause} frames");
         assert_eq!(BOLT_FRAME_COUNT as i64 * BOLT_FRAME_MS, 2400);
-        // one soft edge each, never stacked slices: a single gradient with four stops and one filled path
+        assert_eq!(HOLD_END - (FILL_FRAMES - 1) + LEAVE_FRAMES + pause + FILL_FRAMES - 1, BOLT_FRAME_COUNT);
+        // the charge leaves in 4..=5 steps, none of them taking more than a third of the bolt
+        assert!((4..=5).contains(&LEAVE_FRAMES));
+        // one soft edge each, never stacked slices: one gradient of four stops for the fill and one for the outline
         let theme = BatteryTheme::from_json(include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json")).expect("theme");
         let svg = animated_bolt(&theme, &bolt_points(), 5);
-        assert_eq!((svg.matches("<stop ").count(), svg.matches("url(#charge)").count()), (4, 1));
-        assert!(!animated_bolt(&theme, &bolt_points(), BOLT_FRAME_COUNT - 1).contains("<stop"), "empty bolt = outline only");
+        assert_eq!((svg.matches("<stop ").count(), svg.matches("url(#charge)").count(), svg.matches("url(#ember)").count()), (8, 1, 1));
+        let empty = animated_bolt(&theme, &bolt_points(), BOLT_FRAME_COUNT - 1);
+        assert!(!empty.contains("<stop") && !empty.contains(&theme.orange), "empty bolt = muted outline only");
+        assert!(svg.contains(&theme.muted), "the empty part keeps the muted outline under the lit one");
     }
 
     #[test]
