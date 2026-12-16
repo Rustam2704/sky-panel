@@ -56,14 +56,16 @@ function stock(id, cfg, owner) {
 function withStock(panel, id, cfg) { panel.w.push(stock(id, cfg, panel)); return panel; }
 "#;
 
-/// A desktop containment whose kickoff applets carry these `General/icon` values (readable, removable).
+/// A desktop containment whose kickoff applets carry these `General/icon` values (readable, removable); `dkApplet` gives one
+/// applet its id, its `General` group and its own group (`popupWidth`…), as the old desktop host's copies have them.
 const DESKTOP_MODEL: &str = r#"
 function dk(id, screen, icons) {
     var d = { id: id, screen: screen, ks: [] };
-    icons.forEach(function (icon) {
-        var w = { icon: icon, group: null, gone: false };
+    icons.forEach(function (icon, n) {
+        var w = { id: 1700 + 10 * id + n, icon: icon, cfgs: { "General": { icon: icon }, "": {} }, group: null, gone: false };
         Object.defineProperty(w, "currentConfigGroup", { get: function () { return this.group; }, set: function (v) { this.group = v; } });
-        w.readConfig = function (k) { return this.group && this.group.join("/") === "General" && k === "icon" ? this.icon : ""; };
+        Object.defineProperty(w, "configKeys", { get: function () { return Object.keys(this.cfgs[this.group.join("/")] || {}); } });
+        w.readConfig = function (k, dflt) { var g = this.cfgs[this.group.join("/")] || {}; return k in g ? g[k] : (dflt === undefined ? "" : dflt); };
         w.remove = function () { writes.push("REMOVE d" + id + " icon=" + this.icon); this.gone = true; };
         d.ks.push(w);
     });
@@ -71,6 +73,7 @@ function dk(id, screen, icons) {
     d.addWidget = function () { writes.push("DESKTOP ADD d" + id); return null; };
     return d;
 }
+function dkApplet(d, n, wid, general, own) { var w = d.ks[n]; w.id = wid; Object.assign(w.cfgs["General"], general); Object.assign(w.cfgs[""], own); return d; }
 "#;
 
 /// Run `body` after the models, `setup` and `fragment`; `None` when node is missing. The writes end with one `PANEL` row per panel.
@@ -164,6 +167,26 @@ fn only_the_hosts_own_desktop_copy_is_retired_and_only_on_its_screen() {
     let Some((lines, writes)) = run_js(setup, ENSURE_KICKOFF_JS, &body) else { return };
     assert_eq!(lines, ["present 0,0,2880,1800", "absent 2880,0,2057,1286"]);
     assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).collect::<Vec<_>>(), [&format!("REMOVE d1 icon={ICON}")]);
+}
+
+// owner 16.12 (greenbook): the panel went from the desktop host straight to the own package, so the screen's launcher panel has no
+// stock kickoff; the old host's desktop copy of that screen is the source: popup size, General keys, the stock favorites client
+#[test]
+fn the_desktop_copy_is_the_source_when_the_launcher_panel_has_no_stock_kickoff() {
+    let setup = format!("D.push(dkApplet(dk(1, 0, ['{ICON}', 'start-here-kde']), 0, 1798, {{favoritesPortedToKAstats: 'true'}}, {{popupWidth: 637, popupHeight: 506}})); D.push(dk(2, 1, ['{ICON}']));");
+    let Some((lines, writes)) = run(&setup, &["\"Virtual-0\""]) else { return };
+    assert_eq!(lines, ["added 0,0,2880,1800"]);
+    let config: Vec<&str> = writes.iter().filter(|w| w.starts_with("config")).map(String::as_str).collect();
+    let icon = format!("config General icon={ICON}");
+    assert_eq!(config, ["config  popupWidth=637", "config  popupHeight=506", icon.as_str(), "config General favoritesPortedToKAstats=true",
+        "config General favoritesClientId=org.kde.plasma.kickoff.favorites.instance-1798", icon.as_str()]);
+    let copied = writes.iter().position(|w| w.contains("favoritesClientId"));
+    let gone = writes.iter().position(|w| w.starts_with("REMOVE"));
+    assert!(copied < gone, "the source is read before it is retired: {writes:?}");
+    assert_eq!(writes.iter().filter(|w| w.starts_with("REMOVE")).collect::<Vec<_>>(), [&format!("REMOVE d1 icon={ICON}")]);
+    // a user's own desktop kickoff (another icon) is no source: the new applet starts empty
+    let Some((_, writes)) = run("D.push(dk(1, 0, ['start-here-kde']));", &["\"Virtual-0\""]) else { return };
+    assert!(!writes.iter().any(|w| w.contains("favoritesClientId") || w.contains("popupWidth")), "{writes:?}");
 }
 
 #[test]

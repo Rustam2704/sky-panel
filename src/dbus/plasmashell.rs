@@ -156,6 +156,9 @@ impl Config {
 /// widget is added (or the one already there is taken); when it has no `favoritesClientId` yet, every key of the old one's `General`
 /// group is copied, and `favoritesClientId` is written LAST (the old one's, or the client id stock Kickoff itself used,
 /// `org.kde.plasma.kickoff.favorites.instance-<old id>`, so the user's Kickoff favorites stay): its presence says the copy is whole.
+/// The popup's size (`popupWidth`, `popupHeight` of the applet's own group) is copied too. With no stock kickoff in the launcher
+/// panel, the source is the desktop copy the earlier desktop host added on that screen (owner 16.12, greenbook: the panel went from
+/// the desktop host straight to the own package, and the launcher would have lost its size and its favourites' order).
 /// Then `icon` = the blank icon, `reloadConfig`, and only THEN the old widgets are removed. A crash between the add and the remove
 /// leaves both: the next call sees the new one, copies only if the marker is missing, and finishes the removal; it never adds a
 /// second one. The `absent` probe (`add` false) writes nothing in any of these cases.
@@ -176,7 +179,26 @@ function skyRetireDesktopKickoff(idx, icon) {
         }
     }
 }
+function skyDesktopKickoff(idx, icon) {
+    var ds = desktops();
+    for (var i = 0; i < ds.length; ++i) {
+        if (ds[i].screen !== idx) { continue; }
+        var ws = ds[i].widgets("org.kde.plasma.kickoff");
+        for (var j = 0; j < ws.length; ++j) {
+            ws[j].currentConfigGroup = ["General"];
+            if (ws[j].readConfig("icon") === icon) { return ws[j]; }
+        }
+    }
+    return null;
+}
 function skyCopyKickoffConfig(widget, old) {
+    widget.currentConfigGroup = [];
+    old.currentConfigGroup = [];
+    var sizes = ["popupWidth", "popupHeight"];
+    for (var p = 0; p < sizes.length; ++p) {
+        var size = old.readConfig(sizes[p], "");
+        if (size !== "") { widget.writeConfig(sizes[p], size); }
+    }
     widget.currentConfigGroup = ["General"];
     old.currentConfigGroup = ["General"];
     var keys = old.configKeys;
@@ -227,8 +249,9 @@ function skyEnsureKickoff(name, icon, height, add) {
     }
     var widget = have.length > 0 ? have[0] : host.addWidget(plugin);
     widget.currentConfigGroup = ["General"];
-    if (olds.length > 0 && widget.readConfig("favoritesClientId", "") === "") {
-        skyCopyKickoffConfig(widget, olds[0]);
+    var source = olds.length > 0 ? olds[0] : skyDesktopKickoff(idx, icon);
+    if (source !== null && widget.readConfig("favoritesClientId", "") === "") {
+        skyCopyKickoffConfig(widget, source);
     }
     widget.currentConfigGroup = ["General"];
     widget.writeConfig("icon", icon);
@@ -851,12 +874,16 @@ mod tests {
         assert!(js.find("knownPanelTypes") < js.find("new Panel("));
         assert!(js.contains("if (ws[j].readConfig(\"icon\") === icon) { ws[j].remove(); }"));
         assert!(js.find("host.addWidget(plugin)") < js.rfind("skyRetireDesktopKickoff(idx, icon)"));
-        // the copy loop, the client id marker, the blank icon
-        assert_eq!(js.matches("writeConfig(").count(), 3);
+        // the popup size, the copy loop, the client id marker, the blank icon
+        assert_eq!(js.matches("writeConfig(").count(), 4);
         // a desktop copy, and the stock widgets of the launcher panel after the new one is written
         assert_eq!(js.matches(".remove()").count(), 2);
         assert!(js.find("widget.reloadConfig()") < js.find("olds[o].remove()"));
-        assert!(js.find("skyCopyKickoffConfig(widget, olds[0])") < js.find("widget.writeConfig(\"icon\", icon)"));
+        assert!(js.find("skyCopyKickoffConfig(widget, source)") < js.find("widget.writeConfig(\"icon\", icon)"));
+        // owner 16.12: no stock kickoff in the launcher panel -> the marked desktop copy of the same screen is the source, read
+        // before the desktop copies are retired
+        assert!(js.contains("var source = olds.length > 0 ? olds[0] : skyDesktopKickoff(idx, icon);"));
+        assert!(js.find("var source =") < js.rfind("skyRetireDesktopKickoff(idx, icon)"));
         assert!(js.contains("knownWidgetTypes.indexOf(plugin) < 0"));
         assert!(js.find("knownWidgetTypes") < js.find("new Panel("), "no panel is made for a package plasmashell does not know");
     }
