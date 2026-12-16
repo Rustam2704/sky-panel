@@ -260,3 +260,49 @@ pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &st
     let style = style(ui, 10.0, sky.foreground, dpr);
     text(ui, pm, value_text, (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
 }
+
+/// One scale for every dropdown menu (owner 16.12: important text was small, unimportant text big, every menu sized on its
+/// own). Text sizes in points by rank, spacing in logical px; a menu takes its sizes from here, never its own numbers.
+#[allow(dead_code)] // the menus move onto it one by one (16.12 waves); the last wave removes this
+pub mod scale {
+    /// The one value the menu is opened for (battery level, the clock menu's date line, the current temperature).
+    pub const VALUE_PT: f64 = 15.0;
+    /// A row's name: a network, a device, a mode, an action.
+    pub const TITLE_PT: f64 = 11.0;
+    /// Labels of switches, buttons, numbers beside a slider.
+    pub const BODY_PT: f64 = 10.0;
+    /// What explains a row: descriptions, states, section names, footers.
+    pub const CAPTION_PT: f64 = 9.0;
+    /// The inside edge of a menu: every first column starts here, every last column ends here.
+    pub const PAD: f64 = 16.0;
+    /// Between rows of one list.
+    pub const GAP: f64 = 4.0;
+    /// Between groups (header, list, switches, footer).
+    pub const GROUP: f64 = 14.0;
+    /// A one-line row (switch, action, network, device).
+    pub const ROW: f64 = 36.0;
+    /// A two-line row (title over a caption).
+    pub const ROW2: f64 = 48.0;
+    /// A button's height; a square icon button is `BUTTON x BUTTON`.
+    pub const BUTTON: f64 = 32.0;
+    /// An icon inside a row or a button.
+    pub const ICON: f64 = 20.0;
+    /// Corner radius of rows, buttons and fields.
+    pub const RADIUS: f64 = 6.0;
+    /// The fill of a chosen row: the accent this strong over the menu.
+    pub const CHOSEN_ALPHA: f64 = 0.22;
+}
+
+#[allow(dead_code)]
+/// Secondary text: a caption must stay readable (about 5:1 on the menu), `muted` alone is only for what is disabled.
+pub fn secondary(sky: &Sky) -> [u8; 3] {
+    let mix = |a: u8, b: u8| ((f64::from(a) * 0.6 + f64::from(b) * 0.4).round()) as u8;
+    [mix(sky.muted[0], sky.text[0]), mix(sky.muted[1], sky.text[1]), mix(sky.muted[2], sky.text[2])]
+}
+
+#[allow(dead_code)]
+/// A chosen row: an accent tint and a 3 px accent bar at its left edge, so the text keeps its own colours.
+pub fn chosen_row(pm: &mut Pixmap, r: R, sky: &Sky, dpr: f64) {
+    fill(pm, r, scale::RADIUS, sky.accent, scale::CHOSEN_ALPHA, dpr);
+    fill(pm, (r.0, r.1 + 6.0, 3.0, (r.3 - 12.0).max(0.0)), 1.5, sky.light, 1.0, dpr);
+}
