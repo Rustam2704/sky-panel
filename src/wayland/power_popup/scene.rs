@@ -11,7 +11,7 @@ const MARGIN: f64 = 16.0;
 const INNER: f64 = 540.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Hit { Slider(usize), Mode(Mode), Touchpad, Touchscreen, TurnOff, Cancel, Gear }
+pub enum Hit { Slider(usize), Mode(Mode), Touchpad, Touchscreen(usize), TurnOff, Cancel, Gear }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
@@ -41,6 +41,25 @@ pub struct View<'a> {
     pub snapshot: &'a PowerSnapshot,
     pub warning: Option<Hit>,
     pub dragging: Option<(usize, u32)>,
+    /// The outputs' connector and description (`eDP-1`, `Built-in Screen`): the name of each touchscreen's screen.
+    pub screens: &'a [(String, String)],
+}
+
+/// The input switches in the menu's order with their state: the touchpad, then each touchscreen.
+pub fn inputs(snap: &PowerSnapshot) -> Vec<(Hit, bool)> {
+    snap.touchpad.map(|on| (Hit::Touchpad, on)).into_iter()
+        .chain(snap.touchscreens.iter().enumerate().map(|(i, t)| (Hit::Touchscreen(i), t.on))).collect()
+}
+
+/// A switch's text. With two touchscreens or more each names its screen as the compositor describes it (the same name the
+/// display settings show), the connector when there is no description, the device when it is mapped to no screen.
+fn input_label(hit: &Hit, snap: &PowerSnapshot, screens: &[(String, String)], s: &Strings) -> String {
+    let Hit::Touchscreen(i) = hit else { return s.t("power.touchpad").to_string() };
+    let base = s.t("power.touchscreen");
+    let Some(touch) = snap.touchscreens.get(*i).filter(|_| snap.touchscreens.len() >= 2) else { return base.to_string() };
+    let screen = screens.iter().find(|(name, _)| *name == touch.output).map(|(_, description)| description.as_str()).filter(|d| !d.is_empty())
+        .unwrap_or(if touch.output.is_empty() { touch.device.as_str() } else { touch.output.as_str() });
+    format!("{base} · {screen}")
 }
 
 /// The mode rows: the mode, its title, the key of its description in `strings/<lang>.json` (the TLP profiles of this machine).
@@ -100,8 +119,7 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         focus.push(hit);
         y += 50.0;
     }
-    let switches = [(Hit::Touchpad, snap.touchpad, "power.touchpad"), (Hit::Touchscreen, snap.touchscreen, "power.touchscreen")];
-    let present: Vec<_> = switches.into_iter().filter_map(|(hit, state, key)| state.map(|on| (hit, on, key))).collect();
+    let present = inputs(snap);
     if !present.is_empty() { y += 12.0; }
     if view.warning.is_some() {
         label(&mut items, s.t("power.input.warning").to_string(), (MARGIN, y, INNER, 18.0), 9.0, true);
@@ -112,9 +130,9 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         }
         y += present.len() as f64 * 38.0 + (present.len().saturating_sub(1)) as f64 * 12.0;
     } else {
-        for (i, (hit, on, key)) in present.into_iter().enumerate() {
+        for (i, (hit, on)) in present.into_iter().enumerate() {
             if i > 0 { y += 12.0; }
-            items.push(Item { rect: (MARGIN, y, INNER, 38.0), draw: Draw::Switch { label: s.t(key).to_string(), on }, hit: Some(hit.clone()) });
+            items.push(Item { rect: (MARGIN, y, INNER, 38.0), draw: Draw::Switch { label: input_label(&hit, snap, view.screens, s), on }, hit: Some(hit.clone()) });
             focus.push(hit);
             y += 38.0;
         }

@@ -25,13 +25,15 @@ pub struct PowerMenu {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<usize>,
+    /// The outputs' connector and description, set by the application before each opening (the touchscreens' names).
+    pub(crate) screens: Vec<(String, String)>,
     #[cfg(test)]
     sent: Vec<PowerCommand>,
 }
 
 impl Default for PowerMenu {
     fn default() -> Self {
-        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() }
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, screens: Vec::new(), #[cfg(test)] sent: Vec::new() }
     }
 }
 
@@ -51,7 +53,7 @@ impl PowerMenu {
     }
 
     fn scene(&self) -> Scene {
-        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging }, &self.strings)
+        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging, screens: &self.screens }, &self.strings)
     }
     fn send(&mut self, command: PowerCommand) {
         #[cfg(test)] self.sent.push(command.clone());
@@ -76,10 +78,12 @@ impl PowerMenu {
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
             Hit::Mode(mode) if !self.snapshot.mode_busy && self.snapshot.mode != mode && self.snapshot.active != Some(mode) => self.send(PowerCommand::SetMode(mode)),
-            Hit::Touchpad | Hit::Touchscreen => {
-                let (current, other) = if hit == Hit::Touchpad { (self.snapshot.touchpad, self.snapshot.touchscreen) } else { (self.snapshot.touchscreen, self.snapshot.touchpad) };
-                if let Some(on) = current {
-                    if on && other == Some(false) { self.warning = Some(hit); self.focus = None; }
+            Hit::Touchpad | Hit::Touchscreen(_) => {
+                // turning off the last input that is still on leaves only the keyboard: asked first
+                let inputs = scene::inputs(&self.snapshot);
+                if let Some(on) = inputs.iter().find(|(h, _)| *h == hit).map(|(_, on)| *on) {
+                    let others: Vec<bool> = inputs.iter().filter(|(h, _)| *h != hit).map(|(_, on)| *on).collect();
+                    if on && !others.is_empty() && others.iter().all(|other| !other) { self.warning = Some(hit); self.focus = None; }
                     else { self.switch(hit, !on); }
                 }
             }
@@ -96,7 +100,12 @@ impl PowerMenu {
     fn switch(&mut self, hit: Hit, on: bool) {
         match hit {
             Hit::Touchpad => { self.snapshot.touchpad = Some(on); self.send(PowerCommand::SetTouchpad(on)); }
-            Hit::Touchscreen => { self.snapshot.touchscreen = Some(on); self.send(PowerCommand::SetTouchscreen(on)); }
+            Hit::Touchscreen(i) => {
+                let Some(touch) = self.snapshot.touchscreens.get_mut(i) else { return };
+                touch.on = on;
+                let device = touch.device.clone();
+                self.send(PowerCommand::SetTouchscreen { device, on });
+            }
             _ => {}
         }
     }

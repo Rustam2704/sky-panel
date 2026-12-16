@@ -56,14 +56,20 @@ pub struct PowerSnapshot {
     pub mode_busy: bool,
     pub mode_failed: bool,
     pub touchpad: Option<bool>,
-    pub touchscreen: Option<bool>,
+    /// One switch per touchscreen (owner 16.12: the UX582 has two, the main screen's and the ScreenPad's), main screens first.
+    pub touchscreens: Vec<Touchscreen>,
 }
 
+/// A touchscreen as KWin names it: its device (`event8`), the output it is mapped to (`eDP-1`; empty when unmapped) and whether
+/// it takes input.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PowerCommand { SetBrightness { display: String, raw: i32 }, SetMode(Mode), SetTouchpad(bool), SetTouchscreen(bool) }
+pub struct Touchscreen { pub device: String, pub output: String, pub on: bool }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InputDevice { pub name: String, pub touchpad: bool, pub touchscreen: bool, pub enabled: bool }
+pub enum PowerCommand { SetBrightness { display: String, raw: i32 }, SetMode(Mode), SetTouchpad(bool), SetTouchscreen { device: String, on: bool } }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputDevice { pub name: String, pub touchpad: bool, pub touchscreen: bool, pub enabled: bool, pub output: String }
 
 /// TLP's own record of the power profile: the one it applied last and the one it assigns to the power source of that run
 /// (`TLP_PROFILE_AC` / `TLP_PROFILE_BAT`; `None` for an unknown source or an unreadable configuration).
@@ -81,13 +87,21 @@ pub trait PowerBus: Send + Sync {
     fn input_devices(&self) -> Result<Vec<InputDevice>, String>;
     fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String>;
     fn set_input_enabled(&self, device: &str, enabled: bool) -> Result<(), String>;
-    /// Forward D-Bus signals, including owner changes. This call may block for the bus lifetime.
-    fn subscribe(&self, events: mpsc::Sender<()>) -> Result<(), String>;
+    /// Arms every watch before it returns (a change made after the return is seen) and forwards the changes from threads of
+    /// its own: `Layout` for the displays and input devices and their services' owners, `Values` for battery, profile and TLP.
+    fn subscribe(&self, events: mpsc::Sender<Change>) -> Result<(), String>;
 }
+
+/// What a signal may have changed. The menu's rows (displays, input devices) are kept current while it is closed, so its
+/// first opening has its height (owner 16.12: the panel started before PowerDevil, the closed menu ignored PowerDevil's
+/// arrival, and the first opening was 443 px tall instead of 666 — the old build closed it at once); the values are read
+/// only while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change { Layout, Values }
 
 pub struct PowerHandle { tx: mpsc::Sender<Message>, latest: Arc<Mutex<PowerSnapshot>> }
 
-enum Message { Command(PowerCommand), Visible(bool), Event }
+enum Message { Command(PowerCommand), Visible(bool), Event(Change) }
 
 impl PowerHandle {
     /// Start the model on its own thread; `wake` follows only a changed snapshot.
@@ -144,6 +158,15 @@ fn device_state(devices: &[InputDevice], predicate: impl Fn(&InputDevice) -> boo
     found.then_some(enabled)
 }
 
+/// The touchscreens in the menu's order: mapped to a main-screen connector first (eDP, LVDS, DSI), then by output, unmapped last.
+fn touchscreens(devices: &[InputDevice]) -> Vec<Touchscreen> {
+    let mut list: Vec<Touchscreen> = devices.iter().filter(|d| d.touchscreen)
+        .map(|d| Touchscreen { device: d.name.clone(), output: d.output.clone(), on: d.enabled }).collect();
+    let main = |output: &str| ["eDP", "LVDS", "DSI"].iter().any(|prefix| output.starts_with(prefix));
+    list.sort_by(|a, b| (a.output.is_empty(), !main(&a.output), &a.output, &a.device).cmp(&(b.output.is_empty(), !main(&b.output), &b.output, &b.device)));
+    list
+}
+
 struct Worker {
     bus: Arc<dyn PowerBus>,
     tx: mpsc::Sender<Message>,
@@ -162,20 +185,16 @@ impl Worker {
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
         let (events, event_rx) = mpsc::channel();
-        let bus = Arc::clone(&self.bus);
-        thread::spawn(move || {
-            if let Err(error) = bus.subscribe(events) { log::warn("power-menu", &[("what", "subscribe"), ("error", &error)]); }
-        });
+        // armed before the first read: a display or device that appears between the read and the watch is not missed
+        if let Err(error) = self.bus.subscribe(events) { log::warn("power-menu", &[("what", "subscribe"), ("error", &error)]); }
         let tx = self.tx.clone();
         thread::spawn(move || {
-            while event_rx.recv().is_ok() {
-                if tx.send(Message::Event).is_err() { break; }
+            while let Ok(change) = event_rx.recv() {
+                if tx.send(Message::Event(change)).is_err() { break; }
             }
         });
         // No profile is applied at start: tlp.service applied one at boot and TLP's udev rule on each charger change.
-        self.read_mode();
-        self.read_displays();
-        self.read_devices();
+        self.read_visible();
         self.publish();
         let mut pending = VecDeque::new();
         loop {
@@ -224,7 +243,7 @@ impl Worker {
     fn read_devices(&mut self) {
         if let Some(devices) = self.read("input-devices", |bus| bus.input_devices()) {
             self.snapshot.touchpad = device_state(&devices, |d| d.touchpad);
-            self.snapshot.touchscreen = device_state(&devices, |d| d.touchscreen);
+            self.snapshot.touchscreens = touchscreens(&devices);
             self.devices = devices;
         }
     }
@@ -244,7 +263,9 @@ impl Worker {
                 self.read_visible();
             }
             Message::Visible(false) => self.visible = false,
-            Message::Event => { if self.visible { self.read_visible(); } }
+            Message::Event(_) if self.visible => self.read_visible(),
+            Message::Event(Change::Layout) => { self.read_displays(); self.read_devices(); }
+            Message::Event(Change::Values) => {}
             Message::Command(command) => self.command(command),
         }
         self.publish();
@@ -271,13 +292,18 @@ impl Worker {
                 self.snapshot.mode_busy = false;
                 self.snapshot.mode_failed = !success;
             }
-            PowerCommand::SetTouchpad(on) => self.set_inputs(on, true),
-            PowerCommand::SetTouchscreen(on) => self.set_inputs(on, false),
+            PowerCommand::SetTouchpad(on) => {
+                let names = self.devices.iter().filter(|d| d.touchpad).map(|d| d.name.clone()).collect();
+                self.set_inputs(names, on);
+            }
+            PowerCommand::SetTouchscreen { device, on } => {
+                let names = self.devices.iter().filter(|d| d.touchscreen && d.name == device).map(|d| d.name.clone()).collect();
+                self.set_inputs(names, on);
+            }
         }
     }
 
-    fn set_inputs(&mut self, on: bool, touchpad: bool) {
-        let names: Vec<String> = self.devices.iter().filter(|d| if touchpad { d.touchpad } else { d.touchscreen }).map(|d| d.name.clone()).collect();
+    fn set_inputs(&mut self, names: Vec<String>, on: bool) {
         for name in names {
             match self.bus.set_input_enabled(&name, on) {
                 Ok(()) => { if let Some(device) = self.devices.iter_mut().find(|d| d.name == name) { device.enabled = on; } }
@@ -285,7 +311,7 @@ impl Worker {
             }
         }
         self.snapshot.touchpad = device_state(&self.devices, |d| d.touchpad);
-        self.snapshot.touchscreen = device_state(&self.devices, |d| d.touchscreen);
+        self.snapshot.touchscreens = touchscreens(&self.devices);
     }
 
     fn publish(&self) {
@@ -320,7 +346,7 @@ mod event_tests {
         fn input_devices(&self) -> Result<Vec<InputDevice>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(Vec::new()) }
         fn set_brightness(&self, _: &str, _: i32) -> Result<(), String> { Ok(()) }
         fn set_input_enabled(&self, _: &str, _: bool) -> Result<(), String> { Ok(()) }
-        fn subscribe(&self, _: mpsc::Sender<()>) -> Result<(), String> { Ok(()) }
+        fn subscribe(&self, _: mpsc::Sender<Change>) -> Result<(), String> { Ok(()) }
     }
 
     fn worker(bus: Arc<FakeBus>) -> Worker {
@@ -335,7 +361,7 @@ mod event_tests {
         worker.handle(Message::Visible(true));
         let battery = Battery { percent: Some(75), status: BatteryStatus::Discharging, health: Some(98) };
         *bus.state.lock().unwrap() = (Some(battery.clone()), Mode::Balanced);
-        worker.handle(Message::Event);
+        worker.handle(Message::Event(Change::Values));
         assert_eq!(worker.snapshot.battery, Some(battery));
         assert_eq!(worker.snapshot.mode, Mode::Balanced);
     }
@@ -347,7 +373,17 @@ mod event_tests {
         worker.handle(Message::Visible(true));
         worker.handle(Message::Visible(false));
         let before = bus.reads.load(Ordering::SeqCst);
-        worker.handle(Message::Event);
+        worker.handle(Message::Event(Change::Values));
         assert_eq!(bus.reads.load(Ordering::SeqCst), before);
+    }
+
+    // owner 16.12: displays and devices that appear while the menu is closed are read then, battery and profile are not
+    #[test]
+    fn closed_layout_event_reads_displays_and_devices_only() {
+        let bus = Arc::new(FakeBus::default());
+        let mut worker = worker(Arc::clone(&bus));
+        let before = bus.reads.load(Ordering::SeqCst);
+        worker.handle(Message::Event(Change::Layout));
+        assert_eq!(bus.reads.load(Ordering::SeqCst), before + 2, "displays and input devices");
     }
 }

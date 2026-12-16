@@ -39,7 +39,7 @@ impl PowerBus for Fake {
     fn set_input_enabled(&self, device: &str, enabled: bool) -> Result<(), String> {
         self.input_writes.lock().unwrap().push((device.into(), enabled)); Ok(())
     }
-    fn subscribe(&self, _events: mpsc::Sender<()>) -> Result<(), String> { Ok(()) }
+    fn subscribe(&self, _events: mpsc::Sender<Change>) -> Result<(), String> { Ok(()) }
 }
 fn handle(fake: Arc<Fake>) -> (PowerHandle, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
@@ -57,7 +57,10 @@ fn display(name: &str, internal: bool) -> Display {
     Display { name: name.into(), label: name.into(), internal, brightness: 0, max: 100 }
 }
 fn device(name: &str, touchpad: bool, touchscreen: bool, enabled: bool) -> InputDevice {
-    InputDevice { name: name.into(), touchpad, touchscreen, enabled }
+    InputDevice { name: name.into(), touchpad, touchscreen, enabled, output: String::new() }
+}
+fn screen(name: &str, output: &str, enabled: bool) -> InputDevice {
+    InputDevice { output: output.into(), ..device(name, false, true, enabled) }
 }
 
 #[test]
@@ -170,6 +173,34 @@ fn touchpad_state_and_writes() {
     handle.command(PowerCommand::SetTouchpad(true));
     await_snapshot(&handle, &rx, |s| s.touchpad == Some(true));
     assert_eq!(*fake.input_writes.lock().unwrap(), vec![("p1".into(), true), ("p2".into(), true)]);
+}
+
+// owner 16.12: the UX582 has two touchscreens (main screen and ScreenPad); each has its own switch, the main screen's first
+#[test]
+fn each_touchscreen_switches_alone() {
+    let fake = Arc::new(Fake::default());
+    *fake.devices.lock().unwrap() = vec![screen("event14", "DP-1", true), device("event20", true, false, true), screen("event8", "eDP-1", true), screen("event3", "", true)];
+    let (handle, rx) = handle(Arc::clone(&fake));
+    let order = |s: &PowerSnapshot| s.touchscreens.iter().map(|t| (t.device.clone(), t.on)).collect::<Vec<_>>();
+    let first = await_snapshot(&handle, &rx, |s| s.touchscreens.len() == 3);
+    assert_eq!(order(&first), [("event8".into(), true), ("event14".into(), true), ("event3".into(), true)]);
+    handle.command(PowerCommand::SetTouchscreen { device: "event14".into(), on: false });
+    let after = await_snapshot(&handle, &rx, |s| s.touchscreens.get(1).is_some_and(|t| !t.on));
+    assert_eq!(order(&after), [("event8".into(), true), ("event14".into(), false), ("event3".into(), true)]);
+    assert_eq!(after.touchpad, Some(true));
+    assert_eq!(*fake.input_writes.lock().unwrap(), vec![("event14".into(), false)]);
+}
+
+// owner 16.12: the snapshot has the displays before the first opening (the start reads them; the watch is armed first)
+#[test]
+fn the_start_reads_every_fact_once() {
+    let fake = Arc::new(Fake::default());
+    *fake.displays.lock().unwrap() = vec![display("display2", true), display("display8", false)];
+    *fake.devices.lock().unwrap() = vec![screen("event8", "eDP-1", true)];
+    let (handle, rx) = handle(Arc::clone(&fake));
+    let snapshot = await_snapshot(&handle, &rx, |s| !s.displays.is_empty());
+    assert_eq!(snapshot.displays.len(), 2);
+    assert_eq!(snapshot.touchscreens.len(), 1);
 }
 
 #[test]

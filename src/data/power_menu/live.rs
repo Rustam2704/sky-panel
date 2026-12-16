@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::Value;
-use super::{Battery, BatteryStatus, Display, InputDevice, Mode, PowerBus, Profile};
+use super::{Battery, BatteryStatus, Change, Display, InputDevice, Mode, PowerBus, Profile};
 
 const BRIGHTNESS: &str = "org.kde.ScreenBrightness";
 const BRIGHTNESS_PATH: &str = "/org/kde/ScreenBrightness";
@@ -135,7 +135,9 @@ impl PowerBus for SystemPowerBus {
             let touchpad: bool = device.get_property("touchpad").map_err(err)?;
             let touchscreen: bool = device.get_property("touch").map_err(err)?;
             if touchpad || touchscreen {
-                devices.push(InputDevice { enabled: device.get_property("enabled").map_err(err)?, touchpad, touchscreen, name });
+                // the output a touchscreen is mapped to names its switch; a KWin without the property leaves it unnamed
+                let output = device.get_property::<String>("outputName").unwrap_or_default();
+                devices.push(InputDevice { enabled: device.get_property("enabled").map_err(err)?, touchpad, touchscreen, output, name });
             }
         }
         Ok(devices)
@@ -152,14 +154,14 @@ impl PowerBus for SystemPowerBus {
         let path = Self::input_path(device);
         Self::proxy(&connection, &owner, &path, PROPERTIES)?.call("Set", &(INPUT_DEVICE, "enabled", Value::from(enabled))).map_err(err)
     }
-    fn subscribe(&self, events: mpsc::Sender<()>) -> Result<(), String> {
+    fn subscribe(&self, events: mpsc::Sender<Change>) -> Result<(), String> {
         // `tlp` run by anyone else (a terminal, its own udev and systemd hooks on a power-source change) moves the active
         // profile without a signal: the file's change is the event (P200 e).
         match FileWatch::new(Path::new(TLP_STATE)) {
             Ok(watch) => {
                 let sender = events.clone();
                 std::thread::spawn(move || {
-                    if let Err(error) = watch.run(&sender) { crate::log::warn("power-menu", &[("what", "tlp-watch"), ("error", &error)]); }
+                    if let Err(error) = watch.run(&sender, Change::Values) { crate::log::warn("power-menu", &[("what", "tlp-watch"), ("error", &error)]); }
                 });
             }
             Err(error) => crate::log::warn("power-menu", &[("what", "tlp-watch"), ("error", &error)]),
@@ -175,11 +177,13 @@ impl PowerBus for SystemPowerBus {
             std::thread::spawn(move || {
                 for message in stream {
                     let Ok(message) = message else { break; };
-                    let relevant = if service == "org.freedesktop.DBus" {
-                        message.header().member().is_some_and(|member| member.as_str() == "NameOwnerChanged")
-                            && message.body().deserialize::<(String, String, String)>().is_ok_and(|(name, _, _)| name == BRIGHTNESS || name == KWIN)
-                    } else { true };
-                    if relevant && sender.send(()).is_err() { break; }
+                    let change = if service == "org.freedesktop.DBus" {
+                        let owner = message.header().member().is_some_and(|member| member.as_str() == "NameOwnerChanged")
+                            && message.body().deserialize::<(String, String, String)>().is_ok_and(|(name, _, _)| name == BRIGHTNESS || name == KWIN);
+                        owner.then_some(Change::Layout)
+                    // the root object announces displays and devices that come and go; a display's or device's own object, its values
+                    } else if message.header().path().is_some_and(|path| path.as_str() == namespace) { Some(Change::Layout) } else { Some(Change::Values) };
+                    if let Some(change) = change && sender.send(change).is_err() { break; }
                 }
             });
         }
@@ -197,7 +201,7 @@ impl PowerBus for SystemPowerBus {
                     let relevant = service != "org.freedesktop.UPower" || message.header().path().is_some_and(|path| {
                         path.as_str().contains("/battery_") || path.as_str().ends_with("/DisplayDevice")
                     });
-                    if relevant && sender.send(()).is_err() { break; }
+                    if relevant && sender.send(Change::Values).is_err() { break; }
                 }
             });
         }
@@ -263,8 +267,8 @@ impl FileWatch {
         }
     }
 
-    /// One `()` per batch of events that changed the file; returns when nobody receives them.
-    pub(super) fn run(mut self, events: &mpsc::Sender<()>) -> Result<(), String> {
+    /// One `what` per batch of events that changed the file; returns when nobody receives them.
+    pub(super) fn run<T: Copy>(mut self, events: &mpsc::Sender<T>, what: T) -> Result<(), String> {
         use rustix::fs::inotify::ReadFlags;
         use std::os::unix::ffi::OsStrExt;
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
@@ -288,7 +292,7 @@ impl FileWatch {
                 self.arm()?;
                 changed = true;
             }
-            if changed && events.send(()).is_err() { return Ok(()); }
+            if changed && events.send(what).is_err() { return Ok(()); }
         }
     }
 }
@@ -306,7 +310,7 @@ mod tlp_watch_tests {
         let file = base.join("tlp").join("last_pwr");
         let watch = FileWatch::new(&file).unwrap();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || watch.run(&tx));
+        std::thread::spawn(move || watch.run(&tx, ()));
         std::fs::create_dir(base.join("tlp")).unwrap();
         // sent after the directory itself is watched: the write below cannot fall between
         rx.recv_timeout(Duration::from_secs(3)).expect("the directory's arrival");

@@ -336,6 +336,10 @@ impl App {
         self.close_wifi();
         if kind == MenuKind::Audio { self.own_menu_audio_state(); }
         if kind == MenuKind::Ping { self.own_menus.ping.set_state(self.inputs.live.net_frame()); }
+        if kind == MenuKind::Power {
+            self.own_menus.power.screens = self.output_state.outputs().filter_map(|output| self.output_state.info(&output))
+                .filter_map(|info| Some((info.name?, info.description.unwrap_or_default()))).collect();
+        }
         let body = self.own_menus.body(kind);
         let _ = body.refresh();
         body.opened();

@@ -1,12 +1,19 @@
 use super::*;
-use crate::data::power_menu::{Display, Mode};
+use crate::data::power_menu::{Display, Mode, Touchscreen};
 
 fn sample(displays: usize, touchscreen: Option<bool>) -> PowerSnapshot {
     PowerSnapshot {
         displays: (0..displays).map(|i| Display { name: format!("display{i}"), label: format!("Display {i}"), internal: i == 0, brightness: 50, max: 100 }).collect(),
-        touchpad: Some(true), touchscreen,
+        touchpad: Some(true),
+        touchscreens: touchscreen.map(|on| Touchscreen { device: "event8".into(), output: "eDP-1".into(), on }).into_iter().collect(),
         ..PowerSnapshot::default()
     }
+}
+fn two_screens(main: bool, pad: bool) -> PowerMenu {
+    let mut menu = menu(2, Some(main));
+    menu.snapshot.touchscreens.push(Touchscreen { device: "event14".into(), output: "DP-1".into(), on: pad });
+    menu.screens = vec![("eDP-1".into(), "Built-in Screen".into()), ("DP-1".into(), "BOE DP-1".into())];
+    menu
 }
 fn menu(displays: usize, touchscreen: Option<bool>) -> PowerMenu {
     let mut menu = PowerMenu { snapshot: sample(displays, touchscreen), ..PowerMenu::default() };
@@ -29,7 +36,7 @@ fn layout_and_titles() {
         assert_eq!(one.rect(&Hit::Mode(mode)), Some((16.0, y, 540.0, 50.0)));
     }
     assert_eq!(one.rect(&Hit::Touchpad), Some((16.0, 349.0, 540.0, 38.0)));
-    assert_eq!(one.rect(&Hit::Touchscreen), Some((16.0, 399.0, 540.0, 38.0)));
+    assert_eq!(one.rect(&Hit::Touchscreen(0)), Some((16.0, 399.0, 540.0, 38.0)));
     assert_eq!(one.rect(&Hit::Gear), Some((522.0, 449.0, 34.0, 38.0)));
     let titles: Vec<_> = one.items.iter().filter_map(|i| if let scene::Draw::Mode { title, .. } = &i.draw { Some(*title) } else { None }).collect();
     assert_eq!(titles, ["Auto", "Turbo", "Balance", "Eco"]);
@@ -68,6 +75,29 @@ fn modes_and_switch_warning() {
     click(&mut warned, Hit::TurnOff);
     assert_eq!(warned.sent, [PowerCommand::SetTouchpad(false)]);
     assert_eq!(warned.warning, None);
+}
+
+// owner 16.12: two touchscreens, a switch each, named by their screen; the warning comes only for the last input still on
+#[test]
+fn two_touchscreens_switch_apart() {
+    let mut menu = two_screens(true, true);
+    let labels: Vec<_> = menu.scene().items.iter().filter_map(|i| if let scene::Draw::Switch { label, .. } = &i.draw { Some(label.clone()) } else { None }).collect();
+    assert_eq!(labels, ["Touchpad", "Touchscreen · Built-in Screen", "Touchscreen · BOE DP-1"]);
+    assert_eq!(menu.scene().height, 593 + 50, "one more switch row");
+    click(&mut menu, Hit::Touchscreen(1));
+    assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event14".into(), on: false }]);
+    assert!(menu.snapshot.touchscreens[0].on && !menu.snapshot.touchscreens[1].on);
+    click(&mut menu, Hit::Touchpad);
+    assert_eq!(menu.warning, None, "the main touchscreen is still on");
+    menu.snapshot.touchpad = Some(false);
+    click(&mut menu, Hit::Touchscreen(0));
+    assert_eq!(menu.warning, Some(Hit::Touchscreen(0)), "the last input still on");
+    click(&mut menu, Hit::TurnOff);
+    assert_eq!(menu.sent.last(), Some(&PowerCommand::SetTouchscreen { device: "event8".into(), on: false }));
+    let mut one = self::menu(1, Some(true));
+    one.screens = vec![("eDP-1".into(), "Built-in Screen".into())];
+    let label = one.scene().items.iter().find(|i| i.hit == Some(Hit::Touchscreen(0))).map(|i| i.draw.clone());
+    assert_eq!(label, Some(scene::Draw::Switch { label: "Touchscreen".into(), on: true }), "one touchscreen keeps the plain name");
 }
 
 // owner 26.11: on battery Auto runs Eco (TLP_PROFILE_BAT=SAV); the Eco row is lit with Auto, and a tap on it sends nothing
@@ -126,7 +156,7 @@ fn a_changed_height_resizes_the_open_window() {
 #[test]
 fn switch_text_and_switch_keep_their_insets() {
     let scene=menu(1,Some(true)).scene();
-    for hit in [Hit::Touchpad,Hit::Touchscreen] {
+    for hit in [Hit::Touchpad,Hit::Touchscreen(0)] {
         let r=scene.rect(&hit).expect("switch row");
         let label=crate::wayland::kit::switch_label_rect(r);
         assert!(label.0-r.0>=12.0);
@@ -147,7 +177,8 @@ fn pictures() {
     let mut warning = menu(1, Some(false));
     warning.warning = Some(Hit::Touchpad);
     let mut two = menu(2, Some(true));
-    for (name, menu) in [("power-one", &mut one), ("power-warning", &mut warning), ("power-two", &mut two)] {
+    let mut touch_two = two_screens(true, false);
+    for (name, menu) in [("power-one", &mut one), ("power-warning", &mut warning), ("power-two", &mut two), ("power-two-touchscreens", &mut touch_two)] {
         menu.render(&mut ui, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
     }
     for (name, hit) in [("power-mode-hover",Hit::Mode(Mode::Performance)),("power-chosen-hover",Hit::Mode(Mode::Auto)),("power-touchpad-hover",Hit::Touchpad)] {
@@ -159,7 +190,7 @@ fn pictures() {
 #[test]
 fn mode_descriptions_come_from_the_tlp_keys_of_every_language() {
     let snapshot = sample(1, Some(true));
-    let scene = scene::build(&scene::View { snapshot: &snapshot, warning: None, dragging: None }, &crate::data::strings::Strings::english());
+    let scene = scene::build(&scene::View { snapshot: &snapshot, warning: None, dragging: None, screens: &[] }, &crate::data::strings::Strings::english());
     let descriptions: Vec<_> = scene.items.iter().filter_map(|i| if let scene::Draw::Mode { description, .. } = &i.draw { Some(description.as_str()) } else { None }).collect();
     assert_eq!(descriptions, ["Performance on the charger, power saver on battery", "Full speed, turbo on", "Balanced speed and power use", "No turbo, CPU capped at 60 %, deepest PCIe power saving"]);
     for (lang, text) in [
