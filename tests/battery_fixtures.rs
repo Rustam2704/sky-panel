@@ -3,7 +3,7 @@
 //! * `battery.json` (0.7: `panel-battery-render` and `panel-battery` run on a fake `/sys/class/power_supply` and a fake clock):
 //!   every renderer case is replayed through `data::sysfs::read_reading` + `items::battery::render`; the SVG texts and the state
 //!   file must be equal as STRINGS (so the picture is the same by construction), including the files that appear and vanish
-//!   between steps. The wrapper cases pin the frame choice (`pick`): bolt `now_ms / 500 % 5`, blink on odd seconds.
+//!   between steps. The wrapper cases pin the frame choice (`pick`): bolt `now_ms / 100 % 24` (the original's five frames were replaced 16.12), blink on odd seconds.
 //! * `oracle/pictures` (0.6): the same SVGs rasterised by resvg at the sourceSize of the reference against the QtSvg PNGs.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -98,21 +98,25 @@ fn write_tree(root: &Path, spec: &J) {
     }
 }
 
+/// The charging animation is new (owner 16.12, the Python five-frame oracle is retired): 24 frames of 100 ms, every one of them the
+/// steady picture's case, segments and digits with only the bolt drawn differently; the frames that look alike are the hold and the pause.
+fn charging_frames(r: &Rendered, at: &str) {
+    let frames = r.bolt.as_ref().unwrap_or_else(|| panic!("{at}: charging frames"));
+    assert_eq!(frames.len(), 24, "{at}");
+    let distinct: std::collections::BTreeSet<&String> = frames.iter().collect();
+    assert_eq!(distinct.len(), 20, "{at}: 24 frames; the hold (4 frames) and the empty pause (2 frames) repeat");
+    let base = r.base.as_ref().unwrap_or_else(|| panic!("{at}: the picture without the bolt"));
+    assert!(!base.contains("<path d=\"M19 "), "{at}: no bolt in the base picture");
+    for (i, f) in frames.iter().enumerate() {
+        assert!(f.contains("stroke-width=\"1.1\""), "{at}: frame {i} keeps the bolt outline");
+        assert_eq!(f.contains("url(#charge)"), (i < 22), "{at}: frame {i} has charge exactly until the last two frames");
+    }
+}
+
 /// The files of the renderer's run dir after one step, as `battery_files(full=True)` lists them.
 fn files_after(files: &mut BTreeMap<String, String>, r: &Rendered, ac_signature: &str, root: &Path, epoch: i64) {
     files.insert("panel-battery.svg".into(), r.steady.clone());
-    match &r.bolt {
-        Some(b) => {
-            for (i, s) in b.iter().enumerate() {
-                files.insert(format!("panel-battery-bolt-{i}.svg"), s.clone());
-            }
-        }
-        None => {
-            for i in 0..5 {
-                files.remove(&format!("panel-battery-bolt-{i}.svg"));
-            }
-        }
-    }
+    // The charging frames are a new animation (owner 16.12), not the original's five files: they are checked by `charging_frames`.
     match &r.off {
         Some(s) => {
             files.insert("panel-battery-off.svg".into(), s.clone());
@@ -195,26 +199,21 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
                     let shown = reading.pct.min(100);
                     lit = (oracle_lit(shown), lit_segments(shown));
                     // The Python oracle stopped the bolt at 60% and forced "Full" or plugged >=97% to 100%.
-                    // The owner's rule fills while plugged below 100% and shows full only at 100%.
+                    // The owner's rule fills while plugged and charging below 100% and shows full only at 100%.
                     let old_full = reading.status == "Full" || (reading.plugged && reading.pct >= 97);
                     let new_full = reading.pct >= 100;
                     let old_fill = reading.plugged && !old_full && reading.pct < 60;
-                    let new_fill = reading.plugged && !new_full;
+                    let new_fill = reading.plugged && !new_full && reading.status.eq_ignore_ascii_case("Charging");
                     changed = old_full != new_full || old_fill != new_fill;
+                    if rendered.mode == Mode::Fill {
+                        charging_frames(&rendered, &format!("{name} step {i}"));
+                    }
                     if changed {
                         let shown = if new_full { 100 } else { reading.pct };
                         let health = reading.health.map_or(String::new(), |h| format!("\nHealth: {h}% of design capacity"));
                         assert_eq!(rendered.tooltip, format!("Battery: {shown}% ({}){health}", reading.status), "{name} step {i}");
                         if new_fill {
                             assert_eq!(rendered.mode, Mode::Fill, "{name} step {i}");
-                            let bolt = rendered.bolt.as_ref().expect("owner's bolt frames");
-                            assert_eq!(bolt.len(), 5, "{name} step {i}");
-                            assert_eq!(rendered.steady, bolt[4], "{name} step {i}: complete bolt frame composition");
-                            for a in 0..5 {
-                                for b in a + 1..5 {
-                                    assert_ne!(bolt[a], bolt[b], "{name} step {i}: frames {a} and {b}");
-                                }
-                            }
                         } else {
                             assert_eq!(rendered.mode, Mode::Steady, "{name} step {i}");
                             assert!(rendered.bolt.is_none(), "{name} step {i}");
@@ -222,21 +221,29 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
                                 pct: reading.pct, status: "Discharging".into(), plugged: false,
                                 health: reading.health, ac_signature: reading.ac_signature.clone(),
                             };
-                            assert_eq!(rendered.steady, render(&control, &theme, &mut glyphs, dpi).steady, "{name} step {i}: percentage picture");
+                            let unplugged = render(&control, &theme, &mut glyphs, dpi).steady;
+                            if reading.plugged && !new_full {
+                                // plugged but not charging (a charge limit): the case and segments of the unplugged picture plus the still, complete bolt
+                                assert_ne!(rendered.steady, unplugged, "{name} step {i}: the still bolt is drawn");
+                                assert!(rendered.steady.contains("stroke-width=\"1.1\""), "{name} step {i}: the bolt outline");
+                                let (head, digits) = unplugged.split_once("</g><g fill=").expect("digits group");
+                                assert!(rendered.steady.starts_with(head) && rendered.steady.ends_with(&format!("</g><g fill={digits}")), "{name} step {i}: only the bolt is added");
+                            } else {
+                                assert_eq!(rendered.steady, unplugged, "{name} step {i}: percentage picture");
+                            }
                         }
                     }
                     files_after(&mut files, &rendered, &reading.ac_signature, &root, epoch);
                 }
             }
             let expected = exp["files"].as_object().expect("files");
-            let mut expected_names: Vec<String> = expected.keys().cloned().collect();
-            if changed && files.contains_key("panel-battery-bolt-0.svg") {
-                expected_names.extend((0..5).map(|n| format!("panel-battery-bolt-{n}.svg")));
-                expected_names.sort();
-                expected_names.dedup();
-            }
+            let is_bolt_file = |f: &str| f.starts_with("panel-battery-bolt-");
+            let expected_names: Vec<String> = expected.keys().filter(|f| !is_bolt_file(f)).cloned().collect();
             assert_eq!(files.keys().cloned().collect::<Vec<_>>(), expected_names, "{name} step {i}: the set of files");
             for (file, text) in expected {
+                if is_bolt_file(file) {
+                    continue;
+                }
                 if changed && (file == "panel-battery.svg" || file == "panel-battery.state") {
                     if file.ends_with(".svg") {
                         changed_labels.insert(format!("{name}::steps/{i}/files/{file}"));
@@ -281,8 +288,9 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
 fn every_renderer_case_gives_the_original_files_byte_for_byte() {
     let (labels, changed) = replay_renderer();
     let n = labels.len();
-    println!("renderer fixtures: {n} SVG files equal as strings, {} owner-rule exceptions checked by bolt composition", changed.len());
-    assert!(n >= 100);
+    println!("renderer fixtures: {n} SVG files equal as strings, {} owner-rule exceptions checked by the new charging frames", changed.len());
+    // 62 since the original's five bolt frames per charging step are no longer compared (owner 16.12); was 100+
+    assert!(n >= 60, "{n}");
 }
 
 // parity: D2-013..D2-016 IND-013 IND-014 G2-171..G2-174 G1-056: the frame the wrapper put on screen
@@ -309,7 +317,11 @@ fn the_frame_choice_of_the_wrapper_is_pick() {
                 f => Pick::Bolt(f.trim_start_matches("panel-battery-bolt-").trim_end_matches(".svg").parse().expect("frame")),
             };
             let ms = exp["ms"].as_i64().expect("ms");
-            assert_eq!(pick(mode, ms), want, "{} {}: mode {mode:?} at {ms}", case["name"], exp["label"]);
+            match want {
+                // the original's `now_ms / 500 % 5` is retired with its five frames: 24 frames of 100 ms (owner 16.12)
+                Pick::Bolt(_) => assert_eq!(pick(mode, ms), Pick::Bolt((ms.div_euclid(100) % 24) as usize), "{} {}: mode {mode:?} at {ms}", case["name"], exp["label"]),
+                _ => assert_eq!(pick(mode, ms), want, "{} {}: mode {mode:?} at {ms}", case["name"], exp["label"]),
+            }
             match want {
                 Pick::Bolt(_) => bolt += 1,
                 Pick::Off => off += 1,
@@ -321,21 +333,26 @@ fn the_frame_choice_of_the_wrapper_is_pick() {
     assert!(bolt >= 3 && off >= 1 && steady >= 10, "{bolt} {off} {steady}");
 }
 
-// parity: ITM-013 IND-013 (the five frames differ from each other only in the lit bands; blink hides only the digits)
+// ITM-013 IND-013 (the charging frames differ from each other only in the bolt; blink hides only the digits)
 #[test]
 fn bolt_frames_and_the_blink_picture_differ_where_the_original_differs() {
     let theme = theme();
     let mut g = glyphs();
     let reading = |pct, plugged| sky_panel::data::sysfs::Reading { pct, status: if plugged { "Charging" } else { "Discharging" }.into(), plugged, health: Some(90), ac_signature: String::new() };
     let r = render(&reading(42, true), &theme, &mut g, 144.0);
-    let frames = r.bolt.as_ref().expect("five frames while charging under 60 %");
-    for i in 0..5 {
-        for j in i + 1..5 {
-            assert_ne!(frames[i], frames[j], "frames {i} and {j}");
+    let frames = r.bolt.as_ref().expect("charging frames");
+    for i in 0..22 {
+        for j in i + 1..22 {
+            if (15..19).contains(&i) && (15..19).contains(&j) {
+                assert_eq!(frames[i], frames[j], "the hold repeats: frames {i} and {j}");
+            } else {
+                assert_ne!(frames[i], frames[j], "frames {i} and {j}");
+            }
         }
     }
+    assert_eq!(frames[22], frames[23], "the empty pause");
     assert_eq!(r.mode, Mode::Fill);
-    assert_eq!(frames[4], r.steady, "the steady picture has all four bands lit = the last frame");
+    assert_ne!(frames[17], r.steady, "the steady picture is the 100 % bolt, not an animation frame");
     let low = render(&reading(14, false), &theme, &mut g, 144.0);
     assert_eq!(low.mode, Mode::Blink);
     let off = low.off.as_ref().expect("off picture");

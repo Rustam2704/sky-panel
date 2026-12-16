@@ -124,6 +124,17 @@ impl Panel {
     }
 }
 
+/// Equal size and pixels within 2 per channel at worst (measured: 1) (the layered picture and the one-SVG raster antialias the overlap alike up to rounding).
+fn close(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> bool {
+    if (a.width(), a.height()) != (b.width(), b.height()) {
+        return false;
+    }
+    let diffs: Vec<u32> = a.data().iter().zip(b.data()).map(|(x, y)| u32::from(x.abs_diff(*y))).collect();
+    let worst = diffs.iter().copied().max().unwrap_or(0);
+    let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len().max(1) as f64;
+    worst <= 2 && mean <= 0.01
+}
+
 fn same(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> bool {
     a.data() == b.data()
 }
@@ -172,19 +183,20 @@ fn plug_unplug_and_low_charge_follow_the_events_with_the_originals_pictures() {
         // what is on screen at the displayed second, over one blink / bolt period
         match rendered.mode {
             Mode::Fill => {
-                assert_eq!(panel.item.tick_period_ms(), Some(500));
+                assert_eq!(panel.item.tick_period_ms(), Some(100));
                 let frames = rendered.bolt.as_ref().unwrap();
                 let mut seen = Vec::new();
-                for k in 0..10 {
-                    let now = T0 + 500 * k;
+                for k in 0..48 {
+                    let now = T0 + 100 * k;
                     panel.item.tick(now);
                     let Pick::Bolt(f) = panel.item.current_pick() else { panic!("step {i}: bolt expected at {now}") };
-                    assert_eq!(f as i64, (now / 500) % 5, "step {i}: the wrapper's formula now_ms / 500 % 5");
-                    assert!(same(panel.item.shown().unwrap(), &panel.raster(&frames[f])), "step {i}: frame {f} pixels");
+                    assert_eq!(f as i64, (now / 100) % 24, "step {i}: now_ms / 100 % 24");
+                    // the item lays the cropped bolt layer over the static picture; the whole-SVG raster differs only at the antialiased overlap
+                    assert!(close(&panel.item.composed().unwrap(), &panel.raster(&frames[f])), "step {i}: frame {f} pixels");
                     seen.push(f);
                 }
-                assert_eq!(seen.len(), 10);
-                assert_eq!(seen[..5].iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "five different frames in 2.5 s");
+                assert_eq!(seen[..24].iter().collect::<std::collections::BTreeSet<_>>().len(), 24, "24 frame numbers in one 2.4 s cycle");
+                assert_eq!(seen[..24], seen[24..], "the cycle repeats");
             }
             Mode::Blink => {
                 assert_eq!(panel.item.tick_period_ms(), Some(1000));
@@ -269,7 +281,7 @@ fn battery_remove_and_upower_loss_and_recovery() {
     assert_eq!(panel.wake(Duration::from_secs(2)), Some(Wake::Owner));
     assert!(panel.on_wake(T0 + 30).is_some(), "the missed plug shows up");
     assert_eq!(panel.item.mode(), Some(Mode::Fill));
-    assert_eq!(panel.item.tick_period_ms(), Some(500));
+    assert_eq!(panel.item.tick_period_ms(), Some(100));
     // and the push path works again
     write_tree(&root, &serde_json::json!({"ADP1": {"online": "0\n"}, "BAT0": {"capacity": "13\n", "status": "Discharging\n"}}));
     up.changed(AC_PATH, DEVICE, &["Online"]);
