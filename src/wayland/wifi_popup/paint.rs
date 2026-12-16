@@ -4,16 +4,18 @@
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
-use super::kit::scale::{BODY_PT, CAPTION_PT, ICON, RADIUS, TITLE_PT};
-use super::kit::{self, Align, Look, R};
-use super::scene::{Draw, HEIGHT, Hit, ICON_CONNECT, ICON_DISCONNECT, Item, Scene, Tone, WIDTH};
+use super::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, RADIUS, TITLE_PT};
+use super::kit::{self, Align, ButtonKind, Look, R};
+use super::scene::{Draw, Hit, Item, Scene, Tone, WIDTH};
 use crate::render::text::TextStyle;
 use crate::wayland::surfaces::Ui;
 
-/// The inside of a row (the same as the scene's): text starts and last controls end this far from the row's edge.
-const INSET: f64 = 12.0;
 /// The column the signal strength is written in, right-aligned, so the numbers of all rows line up.
 const SIGNAL_COLUMN: f64 = 36.0;
+/// A row cut by the list's edge fades out over this much, so no row is ever seen cut in half.
+const FADE: f64 = 12.0;
+/// The theme that has the menu's icons.
+const ICONS: Option<&str> = Some("Sky-Dark-Icons");
 
 fn tone(ui: &Ui, tone: Tone) -> [u8; 3] {
     match tone {
@@ -49,10 +51,7 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             let style = kit::style(ui, BODY_PT, if *checked { sky.foreground } else { kit::secondary(&sky) }, dpr);
             kit::text(ui, pm, label, r, Align::Centre, &style);
         }
-        Draw::Gear => {
-            kit::pad(pm, r, RADIUS, look, &sky, dpr);
-            kit::icon(ui, pm, Some("Sky-Dark-Icons"), "preferences-system-symbolic", r, ICON as u32, dpr);
-        }
+        Draw::IconButton { icon, enabled } => kit::icon_button(ui, pm, r, ICONS, icon, Look { enabled: *enabled, ..look }, dpr),
         Draw::Label { text, tone: t, small } => {
             let style = kit::style(ui, if *small { CAPTION_PT } else { BODY_PT }, tone(ui, *t), dpr);
             kit::text(ui, pm, text, r, Align::Left, &style);
@@ -63,73 +62,46 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             two_lines(ui, pm, r, (title, &title_style), (caption, &caption_style));
         }
         Draw::Switch { on, enabled } => kit::switch(ui, pm, r, *on, *enabled, dpr),
-        Draw::Button { label, raised, icon, enabled, left } => {
+        Draw::Button { label, kind, enabled, left } => {
             let look = Look { enabled: *enabled, ..look };
-            let background = if *raised { sky.surface_raised } else { sky.background };
-            if *raised {
-                kit::control(pm, r, RADIUS, sky.surface_raised, look, &sky, dpr);
-            } else {
-                kit::pad(pm, r, RADIUS, look, &sky, dpr);
-            }
-            let faint = if *enabled { 1.0 } else { 0.35 };
-            let size = |name: &str| if name == ICON_CONNECT { ICON as u32 } else { 18 };
-            match *icon {
-                // disconnect is the connect icon with a cross through its centre
-                Some(ICON_DISCONNECT) => {
-                    kit::icon_faded(ui, pm, Some("Sky-Dark-Icons"), ICON_CONNECT, r, ICON as u32, faint, dpr);
-                    kit::cross(pm, r, 3.0, sky.danger, background, dpr);
-                }
-                Some(name) => kit::icon_faded(ui, pm, Some("Sky-Dark-Icons"), name, r, size(name), faint, dpr),
-                None => {}
-            }
-            if !label.is_empty() {
-                let colour = if !*enabled {
-                    sky.muted
-                } else if *raised {
-                    sky.foreground
-                } else if look.hover && matches!(it.hit, Some(Hit::BtForget(_))) {
-                    // forgetting a device is the one destructive button of the menu
-                    sky.danger
-                } else {
-                    sky.light
-                };
-                let style = kit::style(ui, BODY_PT, colour, dpr);
-                if *left {
-                    kit::text(ui, pm, label, (r.0 + INSET, r.1, r.2 - 2.0 * INSET, r.3), Align::Left, &style);
-                } else {
-                    kit::text(ui, pm, label, (r.0 + 8.0, r.1, r.2 - 16.0, r.3), Align::Centre, &style);
-                }
-            }
+            // a ghost button on the column's left edge is as wide as its text: the pad lights only what it is
+            let r = if *left && *kind == ButtonKind::Ghost { (r.0, r.1, kit::text_button_width(ui, label).min(r.2), r.3) } else { r };
+            kit::text_button(ui, pm, r, label, *kind, look, dpr);
         }
-        Draw::Net { name, caption, active, right, tone: t, lock } => {
+        Draw::Net { name, caption, caption_tone, active, right, tone: t, lock, reserve } => {
             if *active {
                 kit::chosen_row(pm, r, &sky, dpr);
             }
             kit::pad(pm, r, RADIUS, look, &sky, dpr);
-            let mut right_edge = r.0 + r.2 - INSET;
-            let mut style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);
-            style.tabular_figures = true;
-            let width = kit::text(ui, pm, right, (right_edge - 140.0, r.1, 140.0, r.3), Align::Right, &style);
-            right_edge -= width.max(SIGNAL_COLUMN);
+            // the plate reaches INSET out of the text column on both sides
+            let mut right_edge = r.0 + r.2 - INSET - reserve;
+            if !right.is_empty() {
+                let mut style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);
+                style.tabular_figures = true;
+                let width = kit::text(ui, pm, right, (right_edge - 140.0, r.1, 140.0, r.3), Align::Right, &style);
+                right_edge -= width.max(SIGNAL_COLUMN);
+            }
             if *lock {
                 kit::lock(pm, (right_edge - 8.0 - 5.0, r.1 + r.3 / 2.0), kit::secondary(&sky), dpr);
                 right_edge -= 8.0 + 10.0;
             }
             let rect = (r.0 + INSET, r.1, (right_edge - 12.0 - r.0 - INSET).max(0.0), r.3);
             let title_style = kit::style(ui, TITLE_PT, if *active { sky.foreground } else { sky.text }, dpr);
-            let caption_style = kit::style(ui, CAPTION_PT, sky.light, dpr);
+            let caption_style = kit::style(ui, CAPTION_PT, tone(ui, *caption_tone), dpr);
             two_lines(ui, pm, rect, (name, &title_style), (caption, &caption_style));
         }
-        Draw::Device { icon, name, state, tone: t, reserve } => {
+        Draw::Device { icon, name, state, tone: t, connected, reserve } => {
+            if *connected {
+                kit::chosen_row(pm, r, &sky, dpr);
+            }
             kit::pad(pm, r, RADIUS, look, &sky, dpr);
             // BlueZ names the full-colour icon; the menu shows the symbolic one when the theme has it
             let symbolic = format!("{icon}-symbolic");
-            let theme = Some("Sky-Dark-Icons");
-            let found = [symbolic.as_str(), icon.as_str(), "bluetooth-symbolic"].into_iter().find(|n| ui.icon_from(theme, n, ICON as u32, dpr).is_some());
+            let found = [symbolic.as_str(), icon.as_str(), "bluetooth-symbolic"].into_iter().find(|n| ui.icon_from(ICONS, n, ICON as u32, dpr).is_some());
             if let Some(found) = found {
-                kit::icon(ui, pm, theme, found, (r.0 + INSET, r.1, ICON, r.3), ICON as u32, dpr);
+                kit::icon(ui, pm, ICONS, found, (r.0 + INSET, r.1, ICON, r.3), ICON as u32, dpr);
             }
-            let x = r.0 + INSET + ICON + INSET;
+            let x = r.0 + INSET + ICON + 12.0;
             let rect = (x, r.1, (r.0 + r.2 - INSET - reserve - x).max(0.0), r.3);
             let title_style = kit::style(ui, TITLE_PT, sky.text, dpr);
             let state_style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);
@@ -160,11 +132,31 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
     }
 }
 
-/// The menu's picture at `dpr` (device size `WIDTH x HEIGHT` times `dpr`, rounded up).
+/// The list's picture fades to nothing over [`FADE`] at an edge that has more rows behind it (premultiplied pixels: every
+/// channel is scaled).
+fn fade(view: &mut Pixmap, top: bool, bottom: bool, dpr: f64) {
+    let (width, height) = (view.width() as usize, view.height() as usize);
+    let band = ((FADE * dpr).round() as usize).min(height / 2);
+    let stride = width * 4;
+    let data = view.data_mut();
+    for line in 0..band {
+        let keep = (line as f32 + 0.5) / band as f32;
+        let mut scale = |y: usize| data[y * stride..(y + 1) * stride].iter_mut().for_each(|c| *c = (f32::from(*c) * keep).round() as u8);
+        if top {
+            scale(line);
+        }
+        if bottom {
+            scale(height - 1 - line);
+        }
+    }
+}
+
+/// The menu's picture at `dpr` (device size `WIDTH x scene.height` times `dpr`, rounded up).
 pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Option<Pixmap> {
-    let mut pm = Pixmap::new((f64::from(WIDTH) * dpr).ceil() as u32, (f64::from(HEIGHT) * dpr).ceil() as u32)?;
+    let height = f64::from(scene.height);
+    let mut pm = Pixmap::new((f64::from(WIDTH) * dpr).ceil() as u32, (height * dpr).ceil() as u32)?;
     let sky = ui.sky.clone();
-    kit::boxed(&mut pm, (0.0, 0.0, f64::from(WIDTH), f64::from(HEIGHT)), 8.0, sky.background, 0.9, sky.border, dpr);
+    kit::boxed(&mut pm, (0.0, 0.0, f64::from(WIDTH), height), 8.0, sky.background, 0.9, sky.border, dpr);
     for it in &scene.fixed {
         item(ui, &mut pm, it, it.hit.is_some() && it.hit.as_ref() == hover, dpr);
     }
@@ -181,12 +173,13 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Opti
                 let moved = Item { rect, draw: it.draw.clone(), hit: it.hit.clone() };
                 item(ui, &mut view, &moved, it.hit.is_some() && it.hit.as_ref() == hover, dpr);
             }
+            fade(&mut view, scene.scroll > 0.0, scene.scroll < scene.max_scroll(), dpr);
             pm.draw_pixmap(ox as i32, oy as i32, view.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         if scene.max_scroll() > 0.0 {
             let bar = (list.3 * list.3 / scene.content).max(24.0);
             let y = list.1 + (list.3 - bar) * scene.scroll / scene.max_scroll();
-            kit::fill(&mut pm, (list.0 + list.2 + 4.0, y, 3.0, bar), 1.5, sky.muted, 1.0, dpr);
+            kit::fill(&mut pm, (list.0 + list.2 - 5.0, y, 3.0, bar), 1.5, sky.muted, 1.0, dpr);
         }
     }
     Some(pm)

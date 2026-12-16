@@ -27,9 +27,9 @@ run_scenario() {
     read -r _ wx wy <<<"$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | awk '$1 == "wifi"')"
     [[ -n ${wx:-} ]] || { echo 'FAIL: no hit-table area for wifi'; return 1; }
     open_menu() { n=$(log_n); finput left "$wx" "$wy"; wait_ev "$n" 'event=wifi-menu state=placed' 1 5 || { echo "FAIL: the menu did not open ($1)"; return 1; }; sleep "$pause"; }
-    # row <index>: the centre of the list's row (scene.rs: the list starts 16 px in and 124 px down, a row is 36 px, 4 px apart, none of
+    # row <index>: the centre of the list's row (scene.rs: the list starts 112 px down, its rows reach the whole width, a row is 36 px, 4 px apart, none of
     # the bench's networks is the one in use, whose row is taller)
-    row() { echo "$(( px + 16 + 184 )) $(( py + 124 + $1 * 40 + 18 ))"; }
+    row() { echo "$(( px + 16 + 184 )) $(( py + 112 + $1 * 40 + 18 ))"; }
 
     # --- open: placed under the item, 6 px under the panel ---------------------------------------------------------------------------
     mark 'open'; open_menu first || return 1
@@ -39,10 +39,10 @@ run_scenario() {
     expect_ev 0 'event=underline item=wifi on=true' 1 'the item is underlined while its menu is open' || rc=1
     expect_ev 0 'event=underline item=wifi on=false' 0 'and stays underlined' || rc=1
     shotm wifi-menu-open
-    # --- the refresh button: the status line says the scan is running (scene.rs: the 32x32 icon button left of the Wi-Fi switch, at 306 px
+    # --- the refresh button: the status line says the scan is running (scene.rs: the 32x32 icon button left of the Wi-Fi switch, at 294..326 px
     # in and 70 px down; the fake's LastScan stays -1, so the scan is shown for the whole 15 s wait) --------------
     mark 'refresh'; n=$(log_n)
-    finput left $(( px + 306 )) $(( py + 86 )); sleep "$pause"
+    finput left $(( px + 310 )) $(( py + 80 )); sleep "$pause"
     expect_ev "$n" 'event=wifi-menu click=rescan' 1 'the refresh button is clicked' || rc=1
     shotm wifi-menu-refresh
     # --- a saved network: one click, the exact profile, device and access point --------------------------------------------------------
