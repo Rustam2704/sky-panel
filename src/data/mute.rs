@@ -182,6 +182,14 @@ pub fn save_keys_record(record: &KeysRecord, env: &impl Fn(&str) -> Option<Strin
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     crate::atomic::replace(&path, &serde_json::to_vec(record).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
+/// An unreadable record is moved aside (`mute-keys.json.bad`, an older one there is replaced), never deleted: what it says may be
+/// the only trace of keys that were taken. Returns where it went.
+pub fn set_aside_keys_record(env: &impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let path = keys_record_path(env)?;
+    let aside = path.with_file_name("mute-keys.json.bad");
+    std::fs::rename(&path, &aside).map_err(|e| e.to_string())?;
+    Ok(aside)
+}
 pub fn delete_keys_record(env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
     match std::fs::remove_file(keys_record_path(env)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),

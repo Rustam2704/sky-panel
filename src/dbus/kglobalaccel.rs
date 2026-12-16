@@ -269,10 +269,7 @@ fn take_stock(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, b: &Bin
     let held = svc.stock_held(&id).map_err(|e| e.to_string())?;
     let Some(rest) = stock_keys(&held, b) else { return Ok(()) };
     let removed: Vec<Vec<i32>> = taken_from(&held, b).into_iter().map(|s| s.0).collect();
-    let mut record = match mute::load_keys_record(env) {
-        Ok(record) => record.unwrap_or_default(),
-        Err(e) => { log::warn("mute-keys-record-unreadable", &[("error", &e)]); mute::KeysRecord::default() }
-    };
+    let mut record = load_record(env).unwrap_or_default();
     record.add(stock, stock_friendly, &removed);
     mute::save_keys_record(&record, env)?;
     svc.set_stock(&id, rest).map_err(|e| e.to_string())?;
@@ -280,70 +277,117 @@ fn take_stock(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, b: &Bin
     Ok(())
 }
 
+/// The record, or `None` when there is none. One that cannot be read is moved aside with a log line (never deleted: it may be
+/// the only trace of taken keys) and counts as none; the real state is then found by [`adopt_orphans`].
+fn load_record(env: &impl Fn(&str) -> Option<String>) -> Option<mute::KeysRecord> {
+    match mute::load_keys_record(env) {
+        Ok(record) => record,
+        Err(e) => {
+            match mute::set_aside_keys_record(env) {
+                Ok(aside) => log::warn("mute-keys-record-unreadable", &[("error", &e), ("moved-to", &aside.to_string_lossy())]),
+                Err(e2) => log::warn("mute-keys-record-unreadable", &[("error", &e), ("move-failed", &e2)]),
+            }
+            None
+        }
+    }
+}
+
+fn record_exists(env: &impl Fn(&str) -> Option<String>) -> bool { !matches!(mute::load_keys_record(env), Ok(None)) }
+
 /// Give back exactly what the record says was taken, then delete the record. A recorded key goes back only when the stock action
 /// does not hold it already and no other action holds it now (the owner may have bound it elsewhere since); the panel's own mute
-/// actions are cleared first, as the service gives a key to no second action. A record that cannot be read is deleted (nothing can
-/// be returned from it); a failed call keeps the record for the next try.
+/// actions are cleared first, as the service gives a key to no second action. The record is deleted only when every recorded key
+/// is confirmed in place (the stock action is read again after the change); a failed or unconfirmed one keeps it for the next try.
 pub fn give_back_recorded(svc: &impl Service, env: &impl Fn(&str) -> Option<String>) {
-    let record = match mute::load_keys_record(env) {
-        Ok(Some(record)) => record,
-        Ok(None) => return,
-        Err(e) => {
-            log::warn("mute-keys-record-unreadable", &[("error", &e)]);
-            if let Err(e) = mute::delete_keys_record(env) { log::warn("mute-keys-record-delete-failed", &[("error", &e)]); }
-            return;
-        }
-    };
+    let Some(record) = load_record(env) else { return };
     for b in mute_bindings() {
         if let Err(e) = svc.clear_own(b) { log::info("shortcut-clear-failed", &[("action", b.action), ("error", &e.to_string())]); }
     }
     let mut failed = false;
     for taken in &record.taken {
         if let Err(e) = restore(svc, taken) {
-            log::warn("shortcut-give-back-failed", &[("from", &taken.stock), ("error", &e.to_string())]);
+            log::warn("shortcut-give-back-failed", &[("from", &taken.stock), ("error", &e)]);
             failed = true;
         }
     }
     if !failed && let Err(e) = mute::delete_keys_record(env) { log::warn("mute-keys-record-delete-failed", &[("error", &e)]); }
 }
 
-fn restore(svc: &impl Service, taken: &mute::TakenKeys) -> zbus::Result<()> {
+fn restore(svc: &impl Service, taken: &mute::TakenKeys) -> Result<(), String> {
     let id = stock_id(&taken.stock, &taken.stock_friendly);
-    let held = svc.stock_held(&id)?;
+    let held = svc.stock_held(&id).map_err(|e| e.to_string())?;
     let mut keys = held.clone();
+    let mut added = Vec::new();
     for seq in &taken.keys {
         let Some(&key) = seq.first() else { continue };
         if held.iter().any(|s| s.0.first() == Some(&key)) { continue; }
-        let free = match svc.holder(key)? {
+        let free = match svc.holder(key).map_err(|e| e.to_string())? {
             None => true,
             // the panel's own action is cleared above (or gone with the dead panel); the stock action never holds it (checked)
             Some((component, action)) => component == COMPONENT && mute_bindings().any(|b| b.action == action),
         };
-        if free { keys.push((seq.clone(),)); } else { log::info("shortcut-kept-elsewhere", &[("from", &taken.stock), ("key", &format!("{key:#x}"))]); }
+        if free { keys.push((seq.clone(),)); added.push(key); } else { log::info("shortcut-kept-elsewhere", &[("from", &taken.stock), ("key", &format!("{key:#x}"))]); }
     }
-    if keys.len() != held.len() {
-        svc.set_stock(&id, keys)?;
-        log::info("shortcut-given-back", &[("from", &taken.stock)]);
+    if added.is_empty() { return Ok(()); }
+    svc.set_stock(&id, keys).map_err(|e| e.to_string())?;
+    // a call without an error is not the keys back: the service is asked again
+    let now = svc.stock_held(&id).map_err(|e| e.to_string())?;
+    if let Some(key) = added.iter().find(|k| !now.iter().any(|s| s.0.first() == Some(*k))) {
+        return Err(format!("the key {key:#x} is not on the stock action after it was set"));
     }
+    log::info("shortcut-given-back", &[("from", &taken.stock)]);
     Ok(())
 }
 
-/// Before the first take of this process: a record that is still there is from a run that died without giving the keys back.
-fn repair(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, holding: &mut bool) {
-    if !*holding {
-        if matches!(mute::load_keys_record(env), Ok(None)) {
-            *holding = true;
-            return;
+/// What this process knows about the keys: whether it holds them, and whether the state it found at its start was looked at.
+#[derive(Default)]
+pub struct KeyState {
+    holding: bool,
+    checked: bool,
+}
+
+/// A death can leave the keys on the panel's own actions with the stock actions empty and no record to say so (the old build wrote
+/// none; a record that could not be read was moved aside): the record is made from the state itself, so that the give-back finds it.
+/// Only the default keys that the stock action lacks and the panel's own mute action holds count.
+fn adopt_orphans(svc: &impl Service, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let mut orphans = Vec::new();
+    for b in mute_bindings() {
+        let Does::Mute { stock, stock_friendly, .. } = b.does else { continue };
+        let held = svc.stock_held(&stock_id(stock, stock_friendly)).map_err(|e| e.to_string())?;
+        for key in b.keys {
+            if held.iter().any(|s| s.0.first() == Some(key)) { continue; }
+            if svc.holder(*key).map_err(|e| e.to_string())? == Some((COMPONENT.to_string(), b.action.to_string())) {
+                orphans.push((stock, stock_friendly, vec![*key, 0, 0, 0]));
+            }
         }
+    }
+    if orphans.is_empty() { return Ok(()); }
+    let mut record = load_record(env).unwrap_or_default();
+    for (stock, friendly, seq) in &orphans { record.add(stock, friendly, std::slice::from_ref(seq)); }
+    mute::save_keys_record(&record, env)?;
+    log::warn("mute-keys-orphans", &[("keys", &orphans.len().to_string())]);
+    Ok(())
+}
+
+/// Once per process, before the first change of the keys: whatever an earlier run that died left is given back (a record, or keys
+/// that only the state shows).
+fn reconcile(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
+    if held.checked { return; }
+    match adopt_orphans(svc, env) {
+        Ok(()) => held.checked = true,
+        // the service did not answer: asked again at the next change
+        Err(e) => log::warn("mute-keys-orphans-failed", &[("error", &e)]),
+    }
+    if record_exists(env) {
         log::warn("mute-keys-repair", &[]);
         give_back_recorded(svc, env);
-        *holding = true;
     }
 }
 
 /// The panel answers for mute: take the keys of both mute bindings and register them as the panel's own.
-fn take_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, holding: &mut bool) {
-    repair(svc, env, holding);
+fn take_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
+    reconcile(svc, env, held);
+    held.holding = true;
     for b in mute_bindings() {
         if let Err(e) = take_stock(svc, env, b) { log::warn("shortcut-take-failed", &[("action", b.action), ("error", &e)]); }
         if let Err(e) = register_binding(svc, b) { log::warn("shortcut-register-failed", &[("action", b.action), ("error", &e.to_string())]); }
@@ -351,13 +395,20 @@ fn take_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, holding:
 }
 
 /// The panel stops answering for mute: the recorded keys go back and its own mute actions are set inactive.
-fn release_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, holding: &mut bool) {
-    if !*holding && matches!(mute::load_keys_record(env), Ok(None)) { return; }
+fn release_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, held: &mut KeyState) {
+    reconcile(svc, env, held);
+    if !held.holding && !record_exists(env) { return; }
     give_back_recorded(svc, env);
     for b in mute_bindings() {
         if let Err(e) = svc.inactive(b) { log::warn("shortcut-inactive-failed", &[("action", b.action), ("error", &e.to_string())]); }
     }
-    *holding = false;
+    held.holding = false;
+}
+
+/// A connection for the calls of a stop or a change of the keys: the 2 s method timeout of the other short commands, so a
+/// kglobalacceld that does not answer cannot hold the caller (the panel's event loop in `Drop`) for longer; the record stays.
+pub fn connect_session_short() -> zbus::Result<Connection> {
+    super::connect_with_timeout(&zbus::address::Address::session()?, std::time::Duration::from_secs(2))
 }
 
 /// `sky-panel return-keys`, for a panel that died without giving the keys back (`ExecStopPost=`): the same record-based give-back
@@ -365,9 +416,15 @@ fn release_mute(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, holdi
 /// exit 0 - the record stays for the next start's repair.
 pub fn return_keys_main() -> i32 {
     if matches!(mute::load_keys_record(&process_env), Ok(None)) { return 0; }
-    let conn = zbus::address::Address::session().and_then(|a| super::connect_with_timeout(&a, std::time::Duration::from_secs(2)));
-    match conn {
-        Ok(conn) => give_back_recorded(&conn, &process_env),
+    let conn = match connect_session_short() {
+        Ok(conn) => conn,
+        Err(e) => { log::warn("return-keys-no-bus", &[("error", &e.to_string())]); return 0; }
+    };
+    // asked first, so that no call can start the service by name (the session may be ending); the next start repairs
+    let owner = || -> zbus::Result<bool> { Ok(DBusProxy::new(&conn)?.name_has_owner(NAME.try_into()?)?) };
+    match owner() {
+        Ok(true) => give_back_recorded(&conn, &process_env),
+        Ok(false) => log::warn("return-keys-no-service", &[]),
         Err(e) => log::warn("return-keys-no-bus", &[("error", &e.to_string())]),
     }
     0
@@ -421,13 +478,13 @@ fn register_binding(svc: &impl Service, b: &Binding) -> zbus::Result<()> {
 pub struct Duty {
     wanted: AtomicBool,
     closed: AtomicBool,
-    holding: Mutex<bool>,
+    holding: Mutex<KeyState>,
 }
 
 impl Duty {
-    pub fn new() -> Duty { Duty { wanted: AtomicBool::new(false), closed: AtomicBool::new(false), holding: Mutex::new(false) } }
+    pub fn new() -> Duty { Duty { wanted: AtomicBool::new(false), closed: AtomicBool::new(false), holding: Mutex::new(KeyState::default()) } }
     fn is_wanted(&self) -> bool { self.wanted.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) }
-    fn lock(&self) -> std::sync::MutexGuard<'_, bool> { self.holding.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+    fn lock(&self) -> std::sync::MutexGuard<'_, KeyState> { self.holding.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 }
 
 impl Default for Duty { fn default() -> Self { Self::new() } }
@@ -443,7 +500,7 @@ fn apply(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, duty: &Duty)
 pub fn register_all(svc: &impl Service, env: &impl Fn(&str) -> Option<String>, duty: &Duty) -> zbus::Result<()> {
     let mut holding = duty.lock();
     let wanted = duty.is_wanted();
-    if wanted { repair(svc, env, &mut holding); } else { release_mute(svc, env, &mut holding); }
+    if wanted { reconcile(svc, env, &mut holding); holding.holding = true; } else { release_mute(svc, env, &mut holding); }
     for b in &BINDINGS {
         if matches!(b.does, Does::Mute { .. }) {
             if !wanted { continue; }
@@ -474,16 +531,16 @@ pub fn set_inactive_all(svc: &impl Service, env: &impl Fn(&str) -> Option<String
 /// Where a key press goes: in the panel a calloop channel sender, in tests a std channel.
 pub type Emit = Box<dyn Fn(&'static Binding) + Send>;
 
-/// The running worker. Dropping it (the panel stops) gives the mute keys back and sets the actions inactive on a fresh connection.
+/// The running worker (its listener has no method timeout; the changes of the keys and the stop use `connect_short`). Dropping it (the panel stops) gives the mute keys back and sets the actions inactive on a fresh connection.
 pub struct Shortcuts {
     _thread: JoinHandle<()>,
-    connect: fn() -> zbus::Result<Connection>,
+    connect_short: fn() -> zbus::Result<Connection>,
     duty: Arc<Duty>,
 }
 
 impl Drop for Shortcuts {
     fn drop(&mut self) {
-        match (self.connect)() {
+        match (self.connect_short)() {
             Ok(conn) => set_inactive_all(&conn, &process_env, &self.duty),
             Err(e) => log::warn("shortcut-inactive-failed", &[("error", &e.to_string())]),
         }
@@ -492,14 +549,14 @@ impl Drop for Shortcuts {
 
 /// Start the worker on the session bus.
 pub fn spawn(emit: Emit, mute: Option<MuteControl>) -> std::io::Result<Shortcuts> {
-    spawn_with_mute(super::connect_session, emit, mute)
+    spawn_with_mute(super::connect_session, connect_session_short, emit, mute)
 }
 
 pub fn spawn_with(connect: fn() -> zbus::Result<Connection>, emit: Emit) -> std::io::Result<Shortcuts> {
-    spawn_with_mute(connect, emit, None)
+    spawn_with_mute(connect, connect, emit, None)
 }
 
-fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, emit: Emit, mute: Option<MuteControl>) -> std::io::Result<Shortcuts> {
+fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, connect_short: fn() -> zbus::Result<Connection>, emit: Emit, mute: Option<MuteControl>) -> std::io::Result<Shortcuts> {
     let duty = Arc::new(Duty::new());
     // The mute worker is the owner of "the panel answers for mute"; it tells this side, and the keys follow: taken when it
     // says yes, given back when it says no. The bus work of a change is done by this thread, never by the mute worker.
@@ -508,7 +565,7 @@ fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, emit: Emit, mute: 
         let duty = Arc::clone(&duty);
         move || {
             for () in changes {
-                match connect() {
+                match connect_short() {
                     Ok(conn) => apply(&conn, &process_env, &duty),
                     // the registration of the worker applies the state when the bus is back
                     Err(e) => log::warn("mute-keys-no-bus", &[("error", &e.to_string())]),
@@ -534,7 +591,7 @@ fn spawn_with_mute(connect: fn() -> zbus::Result<Connection>, emit: Emit, mute: 
             |_| {},
         );
     })?;
-    Ok(Shortcuts { _thread: thread, connect, duty })
+    Ok(Shortcuts { _thread: thread, connect_short, duty })
 }
 
 fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> {
@@ -691,6 +748,8 @@ mod tests {
         /// (component, action) -> keys
         held: std::cell::RefCell<std::collections::BTreeMap<(String, String), Vec<Seq>>>,
         calls: std::cell::RefCell<Vec<String>>,
+        /// keys the service takes without an error and does not apply
+        refuse: std::cell::RefCell<Vec<i32>>,
     }
     impl Fake {
         fn with_stock(mute: Vec<Seq>, mic: Vec<Seq>) -> Fake {
@@ -715,6 +774,7 @@ mod tests {
                 let other = self.held.borrow().iter().find(|(h, v)| **h != (id[0].to_string(), id[1].to_string()) && v.contains(k)).map(|(h, _)| h.clone());
                 assert!(other.is_none() || self.held.borrow()[&(id[0].to_string(), id[1].to_string())].contains(k), "{:?} is held by {other:?}", k.0);
             }
+            let keys: Vec<Seq> = keys.into_iter().filter(|k| !self.refuse.borrow().contains(&k.0[0])).collect();
             self.held.borrow_mut().insert((id[0].into(), id[1].into()), keys);
             Ok(())
         }
@@ -760,7 +820,7 @@ mod tests {
         assert_eq!(svc.keys("sky-panel", "mic-mute"), [A, B], "the panel owns both of its keys while it answers");
         let record = mute::load_keys_record(&env).unwrap().unwrap();
         assert_eq!(record.taken.iter().find(|t| t.stock == "mic_mute").unwrap().keys, [vec![A, 0, 0, 0]]);
-        let mut holding = true;
+        let mut holding = KeyState { holding: true, checked: true };
         release_mute(&svc, &env, &mut holding);
         // Meta+Volume Mute is not in the record: it is not added back (the old built-in list added it)
         assert_eq!(svc.keys("kmix", "mic_mute"), [other.0[0], A]);
@@ -778,7 +838,7 @@ mod tests {
         // the owner rebinds Volume Mute to another action while the panel runs (it is the panel's action that loses it)
         svc.held.borrow_mut().insert((COMPONENT.into(), "mute".into()), Vec::new());
         svc.held.borrow_mut().insert(("khotkeys".into(), "silence".into()), vec![seq(KEY_VOLUME_MUTE)]);
-        let mut holding = true;
+        let mut holding = KeyState { holding: true, checked: true };
         release_mute(&svc, &env, &mut holding);
         assert_eq!(svc.keys("kmix", "mute"), Vec::<i32>::new());
         assert_eq!(svc.keys("khotkeys", "silence"), [KEY_VOLUME_MUTE]);
@@ -851,5 +911,72 @@ mod tests {
         let before = svc.calls.borrow().len();
         give_back_recorded(&svc, &env);
         assert_eq!(svc.calls.borrow().len(), before, "no record: no call at all");
+    }
+
+    fn record_dir(dir: &crate::scratch::ScratchDir) -> std::path::PathBuf { dir.join(".local/state/sky-panel") }
+
+    // review 1: a call that returned without an error is not the keys back: the record stays until the service shows them
+    #[test]
+    fn the_record_stays_until_the_keys_are_confirmed_on_the_stock_action() {
+        let dir = crate::scratch::ScratchDir::new("keys-confirm");
+        let env = env(&dir);
+        let svc = Fake::with_stock(vec![seq(KEY_VOLUME_MUTE)], vec![seq(A), seq(B)]);
+        register_all(&svc, &env, &duty(true)).unwrap();
+        svc.refuse.borrow_mut().push(A);
+        give_back_recorded(&svc, &env);
+        assert_eq!(svc.keys("kmix", "mic_mute"), [B], "the service did not apply Mic Mute");
+        let record = mute::load_keys_record(&env).unwrap().expect("the record is kept");
+        assert!(record.taken.iter().any(|t| t.stock == "mic_mute" && t.keys.contains(&vec![A, 0, 0, 0])));
+        svc.refuse.borrow_mut().clear();
+        give_back_recorded(&svc, &env);
+        assert_eq!(svc.keys("kmix", "mic_mute"), [B, A]);
+        assert_eq!(mute::load_keys_record(&env), Ok(None));
+    }
+
+    // review 2a: an old build died with the keys on the panel's actions and wrote no record: the state itself is the record
+    #[test]
+    fn keys_left_on_the_panels_actions_without_a_record_are_returned() {
+        let dir = crate::scratch::ScratchDir::new("keys-orphans");
+        let env = env(&dir);
+        let svc = Fake::with_stock(Vec::new(), Vec::new());
+        svc.held.borrow_mut().insert((COMPONENT.into(), "mute".into()), vec![seq(KEY_VOLUME_MUTE)]);
+        svc.held.borrow_mut().insert((COMPONENT.into(), "mic-mute".into()), vec![seq(A), seq(B)]);
+        // the first thing this process finds out is that it does not answer for mute (or is not connected yet)
+        apply(&svc, &env, &duty(false));
+        assert_eq!(svc.keys("kmix", "mute"), [KEY_VOLUME_MUTE]);
+        assert_eq!(svc.keys("kmix", "mic_mute"), [A, B]);
+        assert_eq!(svc.keys(COMPONENT, "mute"), Vec::<i32>::new());
+        assert_eq!(mute::load_keys_record(&env), Ok(None));
+        // a key the stock action lacks and nobody of ours holds (the owner cleared it) is not invented
+        let svc = Fake::with_stock(Vec::new(), vec![seq(A)]);
+        apply(&svc, &env, &duty(false));
+        assert_eq!(svc.keys("kmix", "mic_mute"), [A]);
+        assert_eq!(svc.keys("kmix", "mute"), Vec::<i32>::new());
+        assert_eq!(svc.called("set_stock"), 0);
+    }
+
+    // review 2b: a record that cannot be read is moved aside, not deleted, and the take does not overwrite it with an empty one
+    #[test]
+    fn an_unreadable_record_is_moved_aside_and_the_state_is_still_repaired() {
+        let dir = crate::scratch::ScratchDir::new("keys-corrupt");
+        let env = env(&dir);
+        std::fs::create_dir_all(record_dir(&dir)).unwrap();
+        std::fs::write(record_dir(&dir).join("mute-keys.json"), b"garbage").unwrap();
+        let svc = Fake::with_stock(Vec::new(), vec![seq(A)]);
+        svc.held.borrow_mut().insert((COMPONENT.into(), "mute".into()), vec![seq(KEY_VOLUME_MUTE)]);
+        register_all(&svc, &env, &duty(true)).unwrap();
+        assert_eq!(std::fs::read(record_dir(&dir).join("mute-keys.json.bad")).unwrap(), b"garbage");
+        assert!(svc.called("set_stock mute") >= 1, "the orphan was returned first");
+        assert_eq!(svc.keys(COMPONENT, "mute"), [KEY_VOLUME_MUTE]);
+        let record = mute::load_keys_record(&env).unwrap().unwrap();
+        assert!(record.taken.iter().any(|t| t.stock == "mute" && t.keys == [vec![KEY_VOLUME_MUTE, 0, 0, 0]]));
+        assert!(record.taken.iter().any(|t| t.stock == "mic_mute"));
+        // and the take alone, over an unreadable record
+        std::fs::remove_file(record_dir(&dir).join("mute-keys.json.bad")).unwrap();
+        std::fs::write(record_dir(&dir).join("mute-keys.json"), b"{").unwrap();
+        let svc = Fake::with_stock(Vec::new(), vec![seq(A)]);
+        take_stock(&svc, &env, &BINDINGS[5]).unwrap();
+        assert_eq!(std::fs::read(record_dir(&dir).join("mute-keys.json.bad")).unwrap(), b"{");
+        assert_eq!(mute::load_keys_record(&env).unwrap().unwrap().taken[0].keys, [vec![A, 0, 0, 0]]);
     }
 }
