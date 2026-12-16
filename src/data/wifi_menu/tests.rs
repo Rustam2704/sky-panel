@@ -15,6 +15,8 @@ struct Fake {
     block_first: bool,
     /// the blocked first action answers with the active connection it started instead of an error
     block_ok: bool,
+    /// the first action panics (the executor's thread dies)
+    panic_first: bool,
     /// the scan requests that reached the fake, and the event of each one
     scans_seen: (Mutex<usize>, Condvar),
     /// when set, a scan request is answered only after `release_scans`
@@ -44,6 +46,7 @@ impl Fake {
             gate: (Mutex::new(false), Condvar::new()),
             block_first: false,
             block_ok: false,
+            panic_first: false,
             scans_seen: (Mutex::new(0), Condvar::new()),
             hold_scans: false,
             scans_released: (Mutex::new(false), Condvar::new()),
@@ -148,6 +151,9 @@ impl NmBus for Fake {
         actions.push(action);
         let first = !scan && actions.iter().filter(|a| !matches!(a, NmAction::RequestScan { .. })).count() == 1;
         drop(actions);
+        if self.panic_first && first {
+            panic!("the fake bus dies in its first call");
+        }
         if scan {
             *self.scans_seen.0.lock().unwrap() += 1;
             self.scans_seen.1.notify_all();
@@ -1478,4 +1484,92 @@ fn actions_reach_network_manager_in_the_order_they_were_issued() {
     let actions = wait_actions(&fake, 2);
     assert!(matches!(&actions[0], NmAction::Activate { connection, .. } if connection == "/C/2"), "{actions:?}");
     assert!(matches!(&actions[1], NmAction::Activate { connection, .. } if connection == "/C/1"), "{actions:?}");
+}
+
+/// Wait until the worker has asked which profile the device activates `n` times (it reads it when it handles a state event).
+fn wait_activating_asked(fake: &Fake, n: usize) {
+    for _ in 0..200 {
+        if fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) >= n {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the worker asked {} times", fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// The fixture with the device in `state` and no active connection (the property is not there when it is read).
+fn nothing_active(state: u32) -> NmData {
+    let mut data = fixture();
+    data.devices[0].state = state;
+    data
+}
+
+fn assert_persisted_trial(fake: &Fake) {
+    let actions = wait_actions(fake, 2);
+    assert!(matches!(&actions[1], NmAction::Persist { connection, replace: Some(old) } if connection == "/C/trial" && old == "/C/1"), "{actions:?}");
+}
+
+/// The read at prepare finds no active connection after the answer of the attempt's call: it is confirmed at a later state.
+#[test]
+fn an_empty_read_at_prepare_after_the_answer_is_confirmed_at_a_later_state() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = start_held(&fake);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+    handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+    wait_actions(&fake, 1);
+    std::thread::sleep(Duration::from_millis(100));
+    fake.state(nothing_active(40), 40, 30, 0);
+    wait_activating_asked(&fake, 1);
+    let trial = trying(fixture(), "Alpha");
+    fake.state(trial.clone(), 50, 40, 0);
+    fake.state(connected(trial), 100, 90, 0);
+    assert_persisted_trial(&fake);
+}
+
+/// The same, with the answer of the call coming after the whole activation.
+#[test]
+fn an_empty_read_at_prepare_before_the_answer_is_confirmed_by_the_answer() {
+    let fake = Arc::new(Fake { block_first: true, block_ok: true, ..Fake::new(fixture()) });
+    let handle = start_held(&fake);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+    handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+    wait_actions(&fake, 1);
+    fake.state(nothing_active(40), 40, 30, 0);
+    wait_activating_asked(&fake, 1);
+    fake.state(connected(trying(fixture(), "Alpha")), 100, 90, 0);
+    std::thread::sleep(Duration::from_millis(100));
+    fake.release();
+    assert_persisted_trial(&fake);
+}
+
+/// The answer comes while the device is still going (nothing was read at prepare and no later event came yet): the answer asks.
+#[test]
+fn the_answer_of_the_call_asks_the_device_when_nothing_was_seen() {
+    let fake = Arc::new(Fake { block_first: true, block_ok: true, ..Fake::new(fixture()) });
+    let handle = start_held(&fake);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+    handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+    wait_actions(&fake, 1);
+    fake.state(nothing_active(40), 40, 30, 0);
+    wait_activating_asked(&fake, 1);
+    // the activation is now there (own path), the device is at 100 by the last event it gave
+    fake.state(nothing_active(100), 100, 90, 0);
+    wait_activating_asked(&fake, 2);
+    *fake.data.lock().unwrap() = connected(trying(fixture(), "Alpha"));
+    fake.release();
+    assert_persisted_trial(&fake);
+}
+
+/// The executor's thread is gone: the command is not left "connecting" and the menu says why.
+#[test]
+fn a_command_that_cannot_be_sent_is_not_left_connecting() {
+    let fake = Arc::new(Fake { panic_first: true, ..Fake::new(fixture()) });
+    let handle = start_held(&fake);
+    let rows = wait_for(&handle, |s| s.rows.len() == 3);
+    handle.command(WifiCommand::Activate { key: row_named(&rows, "Beta").key.clone() });
+    wait_actions(&fake, 1);
+    std::thread::sleep(Duration::from_millis(100));
+    handle.command(WifiCommand::Activate { key: row_named(&rows, "Alpha").key.clone() });
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Alpha" && matches!(r.state, WifiState::Failed(_))));
+    assert_ne!(row_named(&s, "Alpha").state, WifiState::Connecting);
 }
