@@ -32,9 +32,9 @@ use super::input::{Button, Ev};
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
-use crate::data::bluetooth_menu::{BtCommand, BtHandle, BtSnapshot, SystemBluez};
+use crate::data::bluetooth_menu::{BtBus, BtCommand, BtHandle, BtSnapshot, SystemBluez};
 use crate::data::strings::Strings;
-use crate::data::wifi_menu::{SavedKey, SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
+use crate::data::wifi_menu::{NmBus, SavedKey, SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
 use crate::geometry;
 use crate::log;
 
@@ -267,8 +267,13 @@ impl WifiPopup {
         self.panel
     }
 
+    /// Start the models of this menu (Wi-Fi and Bluetooth), each on a thread that makes its own system-bus connection: the
+    /// Wayland thread does no bus I/O here. Called again at every opening, it starts a model again only when the earlier one
+    /// could not connect.
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, App>) {
-        if self.handle.is_some() {
+        let wifi_alive = self.handle.as_ref().is_some_and(|h| !h.is_gone());
+        let bluetooth_alive = self.bluetooth.as_ref().is_some_and(|h| !h.is_gone());
+        if wifi_alive && bluetooth_alive {
             return;
         }
         self.strings = Strings::load(&|key| std::env::var(key).ok());
@@ -281,32 +286,23 @@ impl WifiPopup {
             log::error("wifi-menu", &[("state", "wake-failed"), ("error", &e.to_string())]);
             return;
         }
-        match SystemBluez::connect() {
-            Ok(bus) => {
-                let wake = tx.clone();
-                self.bluetooth = Some(BtHandle::new(
-                    Arc::new(bus),
-                    Box::new(move || {
-                        let _ = wake.send(());
-                    }),
-                ));
-            }
-            Err(e) => log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &e)]),
+        if !bluetooth_alive {
+            let wake = tx.clone();
+            self.bluetooth = Some(BtHandle::connecting(
+                || SystemBluez::connect().map(|bus| Arc::new(bus) as Arc<dyn BtBus>),
+                Box::new(move || {
+                    let _ = wake.send(());
+                }),
+            ));
         }
-        match SystemNmBus::connect() {
-            Ok(bus) => {
-                self.handle = Some(WifiHandle::new(
-                    Arc::new(bus),
-                    Box::new(move || {
-                        let _ = tx.send(());
-                    }),
-                ))
-            }
-            Err(e) => {
-                self.snapshot.error = Some(e.clone());
-                self.snapshot.nm_down = true;
-                log::error("wifi-menu", &[("state", "bus-failed"), ("error", &e)]);
-            }
+        if !wifi_alive {
+            self.handle = Some(WifiHandle::connecting(
+                || SystemNmBus::connect().map(|bus| Arc::new(bus) as Arc<dyn NmBus>),
+                Box::new(move || {
+                    let _ = tx.send(());
+                }),
+                std::time::Duration::from_secs(15),
+            ));
         }
     }
 

@@ -28,6 +28,8 @@ const SCAN_WAIT: Duration = Duration::from_secs(15);
 pub struct WifiHandle {
     tx: mpsc::Sender<Message>,
     latest: Arc<Mutex<WifiSnapshot>>,
+    /// The model's thread could not connect to its bus and has ended; the owner makes a new handle when it wants another try.
+    gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
 enum Message {
@@ -87,13 +89,39 @@ impl KeyState {
 }
 
 impl WifiHandle {
-    /// Start the model on its own thread; `wake` is called after every new snapshot.
+    /// Start the model on its own thread over a bus that is already connected; `wake` is called after every new snapshot.
     pub fn new(bus: Arc<dyn NmBus>, wake: Box<dyn Fn() + Send>) -> Self {
+        Self::connecting(move || Ok(bus), wake, Duration::from_secs(15))
+    }
+
+    /// Start the model on its own thread, which makes the bus connection first thing: the caller (the Wayland thread) never waits
+    /// for a socket or a handshake. Until the bus is there the snapshot is the empty one, commands wait in the queue; a connection
+    /// that fails is published as "NetworkManager unavailable" with the error (and `wake`), the thread ends and [`Self::is_gone`]
+    /// tells the owner it may start another handle.
+    pub fn connecting(connect: impl FnOnce() -> Result<Arc<dyn NmBus>, String> + Send + 'static, wake: Box<dyn Fn() + Send>, timeout: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
-        let (worker_latest, worker_tx) = (Arc::clone(&latest), tx.clone());
-        thread::spawn(move || Worker::new(bus, worker_tx, worker_latest, wake, Duration::from_secs(15)).run(rx));
-        Self { tx, latest }
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (worker_latest, worker_tx, worker_gone) = (Arc::clone(&latest), tx.clone(), Arc::clone(&gone));
+        thread::spawn(move || match connect() {
+            Ok(bus) => Worker::new(bus, worker_tx, worker_latest, wake, timeout).run(rx),
+            Err(error) => {
+                log::error("wifi-menu", &[("state", "bus-failed"), ("error", &error)]);
+                {
+                    let mut snapshot = worker_latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    snapshot.error = Some(error);
+                    snapshot.nm_down = true;
+                }
+                worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                wake();
+            }
+        });
+        Self { tx, latest, gone }
+    }
+
+    /// The bus could not be connected: this handle will never answer.
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The latest published picture, without a bus call.
@@ -121,11 +149,7 @@ impl WifiHandle {
 
     #[cfg(test)]
     pub fn new_with_timeout(bus: Arc<dyn NmBus>, wake: Box<dyn Fn() + Send>, timeout: Duration) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let latest = Arc::new(Mutex::new(WifiSnapshot::default()));
-        let (worker_latest, worker_tx) = (Arc::clone(&latest), tx.clone());
-        thread::spawn(move || Worker::new(bus, worker_tx, worker_latest, wake, timeout).run(rx));
-        Self { tx, latest }
+        Self::connecting(move || Ok(bus), wake, timeout)
     }
 }
 
