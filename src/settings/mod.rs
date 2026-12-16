@@ -188,6 +188,9 @@ pub struct Item {
     /// `by_screen` of the dock item: copy panels list only the windows of their own screen (Plasma's `filterByScreen`).
     /// Off by default (owner 08.11): every panel shows one and the same list, a click on a running app activates its window.
     pub by_screen: bool,
+    /// `week_numbers` of the date item: the calendar behind it (and behind the clock menu's date) has the week-number column.
+    /// On by default; only a JSON `false` turns it off (anything else is read as the default).
+    pub week_numbers: bool,
 }
 
 impl Item {
@@ -209,6 +212,7 @@ impl Item {
             app: None,
             width: None,
             by_screen: false,
+            week_numbers: true,
         })
     }
 
@@ -264,6 +268,9 @@ impl Item {
                 }
                 if self.by_screen {
                     o.push(("by_screen".into(), Value::Bool(true)));
+                }
+                if self.kind.name() == "date" && !self.week_numbers {
+                    o.push(("week_numbers".into(), Value::Bool(false)));
                 }
             }
         }
@@ -692,6 +699,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: (kind == "sni").then(|| obj_get(item, "desktop_id").map(Value::py_str)).flatten(),
                 width: None,
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
+                week_numbers: !(kind == "date" && matches!(obj_get(item, "week_numbers"), Some(Value::Bool(false)))),
             });
         } else if kind == "command" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -729,6 +737,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: None,
                 width: None,
                 by_screen: false,
+                week_numbers: true,
             });
         } else if kind == "launcher" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -760,6 +769,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: Some(app.to_string()),
                 width: None,
                 by_screen: false,
+                week_numbers: true,
             });
         } else if kind == "gap" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -780,6 +790,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: None,
                 width: Some(width),
                 by_screen: false,
+                week_numbers: true,
             });
         }
     }
@@ -1060,6 +1071,8 @@ pub struct EffItem {
     pub period: Option<i64>,
     /// dock only: filter the copy panels' lists by their own screen (see `Item::by_screen`).
     pub by_screen: bool,
+    /// date only: the calendar's week-number column (see `Item::week_numbers`).
+    pub week_numbers: bool,
 }
 
 impl EffItem {
@@ -1095,6 +1108,9 @@ impl EffItem {
         }
         if self.by_screen {
             o.push(("by_screen".into(), Value::Bool(true)));
+        }
+        if !self.week_numbers {
+            o.push(("week_numbers".into(), Value::Bool(false)));
         }
         Value::Object(o)
     }
@@ -1142,6 +1158,7 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             click: None,
             period: None,
             by_screen: item.by_screen,
+            week_numbers: item.week_numbers,
         };
         if matches!(item.kind, Kind::Command | Kind::Launcher | Kind::Gap) {
             row.key = safe_key(item.id.as_deref().unwrap_or(""));
@@ -1192,6 +1209,35 @@ pub fn effective_line(rows: &[EffItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `date` item of a panel.json with `"week_numbers": <value>` (or without the key), read leniently, and its effective row.
+    fn date_week_numbers(value: Option<&str>) -> (bool, bool, Option<Value>) {
+        let key = value.map_or(String::new(), |v| format!(r#", "week_numbers": {v}"#));
+        let raw = pyvalue::parse(&format!(r#"{{"items": [{{"kind": "date", "visible": true{key}}}, {{"kind": "dock", "week_numbers": false}}]}}"#)).expect("json");
+        let env = Env { fc: &SystemFcMatch, cwd: PathBuf::from("/") };
+        let cfg = validate(&raw, false, &env).expect("valid");
+        let date = cfg.items.iter().find(|i| i.kind.name() == "date").expect("date item");
+        let dock = cfg.items.iter().find(|i| i.kind.name() == "dock").expect("dock item");
+        assert!(dock.week_numbers, "the option belongs to the date item only");
+        let theme = Value::Object(Vec::new());
+        let eff = effective(&cfg, &theme, &DesktopDirs { dirs: Vec::new() }).ok().and_then(|rows| rows.into_iter().find(|r| r.kind == "date")).map(|r| r.to_value());
+        (date.week_numbers, obj_get(&date.to_value(), "week_numbers").is_some(), eff)
+    }
+
+    #[test]
+    fn week_numbers_option_of_the_date_item() {
+        // absent: on, and nothing written back (the key appears only when it is off)
+        assert!(date_week_numbers(None).0);
+        assert!(!date_week_numbers(None).1);
+        assert!(date_week_numbers(Some("true")).0);
+        // off: kept, written back as false
+        let (on, written, _) = date_week_numbers(Some("false"));
+        assert!(!on && written);
+        // a bad value is the default
+        for bad in ["0", r#""false""#, "null", "[]", "2"] {
+            assert!(date_week_numbers(Some(bad)).0, "{bad}");
+        }
+    }
 
     #[test]
     fn default_sni_has_no_removed_hub_identity() {

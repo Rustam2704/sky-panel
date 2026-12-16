@@ -30,25 +30,38 @@ fn click(menu: &mut PowerMenu, hit: Hit) {
 #[test]
 fn layout_and_titles() {
     let one = menu(1, Some(true)).scene();
-    assert_eq!(one.height, 503);
-    assert_eq!(one.rect(&Hit::Slider(0)), Some((76.0, 41.0, 480.0, 48.0)));
-    for (mode, y) in [(Mode::Auto, 101.0), (Mode::Performance, 163.0), (Mode::Balanced, 225.0), (Mode::PowerSaver, 287.0)] {
-        assert_eq!(one.rect(&Hit::Mode(mode)), Some((16.0, y, 540.0, 50.0)));
+    assert_eq!(one.height, 422);
+    assert_eq!(one.rect(&Hit::Gear), Some((398.0, 16.0, 32.0, 32.0)), "the settings button is in the header, its glyph ends at width - PAD");
+    assert_eq!(one.rect(&Hit::Slider(0)), Some((44.0, 62.0, 380.0, 36.0)), "x and length as the sound menu's sliders");
+    for (mode, y) in [(Mode::Auto, 112.0), (Mode::Performance, 164.0), (Mode::Balanced, 216.0), (Mode::PowerSaver, 268.0)] {
+        assert_eq!(one.rect(&Hit::Mode(mode)), Some((8.0, y, 424.0, 48.0)));
     }
-    assert_eq!(one.rect(&Hit::Touchpad), Some((16.0, 349.0, 540.0, 38.0)));
-    assert_eq!(one.rect(&Hit::Touchscreen("event8".into())), Some((16.0, 399.0, 540.0, 38.0)));
-    assert_eq!(one.rect(&Hit::Gear), Some((522.0, 449.0, 34.0, 38.0)));
+    assert_eq!(one.rect(&Hit::Touchpad), Some((8.0, 330.0, 424.0, 36.0)));
+    assert_eq!(one.rect(&Hit::Touchscreen("event8".into())), Some((8.0, 370.0, 424.0, 36.0)));
     let titles: Vec<_> = one.items.iter().filter_map(|i| if let scene::Draw::Mode { title, .. } = &i.draw { Some(*title) } else { None }).collect();
     assert_eq!(titles, ["Auto", "Turbo", "Balance", "Eco"]);
-    assert_eq!((scene::BASE_PT, scene::MODE_PT), (10.0, 13.0));
     let two = menu(2, Some(true)).scene();
-    assert_eq!(two.height, 593);
-    assert_eq!(two.rect(&Hit::Slider(0)), Some((76.0, 58.0, 480.0, 48.0)));
-    assert_eq!(two.rect(&Hit::Slider(1)), Some((76.0, 131.0, 480.0, 48.0)));
-    assert_eq!(two.rect(&Hit::Mode(Mode::Auto)), Some((16.0, 191.0, 540.0, 50.0)));
+    assert_eq!(two.height, 500);
+    assert_eq!(two.rect(&Hit::Slider(0)), Some((44.0, 76.0, 380.0, 36.0)));
+    assert_eq!(two.rect(&Hit::Slider(1)), Some((44.0, 140.0, 380.0, 36.0)));
+    assert_eq!(two.rect(&Hit::Mode(Mode::Auto)), Some((8.0, 190.0, 424.0, 48.0)));
     let no_touchscreen = menu(1, None).scene();
-    assert_eq!(no_touchscreen.height, 453);
-    assert_eq!(no_touchscreen.rect(&Hit::Gear), Some((522.0, 399.0, 34.0, 38.0)));
+    assert_eq!(no_touchscreen.height, 382);
+    assert_eq!(no_touchscreen.rect(&Hit::Gear), one.rect(&Hit::Gear), "the gear does not move with the content");
+}
+
+// owner 16.12: the charge is the one big value of the menu, the state and the health are its caption
+#[test]
+fn the_header_is_the_charge() {
+    use crate::data::power_menu::{Battery, BatteryStatus};
+    let header = |battery: Option<Battery>| {
+        let mut menu = menu(1, Some(true));
+        menu.snapshot.battery = battery;
+        menu.scene().items.iter().find_map(|i| if let scene::Draw::Header { value, caption, .. } = &i.draw { Some((value.clone(), caption.clone())) } else { None }).expect("header")
+    };
+    assert_eq!(header(Some(Battery { percent: Some(78), status: BatteryStatus::Discharging, health: Some(91) })), ("78 %".to_string(), "discharging · health 91%".to_string()));
+    assert_eq!(header(Some(Battery { percent: Some(100), status: BatteryStatus::Full, health: None })), ("100 %".to_string(), "fully charged".to_string()));
+    assert_eq!(header(None), ("No battery".to_string(), String::new()));
 }
 
 #[test]
@@ -68,6 +81,7 @@ fn modes_and_switch_warning() {
     let mut warned = self::menu(1, Some(false));
     click(&mut warned, Hit::Touchpad);
     assert_eq!(warned.warning, Some(Hit::Touchpad));
+    assert_eq!(warned.scene().height, 422 - 76 + 80, "the confirmation is as high as its own content");
     assert!(warned.sent.is_empty());
     click(&mut warned, Hit::Cancel);
     assert!(warned.sent.is_empty());
@@ -83,7 +97,7 @@ fn two_touchscreens_switch_apart() {
     let mut menu = two_screens(true, true);
     let labels: Vec<_> = menu.scene().items.iter().filter_map(|i| if let scene::Draw::Switch { label, .. } = &i.draw { Some(label.clone()) } else { None }).collect();
     assert_eq!(labels, ["Touchpad", "Touchscreen · Built-in Screen", "Touchscreen · BOE DP-1"]);
-    assert_eq!(menu.scene().height, 593 + 50, "one more switch row");
+    assert_eq!(menu.scene().height, 500 + 40, "one more switch row");
     click(&mut menu, Hit::Touchscreen("event14".into()));
     assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event14".into(), on: false }]);
     assert!(menu.snapshot.touchscreens[0].on && !menu.snapshot.touchscreens[1].on);
@@ -100,33 +114,42 @@ fn two_touchscreens_switch_apart() {
     assert_eq!(label, Some(scene::Draw::Switch { label: "Touchscreen".into(), on: true }), "one touchscreen keeps the plain name");
 }
 
-// owner 26.11: on battery Auto runs Eco (TLP_PROFILE_BAT=SAV); the Eco row is lit with Auto, and a tap on it sends nothing
+// owner 26.11: on battery Auto runs Eco (TLP_PROFILE_BAT=SAV); owner 16.12: only Auto is the chosen row and says what runs
+// (" → Eco" after its description), Eco has no mark of its own, and a tap on it sends nothing
 #[test]
 fn auto_marks_the_profile_tlp_runs() {
     let mut menu = menu(1, Some(true));
     menu.snapshot.active = Some(Mode::PowerSaver);
-    let chosen: Vec<Mode> = menu.scene().items.iter().filter_map(|item| match (&item.draw, &item.hit) {
-        (scene::Draw::Mode { chosen: true, .. }, Some(Hit::Mode(mode))) => Some(*mode),
+    let marks = |menu: &PowerMenu| -> Vec<(Mode, bool, Option<&'static str>)> { menu.scene().items.iter().filter_map(|item| match (&item.draw, &item.hit) {
+        (scene::Draw::Mode { chosen, runs, .. }, Some(Hit::Mode(mode))) => Some((*mode, *chosen, *runs)),
         _ => None,
-    }).collect();
-    assert_eq!(chosen, [Mode::Auto, Mode::PowerSaver]);
+    }).collect() };
+    assert_eq!(marks(&menu), [(Mode::Auto, true, Some("Eco")), (Mode::Performance, false, None), (Mode::Balanced, false, None), (Mode::PowerSaver, false, None)]);
     click(&mut menu, Hit::Mode(Mode::PowerSaver));
     assert!(menu.sent.is_empty());
     click(&mut menu, Hit::Mode(Mode::Balanced));
     assert_eq!(menu.sent, [PowerCommand::SetMode(Mode::Balanced)]);
+    // a mode set by hand runs as itself: one chosen row, nothing after it
+    menu.snapshot.mode = Mode::Balanced;
+    menu.snapshot.active = Some(Mode::Balanced);
+    assert_eq!(marks(&menu), [(Mode::Auto, false, None), (Mode::Performance, false, None), (Mode::Balanced, true, None), (Mode::PowerSaver, false, None)]);
+    // Auto that runs as Auto (the profile is not known yet) says nothing
+    menu.snapshot.mode = Mode::Auto;
+    menu.snapshot.active = None;
+    assert_eq!(marks(&menu)[0], (Mode::Auto, true, None));
 }
 
 #[test]
 fn drag_and_keyboard() {
     let mut menu = menu(1, Some(true));
-    let y = 65.0;
-    menu.input(Ev::Button { button: Button::Left, down: true, pos: (91.0, y) });
+    let y = 80.0;
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: (55.0, y) });
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 1 }));
-    menu.input(Ev::Motion((496.0, y)));
+    menu.input(Ev::Motion((364.0, y)));
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 100 }));
     menu.snapshot.displays[0].brightness = 3;
     assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(Hit::Slider(0))).map(|i| &i.draw), Some(scene::Draw::Slider { percent: 100 })));
-    menu.input(Ev::Button { button: Button::Left, down: false, pos: (496.0, y) });
+    menu.input(Ev::Button { button: Button::Left, down: false, pos: (364.0, y) });
     assert_eq!(menu.dragging, None);
     menu.snapshot.displays[0].brightness = 50;
     menu.key(MenuKey::Tab);
@@ -153,15 +176,42 @@ fn a_changed_height_resizes_the_open_window() {
     assert_eq!(menu.refresh(), Refresh::Same, "no worker: nothing new");
 }
 
+// one left edge: the text of a switch starts at PAD inside its plate, the switch ends at width - PAD, the plate reaches INSET out
 #[test]
 fn switch_text_and_switch_keep_their_insets() {
-    let scene=menu(1,Some(true)).scene();
-    for hit in [Hit::Touchpad,Hit::Touchscreen("event8".into())] {
-        let r=scene.rect(&hit).expect("switch row");
-        let label=crate::wayland::kit::switch_label_rect(r);
-        assert!(label.0-r.0>=12.0);
-        assert_eq!(r.0+r.2-(r.0+r.2-62.0+50.0),12.0);
+    use crate::wayland::kit::scale::{INSET, PAD};
+    let scene = menu(1, Some(true)).scene();
+    for hit in [Hit::Touchpad, Hit::Touchscreen("event8".into())] {
+        let r = scene.rect(&hit).expect("switch row");
+        assert_eq!(r.0, PAD - INSET);
+        assert_eq!(r.0 + r.2, f64::from(scene::WIDTH) - PAD + INSET);
+        assert_eq!(r.0 + INSET, PAD, "the text starts at the one left edge");
+        assert_eq!(r.0 + r.2 - INSET, f64::from(scene::WIDTH) - PAD, "the switch ends at the one right edge");
     }
+}
+
+// owner 16.12: the confirmation names the device first, the red explanation is under it, the buttons are their text wide,
+// the one that ends something is at the right edge
+#[test]
+fn the_confirmation_names_the_device_and_keeps_the_right_edge() {
+    use crate::wayland::kit::scale::{BUTTON, GROUP, PAD};
+    let mut menu = self::menu(1, Some(false));
+    menu.buttons = [90.0, 70.0];
+    click(&mut menu, Hit::Touchpad);
+    let scene = menu.scene();
+    let title = scene.items.iter().find_map(|i| if let scene::Draw::Title { text } = &i.draw { Some((text.clone(), i.rect)) } else { None }).expect("title");
+    assert_eq!(title.0, "Touchpad");
+    let warning = scene.items.iter().find(|i| matches!(i.draw, scene::Draw::Label { danger: true, .. })).expect("explanation");
+    assert_eq!(warning.rect.1, title.1.1 + title.1.3, "the explanation is right under the name");
+    let turn_off = scene.rect(&Hit::TurnOff).expect("turn off");
+    let cancel = scene.rect(&Hit::Cancel).expect("cancel");
+    assert_eq!(turn_off.2, 90.0);
+    assert_eq!(cancel.2, 70.0);
+    assert_eq!(turn_off.0 + turn_off.2, f64::from(scene::WIDTH) - PAD);
+    assert!(cancel.0 + cancel.2 < turn_off.0);
+    assert_eq!(turn_off.1, warning.rect.1 + warning.rect.3 + GROUP);
+    assert_eq!(turn_off.3, BUTTON);
+    assert!(scene.items.iter().filter(|i| matches!(i.draw, scene::Draw::Switch { .. })).count() == 0, "the confirmation takes the switches' place");
 }
 
 #[test]
@@ -190,7 +240,7 @@ fn pictures() {
 #[test]
 fn mode_descriptions_come_from_the_tlp_keys_of_every_language() {
     let snapshot = sample(1, Some(true));
-    let scene = scene::build(&scene::View { snapshot: &snapshot, warning: None, dragging: None, screens: &[] }, &crate::data::strings::Strings::english());
+    let scene = scene::build(&scene::View { snapshot: &snapshot, warning: None, dragging: None, screens: &[], buttons: [90.0, 70.0] }, &crate::data::strings::Strings::english());
     let descriptions: Vec<_> = scene.items.iter().filter_map(|i| if let scene::Draw::Mode { description, .. } = &i.draw { Some(description.as_str()) } else { None }).collect();
     assert_eq!(descriptions, ["Performance on the charger, power saver on battery", "Full speed, turbo on", "Balanced speed and power use", "No turbo, CPU capped at 60 %, deepest PCIe power saving"]);
     for (lang, text) in [
@@ -262,4 +312,34 @@ fn the_confirmed_switch_stays_with_the_device_after_a_reorder() {
     click(&mut menu, Hit::TurnOff);
     assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event8".into(), on: false }]);
     assert!(menu.snapshot.touchscreens.iter().all(|t| !t.on));
+}
+
+/// The gallery of the dropdown menus (`wayland::gallery`): on battery, charging, two screens with touchscreens, the warning.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::data::power_menu::{Battery, BatteryStatus};
+    use crate::wayland::gallery;
+    let mut ui = gallery::ui();
+    let strings = gallery::strings();
+    let battery = |status| Some(Battery { percent: Some(78), status, health: Some(91) });
+    let mut on_battery = menu(1, Some(true));
+    on_battery.snapshot.battery = battery(BatteryStatus::Discharging);
+    on_battery.snapshot.mode = Mode::Auto;
+    on_battery.snapshot.active = Some(Mode::PowerSaver);
+    let mut charging = menu(1, Some(true));
+    charging.snapshot.battery = battery(BatteryStatus::Charging);
+    charging.snapshot.mode = Mode::Auto;
+    charging.snapshot.active = Some(Mode::Performance);
+    let mut two = two_screens(true, true);
+    two.snapshot.battery = battery(BatteryStatus::Discharging);
+    two.snapshot.mode = Mode::Balanced;
+    let mut warning = menu(1, Some(false));
+    warning.snapshot.battery = battery(BatteryStatus::Discharging);
+    warning.warning = Some(Hit::Touchpad);
+    for (name, menu) in [("on-battery", &mut on_battery), ("charging", &mut charging), ("two-screens-touch", &mut two), ("warning", &mut warning)] {
+        menu.strings = strings.clone();
+        menu.size(&mut ui);
+        gallery::save(menu.render(&mut ui, gallery::DPR), "power", name);
+    }
 }

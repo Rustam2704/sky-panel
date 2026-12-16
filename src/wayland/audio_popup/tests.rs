@@ -13,7 +13,19 @@ fn menu() -> AudioMenu {
     m.state=Some(state()); m.opened(); m
 }
 fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect("rect"); let pos=(r.0+r.2/2.0,r.1+r.3/2.0); m.input(Ev::Button { button:Button::Left,down:true,pos }); m.input(Ev::Button { button:Button::Left,down:false,pos }).1 }
-#[test] fn layout() { let s=menu().scene(); assert_eq!(s.rect(&Hit::Picture(0)),Some((16.0,16.0,91.0,48.0))); assert_eq!(s.rect(&Hit::Slider(0)),Some((121.0,16.0,480.0,48.0))); assert_eq!(s.rect(&Hit::Mute(0)),Some((615.0,16.0,58.0,48.0))); assert_eq!(s.rect(&Hit::Combo(0)),Some((121.0,76.0,552.0,38.0))); assert_eq!(s.rect(&Hit::Picture(1)),Some((16.0,126.0,91.0,48.0))); assert_eq!(s.rect(&Hit::Combo(1)),Some((121.0,186.0,552.0,38.0))); assert_eq!(s.rect(&Hit::Keysound),Some((16.0,236.0,657.0,38.0))); assert_eq!(s.rect(&Hit::Echo),Some((16.0,286.0,657.0,38.0))); assert_eq!(s.rect(&Hit::Mixer),Some((16.0,336.0,615.0,38.0))); assert_eq!(s.rect(&Hit::Gear),Some((639.0,336.0,34.0,38.0))); }
+#[test] fn layout() {
+    let s=menu().scene();
+    // the owner's scale: a picture button whose glyph stands at PAD, a 36 slider row from PAD + 28, its number column and a 32 mute button whose glyph ends at width - PAD; the field is under the trough
+    assert_eq!(s.rect(&Hit::Picture(0)),Some((10.0,18.0,32.0,32.0))); assert_eq!(s.rect(&Hit::Slider(0)),Some((44.0,16.0,380.0,36.0))); assert_eq!(s.rect(&Hit::Mute(0)),Some((438.0,18.0,32.0,32.0)));
+    assert_eq!(s.rect(&Hit::Combo(0)),Some((55.0,56.0,409.0,32.0)));
+    assert_eq!(s.rect(&Hit::Picture(1)),Some((10.0,104.0,32.0,32.0))); assert_eq!(s.rect(&Hit::Slider(1)),Some((44.0,102.0,380.0,36.0))); assert_eq!(s.rect(&Hit::Combo(1)),Some((55.0,142.0,409.0,32.0)));
+    // one left edge: the plates of the switches reach INSET out of the text column, the footer starts at PAD and ends at width - PAD
+    assert_eq!(s.rect(&Hit::Keysound),Some((8.0,188.0,464.0,36.0))); assert_eq!(s.rect(&Hit::Echo),Some((8.0,228.0,464.0,36.0)));
+    let mixer=s.rect(&Hit::Mixer).expect("mixer"); assert_eq!((mixer.0,mixer.1,mixer.3),(16.0,278.0,32.0)); assert_eq!(s.rect(&Hit::Gear),Some((438.0,278.0,32.0,32.0)));
+    assert_eq!((scene::WIDTH,scene::HEIGHT),(480,326));
+    // nothing is outside the menu and the first and last columns are the padding
+    for item in &s.items { assert!(item.rect.0>=4.0 && item.rect.0+item.rect.2<=476.0 && item.rect.1+item.rect.3<=310.0+16.0,"{:?}",item.rect); }
+}
 #[test] #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")] fn picture_state_and_mutes() {
     let mut m=menu();
     let style=style();
@@ -34,19 +46,19 @@ fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect(
 }
 #[test] fn sliders_and_keyboard() {
     let mut m=menu();
-    m.input(Ev::Button { button:Button::Left,down:true,pos:(136.0,40.0) }); assert_eq!(m.sent.last(),Some(&AudioCommand::SetVolume(0)));
-    m.input(Ev::Motion((541.0,40.0))); assert_eq!(m.sent.last(),Some(&AudioCommand::SetVolume(150)));
-    m.state=Some(state()); assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(150))));
-    m.input(Ev::Button { button:Button::Left,down:false,pos:(541.0,40.0) });
-    assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(150))));
+    m.input(Ev::Button { button:Button::Left,down:true,pos:(55.0,34.0) }); assert_eq!(m.sent.last(),Some(&AudioCommand::SetVolume(0)));
+    m.input(Ev::Motion((370.0,34.0))); assert_eq!(m.sent.last(),Some(&AudioCommand::SetVolume(150)));
+    m.state=Some(state()); assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(150,_))));
+    m.input(Ev::Button { button:Button::Left,down:false,pos:(370.0,34.0) });
+    assert!(matches!(m.scene().items.iter().find(|i|i.hit==Some(Hit::Slider(0))).map(|i|&i.draw),Some(scene::Draw::Slider(150,_))));
     m.key(MenuKey::Tab); assert_eq!(m.scene().focus[m.focus.expect("focus")],Hit::Slider(0)); m.key(MenuKey::Right); assert_eq!(m.sent.last(),Some(&AudioCommand::StepVolume(1)));
     // three notches before the server reports anything are three steps, not three times one value
-    let before=m.sent.len(); for _ in 0..3 { m.input(Ev::Wheel { steps:1.0,pos:(300.0,40.0) }); }
+    let before=m.sent.len(); for _ in 0..3 { m.input(Ev::Wheel { steps:1.0,pos:(300.0,34.0) }); }
     assert_eq!(m.sent[before..],[AudioCommand::StepVolume(2),AudioCommand::StepVolume(2),AudioCommand::StepVolume(2)]);
     assert_eq!(m.scene().focus,[Hit::Slider(0),Hit::Mute(0),Hit::Combo(0),Hit::Slider(1),Hit::Mute(1),Hit::Combo(1),Hit::Keysound,Hit::Echo,Hit::Mixer,Hit::Gear]);
 }
-fn shown(m:&AudioMenu,row:usize) -> Option<u32> { m.scene().items.iter().find_map(|i| match (&i.hit,&i.draw) { (Some(Hit::Slider(r)),scene::Draw::Slider(p)) if *r==row => Some(*p), _ => None }) }
-fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,down:true,pos:(136.0,40.0) }); m.input(Ev::Motion((541.0,40.0))); m.input(Ev::Button { button:Button::Left,down:false,pos:(541.0,40.0) }); }
+fn shown(m:&AudioMenu,row:usize) -> Option<u32> { m.scene().items.iter().find_map(|i| match (&i.hit,&i.draw) { (Some(Hit::Slider(r)),scene::Draw::Slider(p,_)) if *r==row => Some(*p), _ => None }) }
+fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,down:true,pos:(55.0,34.0) }); m.input(Ev::Motion((370.0,34.0))); m.input(Ev::Button { button:Button::Left,down:false,pos:(370.0,34.0) }); }
 // Owner 15.11: "при передвижении ползунка звука он дёргается 2 раза" - the released slider showed the panel's copy of the
 // volume, which is 150 ms behind the server: back to the old value, then forward to the new one.
 #[test] fn a_released_slider_keeps_its_value_until_the_server_shows_it() {
@@ -72,7 +84,7 @@ fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,
     drag_to_the_end(&mut m);
     assert_eq!(m.hold,Some(Hold { row:0,value:150,settled:false })); assert_eq!(shown(&m,0),Some(150));
     // a wheel notch hands the value back to the server
-    m.input(Ev::Wheel { steps:1.0,pos:(300.0,40.0) }); assert_eq!(m.hold,None);
+    m.input(Ev::Wheel { steps:1.0,pos:(300.0,34.0) }); assert_eq!(m.hold,None);
 }
 #[test] fn combo_switches_and_launches() {
     let mut m=menu(); click(&mut m,Hit::Combo(0)); assert!(m.combo.is_some());
@@ -88,10 +100,10 @@ fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,
     let mut m=menu();
     m.snapshot.sinks=(0..12).map(|i|AudioDevice { name:format!("sink-{i}"),description:format!("Device {i}") }).collect();
     click(&mut m,Hit::Combo(0));
-    assert!(m.scene().rect(&Hit::Device(0,7)).is_none());
+    assert!(m.scene().rect(&Hit::Device(0,6)).is_none());
     m.input(Ev::Wheel { steps:-5.0,pos:(200.0,130.0) });
     assert_eq!(m.combo,Some((0,5,5)));
-    assert_eq!(m.scene().rect(&Hit::Device(0,5)),Some((121.0,114.0,552.0,34.0)));
+    assert_eq!(m.scene().rect(&Hit::Device(0,5)),Some((59.0,96.0,401.0,36.0)));
     click(&mut m,Hit::Device(0,6));
     assert_eq!(m.sent.last(),Some(&AudioCommand::SetSink("sink-6".into())));
     assert!(m.combo.is_none());
@@ -119,13 +131,42 @@ fn picture_hover_changes_only_its_hit_rect() {
     assert!(changed>0);
 }
 #[test]
-fn switch_text_has_twelve_pixel_inset() {
+fn switch_text_and_switch_keep_the_one_edge() {
+    use crate::wayland::kit::scale::{INSET,PAD};
     for hit in [Hit::Keysound,Hit::Echo] {
         let r=menu().scene().rect(&hit).expect("switch row");
-        let label=crate::wayland::kit::switch_label_rect(r);
-        assert!(label.0-r.0>=12.0);
-        assert_eq!(r.0+r.2-(r.0+r.2-62.0+50.0),12.0);
+        assert_eq!(r.0+INSET,PAD); assert_eq!(r.0+r.2-INSET,f64::from(scene::WIDTH)-PAD);
     }
+}
+// the sliders start at PAD + 28 and are 380 long (the power menu's brightness slider has the same x and length), the number
+// column ends a mute button and a gap before the right column, the glyph of the mute button ends on it
+#[test] fn numbers_and_pictures_have_their_columns() {
+    use crate::wayland::kit::scale::{ICON,PAD};
+    let s=menu().scene();
+    for row in 0..2 {
+        let r=s.rect(&Hit::Slider(row)).expect("slider");
+        assert_eq!((r.0,r.2),(44.0,380.0));
+        assert_eq!(r.0+r.2,f64::from(scene::WIDTH)-PAD-32.0-8.0,"the number column ends before the mute button and its gap");
+        let mute=s.rect(&Hit::Mute(row)).expect("mute");
+        assert_eq!(mute.0+(mute.2+ICON)/2.0,f64::from(scene::WIDTH)-PAD,"the mute button's glyph ends at the right column");
+        let picture=s.rect(&Hit::Picture(row)).expect("picture");
+        assert_eq!(picture.0+(picture.2-ICON)/2.0,PAD,"the picture's glyph starts at PAD");
+    }
+}
+// the list is as high as its rows (six at most, scrolling after), as wide as the field and starts at the field's left edge
+#[test] fn device_list_hangs_from_its_field() {
+    use crate::data::audio_menu::AudioDevice;
+    let mut m=menu();
+    m.snapshot.sinks=(0..9).map(|i|AudioDevice { name:format!("sink-{i}"),description:format!("Device {i}") }).collect();
+    m.combo=Some((0,0,0));
+    let s=m.scene();
+    let rows:Vec<_>=s.items.iter().filter(|i|matches!(i.draw,scene::Draw::Device(..))).collect();
+    assert_eq!(rows.len(),6);
+    let field=s.rect(&Hit::Combo(0)).expect("field");
+    assert_eq!(rows[0].rect.0-scene::LIST_PAD,field.0,"the list's left edge is the field's");
+    assert_eq!(rows[0].rect.2+2.0*scene::LIST_PAD,field.2);
+    assert!(rows[0].rect.1>field.1+field.3);
+    m.snapshot.sinks.truncate(3); assert_eq!(m.scene().items.iter().filter(|i|matches!(i.draw,scene::Draw::Device(..))).count(),3,"as high as its rows");
 }
 #[test] #[ignore = "writes pictures for review"] fn pictures_audio_popup() {
     use crate::data::sessionconfig::SessionConfig;
@@ -155,4 +196,15 @@ fn switch_text_has_twelve_pixel_inset() {
     m.snapshot.sinks=(0..5).map(|i|AudioDevice { name:format!("sink-{i}"),description:format!("Device {i}") }).collect();
     m.snapshot.default_sink="sink-0".into(); m.combo=Some((0,0,1));
     m.render(&mut ui,1.4).expect("picture").save_png(root.join("audio-combo-five-hover@1.4.png")).expect("save png");
+}
+/// The gallery of the dropdown menus (`wayland::gallery`): the usual picture, the microphone off, a device list open.
+#[test] #[ignore = "gallery"] fn gallery() {
+    use crate::wayland::gallery;
+    let mut ui=gallery::ui();
+    let mut m=menu(); m.strings=gallery::strings(); m.style=Some(style()); m.measure(&mut ui);
+    let mut draw=|m:&mut AudioMenu,state:&str| gallery::save(m.render(&mut ui,gallery::DPR),"audio",state);
+    draw(&mut m,"normal");
+    m.state=Some(AudioState { mic_muted:true,..state() }); draw(&mut m,"mic-muted");
+    m.state=Some(state()); m.snapshot.sinks.push(AudioDevice { name:"sink-c".into(),description:"HDMI / DisplayPort".into() });
+    m.combo=Some((0,0,0)); draw(&mut m,"device-list");
 }

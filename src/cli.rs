@@ -286,6 +286,10 @@ fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<
             Some(f) => Value::Float(f),
             None => return fail(format!("scale must be a number: {}", py_str_repr(val))),
         },
+        "week_numbers" => {
+            only("week_numbers", "date")?;
+            Value::Bool(parse_bool(val).or_else(fail)?)
+        }
         "gap" => match gap_int(val) {
             Ok(v) => v,
             Err(None) => return fail(format!("gap must be an integer: {}", py_str_repr(val))),
@@ -1074,6 +1078,20 @@ mod tests {
         assert_eq!(py_splitlines("a\r\nb\rc\u{2028}d\n"), vec!["a", "b", "c", "d"]);
         assert_eq!(py_splitlines(""), Vec::<&str>::new());
         assert_eq!(py_splitlines("\n"), vec![""]);
+    }
+
+    #[test]
+    fn the_settings_window_writes_week_numbers_to_the_date_item_only() {
+        let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
+        let mut d = Value::Object(Vec::new());
+        let set = |d: &mut Value, target: &str, val: &str| handle_set(d, &[(format!("item.{target}.week_numbers"), val.to_string())], &env);
+        let Ok(cfg) = set(&mut d, "date", "false") else { panic!("the date item takes it") };
+        assert!(!cfg.items.iter().find(|i| i.kind.name() == "date").expect("date").week_numbers);
+        assert!(cfg.items.iter().filter(|i| i.kind.name() != "date").all(|i| i.week_numbers));
+        let Ok(back) = set(&mut d, "date", "true") else { panic!("back on") };
+        assert!(back.items.iter().all(|i| i.week_numbers));
+        assert!(set(&mut d, "dock", "false").is_err(), "only the date item has it");
+        assert!(set(&mut d, "date", "maybe").is_err(), "a word that is not a boolean");
     }
 
     #[test]

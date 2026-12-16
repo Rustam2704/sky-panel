@@ -8,6 +8,7 @@ pub mod dock_dnd;
 pub mod dock_host;
 pub mod dock_ui;
 pub mod dock_win;
+#[cfg(test)] pub(crate) mod gallery;
 pub mod plasma_window;
 pub mod popup;
 pub mod wifi_popup;

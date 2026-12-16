@@ -371,6 +371,7 @@ mod tests {
             click: click.map(String::from),
             period: None,
             by_screen: false,
+            week_numbers: true,
         }
     }
 

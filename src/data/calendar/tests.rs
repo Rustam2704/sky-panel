@@ -25,7 +25,7 @@ fn november() -> View {
 fn grid_from_the_measured_text() {
     // 161-164, 265: Grid(round(w * 1.7), round(h * 1.5)); 34.5 rounds half to even
     let g = grid();
-    assert_eq!((g.cw, g.ch, g.pad, g.width, g.height), (41, 34, 12, 352, 296));
+    assert_eq!((g.cw, g.ch, g.pad, g.width, g.height), (41, 34, 16, 351, 304));
     assert_eq!(Grid::from_text_size(24, 25).ch, 38); // 37.5 -> 38 (even)
 }
 
@@ -33,23 +33,23 @@ fn grid_from_the_measured_text() {
 fn cells_hit_and_highlight() {
     let g = grid();
     // 166-168
-    assert_eq!(g.cell_rect(0, 0), (53.0, 80.0, 41.0, 34.0));
-    assert_eq!(g.cell_rect(5, 6), (299.0, 250.0, 41.0, 34.0));
+    assert_eq!(g.cell_rect(0, 0), (48.0, 84.0, 41.0, 34.0));
+    assert_eq!(g.cell_rect(5, 6), (294.0, 254.0, 41.0, 34.0));
     // 170-176
-    assert_eq!(g.hit(53.0, 80.0), Some((0, 0)));
-    assert_eq!(g.hit(339.9, 283.9), Some((5, 6)));
-    assert_eq!(g.hit(52.9, 80.0), None); // the week number column
-    assert_eq!(g.hit(60.0, 79.9), None); // the weekday names row
-    assert_eq!(g.hit(340.0, 100.0), None);
-    assert_eq!(g.hit(60.0, 284.0), None);
-    assert_eq!(g.hit(11.0, 100.0), None);
+    assert_eq!(g.hit(48.0, 84.0), Some((0, 0)));
+    assert_eq!(g.hit(334.9, 287.9), Some((5, 6)));
+    assert_eq!(g.hit(47.9, 84.0), None); // the week number column
+    assert_eq!(g.hit(60.0, 83.9), None); // the weekday names row
+    assert_eq!(g.hit(335.0, 100.0), None);
+    assert_eq!(g.hit(60.0, 288.0), None);
+    assert_eq!(g.hit(15.0, 100.0), None);
     // 178-188
     assert!(g.highlight(None).is_empty());
     let cross = g.highlight(Some((2, 3)));
     assert_eq!(cross, vec![
-        ((176.0, 46.0, 41.0, 238.0), BAND_ALPHA),
-        ((12.0, 148.0, 328.0, 34.0), BAND_ALPHA),
-        ((176.0, 148.0, 41.0, 34.0), CELL_ALPHA),
+        ((171.0, 50.0, 41.0, 238.0), BAND_ALPHA),
+        ((16.0, 152.0, 319.0, 34.0), BAND_ALPHA),
+        ((171.0, 152.0, 41.0, 34.0), CELL_ALPHA),
     ]);
 }
 
@@ -57,25 +57,25 @@ fn cells_hit_and_highlight() {
 fn heading_pickers_and_list() {
     let g = grid();
     // 191-193
-    assert_eq!(g.arrow_rect(-1), (12.0, 12.0, 51.0, 34.0));
-    assert_eq!(g.arrow_rect(1), (289.0, 12.0, 51.0, 34.0));
+    assert_eq!(g.arrow_rect(-1), (39.0, 17.0, 32.0, 32.0));
+    assert_eq!(g.arrow_rect(1), (279.0, 17.0, 32.0, 32.0));
     // 196-207
-    assert!(close(g.month_rect(0), (12.0, 46.0, 109.333, 59.5)));
-    assert!(close(g.month_rect(11), (230.667, 224.5, 109.333, 59.5)));
-    assert_eq!(g.month_hit(12.0, 46.0), Some(0));
-    assert_eq!(g.month_hit(339.0, 283.0), Some(11));
-    assert_eq!(g.month_hit(12.0, 45.9), None);
+    assert!(close(g.month_rect(0), (16.0, 50.0, 106.333, 59.5)));
+    assert!(close(g.month_rect(11), (228.667, 228.5, 106.333, 59.5)));
+    assert_eq!(g.month_hit(16.0, 50.0), Some(0));
+    assert_eq!(g.month_hit(334.0, 287.0), Some(11));
+    assert_eq!(g.month_hit(16.0, 49.9), None);
     // 210-223
-    assert_eq!(g.entry_rect(), (32.0, 12.0, 174.0, 34.0));
-    assert_eq!(g.era_rect(Era::Ad), (217.0, 12.0, 57.0, 34.0));
-    assert_eq!(g.era_rect(Era::Bc), (278.0, 12.0, 57.0, 34.0));
-    assert_eq!(g.list_rect(0), (12.0, 46.0, 328.0, 34.0));
-    assert_eq!(g.list_rect(6), (12.0, 250.0, 328.0, 34.0));
-    assert_eq!(g.list_hit(12.0, 46.0), Some(0));
-    assert_eq!(g.list_hit(339.0, 283.0), Some(6));
+    assert_eq!(g.entry_rect(), (16.0, 16.0, 193.0, 34.0));
+    assert_eq!(g.era_rect(Era::Ad), (217.0, 16.0, 57.0, 34.0));
+    assert_eq!(g.era_rect(Era::Bc), (278.0, 16.0, 57.0, 34.0));
+    assert_eq!(g.list_rect(0), (16.0, 50.0, 319.0, 34.0));
+    assert_eq!(g.list_rect(6), (16.0, 254.0, 319.0, 34.0));
+    assert_eq!(g.list_hit(16.0, 50.0), Some(0));
+    assert_eq!(g.list_hit(334.0, 287.0), Some(6));
     assert_eq!(g.list_hit(100.0, 30.0), None); // the heading
-    assert_eq!(g.list_hit(100.0, 284.0), None);
-    assert_eq!(g.list_hit(340.0, 100.0), None);
+    assert_eq!(g.list_hit(100.0, 288.0), None);
+    assert_eq!(g.list_hit(335.0, 100.0), None);
 }
 
 #[test]
@@ -84,11 +84,11 @@ fn title_rects_by_mode() {
     let g = grid();
     let w = TitleWidths { month: 96.0, year: 48.0, gap: 12.0 };
     let (month, year) = title_rects(&g, Mode::Days, w);
-    assert!(close(month.unwrap_or_default(), (94.0, 15.4, 104.0, 27.2)));
-    assert!(close(year, (202.0, 15.4, 56.0, 27.2)));
+    assert!(close(month.unwrap_or_default(), (93.5, 19.4, 104.0, 27.2)));
+    assert!(close(year, (201.5, 19.4, 56.0, 27.2)));
     let (month, year) = title_rects(&g, Mode::Months, w);
     assert_eq!(month, None);
-    assert!(close(year, (148.0, 15.4, 56.0, 27.2)));
+    assert!(close(year, (147.5, 19.4, 56.0, 27.2)));
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn labels_eras_and_lists() {
 fn constants() {
     // 52-64, 161
     assert_eq!((FONT_PT, RADIUS, ROWS, COLS, LIST_ROWS, LIST_AROUND), (16.5, 9.0, 6, 7, 7, 30));
-    assert_eq!(PAD, (8.0 * SCALE).round() as i64);
+    assert_eq!(PAD, 16); // the menus' PAD; the original's round(8 * SCALE) was 12
     assert_eq!((MIN_YEAR, MAX_YEAR, PROLEPTIC_BEFORE), (-6665, 6767, 1583));
 }
 
@@ -294,35 +294,35 @@ fn pointer_targets_and_presses() {
     let (g, s) = (grid(), Strings::english());
     let m = fake(&s);
     let mut v = november();
-    assert_eq!(v.target_at(&g, &s, &m, 20.0, 20.0), Some(Target::Arrow(-1)));
-    assert_eq!(v.target_at(&g, &s, &m, 100.0, 20.0), Some(Target::MonthName));
-    assert_eq!(v.target_at(&g, &s, &m, 220.0, 20.0), Some(Target::Year));
-    assert_eq!(v.target_at(&g, &s, &m, 180.0, 150.0), Some(Target::Cell(2, 3)));
+    assert_eq!(v.target_at(&g, &s, &m, 55.0, 33.0), Some(Target::Arrow(-1)));
+    assert_eq!(v.target_at(&g, &s, &m, 150.0, 30.0), Some(Target::MonthName));
+    assert_eq!(v.target_at(&g, &s, &m, 230.0, 30.0), Some(Target::Year));
+    assert_eq!(v.target_at(&g, &s, &m, 190.0, 170.0), Some(Target::Cell(2, 3)));
     assert_eq!(v.target_at(&g, &s, &m, 20.0, 100.0), None);
     // 276-280: redraw only when the target changes
-    assert!(v.motion(&g, &s, &m, 180.0, 150.0));
-    assert!(!v.motion(&g, &s, &m, 190.0, 160.0));
+    assert!(v.motion(&g, &s, &m, 190.0, 170.0));
+    assert!(!v.motion(&g, &s, &m, 200.0, 175.0));
     assert!(v.set_hover(None));
     // a press on a day cell changes nothing
-    assert!(!v.press(&g, &s, &m, 60.0, 90.0));
-    assert!(v.press(&g, &s, &m, 300.0, 20.0));
+    assert!(!v.press(&g, &s, &m, 60.0, 100.0));
+    assert!(v.press(&g, &s, &m, 295.0, 33.0));
     assert_eq!(v.month, 12);
-    v.press(&g, &s, &m, 20.0, 20.0);
-    v.press(&g, &s, &m, 100.0, 20.0);
+    v.press(&g, &s, &m, 55.0, 33.0);
+    v.press(&g, &s, &m, 150.0, 30.0);
     assert_eq!(v.mode, Mode::Months);
     // months face: the year alone in the heading, the arrows step years, a month goes back to the days
-    assert_eq!(v.target_at(&g, &s, &m, 100.0, 20.0), None);
-    assert_eq!(v.target_at(&g, &s, &m, 160.0, 20.0), Some(Target::Year));
-    v.press(&g, &s, &m, 300.0, 20.0);
+    assert_eq!(v.target_at(&g, &s, &m, 100.0, 30.0), None);
+    assert_eq!(v.target_at(&g, &s, &m, 160.0, 30.0), Some(Target::Year));
+    v.press(&g, &s, &m, 295.0, 33.0);
     assert_eq!((v.year, v.month), (2027, 11));
-    v.press(&g, &s, &m, 20.0, 50.0);
+    v.press(&g, &s, &m, 30.0, 70.0);
     assert_eq!((v.mode, v.year, v.month), (Mode::Days, 2027, 1));
-    v.press(&g, &s, &m, 220.0, 20.0);
+    v.press(&g, &s, &m, 230.0, 30.0);
     assert_eq!(v.mode, Mode::Year);
     // year face: no arrows; the era buttons; a row goes to that year, the month kept
-    assert_eq!(v.target_at(&g, &s, &m, 20.0, 20.0), None);
-    assert_eq!(v.target_at(&g, &s, &m, 290.0, 20.0), Some(Target::Era(Era::Bc)));
-    v.press(&g, &s, &m, 290.0, 20.0);
+    assert_eq!(v.target_at(&g, &s, &m, 55.0, 33.0), None);
+    assert_eq!(v.target_at(&g, &s, &m, 300.0, 33.0), Some(Target::Era(Era::Bc)));
+    v.press(&g, &s, &m, 300.0, 33.0);
     assert_eq!(v.edit_era, Era::Bc);
     v.press(&g, &s, &m, 230.0, 20.0);
     assert_eq!(v.edit_era, Era::Ad);
@@ -338,7 +338,7 @@ fn pointer_targets_and_presses() {
     v.set_mode(Mode::Year);
     assert_eq!(v.target_at(&g, &s, &m, 100.0, 280.0), Some(Target::Row(6)));
     v.list_top = 25;
-    assert_eq!(v.target_at(&g, &s, &m, 100.0, 280.0), None);
+    assert_eq!(v.target_at(&g, &s, &m, 100.0, 275.0), None);
 }
 
 #[test]
@@ -379,17 +379,17 @@ fn scene_days_face() {
     v.pointer = Some(Target::Cell(2, 3));
     let paints = v.scene(&g, &s, &m);
     let first: Vec<R> = paints.iter().take(3).filter_map(|p| match p { Paint::Plate { rect, .. } => Some(*rect), _ => None }).collect();
-    assert_eq!(first, [(176.0, 46.0, 41.0, 238.0), (12.0, 148.0, 328.0, 34.0), (176.0, 148.0, 41.0, 34.0)]);
+    assert_eq!(first, [(171.0, 50.0, 41.0, 238.0), (16.0, 152.0, 319.0, 34.0), (171.0, 152.0, 41.0, 34.0)]);
     let today = g.cell_rect(3, 2);
     let at = paints.iter().position(|p| *p == Paint::Plate { rect: today, colour: Colour::Light, alpha: 1.0 });
     let next = at.and_then(|i| paints.get(i + 1));
     assert_eq!(next, Some(&Paint::Text { rect: today, text: "18".into(), colour: Colour::Background, bold: true, align: Align::Center }));
     let monday: String = s.t("date.week_abbr.1").chars().take(2).collect();
-    assert!(paints.contains(&Paint::Text { rect: (53.0, 46.0, 41.0, 34.0), text: monday, colour: Colour::Muted, bold: false, align: Align::Center }));
-    assert!(paints.contains(&Paint::Text { rect: (12.0, 80.0, 41.0, 34.0), text: "44".into(), colour: Colour::Dim, bold: false, align: Align::Center }));
+    assert!(paints.contains(&Paint::Text { rect: (48.0, 50.0, 41.0, 34.0), text: monday, colour: Colour::Muted, bold: false, align: Align::Center }));
+    assert!(paints.contains(&Paint::Text { rect: (16.0, 84.0, 32.0, 34.0), text: "44".into(), colour: Colour::Dim, bold: false, align: Align::Left }));
     assert!(paints.contains(&Paint::Text { rect: g.cell_rect(0, 0), text: "26".into(), colour: Colour::Dim, bold: false, align: Align::Center }));
     assert!(paints.contains(&Paint::Text { rect: g.cell_rect(0, 6), text: "1".into(), colour: Colour::Foreground, bold: false, align: Align::Center }));
-    // 3 plates + 2 arrows + month and year + 7 names + 6 x (week number + 7 days) + today's plate
+    // 3 plates + 2 arrow buttons + month and year + 7 names + 6 x (week number + 7 days) + today's plate
     assert_eq!(paints.len(), 3 + 2 + 2 + 7 + 6 * 8 + 1);
 }
 
@@ -402,15 +402,44 @@ fn scene_months_and_year_faces() {
     v.set_mode(Mode::Months);
     v.pointer = Some(Target::Month(0));
     let paints = v.scene(&g, &s, &m);
-    assert!(paints.contains(&Paint::Text { rect: (12.0, 12.0, 328.0, 34.0), text: "2026".into(), colour: Colour::Foreground, bold: true, align: Align::Center }));
-    assert!(paints.iter().any(|p| matches!(p, Paint::Plate { rect, alpha, .. } if close(*rect, (15.0, 49.0, 103.333, 53.5)) && *alpha == CELL_ALPHA)));
+    assert!(paints.contains(&Paint::Text { rect: (16.0, 16.0, 319.0, 34.0), text: "2026".into(), colour: Colour::Foreground, bold: true, align: Align::Center }));
+    assert!(paints.iter().any(|p| matches!(p, Paint::Plate { rect, alpha, .. } if close(*rect, (19.0, 53.0, 100.333, 53.5)) && *alpha == CELL_ALPHA)));
     let november_name = s.t("date.month_abbr.11").to_string();
     assert!(paints.iter().any(|p| matches!(p, Paint::Text { text, colour: Colour::Light, bold: true, .. } if *text == november_name)));
     v.set_mode(Mode::Year);
     let paints = v.scene(&g, &s, &m);
-    assert_eq!(paints.first(), Some(&Paint::Plate { rect: (32.0, 12.0, 174.0, 34.0), colour: Colour::Light, alpha: BAND_ALPHA }));
-    assert!(matches!(paints.get(2), Some(Paint::Caret { rect }) if close(*rect, (89.0, 18.8, 2.0, 20.4))));
-    assert_eq!(paints.get(3), Some(&Paint::Plate { rect: (217.0, 12.0, 57.0, 34.0), colour: Colour::Light, alpha: 1.0 }));
+    assert_eq!(paints.first(), Some(&Paint::Plate { rect: (16.0, 16.0, 193.0, 34.0), colour: Colour::Light, alpha: BAND_ALPHA }));
+    assert!(matches!(paints.get(2), Some(Paint::Caret { rect }) if close(*rect, (73.0, 22.8, 2.0, 20.4))));
+    assert_eq!(paints.get(3), Some(&Paint::Plate { rect: (217.0, 16.0, 57.0, 34.0), colour: Colour::Light, alpha: 1.0 }));
     assert!(paints.contains(&Paint::Text { rect: g.list_rect(3), text: "2026 AD".into(), colour: Colour::Light, bold: true, align: Align::Center }));
     assert_eq!(paints.len(), 3 + 2 + 1 + LIST_ROWS);
+}
+
+#[test]
+fn grid_without_week_numbers() {
+    let g = grid().without_weeks();
+    // the days start at the pad, the window is narrower by the column, the heights stay
+    assert_eq!((g.wcol, g.width, g.height), (0, 319, 304));
+    assert_eq!(g.cell_rect(0, 0), (16.0, 84.0, 41.0, 34.0));
+    assert_eq!(g.cell_rect(5, 6).0 + g.cw as f64, (g.width - g.pad) as f64, "the last column ends a pad before the right edge");
+    assert_eq!(g.hit(16.0, 84.0), Some((0, 0)));
+    assert_eq!(g.hit(15.9, 84.0), None);
+    assert_eq!(g.hit(302.9, 287.9), Some((5, 6)));
+    assert_eq!(g.hit(303.0, 100.0), None);
+    assert_eq!(g.highlight(Some((0, 0)))[1].0, (16.0, 84.0, 287.0, 34.0), "the week band starts at the first day");
+    // the era buttons and the entry keep to the right edge and the pad
+    assert_eq!(g.era_rect(Era::Bc), (246.0, 16.0, 57.0, 34.0));
+    assert!(g.entry_rect().0 + g.entry_rect().2 <= g.era_rect(Era::Ad).0);
+}
+
+#[test]
+fn week_numbers_are_in_the_scene_only_with_the_column() {
+    let strings = Strings::english();
+    let measure = |text: &str, _bold: bool| text.chars().count() as f64 * 12.0;
+    let numbers = |g: &Grid| {
+        november().scene(g, &strings, &measure).into_iter()
+            .filter(|p| matches!(p, Paint::Text { colour: Colour::Dim, align: Align::Left, .. })).count()
+    };
+    assert_eq!(numbers(&grid()), 6);
+    assert_eq!(numbers(&grid().without_weeks()), 0);
 }

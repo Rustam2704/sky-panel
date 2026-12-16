@@ -2,10 +2,14 @@
 
 use crate::data::session_menu::Action;
 use crate::data::strings::Strings;
-use crate::wayland::kit::{R, inside};
+use crate::wayland::kit::scale::{GAP, ICON, PAD, ROW};
+use crate::wayland::kit::{R, inside, row_plate};
 
-pub const BASE_PT: f64 = 10.0;
-pub const HEIGHT: i32 = 252;
+/// The names of the actions.
+pub use crate::wayland::kit::scale::TITLE_PT as ROW_PT;
+/// Between a row's icon and its name.
+const ROW_PAD: f64 = 12.0;
+pub const HEIGHT: i32 = (2.0 * PAD + 4.0 * ROW + 3.0 * GAP) as i32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item { pub rect: R, pub icon: R, pub label: R, pub action: Action, pub text: String }
@@ -19,17 +23,21 @@ impl Scene {
     }
 }
 
+/// `label_width`: the widest name. The icons and names start at `PAD`, the plate of a row reaches `INSET` out of that column.
 pub fn build(strings: &Strings, label_width: f64) -> Scene {
-    let button_width = (70.0 + label_width).ceil();
+    // the width is the longest name's: the space to its right is PAD, as the space to the left of the icons
+    let content = (ICON + ROW_PAD + label_width).ceil();
+    let width = content + 2.0 * PAD;
     let items = Action::ALL.into_iter().enumerate().map(|(i, action)| {
-        let y = 16.0 + i as f64 * 58.0;
+        let y = PAD + i as f64 * (ROW + GAP);
+        let label_x = PAD + ICON + ROW_PAD;
         Item {
-            rect: (16.0, y, button_width, 46.0),
-            icon: (29.0, y + 7.0, 32.0, 32.0),
-            label: (73.0, y, label_width, 46.0),
+            rect: row_plate(width, y, ROW),
+            icon: (PAD, y + (ROW - ICON) / 2.0, ICON, ICON),
+            label: (label_x, y, PAD + content - label_x, ROW),
             action,
             text: strings.t(&format!("menu.session.{}", action.name())).to_string(),
         }
     }).collect();
-    Scene { items, width: button_width as i32 + 32 }
+    Scene { items, width: width as i32 }
 }

@@ -3,6 +3,7 @@
   "lang.self": "English",
   "_g1": "Weather",
   "weather.forecast.title": "{0} · hourly, next 24 h",
+  "weather.forecast.subtitle": "hourly, next 24 h",
   "weather.loading": "Loading…",
   "weather.no_data": "No data",
   "weather.updated": "Open-Meteo · updated {0}",
@@ -654,5 +655,6 @@
   "power.touchscreen": "Touchscreen",
   "power.input.warning": "The laptop will be controlled from the keyboard only",
   "power.input.turn_off": "Turn off",
-  "power.input.cancel": "Cancel"
+  "power.input.cancel": "Cancel",
+  "settings.week_numbers": "Week numbers"
 }

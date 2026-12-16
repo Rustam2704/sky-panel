@@ -21,11 +21,12 @@ use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::shm::slot::Buffer;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
-use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity, XdgPositioner};
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use super::app::{App, Plain};
 use super::input::{Button, Ev};
@@ -42,12 +43,10 @@ use crate::log;
 pub(crate) mod kit;
 mod paint;
 mod scene;
-pub use scene::{HEIGHT, Hit, Scene, Tab, View, WIDTH};
+pub use scene::{Hit, Scene, Tab, View, WIDTH};
 
 /// `popmenu.GAP`: the menu hangs this far under the panel.
 const GAP_UNDER_PANEL: i32 = 6;
-/// One notch of the wheel moves the list by three rows.
-const WHEEL_STEP: f64 = 3.0 * 41.0;
 
 /// `zwlr_layer_surface_v1.keyboard_interactivity`: on demand while the menu is open (the key of a network is typed in it), none
 /// otherwise (the panel never keeps the keyboard).
@@ -205,6 +204,15 @@ struct Open {
     buffer: Option<Buffer>,
     configured: bool,
     dpr: f64,
+    /// The window's logical size: its height follows the page ([`Scene::height`]).
+    size: (i32, i32),
+    /// Where it was opened (`open`'s arguments), for a later new height.
+    anchor: i32,
+    panel_size: (i32, i32),
+    /// The last `xdg_popup.reposition` token.
+    token: u32,
+    /// A new size was asked for: the viewport and the window geometry go with the next attached picture.
+    resized: bool,
     scene: Scene,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -470,7 +478,6 @@ impl WifiPopup {
             }
             Hit::Gear => return After::Run(vec!["systemsettings".into(), if self.tab == Tab::Bluetooth { "kcm_bluetooth" } else { "kcm_networkmanagement" }.into()]),
             Hit::WifiSwitch => self.command(WifiCommand::SetWireless(!on)),
-            Hit::TurnOn => self.command(WifiCommand::SetWireless(true)),
             Hit::Rescan => self.command(WifiCommand::RequestScan),
             Hit::Row(key) => self.row_clicked(key),
             Hit::Password => {}
@@ -495,7 +502,7 @@ impl WifiPopup {
                 }
             }
             Hit::BtStart => self.bt_command(BtCommand::StartService),
-            Hit::BtDevice(path) => self.bt_command(BtCommand::Device(path)),
+            Hit::BtDevice(path) | Hit::BtPair(path) => self.bt_command(BtCommand::Device(path)),
             Hit::BtForget(path) => self.bt_command(BtCommand::Forget(path)),
             Hit::BtPin => {}
             Hit::BtConfirm => self.confirm_pin(),
@@ -542,8 +549,7 @@ impl WifiPopup {
                 }
             }
             Ev::Wheel { steps, pos } if o.scene.in_list(pos) => {
-                let max = o.scene.max_scroll();
-                self.scroll = (self.scroll - steps * WHEEL_STEP).clamp(0.0, max);
+                self.scroll = o.scene.wheel(steps);
                 return (true, After::Nothing);
             }
             _ => {}
@@ -579,12 +585,32 @@ impl WifiPopup {
         scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll, bluetooth: &self.bt_snapshot, pin: &self.pin }, &self.strings)
     }
 
+    /// Under the panel, centred on `anchor` and kept inside the panel's width; the compositor may slide it to stay on the screen.
+    fn positioner(env: &Env<'_>, wm: &XdgWmBase, anchor: i32, panel_size: (i32, i32), size: (i32, i32)) -> XdgPositioner {
+        let positioner = wm.create_positioner(env.qh, Plain);
+        // `sky_screens.place_layer`: centred under the item, kept on the screen, `GAP` under the panel
+        let x = (anchor - size.0 / 2).clamp(0, (panel_size.0 - size.0).max(0));
+        positioner.set_anchor_rect(x, panel_size.1 + GAP_UNDER_PANEL - 1, 1, 1);
+        positioner.set_anchor(Anchor::BottomLeft);
+        positioner.set_gravity(Gravity::BottomRight);
+        positioner.set_size(size.0, size.1);
+        positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+        positioner
+    }
+
     fn open(&mut self, env: &mut Env<'_>, panel: u32, layer: &ZwlrLayerSurfaceV1, anchor: i32, panel_size: (i32, i32), dpr: f64) -> bool {
         let Some(wm) = env.globals.wm_base.as_ref() else { return false };
         self.generation = self.generation.wrapping_add(1);
+        self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
+        self.scroll = 0.0;
+        self.key_asked.clear();
+        self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+        // the window has the height of the page it opens on
+        let scene = self.scene();
+        let size = (WIDTH, scene.height);
         let surface = env.compositor.create_surface(env.qh);
         let viewport = env.globals.viewporter.get_viewport(&surface, env.qh, Plain);
-        viewport.set_destination(WIDTH, HEIGHT);
+        viewport.set_destination(size.0, size.1);
         // the one animation of every panel popup: KWin's slide from the top (`sky_slide.c`)
         let slide = env.globals.slide.as_ref().map(|m| {
             let s = m.create(&surface, env.qh, Plain);
@@ -594,33 +620,22 @@ impl WifiPopup {
             s
         });
         let xdg = wm.get_xdg_surface(&surface, env.qh, SurfaceData { generation: self.generation });
-        let positioner = wm.create_positioner(env.qh, Plain);
-        // `sky_screens.place_layer`: centred under the item, kept on the screen, `GAP` under the panel
-        let x = (anchor - WIDTH / 2).clamp(0, (panel_size.0 - WIDTH).max(0));
-        positioner.set_anchor_rect(x, panel_size.1 + GAP_UNDER_PANEL - 1, 1, 1);
-        positioner.set_anchor(Anchor::BottomLeft);
-        positioner.set_gravity(Gravity::BottomRight);
-        positioner.set_size(WIDTH, HEIGHT);
-        positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY);
+        let positioner = Self::positioner(env, wm, anchor, panel_size, size);
         let popup = xdg.get_popup(None, &positioner, env.qh, PopupData { generation: self.generation });
         positioner.destroy();
         // no `popup.grab`: see the module text
         layer.get_popup(&popup);
-        xdg.set_window_geometry(0, 0, WIDTH, HEIGHT);
+        xdg.set_window_geometry(0, 0, size.0, size.1);
         surface.commit();
         self.panel = Some(panel);
-        self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
-        self.scroll = 0.0;
-        self.key_asked.clear();
-        self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
-        self.open = Some(Open { generation: self.generation, surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, scene: self.scene(), hover: None, pressed: None, over_list: false });
+        self.open = Some(Open { generation: self.generation, surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, size, anchor, panel_size, token: 0, resized: false, scene, hover: None, pressed: None, over_list: false });
         if let Some(h) = &self.handle {
             h.set_visible(true);
         }
         if let Some(h) = &self.bluetooth {
             h.set_visible(true);
         }
-        log::info("wifi-menu", &[("state", "open"), ("panel", &panel.to_string()), ("x", &x.to_string())]);
+        log::info("wifi-menu", &[("state", "open"), ("panel", &panel.to_string()), ("x", &anchor.to_string())]);
         true
     }
 
@@ -652,13 +667,32 @@ impl WifiPopup {
         self.scroll = scene.scroll;
         let Some(o) = self.open.as_mut() else { return };
         o.scene = scene;
+        // the window takes the page's height in place (`xdg_popup.reposition`, xdg_wm_base version 3): the compositor answers
+        // with a configure, and the picture of the new size is attached then, with the new viewport and window geometry
+        let size = (WIDTH, o.scene.height);
+        if size != o.size && let Some(wm) = env.globals.wm_base.as_ref() && o.popup.version() >= 3 {
+            let positioner = Self::positioner(env, wm, o.anchor, o.panel_size, size);
+            o.token = o.token.wrapping_add(1);
+            o.popup.reposition(&positioner, o.token);
+            positioner.destroy();
+            o.size = size;
+            o.configured = false;
+            o.resized = true;
+        }
         if !o.configured {
             return;
         }
-        let Some(pm) = paint::render(ui, &o.scene, o.hover.as_ref(), o.dpr) else { return };
+        // an older compositor cannot move the window's edge: the page is then drawn as high as the window is
+        let stretched;
+        let shown = if o.scene.height == o.size.1 { &o.scene } else { stretched = Scene { height: o.size.1, ..o.scene.clone() }; &stretched };
+        let Some(pm) = paint::render(ui, shown, o.hover.as_ref(), o.dpr) else { return };
         let Some(buffer) = buffer_of(env.pool, &pm) else { return };
         if buffer.attach_to(&o.surface).is_err() {
             return;
+        }
+        if std::mem::take(&mut o.resized) {
+            o.viewport.set_destination(o.size.0, o.size.1);
+            o.xdg.set_window_geometry(0, 0, o.size.0, o.size.1);
         }
         o.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
         o.surface.commit();

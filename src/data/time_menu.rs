@@ -106,9 +106,6 @@ pub fn zone_rows(current: Option<&str>) -> Vec<(&'static str, bool)> {
     ZONES.iter().map(|zone| (*zone, Some(*zone) == current)).collect()
 }
 
-/// The status line of the menu before any action (`timemenu.py:114`).
-pub fn initial_status(strings: &Strings) -> String { strings.t1("clock.last_sync", strings.t("clock.not_requested")) }
-
 /// An action of the menu (`SyncNow`, `SetZone`) or of the settings window (`SetNtp`, `SetTime`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Job { SyncNow, SetZone(String), SetNtp(bool), SetTime { date: String, time: String } }
@@ -383,7 +380,6 @@ mod tests {
         assert_eq!(zone_status_line(&strings, &State::unknown(), -300), "Unknown time zone · UTC\u{2212}5 · sync state unknown");
         assert_eq!(sync_label(&strings, Synced::No), "not synchronized");
         assert_eq!(zone_text(&strings, &State { zone: Some("UTC".into()), synced: Synced::No }), "UTC");
-        assert_eq!(initial_status(&strings), "Last sync: not requested");
         let secs = 1_793_786_400;
         assert_eq!(local_offset_minutes(secs) * 60, i32::try_from(clock::utc_offset(secs).expect("offset")).expect("i32"));
     }

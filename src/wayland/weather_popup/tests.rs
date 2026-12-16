@@ -77,35 +77,55 @@ fn geometry_for_rows_status_and_fetching() {
     let (mut menu, _temp, _, _) = setup(true, false);
     assert_eq!(menu.refresh(), Refresh::Repaint);
     let mut ui = ui();
-    assert_eq!(menu.size(&mut ui), (552, 753));
+    assert_eq!(menu.size(&mut ui), (440, 516));
     let s = menu.scene.as_ref().expect("scene");
-    assert_eq!(s.list, Some((16.0, 42.0, 520.0, 620.0)));
+    assert_eq!(s.title, (16.0, 16.0, 408.0, 18.0));
+    assert_eq!(s.caption.1, 36.0);
+    assert_eq!(s.texts.title, "Zhytomyr, Ukraine");
+    assert_eq!(s.texts.caption, "hourly, next 24 h");
+    // the list reaches INSET out of the text column on both sides: its row plates are the lines' plates
+    assert_eq!(s.list, Some((8.0, 62.0, 424.0, 392.0)));
+    assert_eq!(s.viewport, s.list);
     assert_eq!(s.rows.len(), 24);
-    assert_eq!(s.rows[0].rect, (0.0, 0.0, 506.0, 60.0));
-    assert_eq!(s.rows[1].rect, (0.0, 62.0, 506.0, 60.0));
-    assert_eq!(s.rows[0].time, (0.0, 0.0, 56.0, 60.0));
-    assert_eq!(s.rows[0].icon, (66.0, 4.5, 51.0, 51.0));
-    assert_eq!(s.rows[0].condition, (127.0, 0.0, 241.0, 60.0));
-    assert_eq!(s.rows[0].temperature, (378.0, 0.0, 128.0, 60.0));
-    assert_eq!(s.footer, (16.0, 674.0, 520.0, 13.0));
-    assert_eq!(s.update.1, 699.0);
-    assert_eq!(s.update.3, 38.0);
-    assert_eq!(s.more.0, s.update.0 + s.update.2 + 14.0);
-    assert_eq!(s.more.0 + s.more.2, 536.0);
+    assert_eq!(s.rows[0].rect, (0.0, 0.0, 424.0, 40.0));
+    assert_eq!(s.rows[1].rect, (0.0, 44.0, 424.0, 40.0));
+    // text starts at x = PAD (the list's 8 + 8), the temperature ends at WIDTH - PAD
+    assert_eq!(s.rows[0].time, (8.0, 0.0, 44.0, 40.0));
+    assert_eq!(s.rows[0].icon, (60.0, 4.0, 32.0, 32.0));
+    assert_eq!(s.rows[0].condition.0, 104.0);
+    assert_eq!(s.rows[0].temperature, (352.0, 0.0, 64.0, 40.0));
+    assert_eq!(8.0 + s.rows[0].temperature.0 + s.rows[0].temperature.2, 440.0 - 16.0);
+    // the footer text and the two buttons share one line, the buttons at the right edge
+    assert_eq!(s.update.1, 468.0);
+    assert_eq!(s.update.3, 32.0);
+    assert_eq!(s.more.1, 468.0);
+    assert_eq!(s.footer.1, 468.0);
+    // ghost buttons: their TEXT ends at WIDTH - PAD, the boxes reach BUTTON_TEXT_INSET further
+    assert_eq!(s.more.0 + s.more.2 - 14.0, 440.0 - 16.0);
+    assert_eq!(s.more.0, s.update.0 + s.update.2 + 4.0);
+    assert!(s.footer.0 + s.footer.2 < s.update.0);
+    assert!(s.texts.footer.starts_with("Open-Meteo"));
+    // the status takes the place of the "updated" caption: same height, same line
     menu.status = "Location updated".into();
-    assert_eq!(menu.size(&mut ui), (552, 778));
+    assert_eq!(menu.size(&mut ui), (440, 516));
     let s = menu.scene.as_ref().expect("scene");
-    assert_eq!(s.status, Some((16.0, 699.0, 520.0, 13.0)));
-    assert_eq!(s.update.1, 724.0);
+    assert_eq!(s.texts.footer, "Location updated");
+    assert_eq!(s.footer.1, 468.0);
+    assert_eq!(s.update.1, 468.0);
     menu.rows = None; menu.status.clear();
-    assert_eq!(menu.size(&mut ui), (552, 147));
+    assert_eq!(menu.size(&mut ui), (440, 140));
     let s = menu.scene.as_ref().expect("scene");
-    assert_eq!(s.fetching, Some((16.0, 42.0, 520.0, 14.0)));
-    assert_eq!(s.footer.1, 68.0);
-    assert_eq!(s.update.1, 93.0);
+    assert_eq!(s.fetching, Some((16.0, 62.0, 408.0, 16.0)));
+    assert_eq!(s.footer.1, 92.0);
+    assert_eq!(s.update.1, 92.0);
     let texts = s.texts.clone();
-    let big = scene::build(Some(&weather_menu::hourly_rows(&menu.strings, Some(&forecast()))), texts, 72, 0.0, (50.0, 50.0));
-    assert_eq!(big.list, Some((16.0, 42.0, 520.0, 820.0)));
+    let (update, more) = (s.update.2, s.more.2);
+    let big = scene::build(Some(&weather_menu::hourly_rows(&menu.strings, Some(&forecast()))), texts, 0.0, (update, more));
+    assert!(!big.cut_top() && !big.cut_bottom(), "a list at rest ends on whole rows");
+    let mut moved = big.clone();
+    moved.scroll = 20.0;
+    assert!(moved.cut_top() && moved.cut_bottom());
+    assert_eq!(big.list, Some((8.0, 62.0, 424.0, 392.0)));
 }
 
 #[test]
@@ -113,12 +133,12 @@ fn scrolling_and_open_reset() {
     let (mut menu, _temp, _, _) = setup(true, false);
     menu.refresh(); menu.opened(); menu.size(&mut ui());
     let scene = menu.scene.as_ref().expect("scene");
-    assert_eq!(scene.max_scroll(), 866.0);
-    assert_eq!(scene.slider().expect("slider").3, (620.0_f64 * 620.0 / 1486.0).max(24.0));
+    assert_eq!(scene.max_scroll(), 24.0 * 44.0 - 4.0 - 392.0);
+    assert_eq!(scene.slider().expect("slider").3, (392.0_f64 * 392.0 / 1052.0).max(24.0));
     assert!(menu.input(Ev::Wheel { steps: -1.0, pos: (40.0, 80.0) }).0);
     assert_eq!(menu.scroll, 73.0);
     menu.input(Ev::Wheel { steps: -100.0, pos: (40.0, 80.0) });
-    assert_eq!(menu.scroll, 866.0);
+    assert_eq!(menu.scroll, 660.0);
     menu.input(Ev::Wheel { steps: 100.0, pos: (40.0, 80.0) });
     assert_eq!(menu.scroll, 0.0);
     menu.input(Ev::Wheel { steps: 1.0, pos: (40.0, 80.0) });
@@ -130,6 +150,11 @@ fn scrolling_and_open_reset() {
     assert_eq!(menu.scroll, 100.0);
     menu.input(Ev::Button { button: Button::Left, down: false, pos: (40.0, 80.0) });
     let slider = menu.scene.as_ref().expect("scene").slider().expect("slider");
+    assert_eq!(slider.0 + slider.2, 440.0, "the strip ends at the menu's edge");
+    assert!(slider.0 + scene::BAR_STRIP == 440.0 && scene::BAR_X >= 8.0 + 424.0 && scene::BAR_X - (440.0 - 16.0) >= 8.0,
+        "the bar stands right of the plates, 8 px after the numbers");
+    let list = menu.scene.as_ref().expect("scene").list.expect("list");
+    assert!(slider.1 >= list.1 && slider.1 + slider.3 <= list.1 + list.3, "the bar stays inside the list's height");
     let bar_pos = (slider.0 + 2.0, slider.1 + slider.3 / 2.0);
     menu.input(Ev::Button { button: Button::Left, down: true, pos: bar_pos });
     menu.input(Ev::Motion((bar_pos.0, bar_pos.1 + 50.0)));
@@ -140,7 +165,7 @@ fn scrolling_and_open_reset() {
     assert_eq!(menu.scroll, before);
     menu.set_scroll(100.0);
     menu.key(MenuKey::Down);
-    assert_eq!(menu.scroll, 162.0);
+    assert_eq!(menu.scroll, 144.0);
     menu.key(MenuKey::Up);
     assert_eq!(menu.scroll, 100.0);
     menu.opened();
@@ -202,16 +227,19 @@ fn buttons_and_location_events() {
     menu.input(Ev::Button { button: Button::Left, down: true, pos: p1 });
     assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: p1 }).1, After::Nothing));
     assert_eq!(menu.page, Page::Location);
-    assert_eq!(menu.size(&mut ui()), (552, 222));
+    assert_eq!(menu.size(&mut ui()), (440, 142));
     let scene = menu.scene.as_ref().expect("scene");
     let page = scene.location.as_ref().expect("location page");
-    assert_eq!(page.entry, (16.0, 42.0, 520.0, 38.0));
-    assert_eq!(page.update, (16.0, 92.0, 520.0, 38.0));
-    assert_eq!(page.message, Some((16.0, 142.0, 520.0, 14.0)));
+    assert_eq!(page.title, (44.0, 16.0, 380.0, 32.0), "the title stands after the glyph column, PAD + 28");
+    assert!(page.update.2 < 200.0, "a compact button, not a full-width bar");
+    assert_eq!((page.entry.0, page.entry.1, page.entry.3), (16.0, 62.0, 36.0));
+    assert_eq!(page.update.0 + page.update.2, 424.0, "the button ends at WIDTH - PAD");
+    assert_eq!((page.update.1, page.update.3), (62.0 + 2.0, 32.0), "centred on the field's line");
+    assert_eq!(page.entry.0 + page.entry.2 + 8.0, page.update.0, "the field and the button share the line");
+    assert_eq!(page.message, Some((16.0, 112.0, 408.0, 14.0)));
     assert_eq!(page.message_text, "Type at least two letters of a city");
-    assert_eq!(page.back, (16.0, 168.0, location.2, 38.0));
+    assert_eq!(page.back, (10.0, 16.0, 32.0, 32.0), "a square icon button at the left of the header");
     assert_eq!(page.update_text, "Update (by Wi-Fi)");
-    assert_eq!(page.back_text, "Back");
     assert_eq!(scene.list, None);
     assert!(!menu.input(Ev::Wheel { steps: -1.0, pos: (40.0, 150.0) }).0);
     assert_eq!(menu.scroll, 0.0);
@@ -318,8 +346,10 @@ fn search_city_and_ignore_old_generation() {
     let page = menu.scene.as_ref().and_then(|s| s.location.as_ref()).expect("page");
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.rows[0].0.label(), "Sampleburg, North District, Example Country");
-    assert_eq!(page.rows[0].1, (16.0, 142.0, 520.0, 38.0));
-    assert_eq!(page.rows[1].1, (16.0, 186.0, 520.0, 38.0));
+    assert_eq!(page.rows[0].1, (8.0, 112.0, 424.0, 36.0));
+    assert_eq!(page.rows[1].1, (8.0, 152.0, 424.0, 36.0));
+    assert_eq!(page.back, (10.0, 16.0, 32.0, 32.0));
+    assert_eq!(page.rows[0].1.1 - (page.entry.1 + page.entry.3), 14.0, "GROUP between the field and the list");
 
     menu.key(MenuKey::Char('t'));
     assert_eq!(menu.generation, old_generation + 1);
@@ -451,4 +481,29 @@ fn input_method_delete_and_insert_update_the_same_query() {
     assert_eq!(input_method.search.cursor, keys.search.cursor);
     assert_eq!(input_method.generation, keys.generation);
     assert_eq!(input_method.search_request(), keys.search_request());
+}
+
+/// The gallery of the dropdown menus (`wayland::gallery`): the hourly list and the page for choosing the place.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::wayland::gallery;
+    let (mut menu, _temp, _, _) = setup(true, false);
+    menu.icons_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/setup/desktop/share/sky-desktop/weather"));
+    menu.strings = gallery::strings();
+    menu.refresh();
+    menu.opened();
+    let mut ui = gallery::ui();
+    gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "hourly");
+    menu.set_scroll(300.0);
+    menu.hover = Some(Hit::Location);
+    menu.status = menu.strings.t1("weather.location_updated", "Zhytomyr, Ukraine");
+    gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "scrolled-status");
+    menu.hover = None;
+    menu.status.clear();
+    menu.scroll = 0.0;
+    menu.activate(Hit::Location);
+    menu.cities = [("Zhytomyr", "Zhytomyr Oblast", 50.25), ("Zhytomyrske", "Kyiv Oblast", 50.1), ("Zhytomyr Raion", "Zhytomyr Oblast", 50.3)].into_iter()
+        .map(|(name, admin, lat)| City { name: name.into(), admin: Some(admin.into()), country: "Ukraine".into(), lat, lon: 28.65, zone: None }).collect();
+    gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "place");
 }

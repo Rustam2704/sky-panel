@@ -17,9 +17,9 @@ impl Action {
     }
     pub fn icons(self) -> (&'static str, &'static str) {
         match self {
-            Self::Suspend => ("system-suspend-symbolic", "media-playback-pause-symbolic"),
+            Self::Suspend => ("weather-clear-night-symbolic", "media-playback-pause-symbolic"),
             Self::Logout => ("system-log-out-symbolic", "system-log-out-symbolic"),
-            Self::Reboot => ("system-reboot-symbolic", "system-reboot-symbolic"),
+            Self::Reboot => ("view-refresh-symbolic", "system-reboot-symbolic"),
             Self::Shutdown => ("system-shutdown-symbolic", "system-shutdown-symbolic"),
         }
     }
@@ -92,8 +92,8 @@ mod tests {
         for (action, method) in [(Action::Logout, "logout"), (Action::Reboot, "logoutAndReboot"), (Action::Shutdown, "logoutAndShutdown")] {
             assert_eq!(action.argv(), ["dbus-send", "--session", "--type=method_call", "--print-reply", "--dest=org.kde.Shutdown", "/Shutdown", &format!("org.kde.Shutdown.{method}")]);
         }
-        assert_eq!(Action::Suspend.icons(), ("system-suspend-symbolic", "media-playback-pause-symbolic"));
-        for action in [Action::Logout, Action::Reboot, Action::Shutdown] { assert_eq!(action.icons().0, action.icons().1); }
+        assert_eq!(Action::Suspend.icons(), ("weather-clear-night-symbolic", "media-playback-pause-symbolic"));
+        for action in [Action::Logout, Action::Shutdown] { assert_eq!(action.icons().0, action.icons().1); }
     }
 
     #[test]

@@ -4,99 +4,136 @@
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
-use super::kit::{self, Align, R};
-use super::scene::{Draw, HEIGHT, Hit, ICON_CONNECT, ICON_DISCONNECT, Item, Scene, Tone, WIDTH};
+use super::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, RADIUS, TITLE_PT, VALUE_PT};
+use super::kit::{self, Align, ButtonKind, Look, R};
+use super::scene::{Draw, Hit, Item, Scene, Side, Tone, WIDTH};
+use crate::render::text::TextStyle;
 use crate::wayland::surfaces::Ui;
 
-const PT: f64 = 10.0;
-const SMALL_PT: f64 = 9.0;
+/// The column the signal strength is written in, right-aligned, so the numbers of all rows line up.
+const SIGNAL_COLUMN: f64 = 36.0;
+/// A row cut by the list's edge (only when the list is scrolled to a part of a row) fades out over this much.
+const FADE: f64 = 12.0;
+/// The theme that has the menu's icons.
+const ICONS: Option<&str> = Some("Sky-Dark-Icons");
 
 fn tone(ui: &Ui, tone: Tone) -> [u8; 3] {
     match tone {
         Tone::Normal => ui.sky.foreground,
+        Tone::Secondary => kit::secondary(&ui.sky),
         Tone::Muted => ui.sky.muted,
         Tone::Light => ui.sky.light,
         Tone::Danger => ui.sky.danger,
     }
 }
 
+/// A title over a caption, and a third line under them, in `r` (a row of `ROW2`, or `ROW3` with a third line): the lines are
+/// centred as a block; the caption may be empty (the title is then centred).
+fn lines(ui: &mut Ui, pm: &mut Pixmap, r: R, title: (&str, &TextStyle), caption: (&str, &TextStyle), third: Option<(&str, &TextStyle)>) {
+    if caption.0.is_empty() {
+        kit::text(ui, pm, title.0, r, Align::Left, title.1);
+        return;
+    }
+    kit::text(ui, pm, title.0, (r.0, r.1 + 6.0, r.2, 20.0), Align::Left, title.1);
+    kit::text(ui, pm, caption.0, (r.0, r.1 + 26.0, r.2, 16.0), Align::Left, caption.1);
+    if let Some((text, style)) = third.filter(|(text, _)| !text.is_empty()) {
+        kit::text(ui, pm, text, (r.0, r.1 + 42.0, r.2, 16.0), Align::Left, style);
+    }
+}
+
 fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
     let r = it.rect;
     let sky = ui.sky.clone();
-    let edge = if hovered && it.hit.is_some() { sky.light } else { sky.border };
+    let look = Look { hover: hovered && it.hit.is_some(), ..Look::default() };
     match &it.draw {
-        Draw::Tab { label, checked } => {
+        Draw::Tab { label, checked, align } => {
+            // no fill: the chosen one is foreground text with a 2 px light line under it, the others are secondary text
+            kit::pad(pm, r, RADIUS, look, &sky, dpr);
+            let style = kit::style(ui, BODY_PT, if *checked { sky.foreground } else { kit::secondary(&sky) }, dpr);
+            let inner = if *align == Side::Left { (r.0 + INSET, r.1, r.2 - INSET, r.3) } else { r };
+            let width = kit::text(ui, pm, label, inner, match align { Side::Left => Align::Left, Side::Centre => Align::Centre, Side::Right => Align::Right }, &style);
             if *checked {
-                kit::fill(pm, r, 8.0, sky.accent, 1.0, dpr);
-            } else {
-                kit::boxed(pm, r, 8.0, sky.surface, 1.0, edge, dpr);
+                let x = match align { Side::Left => inner.0, Side::Centre => r.0 + (r.2 - width) / 2.0, Side::Right => r.0 + r.2 - width };
+                kit::fill(pm, (x, r.1 + r.3 - 5.0, width, 2.0), 1.0, sky.light, 1.0, dpr);
             }
-            let style = kit::style(ui, PT, if *checked { sky.background } else { sky.foreground }, dpr);
-            kit::text(ui, pm, label, r, Align::Centre, &style);
         }
-        Draw::Gear => {
-            kit::boxed(pm, r, 6.0, sky.surface, 1.0, edge, dpr);
-            kit::icon(ui, pm, Some("Sky-Dark-Icons"), "preferences-system-symbolic", r, 22, dpr);
-        }
+        Draw::IconButton { icon, enabled } => kit::icon_button(ui, pm, r, ICONS, icon, Look { enabled: *enabled, ..look }, dpr),
         Draw::Label { text, tone: t, small } => {
-            let style = kit::style(ui, if *small { SMALL_PT } else { PT }, tone(ui, *t), dpr);
+            let style = kit::style(ui, if *small { CAPTION_PT } else { BODY_PT }, tone(ui, *t), dpr);
             kit::text(ui, pm, text, r, Align::Left, &style);
         }
+        Draw::Head { title, caption, big } => {
+            let title_style = kit::style(ui, if *big { TITLE_PT } else { BODY_PT }, sky.foreground, dpr);
+            let caption_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
+            lines(ui, pm, r, (title, &title_style), (caption, &caption_style), None);
+        }
         Draw::Switch { on, enabled } => kit::switch(ui, pm, r, *on, *enabled, dpr),
-        Draw::Button { label, raised, icon, enabled } => {
-            let background = if *raised { sky.surface_raised } else { sky.surface };
-            kit::boxed(pm, r, 8.0, background, 1.0, edge, dpr);
-            let faint = if *enabled { 1.0 } else { 0.35 };
-            match *icon {
-                // disconnect is the connect icon with a cross through its centre
-                Some(ICON_DISCONNECT) => {
-                    kit::icon_faded(ui, pm, Some("Sky-Dark-Icons"), ICON_CONNECT, r, 22, faint, dpr);
-                    kit::cross(pm, r, 3.5, sky.danger, background, dpr);
-                }
-                Some(name) => kit::icon_faded(ui, pm, Some("Sky-Dark-Icons"), name, r, if name == ICON_CONNECT { 22 } else if name == "view-refresh-symbolic" { 16 } else { 18 }, faint, dpr),
-                None => {}
-            }
-            if !label.is_empty() {
-                let style = kit::style(ui, PT, if *enabled { sky.foreground } else { sky.muted }, dpr);
-                kit::text(ui, pm, label, (r.0 + 12.0, r.1, r.2 - 24.0, r.3), Align::Centre, &style);
-            }
+        Draw::Button { label, kind, enabled, align } => {
+            let look = Look { enabled: *enabled, ..look };
+            // a ghost button on a column's edge is as wide as its text: the pad lights only what it is, the text on the column
+            let wide = kit::text_button_width(ui, label).min(r.2);
+            let r = match align {
+                Side::Left if *kind == ButtonKind::Ghost => (r.0, r.1, wide, r.3),
+                Side::Right if *kind == ButtonKind::Ghost => (r.0 + r.2 - wide, r.1, wide, r.3),
+                _ => r,
+            };
+            kit::text_button(ui, pm, r, label, *kind, look, dpr);
         }
-        Draw::Net { name, active, right, tone: t, lock } => {
-            kit::boxed(pm, r, 8.0, sky.surface, 1.0, edge, dpr);
-            let mut right_edge = r.0 + r.2 - 12.0;
+        Draw::Code { caption, value } => {
+            let caption_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
+            let value_style = kit::style(ui, VALUE_PT, sky.foreground, dpr);
+            kit::text(ui, pm, caption, (r.0, r.1, r.2, 16.0), Align::Left, &caption_style);
+            kit::text(ui, pm, value, (r.0, r.1 + 16.0, r.2, 24.0), Align::Left, &value_style);
+        }
+        Draw::Net { name, caption, caption_tone, third, chosen, right, tone: t, lock, reserve, top } => {
+            if *chosen {
+                kit::chosen_row(pm, r, &sky, dpr);
+            }
+            kit::pad(pm, r, RADIUS, look, &sky, dpr);
+            // the plate reaches INSET out of the text column on both sides
+            let mut right_edge = r.0 + r.2 - INSET - reserve;
+            if !right.is_empty() {
+                let mut style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);
+                style.tabular_figures = true;
+                let width = kit::text(ui, pm, right, (right_edge - 140.0, r.1, 140.0, *top), Align::Right, &style);
+                right_edge -= width.max(SIGNAL_COLUMN);
+            }
             if *lock {
-                kit::lock(pm, (right_edge - 5.0, r.1 + r.3 / 2.0), sky.muted, dpr);
-                right_edge -= 10.0 + 8.0;
+                kit::lock(pm, (right_edge - 8.0 - 5.0, r.1 + top / 2.0), kit::secondary(&sky), dpr);
+                right_edge -= 8.0 + 10.0;
             }
-            let style = kit::style(ui, PT, tone(ui, *t), dpr);
-            let width = kit::text(ui, pm, right, (r.0 + r.2 / 2.0, r.1, right_edge - r.0 - r.2 / 2.0, r.3), Align::Right, &style);
-            right_edge -= width + 12.0;
-            let mut left = r.0 + 12.0;
-            if *active {
-                kit::disc(pm, (left + 4.0, r.1 + r.3 / 2.0), 4.0, sky.light, dpr);
-                left += 8.0 + 8.0;
-            }
-            let style = kit::style(ui, PT, sky.foreground, dpr);
-            kit::text(ui, pm, name, (left, r.1, (right_edge - left).max(0.0), r.3), Align::Left, &style);
+            let rect = (r.0 + INSET, r.1, (right_edge - 12.0 - r.0 - INSET).max(0.0), *top);
+            let title_style = kit::style(ui, TITLE_PT, sky.foreground, dpr);
+            let caption_style = kit::style(ui, CAPTION_PT, tone(ui, *caption_tone), dpr);
+            let third_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
+            lines(ui, pm, rect, (name, &title_style), (caption, &caption_style), Some((third, &third_style)));
         }
-        Draw::Icon { name } => {
-            // BlueZ names the full-colour icon; the menu shows the symbolic one when the theme has it
-            let symbolic = format!("{name}-symbolic");
-            let theme = Some("Sky-Dark-Icons");
-            let found = [symbolic.as_str(), name.as_str(), "bluetooth-symbolic"].into_iter().find(|n| ui.icon_from(theme, n, 16, dpr).is_some());
-            if let Some(found) = found {
-                // the icon stands at the left edge of its rectangle; the rest of the rectangle is the gap to the text (and takes clicks)
-                kit::icon(ui, pm, theme, found, (r.0, r.1, 16.0, r.3), 16, dpr);
+        Draw::Device { icon, name, state, tone: t, connected, reserve } => {
+            if *connected {
+                kit::chosen_row(pm, r, &sky, dpr);
             }
+            kit::pad(pm, r, RADIUS, look, &sky, dpr);
+            // BlueZ names the full-colour icon; the menu shows the symbolic one when the theme has it
+            let symbolic = format!("{icon}-symbolic");
+            let found = [symbolic.as_str(), icon.as_str(), "bluetooth-symbolic"].into_iter().find(|n| ui.icon_from(ICONS, n, ICON as u32, dpr).is_some());
+            if let Some(found) = found {
+                kit::icon(ui, pm, ICONS, found, (r.0 + INSET, r.1, ICON, r.3), ICON as u32, dpr);
+            }
+            // the text of a row stands PAD + 28 from the menu's left edge, after the icon column
+            let x = r.0 + INSET + 28.0;
+            let rect = (x, r.1, (r.0 + r.2 - INSET - reserve - x).max(0.0), r.3);
+            let title_style = kit::style(ui, TITLE_PT, sky.foreground, dpr);
+            let state_style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);
+            lines(ui, pm, rect, (name, &title_style), (state, &state_style), None);
         }
         Draw::Entry { shown, placeholder, caret } => {
-            kit::boxed(pm, r, 6.0, sky.surface, 1.0, sky.light, dpr);
+            kit::boxed(pm, r, RADIUS, sky.surface, 1.0, sky.light, dpr);
             let inner: R = (r.0 + 10.0, r.1, r.2 - 20.0, r.3);
             if shown.is_empty() {
-                let style = kit::style(ui, PT, sky.muted, dpr);
+                let style = kit::style(ui, BODY_PT, kit::secondary(&sky), dpr);
                 kit::text(ui, pm, placeholder, inner, Align::Left, &style);
             }
-            let style = kit::style(ui, PT, sky.foreground, dpr);
+            let style = kit::style(ui, BODY_PT, sky.foreground, dpr);
             // the end of a long key stays in view: the text is shown from the character that keeps the caret inside
             let chars: Vec<char> = shown.chars().collect();
             let mut first = 0;
@@ -109,16 +146,36 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             }
             let before: String = chars[first..(*caret).min(chars.len())].iter().collect();
             let x = inner.0 + ui.shape(&before, &style).width;
-            kit::fill(pm, (x.min(inner.0 + inner.2), r.1 + 9.0, 1.0, r.3 - 18.0), 0.0, sky.light, 1.0, dpr);
+            kit::fill(pm, (x.min(inner.0 + inner.2), r.1 + 8.0, 1.0, r.3 - 16.0), 0.0, sky.light, 1.0, dpr);
         }
     }
 }
 
-/// The menu's picture at `dpr` (device size `WIDTH x HEIGHT` times `dpr`, rounded up).
+/// The list's picture fades to nothing over [`FADE`] at an edge that has more rows behind it (premultiplied pixels: every
+/// channel is scaled).
+fn fade(view: &mut Pixmap, top: bool, bottom: bool, dpr: f64) {
+    let (width, height) = (view.width() as usize, view.height() as usize);
+    let band = ((FADE * dpr).round() as usize).min(height / 2);
+    let stride = width * 4;
+    let data = view.data_mut();
+    for line in 0..band {
+        let keep = (line as f32 + 0.5) / band as f32;
+        let mut scale = |y: usize| data[y * stride..(y + 1) * stride].iter_mut().for_each(|c| *c = (f32::from(*c) * keep).round() as u8);
+        if top {
+            scale(line);
+        }
+        if bottom {
+            scale(height - 1 - line);
+        }
+    }
+}
+
+/// The menu's picture at `dpr` (device size `WIDTH x scene.height` times `dpr`, rounded up).
 pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Option<Pixmap> {
-    let mut pm = Pixmap::new((f64::from(WIDTH) * dpr).ceil() as u32, (f64::from(HEIGHT) * dpr).ceil() as u32)?;
+    let height = f64::from(scene.height);
+    let mut pm = Pixmap::new((f64::from(WIDTH) * dpr).ceil() as u32, (height * dpr).ceil() as u32)?;
     let sky = ui.sky.clone();
-    kit::boxed(&mut pm, (0.0, 0.0, f64::from(WIDTH), f64::from(HEIGHT)), 8.0, sky.background, 0.9, sky.border, dpr);
+    kit::boxed(&mut pm, (0.0, 0.0, f64::from(WIDTH), height), 8.0, sky.background, 0.9, sky.border, dpr);
     for it in &scene.fixed {
         item(ui, &mut pm, it, it.hit.is_some() && it.hit.as_ref() == hover, dpr);
     }
@@ -135,12 +192,14 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Opti
                 let moved = Item { rect, draw: it.draw.clone(), hit: it.hit.clone() };
                 item(ui, &mut view, &moved, it.hit.is_some() && it.hit.as_ref() == hover, dpr);
             }
+            let (top, bottom) = scene.cuts();
+            fade(&mut view, top, bottom, dpr);
             pm.draw_pixmap(ox as i32, oy as i32, view.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         if scene.max_scroll() > 0.0 {
             let bar = (list.3 * list.3 / scene.content).max(24.0);
             let y = list.1 + (list.3 - bar) * scene.scroll / scene.max_scroll();
-            kit::fill(&mut pm, (list.0 + list.2 + 4.0, y, 3.0, bar), 1.5, sky.muted, 1.0, dpr);
+            kit::fill(&mut pm, (list.0 + list.2 - 5.0, y, 3.0, bar), 1.5, sky.muted, 1.0, dpr);
         }
     }
     Some(pm)

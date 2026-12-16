@@ -34,7 +34,7 @@ impl SessionMenu {
 
 impl MenuBody for SessionMenu {
     fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
-        let style = super::kit::style(ui, scene::BASE_PT, ui.sky.foreground, 1.0);
+        let style = super::kit::style(ui, scene::ROW_PT, ui.sky.foreground, 1.0);
         let widest = Action::ALL.into_iter().map(|action| {
             ui.shape(self.strings.t(&format!("menu.session.{}", action.name())), &style).width
         }).fold(0.0_f64, f64::max);

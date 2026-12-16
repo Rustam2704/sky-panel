@@ -27,13 +27,16 @@ pub struct PowerMenu {
     focus: Option<usize>,
     /// The outputs' connector and description, set by the application before each opening (the touchscreens' names).
     pub(crate) screens: Vec<(String, String)>,
+    /// The widths of the confirmation's two buttons (turn off, cancel): the width of their texts in the menu's font, measured
+    /// when the menu is sized and drawn (the scene has no font); the numbers before the first measurement stand for tests only.
+    buttons: [f64; 2],
     #[cfg(test)]
     sent: Vec<PowerCommand>,
 }
 
 impl Default for PowerMenu {
     fn default() -> Self {
-        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, screens: Vec::new(), #[cfg(test)] sent: Vec::new() }
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, screens: Vec::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
     }
 }
 
@@ -53,7 +56,11 @@ impl PowerMenu {
     }
 
     fn scene(&self) -> Scene {
-        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging, screens: &self.screens }, &self.strings)
+        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging, screens: &self.screens, buttons: self.buttons }, &self.strings)
+    }
+    /// Measures the confirmation's buttons: they are as wide as their words.
+    fn measure(&mut self, ui: &mut Ui) {
+        self.buttons = ["power.input.turn_off", "power.input.cancel"].map(|key| super::kit::text_button_width(ui, self.strings.t(key)));
     }
     fn send(&mut self, command: PowerCommand) {
         #[cfg(test)] self.sent.push(command.clone());
@@ -112,7 +119,7 @@ impl PowerMenu {
 }
 
 impl MenuBody for PowerMenu {
-    fn size(&mut self, _: &mut Ui) -> (i32, i32) { self.size_now() }
+    fn size(&mut self, ui: &mut Ui) -> (i32, i32) { self.measure(ui); self.size_now() }
     /// The window takes the scene's height in place (`xdg_popup.reposition`): the first opening after the panel starts shows the menu
     /// before the worker's first answer, and the answer makes it taller (owner 06.12: the battery menu opened and closed at once, and
     /// opened only at the second click — it closed on every change of height, a rule from before the windows could be resized).
@@ -203,6 +210,7 @@ impl MenuBody for PowerMenu {
         (matches!(key, MenuKey::Tab | MenuKey::Down | MenuKey::BackTab | MenuKey::Up), After::Nothing)
     }
     fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<Pixmap> {
+        self.measure(ui);
         let scene = self.scene();
         let focused = self.focus.and_then(|i| scene.focus.get(i));
         paint::render(ui, &scene, self.hover.as_ref(), self.pressed.as_ref(), focused, self.dragging.map(|(index,_)|index), dpr)

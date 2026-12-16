@@ -1,14 +1,23 @@
 //! One layout supplies both the painter and the hit test.
 
-use crate::wayland::kit::{R, inside};
+use crate::wayland::kit::{R, inside, row_plate};
 use crate::data::power_menu::{BatteryStatus, Mode, PowerSnapshot, raw_to_percent};
 use crate::data::strings::Strings;
 
-pub const WIDTH: i32 = 572;
-pub const BASE_PT: f64 = 10.0;
-pub const MODE_PT: f64 = 13.0;
-const MARGIN: f64 = 16.0;
-const INNER: f64 = 540.0;
+use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, ICON, OPTICAL, PAD, ROW, ROW2};
+
+pub const WIDTH: i32 = 440;
+/// The width between the first and the last column.
+const INNER: f64 = WIDTH as f64 - 2.0 * PAD;
+/// Header caption line and the tinted caption lines.
+const CAPTION_LINE: f64 = 14.0;
+/// The name line of the confirmation (a TITLE line).
+const TITLE_LINE: f64 = 20.0;
+/// Between the two buttons of the confirmation.
+const BUTTON_GAP: f64 = 8.0;
+/// The slider's box starts here: the icon's glyph stands at PAD, the slider after the icon column (the same x and the same box
+/// length as the volume sliders of the sound menu: its width is this menu's plus the mute button and a gap).
+pub const SLIDER_X: f64 = PAD + 28.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// What a point of the menu stands for. `Touchscreen` carries the KWin device name of its row, not the row's place in the snapshot:
@@ -18,12 +27,19 @@ pub enum Hit { Slider(usize), Mode(Mode), Touchpad, Touchscreen(String), TurnOff
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
-    Label { text: String, pt: f64, danger: bool },
+    /// The battery: its level in the menu's one big size, the state and health beside it. The first `state_len` bytes of the
+    /// caption are the state (lit while the battery charges), the rest is the health.
+    Header { value: String, caption: String, state_len: usize, charging: bool },
+    /// A caption line: a display's name, the warning, a failure.
+    Label { text: String, danger: bool },
+    /// The name of what a confirmation asks about.
+    Title { text: String },
     BrightnessIcon,
     Slider { percent: u32 },
-    Mode { title: &'static str, description: String, chosen: bool, enabled: bool },
+    /// `chosen`: the mode set in the menu. `runs`: on the Auto row, the name of the mode that actually runs under it.
+    Mode { title: &'static str, description: String, chosen: bool, runs: Option<&'static str>, enabled: bool },
     Switch { label: String, on: bool },
-    Button { label: String },
+    Button { label: String, danger: bool },
     Gear,
 }
 
@@ -46,6 +62,8 @@ pub struct View<'a> {
     pub dragging: Option<(usize, u32)>,
     /// The outputs' connector and description (`eDP-1`, `Built-in Screen`): the name of each touchscreen's screen.
     pub screens: &'a [(String, String)],
+    /// The widths of the confirmation's buttons (turn off, cancel): the text's, measured by the menu with its font.
+    pub buttons: [f64; 2],
 }
 
 /// The input switches in the menu's order with their state: the touchpad, then each touchscreen.
@@ -73,12 +91,14 @@ pub const MODES: [(Mode, &str, &str); 4] = [
     (Mode::PowerSaver, "Eco", "power.mode.saver.tlp.desc"),
 ];
 
-fn label(items: &mut Vec<Item>, text: String, rect: R, pt: f64, danger: bool) {
-    items.push(Item { rect, draw: Draw::Label { text, pt, danger }, hit: None });
+fn label(items: &mut Vec<Item>, text: String, rect: R, danger: bool) {
+    items.push(Item { rect, draw: Draw::Label { text, danger }, hit: None });
 }
 
-fn battery_line(snapshot: &PowerSnapshot, s: &Strings) -> String {
-    let Some(battery) = &snapshot.battery else { return s.t("battery.none").to_string() };
+/// The battery as a value and a caption: `78 %` and `discharging · health 91%` (with the length of the state part and whether it
+/// charges); without a battery the value says so.
+fn battery_header(snapshot: &PowerSnapshot, s: &Strings) -> (String, String, usize, bool) {
+    let Some(battery) = &snapshot.battery else { return (s.t("battery.none").to_string(), String::new(), 0, false) };
     let state = s.t(match battery.status {
         BatteryStatus::Charging => "battery.state.charging",
         BatteryStatus::Full => "battery.state.full",
@@ -86,63 +106,80 @@ fn battery_line(snapshot: &PowerSnapshot, s: &Strings) -> String {
         BatteryStatus::NotCharging => "battery.state.plugged_not_charging",
         BatteryStatus::Unknown => "power.unknown",
     });
-    let percent = battery.percent.map_or_else(|| s.t("power.unknown").to_string(), |n| n.to_string());
-    let mut line = s.t("power.battery").replace("{0}", &percent).replace("{1}", state);
+    let value = battery.percent.map_or_else(|| "–".to_string(), |n| format!("{n} %"));
+    let mut caption = state.to_string();
+    let state_len = caption.len();
     if let Some(health) = battery.health {
-        line.push_str(" · ");
-        line.push_str(&s.t("power.health").replace("{0}", &health.to_string()));
+        caption.push_str(" · ");
+        caption.push_str(&s.t("power.health").replace("{0}", &health.to_string()));
     }
-    line
+    (value, caption, state_len, battery.status == BatteryStatus::Charging)
 }
 
 pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     let mut items = Vec::new();
     let mut focus = Vec::new();
     let snap = view.snapshot;
-    label(&mut items, battery_line(snap, s), (MARGIN, 16.0, INNER, 13.0), 9.0, false);
-    let mut y = 41.0;
+    let width = f64::from(WIDTH);
+    let (value, caption, state_len, charging) = battery_header(snap, s);
+    items.push(Item { rect: (PAD, PAD, INNER - BUTTON, BUTTON), draw: Draw::Header { value, caption, state_len, charging }, hit: None });
+    items.push(Item { rect: (width - PAD + OPTICAL - BUTTON, PAD, BUTTON, BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
+    let mut y = PAD + BUTTON;
     let many = snap.displays.len() >= 2;
     for (i, display) in snap.displays.iter().enumerate() {
+        y += GROUP;
         if many {
-            label(&mut items, display.label.clone(), (MARGIN, y, INNER, 13.0), 9.0, false);
-            y += 17.0;
+            label(&mut items, display.label.clone(), (PAD, y, INNER, CAPTION_LINE), false);
+            y += CAPTION_LINE;
         }
-        items.push(Item { rect: (16.0, y, 48.0, 48.0), draw: Draw::BrightnessIcon, hit: None });
+        items.push(Item { rect: (PAD, y, ICON, ROW), draw: Draw::BrightnessIcon, hit: None });
         let percent = view.dragging.filter(|(index, _)| *index == i).map_or_else(|| raw_to_percent(display.brightness, display.max), |(_, value)| value);
-        items.push(Item { rect: (76.0, y, 480.0, 48.0), draw: Draw::Slider { percent }, hit: Some(Hit::Slider(i)) });
+        items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { percent }, hit: Some(Hit::Slider(i)) });
         focus.push(Hit::Slider(i));
-        y += 48.0;
-        if i + 1 < snap.displays.len() { y += 8.0; }
+        y += ROW;
     }
-    if !snap.displays.is_empty() { y += 12.0; }
+    y += GROUP;
     for (i, (mode, title, desc)) in MODES.into_iter().enumerate() {
-        if i > 0 { y += 12.0; }
+        if i > 0 { y += GAP; }
         let hit = Hit::Mode(mode);
-        items.push(Item { rect: (MARGIN, y, INNER, 50.0), draw: Draw::Mode { title, description: s.t(desc).to_string(), chosen: snap.mode == mode || snap.active == Some(mode), enabled: !snap.mode_busy }, hit: (!snap.mode_busy).then_some(hit.clone()) });
+        // Auto is the row that says what it runs now; the mode that runs has no mark of its own
+        let runs = (mode == Mode::Auto && snap.mode == Mode::Auto).then_some(snap.active).flatten()
+            .filter(|active| *active != Mode::Auto).and_then(|active| MODES.iter().find(|m| m.0 == active).map(|m| m.1));
+        let draw = Draw::Mode { title, description: s.t(desc).to_string(), chosen: snap.mode == mode, runs, enabled: !snap.mode_busy };
+        items.push(Item { rect: row_plate(width, y, ROW2), draw, hit: (!snap.mode_busy).then_some(hit.clone()) });
         focus.push(hit);
-        y += 50.0;
+        y += ROW2;
     }
     let present = inputs(snap);
-    if !present.is_empty() { y += 12.0; }
-    if view.warning.is_some() {
-        label(&mut items, s.t("power.input.warning").to_string(), (MARGIN, y, INNER, 18.0), 9.0, true);
-        let buttons_y = y + 24.0;
-        for (hit, text, x) in [(Hit::TurnOff, s.t("power.input.turn_off"), MARGIN), (Hit::Cancel, s.t("power.input.cancel"), MARGIN + 276.0)] {
-            items.push(Item { rect: (x, buttons_y, 264.0, 38.0), draw: Draw::Button { label: text.to_string() }, hit: Some(hit.clone()) });
-            focus.push(hit);
-        }
-        y += present.len() as f64 * 38.0 + (present.len().saturating_sub(1)) as f64 * 12.0;
-    } else {
-        for (i, (hit, on)) in present.into_iter().enumerate() {
-            if i > 0 { y += 12.0; }
-            items.push(Item { rect: (MARGIN, y, INNER, 38.0), draw: Draw::Switch { label: input_label(&hit, snap, view.screens, s), on }, hit: Some(hit.clone()) });
-            focus.push(hit);
-            y += 38.0;
+    if !present.is_empty() {
+        y += GROUP;
+        if let Some(asked) = &view.warning {
+            items.push(Item { rect: (PAD, y, INNER, TITLE_LINE), draw: Draw::Title { text: input_label(asked, snap, view.screens, s) }, hit: None });
+            label(&mut items, s.t("power.input.warning").to_string(), (PAD, y + TITLE_LINE, INNER, CAPTION_LINE), true);
+            let buttons_y = y + TITLE_LINE + CAPTION_LINE + GROUP;
+            let [turn_off, cancel] = view.buttons;
+            // right to left, like the Wi-Fi password line: the action that ends something is the right-most
+            let turn_off_x = width - PAD - turn_off;
+            for (hit, text, x, w, danger) in [(Hit::TurnOff, s.t("power.input.turn_off"), turn_off_x, turn_off, true), (Hit::Cancel, s.t("power.input.cancel"), turn_off_x - BUTTON_GAP - cancel, cancel, false)] {
+                items.push(Item { rect: (x, buttons_y, w, BUTTON), draw: Draw::Button { label: text.to_string(), danger }, hit: Some(hit.clone()) });
+                focus.push(hit);
+            }
+            // the confirmation takes the place of the switches and is as high as its own content (no empty strip under it)
+            y += TITLE_LINE + CAPTION_LINE + GROUP + BUTTON;
+        } else {
+            for (i, (hit, on)) in present.into_iter().enumerate() {
+                if i > 0 { y += GAP; }
+                items.push(Item { rect: row_plate(width, y, ROW), draw: Draw::Switch { label: input_label(&hit, snap, view.screens, s), on }, hit: Some(hit.clone()) });
+                focus.push(hit);
+                y += ROW;
+            }
         }
     }
-    y += 12.0;
-    if snap.mode_failed { label(&mut items, s.t("power.failed").to_string(), (MARGIN, y, INNER - 46.0, 38.0), 9.0, true); }
-    items.push(Item { rect: (522.0, y, 34.0, 38.0), draw: Draw::Gear, hit: Some(Hit::Gear) });
+    if snap.mode_failed {
+        y += GROUP;
+        label(&mut items, s.t("power.failed").to_string(), (PAD, y, INNER, CAPTION_LINE), true);
+        y += CAPTION_LINE;
+    }
     focus.push(Hit::Gear);
-    Scene { items, focus, height: (y + 38.0 + 16.0) as i32 }
+    Scene { items, focus, height: (y + PAD).ceil() as i32 }
 }

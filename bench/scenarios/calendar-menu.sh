@@ -1,5 +1,5 @@
 # calendar-menu (P196 item 1: the calendar behind the date item is the panel's own window): a real click on the date item opens the
-# own menu (384x328, no call to the Python menu daemon); the right arrow, a wheel step, the month picker and the year face repaint it;
+# own menu (351x304, no call to the Python menu daemon); the right arrow, a wheel step, the month picker and the year face repaint it;
 # a second click on the item closes it. Every click point is computed from the popup's placed position (the panel's
 # `event=own-menu state=placed x= y= size=` line: x,y relative to the bar, which sits at the output's origin 0,0) and logged first.
 # The screenshots go to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-calendar-menu-out).
@@ -49,37 +49,37 @@ run_scenario() {
     echo 'STEP 1: a click on the date item opens the own calendar menu'
     n=$(log_n); finput move "$px" "$py"; finput left "$px" "$py"; sleep 1.5
     expect_ev "$n" 'event=action .*item=date.*do=own-menu|event=action .*do=own-menu.*item=date' 1 'step 1: the click is an own-menu action of the date item' || rc=1
-    expect_ev "$n" 'event=own-menu state=placed .* size=384x328' 1 'step 1: the menu window is placed, 384x328' || rc=1
+    expect_ev "$n" 'event=own-menu state=placed .* size=351x304' 1 'step 1: the menu window is placed, 351x304' || rc=1
     expect_ev "$n" 'do=menu' 0 'step 1: no call to the Python menu daemon' || rc=1
     read -r wx wy ww wh <<<"$(placed_since "$n")"
-    if [[ $ww == 384 && $wh == 328 ]]; then echo "OK   calendar window at ($wx,$wy) ${ww}x$wh"
+    if [[ $ww == 351 && $wh == 304 ]]; then echo "OK   calendar window at ($wx,$wy) ${ww}x$wh"
     else echo "FAIL the calendar window's position is not known (placed='$wx $wy $ww $wh'): no clicks sent into it"; shotm cal-1-days; return 1; fi
     shotm cal-1-days
 
     echo 'STEP 2: the right arrow -> next month; a wheel step away from the user -> a month back'
-    click 'right arrow' 330 45
+    click 'right arrow' 295 33
     shotm cal-2-next
     repainted 'step 2 right arrow' cal-1-days cal-2-next || rc=1
-    cx=$(( wx + 192 )); cy=$(( wy + 200 ))
-    echo "WHEEL -1 (away from the user): window (192,200) -> global ($cx,$cy)"
+    cx=$(( wx + 175 )); cy=$(( wy + 200 ))
+    echo "WHEEL -1 (away from the user): window (175,200) -> global ($cx,$cy)"
     finput scroll "$cx" "$cy" -1; sleep 1
     shotm cal-2b-wheel
     repainted 'step 2 wheel' cal-2-next cal-2b-wheel || rc=1
 
     echo 'STEP 3: the month name -> the month picker; March -> the days of March'
-    click 'month name' 162 44
+    click 'month name' 140 33
     shotm cal-3-months
     repainted 'step 3 month picker' cal-2b-wheel cal-3-months || rc=1
-    click 'March' 308 91
+    click 'March' 281 80
     shotm cal-4-days
     repainted 'step 3 March' cal-3-months cal-4-days || rc=1
 
     echo 'STEP 4: the year -> the year face; list row 0 -> that year, days'
-    # x 230 lies inside the year of both a 13-character title (218..274) and the centred "March 2026" (~205..255)
-    click 'year' 230 44
+    # x 230 lies inside the year of both a 13-character title (~207..263) and the centred "March 2026" (~188..244)
+    click 'year' 230 33
     shotm cal-5-year
     repainted 'step 4 year face' cal-4-days cal-5-year || rc=1
-    click 'year list row 0' 192 79
+    click 'year list row 0' 175 67
     shotm cal-6-days
     repainted 'step 4 row 0' cal-5-year cal-6-days || rc=1
 

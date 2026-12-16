@@ -56,6 +56,8 @@ pub enum Paint {
     Plate { rect: R, colour: Colour, alpha: f64 },
     /// `text`: the calendar font (`THEME['font']` at `FONT_PT`), bold or regular, the colour at alpha 1.
     Text { rect: R, text: String, colour: Colour, bold: bool, align: Align },
+    /// A month-switch arrow button (`step` -1 back, 1 forward) in `rect`; `hot` = the pointer is on it.
+    Arrow { rect: R, step: i64, hot: bool },
     /// The year entry's caret: a plain (not rounded) rectangle, `Light` at alpha 1.
     Caret { rect: R },
 }
@@ -387,10 +389,8 @@ impl View {
         for (rect, alpha) in g.highlight(self.hover()) {
             out.push(plate(rect, Colour::Light, alpha));
         }
-        for (step, glyph) in [(-1, "<"), (1, ">")] {
-            let rect = g.arrow_rect(step);
-            if hot == Some(Target::Arrow(step)) { out.push(plate(rect, Colour::Light, CELL_ALPHA)); }
-            out.push(text(rect, glyph.into(), Colour::Muted, false));
+        for step in [-1, 1] {
+            out.push(Paint::Arrow { rect: g.arrow_rect(step), step, hot: hot == Some(Target::Arrow(step)) });
         }
         let (month_rect, year_rect) = title_rects(g, self.mode, self.title_widths(strings, measure));
         let (pad, cw, ch, width) = (g.pad as f64, g.cw as f64, g.ch as f64, g.width as f64);
@@ -416,10 +416,13 @@ impl View {
         }
         for d in 0..COLS {
             let name: String = strings.t(&format!("date.week_abbr.{}", d + 1)).chars().take(2).collect();
-            out.push(text((pad + cw * (d + 1) as f64, pad + ch, cw, ch), name, Colour::Muted, false));
+            out.push(text((pad + g.wcol as f64 + cw * d as f64, pad + ch, cw, ch), name, Colour::Muted, false));
         }
         for (w, week) in month_weeks(self.year, self.month).iter().enumerate() {
-            out.push(text((pad, pad + ch * (w + 2) as f64, cw, ch), week[0].iso_week().to_string(), Colour::Dim, false));
+            if g.wcol > 0 {
+                let rect = (pad, pad + ch * (w + 2) as f64, g.wcol as f64, ch);
+                out.push(Paint::Text { rect, text: week[0].iso_week().to_string(), colour: Colour::Dim, bold: false, align: Align::Left });
+            }
             for (d, day) in week.iter().enumerate() {
                 let rect = g.cell_rect(w, d);
                 if *day == self.today {

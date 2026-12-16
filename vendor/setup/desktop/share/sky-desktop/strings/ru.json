@@ -3,6 +3,7 @@
   "lang.self": "Русский",
   "_g1": "Weather",
   "weather.forecast.title": "{0} · почасово на 24 часа",
+  "weather.forecast.subtitle": "почасово на 24 часа",
   "weather.loading": "Загрузка…",
   "weather.no_data": "Нет данных",
   "weather.updated": "Open-Meteo · обновлено {0}",
@@ -654,5 +655,6 @@
   "power.touchscreen": "Сенсорный экран",
   "power.input.warning": "Ноутбуком можно будет управлять только с клавиатуры",
   "power.input.turn_off": "Выключить",
-  "power.input.cancel": "Отмена"
+  "power.input.cancel": "Отмена",
+  "settings.week_numbers": "Номера недель"
 }

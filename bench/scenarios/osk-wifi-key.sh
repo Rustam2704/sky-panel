@@ -59,7 +59,7 @@ run_scenario() {
     # --- the panel's key field ------------------------------------------------------------------------------------------------------------
     read -r _ wx wy <<<"$(python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" Virtual-0 | awk '$1 == "wifi"')"
     [[ -n ${wx:-} ]] || { echo 'FAIL: no hit-table area for wifi'; return 1; }
-    row() { echo "$(( px + 16 + 205 )) $(( py + 112 + $1 * 41 + 18 ))"; }
+    row() { echo "$(( px + 16 + 184 )) $(( py + 62 + $1 * 40 + 18 ))"; }
     mark 'menu'; n=$(log_n); finput tap "$wx" "$wy"
     wait_ev "$n" 'event=wifi-menu state=placed' 1 5 || { echo 'FAIL: the menu did not open by a tap'; return 1; }
     sleep "$pause"

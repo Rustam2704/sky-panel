@@ -208,6 +208,8 @@ pub struct Sky {
     pub foreground: [u8; 3],
     pub text: [u8; 3],
     pub warning: [u8; 3],
+    /// The state that is fine (the ping menu's dot).
+    pub success: [u8; 3],
     pub muted: [u8; 3],
     pub accent: [u8; 3],
     pub light: [u8; 3],
@@ -229,6 +231,7 @@ impl Sky {
             foreground: pick("foreground", [0xdf, 0xe8, 0xee]),
             text: pick("text", [0xc6, 0xd0, 0xd9]),
             warning: pick("warning", [0xfe, 0xbc, 0x2e]),
+            success: pick("success", [0x28, 0xc8, 0x40]),
             muted: pick("muted", [0x5b, 0x6b, 0x76]),
             accent: pick("accent", [0x0d, 0x8e, 0xcb]),
             light: pick("light", [0x48, 0xda, 0xf9]),

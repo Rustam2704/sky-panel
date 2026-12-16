@@ -21,7 +21,7 @@ fn menu(ui: &mut Ui) -> CalendarMenu {
 fn grid(menu: &CalendarMenu) -> Grid { menu.metrics.as_ref().expect("measured").grid }
 
 /// The centre of a calendar rect, in window coordinates.
-fn at(r: calendar::R) -> (f64, f64) { (r.0 + r.2 / 2.0 + MARGIN, r.1 + r.3 / 2.0 + MARGIN) }
+fn at(r: calendar::R) -> (f64, f64) { (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0) }
 
 fn press(menu: &mut CalendarMenu, pos: (f64, f64)) -> (bool, After) {
     menu.input(Ev::Button { button: Button::Left, down: true, pos })
@@ -41,9 +41,9 @@ fn measured_cell_and_window() {
     let zeros = ui.shape("00", &regular);
     eprintln!("engine \"00\": {} x {}", zeros.width, zeros.height);
     assert_eq!(zeros.width.round(), f64::from(GTK_ZEROS.0 as i32), "the width agrees with GTK; the height (26 here, 23 in Pango) does not");
-    assert_eq!(menu.size(&mut ui), (384, 328));
+    assert_eq!(menu.size(&mut ui), (351, 304), "16 px pad, the week column 32, seven days 41, no strip under the last week");
     let grid = grid(&menu);
-    assert_eq!((grid.cw, grid.ch, grid.width, grid.height), (41, 34, 352, 296));
+    assert_eq!((grid.cw, grid.ch, grid.width, grid.height), (41, 34, 351, 304));
     let m = menu.metrics.as_ref().expect("measured");
     // GTK at 96 dpi: "November" bold 96, "2026" bold 48, " " bold 12. The engine's bold month name is a pixel wider (12.09 per
     // character over 8 characters, where Pango's advances are whole pixels); recorded as it is, not bent to GTK's.
@@ -54,7 +54,8 @@ fn measured_cell_and_window() {
 fn pointer_and_wheel() {
     let mut ui = ui();
     let mut menu = menu(&mut ui);
-    assert!(matches!(press(&mut menu, (316.0, 36.0)), (true, After::Nothing)), "the right arrow");
+    let arrow = at(grid(&menu).arrow_rect(1));
+    assert!(matches!(press(&mut menu, arrow), (true, After::Nothing)), "the right arrow");
     assert_eq!((menu.view.year, menu.view.month, menu.view.mode), (2026, 12, Mode::Days));
     let (month, _) = title(&menu);
     assert!(press(&mut menu, at(month.expect("the month name"))).0);
@@ -117,6 +118,45 @@ fn keys() {
     assert_eq!((menu.view.year, menu.view.month, menu.view.mode, menu.view.pointer), (2026, 11, Mode::Days, None));
 }
 
+#[test]
+fn week_numbers_setting_sizes_the_window() {
+    let mut ui = ui();
+    let mut menu = menu(&mut ui);
+    let with = menu.size(&mut ui);
+    menu.week_numbers = false;
+    let without = menu.size(&mut ui);
+    assert_eq!((with.0 - without.0, with.1), (calendar::WEEK_COLUMN as i32, without.1), "only the column goes, the height stays");
+    let grid = grid(&menu);
+    assert_eq!(grid.wcol, 0);
+    assert_eq!(grid.cell_rect(0, 0).0, grid.pad as f64, "the days start at the pad");
+    assert_eq!(grid.cell_rect(0, 6).0 + grid.cw as f64, f64::from(without.0) - grid.pad as f64, "the last day ends a pad before the right edge");
+    // a press on the day cell where the column was changes nothing, and the same cell is hit at its new place
+    menu.input(Ev::Motion(at(grid.cell_rect(1, 0))));
+    assert_eq!(menu.view.hover(), Some((1, 0)));
+    // the menu draws without the column, and with it again after the setting comes back
+    assert!(menu.render(&mut ui, 1.0).is_some());
+    menu.week_numbers = true;
+    assert_eq!(menu.size(&mut ui), with);
+}
+
+#[test]
+fn arrows_stay_put_while_the_month_changes() {
+    let mut ui = ui();
+    let mut menu = menu(&mut ui);
+    let g = grid(&menu);
+    let (left, right) = (g.arrow_rect(-1), g.arrow_rect(1));
+    let size = f64::from(menu.size(&mut ui).0);
+    assert!(left.0 > g.pad as f64 && right.0 + right.2 < size - g.pad as f64, "the arrows are beside the title, not at the window's edges");
+    for _ in 0..12 {
+        press(&mut menu, at(g.arrow_rect(1)));
+    }
+    assert_eq!((menu.view.year, menu.view.month), (2027, 11));
+    assert_eq!((grid(&menu).arrow_rect(-1), grid(&menu).arrow_rect(1)), (left, right));
+    let (month, year) = title(&menu);
+    let month = month.expect("the month name");
+    assert!(month.0 > left.0 + left.2 && year.0 + year.2 < right.0, "the title lies between the arrows");
+}
+
 fn picture(name: &str, dpr: f64, setup: impl FnOnce(&mut CalendarMenu)) {
     let mut ui = ui();
     let mut menu = menu(&mut ui);
@@ -149,4 +189,21 @@ fn picture_days_hover() {
         let cell = grid(menu).cell_rect(2, 3);
         menu.input(Ev::Motion(at(cell)));
     });
+}
+
+/// The gallery of the dropdown menus (`wayland::gallery`): the month of the day the menu is opened on.
+#[test]
+#[ignore = "gallery"]
+fn gallery() {
+    use crate::wayland::gallery;
+    let mut ui = gallery::ui();
+    let mut menu = CalendarMenu { strings: gallery::strings(), clock: || Some(Day::of(2026, 12, 16)), ..CalendarMenu::default() };
+    let _ = menu.refresh();
+    menu.opened();
+    menu.size(&mut ui);
+    gallery::save(menu.render(&mut ui, gallery::DPR), "calendar", "month");
+    // the date item's `week_numbers: false`
+    menu.week_numbers = false;
+    menu.size(&mut ui);
+    gallery::save(menu.render(&mut ui, gallery::DPR), "calendar", "month-no-weeks");
 }

@@ -29,11 +29,14 @@ pub struct AudioMenu {
     /// the global mute mode's control (the Pulse worker); kept here because the menu's worker starts at the first opening,
     /// later than the Pulse worker, and gets it then
     mute_control: Option<MuteControl>,
-    combo: Option<(usize,usize,usize)>, hover: Option<Hit>, pressed: Option<Hit>, focus: Option<usize>,
+    combo: Option<(usize,usize,usize)>,
+    /// The width of the "Audio mixer…" button: its text's, measured with the menu's font (`size`, `render`); the scene has no font.
+    mixer_width: f64,
+    hover: Option<Hit>, pressed: Option<Hit>, focus: Option<usize>,
     #[cfg(test)] sent: Vec<AudioCommand>,
 }
 impl Default for AudioMenu {
-    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
+    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, mixer_width: 130.0, hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
 }
 impl AudioMenu {
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
@@ -63,7 +66,8 @@ impl AudioMenu {
         self.follow();
         changed
     }
-    fn scene(&self) -> Scene { scene::build(&View { snapshot: &self.snapshot, style: self.style.as_deref(), state: self.state, dragging: self.dragging.or(self.hold.map(|h| (h.row,h.value))), combo: self.combo },&self.strings) }
+    fn scene(&self) -> Scene { scene::build(&View { snapshot: &self.snapshot, style: self.style.as_deref(), state: self.state, dragging: self.dragging.or(self.hold.map(|h| (h.row,h.value))), combo: self.combo, mixer_width: self.mixer_width },&self.strings) }
+    fn measure(&mut self, ui: &mut Ui) { self.mixer_width=super::kit::text_button_width(ui,self.strings.t("audio.mixer")); }
     fn send(&mut self, command: AudioCommand) { #[cfg(test)] self.sent.push(command.clone()); if let Some(handle)=&self.handle { handle.command(command); } }
     fn state_value(&self, row: usize) -> Option<u32> { self.state.map(|s| if row == 0 { s.volume } else { s.mic }) }
     fn value(&self, row: usize) -> Option<u32> { self.hold.filter(|h| h.row == row).map(|h| h.value).or_else(|| self.state_value(row)) }
@@ -102,7 +106,7 @@ impl AudioMenu {
     }
     fn slider_at(&mut self, row: usize, x: f64) -> bool {
         let Some(r)=self.scene().rect(&Hit::Slider(row)) else { return false };
-        let p = (((x-r.0-super::kit::SLIDER_LEFT)/(r.2-super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0,1.0)*150.0).round() as u32;
+        let p = (((x-r.0-scene::SLIDER_LEFT)/(r.2-scene::SLIDER_TRAVEL_LESS)).clamp(0.0,1.0)*150.0).round() as u32;
         self.set_slider(row,p)
     }
     fn devices(&self, kind: usize) -> &Vec<crate::data::audio_menu::AudioDevice> { if kind == 0 { &self.snapshot.sinks } else { &self.snapshot.sources } }
@@ -129,7 +133,7 @@ impl AudioMenu {
     }
     fn scroll_combo(&mut self, steps: f64) -> bool {
         let Some((kind,offset,selected))=self.combo else { return false };
-        let (_, visible) = scene::combo_layout(kind);
+        let (_, visible) = scene::combo_layout(kind, self.devices(kind).len());
         let max = self.devices(kind).len().saturating_sub(visible);
         let new = (offset as i64 - steps.round() as i64).clamp(0,max as i64) as usize;
         let selected = selected.clamp(new, (new + visible.saturating_sub(1)).min(self.devices(kind).len().saturating_sub(1)));
@@ -137,7 +141,7 @@ impl AudioMenu {
     }
 }
 impl MenuBody for AudioMenu {
-    fn size(&mut self, _: &mut Ui) -> (i32,i32) { (scene::WIDTH,scene::HEIGHT) }
+    fn size(&mut self, ui: &mut Ui) -> (i32,i32) { self.measure(ui); (scene::WIDTH,scene::HEIGHT) }
     fn opened(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(true); } }
     fn closed(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(false); } }
     fn refresh(&mut self) -> Refresh { let Some(h)=&self.handle else { return Refresh::Same }; let next=h.snapshot(); if next==self.snapshot { Refresh::Same } else { self.snapshot=next; self.follow(); Refresh::Repaint } }
@@ -191,7 +195,7 @@ impl MenuBody for AudioMenu {
                 MenuKey::Escape => { self.combo=None; return (true,After::Nothing); }
                 MenuKey::Up | MenuKey::Down if len>0 => {
                     let selected=if key==MenuKey::Up { selected.saturating_sub(1) } else { (selected+1).min(len-1) };
-                    let (_,visible)=scene::combo_layout(kind);
+                    let (_,visible)=scene::combo_layout(kind,len);
                     let offset=if selected<offset { selected } else if selected>=offset+visible { selected+1-visible } else { offset };
                     self.combo=Some((kind,offset,selected)); return (true,After::Nothing);
                 }
@@ -212,7 +216,7 @@ impl MenuBody for AudioMenu {
         }
         (matches!(key,MenuKey::Tab|MenuKey::Down|MenuKey::BackTab|MenuKey::Up),After::Nothing)
     }
-    fn render(&mut self,ui:&mut Ui,dpr:f64)->Option<Pixmap> { let scene=self.scene(); let focused=self.focus.and_then(|i|scene.focus.get(i)); paint::render(ui,&scene,self.state,self.hover.as_ref(),self.pressed.as_ref(),focused,self.dragging.map(|(row,_)|row),dpr) }
+    fn render(&mut self,ui:&mut Ui,dpr:f64)->Option<Pixmap> { self.measure(ui); let scene=self.scene(); let focused=self.focus.and_then(|i|scene.focus.get(i)); paint::render(ui,&scene,self.state,self.hover.as_ref(),self.pressed.as_ref(),focused,self.dragging.map(|(row,_)|row),dpr) }
 }
 #[cfg(test)] mod tests;
 
