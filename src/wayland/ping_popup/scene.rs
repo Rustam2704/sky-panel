@@ -1,15 +1,41 @@
 //! Text and geometry shared by painting and hit testing.
 
-use crate::data::netq::Frame;
+use crate::data::netq::{Frame, Tone};
 use crate::data::ping::Summary;
 use crate::data::strings::Strings;
+use crate::wayland::kit::scale::{BUTTON, GROUP, PAD};
 use crate::wayland::kit::{R, inside};
 
-pub const BASE_PT: f64 = 10.0;
-pub const HEIGHT: i32 = 174;
+/// The verdict: the one thing the menu is opened for.
+pub use crate::wayland::kit::scale::TITLE_PT as VERDICT_PT;
+/// The Internet and Router lines, the button's label.
+pub use crate::wayland::kit::scale::BODY_PT;
+/// The last speed test.
+pub use crate::wayland::kit::scale::CAPTION_PT;
+/// The mark before the verdict: its diameter and the space after it.
+pub const DOT: f64 = 8.0;
+pub const DOT_GAP: f64 = 8.0;
+/// A button is its label and this much on either side.
+const BUTTON_PAD: f64 = 16.0;
+/// The boxes of the verdict, of a measured line and of the caption line.
+const VERDICT_H: f64 = 20.0;
+const LINE_H: f64 = 18.0;
+const CAPTION_H: f64 = 14.0;
+const LINES_Y: f64 = PAD + VERDICT_H + 4.0;
 
+/// `rows`: the verdict (after its dot), Internet, Router, the last speed test.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Scene { pub rows: [R; 4], pub button: R, pub lines: [String; 4], pub label: String, pub width: i32 }
+pub struct Scene { pub rows: [R; 4], pub button: R, pub lines: [String; 4], pub label: String, pub width: i32, pub height: i32, pub tone: Tone }
+
+/// The colour of the verdict's dot: `Accent` is "fine" (success), `Warn` slow, `Crit` no network, `Dim` nothing known yet.
+pub fn tone(frame: Option<&Frame>) -> Tone {
+    match frame.map(|f| f.verdict.as_str()) {
+        Some("Connection is fine") => Tone::Accent,
+        Some("No network connection") => Tone::Crit,
+        Some(text) if text.starts_with("Slow") => Tone::Warn,
+        _ => Tone::Dim,
+    }
+}
 
 impl Scene {
     pub fn hit(&self, pos: (f64, f64)) -> bool { inside(self.button, pos) }
@@ -57,8 +83,17 @@ pub fn lines(strings: &Strings, frame: Option<&Frame>) -> [String; 4] {
     [verdict, internet, router, speed]
 }
 
-pub fn build(lines: [String; 4], label: String, content: f64) -> Scene {
-    let rows = std::array::from_fn(|i| (16.0, 16.0 + i as f64 * 26.0, content, 14.0));
-    let button = (16.0, 120.0, content, 38.0);
-    Scene { rows, button, lines, label, width: content.ceil() as i32 + 32 }
+/// The last speed test line is there only when there is something to say: no empty strip stays in its place.
+pub fn build(lines: [String; 4], label: String, content: f64, button_text: f64, tone: Tone) -> Scene {
+    let verdict_x = PAD + DOT + DOT_GAP;
+    let speed_h = if lines[3].is_empty() { 0.0 } else { CAPTION_H + 4.0 };
+    let rows = [
+        (verdict_x, PAD, content - DOT - DOT_GAP, VERDICT_H),
+        (PAD, LINES_Y, content, LINE_H),
+        (PAD, LINES_Y + LINE_H, content, LINE_H),
+        (PAD, LINES_Y + 2.0 * LINE_H + 4.0, content, if speed_h > 0.0 { CAPTION_H } else { 0.0 }),
+    ];
+    let button_y = LINES_Y + 2.0 * LINE_H + speed_h + GROUP;
+    let button = (PAD, button_y, (button_text + 2.0 * BUTTON_PAD).ceil(), BUTTON);
+    Scene { rows, button, lines, label, width: content.ceil() as i32 + 2 * PAD as i32, height: (button_y + BUTTON + PAD) as i32, tone }
 }
