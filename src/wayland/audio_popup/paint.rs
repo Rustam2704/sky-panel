@@ -2,14 +2,18 @@ use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use super::scene::{Draw, Hit, Item, Scene, WIDTH, HEIGHT};
 use crate::data::pulse::AudioState;
 use crate::items::audio::rasterise;
-use crate::wayland::kit::scale::{BODY_PT, ICON, RADIUS};
-use crate::wayland::kit::{self, Align, Look};
+use crate::wayland::kit::scale::{BODY_PT, ICON, INSET, PAD, RADIUS, TITLE_PT};
+use crate::wayland::kit::{self, Align, ButtonKind, Look};
 use crate::wayland::surfaces::Ui;
 
-/// The row's icon is drawn this high (the owner's scale: an icon beside a slider is as tall as its text line).
-const PICTURE: f64 = 24.0;
-/// How much of the pressed-mute tint the surface keeps under it.
-const MUTE_TINT: f64 = 0.35;
+/// The speaker fills its column (4:3, `PICTURE_COLUMN` wide, so 18 px high); the microphone's own drawing fills about half of its
+/// square, so its square is larger: both are about as high as the other looks.
+const SPEAKER: (f64, f64) = (super::scene::PICTURE_COLUMN, super::scene::PICTURE_COLUMN * 3.0 / 4.0);
+const MICROPHONE: f64 = 31.0;
+/// How strongly the danger colour tints a mute button that is on.
+const MUTE_TINT: f64 = 0.20;
+/// The 100 % mark across the trough is this high (the trough is 8).
+const MARK_HEIGHT: f64 = 12.0;
 /// The mute button's icon of the row: the speaker, or the microphone.
 fn mute_icon(row: usize) -> &'static str { if row == 0 { "audio-volume-muted-symbolic" } else { "microphone-sensitivity-muted-symbolic" } }
 
@@ -26,39 +30,44 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
             Draw::Picture(row, svg) => {
                 kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
                 if let (Some(svg),Some(s)) = (svg,state) {
-                    // the speaker is 4:3; the microphone's own drawing fills about half of its square, so its square is larger
-                    let (w, h) = if *row == 0 { (PICTURE*4.0/3.0, PICTURE) } else { (PICTURE*1.7, PICTURE*1.7) };
-                    let (x, y) = (r.0+(r.2-w)/2.0, r.1+(r.3-h)/2.0);
+                    let (w, h) = if *row == 0 { SPEAKER } else { (MICROPHONE, MICROPHONE) };
+                    // centred on the column of the picture (the plate reaches 4 px left of it)
+                    let (x, y) = (PAD+super::scene::PICTURE_COLUMN/2.0-w/2.0, r.1+(r.3-h)/2.0);
                     if let Some(icon) = rasterise(svg,(w*dpr).round() as u32,(h*dpr).round() as u32) {
                         pm.draw_pixmap((x*dpr).round() as i32,(y*dpr).round() as i32,icon.as_ref(),&PixmapPaint { opacity: if *row == 0 && !s.available { 0.5 } else { 1.0 }, ..PixmapPaint::default() },Transform::identity(),None);
                     }
                 }
             }
-            Draw::Slider(value) => {
+            Draw::Slider(value,muted) => {
                 let is_dragging = matches!(item.hit,Some(Hit::Slider(row)) if dragging == Some(row));
-                kit::slider(ui,&mut pm,r,f64::from(*value)/150.0,&value.to_string(),look,is_dragging,Some(100.0/150.0),dpr);
+                let dim = *muted || !look.enabled;
+                slider(ui,&mut pm,r,f64::from(*value)/150.0,look,is_dragging,dim,100.0/150.0,dpr);
+                // the number: the one size of a row's name, in cells of its own, right at the end of the trough
+                let mut style = kit::style(ui,TITLE_PT,if dim { sky.muted } else { sky.foreground },dpr);
+                style.tabular_figures = true;
+                let x = r.0 + r.2 - super::scene::TROUGH_INSET + 12.0;
+                kit::text(ui,&mut pm,&value.to_string(),(x,r.1,super::scene::NUMBER_COLUMN,r.3),Align::Right,&style);
             }
             Draw::Mute(row,on) => {
-                // a mute that is on: the button is tinted with the danger colour and edged with it
-                if *on && look.enabled {
-                    kit::boxed(&mut pm,r,RADIUS,mix(sky.surface,sky.danger,MUTE_TINT),1.0,sky.danger,dpr);
-                    kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
-                } else {
-                    kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr);
-                }
-                single_colour_icon(ui,&mut pm,mute_icon(*row),r,sky.foreground,if !look.enabled { 0.5 } else if *on { 1.0 } else { 0.6 },dpr);
+                // a mute that is on: a danger tint under the button and its icon in danger; nothing else changes
+                if *on && look.enabled { kit::fill(&mut pm,r,RADIUS,sky.danger,MUTE_TINT,dpr); }
+                kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
+                let (colour,opacity) = if *on { (sky.danger,1.0) } else { (sky.foreground,if look.enabled { 0.6 } else { 0.5 }) };
+                single_colour_icon(ui,&mut pm,mute_icon(*row),r,colour,opacity,dpr);
             }
             Draw::Combo(text) => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
-            Draw::Switch(text,on) => { kit::pad(&mut pm,r,RADIUS,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,kit::switch_label_rect(r),Align::Left,&t); kit::switch(ui,&mut pm,(r.0+r.2-62.0,r.1+(r.3-26.0)/2.0,50.0,26.0),*on,true,dpr); }
-            Draw::Button(text) => { kit::control(&mut pm,r,RADIUS,sky.surface_raised,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-24.0,r.3),Align::Centre,&t); }
-            Draw::Gear => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); kit::icon(ui,&mut pm,Some("Sky-Dark-Icons"),"preferences-system-symbolic",r,ICON as u32,dpr); }
+            Draw::Switch(text,on) => { kit::pad(&mut pm,r,RADIUS,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+INSET,r.1,r.2-2.0*INSET-62.0,r.3),Align::Left,&t); kit::switch(ui,&mut pm,(r.0+r.2-INSET-50.0,r.1+(r.3-26.0)/2.0,50.0,26.0),*on,true,dpr); }
+            Draw::Button(text) => kit::text_button(ui,&mut pm,r,text,ButtonKind::Filled,look,dpr),
+            Draw::Gear => kit::icon_button(ui,&mut pm,r,Some("Sky-Dark-Icons"),"preferences-system-symbolic",look,dpr),
             Draw::Device(..) => {}
         }
         if matches!(item.draw,Draw::Picture(0,..)|Draw::Slider(..)|Draw::Mute(..)) && r.1 < super::scene::MIC_Y && state.is_none_or(|s| !s.available) { kit::fill(&mut pm,r,0.0,sky.background,0.5,dpr); }
     }
     let devices: Vec<&Item> = scene.items.iter().filter(|item| matches!(item.draw,Draw::Device(..))).collect();
-    if let (Some(first),Some(last)) = (devices.first(),devices.last()) {
-        let r = (first.rect.0,first.rect.1-4.0,first.rect.2,last.rect.1+last.rect.3-first.rect.1+8.0);
+    if let Some(first) = devices.first() {
+        // an opaque list over the menu, down to the menu's lower edge: no half-covered row of the menu shows under it
+        let top = first.rect.1-4.0;
+        let r = (4.0,top,f64::from(WIDTH)-8.0,f64::from(HEIGHT)-4.0-top);
         for (grow,alpha) in [(6.0,0.05),(4.0,0.10),(2.0,0.18)] {
             kit::fill(&mut pm,(r.0-grow,r.1-grow+2.0,r.2+2.0*grow,r.3+2.0*grow),8.0+grow,[0,0,0],alpha,dpr);
         }
@@ -67,17 +76,14 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
             let r=item.rect;
             let Draw::Device(text,chosen,selected)=&item.draw else { continue };
             let look=Look { hover: item.hit.as_ref() == hover || *selected, pressed: item.hit.as_ref() == pressed, ..Look::default() };
-            let row=(r.0+4.0,r.1,r.2-8.0,r.3);
-            if *chosen { kit::chosen_row(&mut pm,row,&sky,dpr); }
-            kit::pad(&mut pm,row,RADIUS,look,&sky,dpr);
+            if *chosen { kit::chosen_row(&mut pm,r,&sky,dpr); }
+            kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
             let t=kit::style(ui,BODY_PT,sky.foreground,dpr);
-            kit::text(ui,&mut pm,text,(r.0+16.0,r.1,r.2-48.0,r.3),Align::Left,&t);
-            if *chosen { kit::check(&mut pm,(r.0+r.2-20.0,r.1+r.3/2.0),sky.light,dpr); }
+            kit::text(ui,&mut pm,text,(r.0+INSET,r.1,r.2-2.0*INSET,r.3),Align::Left,&t);
         }
     }
     Some(pm)
 }
-fn mix(a: [u8;3], b: [u8;3], t: f64) -> [u8;3] { std::array::from_fn(|i| (f64::from(a[i])*(1.0-t)+f64::from(b[i])*t).round() as u8) }
 
 /// A theme icon of the owner's set has its own colours (the muted speaker is red, the muted microphone grey): on a button that
 /// shows a state only its shape matters, so it is drawn in one colour, `rgb`, at `opacity`.
@@ -90,4 +96,21 @@ fn single_colour_icon(ui: &mut Ui, pm: &mut Pixmap, name: &str, r: kit::R, rgb: 
     let x = (r.0 + (r.2 - ICON) / 2.0) * dpr;
     let y = (r.1 + (r.3 - ICON) / 2.0) * dpr;
     pm.draw_pixmap(x.round() as i32,y.round() as i32,picture.as_ref(),&PixmapPaint { opacity, ..PixmapPaint::default() },Transform::identity(),None);
+}
+
+/// `.sky-menu scale` without its number (the row draws that): the trough, the part left of the thumb in the light colour, the
+/// 100 % mark across the trough, the thumb. A `dim` slider (the source is muted or unavailable) is drawn in the muted colour.
+#[allow(clippy::too_many_arguments)]
+fn slider(ui: &mut Ui, pm: &mut Pixmap, r: kit::R, fraction: f64, look: Look, dragging: bool, dim: bool, mark: f64, dpr: f64) {
+    let sky = ui.sky.clone();
+    let inset = super::scene::TROUGH_INSET;
+    let trough = (r.0 + inset, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 2.0 * inset).max(1.0), 8.0);
+    kit::boxed(pm, trough, 4.0, sky.surface, 1.0, if (look.hover || look.focus || dragging) && !dim { sky.light } else { sky.border }, dpr);
+    let travel = trough.2 - 8.0;
+    let centre = trough.0 + 4.0 + travel * fraction.clamp(0.0, 1.0);
+    kit::fill(pm, (trough.0 + 1.0, trough.1 + 1.0, (centre - trough.0 - 1.0).max(0.0), 6.0), 3.0, if dim { sky.muted } else { sky.light }, 1.0, dpr);
+    let x = trough.0 + 4.0 + travel * mark;
+    kit::fill(pm, (x - 0.75, trough.1 + (trough.3 - MARK_HEIGHT) / 2.0, 1.5, MARK_HEIGHT), 0.75, kit::secondary(&sky), 1.0, dpr);
+    if dragging { kit::fill(pm, (centre - 17.0, r.1 + r.3 / 2.0 - 17.0, 34.0, 34.0), 17.0, sky.light, 0.20, dpr); }
+    kit::disc(pm, (centre, r.1 + r.3 / 2.0), if look.hover || dragging { 12.0 } else { 11.0 }, if dim { sky.muted } else { sky.foreground }, dpr);
 }

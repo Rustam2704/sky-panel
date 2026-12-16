@@ -34,22 +34,43 @@ fn menu() -> (PingMenu, Rc<RefCell<usize>>) {
 #[test]
 fn lines_follow_the_frame() {
     let strings = Strings::english();
-    assert_eq!(scene::lines(&strings, None), ["No data yet", "Internet: no data", "Router: no data", ""].map(str::to_string));
+    assert_eq!(scene::lines(&strings, None), ["No data yet", ""].map(str::to_string));
     let mut sample = frame();
-    assert_eq!(scene::lines(&strings, Some(&sample))[..3], [
-        "Connection is fine", "Internet: 5 ms now · 5 ms median · 0% loss",
-        "Router 192.168.1.254: 1 ms now · 1 ms median · 0% loss",
-    ]);
+    assert_eq!(scene::lines(&strings, Some(&sample))[0], "Connection is fine");
+    let table = scene::table(&strings, Some(&sample));
+    // the words of the columns are what the translated line says around its numbers
+    assert_eq!(table.headers, Some(["ms now", "ms median", "% loss"].map(str::to_string)));
+    let cells = |i: usize| match &table.rows[i].values { scene::Values::Cells(c) => c.clone(), other => panic!("{other:?}") };
+    assert_eq!((table.rows[0].label.as_str(), cells(0)), ("Internet", ["5", "5", "0"].map(str::to_string)));
+    assert_eq!((table.rows[1].label.as_str(), cells(1)), ("Router 192.168.1.254", ["1", "1", "0"].map(str::to_string)));
+    assert_eq!(scene::table(&strings, None).rows[0].values, scene::Values::Note("no data".into()));
     sample.internet = Some(summary(None, Some(5.49)));
-    assert!(scene::lines(&strings, Some(&sample))[1].contains("— ms now"));
+    assert_eq!(scene::table(&strings, Some(&sample)).rows[0].values, scene::Values::Cells(["—", "5", "0"].map(str::to_string)));
     sample.verdict = "Slow: Home / router".into();
     assert_eq!(scene::lines(&strings, Some(&sample))[0], strings.t1("net.verdict.router", "Home"));
     sample.verdict = "A new verdict".into();
     assert_eq!(scene::lines(&strings, Some(&sample))[0], "A new verdict");
     sample.speed = Some(r#"{"down": 93.44, "up": 41.0, "when": "21:40"}"#.into());
-    assert_eq!(scene::lines(&strings, Some(&sample))[3], "Last speed test 21:40: ↓ 93.4  ↑ 41.0 Mbit/s");
+    assert_eq!(scene::lines(&strings, Some(&sample))[1], "Last speed test 21:40: ↓ 93.4  ↑ 41.0 Mbit/s");
     sample.speed = Some("broken JSON".into());
-    assert_eq!(scene::lines(&strings, Some(&sample))[3], "");
+    assert_eq!(scene::lines(&strings, Some(&sample))[1], "");
+}
+
+// the headers come out of every language's line (the number is the only thing taken away)
+#[test]
+fn the_column_words_come_from_every_translation() {
+    for (lang, text, want) in [
+        ("ru", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ru.json"), ["сейчас мс", "медиана мс", "потери %"]),
+        ("ua", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ua.json"), ["зараз мс", "медіана мс", "втрати %"]),
+    ] {
+        let dict: std::collections::HashMap<String, serde_json::Value> = serde_json::from_str(text).expect("strings file");
+        let line = dict["net.ping.info"].as_str().expect("line");
+        let template = line.replace("{0}", "");
+        let parts: Vec<&str> = template.trim_start_matches([':', ' ']).split(" · ").collect();
+        assert_eq!(parts.len(), 3, "{lang}");
+        let words: Vec<String> = parts.iter().enumerate().map(|(i, p)| p.replace(&format!("{{{}}}", i + 1), " ").split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(words, want, "{lang}");
+    }
 }
 
 #[test]
@@ -60,13 +81,18 @@ fn layout_and_fixed_width() {
     let mut ui = ui();
     let size = menu.size(&mut ui);
     let scene = menu.scene.as_ref().expect("measured scene");
-    assert_eq!(size.1, 138, "no speed test yet: no line for it");
-    assert_eq!(size.0, scene.rows[1].2.ceil() as i32 + 32);
-    assert_eq!(scene.rows[0], (32.0, 16.0, scene.rows[1].2 - 16.0, 20.0), "the verdict stands after its dot");
-    for (i, row) in scene.rows.iter().enumerate().skip(1) { assert_eq!((row.0, row.1), (16.0, [0.0, 40.0, 58.0, 80.0][i])); }
-    assert_eq!(scene.button.1, 90.0);
-    assert_eq!((scene.button.0, scene.button.3), (16.0, 32.0));
-    assert!(scene.button.2 < scene.rows[1].2, "a compact button, not the width of the menu");
+    assert_eq!(scene.verdict_rect.0, 32.0, "the verdict stands after its dot");
+    assert_eq!(scene.verdict_rect.3, 24.0);
+    assert_eq!(scene.label_rect[0].0, 16.0, "the table starts at the one left edge");
+    assert_eq!(scene.label_rect[1].1, scene.label_rect[0].1 + 20.0);
+    let last = scene.column(2);
+    assert_eq!(last.0, f64::from(size.0) - 16.0, "the last column ends at the one right edge");
+    assert!(scene.column(0).0 < scene.column(1).0 && scene.column(1).0 < last.0, "the columns go left to right");
+    assert_eq!(scene.button.3, 32.0);
+    assert_eq!(scene.button.0, 16.0);
+    assert!(scene.button.2 < f64::from(size.0) - 32.0, "a compact button, not the width of the menu");
+    assert_eq!(size.1, scene.button.1 as i32 + 32 + 16);
+    let no_speed = size.1;
     assert_eq!(scene.tone, Tone::Accent);
     assert!(!menu.set_state(Some(&sample)));
     assert_eq!(scene::tone(None), Tone::Dim);
@@ -77,10 +103,10 @@ fn layout_and_fixed_width() {
     sample.verdict = "Connection is fine".into();
     sample.speed = Some(r#"{"down": 93.44, "up": 41.0, "when": "21:40"}"#.into());
     assert!(menu.set_state(Some(&sample)));
-    assert_eq!(menu.size(&mut ui).1, 156, "the last speed test makes room for its line");
+    assert_eq!(menu.size(&mut ui).1, no_speed + 18, "the last speed test makes room for its line");
     sample.speed = None;
     assert!(menu.set_state(Some(&sample)));
-    assert_eq!(menu.size(&mut ui).1, 138);
+    assert_eq!(menu.size(&mut ui).1, no_speed);
     sample.internet = Some(summary(Some(888.0), Some(888.0)));
     sample.router = Some(summary(Some(888.0), Some(888.0)));
     assert!(menu.set_state(Some(&sample)));
@@ -92,14 +118,15 @@ fn pointer_and_keyboard_activation() {
     let (mut menu, sent) = menu();
     menu.size(&mut ui());
     menu.opened();
-    let pos = (30.0, 106.0);
+    let button = menu.scene.as_ref().expect("scene").button;
+    let pos = (button.0 + 10.0, button.1 + 16.0);
     menu.input(Ev::Motion(pos));
     assert!(menu.hover);
     menu.input(Ev::Button { button: Button::Left, down: true, pos });
     assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos }).1, After::Close));
     assert_eq!(*sent.borrow(), 1);
     menu.input(Ev::Button { button: Button::Left, down: true, pos });
-    assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: (30.0, 60.0) }).1, After::Nothing));
+    assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: (30.0, 40.0) }).1, After::Nothing));
     assert_eq!(*sent.borrow(), 1);
     menu.closed();
     assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
