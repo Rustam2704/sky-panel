@@ -2,8 +2,9 @@
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
-use super::scene::{BASE_PT, DATE, DATE_PT, Scene, SMALL_PT, WIDTH, ZONE};
-use crate::wayland::kit::{self, Align};
+use super::scene::{DATE, DATE_PT, ROW_PT, Scene, SMALL_PT, WIDTH, ZONE};
+use crate::wayland::kit::scale::{ICON, RADIUS};
+use crate::wayland::kit::{self, Align, Look};
 use crate::wayland::surfaces::Ui;
 
 const THEME: Option<&str> = Some("Sky-Dark-Icons");
@@ -23,14 +24,15 @@ pub fn render(ui: &mut Ui, scene: &Scene, texts: &Texts<'_>, face: Option<(&Pixm
     let mut date = kit::style(ui, DATE_PT, sky.foreground, dpr);
     if let Some(family) = date_family { date.family = family.to_string(); }
     kit::text(ui, &mut pm, texts.date, DATE, Align::Left, &date);
-    let small = kit::style(ui, SMALL_PT, sky.muted, dpr);
+    let small = kit::style(ui, SMALL_PT, kit::secondary(&sky), dpr);
     kit::text(ui, &mut pm, texts.zone, ZONE, Align::Left, &small);
     for (i, row) in scene.rows.iter().enumerate() {
-        let edge = if !busy && (hover == Some(i) || focus == Some(i)) { sky.light } else { sky.border };
-        kit::boxed(&mut pm, row.rect, 8.0, sky.surface, 1.0, edge, dpr);
         // while busy GTK drew the insensitive rows unchanged (old time-main-busy.png): only hover and focus are gone
-        kit::icon(ui, &mut pm, THEME, row.icon_name, row.icon, 24, dpr);
-        let label = kit::style(ui, BASE_PT, if row.marked { sky.light } else { sky.foreground }, dpr);
+        let live = !busy;
+        if row.marked { kit::chosen_row(&mut pm, row.rect, &sky, dpr); }
+        kit::pad(&mut pm, row.rect, RADIUS, Look { hover: live && hover == Some(i), focus: live && focus == Some(i), ..Look::default() }, &sky, dpr);
+        kit::icon(ui, &mut pm, THEME, row.icon_name, row.icon, ICON as u32, dpr);
+        let label = kit::style(ui, ROW_PT, sky.foreground, dpr);
         kit::text(ui, &mut pm, &row.text, row.label, Align::Left, &label);
     }
     kit::text(ui, &mut pm, texts.status, scene.status, Align::Left, &small);

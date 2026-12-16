@@ -22,17 +22,18 @@ fn layout_and_growth() {
     let mut ui = ui();
     let size = menu.size(&mut ui);
     let scene = menu.scene.as_ref().expect("measured scene");
-    assert_eq!(size.1, 252);
+    assert_eq!(size.1, 188);
     assert_eq!(size.0, scene.items[0].rect.2 as i32 + 32);
     for (i, item) in scene.items.iter().enumerate() {
-        let y = [16.0, 74.0, 132.0, 190.0][i];
-        assert_eq!(item.rect, (16.0, y, scene.items[0].rect.2, 46.0));
-        assert_eq!(item.icon, (item.rect.0 + 13.0, y + 7.0, 32.0, 32.0));
-        assert_eq!(item.label.0, item.rect.0 + 57.0);
+        let y = [16.0, 56.0, 96.0, 136.0][i];
+        assert_eq!(item.rect, (16.0, y, scene.items[0].rect.2, 36.0));
+        assert_eq!(item.icon, (item.rect.0 + 12.0, y + 8.0, 20.0, 20.0));
+        assert_eq!(item.label.0, item.rect.0 + 44.0);
     }
-    let wider = scene::build(&menu.strings, scene.items[0].label.2 + 100.0);
-    assert_eq!(wider.width, scene.width + 100);
-    assert!(wider.items.iter().all(|item| item.rect.2 == scene.items[0].rect.2 + 100.0));
+    let wider = scene::build(&menu.strings, 300.0);
+    let wider_by = wider.width - scene.width;
+    assert!(wider_by > 0);
+    assert!(wider.items.iter().all(|item| item.rect.2 == f64::from(wider.width - 32)));
 }
 
 #[test]
@@ -41,15 +42,15 @@ fn pointer_activates_only_the_pressed_row() {
     menu.size(&mut ui());
     menu.opened();
     for (i, action) in Action::ALL.into_iter().enumerate() {
-        let pos = (40.0, 16.0 + i as f64 * 58.0 + 23.0);
+        let pos = (40.0, 16.0 + i as f64 * 40.0 + 18.0);
         menu.input(Ev::Motion(pos));
         assert_eq!(menu.hover, Some(action));
         menu.input(Ev::Button { button: Button::Left, down: true, pos });
         assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos }).1, After::Close));
     }
     assert_eq!(*sent.borrow(), Action::ALL);
-    menu.input(Ev::Button { button: Button::Left, down: true, pos: (40.0, 39.0) });
-    assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: (40.0, 97.0) }).1, After::Nothing));
+    menu.input(Ev::Button { button: Button::Left, down: true, pos: (40.0, 34.0) });
+    assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: (40.0, 74.0) }).1, After::Nothing));
     assert_eq!(sent.borrow().len(), 4);
 }
 
@@ -92,4 +93,8 @@ fn gallery() {
     let mut ui = gallery::ui();
     menu.size(&mut ui);
     gallery::save(menu.render(&mut ui, gallery::DPR), "session", "normal");
+    menu.hover = Some(Action::Shutdown);
+    gallery::save(menu.render(&mut ui, gallery::DPR), "session", "shutdown-hover");
+    menu.hover = Some(Action::Reboot);
+    gallery::save(menu.render(&mut ui, gallery::DPR), "session", "reboot-hover");
 }

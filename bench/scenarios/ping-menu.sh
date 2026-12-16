@@ -1,5 +1,5 @@
 # ping-menu (P196 item 1: the ping menu is the panel's own window): a real click on the ping item opens the own menu (four lines and
-# the speed-test button, 174 px high), a second click on the item closes it. The button is NEVER pressed here: it would run the speed
+# the speed-test button, 138 px high, 156 with a last speed test), a second click on the item closes it. The button is NEVER pressed here: it would run the speed
 # test (35 MB over the network). The screenshot goes to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-ping-menu-out).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 run_scenario() {
@@ -13,7 +13,7 @@ run_scenario() {
     echo 'STEP 1: a click on the ping item opens the own menu'
     n=$(log_n); finput move "$px" "$py"; finput left "$px" "$py"; sleep 1.5
     expect_ev "$n" 'event=action .*do=own-menu' 1 'step 1: the click is an own-menu action' || rc=1
-    expect_ev "$n" 'event=own-menu state=placed .* size=[0-9]+x174' 1 'step 1: the menu window is placed, 174 high' || rc=1
+    expect_ev "$n" 'event=own-menu state=placed .* size=[0-9]+x(138|156)' 1 'step 1: the menu window is placed, 138 high (156 with a last speed test)' || rc=1
     expect_ev "$n" 'do=menu' 0 'step 1: no call to the Python menu daemon' || rc=1
     shotm ping-menu-open
 

@@ -9,7 +9,7 @@ use tiny_skia::Pixmap;
 use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
-use crate::data::calendar::{self, Day, Grid, Key, Scroll, View};
+use crate::data::calendar::{self, Day, Grid, Key, Mode, Scroll, View};
 use crate::data::strings::Strings;
 
 mod paint;
@@ -175,7 +175,7 @@ impl MenuBody for CalendarMenu {
         if self.metrics.is_none() { self.size(ui); }
         let m = self.metrics.as_ref()?;
         let scene = self.view.scene(&m.grid, &self.strings, &|text: &str, bold: bool| m.measure(text, bold));
-        paint::render(ui, m.size(), &scene, dpr)
+        paint::render(ui, m.size(), &m.grid, self.view.mode == Mode::Days, &scene, dpr)
     }
 }
 
