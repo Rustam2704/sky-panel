@@ -263,7 +263,7 @@ pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &st
 
 /// One scale for every dropdown menu (owner 16.12: important text was small, unimportant text big, every menu sized on its
 /// own). Text sizes in points by rank, spacing in logical px; a menu takes its sizes from here, never its own numbers.
-#[allow(dead_code)] // the menus move onto it one by one (16.12 waves); the last wave removes this
+#[allow(dead_code)] // a few ranks are not used by every build of the menus yet
 pub mod scale {
     /// The one value the menu is opened for (battery level, the clock menu's date line, the current temperature).
     pub const VALUE_PT: f64 = 15.0;
@@ -289,20 +289,79 @@ pub mod scale {
     pub const ICON: f64 = 20.0;
     /// Corner radius of rows, buttons and fields.
     pub const RADIUS: f64 = 6.0;
+    /// How far a row's plate (hover, chosen) reaches out of the text column on each side: text of a plain line and text
+    /// inside a plate start at the same x = PAD, the plate at PAD - INSET.
+    pub const INSET: f64 = 8.0;
     /// The fill of a chosen row: the accent this strong over the menu.
     pub const CHOSEN_ALPHA: f64 = 0.22;
 }
 
-#[allow(dead_code)]
 /// Secondary text: a caption must stay readable (about 5:1 on the menu), `muted` alone is only for what is disabled.
 pub fn secondary(sky: &Sky) -> [u8; 3] {
     let mix = |a: u8, b: u8| ((f64::from(a) * 0.6 + f64::from(b) * 0.4).round()) as u8;
     [mix(sky.muted[0], sky.text[0]), mix(sky.muted[1], sky.text[1]), mix(sky.muted[2], sky.text[2])]
 }
 
-#[allow(dead_code)]
 /// A chosen row: an accent tint and a 3 px accent bar at its left edge, so the text keeps its own colours.
 pub fn chosen_row(pm: &mut Pixmap, r: R, sky: &Sky, dpr: f64) {
     fill(pm, r, scale::RADIUS, sky.accent, scale::CHOSEN_ALPHA, dpr);
     fill(pm, (r.0, r.1 + 6.0, 3.0, (r.3 - 12.0).max(0.0)), 1.5, sky.light, 1.0, dpr);
+}
+
+#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
+/// The plate of a list row in a menu `menu_width` wide: from `PAD - INSET` to `menu_width - PAD + INSET`, so the text inside it
+/// starts at PAD like every other line of the menu (the one left edge of every menu, owner 16.12).
+pub fn row_plate(menu_width: f64, y: f64, height: f64) -> R {
+    let left = scale::PAD - scale::INSET;
+    (left, y, menu_width - 2.0 * left, height)
+}
+
+#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
+/// The three buttons of the menus; nothing else is a button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// A raised fill (`surface_raised`), no border, foreground text: an action of its own (Audio mixer…, Run speed test).
+    Filled,
+    /// The same with the text in `danger`, and a danger tint under the pointer: an action that ends or removes something.
+    Danger,
+    /// No fill: `light` text, the hover plate only (Other network…, Forget, Location).
+    Ghost,
+}
+
+#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
+/// A text button: BODY text centred in `r` (height [`scale::BUTTON`]); focus draws the light outline of [`pad`].
+pub fn text_button(ui: &mut Ui, pm: &mut Pixmap, r: R, label: &str, kind: ButtonKind, look: Look, dpr: f64) {
+    let sky = ui.sky.clone();
+    let opacity = if look.enabled { 1.0 } else { 0.5 };
+    if kind != ButtonKind::Ghost {
+        fill(pm, r, scale::RADIUS, sky.surface_raised, opacity, dpr);
+    }
+    if look.enabled && (look.hover || look.pressed) {
+        let tint = if kind == ButtonKind::Danger { sky.danger } else { sky.light };
+        fill(pm, r, scale::RADIUS, tint, if look.pressed { 0.20 } else { 0.10 }, dpr);
+    }
+    pad(pm, r, scale::RADIUS, Look { hover: false, pressed: false, ..look }, &sky, dpr);
+    let colour = match kind {
+        ButtonKind::Filled => sky.foreground,
+        ButtonKind::Danger => sky.danger,
+        ButtonKind::Ghost => sky.light,
+    };
+    let mut style = style(ui, scale::BODY_PT, if look.enabled { colour } else { sky.muted }, dpr);
+    style.opacity = opacity;
+    text(ui, pm, label, r, Align::Centre, &style);
+}
+
+#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
+/// The width a text button needs for `label`: the text and 14 px on each side.
+pub fn text_button_width(ui: &mut Ui, label: &str) -> f64 {
+    let style = style(ui, scale::BODY_PT, ui.sky.foreground, 1.0);
+    (ui.shape(label, &style).width + 28.0).ceil()
+}
+
+#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
+/// An icon button: [`scale::ICON`] icon centred in a borderless `r` (32 x 32), the hover plate and focus outline of [`pad`].
+pub fn icon_button(ui: &mut Ui, pm: &mut Pixmap, r: R, theme: Option<&str>, name: &str, look: Look, dpr: f64) {
+    let sky = ui.sky.clone();
+    pad(pm, r, scale::RADIUS, look, &sky, dpr);
+    icon_faded(ui, pm, theme, name, r, scale::ICON as u32, if look.enabled { 1.0 } else { 0.5 }, dpr);
 }
