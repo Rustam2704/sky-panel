@@ -163,6 +163,12 @@ impl Config {
 /// leaves both: the next call sees the new one, copies only if the marker is missing, and finishes the removal; it never adds a
 /// second one. The `absent` probe (`add` false) writes nothing in any of these cases.
 ///
+/// The marker also governs the retirement of the desktop copy when the panel already has its applet and no stock one (`present`):
+/// the copy is retired only when the applet has `favoritesClientId`. Without it (plasmashell saved the new applet and died before the
+/// copy) a call with `add` copies from the desktop copy first (as above, then `icon`, `reloadConfig`) and only then retires it; a probe
+/// (`add` false) writes nothing and retires nothing, so the desktop copy stays until a call that may write. With no desktop copy there
+/// is nothing to copy and nothing to retire.
+///
 /// Desktop copies: once the screen's launcher panel has its kickoff (`present` or `added`), a stock kickoff in the DESKTOP
 /// containment of the same screen whose `General/icon` is exactly `icon` is removed: that is the copy the earlier desktop host added (it
 /// wrote that icon on add; a user's own kickoff does not carry the panel's private blank.svg). Any other desktop kickoff is left alone;
@@ -212,6 +218,15 @@ function skyCopyKickoffConfig(widget, old) {
     }
     widget.writeConfig("favoritesClientId", client);
 }
+function skySettleKickoff(widget, source, icon) {
+    widget.currentConfigGroup = ["General"];
+    if (source !== null && widget.readConfig("favoritesClientId", "") === "") {
+        skyCopyKickoffConfig(widget, source);
+    }
+    widget.currentConfigGroup = ["General"];
+    widget.writeConfig("icon", icon);
+    widget.reloadConfig();
+}
 function skyEnsureKickoff(name, icon, height, add) {
     if (add === undefined) { add = true; }
     var plugin = "org.sky.kickoff";
@@ -228,7 +243,16 @@ function skyEnsureKickoff(name, icon, height, add) {
     var have = host === null ? [] : host.widgets(plugin);
     var olds = host === null ? [] : host.widgets(stock);
     if (have.length > 0 && olds.length === 0) {
-        skyRetireDesktopKickoff(idx, icon);
+        have[0].currentConfigGroup = ["General"];
+        if (have[0].readConfig("favoritesClientId", "") !== "") {
+            skyRetireDesktopKickoff(idx, icon);
+        } else if (add) {
+            var left = skyDesktopKickoff(idx, icon);
+            if (left !== null) {
+                skySettleKickoff(have[0], left, icon);
+                skyRetireDesktopKickoff(idx, icon);
+            }
+        }
         print("present " + geom); return;
     }
     if (!add) { print("absent " + geom); return; }
@@ -248,14 +272,8 @@ function skyEnsureKickoff(name, icon, height, add) {
         host.height = height;
     }
     var widget = have.length > 0 ? have[0] : host.addWidget(plugin);
-    widget.currentConfigGroup = ["General"];
     var source = olds.length > 0 ? olds[0] : skyDesktopKickoff(idx, icon);
-    if (source !== null && widget.readConfig("favoritesClientId", "") === "") {
-        skyCopyKickoffConfig(widget, source);
-    }
-    widget.currentConfigGroup = ["General"];
-    widget.writeConfig("icon", icon);
-    widget.reloadConfig();
+    skySettleKickoff(widget, source, icon);
     for (var o = 0; o < olds.length; ++o) { olds[o].remove(); }
     skyRetireDesktopKickoff(idx, icon);
     print("added " + geom);
@@ -880,12 +898,26 @@ mod tests {
         assert_eq!(js.matches(".remove()").count(), 2);
         assert!(js.find("widget.reloadConfig()") < js.find("olds[o].remove()"));
         assert!(js.find("skyCopyKickoffConfig(widget, source)") < js.find("widget.writeConfig(\"icon\", icon)"));
+        assert!(js.contains("skySettleKickoff(widget, source, icon);"), "the main path copies, writes the icon and reloads in one helper");
         // owner 16.12: no stock kickoff in the launcher panel -> the marked desktop copy of the same screen is the source, read
         // before the desktop copies are retired
         assert!(js.contains("var source = olds.length > 0 ? olds[0] : skyDesktopKickoff(idx, icon);"));
         assert!(js.find("var source =") < js.rfind("skyRetireDesktopKickoff(idx, icon)"));
         assert!(js.contains("knownWidgetTypes.indexOf(plugin) < 0"));
         assert!(js.find("knownWidgetTypes") < js.find("new Panel("), "no panel is made for a package plasmashell does not know");
+    }
+
+    // a panel applet without the copy's completion marker (plasmashell died between the add and the copy) must not lose its
+    // source: the present branch copies from the desktop copy first, then retires it; a probe does neither
+    #[test]
+    fn present_branch_copies_before_retirement_and_probe_writes_nothing() {
+        let branch = ENSURE_KICKOFF_JS.split("if (have.length > 0 && olds.length === 0) {").nth(1).expect("present branch")
+            .split("print(\"present \" + geom); return;").next().expect("present body");
+        assert!(branch.contains("readConfig(\"favoritesClientId\", \"\") !== \"\""), "retirement without a copy requires the completion marker");
+        assert!(branch.contains("else if (add) {"), "the probe neither copies nor retires an unmarked applet");
+        assert!(branch.contains("skyDesktopKickoff(idx, icon)"));
+        assert!(branch.find("skySettleKickoff(have[0], left, icon)") < branch.rfind("skyRetireDesktopKickoff(idx, icon)"));
+        assert_eq!(branch.matches("skyRetireDesktopKickoff(idx, icon)").count(), 2);
     }
 
     #[test]

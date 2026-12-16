@@ -36,7 +36,7 @@ fn layout_and_titles() {
         assert_eq!(one.rect(&Hit::Mode(mode)), Some((16.0, y, 540.0, 50.0)));
     }
     assert_eq!(one.rect(&Hit::Touchpad), Some((16.0, 349.0, 540.0, 38.0)));
-    assert_eq!(one.rect(&Hit::Touchscreen(0)), Some((16.0, 399.0, 540.0, 38.0)));
+    assert_eq!(one.rect(&Hit::Touchscreen("event8".into())), Some((16.0, 399.0, 540.0, 38.0)));
     assert_eq!(one.rect(&Hit::Gear), Some((522.0, 449.0, 34.0, 38.0)));
     let titles: Vec<_> = one.items.iter().filter_map(|i| if let scene::Draw::Mode { title, .. } = &i.draw { Some(*title) } else { None }).collect();
     assert_eq!(titles, ["Auto", "Turbo", "Balance", "Eco"]);
@@ -84,19 +84,19 @@ fn two_touchscreens_switch_apart() {
     let labels: Vec<_> = menu.scene().items.iter().filter_map(|i| if let scene::Draw::Switch { label, .. } = &i.draw { Some(label.clone()) } else { None }).collect();
     assert_eq!(labels, ["Touchpad", "Touchscreen · Built-in Screen", "Touchscreen · BOE DP-1"]);
     assert_eq!(menu.scene().height, 593 + 50, "one more switch row");
-    click(&mut menu, Hit::Touchscreen(1));
+    click(&mut menu, Hit::Touchscreen("event14".into()));
     assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event14".into(), on: false }]);
     assert!(menu.snapshot.touchscreens[0].on && !menu.snapshot.touchscreens[1].on);
     click(&mut menu, Hit::Touchpad);
     assert_eq!(menu.warning, None, "the main touchscreen is still on");
     menu.snapshot.touchpad = Some(false);
-    click(&mut menu, Hit::Touchscreen(0));
-    assert_eq!(menu.warning, Some(Hit::Touchscreen(0)), "the last input still on");
+    click(&mut menu, Hit::Touchscreen("event8".into()));
+    assert_eq!(menu.warning, Some(Hit::Touchscreen("event8".into())), "the last input still on");
     click(&mut menu, Hit::TurnOff);
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetTouchscreen { device: "event8".into(), on: false }));
     let mut one = self::menu(1, Some(true));
     one.screens = vec![("eDP-1".into(), "Built-in Screen".into())];
-    let label = one.scene().items.iter().find(|i| i.hit == Some(Hit::Touchscreen(0))).map(|i| i.draw.clone());
+    let label = one.scene().items.iter().find(|i| i.hit == Some(Hit::Touchscreen("event8".into()))).map(|i| i.draw.clone());
     assert_eq!(label, Some(scene::Draw::Switch { label: "Touchscreen".into(), on: true }), "one touchscreen keeps the plain name");
 }
 
@@ -156,7 +156,7 @@ fn a_changed_height_resizes_the_open_window() {
 #[test]
 fn switch_text_and_switch_keep_their_insets() {
     let scene=menu(1,Some(true)).scene();
-    for hit in [Hit::Touchpad,Hit::Touchscreen(0)] {
+    for hit in [Hit::Touchpad,Hit::Touchscreen("event8".into())] {
         let r=scene.rect(&hit).expect("switch row");
         let label=crate::wayland::kit::switch_label_rect(r);
         assert!(label.0-r.0>=12.0);
@@ -204,4 +204,62 @@ fn mode_descriptions_come_from_the_tlp_keys_of_every_language() {
         }
         assert!(!dict.keys().any(|k| k.contains("whitebook")), "{lang}: a key still names the removed machine");
     }
+}
+
+// the identity of a touchscreen row is its device: a snapshot that reorders or drops devices between the press and the release
+// (or while the confirmation is shown) must not turn the switch of another device
+fn press_at(menu: &mut PowerMenu, hit: &Hit) -> (f64, f64) {
+    let r = menu.scene().rect(hit).expect("hit rectangle");
+    let pos = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+    menu.input(Ev::Button { button: Button::Left, down: true, pos });
+    pos
+}
+fn release_at(menu: &mut PowerMenu, pos: (f64, f64)) { menu.input(Ev::Button { button: Button::Left, down: false, pos }); }
+
+#[test]
+fn a_reordered_snapshot_between_press_and_release_switches_no_other_device() {
+    let main = Hit::Touchscreen("event8".into());
+    let mut menu = two_screens(true, true);
+    let pos = press_at(&mut menu, &main);
+    menu.snapshot.touchscreens.reverse();
+    release_at(&mut menu, pos);
+    assert_eq!(menu.sent, [], "the pointer is now over the other device: neither is switched");
+    press_at(&mut menu, &main);
+    menu.snapshot.touchscreens.reverse();
+    let moved = menu.scene().rect(&main).expect("the pressed device's row");
+    release_at(&mut menu, (moved.0 + moved.2 / 2.0, moved.1 + moved.3 / 2.0));
+    assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event8".into(), on: false }]);
+    assert!(!menu.snapshot.touchscreens[0].on && menu.snapshot.touchscreens[1].on);
+}
+
+#[test]
+fn a_device_that_left_before_the_release_gets_no_command() {
+    let pad = Hit::Touchscreen("event14".into());
+    let mut menu = two_screens(true, true);
+    let pos = press_at(&mut menu, &pad);
+    menu.snapshot.touchscreens.retain(|t| t.device != "event14");
+    release_at(&mut menu, pos);
+    assert_eq!(menu.sent, []);
+    // the confirmation is shown for a device that then leaves: "turn off" does nothing
+    let mut menu = two_screens(true, true);
+    menu.snapshot.touchpad = Some(false);
+    menu.snapshot.touchscreens[0].on = false;
+    click(&mut menu, pad.clone());
+    assert_eq!(menu.warning, Some(pad));
+    menu.snapshot.touchscreens.retain(|t| t.device != "event14");
+    click(&mut menu, Hit::TurnOff);
+    assert_eq!(menu.sent, []);
+}
+
+#[test]
+fn the_confirmed_switch_stays_with_the_device_after_a_reorder() {
+    let main = Hit::Touchscreen("event8".into());
+    let mut menu = two_screens(true, false);
+    menu.snapshot.touchpad = Some(false);
+    click(&mut menu, main.clone());
+    assert_eq!(menu.warning, Some(main));
+    menu.snapshot.touchscreens.reverse();
+    click(&mut menu, Hit::TurnOff);
+    assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event8".into(), on: false }]);
+    assert!(menu.snapshot.touchscreens.iter().all(|t| !t.on));
 }
