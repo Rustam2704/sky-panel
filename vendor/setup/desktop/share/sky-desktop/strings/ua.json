@@ -656,5 +656,13 @@
   "power.input.warning": "Ноутбуком можна буде керувати лише з клавіатури",
   "power.input.turn_off": "Вимкнути",
   "power.input.cancel": "Скасувати",
-  "settings.week_numbers": "Номери тижнів"
+  "settings.week_numbers": "Номери тижнів",
+  "power.screen.main": "Основний екран",
+  "power.screen.lower": "Нижній екран",
+  "power.screen.screenpad": "ScreenPad",
+  "settings.menu_icons": "Значки меню",
+  "settings.menu_icons.change": "Змінити…",
+  "settings.menu_icons.reset": "Скинути",
+  "settings.menu_icons.auto": "Автоматично",
+  "settings.menu_icons.custom": "Значок теми або файл:"
 }

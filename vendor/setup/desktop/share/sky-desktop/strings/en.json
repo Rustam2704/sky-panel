@@ -656,5 +656,13 @@
   "power.input.warning": "The laptop will be controlled from the keyboard only",
   "power.input.turn_off": "Turn off",
   "power.input.cancel": "Cancel",
-  "settings.week_numbers": "Week numbers"
+  "settings.week_numbers": "Week numbers",
+  "power.screen.main": "Main screen",
+  "power.screen.lower": "Lower screen",
+  "power.screen.screenpad": "ScreenPad",
+  "settings.menu_icons": "Menu icons",
+  "settings.menu_icons.change": "Change…",
+  "settings.menu_icons.reset": "Reset",
+  "settings.menu_icons.auto": "Automatic",
+  "settings.menu_icons.custom": "Theme icon or file:"
 }
