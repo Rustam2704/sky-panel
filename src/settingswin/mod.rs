@@ -18,6 +18,7 @@ pub mod kit;
 pub mod keys;
 pub mod launch;
 pub mod list;
+pub mod menu_icons;
 pub mod menu_kit;
 pub mod models;
 pub mod pages;

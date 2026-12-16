@@ -534,6 +534,16 @@ impl<'a> Gui<'a> {
         }
     }
 
+    /// A ready picture (`dpr` pixels per logical px) with its top-left corner at (`x`, `y`).
+    pub fn picture(&mut self, pm: &Pixmap, x: f64, y: f64) {
+        if !self.paint {
+            return;
+        }
+        let dx = ((x - self.origin.0) * self.dpr).round() as i32;
+        let dy = ((y - self.origin.1) * self.dpr).round() as i32;
+        self.pm.draw_pixmap(dx, dy, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
+
     // ---- widgets -------------------------------------------------------------------------------------------------------------------
 
     pub fn label(&mut self, r: Rect, s: &str, t: T) {
