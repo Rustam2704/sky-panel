@@ -13,6 +13,8 @@ struct Fake {
     subscribed: Condvar,
     gate: (Mutex<bool>, Condvar),
     block_first: bool,
+    /// the blocked first action answers with the active connection it started instead of an error
+    block_ok: bool,
     /// the scan requests that reached the fake, and the event of each one
     scans_seen: (Mutex<usize>, Condvar),
     /// when set, a scan request is answered only after `release_scans`
@@ -41,6 +43,7 @@ impl Fake {
             subscribed: Condvar::new(),
             gate: (Mutex::new(false), Condvar::new()),
             block_first: false,
+            block_ok: false,
             scans_seen: (Mutex::new(0), Condvar::new()),
             hold_scans: false,
             scans_released: (Mutex::new(false), Condvar::new()),
@@ -158,7 +161,7 @@ impl NmBus for Fake {
             while !*ready {
                 ready = self.gate.1.wait(ready).unwrap();
             }
-            return Err("old reply".into());
+            return if self.block_ok { Ok(String::from("/A/new")) } else { Err("old reply".into()) };
         }
         if rekey && let Some(error) = &self.rekey_error {
             return Err(error.clone());
@@ -453,8 +456,9 @@ fn second_activate_wins() {
     handle.command(WifiCommand::Activate {
         key: rows[1].key.clone(),
     });
-    wait_actions(&fake, 2);
+    // one call at a time reaches NetworkManager: the second waits behind the held first
     fake.release();
+    wait_actions(&fake, 2);
     std::thread::sleep(Duration::from_millis(50));
     let s = handle.snapshot();
     assert_ne!(
@@ -1373,4 +1377,105 @@ fn a_failed_connection_is_published_as_network_manager_unavailable() {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("the handle did not report that it is gone and wake its owner");
+}
+
+/// The fixture while NetworkManager itself retries the saved profile "/C/1" (active "/A/retry", not the attempt's).
+fn retrying_alpha(state: u32, active_state: u32) -> NmData {
+    let mut data = fixture();
+    data.devices[0].state = state;
+    data.actives.push(NmActive { path: "/A/retry".into(), connection_path: "/C/1".into(), device_path: "/D/1".into(), state: active_state, ..NmActive::default() });
+    data
+}
+
+fn start_held(fake: &Arc<Fake>) -> WifiHandle {
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    handle
+}
+
+/// P454-1: the device enters prepare for NetworkManager's own retry of the saved profile before the answer of the attempt's
+/// activate call; the attempt does not adopt it, and the retry reaching "activated" saves and deletes nothing.
+#[test]
+fn an_attempt_does_not_adopt_an_activation_it_did_not_start() {
+    let fake = Arc::new(Fake { block_first: true, block_ok: true, ..Fake::new(fixture()) });
+    let handle = start_held(&fake);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+    handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+    wait_actions(&fake, 1);
+    fake.state(retrying_alpha(40, 1), 40, 30, 0);
+    fake.state(retrying_alpha(100, 2), 100, 90, 0);
+    std::thread::sleep(Duration::from_millis(100));
+    fake.release();
+    // the answer arrives after the foreign activation ended: it does not make it the attempt's
+    assert_quiet(&fake, 1);
+}
+
+/// The attempt's own activation that reached "activated" before the answer of its call is the attempt's once the answer comes.
+#[test]
+fn an_own_activation_that_ended_before_the_answer_is_settled_by_it() {
+    let fake = Arc::new(Fake { block_first: true, block_ok: true, ..Fake::new(fixture()) });
+    let handle = start_held(&fake);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+    handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+    wait_actions(&fake, 1);
+    let trial = trying(fixture(), "Alpha");
+    fake.state(trial.clone(), 40, 30, 0);
+    fake.state(connected(trial), 100, 90, 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_quiet(&fake, 1);
+    fake.release();
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[1], NmAction::Persist { connection, replace: Some(old) } if connection == "/C/trial" && old == "/C/1"), "{actions:?}");
+}
+
+/// Own activation that failed before the answer of its call is the attempt's failure.
+#[test]
+fn an_own_activation_that_failed_before_the_answer_is_the_attempts_failure() {
+    let fake = Arc::new(Fake { block_first: true, block_ok: true, ..Fake::new(fixture()) });
+    let handle = start_held(&fake);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+    handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+    wait_actions(&fake, 1);
+    fake.state(trying(fixture(), "Alpha"), 40, 30, 0);
+    // the worker reads which activation the device started when it sees prepare: the end comes only after that read
+    for _ in 0..100 {
+        if fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fake.fail(fixture(), 53);
+    std::thread::sleep(Duration::from_millis(100));
+    fake.release();
+    let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
+    assert_eq!(row_named(&s, "Alpha").state, WifiState::Failed("status:check_key".into()));
+    assert_quiet(&fake, 1);
+}
+
+/// P454-1: a persisted trial never deletes the profile it is persisted as.
+#[test]
+fn a_trial_is_never_replaced_by_itself() {
+    assert_eq!(live::replaceable("/C/1", Some("/C/1".into())), None);
+    assert_eq!(live::replaceable("/C/trial", Some("/C/1".into())), Some("/C/1".to_string()));
+    assert_eq!(live::replaceable("/C/trial", None), None);
+}
+
+/// P454-4: actions reach NetworkManager in the order the worker issued them, even when the first is slow, and the worker's own
+/// loop is not held by the slow call.
+#[test]
+fn actions_reach_network_manager_in_the_order_they_were_issued() {
+    let fake = Arc::new(Fake::blocked(fixture()));
+    let handle = start_held(&fake);
+    let rows = wait_for(&handle, |s| s.rows.len() == 3);
+    let (beta, alpha) = (row_named(&rows, "Beta").key.clone(), row_named(&rows, "Alpha").key.clone());
+    handle.command(WifiCommand::Activate { key: beta });
+    wait_actions(&fake, 1);
+    handle.command(WifiCommand::Activate { key: alpha });
+    // the loop is free (the second command is already the news), the second action waits behind the first
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Alpha" && r.state == WifiState::Connecting));
+    assert_quiet(&fake, 1);
+    fake.release();
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(&actions[0], NmAction::Activate { connection, .. } if connection == "/C/2"), "{actions:?}");
+    assert!(matches!(&actions[1], NmAction::Activate { connection, .. } if connection == "/C/1"), "{actions:?}");
 }

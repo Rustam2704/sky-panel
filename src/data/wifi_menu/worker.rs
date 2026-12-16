@@ -68,6 +68,50 @@ struct Attempt {
     timed_out: bool,
     /// `DeactivateConnection` was sent for it: a late answer of the start must not send it again.
     deactivated: bool,
+    /// What the device did before the answer of the attempt's own activate call told which active connection is its own: the
+    /// activation seen at prepare(40) and how it went on. Settled by [`Worker::own_activation`] when the answer arrives.
+    early: Option<Early>,
+}
+
+/// An activation the device started (prepare, 40) while the attempt did not yet know its own active connection.
+struct Early {
+    active: String,
+    profile: String,
+    /// The device reached ip-config (70..=100) in it.
+    progressed: bool,
+    end: Option<End>,
+}
+
+enum End {
+    Activated,
+    Failed { old: u32, reason: u32 },
+}
+
+/// One call to NetworkManager for the serial executor ([`Worker::jobs`]).
+enum Job {
+    /// The user's connect/disconnect (or what could not even be built); answered by `Message::Done`.
+    Attempt { device: String, key: WifiRowKey, generation: u64, action: Result<NmAction, String> },
+    /// An action the worker started by itself; answered by `Message::Ran`.
+    Run(NmAction),
+}
+
+/// Calls to NetworkManager that change its state reach it in the order the worker issued them (a block of autoconnect sent before
+/// a manual connect must not land after it): one thread takes the jobs one by one. A long call holds only this queue, never the
+/// worker's loop. The thread ends with the worker.
+fn spawn_executor(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>) -> mpsc::Sender<Job> {
+    let (jobs, queue) = mpsc::channel::<Job>();
+    thread::spawn(move || {
+        while let Ok(job) = queue.recv() {
+            let message = match job {
+                Job::Attempt { device, key, generation, action } => Message::Done { device, key, generation, result: action.and_then(|action| bus.action(action)) },
+                Job::Run(action) => Message::Ran(bus.action(action).map(|_| ())),
+            };
+            if tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    jobs
 }
 
 /// The saved key of the shown network, by its profile's path. It lives only while that network's details are shown.
@@ -156,6 +200,8 @@ impl WifiHandle {
 struct Worker {
     bus: Arc<dyn NmBus>,
     tx: mpsc::Sender<Message>,
+    /// The serial executor of the actions that change NetworkManager's state.
+    jobs: mpsc::Sender<Job>,
     latest: Arc<Mutex<WifiSnapshot>>,
     wake: Box<dyn Fn() + Send>,
     raw: NmData,
@@ -205,6 +251,7 @@ struct Worker {
 impl Worker {
     fn new(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<WifiSnapshot>>, wake: Box<dyn Fn() + Send>, activation_timeout: Duration) -> Worker {
         Worker {
+            jobs: spawn_executor(Arc::clone(&bus), tx.clone()),
             bus,
             tx,
             latest,
@@ -333,12 +380,16 @@ impl Worker {
                     self.pending.remove(&key);
                     self.pending_by_device.remove(&device);
                     match result {
-                        Ok(active) if !active.is_empty() => {
-                            if let Some(attempt) = self.attempts.get_mut(&device) {
-                                if attempt.timed_out && !attempt.deactivated { attempt.deactivated = true; self.run_action(NmAction::Deactivate { active }); }
-                                else { attempt.active = Some(active); }
+                        Ok(active) if !active.is_empty() => match self.attempts.get_mut(&device) {
+                            Some(attempt) if attempt.timed_out => {
+                                if !attempt.deactivated {
+                                    attempt.deactivated = true;
+                                    self.run_action(NmAction::Deactivate { active });
+                                }
                             }
-                        }
+                            Some(_) => self.own_activation(&device, active),
+                            None => {}
+                        },
                         Err(error) => {
                             self.attempts.remove(&device);
                             self.errors.insert(key, error);
@@ -482,13 +533,9 @@ impl Worker {
                 let action = command_action(&command, &row, &self.raw);
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
                     let kind = match command { WifiCommand::AddAndActivate { .. } => AttemptKind::Trial, WifiCommand::Rekey { .. } => AttemptKind::Rekey, _ => AttemptKind::Saved };
-                    self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, timed_out: false, deactivated: false });
+                    self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, timed_out: false, deactivated: false, early: None });
                 }
-                let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
-                thread::spawn(move || {
-                    let result = action.and_then(|action| bus.action(action));
-                    let _ = tx.send(Message::Done { device, key, generation, result });
-                });
+                let _ = self.jobs.send(Job::Attempt { device, key, generation, action });
             }
         }
     }
@@ -518,8 +565,39 @@ impl Worker {
     }
 
     fn run_action(&self, action: NmAction) {
-        let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
-        thread::spawn(move || { let _ = tx.send(Message::Ran(bus.action(action).map(|_| ()))); });
+        let _ = self.jobs.send(Job::Run(action));
+    }
+
+    /// The answer of the attempt's own activate call: this active connection is its activation, and no other. What the device did
+    /// before the answer came (its events arrive on another path than the call's answer) is settled now: an activation seen at
+    /// prepare that was this one is the attempt's, with whatever it already reached; any other was not the attempt's.
+    fn own_activation(&mut self, device: &str, active: String) {
+        let Some(attempt) = self.attempts.get_mut(device) else { return };
+        attempt.active = Some(active.clone());
+        let Some(early) = attempt.early.take().filter(|e| e.active == active) else { return };
+        attempt.started = true;
+        if early.progressed {
+            attempt.deadline = None;
+        }
+        let Early { active, profile, end, .. } = early;
+        match end {
+            Some(End::Activated) => {
+                self.tracked.insert(device.to_string(), (active, profile));
+                self.activated(device);
+            }
+            Some(End::Failed { old, reason }) => {
+                self.tracked.insert(device.to_string(), (active, profile));
+                self.failed(device, old, reason);
+            }
+            None => {}
+        }
+    }
+
+    /// The device's activation ended while the attempt did not yet know whether it was its own: remembered for [`Self::own_activation`].
+    fn note_early_end(&mut self, device: &str, end: End) {
+        if let Some(early) = self.attempts.get_mut(device).filter(|a| !a.started).and_then(|a| a.early.as_mut()) {
+            early.end = Some(end);
+        }
     }
 
     fn record_failure(&mut self, profile: Option<String>, failure: WifiFailure) {
@@ -571,23 +649,33 @@ impl Worker {
             if let Some((active, profile)) = &activating {
                 self.tracked.insert(device.clone(), (active.clone(), profile.clone()));
             }
+            // an attempt owns the activation whose path its own activate call returned, and no other: NetworkManager's own retry
+            // of a profile enters prepare too. Before the call's answer the path is not known: what is seen is only remembered.
             if new == 40
                 && let Some(attempt) = self.attempts.get_mut(&device)
                 && !attempt.started
-                && activating.as_ref().is_none_or(|(active, _)| attempt.active.as_ref().is_none_or(|a| a == active))
             {
-                attempt.started = true;
-                if let Some((active, _)) = activating { attempt.active = Some(active); }
+                match (&attempt.active, activating) {
+                    (Some(own), Some((active, _))) if *own == active => attempt.started = true,
+                    (None, Some((active, profile))) => attempt.early = Some(Early { active, profile, progressed: false, end: None }),
+                    _ => attempt.early = None,
+                }
             }
         }
         // ip-config reached: the network took the key, and the deadline of the user's command has done its work
-        if (70..=100).contains(&new) && let Some(attempt) = self.attempts.get_mut(&device) && attempt.started {
-            attempt.deadline = None;
+        if (70..=100).contains(&new) && let Some(attempt) = self.attempts.get_mut(&device) {
+            if attempt.started {
+                attempt.deadline = None;
+            } else if let Some(early) = &mut attempt.early {
+                early.progressed = true;
+            }
         }
         if new == 100 {
+            self.note_early_end(&device, End::Activated);
             self.activated(&device);
         }
         if new == 120 {
+            self.note_early_end(&device, End::Failed { old, reason });
             self.failed(&device, old, reason);
         }
     }
@@ -608,6 +696,11 @@ impl Worker {
             let trial = self.bus.activating(device).ok().flatten().map(|(_, profile)| profile).or(tracked.map(|(_, profile)| profile));
             if let Some(connection) = trial {
                 let replace = if matches!(attempt.kind, AttemptKind::Rekey) { attempt.origin } else { None };
+                // the profile that is active is the saved network itself, not a trial for it: nothing to persist or replace
+                if replace.as_deref() == Some(connection.as_str()) {
+                    log::error("wifi-menu", &[("state", "persist-refused"), ("reason", "trial is the saved profile"), ("connection", &connection)]);
+                    return;
+                }
                 self.run_action(NmAction::Persist { connection, replace });
             }
         }
