@@ -343,6 +343,7 @@ impl NmBus for SystemNmBus {
                 started = active.to_string();
             }
             NmAction::Persist { connection, replace } => {
+                let replace = replaceable(&connection, replace);
                 let profile = self.proxy(&connection, PROFILE)?;
                 let _: () = profile.call("Save", &()).map_err(err)?;
                 if let Some(old) = replace {
@@ -427,6 +428,17 @@ impl NmBus for SystemNmBus {
         let mut secrets: Settings = p.call("GetSecrets", &("802-11-wireless-security",)).map_err(err)?;
         Ok(secrets.remove("802-11-wireless-security").unwrap_or_default())
     }
+}
+
+/// The profile a persisted trial replaces: never the trial itself (deleting it would delete the network that was just saved).
+pub(super) fn replaceable(connection: &str, replace: Option<String>) -> Option<String> {
+    replace.filter(|old| {
+        let other = old != connection;
+        if !other {
+            crate::log::error("wifi-menu", &[("state", "persist-refused"), ("reason", "replace is the persisted profile"), ("connection", connection)]);
+        }
+        other
+    })
 }
 
 /// GetSettings omits secrets; replace only the key belonging to this saved profile.
