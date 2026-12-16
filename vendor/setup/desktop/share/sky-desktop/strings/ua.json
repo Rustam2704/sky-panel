@@ -3,6 +3,7 @@
   "lang.self": "Українська",
   "_g1": "Weather",
   "weather.forecast.title": "{0} · погодинно на 24 години",
+  "weather.forecast.subtitle": "погодинно на 24 години",
   "weather.loading": "Завантаження…",
   "weather.no_data": "Немає даних",
   "weather.updated": "Open-Meteo · оновлено {0}",

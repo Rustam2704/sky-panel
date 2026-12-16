@@ -23,17 +23,18 @@ fn layout_and_growth() {
     let size = menu.size(&mut ui);
     let scene = menu.scene.as_ref().expect("measured scene");
     assert_eq!(size.1, 188);
-    assert_eq!(size.0, scene.items[0].rect.2 as i32 + 32);
+    let width = f64::from(size.0);
     for (i, item) in scene.items.iter().enumerate() {
         let y = [16.0, 56.0, 96.0, 136.0][i];
-        assert_eq!(item.rect, (16.0, y, scene.items[0].rect.2, 36.0));
-        assert_eq!(item.icon, (item.rect.0 + 12.0, y + 8.0, 20.0, 20.0));
-        assert_eq!(item.label.0, item.rect.0 + 44.0);
+        // the plate reaches 8 px out of the text column on both sides; icon and name start at PAD
+        assert_eq!(item.rect, (8.0, y, width - 16.0, 36.0));
+        assert_eq!(item.icon, (16.0, y + 8.0, 20.0, 20.0));
+        assert_eq!(item.label.0, 48.0);
     }
     let wider = scene::build(&menu.strings, 300.0);
     let wider_by = wider.width - scene.width;
     assert!(wider_by > 0);
-    assert!(wider.items.iter().all(|item| item.rect.2 == f64::from(wider.width - 32)));
+    assert!(wider.items.iter().all(|item| item.rect.2 == f64::from(wider.width - 16)));
 }
 
 #[test]

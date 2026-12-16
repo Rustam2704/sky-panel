@@ -61,6 +61,8 @@ pub struct TimeMenu {
     place: Option<weather::Paths>,
     /// "Auto" is on (read at each opening and after each change)
     auto: bool,
+    /// the width of the widest line of the main page (the face or the date): the menu is that wide, on both pages
+    content_width: f64,
     #[cfg(test)] fixed: Option<Moment>,
     #[cfg(test)] test_events: Vec<Event>,
 }
@@ -71,7 +73,7 @@ impl Default for TimeMenu {
         let status = time_menu::initial_status(&strings);
         Self { strings, service: None, state: State::unknown(), status, page: Page::Main, busy: false, zones_next: false,
             scene: None, hover: None, pressed: None, focus: None, face: None, face_cache: None, date_family: "Diablo".into(),
-            reopen: None, place: None, auto: false, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
+            reopen: None, place: None, auto: false, content_width: 0.0, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
     }
 }
 
@@ -177,7 +179,19 @@ impl TimeMenu {
         self.scene.as_ref().and_then(|s| s.hit(pos))
     }
 
-    fn rows(&self) -> usize { self.scene.as_ref().map_or_else(|| scene::build(self.page, &self.strings, None, self.auto).rows.len(), |s| s.rows.len()) }
+    /// The widest line of the main page: the face at its natural width, the date in the panel font.
+    fn widest_line(&self, ui: &mut Ui) -> f64 {
+        let face = self.face.as_ref().and_then(|face| face.canvas_of(clock_ghost()).ok()).unwrap_or(0.0);
+        let date = self.moment().map_or(0.0, |m| {
+            let text = time_menu::full_date(&self.strings, &m.1);
+            let mut style = super::kit::style(ui, scene::DATE_PT, ui.sky.foreground, 1.0);
+            if let Some(family) = ui.engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&self.date_family)) { style.family = family; }
+            ui.shape(&text, &style).width
+        });
+        face.max(date)
+    }
+
+    fn rows(&self) -> usize { self.scene.as_ref().map_or_else(|| scene::build(self.page, &self.strings, None, self.auto, 0.0).rows.len(), |s| s.rows.len()) }
 
     /// A zone chosen by hand ends "Auto": the place no longer sets the zone.
     fn auto_off(&mut self) {
@@ -199,7 +213,7 @@ impl TimeMenu {
     fn turn(&mut self, page: Page) {
         self.page = page;
         self.hover = None; self.pressed = None; self.focus = None;
-        self.scene = Some(scene::build(page, &self.strings, self.state.zone.as_deref(), self.auto));
+        self.scene = Some(scene::build(page, &self.strings, self.state.zone.as_deref(), self.auto, self.content_width));
     }
 
     fn activate(&mut self, action: Action) -> After {
@@ -243,9 +257,10 @@ impl TimeMenu {
 fn clock_ghost() -> &'static str { crate::items::clock::SECONDS_GHOST }
 
 impl MenuBody for TimeMenu {
-    fn size(&mut self, _ui: &mut Ui) -> (i32, i32) {
-        let scene = scene::build(self.page, &self.strings, self.state.zone.as_deref(), self.auto);
-        let size = (scene::WIDTH, scene.height);
+    fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
+        self.content_width = self.widest_line(ui);
+        let scene = scene::build(self.page, &self.strings, self.state.zone.as_deref(), self.auto, self.content_width);
+        let size = (scene.width, scene.height);
         self.scene = Some(scene);
         size
     }
@@ -329,11 +344,12 @@ impl MenuBody for TimeMenu {
         let date = moment.as_ref().map(|m| time_menu::full_date(&self.strings, &m.1)).unwrap_or_default();
         let zone = self.zone_line(moment.as_ref().map_or(0, |m| m.2));
         let status = self.status.clone();
+        let time = moment.as_ref().map_or_else(String::new, |m| format!("{}:{}:{}", &m.0[0..2], &m.0[2..4], &m.0[4..6]));
         let family = ui.engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&self.date_family));
         let (hover, focus, busy) = (self.hover, self.focus, self.busy);
         let scene = self.scene.clone()?;
         let face = match &moment { Some(m) => self.face_picture(&m.0, dpr), None => None };
-        paint::render(ui, &scene, &paint::Texts { date: &date, zone: &zone, status: &status }, face, hover, focus, busy,
+        paint::render(ui, &scene, &paint::Texts { date: &date, zone: &zone, status: &status, time: &time }, face, hover, focus, busy,
             family.as_deref(), dpr)
     }
     /// The zones page is taller than the main page: the window follows.

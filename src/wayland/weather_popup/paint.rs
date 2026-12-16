@@ -5,11 +5,13 @@ use std::path::Path;
 
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
-use super::scene::{Hit, RowBox, Scene, WIDTH};
+use super::scene::{FADE, Hit, RowBox, Scene, WIDTH};
 use crate::items::weather::Icon;
-use crate::wayland::kit::{self, Align, Look, scale};
+use crate::wayland::kit::{self, Align, ButtonKind, Look, scale};
 use crate::wayland::surfaces::Ui;
 use crate::wayland::wifi_popup::Edit;
+
+const ICON_THEME: Option<&str> = Some("Sky-Dark-Icons");
 
 fn square(name: &str, px: u32, dir: Option<&Path>) -> Option<Pixmap> {
     let icon = Icon::load(&dir?.join(name))?;
@@ -50,32 +52,30 @@ fn row(ui: &mut Ui, pm: &mut Pixmap, row: &RowBox, scroll: f64, dpr: f64, dir: O
     kit::text(ui, pm, &row.data.temperature, shift(row.temperature), Align::Right, &temp);
 }
 
-/// A text button without a frame: the label in the light colour, a pad under the pointer.
-fn ghost(ui: &mut Ui, pm: &mut Pixmap, rect: kit::R, label: &str, look: Look, dpr: f64) {
-    let sky = ui.sky.clone();
-    kit::pad(pm, rect, scale::RADIUS, look, &sky, dpr);
-    let style = kit::style(ui, scale::BODY_PT, if look.enabled { sky.light } else { sky.muted }, dpr);
-    kit::text(ui, pm, label, rect, Align::Centre, &style);
-}
-
 fn look(hit: Hit, selection: (Option<Hit>, Option<Hit>, Option<Hit>), enabled: bool) -> Look {
     let (hover, pressed, focus) = selection;
     Look { hover: hover == Some(hit), pressed: pressed == Some(hit), focus: focus == Some(hit), enabled }
 }
 
+/// The text inside a search field starts this far from its border; the placeholder a little further, so that the caret in front
+/// of it does not sit on its first letter.
+const FIELD_INSET: f64 = 10.0;
+const HINT_OFFSET: f64 = 4.0;
+
 fn location(ui: &mut Ui, pm: &mut Pixmap, page: &super::scene::LocationScene,
     edit: &Edit, selection: (Option<Hit>, Option<Hit>, Option<Hit>), busy: bool, dpr: f64) {
     let (hover, _, focus) = selection;
     let sky = ui.sky.clone();
+    kit::icon_button(ui, pm, page.back, ICON_THEME, "go-previous-symbolic", look(Hit::Back, selection, true), dpr);
     let title = kit::style(ui, scale::TITLE_PT, sky.foreground, dpr);
     kit::text(ui, pm, &page.title_text, page.title, Align::Left, &title);
     let r = page.entry;
     let entry_look = Look { hover: hover == Some(Hit::Search), focus: focus.is_none() || focus == Some(Hit::Search), ..Look::default() };
     kit::control(pm, r, scale::RADIUS, sky.surface, entry_look, &sky, dpr);
-    let inner: kit::R = (r.0 + 12.0, r.1, r.2 - 24.0, r.3);
+    let inner: kit::R = (r.0 + FIELD_INSET, r.1, r.2 - 2.0 * FIELD_INSET, r.3);
     if edit.value.is_empty() {
         let style = kit::style(ui, scale::BODY_PT, kit::secondary(&sky), dpr);
-        kit::text(ui, pm, &page.placeholder, inner, Align::Left, &style);
+        kit::text(ui, pm, &page.placeholder, (inner.0 + HINT_OFFSET, inner.1, inner.2 - HINT_OFFSET, inner.3), Align::Left, &style);
     }
     let style = kit::style(ui, scale::BODY_PT, sky.foreground, dpr);
     // Keep the part of a long query before the caret visible inside the entry.
@@ -91,22 +91,28 @@ fn location(ui: &mut Ui, pm: &mut Pixmap, page: &super::scene::LocationScene,
     let x = inner.0 + ui.shape(&before, &style).width;
     kit::fill(pm, (x.min(inner.0 + inner.2), r.1 + 9.0, 1.0, r.3 - 18.0), 0.0, sky.light, 1.0, dpr);
 
-    kit::control(pm, page.update, scale::RADIUS, sky.surface, look(Hit::WifiUpdate, selection, !busy), &sky, dpr);
-    let update_style = kit::style(ui, scale::BODY_PT, if busy { sky.muted } else { sky.foreground }, dpr);
-    kit::text(ui, pm, &page.update_text, page.update, Align::Centre, &update_style);
+    kit::text_button(ui, pm, page.update, &page.update_text, ButtonKind::Filled, look(Hit::WifiUpdate, selection, !busy), dpr);
     for (i, (city, rect)) in page.rows.iter().enumerate() {
-        let hit = Hit::City(i);
-        let chosen = city.place() == page.current_place;
-        if chosen { kit::chosen_row(pm, *rect, &sky, dpr); }
-        kit::pad(pm, *rect, scale::RADIUS, look(hit, selection, !busy), &sky, dpr);
+        if page.chosen == Some(i) { kit::chosen_row(pm, *rect, &sky, dpr); }
+        kit::pad(pm, *rect, scale::RADIUS, look(Hit::City(i), selection, !busy), &sky, dpr);
         let style = kit::style(ui, scale::TITLE_PT, if busy { sky.muted } else { sky.foreground }, dpr);
-        let label_rect = (rect.0 + 12.0, rect.1, rect.2 - 24.0, rect.3);
+        let label_rect = (scale::PAD, rect.1, rect.0 + rect.2 - scale::INSET - scale::PAD, rect.3);
         kit::text(ui, pm, &city.label(), label_rect, Align::Left, &style);
     }
     let small = kit::style(ui, scale::CAPTION_PT, kit::secondary(&sky), dpr);
     if let Some(r) = page.message { kit::text(ui, pm, &page.message_text, r, Align::Left, &small); }
     if let Some(r) = page.status { kit::text(ui, pm, &page.status_text, r, Align::Left, &small); }
-    ghost(ui, pm, page.back, &page.back_text, look(Hit::Back, selection, true), dpr);
+}
+
+/// Fades the cut edges of a scrolled list over [`FADE`] px (a half row is never shown as it is).
+fn fade(view: &mut Pixmap, dpr: f64, top: bool, bottom: bool) {
+    let (w, h) = (view.width() as usize, view.height() as usize);
+    let span = ((FADE * dpr).round() as usize).min(h / 2).max(1);
+    let data = view.data_mut();
+    for y in 0..h {
+        let k = if top && y < span { y as f32 / span as f32 } else if bottom && y + span >= h { (h - 1 - y) as f32 / span as f32 } else { continue };
+        for byte in &mut data[y * w * 4..(y + 1) * w * 4] { *byte = (f32::from(*byte) * k).round() as u8; }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,22 +140,22 @@ pub fn render(ui: &mut Ui, scene: &Scene, edit: &Edit, hover: Option<Hit>, press
                 if item.rect.1 + item.rect.3 <= scene.scroll || item.rect.1 >= scene.scroll + viewport.3 { continue; }
                 row(ui, &mut view, item, scene.scroll, dpr, dir, icons);
             }
+            fade(&mut view, dpr, scene.cut_top(), scene.cut_bottom());
             pm.draw_pixmap(ox as i32, oy as i32, view.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         if let Some(slider) = scene.slider() {
             // a thin bar at the right edge of its strip; the pointer or a drag thickens it
             let active = hover == Some(Hit::Bar) || dragging_bar;
             let width = if active { 6.0 } else { 4.0 };
-            let bar = (slider.0 + slider.2 - width - 1.0, slider.1, width, slider.3);
+            let bar = (slider.0 + slider.2 - width - 2.0, slider.1, width, slider.3);
             kit::fill(&mut pm, bar, width / 2.0, if active { sky.light } else { kit::secondary(&sky) }, if active { 1.0 } else { 0.6 }, dpr);
         }
     }
     let selection = (hover, pressed, focus);
-    if let Some(status) = scene.status { kit::text(ui, &mut pm, &scene.texts.status, status, Align::Left, &small); }
     kit::text(ui, &mut pm, &scene.texts.footer, scene.footer, Align::Left, &small);
     for (hit, rect, label) in [(Hit::Location, scene.update, scene.texts.update.as_str()),
         (Hit::More, scene.more, scene.texts.more.as_str())] {
-        ghost(ui, &mut pm, rect, label, look(hit, selection, !(busy && hit == Hit::Location)), dpr);
+        kit::text_button(ui, &mut pm, rect, label, ButtonKind::Ghost, look(hit, selection, !(busy && hit == Hit::Location)), dpr);
     }
     Some(pm)
 }

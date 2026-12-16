@@ -63,22 +63,28 @@ fn click(menu: &mut TimeMenu, i: usize) -> After {
 #[test]
 fn the_scene_is_on_the_menu_scale() {
     let strings = Strings::english();
-    let main = scene::build(Page::Main, &strings, Some("Europe/Kyiv"), false);
+    // the face is 372.384 wide: the menu is that and PAD twice
+    let main = scene::build(Page::Main, &strings, Some("Europe/Kyiv"), false, 372.384);
     assert_eq!(main.rows.iter().map(|r| r.rect).collect::<Vec<_>>(),
-        [169.0, 209.0, 249.0, 289.0].map(|y| (16.0, y, 400.0, 36.0)).to_vec());
-    assert_eq!(main.rows[0].icon, (28.0, 177.0, 20.0, 20.0));
-    assert_eq!(main.rows[0].label.0, 60.0);
-    assert_eq!(main.status, (16.0, 339.0, 400.0, 14.0));
-    assert_eq!((scene::WIDTH, main.height), (432, 369));
+        [169.0, 209.0, 249.0, 289.0].map(|y| (8.0, y, 389.0, 36.0)).to_vec());
+    assert_eq!(main.rows[0].icon, (16.0, 177.0, 20.0, 20.0));
+    assert_eq!(main.rows[0].label.0, 48.0);
+    assert_eq!(main.status, (16.0, 339.0, 373.0, 14.0));
+    assert_eq!((main.width, main.height), (405, 369));
     assert_eq!(main.rows.iter().map(|r| r.icon_name).collect::<Vec<_>>(), ["view-refresh-symbolic",
-        "preferences-system-time-symbolic", "x-office-calendar-symbolic", "preferences-system-time-symbolic"]);
-    let zones = scene::build(Page::Zones, &strings, Some("Asia/Tbilisi"), false);
+        "globe-symbolic", "office-calendar-symbolic", "settings-symbolic"]);
+    // a narrow content does not make a narrow menu
+    assert_eq!(scene::build(Page::Main, &strings, None, false, 100.0).width, 392);
+    let zones = scene::build(Page::Zones, &strings, Some("Asia/Tbilisi"), false, 372.384);
     assert_eq!(zones.rows.len(), 11);
-    assert_eq!(zones.status, (16.0, 619.0, 400.0, 14.0));
-    assert_eq!(zones.height, 649);
+    assert_eq!(zones.status, (16.0, 472.0, 373.0, 14.0));
+    assert_eq!(zones.height, 502);
     assert_eq!(zones.rows.iter().filter(|r| r.marked).map(|r| r.action).collect::<Vec<_>>(), [Action::Zone("Asia/Tbilisi")]);
     assert_eq!((zones.rows[9].action, zones.rows[10].action), (Action::OtherZone, Action::Back));
-    assert_eq!((zones.rows[9].icon_name, zones.rows[10].icon_name), ("utilities-terminal-symbolic", "go-previous-symbolic"));
+    assert_eq!((zones.rows[9].icon_name, zones.rows[10].icon_name), ("settings-symbolic", "go-previous-symbolic"));
+    // the back button is in the header at the left, 32 x 32, its icon starting at PAD
+    assert_eq!(zones.rows[10].rect, (10.0, 16.0, 32.0, 32.0));
+    assert_eq!(zones.rows[0].rect.1, 62.0);
 }
 
 #[test]
@@ -153,9 +159,11 @@ fn pages_zone_rows_and_the_other_rows() {
     menu.opened();
     wait(&mut menu, &wake);
     let mut ui = ui();
-    assert_eq!(menu.size(&mut ui), (432, 369));
+    let (width, height) = menu.size(&mut ui);
+    assert_eq!(height, 369);
+    assert!(width >= 392, "the menu is as wide as its widest line plus PAD twice: {width}");
     click(&mut menu, 1);
-    assert_eq!(menu.size(&mut ui), (432, 649));
+    assert_eq!(menu.size(&mut ui), (width, 502), "the zones page has the same width");
     let tbilisi = menu.scene.as_ref().expect("scene").rows.iter().position(|r| r.action == Action::Zone("Asia/Tbilisi")).expect("row");
     click(&mut menu, tbilisi);
     assert!(menu.busy);
@@ -167,10 +175,10 @@ fn pages_zone_rows_and_the_other_rows() {
     assert!(menu.scene.as_ref().expect("scene").rows[tbilisi].marked);
     match click(&mut menu, 9) { After::Run(argv) => assert_eq!(argv, time_menu::other_zone_argv()), _ => panic!("other zone runs") }
     click(&mut menu, 10);
-    assert_eq!(menu.size(&mut ui), (432, 369));
+    assert_eq!(menu.size(&mut ui), (width, 369));
     click(&mut menu, 1);
     menu.closed(); menu.opened();
-    assert_eq!(menu.size(&mut ui), (432, 369), "an opening returns to the main page");
+    assert_eq!(menu.size(&mut ui), (width, 369), "an opening returns to the main page");
     assert!(matches!(click(&mut menu, 2), After::Own(MenuKind::Calendar)));
     match click(&mut menu, 3) { After::Window(args) => assert_eq!(args, ["datetime", "Asia/Tbilisi"]), _ => panic!("settings window") }
     assert_eq!(datetime_args(&State::unknown()), ["datetime"]);
@@ -186,7 +194,7 @@ fn pages_zone_rows_and_the_other_rows() {
     assert_eq!(menu.focus, Some(0));
     menu.key(MenuKey::Down);
     assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
-    assert_eq!(menu.size(&mut ui), (432, 649));
+    assert_eq!(menu.size(&mut ui), (width, 502));
     assert!(matches!(menu.key(MenuKey::Escape).1, After::Close));
 }
 
@@ -201,9 +209,9 @@ fn exit_code_10_brings_the_menu_back_on_its_zones_page() {
     let mut menu = TimeMenu::default();
     menu.open_on_zones(true);
     menu.opened();
-    assert_eq!(menu.size(&mut ui()), (432, 649));
+    assert_eq!(menu.size(&mut ui()).1, 502);
     menu.closed(); menu.opened();
-    assert_eq!(menu.size(&mut ui()), (432, 369), "only the one opening");
+    assert_eq!(menu.size(&mut ui()).1, 369, "only the one opening");
     menu.open_on_zones(true);
     menu.open_on_zones(false);
     menu.opened();
