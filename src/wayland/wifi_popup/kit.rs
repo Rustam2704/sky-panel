@@ -98,22 +98,6 @@ pub fn pad(pm: &mut Pixmap, r: R, radius: f64, look: Look, sky: &Sky, dpr: f64) 
     }
 }
 
-/// Content space for a switch row: 12 px on the left, 12 px around its switch on the right.
-pub fn switch_label_rect(r: R) -> R { (r.0 + 12.0, r.1, r.2 - 86.0, r.3) }
-
-/// A small stroked check mark centred at `centre`.
-pub fn check(pm: &mut Pixmap, centre: (f64, f64), rgb: [u8; 3], dpr: f64) {
-    let (x, y) = ((centre.0 * dpr) as f32, (centre.1 * dpr) as f32);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x - (5.0 * dpr) as f32, y);
-    pb.line_to(x - (1.0 * dpr) as f32, y + (4.0 * dpr) as f32);
-    pb.line_to(x + (5.0 * dpr) as f32, y - (4.0 * dpr) as f32);
-    if let Some(path) = pb.finish() {
-        let stroke = Stroke { width: (1.8 * dpr) as f32, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
-        pm.stroke_path(&path, &paint_of(rgb, 1.0, false), &stroke, Transform::identity(), None);
-    }
-}
-
 /// A circle (the knob of a switch, the mark of the network in use).
 pub fn disc(pm: &mut Pixmap, centre: (f64, f64), radius: f64, rgb: [u8; 3], dpr: f64) {
     fill(pm, (centre.0 - radius, centre.1 - radius, 2.0 * radius, 2.0 * radius), radius, rgb, 1.0, dpr);
@@ -187,22 +171,6 @@ pub fn icon_faded(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str,
     }
 }
 
-/// A cross through the centre of `r` (the "not" of an icon: disconnect = the connect icon crossed): `rgb` strokes over a
-/// wider outline in `outline`, so it reads on the icon under it.
-pub fn cross(pm: &mut Pixmap, r: R, half: f64, rgb: [u8; 3], outline: [u8; 3], dpr: f64) {
-    let (cx, cy, h) = (((r.0 + r.2 / 2.0) * dpr) as f32, ((r.1 + r.3 / 2.0) * dpr) as f32, (half * dpr) as f32);
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - h, cy - h);
-    pb.line_to(cx + h, cy + h);
-    pb.move_to(cx + h, cy - h);
-    pb.line_to(cx - h, cy + h);
-    let Some(path) = pb.finish() else { return };
-    for (colour, width) in [(outline, 3.6), (rgb, 1.8)] {
-        let stroke = Stroke { width: (width * dpr) as f32, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() };
-        pm.stroke_path(&path, &paint_of(colour, 1.0, false), &stroke, Transform::identity(), None);
-    }
-}
-
 /// The lock of a secured network: a body and a shackle, 10 x 12 logical px around `centre`.
 pub fn lock(pm: &mut Pixmap, centre: (f64, f64), rgb: [u8; 3], dpr: f64) {
     fill(pm, (centre.0 - 5.0, centre.1 - 1.0, 10.0, 7.0), 1.5, rgb, 1.0, dpr);
@@ -263,7 +231,6 @@ pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &st
 
 /// One scale for every dropdown menu (owner 16.12: important text was small, unimportant text big, every menu sized on its
 /// own). Text sizes in points by rank, spacing in logical px; a menu takes its sizes from here, never its own numbers.
-#[allow(dead_code)] // a few ranks are not used by every build of the menus yet
 pub mod scale {
     /// The one value the menu is opened for (battery level, the clock menu's date line, the current temperature).
     pub const VALUE_PT: f64 = 15.0;
@@ -308,7 +275,6 @@ pub fn chosen_row(pm: &mut Pixmap, r: R, sky: &Sky, dpr: f64) {
     fill(pm, (r.0, r.1 + 6.0, 3.0, (r.3 - 12.0).max(0.0)), 1.5, sky.light, 1.0, dpr);
 }
 
-#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
 /// The plate of a list row in a menu `menu_width` wide: from `PAD - INSET` to `menu_width - PAD + INSET`, so the text inside it
 /// starts at PAD like every other line of the menu (the one left edge of every menu, owner 16.12).
 pub fn row_plate(menu_width: f64, y: f64, height: f64) -> R {
@@ -316,7 +282,6 @@ pub fn row_plate(menu_width: f64, y: f64, height: f64) -> R {
     (left, y, menu_width - 2.0 * left, height)
 }
 
-#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
 /// The three buttons of the menus; nothing else is a button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -328,7 +293,6 @@ pub enum ButtonKind {
     Ghost,
 }
 
-#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
 /// A text button: BODY text centred in `r` (height [`scale::BUTTON`]); focus draws the light outline of [`pad`].
 pub fn text_button(ui: &mut Ui, pm: &mut Pixmap, r: R, label: &str, kind: ButtonKind, look: Look, dpr: f64) {
     let sky = ui.sky.clone();
@@ -351,14 +315,12 @@ pub fn text_button(ui: &mut Ui, pm: &mut Pixmap, r: R, label: &str, kind: Button
     text(ui, pm, label, r, Align::Centre, &style);
 }
 
-#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
 /// The width a text button needs for `label`: the text and 14 px on each side.
 pub fn text_button_width(ui: &mut Ui, label: &str) -> f64 {
     let style = style(ui, scale::BODY_PT, ui.sky.foreground, 1.0);
     (ui.shape(label, &style).width + 28.0).ceil()
 }
 
-#[allow(dead_code)] // taken up by the menus in wave 2 (16.12); removed when they use it
 /// An icon button: [`scale::ICON`] icon centred in a borderless `r` (32 x 32), the hover plate and focus outline of [`pad`].
 pub fn icon_button(ui: &mut Ui, pm: &mut Pixmap, r: R, theme: Option<&str>, name: &str, look: Look, dpr: f64) {
     let sky = ui.sky.clone();
