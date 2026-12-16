@@ -1,4 +1,5 @@
-use super::scene::{Draw, build, listed};
+use super::kit::ButtonKind;
+use super::scene::{Draw, Item, Tone, build, listed};
 use super::*;
 use crate::data::bluetooth_menu::{BtAction, BtBus, BtData, BtEvent, BtHandle, BtSnapshot, ReceiveMode};
 use crate::data::wifi_menu::{HotspotRow, NmAction, NmAp, NmBus, NmData, NmDevice, NmEvent, NmProfile, WifiRow};
@@ -123,7 +124,8 @@ fn every_control_of_the_owners_menu_is_there_and_is_hit_where_it_is_drawn() {
     // nothing lies outside the window, and no two fixed controls overlap
     let hits: Vec<_> = scene.fixed.iter().filter(|i| i.hit.is_some()).collect();
     // the right edge of every control is the menu's inner edge
-    assert!(hits.iter().all(|i| i.rect.0 + i.rect.2 <= f64::from(WIDTH) - 16.0 + 0.5), "a control reaches past the right padding");
+    // a glyph of an icon button ends on the column: its box reaches OPTICAL (6) past it
+    assert!(hits.iter().all(|i| i.rect.0 + i.rect.2 <= f64::from(WIDTH) - 16.0 + if matches!(i.draw, Draw::IconButton { .. }) { 6.0 } else { 0.0 } + 0.5), "a control reaches past the right padding");
     for (n, a) in hits.iter().enumerate() {
         assert!(a.rect.0 >= 0.0 && a.rect.1 >= 0.0 && a.rect.0 + a.rect.2 <= f64::from(WIDTH) && a.rect.1 + a.rect.3 <= f64::from(scene.height), "{:?}", a.hit);
         for b in &hits[n + 1..] {
@@ -140,7 +142,8 @@ fn the_menu_is_as_high_as_its_page_and_a_long_list_scrolls_inside_it() {
     let few = scene_of(&on(vec![saved("Home")]), None, &Edit::default());
     let many = scene_of(&on((0..12).map(|n| saved(&format!("Net {n}"))).collect()), None, &Edit::default());
     assert!(few.height < many.height);
-    assert_eq!(many.list.3, 240.0, "the list stops at its cap");
+    // the list ends on a whole row (a row is 36 and a gap 4) and stays under its cap
+    assert!(many.list.3 <= 250.0 && many.list.3 > 250.0 - 40.0 && (many.list.3 + 4.0) % 40.0 == 0.0, "{}", many.list.3);
     assert!(many.max_scroll() > 0.0 && few.max_scroll() == 0.0);
     // nothing of the page lies under the window's bottom padding
     let bottom = |scene: &Scene| scene.fixed.iter().map(|i| i.rect.1 + i.rect.3).fold(scene.list.1 + scene.list.3, f64::max);
@@ -154,6 +157,29 @@ fn the_menu_is_as_high_as_its_page_and_a_long_list_scrolls_inside_it() {
     assert_eq!((plate.0, plate.0 + plate.2), (8.0, f64::from(WIDTH) - 8.0));
 }
 
+/// The list ends on a whole row, the wheel rests with a row at the top, and the list fades only where a row is cut.
+#[test]
+fn a_scrolled_list_rests_on_rows_and_fades_only_where_a_row_is_cut() {
+    let mut scene = scene_of(&on((0..12).map(|n| saved(&format!("Net {n}"))).collect()), None, &Edit::default());
+    assert_eq!(scene.cuts(), (false, false), "a list at its top ends on a row");
+    scene.scroll = scene.wheel(-1.0);
+    assert_eq!(scene.scroll, 120.0, "a notch is three rows");
+    assert_eq!(scene.cuts(), (false, false));
+    let mut last = scene.scroll;
+    for _ in 0..10 {
+        scene.scroll = scene.wheel(-1.0);
+        assert!(scene.scroll >= last);
+        last = scene.scroll;
+    }
+    assert_eq!(scene.scroll, scene.max_scroll(), "the wheel ends at the end of the list");
+    scene.scroll = scene.wheel(1.0);
+    assert_eq!(scene.scroll % 40.0, 0.0, "up from the end rests on a row");
+    scene.scroll = 100.0;
+    assert_eq!(scene.cuts(), (true, true), "a row cut at both edges fades there");
+    scene.scroll = scene.max_scroll();
+    assert!(!scene.cuts().1, "nothing is cut below the last row");
+}
+
 #[test]
 fn a_row_says_what_its_network_is_doing() {
     let mut connected = saved("Home");
@@ -165,7 +191,7 @@ fn a_row_says_what_its_network_is_doing() {
     failed.state = WifiState::Failed("reason:53".into());
     let snapshot = on(vec![connected, connecting, failed, row("Open")]);
     let scene = scene_of(&snapshot, None, &Edit::default());
-    let nets: Vec<_> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, active, right, .. } => Some((name.as_str(), *active, right.as_str())), _ => None }).collect();
+    let nets: Vec<_> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, chosen: active, right, .. } => Some((name.as_str(), *active, right.as_str())), _ => None }).collect();
     assert_eq!(nets, [("Home", true, "70%"), ("Office", false, "Connecting…"), ("Broken", false, "Failed"), ("Open", false, "70%")]);
     assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "The network is out of range")), "the reason of a failure is under its row, in words");
     assert_eq!(super::scene::failure_text("reason:999", "Net", &Strings::english()), "Could not connect (NetworkManager reason 999)");
@@ -276,12 +302,13 @@ fn only_networks_in_range_or_in_use_are_listed_and_off_says_so_once() {
     assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "No networks found")));
     let off = WifiSnapshot { wireless_enabled: false, hardware_enabled: true, airplane: Some(false), ..WifiSnapshot::default() };
     let scene = scene_of(&off, None, &Edit::default());
-    // the state row says "Wi-Fi is off" and its switch is the way to turn it on: no button, no second line, no list
-    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Head { title, .. } if title == "Wi-Fi is off")));
+    // the list's place says "Wi-Fi is off" once (a CAPTION line) and the switch in the tabs' row is the way to turn it on: no
+    // button, no state row, no network
+    assert!(matches!(scene.rows.as_slice(), [Item { draw: Draw::Label { text, small: true, tone: Tone::Secondary }, hit: None, .. }] if text == "Wi-Fi is off"));
+    assert!(scene.fixed.iter().all(|i| !matches!(&i.draw, Draw::Head { title, .. } if title.contains("Wi-Fi"))), "no second line");
     assert_eq!(scene.hit(centre(&scene, &Hit::WifiSwitch)), Some(Hit::WifiSwitch));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::Rescan)), "no rescan while the radio is off");
-    assert!(scene.rows.is_empty() && scene.list.3 == 0.0);
-    assert!(scene.height < scene_of(&on(vec![saved("Home")]), None, &Edit::default()).height, "the menu is as high as its content");
+    assert!(scene.height < scene_of(&on(vec![saved("Home"), saved("Cafe")]), None, &Edit::default()).height, "the menu is as high as its content");
 }
 
 #[test]
@@ -289,7 +316,7 @@ fn the_bluetooth_page_has_the_python_tabs_controls() {
     use crate::data::bluetooth_menu::{BtPrompt, BtStatus};
     let devices = vec![bt_device("Headphones", "audio-headset", true, true), bt_device("Mouse", "input-mouse", false, false)];
     let scene = bt_scene(&bt_on(devices), &Edit::default());
-    for hit in [Hit::Tab(Tab::Wifi), Hit::Gear, Hit::BtSwitch, Hit::BtRefresh, Hit::BtDevice("/dev/Headphones".into()), Hit::BtForget("/dev/Headphones".into()), Hit::BtDevice("/dev/Mouse".into())] {
+    for hit in [Hit::Tab(Tab::Wifi), Hit::Gear, Hit::BtSwitch, Hit::BtRefresh, Hit::BtDevice("/dev/Headphones".into()), Hit::BtForget("/dev/Headphones".into()), Hit::BtDevice("/dev/Mouse".into()), Hit::BtPair("/dev/Mouse".into())] {
         assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()), "{hit:?}");
     }
     assert!(scene.rows.iter().all(|i| i.hit != Some(Hit::BtForget("/dev/Mouse".into()))), "only a paired device can be forgotten");
@@ -298,7 +325,7 @@ fn the_bluetooth_page_has_the_python_tabs_controls() {
     // off: the status says so, nothing to scan, no rows
     let off = BtSnapshot { powered: false, ..bt_on(vec![bt_device("x", "phone", true, false)]) };
     let scene = bt_scene(&off, &Edit::default());
-    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Head { title, .. } if title == "Bluetooth is off")));
+    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Label { text, small: true, .. } if text == "Bluetooth is off")));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtRefresh)) && scene.rows.is_empty());
     // no service: "Start service"
     let scene = bt_scene(&BtSnapshot::default(), &Edit::default());
@@ -312,8 +339,18 @@ fn the_bluetooth_page_has_the_python_tabs_controls() {
     }
     let confirm = BtSnapshot { prompt: Some(BtPrompt::Confirm(7)), ..bt_on(Vec::new()) };
     let scene = bt_scene(&confirm, &Edit::default());
-    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Confirm passkey 000007")));
+    // the code is a line of its own, in VALUE size, with the answer under it; Confirm is the main answer and ends on the column
+    let code = scene.fixed.iter().find(|i| matches!(&i.draw, Draw::Code { value, .. } if value == "000007")).expect("the code");
+    let confirm_at = scene.fixed.iter().find(|i| i.hit == Some(Hit::BtConfirm)).expect("confirm").rect;
+    assert!(confirm_at.1 >= code.rect.1 + code.rect.3, "the buttons are under the code");
+    assert_eq!(confirm_at.0 + confirm_at.2, f64::from(WIDTH) - 16.0);
+    assert!(matches!(&scene.fixed.iter().find(|i| i.hit == Some(Hit::BtConfirm)).unwrap().draw, Draw::Button { kind: ButtonKind::Primary, .. }));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtPin)));
+    // the PIN's field is a double gap clear of the buttons
+    let asking_scene = bt_scene(&BtSnapshot { prompt: Some(BtPrompt::EnterPin), status: BtStatus::None, ..bt_on(Vec::new()) }, &Edit::default());
+    let field = asking_scene.fixed.iter().find(|i| i.hit == Some(Hit::BtPin)).unwrap().rect;
+    let cancel = asking_scene.fixed.iter().find(|i| i.hit == Some(Hit::BtCancel)).unwrap().rect;
+    assert!(cancel.0 - (field.0 + field.2) >= 8.0);
     let shown = BtSnapshot { prompt: Some(BtPrompt::Passkey(123456)), ..bt_on(Vec::new()) };
     assert!(bt_scene(&shown, &Edit::default()).fixed.iter().all(|i| !matches!(i.hit, Some(Hit::BtConfirm | Hit::BtCancel))));
 }
@@ -546,21 +583,23 @@ fn connected_home(key: crate::data::wifi_menu::SavedKey) -> WifiRow {
 #[test]
 fn the_key_line_keeps_its_place_and_is_absent_without_a_key() {
     use crate::data::wifi_menu::SavedKey;
-    let rects = |key: SavedKey| {
+    let plate = |key: SavedKey| {
         let home = connected_home(key);
         let expanded = Expanded::Active(home.key.clone());
         let scene = scene_of(&on(vec![home, saved("Guest")]), Some(&expanded), &Edit::default());
-        let texts: Vec<String> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Label { text, .. } => Some(text.clone()), _ => None }).collect();
-        (scene.rows.iter().map(|i| i.rect).collect::<Vec<_>>(), texts)
+        let net = scene.rows.iter().find_map(|i| match &i.draw { Draw::Net { third, .. } => Some((i.rect, third.clone())), _ => None }).unwrap();
+        (net, scene.rows.iter().map(|i| i.rect).collect::<Vec<_>>())
     };
-    let (expected, expected_texts) = rects(SavedKey::Expected);
-    let (known, known_texts) = rects(SavedKey::Known("test-password-123".into()));
-    let (none, none_texts) = rects(SavedKey::None);
-    assert_eq!(expected, known);
-    assert!(expected_texts.contains(&"Password".to_string()));
-    assert!(known_texts.contains(&"Password  ·  test-password-123".to_string()));
-    assert_eq!(none.len() + 1, known.len());
-    assert!(!none_texts.iter().any(|t| t.starts_with("Password")));
+    let (expected, expected_rects) = plate(SavedKey::Expected);
+    let (known, known_rects) = plate(SavedKey::Known("test-password-123".into()));
+    let (none, _) = plate(SavedKey::None);
+    // the line is the plate's third line, there from the first frame and at the same place when the value arrives
+    assert_eq!(expected.0, known.0);
+    assert_eq!(expected_rects, known_rects);
+    assert_eq!(expected.1, "Password");
+    assert_eq!(known.1, "Password  ·  test-password-123");
+    assert_eq!(none.1, "");
+    assert!(none.0.3 < known.0.3, "the plate has no third line without a key");
 }
 
 /// The details with a fake saved key, for the report (`cargo test -p sky-panel --lib key_line_picture -- --ignored`).
@@ -676,14 +715,18 @@ fn gallery() {
         gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "wifi", name);
     }
     let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", true, false), bt_device("Phone", "phone", false, false)];
-    let bluetooth = bt_on(devices);
+    let bluetooth = BtSnapshot { receive: Some(ReceiveMode::Ask), ..bt_on(devices) };
     let scene = build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: &bluetooth, pin: &Edit::default() }, &strings);
     gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "bluetooth", "devices");
     // the states a first look misses: a long list scrolled (both edges fade), a hovered row, the pages with little to show
     let many = WifiSnapshot { rows: (0..12).map(|n| { let mut r = row(&format!("Network {n}")); r.signal = 90 - n * 5; r }).collect(), ..base.clone() };
     let mut scrolled = wifi(&many, None, &Edit::default());
-    scrolled.scroll = 100.0;
+    scrolled.scroll = scrolled.wheel(-1.0);
     gallery::save(paint::render(&mut ui, &scrolled, None, gallery::DPR), "wifi", "many-scrolled");
+    // a list scrolled to part of a row (a touchpad, a row opened at the end) fades at the cut edges
+    let mut fractional = wifi(&many, None, &Edit::default());
+    fractional.scroll = 100.0;
+    gallery::save(paint::render(&mut ui, &fractional, None, gallery::DPR), "wifi", "many-fractional");
     gallery::save(paint::render(&mut ui, &wifi(&base, None, &Edit::default()), Some(&Hit::Row(base.rows[1].key.clone())), gallery::DPR), "wifi", "hover");
     let key_known = connected_home(SavedKey::Known("test-password-123".into()));
     let with_key = WifiSnapshot { rows: vec![key_known.clone(), saved("Guest")], ..base.clone() };

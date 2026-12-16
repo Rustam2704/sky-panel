@@ -4,15 +4,15 @@
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
-use super::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, RADIUS, TITLE_PT};
+use super::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, RADIUS, TITLE_PT, VALUE_PT};
 use super::kit::{self, Align, ButtonKind, Look, R};
-use super::scene::{Draw, Hit, Item, Scene, Tone, WIDTH};
+use super::scene::{Draw, Hit, Item, Scene, Side, Tone, WIDTH};
 use crate::render::text::TextStyle;
 use crate::wayland::surfaces::Ui;
 
 /// The column the signal strength is written in, right-aligned, so the numbers of all rows line up.
 const SIGNAL_COLUMN: f64 = 36.0;
-/// A row cut by the list's edge fades out over this much, so no row is ever seen cut in half.
+/// A row cut by the list's edge (only when the list is scrolled to a part of a row) fades out over this much.
 const FADE: f64 = 12.0;
 /// The theme that has the menu's icons.
 const ICONS: Option<&str> = Some("Sky-Dark-Icons");
@@ -27,14 +27,18 @@ fn tone(ui: &Ui, tone: Tone) -> [u8; 3] {
     }
 }
 
-/// A title over a caption in `r` (a row of `ROW2`): the pair is centred; the caption may be empty (the title is then centred).
-fn two_lines(ui: &mut Ui, pm: &mut Pixmap, r: R, title: (&str, &TextStyle), caption: (&str, &TextStyle)) {
+/// A title over a caption, and a third line under them, in `r` (a row of `ROW2`, or `ROW3` with a third line): the lines are
+/// centred as a block; the caption may be empty (the title is then centred).
+fn lines(ui: &mut Ui, pm: &mut Pixmap, r: R, title: (&str, &TextStyle), caption: (&str, &TextStyle), third: Option<(&str, &TextStyle)>) {
     if caption.0.is_empty() {
         kit::text(ui, pm, title.0, r, Align::Left, title.1);
         return;
     }
     kit::text(ui, pm, title.0, (r.0, r.1 + 6.0, r.2, 20.0), Align::Left, title.1);
     kit::text(ui, pm, caption.0, (r.0, r.1 + 26.0, r.2, 16.0), Align::Left, caption.1);
+    if let Some((text, style)) = third.filter(|(text, _)| !text.is_empty()) {
+        kit::text(ui, pm, text, (r.0, r.1 + 42.0, r.2, 16.0), Align::Left, style);
+    }
 }
 
 fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
@@ -42,14 +46,16 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
     let sky = ui.sky.clone();
     let look = Look { hover: hovered && it.hit.is_some(), ..Look::default() };
     match &it.draw {
-        Draw::Tab { label, checked } => {
-            if *checked {
-                kit::fill(pm, r, RADIUS, sky.accent, 1.0, dpr);
-            } else {
-                kit::pad(pm, r, RADIUS, look, &sky, dpr);
-            }
+        Draw::Tab { label, checked, align } => {
+            // no fill: the chosen one is foreground text with a 2 px light line under it, the others are secondary text
+            kit::pad(pm, r, RADIUS, look, &sky, dpr);
             let style = kit::style(ui, BODY_PT, if *checked { sky.foreground } else { kit::secondary(&sky) }, dpr);
-            kit::text(ui, pm, label, r, Align::Centre, &style);
+            let inner = if *align == Side::Left { (r.0 + INSET, r.1, r.2 - INSET, r.3) } else { r };
+            let width = kit::text(ui, pm, label, inner, match align { Side::Left => Align::Left, Side::Centre => Align::Centre, Side::Right => Align::Right }, &style);
+            if *checked {
+                let x = match align { Side::Left => inner.0, Side::Centre => r.0 + (r.2 - width) / 2.0, Side::Right => r.0 + r.2 - width };
+                kit::fill(pm, (x, r.1 + r.3 - 5.0, width, 2.0), 1.0, sky.light, 1.0, dpr);
+            }
         }
         Draw::IconButton { icon, enabled } => kit::icon_button(ui, pm, r, ICONS, icon, Look { enabled: *enabled, ..look }, dpr),
         Draw::Label { text, tone: t, small } => {
@@ -59,17 +65,28 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
         Draw::Head { title, caption, big } => {
             let title_style = kit::style(ui, if *big { TITLE_PT } else { BODY_PT }, sky.foreground, dpr);
             let caption_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
-            two_lines(ui, pm, r, (title, &title_style), (caption, &caption_style));
+            lines(ui, pm, r, (title, &title_style), (caption, &caption_style), None);
         }
         Draw::Switch { on, enabled } => kit::switch(ui, pm, r, *on, *enabled, dpr),
-        Draw::Button { label, kind, enabled, left } => {
+        Draw::Button { label, kind, enabled, align } => {
             let look = Look { enabled: *enabled, ..look };
-            // a ghost button on the column's left edge is as wide as its text: the pad lights only what it is
-            let r = if *left && *kind == ButtonKind::Ghost { (r.0, r.1, kit::text_button_width(ui, label).min(r.2), r.3) } else { r };
+            // a ghost button on a column's edge is as wide as its text: the pad lights only what it is, the text on the column
+            let wide = kit::text_button_width(ui, label).min(r.2);
+            let r = match align {
+                Side::Left if *kind == ButtonKind::Ghost => (r.0, r.1, wide, r.3),
+                Side::Right if *kind == ButtonKind::Ghost => (r.0 + r.2 - wide, r.1, wide, r.3),
+                _ => r,
+            };
             kit::text_button(ui, pm, r, label, *kind, look, dpr);
         }
-        Draw::Net { name, caption, caption_tone, active, right, tone: t, lock, reserve } => {
-            if *active {
+        Draw::Code { caption, value } => {
+            let caption_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
+            let value_style = kit::style(ui, VALUE_PT, sky.foreground, dpr);
+            kit::text(ui, pm, caption, (r.0, r.1, r.2, 16.0), Align::Left, &caption_style);
+            kit::text(ui, pm, value, (r.0, r.1 + 16.0, r.2, 24.0), Align::Left, &value_style);
+        }
+        Draw::Net { name, caption, caption_tone, third, chosen, right, tone: t, lock, reserve, top } => {
+            if *chosen {
                 kit::chosen_row(pm, r, &sky, dpr);
             }
             kit::pad(pm, r, RADIUS, look, &sky, dpr);
@@ -78,17 +95,18 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             if !right.is_empty() {
                 let mut style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);
                 style.tabular_figures = true;
-                let width = kit::text(ui, pm, right, (right_edge - 140.0, r.1, 140.0, r.3), Align::Right, &style);
+                let width = kit::text(ui, pm, right, (right_edge - 140.0, r.1, 140.0, *top), Align::Right, &style);
                 right_edge -= width.max(SIGNAL_COLUMN);
             }
             if *lock {
-                kit::lock(pm, (right_edge - 8.0 - 5.0, r.1 + r.3 / 2.0), kit::secondary(&sky), dpr);
+                kit::lock(pm, (right_edge - 8.0 - 5.0, r.1 + top / 2.0), kit::secondary(&sky), dpr);
                 right_edge -= 8.0 + 10.0;
             }
-            let rect = (r.0 + INSET, r.1, (right_edge - 12.0 - r.0 - INSET).max(0.0), r.3);
-            let title_style = kit::style(ui, TITLE_PT, if *active { sky.foreground } else { sky.text }, dpr);
+            let rect = (r.0 + INSET, r.1, (right_edge - 12.0 - r.0 - INSET).max(0.0), *top);
+            let title_style = kit::style(ui, TITLE_PT, sky.foreground, dpr);
             let caption_style = kit::style(ui, CAPTION_PT, tone(ui, *caption_tone), dpr);
-            two_lines(ui, pm, rect, (name, &title_style), (caption, &caption_style));
+            let third_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
+            lines(ui, pm, rect, (name, &title_style), (caption, &caption_style), Some((third, &third_style)));
         }
         Draw::Device { icon, name, state, tone: t, connected, reserve } => {
             if *connected {
@@ -101,11 +119,12 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             if let Some(found) = found {
                 kit::icon(ui, pm, ICONS, found, (r.0 + INSET, r.1, ICON, r.3), ICON as u32, dpr);
             }
-            let x = r.0 + INSET + ICON + 12.0;
+            // the text of a row stands PAD + 28 from the menu's left edge, after the icon column
+            let x = r.0 + INSET + 28.0;
             let rect = (x, r.1, (r.0 + r.2 - INSET - reserve - x).max(0.0), r.3);
-            let title_style = kit::style(ui, TITLE_PT, sky.text, dpr);
+            let title_style = kit::style(ui, TITLE_PT, sky.foreground, dpr);
             let state_style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);
-            two_lines(ui, pm, rect, (name, &title_style), (state, &state_style));
+            lines(ui, pm, rect, (name, &title_style), (state, &state_style), None);
         }
         Draw::Entry { shown, placeholder, caret } => {
             kit::boxed(pm, r, RADIUS, sky.surface, 1.0, sky.light, dpr);
@@ -173,7 +192,8 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Opti
                 let moved = Item { rect, draw: it.draw.clone(), hit: it.hit.clone() };
                 item(ui, &mut view, &moved, it.hit.is_some() && it.hit.as_ref() == hover, dpr);
             }
-            fade(&mut view, scene.scroll > 0.0, scene.scroll < scene.max_scroll(), dpr);
+            let (top, bottom) = scene.cuts();
+            fade(&mut view, top, bottom, dpr);
             pm.draw_pixmap(ox as i32, oy as i32, view.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         if scene.max_scroll() > 0.0 {

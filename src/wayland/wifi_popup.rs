@@ -47,8 +47,6 @@ pub use scene::{Hit, Scene, Tab, View, WIDTH};
 
 /// `popmenu.GAP`: the menu hangs this far under the panel.
 const GAP_UNDER_PANEL: i32 = 6;
-/// One notch of the wheel moves the list by three rows.
-const WHEEL_STEP: f64 = 3.0 * 41.0;
 
 /// `zwlr_layer_surface_v1.keyboard_interactivity`: on demand while the menu is open (the key of a network is typed in it), none
 /// otherwise (the panel never keeps the keyboard).
@@ -504,7 +502,7 @@ impl WifiPopup {
                 }
             }
             Hit::BtStart => self.bt_command(BtCommand::StartService),
-            Hit::BtDevice(path) => self.bt_command(BtCommand::Device(path)),
+            Hit::BtDevice(path) | Hit::BtPair(path) => self.bt_command(BtCommand::Device(path)),
             Hit::BtForget(path) => self.bt_command(BtCommand::Forget(path)),
             Hit::BtPin => {}
             Hit::BtConfirm => self.confirm_pin(),
@@ -551,8 +549,7 @@ impl WifiPopup {
                 }
             }
             Ev::Wheel { steps, pos } if o.scene.in_list(pos) => {
-                let max = o.scene.max_scroll();
-                self.scroll = (self.scroll - steps * WHEEL_STEP).clamp(0.0, max);
+                self.scroll = o.scene.wheel(steps);
                 return (true, After::Nothing);
             }
             _ => {}
