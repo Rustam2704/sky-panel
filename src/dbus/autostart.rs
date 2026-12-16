@@ -84,15 +84,19 @@ impl Logic<'_> {
         Ok(found)
     }
 
-    fn row(&self, index: u32) -> io::Result<Row> {
-        self.rows()?
-            .get(index as usize)
-            .cloned()
-            .ok_or_else(|| invalid("Index out of range"))
+    /// The row whose id (its section name in favorites.conf) is `id`, as the file is now. An id that is gone, or that a hand-edited
+    /// file gives to several rows, is an error: no other row is taken in its place.
+    fn row(&self, id: &str) -> io::Result<Row> {
+        let mut found = self.rows()?.into_iter().filter(|r| r.favorite.section == id);
+        match (found.next(), found.next()) {
+            (Some(row), None) => Ok(row),
+            (None, _) => Err(io::Error::new(io::ErrorKind::NotFound, "Row no longer exists")),
+            (Some(_), Some(_)) => Err(invalid("Row id is ambiguous")),
+        }
     }
 
-    fn set_at_login(&self, index: u32, on: bool) -> io::Result<()> {
-        let row = self.row(index)?;
+    fn set_at_login(&self, id: &str, on: bool) -> io::Result<()> {
+        let row = self.row(id)?;
         let service = row
             .service
             .ok_or_else(|| invalid("Application is not installed"))?;
@@ -102,34 +106,34 @@ impl Logic<'_> {
         )
     }
 
-    fn set_desktop(&self, index: u32, desktop: u32, desktops: u32) -> io::Result<()> {
-        self.row(index)?;
+    fn set_desktop(&self, id: &str, desktop: u32, desktops: u32) -> io::Result<()> {
+        self.row(id)?;
         if desktop > desktops {
             return Err(invalid("Desktop out of range"));
         }
         write(
             "workspace-failed",
-            favorites::set_workspace(&self.paths.favorites, index as usize, desktop),
+            favorites::set_workspace(&self.paths.favorites, id, desktop),
         )
     }
 
-    fn remove(&self, index: u32) -> io::Result<()> {
-        let row = self.row(index)?;
-        let id = row.service.as_ref().map(|s| s.menu_id.clone()).or_else(|| {
+    fn remove(&self, id: &str) -> io::Result<()> {
+        let row = self.row(id)?;
+        let menu_id = row.service.as_ref().map(|s| s.menu_id.clone()).or_else(|| {
             row.favorite
                 .desktop
                 .as_ref()
-                .map(|id| format!("{id}.desktop"))
+                .map(|desktop| format!("{desktop}.desktop"))
         });
-        if let Some(id) = id {
+        if let Some(menu_id) = menu_id {
             write(
                 "autostart-remove-failed",
-                favorites::remove_managed_autostart(&self.paths.autostart, &id),
+                favorites::remove_managed_autostart(&self.paths.autostart, &menu_id),
             )?;
         }
         write(
             "remove-failed",
-            favorites::remove(&self.paths.favorites, index as usize),
+            favorites::remove(&self.paths.favorites, id),
         )
     }
 
@@ -160,6 +164,7 @@ fn write(state: &'static str, result: io::Result<()>) -> io::Result<()> {
 fn row_json(row: &Row) -> Value {
     let service = row.service.as_ref();
     json!({
+        "id": row.favorite.section,
         "name": service.map_or(row.favorite.section.as_str(), |s| s.name.as_str()),
         "icon": service.map_or("", |s| s.icon.as_str()),
         "menu_id": service.map_or("", |s| s.menu_id.as_str()),
@@ -295,14 +300,15 @@ impl Service {
         )
         .map_err(Error::from)
     }
-    fn set_at_login(&self, index: u32, on: bool) -> Result<String, Error> {
-        self.mutate(|logic, _| logic.set_at_login(index, on))
+    /// Rows are addressed by the `id` the state carries per row (never by position); a row that is gone is a `Failed` error.
+    fn set_at_login(&self, id: String, on: bool) -> Result<String, Error> {
+        self.mutate(|logic, _| logic.set_at_login(&id, on))
     }
-    fn set_desktop(&self, index: u32, desktop: u32) -> Result<String, Error> {
-        self.mutate(|logic, desktops| logic.set_desktop(index, desktop, desktops))
+    fn set_desktop(&self, id: String, desktop: u32) -> Result<String, Error> {
+        self.mutate(|logic, desktops| logic.set_desktop(&id, desktop, desktops))
     }
-    fn remove(&self, index: u32) -> Result<String, Error> {
-        self.mutate(|logic, _| logic.remove(index))
+    fn remove(&self, id: String) -> Result<String, Error> {
+        self.mutate(|logic, _| logic.remove(&id))
     }
     fn add(&self, menu_id: String) -> Result<String, Error> {
         self.mutate(|logic, _| logic.add(&menu_id))
