@@ -535,7 +535,7 @@ impl Worker {
                     let kind = match command { WifiCommand::AddAndActivate { .. } => AttemptKind::Trial, WifiCommand::Rekey { .. } => AttemptKind::Rekey, _ => AttemptKind::Saved };
                     self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, timed_out: false, deactivated: false, early: None });
                 }
-                let _ = self.jobs.send(Job::Attempt { device, key, generation, action });
+                self.submit(Job::Attempt { device, key, generation, action });
             }
         }
     }
@@ -564,8 +564,26 @@ impl Worker {
         });
     }
 
-    fn run_action(&self, action: NmAction) {
-        let _ = self.jobs.send(Job::Run(action));
+    fn run_action(&mut self, action: NmAction) {
+        self.submit(Job::Run(action));
+    }
+
+    /// Hand a call to the executor. When the executor is gone (its thread died) nothing will ever answer: the worker, which owns
+    /// what the call would have answered, ends it here with an error the menu shows, and the user's command is no longer pending.
+    fn submit(&mut self, job: Job) {
+        let Err(mpsc::SendError(job)) = self.jobs.send(job) else { return };
+        let error = "The call to NetworkManager could not be sent".to_string();
+        log::error("wifi-menu", &[("state", "executor-gone"), ("error", &error)]);
+        match job {
+            Job::Attempt { device, key, .. } => {
+                self.pending.remove(&key);
+                self.pending_by_device.remove(&device);
+                self.attempts.remove(&device);
+                self.errors.insert(key, error);
+            }
+            Job::Run(_) => self.global_error = Some(error),
+        }
+        self.changed = true;
     }
 
     /// The answer of the attempt's own activate call: this active connection is its activation, and no other. What the device did
@@ -574,7 +592,11 @@ impl Worker {
     fn own_activation(&mut self, device: &str, active: String) {
         let Some(attempt) = self.attempts.get_mut(device) else { return };
         attempt.active = Some(active.clone());
-        let Some(early) = attempt.early.take().filter(|e| e.active == active) else { return };
+        let Some(early) = attempt.early.take().filter(|e| e.active == active) else {
+            // nothing seen at prepare was this one (or nothing could be read): the device's state now says whether it is
+            self.confirm_own(device);
+            return;
+        };
         attempt.started = true;
         if early.progressed {
             attempt.deadline = None;
@@ -590,6 +612,24 @@ impl Worker {
                 self.failed(device, old, reason);
             }
             None => {}
+        }
+    }
+
+    /// The attempt knows its own active connection; the device is asked which one it activates now. Only that very path makes the
+    /// attempt started (and, at ip-config or beyond, what it already reached); any other is not the attempt's and changes nothing.
+    fn confirm_own(&mut self, device: &str) {
+        let Some(state) = self.device_states.get(device).copied().filter(|s| (40..=100).contains(s)) else { return };
+        let Some(own) = self.attempts.get(device).filter(|a| !a.started && !a.timed_out).and_then(|a| a.active.clone()) else { return };
+        let Some((active, profile)) = self.bus.activating(device).ok().flatten().filter(|(active, _)| *active == own) else { return };
+        if let Some(attempt) = self.attempts.get_mut(device) {
+            attempt.started = true;
+            if state >= 70 {
+                attempt.deadline = None;
+            }
+        }
+        if state == 100 {
+            self.tracked.insert(device.to_string(), (active, profile));
+            self.activated(device);
         }
     }
 
@@ -644,21 +684,27 @@ impl Worker {
         }
         // which profile is activating is read when the device enters prepare (and again at a later step if that read found
         // nothing): the property is gone as soon as the activation ends
-        if new == 40 || ((41..=90).contains(&new) && !self.tracked.contains_key(&device)) {
+        let unconfirmed = (41..=100).contains(&new) && self.attempts.get(&device).is_some_and(|a| !a.started && !a.timed_out);
+        if new == 40 || ((41..=90).contains(&new) && !self.tracked.contains_key(&device)) || unconfirmed {
             let activating = self.bus.activating(&device).ok().flatten();
             if let Some((active, profile)) = &activating {
                 self.tracked.insert(device.clone(), (active.clone(), profile.clone()));
             }
             // an attempt owns the activation whose path its own activate call returned, and no other: NetworkManager's own retry
             // of a profile enters prepare too. Before the call's answer the path is not known: what is seen is only remembered.
-            if new == 40
-                && let Some(attempt) = self.attempts.get_mut(&device)
+            // The path of the attempt's own call is its identity: when it is known it is confirmed from what the device is seen to
+            // activate, at prepare or, when that read found nothing, at a later step. Never another path.
+            if let Some(attempt) = self.attempts.get_mut(&device)
                 && !attempt.started
+                && !attempt.timed_out
             {
+                if new == 40 {
+                    attempt.early = None;
+                }
                 match (&attempt.active, activating) {
                     (Some(own), Some((active, _))) if *own == active => attempt.started = true,
-                    (None, Some((active, profile))) => attempt.early = Some(Early { active, profile, progressed: false, end: None }),
-                    _ => attempt.early = None,
+                    (None, Some((active, profile))) if attempt.early.is_none() => attempt.early = Some(Early { active, profile, progressed: false, end: None }),
+                    _ => {}
                 }
             }
         }
