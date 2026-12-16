@@ -2,7 +2,7 @@ use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use super::scene::{Draw, Hit, Item, Scene, WIDTH, HEIGHT};
 use crate::data::pulse::AudioState;
 use crate::items::audio::rasterise;
-use crate::wayland::kit::scale::{BODY_PT, INSET, PAD, RADIUS};
+use crate::wayland::kit::scale::{BODY_PT, ICON, INSET, PAD, RADIUS};
 use crate::wayland::kit::{self, Align, ButtonKind, Look};
 use crate::wayland::surfaces::Ui;
 
@@ -70,7 +70,13 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 kit::tinted_icon(ui,&mut pm,Some("Sky-Dark-Icons"),mute_icon(*row),r,colour,opacity,dpr);
             }
             Draw::Combo(text) => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
-            Draw::Switch(text,on) => { kit::pad(&mut pm,r,RADIUS,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+INSET,r.1,r.2-2.0*INSET-48.0,r.3),Align::Left,&t); kit::switch(ui,&mut pm,(r.0,r.1,r.2-INSET,r.3),*on,true,dpr); }
+            Draw::Switch(text,on,icon) => {
+                kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
+                // the picture stands at the first column, the text at the sliders' column
+                icon.paint(ui,&mut pm,(PAD,r.1,ICON,r.3),dpr);
+                let t=kit::style(ui,BODY_PT,sky.foreground,dpr);
+                kit::text(ui,&mut pm,text,(super::scene::SLIDER_X,r.1,r.0+r.2-INSET-48.0-super::scene::SLIDER_X,r.3),Align::Left,&t);
+                kit::switch(ui,&mut pm,(r.0,r.1,r.2-INSET,r.3),*on,true,dpr); }
             Draw::Button(text) => kit::text_button(ui,&mut pm,r,text,ButtonKind::Filled,look,dpr),
             Draw::Gear => kit::icon_button(ui,&mut pm,r,Some("Sky-Dark-Icons"),"preferences-system-symbolic",look,dpr),
             Draw::Device(..) => {}

@@ -1,8 +1,8 @@
 use tiny_skia::Pixmap;
 
-use super::scene::{Draw, Hit, Scene, WIDTH};
+use super::scene::{Draw, Hit, SLIDER_X, Scene, WIDTH};
 use crate::render::text::{Raster, TextStyle};
-use crate::wayland::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, RADIUS, TITLE_PT, VALUE_PT};
+use crate::wayland::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, PAD, RADIUS, TITLE_PT, VALUE_PT};
 use crate::wayland::kit::{self, Align, ButtonKind, Look};
 use crate::wayland::surfaces::Ui;
 
@@ -43,7 +43,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 let style = kit::style(ui, CAPTION_PT, if *danger { sky.danger } else { secondary }, dpr);
                 kit::text(ui, &mut pm, text, r, Align::Left, &style);
             }
-            Draw::BrightnessIcon => kit::icon(ui, &mut pm, Some("Sky-Dark-Icons"), "display-brightness-symbolic", r, ICON as u32, dpr),
+            Draw::BrightnessIcon(icon) => icon.paint(ui, &mut pm, r, dpr),
             Draw::Slider { percent } => {
                 let is_dragging = matches!(item.hit,Some(Hit::Slider(index)) if dragging == Some(index));
                 // the number is drawn here, in BODY and in cells of its own, in the last 40 px of the box (as the sound menu's)
@@ -73,10 +73,12 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 }
                 kit::text(ui, &mut pm, description, (x, bottom.0, width, bottom.1), Align::Left, &description_style);
             }
-            Draw::Switch { label, on } => {
+            Draw::Switch { label, on, icon } => {
                 kit::pad(&mut pm, r, RADIUS, look, &sky, dpr);
+                // the picture stands at the first column, the text at the sliders' column
+                icon.paint(ui, &mut pm, (PAD, r.1, ICON, r.3), dpr);
                 let style = kit::style(ui, BODY_PT, sky.foreground, dpr);
-                kit::text(ui, &mut pm, label, (r.0 + INSET, r.1, r.2 - 2.0 * INSET - 48.0, r.3), Align::Left, &style);
+                kit::text(ui, &mut pm, label, (SLIDER_X, r.1, r.0 + r.2 - INSET - 48.0 - SLIDER_X, r.3), Align::Left, &style);
                 // the switch ends at the right column, width - PAD (the plate reaches INSET beyond it)
                 kit::switch(ui, &mut pm, (r.0, r.1, r.2 - INSET, r.3), *on, true, dpr);
             }

@@ -25,6 +25,7 @@ use super::time_popup::TimeMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
+use crate::data::screens::OutputFacts;
 use crate::{geometry, log};
 
 pub struct MenuWindow {
@@ -336,9 +337,30 @@ impl App {
         self.close_wifi();
         if kind == MenuKind::Audio { self.own_menu_audio_state(); }
         if kind == MenuKind::Ping { self.own_menus.ping.set_state(self.inputs.live.net_frame()); }
+        // what the power menu's icons stand on, read at every opening: the screens (every one KWin knows, switched-off ones too; the
+        // enabled ones of `wl_output` when KWin's registry is missing), the ScreenPad's backlight and the battery item's chosen pictures
         if kind == MenuKind::Power {
-            self.own_menus.power.screens = self.output_state.outputs().filter_map(|output| self.output_state.info(&output))
-                .filter_map(|info| Some((info.name?, info.description.unwrap_or_default()))).collect();
+            let facts = match &self.output_devices {
+                Some(registry) => registry.devices().into_iter().map(|d| OutputFacts {
+                    description: format!("{} {}", d.make, d.model).trim().to_string(),
+                    name: d.name, physical_mm: d.physical_mm, position: d.position, size: d.logical_size,
+                }).collect(),
+                None => self.output_state.outputs().filter_map(|output| self.output_state.info(&output))
+                    .filter_map(|info| Some(OutputFacts {
+                        name: info.name?,
+                        description: info.description.unwrap_or_default(),
+                        physical_mm: info.physical_size,
+                        position: info.logical_position.unwrap_or_default(),
+                        size: info.logical_size.unwrap_or_default(),
+                    })).collect(),
+            };
+            let power = &mut self.own_menus.power;
+            power.facts = facts;
+            power.screenpad = std::path::Path::new("/sys/class/backlight/asus_screenpad").exists();
+            power.icons = self.inputs.items.iter().find(|i| i.kind == "battery").map(|i| i.menu_icons.clone()).unwrap_or_default();
+        }
+        if kind == MenuKind::Audio {
+            self.own_menus.audio.icons = self.inputs.items.iter().find(|i| i.kind == "audio").map(|i| i.menu_icons.clone()).unwrap_or_default();
         }
         // one source for the calendar, whether the date or the clock menu led to it: the date item's `week_numbers`, read at every opening
         if kind == MenuKind::Calendar {

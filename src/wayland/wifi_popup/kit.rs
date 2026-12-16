@@ -361,10 +361,25 @@ pub fn tinted_icon(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
 }
 
+/// What a menu row's picture is made of: the stored choice, the glyph that stands when there is none, the row's badge. The
+/// scenes hold it, [`RowIcon::paint`] draws it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowIcon {
+    pub chosen: Option<String>,
+    pub auto: menu_icons::Glyph,
+    pub badge: Option<menu_icons::Badge>,
+}
+
+impl RowIcon {
+    pub fn paint(&self, ui: &mut Ui, pm: &mut Pixmap, r: R, dpr: f64) {
+        row_icon(ui, pm, r, self.chosen.as_deref(), self.auto, self.badge, dpr);
+    }
+}
+
 /// The picture of a menu row, [`scale::ICON`] px centred in `r`: the stored choice `chosen` (a glyph of the panel, a theme
 /// icon or a file, see [`menu_icons::parse`]) or, when there is none or it cannot be made, the `auto` glyph; then the badge
 /// of the row, if any, over a corner cut out of the picture.
-#[allow(clippy::too_many_arguments, dead_code)] // the power and sound menus take it in the next step
+#[allow(clippy::too_many_arguments)]
 pub fn row_icon(ui: &mut Ui, pm: &mut Pixmap, r: R, chosen: Option<&str>, auto: menu_icons::Glyph, badge: Option<menu_icons::Badge>, dpr: f64) {
     let pal = menu_icons::Palette { light: ui.sky.light, secondary: secondary(&ui.sky), foreground: ui.sky.foreground, warning: ui.sky.warning };
     let side = (scale::ICON * dpr).round() as u32;

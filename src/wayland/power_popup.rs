@@ -1,5 +1,6 @@
 //! The panel's power menu, backed by the single session power worker.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use calloop::channel::{self, Channel};
@@ -9,6 +10,7 @@ use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
 use crate::data::power_menu::{PowerCommand, PowerHandle, PowerSnapshot, SystemPowerBus, percent_to_raw, raw_to_percent};
+use crate::data::screens::OutputFacts;
 use crate::data::strings::Strings;
 use crate::log;
 
@@ -25,8 +27,11 @@ pub struct PowerMenu {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<usize>,
-    /// The outputs' connector and description, set by the application before each opening (the touchscreens' names).
-    pub(crate) screens: Vec<(String, String)>,
+    /// What the application reads before each opening: every screen KWin knows, whether the ScreenPad has a backlight, and the
+    /// battery item's chosen pictures by slot key. The icons and the touchscreens' names stand on them.
+    pub(crate) facts: Vec<OutputFacts>,
+    pub(crate) screenpad: bool,
+    pub(crate) icons: BTreeMap<String, String>,
     /// The widths of the confirmation's two buttons (turn off, cancel): the width of their texts in the menu's font, measured
     /// when the menu is sized and drawn (the scene has no font); the numbers before the first measurement stand for tests only.
     buttons: [f64; 2],
@@ -36,7 +41,7 @@ pub struct PowerMenu {
 
 impl Default for PowerMenu {
     fn default() -> Self {
-        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, screens: Vec::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, facts: Vec::new(), screenpad: false, icons: BTreeMap::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
     }
 }
 
@@ -56,7 +61,7 @@ impl PowerMenu {
     }
 
     fn scene(&self) -> Scene {
-        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging, screens: &self.screens, buttons: self.buttons }, &self.strings)
+        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging, facts: &self.facts, screenpad: self.screenpad, icons: &self.icons, buttons: self.buttons }, &self.strings)
     }
     /// Measures the confirmation's buttons: they are as wide as their words.
     fn measure(&mut self, ui: &mut Ui) {

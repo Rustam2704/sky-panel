@@ -1,8 +1,12 @@
 //! One layout supplies both the painter and the hit test.
 
-use crate::wayland::kit::{R, inside, row_plate};
-use crate::data::power_menu::{BatteryStatus, Mode, PowerSnapshot, raw_to_percent};
+use std::collections::BTreeMap;
+
+use crate::wayland::kit::{R, RowIcon, inside, row_plate};
+use crate::data::power_menu::{BatteryStatus, Display, Mode, PowerSnapshot, raw_to_percent};
+use crate::data::screens::{OutputFacts, Role, name_key, roles};
 use crate::data::strings::Strings;
+use crate::render::menu_icons::{Badge, Glyph, Slot};
 
 use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, ICON, OPTICAL, PAD, ROW, ROW2};
 
@@ -34,11 +38,12 @@ pub enum Draw {
     Label { text: String, danger: bool },
     /// The name of what a confirmation asks about.
     Title { text: String },
-    BrightnessIcon,
+    /// The picture of a brightness row (the screen and a sun).
+    BrightnessIcon(RowIcon),
     Slider { percent: u32 },
     /// `chosen`: the mode set in the menu. `runs`: on the Auto row, the name of the mode that actually runs under it.
     Mode { title: &'static str, description: String, chosen: bool, runs: Option<&'static str>, enabled: bool },
-    Switch { label: String, on: bool },
+    Switch { label: String, on: bool, icon: RowIcon },
     Button { label: String, danger: bool },
     Gear,
 }
@@ -60,8 +65,13 @@ pub struct View<'a> {
     pub snapshot: &'a PowerSnapshot,
     pub warning: Option<Hit>,
     pub dragging: Option<(usize, u32)>,
-    /// The outputs' connector and description (`eDP-1`, `Built-in Screen`): the name of each touchscreen's screen.
-    pub screens: &'a [(String, String)],
+    /// What KWin says about every screen, switched-off ones included: the role of a screen (its picture and its name) comes
+    /// from these.
+    pub facts: &'a [OutputFacts],
+    /// The ScreenPad has a backlight of its own (the lower screen is then called by its name).
+    pub screenpad: bool,
+    /// The chosen picture of a row by slot key (`screen:<connector>`, `touchpad`), from the battery item's `menu_icons`.
+    pub icons: &'a BTreeMap<String, String>,
     /// The widths of the confirmation's buttons (turn off, cancel): the text's, measured by the menu with its font.
     pub buttons: [f64; 2],
 }
@@ -72,15 +82,68 @@ pub fn inputs(snap: &PowerSnapshot) -> Vec<(Hit, bool)> {
         .chain(snap.touchscreens.iter().map(|t| (Hit::Touchscreen(t.device.clone()), t.on))).collect()
 }
 
-/// A switch's text. With two touchscreens or more each names its screen as the compositor describes it (the same name the
-/// display settings show), the connector when there is no description, the device when it is mapped to no screen.
-fn input_label(hit: &Hit, snap: &PowerSnapshot, screens: &[(String, String)], s: &Strings) -> String {
-    let Hit::Touchscreen(device) = hit else { return s.t("power.touchpad").to_string() };
+/// The screen a display or a touchscreen belongs to: its connector, its role and its description.
+struct Screen<'a> { connector: &'a str, role: Role, description: &'a str }
+
+/// The screen of every display, in the display's order. An internal display is the main screen (the upper one or the laptop's own),
+/// a second internal one the lower screen; an external display is the monitor whose description is the display's label; a display
+/// that is neither is `None`.
+fn display_screens<'a>(displays: &[Display], facts: &'a [OutputFacts], roles: &[(String, Role)]) -> Vec<Option<Screen<'a>>> {
+    let role_of = |name: &str| roles.iter().find(|(n, _)| n == name).map(|(_, r)| *r);
+    let by_role = |wanted: &[Role]| facts.iter().find(|f| role_of(&f.name).is_some_and(|r| wanted.contains(&r)));
+    let mut internal = 0;
+    displays.iter().map(|display| {
+        let found = if display.internal {
+            internal += 1;
+            if internal == 1 { by_role(&[Role::Upper, Role::Laptop]) } else { by_role(&[Role::Lower]) }
+        } else {
+            facts.iter().find(|f| role_of(&f.name) == Some(Role::Monitor) && f.description == display.label)
+        };
+        found.and_then(|f| Some(Screen { connector: &f.name, role: role_of(&f.name)?, description: &f.description }))
+    }).collect()
+}
+
+fn role_glyph(role: Role) -> Glyph {
+    match role { Role::Upper => Glyph::Upper, Role::Lower => Glyph::Lower, Role::Laptop => Glyph::Laptop, Role::Monitor => Glyph::Monitor }
+}
+
+/// The picture of a row of a screen: the role's glyph (a monitor when the screen is not known), the badge, the stored choice of
+/// the screen.
+fn screen_icon(screen: Option<&Screen<'_>>, badge: Badge, icons: &BTreeMap<String, String>) -> RowIcon {
+    RowIcon {
+        chosen: screen.and_then(|sc| icons.get(&Slot::Screen(sc.connector.to_string()).key()).cloned()),
+        auto: screen.map_or(Glyph::Monitor, |sc| role_glyph(sc.role)),
+        badge: Some(badge),
+    }
+}
+
+/// A switch's picture and text. With two touchscreens or more each names its screen: the main screen, the lower one (the
+/// ScreenPad on a machine that has its backlight), a monitor by the description the compositor gives it; a touchscreen mapped to
+/// no screen the compositor lists is named by its output or its device. With one touchscreen the plain name says it all.
+fn input_row(hit: &Hit, snap: &PowerSnapshot, view: &View<'_>, roles: &[(String, Role)], s: &Strings) -> (String, RowIcon) {
+    let Hit::Touchscreen(device) = hit else {
+        let icon = RowIcon { chosen: view.icons.get(&Slot::Touchpad.key()).cloned(), auto: Glyph::Touchpad, badge: None };
+        return (s.t("power.touchpad").to_string(), icon);
+    };
     let base = s.t("power.touchscreen");
-    let Some(touch) = snap.touchscreens.iter().find(|t| t.device == *device).filter(|_| snap.touchscreens.len() >= 2) else { return base.to_string() };
-    let screen = screens.iter().find(|(name, _)| *name == touch.output).map(|(_, description)| description.as_str()).filter(|d| !d.is_empty())
-        .unwrap_or(if touch.output.is_empty() { touch.device.as_str() } else { touch.output.as_str() });
-    format!("{base} · {screen}")
+    let Some(touch) = snap.touchscreens.iter().find(|t| t.device == *device) else {
+        return (base.to_string(), screen_icon(None, Badge::Touch, view.icons));
+    };
+    let screen = view.facts.iter().find(|f| f.name == touch.output).and_then(|f| {
+        let role = roles.iter().find(|(n, _)| *n == f.name)?.1;
+        Some(Screen { connector: &f.name, role, description: &f.description })
+    });
+    let icon = screen_icon(screen.as_ref(), Badge::Touch, view.icons);
+    if snap.touchscreens.len() < 2 { return (base.to_string(), icon); }
+    let named = screen.as_ref().and_then(|sc| match name_key(sc.role, view.screenpad) {
+        Some(key) => Some(s.t(key).to_string()),
+        None => Some(sc.description.to_string()).filter(|d| !d.is_empty()),
+    });
+    let label = named.unwrap_or_else(|| {
+        let place = if touch.output.is_empty() { touch.device.as_str() } else { touch.output.as_str() };
+        format!("{base} · {place}")
+    });
+    (label, icon)
 }
 
 /// The mode rows: the mode, its title, the key of its description in `strings/<lang>.json` (the TLP profiles of this machine).
@@ -125,14 +188,19 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     items.push(Item { rect: (PAD, PAD, INNER - BUTTON, BUTTON), draw: Draw::Header { value, caption, state_len, charging }, hit: None });
     items.push(Item { rect: (width - PAD + OPTICAL - BUTTON, PAD, BUTTON, BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
     let mut y = PAD + BUTTON;
-    let many = snap.displays.len() >= 2;
+    let roles = roles(view.facts);
+    let screens = display_screens(&snap.displays, view.facts, &roles);
+    let icons: Vec<RowIcon> = screens.iter().map(|sc| screen_icon(sc.as_ref(), Badge::Sun, view.icons)).collect();
+    // the label of a row stands over its slider only when the pictures of two rows are the same and cannot tell them apart
+    let picture = |icon: &RowIcon| icon.chosen.clone().map_or_else(|| Err(icon.auto), Ok);
+    let many = (0..icons.len()).any(|i| (0..i).any(|j| picture(&icons[i]) == picture(&icons[j])));
     for (i, display) in snap.displays.iter().enumerate() {
         y += GROUP;
         if many {
             label(&mut items, display.label.clone(), (PAD, y, INNER, CAPTION_LINE), false);
             y += CAPTION_LINE;
         }
-        items.push(Item { rect: (PAD, y, ICON, ROW), draw: Draw::BrightnessIcon, hit: None });
+        items.push(Item { rect: (PAD, y, ICON, ROW), draw: Draw::BrightnessIcon(icons[i].clone()), hit: None });
         let percent = view.dragging.filter(|(index, _)| *index == i).map_or_else(|| raw_to_percent(display.brightness, display.max), |(_, value)| value);
         items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { percent }, hit: Some(Hit::Slider(i)) });
         focus.push(Hit::Slider(i));
@@ -154,7 +222,7 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     if !present.is_empty() {
         y += GROUP;
         if let Some(asked) = &view.warning {
-            items.push(Item { rect: (PAD, y, INNER, TITLE_LINE), draw: Draw::Title { text: input_label(asked, snap, view.screens, s) }, hit: None });
+            items.push(Item { rect: (PAD, y, INNER, TITLE_LINE), draw: Draw::Title { text: input_row(asked, snap, view, &roles, s).0 }, hit: None });
             label(&mut items, s.t("power.input.warning").to_string(), (PAD, y + TITLE_LINE, INNER, CAPTION_LINE), true);
             let buttons_y = y + TITLE_LINE + CAPTION_LINE + GROUP;
             let [turn_off, cancel] = view.buttons;
@@ -169,7 +237,8 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         } else {
             for (i, (hit, on)) in present.into_iter().enumerate() {
                 if i > 0 { y += GAP; }
-                items.push(Item { rect: row_plate(width, y, ROW), draw: Draw::Switch { label: input_label(&hit, snap, view.screens, s), on }, hit: Some(hit.clone()) });
+                let (label, icon) = input_row(&hit, snap, view, &roles, s);
+                items.push(Item { rect: row_plate(width, y, ROW), draw: Draw::Switch { label, on, icon }, hit: Some(hit.clone()) });
                 focus.push(hit);
                 y += ROW;
             }
