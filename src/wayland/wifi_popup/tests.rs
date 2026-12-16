@@ -267,12 +267,12 @@ fn the_bluetooth_page_has_the_python_tabs_controls() {
         assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()), "{hit:?}");
     }
     assert!(scene.rows.iter().all(|i| i.hit != Some(Hit::BtForget("/dev/Mouse".into()))), "only a paired device can be forgotten");
-    let texts: Vec<&str> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, .. } => Some(name.as_str()), _ => None }).collect();
-    assert_eq!(texts, ["Headphones  ·  Connected", "Mouse  ·  New"]);
+    let texts: Vec<(&str, &str)> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Device { name, state, .. } => Some((name.as_str(), state.as_str())), _ => None }).collect();
+    assert_eq!(texts, [("Headphones", "Connected"), ("Mouse", "New")]);
     // off: the status says so, nothing to scan, no rows
     let off = BtSnapshot { powered: false, ..bt_on(vec![bt_device("x", "phone", true, false)]) };
     let scene = bt_scene(&off, &Edit::default());
-    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "Bluetooth is off")));
+    assert!(scene.fixed.iter().any(|i| matches!(&i.draw, Draw::Head { caption, .. } if caption == "Bluetooth is off")));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::BtRefresh)) && scene.rows.is_empty());
     // no service: "Start service"
     let scene = bt_scene(&BtSnapshot::default(), &Edit::default());
