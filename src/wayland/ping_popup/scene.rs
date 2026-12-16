@@ -148,7 +148,7 @@ pub fn lines(strings: &Strings, frame: Option<&Frame>) -> [String; 2] {
 }
 
 /// `columns`: the widths of the label column and of the three number columns; `content` the width between the paddings;
-/// `button` the button's width. The last speed test line is there only when there is something to say: no empty strip.
+/// `button` the button's width. The last speed test line's place is always there.
 #[allow(clippy::too_many_arguments)]
 pub fn build(lines: &[String; 2], table: Table, label: String, columns: [f64; 4], content: f64, button: f64, tone: Tone) -> Scene {
     let [verdict, speed] = lines.clone();
@@ -157,7 +157,8 @@ pub fn build(lines: &[String; 2], table: Table, label: String, columns: [f64; 4]
     let rows_y = header_y + header_h;
     let label_rect = [(PAD, rows_y, columns[0], ROW_H), (PAD, rows_y + ROW_H, columns[0], ROW_H)];
     let rows_end = rows_y + 2.0 * ROW_H;
-    let (speed_y, speed_h) = if speed.is_empty() { (rows_end, 0.0) } else { (rows_end + GAP, CAPTION_H) };
+    // the line of the last speed test is reserved even when empty: the menu's height does not jump with the first result
+    let (speed_y, speed_h) = (rows_end + GAP, CAPTION_H);
     let button_y = speed_y + speed_h + GROUP;
     Scene {
         verdict, verdict_rect: (PAD + DOT + DOT_GAP, PAD, content - DOT - DOT_GAP, VERDICT_H),

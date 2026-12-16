@@ -4,7 +4,7 @@ use crate::wayland::kit::{R, inside, row_plate};
 use crate::data::power_menu::{BatteryStatus, Mode, PowerSnapshot, raw_to_percent};
 use crate::data::strings::Strings;
 
-use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, PAD, ROW, ROW2};
+use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, ICON, OPTICAL, PAD, ROW, ROW2};
 
 pub const WIDTH: i32 = 440;
 /// The width between the first and the last column.
@@ -15,8 +15,9 @@ const CAPTION_LINE: f64 = 14.0;
 const TITLE_LINE: f64 = 20.0;
 /// Between the two buttons of the confirmation.
 const BUTTON_GAP: f64 = 8.0;
-/// The column of a display's brightness icon; the slider starts after it.
-const ICON_COLUMN: f64 = 24.0;
+/// The slider's box starts here: the icon's glyph stands at PAD, the slider after the icon column (the same x and the same box
+/// length as the volume sliders of the sound menu: its width is this menu's plus the mute button and a gap).
+pub const SLIDER_X: f64 = PAD + 28.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// What a point of the menu stands for. `Touchscreen` carries the KWin device name of its row, not the row's place in the snapshot:
@@ -122,7 +123,7 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     let width = f64::from(WIDTH);
     let (value, caption, state_len, charging) = battery_header(snap, s);
     items.push(Item { rect: (PAD, PAD, INNER - BUTTON, BUTTON), draw: Draw::Header { value, caption, state_len, charging }, hit: None });
-    items.push(Item { rect: (width - PAD - BUTTON, PAD, BUTTON, BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
+    items.push(Item { rect: (width - PAD + OPTICAL - BUTTON, PAD, BUTTON, BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
     let mut y = PAD + BUTTON;
     let many = snap.displays.len() >= 2;
     for (i, display) in snap.displays.iter().enumerate() {
@@ -131,9 +132,9 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
             label(&mut items, display.label.clone(), (PAD, y, INNER, CAPTION_LINE), false);
             y += CAPTION_LINE;
         }
-        items.push(Item { rect: (PAD, y, ICON_COLUMN, ROW), draw: Draw::BrightnessIcon, hit: None });
+        items.push(Item { rect: (PAD, y, ICON, ROW), draw: Draw::BrightnessIcon, hit: None });
         let percent = view.dragging.filter(|(index, _)| *index == i).map_or_else(|| raw_to_percent(display.brightness, display.max), |(_, value)| value);
-        items.push(Item { rect: (PAD + ICON_COLUMN, y, INNER - ICON_COLUMN, ROW), draw: Draw::Slider { percent }, hit: Some(Hit::Slider(i)) });
+        items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { percent }, hit: Some(Hit::Slider(i)) });
         focus.push(Hit::Slider(i));
         y += ROW;
     }

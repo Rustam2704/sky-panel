@@ -5,27 +5,23 @@ use crate::data::strings::Strings;
 use crate::items::audio::{AudioStyle, mic_group};
 use crate::wayland::kit::{R, inside, row_plate};
 
-use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, ICON, PAD, ROW};
+use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, OPTICAL, PAD, ROW};
 
-pub const WIDTH: i32 = 460;
+pub const WIDTH: i32 = 480;
 const WIDTH_F: f64 = WIDTH as f64;
-/// The mute button at the right of a volume row is a square button.
+/// The mute button at the right of a volume row is a square icon button; the number column ends a gap before it.
 const SIDE: f64 = BUTTON;
-/// The column of the row's picture (speaker, microphone): an icon and a gap, the same for both rows.
-pub const PICTURE_COLUMN: f64 = ICON + 4.0;
-/// The column of the number after the slider: wide enough for "100", the digits in their own cells.
-pub const NUMBER_COLUMN: f64 = 28.0;
-/// The trough starts and ends this far inside the slider's box; the thumb (22 px) runs from `SLIDER_LEFT` over `box - SLIDER_TRAVEL_LESS`.
+const MUTE_GAP: f64 = 8.0;
+/// The picture's glyph stands at PAD (an icon is `ICON` wide), the slider's box starts after the icon column: the same x as the
+/// brightness slider of the power menu, and with the same box length (that menu's width is this one's less 40).
+pub const SLIDER_X: f64 = PAD + 28.0;
+/// The slider's box ends where the number column ends: `width - PAD - mute button - gap`; the number is in its last 40 px.
+const SLIDER_END: f64 = WIDTH_F - PAD - SIDE - MUTE_GAP;
+/// The thumb's centre runs from `r.0 + SLIDER_LEFT` over `r.2 - SLIDER_TRAVEL_LESS` (the kit's slider, the power menu's too).
+pub use crate::wayland::kit::{SLIDER_LEFT, SLIDER_TRAVEL_LESS};
+/// The trough starts this far inside the slider's box; the device field starts under the trough, where it starts.
 pub const TROUGH_INSET: f64 = 11.0;
-pub const SLIDER_LEFT: f64 = 15.0;
-pub const SLIDER_TRAVEL_LESS: f64 = 30.0;
-/// The number stands this far from the end of the trough.
-const NUMBER_GAP: f64 = 12.0;
-/// The slider starts after the picture column; the device field starts under the slider's trough, where it starts.
-const SLIDER_X: f64 = PAD + PICTURE_COLUMN;
 const FIELD_X: f64 = SLIDER_X + TROUGH_INSET;
-/// The slider's box ends where the trough ends plus the thumb's overhang, so that the number is `NUMBER_GAP` from the trough.
-const SLIDER_END: f64 = WIDTH_F - PAD - SIDE - GAP - NUMBER_COLUMN - NUMBER_GAP + TROUGH_INSET;
 /// A volume row, the device field under it, and the whole group of the two.
 const FIELD_Y: f64 = ROW + GAP;
 const GROUP_HEIGHT: f64 = FIELD_Y + BUTTON;
@@ -48,11 +44,17 @@ impl Scene {
 }
 pub struct View<'a> { pub snapshot: &'a AudioMenuSnapshot, pub style: Option<&'a AudioStyle>, pub state: Option<AudioState>, pub dragging: Option<(usize, u32)>, pub combo: Option<(usize, usize, usize)>, pub mixer_width: f64 }
 pub const DEVICE_ROW_HEIGHT: f64 = ROW;
-/// The list of devices opens right under its field, over everything below, the whole width of the menu, down to its lower edge: no
-/// row of the menu shows half under it. Its rows are plates like the rows of the other menus (text at PAD).
-pub fn combo_layout(kind: usize) -> (f64, usize) {
-    let y = (if kind == 0 { OUTPUT_Y } else { MIC_Y }) + FIELD_Y + BUTTON + GAP;
-    (y, ((f64::from(HEIGHT) - 8.0 - y) / DEVICE_ROW_HEIGHT) as usize)
+/// The most rows the list shows; more scroll.
+const LIST_ROWS: usize = 6;
+/// The list's own padding around its rows.
+pub const LIST_PAD: f64 = 4.0;
+/// The list of devices opens right under its field, as wide as the field and as high as its rows (`devices` of them, six at
+/// most, fewer when the menu's lower edge is nearer), over the rest of the menu. Its rows are plates inside the list.
+/// Returns the first row's y and how many rows are shown.
+pub fn combo_layout(kind: usize, devices: usize) -> (f64, usize) {
+    let y = (if kind == 0 { OUTPUT_Y } else { MIC_Y }) + FIELD_Y + BUTTON + GAP + LIST_PAD;
+    let room = ((f64::from(HEIGHT) - 8.0 - LIST_PAD - y) / DEVICE_ROW_HEIGHT) as usize;
+    (y, devices.min(LIST_ROWS).min(room).max(1))
 }
 pub fn build(v: &View<'_>, s: &Strings) -> Scene {
     let mut items = Vec::new();
@@ -68,10 +70,10 @@ pub fn build(v: &View<'_>, s: &Strings) -> Scene {
             format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">{}</svg>",mic_group(style.colors(),state.recording,state.mic_muted,""))
         });
         let button_y = y + (ROW - BUTTON) / 2.0;
-        // the plate of the picture is a square button around its column (it reaches 4 px past the column, like the icon buttons)
-        items.push(Item { rect: (PAD - 4.0,button_y,BUTTON,BUTTON), draw: Draw::Picture(i,svg), hit: active.then_some(Hit::Picture(i)) });
+        // the plate of the picture is a square button whose glyph stands at PAD; the mute button's glyph ends at width - PAD
+        items.push(Item { rect: (PAD - OPTICAL,button_y,BUTTON,BUTTON), draw: Draw::Picture(i,svg), hit: active.then_some(Hit::Picture(i)) });
         items.push(Item { rect: (SLIDER_X,y,SLIDER_END - SLIDER_X,ROW), draw: Draw::Slider(value,muted), hit: active.then_some(Hit::Slider(i)) });
-        items.push(Item { rect: (WIDTH_F - PAD - SIDE,button_y,SIDE,BUTTON), draw: Draw::Mute(i,muted), hit: active.then_some(Hit::Mute(i)) });
+        items.push(Item { rect: (WIDTH_F - PAD + OPTICAL - SIDE,button_y,SIDE,BUTTON), draw: Draw::Mute(i,muted), hit: active.then_some(Hit::Mute(i)) });
         focus.extend([Hit::Slider(i), Hit::Mute(i)]);
     }
     for (i, y, devices, default) in [
@@ -88,15 +90,16 @@ pub fn build(v: &View<'_>, s: &Strings) -> Scene {
         focus.push(hit);
     }
     items.push(Item { rect: (PAD,FOOTER_Y,v.mixer_width,BUTTON), draw: Draw::Button(s.t("audio.mixer").to_string()), hit: Some(Hit::Mixer) });
-    items.push(Item { rect: (WIDTH_F - PAD - BUTTON,FOOTER_Y,BUTTON,BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
+    items.push(Item { rect: (WIDTH_F - PAD + OPTICAL - BUTTON,FOOTER_Y,BUTTON,BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
     focus.extend([Hit::Mixer,Hit::Gear]);
     if let Some((kind, offset, selected)) = v.combo {
         let devices = if kind == 0 { &v.snapshot.sinks } else { &v.snapshot.sources };
         let current = if kind == 0 { &v.snapshot.default_sink } else { &v.snapshot.default_source };
-        let (y, visible) = combo_layout(kind);
+        let (y, visible) = combo_layout(kind, devices.len());
         for (index, device) in devices.iter().enumerate().skip(offset).take(visible) {
             let row = index - offset;
-            items.push(Item { rect: row_plate(WIDTH_F,y + row as f64 * DEVICE_ROW_HEIGHT,DEVICE_ROW_HEIGHT), draw: Draw::Device(device.description.clone(),device.name == *current,index == selected), hit: Some(Hit::Device(kind,index)) });
+            let plate = (FIELD_X + LIST_PAD,y + row as f64 * DEVICE_ROW_HEIGHT,WIDTH_F - PAD - FIELD_X - 2.0 * LIST_PAD,DEVICE_ROW_HEIGHT);
+            items.push(Item { rect: plate, draw: Draw::Device(device.description.clone(),device.name == *current,index == selected), hit: Some(Hit::Device(kind,index)) });
         }
     }
     Scene { items, focus }

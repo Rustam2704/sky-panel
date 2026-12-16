@@ -31,8 +31,8 @@ fn click(menu: &mut PowerMenu, hit: Hit) {
 fn layout_and_titles() {
     let one = menu(1, Some(true)).scene();
     assert_eq!(one.height, 422);
-    assert_eq!(one.rect(&Hit::Gear), Some((392.0, 16.0, 32.0, 32.0)), "the settings button is in the header");
-    assert_eq!(one.rect(&Hit::Slider(0)), Some((40.0, 62.0, 384.0, 36.0)));
+    assert_eq!(one.rect(&Hit::Gear), Some((398.0, 16.0, 32.0, 32.0)), "the settings button is in the header, its glyph ends at width - PAD");
+    assert_eq!(one.rect(&Hit::Slider(0)), Some((44.0, 62.0, 380.0, 36.0)), "x and length as the sound menu's sliders");
     for (mode, y) in [(Mode::Auto, 112.0), (Mode::Performance, 164.0), (Mode::Balanced, 216.0), (Mode::PowerSaver, 268.0)] {
         assert_eq!(one.rect(&Hit::Mode(mode)), Some((8.0, y, 424.0, 48.0)));
     }
@@ -42,8 +42,8 @@ fn layout_and_titles() {
     assert_eq!(titles, ["Auto", "Turbo", "Balance", "Eco"]);
     let two = menu(2, Some(true)).scene();
     assert_eq!(two.height, 500);
-    assert_eq!(two.rect(&Hit::Slider(0)), Some((40.0, 76.0, 384.0, 36.0)));
-    assert_eq!(two.rect(&Hit::Slider(1)), Some((40.0, 140.0, 384.0, 36.0)));
+    assert_eq!(two.rect(&Hit::Slider(0)), Some((44.0, 76.0, 380.0, 36.0)));
+    assert_eq!(two.rect(&Hit::Slider(1)), Some((44.0, 140.0, 380.0, 36.0)));
     assert_eq!(two.rect(&Hit::Mode(Mode::Auto)), Some((8.0, 190.0, 424.0, 48.0)));
     let no_touchscreen = menu(1, None).scene();
     assert_eq!(no_touchscreen.height, 382);

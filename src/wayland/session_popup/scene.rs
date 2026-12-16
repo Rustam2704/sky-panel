@@ -9,8 +9,6 @@ use crate::wayland::kit::{R, inside, row_plate};
 pub use crate::wayland::kit::scale::TITLE_PT as ROW_PT;
 /// Between a row's icon and its name.
 const ROW_PAD: f64 = 12.0;
-/// The narrowest the text column is drawn, so a short name does not leave a cramped menu.
-const MIN_CONTENT: f64 = 120.0;
 pub const HEIGHT: i32 = (2.0 * PAD + 4.0 * ROW + 3.0 * GAP) as i32;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,7 +25,8 @@ impl Scene {
 
 /// `label_width`: the widest name. The icons and names start at `PAD`, the plate of a row reaches `INSET` out of that column.
 pub fn build(strings: &Strings, label_width: f64) -> Scene {
-    let content = (ICON + ROW_PAD + label_width).ceil().max(MIN_CONTENT);
+    // the width is the longest name's: the space to its right is PAD, as the space to the left of the icons
+    let content = (ICON + ROW_PAD + label_width).ceil();
     let width = content + 2.0 * PAD;
     let items = Action::ALL.into_iter().enumerate().map(|(i, action)| {
         let y = PAD + i as f64 * (ROW + GAP);
