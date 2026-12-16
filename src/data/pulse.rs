@@ -27,7 +27,7 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -520,7 +520,7 @@ pub struct Handle {
     tx: Sender<Msg>,
     wake: Arc<OwnedFd>,
     stop: Arc<AtomicBool>,
-    connected: Arc<AtomicBool>,
+    connected: Arc<MuteLink>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -549,10 +549,33 @@ impl Drop for Handle {
 }
 
 #[derive(Clone)]
-pub struct MuteControl { tx: Sender<Msg>, connected: Arc<AtomicBool> }
+pub struct MuteControl { tx: Sender<Msg>, connected: Arc<MuteLink> }
+
+/// Who gets told when the worker answers for mute (it owns the mute state AND is connected to the sound server) or stops doing so.
+pub type MuteHook = Box<dyn Fn(bool) + Send>;
+
+/// The one fact "the worker answers for mute right now", owned here, by the worker; the shortcut owner (`dbus::kglobalaccel`)
+/// takes plasma-pa's keys while it is true and gives them back when it ends. A change reaches the hook while the lock is held, so
+/// the hook sees every change in order and a late subscriber is told the current value first.
+#[derive(Default)]
+pub struct MuteLink { on: AtomicBool, hook: Mutex<Option<MuteHook>> }
+impl MuteLink {
+    fn set(&self, on: bool) {
+        let hook = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.on.swap(on, Ordering::SeqCst) != on && let Some(hook) = hook.as_ref() { hook(on); }
+    }
+    fn is_on(&self) -> bool { self.on.load(Ordering::SeqCst) }
+    fn subscribe(&self, hook: MuteHook) {
+        let mut slot = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        hook(self.is_on());
+        *slot = Some(hook);
+    }
+}
 impl MuteControl {
+    /// Tell `hook` now whether the worker answers for mute, and again at every change. One hook: a second replaces the first.
+    pub fn subscribe(&self, hook: MuteHook) { self.connected.subscribe(hook); }
     pub fn press(&self, kind: Kind) -> Option<Pressed> {
-        if !self.connected.load(Ordering::SeqCst) { return None; }
+        if !self.connected.is_on() { return None; }
         let (tx, rx) = mpsc::channel();
         self.tx.send(Msg::MuteCommand(kind, None, Some(tx))).ok()?;
         rx.recv().ok().flatten()
@@ -565,7 +588,7 @@ impl MuteControl {
 pub fn spawn(cfg: Config, emit: Emit) -> io::Result<Handle> {
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
-    let connected = Arc::new(AtomicBool::new(false));
+    let connected = Arc::new(MuteLink::default());
     let (tx, rx) = mpsc::channel();
     let (w, s, t) = (Arc::clone(&wake), Arc::clone(&stop), tx.clone());
     let c = Arc::clone(&connected);
@@ -597,7 +620,7 @@ enum Outcome {
     Lost,
 }
 
-fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &OwnedFd, stop: &AtomicBool, connected: &AtomicBool) {
+fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &OwnedFd, stop: &AtomicBool, connected: &MuteLink) {
     let env = |key: &str| cfg.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     let (mut machine, owned) = match mute::take_over(&env) {
         Ok(m) => (m, true),
@@ -616,7 +639,7 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
             Ok(conn) => match serve(conn, id, &mut devices, &mut out, rx, stop, connected, &mut machine, &env, owned) {
                 Outcome::Stop => break,
                 Outcome::Lost => {
-                    connected.store(false, Ordering::SeqCst);
+                    connected.set(false);
                     log::warn("pulse-lost", &[]);
                     out.publish(AudioState::unavailable());
                     settle = SETTLE_TRIES;
@@ -642,15 +665,15 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
             }
         }
     }
-    connected.store(false, Ordering::SeqCst);
+    connected.set(false);
     if owned && let Err(e) = mute::give_back(&machine, &env) { log::warn("mute-give-back", &[("error", &e)]); }
 }
 
 #[allow(clippy::too_many_arguments)] // The existing publisher and scheduler arguments are independent of mute ownership.
-fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, stop: &AtomicBool, connected: &AtomicBool, machine: &mut Machine, env: &impl Fn(&str) -> Option<String>, owned: bool) -> Outcome {
+fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx: &Receiver<Msg>, stop: &AtomicBool, connected: &MuteLink, machine: &mut Machine, env: &impl Fn(&str) -> Option<String>, owned: bool) -> Outcome {
     conn.subscribe();
     if owned { machine.fresh_connection(); conn.mute_list(); }
-    connected.store(owned, Ordering::SeqCst);
+    connected.set(owned);
     // a new connection is a new device set for whoever listed the old one
     *devices += 1;
     let mut sched = Scheduler::default();
