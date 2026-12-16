@@ -100,7 +100,8 @@ fn geometry_for_rows_status_and_fetching() {
     assert_eq!(s.update.3, 32.0);
     assert_eq!(s.more.1, 468.0);
     assert_eq!(s.footer.1, 468.0);
-    assert_eq!(s.more.0 + s.more.2, 424.0);
+    // ghost buttons: their TEXT ends at WIDTH - PAD, the boxes reach BUTTON_TEXT_INSET further
+    assert_eq!(s.more.0 + s.more.2 - 14.0, 440.0 - 16.0);
     assert_eq!(s.more.0, s.update.0 + s.update.2 + 4.0);
     assert!(s.footer.0 + s.footer.2 < s.update.0);
     assert!(s.texts.footer.starts_with("Open-Meteo"));
@@ -149,6 +150,11 @@ fn scrolling_and_open_reset() {
     assert_eq!(menu.scroll, 100.0);
     menu.input(Ev::Button { button: Button::Left, down: false, pos: (40.0, 80.0) });
     let slider = menu.scene.as_ref().expect("scene").slider().expect("slider");
+    assert_eq!(slider.0 + slider.2, 440.0, "the strip ends at the menu's edge");
+    assert!(slider.0 + scene::BAR_STRIP == 440.0 && scene::BAR_X >= 8.0 + 424.0 && scene::BAR_X - (440.0 - 16.0) >= 8.0,
+        "the bar stands right of the plates, 8 px after the numbers");
+    let list = menu.scene.as_ref().expect("scene").list.expect("list");
+    assert!(slider.1 >= list.1 && slider.1 + slider.3 <= list.1 + list.3, "the bar stays inside the list's height");
     let bar_pos = (slider.0 + 2.0, slider.1 + slider.3 / 2.0);
     menu.input(Ev::Button { button: Button::Left, down: true, pos: bar_pos });
     menu.input(Ev::Motion((bar_pos.0, bar_pos.1 + 50.0)));
@@ -221,14 +227,16 @@ fn buttons_and_location_events() {
     menu.input(Ev::Button { button: Button::Left, down: true, pos: p1 });
     assert!(matches!(menu.input(Ev::Button { button: Button::Left, down: false, pos: p1 }).1, After::Nothing));
     assert_eq!(menu.page, Page::Location);
-    assert_eq!(menu.size(&mut ui()), (440, 188));
+    assert_eq!(menu.size(&mut ui()), (440, 142));
     let scene = menu.scene.as_ref().expect("scene");
     let page = scene.location.as_ref().expect("location page");
-    assert_eq!(page.title, (46.0, 16.0, 378.0, 32.0), "the title stands beside the back button");
-    assert_eq!(page.entry, (16.0, 62.0, 408.0, 36.0));
-    assert_eq!((page.update.0, page.update.1, page.update.3), (16.0, 112.0, 32.0));
+    assert_eq!(page.title, (44.0, 16.0, 380.0, 32.0), "the title stands after the glyph column, PAD + 28");
     assert!(page.update.2 < 200.0, "a compact button, not a full-width bar");
-    assert_eq!(page.message, Some((16.0, 158.0, 408.0, 14.0)));
+    assert_eq!((page.entry.0, page.entry.1, page.entry.3), (16.0, 62.0, 36.0));
+    assert_eq!(page.update.0 + page.update.2, 424.0, "the button ends at WIDTH - PAD");
+    assert_eq!((page.update.1, page.update.3), (62.0 + 2.0, 32.0), "centred on the field's line");
+    assert_eq!(page.entry.0 + page.entry.2 + 8.0, page.update.0, "the field and the button share the line");
+    assert_eq!(page.message, Some((16.0, 112.0, 408.0, 14.0)));
     assert_eq!(page.message_text, "Type at least two letters of a city");
     assert_eq!(page.back, (10.0, 16.0, 32.0, 32.0), "a square icon button at the left of the header");
     assert_eq!(page.update_text, "Update (by Wi-Fi)");
@@ -338,11 +346,10 @@ fn search_city_and_ignore_old_generation() {
     let page = menu.scene.as_ref().and_then(|s| s.location.as_ref()).expect("page");
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.rows[0].0.label(), "Sampleburg, North District, Example Country");
-    assert_eq!(page.rows[0].1, (8.0, 158.0, 424.0, 36.0));
-    assert_eq!(page.rows[1].1, (8.0, 198.0, 424.0, 36.0));
+    assert_eq!(page.rows[0].1, (8.0, 112.0, 424.0, 36.0));
+    assert_eq!(page.rows[1].1, (8.0, 152.0, 424.0, 36.0));
     assert_eq!(page.back, (10.0, 16.0, 32.0, 32.0));
-    assert_eq!((page.entry.1, page.update.1), (62.0, 112.0), "the field is 36 high: GROUP above and below");
-    assert_eq!(page.rows[0].1.1 - (page.update.1 + page.update.3), 14.0, "GROUP between the button and the list");
+    assert_eq!(page.rows[0].1.1 - (page.entry.1 + page.entry.3), 14.0, "GROUP between the field and the list");
 
     menu.key(MenuKey::Char('t'));
     assert_eq!(menu.generation, old_generation + 1);

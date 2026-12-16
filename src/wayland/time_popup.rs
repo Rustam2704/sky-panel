@@ -27,6 +27,14 @@ mod paint;
 mod scene;
 use scene::{Action, Page, Scene};
 
+/// What the status line is about: the main page shows a sync's, the zones page a zone change's; nothing at first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusOf { Idle, Sync, Zone }
+
+impl StatusOf {
+    fn of(job: &Job) -> Self { if *job == Job::SyncNow { Self::Sync } else { Self::Zone } }
+}
+
 /// Where the menu was open when its settings row started the window: (panel id, anchor).
 pub type At = (u32, i32);
 
@@ -43,6 +51,7 @@ pub struct TimeMenu {
     service: Option<Service>,
     state: State,
     status: String,
+    status_of: StatusOf,
     page: Page,
     busy: bool,
     /// the next opening shows the zones page (the settings window ended with [`CHANGE_ZONE_EXIT`])
@@ -63,6 +72,8 @@ pub struct TimeMenu {
     auto: bool,
     /// the width of the widest line of the main page (the face or the date): the menu is that wide, on both pages
     content_width: f64,
+    /// the width of the widest row of the zones page: that page is as wide as its rows need
+    zones_width: f64,
     #[cfg(test)] fixed: Option<Moment>,
     #[cfg(test)] test_events: Vec<Event>,
 }
@@ -70,10 +81,9 @@ pub struct TimeMenu {
 impl Default for TimeMenu {
     fn default() -> Self {
         let strings = Strings::english();
-        let status = time_menu::initial_status(&strings);
-        Self { strings, service: None, state: State::unknown(), status, page: Page::Main, busy: false, zones_next: false,
+        Self { strings, service: None, state: State::unknown(), status: String::new(), status_of: StatusOf::Idle, page: Page::Main, busy: false, zones_next: false,
             scene: None, hover: None, pressed: None, focus: None, face: None, face_cache: None, date_family: "Diablo".into(),
-            reopen: None, place: None, auto: false, content_width: 0.0, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
+            reopen: None, place: None, auto: false, content_width: 0.0, zones_width: 0.0, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
     }
 }
 
@@ -101,7 +111,8 @@ impl TimeMenu {
         if self.service.is_some() { return; }
         let env = |key: &str| std::env::var(key).ok();
         self.strings = Strings::load(&env);
-        self.status = time_menu::initial_status(&self.strings);
+        self.status = String::new();
+        self.status_of = StatusOf::Idle;
         self.place = Some(weather::Paths::from_env(&env));
         let (tx, rx): (_, Channel<()>) = channel::channel();
         if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut super::app::App| {
@@ -191,7 +202,13 @@ impl TimeMenu {
         face.max(date)
     }
 
-    fn rows(&self) -> usize { self.scene.as_ref().map_or_else(|| scene::build(self.page, &self.strings, None, self.auto, 0.0).rows.len(), |s| s.rows.len()) }
+    /// The widest row name of the zones page.
+    fn widest_zone(&self, ui: &mut Ui) -> f64 {
+        let style = super::kit::style(ui, scene::ROW_PT, ui.sky.foreground, 1.0);
+        scene::zone_labels(&self.strings, self.state.zone.as_deref()).iter().map(|text| ui.shape(text, &style).width).fold(0.0, f64::max)
+    }
+
+    fn rows(&self) -> usize { self.scene.as_ref().map_or_else(|| scene::build(self.page, &self.strings, None, self.auto, 0.0, 0.0).rows.len(), |s| s.rows.len()) }
 
     /// A zone chosen by hand ends "Auto": the place no longer sets the zone.
     fn auto_off(&mut self) {
@@ -203,17 +220,27 @@ impl TimeMenu {
 
     fn action(&self, i: usize) -> Option<Action> { self.scene.as_ref().and_then(|s| s.rows.get(i)).map(|row| row.action) }
 
+    /// The status the open page shows: a sync's on the main page, a zone change's on the zones page, else nothing (a sync nobody
+    /// asked for is not announced).
+    fn shown_status(&self) -> &str {
+        match (self.page, self.status_of) {
+            (Page::Main, StatusOf::Sync) | (Page::Zones, StatusOf::Zone) => &self.status,
+            _ => "",
+        }
+    }
+
     fn start(&mut self, job: Job) {
         self.busy = true;
         self.hover = None; self.pressed = None; self.focus = None;
         self.status = self.strings.t("clock.sync.working").to_string();
+        self.status_of = StatusOf::of(&job);
         if let Some(service) = &self.service { service.start(job); }
     }
 
     fn turn(&mut self, page: Page) {
         self.page = page;
         self.hover = None; self.pressed = None; self.focus = None;
-        self.scene = Some(scene::build(page, &self.strings, self.state.zone.as_deref(), self.auto, self.content_width));
+        self.scene = Some(scene::build(page, &self.strings, self.state.zone.as_deref(), self.auto, self.content_width, self.zones_width));
     }
 
     fn activate(&mut self, action: Action) -> After {
@@ -227,6 +254,7 @@ impl TimeMenu {
                 self.hover = None; self.pressed = None; self.focus = None;
                 self.auto = true;
                 self.status = self.strings.t("clock.sync.working").to_string();
+                self.status_of = StatusOf::Zone;
                 service.auto_on(place);
                 After::Nothing
             }
@@ -259,7 +287,8 @@ fn clock_ghost() -> &'static str { crate::items::clock::SECONDS_GHOST }
 impl MenuBody for TimeMenu {
     fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
         self.content_width = self.widest_line(ui);
-        let scene = scene::build(self.page, &self.strings, self.state.zone.as_deref(), self.auto, self.content_width);
+        self.zones_width = self.widest_zone(ui);
+        let scene = scene::build(self.page, &self.strings, self.state.zone.as_deref(), self.auto, self.content_width, self.zones_width);
         let size = (scene.width, scene.height);
         self.scene = Some(scene);
         size
@@ -276,17 +305,19 @@ impl MenuBody for TimeMenu {
     fn refresh(&mut self) -> Refresh {
         let events = self.service.as_ref().map_or_else(Vec::new, Service::take);
         #[cfg(test)] let events = events.into_iter().chain(std::mem::take(&mut self.test_events)).collect::<Vec<_>>();
-        let old = (self.state.clone(), self.status.clone(), self.busy, self.auto);
+        let old = (self.state.clone(), self.status.clone(), self.status_of, self.busy, self.auto);
         for event in events {
             match event {
                 Event::State(state) => self.state = state,
                 Event::Finished(done) => {
                     self.status = time_menu::menu_status(&self.strings, &done);
+                    self.status_of = StatusOf::of(&done.job);
                     self.state = done.state;
                     self.busy = false;
                 }
                 Event::Auto(followed, state) => {
                     self.status = time_menu::auto_status(&self.strings, &followed);
+                    self.status_of = StatusOf::Zone;
                     self.state = state;
                     self.auto = self.place.as_ref().is_some_and(zone_auto::is_on);
                     self.busy = false;
@@ -294,7 +325,7 @@ impl MenuBody for TimeMenu {
                 Event::Ntp(_) => {}
             }
         }
-        if old == (self.state.clone(), self.status.clone(), self.busy, self.auto) { Refresh::Same } else { Refresh::Repaint }
+        if old == (self.state.clone(), self.status.clone(), self.status_of, self.busy, self.auto) { Refresh::Same } else { Refresh::Repaint }
     }
     fn input(&mut self, ev: Ev) -> (bool, After) {
         match ev {
@@ -343,13 +374,13 @@ impl MenuBody for TimeMenu {
         let moment = self.moment();
         let date = moment.as_ref().map(|m| time_menu::full_date(&self.strings, &m.1)).unwrap_or_default();
         let zone = self.zone_line(moment.as_ref().map_or(0, |m| m.2));
-        let status = self.status.clone();
-        let time = moment.as_ref().map_or_else(String::new, |m| format!("{}:{}:{}", &m.0[0..2], &m.0[2..4], &m.0[4..6]));
+        let status = self.shown_status().to_string();
+        let title = scene::zones_title(&self.strings);
         let family = ui.engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&self.date_family));
         let (hover, focus, busy) = (self.hover, self.focus, self.busy);
         let scene = self.scene.clone()?;
         let face = match &moment { Some(m) => self.face_picture(&m.0, dpr), None => None };
-        paint::render(ui, &scene, &paint::Texts { date: &date, zone: &zone, status: &status, time: &time }, face, hover, focus, busy,
+        paint::render(ui, &scene, &paint::Texts { date: &date, zone: &zone, status: &status, title: &title }, face, hover, focus, busy,
             family.as_deref(), dpr)
     }
     /// The zones page is taller than the main page: the window follows.

@@ -64,21 +64,25 @@ fn click(menu: &mut TimeMenu, i: usize) -> After {
 fn the_scene_is_on_the_menu_scale() {
     let strings = Strings::english();
     // the face is 372.384 wide: the menu is that and PAD twice
-    let main = scene::build(Page::Main, &strings, Some("Europe/Kyiv"), false, 372.384);
+    let main = scene::build(Page::Main, &strings, Some("Europe/Kyiv"), false, 372.384, 150.0);
     assert_eq!(main.rows.iter().map(|r| r.rect).collect::<Vec<_>>(),
         [169.0, 209.0, 249.0, 289.0].map(|y| (8.0, y, 389.0, 36.0)).to_vec());
     assert_eq!(main.rows[0].icon, (16.0, 177.0, 20.0, 20.0));
-    assert_eq!(main.rows[0].label.0, 48.0);
-    assert_eq!(main.status, (16.0, 339.0, 373.0, 14.0));
-    assert_eq!((main.width, main.height), (405, 369));
+    assert_eq!(main.rows[0].label.0, 44.0, "the name stands in the text column, PAD + 28");
+    assert_eq!((main.width, main.height), (405, 341), "nothing stands under the rows");
     assert_eq!(main.rows.iter().map(|r| r.icon_name).collect::<Vec<_>>(), ["view-refresh-symbolic",
-        "globe-symbolic", "office-calendar-symbolic", "settings-symbolic"]);
+        "globe-symbolic", "lucide-calendar-symbolic", "settings-symbolic"]);
     // a narrow content does not make a narrow menu
-    assert_eq!(scene::build(Page::Main, &strings, None, false, 100.0).width, 392);
-    let zones = scene::build(Page::Zones, &strings, Some("Asia/Tbilisi"), false, 372.384);
+    assert_eq!(scene::build(Page::Main, &strings, None, false, 100.0, 150.0).width, 392);
+    let zones = scene::build(Page::Zones, &strings, Some("Asia/Tbilisi"), false, 372.384, 150.0);
     assert_eq!(zones.rows.len(), 11);
-    assert_eq!(zones.status, (16.0, 472.0, 373.0, 14.0));
-    assert_eq!(zones.height, 502);
+    assert_eq!(zones.height, 474);
+    assert_eq!(zones.width, 340, "the zones page is as wide as its rows need (150 + 44 + 16 = 210), not narrower than 340");
+    assert_eq!(scene::build(Page::Zones, &strings, None, false, 372.384, 500.0).width, 405, "never wider than the main page");
+    assert_eq!(zones.head, Some((44.0, 16.0, 280.0, 32.0)), "the title stands after the glyph column, PAD + 28");
+    assert!(zones.rows[1..9].iter().all(|r| r.icon_name.is_empty() && r.label.0 == 44.0), "zone rows have no icon, the same text column");
+    assert!(zones.rows[0].icon_name == "find-location-symbolic" && zones.rows[9].icon_name == "settings-symbolic");
+    assert_eq!(scene::zones_title(&strings), "Time zone");
     assert_eq!(zones.rows.iter().filter(|r| r.marked).map(|r| r.action).collect::<Vec<_>>(), [Action::Zone("Asia/Tbilisi")]);
     assert_eq!((zones.rows[9].action, zones.rows[10].action), (Action::OtherZone, Action::Back));
     assert_eq!((zones.rows[9].icon_name, zones.rows[10].icon_name), ("settings-symbolic", "go-previous-symbolic"));
@@ -122,11 +126,12 @@ fn opening_reads_once_and_sync_runs_the_job() {
     assert_eq!(wait(&mut menu, &wake), Refresh::Repaint);
     assert_eq!(menu.state, State { zone: Some("Europe/Kyiv".into()), synced: Synced::Yes });
     assert_eq!(*fake.seen.lock().expect("seen"), [time_menu::state_argv()]);
-    assert_eq!(menu.status, "Last sync: not requested");
+    assert_eq!(menu.shown_status(), "", "a sync nobody asked for is not announced");
     menu.size(&mut ui());
     assert!(matches!(click(&mut menu, 0), After::Nothing));
     assert!(menu.busy);
     assert_eq!(menu.status, "Syncing…");
+    assert_eq!(menu.shown_status(), "Syncing…");
     // busy: no click, no Enter, no focus
     let seen = 1;
     assert!(matches!(menu.input(Ev::Motion(centre(&menu, 1))).1, After::Nothing) && menu.hover.is_none());
@@ -137,6 +142,7 @@ fn opening_reads_once_and_sync_runs_the_job() {
     assert_eq!(wait(&mut menu, &wake), Refresh::Repaint);
     assert!(!menu.busy);
     assert_eq!(menu.status, "Last sync: Sync requested");
+    assert_eq!(menu.shown_status(), "Last sync: Sync requested");
     let seen_all = fake.seen.lock().expect("seen").clone();
     assert_eq!(seen_all[seen..].to_vec(), [Job::SyncNow.argv(), time_menu::state_argv()]);
     assert_eq!(menu.page, Page::Main, "the menu stays on its page");
@@ -160,25 +166,34 @@ fn pages_zone_rows_and_the_other_rows() {
     wait(&mut menu, &wake);
     let mut ui = ui();
     let (width, height) = menu.size(&mut ui);
-    assert_eq!(height, 369);
+    assert_eq!(height, 341);
     assert!(width >= 392, "the menu is as wide as its widest line plus PAD twice: {width}");
+    // a sync was asked for: it is announced on the main page and only there
+    menu.status = "Last sync: Sync requested".into();
+    menu.status_of = StatusOf::Sync;
+    assert_eq!(menu.shown_status(), "Last sync: Sync requested");
     click(&mut menu, 1);
-    assert_eq!(menu.size(&mut ui), (width, 502), "the zones page has the same width");
+    assert_eq!(menu.shown_status(), "", "the zones page does not show the last sync");
+    let (zones_width, zones_height) = menu.size(&mut ui);
+    assert_eq!(zones_height, 474);
+    assert!((340..width).contains(&zones_width), "the zones page is narrower than the main one: {zones_width} < {width}");
     let tbilisi = menu.scene.as_ref().expect("scene").rows.iter().position(|r| r.action == Action::Zone("Asia/Tbilisi")).expect("row");
     click(&mut menu, tbilisi);
     assert!(menu.busy);
     wait(&mut menu, &wake);
     assert_eq!(menu.status, "Time zone: Asia/Tbilisi");
+    assert_eq!(menu.shown_status(), "Time zone: Asia/Tbilisi", "the zone change's status is the zones page's");
     assert!(menu.zone_line(240).starts_with("Asia/Tbilisi · UTC+4"), "{}", menu.zone_line(240));
     assert_eq!(menu.page, Page::Zones, "the page stays");
     menu.size(&mut ui);
     assert!(menu.scene.as_ref().expect("scene").rows[tbilisi].marked);
     match click(&mut menu, 9) { After::Run(argv) => assert_eq!(argv, time_menu::other_zone_argv()), _ => panic!("other zone runs") }
     click(&mut menu, 10);
-    assert_eq!(menu.size(&mut ui), (width, 369));
+    assert_eq!(menu.size(&mut ui), (width, 341));
+    assert_eq!(menu.shown_status(), "", "the main page does not show a zone change");
     click(&mut menu, 1);
     menu.closed(); menu.opened();
-    assert_eq!(menu.size(&mut ui), (width, 369), "an opening returns to the main page");
+    assert_eq!(menu.size(&mut ui), (width, 341), "an opening returns to the main page");
     assert!(matches!(click(&mut menu, 2), After::Own(MenuKind::Calendar)));
     match click(&mut menu, 3) { After::Window(args) => assert_eq!(args, ["datetime", "Asia/Tbilisi"]), _ => panic!("settings window") }
     assert_eq!(datetime_args(&State::unknown()), ["datetime"]);
@@ -194,7 +209,7 @@ fn pages_zone_rows_and_the_other_rows() {
     assert_eq!(menu.focus, Some(0));
     menu.key(MenuKey::Down);
     assert!(matches!(menu.key(MenuKey::Enter).1, After::Nothing));
-    assert_eq!(menu.size(&mut ui), (width, 502));
+    assert_eq!(menu.size(&mut ui), (zones_width, 474));
     assert!(matches!(menu.key(MenuKey::Escape).1, After::Close));
 }
 
@@ -209,9 +224,9 @@ fn exit_code_10_brings_the_menu_back_on_its_zones_page() {
     let mut menu = TimeMenu::default();
     menu.open_on_zones(true);
     menu.opened();
-    assert_eq!(menu.size(&mut ui()).1, 502);
+    assert_eq!(menu.size(&mut ui()).1, 474);
     menu.closed(); menu.opened();
-    assert_eq!(menu.size(&mut ui()).1, 369, "only the one opening");
+    assert_eq!(menu.size(&mut ui()).1, 341, "only the one opening");
     menu.open_on_zones(true);
     menu.open_on_zones(false);
     menu.opened();
@@ -298,7 +313,14 @@ fn gallery() {
     menu.strings = gallery::strings();
     menu.fixed = Some(("143507".into(), Civil { year: 2026, month: 12, day: 16 }, 120));
     gallery::save(menu.render(&mut ui, gallery::DPR), "time", "main");
+    menu.status = "Last sync: Sync requested".into();
+    menu.status_of = StatusOf::Sync;
+    gallery::save(menu.render(&mut ui, gallery::DPR), "time", "main-synced");
+    menu.status = "Time zone: Asia/Tbilisi".into();
+    menu.status_of = StatusOf::Zone;
     menu.page = Page::Zones;
+    gallery::save(menu.render(&mut ui, gallery::DPR), "time", "zones-status");
+    menu.status_of = StatusOf::Idle;
     gallery::save(menu.render(&mut ui, gallery::DPR), "time", "zones");
     menu.hover = Some(2);
     gallery::save(menu.render(&mut ui, gallery::DPR), "time", "zones-hover");
