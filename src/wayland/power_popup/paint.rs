@@ -75,10 +75,11 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
             }
             Draw::Switch { label, on, icon } => {
                 kit::pad(&mut pm, r, RADIUS, look, &sky, dpr);
-                // the picture stands at the first column, the text at the sliders' column
+                // the picture stands at the first column, the text where the sliders' tracks start
                 icon.paint(ui, &mut pm, (PAD, r.1, ICON, r.3), dpr);
                 let style = kit::style(ui, BODY_PT, sky.foreground, dpr);
-                kit::text(ui, &mut pm, label, (SLIDER_X, r.1, r.0 + r.2 - INSET - 48.0 - SLIDER_X, r.3), Align::Left, &style);
+                let x = SLIDER_X + kit::scale::TROUGH_INSET;
+                kit::text(ui, &mut pm, label, (x, r.1, r.0 + r.2 - INSET - 48.0 - x, r.3), Align::Left, &style);
                 // the switch ends at the right column, width - PAD (the plate reaches INSET beyond it)
                 kit::switch(ui, &mut pm, (r.0, r.1, r.2 - INSET, r.3), *on, true, dpr);
             }

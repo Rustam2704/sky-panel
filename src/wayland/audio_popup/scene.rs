@@ -22,7 +22,7 @@ const SLIDER_END: f64 = WIDTH_F - PAD - SIDE - MUTE_GAP;
 /// The thumb's centre runs from `r.0 + SLIDER_LEFT` over `r.2 - SLIDER_TRAVEL_LESS` (the kit's slider, the power menu's too).
 pub use crate::wayland::kit::{SLIDER_LEFT, SLIDER_TRAVEL_LESS};
 /// The trough starts this far inside the slider's box; the device field starts under the trough, where it starts.
-pub const TROUGH_INSET: f64 = 11.0;
+pub const TROUGH_INSET: f64 = crate::wayland::kit::scale::TROUGH_INSET;
 const FIELD_X: f64 = SLIDER_X + TROUGH_INSET;
 /// A volume row, the device field under it, and the whole group of the two.
 const FIELD_Y: f64 = ROW + GAP;

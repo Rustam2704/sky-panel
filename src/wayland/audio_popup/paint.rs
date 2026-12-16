@@ -72,10 +72,10 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
             Draw::Combo(text) => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
             Draw::Switch(text,on,icon) => {
                 kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
-                // the picture stands at the first column, the text at the sliders' column
+                // the picture stands at the first column, the text where the tracks and the device fields start
                 icon.paint(ui,&mut pm,(PAD,r.1,ICON,r.3),dpr);
                 let t=kit::style(ui,BODY_PT,sky.foreground,dpr);
-                kit::text(ui,&mut pm,text,(super::scene::SLIDER_X,r.1,r.0+r.2-INSET-48.0-super::scene::SLIDER_X,r.3),Align::Left,&t);
+                let x=super::scene::SLIDER_X+super::scene::TROUGH_INSET; kit::text(ui,&mut pm,text,(x,r.1,r.0+r.2-INSET-48.0-x,r.3),Align::Left,&t);
                 kit::switch(ui,&mut pm,(r.0,r.1,r.2-INSET,r.3),*on,true,dpr); }
             Draw::Button(text) => kit::text_button(ui,&mut pm,r,text,ButtonKind::Filled,look,dpr),
             Draw::Gear => kit::icon_button(ui,&mut pm,r,Some("Sky-Dark-Icons"),"preferences-system-symbolic",look,dpr),

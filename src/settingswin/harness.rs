@@ -377,7 +377,8 @@ const MICONS_RESET_X: f64 = 849.0;
 fn micons_row_y(i: usize) -> f64 {
     474.0 + 38.0 * i as f64 + 19.0
 }
-// the dialog (416 x 250, centred): the glyph grid at y 279 from x 258 in 56 px steps; the field at y 397; OK
+// the dialog (416 x 250, centred): the glyph grid at y 279 from x 258 in 56 px steps (a screen row offers upper, lower, laptop,
+// monitor; the other rows touchpad, key sounds, echo cancellation); the field at y 397; OK
 fn glyph_at(i: usize) -> (f64, f64) {
     (258.0 + 56.0 * i as f64 + 24.0, 279.0 + 24.0)
 }
@@ -387,7 +388,7 @@ fn changing_a_row_to_a_glyph_writes_it_and_reset_takes_it_out() {
     let mut h = battery_selected();
     // rows: eDP-1, DP-2, touchpad
     h.click(MICONS_CHANGE_X, micons_row_y(2));
-    h.click(glyph_at(4).0, glyph_at(4).1);
+    h.click(glyph_at(0).0, glyph_at(0).1);
     assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("sky:touchpad"));
     h.click(MICONS_RESET_X, micons_row_y(2));
     assert!(item_of(&h, "battery").get("menu_icons").is_none_or(Value::is_null), "{}", h.json()["items"][0]);
@@ -419,7 +420,7 @@ fn the_sound_item_has_its_own_two_rows_and_a_screen_row_is_keyed_by_connector() 
     // the audio item (the list's fifth row from the end)
     select_from_end(&mut h, 4);
     h.click(MICONS_CHANGE_X, micons_row_y(1));
-    h.click(glyph_at(6).0, glyph_at(6).1);
+    h.click(glyph_at(2).0, glyph_at(2).1);
     assert_eq!(item_of(&h, "audio")["menu_icons"]["echo_cancel"], serde_json::json!("sky:echo-cancel"));
 }
 
@@ -432,7 +433,7 @@ fn menu_icons_pictures_for_the_eye() {
     h.click(MICONS_CHANGE_X, micons_row_y(1));
     h.click(glyph_at(3).0, glyph_at(3).1);
     h.click(MICONS_CHANGE_X, micons_row_y(2));
-    h.click(glyph_at(4).0, glyph_at(4).1);
+    h.click(glyph_at(0).0, glyph_at(0).1);
     h.save_picture(1.0, &dir.join("battery.png"));
     h.save_picture(2.0, &dir.join("battery-x2.png"));
     h.click(MICONS_CHANGE_X, micons_row_y(0));
@@ -456,6 +457,6 @@ fn a_long_section_scrolls_with_the_wheel_and_the_last_row_is_reachable() {
     h.save_picture(1.0, &dir.join("battery-long-end.png"));
     // scrolled to the end, the touchpad row is the last one: the region (y 448..602) ends with it, a row is 38 px
     h.click(MICONS_CHANGE_X, 602.0 - 19.0);
-    h.click(glyph_at(4).0, glyph_at(4).1);
+    h.click(glyph_at(0).0, glyph_at(0).1);
     assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("sky:touchpad"));
 }

@@ -23,7 +23,7 @@ pub enum Role {
 }
 
 /// Connector names of built-in panels.
-fn is_internal(name: &str) -> bool {
+pub fn is_internal(name: &str) -> bool {
     ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p))
 }
 

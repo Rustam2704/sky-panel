@@ -20,6 +20,17 @@ pub enum Glyph {
 }
 
 impl Glyph {
+    /// How far a badge (drawn in the bottom-right corner) moves up to stand on the part of the glyph its row is about: the
+    /// big screen of the upper/laptop/monitor glyphs (top-right, the lower bar and the stand stay whole); the lower screen's
+    /// bar and the other glyphs keep it at the bottom.
+    pub fn is_screen(self) -> bool {
+        matches!(self, Glyph::Upper | Glyph::Lower | Glyph::Laptop | Glyph::Monitor)
+    }
+
+    pub fn badge_lift(self) -> i32 {
+        match self { Glyph::Upper | Glyph::Laptop | Glyph::Monitor => 28, _ => 0 }
+    }
+
     pub const ALL: [Glyph; 7] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel];
 
     pub fn id(self) -> &'static str {
@@ -126,11 +137,21 @@ pub fn builtin(glyph: Glyph, pal: &Palette, px: u32) -> Option<Pixmap> {
     rasterize_svg(tokens(glyph.svg(), pal).as_bytes(), px, px)
 }
 
-/// The picture with the badge at its bottom-right corner: the picture is first cut out under the badge's halo, so the badge
-/// reads against the menu and not against the picture.
-pub fn with_badge(mut picture: Pixmap, badge: Badge, pal: &Palette) -> Pixmap {
+/// A badge's SVG moved up by `lift` units of the 64 grid (its own drawing sits in the bottom-right corner).
+fn lifted(svg: &str, lift: i32) -> String {
+    if lift == 0 { return svg.to_string() }
+    let open_end = svg.find('>').map_or(0, |i| i + 1);
+    let close = svg.rfind("</svg>").unwrap_or(svg.len());
+    format!("{}<g transform=\"translate(0 -{lift})\">{}</g>{}", &svg[..open_end], &svg[open_end..close], &svg[close..])
+}
+
+/// The picture with the badge on the part the row is about (`Glyph::badge_lift`; a picture that is not one of the panel's
+/// glyphs gets it at its bottom-right corner): the picture is first cut out under the badge's halo, so the badge reads
+/// against the menu and not against the picture.
+pub fn with_badge(mut picture: Pixmap, badge: Badge, glyph: Option<Glyph>, pal: &Palette) -> Pixmap {
     let (w, h) = (picture.width(), picture.height());
-    if let Some(halo) = rasterize_svg(badge.halo().as_bytes(), w, h) {
+    let lift = glyph.map_or(0, Glyph::badge_lift);
+    if let Some(halo) = rasterize_svg(lifted(badge.halo(), lift).as_bytes(), w, h) {
         for (px, cut) in picture.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(halo.data().as_chunks::<4>().0) {
             let keep = 255 - u16::from(cut[3]);
             for channel in px.iter_mut() {
@@ -138,7 +159,7 @@ pub fn with_badge(mut picture: Pixmap, badge: Badge, pal: &Palette) -> Pixmap {
             }
         }
     }
-    if let Some(over) = rasterize_svg(tokens(badge.svg(), pal).as_bytes(), w, h) {
+    if let Some(over) = rasterize_svg(tokens(&lifted(badge.svg(), lift), pal).as_bytes(), w, h) {
         picture.draw_pixmap(0, 0, over.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
     picture
@@ -226,13 +247,13 @@ mod tests {
         // (43.4, 37.7) of the 64 grid: inside the sun's halo (radius 19 around 48,48), between its rays, on the laptop's fill
         let (x, y) = (30, 26);
         assert_eq!(alpha_at(&plain, x, y), 255);
-        let badged = with_badge(plain.clone(), Badge::Sun, &PAL);
+        let badged = with_badge(plain.clone(), Badge::Sun, None, &PAL);
         assert_eq!(alpha_at(&badged, x, y), 0);
         // far from the badge nothing changes
         assert_eq!(alpha_at(&badged, 10, 10), alpha_at(&plain, 10, 10));
         // the sun itself is drawn
         assert_eq!(alpha_at(&badged, 36, 36), 255);
-        let touched = with_badge(plain, Badge::Touch, &PAL);
+        let touched = with_badge(plain, Badge::Touch, None, &PAL);
         assert_eq!(alpha_at(&touched, 10, 10), 255);
     }
 

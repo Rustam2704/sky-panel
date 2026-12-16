@@ -107,12 +107,12 @@ fn role_glyph(role: Role) -> Glyph {
     match role { Role::Upper => Glyph::Upper, Role::Lower => Glyph::Lower, Role::Laptop => Glyph::Laptop, Role::Monitor => Glyph::Monitor }
 }
 
-/// The picture of a row of a screen: the role's glyph (a monitor when the screen is not known), the badge, the stored choice of
-/// the screen.
-fn screen_icon(screen: Option<&Screen<'_>>, badge: Badge, icons: &BTreeMap<String, String>) -> RowIcon {
+/// The picture of a row of a screen: the role's glyph (`unknown` when the screen is not known: the laptop for a built-in display
+/// or a touchscreen, a monitor for an external display), the badge, the stored choice of the screen.
+fn screen_icon(screen: Option<&Screen<'_>>, unknown: Glyph, badge: Badge, icons: &BTreeMap<String, String>) -> RowIcon {
     RowIcon {
         chosen: screen.and_then(|sc| icons.get(&Slot::Screen(sc.connector.to_string()).key()).cloned()),
-        auto: screen.map_or(Glyph::Monitor, |sc| role_glyph(sc.role)),
+        auto: screen.map_or(unknown, |sc| role_glyph(sc.role)),
         badge: Some(badge),
     }
 }
@@ -127,13 +127,15 @@ fn input_row(hit: &Hit, snap: &PowerSnapshot, view: &View<'_>, roles: &[(String,
     };
     let base = s.t("power.touchscreen");
     let Some(touch) = snap.touchscreens.iter().find(|t| t.device == *device) else {
-        return (base.to_string(), screen_icon(None, Badge::Touch, view.icons));
+        return (base.to_string(), screen_icon(None, Glyph::Laptop, Badge::Touch, view.icons));
     };
     let screen = view.facts.iter().find(|f| f.name == touch.output).and_then(|f| {
         let role = roles.iter().find(|(n, _)| *n == f.name)?.1;
         Some(Screen { connector: &f.name, role, description: &f.description })
     });
-    let icon = screen_icon(screen.as_ref(), Badge::Touch, view.icons);
+    // a touchscreen on a screen the compositor does not list: a laptop's own when its connector is a built-in panel's
+    let unknown = if touch.output.is_empty() || crate::data::screens::is_internal(&touch.output) { Glyph::Laptop } else { Glyph::Monitor };
+    let icon = screen_icon(screen.as_ref(), unknown, Badge::Touch, view.icons);
     if snap.touchscreens.len() < 2 { return (base.to_string(), icon); }
     let named = screen.as_ref().and_then(|sc| match name_key(sc.role, view.screenpad) {
         Some(key) => Some(s.t(key).to_string()),
@@ -190,7 +192,8 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     let mut y = PAD + BUTTON;
     let roles = roles(view.facts);
     let screens = display_screens(&snap.displays, view.facts, &roles);
-    let icons: Vec<RowIcon> = screens.iter().map(|sc| screen_icon(sc.as_ref(), Badge::Sun, view.icons)).collect();
+    let icons: Vec<RowIcon> = screens.iter().zip(&snap.displays)
+        .map(|(sc, display)| screen_icon(sc.as_ref(), if display.internal { Glyph::Laptop } else { Glyph::Monitor }, Badge::Sun, view.icons)).collect();
     // the label of a row stands over its slider only when the pictures of two rows are the same and cannot tell them apart
     let picture = |icon: &RowIcon| icon.chosen.clone().map_or_else(|| Err(icon.auto), Ok);
     let many = (0..icons.len()).any(|i| (0..i).any(|j| picture(&icons[i]) == picture(&icons[j])));

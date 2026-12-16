@@ -77,10 +77,10 @@ fn layout_and_titles() {
     let titles: Vec<_> = one.items.iter().filter_map(|i| if let scene::Draw::Mode { title, .. } = &i.draw { Some(*title) } else { None }).collect();
     assert_eq!(titles, ["Auto", "Turbo", "Balance", "Eco"]);
     let two = menu(2, Some(true)).scene();
-    assert_eq!(two.height, 500);
-    assert_eq!(two.rect(&Hit::Slider(0)), Some((44.0, 76.0, 380.0, 36.0)));
-    assert_eq!(two.rect(&Hit::Slider(1)), Some((44.0, 140.0, 380.0, 36.0)));
-    assert_eq!(two.rect(&Hit::Mode(Mode::Auto)), Some((8.0, 190.0, 424.0, 48.0)));
+    assert_eq!(two.height, 472);  // the built-in screen (a laptop) and a monitor look different: no caption lines
+    assert_eq!(two.rect(&Hit::Slider(0)), Some((44.0, 62.0, 380.0, 36.0)));
+    assert_eq!(two.rect(&Hit::Slider(1)), Some((44.0, 112.0, 380.0, 36.0)));
+    assert_eq!(two.rect(&Hit::Mode(Mode::Auto)), Some((8.0, 162.0, 424.0, 48.0)));
     let no_touchscreen = menu(1, None).scene();
     assert_eq!(no_touchscreen.height, 382);
     assert_eq!(no_touchscreen.rect(&Hit::Gear), one.rect(&Hit::Gear), "the gear does not move with the content");

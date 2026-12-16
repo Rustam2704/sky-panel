@@ -14,6 +14,8 @@ use super::scrollbar::ScrollLook;
 use crate::data::strings::Strings;
 use crate::render::menu_icons::{self as pictures, Glyph, Source};
 
+/// The chooser is at least this wide (its text field), whatever number of glyphs it offers.
+const DIALOG_MIN_W: f64 = 416.0;
 /// A line of the section: the swatch, the name over the choice, the two buttons.
 pub const ROW: f64 = 38.0;
 /// The «Menu icons:» line above the rows.
@@ -92,7 +94,8 @@ pub fn section(g: &mut Gui, region: Rect, strings: &Strings, sel: &Value, slots:
     off = g.scrollbar_input(id ^ 0x5b, track, content, region.h, off, &look);
     g.st.scroll.insert(id, off);
     let mut out = None;
-    let (x0, right) = (region.x + 16.0, region.right() - 16.0 - if content > region.h { BAR_GAP } else { 0.0 });
+    // the left edge of the block's title and of its Add button
+    let (x0, right) = (region.x + 8.0, region.right() - 16.0 - if content > region.h { BAR_GAP } else { 0.0 });
     g.clipped(region, |g| {
         let head = format!("{}:", strings.t("settings.menu_icons"));
         g.text_in(Rect::new(x0, region.y - off, right - x0, HEAD_H), &head, T::NORMAL, Align::Left);
@@ -152,13 +155,16 @@ impl IconChooser {
 
     /// The value to store once the dialog is accepted, `None` while it is open or cancelled; the bool says whether it is closed.
     pub fn frame(&mut self, g: &mut Gui, win: Rect, strings: &Strings) -> (bool, Option<String>) {
-        let grid_w = Glyph::ALL.len() as f64 * GLYPH_BOX + (Glyph::ALL.len() as f64 - 1.0) * GLYPH_GAP;
-        let f = g.dialog_frame(win, (grid_w + 32.0, 250.0), &self.title);
+        // a screen's row is offered the screen glyphs, the other rows the others: a glyph that cannot mean the row is no choice
+        let screen = self.slot.starts_with("screen:");
+        let glyphs: Vec<Glyph> = Glyph::ALL.into_iter().filter(|g| g.is_screen() == screen).collect();
+        let grid_w = glyphs.len() as f64 * GLYPH_BOX + (glyphs.len() as f64 - 1.0) * GLYPH_GAP;
+        let f = g.dialog_frame(win, (grid_w.max(DIALOG_MIN_W - 32.0) + 32.0, 250.0), &self.title);
         let x = f.x + 16.0;
         let mut picked = None;
         let mut hovered = None;
         let current = self.chosen.as_deref().and_then(pictures::parse);
-        for (i, glyph) in Glyph::ALL.into_iter().enumerate() {
+        for (i, glyph) in glyphs.into_iter().enumerate() {
             let r = Rect::new(x + i as f64 * (GLYPH_BOX + GLYPH_GAP), f.y + 54.0, GLYPH_BOX, GLYPH_BOX);
             let (clicked, hit) = g.clickable(g.id(&format!("micons.glyph.{}", glyph.id())), r, true);
             g.swatch(r, Some(&pictures::value_of(glyph)), glyph, GLYPH_PX);
@@ -180,7 +186,7 @@ impl IconChooser {
         let y = f.y + 148.0;
         g.text_in(Rect::new(x, y, f.w - 32.0, 22.0), strings.t("settings.menu_icons.custom"), T::NORMAL, Align::Left);
         let field = Rect::new(x, y + 24.0, f.w - 32.0, FIELD_H);
-        let finished = g.text_field("micons.custom", field, &mut self.text, "input-touchpad or ~/icons/touchpad.svg", true).finished;
+        let finished = g.text_field("micons.custom", field, &mut self.text, "icon-name or ~/icons/picture.svg", true).finished;
         let valid = !self.text.trim().is_empty();
         let out = match g.dialog_buttons(f, valid) {
             DialogOut::None => g.dialog_keys_after_field(valid, finished),
