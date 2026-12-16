@@ -15,7 +15,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: bool, focus: bool, dpr: f64) ->
     // the numbers of the table stand in columns whatever they say
     let mut number = kit::style(ui, BODY_PT, sky.foreground, dpr);
     number.tabular_figures = true;
-    let name = kit::style(ui, BODY_PT, secondary, dpr);
+    let name = kit::style(ui, BODY_PT, sky.foreground, dpr);
     let caption = kit::style(ui, CAPTION_PT, secondary, dpr);
     let dot = match scene.tone {
         Tone::Accent => sky.success,
@@ -46,7 +46,8 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: bool, focus: bool, dpr: f64) ->
             }
         }
     }
-    if !scene.speed.is_empty() { kit::text(ui, &mut pm, &scene.speed, scene.speed_rect, Align::Left, &caption); }
-    kit::text_button(ui, &mut pm, scene.button, &scene.label, ButtonKind::Filled, Look { hover, focus, ..Look::default() }, dpr);
+    // the line of the last speed test is always there (a dash before the first test), so the menu keeps its height
+    kit::text(ui, &mut pm, if scene.speed.is_empty() { "—" } else { &scene.speed }, scene.speed_rect, Align::Left, &caption);
+    kit::text_button(ui, &mut pm, scene.button, &scene.label, ButtonKind::Primary, Look { hover, focus, ..Look::default() }, dpr);
     Some(pm)
 }

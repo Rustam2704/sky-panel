@@ -16,6 +16,14 @@ fn menu() -> (SessionMenu, Rc<RefCell<Vec<Action>>>) {
     (menu, sent)
 }
 
+/// The width is the longest name's: PAD, the icon, the gap, the name, PAD (a short name does not leave a wide empty strip).
+#[test]
+fn the_right_padding_is_the_left_one() {
+    let strings = Strings::english();
+    assert_eq!(scene::build(&strings, 60.0).width, 16 + 20 + 12 + 60 + 16);
+    assert_eq!(scene::build(&strings, 10.0).width, 16 + 20 + 12 + 10 + 16);
+}
+
 #[test]
 fn layout_and_growth() {
     let (mut menu, _) = menu();

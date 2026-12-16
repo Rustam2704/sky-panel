@@ -2,14 +2,16 @@ use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use super::scene::{Draw, Hit, Item, Scene, WIDTH, HEIGHT};
 use crate::data::pulse::AudioState;
 use crate::items::audio::rasterise;
-use crate::wayland::kit::scale::{BODY_PT, ICON, INSET, PAD, RADIUS, TITLE_PT};
+use crate::wayland::kit::scale::{BODY_PT, ICON, INSET, PAD, RADIUS};
 use crate::wayland::kit::{self, Align, ButtonKind, Look};
 use crate::wayland::surfaces::Ui;
 
-/// The speaker fills its column (4:3, `PICTURE_COLUMN` wide, so 18 px high); the microphone's own drawing fills about half of its
+/// The speaker starts at PAD (4:3, 24 px wide, so 18 px high); the microphone's own drawing fills about half of its
 /// square, so its square is larger: both are about as high as the other looks.
-const SPEAKER: (f64, f64) = (super::scene::PICTURE_COLUMN, super::scene::PICTURE_COLUMN * 3.0 / 4.0);
+const SPEAKER: (f64, f64) = (24.0, 18.0);
 const MICROPHONE: f64 = 31.0;
+/// The width of the microphone drawing's ink: it is centred so that its left edge stands at PAD like the speaker's.
+const MICROPHONE_INK: f64 = 12.5;
 /// How strongly the danger colour tints a mute button that is on.
 const MUTE_TINT: f64 = 0.20;
 /// The 100 % mark across the trough is this high (the trough is 8).
@@ -22,17 +24,30 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
     let mut pm = Pixmap::new((f64::from(WIDTH)*dpr).ceil() as u32,(f64::from(HEIGHT)*dpr).ceil() as u32)?;
     let sky = ui.sky.clone();
     kit::boxed(&mut pm,(0.0,0.0,f64::from(WIDTH),f64::from(HEIGHT)),8.0,sky.background,0.9,sky.border,dpr);
-    for item in &scene.items {
+    // a list that is open: the field it hangs from stays lit over a scrim that darkens the rest of the menu
+    let open = scene.items.iter().find_map(|item| match item.hit { Some(Hit::Device(kind, _)) => Some(kind), _ => None });
+    let mut order: Vec<&Item> = scene.items.iter().collect();
+    if let Some(kind) = open {
+        order.sort_by_key(|item| item.hit == Some(Hit::Combo(kind)));
+    }
+    let combo_open = |item: &Item| open.is_some() && item.hit == open.map(Hit::Combo);
+    let mut scrimmed = false;
+    for item in order {
         if matches!(item.draw, Draw::Device(..)) { continue; }
+        if open.is_some() && !scrimmed && combo_open(item) {
+            kit::fill(&mut pm,(0.0,0.0,f64::from(WIDTH),f64::from(HEIGHT)),8.0,sky.background,0.55,dpr);
+            scrimmed = true;
+        }
         let r = item.rect;
-        let look = Look { hover: item.hit.as_ref() == hover, pressed: item.hit.as_ref() == pressed, focus: item.hit.as_ref() == focus, enabled: item.hit.is_some() };
+        let look = Look { hover: item.hit.as_ref() == hover, pressed: item.hit.as_ref() == pressed, focus: item.hit.as_ref() == focus || combo_open(item), enabled: item.hit.is_some() };
         match &item.draw {
             Draw::Picture(row, svg) => {
                 kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
                 if let (Some(svg),Some(s)) = (svg,state) {
                     let (w, h) = if *row == 0 { SPEAKER } else { (MICROPHONE, MICROPHONE) };
-                    // centred on the column of the picture (the plate reaches 4 px left of it)
-                    let (x, y) = (PAD+super::scene::PICTURE_COLUMN/2.0-w/2.0, r.1+(r.3-h)/2.0);
+                    // the speaker's left edge stands at PAD, the microphone is centred on the icon column
+                    let x = if *row == 0 { PAD } else { PAD + MICROPHONE_INK / 2.0 - w/2.0 };
+                    let y = r.1+(r.3-h)/2.0;
                     if let Some(icon) = rasterise(svg,(w*dpr).round() as u32,(h*dpr).round() as u32) {
                         pm.draw_pixmap((x*dpr).round() as i32,(y*dpr).round() as i32,icon.as_ref(),&PixmapPaint { opacity: if *row == 0 && !s.available { 0.5 } else { 1.0 }, ..PixmapPaint::default() },Transform::identity(),None);
                     }
@@ -42,11 +57,10 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 let is_dragging = matches!(item.hit,Some(Hit::Slider(row)) if dragging == Some(row));
                 let dim = *muted || !look.enabled;
                 slider(ui,&mut pm,r,f64::from(*value)/150.0,look,is_dragging,dim,100.0/150.0,dpr);
-                // the number: the one size of a row's name, in cells of its own, right at the end of the trough
-                let mut style = kit::style(ui,TITLE_PT,if dim { sky.muted } else { sky.foreground },dpr);
+                // the number: BODY, in cells of its own, in the last 40 px of the box (the kit's slider has the same)
+                let mut style = kit::style(ui,BODY_PT,if dim { sky.muted } else { sky.foreground },dpr);
                 style.tabular_figures = true;
-                let x = r.0 + r.2 - super::scene::TROUGH_INSET + 12.0;
-                kit::text(ui,&mut pm,&value.to_string(),(x,r.1,super::scene::NUMBER_COLUMN,r.3),Align::Right,&style);
+                kit::text(ui,&mut pm,&value.to_string(),(r.0 + r.2 - 40.0,r.1,40.0,r.3),Align::Right,&style);
             }
             Draw::Mute(row,on) => {
                 // a mute that is on: a danger tint under the button and its icon in danger; nothing else changes
@@ -56,7 +70,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 single_colour_icon(ui,&mut pm,mute_icon(*row),r,colour,opacity,dpr);
             }
             Draw::Combo(text) => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
-            Draw::Switch(text,on) => { kit::pad(&mut pm,r,RADIUS,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+INSET,r.1,r.2-2.0*INSET-62.0,r.3),Align::Left,&t); kit::switch(ui,&mut pm,(r.0+r.2-INSET-50.0,r.1+(r.3-26.0)/2.0,50.0,26.0),*on,true,dpr); }
+            Draw::Switch(text,on) => { kit::pad(&mut pm,r,RADIUS,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+INSET,r.1,r.2-2.0*INSET-48.0,r.3),Align::Left,&t); kit::switch(ui,&mut pm,(r.0,r.1,r.2-INSET,r.3),*on,true,dpr); }
             Draw::Button(text) => kit::text_button(ui,&mut pm,r,text,ButtonKind::Filled,look,dpr),
             Draw::Gear => kit::icon_button(ui,&mut pm,r,Some("Sky-Dark-Icons"),"preferences-system-symbolic",look,dpr),
             Draw::Device(..) => {}
@@ -65,13 +79,13 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
     }
     let devices: Vec<&Item> = scene.items.iter().filter(|item| matches!(item.draw,Draw::Device(..))).collect();
     if let Some(first) = devices.first() {
-        // an opaque list over the menu, down to the menu's lower edge: no half-covered row of the menu shows under it
-        let top = first.rect.1-4.0;
-        let r = (4.0,top,f64::from(WIDTH)-8.0,f64::from(HEIGHT)-4.0-top);
+        // the list: opaque, framed, with a shadow, as wide as its field and as high as its rows
+        let (pad, count) = (super::scene::LIST_PAD, devices.len() as f64);
+        let r = (first.rect.0-pad,first.rect.1-pad,first.rect.2+2.0*pad,count*super::scene::DEVICE_ROW_HEIGHT+2.0*pad);
         for (grow,alpha) in [(6.0,0.05),(4.0,0.10),(2.0,0.18)] {
-            kit::fill(&mut pm,(r.0-grow,r.1-grow+2.0,r.2+2.0*grow,r.3+2.0*grow),8.0+grow,[0,0,0],alpha,dpr);
+            kit::fill(&mut pm,(r.0-grow,r.1-grow+2.0,r.2+2.0*grow,r.3+2.0*grow),RADIUS+grow,[0,0,0],alpha,dpr);
         }
-        kit::boxed(&mut pm,r,8.0,sky.surface_raised,1.0,sky.border,dpr);
+        kit::boxed(&mut pm,r,RADIUS+2.0,sky.surface_raised,1.0,sky.border,dpr);
         for item in devices {
             let r=item.rect;
             let Draw::Device(text,chosen,selected)=&item.draw else { continue };
@@ -103,8 +117,8 @@ fn single_colour_icon(ui: &mut Ui, pm: &mut Pixmap, name: &str, r: kit::R, rgb: 
 #[allow(clippy::too_many_arguments)]
 fn slider(ui: &mut Ui, pm: &mut Pixmap, r: kit::R, fraction: f64, look: Look, dragging: bool, dim: bool, mark: f64, dpr: f64) {
     let sky = ui.sky.clone();
-    let inset = super::scene::TROUGH_INSET;
-    let trough = (r.0 + inset, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 2.0 * inset).max(1.0), 8.0);
+    // the geometry of `kit::slider`: the trough ends 56 px before the box's end, the number stands in the last 40
+    let trough = (r.0 + super::scene::TROUGH_INSET, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
     kit::boxed(pm, trough, 4.0, sky.surface, 1.0, if (look.hover || look.focus || dragging) && !dim { sky.light } else { sky.border }, dpr);
     let travel = trough.2 - 8.0;
     let centre = trough.0 + 4.0 + travel * fraction.clamp(0.0, 1.0);

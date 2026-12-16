@@ -15,16 +15,16 @@ fn menu() -> AudioMenu {
 fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect("rect"); let pos=(r.0+r.2/2.0,r.1+r.3/2.0); m.input(Ev::Button { button:Button::Left,down:true,pos }); m.input(Ev::Button { button:Button::Left,down:false,pos }).1 }
 #[test] fn layout() {
     let s=menu().scene();
-    // the owner's scale: a picture column of ICON + 4, a 36 slider row, its number and a 32 mute button; the field is under the trough
-    assert_eq!(s.rect(&Hit::Picture(0)),Some((12.0,18.0,32.0,32.0))); assert_eq!(s.rect(&Hit::Slider(0)),Some((40.0,16.0,339.0,36.0))); assert_eq!(s.rect(&Hit::Mute(0)),Some((412.0,18.0,32.0,32.0)));
-    assert_eq!(s.rect(&Hit::Combo(0)),Some((51.0,56.0,393.0,32.0)));
-    assert_eq!(s.rect(&Hit::Picture(1)),Some((12.0,104.0,32.0,32.0))); assert_eq!(s.rect(&Hit::Slider(1)),Some((40.0,102.0,339.0,36.0))); assert_eq!(s.rect(&Hit::Combo(1)),Some((51.0,142.0,393.0,32.0)));
+    // the owner's scale: a picture button whose glyph stands at PAD, a 36 slider row from PAD + 28, its number column and a 32 mute button whose glyph ends at width - PAD; the field is under the trough
+    assert_eq!(s.rect(&Hit::Picture(0)),Some((10.0,18.0,32.0,32.0))); assert_eq!(s.rect(&Hit::Slider(0)),Some((44.0,16.0,380.0,36.0))); assert_eq!(s.rect(&Hit::Mute(0)),Some((438.0,18.0,32.0,32.0)));
+    assert_eq!(s.rect(&Hit::Combo(0)),Some((55.0,56.0,409.0,32.0)));
+    assert_eq!(s.rect(&Hit::Picture(1)),Some((10.0,104.0,32.0,32.0))); assert_eq!(s.rect(&Hit::Slider(1)),Some((44.0,102.0,380.0,36.0))); assert_eq!(s.rect(&Hit::Combo(1)),Some((55.0,142.0,409.0,32.0)));
     // one left edge: the plates of the switches reach INSET out of the text column, the footer starts at PAD and ends at width - PAD
-    assert_eq!(s.rect(&Hit::Keysound),Some((8.0,188.0,444.0,36.0))); assert_eq!(s.rect(&Hit::Echo),Some((8.0,228.0,444.0,36.0)));
-    let mixer=s.rect(&Hit::Mixer).expect("mixer"); assert_eq!((mixer.0,mixer.1,mixer.3),(16.0,278.0,32.0)); assert_eq!(s.rect(&Hit::Gear),Some((412.0,278.0,32.0,32.0)));
-    assert_eq!((scene::WIDTH,scene::HEIGHT),(460,326));
+    assert_eq!(s.rect(&Hit::Keysound),Some((8.0,188.0,464.0,36.0))); assert_eq!(s.rect(&Hit::Echo),Some((8.0,228.0,464.0,36.0)));
+    let mixer=s.rect(&Hit::Mixer).expect("mixer"); assert_eq!((mixer.0,mixer.1,mixer.3),(16.0,278.0,32.0)); assert_eq!(s.rect(&Hit::Gear),Some((438.0,278.0,32.0,32.0)));
+    assert_eq!((scene::WIDTH,scene::HEIGHT),(480,326));
     // nothing is outside the menu and the first and last columns are the padding
-    for item in &s.items { assert!(item.rect.0>=4.0 && item.rect.0+item.rect.2<=456.0 && item.rect.1+item.rect.3<=310.0+16.0,"{:?}",item.rect); }
+    for item in &s.items { assert!(item.rect.0>=4.0 && item.rect.0+item.rect.2<=476.0 && item.rect.1+item.rect.3<=310.0+16.0,"{:?}",item.rect); }
 }
 #[test] #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")] fn picture_state_and_mutes() {
     let mut m=menu();
@@ -103,7 +103,7 @@ fn drag_to_the_end(m:&mut AudioMenu) { m.input(Ev::Button { button:Button::Left,
     assert!(m.scene().rect(&Hit::Device(0,6)).is_none());
     m.input(Ev::Wheel { steps:-5.0,pos:(200.0,130.0) });
     assert_eq!(m.combo,Some((0,5,5)));
-    assert_eq!(m.scene().rect(&Hit::Device(0,5)),Some((8.0,92.0,444.0,36.0)));
+    assert_eq!(m.scene().rect(&Hit::Device(0,5)),Some((59.0,96.0,401.0,36.0)));
     click(&mut m,Hit::Device(0,6));
     assert_eq!(m.sent.last(),Some(&AudioCommand::SetSink("sink-6".into())));
     assert!(m.combo.is_none());
@@ -138,13 +138,35 @@ fn switch_text_and_switch_keep_the_one_edge() {
         assert_eq!(r.0+INSET,PAD); assert_eq!(r.0+r.2-INSET,f64::from(scene::WIDTH)-PAD);
     }
 }
-// the number of a slider stands 12 px after the trough and the picture column is the same for the speaker and the microphone
+// the sliders start at PAD + 28 and are 380 long (the power menu's brightness slider has the same x and length), the number
+// column ends a mute button and a gap before the right column, the glyph of the mute button ends on it
 #[test] fn numbers_and_pictures_have_their_columns() {
+    use crate::wayland::kit::scale::{ICON,PAD};
     let s=menu().scene();
-    let trough_end=|row| { let r=s.rect(&Hit::Slider(row)).expect("slider"); r.0+r.2-scene::TROUGH_INSET };
-    assert_eq!(trough_end(0),trough_end(1));
-    assert_eq!(trough_end(0)+12.0+scene::NUMBER_COLUMN+4.0,412.0,"the number column ends at the mute button's gutter");
-    assert_eq!(s.rect(&Hit::Picture(0)).map(|r|r.0),s.rect(&Hit::Picture(1)).map(|r|r.0));
+    for row in 0..2 {
+        let r=s.rect(&Hit::Slider(row)).expect("slider");
+        assert_eq!((r.0,r.2),(44.0,380.0));
+        assert_eq!(r.0+r.2,f64::from(scene::WIDTH)-PAD-32.0-8.0,"the number column ends before the mute button and its gap");
+        let mute=s.rect(&Hit::Mute(row)).expect("mute");
+        assert_eq!(mute.0+(mute.2+ICON)/2.0,f64::from(scene::WIDTH)-PAD,"the mute button's glyph ends at the right column");
+        let picture=s.rect(&Hit::Picture(row)).expect("picture");
+        assert_eq!(picture.0+(picture.2-ICON)/2.0,PAD,"the picture's glyph starts at PAD");
+    }
+}
+// the list is as high as its rows (six at most, scrolling after), as wide as the field and starts at the field's left edge
+#[test] fn device_list_hangs_from_its_field() {
+    use crate::data::audio_menu::AudioDevice;
+    let mut m=menu();
+    m.snapshot.sinks=(0..9).map(|i|AudioDevice { name:format!("sink-{i}"),description:format!("Device {i}") }).collect();
+    m.combo=Some((0,0,0));
+    let s=m.scene();
+    let rows:Vec<_>=s.items.iter().filter(|i|matches!(i.draw,scene::Draw::Device(..))).collect();
+    assert_eq!(rows.len(),6);
+    let field=s.rect(&Hit::Combo(0)).expect("field");
+    assert_eq!(rows[0].rect.0-scene::LIST_PAD,field.0,"the list's left edge is the field's");
+    assert_eq!(rows[0].rect.2+2.0*scene::LIST_PAD,field.2);
+    assert!(rows[0].rect.1>field.1+field.3);
+    m.snapshot.sinks.truncate(3); assert_eq!(m.scene().items.iter().filter(|i|matches!(i.draw,scene::Draw::Device(..))).count(),3,"as high as its rows");
 }
 #[test] #[ignore = "writes pictures for review"] fn pictures_audio_popup() {
     use crate::data::sessionconfig::SessionConfig;

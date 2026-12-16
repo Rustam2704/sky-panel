@@ -103,7 +103,7 @@ fn layout_and_fixed_width() {
     sample.verdict = "Connection is fine".into();
     sample.speed = Some(r#"{"down": 93.44, "up": 41.0, "when": "21:40"}"#.into());
     assert!(menu.set_state(Some(&sample)));
-    assert_eq!(menu.size(&mut ui).1, no_speed + 18, "the last speed test makes room for its line");
+    assert_eq!(menu.size(&mut ui).1, no_speed, "the line of the last speed test is reserved: the height does not change with the first result");
     sample.speed = None;
     assert!(menu.set_state(Some(&sample)));
     assert_eq!(menu.size(&mut ui).1, no_speed);

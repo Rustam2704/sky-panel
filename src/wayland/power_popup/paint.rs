@@ -29,7 +29,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 let baseline = r.1 + (r.3 - run.height) / 2.0 + run.baseline;
                 let width = on_baseline(ui, &mut pm, value, r.0, baseline, &value_style);
                 let (state, health) = caption.split_at(*state_len);
-                let state_style = kit::style(ui, CAPTION_PT, if *charging { sky.success } else { secondary }, dpr);
+                let state_style = kit::style(ui, BODY_PT, if *charging { sky.success } else { secondary }, dpr);
                 let health_style = kit::style(ui, CAPTION_PT, secondary, dpr);
                 let x = r.0 + width + 8.0;
                 let state_width = on_baseline(ui, &mut pm, state, x, baseline, &state_style);
@@ -46,7 +46,11 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
             Draw::BrightnessIcon => kit::icon(ui, &mut pm, Some("Sky-Dark-Icons"), "display-brightness-symbolic", r, ICON as u32, dpr),
             Draw::Slider { percent } => {
                 let is_dragging = matches!(item.hit,Some(Hit::Slider(index)) if dragging == Some(index));
-                kit::slider(ui, &mut pm, r, f64::from(percent.saturating_sub(1)) / 99.0, &percent.to_string(), look, is_dragging, None, dpr);
+                // the number is drawn here, in BODY and in cells of its own, in the last 40 px of the box (as the sound menu's)
+                kit::slider(ui, &mut pm, r, f64::from(percent.saturating_sub(1)) / 99.0, "", look, is_dragging, None, dpr);
+                let mut style = kit::style(ui, BODY_PT, sky.foreground, dpr);
+                style.tabular_figures = true;
+                kit::text(ui, &mut pm, &percent.to_string(), (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
             }
             Draw::Mode { title, description, chosen, runs, enabled } => {
                 if *chosen { kit::chosen_row(&mut pm, r, &sky, dpr); }
@@ -58,24 +62,23 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 let description_style = kit::style(ui, CAPTION_PT, caption_colour, dpr);
                 let (top, bottom) = ((r.1 + 6.0, 22.0), (r.1 + 6.0 + 22.0, 16.0));
                 kit::text(ui, &mut pm, title, (x, top.0, width, top.1), Align::Left, &title_style);
-                // under Auto: what runs now, " → Eco", after the description (the description is cut, never the answer)
-                let mut room = width;
+                // on the Auto row: what runs now, "→ Eco", at the right end of the name line (the description is never cut for it)
                 if let Some(name) = runs {
                     let suffix_style = kit::style(ui, CAPTION_PT, if *enabled { sky.light } else { sky.muted }, dpr);
-                    let suffix = format!(" → {name}");
+                    let run = ui.shape(title, &title_style);
+                    let baseline = top.0 + (top.1 - run.height) / 2.0 + run.baseline;
+                    let suffix = format!("→ {name}");
                     let suffix_width = ui.shape(&suffix, &suffix_style).width;
-                    room = (width - suffix_width).max(0.0);
-                    let fitted = kit::fit(ui, description, &description_style, room);
-                    let used = ui.shape(&fitted, &description_style).width;
-                    kit::text(ui, &mut pm, &suffix, (x + used, bottom.0, suffix_width, bottom.1), Align::Left, &suffix_style);
+                    on_baseline(ui, &mut pm, &suffix, x + width - suffix_width, baseline, &suffix_style);
                 }
-                kit::text(ui, &mut pm, description, (x, bottom.0, room, bottom.1), Align::Left, &description_style);
+                kit::text(ui, &mut pm, description, (x, bottom.0, width, bottom.1), Align::Left, &description_style);
             }
             Draw::Switch { label, on } => {
                 kit::pad(&mut pm, r, RADIUS, look, &sky, dpr);
                 let style = kit::style(ui, BODY_PT, sky.foreground, dpr);
-                kit::text(ui, &mut pm, label, (r.0 + INSET, r.1, r.2 - 2.0 * INSET - 62.0, r.3), Align::Left, &style);
-                kit::switch(ui, &mut pm, (r.0 + r.2 - INSET - 50.0, r.1 + (r.3 - 26.0) / 2.0, 50.0, 26.0), *on, true, dpr);
+                kit::text(ui, &mut pm, label, (r.0 + INSET, r.1, r.2 - 2.0 * INSET - 48.0, r.3), Align::Left, &style);
+                // the switch ends at the right column, width - PAD (the plate reaches INSET beyond it)
+                kit::switch(ui, &mut pm, (r.0, r.1, r.2 - INSET, r.3), *on, true, dpr);
             }
             Draw::Button { label, danger } => kit::text_button(ui, &mut pm, r, label, if *danger { ButtonKind::Danger } else { ButtonKind::Ghost }, look, dpr),
             Draw::Gear => kit::icon_button(ui, &mut pm, r, Some("Sky-Dark-Icons"), "preferences-system-symbolic", look, dpr),

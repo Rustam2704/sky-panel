@@ -133,7 +133,7 @@ impl AudioMenu {
     }
     fn scroll_combo(&mut self, steps: f64) -> bool {
         let Some((kind,offset,selected))=self.combo else { return false };
-        let (_, visible) = scene::combo_layout(kind);
+        let (_, visible) = scene::combo_layout(kind, self.devices(kind).len());
         let max = self.devices(kind).len().saturating_sub(visible);
         let new = (offset as i64 - steps.round() as i64).clamp(0,max as i64) as usize;
         let selected = selected.clamp(new, (new + visible.saturating_sub(1)).min(self.devices(kind).len().saturating_sub(1)));
@@ -195,7 +195,7 @@ impl MenuBody for AudioMenu {
                 MenuKey::Escape => { self.combo=None; return (true,After::Nothing); }
                 MenuKey::Up | MenuKey::Down if len>0 => {
                     let selected=if key==MenuKey::Up { selected.saturating_sub(1) } else { (selected+1).min(len-1) };
-                    let (_,visible)=scene::combo_layout(kind);
+                    let (_,visible)=scene::combo_layout(kind,len);
                     let offset=if selected<offset { selected } else if selected>=offset+visible { selected+1-visible } else { offset };
                     self.combo=Some((kind,offset,selected)); return (true,After::Nothing);
                 }
