@@ -3,6 +3,7 @@
   "lang.self": "English",
   "_g1": "Weather",
   "weather.forecast.title": "{0} · hourly, next 24 h",
+  "weather.forecast.subtitle": "hourly, next 24 h",
   "weather.loading": "Loading…",
   "weather.no_data": "No data",
   "weather.updated": "Open-Meteo · updated {0}",

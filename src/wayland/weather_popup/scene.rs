@@ -1,9 +1,9 @@
 //! Geometry shared by the weather picture and its input handling.
 
 use crate::data::weather_menu::{City, Row};
-use crate::wayland::kit::{R, inside, scale};
+use crate::wayland::kit::{R, inside, row_plate, scale};
 
-/// The menu's width: `PAD` + the list + `PAD`; the longest footer of the three languages still fits beside its two buttons.
+/// The menu's width: `PAD` + the list + `PAD`; the footer text and the two ghost buttons share the last line.
 pub const WIDTH: i32 = 440;
 const CONTENT: f64 = WIDTH as f64 - 2.0 * scale::PAD;
 /// The weather picture beside each hour (the setup pictures are 128 px; they stay readable at this size).
@@ -13,17 +13,24 @@ pub const ROW_H: f64 = scale::ROW + scale::GAP;
 pub const STRIDE: f64 = ROW_H + scale::GAP;
 /// Rows in view before the list scrolls.
 const VISIBLE: f64 = 9.0;
-/// The scroll bar's strip at the right of the list: a thin bar is drawn inside it, the whole strip takes the pointer.
+/// The scroll bar's strip at the right of the list: the bar is drawn in the `INSET` field right of the numbers (which end at
+/// `WIDTH - PAD`), the whole strip takes the pointer.
 pub const BAR_STRIP: f64 = 10.0;
-/// Air on each side of a text button's label.
-pub const BUTTON_AIR: f64 = 12.0;
+/// The list's own left edge: its row plates reach `INSET` out of the text column.
+const LIST_X: f64 = scale::PAD - scale::INSET;
+/// The list's width: from plate edge to plate edge.
+const LIST_W: f64 = WIDTH as f64 - 2.0 * LIST_X;
+/// The fade at the cut edge of a scrolled list (instead of a half row).
+pub const FADE: f64 = 12.0;
+/// The back button of the place page: it sticks out of the text column so that its icon starts at `PAD`.
+const BACK_X: f64 = scale::PAD - (scale::BUTTON - scale::ICON) / 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit { Location, More, Viewport, Bar, Search, WifiUpdate, City(usize), Back }
 
 #[derive(Clone, Debug)]
-pub struct Texts { pub title: String, pub caption: String, pub fetching: String, pub footer: String, pub status: String,
-    pub update: String, pub more: String }
+/// `footer`: what the footer line says now, the last action's status or else "Open-Meteo · updated …".
+pub struct Texts { pub title: String, pub caption: String, pub fetching: String, pub footer: String, pub update: String, pub more: String }
 
 #[derive(Clone, Debug)]
 pub struct RowBox { pub data: Row, pub rect: R, pub time: R, pub icon: R, pub condition: R, pub temperature: R }
@@ -32,19 +39,29 @@ pub struct RowBox { pub data: Row, pub rect: R, pub time: R, pub icon: R, pub co
 pub struct LocationScene {
     pub title: R, pub entry: R, pub update: R, pub rows: Vec<(City, R)>,
     pub message: Option<R>, pub status: Option<R>, pub back: R,
+    /// the row of the current place (one, even when several cities carry the same name)
+    pub chosen: Option<usize>,
     pub title_text: String, pub placeholder: String, pub update_text: String,
-    pub message_text: String, pub status_text: String, pub back_text: String,
+    pub message_text: String, pub status_text: String,
     pub current_place: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct Scene {
     pub title: R, pub caption: R, pub list: Option<R>, pub viewport: Option<R>, pub fetching: Option<R>, pub rows: Vec<RowBox>,
-    pub footer: R, pub status: Option<R>, pub update: R, pub more: R, pub height: i32,
+    pub footer: R, pub update: R, pub more: R, pub height: i32,
     pub content: f64, pub scroll: f64, pub texts: Texts, pub location: Option<LocationScene>,
 }
 
 impl Scene {
+    /// The list's top edge cuts a row (the list is scrolled between two rows).
+    pub fn cut_top(&self) -> bool { let r = self.scroll % STRIDE; r > 0.5 && r < ROW_H - 0.5 }
+    /// The list's bottom edge cuts a row.
+    pub fn cut_bottom(&self) -> bool {
+        let Some(list) = self.list else { return false };
+        let r = (self.scroll + list.3) % STRIDE;
+        r > 0.5 && r < ROW_H - 0.5
+    }
     pub fn max_scroll(&self) -> f64 { self.list.map_or(0.0, |r| (self.content - r.3).max(0.0)) }
     pub fn slider(&self) -> Option<R> {
         let list = self.list?;
@@ -71,69 +88,67 @@ impl Scene {
     }
 }
 
-/// A text button of the width its label needs.
-fn button_width(label: f64) -> f64 { label + 2.0 * BUTTON_AIR }
-
-pub fn build(rows: Option<&[Row]>, texts: Texts, scroll: f64, labels: (f64, f64)) -> Scene {
+/// `buttons`: the widths of the Location and the more buttons ([`kit::text_button_width`]).
+pub fn build(rows: Option<&[Row]>, texts: Texts, scroll: f64, buttons: (f64, f64)) -> Scene {
     let title = (scale::PAD, scale::PAD, CONTENT, 18.0);
     let caption = (scale::PAD, title.1 + title.3 + 2.0, CONTENT, 14.0);
     let top = caption.1 + caption.3 + scale::GAP * 3.0;
     let (list, viewport, fetching, row_boxes, content, end) = if let Some(rows) = rows {
         let list_h = VISIBLE * STRIDE - scale::GAP;
-        let list = (scale::PAD, top, CONTENT, list_h);
-        let view_w = CONTENT - BAR_STRIP;
-        let viewport = (scale::PAD, top, view_w, list_h);
+        let list = (LIST_X, top, LIST_W, list_h);
+        let viewport = list;
         let content = (rows.len() as f64 * STRIDE - scale::GAP).max(0.0);
-        let inner = 12.0;
+        // inside a plate the text starts at INSET (= PAD of the menu) and the numbers end INSET before its edge
+        let inset = scale::INSET;
         let time_w = 44.0;
-        let icon_x = inner + time_w + 8.0;
+        let icon_x = inset + time_w + 8.0;
         let temp_w = 64.0;
         let text_x = icon_x + ICON + 12.0;
         let boxes = rows.iter().enumerate().map(|(i, data)| {
             let y = i as f64 * STRIDE;
-            RowBox { data: data.clone(), rect: (0.0, y, view_w, ROW_H), time: (inner, y, time_w, ROW_H),
+            let plate = row_plate(f64::from(WIDTH), y, ROW_H);
+            RowBox { data: data.clone(), rect: (plate.0 - LIST_X, plate.1, plate.2, plate.3), time: (inset, y, time_w, ROW_H),
                 icon: (icon_x, y + (ROW_H - ICON) / 2.0, ICON, ICON),
-                condition: (text_x, y, (view_w - inner - temp_w - 8.0 - text_x).max(0.0), ROW_H),
-                temperature: (view_w - inner - temp_w, y, temp_w, ROW_H) }
+                condition: (text_x, y, (LIST_W - inset - temp_w - 8.0 - text_x).max(0.0), ROW_H),
+                temperature: (LIST_W - inset - temp_w, y, temp_w, ROW_H) }
         }).collect();
         (Some(list), Some(viewport), None, boxes, content, list.1 + list.3)
     } else {
         let fetching = (scale::PAD, top, CONTENT, 16.0);
         (None, None, Some(fetching), Vec::new(), 0.0, fetching.1 + fetching.3)
     };
-    // the status says what the last Location action did; it stands over the buttons row it belongs to
-    let status = (!texts.status.is_empty()).then_some((scale::PAD, end + scale::GROUP, CONTENT, 14.0));
-    let buttons_y = status.map_or(end + scale::GROUP, |r| r.1 + r.3 + scale::GAP);
-    let more_w = button_width(labels.1);
-    let update_w = button_width(labels.0);
-    let more = (scale::PAD + CONTENT - more_w, buttons_y, more_w, scale::BUTTON);
-    let update = (more.0 - scale::GAP - update_w, buttons_y, update_w, scale::BUTTON);
+    // one line: the footer text (the status of the last Location action takes the place of "updated …") and the two buttons
+    let buttons_y = end + scale::GROUP;
+    let more = (scale::PAD + CONTENT - buttons.1, buttons_y, buttons.1, scale::BUTTON);
+    let update = (more.0 - scale::GAP - buttons.0, buttons_y, buttons.0, scale::BUTTON);
     let footer = (scale::PAD, buttons_y, (update.0 - scale::GAP - scale::PAD).max(0.0), scale::BUTTON);
     let height = (buttons_y + scale::BUTTON + scale::PAD).ceil() as i32;
     let scroll = scroll.clamp(0.0, (content - list.map_or(0.0, |r| r.3)).max(0.0));
-    Scene { title, caption, list, viewport, fetching, rows: row_boxes, footer, status, update, more, height, content, scroll, texts,
+    Scene { title, caption, list, viewport, fetching, rows: row_boxes, footer, update, more, height, content, scroll, texts,
         location: None }
 }
 
-/// The page for choosing the place: the title, the search field, "Update", the cities, "Back". `widths` are the text widths of
-/// the Update and Back labels.
-pub fn build_location(mut scene: Scene, mut page: LocationScene, widths: (f64, f64)) -> Scene {
-    page.title = (scale::PAD, scale::PAD, CONTENT, 18.0);
-    page.entry = (scale::PAD, page.title.1 + page.title.3 + scale::GROUP - 2.0, CONTENT, scale::ROW);
-    page.update = (scale::PAD, page.entry.1 + page.entry.3 + scale::GAP * 2.0, button_width(widths.0), scale::BUTTON);
+/// The page for choosing the place: the back button and the title, the search field, "Update", the cities. `update_w` is the width
+/// of the Update button.
+pub fn build_location(mut scene: Scene, mut page: LocationScene, update_w: f64) -> Scene {
+    let header = scale::BUTTON;
+    page.back = (BACK_X, scale::PAD, scale::BUTTON, scale::BUTTON);
+    let title_x = BACK_X + scale::BUTTON + 4.0;
+    page.title = (title_x, scale::PAD, WIDTH as f64 - scale::PAD - title_x, header);
+    page.entry = (scale::PAD, scale::PAD + header + scale::GROUP, CONTENT, scale::ROW);
+    page.update = (scale::PAD, page.entry.1 + page.entry.3 + scale::GROUP, update_w, scale::BUTTON);
     // the status says what came of Update or a choice ("not found by Wi-Fi … choose a city:"): it stands above the list it
     // points to
     let list_top = page.update.1 + page.update.3 + scale::GROUP;
     page.status = (!page.status_text.is_empty()).then_some((scale::PAD, list_top, CONTENT, 14.0));
     let rows_y = page.status.map_or(list_top, |r| r.1 + r.3 + scale::GAP * 2.0);
     for (i, (_, rect)) in page.rows.iter_mut().enumerate() {
-        *rect = (scale::PAD, rows_y + i as f64 * (scale::ROW + scale::GAP), CONTENT, scale::ROW);
+        *rect = row_plate(f64::from(WIDTH), rows_y + i as f64 * (scale::ROW + scale::GAP), scale::ROW);
     }
+    page.chosen = page.rows.iter().position(|(city, _)| city.place() == page.current_place);
     let end = if page.rows.is_empty() { rows_y + 14.0 } else { rows_y + page.rows.len() as f64 * (scale::ROW + scale::GAP) - scale::GAP };
     page.message = page.rows.is_empty().then_some((scale::PAD, rows_y, CONTENT, 14.0));
-    let back_y = end + scale::GROUP;
-    page.back = (scale::PAD, back_y, button_width(widths.1), scale::BUTTON);
-    scene.height = (back_y + scale::BUTTON + scale::PAD).ceil() as i32;
+    scene.height = (end + scale::PAD).ceil() as i32;
     scene.list = None;
     scene.viewport = None;
     scene.rows.clear();

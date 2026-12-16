@@ -9,7 +9,6 @@ use serde_json::Value;
 use tiny_skia::Pixmap;
 
 use super::input::{Button, Ev};
-use super::kit::scale;
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
 use super::text_input::Change;
@@ -194,20 +193,15 @@ impl WeatherMenu {
 
 impl MenuBody for WeatherMenu {
     fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
-        let style = super::kit::style(ui, scale::BODY_PT, ui.sky.foreground, 1.0);
         let update = self.strings.t("weather.location").to_string();
         let more = format!("{} ↗", self.strings.t("weather.more"));
-        let labels = (ui.shape(&update, &style).width, ui.shape(&more, &style).width);
-        // the forecast title is "<place> · <what the list shows>": the place is the heading, the rest its caption
-        let heading = self.strings.t1("weather.forecast.title", &self.place);
-        let (title, caption) = match heading.strip_prefix(self.place.as_str()) {
-            Some(rest) => (self.place.clone(), rest.trim_start_matches([' ', '·']).to_string()),
-            None => (heading, String::new()),
-        };
-        let texts = Texts { title, caption,
-            fetching: self.strings.t("weather.fetching").to_string(), footer: self.updated.clone(),
-            status: self.status.clone(), update, more };
-        let mut scene = scene::build(self.rows.as_deref(), texts, self.scroll, labels);
+        let buttons = (super::kit::text_button_width(ui, &update), super::kit::text_button_width(ui, &more));
+        // the place is the heading, what the list shows its caption; the footer line is the status of the last Location action
+        // while there is one, else when the weather was updated
+        let footer = if self.status.is_empty() { self.updated.clone() } else { self.status.clone() };
+        let texts = Texts { title: self.place.clone(), caption: self.strings.t("weather.forecast.subtitle").to_string(),
+            fetching: self.strings.t("weather.fetching").to_string(), footer, update, more };
+        let mut scene = scene::build(self.rows.as_deref(), texts, self.scroll, buttons);
         if self.page == Page::Location {
             let message = if self.search.value.trim().chars().count() < 2 {
                 self.strings.t("weather.location.hint").to_string()
@@ -215,15 +209,15 @@ impl MenuBody for WeatherMenu {
             else if let Some(error) = &self.search_error { error.clone() }
             else { self.strings.t("weather.location.nothing").to_string() };
             scene = scene::build_location(scene, scene::LocationScene {
-                title: (0.0, 0.0, 0.0, 0.0), entry: (0.0, 0.0, 0.0, 0.0), update: (0.0, 0.0, 0.0, 0.0),
+                title: (0.0, 0.0, 0.0, 0.0), entry: (0.0, 0.0, 0.0, 0.0), update: (0.0, 0.0, 0.0, 0.0), chosen: None,
                 rows: self.cities.iter().take(10).cloned().map(|city| (city, (0.0, 0.0, 0.0, 0.0))).collect(),
                 message: None, status: None, back: (0.0, 0.0, 0.0, 0.0),
                 title_text: self.strings.t1("weather.location.title", &self.place),
                 placeholder: self.strings.t("weather.location.search").to_string(),
                 update_text: self.strings.t("weather.location.update").to_string(), message_text: message,
-                status_text: self.status.clone(), back_text: self.strings.t("common.back").to_string(),
+                status_text: self.status.clone(),
                 current_place: self.place.clone(),
-            }, (ui.shape(self.strings.t("weather.location.update"), &style).width, ui.shape(self.strings.t("common.back"), &style).width));
+            }, super::kit::text_button_width(ui, self.strings.t("weather.location.update")));
         }
         self.scroll = scene.scroll;
         let size = (scene::WIDTH, scene.height);
