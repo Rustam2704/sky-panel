@@ -411,13 +411,14 @@ fn scheme_text_colour(svg: &str, hex: &str) -> String {
 // ----------------------------------------------------------------------------------------------------------------------------------
 // shadows and buffers
 
-/// Premultiplied RGBA of a pixmap as wl_shm ARGB8888 (little endian: B, G, R, A).
-fn argb_bytes(pm: &Pixmap) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pm.data().len());
-    for px in pm.pixels() {
-        out.extend_from_slice(&[px.blue(), px.green(), px.red(), px.alpha()]);
+/// Premultiplied RGBA bytes `src` written into `dst` as wl_shm ARGB8888 (little endian: B, G, R, A): red and blue swap places
+/// in each pixel. Whole words, no allocation: this runs over the whole window on every frame (3375 × 2363 px at scale 2.25).
+fn write_argb(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let swapped = (v & 0xFF00_FF00) | ((v & 0xFF) << 16) | ((v >> 16) & 0xFF);
+        d.copy_from_slice(&swapped.to_le_bytes());
     }
-    out
 }
 
 /// A wl_shm buffer holding `pm`.
@@ -425,8 +426,8 @@ pub fn buffer_of(pool: &mut SlotPool, pm: &Pixmap) -> Option<Buffer> {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).ok()?;
     // the pool may hand out a slot rounded up to its alignment: the picture fills the first `w * h * 4` bytes
-    let bytes = argb_bytes(pm);
-    canvas.get_mut(..bytes.len())?.copy_from_slice(&bytes);
+    let src = pm.data();
+    write_argb(src, canvas.get_mut(..src.len())?);
     Some(buffer)
 }
 
@@ -1222,6 +1223,14 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_shm_bytes_are_each_pixel_with_red_and_blue_swapped() {
+        let src = [1u8, 2, 3, 4, 0xff, 0x80, 0x00, 0xff];
+        let mut dst = [0u8; 8];
+        super::write_argb(&src, &mut dst);
+        assert_eq!(dst, [3, 2, 1, 4, 0x00, 0x80, 0xff, 0xff]);
+    }
+
     #[test]
     fn a_symbolic_icon_takes_the_text_colour_through_its_own_stylesheet_rule() {
         let svg = r#"<svg><style id="current-color-scheme">.ColorScheme-Text { color:#444444; } .ColorScheme-Highlight { color:#4285f4; }</style><path style="fill:currentColor" class="ColorScheme-Text"/></svg>"#;
