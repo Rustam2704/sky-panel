@@ -414,10 +414,12 @@ fn scheme_text_colour(svg: &str, hex: &str) -> String {
 /// Premultiplied RGBA bytes `src` written into `dst` as wl_shm ARGB8888 (little endian: B, G, R, A): red and blue swap places
 /// in each pixel. Whole words, no allocation: this runs over the whole window on every frame (3375 × 2363 px at scale 2.25).
 fn write_argb(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    let (src, _) = src.as_chunks::<4>();
+    let (dst, _) = dst.as_chunks_mut::<4>();
+    for (s, d) in src.iter().zip(dst.iter_mut()) {
+        let v = u32::from_le_bytes(*s);
         let swapped = (v & 0xFF00_FF00) | ((v & 0xFF) << 16) | ((v >> 16) & 0xFF);
-        d.copy_from_slice(&swapped.to_le_bytes());
+        *d = swapped.to_le_bytes();
     }
 }
 
