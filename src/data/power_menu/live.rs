@@ -15,6 +15,17 @@ const INPUT_PATH: &str = "/org/kde/KWin/InputDevice";
 const INPUT_MANAGER: &str = "org.kde.KWin.InputDeviceManager";
 const INPUT_DEVICE: &str = "org.kde.KWin.InputDevice";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const LOGIND: &str = "org.freedesktop.login1";
+const LOGIND_USER_SELF: &str = "/org/freedesktop/login1/user/self";
+const LOGIND_USER: &str = "org.freedesktop.login1.User";
+const LOGIND_SESSION: &str = "org.freedesktop.login1.Session";
+/// Where the kernel lists the backlights.
+const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
+/// The lower-screen backlights the panel serves itself, because PowerDevil does not take them: (sysfs name, label). The ScreenPad's
+/// is asus-wmi's raw backlight, written through logind (no root).
+const OWN_BACKLIGHTS: [(&str, &str); 1] = [("asus_screenpad", "ScreenPad")];
+/// A display of the menu that is one of [`OWN_BACKLIGHTS`] is named `backlight:<sysfs name>`.
+const OWN_PREFIX: &str = "backlight:";
 /// TLP's record of the profile it applied last (`tlp-func-base`: `PWRRUNFILE=$RUNDIR/last_pwr`, written by `write_sysf`, removed
 /// by `rm -f`): the active profile the menu shows. No bus signal tells of it, so its changes come from [`FileWatch`].
 const TLP_STATE: &str = "/run/tlp/last_pwr";
@@ -22,15 +33,32 @@ const TLP_STATE: &str = "/run/tlp/last_pwr";
 const TLP_CONFIG: &str = "/run/tlp/run.conf";
 fn err(error: impl std::fmt::Display) -> String { error.to_string() }
 
-pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>> }
+pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>>, system: OnceLock<Mutex<Option<Connection>>> }
 impl SystemPowerBus {
     /// Defer connection until the worker calls a method.
-    pub fn new() -> Self { Self { connection: OnceLock::new() } }
+    pub fn new() -> Self { Self { connection: OnceLock::new(), system: OnceLock::new() } }
     fn connection(&self) -> Result<Connection, String> {
         let lock = self.connection.get_or_init(|| Mutex::new(None));
         let mut connection = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if connection.is_none() { *connection = Some(crate::dbus::connect_session().map_err(err)?); }
         connection.clone().ok_or_else(|| "session bus unavailable".to_string())
+    }
+    /// The system bus, opened on the first backlight write and kept (logind lives there).
+    fn system_connection(&self) -> Result<Connection, String> {
+        let lock = self.system.get_or_init(|| Mutex::new(None));
+        let mut connection = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if connection.is_none() { *connection = Some(crate::dbus::connect_system().map_err(err)?); }
+        connection.clone().ok_or_else(|| "system bus unavailable".to_string())
+    }
+    /// logind's `Session.SetBrightness("backlight", name, raw)` on the user's graphical session. The panel is a user service, so
+    /// `session/auto` is not its session: the session is the `Display` of `user/self`.
+    fn set_own_backlight(&self, name: &str, raw: i32) -> Result<(), String> {
+        let connection = self.system_connection()?;
+        let user = Proxy::new(&connection, LOGIND, LOGIND_USER_SELF, LOGIND_USER).map_err(err)?;
+        let (id, session): (String, zbus::zvariant::OwnedObjectPath) = user.get_property("Display").map_err(err)?;
+        if id.is_empty() || session.as_str() == "/" { return Err("the user has no graphical session".into()); }
+        let session = Proxy::new(&connection, LOGIND, session, LOGIND_SESSION).map_err(err)?;
+        session.call("SetBrightness", &("backlight", name, u32::try_from(raw.max(0)).unwrap_or(0))).map_err(err)
     }
     /// Unique destinations prevent auto-start even if a service exits after the owner check.
     fn owner(connection: &Connection, service: &str) -> Result<Option<String>, String> {
@@ -41,6 +69,25 @@ impl SystemPowerBus {
     }
     fn proxy<'a>(connection: &'a Connection, owner: &'a str, path: &'a str, interface: &'a str) -> Result<Proxy<'a>, String> {
         Proxy::new(connection, owner, path, interface).map_err(err)
+    }
+    /// PowerDevil's displays (none while it is absent).
+    fn powerdevil_displays(&self) -> Result<Vec<Display>, String> {
+        let connection = self.connection()?;
+        let Some(owner) = Self::owner(&connection, BRIGHTNESS)? else { return Ok(Vec::new()); };
+        let root = Self::proxy(&connection, &owner, BRIGHTNESS_PATH, BRIGHTNESS)?;
+        let names: Vec<String> = root.get_property("DisplaysDBusNames").map_err(err)?;
+        let mut displays = Vec::with_capacity(names.len());
+        for name in names {
+            let path = Self::display_path(&name);
+            let display = Self::proxy(&connection, &owner, &path, DISPLAY_IFACE)?;
+            displays.push(Display {
+                label: display.get_property("Label").map_err(err)?,
+                internal: display.get_property("IsInternal").map_err(err)?,
+                brightness: display.get_property("Brightness").map_err(err)?,
+                max: display.get_property("MaxBrightness").map_err(err)?, name,
+            });
+        }
+        Ok(displays)
     }
     fn display_path(name: &str) -> String { format!("{BRIGHTNESS_PATH}/{name}") }
     fn input_path(name: &str) -> String { format!("{INPUT_PATH}/{name}") }
@@ -62,6 +109,28 @@ pub(super) fn tlp_profile(last_pwr: &str, run_conf: Option<&str>) -> Option<Prof
     Some(Profile { active, assigned })
 }
 fn read_number(path: &Path) -> Option<u64> { fs::read_to_string(path).ok()?.trim().parse().ok() }
+
+/// The sysfs name of an own backlight a menu display is named after.
+fn own_name(display: &str) -> Option<&'static str> {
+    let name = display.strip_prefix(OWN_PREFIX)?;
+    OWN_BACKLIGHTS.iter().map(|(sysfs, _)| *sysfs).find(|sysfs| *sysfs == name)
+}
+/// The own backlights present under `root` (`/sys/class/backlight`), read now: `<name>/brightness` and `<name>/max_brightness`.
+/// One whose files are missing or unreadable is left out.
+pub(super) fn own_backlights(root: &Path) -> Vec<Display> {
+    OWN_BACKLIGHTS.iter().filter_map(|(name, label)| {
+        let read = |file: &str| read_number(&root.join(name).join(file)).and_then(|n| i32::try_from(n).ok());
+        let (brightness, max) = (read("brightness")?, read("max_brightness")?);
+        Some(Display { name: format!("{OWN_PREFIX}{name}"), label: (*label).into(), internal: true, brightness, max })
+    }).collect()
+}
+/// PowerDevil's displays with the own ones right after the first internal display (the main screen), at the front when there is
+/// none: the menu gives a second internal display the lower screen's picture.
+pub(super) fn with_own(mut displays: Vec<Display>, own: Vec<Display>) -> Vec<Display> {
+    let at = displays.iter().position(|d| d.internal).map_or(0, |i| i + 1);
+    displays.splice(at..at, own);
+    displays
+}
 
 pub(super) fn health(full: Option<u64>, design: Option<u64>) -> Option<u32> {
     let (full, design) = (i64::try_from(full?).ok()?, i64::try_from(design?).ok()?);
@@ -106,22 +175,7 @@ impl PowerBus for SystemPowerBus {
         Ok(paths.first().map(|path| battery_at(path)))
     }
     fn displays(&self) -> Result<Vec<Display>, String> {
-        let connection = self.connection()?;
-        let Some(owner) = Self::owner(&connection, BRIGHTNESS)? else { return Ok(Vec::new()); };
-        let root = Self::proxy(&connection, &owner, BRIGHTNESS_PATH, BRIGHTNESS)?;
-        let names: Vec<String> = root.get_property("DisplaysDBusNames").map_err(err)?;
-        let mut displays = Vec::with_capacity(names.len());
-        for name in names {
-            let path = Self::display_path(&name);
-            let display = Self::proxy(&connection, &owner, &path, DISPLAY_IFACE)?;
-            displays.push(Display {
-                label: display.get_property("Label").map_err(err)?,
-                internal: display.get_property("IsInternal").map_err(err)?,
-                brightness: display.get_property("Brightness").map_err(err)?,
-                max: display.get_property("MaxBrightness").map_err(err)?, name,
-            });
-        }
-        Ok(displays)
+        Ok(with_own(self.powerdevil_displays()?, own_backlights(Path::new(BACKLIGHT_ROOT))))
     }
     fn input_devices(&self) -> Result<Vec<InputDevice>, String> {
         let connection = self.connection()?;
@@ -143,6 +197,7 @@ impl PowerBus for SystemPowerBus {
         Ok(devices)
     }
     fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String> {
+        if let Some(name) = own_name(display) { return self.set_own_backlight(name, raw); }
         let connection = self.connection()?;
         let owner = Self::owner(&connection, BRIGHTNESS)?.ok_or_else(|| "brightness service absent".to_string())?;
         let path = Self::display_path(display);
@@ -344,5 +399,64 @@ mod health_tests {
         assert_eq!(crate::data::sysfs::battery_health(985, 1000), Some(98));
         assert_eq!(health(Some(985), Some(1000)), Some(98));
         assert_eq!(health(Some(100), Some(0)), None);
+    }
+}
+
+#[cfg(test)]
+mod own_backlight_tests {
+    use super::{Display, own_backlights, own_name, with_own};
+
+    fn pad(root: &crate::scratch::ScratchDir, brightness: &str, max: &str) {
+        let dir = root.join("asus_screenpad");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("brightness"), brightness).unwrap();
+        std::fs::write(dir.join("max_brightness"), max).unwrap();
+    }
+    fn display(name: &str, internal: bool) -> Display { Display { name: name.into(), label: name.into(), internal, brightness: 1, max: 100 } }
+    fn names(displays: &[Display]) -> Vec<&str> { displays.iter().map(|d| d.name.as_str()).collect() }
+
+    #[test]
+    fn the_screenpad_is_read_from_its_backlight_directory() {
+        let root = crate::scratch::ScratchDir::new("own-backlight-present");
+        pad(&root, "1\n", "255\n");
+        // another backlight in the same directory is not the panel's to serve
+        std::fs::create_dir_all(root.join("intel_backlight")).unwrap();
+        assert_eq!(own_backlights(&root), [Display { name: "backlight:asus_screenpad".into(), label: "ScreenPad".into(), internal: true, brightness: 1, max: 255 }]);
+        // read at every call: the next value shows
+        pad(&root, "200\n", "255\n");
+        assert_eq!(own_backlights(&root)[0].brightness, 200);
+    }
+
+    #[test]
+    fn an_absent_or_unreadable_backlight_is_left_out() {
+        let root = crate::scratch::ScratchDir::new("own-backlight-absent");
+        assert!(own_backlights(&root).is_empty(), "no directory");
+        assert!(own_backlights(&root.join("nowhere")).is_empty(), "no root");
+        pad(&root, "garbage", "255");
+        assert!(own_backlights(&root).is_empty(), "unreadable value");
+        pad(&root, "1", "255");
+        std::fs::remove_file(root.join("asus_screenpad").join("max_brightness")).unwrap();
+        assert!(own_backlights(&root).is_empty(), "no maximum");
+    }
+
+    #[test]
+    fn the_screenpad_comes_right_after_the_main_screen() {
+        let own = vec![display("backlight:asus_screenpad", true)];
+        let listed = with_own(vec![display("display0", true), display("display5", false)], own.clone());
+        assert_eq!(names(&listed), ["display0", "backlight:asus_screenpad", "display5"]);
+        // no internal display: at the front
+        assert_eq!(names(&with_own(vec![display("display5", false)], own.clone())), ["backlight:asus_screenpad", "display5"]);
+        // PowerDevil absent
+        assert_eq!(names(&with_own(Vec::new(), own.clone())), ["backlight:asus_screenpad"]);
+        // nothing of its own: PowerDevil's list as it is
+        assert_eq!(names(&with_own(vec![display("display0", true)], Vec::new())), ["display0"]);
+    }
+
+    #[test]
+    fn only_a_listed_backlight_goes_to_logind() {
+        assert_eq!(own_name("backlight:asus_screenpad"), Some("asus_screenpad"));
+        assert_eq!(own_name("backlight:intel_backlight"), None);
+        assert_eq!(own_name("display0"), None);
+        assert_eq!(own_name("asus_screenpad"), None);
     }
 }

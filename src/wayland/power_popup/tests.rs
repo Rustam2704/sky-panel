@@ -18,10 +18,12 @@ fn owner_facts() -> Vec<OutputFacts> {
 }
 fn display(name: &str, label: &str, internal: bool) -> Display { Display { name: name.into(), label: label.into(), internal, brightness: 50, max: 100 } }
 fn touch(device: &str, output: &str) -> Touchscreen { Touchscreen { device: device.into(), output: output.into(), on: true } }
-/// The owner's menu: two displays, two touchscreens (the main screen's and the ScreenPad's).
+/// The owner's menu: three displays (the main screen, the ScreenPad's own backlight, the monitor), two touchscreens (the main screen's and the ScreenPad's).
 fn owner_menu() -> PowerMenu {
     let mut menu = menu(0, None);
-    menu.snapshot.displays = vec![display("display0", "Built-in Screen", true), display("display5", "Hewlett Packard HP E222", false)];
+    menu.snapshot.displays = vec![
+        display("display0", "Built-in Screen", true), display("backlight:asus_screenpad", "ScreenPad", true), display("display5", "Hewlett Packard HP E222", false),
+    ];
     menu.snapshot.touchscreens = vec![touch("event8", "eDP-1"), touch("event14", "DP-1")];
     menu.facts = owner_facts();
     menu.screenpad = true;
@@ -254,8 +256,9 @@ fn the_confirmation_names_the_device_and_keeps_the_right_edge() {
 #[test]
 fn the_owners_screens_get_their_pictures_and_names() {
     let menu = owner_menu();
-    assert_eq!(icons_of(&menu), [icon(Glyph::Upper, Some(Badge::Sun)), icon(Glyph::Monitor, Some(Badge::Sun))]);
-    assert_eq!(captions(&menu), 0, "two different pictures: no caption lines");
+    assert_eq!(icons_of(&menu), [icon(Glyph::Upper, Some(Badge::Sun)), icon(Glyph::Lower, Some(Badge::Sun)), icon(Glyph::Monitor, Some(Badge::Sun))]);
+    assert_eq!(menu.scene().items.iter().filter(|i| matches!(i.draw, scene::Draw::BrightnessIcon(_))).count(), 3, "three sliders");
+    assert_eq!(captions(&menu), 0, "three different pictures: no caption lines");
     let touch_rows = switches(&menu);
     assert_eq!(touch_rows[0], ("Touchpad".to_string(), icon(Glyph::Touchpad, None)));
     assert_eq!(touch_rows[1], ("Main screen".to_string(), icon(Glyph::Upper, Some(Badge::Touch))));
@@ -263,6 +266,7 @@ fn the_owners_screens_get_their_pictures_and_names() {
     // without captions each brightness row is a slider row and its group gap: 62 + (36 + 14) per row
     assert_eq!(menu.scene().rect(&Hit::Slider(0)).map(|r| r.1), Some(62.0));
     assert_eq!(menu.scene().rect(&Hit::Slider(1)).map(|r| r.1), Some(112.0));
+    assert_eq!(menu.scene().rect(&Hit::Slider(2)).map(|r| r.1), Some(162.0));
     // a monitor's touchscreen is named by its description
     let mut monitor = owner_menu();
     monitor.snapshot.touchscreens[1].output = "DP-2".into();
@@ -286,7 +290,7 @@ fn a_chosen_picture_reaches_the_row_of_its_screen() {
     assert_eq!(rows[2].1, RowIcon { chosen: Some("sky:monitor".into()), auto: Glyph::Lower, badge: Some(Badge::Touch) });
     // the same slot key serves the brightness row of that screen
     menu.icons.insert("screen:DP-2".into(), "sky:laptop".into());
-    assert_eq!(icons_of(&menu)[1].chosen.as_deref(), Some("sky:laptop"));
+    assert_eq!(icons_of(&menu)[2].chosen.as_deref(), Some("sky:laptop"));
 }
 
 #[test]
