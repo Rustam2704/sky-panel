@@ -12,6 +12,9 @@ const SPEAKER: (f64, f64) = (24.0, 18.0);
 const MICROPHONE: f64 = 31.0;
 /// The width of the microphone drawing's ink: it is centred so that its left edge stands at PAD like the speaker's.
 const MICROPHONE_INK: f64 = 12.5;
+/// The mute buttons' glyph boxes: the muted speaker's ink is as wide and as high as the speaker's ([`SPEAKER`]); the muted
+/// microphone is drawn in the microphone's box.
+const MUTE_ICON: [f64; 2] = [32.0, MICROPHONE];
 /// How strongly the danger colour tints a mute button that is on.
 const MUTE_TINT: f64 = 0.20;
 /// The 100 % mark across the trough is this high (the trough is 8).
@@ -67,7 +70,8 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 if *on && look.enabled { kit::fill(&mut pm,r,RADIUS,sky.danger,MUTE_TINT,dpr); }
                 kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
                 let (colour,opacity) = if *on { (sky.danger,1.0) } else { (sky.foreground,if look.enabled { 0.6 } else { 0.5 }) };
-                kit::tinted_icon(ui,&mut pm,Some("Sky-Dark-Icons"),mute_icon(*row),r,colour,opacity,dpr);
+                // the muted glyph as big as the picture at the row's start (the same set: its ink at the same size)
+                kit::tinted_icon_sized(ui,&mut pm,Some("Sky-Dark-Icons"),mute_icon(*row),r,MUTE_ICON[*row],colour,opacity,dpr);
             }
             Draw::Combo(text) => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
             Draw::Switch(text,on,icon) => {

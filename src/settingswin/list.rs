@@ -186,17 +186,19 @@ impl Gui<'_> {
                     continue;
                 }
                 let rr = Rect::new(r.x, y, r.w, ROW_H);
+                // the marks of a row (chosen, hovered, dragged) are plates inset from the row with the side bar's 5 px radius
+                let plate = Rect::new(r.x + 4.0, y + 2.0, r.w - 8.0, ROW_H - 4.0);
                 let is_sel = row.key == selected;
                 let hover = hit_list && rr.contains(g.st.pointer) && !dragging;
                 if g.paint {
                     if is_sel {
-                        g.fill(rr, 0.0, with_alpha(g.pal.accent, if focused { 0.55 } else { 0.4 }));
+                        g.fill(plate, 5.0, with_alpha(g.pal.accent, if focused { 0.55 } else { 0.4 }));
                     } else if hover {
                         let alpha = if g.st.list.press == Some(i) { 0.3 } else { 0.15 };
-                        g.fill(rr, 0.0, with_alpha(g.pal.accent, alpha));
+                        g.fill(plate, 5.0, with_alpha(g.pal.accent, alpha));
                     }
                     if dragging && g.st.list.drag.as_ref().is_some_and(|d| d.from == i) {
-                        g.fill(rr, 0.0, with_alpha(g.pal.accent, 0.3));
+                        g.fill(plate, 5.0, with_alpha(g.pal.accent, 0.3));
                     }
                     g.fill(Rect::new(r.x, y + ROW_H - 1.0, r.w, 1.0), 0.0, with_alpha(g.pal.border, 0.5));
                     // the drag handle: three bars (dimmed on a fixed row)
