@@ -378,11 +378,13 @@ pub struct RowIcon {
     pub chosen: Option<String>,
     pub auto: menu_icons::Glyph,
     pub badge: Option<menu_icons::Badge>,
+    /// The row's switch is off: the glyph's state parts are an outline, lit only when it is on.
+    pub off: bool,
 }
 
 impl RowIcon {
     pub fn paint(&self, ui: &mut Ui, pm: &mut Pixmap, r: R, dpr: f64) {
-        row_icon(ui, pm, r, self.chosen.as_deref(), self.auto, self.badge, dpr);
+        row_icon(ui, pm, r, (self.chosen.as_deref(), self.off), self.auto, self.badge, dpr);
     }
 }
 
@@ -393,15 +395,15 @@ impl RowIcon {
 /// The picture of a menu row at `box_logical` px: the user's choice (`sky:<glyph>`, a theme icon name, a file), or the `auto`
 /// glyph when there is none or it cannot be made. One source for the menus and the settings window's previews.
 pub fn row_picture(ui: &mut Ui, chosen: Option<&str>, auto: menu_icons::Glyph, box_logical: u32, dpr: f64) -> Option<Pixmap> {
-    resolve_picture(ui, chosen, auto, box_logical, dpr).map(|(picture, _)| picture)
+    resolve_picture(ui, (chosen, false), auto, box_logical, dpr).map(|(picture, _)| picture)
 }
 
 /// [`row_picture`] and the panel glyph it is (`None` for a theme icon or a file).
-fn resolve_picture(ui: &mut Ui, chosen: Option<&str>, auto: menu_icons::Glyph, box_logical: u32, dpr: f64) -> Option<(Pixmap, Option<menu_icons::Glyph>)> {
+fn resolve_picture(ui: &mut Ui, (chosen, off): (Option<&str>, bool), auto: menu_icons::Glyph, box_logical: u32, dpr: f64) -> Option<(Pixmap, Option<menu_icons::Glyph>)> {
     let pal = menu_palette(&ui.sky);
     let side = (f64::from(box_logical) * dpr).round() as u32;
     let picked = match chosen.and_then(menu_icons::parse) {
-        Some(menu_icons::Source::Builtin(glyph)) => menu_icons::builtin(glyph, &pal, side).map(|p| (p, Some(glyph))),
+        Some(menu_icons::Source::Builtin(glyph)) => menu_icons::builtin_in(glyph, &pal, side, off).map(|p| (p, Some(glyph))),
         Some(menu_icons::Source::Theme(name)) => ui.icon_from(None, &name, box_logical, dpr).map(|p| (p, None)),
         Some(menu_icons::Source::File(path)) => std::fs::read(&path)
             .ok()
@@ -410,7 +412,7 @@ fn resolve_picture(ui: &mut Ui, chosen: Option<&str>, auto: menu_icons::Glyph, b
             .map(|p| (p, None)),
         None => None,
     };
-    picked.or_else(|| menu_icons::builtin(auto, &pal, side).map(|p| (p, Some(auto))))
+    picked.or_else(|| menu_icons::builtin_in(auto, &pal, side, off).map(|p| (p, Some(auto))))
 }
 
 /// The glyphs' colours from the menus' palette.
@@ -418,7 +420,7 @@ pub fn menu_palette(sky: &Sky) -> menu_icons::Palette {
     menu_icons::Palette { light: sky.light, secondary: secondary(sky), foreground: sky.foreground, warning: sky.warning }
 }
 
-pub fn row_icon(ui: &mut Ui, pm: &mut Pixmap, r: R, chosen: Option<&str>, auto: menu_icons::Glyph, badge: Option<menu_icons::Badge>, dpr: f64) {
+pub fn row_icon(ui: &mut Ui, pm: &mut Pixmap, r: R, chosen: (Option<&str>, bool), auto: menu_icons::Glyph, badge: Option<menu_icons::Badge>, dpr: f64) {
     let pal = menu_palette(&ui.sky);
     let Some((mut picture, glyph)) = resolve_picture(ui, chosen, auto, scale::ICON as u32, dpr) else { return };
     if let Some(badge) = badge {

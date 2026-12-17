@@ -520,15 +520,16 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
 
     // from the top down: the list, airplane mode, the hotspot, "Other network…"; GROUP between them
     let mut y = place_list(scene, top);
-    let picture = |slot: Slot, auto: Glyph, y: f64, h: f64| Item { rect: (PAD, y, TEXT - 8.0, h), draw: Draw::Picture(RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None }), hit: None };
-    scene.fixed.push(picture(Slot::Airplane, Glyph::Airplane, y, ROW));
+    // the airplane and the hotspot's waves are lit only while their switch is on (owner 17.12), an outline otherwise
+    let picture = |slot: Slot, auto: Glyph, y: f64, h: f64, on: bool| Item { rect: (PAD, y, TEXT - 8.0, h), draw: Draw::Picture(RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None, off: !on }), hit: None };
+    scene.fixed.push(picture(Slot::Airplane, Glyph::Airplane, y, ROW, snap.airplane == Some(true)));
     scene.fixed.push(head(s.t("net.airplane"), String::new(), false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW)));
     scene.fixed.push(row_switch(y, ROW, snap.airplane == Some(true), snap.airplane.is_some(), Hit::Airplane));
     y += ROW + GAP;
     if let Some(hotspot) = &snap.hotspot {
         let hint = hotspot_details(hotspot.active, &hotspot.name, &hotspot.password)
             .unwrap_or_else(|| s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string());
-        scene.fixed.push(picture(Slot::Hotspot, Glyph::Hotspot, y, ROW2));
+        scene.fixed.push(picture(Slot::Hotspot, Glyph::Hotspot, y, ROW2, hotspot.active));
         scene.fixed.push(head(s.t("net.hotspot"), hint, false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW2)));
         scene.fixed.push(row_switch(y, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
         y += ROW2 + GAP;

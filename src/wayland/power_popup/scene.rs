@@ -114,6 +114,7 @@ fn screen_icon(screen: Option<&Screen<'_>>, unknown: Glyph, badge: Badge, icons:
         chosen: screen.and_then(|sc| icons.get(&Slot::Screen(sc.connector.to_string()).key()).cloned()),
         auto: screen.map_or(unknown, |sc| role_glyph(sc.role)),
         badge: Some(badge),
+        off: false,
     }
 }
 
@@ -122,7 +123,7 @@ fn screen_icon(screen: Option<&Screen<'_>>, unknown: Glyph, badge: Badge, icons:
 /// no screen the compositor lists is named by its output or its device. With one touchscreen the plain name says it all.
 fn input_row(hit: &Hit, snap: &PowerSnapshot, view: &View<'_>, roles: &[(String, Role)], s: &Strings) -> (String, RowIcon) {
     let Hit::Touchscreen(device) = hit else {
-        let icon = RowIcon { chosen: view.icons.get(&Slot::Touchpad.key()).cloned(), auto: Glyph::Touchpad, badge: None };
+        let icon = RowIcon { chosen: view.icons.get(&Slot::Touchpad.key()).cloned(), auto: Glyph::Touchpad, badge: None, off: false };
         return (s.t("power.touchpad").to_string(), icon);
     };
     let base = s.t("power.touchscreen");
