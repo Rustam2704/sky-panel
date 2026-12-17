@@ -362,10 +362,6 @@ impl App {
         if kind == MenuKind::Audio {
             self.own_menus.audio.icons = self.inputs.items.iter().find(|i| i.kind == "audio").map(|i| i.menu_icons.clone()).unwrap_or_default();
         }
-        // the place is checked at every opening of the weather menu too (owner 17.12: «каждый раз проверять локацию»)
-        if kind == MenuKind::Weather && let Some(gate) = &self.sources.weather_locate {
-            gate.cue();
-        }
         // one source for the calendar, whether the date or the clock menu led to it: the date item's `week_numbers`, read at every opening
         if kind == MenuKind::Calendar {
             self.own_menus.calendar.week_numbers = self.inputs.items.iter().find(|i| i.kind == "date").is_none_or(|i| i.week_numbers);

@@ -5,6 +5,7 @@ mod book;
 pub mod live;
 mod scan;
 mod session;
+mod wake;
 
 use std::env;
 use std::error::Error;

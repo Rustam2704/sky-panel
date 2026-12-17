@@ -19,7 +19,7 @@ use super::book::Book;
 use super::count::{Dialog, Folder};
 use super::scan::{self, Key};
 use super::session::FileSession;
-use crate::dbus::wake::{self, Cue};
+use super::wake::{self, Cue};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -277,7 +277,7 @@ pub fn spawn(emit: Box<dyn Fn(Live) + Send>) -> io::Result<JoinHandle<()>> {
         let path = super::session_path();
         let mut last = None;
         let (cue_tx, mut cues) = tokio::sync::mpsc::unbounded_channel();
-        if let Err(error) = wake::spawn("telegram-wake", move |cue| cue_tx.send(cue).is_ok()) { crate::log::error("source-failed", &[("source", "telegram-wake"), ("error", &error.to_string())]); }
+        if let Err(error) = wake::spawn(cue_tx) { crate::log::error("source-failed", &[("source", "telegram-wake"), ("error", &error.to_string())]); }
         let mut watch = match FileWatch::new(&path) {
             Ok(watch) => watch,
             Err(_) => { off(&emit, &mut last, "failed"); return; }

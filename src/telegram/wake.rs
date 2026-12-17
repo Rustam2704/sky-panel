@@ -1,11 +1,11 @@
-//! The moments a network-bound worker should look again: the machine woke up (logind `PrepareForSleep(false)`) or the
-//! network came back (NetworkManager `StateChanged(70)` = connected, global). Telegram: grammers 0.12 notices a dead
-//! connection by its own ping and drops it, but opens a new one only on the next request (`grammers-mtsender`
-//! `sender_pool.rs` `process_request`); an idle update stream makes none, these signals are the event that makes that
-//! request. The weather place: where the machine is may have changed while it slept or was offline.
+//! The moments the Telegram connection is likely dead: the machine woke up (logind `PrepareForSleep(false)`) or the
+//! network came back (NetworkManager `StateChanged(70)` = connected, global). grammers 0.12 notices a dead connection by
+//! its own ping and drops it, but opens a new one only on the next request (`grammers-mtsender` `sender_pool.rs`
+//! `process_request`); an idle update stream makes none. These signals are the event that makes that request.
 
 use std::thread::{self, JoinHandle};
 
+use tokio::sync::mpsc::UnboundedSender;
 use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::Type;
 use zbus::MatchRule;
@@ -31,7 +31,7 @@ pub fn cue(iface: &str, member: &str, sleeping: Option<bool>, state: Option<u32>
 
 fn rule(builder: zbus::match_rule::Builder<'_>) -> MatchRule<'static> { builder.build().to_owned() }
 
-fn run(conn: Connection, live: &crate::dbus::Live, on_cue: &dyn Fn(Cue) -> bool) -> zbus::Result<()> {
+fn run(conn: Connection, live: &crate::dbus::Live, tx: &UnboundedSender<Cue>) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(LOGIND)?.interface(LOGIND_IFACE)?.member("PrepareForSleep")?))?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(NM)?.interface(NM)?.member("StateChanged")?))?;
@@ -41,7 +41,7 @@ fn run(conn: Connection, live: &crate::dbus::Live, on_cue: &dyn Fn(Cue) -> bool)
         let (iface, member) = (iface.as_str(), member.as_str());
         let body = msg.body();
         let found = cue(iface, member, body.deserialize::<bool>().ok(), body.deserialize::<u32>().ok());
-        if let Some(found) = found && !on_cue(found) {
+        if let Some(found) = found && tx.send(found).is_err() {
             live.owner_gone();
             return Ok(());
         }
@@ -49,11 +49,10 @@ fn run(conn: Connection, live: &crate::dbus::Live, on_cue: &dyn Fn(Cue) -> bool)
     Ok(())
 }
 
-/// One thread `name` on the system bus under [`crate::dbus::listen`]; each cue goes to `on_cue`, which answers whether
-/// anyone still wants cues (`false`: the receiver is gone, the thread ends quietly). A lost bus only means no cues.
-pub fn spawn(name: &'static str, on_cue: impl Fn(Cue) -> bool + Send + 'static) -> std::io::Result<JoinHandle<()>> {
-    thread::Builder::new().name(name.into()).spawn(move || {
-        crate::dbus::listen(name, crate::dbus::connect_system, |conn, live| run(conn, live, &on_cue), |_| {});
+/// One thread on the system bus under [`crate::dbus::listen`]; each cue goes to `tx`. A lost bus only means no cues.
+pub fn spawn(tx: UnboundedSender<Cue>) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("telegram-wake".into()).spawn(move || {
+        crate::dbus::listen("telegram-wake", crate::dbus::connect_system, |conn, live| run(conn, live, &tx), |_| {});
     })
 }
 

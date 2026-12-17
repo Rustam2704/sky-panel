@@ -14,7 +14,6 @@ pub mod notify_person;
 pub mod plasmashell;
 pub mod popupstate;
 pub mod telegram_toggle;
-pub mod wake;
 pub mod windowmemory;
 
 use std::os::unix::net::UnixStream;

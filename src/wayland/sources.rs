@@ -39,8 +39,6 @@ pub struct Sources {
     pub(crate) battery_trigger: Option<std::sync::mpsc::Sender<()>>,
     net: Option<netq::System>,
     weather: Option<weather::Handle>,
-    /// The weather place's check (start, wake, network, and every opening of the weather menu: owner 17.12).
-    pub(crate) weather_locate: Option<std::sync::Arc<crate::data::weather_menu::Gate>>,
     /// `launchers.json`: the single writer and its inotify watcher (step 3.6); the dock (3.2) writes through it
     pub(crate) launchers: Option<launchers::Handle>,
     /// the audio worker lives as long as the process
@@ -112,7 +110,6 @@ impl Sources {
             battery_trigger: None,
             net,
             weather: None,
-            weather_locate: None,
             launchers: None,
             _pulse: None,
             popup: PopupModel::default(),
@@ -195,13 +192,6 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     })) {
         Ok(h) => app.sources.weather = Some(h),
         Err(e) => log::error("source-failed", &[("source", "weather"), ("error", &e.to_string())]),
-    }
-    // the place follows the owner: Wi-Fi, else the system zone, at start and at every wake/online cue (not with a frozen clock)
-    if app.inputs.fixed_time.is_none() {
-        match crate::data::weather_menu::spawn_auto(weather::Paths::from_env(env)) {
-            Ok(gate) => app.sources.weather_locate = Some(gate),
-            Err(e) => log::error("source-failed", &[("source", "weather-locate"), ("error", &e.to_string())]),
-        }
     }
 
     // the kickoff host (step 5.4, decision V2): every output the compositor announced so far, later ones through `add_panel` /
