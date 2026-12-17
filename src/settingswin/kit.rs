@@ -224,6 +224,48 @@ fn fast_hash(b: &[u8]) -> u64 {
     h
 }
 
+/// Puts `src` on `dst` with `opacity`: premultiplied source-over in integer math, only inside `area` (`dst`'s pixels; cut to both
+/// pictures). `at` = where `src`'s top-left falls in `dst`. Every layer is put on the window by this one loop, in a whole repaint and
+/// in a partial one alike, so both give the same bytes.
+fn composite(dst: &mut Pixmap, at: (i32, i32), src: &Pixmap, area: DevRect, opacity: f64) {
+    let k = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
+    let (dw, dh) = (i32::try_from(dst.width()).unwrap_or(i32::MAX), i32::try_from(dst.height()).unwrap_or(i32::MAX));
+    let (sw, sh) = (i32::try_from(src.width()).unwrap_or(i32::MAX), i32::try_from(src.height()).unwrap_or(i32::MAX));
+    let pics = DevRect { x0: at.0, y0: at.1, x1: at.0.saturating_add(sw), y1: at.1.saturating_add(sh) };
+    let Some(a) = area.intersect(&DevRect { x0: 0, y0: 0, x1: dw, y1: dh }).and_then(|a| a.intersect(&pics)) else { return };
+    if k == 0 {
+        return;
+    }
+    // each channel times `k / 256`, two channels per multiply (premultiplied: a channel never exceeds its alpha, so neither does it scaled)
+    let scale = |p: u32, k: u32| ((((p & 0x00FF_00FF) * k) >> 8) & 0x00FF_00FF) | ((((p >> 8) & 0x00FF_00FF) * k) & 0xFF00_FF00);
+    let n = (a.x1 - a.x0) as usize * 4;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    for y in a.y0..a.y1 {
+        let so = ((y - at.1) as usize * sw as usize + (a.x0 - at.0) as usize) * 4;
+        let d0 = (y as usize * dw as usize + a.x0 as usize) * 4;
+        let (s_row, d_row) = (&src_data[so..so + n], &mut dst_data[d0..d0 + n]);
+        for (s, d) in s_row.as_chunks::<4>().0.iter().zip(d_row.as_chunks_mut::<4>().0.iter_mut()) {
+            let mut sp = u32::from_le_bytes(*s);
+            if k < 256 {
+                sp = scale(sp, k);
+            }
+            let sa = sp >> 24;
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                *d = sp.to_le_bytes();
+                continue;
+            }
+            // what shows through: the destination times (255 - sa) / 255, as `* (inv + inv / 128) / 256`
+            let inv = 255 - sa;
+            let dp = u32::from_le_bytes(*d);
+            *d = (sp + scale(dp, inv + (inv >> 7))).to_le_bytes();
+        }
+    }
+}
+
 /// Longest strictly increasing subsequence of `v`: `true` for the members.
 fn lis(v: &[usize]) -> Vec<bool> {
     // tails[k] = index in v of the smallest tail of an increasing run of length k + 1
@@ -346,6 +388,18 @@ pub struct GuiState {
     pub clipboard: bool,
     /// the op logs of partial repaint ([`Mode::Record`], [`take_damage`](Self::take_damage))
     dmg: Damage,
+    /// the kept pictures of [`Gui::layer`], by id; a painting pass that does not draw a layer drops its picture
+    layers: HashMap<Id, Layer>,
+}
+
+/// The kept picture of one [`Gui::layer`].
+struct Layer {
+    /// `None` until a pass draws it (a `Record` pass only logs)
+    pm: Option<Pixmap>,
+    /// the hash of what the picture holds: the record of the layer's drawing, its device rectangle and the scale
+    key: u64,
+    /// a painting pass of this frame drew (or recorded) the layer
+    used: bool,
 }
 
 impl GuiState {
@@ -560,6 +614,10 @@ impl<'a> Gui<'a> {
             std::mem::swap(self.pm, &mut out);
         }
         let st = self.st;
+        if self.paint {
+            // a layer this painting pass did not draw is over: its picture goes
+            st.layers.retain(|_, l| std::mem::replace(&mut l.used, false));
+        }
         if self.logging {
             let frame = Frame { ops: std::mem::take(&mut st.dmg.now), win: self.win_px, dpr: self.dpr.to_bits(), curve: st.dmg.now_curve };
             if self.mode == Mode::Record {
@@ -940,6 +998,116 @@ impl<'a> Gui<'a> {
         out
     }
 
+    /// A kept picture ("layer"): `f` draws in window coordinates, cut at `r`, into a picture of `r` kept under `id` between passes;
+    /// the picture is put on the window at `r` moved by `offset` (rounded to whole device px) with `opacity`, cut at `r` (what moves
+    /// out of `r` is cut, what it uncovers shows what was drawn under the layer). For a short motion of something costly to draw (a
+    /// month sliding in): each frame only moves and fades the picture. `f` is `FnMut`: a changed picture runs it a second time.
+    ///
+    /// Every pass runs `f` for its logic, with the pointer moved by `-offset` so that hits match what shows. A painting pass first
+    /// runs `f` recording only (no pixel, into the layer's own log) and compares the record's hash with the kept picture's: the
+    /// same → the picture is reused; otherwise (or another size or scale) `f` runs again, as a plain repaint (no event; what it
+    /// adds to the Tab order, the popups and the captures is dropped), into the picture. For partial repaint the layer is one op of
+    /// the frame (its rectangle; the hash of its content, its offset in device px and its opacity); a `Within(d)` pass puts only
+    /// its part in `d`. A layer that a painting pass does not draw loses its picture (no memory is kept after the motion).
+    pub fn layer<R>(&mut self, id: Id, r: Rect, offset: (f64, f64), opacity: f64, mut f: impl FnMut(&mut Gui) -> R) -> R {
+        let dpr = self.dpr;
+        let dr = DevRect {
+            x0: (r.x * dpr).floor() as i32,
+            y0: (r.y * dpr).floor() as i32,
+            x1: (r.right() * dpr).ceil() as i32,
+            y1: (r.bottom() * dpr).ceil() as i32,
+        };
+        let off = ((offset.0 * dpr).round() as i32, (offset.1 * dpr).round() as i32);
+        let (saved_clip, saved_origin, saved_dev) = (self.clip, self.origin, self.dev);
+        let pointer = self.st.pointer;
+        self.st.pointer = (pointer.0 - offset.0, pointer.1 - offset.1);
+        self.clip = r.intersect(&saved_clip);
+        if !self.paint || dr.is_empty() {
+            let out = f(self);
+            self.st.pointer = pointer;
+            self.clip = saved_clip;
+            return out;
+        }
+        // the picture's pixel (0, 0) is the window's device pixel (dr.x0, dr.y0): drawn into it exactly as onto the window
+        self.origin = (0.0, 0.0);
+        self.dev = (dr.x0, dr.y0);
+        // 1. the record: the logic runs, every primitive goes into the layer's own log
+        let (saved_mode, saved_logging) = (self.mode, self.logging);
+        let outer_now = std::mem::take(&mut self.st.dmg.now);
+        let outer_curve = self.st.dmg.now_curve;
+        self.mode = Mode::Record;
+        self.logging = true;
+        let out = f(self);
+        let ops = std::mem::replace(&mut self.st.dmg.now, outer_now);
+        self.st.dmg.now_curve = outer_curve;
+        self.mode = saved_mode;
+        self.logging = saved_logging;
+        let mut h = DefaultHasher::new();
+        ops.hash(&mut h);
+        (dr, dpr.to_bits()).hash(&mut h);
+        for v in [self.clip.x, self.clip.y, self.clip.w, self.clip.h] {
+            v.to_bits().hash(&mut h);
+        }
+        let key = h.finish();
+        self.clip = saved_clip;
+        self.origin = saved_origin;
+        self.dev = saved_dev;
+        // 2. the layer's one op in the frame
+        let mut h = self.hasher(11);
+        key.hash(&mut h);
+        off.hash(&mut h);
+        opacity.to_bits().hash(&mut h);
+        let shown = DevRect { x0: dr.x0 + off.0, y0: dr.y0 + off.1, x1: dr.x1 + off.0, y1: dr.y1 + off.1 }.intersect(&dr);
+        let draws = self.op(dr, h.finish()) && shown.is_some();
+        let mut kept = self.st.layers.remove(&id).unwrap_or(Layer { pm: None, key: 0, used: false });
+        kept.used = true;
+        if draws {
+            // 3. the picture: kept, or drawn again as a plain repaint
+            let (w, hh) = ((dr.x1 - dr.x0) as u32, (dr.y1 - dr.y0) as u32);
+            if kept.pm.is_none() || kept.key != key {
+                let mut pic = match kept.pm.take() {
+                    Some(mut p) if p.width() == w && p.height() == hh => {
+                        p.fill(Color::TRANSPARENT);
+                        Some(p)
+                    }
+                    _ => Pixmap::new(w, hh),
+                };
+                if let Some(pic) = &mut pic {
+                    let ev = self.ev.take();
+                    let lens = (self.st.order_now.len(), self.st.captures_now.len(), self.popups.len());
+                    self.clip = r.intersect(&saved_clip);
+                    self.origin = (0.0, 0.0);
+                    self.dev = (dr.x0, dr.y0);
+                    self.mode = Mode::Full;
+                    self.logging = false;
+                    std::mem::swap(self.pm, pic);
+                    let _ = f(self);
+                    std::mem::swap(self.pm, pic);
+                    self.st.order_now.truncate(lens.0);
+                    self.st.captures_now.truncate(lens.1);
+                    self.popups.truncate(lens.2);
+                    (self.mode, self.logging, self.ev) = (saved_mode, saved_logging, ev);
+                    (self.clip, self.origin, self.dev) = (saved_clip, saved_origin, saved_dev);
+                }
+                kept.pm = pic;
+                kept.key = key;
+            }
+            // 4. onto the window: `pm`'s pixel (0, 0) is the window's device pixel `base`
+            if let Some(pic) = &kept.pm {
+                let base = ((self.origin.0 * dpr).round() as i32 + self.dev.0, (self.origin.1 * dpr).round() as i32 + self.dev.1);
+                let mut area = shown.unwrap_or(dr);
+                if let Mode::Within(d) = self.mode {
+                    area = area.intersect(&d).unwrap_or(DevRect { x0: 0, y0: 0, x1: 0, y1: 0 });
+                }
+                let area = DevRect { x0: area.x0 - base.0, y0: area.y0 - base.1, x1: area.x1 - base.0, y1: area.y1 - base.1 };
+                composite(self.pm, (dr.x0 + off.0 - base.0, dr.y0 + off.1 - base.1), pic, area, opacity);
+            }
+        }
+        self.st.layers.insert(id, kept);
+        self.st.pointer = pointer;
+        out
+    }
+
     /// The focus ring of a keyboard-reachable widget.
     pub fn focus_ring(&mut self, r: Rect, rad: f64) {
         let c = self.pal.accent;
@@ -1303,6 +1471,10 @@ mod tests {
         inner: String,
         scroll: f64,
         tick: (f64, f64),
+        /// a layer's (offset x, offset y, opacity), its text, and how many times its drawing ran
+        layer: Option<(f64, f64, f64)>,
+        layer_text: String,
+        calls: std::cell::Cell<usize>,
     }
 
     impl App {
@@ -1314,6 +1486,9 @@ mod tests {
                 inner: "Inside the clipped region".into(),
                 scroll: 0.0,
                 tick: (300.0, 362.0),
+                layer: None,
+                layer_text: "A layer".into(),
+                calls: std::cell::Cell::new(0),
             }
         }
     }
@@ -1350,6 +1525,21 @@ mod tests {
         g.polyline(&[(a.tick.0, a.tick.1), (a.tick.0 + 8.0, a.tick.1 + 8.0), (a.tick.0 + 24.0, a.tick.1 - 10.0)], pal.fg, 2.0);
         g.icon("go-next", 16, 380.25, 340.5, 0.8);
         g.disc(395.0, 380.0, 6.5, pal.danger);
+        if let Some((dx, dy, op)) = a.layer {
+            // over the clipped region, the tick, the icon and the disc: what the layer uncovers shows them
+            let r = Rect::new(140.25, 296.5, 262.0, 92.0);
+            g.layer(id_of("test.layer"), r, (dx, dy), op, |g| {
+                a.calls.set(a.calls.get() + 1);
+                g.fill(r.inset(3.0), 9.0, pal.raised);
+                g.stroke(r.inset(3.0), 9.0, pal.border, 1.25);
+                g.text(r.x + 14.0, r.y + 12.0, &a.layer_text, T::BOLD);
+                g.fill(Rect::new(r.x + 14.5, r.y + 40.0, 90.0, 22.0), 6.0, with_alpha(pal.accent, 0.6));
+                g.polyline(&[(r.x + 130.0, r.y + 60.0), (r.x + 140.0, r.y + 70.0), (r.x + 160.0, r.y + 45.0)], pal.fg, 2.0);
+                g.clipped(Rect::new(r.x + 180.0, r.y + 20.0, 60.0, 40.0), |g| {
+                    g.text(r.x + 176.0, r.y + 28.0, "cut text inside", T::NORMAL);
+                });
+            });
+        }
     }
 
     struct Rig {
@@ -1458,6 +1648,94 @@ mod tests {
                 assert!(pm.data() == full.data());
             }
         }
+    }
+
+    #[test]
+    fn a_kept_layer_gives_the_bytes_of_a_redrawn_one_and_changed_content_redraws() {
+        let mut rig = rig();
+        for dpr in [1.0, 2.25] {
+            let (w, h) = win_px(dpr);
+            let mut gst = GuiState::default();
+            let mut pm = Pixmap::new(w, h).expect("pixmap");
+            let mut a = App::new();
+            a.layer = Some((0.0, 0.0, 1.0));
+            pass(&mut rig, &mut pm, &mut gst, dpr, Mode::Full, &a);
+            assert_eq!(a.calls.replace(0), 2, "the first pass records and draws");
+            let steps: Vec<Step> = vec![
+                ("nothing changes", Box::new(|_: &mut App| {})),
+                ("the layer moves", Box::new(|a: &mut App| a.layer = Some((7.3, -2.6, 1.0)))),
+                ("the layer fades", Box::new(|a: &mut App| a.layer = Some((-11.0, 0.0, 0.43)))),
+                ("what is under it changes", Box::new(|a: &mut App| a.inner = "Changed under the layer".into())),
+            ];
+            for (what, change) in &steps {
+                change(&mut a);
+                pass(&mut rig, &mut pm, &mut gst, dpr, Mode::Full, &a);
+                assert_eq!(a.calls.replace(0), 1, "dpr {dpr}, {what}: the kept picture is reused");
+                let full = full_render(&mut rig, dpr, &a);
+                a.calls.set(0);
+                assert_eq!(differing(&pm, &full), 0, "dpr {dpr}, {what}: a kept picture differs from a redrawn one");
+            }
+            a.layer_text = "Another text".into();
+            pass(&mut rig, &mut pm, &mut gst, dpr, Mode::Full, &a);
+            assert_eq!(a.calls.replace(0), 2, "dpr {dpr}: changed content draws the picture again");
+            let full = full_render(&mut rig, dpr, &a);
+            assert_eq!(differing(&pm, &full), 0, "dpr {dpr}: the redrawn picture differs");
+            assert_eq!(gst.layers.len(), 1);
+            a.layer = None;
+            pass(&mut rig, &mut pm, &mut gst, dpr, Mode::Full, &a);
+            assert!(gst.layers.is_empty(), "a layer not drawn in a painting pass keeps no picture");
+        }
+    }
+
+    #[test]
+    fn partial_repaint_with_a_moving_layer_equals_full_repaint() {
+        let mut rig = rig();
+        for dpr in [1.0, 2.25] {
+            let (w, h) = win_px(dpr);
+            let mut gst = GuiState::default();
+            let mut pm = Pixmap::new(w, h).expect("pixmap");
+            let mut a = App::new();
+            pass(&mut rig, &mut pm, &mut gst, dpr, Mode::Record, &a);
+            assert!(gst.take_damage(4).is_none());
+            pass(&mut rig, &mut pm, &mut gst, dpr, Mode::Full, &a);
+            let steps: Vec<Step> = vec![
+                ("the layer appears", Box::new(|a: &mut App| a.layer = Some((24.0, 0.0, 0.1)))),
+                ("it moves and shows more", Box::new(|a: &mut App| a.layer = Some((13.7, 0.0, 0.55)))),
+                ("nothing changes", Box::new(|_: &mut App| {})),
+                ("it moves up and left", Box::new(|a: &mut App| a.layer = Some((-6.2, -3.4, 0.8)))),
+                ("its content changes", Box::new(|a: &mut App| a.layer_text = "Changed in the layer".into())),
+                ("a chip outside it lights", Box::new(|a: &mut App| a.hover = 4)),
+                ("it rests", Box::new(|a: &mut App| a.layer = Some((0.0, 0.0, 1.0)))),
+                ("it goes", Box::new(|a: &mut App| a.layer = None)),
+            ];
+            for (what, change) in &steps {
+                change(&mut a);
+                let rects = partial(&mut rig, &mut pm, &mut gst, dpr, &a);
+                if *what == "nothing changes" {
+                    assert!(rects.is_empty(), "dpr {dpr}: an unchanged frame gave damage {rects:?}");
+                } else {
+                    assert!(!rects.is_empty(), "dpr {dpr}, {what}: no damage");
+                }
+                let full = full_render(&mut rig, dpr, &a);
+                let n = differing(&pm, &full);
+                assert!(n == 0, "dpr {dpr}, {what}: {n} pixels differ from a full repaint (damage {rects:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn inside_a_layer_the_pointer_hits_what_shows() {
+        let mut rig = rig();
+        let mut pm = Pixmap::new(200, 100).expect("pixmap");
+        let mut gst = GuiState { pointer: (60.0, 30.0), pointer_in: true, ..GuiState::default() };
+        let mut g = Gui::new(&mut rig.ui, &mut pm, &mut gst, &rig.pal, Pass { dpr: 1.0, ev: None, mods: Mods::default(), paint: false });
+        // the layer is moved 40 px right: what shows at x = 60 is what it holds at x = 20
+        let hits = g.layer(1, Rect::new(0.0, 0.0, 200.0, 100.0), (40.0, 0.0), 1.0, |g| {
+            (g.hit(Rect::new(10.0, 20.0, 20.0, 20.0)), g.hit(Rect::new(50.0, 20.0, 20.0, 20.0)))
+        });
+        assert_eq!(hits, (true, false));
+        assert!(g.hit(Rect::new(50.0, 20.0, 20.0, 20.0)), "outside the layer the pointer is where it is");
+        g.finish();
     }
 
     #[test]
