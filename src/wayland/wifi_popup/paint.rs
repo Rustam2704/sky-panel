@@ -11,7 +11,7 @@ use crate::render::menu_icons;
 use crate::render::text::TextStyle;
 use crate::wayland::surfaces::Ui;
 
-/// The column the signal strength is written in, right-aligned, so the numbers of all rows line up.
+/// The column a row's state (connecting, failed) is written in, right-aligned, so the locks of all rows line up.
 const SIGNAL_COLUMN: f64 = 36.0;
 /// A row cut by the list's edge (only when the list is scrolled to a part of a row) fades out over this much.
 const FADE: f64 = 12.0;
