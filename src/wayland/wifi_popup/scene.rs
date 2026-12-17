@@ -46,7 +46,7 @@ pub const ICON_GEAR: &str = "preferences-system-symbolic";
 /// The Wi-Fi page's text column starts this far right of `PAD`: the icon column (a network's signal, the airplane, the hotspot)
 /// stands before it, as the Bluetooth page's device icons do (owner 17.12: one column).
 pub const TEXT: f64 = 28.0;
-/// The width of the hit area of the left-aligned ghost button ("Other network…"); it is drawn as wide as its text.
+/// The width of the hit area of the ghost button at the page's foot ("Other network…"); it is drawn as wide as its text.
 const WIDE_GHOST: f64 = 160.0;
 /// The box of a ghost button at the right end of a row (Forget, Pair): its text ends on the column, the box reaches
 /// `BUTTON_TEXT_INSET` past it; the width holds the longest translation.
@@ -332,9 +332,10 @@ fn button(label: &str, kind: ButtonKind, rect: R, hit: Option<Hit>) -> Item {
     Item { rect, draw: Draw::Button { label: label.to_string(), kind, enabled: true, align: Side::Centre }, hit }
 }
 
-/// A ghost button whose text starts at the column's left edge: its rectangle starts a button padding before it.
-fn ghost_left(label: &str, y: f64, hit: Hit) -> Item {
-    Item { rect: (PAD + TEXT - BUTTON_TEXT_INSET, y, WIDE_GHOST, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, align: Side::Left }, hit: Some(hit) }
+/// The ghost button at the page's foot: its text ends on the right column, under the switches' edge (owner 17.12); its rectangle
+/// reaches a button padding past it.
+fn ghost_foot(label: &str, y: f64, hit: Hit) -> Item {
+    Item { rect: (W - PAD + BUTTON_TEXT_INSET - WIDE_GHOST, y, WIDE_GHOST, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, align: Side::Right }, hit: Some(hit) }
 }
 
 /// A ghost button whose text ends on the right column, centred on a row of height `h` that starts at `y`.
@@ -534,7 +535,7 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
         scene.fixed.push(row_switch(y, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
         y += ROW2 + GAP;
     }
-    scene.fixed.push(ghost_left(s.t("net.other"), y - GAP + GROUP, Hit::Other));
+    scene.fixed.push(ghost_foot(s.t("net.other"), y - GAP + GROUP, Hit::Other));
     y - GAP + GROUP + BUTTON
 }
 
