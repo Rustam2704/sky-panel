@@ -91,7 +91,7 @@ pub fn build(v: &View<'_>, s: &Strings) -> Scene {
         (Hit::Keysound,SWITCH_Y,"audio.keysound",v.snapshot.keysound,Slot::KeySounds,Glyph::KeySounds),
         (Hit::Echo,SWITCH_Y + ROW + GAP,"audio.echo",v.snapshot.echo,Slot::EchoCancel,Glyph::EchoCancel),
     ] {
-        let icon = RowIcon { chosen: v.icons.get(&slot.key()).cloned(), auto, badge: None };
+        let icon = RowIcon { chosen: v.icons.get(&slot.key()).cloned(), auto, badge: None, off: false };
         items.push(Item { rect: row_plate(WIDTH_F,y,ROW), draw: Draw::Switch(s.t(key).to_string(),on,icon), hit: Some(hit.clone()) });
         focus.push(hit);
     }

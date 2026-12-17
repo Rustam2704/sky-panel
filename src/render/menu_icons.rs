@@ -134,13 +134,26 @@ fn hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
+/// `off`: the glyph of a switch that is off — its state parts (`@STATE@` strokes, `@STATE_FILL@` fills: the airplane, the
+/// hotspot's waves) are a foreground outline instead of the lit accent (owner 17.12: lit only when on, so an off airplane does
+/// not read like the network in use).
+fn tokens_in(svg: &str, pal: &Palette, off: bool) -> String {
+    let (state, fill) = if off { (hex(pal.foreground), "none".to_string()) } else { (hex(pal.light), hex(pal.light)) };
+    tokens(&svg.replace("@STATE_FILL@", &fill).replace("@STATE@", &state), pal)
+}
+
 fn tokens(svg: &str, pal: &Palette) -> String {
     svg.replace("@LIGHT@", &hex(pal.light)).replace("@SECONDARY@", &hex(pal.secondary)).replace("@FOREGROUND@", &hex(pal.foreground)).replace("@WARNING@", &hex(pal.warning))
 }
 
 /// The glyph in the palette's colours, `px` x `px`.
 pub fn builtin(glyph: Glyph, pal: &Palette, px: u32) -> Option<Pixmap> {
-    rasterize_svg(tokens(glyph.svg(), pal).as_bytes(), px, px)
+    builtin_in(glyph, pal, px, false)
+}
+
+/// [`builtin`] for a switch's row: `off` draws the state parts as an outline (see [`tokens_in`]).
+pub fn builtin_in(glyph: Glyph, pal: &Palette, px: u32, off: bool) -> Option<Pixmap> {
+    rasterize_svg(tokens_in(glyph.svg(), pal, off).as_bytes(), px, px)
 }
 
 /// A badge's SVG moved up by `lift` units of the 64 grid (its own drawing sits in the bottom-right corner).
@@ -254,7 +267,9 @@ mod tests {
     #[test]
     fn all_tokens_are_replaced() {
         for g in Glyph::ALL {
-            assert!(!tokens(g.svg(), &PAL).contains('@'), "{}", g.id());
+            for off in [false, true] {
+                assert!(!tokens_in(g.svg(), &PAL, off).contains('@'), "{}", g.id());
+            }
         }
         for b in [Badge::Sun, Badge::Touch] {
             assert!(!tokens(b.svg(), &PAL).contains('@'));
@@ -314,5 +329,16 @@ mod tests {
         assert_eq!((top(&full).red(), top(&full).alpha()), (255, 255));
         assert!(top(&two).alpha() < 128 && top(&two).red() < 128);
         assert_eq!(two.pixel(32, 50).expect("dot").red(), 255);
+    }
+
+    #[test]
+    fn an_airplane_that_is_off_is_an_outline() {
+        // the middle of the fuselage (32, 30 of the 64 grid): filled when on, empty inside the outline when off
+        let on = builtin_in(Glyph::Airplane, &PAL, 64, false).expect("on");
+        let off = builtin_in(Glyph::Airplane, &PAL, 64, true).expect("off");
+        assert_eq!(alpha_at(&on, 32, 30), 255);
+        assert_eq!(alpha_at(&off, 32, 30), 0);
+        // the outline is still drawn (the left wing's tip edge)
+        assert!(alpha_at(&off, 5, 39) > 0);
     }
 }

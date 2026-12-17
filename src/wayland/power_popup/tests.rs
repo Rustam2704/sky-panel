@@ -36,7 +36,7 @@ fn switches(menu: &PowerMenu) -> Vec<(String, RowIcon)> {
     menu.scene().items.iter().filter_map(|i| if let scene::Draw::Switch { label, icon, .. } = &i.draw { Some((label.clone(), icon.clone())) } else { None }).collect()
 }
 fn captions(menu: &PowerMenu) -> usize { menu.scene().items.iter().filter(|i| matches!(i.draw, scene::Draw::Label { danger: false, .. })).count() }
-fn icon(auto: Glyph, badge: Option<Badge>) -> RowIcon { RowIcon { chosen: None, auto, badge } }
+fn icon(auto: Glyph, badge: Option<Badge>) -> RowIcon { RowIcon { chosen: None, auto, badge, off: false } }
 
 fn sample(displays: usize, touchscreen: Option<bool>) -> PowerSnapshot {
     PowerSnapshot {
@@ -287,7 +287,7 @@ fn a_chosen_picture_reaches_the_row_of_its_screen() {
     let rows = switches(&menu);
     assert_eq!(rows[0].1.chosen.as_deref(), Some("input-touchpad"));
     assert_eq!(rows[1].1.chosen, None);
-    assert_eq!(rows[2].1, RowIcon { chosen: Some("sky:monitor".into()), auto: Glyph::Lower, badge: Some(Badge::Touch) });
+    assert_eq!(rows[2].1, RowIcon { chosen: Some("sky:monitor".into()), auto: Glyph::Lower, badge: Some(Badge::Touch), off: false });
     // the same slot key serves the brightness row of that screen
     menu.icons.insert("screen:DP-2".into(), "sky:laptop".into());
     assert_eq!(icons_of(&menu)[2].chosen.as_deref(), Some("sky:laptop"));
