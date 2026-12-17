@@ -45,12 +45,12 @@ use smithay_client_toolkit::shell::xdg::{XdgPositioner, XdgShell, XdgSurface};
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
-use tiny_skia::Pixmap;
+use tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_data_device::WlDataDevice;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_data_source::WlDataSource;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -64,10 +64,10 @@ use xkbcommon::xkb;
 
 use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
-use super::kit::{Gui, GuiState, Pal, Pass};
+use super::kit::{DevRect, Gui, GuiState, Mode as Paint, Pal, Pass};
 use super::textedit::Clip;
 use crate::log;
-use crate::wayland::surfaces::{Ui, buffer_of};
+use crate::wayland::surfaces::{Ui, buffer_of, write_argb};
 
 /// `BTN_LEFT`
 const BTN_LEFT: u32 = 0x110;
@@ -199,6 +199,16 @@ pub trait App {
     /// Asked after every event pass: `true` = the event changed what another surface shows, every surface is repainted (by default
     /// only the surface of the event is).
     fn repaint_all(&mut self) -> bool {
+        false
+    }
+    /// Whether surface `id` draws only what changed (asked before every paint; default `false`). `true`: a frame is a `Record` pass
+    /// (logic, no pixels), the kit's diff of its draw list ([`GuiState::take_damage`]), then one `Within` pass per changed rectangle
+    /// (all passes of one frame see one [`Gui::now`]); only those rectangles are copied into a free buffer of the surface's small
+    /// ring and damaged. A frame that changed nothing commits nothing. `false`: every paint draws the whole picture into a new buffer.
+    ///
+    /// Only for an app whose pixels all come from the kit's primitives (`fill`, `stroke`, `text`, `icon`, `picture`, `clipped`, ...):
+    /// a frame that writes `g.pm` directly is invisible to the diff and must not opt in.
+    fn partial_repaint(&self, _id: SurfaceId) -> bool {
         false
     }
     /// `Some(code)`: the loop ends and the process exits with `code`. Checked after every event pass and every turn of the loop.
@@ -591,6 +601,162 @@ fn buffer_geometry(logical: (u32, u32), fractional_scale120: Option<u32>, int_sc
     }
 }
 
+/// At most this many changed rectangles per frame of the partial path ([`GuiState::take_damage`]).
+const MAX_DAMAGE: usize = 4;
+
+/// One frame of a surface on the partial path ([`App::partial_repaint`]) drawn into `pm`; returns the device rectangles of `pm` that
+/// changed (empty: nothing did). `pass(picture, state, mode)` runs one painting pass of the app over `picture` in `mode` (the
+/// window's size through `Gui::set_window`, one `Gui::now` for the frame). `forget`: `pm` is not the last recorded frame (a new
+/// picture), so the frame is drawn whole.
+///
+/// A `Record` pass (no pixel touched), then the kit's diff: no previous frame → one `Full` pass, the whole picture changed; nothing
+/// changed → no more passes; else per rectangle a `Within` pass into `scratch` (cleared, that rectangle's size, its allocation kept)
+/// put on `pm` at the rectangle with `BlendMode::Source`.
+fn paint_frame(pm: &mut Pixmap, scratch: &mut Option<Pixmap>, gst: &mut GuiState, forget: bool, mut pass: impl FnMut(&mut Pixmap, &mut GuiState, Paint)) -> Vec<DevRect> {
+    if forget {
+        gst.forget_frame();
+    }
+    let whole = DevRect { x0: 0, y0: 0, x1: pm.width() as i32, y1: pm.height() as i32 };
+    pass(pm, gst, Paint::Record);
+    let Some(rects) = gst.take_damage(MAX_DAMAGE) else {
+        pass(pm, gst, Paint::Full);
+        return vec![whole];
+    };
+    let source = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..PixmapPaint::default() };
+    for d in &rects {
+        let (w, h) = ((d.x1 - d.x0) as u32, (d.y1 - d.y0) as u32);
+        let mut bytes = scratch.take().map(Pixmap::take).unwrap_or_default();
+        bytes.clear();
+        bytes.resize(w as usize * h as usize * 4, 0);
+        let Some(mut tmp) = IntSize::from_wh(w, h).and_then(|size| Pixmap::from_vec(bytes, size)) else {
+            // a rectangle is never empty (`take_damage`); should one be, the frame is drawn whole
+            gst.forget_frame();
+            pass(pm, gst, Paint::Full);
+            return vec![whole];
+        };
+        pass(&mut tmp, gst, Paint::Within(*d));
+        pm.draw_pixmap(d.x0, d.y0, tmp.as_ref(), &source, Transform::identity(), None);
+        *scratch = Some(tmp);
+    }
+    rects
+}
+
+/// Where the buffers of a [`Ring`] live: the client's shm pool (or a test's).
+trait Canvas {
+    type Buf;
+    /// A new ARGB8888 buffer `w` × `h` (stride `w * 4`).
+    fn create(&mut self, w: u32, h: u32) -> Option<Self::Buf>;
+    /// The buffer's bytes while the compositor does not hold it (it was never attached, or its `wl_buffer.release` came); `None`
+    /// while it does.
+    fn bytes(&mut self, b: &Self::Buf) -> Option<&mut [u8]>;
+}
+
+impl Canvas for SlotPool {
+    type Buf = Buffer;
+    fn create(&mut self, w: u32, h: u32) -> Option<Buffer> {
+        let (w, h) = (i32::try_from(w).ok()?, i32::try_from(h).ok()?);
+        self.create_buffer(w, h, w.checked_mul(4)?, wl_shm::Format::Argb8888).ok().map(|(b, _)| b)
+    }
+    fn bytes(&mut self, b: &Buffer) -> Option<&mut [u8]> {
+        b.canvas(self)
+    }
+}
+
+/// Never more buffers per surface than this: the one shown, the one the compositor will show next and one to draw into.
+const RING_MAX: usize = 3;
+
+/// More rectangles than this in a buffer's arrears are replaced by the one rectangle holding them all.
+const STALE_MAX: usize = 8;
+
+/// Why [`Ring::present`] gave no buffer; the damage stays in the ring.
+#[derive(Debug, PartialEq)]
+enum NoBuffer {
+    /// every buffer is held by the compositor and `RING_MAX` are made: a `wl_buffer.release` wakes the loop
+    Busy,
+    /// the shm pool gave no buffer
+    Create,
+}
+
+/// The shm buffers of one surface on the partial path (the model of rustam's `wl/present.rs`): the surface's `pm` is the truth, and
+/// every buffer knows what it lacks of it. A frame's damage is added to every buffer's arrears and to what the compositor has not been
+/// told of; [`present`](Self::present) takes the free buffer that lacks least (or makes one, which lacks everything), copies just its
+/// arrears from `pm` and hands the untold damage out for `damage_buffer`. A buffer is free when sctk has seen its
+/// `wl_buffer.release`: nothing here polls or waits.
+struct Ring<B> {
+    /// the buffers' pixel size; another size drops them all
+    size: (u32, u32),
+    /// each buffer with the device rectangles of `pm` it lacks
+    slots: Vec<(B, Vec<DevRect>)>,
+    /// what changed since the last commit (for `damage_buffer`); non-empty: a frame waits to be shown
+    pending: Vec<DevRect>,
+}
+
+impl<B> Ring<B> {
+    fn new() -> Self {
+        Ring { size: (0, 0), slots: Vec::new(), pending: Vec::new() }
+    }
+
+    /// `rects` of the picture (`size` device px) changed; another size than the buffers' drops them (a frame of a new size is whole).
+    fn damage(&mut self, rects: &[DevRect], size: (u32, u32)) {
+        if size != self.size {
+            *self = Ring { size, ..Ring::new() };
+        }
+        for (_, stale) in &mut self.slots {
+            add_rects(stale, rects, size);
+        }
+        add_rects(&mut self.pending, rects, size);
+    }
+
+    /// A frame is drawn and not yet shown.
+    fn waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn buffer(&self, i: usize) -> &B {
+        &self.slots[i].0
+    }
+
+    /// A free buffer brought up to `pm` (premultiplied RGBA, the ring's size): its index and the rectangles changed since the last
+    /// commit, which the caller damages, attaches and commits. The ring counts the buffer as up to date from here on.
+    fn present<C: Canvas<Buf = B>>(&mut self, pool: &mut C, pm: &Pixmap) -> Result<(usize, Vec<DevRect>), NoBuffer> {
+        let (w, h) = self.size;
+        debug_assert_eq!((pm.width(), pm.height()), (w, h));
+        let free = self.slots.iter().enumerate().filter(|(_, (b, _))| pool.bytes(b).is_some()).map(|(i, (_, stale))| (stale.iter().map(DevRect::area).sum::<i64>(), i)).min();
+        let i = match free {
+            Some((_, i)) => i,
+            None if self.slots.len() >= RING_MAX => return Err(NoBuffer::Busy),
+            None => {
+                let b = pool.create(w, h).ok_or(NoBuffer::Create)?;
+                self.slots.push((b, vec![DevRect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 }]));
+                self.slots.len() - 1
+            }
+        };
+        let (b, stale) = &mut self.slots[i];
+        let dst = pool.bytes(b).ok_or(NoBuffer::Busy)?;
+        let src = pm.data();
+        let stride = w as usize * 4;
+        for r in stale.iter() {
+            let (x0, x1) = (r.x0 as usize * 4, r.x1 as usize * 4);
+            for y in r.y0 as usize..r.y1 as usize {
+                let row = y * stride;
+                write_argb(&src[row + x0..row + x1], &mut dst[row + x0..row + x1]);
+            }
+        }
+        stale.clear();
+        Ok((i, std::mem::take(&mut self.pending)))
+    }
+}
+
+/// `rects` cut to a picture of `size` added to `list`; past [`STALE_MAX`] the list becomes the one rectangle holding it all.
+fn add_rects(list: &mut Vec<DevRect>, rects: &[DevRect], size: (u32, u32)) {
+    let bounds = DevRect { x0: 0, y0: 0, x1: size.0 as i32, y1: size.1 as i32 };
+    list.extend(rects.iter().filter_map(|r| r.intersect(&bounds)));
+    if list.len() > STALE_MAX {
+        let all = list.iter().fold(DevRect { x0: 0, y0: 0, x1: 0, y1: 0 }, |a, r| a.union(r));
+        *list = vec![all];
+    }
+}
+
 /// The shell role of a live surface.
 enum Shell {
     Top(Window),
@@ -641,7 +807,12 @@ struct Surf {
     /// whether a frame callback has been requested from the compositor and is pending
     frame_pending: bool,
     gst: GuiState,
+    /// the whole picture of the surface (both paths); on the partial path the truth every ring buffer is brought up to
     pm: Pixmap,
+    /// the partial path ([`App::partial_repaint`]): the picture a `Within` pass draws into, its allocation kept between rectangles
+    scratch: Option<Pixmap>,
+    /// the partial path: the shm buffers the compositor is shown, each with what it lacks of `pm`
+    ring: Ring<Buffer>,
     /// the minimum size last sent to the compositor
     min_sent: Option<(u32, u32)>,
 }
@@ -1045,6 +1216,8 @@ impl Win {
             frame_pending: false,
             gst,
             pm,
+            scratch: None,
+            ring: Ring::new(),
             min_sent: min,
         });
     }
@@ -1132,6 +1305,12 @@ impl Win {
         gui.phys = phys;
         self.app.frame(s.id, &mut gui, win);
         gui.finish();
+        self.after_pass(i);
+    }
+
+    /// What the last pass over surface `i` asked of the client: the pointer shape, a clipboard request.
+    fn after_pass(&mut self, i: usize) {
+        let s = &mut self.surfs[i];
         let (id, clip) = (s.id, s.gst.clip.take());
         // the shape the widgets asked for, when the pointer is over this surface and the shape differs from the one sent
         if self.pointer_on == Some(s.id) {
@@ -1243,7 +1422,8 @@ impl Win {
         }
         for i in 0..self.surfs.len() {
             let s = &self.surfs[i];
-            if Self::can_draw(s.dirty, s.configured, s.frame_pending) {
+            // a frame drawn while every buffer of the ring was busy is still to be shown: a `wl_buffer.release` brings the loop here
+            if Self::can_draw(s.dirty || s.ring.waiting(), s.configured, s.frame_pending) {
                 self.draw(i);
             }
         }
@@ -1262,6 +1442,10 @@ impl Win {
 
     fn draw(&mut self, i: usize) {
         let id = self.surfs[i].id;
+        if !self.surfs[i].dirty {
+            // only a frame that waited for a free buffer
+            return self.present(i);
+        }
         self.surfs[i].dirty = false;
         // a longer status wraps to more lines: the minimum grows and the window with it (GTK grows to its minimum request and
         // does not shrink back); the settings window's minimum never changes. A popup keeps the size it was made with.
@@ -1281,17 +1465,28 @@ impl Win {
         let s = &mut self.surfs[i];
         let (pixels, destination) = buffer_geometry(s.size, s.fractional_scale120(), s.scale);
         let (pw, ph) = pixels;
+        let mut new_pm = false;
         if (s.pm.width(), s.pm.height()) != (pw, ph) {
             match Pixmap::new(pw.max(1), ph.max(1)) {
-                Some(p) => s.pm = p,
+                Some(p) => {
+                    s.pm = p;
+                    new_pm = true;
+                }
                 None => {
                     log::error(&format!("{}-draw", self.log_name), &[("error", "pixmap")]);
                     return;
                 }
             }
         }
+        if self.app.partial_repaint(id) {
+            return self.draw_damage(i, new_pm);
+        }
         self.pass(i, None, None, true);
         let s = &mut self.surfs[i];
+        if !s.ring.slots.is_empty() {
+            // the app left the partial path: its buffers do not know this frame (empty for an app that never took it)
+            s.ring = Ring::new();
+        }
         let Some(buffer) = buffer_of(&mut self.pool, &s.pm) else {
             log::error(&format!("{}-draw", self.log_name), &[("error", "no shm buffer")]);
             return;
@@ -1315,6 +1510,76 @@ impl Win {
         }
         s.shell.commit();
         s.buffer = Some(buffer);
+        if !s.drawn {
+            s.drawn = true;
+            log::info(&format!("{}-window", self.log_name), &[("state", "drawn"), ("size", &format!("{}x{}", s.size.0, s.size.1)), ("scale", &s.scale.to_string())]);
+        }
+    }
+
+    /// A frame of a surface that draws only what changed ([`App::partial_repaint`]): [`paint_frame`] into `pm`, the changed
+    /// rectangles to the ring, and [`present`](Self::present) when anything changed. `new_pm`: the picture was made anew (the first
+    /// frame, a new size or scale), so the previous frame says nothing about it.
+    fn draw_damage(&mut self, i: usize, new_pm: bool) {
+        let now = Instant::now();
+        let mods = self.mods;
+        let s = &mut self.surfs[i];
+        let (id, dpr) = (s.id, s.dpr());
+        let win = Rect::new(0.0, 0.0, f64::from(s.size.0), f64::from(s.size.1));
+        let (pw, ph) = (s.pm.width(), s.pm.height());
+        let (app, ui, pal) = (&mut self.app, &mut self.ui, &self.pal);
+        let damage = paint_frame(&mut s.pm, &mut s.scratch, &mut s.gst, new_pm, |pm, gst, mode| {
+            let mut gui = Gui::new(ui, pm, gst, pal, Pass { dpr, ev: None, mods, paint: true });
+            gui.now = now;
+            gui.set_window(pw, ph);
+            gui.set_mode(mode);
+            app.frame(id, &mut gui, win);
+            gui.finish();
+        });
+        self.after_pass(i);
+        let s = &mut self.surfs[i];
+        s.ring.damage(&damage, (pw, ph));
+        if s.ring.waiting() {
+            self.present(i);
+        }
+    }
+
+    /// Shows the partial path's `pm` (surface `i`): a free buffer of the ring gets what it lacks, the compositor is told what changed
+    /// since the last commit, then attach, frame callback, commit. Every buffer busy: the damage stays in the ring
+    /// ([`Ring::waiting`]) and the next turn of the loop after a `wl_buffer.release` or a frame callback shows it.
+    fn present(&mut self, i: usize) {
+        let s = &mut self.surfs[i];
+        let (idx, damage) = match s.ring.present(&mut self.pool, &s.pm) {
+            Ok(v) => v,
+            Err(NoBuffer::Busy) => return,
+            Err(NoBuffer::Create) => {
+                log::error(&format!("{}-draw", self.log_name), &[("error", "no shm buffer")]);
+                return;
+            }
+        };
+        let (_, destination) = buffer_geometry(s.size, s.fractional_scale120(), s.scale);
+        let surface = s.shell.wl_surface();
+        if let Some((w, h)) = destination {
+            surface.set_buffer_scale(1);
+            if let Some((viewport, _)) = &s.fractional {
+                viewport.set_destination(w, h);
+            }
+        } else {
+            surface.set_buffer_scale(s.scale.max(1));
+        }
+        for r in &damage {
+            surface.damage_buffer(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+        }
+        if s.ring.buffer(idx).attach_to(surface).is_err() {
+            // the buffer was free a moment ago (`canvas`), so this does not happen; if it does, the next frame starts over whole
+            s.ring = Ring::new();
+            s.gst.forget_frame();
+            s.dirty = true;
+            log::error(&format!("{}-draw", self.log_name), &[("error", "attach")]);
+            return;
+        }
+        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        s.frame_pending = true;
+        s.shell.commit();
         if !s.drawn {
             s.drawn = true;
             log::info(&format!("{}-window", self.log_name), &[("state", "drawn"), ("size", &format!("{}x{}", s.size.0, s.size.1)), ("scale", &s.scale.to_string())]);
@@ -2201,5 +2466,187 @@ mod clip_tests {
         drop(r);
         let mut at = 0;
         assert!(pump(&mut w, b"text", &mut at).is_err());
+    }
+}
+
+/// D2: the partial path (`paint_frame`, `Ring`) — what the buffers hold equals a full render, an unchanged frame commits nothing, a
+/// buffer reused after being busy gets what it missed.
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+    use super::super::kit::Rgba;
+
+    const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+    const WIN: (f64, f64) = (240.0, 120.0);
+    const DPR: f64 = 2.25;
+
+    /// A fake app: a background and a row of rounded chips; `(hover, sel)` paint one chip in the accent and one in the danger colour.
+    fn frame(g: &mut Gui, (hover, sel): (usize, usize)) {
+        let pal = g.pal.clone();
+        g.fill(Rect::new(0.0, 0.0, WIN.0, WIN.1), 0.0, pal.window);
+        for k in 0..6 {
+            let r = Rect::new(8.0 + k as f64 * 38.0, 40.0 + (k % 2) as f64 * 0.5, 32.0, 24.0);
+            let c: Rgba = if k == hover { pal.accent } else if k == sel { pal.danger } else { pal.raised };
+            g.fill(r, 7.0, c);
+            g.stroke(r, 7.0, pal.border, 1.0);
+        }
+    }
+
+    struct Rig {
+        ui: Ui,
+        pal: Pal,
+    }
+
+    fn rig() -> Rig {
+        let env = |k: &str| std::env::var(k).ok();
+        let session = crate::data::sessionconfig::SessionConfig::read(&env);
+        Rig { ui: Ui::load(&env, THEME, &session).expect("ui"), pal: Pal::from_theme(THEME) }
+    }
+
+    fn px() -> (u32, u32) {
+        ((WIN.0 * DPR).ceil() as u32, (WIN.1 * DPR).ceil() as u32)
+    }
+
+    /// One frame of the partial path, as `Win::draw_damage` runs it.
+    fn partial(rig: &mut Rig, pm: &mut Pixmap, scratch: &mut Option<Pixmap>, gst: &mut GuiState, forget: bool, hover: (usize, usize)) -> Vec<DevRect> {
+        let (w, h) = px();
+        let now = Instant::now();
+        let (ui, pal) = (&mut rig.ui, &rig.pal);
+        paint_frame(pm, scratch, gst, forget, |pm, gst, mode| {
+            let mut g = Gui::new(ui, pm, gst, pal, Pass { dpr: DPR, ev: None, mods: Mods::default(), paint: true });
+            g.now = now;
+            g.set_window(w, h);
+            g.set_mode(mode);
+            frame(&mut g, hover);
+            g.finish();
+        })
+    }
+
+    /// What the buffer of a full render of `hover` holds (wl_shm ARGB8888).
+    fn full_bytes(rig: &mut Rig, hover: (usize, usize)) -> Vec<u8> {
+        let (w, h) = px();
+        let mut pm = Pixmap::new(w, h).expect("pm");
+        let mut gst = GuiState::default();
+        let mut g = Gui::new(&mut rig.ui, &mut pm, &mut gst, &rig.pal, Pass { dpr: DPR, ev: None, mods: Mods::default(), paint: true });
+        frame(&mut g, hover);
+        g.finish();
+        let mut out = vec![0; pm.data().len()];
+        write_argb(pm.data(), &mut out);
+        out
+    }
+
+    /// Buffers as a compositor holds them: `busy` = attached and not released.
+    #[derive(Default)]
+    struct Fake {
+        bufs: Vec<Vec<u8>>,
+        busy: Vec<bool>,
+    }
+
+    impl Canvas for Fake {
+        type Buf = usize;
+        fn create(&mut self, w: u32, h: u32) -> Option<usize> {
+            // garbage, so that a byte the ring forgot to copy shows
+            self.bufs.push(vec![0x5A; w as usize * h as usize * 4]);
+            self.busy.push(false);
+            Some(self.bufs.len() - 1)
+        }
+        fn bytes(&mut self, b: &usize) -> Option<&mut [u8]> {
+            (!self.busy[*b]).then(|| self.bufs[*b].as_mut_slice())
+        }
+    }
+
+    /// `present` and the commit: the buffer is held from now on.
+    fn show(ring: &mut Ring<usize>, fake: &mut Fake, pm: &Pixmap) -> Result<(usize, Vec<DevRect>), NoBuffer> {
+        let (i, damage) = ring.present(fake, pm)?;
+        fake.busy[*ring.buffer(i)] = true;
+        Ok((i, damage))
+    }
+
+    fn covers(rects: &[DevRect], r: &DevRect) -> bool {
+        (r.y0..r.y1).all(|y| (r.x0..r.x1).all(|x| rects.iter().any(|d| d.x0 <= x && x < d.x1 && d.y0 <= y && y < d.y1)))
+    }
+
+    #[test]
+    fn the_partial_path_shows_what_a_full_render_shows() {
+        let mut rig = rig();
+        let (w, h) = px();
+        let whole = DevRect { x0: 0, y0: 0, x1: w as i32, y1: h as i32 };
+        let mut pm = Pixmap::new(w, h).expect("pm");
+        let (mut scratch, mut gst, mut ring, mut fake) = (None, GuiState::default(), Ring::new(), Fake::default());
+
+        // the first frame is whole, into a new buffer
+        let d = partial(&mut rig, &mut pm, &mut scratch, &mut gst, true, (99, 99));
+        assert_eq!(d, vec![whole]);
+        ring.damage(&d, (w, h));
+        let (a, told) = show(&mut ring, &mut fake, &pm).expect("buffer");
+        assert_eq!((a, told), (0, vec![whole]));
+        assert!(fake.bufs[0] == full_bytes(&mut rig, (99, 99)));
+
+        // one chip changes: a small damage, drawn only there, into a second buffer (the first is held) that lacks everything
+        let d1 = partial(&mut rig, &mut pm, &mut scratch, &mut gst, false, (2, 99));
+        assert!(!d1.is_empty() && d1.iter().map(DevRect::area).sum::<i64>() < whole.area() / 4, "{d1:?}");
+        ring.damage(&d1, (w, h));
+        let (b, told) = show(&mut ring, &mut fake, &pm).expect("buffer");
+        assert_eq!(b, 1);
+        assert_eq!(told, d1, "the compositor hears only this frame's damage");
+        assert!(fake.bufs[1] == full_bytes(&mut rig, (2, 99)), "a new buffer gets the whole picture");
+
+        // the first buffer is released and reused: it missed frame 2 and gets it with frame 3
+        fake.busy[0] = false;
+        let d2 = partial(&mut rig, &mut pm, &mut scratch, &mut gst, false, (2, 4));
+        assert!(d1.iter().any(|r| !covers(&d2, r)), "frame 3's damage {d2:?} must not hold frame 2's {d1:?}, or the reuse proves nothing");
+        ring.damage(&d2, (w, h));
+        let (c, told) = show(&mut ring, &mut fake, &pm).expect("buffer");
+        assert_eq!((c, &told), (0, &d2));
+        assert!(fake.bufs[0] == full_bytes(&mut rig, (2, 4)), "the reused buffer holds frame 3 whole");
+
+        // nothing changes: no pass after the record, no damage, nothing to commit
+        let d3 = partial(&mut rig, &mut pm, &mut scratch, &mut gst, false, (2, 4));
+        assert!(d3.is_empty());
+        ring.damage(&d3, (w, h));
+        assert!(!ring.waiting(), "an unchanged frame commits nothing");
+    }
+
+    #[test]
+    fn a_frame_waits_while_every_buffer_is_busy_and_keeps_its_damage() {
+        let mut rig = rig();
+        let (w, h) = px();
+        let mut pm = Pixmap::new(w, h).expect("pm");
+        let (mut scratch, mut gst, mut ring, mut fake) = (None, GuiState::default(), Ring::new(), Fake::default());
+        let mut frames = Vec::new();
+        for (k, hover) in [(99, 99), (0, 99), (1, 99)].into_iter().enumerate() {
+            let d = partial(&mut rig, &mut pm, &mut scratch, &mut gst, k == 0, hover);
+            ring.damage(&d, (w, h));
+            frames.push(show(&mut ring, &mut fake, &pm).expect("buffer").0);
+        }
+        assert_eq!(frames, vec![0, 1, 2], "three buffers, each held");
+        // every buffer is held and the ring is full: two frames wait, their damage adds up
+        let d4 = partial(&mut rig, &mut pm, &mut scratch, &mut gst, false, (3, 99));
+        ring.damage(&d4, (w, h));
+        assert_eq!(show(&mut ring, &mut fake, &pm).unwrap_err(), NoBuffer::Busy);
+        let d5 = partial(&mut rig, &mut pm, &mut scratch, &mut gst, false, (5, 99));
+        ring.damage(&d5, (w, h));
+        assert!(ring.waiting());
+        assert_eq!(fake.bufs.len(), 3, "no fourth buffer");
+        // a release: the waiting frame goes out into that buffer, whole, with both frames' damage told
+        fake.busy[1] = false;
+        let (i, told) = show(&mut ring, &mut fake, &pm).expect("buffer");
+        assert_eq!(i, 1);
+        assert!(d4.iter().chain(&d5).all(|r| covers(&told, r)), "told {told:?}, frames {d4:?} {d5:?}");
+        assert!(fake.bufs[1] == full_bytes(&mut rig, (5, 99)));
+        assert!(!ring.waiting());
+        // a new size drops the buffers: the next is new and whole
+        ring.damage(&[DevRect { x0: 0, y0: 0, x1: 10, y1: 10 }], (w + 1, h));
+        assert!(ring.slots.is_empty());
+    }
+
+    #[test]
+    fn arrears_past_the_limit_become_one_rectangle_cut_to_the_picture() {
+        let mut list = Vec::new();
+        let r = |x: i32| DevRect { x0: x, y0: 0, x1: x + 2, y1: 2 };
+        add_rects(&mut list, &[DevRect { x0: -4, y0: -4, x1: 3, y1: 3 }], (100, 50));
+        assert_eq!(list, vec![DevRect { x0: 0, y0: 0, x1: 3, y1: 3 }]);
+        add_rects(&mut list, &(1..=STALE_MAX as i32).map(|k| r(k * 10)).collect::<Vec<_>>(), (100, 50));
+        assert_eq!(list, vec![DevRect { x0: 0, y0: 0, x1: 82, y1: 3 }]);
     }
 }
