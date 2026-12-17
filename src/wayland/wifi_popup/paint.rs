@@ -48,13 +48,16 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
     let look = Look { hover: hovered && it.hit.is_some(), ..Look::default() };
     match &it.draw {
         Draw::Tab { label, checked, align } => {
-            // no fill: the chosen one is foreground text with a 2 px light line under it, the others are secondary text
-            kit::pad(pm, r, RADIUS, look, &sky, dpr);
+            // no fill: the chosen one is foreground text with a 2 px light line under it, the others are secondary text; the
+            // hover pad hugs the text, INSET on each side, so the text stands in its middle (owner 17.12: «Bluetooth» stood at
+            // the left of a pad wider than the word), as the ghost buttons' pads do
             let style = kit::style(ui, BODY_PT, if *checked { sky.foreground } else { kit::secondary(&sky) }, dpr);
             let inner = if *align == Side::Left { (r.0 + INSET, r.1, r.2 - INSET, r.3) } else { r };
-            let width = kit::text(ui, pm, label, inner, match align { Side::Left => Align::Left, Side::Centre => Align::Centre, Side::Right => Align::Right }, &style);
+            let width = ui.shape(label, &style).width.min(inner.2);
+            let x = match align { Side::Left => inner.0, Side::Centre => r.0 + (r.2 - width) / 2.0, Side::Right => r.0 + r.2 - width };
+            kit::pad(pm, (x - INSET, r.1, width + 2.0 * INSET, r.3), RADIUS, look, &sky, dpr);
+            kit::text(ui, pm, label, (x, r.1, width, r.3), Align::Left, &style);
             if *checked {
-                let x = match align { Side::Left => inner.0, Side::Centre => r.0 + (r.2 - width) / 2.0, Side::Right => r.0 + r.2 - width };
                 kit::fill(pm, (x, r.1 + r.3 - 5.0, width, 2.0), 1.0, sky.light, 1.0, dpr);
             }
         }

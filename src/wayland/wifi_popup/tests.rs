@@ -124,8 +124,14 @@ fn every_control_of_the_owners_menu_is_there_and_is_hit_where_it_is_drawn() {
     // nothing lies outside the window, and no two fixed controls overlap
     let hits: Vec<_> = scene.fixed.iter().filter(|i| i.hit.is_some()).collect();
     // the right edge of every control is the menu's inner edge
-    // a glyph of an icon button ends on the column: its box reaches OPTICAL (6) past it
-    assert!(hits.iter().all(|i| i.rect.0 + i.rect.2 <= f64::from(WIDTH) - 16.0 + if matches!(i.draw, Draw::IconButton { .. }) { 6.0 } else { 0.0 } + 0.5), "a control reaches past the right padding");
+    // a glyph of an icon button ends on the column: its box reaches OPTICAL (6) past it; the text of a ghost button on the right
+    // ends on the column, its box reaches the button's text inset past it
+    let past = |d: &Draw| match d {
+        Draw::IconButton { .. } => 6.0,
+        Draw::Button { kind: ButtonKind::Ghost, align: super::scene::Side::Right, .. } => crate::wayland::kit::scale::BUTTON_TEXT_INSET,
+        _ => 0.0,
+    };
+    assert!(hits.iter().all(|i| i.rect.0 + i.rect.2 <= f64::from(WIDTH) - 16.0 + past(&i.draw) + 0.5), "a control reaches past the right padding");
     for (n, a) in hits.iter().enumerate() {
         assert!(a.rect.0 >= 0.0 && a.rect.1 >= 0.0 && a.rect.0 + a.rect.2 <= f64::from(WIDTH) && a.rect.1 + a.rect.3 <= f64::from(scene.height), "{:?}", a.hit);
         for b in &hits[n + 1..] {
@@ -741,4 +747,9 @@ fn gallery() {
     ] {
         gallery::save(paint::render(&mut ui, &bt_scene_of(&snapshot, &pin), None, gallery::DPR), "bluetooth", name);
     }
+    // the hover pads of the tabs and of the choices hug their words (owner 17.12)
+    gallery::save(paint::render(&mut ui, &wifi(&base, None, &Edit::default()), Some(&Hit::Tab(Tab::Bluetooth)), gallery::DPR), "wifi", "hover-tab");
+    let receive = BtSnapshot { receive: Some(ReceiveMode::Ask), ..bluetooth.clone() };
+    gallery::save(paint::render(&mut ui, &bt_scene_of(&receive, &Edit::default()), Some(&Hit::BtReceive(ReceiveMode::Always)), gallery::DPR), "bluetooth", "hover-always");
+    gallery::save(paint::render(&mut ui, &bt_scene_of(&receive, &Edit::default()), Some(&Hit::BtReceive(ReceiveMode::Trusted)), gallery::DPR), "bluetooth", "hover-trusted");
 }
