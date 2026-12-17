@@ -610,7 +610,7 @@ const MAX_DAMAGE: usize = 4;
 /// picture), so the frame is drawn whole.
 ///
 /// A `Record` pass (no pixel touched), then the kit's diff: no previous frame → one `Full` pass, the whole picture changed; nothing
-/// changed → no more passes; else per rectangle a `Within` pass into `scratch` (cleared, that rectangle's size, its allocation kept)
+/// changed → no more passes; rectangles over half the picture or more → one `Full` pass; else per rectangle a `Within` pass into `scratch` (cleared, that rectangle's size, its allocation kept)
 /// put on `pm` at the rectangle with `BlendMode::Source`.
 fn paint_frame(pm: &mut Pixmap, scratch: &mut Option<Pixmap>, gst: &mut GuiState, forget: bool, mut pass: impl FnMut(&mut Pixmap, &mut GuiState, Paint)) -> Vec<DevRect> {
     if forget {
@@ -622,6 +622,14 @@ fn paint_frame(pm: &mut Pixmap, scratch: &mut Option<Pixmap>, gst: &mut GuiState
         pass(pm, gst, Paint::Full);
         return vec![whole];
     };
+    // a change over much of the window (a month sliding in, a page turning) is one whole pass, not several overlapping
+    // rectangles each drawn with the whole frame's logic: cheaper, and exact by definition; the compositor still gets only
+    // the rectangles (nothing outside them differs from the last frame)
+    let changed: i64 = rects.iter().map(DevRect::area).sum();
+    if changed * 2 >= whole.area() {
+        pass(pm, gst, Paint::Full);
+        return rects;
+    }
     let source = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..PixmapPaint::default() };
     for d in &rects {
         let (w, h) = ((d.x1 - d.x0) as u32, (d.y1 - d.y0) as u32);

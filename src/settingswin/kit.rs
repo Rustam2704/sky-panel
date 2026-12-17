@@ -14,7 +14,6 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 
 use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
-use crate::render::text::Raster;
 use crate::wayland::surfaces::Ui;
 
 pub type Id = u64;
@@ -306,6 +305,9 @@ fn merge_damage(rects: Vec<DevRect>, max: usize, win: (u32, u32)) -> Vec<DevRect
     v
 }
 
+/// At most this many pictures kept for nested `clipped` regions ([`GuiState`]).
+const POOL: usize = 64;
+
 /// What lives between passes.
 #[derive(Default)]
 pub struct GuiState {
@@ -330,6 +332,9 @@ pub struct GuiState {
     pub combo_press: Option<(Id, usize)>,
     /// scratch pixmap reused by `clipped` to avoid heap allocations on every paint pass
     pub scratch: Option<Pixmap>,
+    /// more pictures for `clipped`, by size: the regions inside a region (a month sliding in is one region holding every day's
+    /// and every event bar's own) took a new picture each, every frame; at most [`POOL`] are kept
+    pool: Vec<Pixmap>,
     /// the pointer shape the widgets of the last pass asked for ([`Gui::set_cursor`]; `None` = the default arrow). Every pass
     /// starts it at `None`; `wl.rs` sends it when it differs from the shape on screen and the pointer is over this surface
     pub cursor: Option<Shape>,
@@ -882,7 +887,15 @@ impl<'a> Gui<'a> {
                 }
                 other => {
                     self.st.scratch = other;
-                    Pixmap::new(w, h)
+                    // a region inside a region (the scratch is the outer one's), or another size: a kept picture of this size
+                    match self.st.pool.iter().position(|p| p.width() == w && p.height() == h) {
+                        Some(at) => {
+                            let mut p = self.st.pool.swap_remove(at);
+                            p.fill(Color::TRANSPARENT);
+                            Some(p)
+                        }
+                        None => Pixmap::new(w, h),
+                    }
                 }
             }
         } else {
@@ -902,6 +915,11 @@ impl<'a> Gui<'a> {
             let is_match = self.st.scratch.as_ref().is_some_and(|p| p.width() == w && p.height() == h);
             if self.st.scratch.is_none() || (!is_match && self.st.scratch.as_ref().is_some_and(|p| tmp.width() * tmp.height() > p.width() * p.height())) {
                 self.st.scratch = Some(tmp);
+            } else if !is_match {
+                if self.st.pool.len() >= POOL {
+                    self.st.pool.remove(0);
+                }
+                self.st.pool.push(tmp);
             }
             out
         } else if mark.is_some() {
@@ -995,9 +1013,11 @@ impl<'a> Gui<'a> {
                 return;
             }
         }
-        // `dev` is (0, 0) except at the top level of a `Within` pass
-        let (ox, oy) = (self.origin.0 + f64::from(self.dev.0) / self.dpr, self.origin.1 + f64::from(self.dev.1) / self.dpr);
-        self.ui.engine.draw(self.pm, &run, &st, x - ox, y - oy, Raster::Freetype);
+        // `dev` is (0, 0) except at the top level of a `Within` pass: there the glyphs are placed in window device pixels exactly as
+        // a whole-window paint places them and then shifted by whole pixels (`draw_freetype_at`); subtracting `dev / dpr` from the
+        // logical position instead moved a glyph by a pixel where the 26.6 position fell on a rounding edge ("+11 more" at 2.25)
+        let dev = (i64::from(self.dev.0), i64::from(self.dev.1));
+        self.ui.engine.draw_freetype_at(self.pm, &run, &st, x - self.origin.0, y - self.origin.1, dev);
     }
 
     /// One line inside `r`, centred vertically, elided to the width, aligned.
@@ -1206,6 +1226,7 @@ pub fn mix(a: Rgba, b: Rgba, t: f64) -> Rgba {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
