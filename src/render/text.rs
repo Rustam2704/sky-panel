@@ -8,8 +8,11 @@
 //!
 //! The glyph OUTLINE drawing through tiny-skia stays available (`Raster::Outline`, used by `glyphs.rs` paths).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use cosmic_text::{
     Attrs, Buffer, Command, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping,
@@ -88,6 +91,7 @@ impl LoadedFile {
 }
 
 /// A shaped single line.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     /// Logical width of the item (`implicitWidth`): the sum of the advances.
     pub width: f64,
@@ -110,6 +114,131 @@ impl Run {
     }
 }
 
+/// Values kept by their last use in two generations: a value asked for (`get`) or put is in the generation being filled (`now`);
+/// when that one is full (`generation` values, or `most` of weight) it becomes the one before (`before`) and the one before goes.
+/// So a value stays while fewer than `generation` others were used since its own last use, and at most twice as many are kept.
+/// (The same shape as rustam's `Recent`: a clear when full, or a queue by first use, throws out the labels every frame asks
+/// for, and the next frame makes them again.)
+struct Recent<K, V> {
+    now: HashMap<K, (V, usize)>,
+    before: HashMap<K, (V, usize)>,
+    /// The weights of `now` and of `before`.
+    weights: (usize, usize),
+    generation: usize,
+    most: usize,
+}
+
+impl<K: Hash + Eq, V: Clone> Recent<K, V> {
+    fn new(generation: usize, most: usize) -> Self {
+        Self { now: HashMap::new(), before: HashMap::new(), weights: (0, 0), generation, most }
+    }
+
+    /// The value kept for `key`, now the latest used.
+    fn get(&mut self, key: &K) -> Option<V> {
+        if let Some((v, _)) = self.now.get(key) {
+            return Some(v.clone());
+        }
+        let (key, (value, weight)) = self.before.remove_entry(key)?;
+        self.weights.1 -= weight;
+        self.put(key, value.clone(), weight);
+        Some(value)
+    }
+
+    /// Keep `value` of weight `weight` for `key` as the latest used.
+    fn put(&mut self, key: K, value: V, weight: usize) {
+        if !self.now.contains_key(&key)
+            && !self.now.is_empty()
+            && (self.now.len() >= self.generation || self.weights.0.saturating_add(weight) > self.most)
+        {
+            self.before = std::mem::take(&mut self.now);
+            self.weights = (0, self.weights.0);
+        }
+        if let Some((_, gone)) = self.before.remove(&key) {
+            self.weights.1 -= gone;
+        }
+        if let Some((_, old)) = self.now.get(&key) {
+            self.weights.0 -= old;
+        }
+        self.weights.0 += weight;
+        self.now.insert(key, (value, weight));
+    }
+
+    fn clear(&mut self) {
+        self.now.clear();
+        self.before.clear();
+        self.weights = (0, 0);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.now.len() + self.before.len()
+    }
+
+    #[cfg(test)]
+    fn weight(&self) -> usize {
+        self.weights.0 + self.weights.1
+    }
+}
+
+/// What a shaped run depends on: the text and the style without colour and opacity (the dpr picks the hint style of the face).
+type RunKey = (String, String, u32, bool, bool, u64);
+/// Runs one generation of the run cache holds: more than all the labels of a full window.
+const RUNS_PER_GENERATION: usize = 4096;
+/// Glyph entries (bitmaps, advances, boxes) one generation of each glyph cache holds.
+const GLYPHS_PER_GENERATION: usize = 4096;
+/// Bytes of bitmaps one generation holds: at most twice this is kept (~16 MB).
+const BITMAP_BYTES_PER_GENERATION: usize = 8 << 20;
+
+/// What the engine asks FreeType for, by last use: a glyph is loaded and rasterised once, not on every paint. All keys name the
+/// face by its index in `TextEngine::faces` (which fixes file, size, engine settings and boldness) and the glyph by its id.
+struct GlyphCaches {
+    /// (face, glyph, dpr bits, subpixel phase) to the rasterised glyph; `None`: the glyph has no picture (a space).
+    bitmaps: Recent<(usize, u32, u64, i64), Option<Rc<GlyphBitmap>>>,
+    /// (face, glyph) to the design advance ([`QtFace::design_advance`]).
+    advances: Recent<(usize, u32), Option<i64>>,
+    /// (face, glyph) to [`QtFace::metrics_box`].
+    boxes: Recent<(usize, u32), (i64, i64, i64, i64)>,
+}
+
+impl GlyphCaches {
+    fn new(generation: usize, bitmap_bytes: usize) -> Self {
+        Self {
+            bitmaps: Recent::new(generation, bitmap_bytes),
+            advances: Recent::new(generation, usize::MAX),
+            boxes: Recent::new(generation, usize::MAX),
+        }
+    }
+
+    fn bitmap(&mut self, face: &QtFace, index: usize, glyph: u32, dpr: f64, subpixel: i64) -> Option<Rc<GlyphBitmap>> {
+        let key = (index, glyph, dpr.to_bits(), subpixel);
+        if let Some(kept) = self.bitmaps.get(&key) {
+            return kept;
+        }
+        let made = face.bitmap(glyph, dpr, subpixel).map(Rc::new);
+        let weight = made.as_ref().map_or(0, |b| b.data.len() + std::mem::size_of::<GlyphBitmap>());
+        self.bitmaps.put(key, made.clone(), weight);
+        made
+    }
+
+    fn design_advance(&mut self, face: &QtFace, index: usize, glyph: u32) -> Option<i64> {
+        if let Some(kept) = self.advances.get(&(index, glyph)) {
+            return kept;
+        }
+        let made = face.design_advance(glyph);
+        self.advances.put((index, glyph), made, 0);
+        made
+    }
+
+    fn metrics_box(&mut self, face: &QtFace, index: usize, glyph: u32) -> (i64, i64, i64, i64) {
+        if let Some(kept) = self.boxes.get(&(index, glyph)) {
+            return kept;
+        }
+        let made = face.metrics_box(glyph);
+        self.boxes.put((index, glyph), made, 0);
+        made
+    }
+}
+
 /// Loaded fonts plus the glyph caches.
 pub struct TextEngine {
     fs: FontSystem,
@@ -121,6 +250,10 @@ pub struct TextEngine {
     fc: FcConfig,
     /// fontconfig answers per (file index, pixel size bits): one `FcFontMatch` per font, as `setupFontEngine` runs once per engine.
     settings: Vec<((usize, u32), FontSettings)>,
+    /// Shaped runs by text and style: a label that is painted every frame is shaped once.
+    runs: Recent<RunKey, Run>,
+    /// Behind a `RefCell`: the drawing and measuring paths take `&self`.
+    glyphs: RefCell<GlyphCaches>,
 }
 
 impl TextEngine {
@@ -141,6 +274,8 @@ impl TextEngine {
             fallback: HashMap::new(),
             fc,
             settings: Vec::new(),
+            runs: Recent::new(RUNS_PER_GENERATION, usize::MAX),
+            glyphs: RefCell::new(GlyphCaches::new(GLYPHS_PER_GENERATION, BITMAP_BYTES_PER_GENERATION)),
         };
         for f in files {
             engine.load_file(f)?;
@@ -160,6 +295,9 @@ impl TextEngine {
             .filter_map(|face| LoadedFile::of(face, path))
             .collect();
         self.files.extend(added);
+        // a new file can change which file a style names and which fonts the shaper sees: runs shaped before may differ now
+        // (the glyph caches key faces, which only ever grow, and stay true)
+        self.runs.clear();
         Ok(())
     }
 
@@ -312,6 +450,21 @@ impl TextEngine {
     /// Shape one line of text the way Qt's Text item does it: glyph ids from the shaper, advances from the FreeType engine (26.6
     /// logical px, design or hinted by the hint style), item size = ascent + descent (+ the rich-text margins).
     pub fn shape(&mut self, text: &str, style: &TextStyle) -> Run {
+        // colour and opacity do not change a run; the dpr does (the face's hint style)
+        let key: RunKey = (text.to_owned(), style.family.clone(), style.size_px.to_bits(), style.bold, style.tabular_figures, style.dpr.to_bits());
+        if let Some(run) = self.runs.get(&key) {
+            return run;
+        }
+        let run = self.shape_fresh(text, style);
+        // a style no loaded face names gives the empty run; a font loaded later could change that, so it is not kept
+        if run.font != usize::MAX {
+            self.runs.put(key, run.clone(), 0);
+        }
+        run
+    }
+
+    /// [`TextEngine::shape`] without the cache.
+    fn shape_fresh(&mut self, text: &str, style: &TextStyle) -> Run {
         let Some(font) = self.face_index(style) else {
             return Run {
                 width: 0.0,
@@ -353,6 +506,7 @@ impl TextEngine {
             let shaped = self.shape_ids(&text[start..end], style, &family, cosmic_text::Weight(weight), slant);
             let kerned = !self.faces[face_index].1.is_scaled_bitmap();
             let face = &self.faces[face_index].1;
+            let advances = self.glyphs.get_mut();
             let upem = face.units_per_em() as f64;
             for (id, w) in shaped {
                 glyphs.push(PlacedGlyph {
@@ -367,7 +521,8 @@ impl TextEngine {
                 } else {
                     0
                 };
-                pen += face.advance(id, face.scale_units(kern_units, f64::from(style.size_px)));
+                let design = advances.design_advance(face, face_index, id);
+                pen += face.advance_from(design, face.scale_units(kern_units, f64::from(style.size_px)));
             }
         }
         let face = &self.faces[font].1;
@@ -389,7 +544,7 @@ impl TextEngine {
         let mut bounds: Option<(f64, f64, f64, f64)> = None;
         for glyph in &run.glyphs {
             let face = &self.faces[glyph.face].1;
-            let (left, top, width, height) = face.metrics_box(glyph.id);
+            let (left, top, width, height) = self.glyphs.borrow_mut().metrics_box(face, glyph.face, glyph.id);
             let x0 = glyph.x as f64 / 64.0 + left as f64;
             let x1 = x0 + width as f64;
             let y0 = run.baseline - top as f64;
@@ -493,7 +648,7 @@ impl TextEngine {
         style: &TextStyle,
         x: f64,
         y: f64,
-        mut visit: impl FnMut(i64, i64, GlyphBitmap),
+        mut visit: impl FnMut(i64, i64, &GlyphBitmap),
     ) {
         if self.faces.get(run.font).is_none() {
             return;
@@ -502,12 +657,13 @@ impl TextEngine {
         for g in &run.glyphs {
             let face = &self.faces[g.face].1;
             let fixed_x = ((g.x as f64 / 64.0 * style.dpr + x * style.dpr) * 64.0) as i64;
-            let Some(bmp) = face.bitmap(g.id, style.dpr, face.subpixel_for(fixed_x)) else {
+            let subpixel = face.subpixel_for(fixed_x);
+            let Some(bmp) = self.glyphs.borrow_mut().bitmap(face, g.face, g.id, style.dpr, subpixel) else {
                 continue;
             };
             let bx = (fixed_x >> 6) + i64::from(bmp.left);
             let by = (((fixed_y + 32) & !63) >> 6) - i64::from(bmp.top);
-            visit(bx, by, bmp);
+            visit(bx, by, &bmp);
         }
     }
 
@@ -579,7 +735,7 @@ impl TextEngine {
         let ascent = fixed(run.baseline);
         for g in &run.glyphs {
             // each glyph's box comes from its own face: an id of a fallback font means another glyph in the primary one
-            let (left, top, width, height) = self.faces[g.face].1.metrics_box(g.id);
+            let (left, top, width, height) = self.glyphs.borrow_mut().metrics_box(&self.faces[g.face].1, g.face, g.id);
             let gx = (left << 6) + g.x;
             let gy = (-top << 6) + ascent;
             min_x = min_x.min(gx);
@@ -1202,5 +1358,122 @@ mod tests {
         assert!(colour > 20, "colour pixels, not a white mask: {colour}");
         let height = rows.iter().max().zip(rows.iter().min()).map_or(0, |(a, b)| a - b + 1);
         assert!((12..=30).contains(&height), "the emoji's ink is about the text height: {height}");
+    }
+
+    #[test]
+    fn a_cached_shape_equals_a_fresh_one() {
+        let Some((mut engine, style, _)) = fallback_fixture() else {
+            return;
+        };
+        for text in ["Plain text 123", "A\u{2192}B", "", "  spaced  "] {
+            let first = engine.shape(text, &style);
+            let cached = engine.shape(text, &style);
+            let fresh = engine.shape_fresh(text, &style);
+            assert_eq!(first, fresh, "{text:?}");
+            assert_eq!(cached, fresh, "{text:?}");
+        }
+        // colour and opacity are not part of the key; the dpr is
+        // (loading the fallback font for the arrow dropped the runs made before it: shape the text again)
+        let plain = engine.shape("Plain text 123", &style);
+        let before = engine.runs.len();
+        let other = TextStyle { colour: [1, 2, 3, 4], opacity: 0.5, ..style.clone() };
+        assert_eq!(engine.shape("Plain text 123", &other), plain);
+        assert_eq!(engine.runs.len(), before, "a colour or an opacity makes no new run");
+        let wide = TextStyle { dpr: 2.25, ..style.clone() };
+        let at_wide = engine.shape("Plain text 123", &wide);
+        assert_eq!(engine.runs.len(), before + 1);
+        assert_eq!(at_wide, engine.shape_fresh("Plain text 123", &wide));
+    }
+
+    #[test]
+    fn drawing_a_run_twice_gives_the_same_bytes_as_the_first_time() {
+        let Some((mut engine, mut style, _)) = fallback_fixture() else {
+            return;
+        };
+        style.dpr = 2.25;
+        let draw = |engine: &mut TextEngine| {
+            let run = engine.shape("A\u{2192}B Plain 123", &style);
+            let mut pixmap = Pixmap::new(400, 120).unwrap();
+            engine.draw(&mut pixmap, &run, &style, 3.3, 4.7, Raster::Freetype);
+            (pixmap.data().to_vec(), engine.freetype_ink_bounds(&run, &style, 3.3, 4.7))
+        };
+        let first = draw(&mut engine);
+        let second = draw(&mut engine);
+        assert!(first.0.iter().any(|&b| b != 0), "something is drawn");
+        assert!(first == second, "the cached second draw is the first draw");
+        assert!(engine.glyphs.borrow().bitmaps.len() > 0, "the bitmaps were kept");
+        // the bytes of an engine whose caches never held anything
+        let Some((mut fresh, _, _)) = fallback_fixture() else {
+            return;
+        };
+        assert!(draw(&mut fresh) == first, "a cold engine draws the same bytes");
+    }
+
+    #[test]
+    fn the_caches_stay_bounded() {
+        let mut recent: Recent<u32, u32> = Recent::new(8, 100);
+        for i in 0..1000 {
+            recent.put(i, i, 0);
+            assert!(recent.len() <= 16);
+        }
+        assert_eq!(recent.get(&999), Some(999), "the latest stays");
+        assert_eq!(recent.get(&0), None, "the oldest went");
+        // a value used again stays while others come
+        let mut recent: Recent<u32, u32> = Recent::new(8, usize::MAX);
+        recent.put(7777, 1, 0);
+        for i in 0..100 {
+            recent.put(i, i, 0);
+            assert_eq!(recent.get(&7777), Some(1));
+        }
+        // weights bound a generation too
+        let mut heavy: Recent<u32, u32> = Recent::new(1000, 50);
+        for i in 0..200 {
+            heavy.put(i, i, 10);
+            assert!(heavy.weight() <= 100, "{}", heavy.weight());
+        }
+
+        let Some((mut engine, style, _)) = fallback_fixture() else {
+            return;
+        };
+        engine.runs = Recent::new(4, usize::MAX);
+        *engine.glyphs.get_mut() = GlyphCaches::new(8, 600);
+        let mut pixmap = Pixmap::new(300, 60).unwrap();
+        for i in 0..60 {
+            let run = engine.shape(&format!("label {i} \u{e9}\u{4e2d}\u{2192}"), &style);
+            engine.draw(&mut pixmap, &run, &style, 2.0, 2.0, Raster::Freetype);
+            assert!(engine.runs.len() <= 8);
+            let glyphs = engine.glyphs.borrow();
+            assert!(glyphs.bitmaps.len() <= 16 && glyphs.advances.len() <= 16 && glyphs.boxes.len() <= 16);
+            assert!(glyphs.bitmaps.weight() <= 2 * 600 + 2 * 1000, "{}", glyphs.bitmaps.weight());
+        }
+    }
+
+    /// Timing of what the window does for every label of every frame: shape, then draw. `cargo test --features owner-samples
+    /// text_cache_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn text_cache_timing() {
+        let Some((mut engine, mut style, _)) = fallback_fixture() else {
+            return;
+        };
+        style.dpr = 2.25;
+        style.size_px = 13.0;
+        let label = "Sunday 17 December, meeting with the team";
+        assert_eq!(label.chars().count(), 41);
+        let mut pixmap = Pixmap::new(900, 100).unwrap();
+        let (mut shaping, mut drawing) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for _ in 0..2000 {
+            let start = std::time::Instant::now();
+            let run = engine.shape(label, &style);
+            let shaped = std::time::Instant::now();
+            engine.draw(&mut pixmap, &run, &style, 4.0, 4.0, Raster::Freetype);
+            shaping += shaped - start;
+            drawing += shaped.elapsed();
+        }
+        println!(
+            "text_cache_timing: 2000 x shape+draw of a 40-char label at dpr 2.25: {:?} ({:?} each); shape {shaping:?}, draw {drawing:?}",
+            shaping + drawing,
+            (shaping + drawing) / 2000
+        );
     }
 }

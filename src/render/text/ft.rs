@@ -264,16 +264,25 @@ impl QtFace {
     /// `linearHoriAdvance >> 10`; the engines without horizontal subpixel positions (medium/full hinting) then round it to a whole
     /// pixel (`qtextengine.cpp:1782`).
     pub fn advance(&self, glyph: u32, kern: i64) -> i64 {
+        self.advance_from(self.design_advance(glyph), kern)
+    }
+
+    /// The design advance of a glyph in 26.6 logical px (what loading the glyph gives, before the kern and the rounding of
+    /// [`QtFace::advance_from`]); `None`: the glyph does not load. It depends on the face and the glyph only, so the engine keeps it.
+    pub fn design_advance(&self, glyph: u32) -> Option<i64> {
         self.face.set_transform(&mut ffi::FT_Matrix { xx: 0x10000, xy: 0, yx: 0, yy: 0x10000 }, &mut ffi::FT_Vector { x: 0, y: 0 });
-        if self.face.load_glyph(glyph, self.load_flags(self.hint)).is_err() {
-            return 0;
-        }
-        // HarfBuzz's `x_advance` = the font function's advance (the design advance) + the GPOS `kern` of the pair; the rounding comes after
+        self.face.load_glyph(glyph, self.load_flags(self.hint)).ok()?;
         // a strike's bitmap has no design advance: its own advance scaled from the strike to the request
-        let design = match self.strike_scale {
+        Some(match self.strike_scale {
             Some(k) => (self.face.glyph().advance().x as f64 * k) as i64,
             None => self.face.glyph().linear_hori_advance() >> 10,
-        };
+        })
+    }
+
+    /// [`QtFace::advance`] from a design advance: HarfBuzz's `x_advance` = the font function's advance (the design advance) + the GPOS
+    /// `kern` of the pair; the rounding comes after. A glyph that did not load (`None`) has no advance.
+    pub fn advance_from(&self, design: Option<i64>, kern: i64) -> i64 {
+        let Some(design) = design else { return 0 };
         let advance = design + kern;
         if self.hint.subpixel_positions() { advance } else { (advance + 32) & !63 }
     }
