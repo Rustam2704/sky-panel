@@ -191,8 +191,8 @@ fn a_row_says_what_its_network_is_doing() {
     failed.state = WifiState::Failed("reason:53".into());
     let snapshot = on(vec![connected, connecting, failed, row("Open")]);
     let scene = scene_of(&snapshot, None, &Edit::default());
-    let nets: Vec<_> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, chosen: active, right, .. } => Some((name.as_str(), *active, right.as_str())), _ => None }).collect();
-    assert_eq!(nets, [("Home", true, "70%"), ("Office", false, "Connecting…"), ("Broken", false, "Failed"), ("Open", false, "70%")]);
+    let nets: Vec<_> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Net { name, chosen: active, right, bars, .. } => Some((name.as_str(), *active, right.as_str(), *bars)), _ => None }).collect();
+    assert_eq!(nets, [("Home", true, "", 2), ("Office", false, "Connecting…", 2), ("Broken", false, "Failed", 2), ("Open", false, "", 2)]);
     assert!(scene.rows.iter().any(|i| matches!(&i.draw, Draw::Label { text, .. } if text == "The network is out of range")), "the reason of a failure is under its row, in words");
     assert_eq!(super::scene::failure_text("reason:999", "Net", &Strings::english()), "Could not connect (NetworkManager reason 999)");
     assert_eq!(super::scene::failure_text("org.freedesktop.DBus.Error.NoReply", "Net", &Strings::english()), "org.freedesktop.DBus.Error.NoReply");

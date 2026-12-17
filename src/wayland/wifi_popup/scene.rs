@@ -370,7 +370,8 @@ fn net_row(row: &WifiRow, y: f64, mode: NetMode, third: &str, s: &Strings) -> It
         WifiState::Connecting => (s.t("net.row.connecting").to_string(), Tone::Light),
         WifiState::Deactivating => (s.t("net.row.disconnecting").to_string(), Tone::Muted),
         WifiState::Failed(_) => (s.t("net.row.failed").to_string(), Tone::Danger),
-        WifiState::Connected | WifiState::Disconnected => (format!("{}%", row.signal), Tone::Secondary),
+        // the signal is the glyph in the icon column (owner 17.12: the level on the left instead of the percent on the right)
+        WifiState::Connected | WifiState::Disconnected => (String::new(), Tone::Secondary),
     };
     let name = if row.ssid.is_empty() { row.name.clone() } else { row.ssid.clone() };
     let active = row.is_active && row.state == WifiState::Connected;
