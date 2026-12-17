@@ -385,6 +385,7 @@ pub fn menu_icon_slots(kind: &str, screens: &[ScreenEntry], screenpad: bool) -> 
             .chain([(Slot::Touchpad.key(), SlotName::Key("power.touchpad"))])
             .collect(),
         "audio" => vec![(Slot::KeySounds.key(), SlotName::Key("audio.keysound")), (Slot::EchoCancel.key(), SlotName::Key("audio.echo"))],
+        "wifi" => vec![(Slot::Airplane.key(), SlotName::Key("net.airplane")), (Slot::Hotspot.key(), SlotName::Key("net.hotspot"))],
         _ => Vec::new(),
     }
 }
@@ -403,6 +404,8 @@ pub fn auto_glyph(slot: &str, screens: &[ScreenEntry]) -> crate::render::menu_ic
         Some(Slot::Touchpad) | None => Glyph::Touchpad,
         Some(Slot::KeySounds) => Glyph::KeySounds,
         Some(Slot::EchoCancel) => Glyph::EchoCancel,
+        Some(Slot::Airplane) => Glyph::Airplane,
+        Some(Slot::Hotspot) => Glyph::Hotspot,
     }
 }
 
@@ -589,7 +592,8 @@ mod tests {
     fn the_sound_menu_has_two_rows_and_other_items_none() {
         let slots = menu_icon_slots("audio", &[], false);
         assert_eq!(slots, vec![("key_sounds".to_string(), SlotName::Key("audio.keysound")), ("echo_cancel".to_string(), SlotName::Key("audio.echo"))]);
-        for kind in ["date", "wifi", "dock", ""] {
+        assert_eq!(menu_icon_slots("wifi", &[], false), vec![("airplane".to_string(), SlotName::Key("net.airplane")), ("hotspot".to_string(), SlotName::Key("net.hotspot"))]);
+        for kind in ["date", "dock", ""] {
             assert!(menu_icon_slots(kind, &[screen("eDP-1", crate::data::screens::Role::Laptop, "x")], false).is_empty());
         }
     }
@@ -599,7 +603,7 @@ mod tests {
         use crate::data::screens::Role;
         use crate::render::menu_icons::{Glyph, Slot};
         let screens = [screen("eDP-1", Role::Laptop, "x"), screen("DP-1", Role::Monitor, "y")];
-        for kind in ["battery", "audio"] {
+        for kind in ["battery", "audio", "wifi"] {
             for (slot, _) in menu_icon_slots(kind, &screens, false) {
                 assert!(Slot::from_key(&slot).is_some(), "{slot}");
             }
