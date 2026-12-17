@@ -17,6 +17,8 @@ pub enum Glyph {
     Touchpad,
     KeySounds,
     EchoCancel,
+    Airplane,
+    Hotspot,
 }
 
 impl Glyph {
@@ -31,7 +33,7 @@ impl Glyph {
         match self { Glyph::Upper | Glyph::Laptop | Glyph::Monitor => 28, _ => 0 }
     }
 
-    pub const ALL: [Glyph; 7] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel];
+    pub const ALL: [Glyph; 9] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -42,6 +44,8 @@ impl Glyph {
             Glyph::Touchpad => "touchpad",
             Glyph::KeySounds => "key-sounds",
             Glyph::EchoCancel => "echo-cancel",
+            Glyph::Airplane => "airplane",
+            Glyph::Hotspot => "hotspot",
         }
     }
 
@@ -58,6 +62,8 @@ impl Glyph {
             Glyph::Touchpad => include_str!("menu_icons/touchpad.svg"),
             Glyph::KeySounds => include_str!("menu_icons/key-sounds.svg"),
             Glyph::EchoCancel => include_str!("menu_icons/echo-cancel.svg"),
+            Glyph::Airplane => include_str!("menu_icons/airplane.svg"),
+            Glyph::Hotspot => include_str!("menu_icons/hotspot.svg"),
         }
     }
 }
@@ -165,6 +171,31 @@ pub fn with_badge(mut picture: Pixmap, badge: Badge, glyph: Option<Glyph>, pal: 
     picture
 }
 
+/// How many of the three arcs of a network's signal glyph are lit: NetworkManager's strength in percent, a quarter per step
+/// (below 25 only the dot).
+pub fn signal_bars(percent: u8) -> u8 {
+    (percent / 25).min(3)
+}
+
+/// A network's signal: the dot and three arcs over it, the first `bars` arcs (and the dot) in `lit`, the rest faint
+/// secondary; `px` x `px`.
+pub fn wifi_signal(bars: u8, lit: [u8; 3], pal: &Palette, px: u32) -> Option<Pixmap> {
+    const ARCS: [&str; 3] = ["M22.1 40.1A14 14 0 0 1 41.9 40.1", "M13.62 31.62A26 26 0 0 1 50.38 31.62", "M5.13 23.13A38 38 0 0 1 58.87 23.13"];
+    let (on, off) = (hex(lit), hex(pal.secondary));
+    let arcs: String = ARCS
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let (colour, opacity) = if (i as u8) < bars { (&on, 1.0) } else { (&off, 0.35) };
+            format!("<path fill=\"none\" stroke=\"{colour}\" stroke-opacity=\"{opacity}\" d=\"{d}\"/>")
+        })
+        .collect();
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\"><g stroke-linecap=\"round\" stroke-width=\"6\">{arcs}<circle fill=\"{on}\" cx=\"32\" cy=\"50\" r=\"5\"/></g></svg>"
+    );
+    rasterize_svg(svg.as_bytes(), px, px)
+}
+
 /// What a row's icon can be chosen for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -172,6 +203,8 @@ pub enum Slot {
     Touchpad,
     KeySounds,
     EchoCancel,
+    Airplane,
+    Hotspot,
 }
 
 impl Slot {
@@ -181,6 +214,8 @@ impl Slot {
             Slot::Touchpad => "touchpad".into(),
             Slot::KeySounds => "key_sounds".into(),
             Slot::EchoCancel => "echo_cancel".into(),
+            Slot::Airplane => "airplane".into(),
+            Slot::Hotspot => "hotspot".into(),
         }
     }
 
@@ -189,6 +224,8 @@ impl Slot {
             "touchpad" => Some(Slot::Touchpad),
             "key_sounds" => Some(Slot::KeySounds),
             "echo_cancel" => Some(Slot::EchoCancel),
+            "airplane" => Some(Slot::Airplane),
+            "hotspot" => Some(Slot::Hotspot),
             _ => key.strip_prefix("screen:").filter(|c| !c.is_empty()).map(|c| Slot::Screen(c.to_string())),
         }
     }
@@ -259,10 +296,23 @@ mod tests {
 
     #[test]
     fn slots_round_trip() {
-        for s in [Slot::Screen("eDP-1".into()), Slot::Touchpad, Slot::KeySounds, Slot::EchoCancel] {
+        for s in [Slot::Screen("eDP-1".into()), Slot::Touchpad, Slot::KeySounds, Slot::EchoCancel, Slot::Airplane, Slot::Hotspot] {
             assert_eq!(Slot::from_key(&s.key()), Some(s));
         }
         assert_eq!(Slot::from_key("screen:"), None);
         assert_eq!(Slot::from_key("nope"), None);
+    }
+
+    #[test]
+    fn the_signal_lights_a_quarter_per_arc() {
+        assert_eq!([0, 24, 25, 49, 50, 74, 75, 100].map(signal_bars), [0, 0, 1, 1, 2, 2, 3, 3]);
+        let lit = [0xff, 0x00, 0x00];
+        // the outer arc's top (32, 12 of the 64 grid) at 64 px: lit at three bars, faint secondary at two; the dot is always lit
+        let full = wifi_signal(3, lit, &PAL, 64).expect("signal");
+        let two = wifi_signal(2, lit, &PAL, 64).expect("signal");
+        let top = |pm: &Pixmap| pm.pixel(32, 12).expect("pixel");
+        assert_eq!((top(&full).red(), top(&full).alpha()), (255, 255));
+        assert!(top(&two).alpha() < 128 && top(&two).red() < 128);
+        assert_eq!(two.pixel(32, 50).expect("dot").red(), 255);
     }
 }

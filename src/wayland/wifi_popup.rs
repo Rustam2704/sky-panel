@@ -192,6 +192,8 @@ pub struct WifiPopup {
     /// Rows whose key line was opened by the menu itself for a failure ("check the password"); once per failure.
     key_asked: Vec<WifiRowKey>,
     scroll: f64,
+    /// The Wi-Fi item's chosen pictures, read from the settings at every opening.
+    pub(crate) icons: std::collections::BTreeMap<String, String>,
 }
 
 struct Open {
@@ -222,7 +224,7 @@ struct Open {
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0 }
+        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0, icons: std::collections::BTreeMap::new() }
     }
 }
 
@@ -582,7 +584,7 @@ impl WifiPopup {
     }
 
     fn scene(&self) -> Scene {
-        scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll, bluetooth: &self.bt_snapshot, pin: &self.pin }, &self.strings)
+        scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll, bluetooth: &self.bt_snapshot, pin: &self.pin, icons: &self.icons }, &self.strings)
     }
 
     /// Under the panel, centred on `anchor` and kept inside the panel's width; the compositor may slide it to stay on the screen.
@@ -847,6 +849,7 @@ impl App {
         if let Some(h) = self.loop_handle.clone() {
             self.wifi_popup.ensure_worker(&h);
         }
+        self.wifi_popup.icons = self.inputs.items.iter().find(|i| i.kind == "wifi").map(|i| i.menu_icons.clone()).unwrap_or_default();
         self.wifi_popup.refresh();
         layer.set_keyboard_interactivity(interactivity(true));
         surface.commit();

@@ -8,11 +8,12 @@
 
 
 use super::kit::scale::{BUTTON, BUTTON_TEXT_INSET, GAP, GROUP, INSET, OPTICAL, PAD, ROW, ROW2};
-use super::kit::{ButtonKind, R, inside, row_plate};
+use super::kit::{ButtonKind, R, RowIcon, inside, row_plate};
 use super::{Edit, Expanded};
 use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, ReceiveMode};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState, status_line};
+use crate::render::menu_icons::{Glyph, Slot, signal_bars};
 
 /// The menu's width (16.12 redesign: rows are bare, so it is narrower than the 442 px of `popmenu.py`). Its height follows the
 /// page: [`Scene::height`].
@@ -42,6 +43,9 @@ pub const ICON_CONNECT: &str = "go-next-symbolic";
 pub const ICON_DISCONNECT: &str = "network-disconnect-symbolic";
 pub const ICON_REFRESH: &str = "view-refresh-symbolic";
 pub const ICON_GEAR: &str = "preferences-system-symbolic";
+/// The Wi-Fi page's text column starts this far right of `PAD`: the icon column (a network's signal, the airplane, the hotspot)
+/// stands before it, as the Bluetooth page's device icons do (owner 17.12: one column).
+pub const TEXT: f64 = 28.0;
 /// The width of the hit area of the left-aligned ghost button ("Other network…"); it is drawn as wide as its text.
 const WIDE_GHOST: f64 = 160.0;
 /// The box of a ghost button at the right end of a row (Forget, Pair): its text ends on the column, the box reaches
@@ -136,7 +140,10 @@ pub enum Draw {
     /// `caption` and `third` under the name, and on the right what it is doing or its signal, and the lock; `reserve` is the width
     /// kept clear of the name for a button at the end; the lines are laid in the first `top` of the plate (the rest is the key's
     /// field).
-    Net { name: String, caption: String, caption_tone: Tone, third: String, chosen: bool, right: String, tone: Tone, lock: bool, reserve: f64, top: f64 },
+    /// `bars` is how many arcs of its signal glyph are lit, in the icon column before the name.
+    Net { name: String, caption: String, caption_tone: Tone, third: String, chosen: bool, right: String, tone: Tone, lock: bool, reserve: f64, top: f64, bars: u8 },
+    /// A row's picture in the icon column (airplane mode, the hotspot): the chosen one or the panel's glyph.
+    Picture(RowIcon),
     /// A Bluetooth device on a row plate: its icon, name, and its state under the name (the connected one is the chosen row);
     /// `reserve` is the width of what lies at the right end of the row (the forget button), kept clear of the name.
     Device { icon: String, name: String, state: String, tone: Tone, connected: bool, reserve: f64 },
@@ -244,6 +251,8 @@ pub struct View<'a> {
     pub bluetooth: &'a BtSnapshot,
     /// The PIN / passkey being typed for the pairing agent.
     pub pin: &'a Edit,
+    /// The Wi-Fi item's chosen pictures (`item.wifi.menu_icons`): slot key -> value.
+    pub icons: &'a std::collections::BTreeMap<String, String>,
 }
 
 /// Is this network one the list shows: in range, or doing something.
@@ -325,7 +334,7 @@ fn button(label: &str, kind: ButtonKind, rect: R, hit: Option<Hit>) -> Item {
 
 /// A ghost button whose text starts at the column's left edge: its rectangle starts a button padding before it.
 fn ghost_left(label: &str, y: f64, hit: Hit) -> Item {
-    Item { rect: (PAD - BUTTON_TEXT_INSET, y, WIDE_GHOST, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, align: Side::Left }, hit: Some(hit) }
+    Item { rect: (PAD + TEXT - BUTTON_TEXT_INSET, y, WIDE_GHOST, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, align: Side::Left }, hit: Some(hit) }
 }
 
 /// A ghost button whose text ends on the right column, centred on a row of height `h` that starts at `y`.
@@ -378,7 +387,7 @@ fn net_row(row: &WifiRow, y: f64, mode: NetMode, third: &str, s: &Strings) -> It
     let secured = !matches!(row.security, SecurityType::Open | SecurityType::Owe);
     Item {
         rect: plate(y, height),
-        draw: Draw::Net { name, caption, caption_tone, third, chosen: active || typing, right: if opened { String::new() } else { right }, tone, lock: secured && !opened, reserve: if opened { BUTTON + GAP } else { 0.0 }, top: if typing { ROW } else { height } },
+        draw: Draw::Net { name, caption, caption_tone, third, chosen: active || typing, right: if opened { String::new() } else { right }, tone, lock: secured && !opened, reserve: if opened { BUTTON + GAP } else { 0.0 }, top: if typing { ROW } else { height }, bars: signal_bars(row.signal) },
         hit: Some(Hit::Row(row.key.clone())),
     }
 }
@@ -473,7 +482,7 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
                 scene.rows.push(icon_button(ICON_DISCONNECT, true, way_out, field_y, Some(Hit::Disconnect(key.clone()))));
                 field_right = way_out - GAP;
             }
-            scene.rows.push(Item { rect: (PAD, field_y, field_right - PAD, BUTTON), draw: Draw::Entry { shown: view.edit.shown(), placeholder: s.t("net.password").to_string(), caret: view.edit.cursor }, hit: Some(Hit::Password) });
+            scene.rows.push(Item { rect: (PAD + TEXT, field_y, field_right - PAD - TEXT, BUTTON), draw: Draw::Entry { shown: view.edit.shown(), placeholder: s.t("net.password").to_string(), caret: view.edit.cursor }, hit: Some(Hit::Password) });
             scene.rows.push(icon_button(if view.edit.show { ICON_HIDE } else { ICON_SHOW }, true, eye_x, field_y, Some(Hit::Show)));
             let valid = view.edit.valid(row.security);
             scene.rows.push(icon_button(ICON_CONNECT, valid, connect_x, field_y, valid.then_some(Hit::Connect)));
@@ -488,7 +497,7 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
             _ => None,
         };
         if let Some(text) = note {
-            scene.rows.push(caption(text, (PAD, y - 2.0, INNER, KEY_LINE_H)));
+            scene.rows.push(caption(text, (PAD + TEXT, y - 2.0, INNER - TEXT, KEY_LINE_H)));
             y += KEY_LINE_H + GAP;
         }
     }
@@ -510,13 +519,16 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
 
     // from the top down: the list, airplane mode, the hotspot, "Other network…"; GROUP between them
     let mut y = place_list(scene, top);
-    scene.fixed.push(head(s.t("net.airplane"), String::new(), false, (PAD, y, head_width(GAP), ROW)));
+    let picture = |slot: Slot, auto: Glyph, y: f64, h: f64| Item { rect: (PAD, y, TEXT - 8.0, h), draw: Draw::Picture(RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None }), hit: None };
+    scene.fixed.push(picture(Slot::Airplane, Glyph::Airplane, y, ROW));
+    scene.fixed.push(head(s.t("net.airplane"), String::new(), false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW)));
     scene.fixed.push(row_switch(y, ROW, snap.airplane == Some(true), snap.airplane.is_some(), Hit::Airplane));
     y += ROW + GAP;
     if let Some(hotspot) = &snap.hotspot {
         let hint = hotspot_details(hotspot.active, &hotspot.name, &hotspot.password)
             .unwrap_or_else(|| s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string());
-        scene.fixed.push(head(s.t("net.hotspot"), hint, false, (PAD, y, head_width(GAP), ROW2)));
+        scene.fixed.push(picture(Slot::Hotspot, Glyph::Hotspot, y, ROW2));
+        scene.fixed.push(head(s.t("net.hotspot"), hint, false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW2)));
         scene.fixed.push(row_switch(y, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
         y += ROW2 + GAP;
     }

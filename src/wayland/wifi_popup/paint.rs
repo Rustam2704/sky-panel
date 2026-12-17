@@ -6,7 +6,8 @@ use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 use super::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, RADIUS, TITLE_PT, VALUE_PT};
 use super::kit::{self, Align, ButtonKind, Look, R};
-use super::scene::{Draw, Hit, Item, Scene, Side, Tone, WIDTH};
+use super::scene::{Draw, Hit, Item, Scene, Side, TEXT, Tone, WIDTH};
+use crate::render::menu_icons;
 use crate::render::text::TextStyle;
 use crate::wayland::surfaces::Ui;
 
@@ -85,7 +86,8 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             kit::text(ui, pm, caption, (r.0, r.1, r.2, 16.0), Align::Left, &caption_style);
             kit::text(ui, pm, value, (r.0, r.1 + 16.0, r.2, 24.0), Align::Left, &value_style);
         }
-        Draw::Net { name, caption, caption_tone, third, chosen, right, tone: t, lock, reserve, top } => {
+        Draw::Picture(icon) => icon.paint(ui, pm, r, dpr),
+        Draw::Net { name, caption, caption_tone, third, chosen, right, tone: t, lock, reserve, top, bars } => {
             if *chosen {
                 kit::chosen_row(pm, r, &sky, dpr);
             }
@@ -102,7 +104,15 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
                 kit::lock(pm, (right_edge - 8.0 - 5.0, r.1 + top / 2.0), kit::secondary(&sky), dpr);
                 right_edge -= 8.0 + 10.0;
             }
-            let rect = (r.0 + INSET, r.1, (right_edge - 12.0 - r.0 - INSET).max(0.0), *top);
+            // the signal in the icon column, lit in the accent for the network in use; the name after it, on the page's text column
+            let lit = if *chosen { sky.light } else { sky.foreground };
+            let side = (ICON * dpr).round() as u32;
+            if let Some(glyph) = menu_icons::wifi_signal(*bars, lit, &kit::menu_palette(&sky), side) {
+                let (x, y) = ((r.0 + INSET) * dpr, (r.1 + (top - ICON) / 2.0) * dpr);
+                pm.draw_pixmap(x.round() as i32, y.round() as i32, glyph.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+            let x = r.0 + INSET + TEXT;
+            let rect = (x, r.1, (right_edge - 12.0 - x).max(0.0), *top);
             let title_style = kit::style(ui, TITLE_PT, sky.foreground, dpr);
             let caption_style = kit::style(ui, CAPTION_PT, tone(ui, *caption_tone), dpr);
             let third_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
@@ -120,7 +130,7 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
                 kit::icon(ui, pm, ICONS, found, (r.0 + INSET, r.1, ICON, r.3), ICON as u32, dpr);
             }
             // the text of a row stands PAD + 28 from the menu's left edge, after the icon column
-            let x = r.0 + INSET + 28.0;
+            let x = r.0 + INSET + TEXT;
             let rect = (x, r.1, (r.0 + r.2 - INSET - reserve - x).max(0.0), r.3);
             let title_style = kit::style(ui, TITLE_PT, sky.foreground, dpr);
             let state_style = kit::style(ui, CAPTION_PT, tone(ui, *t), dpr);

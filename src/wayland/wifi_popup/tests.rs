@@ -91,11 +91,11 @@ fn on(rows: Vec<WifiRow>) -> WifiSnapshot {
 
 fn scene_of(snapshot: &WifiSnapshot, expanded: Option<&Expanded>, edit: &Edit) -> Scene {
     let order: Vec<WifiRowKey> = snapshot.rows.iter().map(|r| r.key.clone()).collect();
-    build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default() }, &Strings::english())
+    build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default(), icons: &Default::default() }, &Strings::english())
 }
 
 fn bt_scene(bluetooth: &BtSnapshot, pin: &Edit) -> Scene {
-    build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth, pin }, &Strings::english())
+    build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth, pin, icons: &Default::default() }, &Strings::english())
 }
 
 fn bt_device(name: &str, icon: &str, paired: bool, connected: bool) -> crate::data::bluetooth_menu::BtDevice {
@@ -699,7 +699,7 @@ fn gallery() {
     let typed = Edit { value: "secret-key".into(), cursor: 10, show: false };
     let wifi = |snapshot: &WifiSnapshot, expanded: Option<&Expanded>, edit: &Edit| {
         let order: Vec<WifiRowKey> = snapshot.rows.iter().map(|r| r.key.clone()).collect();
-        let mut scene = build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default() }, &strings);
+        let mut scene = build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default(), icons: &Default::default() }, &strings);
         if let Some((_, bottom)) = expanded.and_then(|e| scene.row_span(e.key())) { scene.scroll = (bottom - scene.list.3).max(0.0); }
         scene
     };
@@ -716,7 +716,7 @@ fn gallery() {
     }
     let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", true, false), bt_device("Phone", "phone", false, false)];
     let bluetooth = BtSnapshot { receive: Some(ReceiveMode::Ask), ..bt_on(devices) };
-    let scene = build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: &bluetooth, pin: &Edit::default() }, &strings);
+    let scene = build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: &bluetooth, pin: &Edit::default(), icons: &Default::default() }, &strings);
     gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "bluetooth", "devices");
     // the states a first look misses: a long list scrolled (both edges fade), a hovered row, the pages with little to show
     let many = WifiSnapshot { rows: (0..12).map(|n| { let mut r = row(&format!("Network {n}")); r.signal = 90 - n * 5; r }).collect(), ..base.clone() };
@@ -731,7 +731,7 @@ fn gallery() {
     let key_known = connected_home(SavedKey::Known("test-password-123".into()));
     let with_key = WifiSnapshot { rows: vec![key_known.clone(), saved("Guest")], ..base.clone() };
     gallery::save(paint::render(&mut ui, &wifi(&with_key, Some(&Expanded::Active(key_known.key.clone())), &Edit::default()), None, gallery::DPR), "wifi", "details-key");
-    let bt_scene_of = |snapshot: &BtSnapshot, pin: &Edit| build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: snapshot, pin }, &strings);
+    let bt_scene_of = |snapshot: &BtSnapshot, pin: &Edit| build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: snapshot, pin, icons: &Default::default() }, &strings);
     use crate::data::bluetooth_menu::BtPrompt;
     for (name, snapshot, pin) in [
         ("off", BtSnapshot { powered: false, ..bt_on(Vec::new()) }, Edit::default()),
