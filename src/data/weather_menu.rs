@@ -292,10 +292,7 @@ pub fn locate(net: &dyn Net) -> Result<Located, Unlocated> {
         Ok(output) => access_points(&output),
         Err(reason) => return Err(Unlocated { reason: format!("Wi-Fi scan failed: {reason}"), ip_place: ip_guess(net) }),
     };
-    let reverse = |lat, lon| -> Result<Located, String> {
-        let answer = json_body(net.get(&reverse_url(lat, lon), Some("sky-desktop weather"), Duration::from_secs(8))?)?;
-        town(&answer, lat, lon)
-    };
+    let reverse = |lat, lon| reverse_place(net, lat, lon);
     let apple = (|| -> Result<Located, String> {
         if aps.is_empty() { return Err("No usable Wi-Fi networks around".into()); }
         let macs: Vec<_> = aps.iter().map(|(mac, _)| mac.clone()).collect();
@@ -318,6 +315,12 @@ pub fn locate(net: &dyn Net) -> Result<Located, Unlocated> {
         else if aps.len() == 1 { "Wi-Fi network around is not in the location database" }
         else { "Wi-Fi networks around are not in the location databases" };
     Err(Unlocated { reason: reason.into(), ip_place: ip_guess(net) })
+}
+
+/// The town at the coordinates (Nominatim), keeping the coordinates.
+fn reverse_place(net: &dyn Net, lat: f64, lon: f64) -> Result<Located, String> {
+    let answer = json_body(net.get(&reverse_url(lat, lon), Some("sky-desktop weather"), Duration::from_secs(8))?)?;
+    town(&answer, lat, lon)
 }
 
 fn ip_guess(net: &dyn Net) -> Option<String> {
@@ -360,6 +363,147 @@ pub fn update_location(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn 
 
 pub fn choose(paths: &Paths, city: &City, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
     settle(paths, Located { lat: city.lat, lon: city.lon, place: city.place() }, http, now)
+}
+
+/// Farther than this from the stored place, a Wi-Fi fix means the owner moved: the place is replaced.
+const MOVED_KM: f64 = 25.0;
+
+/// Great-circle distance in kilometres.
+pub fn haversine_km(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (lat1, lat2) = (a.0.to_radians(), b.0.to_radians());
+    let (dlat, dlon) = ((b.0 - a.0).to_radians(), (b.1 - a.1).to_radians());
+    let h = (dlat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * 6371.0 * h.sqrt().asin()
+}
+
+/// `±DDMM±DDDMM` or `±DDMMSS±DDDMMSS` (ISO 6709, as in `zone1970.tab`) to (latitude, longitude) in degrees.
+pub fn parse_iso6709(text: &str) -> Option<(f64, f64)> {
+    let split = text.char_indices().skip(1).find(|(_, c)| matches!(c, '+' | '-'))?.0;
+    let part = |part: &str, degree_digits: usize| -> Option<f64> {
+        let (sign, digits) = match part.as_bytes().first()? { b'+' => (1.0, &part[1..]), b'-' => (-1.0, &part[1..]), _ => return None };
+        if !digits.bytes().all(|b| b.is_ascii_digit()) || ![degree_digits + 2, degree_digits + 4].contains(&digits.len()) { return None; }
+        let number = |range: std::ops::Range<usize>| digits.get(range).and_then(|t| t.parse::<f64>().ok());
+        let seconds = if digits.len() > degree_digits + 2 { number(degree_digits + 2..degree_digits + 4)? } else { 0.0 };
+        Some(sign * (number(0..degree_digits)? + number(degree_digits..degree_digits + 2)? / 60.0 + seconds / 3600.0))
+    };
+    let (lat, lon) = (part(&text[..split], 2)?, part(&text[split..], 3)?);
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((lat, lon))
+}
+
+/// The coordinates of `zone`'s principal city: column 3 of `zone1970.tab` is the zone, column 2 the position.
+pub fn zone_coordinates(tab: &str, zone: &str) -> Option<(f64, f64)> {
+    tab.lines().filter(|line| !line.starts_with('#')).find_map(|line| {
+        let mut columns = line.split('\t');
+        let (position, name) = (columns.nth(1)?, columns.next()?);
+        if name == zone { parse_iso6709(position) } else { None }
+    })
+}
+
+/// The last part of a zone name as a place name: `Europe/Kyiv` is "Kyiv", `America/New_York` is "New York".
+fn zone_city_name(zone: &str) -> String { zone.rsplit('/').next().unwrap_or(zone).replace('_', " ") }
+
+/// What [`auto_locate`] came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AutoOutcome {
+    /// A Wi-Fi fix, far from the stored place (or none stored): stored, forecast fetched, the Auto zone followed.
+    Moved(String),
+    /// A Wi-Fi fix near the stored place: the stored one stays.
+    KeptNear(String),
+    /// No Wi-Fi fix and the system zone is not the stored place's: the zone's city is stored.
+    ZoneCity(String),
+    /// No Wi-Fi fix and the stored place is in the system zone: nothing to do.
+    ZoneSame(String),
+    /// No Wi-Fi fix and no system zone to go by.
+    NoZone,
+    /// No Wi-Fi fix and `zone1970.tab` does not list the system zone.
+    ZoneNotListed(String),
+    /// Storing the place or refreshing its forecast failed.
+    Failed(String),
+}
+
+impl AutoOutcome {
+    fn place(&self) -> &str {
+        match self {
+            Self::Moved(p) | Self::KeptNear(p) | Self::ZoneCity(p) | Self::ZoneSame(p) | Self::ZoneNotListed(p) | Self::Failed(p) => p,
+            Self::NoZone => "",
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Moved(_) => "moved", Self::KeptNear(_) => "kept-near", Self::ZoneCity(_) => "zone-city", Self::ZoneSame(_) => "zone-same",
+            Self::NoZone => "no-zone", Self::ZoneNotListed(_) => "zone-not-listed", Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// The place follows the owner without being asked (owner 17.12): the Wi-Fi fix when there is one and it is not just the
+/// stored place again; without one, the system zone's city when the stored place lies in another zone. The IP guess names a
+/// failure and is never stored. `zone` is the system zone, `zoneinfo` the zone database directory.
+pub fn auto_locate(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> f64,
+    zone: &dyn Fn() -> Option<String>, zoneinfo: &Path) -> AutoOutcome {
+    let outcome = auto_decide(paths, net, http, now, zone, zoneinfo);
+    crate::log::info("weather-auto-locate", &[("outcome", outcome.label()), ("place", outcome.place())]);
+    outcome
+}
+
+fn auto_decide(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> f64,
+    zone: &dyn Fn() -> Option<String>, zoneinfo: &Path) -> AutoOutcome {
+    let stored = paths.location.is_file().then(|| weather::read_location(&paths.location));
+    if let Ok(found) = locate(net) {
+        let near = stored.as_ref().is_some_and(|(lat_lon, _)| haversine_km(*lat_lon, (found.lat, found.lon)) <= MOVED_KM);
+        if near { return AutoOutcome::KeptNear(stored.and_then(|(_, place)| place).unwrap_or_default()); }
+        return match settle(paths, found, http, now) { Ok(place) => AutoOutcome::Moved(place), Err(reason) => AutoOutcome::Failed(reason) };
+    }
+    let Some(system) = zone().filter(|z| !z.is_empty()) else { return AutoOutcome::NoZone };
+    let placed = weather::load_cache(&paths.cache).and_then(|cache| zone_auto::place_zone(&cache, zoneinfo).map(str::to_owned));
+    if stored.is_some() && placed.as_deref().is_some_and(|placed| zone_auto::same_zone(placed, &system, zoneinfo)) {
+        return AutoOutcome::ZoneSame(stored.and_then(|(_, place)| place).unwrap_or_default());
+    }
+    let Some((lat, lon)) = fs::read_to_string(zoneinfo.join("zone1970.tab")).ok().and_then(|tab| zone_coordinates(&tab, &system)) else {
+        return AutoOutcome::ZoneNotListed(system);
+    };
+    let city = reverse_place(net, lat, lon).unwrap_or_else(|_| Located { lat, lon, place: zone_city_name(&system) });
+    match settle(paths, city, http, now) { Ok(place) => AutoOutcome::ZoneCity(place), Err(reason) => AutoOutcome::Failed(reason) }
+}
+
+/// Cues folded into one pending run: a cue sets the flag, [`Gate::wait`] takes it. Cues that arrive while a run goes on are
+/// one more run after it, not one per cue.
+pub struct Gate { pending: Mutex<bool>, ready: std::sync::Condvar }
+
+impl Gate {
+    /// With a run already due (the start of the panel).
+    pub fn due() -> Gate { Gate { pending: Mutex::new(true), ready: std::sync::Condvar::new() } }
+    pub fn cue(&self) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.ready.notify_one();
+    }
+    /// Blocks until a run is due, then takes it.
+    pub fn wait(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*pending { pending = self.ready.wait(pending).unwrap_or_else(PoisonError::into_inner); }
+        *pending = false;
+    }
+    /// Takes the due run if there is one, without blocking.
+    pub fn take(&self) -> bool { std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner)) }
+}
+
+/// The panel's side of [`auto_locate`]: thread `weather-locate` runs it at start and then once per wake/online cue
+/// ([`crate::dbus::wake`]), one run at a time.
+pub fn spawn_auto(paths: Paths) -> std::io::Result<()> {
+    let gate = Arc::new(Gate::due());
+    let for_cues = Arc::clone(&gate);
+    std::thread::Builder::new().name("weather-locate".into()).spawn(move || {
+        let http = UreqHttp::new();
+        let zone = || crate::data::time_menu::read_state(&SystemRunner).zone;
+        loop {
+            gate.wait();
+            auto_locate(&paths, &SystemNet, &http, &weather::wall_now, &zone, Path::new("/usr/share/zoneinfo"));
+        }
+    })?;
+    if let Err(e) = crate::dbus::wake::spawn("weather-wake", move |_| { for_cues.cue(); true }) {
+        crate::log::error("source-failed", &[("source", "weather-wake"), ("error", &e.to_string())]);
+    }
+    Ok(())
 }
 
 /// `sky-panel weather-locate` (the star-time wallpaper's «Find my place», once `panel-weather --locate`): the menu's "Update
@@ -617,9 +761,9 @@ mod tests {
         answer
     }
 
-    struct FakeNet { wifi: String, apple_fails: bool, beacon_fails: bool, ip_fails: bool, urls: Mutex<Vec<String>> }
+    struct FakeNet { wifi: String, apple_fails: bool, beacon_fails: bool, ip_fails: bool, reverse_fails: bool, urls: Mutex<Vec<String>> }
     impl FakeNet {
-        fn new(wifi: &str) -> Self { Self { wifi: wifi.into(), apple_fails: false, beacon_fails: false, ip_fails: false, urls: Mutex::new(Vec::new()) } }
+        fn new(wifi: &str) -> Self { Self { wifi: wifi.into(), apple_fails: false, beacon_fails: false, ip_fails: false, reverse_fails: false, urls: Mutex::new(Vec::new()) } }
         fn urls(&self) -> Vec<String> { self.urls.lock().expect("URLs lock").clone() }
     }
     impl Net for FakeNet {
@@ -630,7 +774,8 @@ mod tests {
                 if self.ip_fails { Err("IP failed".into()) }
                 else { Ok(json!({ "success": true, "latitude": 48.0, "longitude": 11.0,
                     "city": "Example City", "country": "Example Country" }).to_string().into_bytes()) }
-            } else { Ok(json!({ "address": { "city": "Sample Town", "country": "Sample Country" } }).to_string().into_bytes()) }
+            } else if self.reverse_fails { Err("reverse failed".into()) }
+            else { Ok(json!({ "address": { "city": "Sample Town", "country": "Sample Country" } }).to_string().into_bytes()) }
         }
         fn post_json(&self, url: &str, _: &str, _: &str, _: Duration) -> Result<Vec<u8>, String> {
             self.urls.lock().expect("URLs lock").push(url.into());
@@ -703,7 +848,8 @@ mod tests {
         fs::write(old_place_path(&paths.location), "Stale Place\n").expect("stale place");
         assert!(!weather::migrate_old_place(&paths.location).expect("existing place"));
         assert_eq!(weather::read_location(&paths.location).1.as_deref(), Some("Warsaw, Poland"));
-        assert_eq!(fs::read_to_string(old_place_path(&paths.location)).expect("untouched old place"), "Stale Place\n");
+        assert!(!old_place_path(&paths.location).exists(), "the obsolete file goes when `weather` has its place");
+        assert!(!weather::migrate_old_place(&paths.location).expect("nothing left to remove"));
     }
 
     #[test]
@@ -810,6 +956,133 @@ mod tests {
         receiver.recv_timeout(Duration::from_secs(5)).expect("worker wake");
         assert_eq!(service.take(), [Event::Fetch(Fetched::Done)]);
         assert!(service.take().is_empty());
+    }
+
+    const ZONE_TAB: &str = "# comment\nPL\t+5215+02100\tEurope/Warsaw\nUA\t+5026+03031\tEurope/Kyiv\tMost of Ukraine\n\
+        US\t+404251-0740023\tAmerica/New_York\tEastern\n";
+
+    fn auto_setup(temp: &Temp, stored: Option<(&str, &str)>, cache_zone: Option<&str>) -> (Paths, PathBuf) {
+        let paths = temp.paths();
+        let zoneinfo = temp.0.join("zoneinfo");
+        for zone in ["Europe/Warsaw", "Europe/Kyiv"] {
+            fs::create_dir_all(zoneinfo.join(zone).parent().expect("area")).expect("zone dir");
+            fs::write(zoneinfo.join(zone), format!("TZif {zone}").as_bytes()).expect("zone file");
+        }
+        fs::write(zoneinfo.join("zone1970.tab"), ZONE_TAB).expect("zone1970.tab");
+        if let Some((coordinates, place)) = stored {
+            fs::create_dir_all(paths.location.parent().expect("config dir")).expect("config dir");
+            fs::write(&paths.location, format!("{coordinates}\n{place}\n")).expect("stored place");
+        }
+        if let Some(zone) = cache_zone {
+            fs::create_dir_all(paths.cache.parent().expect("cache dir")).expect("cache dir");
+            fs::write(&paths.cache, json!({ "timezone": zone, "fetched": 1.0,
+                "current": { "weather_code": 3, "temperature_2m": 1.0, "apparent_temperature": 0.0 },
+                "daily": { "temperature_2m_min": [0.0], "temperature_2m_max": [2.0] } }).to_string()).expect("cache");
+        }
+        (paths, zoneinfo)
+    }
+
+    fn auto(paths: &Paths, net: &FakeNet, zone: Option<&str>, zoneinfo: &Path) -> AutoOutcome {
+        let zone = zone.map(str::to_string);
+        auto_locate(paths, net, &FakeHttp { fails: false }, &|| 1_700_000_000.0, &move || zone.clone(), zoneinfo)
+    }
+
+    #[test]
+    fn zone1970_coordinates_and_distance() {
+        let (lat, lon) = parse_iso6709("+5026+03031").expect("minutes form");
+        assert!((lat - 50.4333).abs() < 1e-3 && (lon - 30.5167).abs() < 1e-3, "{lat} {lon}");
+        let (lat, lon) = parse_iso6709("+404251-0740023").expect("seconds form");
+        assert!((lat - 40.714_166).abs() < 1e-5 && (lon + 74.006_388).abs() < 1e-5, "{lat} {lon}");
+        for bad in ["", "+5026", "5026+03031", "+50x6+03031", "+502+03031", "+5026+0303", "+9126+03031", "+5026+18131"] {
+            assert_eq!(parse_iso6709(bad), None, "{bad}");
+        }
+        assert_eq!(zone_coordinates(ZONE_TAB, "Europe/Kyiv"), parse_iso6709("+5026+03031"));
+        assert_eq!(zone_coordinates(ZONE_TAB, "America/New_York"), parse_iso6709("+404251-0740023"));
+        assert_eq!(zone_coordinates(ZONE_TAB, "Europe/Moscow"), None);
+        assert_eq!(zone_city_name("America/New_York"), "New York");
+        assert!(haversine_km((50.0, 30.0), (50.0, 30.0)) < 1e-9);
+        assert!((haversine_km((52.23, 21.01), (50.43, 30.52)) - 690.0).abs() < 15.0);
+        assert!(haversine_km((47.5, 10.0), (47.51, 10.01)) < 2.0);
+    }
+
+    #[test]
+    fn auto_far_wifi_fix_replaces_the_place_and_a_near_one_keeps_it() {
+        let temp = Temp::new();
+        let (paths, zoneinfo) = auto_setup(&temp, Some(("52.22977 21.01178", "Warsaw, Poland")), Some("Europe/Warsaw"));
+        let wifi = FakeNet::new(TWO_APS);
+        assert_eq!(auto(&paths, &wifi, Some("Europe/Kyiv"), &zoneinfo), AutoOutcome::Moved("Sample Town, Sample Country".into()));
+        assert_eq!(fs::read_to_string(&paths.location).expect("location"), "47.5 10.0\nSample Town, Sample Country\n");
+        // a city picked by hand within 25 km of the fix stays
+        fs::write(&paths.location, "47.51 10.01\nHand Picked, Sample Country\n").expect("hand picked");
+        assert_eq!(auto(&paths, &wifi, Some("Europe/Kyiv"), &zoneinfo), AutoOutcome::KeptNear("Hand Picked, Sample Country".into()));
+        assert_eq!(fs::read_to_string(&paths.location).expect("location"), "47.51 10.01\nHand Picked, Sample Country\n");
+        // nothing stored yet: the fix is stored
+        let empty = Temp::new();
+        let (fresh, zoneinfo) = auto_setup(&empty, None, None);
+        assert_eq!(auto(&fresh, &wifi, None, &zoneinfo), AutoOutcome::Moved("Sample Town, Sample Country".into()));
+        assert!(fresh.location.is_file());
+    }
+
+    #[test]
+    fn auto_without_a_fix_follows_the_system_zone() {
+        let temp = Temp::new();
+        let (paths, zoneinfo) = auto_setup(&temp, Some(("52.22977 21.01178", "Warsaw, Poland")), Some("Europe/Warsaw"));
+        let nowhere = FakeNet::new("");
+        assert_eq!(auto(&paths, &nowhere, Some("Europe/Kyiv"), &zoneinfo), AutoOutcome::ZoneCity("Sample Town, Sample Country".into()));
+        let (lat, lon) = weather::read_lat_lon(&paths.location);
+        assert!((lat - 50.4333).abs() < 1e-3 && (lon - 30.5167).abs() < 1e-3, "{lat} {lon}");
+        assert_eq!(weather::read_location(&paths.location).1.as_deref(), Some("Sample Town, Sample Country"));
+        assert!(nowhere.urls().iter().any(|u| u.starts_with("https://nominatim.openstreetmap.org/reverse")));
+        // the IP guess only names a failure: it was asked for, never stored
+        assert!(!fs::read_to_string(&paths.location).expect("location").contains("Example"));
+
+        // the reverse lookup fails: the zone's last part names the place
+        let other = Temp::new();
+        let (paths, zoneinfo) = auto_setup(&other, Some(("52.22977 21.01178", "Warsaw, Poland")), None);
+        let mut no_reverse = FakeNet::new("");
+        no_reverse.reverse_fails = true;
+        assert_eq!(auto(&paths, &no_reverse, Some("Europe/Kyiv"), &zoneinfo), AutoOutcome::ZoneCity("Kyiv".into()));
+        assert_eq!(fs::read_to_string(&paths.location).expect("location").lines().nth(1), Some("Kyiv"));
+
+        // the system zone is not in zone1970.tab, or unknown: nothing is stored
+        let third = Temp::new();
+        let (paths, zoneinfo) = auto_setup(&third, Some(("52.22977 21.01178", "Warsaw, Poland")), Some("Europe/Warsaw"));
+        assert_eq!(auto(&paths, &nowhere, Some("Etc/UTC"), &zoneinfo), AutoOutcome::ZoneNotListed("Etc/UTC".into()));
+        assert_eq!(auto(&paths, &nowhere, None, &zoneinfo), AutoOutcome::NoZone);
+        assert_eq!(fs::read_to_string(&paths.location).expect("location"), "52.22977 21.01178\nWarsaw, Poland\n");
+    }
+
+    #[test]
+    fn auto_without_a_fix_in_the_same_zone_touches_nothing() {
+        let temp = Temp::new();
+        let (paths, zoneinfo) = auto_setup(&temp, Some(("50.2547 28.6587", "Zhytomyr, Ukraine")), Some("Europe/Kyiv"));
+        let nowhere = FakeNet::new("");
+        assert_eq!(auto(&paths, &nowhere, Some("Europe/Kyiv"), &zoneinfo), AutoOutcome::ZoneSame("Zhytomyr, Ukraine".into()));
+        assert_eq!(fs::read_to_string(&paths.location).expect("location"), "50.2547 28.6587\nZhytomyr, Ukraine\n");
+        assert!(!nowhere.urls().iter().any(|u| u.contains("nominatim")), "no lookup when nothing changes");
+    }
+
+    #[test]
+    fn cues_during_a_run_fold_into_one_more_run() {
+        let gate = Gate::due();
+        assert!(gate.take(), "the start is one run");
+        assert!(!gate.take());
+        for _ in 0..5 { gate.cue(); }
+        gate.wait();
+        assert!(!gate.take(), "five cues are one run");
+        gate.cue();
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| gate.wait());
+            waiting.join().expect("a due run does not block");
+        });
+        let gate = Arc::new(Gate::due());
+        gate.wait();
+        let cued = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || cued.wait());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished(), "wait blocks while nothing is due");
+        gate.cue();
+        waiter.join().expect("a cue wakes the waiter");
     }
 
     #[test]

@@ -44,6 +44,20 @@ pub fn place_zone<'a>(cache: &'a Value, zoneinfo: &Path) -> Option<&'a str> {
     cache.get("timezone").and_then(Value::as_str).filter(|zone| valid_zone(zone, zoneinfo))
 }
 
+/// Two names of one zone: equal, or the zone database's files of both are one file or hold the same rules (`Europe/Kiev` is a
+/// link to `Europe/Kyiv`: Open-Meteo may answer with the old name while the system has the new one).
+pub fn same_zone(a: &str, b: &str, zoneinfo: &Path) -> bool {
+    if a == b { return true; }
+    if !valid_zone(a, zoneinfo) || !valid_zone(b, zoneinfo) { return false; }
+    let (pa, pb) = (zoneinfo.join(a), zoneinfo.join(b));
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(&pa), fs::canonicalize(&pb)) && ca == cb { return true; }
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(&pa), fs::metadata(&pb)) && (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()) { return true; }
+    }
+    matches!((fs::read(&pa), fs::read(&pb)), (Ok(x), Ok(y)) if x == y)
+}
+
 /// What following the place comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Followed {
@@ -69,7 +83,7 @@ pub fn follow_in(paths: &Paths, runner: &dyn Runner, zoneinfo: &Path) -> Followe
     if !is_on(paths) { return Followed::Off; }
     let Some(cache) = weather::load_cache(&paths.cache) else { return Followed::NoZone };
     let Some(zone) = place_zone(&cache, zoneinfo) else { return Followed::NoZone };
-    if time_menu::read_state(runner).zone.as_deref() == Some(zone) { return Followed::Same(zone.to_string()); }
+    if let Some(current) = time_menu::read_state(runner).zone && same_zone(&current, zone, zoneinfo) { return Followed::Same(current); }
     let done = time_menu::run_job(runner, Job::SetZone(zone.to_string()));
     let followed = if done.ok { Followed::Set(zone.to_string()) } else { Followed::Failed(done.menu_error(&crate::data::strings::Strings::english())) };
     crate::data::clock::reload_zone();
@@ -90,8 +104,8 @@ mod tests {
         fn new(name: &str) -> Self {
             let path = crate::scratch::ScratchDir::new(name);
             fs::create_dir_all(path.join("zoneinfo/Europe")).expect("dir");
-            fs::write(path.join("zoneinfo/Europe/Warsaw"), b"TZif").expect("zone file");
-            fs::write(path.join("zoneinfo/Europe/Kyiv"), b"TZif").expect("zone file");
+            fs::write(path.join("zoneinfo/Europe/Warsaw"), b"TZif warsaw").expect("zone file");
+            fs::write(path.join("zoneinfo/Europe/Kyiv"), b"TZif kyiv").expect("zone file");
             Temp(path)
         }
         fn paths(&self) -> Paths { Paths::new(self.0.join("cache/panel-weather.json"), self.0.join("config/weather")) }
@@ -145,5 +159,19 @@ mod tests {
         set(&paths, false).expect("off");
         set(&paths, false).expect("off twice");
         assert!(!is_on(&paths));
+    }
+
+    #[test]
+    fn a_linked_zone_name_is_the_same_zone() {
+        let t = crate::scratch::ScratchDir::new("zone-alias");
+        let zi = t.path().join("zoneinfo");
+        fs::create_dir_all(zi.join("Europe")).expect("dir");
+        fs::write(zi.join("Europe/Kyiv"), b"TZif kyiv").expect("zone");
+        fs::hard_link(zi.join("Europe/Kyiv"), zi.join("Europe/Kiev")).expect("link");
+        fs::write(zi.join("Europe/Warsaw"), b"TZif warsaw").expect("zone");
+        assert!(same_zone("Europe/Kiev", "Europe/Kyiv", &zi));
+        assert!(same_zone("Europe/Kyiv", "Europe/Kyiv", &zi));
+        assert!(!same_zone("Europe/Warsaw", "Europe/Kyiv", &zi));
+        assert!(!same_zone("Europe/Nowhere", "Europe/Kyiv", &zi));
     }
 }

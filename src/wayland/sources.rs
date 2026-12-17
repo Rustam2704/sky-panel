@@ -193,6 +193,11 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
         Ok(h) => app.sources.weather = Some(h),
         Err(e) => log::error("source-failed", &[("source", "weather"), ("error", &e.to_string())]),
     }
+    // the place follows the owner: Wi-Fi, else the system zone, at start and at every wake/online cue (not with a frozen clock)
+    if app.inputs.fixed_time.is_none()
+        && let Err(e) = crate::data::weather_menu::spawn_auto(weather::Paths::from_env(env)) {
+        log::error("source-failed", &[("source", "weather-locate"), ("error", &e.to_string())]);
+    }
 
     // the kickoff host (step 5.4, decision V2): every output the compositor announced so far, later ones through `add_panel` /
     // `refresh_name`; the worker waits for plasmashell on the bus, no timer
