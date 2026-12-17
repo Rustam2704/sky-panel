@@ -489,7 +489,8 @@ impl Gate {
 
 /// The panel's side of [`auto_locate`]: thread `weather-locate` runs it at start and then once per wake/online cue
 /// ([`crate::dbus::wake`]), one run at a time.
-pub fn spawn_auto(paths: Paths) -> std::io::Result<()> {
+/// The returned gate takes more cues (the weather menu's opening).
+pub fn spawn_auto(paths: Paths) -> std::io::Result<Arc<Gate>> {
     let gate = Arc::new(Gate::due());
     let for_cues = Arc::clone(&gate);
     std::thread::Builder::new().name("weather-locate".into()).spawn(move || {
@@ -500,10 +501,11 @@ pub fn spawn_auto(paths: Paths) -> std::io::Result<()> {
             auto_locate(&paths, &SystemNet, &http, &weather::wall_now, &zone, Path::new("/usr/share/zoneinfo"));
         }
     })?;
-    if let Err(e) = crate::dbus::wake::spawn("weather-wake", move |_| { for_cues.cue(); true }) {
+    let for_wake = Arc::clone(&for_cues);
+    if let Err(e) = crate::dbus::wake::spawn("weather-wake", move |_| { for_wake.cue(); true }) {
         crate::log::error("source-failed", &[("source", "weather-wake"), ("error", &e.to_string())]);
     }
-    Ok(())
+    Ok(for_cues)
 }
 
 /// `sky-panel weather-locate` (the star-time wallpaper's «Find my place», once `panel-weather --locate`): the menu's "Update
