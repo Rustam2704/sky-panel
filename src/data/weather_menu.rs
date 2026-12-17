@@ -456,7 +456,7 @@ fn auto_decide(paths: &Paths, net: &dyn Net, http: &dyn Http, now: &dyn Fn() -> 
     }
     let Some(system) = zone().filter(|z| !z.is_empty()) else { return AutoOutcome::NoZone };
     let placed = weather::load_cache(&paths.cache).and_then(|cache| zone_auto::place_zone(&cache, zoneinfo).map(str::to_owned));
-    if stored.is_some() && placed.as_deref() == Some(system.as_str()) {
+    if stored.is_some() && placed.as_deref().is_some_and(|placed| zone_auto::same_zone(placed, &system, zoneinfo)) {
         return AutoOutcome::ZoneSame(stored.and_then(|(_, place)| place).unwrap_or_default());
     }
     let Some((lat, lon)) = fs::read_to_string(zoneinfo.join("zone1970.tab")).ok().and_then(|tab| zone_coordinates(&tab, &system)) else {
@@ -966,7 +966,7 @@ mod tests {
         let zoneinfo = temp.0.join("zoneinfo");
         for zone in ["Europe/Warsaw", "Europe/Kyiv"] {
             fs::create_dir_all(zoneinfo.join(zone).parent().expect("area")).expect("zone dir");
-            fs::write(zoneinfo.join(zone), b"TZif").expect("zone file");
+            fs::write(zoneinfo.join(zone), format!("TZif {zone}").as_bytes()).expect("zone file");
         }
         fs::write(zoneinfo.join("zone1970.tab"), ZONE_TAB).expect("zone1970.tab");
         if let Some((coordinates, place)) = stored {
