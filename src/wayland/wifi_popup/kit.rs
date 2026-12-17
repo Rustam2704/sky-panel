@@ -352,15 +352,22 @@ pub fn icon_button(ui: &mut Ui, pm: &mut Pixmap, r: R, theme: Option<&str>, name
 /// would say the wrong thing (the muted speaker of the owner's set is red at rest; the shut-down icon is tinted danger).
 #[allow(clippy::too_many_arguments)]
 pub fn tinted_icon(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str, r: R, rgb: [u8; 3], opacity: f32, dpr: f64) {
-    let Some(mut picture) = ui.icon_from(theme, name, scale::ICON as u32, dpr) else { return };
+    tinted_icon_sized(ui, pm, theme, name, r, scale::ICON, rgb, opacity, dpr);
+}
+
+/// As [`tinted_icon`] in a `size` px box: an icon that stands beside a picture of its own set drawn bigger (the sound menu's
+/// mute buttons beside the speaker and the microphone) takes that picture's size.
+#[allow(clippy::too_many_arguments)]
+pub fn tinted_icon_sized(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str, r: R, size: f64, rgb: [u8; 3], opacity: f32, dpr: f64) {
+    let Some(mut picture) = ui.icon_from(theme, name, size as u32, dpr) else { return };
     for px in picture.data_mut().as_chunks_mut::<4>().0.iter_mut() {
         let alpha = u16::from(px[3]);
         for (channel, value) in px.iter_mut().zip(rgb) {
             *channel = (u16::from(value) * alpha / 255) as u8;
         }
     }
-    let x = (r.0 + (r.2 - scale::ICON) / 2.0) * dpr;
-    let y = (r.1 + (r.3 - scale::ICON) / 2.0) * dpr;
+    let x = (r.0 + (r.2 - size) / 2.0) * dpr;
+    let y = (r.1 + (r.3 - size) / 2.0) * dpr;
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
 }
 
