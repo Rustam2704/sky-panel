@@ -36,6 +36,19 @@ fn flag(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
     props.get(key).and_then(|v| v.try_clone().ok()).and_then(|v| bool::try_from(v).ok()).unwrap_or(false)
 }
 
+fn required_flag(props: &HashMap<String, OwnedValue>, key: &str) -> Result<bool, String> {
+    let value = props.get(key).ok_or_else(|| format!("BlueZ adapter has no {key} property"))?;
+    bool::try_from(value.try_clone().map_err(err)?).map_err(|error| format!("Invalid BlueZ {key} property: {error}"))
+}
+
+fn managed_result(result: Result<Managed, String>) -> Result<Option<Managed>, String> {
+    match result {
+        Ok(objects) => Ok(Some(objects)),
+        Err(error) if error.contains("ServiceUnknown") || error.contains("NameHasNoOwner") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Run a privileged helper without a password prompt (`sudo -n`); the error is its stderr.
 fn sudo(argv: &[&str]) -> Result<(), String> {
     let out = std::process::Command::new("sudo").arg("-n").args(argv).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).output().map_err(err)?;
@@ -159,10 +172,10 @@ impl Agent {
 }
 
 impl BtBus for SystemBluez {
-    fn read(&self) -> BtData {
-        let objects: Managed = match self.proxy("/", OBJECT_MANAGER).and_then(|p| p.call("GetManagedObjects", &()).map_err(err)) {
-            Ok(objects) => objects,
-            Err(_) => return BtData::default(),
+    fn read(&self) -> Result<BtData, String> {
+        let objects: Managed = match managed_result(self.proxy("/", OBJECT_MANAGER).and_then(|p| p.call("GetManagedObjects", &()).map_err(err)))? {
+            Some(objects) => objects,
+            None => return Ok(BtData::default()),
         };
         let mut data = BtData { available: true, ..BtData::default() };
         let mut paths: Vec<&OwnedObjectPath> = objects.keys().collect();
@@ -171,7 +184,7 @@ impl BtBus for SystemBluez {
             let interfaces = &objects[path];
             if let (Some(props), None) = (interfaces.get(ADAPTER), &data.adapter) {
                 data.adapter = Some(path.to_string());
-                data.powered = flag(props, "Powered");
+                data.powered = required_flag(props, "Powered")?;
                 data.discovering = flag(props, "Discovering");
             }
             if let Some(props) = interfaces.get(DEVICE) {
@@ -181,7 +194,7 @@ impl BtBus for SystemBluez {
             }
         }
         data.receive = receive::read();
-        data
+        Ok(data)
     }
 
     fn action(&self, action: BtAction) -> Result<(), String> {
@@ -246,6 +259,20 @@ mod bus_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use sky_testbus::TestBus;
+
+    #[test]
+    fn bluez_object_read_errors_are_not_absence() {
+        assert!(managed_result(Err("org.bluez.Error.Failed: broken".into())).is_err());
+        assert!(managed_result(Err("org.freedesktop.DBus.Error.ServiceUnknown".into())).unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_or_missing_bluez_power_is_an_error() {
+        let missing = HashMap::new();
+        assert!(required_flag(&missing, "Powered").is_err());
+        let wrong = HashMap::from([("Powered".into(), OwnedValue::try_from(Value::from("wrong")).unwrap())]);
+        assert!(required_flag(&wrong, "Powered").is_err());
+    }
 
     /// BlueZ's `AgentManager1`, faked: each call with the unique name of its caller.
     struct FakeManager {

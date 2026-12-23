@@ -42,15 +42,19 @@ impl SystemNmBus {
     }
 
     /// BlueZ's adapters and whether each is powered (`GetManagedObjects`); empty without the service.
-    fn adapters(&self) -> Vec<(String, bool)> {
-        let Ok(manager) = Proxy::new(&self.connection, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager") else { return Vec::new() };
-        let objects: Managed = manager.call("GetManagedObjects", &()).unwrap_or_default();
+    fn adapters(&self) -> Result<Vec<(String, bool)>, String> {
+        let manager = Proxy::new(&self.connection, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager").map_err(err)?;
+        let objects: Managed = manager.call("GetManagedObjects", &()).map_err(err)?;
         let mut found: Vec<(String, bool)> = objects
             .into_iter()
-            .filter_map(|(path, interfaces)| interfaces.get(ADAPTER).map(|props| (path.to_string(), props.get("Powered").and_then(|v| v.try_clone().ok()).and_then(|v| bool::try_from(v).ok()).unwrap_or(false))))
-            .collect();
+            .filter_map(|(path, mut interfaces)| interfaces.remove(ADAPTER).map(|props| (path, props)))
+            .map(|(path, props)| {
+                let powered = adapter_powered(&props)?;
+                Ok((path.to_string(), powered))
+            })
+            .collect::<Result<_, String>>()?;
         found.sort();
-        found
+        Ok(found)
     }
 
     /// `~/.config/plasma-nm` (`plasma_config_path`).
@@ -64,21 +68,24 @@ impl SystemNmBus {
         hotspot::parse_config(&std::fs::read_to_string(Self::hotspot_file()).unwrap_or_default(), &user)
     }
 
+    fn hotspot_base(path: &std::path::Path) -> Result<String, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// `write_plasma_hotspot_config` + `notify_plasma_hotspot_config`: our keys change in place (a temporary file renamed over
-    /// the original, its mode kept, 0600 for a new one), then KConfig's `ConfigChanged` tells Plasma's watchers to read it again.
+    /// the original with mode 0600), then KConfig's `ConfigChanged` tells Plasma's watchers to read it again.
     fn write_hotspot_config(changes: &[(String, String)]) -> Result<(), String> {
-        use std::os::unix::fs::PermissionsExt;
         let path = Self::hotspot_file();
-        let text = hotspot::update_config(&std::fs::read_to_string(&path).unwrap_or_default(), changes);
-        let mode = std::fs::metadata(&path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+        let base = Self::hotspot_base(&path)?;
+        let text = hotspot::update_config(&base, changes);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(err)?;
         }
-        let tmp = path.with_file_name(format!(".plasma-nm-{}", std::process::id()));
-        std::fs::write(&tmp, text).and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })?;
+        crate::atomic::replace_with_mode(&path, text.as_bytes(), 0o600).map_err(err)?;
         // the file is the truth; without a session bus Plasma reads it at its next start
         if let Ok(session) = crate::dbus::connect_session() {
             let keys: Vec<Vec<u8>> = changes.iter().map(|(k, _)| k.clone().into_bytes()).collect();
@@ -233,6 +240,11 @@ impl SystemNmBus {
     }
 }
 
+fn adapter_powered(props: &HashMap<String, OwnedValue>) -> Result<bool, String> {
+    props.get("Powered").ok_or_else(|| "BlueZ adapter has no Powered property".to_string())?
+        .try_clone().map_err(err).and_then(|value| bool::try_from(value).map_err(err))
+}
+
 /// `networkmodel.cpp:474`: string from `a{sa{sv}}`.
 fn setting_string(map: &HashMap<String, OwnedValue>, key: &str) -> String {
     map.get(key)
@@ -271,7 +283,15 @@ impl NmBus for SystemNmBus {
             wireless_enabled: root.get_property("WirelessEnabled").map_err(err)?,
             hardware_enabled: root.get_property("WirelessHardwareEnabled").map_err(err)?,
             version: root.get_property("Version").unwrap_or_default(),
-            bluetooth_powered: Some(self.adapters()).filter(|a| !a.is_empty()).map(|a| a.iter().any(|(_, on)| *on)),
+            bluetooth_powered: match self.adapters() {
+                Ok(adapters) => Some(adapters).filter(|a| !a.is_empty()).map(|a| a.iter().any(|(_, on)| *on)),
+                Err(error) if error.contains("ServiceUnknown") || error.contains("NameHasNoOwner") => None,
+                // Bluetooth's trouble is not Wi-Fi's: the airplane switch goes without its half, the networks stay
+                Err(error) => {
+                    log::warn("wifi-menu", &[("state", "bluetooth-unread"), ("error", &error)]);
+                    None
+                }
+            },
             hotspot_config: Self::hotspot_config(),
             ..NmData::default()
         };
@@ -389,7 +409,7 @@ impl NmBus for SystemNmBus {
                 let _: () = p.call("Set", &(NM_IFACE, "WwanEnabled", Value::from(enabled))).map_err(err)?;
             }
             NmAction::SetBluetooth(powered) => {
-                for (adapter, _) in self.adapters() {
+                for (adapter, _) in self.adapters()? {
                     let p = Proxy::new(&self.connection, BLUEZ, adapter.as_str(), PROPERTIES).map_err(err)?;
                     let _: () = p.call("Set", &(ADAPTER, "Powered", Value::from(powered))).map_err(err)?;
                 }
@@ -599,9 +619,26 @@ mod listener_tests {
 mod tests {
     use super::format_bssid;
 
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedValue, Value};
+
     #[test]
     fn bssid_bytes_use_uppercase_mac_address() {
         assert_eq!(format_bssid(&[0, 0xab, 0xcd, 0xef, 0x12, 0x34]), "00:AB:CD:EF:12:34");
         assert_eq!(format_bssid(&[0, 1, 2]), "");
+    }
+
+    #[test]
+    fn hotspot_write_rejects_a_non_not_found_read_error() {
+        let dir = crate::scratch::ScratchDir::new("hotspot-read-error");
+        assert!(super::SystemNmBus::hotspot_base(&dir).is_err());
+        assert_eq!(super::SystemNmBus::hotspot_base(&dir.join("missing")).unwrap(), "");
+    }
+
+    #[test]
+    fn invalid_or_missing_airplane_adapter_power_is_an_error() {
+        assert!(super::adapter_powered(&HashMap::new()).is_err());
+        let wrong = HashMap::from([("Powered".into(), OwnedValue::try_from(Value::from("wrong")).unwrap())]);
+        assert!(super::adapter_powered(&wrong).is_err());
     }
 }

@@ -6,6 +6,11 @@ type Failing = Option<(fn(&BtAction) -> bool, String)>;
 
 struct Fake {
     data: Mutex<BtData>,
+    read_error: Mutex<Option<String>>,
+    subscriptions: AtomicUsize,
+    subscriber_end: Mutex<Option<mpsc::Sender<()>>>,
+    fail_next_subscription: std::sync::atomic::AtomicBool,
+    hold_power: Mutex<Option<mpsc::Receiver<()>>>,
     actions: Mutex<Vec<BtAction>>,
     events: Mutex<Option<mpsc::Sender<BtEvent>>>,
     reads: AtomicUsize,
@@ -15,7 +20,7 @@ struct Fake {
 
 impl Fake {
     fn new(data: BtData) -> Arc<Fake> {
-        Arc::new(Fake { data: Mutex::new(data), actions: Mutex::new(Vec::new()), events: Mutex::new(None), reads: AtomicUsize::new(0), fail: Mutex::new(None) })
+        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), subscriptions: AtomicUsize::new(0), subscriber_end: Mutex::new(None), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), actions: Mutex::new(Vec::new()), events: Mutex::new(None), reads: AtomicUsize::new(0), fail: Mutex::new(None) })
     }
     fn actions(&self) -> Vec<BtAction> {
         self.actions.lock().unwrap().clone()
@@ -37,21 +42,29 @@ impl Fake {
 }
 
 impl BtBus for Fake {
-    fn read(&self) -> BtData {
+    fn read(&self) -> Result<BtData, String> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.data.lock().unwrap().clone()
+        if let Some(error) = self.read_error.lock().unwrap().clone() { return Err(error); }
+        Ok(self.data.lock().unwrap().clone())
     }
     fn action(&self, action: BtAction) -> Result<(), String> {
+        let power = matches!(action, BtAction::SetPower { .. });
         let failed = self.fail.lock().unwrap().as_ref().filter(|(matches, _)| matches(&action)).map(|(_, error)| error.clone());
         if failed.is_none() && let BtAction::SetReceive(mode) = action {
             self.data.lock().unwrap().receive = Some(mode);
         }
         self.actions.lock().unwrap().push(action);
+        if power && let Some(release) = self.hold_power.lock().unwrap().take() { let _ = release.recv(); }
         failed.map_or(Ok(()), Err)
     }
     fn subscribe(&self, events: mpsc::Sender<BtEvent>) -> Result<(), String> {
+        self.subscriptions.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_subscription.swap(false, Ordering::SeqCst) { return Err("subscriber failed".into()); }
+        let (end, rx) = mpsc::channel();
+        *self.subscriber_end.lock().unwrap() = Some(end);
         *self.events.lock().unwrap() = Some(events);
-        Ok(())
+        rx.recv().map_err(|error| error.to_string())?;
+        Err("subscriber ended".into())
     }
 }
 
@@ -61,6 +74,67 @@ fn device(name: &str, paired: bool, connected: bool) -> BtDevice {
 
 fn fixture() -> BtData {
     BtData { available: true, adapter: Some("/org/bluez/hci0".into()), powered: true, discovering: false, devices: vec![device("Mouse", false, false), device("keyboard", true, false), device("Headphones", true, true), device("Zed", true, true)], receive: None }
+}
+
+#[test]
+fn bluetooth_read_error_clears_old_devices_and_reports_error() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    *fake.read_error.lock().unwrap() = Some("object read failed".into());
+    fake.send(BtEvent::Changed);
+    let failed = wait_for(&handle, |snapshot| snapshot.status == BtStatus::Error("object read failed".into()));
+    assert!(failed.devices.is_empty());
+    assert!(failed.available, "a read error must not mean the service is off");
+    *fake.read_error.lock().unwrap() = None;
+    fake.send(BtEvent::Changed);
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+}
+
+#[test]
+fn ended_bluetooth_subscriber_restarts_then_retries_after_reopen() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
+    for _ in 0..200 {
+        if fake.subscriptions.load(Ordering::SeqCst) >= 2 { break; }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 2);
+    let reads = fake.reads.load(Ordering::SeqCst);
+    fake.change(fixture());
+    for _ in 0..200 {
+        if fake.reads.load(Ordering::SeqCst) > reads { break; }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fake.reads.load(Ordering::SeqCst) > reads);
+    fake.fail_next_subscription.store(true, Ordering::SeqCst);
+    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
+    wait_for(&handle, |snapshot| !snapshot.available);
+    handle.set_visible(false);
+    handle.set_visible(true);
+    for _ in 0..200 {
+        if fake.subscriptions.load(Ordering::SeqCst) >= 4 { break; }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 4);
+    fake.change(fixture());
+    wait_for(&handle, |snapshot| !snapshot.devices.is_empty());
+}
+
+#[test]
+fn bluetooth_power_wish_ends_after_result_and_following_read() {
+    let mut data = fixture();
+    data.powered = false;
+    let (fake, handle) = open(data);
+    wait_for(&handle, |snapshot| snapshot.adapter);
+    let (release, gate) = mpsc::channel();
+    *fake.hold_power.lock().unwrap() = Some(gate);
+    handle.command(BtCommand::SetPower(true));
+    wait_actions(&fake, 2);
+    assert_eq!(handle.snapshot().pending_power, Some(true));
+    release.send(()).unwrap();
+    let settled = wait_for(&handle, |snapshot| snapshot.pending_power.is_none());
+    assert!(!settled.powered, "the read still says the adapter is off");
 }
 
 #[test]
@@ -119,16 +193,19 @@ fn devices_are_sorted_as_the_python_menu_sorts_them() {
     assert_eq!(device_method(&device("a", false, false)), DeviceMethod::Pair);
 }
 
-/// `_toggle_power`: rfkill is unblocked before the adapter is powered; the switch shows the wish until BlueZ confirms it.
+/// `_toggle_power`: rfkill is unblocked before the adapter is powered; the wish is separate from actual power.
 #[test]
 fn power_on_unblocks_first_and_the_switch_keeps_the_wish() {
     let mut off = fixture();
     off.powered = false;
     let (fake, handle) = open(off.clone());
     wait_for(&handle, |s| s.adapter && !s.powered);
+    let (release, gate) = mpsc::channel();
+    *fake.hold_power.lock().unwrap() = Some(gate);
     handle.command(BtCommand::SetPower(true));
     assert_eq!(wait_actions(&fake, 2), [BtAction::Unblock, BtAction::SetPower { adapter: "/org/bluez/hci0".into(), on: true }]);
-    assert!(wait_for(&handle, |s| s.powered).devices.is_empty(), "the wish is shown; the devices come with BlueZ's own state");
+    assert!(!wait_for(&handle, |s| s.pending_power == Some(true)).powered, "the wish must not replace actual power");
+    release.send(()).unwrap();
     fake.change(fixture());
     wait_for(&handle, |s| s.powered && s.devices.len() == 4);
     // off needs no unblock
@@ -268,7 +345,7 @@ fn the_answer_channel_wakes_its_waiter_and_a_dropped_sender_is_none() {
 fn live_read_only() {
     match SystemBluez::connect() {
         Ok(bus) => {
-            let data = bus.read();
+            let data = bus.read().unwrap();
             println!("available={} adapter={:?} powered={} devices={}", data.available, data.adapter, data.powered, data.devices.len());
             for d in data.devices.iter().take(6) {
                 println!("{} [{}] paired={} connected={}", d.name, d.icon, d.paired, d.connected);
@@ -291,7 +368,12 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
         visible: true,
         changed: false,
         status: BtStatus::Scanning,
+        read_failed: false,
         power_wish: None,
+        power_done: false,
+        subscriber_active: false,
+        subscriber_retrying: false,
+        subscriber_failed: false,
         prompt: None,
         agent: false,
         scan_until: Some(Instant::now() + SCAN_FOR),

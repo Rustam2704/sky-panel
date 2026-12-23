@@ -10,12 +10,19 @@
 use super::*;
 
 /// `[General]` of `~/.config/plasma-nm`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HotspotConfig {
     pub name: String,
     pub password: String,
     /// The active connection of the running hotspot, as Plasma keeps it; empty when none.
     pub connection_path: String,
+}
+
+impl std::fmt::Debug for HotspotConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotspotConfig").field("name", &self.name).field("password", &"<hidden>")
+            .field("connection_path", &self.connection_path).finish()
+    }
 }
 
 const KEYS: [&str; 3] = ["HotspotName", "HotspotPassword", "HotspotConnectionPath"];
@@ -156,7 +163,7 @@ pub fn settings(ssid: &str, password: &str) -> Settings {
 
 /// What switching the hotspot does, in order (`nm_hotspot_set`). The path NetworkManager answers the start with goes into
 /// Plasma's file ([`Step::Start`] is followed by the write of `HotspotConnectionPath`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Step {
     /// A first use: the generated password is kept in Plasma's file.
     KeepPassword(String),
@@ -164,6 +171,12 @@ pub enum Step {
     Start(NmAction),
     /// `DeactivateConnection(active)`, then the path in the file is emptied.
     Stop(String),
+}
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Step").field(&std::mem::discriminant(self)).finish()
+    }
 }
 
 /// `nm_hotspot_set`: the steps for `wanted`, from the picture read last. `Ok(vec![])`: already so.

@@ -496,7 +496,7 @@ impl WifiPopup {
                 }
             }
             Hit::Other => return After::Run(["kitty", "--class", "nmtui", "-e", "nmtui-connect"].map(String::from).to_vec()),
-            Hit::BtSwitch => self.bt_command(BtCommand::SetPower(!self.bt_snapshot.powered)),
+            Hit::BtSwitch => self.bt_command(BtCommand::SetPower(!self.bt_snapshot.pending_power.unwrap_or(self.bt_snapshot.powered))),
             Hit::BtRefresh => self.bt_command(BtCommand::Scan),
             Hit::BtReceive(mode) => {
                 if self.bt_snapshot.receive.is_some() && self.bt_snapshot.receive != Some(mode) {

@@ -553,6 +553,7 @@ pub fn prompt_parts(prompt: &BtPrompt, s: &Strings) -> (String, Option<String>) 
 
 /// `BluetoothTab.update`: the state in words; empty when the adapter is on and idle.
 fn bluetooth_status(bt: &BtSnapshot, s: &Strings) -> String {
+    if let BtStatus::Error(error) = &bt.status { return error.clone(); }
     if !bt.available {
         return s.t(if bt.status == BtStatus::Waiting { "net.bt.waiting" } else { "net.bt.service_off" }).to_string();
     }
@@ -579,7 +580,7 @@ fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
     let bt = view.bluetooth;
     let ready = bt.available && bt.adapter;
     let can_scan = ready && bt.powered;
-    header_controls(scene, (can_scan, Hit::BtRefresh), (bt.powered && ready, ready, Hit::BtSwitch));
+    header_controls(scene, (can_scan, Hit::BtRefresh), (bt.pending_power.unwrap_or(bt.powered) && ready, ready, Hit::BtSwitch));
     let state = bluetooth_status(bt, s);
     let mut y = PAD + BUTTON + GROUP;
     // what is wrong with an adapter that works is a line above the list

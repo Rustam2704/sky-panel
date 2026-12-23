@@ -1,11 +1,87 @@
 use super::*;
 use std::sync::{Arc, Condvar, Mutex};
 
+#[test]
+fn unsaved_invalid_utf8_ssids_keep_distinct_raw_identities() {
+    let mut raw = fixture();
+    raw.devices[0].aps = vec![NmAp { path: "/A/1".into(), ssid: vec![0xff], ..NmAp::default() }, NmAp { path: "/A/2".into(), ssid: vec![0xfe], ..NmAp::default() }];
+    raw.profiles.clear();
+    let rows = build_rows(&raw, "", &HashMap::new(), &HashSet::new());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, rows[1].name);
+    assert_ne!(rows[0].key, rows[1].key);
+}
+
+#[test]
+fn hotspot_and_key_debug_hide_secret_values() {
+    let secret = "unprintable-secret-phrase";
+    let config = HotspotConfig { password: secret.into(), ..HotspotConfig::default() };
+    let row = HotspotRow { password: secret.into(), ..HotspotRow::default() };
+    let action = NmAction::Rekey { connection: "/C/1".into(), device: "/D/1".into(), psk: secret.into() };
+    let command = WifiCommand::Rekey { key: WifiRowKey { ap_path: "/A/1".into(), connection_path: "/C/1".into() }, psk: secret.into() };
+    let step = hotspot::Step::KeepPassword(secret.into());
+    for debug in [format!("{config:?}"), format!("{row:?}"), format!("{action:?}"), format!("{command:?}"), format!("{step:?}")] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+}
+
+#[test]
+fn a_failed_read_keeps_the_rows_under_its_error_and_a_gone_service_has_none() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    wait_for(&handle, |snapshot| !snapshot.rows.is_empty());
+    *fake.read_error.lock().unwrap() = Some("read failed".into());
+    fake.change(fixture());
+    let failed = wait_for(&handle, |snapshot| snapshot.error.as_deref() == Some("read failed"));
+    assert!(!failed.rows.is_empty());
+    *fake.read_error.lock().unwrap() = Some("org.freedesktop.DBus.Error.ServiceUnknown".into());
+    fake.change(fixture());
+    let gone = wait_for(&handle, |snapshot| snapshot.nm_down);
+    assert!(gone.rows.is_empty());
+    *fake.read_error.lock().unwrap() = None;
+    fake.change(fixture());
+    wait_for(&handle, |snapshot| snapshot.error.is_none() && !snapshot.rows.is_empty());
+}
+
+#[test]
+fn ended_wifi_subscriber_restarts_and_failed_restart_retries_at_next_open() {
+    use std::sync::atomic::Ordering;
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    wait_for(&handle, |snapshot| !snapshot.rows.is_empty());
+    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
+    for _ in 0..200 {
+        if fake.subscriptions.load(Ordering::SeqCst) >= 2 { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 2);
+    fake.change(fixture());
+    wait_for(&handle, |snapshot| snapshot.error.is_none() && !snapshot.rows.is_empty());
+    fake.fail_next_subscription.store(true, Ordering::SeqCst);
+    fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
+    let failed = wait_for(&handle, |snapshot| snapshot.nm_down);
+    assert!(failed.rows.is_empty());
+    handle.set_visible(false);
+    handle.set_visible(true);
+    for _ in 0..200 {
+        if fake.subscriptions.load(Ordering::SeqCst) >= 4 { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake.subscriptions.load(Ordering::SeqCst), 4);
+    wait_for(&handle, |snapshot| snapshot.error.is_none() && !snapshot.rows.is_empty());
+}
+
 /// One GetSecrets answer of the fake: (name, key) pairs, or the bus error.
 type FakeSecrets = Result<Vec<(&'static str, &'static str)>, String>;
 
 struct Fake {
     reads: std::sync::atomic::AtomicUsize,
+    read_error: Mutex<Option<String>>,
+    subscriptions: std::sync::atomic::AtomicUsize,
+    subscriber_end: Mutex<Option<mpsc::Sender<()>>>,
+    fail_next_subscription: std::sync::atomic::AtomicBool,
     data: Mutex<NmData>,
     actions: Mutex<Vec<NmAction>>,
     event: Mutex<Option<mpsc::Sender<NmEvent>>>,
@@ -39,6 +115,10 @@ impl Fake {
     fn new(data: NmData) -> Self {
         Self {
             reads: std::sync::atomic::AtomicUsize::new(0),
+            read_error: Mutex::new(None),
+            subscriptions: std::sync::atomic::AtomicUsize::new(0),
+            subscriber_end: Mutex::new(None),
+            fail_next_subscription: std::sync::atomic::AtomicBool::new(false),
             data: Mutex::new(data),
             actions: Mutex::new(Vec::new()),
             event: Mutex::new(None),
@@ -138,6 +218,7 @@ impl NmBus for Fake {
     /// `networkmodel.cpp:202-228`: clone fake state.
     fn read(&self) -> Result<NmData, String> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self.read_error.lock().unwrap().clone() { return Err(error); }
         let data = self.data.lock().unwrap().clone();
         self.reads_seen.0.lock().unwrap().push(data.devices.first().map_or(-1, |d| d.last_scan_ms));
         self.reads_seen.1.notify_all();
@@ -176,12 +257,14 @@ impl NmBus for Fake {
     }
     /// `networkmodel.cpp:228-345`: register fake event delivery.
     fn subscribe(&self, tx: mpsc::Sender<NmEvent>) -> Result<(), String> {
+        self.subscriptions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_next_subscription.swap(false, std::sync::atomic::Ordering::SeqCst) { return Err("subscriber failed".into()); }
+        let (end, rx) = mpsc::channel();
+        *self.subscriber_end.lock().unwrap() = Some(end);
         *self.event.lock().unwrap() = Some(tx);
         self.subscribed.notify_all();
-        // as the system bus adapter: the call lasts as long as the listening does (it does not return while the bus lives)
-        loop {
-            std::thread::park();
-        }
+        rx.recv().map_err(|error| error.to_string())?;
+        Err("subscriber ended".into())
     }
     fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
         self.activating_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

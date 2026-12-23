@@ -200,7 +200,7 @@ pub fn status_line(snapshot: &WifiSnapshot) -> (&'static str, Option<String>) {
 }
 
 /// `netmenu.py` `hotspot_row` + `show_hotspot`: what the hotspot line shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HotspotRow {
     pub active: bool,
     /// The switch can be used (an AP-capable device and the radio on, or a running hotspot to switch off).
@@ -211,8 +211,15 @@ pub struct HotspotRow {
     pub password: String,
 }
 
+impl std::fmt::Debug for HotspotRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotspotRow").field("active", &self.active).field("sensitive", &self.sensitive)
+            .field("client", &self.client).field("name", &self.name).field("password", &"<hidden>").finish()
+    }
+}
+
 /// `handler.cpp:106,270,474,600,686`: exact UI-to-handler operations.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum WifiCommand {
     Activate { key: WifiRowKey },
     AddAndActivate { key: WifiRowKey, psk: String },
@@ -224,6 +231,12 @@ pub enum WifiCommand {
     SetHotspot(bool),
     /// The details of this connected network are shown (`None`: no longer): its saved key is asked for, or forgotten.
     ShowSavedKey(Option<WifiRowKey>),
+}
+
+impl std::fmt::Debug for WifiCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WifiCommand").field(&std::mem::discriminant(self)).finish()
+    }
 }
 
 /// `networkmodel.cpp:202-228`: raw read-only NM objects used to reconstruct rows.
@@ -308,7 +321,7 @@ pub struct NmActive {
 }
 
 /// `handler.cpp:207,459,479,600,734`: exact bus calls, mockable without live actions.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum NmAction {
     Activate {
         connection: String,
@@ -359,6 +372,12 @@ pub enum NmAction {
     WriteHotspotConfig {
         changes: Vec<(String, String)>,
     },
+}
+
+impl std::fmt::Debug for NmAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("NmAction").field(&std::mem::discriminant(self)).finish()
+    }
 }
 
 /// `networkmodel.cpp:228-345`: a signal means the read-only model must refresh.
@@ -592,7 +611,7 @@ fn build_rows(
             }
             let key = WifiRowKey {
                 // Plasma's unsaved row identity is SSID + device; the AP may change.
-                ap_path: format!("{}%{}", name, device.path),
+                ap_path: format!("{}%{}", ssid.iter().map(|byte| format!("{byte:02x}")).collect::<String>(), device.path),
                 connection_path: ROOT.into(),
             };
             rows.push(WifiRow {

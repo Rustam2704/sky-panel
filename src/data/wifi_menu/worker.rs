@@ -25,6 +25,10 @@ use crate::log;
 /// A scan that never reports its end is no longer shown as running after this long.
 const SCAN_WAIT: Duration = Duration::from_secs(15);
 
+/// IEEE 802.11 status codes (`ieee802_11_defs.h`): `WLAN_STATUS_UNSPECIFIED_FAILURE`, `WLAN_STATUS_CHALLENGE_FAIL`.
+const UNSPECIFIED_FAILURE: i32 = 1;
+const CHALLENGE_FAILURE: i32 = 15;
+
 pub struct WifiHandle {
     tx: mpsc::Sender<Message>,
     latest: Arc<Mutex<WifiSnapshot>>,
@@ -39,6 +43,7 @@ enum Message {
     Filter(String),
     /// NetworkManager (or BlueZ) signalled a change.
     Event(NmEvent),
+    SubscriberEnded(String),
     /// A connect/disconnect was answered.
     Done { device: String, key: WifiRowKey, generation: u64, result: Result<String, String> },
     /// A switch (radio, airplane, hotspot) was answered; the number is the one its command got.
@@ -246,6 +251,8 @@ struct Worker {
     /// The last switch the user moved and its number, until its call is answered (an older switch's answer leaves it).
     switching: Option<(u64, Switching)>,
     switches: u64,
+    subscriber_active: bool,
+    subscriber_retrying: bool,
 }
 
 impl Worker {
@@ -287,28 +294,13 @@ impl Worker {
             key: KeyState::Idle,
             switching: None,
             switches: 0,
+            subscriber_active: false,
+            subscriber_retrying: false,
         }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
-        let (events, event_rx) = mpsc::channel();
-        let (event_bus, event_tx) = (Arc::clone(&self.bus), self.tx.clone());
-        // Two threads, because `subscribe` may stay in its call for as long as the bus lives (the system bus adapter reads the
-        // signal stream there): one listens, the other hands every signal to the model while the first is still listening.
-        // (Forwarding only after `subscribe` returned never forwarded a live signal: the menu learned of a change only at its
-        // next opening.) The forwarder ends when the listener is gone and with the model.
-        thread::spawn(move || {
-            if let Err(error) = event_bus.subscribe(events) {
-                log::error("wifi-menu", &[("state", "listen-failed"), ("error", &error)]);
-            }
-        });
-        thread::spawn(move || {
-            while let Ok(event) = event_rx.recv() {
-                if event_tx.send(Message::Event(event)).is_err() {
-                    break;
-                }
-            }
-        });
+        self.start_subscriber();
         self.read();
         self.publish();
         loop {
@@ -317,23 +309,37 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            // everything already waiting is taken before NetworkManager is asked: one read answers a burst of signals
-            while let Ok(message) = rx.try_recv() {
-                self.handle(message);
-            }
+            while let Ok(message) = rx.try_recv() { self.handle(message); }
             self.expire_attempts();
-            if self.changed && self.visible {
-                self.read();
-            }
+            if self.changed && self.visible { self.read(); }
             self.saved_key();
             self.scan_wait.retain(|_, asked| asked.elapsed() < SCAN_WAIT);
             let (in_flight, wait) = (&self.scan_in_flight, &self.scan_wait);
             self.user_scans.retain(|d| in_flight.contains(d) || wait.contains_key(d));
-            if self.visible && !self.editing && (self.scan_now || Instant::now() >= self.next_scan) {
-                self.scan();
-            }
+            if self.visible && !self.editing && (self.scan_now || Instant::now() >= self.next_scan) { self.scan(); }
             self.publish();
         }
+    }
+
+    fn start_subscriber(&mut self) {
+        self.subscriber_active = true;
+        let (events, event_rx) = mpsc::channel();
+        let (event_bus, event_tx) = (Arc::clone(&self.bus), self.tx.clone());
+        // Two threads, because `subscribe` may stay in its call for as long as the bus lives (the system bus adapter reads the
+        // signal stream there): one listens, the other hands every signal to the model while the first is still listening.
+        // (Forwarding only after `subscribe` returned never forwarded a live signal: the menu learned of a change only at its
+        // next opening.) The forwarder ends when the listener is gone and with the model.
+        thread::spawn(move || {
+            let forward_tx = event_tx.clone();
+            thread::spawn(move || {
+                while let Ok(event) = event_rx.recv() {
+                    if forward_tx.send(Message::Event(event)).is_err() { break; }
+                }
+            });
+            let result = event_bus.subscribe(events);
+            let error = result.err().unwrap_or_else(|| "Signal subscription ended".into());
+            let _ = event_tx.send(Message::SubscriberEnded(error));
+        });
     }
 
     /// How long the thread may sleep: until the next scan or the end of a scan's wait while the menu is open; else until a message.
@@ -350,6 +356,10 @@ impl Worker {
         match message {
             Message::Visible(true) => {
                 self.visible = true;
+                if !self.subscriber_active {
+                    self.subscriber_retrying = false;
+                    self.start_subscriber();
+                }
                 self.changed = true;
                 self.next_scan = Instant::now();
             }
@@ -368,7 +378,20 @@ impl Worker {
             }
             Message::Filter(filter) => self.filter = filter,
             Message::Event(NmEvent::Wpa { ifname, fact }) => self.wpa_fact(&ifname, fact),
+            Message::SubscriberEnded(error) => {
+                self.subscriber_active = false;
+                self.changed = false;
+                self.raw = NmData::default();
+                self.global_error = Some(error);
+                self.nm_down = true;
+                if self.visible && !self.subscriber_retrying {
+                    self.subscriber_retrying = true;
+                    self.start_subscriber();
+                    self.changed = true;
+                }
+            }
             Message::Event(event) => {
+                self.subscriber_retrying = false;
                 if let NmEvent::DeviceState { device, new, old, reason } = event {
                     self.device_state(device, new, old, reason);
                 }
@@ -512,7 +535,15 @@ impl Worker {
             WifiCommand::Activate { ref key } | WifiCommand::AddAndActivate { ref key, .. } | WifiCommand::Rekey { ref key, .. } | WifiCommand::Deactivate { ref key } => {
                 let key = key.clone();
                 let Some(row) = build_rows(&self.raw, "", &self.errors, &self.pending).into_iter().find(|r| r.key == key) else {
-                    let name = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rows.iter().find(|r| r.key == key).map(|r| r.ssid.clone()).unwrap_or_else(|| key.ap_path.split('%').next().unwrap_or("Network").to_string());
+                    let name = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rows.iter().find(|r| r.key == key).map(|r| r.ssid.clone()).unwrap_or_else(|| {
+                        let raw = key.ap_path.split('%').next().unwrap_or("Network");
+                        if raw.len() % 2 != 0 { raw.to_string() } else {
+                            raw.as_bytes().as_chunks::<2>().0.iter()
+                                .map(|pair| std::str::from_utf8(pair).ok().and_then(|part| u8::from_str_radix(part, 16).ok()))
+                                .collect::<Option<Vec<_>>>()
+                                .map_or_else(|| raw.to_string(), |bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        }
+                    });
                     self.gone = Some(name);
                     return;
                 };
@@ -809,8 +840,9 @@ impl Worker {
             WpaFact::AuthStatus(0) => {
                 self.sae_commit_accepted.insert(ifname.to_string());
             }
-            WpaFact::AuthStatus(_) => {
-                if self.sae_commit_accepted.remove(ifname) {
+            WpaFact::AuthStatus(status) => {
+                // the statuses an AP answers a wrong password's confirm with; any other (17 = full, 30 = try later, ...) is its own trouble
+                if self.sae_commit_accepted.remove(ifname) && matches!(status, UNSPECIFIED_FAILURE | CHALLENGE_FAILURE) {
                     self.password_refused(ifname, true);
                 }
             }
@@ -875,12 +907,16 @@ impl Worker {
         match self.bus.read() {
             Ok(data) => self.raw = data,
             Err(error) => {
-                // said once per text: the menu keeps the last picture it could read, and the journal says why
                 if self.global_error.as_deref() != Some(error.as_str()) {
                     log::error("wifi-menu", &[("state", "read-failed"), ("error", &error)]);
                 }
                 self.global_error = Some(error);
                 self.nm_down = self.global_error.as_ref().is_some_and(|e| e.contains("ServiceUnknown") || e.contains("NameHasNoOwner") || e.contains("Disconnected") || e.contains("Connection refused"));
+                // one unanswered read (NetworkManager is busy with a connection) keeps the networks under the error's text; a service
+                // that is gone has none
+                if self.nm_down {
+                    self.raw = NmData::default();
+                }
                 return;
             }
         }

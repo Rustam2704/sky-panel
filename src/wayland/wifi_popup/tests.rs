@@ -389,14 +389,14 @@ fn receive_click_sends_only_a_changed_choice() {
     use std::time::Duration;
     struct Capture { sent: Arc<Mutex<Vec<BtAction>>> }
     impl BtBus for Capture {
-        fn read(&self) -> BtData {
-            BtData { available: true, adapter: Some("/adapter".into()), powered: true, receive: Some(ReceiveMode::Trusted), ..BtData::default() }
+        fn read(&self) -> Result<BtData, String> {
+            Ok(BtData { available: true, adapter: Some("/adapter".into()), powered: true, receive: Some(ReceiveMode::Trusted), ..BtData::default() })
         }
         fn action(&self, action: BtAction) -> Result<(), String> {
             self.sent.lock().unwrap().push(action);
             Ok(())
         }
-        fn subscribe(&self, _events: mpsc::Sender<BtEvent>) -> Result<(), String> { Ok(()) }
+        fn subscribe(&self, _events: mpsc::Sender<BtEvent>) -> Result<(), String> { loop { std::thread::park(); } }
     }
     let sent = Arc::new(Mutex::new(Vec::new()));
     let handle = BtHandle::new(Arc::new(Capture { sent: Arc::clone(&sent) }), Box::new(|| {}));
@@ -562,8 +562,7 @@ fn pictures() {
         for (name, snapshot, pin) in &cases {
             paint::render(&mut ui, &bt_scene(snapshot, pin), None, 1.4).expect("picture").save_png(root.join(format!("{name}@1.4.png"))).expect("save png");
         }
-        if let Ok(bus) = SystemBluez::connect() {
-            let mut data = bus.read();
+        if let Ok(bus) = SystemBluez::connect() && let Ok(mut data) = bus.read() {
             crate::data::bluetooth_menu::sort_devices(&mut data.devices);
             let live = BtSnapshot { available: data.available, adapter: data.adapter.is_some(), powered: data.powered, devices: data.devices, ..BtSnapshot::default() };
             paint::render(&mut ui, &bt_scene(&live, &Edit::default()), None, 1.4).expect("picture").save_png(root.join("bluetooth-live@1.4.png")).expect("save png");

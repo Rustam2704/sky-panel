@@ -5,8 +5,8 @@
 //! when the write or the rename failed. Weather coordinates and place share one target, so each rename publishes a complete pair.
 //! Which writer's text stays is the order of their renames.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,9 +15,31 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// `Path.write_text` into the writer's own temporary file, `os.replace` over `target`; the temporary file removed on failure.
 pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write(target, bytes, 0o666, false)
+}
+
+/// Durably replace a private file. The temporary inode has its final mode before any bytes are written.
+pub fn replace_with_mode(target: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    write(target, bytes, mode, true)
+}
+
+/// `sync`: wait for the disk. Only a file whose loss is not repaired by the next write is worth that wait.
+fn write(target: &Path, bytes: &[u8], mode: u32, sync: bool) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = target.with_file_name(format!("{name}.tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, target));
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        file.write_all(bytes)?;
+        if sync {
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, target)?;
+        if sync {
+            fs::File::open(target.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+        }
+        Ok(())
+    })();
     if result.is_err() {
         // a temporary file that cannot be removed has nowhere better to go; the error returned is the write's or the rename's
         let _ = fs::remove_file(&tmp);
@@ -63,5 +85,15 @@ mod tests {
         assert!(replace(&target, b"{}\n").is_err());
         assert_eq!(names(&dir), ["panel.json"], "the temporary file was removed");
         assert!(target.is_dir());
+    }
+
+    #[test]
+    fn private_replacement_has_mode_from_creation_and_is_durable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let target = dir.join("secret");
+        replace_with_mode(&target, b"key", 0o600).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"key");
     }
 }

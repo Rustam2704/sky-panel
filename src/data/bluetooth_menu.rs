@@ -139,7 +139,7 @@ pub enum BtEvent {
 }
 
 pub trait BtBus: Send + Sync + 'static {
-    fn read(&self) -> BtData;
+    fn read(&self) -> Result<BtData, String>;
     fn action(&self, action: BtAction) -> Result<(), String>;
     /// Deliver BlueZ's signals and the agent's questions until the receiver is gone.
     fn subscribe(&self, events: mpsc::Sender<BtEvent>) -> Result<(), String>;
@@ -166,8 +166,10 @@ pub enum BtStatus {
 pub struct BtSnapshot {
     pub available: bool,
     pub adapter: bool,
-    /// What the switch shows: the user's wish while BlueZ has not confirmed it, else the adapter's state.
+    /// The adapter's last actual state.
     pub powered: bool,
+    /// The user's wish while the action and its following read are pending.
+    pub pending_power: Option<bool>,
     pub devices: Vec<BtDevice>,
     pub receive: Option<ReceiveMode>,
     pub status: BtStatus,
@@ -198,6 +200,7 @@ enum Message {
     Command(BtCommand),
     Visible(bool),
     Event(BtEvent),
+    SubscriberEnded(String),
     Done { what: Did, result: Result<(), String> },
 }
 
@@ -223,7 +226,7 @@ impl BtHandle {
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (worker_tx, worker_latest, worker_gone) = (tx.clone(), Arc::clone(&latest), Arc::clone(&gone));
         thread::spawn(move || match connect() {
-            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, power_wish: None, prompt: None, agent: false, scan_until: None }.run(rx),
+            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_done: false, prompt: None, agent: false, scan_until: None, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
             Err(error) => {
                 crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &error)]);
                 worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -259,8 +262,13 @@ struct Worker {
     visible: bool,
     changed: bool,
     status: BtStatus,
+    read_failed: bool,
     /// `power_wish`: the power change the user asked for, until BlueZ reports it (the switch does not flip back meanwhile).
     power_wish: Option<bool>,
+    power_done: bool,
+    subscriber_active: bool,
+    subscriber_retrying: bool,
+    subscriber_failed: bool,
     prompt: Option<(BtPrompt, Option<ReplyFn>)>,
     agent: bool,
     scan_until: Option<Instant>,
@@ -268,19 +276,7 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, rx: mpsc::Receiver<Message>) {
-        let (events, event_rx) = mpsc::channel();
-        let (event_bus, event_tx) = (Arc::clone(&self.bus), self.tx.clone());
-        thread::spawn(move || {
-            let forward = thread::spawn(move || {
-                while let Ok(event) = event_rx.recv() {
-                    if event_tx.send(Message::Event(event)).is_err() {
-                        break;
-                    }
-                }
-            });
-            let _ = event_bus.subscribe(events);
-            let _ = forward.join();
-        });
+        self.start_subscriber();
         loop {
             let sleep = match self.scan_until {
                 Some(until) if self.visible => until.saturating_duration_since(Instant::now()),
@@ -291,25 +287,51 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            while let Ok(message) = rx.try_recv() {
-                self.handle(message);
-            }
-            if self.scan_until.is_some_and(|until| Instant::now() >= until) {
-                self.stop_scan();
-            }
-            if self.changed && self.visible {
-                self.read();
-            }
+            while let Ok(message) = rx.try_recv() { self.handle(message); }
+            if self.scan_until.is_some_and(|until| Instant::now() >= until) { self.stop_scan(); }
+            if self.changed && self.visible { self.read(); }
             self.publish();
         }
     }
 
+    fn start_subscriber(&mut self) {
+        self.subscriber_active = true;
+        let (events, event_rx) = mpsc::channel();
+        let (event_bus, event_tx) = (Arc::clone(&self.bus), self.tx.clone());
+        thread::spawn(move || {
+            let forward_tx = event_tx.clone();
+            thread::spawn(move || {
+                while let Ok(event) = event_rx.recv() {
+                    if forward_tx.send(Message::Event(event)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let result = event_bus.subscribe(events);
+            let error = result.err().unwrap_or_else(|| "Signal subscription ended".into());
+            let _ = event_tx.send(Message::SubscriberEnded(error));
+        });
+    }
+
     fn read(&mut self) {
         self.changed = false;
-        self.data = self.bus.read();
+        self.data = match self.bus.read() {
+            Ok(data) => {
+                if self.read_failed { self.status = BtStatus::None; }
+                self.read_failed = false;
+                self.subscriber_failed = false;
+                data
+            }
+            Err(error) => {
+                self.status = BtStatus::Error(error);
+                self.read_failed = true;
+                BtData::default()
+            }
+        };
         sort_devices(&mut self.data.devices);
-        if self.power_wish == Some(self.data.powered) || self.data.adapter.is_none() {
-            self.power_wish = None; // BlueZ has confirmed the change
+        if self.power_done {
+            self.power_wish = None;
+            self.power_done = false;
         }
         if self.data.available && matches!(self.status, BtStatus::Waiting | BtStatus::RunStart) {
             self.status = BtStatus::None;
@@ -350,6 +372,10 @@ impl Worker {
         match message {
             Message::Visible(true) => {
                 self.visible = true;
+                if !self.subscriber_active {
+                    self.subscriber_retrying = false;
+                    self.start_subscriber();
+                }
                 self.changed = true;
             }
             Message::Visible(false) => {
@@ -359,7 +385,24 @@ impl Worker {
                     self.status = BtStatus::None;
                 }
             }
-            Message::Event(BtEvent::Changed) => self.changed = true,
+            Message::Event(BtEvent::Changed) => {
+                self.subscriber_retrying = false;
+                self.changed = true;
+            }
+            Message::SubscriberEnded(error) => {
+                self.subscriber_active = false;
+                self.changed = false;
+                self.data = BtData::default();
+                crate::log::error("bluetooth-menu", &[("state", "listen-failed"), ("error", &error)]);
+                self.status = BtStatus::None;
+                self.subscriber_failed = true;
+                self.agent = false;
+                if self.visible && !self.subscriber_retrying {
+                    self.subscriber_retrying = true;
+                    self.start_subscriber();
+                    self.changed = true;
+                }
+            }
             Message::Event(BtEvent::Agent(registered)) => self.agent = registered,
             Message::Event(BtEvent::Prompt(prompt, reply)) => {
                 // `show_prompt`: a question still open is told it was replaced
@@ -372,6 +415,7 @@ impl Worker {
             }
             Message::Done { what, result } => {
                 self.changed = true;
+                if what == Did::Power { self.power_done = true; }
                 match result {
                     // `_done`: a second Refresh while scanning is not an error
                     Err(error) if error.contains("InProgress") => {}
@@ -406,6 +450,7 @@ impl Worker {
             BtCommand::SetPower(wanted) => {
                 let Some(adapter) = adapter else { return };
                 self.power_wish = Some(wanted);
+                self.power_done = false;
                 // the adapter may be soft-blocked by rfkill: unblock first, only then power it on
                 let mut actions = if wanted { vec![BtAction::Unblock] } else { Vec::new() };
                 actions.push(BtAction::SetPower { adapter, on: wanted });
@@ -453,9 +498,10 @@ impl Worker {
 
     fn publish(&self) {
         let snapshot = BtSnapshot {
-            available: self.data.available,
+            available: !self.subscriber_failed && (self.data.available || matches!(self.status, BtStatus::Error(_))),
             adapter: self.data.adapter.is_some(),
-            powered: self.power_wish.unwrap_or(self.data.powered),
+            powered: self.data.powered,
+            pending_power: self.power_wish,
             devices: if self.data.powered { self.data.devices.clone() } else { Vec::new() },
             receive: self.data.receive,
             status: self.status.clone(),
