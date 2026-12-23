@@ -7,8 +7,12 @@ struct Fake {
     /// The profile TLP assigns to the current power source.
     assigned: Mutex<Option<Mode>>,
     active: Mutex<Option<Mode>>,
+    /// TLP's manual mode: set by a pick, cleared by Auto.
+    manual: AtomicBool,
     unreadable: AtomicBool,
     fail: AtomicBool,
+    /// So many next picks find TLP locked: it takes the manual mode, applies nothing and still reports success.
+    locked: std::sync::atomic::AtomicUsize,
     writes: Mutex<Vec<Mode>>,
     brightness: Mutex<Vec<(String, i32)>>,
     input_writes: Mutex<Vec<(String, bool)>>,
@@ -19,14 +23,20 @@ struct Fake {
 impl PowerBus for Fake {
     fn profile(&self) -> Result<Option<Profile>, String> {
         if self.unreadable.load(Ordering::SeqCst) { return Err("unreadable".into()); }
-        Ok(self.active.lock().unwrap().map(|active| Profile { active, assigned: *self.assigned.lock().unwrap() }))
+        Ok(self.active.lock().unwrap().map(|active| Profile { active, assigned: *self.assigned.lock().unwrap(), manual: self.manual.load(Ordering::SeqCst) }))
     }
     fn apply_mode(&self, mode: Mode) -> Result<(), String> {
         if let Some(gate) = self.start_gate.lock().unwrap().take() { let _ = gate.recv(); }
         if self.fail.load(Ordering::SeqCst) { Err("failed".into()) } else {
             self.writes.lock().unwrap().push(mode);
+            if self.locked.load(Ordering::SeqCst) > 0 {
+                self.locked.fetch_sub(1, Ordering::SeqCst);
+                self.manual.store(mode != Mode::Auto, Ordering::SeqCst);
+                return Ok(());
+            }
             let next = if mode == Mode::Auto { *self.assigned.lock().unwrap() } else { Some(mode) };
             *self.active.lock().unwrap() = next;
+            self.manual.store(mode != Mode::Auto, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -80,11 +90,13 @@ fn conversion_matches_python() {
 fn mode_words_and_shown() {
     for mode in Mode::ALL { assert_eq!(Mode::from_word(mode.word()), Some(mode)); }
     assert_eq!(Mode::from_word("unknown"), None);
-    let p = |active, assigned| Some(Profile { active, assigned });
+    let p = |active, assigned| Some(Profile { active, assigned, manual: false });
     assert_eq!(mode_shown(p(Mode::PowerSaver, Some(Mode::PowerSaver))), Mode::Auto);
     assert_eq!(mode_shown(p(Mode::Balanced, Some(Mode::Performance))), Mode::Balanced);
     assert_eq!(mode_shown(p(Mode::Performance, None)), Mode::Performance);
     assert_eq!(mode_shown(None), Mode::Auto);
+    let picked = Profile { active: Mode::PowerSaver, assigned: Some(Mode::PowerSaver), manual: true };
+    assert_eq!(mode_shown(Some(picked)), Mode::PowerSaver);
 }
 
 #[test]
@@ -141,6 +153,48 @@ fn mode_success_and_failure() {
     assert!(!auto.mode_failed);
     assert_eq!(*fake.active.lock().unwrap(), Some(Mode::Performance));
     assert_eq!(auto.active, Some(Mode::Performance), "the profile TLP runs under Auto is published");
+}
+
+// critic 23.12: in the car TLP is busy with the charger every 3 s; a pick that met its lock was lost without an error
+#[test]
+fn a_pick_that_met_tlps_lock_is_given_again() {
+    let fake = Arc::new(Fake::default());
+    *fake.assigned.lock().unwrap() = Some(Mode::Performance);
+    *fake.active.lock().unwrap() = Some(Mode::Performance);
+    fake.locked.store(2, Ordering::SeqCst);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    handle.command(PowerCommand::SetMode(Mode::PowerSaver));
+    let done = await_snapshot(&handle, &rx, |s| s.mode == Mode::PowerSaver && !s.mode_busy);
+    assert!(!done.mode_failed);
+    assert_eq!(*fake.writes.lock().unwrap(), vec![Mode::PowerSaver; 3]);
+    // locked for good: it ends and says so
+    fake.locked.store(100, Ordering::SeqCst);
+    handle.command(PowerCommand::SetMode(Mode::Balanced));
+    await_snapshot(&handle, &rx, |s| s.mode_failed && !s.mode_busy);
+    assert_eq!(fake.writes.lock().unwrap().len(), 3 + MODE_ATTEMPTS);
+}
+
+// owner 23.12: "I press Eco, it comes back as Auto" - on battery TLP's own profile is Eco's
+#[test]
+fn eco_picked_on_battery_stays_eco_across_charger_changes() {
+    let fake = Arc::new(Fake::default());
+    *fake.assigned.lock().unwrap() = Some(Mode::PowerSaver);
+    *fake.active.lock().unwrap() = Some(Mode::PowerSaver);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    await_snapshot(&handle, &rx, |s| s.mode == Mode::Auto && s.active == Some(Mode::PowerSaver));
+    handle.command(PowerCommand::SetMode(Mode::PowerSaver));
+    let picked = await_snapshot(&handle, &rx, |s| s.mode == Mode::PowerSaver && !s.mode_busy);
+    assert!(!picked.mode_failed);
+    // the charger comes and goes: TLP keeps the picked profile, only the source's own one differs
+    for (source, touchpad) in [(Mode::Performance, true), (Mode::PowerSaver, false)] {
+        *fake.assigned.lock().unwrap() = Some(source);
+        // the touchpad's state is published with the mode of the same read
+        *fake.devices.lock().unwrap() = vec![device("p1", true, false, touchpad)];
+        handle.set_visible(true);
+        assert_eq!(await_snapshot(&handle, &rx, |s| s.touchpad == Some(touchpad)).mode, Mode::PowerSaver);
+    }
+    handle.command(PowerCommand::SetMode(Mode::Auto));
+    await_snapshot(&handle, &rx, |s| s.mode == Mode::Auto && !s.mode_busy);
 }
 
 #[test]

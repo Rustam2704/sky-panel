@@ -105,8 +105,6 @@ fn the_header_is_the_charge() {
 #[test]
 fn modes_and_switch_warning() {
     let mut menu = menu(1, Some(true));
-    click(&mut menu, Hit::Mode(Mode::Auto));
-    assert!(menu.sent.is_empty());
     click(&mut menu, Hit::Mode(Mode::Performance));
     assert_eq!(menu.sent, [PowerCommand::SetMode(Mode::Performance)]);
     menu.snapshot.mode_busy = true;
@@ -153,7 +151,7 @@ fn two_touchscreens_switch_apart() {
 }
 
 // owner 26.11: on battery Auto runs Eco (TLP_PROFILE_BAT=SAV); owner 16.12: only Auto is the chosen row and says what runs
-// (" → Eco" after its description), Eco has no mark of its own, and a tap on it sends nothing
+// (" → Eco" after its description), Eco has no mark of its own; owner 23.12: a tap on Eco picks it by hand, though it runs already
 #[test]
 fn auto_marks_the_profile_tlp_runs() {
     let mut menu = menu(1, Some(true));
@@ -163,10 +161,9 @@ fn auto_marks_the_profile_tlp_runs() {
         _ => None,
     }).collect() };
     assert_eq!(marks(&menu), [(Mode::Auto, true, Some("Eco")), (Mode::Performance, false, None), (Mode::Balanced, false, None), (Mode::PowerSaver, false, None)]);
-    click(&mut menu, Hit::Mode(Mode::PowerSaver));
-    assert!(menu.sent.is_empty());
-    click(&mut menu, Hit::Mode(Mode::Balanced));
-    assert_eq!(menu.sent, [PowerCommand::SetMode(Mode::Balanced)]);
+    let picks = [Mode::Auto, Mode::PowerSaver, Mode::Balanced];
+    for mode in picks { click(&mut menu, Hit::Mode(mode)); }
+    assert_eq!(menu.sent, picks.map(PowerCommand::SetMode));
     // a mode set by hand runs as itself: one chosen row, nothing after it
     menu.snapshot.mode = Mode::Balanced;
     menu.snapshot.active = Some(Mode::Balanced);

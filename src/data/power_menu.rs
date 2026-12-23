@@ -48,10 +48,10 @@ pub struct Display { pub name: String, pub label: String, pub internal: bool, pu
 pub struct PowerSnapshot {
     pub battery: Option<Battery>,
     pub displays: Vec<Display>,
-    /// The row the menu marks as chosen: Auto while TLP runs the profile it assigns to the power source, else the hand-picked profile.
+    /// The row the menu marks as chosen: the profile picked by hand (TLP's manual mode), else Auto while TLP runs the profile it
+    /// assigns to the power source.
     pub mode: Mode,
-    /// The profile TLP applied last (`None` before its first run). Under Auto it is marked too: on battery Auto and Eco are
-    /// the same TLP state (`TLP_PROFILE_BAT=SAV`), so a tap on Eco must show Eco lit, not only Auto (owner 26.11).
+    /// The profile TLP applied last (`None` before its first run): the Auto row names it ("→ Eco").
     pub active: Option<Mode>,
     pub mode_busy: bool,
     pub mode_failed: bool,
@@ -72,15 +72,16 @@ pub enum PowerCommand { SetBrightness { display: String, raw: i32 }, SetMode(Mod
 pub struct InputDevice { pub name: String, pub touchpad: bool, pub touchscreen: bool, pub enabled: bool, pub output: String }
 
 /// TLP's own record of the power profile: the one it applied last and the one it assigns to the power source of that run
-/// (`TLP_PROFILE_AC` / `TLP_PROFILE_BAT`; `None` for an unknown source or an unreadable configuration).
+/// (`TLP_PROFILE_AC` / `TLP_PROFILE_BAT`; `None` for an unknown source or an unreadable configuration). `manual`: it was picked
+/// by hand and TLP holds it across charger changes (its manual mode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Profile { pub active: Mode, pub assigned: Option<Mode> }
+pub struct Profile { pub active: Mode, pub assigned: Option<Mode>, pub manual: bool }
 
 /// Every external fact and effect, so the worker can be driven without a live bus.
 pub trait PowerBus: Send + Sync {
     /// `None` while TLP has applied no profile yet.
     fn profile(&self) -> Result<Option<Profile>, String>;
-    /// `Auto` hands the choice back to TLP (`tlp start`); a profile holds until TLP's next power-source change.
+    /// `Auto` hands the choice back to TLP (`tlp start`); a profile holds until another choice or a reboot.
     fn apply_mode(&self, mode: Mode) -> Result<(), String>;
     fn battery(&self) -> Result<Option<Battery>, String>;
     fn displays(&self) -> Result<Vec<Display>, String>;
@@ -133,11 +134,15 @@ pub fn percent_to_raw(percent: u32, max: i32) -> i32 {
     ((i64::from(percent.min(100)) * i64::from(max) + 50) / 100) as i32
 }
 
-/// TLP is the one owner of the mode (its udev rule switches on every charger change, `TLP_AUTO_SWITCH=1`): the menu shows
-/// Auto while the active profile is the one TLP assigns to the power source, else the profile picked by hand.
+/// How often a pick is given to TLP before the menu says that it failed.
+const MODE_ATTEMPTS: usize = 4;
+
+/// TLP is the one owner of the mode and of whether it was picked by hand. On battery Auto and Eco run the same profile
+/// (`TLP_PROFILE_BAT=SAV`), so the profile alone cannot tell them apart: a picked one is shown as itself (owner 23.12: a tap on
+/// Eco came back as Auto). Without the manual mode, Auto is shown while the active profile is the power source's own.
 fn mode_shown(profile: Option<Profile>) -> Mode {
     match profile {
-        Some(Profile { active, assigned }) if assigned != Some(active) => active,
+        Some(Profile { active, assigned, manual }) if manual || assigned != Some(active) => active,
         _ => Mode::Auto,
     }
 }
@@ -282,10 +287,17 @@ impl Worker {
                 self.snapshot.mode_busy = true;
                 self.snapshot.mode_failed = false;
                 self.publish();
-                let applied = self.bus.apply_mode(mode);
-                let profile = self.read_mode().flatten();
+                let mut applied = self.bus.apply_mode(mode);
+                let mut profile = self.read_mode().flatten();
+                // `tlp` exits 0 without applying when its own run for a charger change holds the lock for over 2 s: each call
+                // waits for that lock, so the pick is given again, not timed
+                for _ in 1..MODE_ATTEMPTS {
+                    if applied.is_err() || mode_shown(profile) == mode { break; }
+                    applied = self.bus.apply_mode(mode);
+                    profile = self.read_mode().flatten();
+                }
                 let success = match applied {
-                    Ok(()) if mode == Mode::Auto || profile.is_some_and(|p| p.active == mode) => true,
+                    Ok(()) if mode_shown(profile) == mode => true,
                     Ok(()) => { self.warn("set-mode", "active profile does not match"); false }
                     Err(error) => { self.warn("set-mode", &error); false }
                 };
@@ -338,7 +350,7 @@ mod event_tests {
     impl PowerBus for FakeBus {
         fn profile(&self) -> Result<Option<Profile>, String> {
             self.reads.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(Profile { active: self.state.lock().unwrap().1, assigned: Some(Mode::Performance) }))
+            Ok(Some(Profile { active: self.state.lock().unwrap().1, assigned: Some(Mode::Performance), manual: false }))
         }
         fn apply_mode(&self, _: Mode) -> Result<(), String> { Ok(()) }
         fn battery(&self) -> Result<Option<Battery>, String> { self.reads.fetch_add(1, Ordering::SeqCst); Ok(self.state.lock().unwrap().0.clone()) }

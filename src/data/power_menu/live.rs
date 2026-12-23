@@ -31,6 +31,9 @@ const OWN_PREFIX: &str = "backlight:";
 const TLP_STATE: &str = "/run/tlp/last_pwr";
 /// TLP's merged configuration (`tlp-readconfs` writes it for every TLP run): `TLP_PROFILE_AC` / `TLP_PROFILE_BAT`.
 const TLP_CONFIG: &str = "/run/tlp/run.conf";
+/// Present while a profile picked by hand is held (`tlp-func-base`: `MANUALMODEFILE`): `tlp ac` / `tlp bat` write it, `tlp start`
+/// and a profile's own word remove it. Only its presence matters: the profile is in [`TLP_STATE`], which TLP writes after it once it has its lock.
+const TLP_MANUAL: &str = "/run/tlp/manual_mode";
 fn err(error: impl std::fmt::Display) -> String { error.to_string() }
 
 pub struct SystemPowerBus { connection: OnceLock<Mutex<Option<Connection>>>, system: OnceLock<Mutex<Option<Connection>>> }
@@ -96,17 +99,24 @@ impl Default for SystemPowerBus { fn default() -> Self { Self::new() } }
 /// `last_pwr` is "<profile> <power source>" (`tlp-func-base`: PP_PRF=0 / PP_BAL=1 / PP_SAV=2, PS_AC=0 / PS_BAT=1 /
 /// PS_UNKNOWN=128); the source's profile is `TLP_PROFILE_AC` or `TLP_PROFILE_BAT` of `run.conf` (`id2pp`: PRF / BAL / SAV,
 /// legacy AC / BAT).
-pub(super) fn tlp_profile(last_pwr: &str, run_conf: Option<&str>) -> Option<Profile> {
+pub(super) fn tlp_profile(last_pwr: &str, run_conf: Option<&str>, manual: bool) -> Option<Profile> {
     let mut fields = last_pwr.split_whitespace();
     let active = match fields.next()? { "0" => Mode::Performance, "1" => Mode::Balanced, "2" => Mode::PowerSaver, _ => return None };
-    let key = match fields.next() { Some("0") => "TLP_PROFILE_AC", Some("1") => "TLP_PROFILE_BAT", _ => return Some(Profile { active, assigned: None }) };
-    let assigned = run_conf.and_then(|text| text.lines().find_map(|line| {
-        let value = line.strip_prefix(key)?.strip_prefix('=')?;
-        match value.trim().trim_matches('"') {
-            "PRF" | "AC" => Some(Mode::Performance), "BAL" | "BAT" => Some(Mode::Balanced), "SAV" => Some(Mode::PowerSaver), _ => None,
-        }
-    }));
-    Some(Profile { active, assigned })
+    let key = match fields.next() { Some("0") => "TLP_PROFILE_AC", Some("1") => "TLP_PROFILE_BAT", _ => return Some(Profile { active, assigned: None, manual }) };
+    Some(Profile { active, assigned: run_conf.and_then(|text| assigned(text, key)), manual })
+}
+/// The profile `run.conf` assigns to a power source (`key`: `TLP_PROFILE_AC` / `TLP_PROFILE_BAT`).
+fn assigned(run_conf: &str, key: &str) -> Option<Mode> {
+    run_conf.lines().find_map(|line| match line.strip_prefix(key)?.strip_prefix('=')?.trim().trim_matches('"') {
+        "PRF" | "AC" => Some(Mode::Performance), "BAL" | "BAT" => Some(Mode::Balanced), "SAV" => Some(Mode::PowerSaver), _ => None,
+    })
+}
+/// The `tlp` command that applies `mode` so that it holds. A profile assigned to a power source is picked with that source's
+/// command, which also sets TLP's manual mode; a profile assigned to neither is kept by smart switching (`TLP_AUTO_SWITCH=2`),
+/// which replaces only the assigned ones.
+pub(super) fn tlp_command(mode: Mode, run_conf: Option<&str>) -> &'static str {
+    let is = |key| run_conf.and_then(|text| assigned(text, key)) == Some(mode);
+    if mode == Mode::Auto { "start" } else if is("TLP_PROFILE_AC") { "ac" } else if is("TLP_PROFILE_BAT") { "bat" } else { mode.word() }
 }
 fn read_number(path: &Path) -> Option<u64> { fs::read_to_string(path).ok()?.trim().parse().ok() }
 
@@ -156,11 +166,11 @@ impl PowerBus for SystemPowerBus {
             Err(error) => return Err(err(error)),
         };
         // an unreadable configuration leaves the assignment unknown: the menu then shows the active profile
-        Ok(tlp_profile(&state, fs::read_to_string(TLP_CONFIG).ok().as_deref()))
+        Ok(tlp_profile(&state, fs::read_to_string(TLP_CONFIG).ok().as_deref(), Path::new(TLP_MANUAL).exists()))
     }
     fn apply_mode(&self, mode: Mode) -> Result<(), String> {
         // `apply`: GNU timeout enforces 30 seconds without a polling thread.
-        let arg = if mode == Mode::Auto { "start" } else { mode.word() };
+        let arg = tlp_command(mode, fs::read_to_string(TLP_CONFIG).ok().as_deref());
         let status = Command::new("timeout").args(["-s", "KILL", "30s", "sudo", "-n", "/usr/bin/tlp", arg])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_err(err)?;
         if status.success() { Ok(()) } else { Err(format!("tlp exited with {status}")) }
@@ -376,17 +386,28 @@ mod tlp_watch_tests {
 
 #[cfg(test)]
 mod tlp_profile_tests {
-    use super::{Mode, Profile, tlp_profile};
+    use super::{Mode, Profile, tlp_command, tlp_profile};
 
     #[test]
     fn the_profile_of_the_power_source_comes_from_run_conf() {
         let conf = "TLP_AUTO_SWITCH=\"1\"\nTLP_PROFILE_AC=\"PRF\"\nTLP_PROFILE_BAT=\"SAV\"\n";
-        assert_eq!(tlp_profile("2 1\n", Some(conf)), Some(Profile { active: Mode::PowerSaver, assigned: Some(Mode::PowerSaver) }));
-        assert_eq!(tlp_profile("1 0\n", Some(conf)), Some(Profile { active: Mode::Balanced, assigned: Some(Mode::Performance) }));
-        assert_eq!(tlp_profile("0 1", Some("TLP_PROFILE_BAT=BAT\n")), Some(Profile { active: Mode::Performance, assigned: Some(Mode::Balanced) }));
-        assert_eq!(tlp_profile("0 128", Some(conf)), Some(Profile { active: Mode::Performance, assigned: None }));
-        assert_eq!(tlp_profile("0 0", None), Some(Profile { active: Mode::Performance, assigned: None }));
-        assert_eq!(tlp_profile("", Some(conf)), None);
+        assert_eq!(tlp_profile("2 1\n", Some(conf), false), Some(Profile { active: Mode::PowerSaver, assigned: Some(Mode::PowerSaver), manual: false }));
+        assert_eq!(tlp_profile("1 0\n", Some(conf), false), Some(Profile { active: Mode::Balanced, assigned: Some(Mode::Performance), manual: false }));
+        assert_eq!(tlp_profile("0 1", Some("TLP_PROFILE_BAT=BAT\n"), false), Some(Profile { active: Mode::Performance, assigned: Some(Mode::Balanced), manual: false }));
+        assert_eq!(tlp_profile("0 128", Some(conf), false), Some(Profile { active: Mode::Performance, assigned: None, manual: false }));
+        assert_eq!(tlp_profile("0 0", None, false), Some(Profile { active: Mode::Performance, assigned: None, manual: false }));
+        assert_eq!(tlp_profile("", Some(conf), false), None);
+        // TLP's manual mode is carried as it is
+        assert_eq!(tlp_profile("2 1\n", Some(conf), true), Some(Profile { active: Mode::PowerSaver, assigned: Some(Mode::PowerSaver), manual: true }));
+    }
+
+    #[test]
+    fn a_picked_profile_is_applied_with_the_command_that_holds_it() {
+        let conf = "TLP_PROFILE_AC=\"PRF\"\nTLP_PROFILE_BAT=\"SAV\"\n";
+        assert_eq!(Mode::ALL.map(|mode| tlp_command(mode, Some(conf))), ["start", "ac", "balanced", "bat"]);
+        // the assignment decides, not the name
+        assert_eq!(Mode::ALL.map(|mode| tlp_command(mode, Some("TLP_PROFILE_BAT=\"BAL\"\n"))), ["start", "performance", "bat", "power-saver"]);
+        assert_eq!(Mode::ALL.map(|mode| tlp_command(mode, None)), ["start", "performance", "balanced", "power-saver"]);
     }
 }
 
