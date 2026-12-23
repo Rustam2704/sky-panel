@@ -43,7 +43,6 @@ enum Message {
     Filter(String),
     /// NetworkManager (or BlueZ) signalled a change.
     Event(NmEvent),
-    SubscriberEnded(String),
     /// A connect/disconnect was answered.
     Done { device: String, key: WifiRowKey, generation: u64, result: Result<String, String> },
     /// A switch (radio, airplane, hotspot) was answered; the number is the one its command got.
@@ -328,17 +327,18 @@ impl Worker {
         // Two threads, because `subscribe` may stay in its call for as long as the bus lives (the system bus adapter reads the
         // signal stream there): one listens, the other hands every signal to the model while the first is still listening.
         // (Forwarding only after `subscribe` returned never forwarded a live signal: the menu learned of a change only at its
-        // next opening.) The forwarder ends when the listener is gone and with the model.
+        // next opening.) The end of the subscription goes through the same queue as its signals: sent past it, it could overtake
+        // the last signal, which then counted as a sign of life of the next subscription and allowed one more restart. The
+        // forwarder ends with the subscription and with the model.
         thread::spawn(move || {
-            let forward_tx = event_tx.clone();
             thread::spawn(move || {
                 while let Ok(event) = event_rx.recv() {
-                    if forward_tx.send(Message::Event(event)).is_err() { break; }
+                    let last = matches!(event, NmEvent::Ended(_));
+                    if event_tx.send(Message::Event(event)).is_err() || last { break; }
                 }
             });
-            let result = event_bus.subscribe(events);
-            let error = result.err().unwrap_or_else(|| "Signal subscription ended".into());
-            let _ = event_tx.send(Message::SubscriberEnded(error));
+            let result = event_bus.subscribe(events.clone());
+            let _ = events.send(NmEvent::Ended(result.err().unwrap_or_else(|| "Signal subscription ended".into())));
         });
     }
 
@@ -378,7 +378,7 @@ impl Worker {
             }
             Message::Filter(filter) => self.filter = filter,
             Message::Event(NmEvent::Wpa { ifname, fact }) => self.wpa_fact(&ifname, fact),
-            Message::SubscriberEnded(error) => {
+            Message::Event(NmEvent::Ended(error)) => {
                 self.subscriber_active = false;
                 self.changed = false;
                 self.raw = NmData::default();

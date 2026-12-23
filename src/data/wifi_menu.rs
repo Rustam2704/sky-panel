@@ -387,6 +387,8 @@ pub enum NmEvent {
     DeviceState { device: String, new: u32, old: u32, reason: u32 },
     /// What wpa_supplicant said about the interface `ifname` (read-only source, see `wpa.rs`).
     Wpa { ifname: String, fact: WpaFact },
+    /// The subscription is over, with the reason: always its last event. The worker sends it when [`NmBus::subscribe`] returns.
+    Ended(String),
 }
 
 /// One thing wpa_supplicant told about an interface.

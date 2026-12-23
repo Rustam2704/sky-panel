@@ -165,7 +165,18 @@ impl Fake {
         *self.data.lock().unwrap() = data;
         let event = self.event.lock().unwrap();
         let (event, _) = self.subscribed.wait_timeout_while(event, Duration::from_secs(10), |event| event.is_none()).unwrap();
+        let asked = self.activating_asked.load(std::sync::atomic::Ordering::SeqCst);
         event.as_ref().unwrap().send(NmEvent::DeviceState { device: "/D/1".into(), new, old, reason }).unwrap();
+        drop(event);
+        // at prepare the worker asks which profile is activating. NetworkManager holds that answer for the whole activation; the
+        // fake's lasts until the test's next step, which therefore waits for the question (a row reads "connecting" before it)
+        if new == 40 {
+            let limit = std::time::Instant::now() + Duration::from_secs(10);
+            while self.activating_asked.load(std::sync::atomic::Ordering::SeqCst) == asked {
+                assert!(std::time::Instant::now() < limit, "the worker did not ask which profile is activating");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     /// wpa_supplicant says something about the interface `wlan0`.
     fn wpa(&self, fact: WpaFact) {
@@ -263,12 +274,16 @@ impl NmBus for Fake {
         *self.subscriber_end.lock().unwrap() = Some(end);
         *self.event.lock().unwrap() = Some(tx);
         self.subscribed.notify_all();
-        rx.recv().map_err(|error| error.to_string())?;
+        let ended = rx.recv();
+        // the next signal of a test waits for the next subscription, not for this one
+        *self.event.lock().unwrap() = None;
+        ended.map_err(|error| error.to_string())?;
         Err("subscriber ended".into())
     }
     fn activating(&self, device: &str) -> Result<Option<(String, String)>, String> {
+        let answer = self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && matches!(a.state, 1 | 2)).map(|a| (a.path.clone(), a.connection_path.clone()));
         self.activating_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self.data.lock().unwrap().actives.iter().find(|a| a.device_path == device && matches!(a.state, 1 | 2)).map(|a| (a.path.clone(), a.connection_path.clone())))
+        Ok(answer)
     }
     fn security_secrets(&self, connection: &str) -> Result<HashMap<String, OwnedValue>, String> {
         self.secrets_asked.lock().unwrap().push(connection.to_string());
