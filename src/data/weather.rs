@@ -33,6 +33,8 @@ use crate::settings::pyvalue::{self, py_float_repr, round_half_even};
 
 /// `MAX_AGE`: refetch after 15 minutes (strictly older).
 pub const MAX_AGE: f64 = 900.0;
+/// A reading stamped further ahead than this is from before the clock was set back; less is the clock being corrected at a start.
+pub const CLOCK_SLACK: f64 = 120.0;
 /// `STALE_AFTER`: dim after 3 hours (strictly older).
 pub const STALE_AFTER: f64 = 10_800.0;
 /// `LAT, LON` without `~/.config/sky-desktop/weather`: the city centre of Zhytomyr.
@@ -90,7 +92,10 @@ pub fn read_location(location: &Path) -> ((f64, f64), Option<String>) {
     let mut fields = text.split_whitespace();
     let lat_lon = match (fields.next().map(str::parse::<f64>), fields.next().map(str::parse::<f64>)) {
         (Some(Ok(lat)), Some(Ok(lon))) => (lat, lon),
-        _ => DEFAULT_LAT_LON,
+        _ => {
+            crate::log::warn("weather-place-unread", &[("reason", "no two numbers in the file"), ("shown", "default place")]);
+            DEFAULT_LAT_LON
+        }
     };
     let place = text.lines().nth(1).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     (lat_lon, place)
@@ -278,9 +283,15 @@ impl Reading {
         now - self.fetched
     }
 
+    /// Stamped in the future: the clock was set back since. How old the reading is nobody knows, so it is neither fresh nor "just now"
+    /// (the original waited until the clock reached the stamp again, for hours or days).
+    pub fn from_future(&self, now: f64) -> bool {
+        self.age(now) < -CLOCK_SLACK
+    }
+
     /// `age > STALE_AFTER`: the picture is dimmed.
     pub fn stale(&self, now: f64) -> bool {
-        self.age(now) > STALE_AFTER
+        self.age(now) > STALE_AFTER || self.from_future(now)
     }
 }
 
@@ -326,13 +337,12 @@ impl State {
 
     /// `(age is None or age > MAX_AGE) and time.time() >= retry.get("next", 0)`; the `not fetching()` part is the caller's.
     pub fn wants_fetch(&self, now: f64) -> bool {
-        let age = self.reading().map(|r| r.age(now));
-        age.is_none_or(|a| a > MAX_AGE) && now >= retry_next(self.retry.as_ref())
+        self.reading().is_none_or(|r| r.age(now) > MAX_AGE || r.from_future(now)) && now >= retry_next(self.retry.as_ref())
     }
 
     /// The first moment after `now` at which [`State::wants_fetch`] becomes true: `max(fetched + 900, retry.next)`.
-    pub fn fetch_due(&self) -> f64 {
-        let aged = self.reading().map_or(f64::NEG_INFINITY, |r| r.fetched + MAX_AGE);
+    pub fn fetch_due(&self, now: f64) -> f64 {
+        let aged = self.reading().filter(|r| !r.from_future(now)).map_or(f64::NEG_INFINITY, |r| r.fetched + MAX_AGE);
         aged.max(retry_next(self.retry.as_ref()))
     }
 
@@ -366,7 +376,9 @@ pub fn tooltip(strings: &mut Strings, lang: &str, snap: &Snapshot, now: f64) -> 
         return format!("{}\n{credit}", strings.t(lang, "weather.tip.no_data", &[]));
     };
     let age = r.age(now);
-    let when = if age < 90.0 {
+    let when = if r.from_future(now) {
+        "?".to_string()
+    } else if age < 90.0 {
         strings.t(lang, "weather.tip.just_now", &[])
     } else if age < 3600.0 {
         strings.t(lang, "weather.tip.minutes", &[&((age / 60.0).floor() as i64).to_string()])
@@ -539,7 +551,10 @@ pub fn fetch_now(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64, force: b
     });
     match outcome {
         Ok(()) => Ok(Fetched::Done),
-        Err(_) => {
+        Err(why) => {
+            // the address holds the coordinates of the person: the reason goes without it
+            let why = why.split("http").next().unwrap_or_default().trim_end_matches([' ', ':']).to_string();
+            crate::log::warn("weather-fetch-failed", &[("error", &why)]);
             let delay = next_delay(retry.as_ref());
             let minutes = delay.as_f64().unwrap_or(15.0);
             let record = serde_json::json!({"delay": delay, "next": float_value(now() + minutes * 60.0)});
@@ -710,7 +725,7 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
                 }
             }
         } else {
-            due = Some(state.fetch_due());
+            due = Some(state.fetch_due(t));
         }
         if let Some(s) = state.stale_due(t) {
             due = Some(due.map_or(s, |d| d.min(s)));
@@ -751,6 +766,18 @@ mod tests {
         assert_eq!(capitalize("ЯСНО"), "Ясно");
         assert_eq!(signed(0), "+0");
         assert_eq!(signed(-3), "-3");
+    }
+
+    #[test]
+    fn a_reading_from_the_future_is_fetched_again_at_once() {
+        let cache = serde_json::json!({"current": {"weather_code": 0, "temperature_2m": 1.0, "apparent_temperature": 1.0},
+            "daily": {"temperature_2m_min": [0.0], "temperature_2m_max": [2.0]}, "fetched": 10_000.0});
+        let mut state = State { cache: Some(cache), retry: None };
+        assert!(!state.wants_fetch(9_950.0), "the clock was corrected by seconds");
+        assert!(state.wants_fetch(5_000.0) && state.snapshot(5_000.0).stale);
+        state.retry = Some(serde_json::json!({"delay": 15, "next": 5_900.0}));
+        assert!(!state.wants_fetch(5_000.0));
+        assert_eq!(state.fetch_due(5_000.0), 5_900.0, "not the stamp of the future");
     }
 
     #[test]

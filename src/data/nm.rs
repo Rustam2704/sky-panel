@@ -322,8 +322,8 @@ pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Opti
     }
 }
 
-/// `signal_dbm(iface, percent)` with its one piece of memory, `_IW_WORKS`: `wl` (Broadcom) never prints `signal:`, so `iw` is asked once
-/// and never again after it failed once.
+/// `signal_dbm(iface, percent)` with its one piece of memory, `_IW_WORKS`: `wl` (Broadcom) never prints `signal:`, so `iw` is not
+/// asked again once it told of a connection without that line.
 #[derive(Debug)]
 pub struct SignalSource {
     iw_works: bool,
@@ -351,12 +351,15 @@ impl SignalSource {
             return answer;
         }
         if self.iw_works {
-            if let Some((0, out)) = iw(iface)
-                && let Some(dbm) = iw_signal(&out)
-            {
-                return Some(dbm);
+            let ran = iw(iface).filter(|(code, _)| *code == 0);
+            if let Some((_, out)) = ran {
+                if let Some(dbm) = iw_signal(&out) {
+                    return Some(dbm);
+                }
+                // connected and no `signal:` line: this driver never prints one. A failed or late run, or "Not connected." of a link
+                // that is just coming up, says nothing about the driver: it is asked at the next look
+                self.iw_works = !out.trim_start().starts_with("Connected");
             }
-            self.iw_works = false;
         }
         estimate(percent)
     }

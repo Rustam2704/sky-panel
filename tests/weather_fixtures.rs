@@ -261,6 +261,12 @@ fn main_cases_decisions_tooltips_and_picture_inputs() {
                 assert!(r.spawn, "{name}: a stale reading with a list in .retry fetches"); // parity: D2-134
                 continue;
             }
+            if name == "main/age-negative-clock-jumped" {
+                // P420 B7: the original called it "just now" and fetched nothing until the clock reached the stamp again
+                assert!(r.spawn && r.snapshot.stale, "{name}");
+                assert!(r.tooltip.contains("Updated: ?"), "{name}: {}", r.tooltip);
+                continue;
+            }
             assert_eq!(r.tooltip, expected_tool(w["stdout"].as_str().expect("stdout")), "{name}"); // parity: D2-129 D2-159 D2-163 D2-164 D2-165 D2-166 D2-167 D2-168 D2-176
             assert_eq!(r.spawn, !w["spawned"].as_array().expect("spawned").is_empty(), "{name}: fetch decision"); // parity: D2-154 D2-156 D2-157
             spawns += usize::from(r.spawn);

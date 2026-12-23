@@ -338,8 +338,8 @@ struct FakeProbe {
 impl FakeProbe {
     fn new(world: Rc<RefCell<World>>) -> FakeProbe {
         let mut signal = SignalSource::new();
-        // "iw disabled": one failed look turns it off for good, as the harness did by setting `_IW_WORKS = False`
-        signal.dbm(Some(""), "x", None, &mut |_| None);
+        // "iw disabled", as the harness did by setting `_IW_WORKS = False`: a connection told of without its signal
+        signal.dbm(Some(""), "x", None, &mut |_| Some((0, "Connected to 00:00:00:00:00:00".into())));
         assert!(!signal.iw_works());
         FakeProbe { world, signal }
     }
@@ -437,6 +437,13 @@ fn signal_dbm_sequence() {
         });
         let label = s(&step["label"]);
         assert_eq!(got, want["returns"].as_i64(), "{label}");
+        if label == "iface-missing-iw-rc1-with-signal-ignored-disables-iw" {
+            // P420 B13: a run that failed says nothing about the driver; one that tells of a connection without a signal does
+            assert!(source.iw_works(), "{label}: ours asks again");
+            source.dbm(None, "wlan0", None, &mut |_| Some((0, "Not connected.\n".into())));
+            assert!(source.iw_works(), "a link that is coming up");
+            source.dbm(None, "wlan0", None, &mut |_| Some((0, "Connected to 00:00:00:00:00:00 (on wlan0)\n".into())));
+        }
         assert_eq!(source.iw_works(), want["IW_WORKS_after"].as_bool().expect("bool"), "{label}");
         let want_called: Vec<Vec<String>> = want["iw_called"].as_array().expect("called").iter().map(|c| c.as_array().expect("argv").iter().map(|a| s(a).to_string()).collect()).collect();
         assert_eq!(called, want_called, "{label}");
