@@ -366,7 +366,8 @@ impl StripItem {
         let current = w
             .current
             .and_then(|c| c.checked_sub(1))
-            .unwrap_or(desktops::FALLBACK_CURRENT);
+            // not known just now (KWin starts again): the desktop does not change by that
+            .unwrap_or(self.fallback_current);
         if current != self.fallback_current {
             self.fallback_current = current;
             damage = merge(damage, self.recompute_active());

@@ -13,18 +13,20 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    /// Read `$XDG_CONFIG_HOME` (else `~/.config`); kdeglobals, plasmarc, klaunchrc; a missing file = defaults.
+    /// kdeglobals, plasmarc, klaunchrc, each as KConfig sees it: the user's file over the system's layers ([`config_layers`]); a
+    /// missing file = defaults.
     pub fn read(env: &dyn Fn(&str) -> Option<String>) -> SessionConfig {
-        let dir = config_dir(env);
-        let kdeglobals = std::fs::read_to_string(dir.join("kdeglobals")).unwrap_or_default();
+        let layers = config_layers(env);
+        let file = |name: &str| merged(layers.iter().filter_map(|dir| std::fs::read_to_string(dir.join(name)).ok()));
+        let kdeglobals = file("kdeglobals");
         let (font_family, font_pt) = font_from_kdeglobals(&kdeglobals);
         let icon_theme = env("SKY_ICON_THEME").filter(|s| !s.is_empty()).unwrap_or_else(|| icon_theme_from_kdeglobals(&kdeglobals));
 
-        let plasmarc = std::fs::read_to_string(dir.join("plasmarc")).unwrap_or_default();
+        let plasmarc = file("plasmarc");
         let tooltip_delay_ms = delay_from_plasmarc(&plasmarc);
         let theme_name = theme_from_plasmarc(&plasmarc);
 
-        let klaunchrc = std::fs::read_to_string(dir.join("klaunchrc")).unwrap_or_default();
+        let klaunchrc = file("klaunchrc");
         let startup = StartupConfig::parse(&klaunchrc);
 
         SessionConfig {
@@ -52,6 +54,74 @@ pub fn config_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
         let home = env("HOME").unwrap_or_default();
         PathBuf::from(home).join(".config")
     }
+}
+
+/// The directories a KConfig file is read from, lowest priority first: `$XDG_CONFIG_DIRS` (else `/etc/xdg`; its first entry is the
+/// strongest) and then the user's own. Plasma puts `~/.config/kdedefaults` there: what the chosen global theme sets, the icon theme
+/// among it, is written only to that layer. An env that names no home and no XDG directory has no layers.
+fn config_layers(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let set = |name: &str| env(name).filter(|s| !s.is_empty());
+    let system = set("XDG_CONFIG_DIRS");
+    if system.is_none() && set("XDG_CONFIG_HOME").is_none() && set("HOME").is_none() {
+        return Vec::new();
+    }
+    let system = system.unwrap_or_else(|| "/etc/xdg".into());
+    let mut dirs: Vec<PathBuf> = system.split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect();
+    dirs.reverse();
+    dirs.push(config_dir(env));
+    dirs
+}
+
+/// One text out of a KConfig file's layers (lowest priority first), as KConfig reads them: a later layer's key replaces an earlier
+/// one's, `[$d]` deletes it, and what is marked `[$i]` (a key, a group or, before any group, the whole file) no later layer changes.
+fn merged(layers: impl Iterator<Item = String>) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut groups: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let (mut locked_groups, mut locked_keys) = (BTreeSet::new(), BTreeSet::new());
+    // `name[$ie]` is the name and its options
+    let options = |text: &str| -> (String, String) {
+        match text.strip_suffix(']').and_then(|t| t.rsplit_once("[$")) {
+            Some((name, flags)) => (name.trim_end().to_string(), flags.to_string()),
+            None => (text.to_string(), String::new()),
+        }
+    };
+    for text in layers {
+        // a lock binds the layers after the one that sets it
+        let (mut group, mut last_layer, mut new_groups, mut new_keys) = (None::<String>, false, Vec::new(), Vec::new());
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if line.starts_with('[') {
+                let (name, flags) = options(line);
+                if name.is_empty() {
+                    last_layer |= group.is_none() && flags.contains('i');
+                    continue;
+                }
+                if flags.contains('i') { new_groups.push(name.clone()); }
+                group = Some(name);
+                continue;
+            }
+            let Some(group) = &group else { continue };
+            // KConfig writes a deleted key as `Key[$d]`, with no `=`
+            let (key, value) = line.split_once('=').unwrap_or((line, ""));
+            let (key, flags) = options(key.trim_end());
+            let at = (group.clone(), key.clone());
+            if locked_groups.contains(group) || locked_keys.contains(&at) { continue; }
+            let entries = groups.entry(group.clone()).or_default();
+            if flags.contains('d') { entries.remove(&key); } else { entries.insert(key, value.trim_start().to_string()); }
+            if flags.contains('i') { new_keys.push(at); }
+        }
+        locked_groups.extend(new_groups);
+        locked_keys.extend(new_keys);
+        if last_layer { break; }
+    }
+    let mut out = String::new();
+    for (group, entries) in groups {
+        out.push_str(&group);
+        out.push('\n');
+        for (key, value) in entries {
+            out.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    out
 }
 
 /// Look up data directories: `$XDG_DATA_HOME` (else `~/.local/share`), then `$XDG_DATA_DIRS` (else `/usr/local/share:/usr/share`).
@@ -163,6 +233,37 @@ pub fn theme_from_plasmarc(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn layers(texts: &[&str]) -> String { merged(texts.iter().map(|t| t.to_string())) }
+
+    #[test]
+    fn a_later_layer_wins_key_by_key() {
+        let text = layers(&["[Icons]\nTheme=breeze\n[General]\nfont=Noto Sans,11\n", "# the user's\n[Icons]\nTheme=Mine\n"]);
+        assert_eq!(icon_theme_from_kdeglobals(&text), "Mine");
+        assert_eq!(font_from_kdeglobals(&text), ("Noto Sans".to_string(), 11.0));
+        assert_eq!(icon_theme_from_kdeglobals(&layers(&["[Icons]\nTheme=X\n", "[Icons]\nTheme[$d]\n[Other]\nTheme=no\n"])), "breeze", "a deleted key is the default again");
+    }
+
+    #[test]
+    fn what_a_layer_locks_no_later_one_changes() {
+        for system in ["[Icons]\nTheme[$i]=Fixed\n", "[Icons][$i]\nTheme=Fixed\n", "[$i]\n[Icons]\nTheme=Fixed\n"] {
+            assert_eq!(icon_theme_from_kdeglobals(&layers(&[system, "[Icons]\nTheme=Mine\n"])), "Fixed", "{system:?}");
+        }
+        // the lock is not on the layer that sets it
+        assert_eq!(icon_theme_from_kdeglobals(&layers(&["[Icons]\nTheme[$i]=First\nTheme=Second\n"])), "Second");
+    }
+
+    #[test]
+    fn the_first_config_dir_is_the_strongest_and_the_users_own_is_over_all() {
+        let env = |name: &str| match name {
+            "HOME" => Some("/h".to_string()),
+            "XDG_CONFIG_DIRS" => Some("/h/.config/kdedefaults:/etc/xdg".to_string()),
+            _ => None,
+        };
+        assert_eq!(config_layers(&env), ["/etc/xdg", "/h/.config/kdedefaults", "/h/.config"].map(PathBuf::from));
+        assert!(config_layers(&|_| None).is_empty());
+    }
+
 
     #[test]
     fn kdeglobals_fonts_and_the_icon_theme_are_read_like_qt_reads_them() {

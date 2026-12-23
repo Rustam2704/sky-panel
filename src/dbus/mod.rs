@@ -346,8 +346,12 @@ pub fn connect_session() -> zbus::Result<Connection> {
     connect(&Address::session()?)
 }
 
+/// How long a call on the session bus may stay unanswered: what every KDE and GTK program gives it (the default of libdbus, QtDBus
+/// and GDBus). zbus has none of its own: a service that hangs then holds the calling thread for as long as it hangs.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
 pub fn connect(address: &Address) -> zbus::Result<Connection> {
-    open(address, None)
+    open(address, CALL_TIMEOUT)
 }
 
 /// A blocking connection to the system bus, the same socket-first way, with a 2 s method timeout (what the original's NetworkManager
@@ -357,10 +361,10 @@ pub fn connect_system() -> zbus::Result<Connection> {
 }
 
 pub fn connect_with_timeout(address: &Address, timeout: std::time::Duration) -> zbus::Result<Connection> {
-    open(address, Some(timeout))
+    open(address, timeout)
 }
 
-fn open(address: &Address, timeout: Option<std::time::Duration>) -> zbus::Result<Connection> {
+fn open(address: &Address, timeout: std::time::Duration) -> zbus::Result<Connection> {
     let stream = match address.transport() {
         Transport::Unix(unix) => match unix.path() {
             UnixSocket::File(path) => Some(UnixStream::connect(path)?),
@@ -374,16 +378,10 @@ fn open(address: &Address, timeout: Option<std::time::Duration>) -> zbus::Result
         },
         _ => None,
     };
-    fn with_timeout(b: Builder<'_>, timeout: Option<std::time::Duration>) -> Builder<'_> {
-        match timeout {
-            Some(t) => b.method_timeout(t),
-            None => b,
-        }
-    }
     match stream {
-        Some(stream) => with_timeout(Builder::async_io_unix_stream(stream), timeout).build(),
+        Some(stream) => Builder::async_io_unix_stream(stream).method_timeout(timeout).build(),
         // another transport (tcp, launchd...) is not how a bus is reached here; the library's own path still serves it
-        None => with_timeout(Builder::address(address.clone())?, timeout).build(),
+        None => Builder::address(address.clone())?.method_timeout(timeout).build(),
     }
 }
 

@@ -11,15 +11,15 @@
 //!     : did === String(workspaceModels.item ? workspaceModels.item.currentDesktop : "")
 //! ```
 //!
-//! The second branch is `VirtualDesktopInfo.currentDesktop` (a Plasma task-manager model, step 3.1's business). Until 3.1 exists the
-//! strip takes desktop 1 there (the placeholder of step 1.4): [`FALLBACK_CURRENT`], a NAMED SEAM, not a measured fact. The same model
+//! The second branch is `VirtualDesktopInfo.currentDesktop` (a Plasma task-manager model): the panel's window model gives it
+//! (`StripModel` keeps the last one). [`FALLBACK_CURRENT`] stands only until that model's first word. The same model
 //! also gives the desktop count (`Repeater.model = min(6, desktopIds.length)`) and, with an ungrouped `TasksModel`, occupied/urgent
 //! per desktop: none of this is in the Json (3.5 found it by reading `main.qml:377-429`; the done file says so).
 
 use serde_json::{Map, Value};
 
 /// The desktop (0-based index) the strip treats as current when the Json has no entry for its output: `VirtualDesktopInfo.currentDesktop`
-/// of the original, a seam until the window model of step 3.1 exists.
+/// of the original, before the window model has said which one it is.
 pub const FALLBACK_CURRENT: usize = 0;
 
 /// The parsed `Json` property: `current` is the map `{<output>: <desktop number>}` (`None` when the document has no object there).
