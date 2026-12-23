@@ -1015,8 +1015,7 @@ impl App {
         let mut acts: Vec<Act> = Vec::new();
         let mut tapped: Option<(usize, Button, (f64, f64))> = None;
         let scrolled = if let Ev::Wheel { steps, .. } = ev {
-            let rows = if steps > 0.0 { steps.ceil() as i32 } else { steps.floor() as i32 };
-            self.dock.ui.model(&target).scroll(rows)
+            self.dock.ui.model(&target).wheel(steps)
         } else { false };
         let viewport = if scrolled { self.dock.ui.lists[&target].viewport } else { viewport };
         {
@@ -1054,8 +1053,8 @@ impl App {
                 }
                 Ev::Wheel { pos, .. } => {
                     l.pointer = Some(pos);
-                    l.pressed = None;
                     if scrolled {
+                        l.pressed = None;
                         l.hover = viewport.at(pos).map(|r| (r, viewport.on_close(r, pos)));
                         acts.push(Act::Redraw);
                     }
