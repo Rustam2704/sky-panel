@@ -245,6 +245,10 @@ pub struct Menu {
 }
 
 impl Menu {
+    pub fn panel(&self) -> Option<u32> {
+        self.open.as_ref().map(|o| o.panel)
+    }
+
     pub fn surface(&self) -> Option<&WlSurface> {
         self.open.as_ref().map(|o| &o.surface)
     }

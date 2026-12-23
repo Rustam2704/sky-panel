@@ -517,9 +517,16 @@ fn timer_change(armed: Option<Instant>, fired: Option<Instant>, want: Option<Ins
 struct ContentApp {
     content: Box<dyn Content>,
     spec: WindowSpec,
+    activation_rx: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl App for ContentApp {
+    fn activation(&mut self) -> Option<(SurfaceId, String)> {
+        let rx = self.activation_rx.as_ref()?;
+        let mut latest = None;
+        while let Ok(token) = rx.try_recv() { latest = Some(token); }
+        latest.map(|token| (0, token))
+    }
     fn log_name(&self) -> &'static str {
         self.spec.log_name
     }
@@ -931,10 +938,15 @@ pub fn theme_text() -> String {
 /// Runs the window `make` builds until it is closed; returns the content's exit code (0 after a signal). Errors are those of
 /// starting (no compositor, no xdg shell, no font).
 pub fn run(make: impl FnOnce(Waker) -> Box<dyn Content>) -> Result<i32, Box<dyn Error>> {
+    run_activated(make, None)
+}
+
+/// The settings single-instance endpoint can send a token to the open window.
+pub fn run_activated(make: impl FnOnce(Waker) -> Box<dyn Content>, activation_rx: Option<std::sync::mpsc::Receiver<String>>) -> Result<i32, Box<dyn Error>> {
     run_app(|wake| {
         let content = make(wake);
         let spec = content.spec();
-        Box::new(ContentApp { content, spec })
+        Box::new(ContentApp { content, spec, activation_rx })
     })
 }
 
@@ -2260,7 +2272,7 @@ mod app_tests {
     fn run_adapts_a_content_to_one_toplevel() {
         let content = Box::new(Probe { closes: 0, wakes: 0, exit: None });
         let ws = content.spec();
-        let mut app = ContentApp { content, spec: ws };
+        let mut app = ContentApp { content, spec: ws, activation_rx: None };
         assert_eq!(app.log_name(), "probe");
         assert_eq!(app.surfaces(), vec![SurfaceSpec { id: 0, role: Role::Toplevel { parent: None }, title: "Probe".into(), app_id: "probe-id" }]);
         assert_eq!((app.size(0, None), app.size(0, Some((10, 20)))), ((300, 200), (10, 20)));
@@ -2270,6 +2282,18 @@ mod app_tests {
         assert_eq!(app.exit_code(), None);
         app.request_close(0);
         assert_eq!(app.exit_code(), Some(3));
+    }
+
+    #[test]
+    fn activation_channel_targets_the_existing_toplevel_once() {
+        let content = Box::new(Probe { closes: 0, wakes: 0, exit: None });
+        let spec = content.spec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = ContentApp { content, spec, activation_rx: Some(rx) };
+        tx.send("old".to_string()).unwrap();
+        tx.send("latest".to_string()).unwrap();
+        assert_eq!(app.activation(), Some((0, "latest".to_string())));
+        assert_eq!(app.activation(), None);
     }
 
     #[test]

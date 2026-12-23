@@ -1134,16 +1134,27 @@ impl App {
     pub(crate) fn menu_input(&mut self, ev: super::input::Ev) {
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
         let (menu, ui) = self.surfaces.menu_mut();
+        let menu_panel = menu.panel();
+        let mut start_settings = false;
         match menu.input(&mut env, ui, ev) {
             popup::Outcome::Activate(i) => {
                 let Some(entry) = popup::ENTRIES.get(i) else { return };
                 // the action of "Configure Sky Panel…" starts `sky-panel settings` (step 4.2); the event is what the bench asserts
                 log::info("settings-open", &[("source", "context-menu"), ("entry", entry.id)]);
-                crate::settingswin::launch::start_window();
+                start_settings = true;
                 log::info("menu", &[("state", "closed"), ("reason", "entry")]);
                 menu.close();
             }
             popup::Outcome::Nothing | popup::Outcome::Redraw => {}
+        }
+        if start_settings {
+            let serial = self.seat.interaction_serial;
+            let seat = self.seat.interaction_seat().cloned();
+            let surface = menu_panel.and_then(|id| self.panels.iter().find(|p| p.id == id).map(|p| p.surface().clone()));
+            match self.windows.as_mut() {
+                Some(client) => client.launch_token(&self.qh, Some("sky-panel-settings"), seat.as_ref().filter(|_| serial != 0).map(|s| (serial, s)), surface.as_ref(), Box::new(crate::settingswin::launch::start_window)),
+                None => crate::settingswin::launch::start_window(None),
+            }
         }
     }
 

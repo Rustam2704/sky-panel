@@ -11,7 +11,7 @@ use std::thread;
 
 use crate::log;
 
-pub fn start_window() {
+pub fn start_window(token: Option<String>) {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -19,7 +19,16 @@ pub fn start_window() {
             return;
         }
     };
-    match Command::new(&exe).arg("settings").stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
+    let mut command = Command::new(&exe);
+    command.arg("settings").stdin(Stdio::null()).stdout(Stdio::null());
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        for (key, value) in crate::wayland::plasma_window::launch_env(&token) { command.env(key, value); }
+    } else {
+        command.env_remove("XDG_ACTIVATION_TOKEN");
+        command.env_remove("DESKTOP_STARTUP_ID");
+        log::info("settings-activation", &[("state", "no-token")]);
+    }
+    match command.spawn() {
         Ok(mut child) => {
             // the thread waits for the word to start: without a thread the window goes at once, and it is collected here
             let (tx, rx) = std::sync::mpsc::channel::<std::process::Child>();

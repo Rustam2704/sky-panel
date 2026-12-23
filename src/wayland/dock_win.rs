@@ -508,6 +508,7 @@ pub fn paint_menu(ui: &mut Ui, entries: &[MenuEntry], lay: &MenuLayout, hover: O
 /// What the list's picture shows besides the rows.
 pub struct ListLook<'a> {
     pub wins: &'a [WinRef],
+    pub viewport: list::Viewport,
     /// the row under the pointer (`hover.hovered`) and whether the pointer is on its close button (`closeHover.hovered`)
     pub hover: Option<(usize, bool)>,
     /// the row a window menu is open for (`windowMenu.row === rowItem && windowMenuOpen`)
@@ -520,6 +521,7 @@ pub struct ListLook<'a> {
 /// The list's static picture and what it was drawn from (`DockUi::list_cache` owns one).
 pub struct ListCache {
     wins: Vec<WinRef>,
+    viewport: list::Viewport,
     hover: Option<(usize, bool)>,
     menu_row: Option<usize>,
     accent: [u8; 3],
@@ -534,9 +536,10 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
     let mut title = ui.style(1.0, dpr);
     // `font.pixelSize: 14`
     title.size_px = 14.0;
-    for (i, win) in look.wins.iter().enumerate() {
-        let (rx, ry, rw, rh) = list::row_rect(i);
-        let lit = look.hover.is_some_and(|(r, _)| r == i) || look.menu_row == Some(i);
+    for (row, local) in look.viewport.rows() {
+        let Some(win) = look.wins.get(row) else { continue };
+        let (rx, ry, rw, rh) = list::row_rect(local);
+        let lit = look.hover.is_some_and(|(r, _)| r == row) || look.menu_row == Some(row);
         // `Rectangle { radius: 4; color: accent; opacity: hovered || menu row ? 0.22 : 0 }`
         if lit {
             fill_round(&mut content, (rx, ry, rw, rh), 4.0, look.accent, 0.22, dpr);
@@ -557,7 +560,7 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
         let run = ui.shape(&text, &style);
         ui.engine.draw(&mut content, &run, &style, rx + list::TEXT_X, ry + (rh - run.height) / 2.0, Raster::Freetype);
         // the close button: `Rectangle { radius: 4; opacity: closeHover ? 0.35 : 0 }` and the 16 px `window-close` at 0.55 / 1
-        let close_hover = look.hover == Some((i, true));
+        let close_hover = look.hover == Some((row, true));
         let (cx, cy) = (rx + list::CLOSE_X, ry + (rh - list::CLOSE) / 2.0);
         if close_hover {
             fill_round(&mut content, (cx, cy, list::CLOSE, list::CLOSE), 4.0, look.accent, 0.35, dpr);
@@ -569,19 +572,22 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
 
 /// The list's picture: the `dialogs/background` frame and the rows inside `drop`, shifted by `dropOffset` inside the clipped window.
 pub fn paint_list(ui: &mut Ui, cache: &mut Option<ListCache>, look: &ListLook<'_>, dpr: f64) -> Option<Pixmap> {
-    let (w, h) = list::size(look.wins.len());
+    let (w, h) = look.viewport.size();
     let (dw, dh) = (device(f64::from(w), dpr), device(f64::from(h), dpr));
     let dpr_bits = dpr.to_bits();
     let hit = cache.as_ref().is_some_and(|c| {
-        c.wins == look.wins && c.hover == look.hover && c.menu_row == look.menu_row && c.accent == look.accent && c.fg == ui.fg && c.dpr_bits == dpr_bits
+        c.wins == look.wins && c.viewport == look.viewport && c.hover == look.hover && c.menu_row == look.menu_row && c.accent == look.accent && c.fg == ui.fg && c.dpr_bits == dpr_bits
     });
     if !hit {
         let content = paint_list_content(ui, look, dw, dh, dpr)?;
-        *cache = Some(ListCache { wins: look.wins.to_vec(), hover: look.hover, menu_row: look.menu_row, accent: look.accent, fg: ui.fg, dpr_bits, content });
+        *cache = Some(ListCache { wins: look.wins.to_vec(), viewport: look.viewport, hover: look.hover, menu_row: look.menu_row, accent: look.accent, fg: ui.fg, dpr_bits, content });
     }
     let c = cache.as_ref()?;
     let mut out = Pixmap::new(dw, dh)?;
     out.draw_pixmap(0, (look.offset * dpr).round() as i32, c.content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    if let Some((at, mark)) = look.viewport.mark(f64::from(h)) {
+        fill_round(&mut out, (f64::from(w) - 5.0, at + look.offset, 3.0, mark), 1.5, ui.fg[..3].try_into().unwrap_or([255, 255, 255]), 0.4, dpr);
+    }
     Some(out)
 }
 
@@ -705,6 +711,7 @@ mod tests {
 
         let look_frame1 = ListLook {
             wins: &wins,
+            viewport: list::Viewport::new(wins.len(), usize::MAX),
             hover: None,
             menu_row: None,
             accent,
@@ -723,6 +730,7 @@ mod tests {
         // Frame 2: only offset changes
         let look_frame2 = ListLook {
             wins: &wins,
+            viewport: list::Viewport::new(wins.len(), usize::MAX),
             hover: None,
             menu_row: None,
             accent,
@@ -739,6 +747,7 @@ mod tests {
         // Frame 3: hover changes -> cache invalidates and updates
         let look_hover = ListLook {
             wins: &wins,
+            viewport: list::Viewport::new(wins.len(), usize::MAX),
             hover: Some((0, false)),
             menu_row: None,
             accent,

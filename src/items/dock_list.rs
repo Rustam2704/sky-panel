@@ -45,6 +45,62 @@ pub fn size(n: usize) -> (i32, i32) {
     ((ROW_W + 2.0 * PAD) as i32, ((ROW_H).max(ROW_STEP * n as f64 - 2.0) + 2.0 * PAD) as i32)
 }
 
+/// Whole visible rows and their position in the complete window list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub count: usize,
+    pub capacity: usize,
+    pub first: usize,
+}
+
+impl Viewport {
+    pub fn new(count: usize, capacity: usize) -> Self {
+        Self { count, capacity: capacity.max(1), first: 0 }
+    }
+
+    pub fn fitting(count: usize, room: i32) -> Option<Self> {
+        if room < size(1).1 { return None; }
+        let capacity = 1 + ((room - size(1).1) / ROW_STEP as i32) as usize;
+        Some(Self::new(count, capacity))
+    }
+
+    pub fn visible(self) -> usize { self.count.min(self.capacity) }
+    pub fn size(self) -> (i32, i32) { size(self.visible()) }
+    pub fn has_scroll(self) -> bool { self.count > self.capacity }
+    pub fn rows(self) -> impl Iterator<Item = (usize, usize)> {
+        (self.first..self.first + self.visible()).enumerate().map(|(local, row)| (row, local))
+    }
+    pub fn row(self, local: usize) -> Option<usize> { (local < self.visible()).then_some(self.first + local) }
+    pub fn at(self, p: (f64, f64)) -> Option<usize> { row_at(self.visible(), p).and_then(|r| self.row(r)) }
+    pub fn rect(self, row: usize) -> Option<(f64, f64, f64, f64)> {
+        (row >= self.first && row < self.first + self.visible()).then(|| row_rect(row - self.first))
+    }
+    pub fn on_close(self, row: usize, p: (f64, f64)) -> bool {
+        self.rect(row).is_some_and(|_| on_close_button(row - self.first, p))
+    }
+    pub fn with_count(mut self, count: usize) -> Self {
+        self.count = count;
+        self.first = self.first.min(count.saturating_sub(self.visible()));
+        self
+    }
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.capacity = capacity.max(1);
+        self.first = self.first.min(self.count.saturating_sub(self.visible()));
+        self
+    }
+    pub fn scroll(mut self, rows: i32) -> Self {
+        self.first = (self.first as i64 - i64::from(rows)).clamp(0, self.count.saturating_sub(self.visible()) as i64) as usize;
+        self
+    }
+    pub fn mark(self, height: f64) -> Option<(f64, f64)> {
+        if !self.has_scroll() { return None; }
+        let track = height - 2.0 * PAD;
+        let mark = (track * self.visible() as f64 / self.count as f64).max(18.0).min(track);
+        let at = PAD + (track - mark) * self.first as f64 / (self.count - self.visible()) as f64;
+        Some((at, mark))
+    }
+}
+
 /// How much of a list of `n` rows is in its window at drop offset `offset`: the height, from the window's top, that the shifted
 /// picture covers (`drop` moves up inside the clipped window). What lies behind the list (the blur) follows it.
 pub fn shown(n: usize, offset: f64) -> i32 {
@@ -127,6 +183,9 @@ pub struct ListModel {
     pub anchor: Option<Key>,
     /// `listPopup.wins`
     pub wins: Vec<WinRef>,
+    pub viewport: Viewport,
+    /// the part of a wheel notch that has not made a row yet
+    wheel: f64,
     /// `showTimer.slot`
     show_slot: Option<Key>,
     /// `listHover.hovered`
@@ -140,13 +199,39 @@ pub struct ListModel {
 
 impl Default for ListModel {
     fn default() -> Self {
-        ListModel { selected: None, hover: None, anchor: None, wins: Vec::new(), show_slot: None, list_hovered: false, hover_row: None, offset: 0.0, anim: Anim::Idle }
+        ListModel { selected: None, hover: None, anchor: None, wins: Vec::new(), viewport: Viewport::new(0, usize::MAX), wheel: 0.0, show_slot: None, list_hovered: false, hover_row: None, offset: 0.0, anim: Anim::Idle }
     }
 }
 
 impl ListModel {
     fn height(&self) -> f64 {
-        f64::from(size(self.wins.len()).1)
+        f64::from(self.viewport.size().1)
+    }
+
+    pub fn set_capacity(&mut self, capacity: usize) {
+        if self.viewport.capacity == capacity { return; }
+        self.viewport = self.viewport.with_capacity(capacity);
+        if let Anim::In { start, .. } = self.anim {
+            self.offset = -self.height();
+            self.anim = Anim::In { from: self.offset, start };
+        }
+    }
+
+    /// The wheel: a notch is a row, the parts of a notch a touchpad sends add up to one.
+    pub fn wheel(&mut self, steps: f64) -> bool {
+        if self.wheel * steps < 0.0 { self.wheel = 0.0; }
+        self.wheel += steps;
+        let whole = self.wheel.trunc();
+        self.wheel -= whole;
+        whole != 0.0 && self.scroll(whole as i32)
+    }
+
+    fn scroll(&mut self, steps: i32) -> bool {
+        let next = self.viewport.scroll(steps);
+        if next == self.viewport { return false; }
+        self.viewport = next;
+        self.hover_row = None;
+        true
     }
 
     /// `drop.dropOffset` now (the animation is sampled, not stepped).
@@ -287,6 +372,7 @@ impl ListModel {
         self.anchor = Some(slot.clone());
         let old = self.wins.len();
         self.wins = windows_of(rows, row.index, Some(row.index), ids);
+        self.viewport = if moved { Viewport::new(self.wins.len(), self.viewport.capacity) } else { self.viewport.with_count(self.wins.len()) };
         if self.wins.is_empty() {
             return self.hide(false, now, up);
         }
@@ -350,6 +436,7 @@ impl ListModel {
         }
         let resize = wins.len() != self.wins.len();
         self.wins = wins;
+        self.viewport = self.viewport.with_count(self.wins.len());
         if self.hover_row.is_some_and(|r| r >= self.wins.len()) {
             self.hover_row = None;
         }
@@ -459,6 +546,46 @@ mod tests {
         assert!(on_close_button(0, (6.0 + 275.0, 6.0 + 17.0)));
         assert!(!on_close_button(0, (6.0 + 200.0, 6.0 + 17.0)));
         assert_eq!(window_menu_anchor(1), (306.0, 42.0));
+    }
+
+    #[test]
+    fn a_bounded_list_scrolls_whole_rows_and_clamps_after_removal() {
+        let mut view = Viewport::fitting(24, size(12).1).unwrap();
+        assert_eq!(view.capacity, 12);
+        assert_eq!(view.size(), size(12));
+        assert_eq!(view.at((10.0, 8.0)), Some(0));
+        view = view.scroll(-3);
+        assert_eq!(view.first, 3);
+        assert_eq!(view.at((10.0, 8.0)), Some(3));
+        assert_eq!(view.at((10.0, 8.0 + 11.0 * ROW_STEP)), Some(14));
+        assert!(view.on_close(3, (6.0 + 275.0, 6.0 + 17.0)));
+        assert_eq!(view.rect(3), Some(row_rect(0)));
+        assert_eq!(view.scroll(-100).first, 12);
+        let (top, _) = Viewport::new(24, 12).mark(f64::from(size(12).1)).unwrap();
+        let (bottom, length) = view.scroll(-100).mark(f64::from(size(12).1)).unwrap();
+        assert_eq!(top, PAD);
+        assert_eq!(bottom + length, f64::from(size(12).1) - PAD);
+        view = view.scroll(-100).with_count(13);
+        assert_eq!(view.first, 1);
+        assert_eq!(view.at((10.0, 8.0)), Some(1));
+        assert!(view.mark(f64::from(view.size().1)).is_some());
+        assert!(Viewport::fitting(3, size(3).1).unwrap().mark(f64::from(size(3).1)).is_none());
+        assert!(Viewport::fitting(10, size(1).1 - 1).is_none());
+    }
+
+    #[test]
+    fn the_parts_of_a_wheel_notch_add_up_to_a_row() {
+        let mut m = ListModel { viewport: Viewport::new(20, 5), ..ListModel::default() };
+        assert!(!m.wheel(-0.4) && !m.wheel(-0.4));
+        assert!(m.wheel(-0.4));
+        assert_eq!(m.viewport.first, 1);
+        // the other way starts anew
+        assert!(!m.wheel(0.9));
+        assert!(m.wheel(0.2));
+        assert_eq!(m.viewport.first, 0);
+        assert!(!m.wheel(1.0), "nothing further up");
+        assert!(m.wheel(-3.0));
+        assert_eq!(m.viewport.first, 3);
     }
 
     #[test]

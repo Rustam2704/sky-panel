@@ -331,6 +331,57 @@ fn the_exec_field_of_the_selected_command_commits_on_enter() {
 }
 
 #[test]
+fn apply_commits_command_and_on_click_without_leaving_the_fields() {
+    let mut h = H::new();
+    h.click(229.0, 623.0);
+    h.click(400.0, 315.0);
+    h.type_text("date");
+    h.click(562.0, 473.0);
+    h.shell.apply();
+    h.click(500.0, 469.0);
+    h.type_text(" -u");
+    assert_eq!(item_of(&h, "command")["exec"], serde_json::json!("date"));
+    h.shell.apply();
+    assert_eq!(item_of(&h, "command")["exec"], serde_json::json!("date -u"));
+    h.click(500.0, 537.0);
+    h.type_text("echo clicked");
+    h.shell.apply();
+    assert_eq!(item_of(&h, "command")["click"], serde_json::json!("echo clicked"));
+}
+
+#[test]
+fn apply_commits_application_without_leaving_the_combo() {
+    let mut h = H::new();
+    h.click(229.0, 623.0);
+    h.click(435.0, 267.0);
+    h.click(400.0, 315.0);
+    h.type_text("before-app");
+    h.click(562.0, 473.0);
+    h.shell.apply();
+    h.click(400.0, 469.0);
+    h.send(Ev::Key(Key::Char('a'), Mods { ctrl: true, ..NO }));
+    h.type_text("after-app");
+    h.shell.apply();
+    assert_eq!(item_of(&h, "launcher")["app"], serde_json::json!("after-app"));
+}
+
+#[test]
+fn discard_does_not_keep_text_typed_in_a_focused_field() {
+    let mut h = H::new();
+    h.click(229.0, 623.0);
+    h.click(400.0, 315.0);
+    h.type_text("date");
+    h.click(562.0, 473.0);
+    h.shell.apply();
+    h.click(500.0, 469.0);
+    h.type_text(" -u");
+    h.click(836.0, 674.0);
+    h.click(500.0, 418.0);
+    h.shell.shutdown();
+    assert_eq!(item_of(&h, "command")["exec"], serde_json::json!("date"));
+}
+
+#[test]
 fn the_font_chooser_sets_a_family() {
     let mut h = H::new();
     h.click(LOOK_CAT.0, LOOK_CAT.1);

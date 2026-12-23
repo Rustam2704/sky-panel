@@ -3,8 +3,7 @@
 //! Every change goes through `cli::run_set` (the code path of `sky-panel set`); the running panel follows `panel.json` by its own watch.
 //!
 //! One instance at a time: an exclusive `flock` on `$XDG_RUNTIME_DIR/sky-panel-settings.lock` (the primitive `panel.lock` uses). A second
-//! start finds the lock taken and exits 0 after logging `settings-already-open`; raising the first window needs an xdg-activation token of
-//! the first window's client and is not done (see the done file).
+//! start finds the lock taken, sends its activation token to the first process over the session bus, and exits.
 
 pub mod composite;
 pub mod datetime;
@@ -35,11 +34,45 @@ pub mod wl;
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use zbus::blocking::Connection;
+use zbus::fdo::RequestNameFlags;
 
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
 
 use crate::log;
+
+const NAME: &str = "org.sky.PanelSettings";
+const PATH: &str = "/org/sky/PanelSettings";
+const IFACE: &str = "org.sky.PanelSettings";
+
+struct ActivationEndpoint {
+    tx: mpsc::Sender<String>,
+    wake: Arc<Mutex<Option<wl::Waker>>>,
+}
+
+#[zbus::interface(name = "org.sky.PanelSettings")]
+impl ActivationEndpoint {
+    fn activate(&self, token: &str) {
+        if token.is_empty() { return; }
+        let _ = self.tx.send(token.to_string());
+        if let Ok(wake) = self.wake.lock() && let Some(wake) = wake.as_ref() { wake(); }
+    }
+}
+
+fn send_activation(token: &str) -> Result<(), zbus::Error> {
+    let conn = Connection::session()?;
+    conn.call_method(Some(NAME), PATH, Some(IFACE), "Activate", &(token,))?;
+    Ok(())
+}
+
+fn serve_activation(tx: mpsc::Sender<String>, wake: Arc<Mutex<Option<wl::Waker>>>) -> Result<Connection, zbus::Error> {
+    let conn = Connection::session()?;
+    conn.object_server().at(PATH, ActivationEndpoint { tx, wake })?;
+    conn.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into())?;
+    Ok(conn)
+}
 
 /// The lock file of the single instance.
 pub fn lock_path(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -136,6 +169,9 @@ pub fn settings_main(args: &[String]) -> i32 {
     let _lock = match taken {
         Ok(Some(f)) => f,
         Ok(None) => {
+            let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
+            if token.is_empty() { log::info("settings-activation", &[("state", "no-token")]); }
+            if let Err(e) = send_activation(&token) { log::warn("settings-activation", &[("error", &e.to_string())]); }
             log::info("settings-already-open", &[]);
             return 0;
         }
@@ -146,7 +182,17 @@ pub fn settings_main(args: &[String]) -> i32 {
     };
     // the window before this one may have been killed with trial edits in `panel.json`; this process holds the lock, so it is the only one
     restore_logged(&crate::settings::config_dir(|k| std::env::var(k).ok()));
-    match wl::run(|waker| Box::new(shell::Shell::with_options(Box::new(session::system_runner), waker, parsed.page, parsed.note.clone()))) {
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(Mutex::new(None));
+    let _bus = match serve_activation(tx.clone(), wake.clone()) {
+        Ok(conn) => Some(conn),
+        Err(e) => { log::warn("settings-activation", &[("error", &e.to_string())]); None }
+    };
+    if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN") && !token.is_empty() { let _ = tx.send(token); }
+    match wl::run_activated(|waker| {
+        if let Ok(mut slot) = wake.lock() { *slot = Some(waker.clone()); }
+        Box::new(shell::Shell::with_options(Box::new(session::system_runner), waker, parsed.page, parsed.note.clone()))
+    }, Some(rx)) {
         Ok(code) => code,
         Err(e) => {
             log::error("settings-start", &[("error", &e.to_string())]);
@@ -158,6 +204,21 @@ pub fn settings_main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_endpoint_forwards_token_and_wakes_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (tx, rx) = mpsc::channel();
+        let called = Arc::new(AtomicUsize::new(0));
+        let count = called.clone();
+        let wake: wl::Waker = Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); });
+        let endpoint = ActivationEndpoint { tx, wake: Arc::new(Mutex::new(Some(wake))) };
+        endpoint.activate("token-1");
+        assert_eq!(rx.try_recv().unwrap(), "token-1");
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        endpoint.activate("");
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn settings_arguments_select_page_and_note() {

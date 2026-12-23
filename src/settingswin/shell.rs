@@ -171,7 +171,8 @@ impl Shell {
     }
 
     /// `applyAction`: `saveConfig()`, the button is disabled again.
-    fn apply(&mut self) {
+    pub(crate) fn apply(&mut self) {
+        if let Page::Icons(p) = &mut self.page { p.commit_pending_text(); }
         if let Some(session) = self.page.session() { session.save(); }
         self.apply_enabled = false;
     }
@@ -203,6 +204,7 @@ impl Shell {
     }
 
     fn sync_changes(&mut self) {
+        if let Page::Icons(p) = &self.page && p.pending_text() { self.apply_enabled = true; }
         if let Some(session) = self.page.session() {
             let runs = session.runs;
             if runs != self.seen_runs {

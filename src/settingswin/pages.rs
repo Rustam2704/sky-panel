@@ -268,6 +268,33 @@ impl IconsPage {
         }
     }
 
+    /// Commit the selected item's edited text before the shell snapshots the page.
+    pub fn commit_pending_text(&mut self) {
+        let sel = self.sel().cloned();
+        match sel.as_ref().map(models::kind_of) {
+            Some("command") => {
+                self.call(models::click_finished(sel.as_ref(), &self.own.click));
+                let sel = self.sel().cloned();
+                if let Some(call) = models::exec_finished(sel.as_ref(), &self.own.exec) {
+                    self.call(Some(call));
+                } else if self.own.exec.trim().is_empty() {
+                    self.load_own_fields();
+                }
+            }
+            Some("launcher") => self.call(models::commit_app(sel.as_ref(), &self.apps, &self.own.app)),
+            _ => {}
+        }
+    }
+
+    pub fn pending_text(&self) -> bool {
+        let sel = self.sel();
+        match sel.map(models::kind_of) {
+            Some("command") => models::exec_finished(sel, &self.own.exec).is_some() || models::click_finished(sel, &self.own.click).is_some(),
+            Some("launcher") => models::commit_app(sel, &self.apps, &self.own.app).is_some(),
+            _ => false,
+        }
+    }
+
     pub fn frame(&mut self, g: &mut Gui, area: Rect) {
         let items: Vec<serde_json::Value> = self.session.items().to_vec();
         let rows = models::rows_of(&items);

@@ -217,7 +217,7 @@ impl DockUi {
 }
 
 /// What the list's picture is made of: the windows, the hovered row (and close button), the row a menu is open for, the drop offset.
-type LookParts = (Vec<WinRef>, Option<(usize, bool)>, Option<usize>, f64);
+type LookParts = (Vec<WinRef>, list::Viewport, Option<(usize, bool)>, Option<usize>, f64);
 
 /// Panel geometry in global logical px.
 struct Geo {
@@ -583,7 +583,7 @@ impl App {
         let m = self.dock.ui.lists.get(target)?;
         let hover = self.dock.ui.list.as_ref().and_then(|l| l.hover);
         let menu_row = self.dock.ui.wmenu.as_ref().filter(|w| &w.target == target).and_then(|w| w.row.as_ref().map(|r| r.1));
-        Some((m.wins.clone(), hover, menu_row, m.offset_at(now)))
+        Some((m.wins.clone(), m.viewport, hover, menu_row, m.offset_at(now)))
     }
 
     /// The list of `target` is to be shown (the model said `Map`). If no window comes of it, the model is told: it does not stay with an
@@ -603,9 +603,12 @@ impl App {
         let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return false };
         let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return false };
         let Some(geo) = self.dock_geo(at) else { return false };
-        let Some((wins, hover, menu_row, offset)) = self.dock_list_look(target) else { return false };
-        let size = list::size(wins.len());
         let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);
+        let room = geo.screen.1 + geo.screen.3 - (slot_global.1 + slot_global.3 - 1) - 8;
+        let Some(fitting) = list::Viewport::fitting(0, room) else { return false };
+        self.dock.ui.model(target).set_capacity(fitting.capacity);
+        let Some((wins, viewport, hover, menu_row, offset)) = self.dock_list_look(target) else { return false };
+        let size = viewport.size();
         let global = dock_win::list_position(slot_global, size, geo.screen);
         let anchor_local = (global.0 - geo.window.0, global.1 - geo.window.1);
         self.dock.ui.generation = self.dock.ui.generation.wrapping_add(1);
@@ -621,13 +624,13 @@ impl App {
             return false;
         };
         if let Some(ui) = dock.ui.ui.as_mut()
-            && let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, geo.dpr)
+            && let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, viewport, hover, menu_row, accent, offset }, geo.dpr)
         {
-            win.set_shown(list::shown(wins.len(), offset));
+            win.set_shown(list::shown(viewport.visible(), offset));
             win.set_content(&mut env, pm);
         }
         log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string())]);
-        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: wins.len(), pointer: None, hover: None, pressed: None, frame_pending: false });
+        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: viewport.visible(), pointer: None, hover: None, pressed: None, frame_pending: false });
         true
     }
 
@@ -654,7 +657,7 @@ impl App {
 
     /// Paint the list again (rows, hover, drop offset) into its window.
     fn dock_list_draw(&mut self, target: &TargetId) {
-        let Some((wins, hover, menu_row, offset)) = self.dock_list_look(target) else { return };
+        let Some((wins, viewport, hover, menu_row, offset)) = self.dock_list_look(target) else { return };
         let accent = self.dock.ui.accent;
         let App { dock, globals, compositor, pool, qh, .. } = self;
         let (Some(l), Some(ui)) = (dock.ui.list.as_mut(), dock.ui.ui.as_mut()) else { return };
@@ -662,12 +665,12 @@ impl App {
             return;
         }
         let mut env = Env { globals, compositor, pool, qh };
-        if let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, hover, menu_row, accent, offset }, l.dpr) {
+        if let Some(pm) = dock_win::paint_list(ui, &mut dock.ui.list_cache, &ListLook { wins: &wins, viewport, hover, menu_row, accent, offset }, l.dpr) {
             // a window taller than its list: the rows at the top, nothing below them
-            let (list_h, win_h) = (list::size(wins.len()).1, list::size(l.rows).1);
+            let (list_h, win_h) = (viewport.size().1, list::size(l.rows).1);
             let Some(pm) = (if win_h > list_h { dock_win::with_tail(&pm, win_h, l.dpr) } else { Some(pm) }) else { return };
             l.win.set_tail(win_h - list_h);
-            l.win.set_shown(list::shown(wins.len(), offset));
+            l.win.set_shown(list::shown(viewport.visible(), offset));
             l.win.set_content(&mut env, pm);
         }
     }
@@ -686,10 +689,11 @@ impl App {
     /// window with its close button does not close the list). That part is empty; the window takes the list's size once the pointer
     /// is off it (`dock_list_input`). Any other change places the window again.
     fn dock_list_resize(&mut self, target: &TargetId) {
-        let n = self.dock.ui.lists.get(target).map_or(0, |m| m.wins.len());
+        let viewport = self.dock.ui.lists.get(target).map_or(list::Viewport::new(0, 1), |m| m.viewport);
+        let n = viewport.visible();
         let Some(l) = self.dock.ui.list.as_mut().filter(|l| &l.target == target) else { return };
         // the rows moved under a pointer that did not: what it is on now
-        l.hover = l.pointer.and_then(|p| list::row_at(n, p).map(|r| (r, list::on_close_button(r, p))));
+        l.hover = l.pointer.and_then(|p| viewport.at(p).map(|r| (r, viewport.on_close(r, p))));
         if held_by_pointer(l.rows, n, l.pointer) {
             self.dock_list_draw(target);
             return;
@@ -702,9 +706,12 @@ impl App {
         let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
         let Some((at, rect)) = self.dock_slot_rect(target, &anchor) else { return };
         let Some(geo) = self.dock_geo(at) else { return };
-        let n = self.dock.ui.lists.get(target).map_or(0, |m| m.wins.len());
-        let size = list::size(n);
         let slot_global = (geo.window.0 + rect.x.round() as i32, geo.window.1 + rect.y.round() as i32, rect.w.round() as i32, rect.h.round() as i32);
+        let room = geo.screen.1 + geo.screen.3 - (slot_global.1 + slot_global.3 - 1) - 8;
+        let Some(fitting) = list::Viewport::fitting(0, room) else { self.dock_list_close(target); return };
+        self.dock.ui.model(target).set_capacity(fitting.capacity);
+        let size = self.dock.ui.lists.get(target).map_or(list::size(0), |m| m.viewport.size());
+        let n = self.dock.ui.lists.get(target).map_or(0, |m| m.viewport.visible());
         let global = dock_win::list_position(slot_global, size, geo.screen);
         let anchor_local = (global.0 - geo.window.0, global.1 - geo.window.1);
         let App { dock, globals, compositor, pool, qh, .. } = self;
@@ -1002,16 +1009,22 @@ impl App {
     /// The pointer on the list: `listHover` (`HoverHandler`), the rows' hover and their `TapHandler`s (`ListRow`, `:244-253`).
     fn dock_list_input(&mut self, ev: Ev) {
         let Some(target) = self.dock.ui.list.as_ref().map(|l| l.target.clone()) else { return };
-        let n = self.dock.ui.lists.get(&target).map_or(0, |m| m.wins.len());
+        let viewport = self.dock.ui.lists.get(&target).map_or(list::Viewport::new(0, 1), |m| m.viewport);
+        let n = viewport.visible();
         let now = self.dock.ui.now();
         let mut acts: Vec<Act> = Vec::new();
         let mut tapped: Option<(usize, Button, (f64, f64))> = None;
+        let scrolled = if let Ev::Wheel { steps, .. } = ev {
+            let rows = if steps > 0.0 { steps.ceil() as i32 } else { steps.floor() as i32 };
+            self.dock.ui.model(&target).scroll(rows)
+        } else { false };
+        let viewport = if scrolled { self.dock.ui.lists[&target].viewport } else { viewport };
         {
             let Some(l) = self.dock.ui.list.as_mut() else { return };
             match ev {
                 Ev::Enter(p) | Ev::Motion(p) => {
                     l.pointer = Some(p);
-                    let new = list::row_at(n, p).map(|r| (r, list::on_close_button(r, p)));
+                    let new = viewport.at(p).map(|r| (r, viewport.on_close(r, p)));
                     if l.hover != new {
                         l.hover = new;
                         acts.push(Act::Redraw);
@@ -1026,17 +1039,25 @@ impl App {
                 }
                 Ev::Button { button, down: true, pos } => {
                     l.pointer = Some(pos);
-                    l.pressed = list::row_at(n, pos).map(|r| (r, list::on_close_button(r, pos), button));
+                    l.pressed = viewport.at(pos).map(|r| (r, viewport.on_close(r, pos), button));
                 }
                 Ev::Button { button, down: false, pos } => {
                     if let Some((row, pressed_close, b)) = l.pressed.take()
                         && b == button
-                        && list::row_at(n, pos) == Some(row)
+                        && viewport.at(pos) == Some(row)
                     {
-                        let released_close = list::on_close_button(row, pos);
+                        let released_close = viewport.on_close(row, pos);
                         if b != Button::Left || pressed_close == released_close {
                             tapped = Some((row, button, pos));
                         }
+                    }
+                }
+                Ev::Wheel { pos, .. } => {
+                    l.pointer = Some(pos);
+                    l.pressed = None;
+                    if scrolled {
+                        l.hover = viewport.at(pos).map(|r| (r, viewport.on_close(r, pos)));
+                        acts.push(Act::Redraw);
                     }
                 }
                 _ => {}
@@ -1073,13 +1094,13 @@ impl App {
             Button::Right => {
                 // `openWindowMenu(rowItem)`: the menu hangs right of the row, tops aligned (`RightPosedTopAlignedPopup`)
                 let Some(global) = self.dock.ui.list.as_ref().map(|l| l.global) else { return };
-                let r = list::row_rect(row);
+                let Some(r) = self.dock.ui.lists.get(target).and_then(|m| m.viewport.rect(row)) else { return };
                 let row_global = (global.0 + r.0.round() as i32, global.1 + r.1.round() as i32, r.2.round() as i32, r.3.round() as i32);
                 let entries = vec![MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" }];
                 self.dock_open_menu_window(at, target, &anchor, Some((win.uuid.clone(), row)), entries, row_global, Placement::RightTop);
             }
             Button::Left => {
-                if list::on_close_button(row, pos) {
+                if self.dock.ui.lists.get(target).is_some_and(|m| m.viewport.on_close(row, pos)) {
                     self.dock_request(at, Request::Close { uuids: vec![win.uuid.clone()] });
                 } else {
                     self.dock_request(at, Request::Activate { uuid: win.uuid.clone() });
