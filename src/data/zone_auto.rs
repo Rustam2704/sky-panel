@@ -59,6 +59,16 @@ pub enum Followed {
     Failed(String),
 }
 
+/// Whether two zone names stand for one zone under `zoneinfo`: one name, or one tz file under two names (`Europe/Kyiv` and
+/// `Europe/Kiev`: a symlink, a hard link or a copy).
+fn same_zone(a: &str, b: &str, zoneinfo: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if a == b { return true; }
+    let (a, b) = (zoneinfo.join(a), zoneinfo.join(b));
+    let (Ok(at), Ok(bt)) = (fs::metadata(&a), fs::metadata(&b)) else { return false };
+    (at.dev(), at.ino()) == (bt.dev(), bt.ino()) || matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// When "Auto" is on, the system zone becomes the zone of the place the weather cache is for. Called after a place was stored
 /// and its forecast fetched, and when "Auto" is switched on.
 pub fn follow(paths: &Paths, runner: &dyn Runner) -> Followed {
@@ -69,7 +79,7 @@ pub fn follow_in(paths: &Paths, runner: &dyn Runner, zoneinfo: &Path) -> Followe
     if !is_on(paths) { return Followed::Off; }
     let Some(cache) = weather::load_cache(&paths.cache) else { return Followed::NoZone };
     let Some(zone) = place_zone(&cache, zoneinfo) else { return Followed::NoZone };
-    if time_menu::read_state(runner).zone.as_deref() == Some(zone) { return Followed::Same(zone.to_string()); }
+    if time_menu::read_state(runner).zone.is_some_and(|system| same_zone(&system, zone, zoneinfo)) { return Followed::Same(zone.to_string()); }
     let done = time_menu::run_job(runner, Job::SetZone(zone.to_string()));
     let followed = if done.ok { Followed::Set(zone.to_string()) } else { Followed::Failed(done.menu_error(&crate::data::strings::Strings::english())) };
     crate::data::clock::reload_zone();
@@ -90,8 +100,8 @@ mod tests {
         fn new(name: &str) -> Self {
             let path = crate::scratch::ScratchDir::new(name);
             fs::create_dir_all(path.join("zoneinfo/Europe")).expect("dir");
-            fs::write(path.join("zoneinfo/Europe/Warsaw"), b"TZif").expect("zone file");
-            fs::write(path.join("zoneinfo/Europe/Kyiv"), b"TZif").expect("zone file");
+            fs::write(path.join("zoneinfo/Europe/Warsaw"), b"TZif Warsaw").expect("zone file");
+            fs::write(path.join("zoneinfo/Europe/Kyiv"), b"TZif Kyiv").expect("zone file");
             Temp(path)
         }
         fn paths(&self) -> Paths { Paths::new(self.0.join("cache/panel-weather.json"), self.0.join("config/weather")) }
@@ -145,5 +155,21 @@ mod tests {
         set(&paths, false).expect("off");
         set(&paths, false).expect("off twice");
         assert!(!is_on(&paths));
+    }
+
+    #[test]
+    fn one_zone_file_under_two_names_is_the_same_zone() {
+        let t = Temp::new("aliases");
+        let paths = t.paths();
+        let zi = t.0.join("zoneinfo");
+        fs::hard_link(zi.join("Europe/Kyiv"), zi.join("Europe/Kiev")).expect("link");
+        fs::copy(zi.join("Europe/Kyiv"), zi.join("Europe/Zaporozhye")).expect("copy");
+        set(&paths, true).expect("on");
+        for alias in ["Europe/Kiev", "Europe/Zaporozhye"] {
+            cache(&paths, alias);
+            let fake = Fake { zone: "Europe/Kyiv", ran: Mutex::new(Vec::new()) };
+            assert_eq!(follow_in(&paths, &fake, &zi), Followed::Same(alias.into()));
+            assert!(!fake.ran.lock().expect("lock").iter().any(|argv| argv[0] == "sudo"), "{alias}");
+        }
     }
 }
