@@ -18,6 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use sky_panel::data::mute::Kind;
 use sky_panel::data::pulse::{self, AudioState, Config, Handle, Recording};
 
 static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -315,6 +316,60 @@ fn a_server_that_starts_after_the_panel_is_picked_up() {
     st.pactl(&["set-sink-volume", "t1", "77%"]);
     let up = expect(&rx, "available", 10, |s| s.available);
     assert_eq!(up.volume, 77);
+}
+
+/// The menu's mute button works also while plasma-pa keeps the mute mode (the panel's own state could not be taken over).
+#[test]
+fn the_menus_button_mutes_without_the_panels_mute_mode() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    let (h, rx) = worker(st.config());
+    expect(&rx, "first state", 10, |s| s.available && !s.muted);
+    let mute = h.mute();
+    assert!(mute.press(Kind::Output).is_none(), "the key is plasma-pa's then");
+    mute.set(Kind::Output, true);
+    expect(&rx, "muted by the button", 5, |s| s.muted);
+    assert!(st.oracle_sink().1);
+    mute.set(Kind::Microphone, true);
+    expect(&rx, "microphone muted by the button", 5, |s| s.mic_muted);
+    mute.set(Kind::Output, false);
+    expect(&rx, "unmuted by the button", 5, |s| !s.muted);
+}
+
+/// A server that hangs and then dies with questions on their way: the pressed key's worker is let go, no request on the dead
+/// connection ends the worker, and the next server is found.
+#[test]
+fn a_mute_key_pressed_on_a_dying_server_is_let_go() {
+    let Some(mut st) = Stack::new() else { return };
+    st.start();
+    let mut cfg = st.config();
+    // the panel answers for mute: its state file is there (nothing of the session is read or written for it)
+    let state = st.dir.join("panel-state");
+    std::fs::create_dir_all(state.join("sky-panel")).expect("state");
+    std::fs::write(state.join("sky-panel/mute"), r#"{"output":{"on":false,"muted":[]},"microphone":{"on":false,"muted":[]}}"#).expect("state");
+    cfg.env.push(("HOME".into(), st.dir.display().to_string()));
+    cfg.env.push(("XDG_STATE_HOME".into(), state.display().to_string()));
+    let (h, rx) = worker(cfg);
+    // a normal end would hand the state back to plasma-pa over the session bus: this worker ends with the test's process
+    let h = std::mem::ManuallyDrop::new(h);
+    expect(&rx, "first state", 10, |s| s.available);
+    let pid = st.pulse.as_ref().expect("running").id().to_string();
+    assert!(Command::new("kill").args(["-STOP", &pid]).status().expect("kill").success());
+    let (mute, (tx, done)) = (h.mute(), mpsc::channel());
+    std::thread::spawn(move || {
+        let _ = tx.send(mute.press(Kind::Output).is_none());
+    });
+    assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "asked and waiting: the panel answers for mute here");
+    let mute = h.mute();
+    for i in 0..3000 {
+        mute.set(Kind::Microphone, i % 2 == 0);
+    }
+    st.stop_pulse(true);
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true), "the key's worker waits no more");
+    expect(&rx, "unavailable", 5, |s| !s.available);
+    assert!(h.mute().press(Kind::Output).is_none(), "no server: answered at once");
+    st.start_pulse();
+    expect(&rx, "the worker lives and finds the next server", 10, |s| s.available);
 }
 
 // the aliases of the original against the LIVE server (read-only queries): `cargo test -- --ignored live_server_equals_pactl`

@@ -274,7 +274,8 @@ enum Msg {
     /// a device's info; the last field is [`Conn::sets`] when its query was sent
     MuteDevice(u64, Kind, u32, Dev, u64),
     MuteCommand(Kind, Option<bool>, Option<Sender<Option<Pressed>>>),
-    MuteDefault(u64, Kind, Option<bool>, Option<Sender<Option<Pressed>>>, Option<String>),
+    /// the default device's name; the second number is the question's ([`Conn::asked`])
+    MuteDefault(u64, u64, Kind, Option<bool>, Option<String>),
     Stop,
 }
 
@@ -323,6 +324,11 @@ struct Conn {
     /// "someone unmuted it" would end the mode. Such a reply is dropped: the command's own change event brings a fresh one.
     sets: u64,
     last_set: std::collections::HashMap<(Kind, u32), u64>,
+    /// Who waits for the outcome of a pressed mute key, by the number of the question sent for it. They live here and not in the
+    /// question's callback: the library never calls (nor frees) the callback of a question the server did not live to answer, and
+    /// the key's worker waited for ever. With the connection they are dropped, which ends their wait.
+    asked: std::collections::HashMap<u64, Sender<Option<Pressed>>>,
+    questions: u64,
 }
 
 impl Conn {
@@ -337,7 +343,7 @@ impl Conn {
         ml.lock();
         let connected = ctx.connect(cfg.server.as_deref(), FlagSet::NOAUTOSPAWN, None);
         ml.unlock();
-        let mut conn = Conn { ctx, ml, id, tx: tx.clone(), sink: cfg.sink.clone(), source: cfg.source.clone(), sets: 0, last_set: std::collections::HashMap::new() };
+        let mut conn = Conn { ctx, ml, id, tx: tx.clone(), sink: cfg.sink.clone(), source: cfg.source.clone(), sets: 0, last_set: std::collections::HashMap::new(), asked: std::collections::HashMap::new(), questions: 0 };
         connected.map_err(|e| OpenError::Failed(e.to_string().unwrap_or_default()))?;
         conn.ml.start().map_err(|e| OpenError::Failed(e.to_string().unwrap_or_default()))?;
         loop {
@@ -367,103 +373,127 @@ impl Conn {
         e
     }
 
+    /// Talk to the server while the connection is ready. The library refuses every request on a connection that has ended, and the
+    /// binding answers a refusal with an assertion (the panel is gone); the end itself is a message on its way to the worker
+    /// (`Msg::Ctx`). The lock keeps the state: it changes only in the library's own thread, under the same lock.
+    fn ready(&mut self, ask: impl FnOnce(&mut Context)) -> bool {
+        self.ml.lock();
+        let ready = self.ctx.get_state() == State::Ready;
+        if ready { ask(&mut self.ctx); }
+        self.ml.unlock();
+        ready
+    }
+
     fn subscribe(&mut self) {
         let (tx, id) = (self.tx.clone(), self.id);
-        self.ml.lock();
-        self.ctx.set_subscribe_callback(Some(Box::new(move |facility, operation, index| {
-            // The lists of the sound menu change when a device comes or goes and when the server's defaults change. A
-            // `changed` sink or source is its volume or mute: every step of a dragged slider is one, and re-reading the lists
-            // (four `pactl` runs) for each would stand in the queue before the slider's own commands.
-            let devices = matches!((facility, operation), (Some(Facility::Sink | Facility::Source), Some(Operation::New | Operation::Removed)) | (Some(Facility::Server), _));
-            let _ = tx.send(Msg::Event(id, devices));
-            if let (Some(kind), Some(operation)) = (match facility { Some(Facility::Sink) => Some(Kind::Output), Some(Facility::Source) => Some(Kind::Microphone), _ => None }, operation) {
-                let _ = tx.send(Msg::MuteEvent(id, kind, operation, index));
-            }
-        })));
-        let _ = self.ctx.subscribe(interest(), |_| {});
-        self.ml.unlock();
+        self.ready(|ctx| {
+            ctx.set_subscribe_callback(Some(Box::new(move |facility, operation, index| {
+                // The lists of the sound menu change when a device comes or goes and when the server's defaults change. A
+                // `changed` sink or source is its volume or mute: every step of a dragged slider is one, and re-reading the lists
+                // (four `pactl` runs) for each would stand in the queue before the slider's own commands.
+                let devices = matches!((facility, operation), (Some(Facility::Sink | Facility::Source), Some(Operation::New | Operation::Removed)) | (Some(Facility::Server), _));
+                let _ = tx.send(Msg::Event(id, devices));
+                if let (Some(kind), Some(operation)) = (match facility { Some(Facility::Sink) => Some(Kind::Output), Some(Facility::Source) => Some(Kind::Microphone), _ => None }, operation) {
+                    let _ = tx.send(Msg::MuteEvent(id, kind, operation, index));
+                }
+            })));
+            let _ = ctx.subscribe(interest(), |_| {});
+        });
     }
 
     /// Start one round: the three queries, asked together (the original's five `pactl` in a pool of 5). Each answer is one message.
     fn query(&mut self) {
-        let (id, sink, source) = (self.id, self.sink.clone(), self.source.clone());
-        self.ml.lock();
-        let intro = self.ctx.introspect();
-        let tx = self.tx.clone();
-        let mut seen = false;
-        let _ = intro.get_sink_info_by_name(&sink, move |r| match r {
-            ListResult::Item(i) => {
-                seen = true;
-                let _ = tx.send(Msg::Part(id, Part::Sink(Some(Device { volume: i.volume.get().first().map(|v| v.0), muted: i.mute }))));
-            }
-            ListResult::End | ListResult::Error => {
-                if !seen {
-                    let _ = tx.send(Msg::Part(id, Part::Sink(None)));
+        let (id, sink, source, answers) = (self.id, self.sink.clone(), self.source.clone(), self.tx.clone());
+        self.ready(|ctx| {
+            let intro = ctx.introspect();
+            let tx = answers.clone();
+            let mut seen = false;
+            let _ = intro.get_sink_info_by_name(&sink, move |r| match r {
+                ListResult::Item(i) => {
+                    seen = true;
+                    let _ = tx.send(Msg::Part(id, Part::Sink(Some(Device { volume: i.volume.get().first().map(|v| v.0), muted: i.mute }))));
                 }
-            }
-        });
-        let tx = self.tx.clone();
-        let mut seen = false;
-        let _ = intro.get_source_info_by_name(&source, move |r| match r {
-            ListResult::Item(i) => {
-                seen = true;
-                let _ = tx.send(Msg::Part(id, Part::Source(Some(Device { volume: i.volume.get().first().map(|v| v.0), muted: i.mute }))));
-            }
-            ListResult::End | ListResult::Error => {
-                if !seen {
-                    let _ = tx.send(Msg::Part(id, Part::Source(None)));
+                ListResult::End | ListResult::Error => {
+                    if !seen {
+                        let _ = tx.send(Msg::Part(id, Part::Sink(None)));
+                    }
                 }
-            }
+            });
+            let tx = answers.clone();
+            let mut seen = false;
+            let _ = intro.get_source_info_by_name(&source, move |r| match r {
+                ListResult::Item(i) => {
+                    seen = true;
+                    let _ = tx.send(Msg::Part(id, Part::Source(Some(Device { volume: i.volume.get().first().map(|v| v.0), muted: i.mute }))));
+                }
+                ListResult::End | ListResult::Error => {
+                    if !seen {
+                        let _ = tx.send(Msg::Part(id, Part::Source(None)));
+                    }
+                }
+            });
+            let tx = answers;
+            let mut recording = false;
+            let _ = intro.get_source_output_info_list(move |r| match r {
+                ListResult::Item(i) => recording |= i.client.is_some(),
+                ListResult::End => {
+                    let _ = tx.send(Msg::Part(id, Part::Outputs(Recording::known(recording))));
+                }
+                ListResult::Error => {
+                    let _ = tx.send(Msg::Part(id, Part::Outputs(Recording::Unknown)));
+                }
+            });
         });
-        let tx = self.tx.clone();
-        let mut recording = false;
-        let _ = intro.get_source_output_info_list(move |r| match r {
-            ListResult::Item(i) => recording |= i.client.is_some(),
-            ListResult::End => {
-                let _ = tx.send(Msg::Part(id, Part::Outputs(Recording::known(recording))));
-            }
-            ListResult::Error => {
-                let _ = tx.send(Msg::Part(id, Part::Outputs(Recording::Unknown)));
-            }
-        });
-        self.ml.unlock();
     }
 
     fn mute_list(&mut self) {
-        self.ml.lock();
-        let intro = self.ctx.introspect();
-        let (id, tx, sent) = (self.id, self.tx.clone(), self.sets);
-        let _ = intro.get_sink_info_list(move |r| {
-            if let ListResult::Item(i) = r { let _ = tx.send(Msg::MuteDevice(id, Kind::Output, i.index, sink_dev(i), sent)); }
+        let (id, answers, sent) = (self.id, self.tx.clone(), self.sets);
+        self.ready(|ctx| {
+            let intro = ctx.introspect();
+            let tx = answers.clone();
+            let _ = intro.get_sink_info_list(move |r| {
+                if let ListResult::Item(i) = r { let _ = tx.send(Msg::MuteDevice(id, Kind::Output, i.index, sink_dev(i), sent)); }
+            });
+            let tx = answers;
+            let _ = intro.get_source_info_list(move |r| {
+                if let ListResult::Item(i) = r && i.monitor_of_sink.is_none() { let _ = tx.send(Msg::MuteDevice(id, Kind::Microphone, i.index, source_dev(i), sent)); }
+            });
         });
-        let (id, tx) = (self.id, self.tx.clone());
-        let _ = intro.get_source_info_list(move |r| {
-            if let ListResult::Item(i) = r && i.monitor_of_sink.is_none() { let _ = tx.send(Msg::MuteDevice(id, Kind::Microphone, i.index, source_dev(i), sent)); }
-        });
-        self.ml.unlock();
     }
     fn mute_index(&mut self, kind: Kind, index: u32) {
-        self.ml.lock();
-        let intro = self.ctx.introspect();
         let (id, tx, sent) = (self.id, self.tx.clone(), self.sets);
-        match kind {
-            Kind::Output => { let _ = intro.get_sink_info_by_index(index, move |r| {
-                if let ListResult::Item(i) = r { let _ = tx.send(Msg::MuteDevice(id, kind, i.index, sink_dev(i), sent)); }
-            }); }
-            Kind::Microphone => { let _ = intro.get_source_info_by_index(index, move |r| {
-                if let ListResult::Item(i) = r && i.monitor_of_sink.is_none() { let _ = tx.send(Msg::MuteDevice(id, kind, i.index, source_dev(i), sent)); }
-            }); }
-        }
-        self.ml.unlock();
+        self.ready(|ctx| {
+            let intro = ctx.introspect();
+            match kind {
+                Kind::Output => { let _ = intro.get_sink_info_by_index(index, move |r| {
+                    if let ListResult::Item(i) = r { let _ = tx.send(Msg::MuteDevice(id, kind, i.index, sink_dev(i), sent)); }
+                }); }
+                Kind::Microphone => { let _ = intro.get_source_info_by_index(index, move |r| {
+                    if let ListResult::Item(i) = r && i.monitor_of_sink.is_none() { let _ = tx.send(Msg::MuteDevice(id, kind, i.index, source_dev(i), sent)); }
+                }); }
+            }
+        });
     }
     fn mute_default(&mut self, kind: Kind, on: Option<bool>, reply: Option<Sender<Option<Pressed>>>) {
-        self.ml.lock();
-        let (id, tx) = (self.id, self.tx.clone());
-        let _ = self.ctx.introspect().get_server_info(move |info| {
-            let name = match kind { Kind::Output => info.default_sink_name.as_ref(), Kind::Microphone => info.default_source_name.as_ref() }.map(|s| s.to_string());
-            let _ = tx.send(Msg::MuteDefault(id, kind, on, reply.clone(), name));
+        self.questions += 1;
+        let (id, number, tx) = (self.id, self.questions, self.tx.clone());
+        let asked = self.ready(|ctx| {
+            let _ = ctx.introspect().get_server_info(move |info| {
+                let name = match kind { Kind::Output => info.default_sink_name.as_ref(), Kind::Microphone => info.default_source_name.as_ref() }.map(|s| s.to_string());
+                let _ = tx.send(Msg::MuteDefault(id, number, kind, on, name));
+            });
         });
-        self.ml.unlock();
+        if asked && let Some(reply) = reply { self.asked.insert(number, reply); }
+    }
+    /// The default device muted or unmuted and nothing more: what the menu's button does while plasma-pa keeps the mute mode.
+    fn mute_plain(&mut self, kind: Kind, muted: bool) {
+        let (sink, source) = (self.sink.clone(), self.source.clone());
+        self.ready(|ctx| {
+            let _ = match kind {
+                Kind::Output => ctx.introspect().set_sink_mute_by_name(&sink, muted, None),
+                Kind::Microphone => ctx.introspect().set_source_mute_by_name(&source, muted, None),
+            };
+        });
     }
     fn mute_effects(&mut self, effects: &[Effect], machine: &Machine, env: &impl Fn(&str) -> Option<String>) {
         for effect in effects {
@@ -473,10 +503,10 @@ impl Conn {
             }
             match *effect {
                 Effect::SetMute { kind: Kind::Output, index, muted } => {
-                    self.ml.lock(); let _ = self.ctx.introspect().set_sink_mute_by_index(index, muted, None); self.ml.unlock();
+                    self.ready(|ctx| { let _ = ctx.introspect().set_sink_mute_by_index(index, muted, None); });
                 }
                 Effect::SetMute { kind: Kind::Microphone, index, muted } => {
-                    self.ml.lock(); let _ = self.ctx.introspect().set_source_mute_by_index(index, muted, None); self.ml.unlock();
+                    self.ready(|ctx| { let _ = ctx.introspect().set_source_mute_by_index(index, muted, None); });
                 }
                 Effect::Save => {}
             }
@@ -565,6 +595,11 @@ impl MuteLink {
         if self.on.swap(on, Ordering::SeqCst) != on && let Some(hook) = hook.as_ref() { hook(on); }
     }
     fn is_on(&self) -> bool { self.on.load(Ordering::SeqCst) }
+    /// `ask` only while the worker answers for mute; it cannot stop doing so in the middle.
+    fn while_on<T>(&self, ask: impl FnOnce() -> T) -> Option<T> {
+        let _hook = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.is_on().then(ask)
+    }
     fn subscribe(&self, hook: MuteHook) {
         let mut slot = self.hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         hook(self.is_on());
@@ -575,9 +610,8 @@ impl MuteControl {
     /// Tell `hook` now whether the worker answers for mute, and again at every change. One hook: a second replaces the first.
     pub fn subscribe(&self, hook: MuteHook) { self.connected.subscribe(hook); }
     pub fn press(&self, kind: Kind) -> Option<Pressed> {
-        if !self.connected.is_on() { return None; }
         let (tx, rx) = mpsc::channel();
-        self.tx.send(Msg::MuteCommand(kind, None, Some(tx))).ok()?;
+        self.connected.while_on(|| self.tx.send(Msg::MuteCommand(kind, None, Some(tx))).ok()).flatten()?;
         rx.recv().ok().flatten()
     }
     pub fn set(&self, kind: Kind, on: bool) { let _ = self.tx.send(Msg::MuteCommand(kind, Some(on), None)); }
@@ -640,6 +674,9 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
                 Outcome::Stop => break,
                 Outcome::Lost => {
                     connected.set(false);
+                    // what was asked of the lost connection gets no answer from the next one: nobody waits for the server to come back
+                    // (a stop is in `stop` too)
+                    while rx.try_recv().is_ok() {}
                     log::warn("pulse-lost", &[]);
                     out.publish(AudioState::unavailable());
                     settle = SETTLE_TRIES;
@@ -726,14 +763,14 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
             }
             Msg::MuteCommand(kind, on, reply) if owned => conn.mute_default(kind, on, reply),
             Msg::MuteCommand(_, _, Some(reply)) => { let _ = reply.send(None); }
-            Msg::MuteCommand(_, _, None) => {}
-            Msg::MuteDefault(g, kind, on, reply, name) if g == id && owned => {
+            Msg::MuteCommand(kind, Some(on), None) => conn.mute_plain(kind, on),
+            Msg::MuteDefault(g, number, kind, on, name) if g == id && owned => {
                 let index = name.as_deref().and_then(|name| machine.default_index(kind, name));
                 let before = machine.mode(kind).on;
                 let (effects, pressed) = match on { Some(on) => (machine.set(kind, on, index), None), None => machine.press(kind, index) };
                 conn.mute_effects(&effects, machine, env);
                 log_mode_change(machine, kind, before);
-                if let Some(reply) = reply { let _ = reply.send(pressed); }
+                if let Some(reply) = conn.asked.remove(&number) { let _ = reply.send(pressed); }
             }
             Msg::Part(g, p) if g == id => {
                 round.add(p);

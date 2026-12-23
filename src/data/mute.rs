@@ -270,12 +270,25 @@ fn write_plasma(machine: &Machine, env: &impl Fn(&str) -> Option<String>) -> Res
     if let Err(e) = notify_plasma() { log::warn("mute-config-notify", &[("error", &e)]); }
     Ok(())
 }
+/// The state the panel saved, if it did. A damaged file is kept beside and counts as none, so the state is taken from plasma-pa's config
+/// again as at the very first start; left in place it kept the panel from answering for mute at every start.
+fn saved(state: &std::path::Path) -> Result<Option<Machine>, String> {
+    let text = match std::fs::read(state) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(|e| e.to_string())?,
+    };
+    match serde_json::from_slice::<Saved>(&text) {
+        Ok(saved) => Ok(Some(Machine { output: saved.output, microphone: saved.microphone, ..Default::default() })),
+        Err(e) => {
+            log::warn("mute-state-set-aside", &[("error", &e.to_string())]);
+            std::fs::rename(state, state.with_extension("broken")).map_err(|e| e.to_string())?;
+            Ok(None)
+        }
+    }
+}
 pub fn take_over(env: &impl Fn(&str) -> Option<String>) -> Result<Machine, String> {
     let state = state_path(env).ok_or("HOME and XDG_STATE_HOME are unset")?;
-    if state.exists() {
-        let saved: Saved = serde_json::from_slice(&std::fs::read(&state).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        return Ok(Machine { output: saved.output, microphone: saved.microphone, ..Default::default() });
-    }
+    if let Some(machine) = saved(&state)? { return Ok(machine); }
     let plasma = match config_path(env) { Some(path) => read_plasma(&path)?, None => return Err("HOME and XDG_CONFIG_HOME are unset".into()) };
     let machine = Machine {
         output: Mode { on: kconfig_value(&plasma, KEYS[0]).is_some_and(kconfig_true), muted_by_mode: kconfig_value(&plasma, KEYS[1]).map(parse_list).unwrap_or_default() },
@@ -390,5 +403,16 @@ mod tests {
         assert_eq!(adopted.microphone, saved.microphone);
         assert!(!adopted.output.on);
         assert_eq!(std::fs::read_to_string(config).unwrap(), plasma);
+    }
+    #[test]
+    fn a_damaged_state_file_is_set_aside_and_not_an_end_of_the_mute_mode() {
+        let scratch = crate::scratch::ScratchDir::new("mute-damaged");
+        let state = scratch.path().join("mute");
+        assert_eq!(saved(&state).map(|m| m.is_none()), Ok(true), "none yet");
+        std::fs::write(&state, b"{\"output\":{\"on\"").unwrap();
+        assert_eq!(saved(&state).map(|m| m.is_none()), Ok(true));
+        assert!(!state.exists() && state.with_extension("broken").exists());
+        std::fs::write(&state, br#"{"output":{"on":true,"muted":["a.0"]},"microphone":{"on":false,"muted":[]}}"#).unwrap();
+        assert!(saved(&state).unwrap().is_some_and(|m| m.output.on));
     }
 }
