@@ -35,7 +35,8 @@
   `vendor/setup/FILES`, коммит setup — `vendor/setup/ORIGIN`). Хозяин этих файлов — setup: менять их там, сюда брать `make vendor`;
   тест `tests/vendor_fresh.rs` падает, пока копия отстала. Читалка переводов — свой модуль `src/data/strings.rs` (у setup свой
   крейт `sky-strings`; общий у них только формат файлов).
-- Только на машине владельца, из `../setup`: образцы тестов в `work/…` (картинки-оракулы, снимки настроек), шрифт Consolas
+- Только на машине владельца: образцы тестов в `work/samples` самой панели (картинки-оракулы, снимки настроек; путь даёт `build.rs`)
+  и из `../setup` — шрифт Consolas
   (`desktop/share/fonts`, в открытый репозиторий не кладётся), маска значка GPU. Стенду нужны `tools/kwin-bench` и сборки соседних
   демонов в `setup/rust/target`.
 - Библиотеку `sky_panel` по пути берут: календарь `../light-year` и два крейта setup — `rust/sky-genmond`,
