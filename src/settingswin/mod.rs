@@ -157,6 +157,7 @@ fn parse_settings_args(args: &[String]) -> Result<SettingsArgs, String> {
 
 /// `sky-panel settings`: returns the process exit code.
 pub fn settings_main(args: &[String]) -> i32 {
+    wl::hold_ending_signals();
     let parsed = match parse_settings_args(args) {
         Ok(parsed) => parsed,
         Err(error) => { eprintln!("sky-panel: {error}"); return 2; }

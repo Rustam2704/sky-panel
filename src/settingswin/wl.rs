@@ -895,7 +895,8 @@ struct Win {
     output_devices: Option<OutputDevices>,
     touch: Option<wl_touch::WlTouch>,
     /// the first finger: its touch id and its surface
-    touch_on: Option<(i32, SurfaceId)>,
+    /// the finger that acts as the pointer: its id, its surface, its last place
+    touch_on: Option<(i32, SurfaceId, (f64, f64))>,
     /// the surface under the pointer, the serial of its `enter` (for `set_shape`), the shape last sent there
     pointer_on: Option<SurfaceId>,
     enter_serial: u32,
@@ -948,6 +949,24 @@ pub fn run_activated(make: impl FnOnce(Waker) -> Box<dyn Content>, activation_rx
         let spec = content.spec();
         Box::new(ContentApp { content, spec, activation_rx })
     })
+}
+
+/// The signals a window ends cleanly by.
+const ENDING: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
+
+/// For the first line of a window's process, before any thread exists: the ending signals wait for the window's loop. They are blocked
+/// per thread and a thread inherits it from its maker; one thread without it (the session bus has its own) and the signal ends the
+/// process there and then, with the trial changes left in the file.
+pub(crate) fn hold_ending_signals() {
+    // SAFETY: `set` is initialised by `sigemptyset` before it is read; the calls touch only it and this thread's mask.
+    unsafe {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        libc::sigemptyset(set.as_mut_ptr());
+        for signal in ENDING {
+            libc::sigaddset(set.as_mut_ptr(), signal as libc::c_int);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
+    }
 }
 
 /// Runs the app `make` builds until its [`exit_code`](App::exit_code) is set or a signal comes; returns the exit code (0 after a
@@ -1034,7 +1053,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
     };
     win.reconcile();
     // a terminating signal still restores unsaved changes (the session's close)
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).map_err(|e| format!("signals: {e}"))?;
+    let signals = Signals::new(&ENDING).map_err(|e| format!("signals: {e}"))?;
     handle.insert_source(signals, |_, _, w: &mut Win| w.exit = true).map_err(|e| format!("signal source: {e}"))?;
 
     // Every way out of the loop goes through `shutdown` (the session's close restores unsaved trial changes): an error of the
@@ -1875,19 +1894,19 @@ impl TouchHandler for Win {
             && !self.press_outside(self.surfs[i].id)
         {
             let sid = self.surfs[i].id;
-            self.touch_on = Some((id, sid));
+            self.touch_on = Some((id, sid, position));
             self.push(sid, Ev::Move(position.0, position.1));
             self.push(sid, Ev::Down(position.0, position.1));
         }
     }
 
     fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
-        if let Some((tid, sid)) = self.touch_on
+        if let Some((tid, sid, p)) = self.touch_on
             && tid == id
         {
             self.touch_on = None;
-            if let Some(i) = self.index(sid) {
-                let p = self.surfs[i].gst.pointer;
+            // (the window's own pointer follows only when the events are handled: a quick tap is one batch)
+            if self.index(sid).is_some() {
                 self.push(sid, Ev::Up(p.0, p.1));
                 self.push(sid, Ev::Leave);
             }
@@ -1895,9 +1914,11 @@ impl TouchHandler for Win {
     }
 
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, position: (f64, f64)) {
-        if let Some((tid, sid)) = self.touch_on
-            && tid == id
+        if let Some((tid, sid, at)) = self.touch_on.as_mut()
+            && *tid == id
         {
+            *at = position;
+            let sid = *sid;
             self.push(sid, Ev::Move(position.0, position.1));
         }
     }

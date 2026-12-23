@@ -248,6 +248,7 @@ impl Content for KeysWindow {
 
 /// A second invocation asks the first window to close over the session bus.
 pub fn keys_main() -> i32 {
+    wl::hold_ending_signals();
     let (tx, rx) = mpsc::channel();
     let wake = Arc::new(Mutex::new(None));
     let bus = match claim(tx, Arc::clone(&wake)) {
@@ -275,7 +276,9 @@ pub fn keys_main() -> i32 {
         Err(e) => (Vec::new(), Some(format!("Cannot read shortcuts: {e}"))),
     };
     let result = wl::run(move |waker| {
-        if let Ok(mut slot) = wake.lock() { *slot = Some(waker) }
+        // a second press before the window's loop existed has left its word in the channel: looked at once here
+        if let Ok(mut slot) = wake.lock() { *slot = Some(waker.clone()) }
+        waker();
         Box::new(KeysWindow::new(groups, rx, error))
     });
     drop(bus);

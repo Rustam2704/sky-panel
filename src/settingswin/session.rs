@@ -191,6 +191,11 @@ impl Session {
     pub fn run(&mut self, verb: &str, args: &[String]) {
         let was_clean = !self.dirty;
         if was_clean {
+            // what a cancel goes back to is the state before the first edit, not that of the window's opening: another program may have
+            // changed the file since
+            if self.exec(&["get".to_string()]) {
+                self.saved = Some(self.state.clone());
+            }
             // the first trial edit since the snapshot: keep the file as it is before it changes (a refused snapshot is no reason to
             // refuse the person's edit: the window still rolls back by itself on every clean way out)
             if let Err(e) = take_backup(&self.config_dir) {

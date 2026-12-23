@@ -177,6 +177,20 @@ impl Gui<'_> {
             _ => {}
         }
 
+        // a row chosen or moved with the keys is brought into the view
+        let by_key = match outs.last() {
+            Some(ListOut::Select(key)) => rows.iter().position(|row| row.key == *key),
+            Some(ListOut::Moved { to, .. }) => Some(*to),
+            _ => None,
+        };
+        if matches!(self.ev, Some(Ev::Key(..)))
+            && let Some(i) = by_key
+        {
+            let top = i as f64 * ROW_H;
+            let shown = off.min(top).max(top + ROW_H - r.h);
+            self.st.scroll.insert(id ^ 0x11, shown);
+        }
+
         // the show/hide boxes are widgets of their own (a click on one does not select the row)
         let order: Vec<usize> = self.st.list.drag.as_ref().map_or_else(|| (0..rows.len()).collect(), |d| d.order.clone());
         let box_rows: Vec<(usize, Rect)> = order.iter().enumerate().map(|(pos, &i)| (i, Rect::new(r.x + HANDLE_W, r.y + pos as f64 * ROW_H - off, BOX_W, ROW_H))).collect();

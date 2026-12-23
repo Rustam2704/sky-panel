@@ -224,9 +224,18 @@ pub struct AppEntry {
 /// The answer of `sky-panel set apps`: `[{id, name, icon}]` (Icons:381-383).
 pub fn parse_apps(text: &str) -> Vec<AppEntry> {
     let Ok(Value::Array(list)) = serde_json::from_str::<Value>(text.trim()) else { return Vec::new() };
-    list.iter()
+    let mut apps: Vec<AppEntry> = list.iter()
         .filter_map(|a| Some(AppEntry { id: a["id"].as_str()?.to_string(), name: a["name"].as_str()?.to_string() }))
-        .collect()
+        .collect();
+    // the page knows an application by the text of its field: two of one name are told apart by their ids
+    let mut seen = std::collections::HashMap::new();
+    for a in &apps {
+        *seen.entry(a.name.clone()).or_insert(0) += 1;
+    }
+    for a in apps.iter_mut().filter(|a| seen[&a.name] > 1) {
+        a.name = format!("{} ({})", a.name, a.id);
+    }
+    apps
 }
 
 /// `appId(text)` (Icons:99-103): the id of the application of that name, else the text as typed.
@@ -557,6 +566,9 @@ mod tests {
         assert_eq!(app_name(&apps, "a"), "Alpha");
         assert_eq!(app_name(&apps, "q"), "q");
         assert!(parse_apps("not json").is_empty());
+        let twins = parse_apps(r#"[{"id":"a","name":"Files"},{"id":"b","name":"Files"},{"id":"c","name":"Mail"}]"#);
+        assert_eq!(twins.iter().map(|t| app_id(&twins, &app_name(&twins, &t.id))).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(app_name(&twins, "c"), "Mail");
     }
 
     #[test]
