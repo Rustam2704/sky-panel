@@ -709,6 +709,19 @@ fn hotspot_row_follows_the_device_and_the_radio() {
     assert!(!build_rows(&running, "", &HashMap::new(), &HashSet::new()).iter().any(|r| r.name == "spectre-hotspot"));
 }
 
+/// The path Plasma's file keeps from an earlier hotspot now belongs to another connection: that one is not the hotspot.
+#[test]
+fn an_old_hotspot_path_does_not_make_another_connection_the_hotspot() {
+    let mut raw = fixture();
+    raw.hotspot_config.connection_path = "/A/1".into();
+    raw.actives.push(NmActive { path: "/A/1".into(), id: "Wired".into(), kind: "802-3-ethernet".into(), connection_path: "/C/1".into(), device_path: "/D/9".into(), state: 2, ..NmActive::default() });
+    assert!(hotspot::active(&raw).is_none());
+    raw.actives[0].kind = "802-11-wireless".into();
+    assert!(hotspot::active(&raw).is_none(), "a Wi-Fi client is not one either");
+    raw.profiles.iter_mut().find(|p| p.path == "/C/1").unwrap().mode = "ap".into();
+    assert!(hotspot::active(&raw).is_some());
+}
+
 /// `nm_hotspot_set`: the saved hotspot is activated on the device, a first one is created volatile; the answer's path goes to
 /// Plasma's file; off deactivates the running one and empties the path.
 #[test]

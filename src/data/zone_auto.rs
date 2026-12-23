@@ -77,7 +77,7 @@ pub fn follow(paths: &Paths, runner: &dyn Runner) -> Followed {
 
 pub fn follow_in(paths: &Paths, runner: &dyn Runner, zoneinfo: &Path) -> Followed {
     if !is_on(paths) { return Followed::Off; }
-    let Some(cache) = weather::load_cache(&paths.cache) else { return Followed::NoZone };
+    let Some(cache) = weather::load_place_cache(paths) else { return Followed::NoZone };
     let Some(zone) = place_zone(&cache, zoneinfo) else { return Followed::NoZone };
     if time_menu::read_state(runner).zone.is_some_and(|system| same_zone(&system, zone, zoneinfo)) { return Followed::Same(zone.to_string()); }
     let done = time_menu::run_job(runner, Job::SetZone(zone.to_string()));

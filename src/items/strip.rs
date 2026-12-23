@@ -647,7 +647,12 @@ impl Item for StripItem {
     }
 
     fn set_fire(&mut self, assets: &FireAssets, _dpr: f64) -> Option<IRect> {
-        let before = self.animation_rect();
+        let mut before = self.animation_rect();
+        // the digits are drawn in the fire's font: all of them change with it
+        if self.family != assets.index.family {
+            (0..self.cells.len()).for_each(|i| self.mark_dirty(i));
+            before = merge(before, Some(self.cell_bounds));
+        }
         self.assets = Some(assets.clone());
         self.fire_cache.clear();
         self.spin_cache = None;

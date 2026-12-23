@@ -505,7 +505,11 @@ fn fetch_cases_cache_retry_files_and_requests() {
             assert_eq!(J::from(exit), want["exit"], "{name} round {i}: exit code"); // parity: D2-153
             let want_urls: Vec<&str> = want["requested"].as_array().expect("requested").iter().map(|u| u.as_str().expect("url")).collect();
             assert_eq!(*seen.lock().expect("lock"), want_urls, "{name} round {i}: request"); // parity: D2-131
-            let cache = read_json_or_none(&paths.cache);
+            let mut cache = read_json_or_none(&paths.cache);
+            // the coordinates are the panel's own addition to the original's file
+            if let Some(cache) = cache.as_mut().and_then(J::as_object_mut) {
+                assert!(cache.remove("fetched_for").is_some_and(|at| at.as_array().is_some_and(|a| a.len() == 2)), "{name} round {i}");
+            }
             let want_cache = want["cache_file"].as_str().map(|t| pyvalue::parse(t).expect("json").to_serde());
             match (&cache, &want_cache) {
                 (Some(a), Some(b)) => assert!(same_json(a, b), "{name} round {i}: cache {a} vs {b}"), // parity: D2-132 D2-133
@@ -549,4 +553,10 @@ fn a_running_fetch_holds_the_lock_and_the_cache_format_is_pythons() {
     assert!(text.starts_with(r#"{"current": {"apparent_temperature": 10.1, "#), "{text}");
     assert!(text.contains(r#", "fetched": 1800000000.25, "#), "{text}");
     assert!(weather::load_cache(&paths.cache).is_some());
+    // the forecast belongs to the place it was asked for: another place has none until its own comes
+    assert!(State::load(&paths).cache.is_some());
+    std::fs::create_dir_all(paths.location.parent().expect("dir")).expect("dir");
+    std::fs::write(&paths.location, "49.84 24.03\nLviv, Ukraine\n").expect("location");
+    let moved = State::load(&paths);
+    assert!(moved.cache.is_none() && moved.wants_fetch(W_NOW + 1.0), "the old place's numbers are not the new place's");
 }

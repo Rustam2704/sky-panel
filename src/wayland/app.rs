@@ -211,7 +211,9 @@ pub struct App {
     /// Step 2.5: the tooltip and the right-click menu
     pub(crate) surfaces: Surfaces,
     pub(crate) wifi_popup: super::wifi_popup::WifiPopup,
-    pub(crate) wifi_open_at_press: bool,
+    /// The panel the network menu was open on when a panel was pressed (see `OwnMenus::open_at_press`)
+    pub(crate) wifi_open_at_press: Option<u32>,
+    pub(crate) menu_keyboard: super::menu_keyboard::MenuKeyboard,
     pub(crate) own_menus: super::own_menu::OwnMenus,
     /// the keyboard-layout badge (`sky-osd`)
     pub(crate) osd: super::osd::Osd,
@@ -299,7 +301,8 @@ impl App {
             tray: TrayCtl::new(&start.theme_text, &start.session),
             surfaces,
             wifi_popup: super::wifi_popup::WifiPopup::default(),
-            wifi_open_at_press: false,
+            wifi_open_at_press: None,
+            menu_keyboard: super::menu_keyboard::MenuKeyboard::default(),
             own_menus: super::own_menu::OwnMenus::default(),
             osd: super::osd::Osd::new(&env, &theme_text),
             text_input: super::text_input::TextInput::default(),
@@ -668,14 +671,12 @@ impl App {
             self.dock_close_menus(true);
             self.dock_close_window_menu(true);
             self.tray_panel_press(at, button, pos);
-            self.wifi_open_at_press = self.wifi_popup.is_open();
-            self.own_menus.open_at_press = self.own_menus.kind();
-            close_after_press = (self.wifi_open_at_press || self.own_menus.open_at_press.is_some())
+            self.wifi_open_at_press = self.wifi_popup.panel();
+            self.own_menus.open_at_press = self.own_menus.open_on();
+            close_after_press = (self.wifi_open_at_press.is_some() || self.own_menus.open_at_press.is_some())
                 && self.panels[at].press_on_underlined_item(button, pos);
             if !close_after_press {
-                if self.wifi_open_at_press {
-                    self.close_wifi();
-                }
+                self.close_wifi();
                 self.close_own_menu();
             }
             self.press_ends_shell_popup(at, button, pos);
@@ -684,9 +685,7 @@ impl App {
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
         if close_after_press {
-            if self.wifi_open_at_press {
-                self.close_wifi();
-            }
+            self.close_wifi();
             self.close_own_menu();
         }
         self.act(at, &effects);
@@ -702,7 +701,7 @@ impl App {
             self.tray_click(id, click);
         }
         if matches!(ev, Ev::Button { button: super::input::Button::Left, down: false, .. }) {
-            self.wifi_open_at_press = false;
+            self.wifi_open_at_press = None;
             self.own_menus.open_at_press = None;
         }
     }
@@ -711,8 +710,8 @@ impl App {
     /// history, the device notifier: `Model::shell_popup_active`): the panel takes the activation for this press, as a press on
     /// another program's window does, and plasmashell hides its popup itself on losing it (`PopupPlasmaWindow`,
     /// hideOnWindowDeactivate). KWin activates a top-layer surface the moment its keyboard interactivity stops being none
-    /// (`LayerShellV1Window::handleAcceptsFocusChanged`); the second commit gives the panel its resting interactivity back, so it
-    /// keeps no keyboard. A left press on the apple is left alone: its click toggles the launcher, and a launcher hidden by the
+    /// (`LayerShellV1Window::handleAcceptsFocusChanged`); the second commit gives the panel its resting interactivity back, and the
+    /// keyboard goes on to the window used last when the click is over (`return_keyboard`). A left press on the apple is left alone: its click toggles the launcher, and a launcher hidden by the
     /// press would open again.
     fn press_ends_shell_popup(&mut self, at: usize, button: super::input::Button, pos: (f64, f64)) {
         if !self.windows.as_ref().is_some_and(|c| c.model.shell_popup_active()) {
@@ -722,13 +721,11 @@ impl App {
         if button == super::input::Button::Left && panel.kind_at(pos) == Some("apple") {
             return;
         }
-        let keeps_keyboard = self.wifi_popup.panel() == Some(panel.id) || self.own_menus.panel() == Some(panel.id);
-        let (layer, surface) = (panel.layer(), panel.surface());
-        layer.set_keyboard_interactivity(super::wifi_popup::interactivity(true));
-        surface.commit();
-        layer.set_keyboard_interactivity(super::wifi_popup::interactivity(keeps_keyboard));
-        surface.commit();
-        log::info("shell-popup", &[("state", "deactivated"), ("panel", &panel.id.to_string()), ("button", button.as_str())]);
+        let id = panel.id;
+        let keeps_keyboard = self.wifi_popup.panel() == Some(id) || self.own_menus.panel() == Some(id);
+        self.take_keyboard(at);
+        if !keeps_keyboard { self.drop_keyboard(id); }
+        log::info("shell-popup", &[("state", "deactivated"), ("panel", &id.to_string()), ("button", button.as_str())]);
     }
 
     /// Global logical position of a panel's output (`xdg_output`); (0, 0) while the compositor has not said.
@@ -829,8 +826,11 @@ impl App {
         match (at, anchor) {
             (Some(at), Some(anchor)) => {
                 log::info("action", &[("shortcut", binding.action), ("do", if menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
-                self.wifi_open_at_press = false;
+                self.wifi_open_at_press = None;
                 self.own_menus.open_at_press = None;
+                // the key closes its menu on whatever screen it is
+                if menu == "wifi" && self.wifi_popup.is_open() { self.close_wifi(); return; }
+                if own_kind.is_some() && self.own_menus.kind() == own_kind { self.close_own_menu(); return; }
                 if menu == "wifi" { self.close_own_menu(); self.toggle_wifi(at, anchor.round() as i32); }
                 else if let Some(kind) = own_kind { self.toggle_own_menu(kind, at, anchor.round() as i32); }
             }
@@ -930,7 +930,14 @@ impl App {
     /// `readFireIndex()` (IND:57-64): the index of the directory the state names, at start and whenever the directory changes.
     pub(crate) fn load_fire_index(&mut self) {
         let dir = self.state.fire_dir().clone();
-        let index = fire::read_index(&dir);
+        let mut index = fire::read_index(&dir);
+        // the digits are drawn in the font the fire was cut for: it is loaded before anything is told about it
+        if let Some(text) = self.inputs.text.as_mut()
+            && !text.ensure_family(&index.family)
+        {
+            log::warn("fire-font-missing", &[("family", &index.family)]);
+            index.family = fire::DEFAULT_FAMILY.into();
+        }
         log::info("fire-dir", &[("dir", &dir.display().to_string()), ("sheets", &index.has_sheets().to_string())]);
         self.inputs.fire = FireAssets { dir, index };
         let assets = self.inputs.fire.clone();
@@ -1373,6 +1380,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         event_loop.dispatch(None, &mut app).map_err(|e| format!("event loop: {e}"))?;
         // a layout that changed under a still pointer in this dispatch: its hover leave / enter reach the tooltip now
         app.deliver_rehover();
+        app.return_keyboard();
     }
     app.osd.destroy();
     for panel in std::mem::take(&mut app.panels) {

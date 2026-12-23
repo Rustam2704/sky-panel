@@ -426,7 +426,8 @@ impl ListModel {
         }
         let Some(anchor) = self.anchor.clone() else { return Vec::new() };
         let Some(row) = rows.iter().find(|r| r.key == anchor) else { return self.hide(true, now, up) };
-        let wins = windows_of(rows, row.index, self.selected.as_ref().and_then(|s| rows.iter().find(|r| &r.key == s)).map(|r| r.index), ids);
+        // the list is the anchor's: a neighbour the pointer brushed on its way to the list is `selected` now, but not listed
+        let wins = windows_of(rows, row.index, Some(row.index), ids);
         if wins.is_empty() {
             self.wins = wins;
             return self.hide(true, now, up);
@@ -812,5 +813,12 @@ mod tests {
         assert_eq!(m.wins.len(), 2);
         assert_eq!(m.hover_row(Some(1)), [Act::Redraw]);
         assert_eq!(m.hover_row(Some(1)), []);
+        // the pointer brushes the neighbour on its way into the list, then a window changes its title: still the group's windows
+        let mut rows = vec![rows[0].clone(), win(1, false)];
+        m.enter(Some("w:1".into()));
+        m.exit(Some(&"w:1".into()));
+        rows[0].children[0].title = "new".into();
+        m.refresh(&rows, &[], 1.0, true);
+        assert_eq!(m.wins.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), ["new", "c1"]);
     }
 }

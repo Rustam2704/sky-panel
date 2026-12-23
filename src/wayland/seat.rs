@@ -404,7 +404,7 @@ impl App {
                 self.reset_source(Source::Pointer);
             }
             Device::Keyboard => {
-                self.keyboard_focus_lost();
+                self.keyboard_focus_lost(None);
                 self.text_input.detach();
             }
             Device::Touch => {
@@ -414,16 +414,13 @@ impl App {
         }
     }
 
-    /// The keyboard focus is gone (the surface was left, or the keyboard itself went away).
-    fn keyboard_focus_lost(&mut self) {
+    /// The keyboard focus is gone: `surface` was left, or (none) the keyboard itself went away.
+    fn keyboard_focus_lost(&mut self, surface: Option<&WlSurface>) {
         self.seat.keyboard_focused = false;
         self.seat.clear_modifiers();
-        // the keyboard went to another window: the user turned to it, and the network menu closes (it holds no grab: a grab
+        // the keyboard went to another window: the user turned to it, and the panel's own menu closes (it holds no grab: a grab
         // would end at the first touch of the on-screen keyboard, see `wifi_popup.rs`)
-        if self.wifi_popup.is_open() {
-            self.close_wifi();
-        }
-        if self.own_menus.is_open() { self.close_own_menu(); }
+        self.menu_keyboard_left(surface);
     }
 }
 
@@ -477,8 +474,8 @@ impl KeyboardHandler for App {
         self.seat.keyboard_focused = true;
     }
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32) {
-        self.keyboard_focus_lost();
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &WlSurface, _: u32) {
+        self.keyboard_focus_lost(Some(surface));
     }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {

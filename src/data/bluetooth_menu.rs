@@ -209,6 +209,8 @@ enum Did {
     Power,
     Scan,
     Service,
+    /// a pairing: the code shown for it goes with its answer
+    Pair,
     Other,
 }
 
@@ -353,8 +355,9 @@ impl Worker {
     }
 
     fn stop_scan(&mut self) {
-        self.scan_until = None;
-        if let (Some(adapter), true) = (&self.data.adapter, self.data.discovering) {
+        // only a discovery this menu started is its to stop: another program's goes on, and BlueZ would answer with an error
+        let ours = self.scan_until.take().is_some();
+        if let (Some(adapter), true, true) = (&self.data.adapter, self.data.discovering, ours) {
             self.spawn(Did::Other, vec![BtAction::StopDiscovery { adapter: adapter.clone() }]);
         }
         if self.status == BtStatus::Scanning {
@@ -416,6 +419,8 @@ impl Worker {
             Message::Done { what, result } => {
                 self.changed = true;
                 if what == Did::Power { self.power_done = true; }
+                // a code that was only shown (typed on the other device) has done its work; BlueZ sends no `Cancel` for it
+                if what == Did::Pair && self.prompt.as_ref().is_some_and(|(p, _)| !p.asks()) { self.prompt = None; }
                 match result {
                     // `_done`: a second Refresh while scanning is not an error
                     Err(error) if error.contains("InProgress") => {}
@@ -474,7 +479,7 @@ impl Worker {
                 if method != DeviceMethod::Disconnect {
                     actions.push(BtAction::Trust { path });
                 }
-                self.spawn(Did::Other, actions);
+                self.spawn(if method == DeviceMethod::Pair { Did::Pair } else { Did::Other }, actions);
             }
             BtCommand::Forget(path) => {
                 if let Some(adapter) = adapter {

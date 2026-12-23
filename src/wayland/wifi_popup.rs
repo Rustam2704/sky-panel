@@ -48,12 +48,6 @@ pub use scene::{Hit, Scene, Tab, View, WIDTH};
 /// `popmenu.GAP`: the menu hangs this far under the panel.
 const GAP_UNDER_PANEL: i32 = 6;
 
-/// `zwlr_layer_surface_v1.keyboard_interactivity`: on demand while the menu is open (the key of a network is typed in it), none
-/// otherwise (the panel never keeps the keyboard).
-pub fn interactivity(open: bool) -> u32 {
-    if open { 2 } else { geometry::KEYBOARD_INTERACTIVITY }
-}
-
 /// Does this click on the Wi-Fi item open the menu: not when it is open, and not when the press that came before this click
 /// closed it (a press on the panel closes the menu: the same click must not reopen the menu it has just closed).
 pub fn toggled(open: bool, was_open_at_press: bool) -> bool {
@@ -833,8 +827,12 @@ impl App {
         self.sync_text_input();
     }
     pub(crate) fn toggle_wifi(&mut self, at: usize, anchor: i32) {
-        if !toggled(self.wifi_popup.is_open(), self.wifi_open_at_press) {
-            self.close_wifi();
+        let Some(on) = self.panels.get(at).map(|p| p.id) else { return };
+        // a menu open on another screen moves here; one of this panel closes
+        let here = |panel: Option<u32>| panel == Some(on);
+        let opens = toggled(here(self.wifi_popup.panel()), here(self.wifi_open_at_press));
+        self.close_wifi();
+        if !opens {
             return;
         }
         let Some(panel) = self.panels.get(at) else {
@@ -844,15 +842,14 @@ impl App {
             return;
         };
         let origin = self.origin_of(panel);
-        let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
+        let (id, layer) = (panel.id, panel.layer().clone());
         let size = (placement.logical.0 as i32, placement.logical.1 as i32);
         if let Some(h) = self.loop_handle.clone() {
             self.wifi_popup.ensure_worker(&h);
         }
         self.wifi_popup.icons = self.inputs.items.iter().find(|i| i.kind == "wifi").map(|i| i.menu_icons.clone()).unwrap_or_default();
         self.wifi_popup.refresh();
-        layer.set_keyboard_interactivity(interactivity(true));
-        surface.commit();
+        self.take_keyboard(at);
         let mut env = Env {
             globals: &self.globals,
             compositor: &self.compositor,
@@ -869,8 +866,7 @@ impl App {
             size,
             f64::from(placement.scale120) / 120.0,
         ) {
-            layer.set_keyboard_interactivity(interactivity(false));
-            surface.commit();
+            self.drop_keyboard(id);
             return;
         }
         // the item's underline: the menu is open under its centre, at the panel's bottom
@@ -882,12 +878,7 @@ impl App {
         };
         self.sync_text_input();
         self.panel_menu(None);
-        if let Some(panel) = self.panels.iter().find(|p| p.id == id) {
-            panel
-                .layer()
-                .set_keyboard_interactivity(interactivity(false));
-            panel.surface().commit();
-        }
+        self.drop_keyboard(id);
     }
 }
 

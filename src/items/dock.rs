@@ -346,7 +346,8 @@ pub struct DockItem {
     laid_out: usize,
     /// slots whose list / menu is open or that are dragged (keys), plus the hovered one
     open: Option<Key>,
-    hover: Option<Key>,
+    /// the slot the pointer is on: a place, not an application, so that whatever comes to stand there is lit
+    hover: Option<usize>,
     bounds: IRect,
     layer: Option<Pixmap>,
     paints: u32,
@@ -397,12 +398,7 @@ impl DockItem {
         let mut rects = slot_rects_from_states(&self.dock, &self.states, &self.settings);
         rects.reverse();
         self.slot_rects = rects;
-        // a lit slot that is gone: `slotGone` clears the hover and the open state
-        let alive = |k: &Option<Key>, rows: &[TopRow]| k.as_ref().is_none_or(|k| rows.iter().any(|r| &r.key == k));
         self.open = open.filter(|k| self.rows.iter().any(|r| &r.key == k));
-        if !alive(&self.hover, &self.rows) {
-            self.hover = None;
-        }
         self.layer = None;
         true
     }
@@ -418,7 +414,8 @@ impl DockItem {
     }
 
     fn opacity_of(&self, key: &Key) -> f64 {
-        if self.hover.as_ref() == Some(key) || self.open.as_ref() == Some(key) { 1.0 } else { DIM }
+        let under = self.hover.and_then(|cell| self.slot_rects.get(cell)).and_then(|s| self.rows.iter().find(|r| r.index == s.row));
+        if under.is_some_and(|r| &r.key == key) || self.open.as_ref() == Some(key) { 1.0 } else { DIM }
     }
 
     fn dev(&self, x: f64, y: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
@@ -556,8 +553,7 @@ impl Item for DockItem {
     }
 
     fn set_lit_cell(&mut self, cell: usize, lit: bool) -> Option<IRect> {
-        let key = self.slot_rects.get(cell).and_then(|s| self.rows.iter().find(|r| r.index == s.row)).map(|r| r.key.clone())?;
-        let new = if lit { Some(key.clone()) } else if self.hover.as_ref() == Some(&key) { None } else { return None };
+        let new = if lit { Some(cell) } else if self.hover == Some(cell) { None } else { return None };
         if self.hover == new {
             return None;
         }

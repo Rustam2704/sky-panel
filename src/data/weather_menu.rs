@@ -412,7 +412,7 @@ impl Service {
         Service { paths, config_home: runtime.clone(), runtime, inbox: Arc::new(Mutex::new(Vec::new())), wake, http, net }
     }
 
-    pub fn cache(&self) -> Option<Value> { weather::load_cache(&self.paths.cache) }
+    pub fn cache(&self) -> Option<Value> { weather::load_place_cache(&self.paths) }
 
     pub fn place(&self, cache: Option<&Value>) -> String {
         let (lat_lon, place) = weather::read_location(&self.paths.location);

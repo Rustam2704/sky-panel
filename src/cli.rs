@@ -262,13 +262,13 @@ fn set_look(d: &mut Value, prop: &str, val: &str, env: &Env) -> R<()> {
     Ok(())
 }
 
-/// `item.<battery|audio>.menu_icon:<slot>=<value>`: the picture of one row of the power or sound menu (a slot is
-/// `screen:<connector>`, `touchpad`, `key_sounds` or `echo_cancel`). An empty value (or the word `null`: what the settings
+/// `item.<battery|audio|wifi>.menu_icon:<slot>=<value>`: the picture of one row of the power, sound or network menu (a slot is
+/// `screen:<connector>`, `touchpad`, `key_sounds`, `echo_cancel`, `airplane` or `hotspot`). An empty value (or the word `null`: what the settings
 /// window's reset sends) takes the slot out, so the row goes back to its own picture.
 fn set_menu_icon(d: &mut Value, mut items: Vec<Value>, idx: usize, target: &str, slot: &str, val: &str) -> R<()> {
     let kind = items[idx].get("kind").and_then(Value::as_str);
-    if !matches!(kind, Some("battery" | "audio")) {
-        return fail(format!("menu_icon only valid for battery and audio kinds, not {}", kind_repr(&items[idx])));
+    if !kind.is_some_and(|k| crate::settings::MENU_ICON_KINDS.contains(&k)) {
+        return fail(format!("menu_icon only valid for battery, audio and wifi kinds, not {}", kind_repr(&items[idx])));
     }
     if crate::render::menu_icons::Slot::from_key(slot).is_none() {
         return fail(format!("unknown menu_icon slot {} of item {}", py_str_repr(slot), py_str_repr(target)));

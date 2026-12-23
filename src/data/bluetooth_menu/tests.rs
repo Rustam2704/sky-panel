@@ -267,6 +267,31 @@ fn refresh_scans_and_in_progress_is_not_an_error() {
     wait_for(&handle, |s| s.status == BtStatus::None);
 }
 
+/// A discovery another program runs is not this menu's to stop: closing the menu sends nothing and leaves no error behind.
+#[test]
+fn closing_the_menu_leaves_another_programs_discovery_alone() {
+    let mut scanning = fixture();
+    scanning.discovering = true;
+    let (fake, handle) = open(scanning);
+    wait_for(&handle, |s| s.devices.len() == 4);
+    handle.set_visible(false);
+    thread::sleep(Duration::from_millis(60));
+    assert!(fake.actions().is_empty(), "{:?}", fake.actions());
+}
+
+/// The code shown for a pairing goes when the pairing is answered; BlueZ sends no `Cancel` after a success.
+#[test]
+fn a_shown_code_goes_with_the_end_of_its_pairing() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |s| s.devices.len() == 4);
+    fake.send(BtEvent::Agent(true));
+    fake.send(BtEvent::Prompt(BtPrompt::Passkey(42), None));
+    wait_for(&handle, |s| s.prompt == Some(BtPrompt::Passkey(42)));
+    handle.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
+    wait_actions(&fake, 2);
+    wait_for(&handle, |s| s.prompt.is_none());
+}
+
 /// `show_prompt` / `_reply`: the agent's question is answered from the menu; a newer question tells the older it was replaced.
 #[test]
 fn the_agents_question_is_answered_in_the_menu() {

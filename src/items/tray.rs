@@ -65,6 +65,9 @@ pub enum TrayEvent {
 /// The items the hidden tray holds, in first-seen order, without the known-hidden ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayModel {
+    /// every item that may be shown, in the order they appeared: what is pinned changes, this order does not
+    known: Vec<TrayEntry>,
+    /// those of `known` that are not pinned
     entries: Vec<TrayEntry>,
     pinned: Vec<String>,
 }
@@ -82,35 +85,28 @@ impl TrayModel {
     /// Ids displayed by inline SNI views are excluded from the hidden grid.
     pub fn set_pinned(&mut self, ids: &[String]) {
         self.pinned = ids.to_vec();
-        self.entries.retain(|e| !self.pinned.contains(&e.id));
+        self.show();
+    }
+
+    fn show(&mut self) -> bool {
+        let entries: Vec<TrayEntry> = self.known.iter().filter(|e| !self.pinned.contains(&e.id)).cloned().collect();
+        let changed = entries != self.entries;
+        self.entries = entries;
+        changed
     }
 
     /// Apply one event; `true` when the list a view would draw changed.
     pub fn apply(&mut self, event: TrayEvent) -> bool {
         match event {
-            TrayEvent::Added(e) | TrayEvent::Changed(e) if Self::is_hidden_id(&e.id) || self.pinned.contains(&e.id) => {
-                // an item that renames itself to a hidden id leaves; a hidden one never enters
-                self.remove(&e.service)
-            }
-            TrayEvent::Added(e) | TrayEvent::Changed(e) => match self.entries.iter_mut().find(|x| x.service == e.service) {
-                Some(known) if *known == e => false,
-                Some(known) => {
-                    *known = e;
-                    true
-                }
-                None => {
-                    self.entries.push(e);
-                    true
-                }
+            // an item that renames itself to a hidden id leaves; a hidden one never enters
+            TrayEvent::Added(e) | TrayEvent::Changed(e) if Self::is_hidden_id(&e.id) => self.known.retain(|x| x.service != e.service),
+            TrayEvent::Added(e) | TrayEvent::Changed(e) => match self.known.iter_mut().find(|x| x.service == e.service) {
+                Some(known) => *known = e,
+                None => self.known.push(e),
             },
-            TrayEvent::Removed(service) => self.remove(&service),
+            TrayEvent::Removed(service) => self.known.retain(|x| x.service != service),
         }
-    }
-
-    fn remove(&mut self, service: &str) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|x| x.service != service);
-        self.entries.len() != before
+        self.show()
     }
 
     pub fn entries(&self) -> &[TrayEntry] {
@@ -501,6 +497,22 @@ mod tests {
         b.apply(TrayEvent::Added(entry("Steam", ":1.3/SNI")));
         assert_eq!(b.model().entries().len(), 1);
         assert_eq!(b.model().entries()[0].id, "Steam");
+    }
+
+    /// What is pinned and unpinned again returns to its old place: the order is the one the items appeared in.
+    #[test]
+    fn pinning_keeps_the_order_items_appeared_in() {
+        let mut m = TrayModel::new();
+        for (i, id) in ["a", "b", "c", "d", "e"].iter().enumerate() { m.apply(TrayEvent::Added(entry(id, &format!(":1.{i}")))); }
+        let ids = |m: &TrayModel| m.entries().iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        m.set_pinned(&["b".into(), "d".into()]);
+        assert_eq!(ids(&m), ["a", "c", "e"]);
+        m.set_pinned(&["a".into()]);
+        assert_eq!(ids(&m), ["b", "c", "d", "e"]);
+        assert!(!m.apply(TrayEvent::Changed(TrayEntry { title: "new".into(), ..entry("a", ":1.0") })), "a pinned item's news changes no cell");
+        m.set_pinned(&[]);
+        assert_eq!(ids(&m), ["a", "b", "c", "d", "e"]);
+        assert_eq!(m.entries()[0].title, "new");
     }
 
     #[test]

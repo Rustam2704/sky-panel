@@ -206,6 +206,18 @@ pub fn load_cache(path: &Path) -> Option<Value> {
     valid(&data, true).then_some(data)
 }
 
+/// The key of the cache that holds the coordinates its forecast was asked for.
+const FETCHED_FOR: &str = "fetched_for";
+
+/// The cache, when it is the forecast of the place chosen now: after another place was chosen and its forecast could not be fetched, the
+/// old place's numbers are not shown under the new name. A cache without coordinates (written before they were kept) counts as current.
+pub fn load_place_cache(paths: &Paths) -> Option<Value> {
+    let data = load_cache(&paths.cache)?;
+    let (lat, lon) = read_lat_lon(&paths.location);
+    let current = data.get(FETCHED_FOR).is_none_or(|at| at.get(0).and_then(Value::as_f64) == Some(lat) && at.get(1).and_then(Value::as_f64) == Some(lon));
+    current.then_some(data)
+}
+
 /// `retry_state()`: the parsed `.retry` file; `None` (the original's `{}`) when unreadable or not JSON. A JSON value that is not an
 /// object is kept: it is truthy (offline) in the original too.
 pub fn retry_state(path: &Path) -> Option<Value> {
@@ -318,7 +330,7 @@ pub struct State {
 
 impl State {
     pub fn load(paths: &Paths) -> State {
-        State { cache: load_cache(&paths.cache), retry: retry_state(&paths.retry) }
+        State { cache: load_place_cache(paths), retry: retry_state(&paths.retry) }
     }
 
     pub fn reading(&self) -> Option<Reading> {
@@ -503,6 +515,7 @@ pub fn fetch(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<Va
     }
     if let Some(obj) = data.as_object_mut() {
         obj.insert("fetched".into(), float_value(now()));
+        obj.insert(FETCHED_FOR.into(), Value::from(vec![float_value(lat), float_value(lon)]));
     }
     std::fs::create_dir_all(paths.cache_dir()).map_err(|e| e.to_string())?;
     write_replace(&paths.cache, &dumps(&data)).map_err(|e| e.to_string())?;
@@ -720,6 +733,10 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
                 let result = fetch_now(&paths, http.as_ref(), &*now, false);
                 let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
                 crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
+                // the first forecast of a place chosen while it could not be fetched: "Auto" follows it now
+                if matches!(result, Ok(Fetched::Done)) && state.cache.is_none() {
+                    super::zone_auto::follow(&paths, &super::time_menu::SystemRunner);
+                }
                 if !matches!(result, Ok(Fetched::Busy)) {
                     continue;
                 }

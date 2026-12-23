@@ -380,6 +380,9 @@ fn pictures_are_byte_equal_to_the_qtsvg_references() {
         if changed.contains(label) {
             continue; // The original Qt picture has no bolt reference at this level.
         }
+        if label.contains("panel-battery-bolt-") {
+            continue; // the bolt's frames are the panel's own since 16.12: 24 of another drawing, no reference has them
+        }
         let svg = labels.get(label).unwrap_or_else(|| panic!("no replayed file for {label}"));
         for scale in ["1.0", "1.4"] {
             let d = qt_diff(p, scale, svg);

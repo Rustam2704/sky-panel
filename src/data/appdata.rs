@@ -84,7 +84,7 @@ fn parse_entry(text: &str, locales: &[String]) -> Option<HashMap<String, String>
         let Some((key, value)) = line.split_once('=') else { continue };
         let (key, value) = (key.trim(), value.trim());
         // localized keys keep their suffix; the plain ones win only when no localized one matches
-        map.entry(key.to_string()).or_insert_with(|| value.to_string());
+        map.entry(key.to_string()).or_insert_with(|| unescape(value));
     }
     if !in_entry && map.is_empty() {
         return None;
@@ -99,6 +99,31 @@ fn parse_entry(text: &str, locales: &[String]) -> Option<HashMap<String, String>
         }
     }
     Some(map)
+}
+
+/// The escapes of a desktop entry's string (`\s`, `\n`, `\t`, `\r`, `\\`), undone before anything reads the value; another backslash stays.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn truthy(map: &HashMap<String, String>, key: &str) -> bool {
@@ -221,11 +246,11 @@ impl ServiceDb {
         self.dirs.iter().map(|d| d.join(file)).find(|p| p.is_file())
     }
 
-    /// A service for a `.desktop` file that is not in the database (`new KService(path)`).
+    /// A service for a `.desktop` file that is not in the database (`new KService(path)`). It has no menu id: `applications:<file name>`
+    /// would name an application that is not there (or another one of the same file name); its URL is the file's.
     pub fn read_file(&self, path: &Path) -> Option<Service> {
         let text = fs::read_to_string(path).ok()?;
-        let file = path.file_name()?.to_string_lossy().into_owned();
-        service_from_text(&file, path, &text, &self.locales)
+        service_from_text("", path, &text, &self.locales)
     }
 }
 
@@ -533,19 +558,21 @@ pub fn without_query(url: &str) -> String {
 /// `launcherUrlsMatch(a, b, IgnoreQueryItems)` (`tasktools.cpp:405-440`): equal apart from the query, after a local `.desktop` file is
 /// resolved to its `applications:<menuId>` URL.
 pub fn launcher_urls_match(db: &ServiceDb, a: &str, b: &str) -> bool {
-    let resolve = |url: &str| -> String {
-        let plain = without_query(url);
-        if let Some(path) = local_path(&plain)
-            && is_desktop_file(&path)
-        {
-            let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            if let Some(s) = db.by_menu_id(&file) {
-                return format!("applications:{}", s.menu_id);
-            }
+    resolved_launcher_url(db, a) == resolved_launcher_url(db, b)
+}
+
+/// The URL without its query; that of an installed application's `.desktop` file as `applications:<menuId>`.
+pub fn resolved_launcher_url(db: &ServiceDb, url: &str) -> String {
+    let plain = without_query(url);
+    if let Some(path) = local_path(&plain)
+        && is_desktop_file(&path)
+    {
+        let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(s) = db.by_menu_id(&file) {
+            return format!("applications:{}", s.menu_id);
         }
-        plain
-    };
-    resolve(a) == resolve(b)
+    }
+    plain
 }
 
 #[cfg(test)]

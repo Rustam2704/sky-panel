@@ -110,9 +110,12 @@ fn version_at_least(version: &str, wanted: (u32, u32)) -> bool {
 /// profile in access-point mode.
 pub fn active(raw: &NmData) -> Option<&NmActive> {
     let config = &raw.hotspot_config;
+    // the path in the file outlives its connection, and NetworkManager gives the same path out again after its own restart: only a
+    // Wi-Fi connection in access-point mode is a hotspot, whichever way it is found
     raw.actives.iter().find(|a| {
-        (!config.connection_path.is_empty() && a.path == config.connection_path)
-            || (a.id == config.name && a.kind == "802-11-wireless" && raw.profiles.iter().any(|p| p.path == a.connection_path && p.mode == "ap"))
+        (a.id == config.name || (!config.connection_path.is_empty() && a.path == config.connection_path))
+            && a.kind == "802-11-wireless"
+            && raw.profiles.iter().any(|p| p.path == a.connection_path && p.mode == "ap")
     })
 }
 

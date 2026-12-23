@@ -317,6 +317,24 @@ impl TextEngine {
             .map(|f| f.family.clone()))
     }
 
+    /// Load the font fontconfig has for `family` unless a face of it is loaded already. False: there is no such font.
+    pub fn ensure_family(&mut self, family: &str) -> bool {
+        let loaded = |files: &[LoadedFile]| files.iter().any(|f| f.family == family);
+        if loaded(&self.files) {
+            return true;
+        }
+        // the characters that mean something in a pattern are part of the name here
+        let name: String = family.chars().flat_map(|c| if matches!(c, '\\' | '-' | ':' | ',') { vec!['\\', c] } else { vec![c] }).collect();
+        for weight in ["regular", "bold"] {
+            if let Some(found) = fc::match_pattern(&self.fc, &format!("{name}:{weight}"))
+                && let Err(e) = self.load_face(&found.file, found.index)
+            {
+                crate::log::warn("font-load-failed", &[("family", family), ("error", &e.to_string())]);
+            }
+        }
+        loaded(&self.files)
+    }
+
     /// The family names of the loaded faces (first name of each face).
     pub fn families(&self) -> Vec<String> {
         self.fs

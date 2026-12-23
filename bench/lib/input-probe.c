@@ -1,5 +1,5 @@
 /* input-probe: reference Wayland client for the bench. Opens one 400x300 xdg_toplevel (shm buffer) at the compositor's choice of
- * position, binds wl_seat, follows capability changes and prints every pointer/touch event as `PROBE <event> ...` on stdout.
+ * position, binds wl_seat, follows capability changes and prints every pointer/touch/key event as `PROBE <event> ...` on stdout.
  * It proves an injection path (fake_input -> KWin seat -> client) independent of sky-panel.
  *   input-probe SECONDS            run for SECONDS, then exit */
 #define _GNU_SOURCE
@@ -13,7 +13,7 @@
 #include "xdg-shell-client.h"
 
 static struct wl_compositor *comp; static struct wl_shm *shm; static struct xdg_wm_base *wm; static struct wl_seat *seat;
-static struct wl_surface *surf; static struct wl_pointer *ptr; static struct wl_touch *touch; static int configured;
+static struct wl_surface *surf; static struct wl_pointer *ptr; static struct wl_touch *touch; static struct wl_keyboard *kbd; static int configured;
 static struct wl_buffer *buf;
 
 static void ping(void *d, struct xdg_wm_base *b, uint32_t s) { xdg_wm_base_pong(b, s); }
@@ -46,10 +46,19 @@ static void t_cancel(void *d, struct wl_touch *t) { printf("PROBE touch_cancel\n
 static void t_shape(void *d, struct wl_touch *t, int32_t i, wl_fixed_t a, wl_fixed_t b) {}
 static void t_orient(void *d, struct wl_touch *t, int32_t i, wl_fixed_t o) {}
 static const struct wl_touch_listener tl = { t_down, t_up, t_motion, t_frame, t_cancel, t_shape, t_orient };
+static void k_map(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t s) { close(fd); }
+static void k_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *su, struct wl_array *a) { printf("PROBE key_enter\n"); fflush(stdout); }
+static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *su) { printf("PROBE key_leave\n"); fflush(stdout); }
+static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t c, uint32_t st) { printf("PROBE key %u %u\n", c, st); fflush(stdout); }
+static void k_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) {}
+static void k_rep(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) {}
+static const struct wl_keyboard_listener kl = { k_map, k_enter, k_leave, k_key, k_mods, k_rep };
 static void s_caps(void *d, struct wl_seat *s, uint32_t c) {
     printf("PROBE seat_capabilities %u\n", c); fflush(stdout);
     if ((c & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &pl, NULL); }
     if (!(c & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_release(ptr); ptr = NULL; }
+    if ((c & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) { kbd = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kbd, &kl, NULL); }
+    if (!(c & WL_SEAT_CAPABILITY_KEYBOARD) && kbd) { wl_keyboard_release(kbd); kbd = NULL; }
     if ((c & WL_SEAT_CAPABILITY_TOUCH) && !touch) { touch = wl_seat_get_touch(s); wl_touch_add_listener(touch, &tl, NULL); }
     if (!(c & WL_SEAT_CAPABILITY_TOUCH) && touch) { wl_touch_release(touch); touch = NULL; }
 }

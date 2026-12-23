@@ -384,6 +384,10 @@ impl Hub {
         let start = {
             let mut entries = self.lock();
             let Some(entry) = entries.get_mut(key) else { return };
+            // a due time further ahead than one period is from before the clock was set back
+            if entry.due_ms > now_ms + i64::from(entry.spec.period_ms) + SLACK_MS {
+                entry.due_ms = now_ms;
+            }
             if now_ms + SLACK_MS < entry.due_ms {
                 return;
             }
@@ -561,5 +565,8 @@ mod tests {
         // after a sleep the due time is the next tick after now, not one period after the tick missed long ago
         hub.poll("test", 60_000);
         assert_eq!(hub.lock().get("test").unwrap().due_ms, 60_508);
+        // the clock set back by an hour: served at once and once a period from there, not after the hour
+        hub.poll("test", 10_000);
+        assert_eq!(hub.lock().get("test").unwrap().due_ms, 10_508);
     }
 }

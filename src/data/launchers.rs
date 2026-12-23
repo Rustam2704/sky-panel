@@ -605,8 +605,8 @@ impl Store {
         }
     }
 
-    /// Change the list the file holds NOW: `change` gets it and says whether it changed it. A file that is absent counts as `[]`
-    /// (and is created when `change` adds something). `external` tells that the file was not what the caller had seen. A file that is
+    /// Change the list the file holds NOW: `change` gets it and says whether it changed it. A file that is absent counts as
+    /// the default set, which is what the dock shows then (and is created when `change` changes it). `external` tells that the file was not what the caller had seen. A file that is
     /// not a list of strings is set aside first and `change` works on the default set (owner 11.11, P3-7); `Invalid` only when it
     /// could not be set aside.
     pub fn update(&self, change: impl FnOnce(&mut Vec<String>) -> bool) -> Result<Committed, WriteError> {
@@ -616,7 +616,8 @@ impl Store {
             return Err(WriteError::Invalid(why.clone()));
         }
         let external = self.seen().as_ref() != Some(&current);
-        let mut list = current.list().to_vec();
+        // no file yet: the dock shows the built-in list, and that is the list the change is made to
+        let mut list = if matches!(current, State::Absent) { Store::defaults() } else { current.list().to_vec() };
         if !change(&mut list) {
             return Ok(Committed { list, wrote: false, external });
         }
@@ -1189,6 +1190,17 @@ mod tests {
         assert_eq!(fs::read(dir.join("launchers.json.broken")).expect("kept"), JUNK);
         assert_eq!(fs::read_to_string(&store.paths().file).expect("seeded"), dumps(&Store::defaults()));
         assert_eq!(store.refresh(true), None);
+    }
+
+    /// Without a file the dock shows the default set: a change is made to that, not to an empty list.
+    #[test]
+    fn update_without_a_file_works_from_the_default_set() {
+        let (_dir, store) = broken_dir("absent");
+        let _ = fs::remove_file(&store.paths().file);
+        let first = Store::defaults()[0].clone();
+        let got = store.update(|l| remove(l, &first, &[NULL_UUID], &[])).expect("unpinned");
+        assert_eq!((got.list.clone(), got.wrote), (Store::defaults()[1..].to_vec(), true));
+        assert_eq!(fs::read_to_string(&store.paths().file).expect("file"), dumps(&got.list));
     }
 
     #[test]

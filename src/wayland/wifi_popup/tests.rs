@@ -492,11 +492,10 @@ fn what_the_on_screen_keyboard_types_goes_into_the_line_being_typed_and_nowhere_
 }
 
 #[test]
-fn the_click_that_closed_the_menu_does_not_reopen_it_and_the_keyboard_goes_back() {
+fn the_click_that_closed_the_menu_does_not_reopen_it() {
     assert!(toggled(false, false));
     assert!(!toggled(true, true));
     assert!(!toggled(false, true), "the press closed the menu: this click only finishes that press");
-    assert_eq!((interactivity(true), interactivity(false)), (2, 0));
 }
 
 /// Pictures of the menu for the owner's eyes (`cargo test -p sky-panel --lib wifi_popup -- --ignored`): fixtures and the live

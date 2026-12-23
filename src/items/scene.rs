@@ -59,6 +59,11 @@ impl SceneInputs {
     }
 }
 
+/// The tray applications that have their own icon on the bar now: they, and only they, are not in the hidden tray.
+pub fn inline_ids(items: &[EffItem]) -> Vec<String> {
+    items.iter().filter(|i| i.visible).filter_map(|i| i.sni_id.clone()).collect()
+}
+
 /// The panel's faces: Diablo and Diablo Cyr from `$SKY_FONT_DIR` or `~/.local/share/fonts` (where `tools/desktop.py` installs them).
 pub fn load_text_engine(env: &dyn Fn(&str) -> Option<String>) -> Result<TextEngine, String> {
     let dir = env("SKY_FONT_DIR")
@@ -227,7 +232,7 @@ impl Scene {
                 }
                 ("kickoff", _, Some(rects)) => {
                     let button = Rc::new(RefCell::new(TrayButton::new(rects, dpr, inputs.palette.text)));
-                    let pinned: Vec<String> = inputs.items.iter().filter_map(|i| i.sni_id.clone()).collect();
+                    let pinned = inline_ids(&inputs.items);
                     button.borrow_mut().set_pinned(&pinned);
                     tray = Some(TrayHandle { button: Rc::clone(&button), item: items.len() });
                     Box::new(TrayItem(button))

@@ -548,9 +548,12 @@ impl Panel {
 
     /// A new fire index / directory: sprites that were drawn may be gone, new ones may appear.
     pub fn set_fire(&mut self, assets: &FireAssets, env: &mut DrawEnv<'_>) {
-        if let Some(d) = self.draw.scene.as_mut().map(|s| s.set_fire(assets)).filter(|d| !d.is_empty()) {
+        let Some(scene) = self.draw.scene.as_mut() else { return };
+        let mut damage = scene.set_fire(assets);
+        damage.add_all(&scene.repaint_static(env.inputs.text.as_mut()));
+        if !damage.is_empty() {
             self.log_scene();
-            self.commit_damages(&d, env);
+            self.commit_damages(&damage, env);
         }
     }
 
@@ -583,6 +586,11 @@ impl Panel {
     /// Whether this press should flip the currently underlined item before its own menu reports closing.
     pub fn press_on_underlined_item(&self, button: Button, pos: (f64, f64)) -> bool {
         self.draw.interaction.as_ref().is_some_and(|i| i.press_on_underlined_item(button, pos))
+    }
+
+    /// Whether a button that went down on this panel is still down.
+    pub fn pressed(&self) -> bool {
+        self.draw.interaction.as_ref().is_some_and(super::input::Interaction::pressed)
     }
 
     /// Logical height of the surface (the last `configure`), 47 on the owner's panel.

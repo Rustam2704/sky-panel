@@ -110,7 +110,7 @@ fn activity_prefixed_launchers_survive_the_file() {
     let store = Store::new(paths.clone());
     let (a, b) = ("11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-aaaaaaaaaaaa");
     let known = list(&[a, b, "cccccccc-dddd-eeee-ffff-000000000000"]);
-    store.update(|l| launchers::add(l, "applications:x.desktop", &[a], &known)).unwrap();
+    store.update(|l| { l.clear(); launchers::add(l, "applications:x.desktop", &[a], &known) }).unwrap();
     store.update(|l| launchers::add(l, "applications:y.desktop", &[launchers::NULL_UUID], &known)).unwrap();
     store.update(|l| launchers::add(l, "applications:x.desktop", &[b], &known)).unwrap();
     let text = std::fs::read_to_string(&paths.file).unwrap();
@@ -348,10 +348,10 @@ fn edits_by_others_arrive_as_updates_and_our_own_writes_do_not() {
     assert!(c.wrote && c.list.len() == defaults.len() + 1, "the pin is added to the default set: {:?}", c.list);
     std::fs::remove_file(&paths.file).unwrap();
     assert_eq!(next(&rx).state, State::Absent);
-    // from absent a pin creates the file
+    // from absent a pin creates the file: the default set the dock shows then, and the pin
     let c = h.add("applications:g.desktop", &[]).unwrap();
     assert!(c.wrote && !c.external, "the watcher had delivered 'absent'");
-    assert_eq!(std::fs::read_to_string(&paths.file).unwrap(), launchers::dumps(&list(&["applications:g.desktop"])));
+    assert_eq!(std::fs::read_to_string(&paths.file).unwrap(), launchers::dumps(&[defaults, list(&["applications:g.desktop"])].concat()));
     h.stop();
 }
 

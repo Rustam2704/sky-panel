@@ -246,6 +246,11 @@ impl App {
         self.dock.rows_of(&TargetId::Dock(output.to_string())).iter().find(|r| r.index == row).map(|r| r.key.clone())
     }
 
+    /// A popup of the panel that holds a grab is open: a menu of the dock, of the tray or of an item.
+    pub(crate) fn popup_grabbed(&self) -> bool {
+        self.surfaces.menu_surface().is_some() || self.tray.is_open() || self.dock.ui.menu.is_some() || self.dock.ui.wmenu.is_some()
+    }
+
     pub(crate) fn dock_ids(&self) -> Vec<String> {
         self.windows.as_ref().map(|c| c.model.desktops.ids().iter().map(|s| s.to_string()).collect()).unwrap_or_default()
     }
@@ -482,6 +487,11 @@ impl App {
             return;
         };
         let mut list = self.dock.launcher_list().to_vec();
+        // one application is one launcher, whichever way its URL is written (a dropped `.desktop` file is stored as `file:`, its row
+        // is `applications:`): what is stored already is found by what it stands for, and new entries get the resolved form
+        let stored = list.iter().map(|text| launchers::Entry::parse(text).url).find(|have| crate::data::appdata::launcher_urls_match(self.dock.db(), have, url));
+        let resolved = stored.unwrap_or_else(|| crate::data::appdata::resolved_launcher_url(self.dock.db(), url));
+        let url = resolved.as_str();
         let changed = if add {
             launchers::add(&mut list, url, &[launchers::NULL_UUID], &[])
         } else {

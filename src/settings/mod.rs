@@ -285,6 +285,9 @@ impl Item {
     }
 }
 
+/// The items whose menus have rows with a picture of the user's choice.
+pub const MENU_ICON_KINDS: [&str; 3] = ["battery", "audio", "wifi"];
+
 /// The `menu_icons` object of an item as written in the file.
 fn menu_icons_value(map: &BTreeMap<String, String>) -> Value {
     Value::Object(map.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect())
@@ -720,7 +723,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: None,
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
                 week_numbers: !(kind == "date" && matches!(obj_get(item, "week_numbers"), Some(Value::Bool(false)))),
-                menu_icons: if matches!(kind, "battery" | "audio") { menu_icons_of(item) } else { BTreeMap::new() },
+                menu_icons: if MENU_ICON_KINDS.contains(&kind) { menu_icons_of(item) } else { BTreeMap::new() },
             });
         } else if kind == "command" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -1285,6 +1288,11 @@ mod tests {
         let audio = rows.iter().find(|r| r.kind == "audio").expect("audio row");
         assert_eq!(audio.menu_icons.get("touchpad").map(String::as_str), Some("sky:touchpad"));
         assert!(audio.to_value().get("menu_icons").is_some());
+        // every slot the settings window offers belongs to an item that keeps it
+        for kind in MENU_ICON_KINDS {
+            let items = read_items(&format!(r#"{{"kind": "{kind}", "menu_icons": {{"hotspot": "sky:x"}}}}"#));
+            assert_eq!(items.iter().find(|i| i.kind.name() == kind).expect(kind).menu_icons.len(), 1, "{kind}");
+        }
         assert!(rows.iter().filter(|r| r.kind != "audio").all(|r| r.to_value().get("menu_icons").is_none()));
     }
 

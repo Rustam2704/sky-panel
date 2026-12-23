@@ -462,8 +462,8 @@ enum Pending {
     Activate { key: String, x: i32, y: i32 },
     /// `AboutToShow(parent)` of a menu fetch: any answer lets `GetLayout` follow
     AboutToShow { key: String, path: String, parent: i32 },
-    /// `GetLayout(parent, -1, [])`
-    Layout { key: String, parent: i32 },
+    /// `GetLayout(parent, -1, [])`; `again`: the menu changed while the answer was on its way, it is asked for once more after it
+    Layout { key: String, path: String, parent: i32, again: bool },
 }
 
 impl Pending {
@@ -783,11 +783,17 @@ impl Worker<'_> {
                 // any case (`DBusMenuImporter::updateMenu` -> `slotAboutToShowDBusCallFinished` -> `sendGetLayoutDBusCall`)
                 let Some((service, _)) = split_key(&key) else { return Ok(()) };
                 let names: Vec<&str> = Vec::new();
-                if let Err(e) = self.ask(Pending::Layout { key: key.clone(), parent }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names)) {
+                if let Err(e) = self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names)) {
                     (self.emit)(HostEvent::Menu { key, event: menu::MenuEvent::Failed(e.to_string()) });
                 }
             }
-            Pending::Layout { key, parent } => {
+            Pending::Layout { key, path, parent, again } => {
+                if again && !failed
+                    && let Some((service, _)) = split_key(&key)
+                {
+                    let names: Vec<&str> = Vec::new();
+                    self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names))?;
+                }
                 let event = if failed {
                     menu::MenuEvent::Failed(error)
                 } else {
@@ -987,6 +993,28 @@ impl Host {
         let tracked = Pending::AboutToShow { key: key.to_string(), path: menu_path.to_string(), parent };
         if let Err(e) = self.shared.send(Some(tracked), service, menu_path, MENU_IFACE, "AboutToShow", &(parent,)) {
             (self.emit)(HostEvent::Menu { key: key.to_string(), event: menu::MenuEvent::Failed(e.to_string()) });
+        }
+    }
+
+    /// The item said its open menu changed: the layout is read again, without `AboutToShow` (`DBusMenuImporter::slotLayoutUpdated` ->
+    /// `sendGetLayoutDBusCall`; an application that changes its menu on `AboutToShow` would answer each reading with the next
+    /// change). One reading at a time: any number of changes during it is one more after it.
+    pub fn refresh_menu(&self, key: &str, menu_path: &str) {
+        let Some((service, _)) = split_key(key) else { return };
+        for call in self.shared.pending().values_mut() {
+            match call {
+                Pending::AboutToShow { key: k, parent: 0, .. } if k == key => return,
+                Pending::Layout { key: k, parent: 0, again, .. } if k == key => {
+                    *again = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let tracked = Pending::Layout { key: key.to_string(), path: menu_path.to_string(), parent: 0, again: false };
+        let names: Vec<&str> = Vec::new();
+        if let Err(e) = self.shared.send(Some(tracked), service, menu_path, MENU_IFACE, "GetLayout", &(0i32, -1i32, names)) {
+            log::warn("tray-menu", &[("state", "refresh-failed"), ("key", key), ("error", &e.to_string())]);
         }
     }
 

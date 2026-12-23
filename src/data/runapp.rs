@@ -104,6 +104,18 @@ pub fn exec_argv_urls(exec: &str, service: &Service, urls: &[String]) -> Vec<Str
                 quoted = !quoted;
                 started = true;
             }
+            // outside double quotes the line follows the shell (`KShell::splitArgs`): '...' is taken as it is, a backslash takes the
+            // next character as it is
+            '\'' if !quoted => {
+                started = true;
+                for n in chars.by_ref().take_while(|n| *n != '\'') {
+                    word.push(n);
+                }
+            }
+            '\\' if !quoted => {
+                started = true;
+                word.extend(chars.next());
+            }
             '\\' if quoted => {
                 if let Some(&n) = chars.peek()
                     && matches!(n, '"' | '`' | '$' | '\\')
@@ -635,6 +647,22 @@ mod tests {
 
     fn argv(exec: &str) -> Vec<String> {
         exec_argv(exec, &service(exec))
+    }
+
+    /// Outside double quotes the line follows the shell: '...' is one word, a backslash keeps the next character. The entry's own
+    /// escapes are undone before that (Wine writes four backslashes for one).
+    #[test]
+    fn single_quotes_and_backslashes_outside_quotes_follow_the_shell() {
+        assert_eq!(argv("sh -c 'a b' c"), ["sh", "-c", "a b", "c"]);
+        assert_eq!(argv("a ''"), ["a", ""]);
+        let dir = crate::scratch::ScratchDir::new("exec-escapes");
+        let entry = |line: &str| {
+            fs::write(dir.join("x.desktop"), format!("[Desktop Entry]\nType=Application\nName=X\nExec={line}\n")).expect("entry");
+            let db = ServiceDb::scan(vec![dir.to_path_buf()], Vec::new());
+            argv(&db.by_menu_id("x.desktop").expect("scanned").exec)
+        };
+        assert_eq!(entry(r#"env WINEPREFIX="/h/.wine" wine C:\\\\Start\\ Menu\\\\X.lnk"#), ["env", "WINEPREFIX=/h/.wine", "wine", r"C:\Start Menu\X.lnk"]);
+        assert_eq!(entry(r#"/bin/sh -c "\\$SHELL -i -c 'x y'""#), ["/bin/sh", "-c", "$SHELL -i -c 'x y'"]);
     }
 
     fn with(exec: &str, urls: &[&str]) -> Vec<String> {

@@ -280,6 +280,11 @@ impl Interaction {
         std::mem::take(&mut self.rehover)
     }
 
+    /// Whether a button (or a finger) that went down on this panel is still down.
+    pub fn pressed(&self) -> bool {
+        self.pressed.iter().any(Option::is_some)
+    }
+
     pub fn hovered(&self, source: Source) -> Option<usize> {
         self.hover[source.index()]
     }

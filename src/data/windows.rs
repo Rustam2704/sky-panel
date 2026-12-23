@@ -431,6 +431,22 @@ impl Model {
         self.active_window().and_then(|u| self.window(u)).is_some_and(|w| w.app_id == SHELL_APP_ID && self.skip_taskbar(w))
     }
 
+    /// The window to work in after a menu of the panel closed: the one active last of those that are in sight (not minimized, on the
+    /// current desktop of its screen); none while the desktop is shown. A popup of plasmashell is no window to return to.
+    pub fn last_used(&self, screens: &[Screen]) -> Option<&str> {
+        if self.showing_desktop() {
+            return None;
+        }
+        let in_sight = Filter { by_current_virtual_desktop: true, not_minimized: true, skip_taskbar: false, demanding_skips_filters: false, ..Filter::default() };
+        self.windows
+            .iter()
+            .filter(|w| self.accepts(w, &in_sight, screens))
+            .filter(|w| !(w.app_id == SHELL_APP_ID && self.skip_taskbar(w)))
+            .filter_map(|w| Some((w.last_activated?, w)))
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, w)| w.uuid.as_str())
+    }
+
     /// `SkipTaskbar`: the flag, or the window is a transient (has a leader) (:996).
     pub fn skip_taskbar(&self, w: &Window) -> bool {
         w.flag(state::SKIPTASKBAR) || w.parent.is_some()
@@ -1177,6 +1193,25 @@ mod tests {
         assert!(!m.shell_popup_active(), "plasmashell's settings window has a taskbar entry");
         ev(&mut m, "{tool}", WindowEvent::State(state::SKIPTASKBAR | state::ACTIVE));
         assert!(!m.shell_popup_active(), "another program's window without a taskbar entry");
+    }
+
+    #[test]
+    fn a_closed_menu_returns_to_the_window_used_last_that_is_in_sight() {
+        let mut m = Model::new();
+        let sc = [Screen { name: "A".into(), rect: Rect::new(0, 0, 100, 100) }];
+        assert_eq!(m.last_used(&sc), None, "no window");
+        for (at, id) in ["{old}", "{mid}", "{new}"].into_iter().enumerate() {
+            win(&mut m, id, "foot", 0);
+            m.apply(Event::Window { uuid: id.into(), event: WindowEvent::State(state::ACTIVE) }, 1000 + at as u64);
+            m.apply(Event::Window { uuid: id.into(), event: WindowEvent::State(0) }, 1000 + at as u64);
+        }
+        win(&mut m, "{never}", "foot", 0);
+        assert_eq!(m.last_used(&sc), Some("{new}"));
+        // minimized while the menu was open; a popup of plasmashell used later is not a place to return to
+        ev(&mut m, "{new}", WindowEvent::State(state::MINIMIZED));
+        win(&mut m, "{launcher}", SHELL_APP_ID, state::SKIPTASKBAR);
+        m.apply(Event::Window { uuid: "{launcher}".into(), event: WindowEvent::State(state::SKIPTASKBAR | state::ACTIVE) }, 2000);
+        assert_eq!(m.last_used(&sc), Some("{mid}"));
     }
 
     #[test]

@@ -217,6 +217,8 @@ pub struct TrayCtl {
     grid: Option<GridPopup>,
     menu: Option<MenuPopup>,
     pending_menu: Option<PendingMenu>,
+    /// the menu the latest press on a panel closed: the click of that press on the icon the menu hung from only closes it
+    pressed_shut: Option<(String, u32, MenuParent)>,
     last_origin: Option<Origin>,
     /// an item's picture changed (a new icon, another status) since the grid was last repainted
     dirty: bool,
@@ -242,6 +244,7 @@ impl TrayCtl {
             grid: None,
             menu: None,
             pending_menu: None,
+            pressed_shut: None,
             last_origin: None,
             dirty: false,
             tokens: HashMap::new(),
@@ -292,10 +295,7 @@ impl TrayCtl {
     pub fn set_pinned(&mut self, ids: &[String]) {
         if self.pinned == ids { return; }
         self.pinned = ids.to_vec();
-        let mut model = TrayModel::new();
-        model.set_pinned(ids);
-        for data in self.items.values() { model.apply(TrayEvent::Added(data.entry())); }
-        self.model = model;
+        self.model.set_pinned(ids);
         self.dirty = true;
     }
 
@@ -482,6 +482,7 @@ impl TrayCtl {
     /// another program. `on_open_chevron`: the press is on the chevron of the open grid, whose click closes it (`tray_click`):
     /// closed here, the same click would open it again.
     pub fn panel_press(&mut self, on_open_chevron: bool) -> Outcome {
+        self.pressed_shut = self.menu.as_ref().map(|m| (m.key.clone(), m.panel, m.parent.clone()));
         if on_open_chevron {
             return Outcome::default();
         }
@@ -631,10 +632,17 @@ impl TrayCtl {
         }
         let mut grew = false;
         let mut changed = dirty;
+        let mut tips = Vec::new();
         if let Some(g) = self.grid.as_mut() {
+            let hovered = g.grid.hover().and_then(|cell| Some((cell, g.grid.key_at(cell)?.to_string())));
             let (c, shape) = g.grid.sync(&keys);
             changed |= c;
             grew = shape == Shape::Grown;
+            // the item under a still pointer went away: its tooltip goes with it, and one that took its cell shows its own
+            if let Some((cell, key)) = hovered.filter(|(cell, key)| g.grid.key_at(*cell) != Some(key)) {
+                tips.push(TipChange::Leave { panel: g.panel, key });
+                tips.extend(self.tip_changes(None, Some(cell)));
+            }
         }
         if grew {
             let ok = match (self.grid.as_mut(), env.globals()) {
@@ -646,13 +654,15 @@ impl TrayCtl {
                 _ => false,
             };
             if !ok {
-                return self.close_grid("resize-unsupported");
+                let closed = self.close_grid("resize-unsupported");
+                tips.extend(closed.tips);
+                return Outcome { tips, ..closed };
             }
         }
         if changed {
             self.draw_grid(env);
         }
-        Outcome::default()
+        Outcome { closed_panel: None, tips }
     }
 
     // ------------------------------------------------------------------------------------------------ input
@@ -842,7 +852,7 @@ impl TrayCtl {
                 if self.menu.as_ref().is_some_and(|m| m.key == key)
                     && let (Some(host), Some(m)) = (self.host.as_ref(), self.menu.as_ref())
                 {
-                    host.fetch_menu(key, &m.path, 0);
+                    host.refresh_menu(key, &m.path);
                 }
             }
         }
@@ -897,6 +907,9 @@ impl TrayCtl {
     }
 
     fn request_menu(&mut self, key: &str, path: &str, panel: u32, parent: MenuParent) {
+        if self.pressed_shut.take().is_some_and(|(k, p, from)| k == key && p == panel && same_menu_parent(&from, &parent)) {
+            return;
+        }
         if let Some(menu) = self.menu.as_ref() {
             let toggle = menu.key == key && menu.panel == panel && same_menu_parent(&menu.parent, &parent);
             self.close_menu(if toggle { "toggle" } else { "other-item" });
@@ -1161,7 +1174,7 @@ impl App {
             self.tray_with_env(|t, env| t.activate_failed(env, &key, x, y, &layer, scale120));
             return;
         }
-        let pins: Vec<String> = self.inputs.items.iter().filter(|i| i.visible).filter_map(|i| i.sni_id.clone()).collect();
+        let pins = crate::items::scene::inline_ids(&self.inputs.items);
         self.tray.set_pinned(&pins);
         let Some(tev) = self.tray.host_event(event) else { return };
         let mut closed = None;

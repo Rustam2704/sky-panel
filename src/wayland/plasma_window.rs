@@ -164,6 +164,8 @@ pub struct WindowsClient {
     dump: Option<PathBuf>,
     startup_config: StartupConfig,
     pending_events: Vec<Event>,
+    /// a window was asked to come forward or to go (see [`WindowsClient::take_activation_asked`])
+    activation_asked: std::cell::Cell<bool>,
 }
 
 impl WindowsClient {
@@ -214,6 +216,7 @@ impl WindowsClient {
             dump: env("SKY_DUMP_WINDOWS").filter(|p| !p.is_empty()).map(PathBuf::from),
             startup_config,
             pending_events: Vec::new(),
+            activation_asked: std::cell::Cell::new(false),
         })
     }
 
@@ -262,6 +265,7 @@ impl WindowsClient {
     /// request goes down the chain of transient children (`d->transients.key(window)`: the library takes whichever child its hash
     /// holds first, here the first in model order: M-3.1-2).
     pub fn activate(&self, uuid: &str) {
+        self.activation_asked.set(true);
         let mut target = uuid.to_string();
         let children = |of: &str| -> Vec<&Window> { self.model.windows().iter().filter(|w| w.parent.as_deref() == Some(of)).collect() };
         if let Some(demanding) = children(uuid).into_iter().find(|c| c.state & state::DEMANDS_ATTENTION != 0) {
@@ -281,6 +285,12 @@ impl WindowsClient {
         }
     }
 
+    /// Whether a request since the last call chose which window is active next (activate, minimize, ...): the user's choice stands
+    /// then, and a closing menu gives the keyboard to nobody else.
+    pub fn take_activation_asked(&self) -> bool {
+        self.activation_asked.take()
+    }
+
     pub fn close(&self, uuid: &str) {
         if let Some(p) = self.window_proxy(uuid) {
             p.close();
@@ -289,6 +299,7 @@ impl WindowsClient {
 
     /// `requestToggleMinimized` (:1085-1098).
     pub fn toggle_minimized(&self, uuid: &str) {
+        self.activation_asked.set(true);
         self.toggle(uuid, state::MINIMIZED);
     }
 
@@ -449,6 +460,7 @@ impl WindowsClient {
             dump: None,
             startup_config: StartupConfig::default(),
             pending_events: Vec::new(),
+            activation_asked: std::cell::Cell::new(false),
         }
     }
 

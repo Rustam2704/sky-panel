@@ -164,9 +164,9 @@ pub trait MenuBody {
 pub struct OwnMenus {
     open: Option<(MenuKind, MenuWindow, u32)>,
     generation: u32,
-    /// The menu that was open when the panel was pressed: that press closed it, and the click it ends must not open the same
-    /// menu again. A click on the other menu's item opens that other menu.
-    pub open_at_press: Option<MenuKind>,
+    /// The menu that was open when a panel was pressed, and the panel it was open on: that press closed it, and the click it ends
+    /// must not open the same menu again there. A click on another item, or on another panel, opens that menu.
+    pub open_at_press: Option<(MenuKind, u32)>,
     pub power: PowerMenu,
     pub audio: AudioMenu,
     pub session: SessionMenu,
@@ -180,6 +180,8 @@ impl OwnMenus {
     pub fn is_open(&self) -> bool { self.open.is_some() }
     pub fn kind(&self) -> Option<MenuKind> { self.open.as_ref().map(|o| o.0) }
     pub fn panel(&self) -> Option<u32> { self.open.as_ref().map(|o| o.2) }
+    /// The open menu and its panel.
+    pub fn open_on(&self) -> Option<(MenuKind, u32)> { self.open.as_ref().map(|o| (o.0, o.2)) }
     pub fn anchor(&self) -> Option<i32> { self.open.as_ref().map(|o| o.1.anchor()) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
@@ -326,13 +328,15 @@ impl App {
         self.own_menu_after(changed, after);
     }
     pub(crate) fn toggle_own_menu(&mut self, kind: MenuKind, at: usize, anchor: i32) {
-        let was = self.own_menus.kind().or(self.own_menus.open_at_press);
+        let Some(panel) = self.panels.get(at).map(|p| p.id) else { return };
+        // only the menu of this panel: the click on the item of another screen opens the menu there
+        let was = self.own_menus.open.as_ref().map(|o| (o.0, o.2)).or(self.own_menus.open_at_press).filter(|w| w.1 == panel).map(|w| w.0);
         self.close_own_menu();
         if !opens(was, kind) { return; }
         let Some(panel) = self.panels.get(at) else { return };
         let Some(placement) = panel.placement() else { return };
         let origin = self.origin_of(panel);
-        let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
+        let (id, layer) = (panel.id, panel.layer().clone());
         let panel_size = (placement.logical.0 as i32, placement.logical.1 as i32);
         self.close_wifi();
         if kind == MenuKind::Audio { self.own_menu_audio_state(); }
@@ -372,14 +376,12 @@ impl App {
         // the size is measured with the menus' `Ui`; without it there is no picture either, and the body is told it did not open
         let Some(ui) = self.surfaces.menu_mut().1 else { body.closed(); return };
         let size = body.size(ui);
-        layer.set_keyboard_interactivity(super::wifi_popup::interactivity(true));
-        surface.commit();
+        self.take_keyboard(at);
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
         self.own_menus.generation = self.own_menus.generation.wrapping_add(1);
         let Some(window) = MenuWindow::open(&mut env, &layer, anchor, panel_size, size, f64::from(placement.scale120) / 120.0, self.own_menus.generation) else {
             self.own_menus.body(kind).closed();
-            layer.set_keyboard_interactivity(super::wifi_popup::interactivity(false));
-            surface.commit();
+            self.drop_keyboard(id);
             return;
         };
         self.own_menus.open = Some((kind, window, id));
@@ -414,10 +416,7 @@ impl App {
         self.sync_text_input();
         window.close();
         self.panel_menu(None);
-        if let Some(panel) = self.panels.iter().find(|p| p.id == id) {
-            panel.layer().set_keyboard_interactivity(super::wifi_popup::interactivity(false));
-            panel.surface().commit();
-        }
+        self.drop_keyboard(id);
         if kind == MenuKind::Time { self.sync_timers(); }
     }
 }

@@ -322,8 +322,10 @@ struct NvmlLib {
 
 impl NvmlLib {
     fn open() -> Option<NvmlLib> {
-        let handle = DlHandle(unsafe { libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) });
-        if handle.0.is_null() { return None; }
+        let raw = unsafe { libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        // no library: nothing to close either (`dlclose(NULL)` crashes)
+        if raw.is_null() { return None; }
+        let handle = DlHandle(raw);
         let init_ptr = unsafe { libc::dlsym(handle.0, c"nvmlInit_v2".as_ptr()) };
         let shutdown_ptr = unsafe { libc::dlsym(handle.0, c"nvmlShutdown".as_ptr()) };
         let device_ptr = unsafe { libc::dlsym(handle.0, c"nvmlDeviceGetHandleByPciBusId_v2".as_ptr()) };
