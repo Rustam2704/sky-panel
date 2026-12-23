@@ -69,6 +69,8 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     export XDG_RUNTIME_DIR=$run_dir/runtime XDG_CONFIG_HOME=$run_dir/config XDG_DATA_HOME=$run_dir/data XDG_CACHE_HOME=$run_dir/cache
     export XDG_STATE_HOME=$run_dir/state
     export HOME=$run_dir/home
+    # Qt sends its messages to the USER'S journal when stderr is a file; the run's own logs are where they belong
+    export QT_FORCE_STDERR_LOGGING=1
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$HOME" "$run_dir/bin"
     # the fire sheets the panel reads from ~/.local/share/sky-desktop/fire (sky-genmond cuts them on the owner's machine): a copy, so
     # the private HOME has them and nothing in the bench can write into the owner's
