@@ -8,8 +8,9 @@
 //!   owner changes, and on every appearance calls `RegisterStatusNotifierHost(name)` and reads `RegisteredStatusNotifierItems`;
 //!   `StatusNotifierItemRegistered/Unregistered` add and remove items; a watcher that disappears removes all items
 //!   (`removeAllSNIServices`). Item strings are always `service/path` (an item without a `/` is invalid, ctor of the source).
-//! * `StatusNotifierItemSource::refresh`: `Properties.GetAll("org.kde.StatusNotifierItem")` after `NewTitle`, `NewIcon`,
-//!   `NewAttentionIcon`, `NewOverlayIcon`, `NewToolTip`, `NewStatus`, `NewMenu`; an icon is the `IconName` when non-empty, else the
+//! * `StatusNotifierItemSource::refresh`: `Properties.GetAll("org.kde.StatusNotifierItem")` once per item; after that `NewTitle`,
+//!   `NewIcon`, `NewAttentionIcon`, `NewOverlayIcon`, `NewToolTip`, `NewStatus`, `NewMenu` each read with `Properties.Get` only what
+//!   they announce ([`Prop::announced_by`]; the original reads everything again, pictures included); an icon is the `IconName` when non-empty, else the
 //!   `IconPixmap`; the attention icon the same way; `IconThemePath` adds a search directory; a missing `Title` takes the tooltip
 //!   title (the Discord case).
 //! * `SystemTray::activate` / `secondaryActivate` / `openContextMenu`: ask for an xdg-activation token, call
@@ -37,7 +38,7 @@ pub mod icon;
 pub mod menu;
 pub mod popup;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -206,7 +207,7 @@ fn pixmaps_of(v: &Value<'_>) -> Vec<Argb> {
 /// A `GetAll("org.kde.StatusNotifierItem")` reply (`a{sv}`). The three pixmap properties are decoded straight into [`Argb`]: a
 /// generic [`Value`] would hold every byte of their `ay` as a value of its own (and [`OwnedValue`] copies it once more), ~18 000
 /// values for a 48x48 icon and its attention icon, on every `NewIcon`. Every other property stays a value.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ItemProps {
     pub values: HashMap<String, OwnedValue>,
     pub icon: Vec<Argb>,
@@ -258,6 +259,11 @@ impl<'de> serde::Deserialize<'de> for ItemProps {
 /// value ([`pixmaps_of`]); anything else holds no pixmap.
 struct PixmapVariant(Vec<Argb>);
 
+/// The body of a `Properties.Get` reply is one variant.
+impl zbus::zvariant::Type for PixmapVariant {
+    const SIGNATURE: &'static zbus::zvariant::Signature = &zbus::zvariant::Signature::Variant;
+}
+
 impl<'de> serde::Deserialize<'de> for PixmapVariant {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Variant;
@@ -292,6 +298,10 @@ impl<'de> serde::Deserialize<'de> for PixmapVariant {
 /// (as a generic value each byte of its `ay` was a value of its own, on every `NewToolTip`); another structure value by
 /// value; anything else holds no tooltip.
 struct TooltipVariant((String, String));
+
+impl zbus::zvariant::Type for TooltipVariant {
+    const SIGNATURE: &'static zbus::zvariant::Signature = &zbus::zvariant::Signature::Variant;
+}
 
 impl<'de> serde::Deserialize<'de> for TooltipVariant {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -363,6 +373,74 @@ pub fn parse_props(key: &str, props: ItemProps) -> ItemData {
     }
 }
 
+/// A property that a signal of an item announces as changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Prop {
+    Title,
+    IconName,
+    IconPixmap,
+    IconThemePath,
+    AttentionIconName,
+    AttentionIconPixmap,
+    OverlayIconName,
+    OverlayIconPixmap,
+    ToolTip,
+    Status,
+    Menu,
+}
+
+impl Prop {
+    /// What the signal `member` of `org.kde.StatusNotifierItem` says has changed; empty for another signal.
+    fn announced_by(member: &str) -> &'static [Prop] {
+        match member {
+            "NewTitle" => &[Prop::Title],
+            "NewIcon" => &[Prop::IconName, Prop::IconPixmap, Prop::IconThemePath],
+            "NewAttentionIcon" => &[Prop::AttentionIconName, Prop::AttentionIconPixmap],
+            "NewOverlayIcon" => &[Prop::OverlayIconName, Prop::OverlayIconPixmap],
+            "NewToolTip" => &[Prop::ToolTip],
+            "NewStatus" => &[Prop::Status],
+            "NewMenu" => &[Prop::Menu],
+            _ => &[],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Prop::Title => "Title",
+            Prop::IconName => "IconName",
+            Prop::IconPixmap => "IconPixmap",
+            Prop::IconThemePath => "IconThemePath",
+            Prop::AttentionIconName => "AttentionIconName",
+            Prop::AttentionIconPixmap => "AttentionIconPixmap",
+            Prop::OverlayIconName => "OverlayIconName",
+            Prop::OverlayIconPixmap => "OverlayIconPixmap",
+            Prop::ToolTip => "ToolTip",
+            Prop::Status => "Status",
+            Prop::Menu => "Menu",
+        }
+    }
+}
+
+impl ItemProps {
+    /// Put the answer to one `Get` into the record. `None` (an error reply) and a value that cannot be read leave the property
+    /// absent, as a key missing from `GetAll` is.
+    fn set(&mut self, prop: Prop, body: Option<&zbus::message::Body>) {
+        let pixmaps = || body.and_then(|b| b.deserialize::<PixmapVariant>().ok()).map(|p| p.0).unwrap_or_default();
+        match prop {
+            Prop::IconPixmap => self.icon = pixmaps(),
+            Prop::AttentionIconPixmap => self.attention = pixmaps(),
+            Prop::OverlayIconPixmap => self.overlay = pixmaps(),
+            Prop::ToolTip => self.tooltip = body.and_then(|b| b.deserialize::<TooltipVariant>().ok()).map(|t| t.0).unwrap_or_default(),
+            Prop::Title | Prop::IconName | Prop::IconThemePath | Prop::AttentionIconName | Prop::OverlayIconName | Prop::Status | Prop::Menu => {
+                match body.and_then(|b| b.deserialize::<OwnedValue>().ok()) {
+                    Some(value) => self.values.insert(prop.name().to_string(), value),
+                    None => self.values.remove(prop.name()),
+                };
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // the worker
 // ---------------------------------------------------------------------------------------------------------------
@@ -374,7 +452,12 @@ enum Pending {
     RegisterHost,
     Registered,
     Owner(String),
+    /// the `GetAll` of a refresh
     Props(String),
+    /// one `Get` of a refresh
+    Prop { key: String, prop: Prop },
+    /// the `GetAll` of [`Host::refresh_items`]: not a part of the worker's refresh
+    Reread(String),
     /// `Activate(x, y)` of a click: an error reply is `activateResult(false)`
     Activate { key: String, x: i32, y: i32 },
     /// `AboutToShow(parent)` of a menu fetch: any answer lets `GetLayout` follow
@@ -388,8 +471,8 @@ impl Pending {
     fn key(&self) -> Option<&str> {
         match self {
             Pending::HasOwner | Pending::RegisterHost | Pending::Registered => None,
-            Pending::Owner(k) | Pending::Props(k) => Some(k),
-            Pending::Activate { key, .. } | Pending::AboutToShow { key, .. } | Pending::Layout { key, .. } => Some(key),
+            Pending::Owner(k) | Pending::Props(k) | Pending::Reread(k) => Some(k),
+            Pending::Prop { key, .. } | Pending::Activate { key, .. } | Pending::AboutToShow { key, .. } | Pending::Layout { key, .. } => Some(key),
         }
     }
 }
@@ -403,10 +486,12 @@ struct Slot {
     /// the object path of the item's dbusmenu (`Menu`), known after the first `GetAll`: a dbusmenu signal belongs to the item whose
     /// connection AND menu path it came from (`DBusMenuImporter` connects with service and path)
     menu: Option<String>,
-    /// a `GetAll` is in flight (`StatusNotifierItemSource::m_refreshing`): the next refresh request only sets `rerefresh`
-    refreshing: bool,
-    /// a refresh was asked while one was in flight (`m_needsReRefreshing`): one more `GetAll` follows the reply
-    rerefresh: bool,
+    /// the item's properties as last read; `None` until a `GetAll` was answered
+    record: Option<ItemProps>,
+    /// replies the refresh in flight still waits for (`StatusNotifierItemSource::m_refreshing`): 0 = none is in flight
+    refreshing: usize,
+    /// properties announced and not asked for yet (`m_needsReRefreshing`): the next refresh asks for exactly these
+    wanted: BTreeSet<Prop>,
 }
 
 /// What the worker and every sender share: the connection and the calls in flight.
@@ -535,7 +620,7 @@ impl Worker<'_> {
             return;
         };
         let unique = service.starts_with(':');
-        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None, refreshing: false, rerefresh: false });
+        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None, record: None, refreshing: 0, wanted: BTreeSet::new() });
         let started = if unique { self.refresh(key) } else { self.ask(Pending::Owner(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(service,)) };
         if let Err(e) = started {
             self.drop_bad(key, &e);
@@ -548,19 +633,71 @@ impl Worker<'_> {
         self.remove_item(key);
     }
 
-    /// `StatusNotifierItemSource::refresh` + `performRefresh`: one `GetAll` in flight per item. A burst of signals (an item that
-    /// emits `NewIcon`, `NewAttentionIcon` and `NewToolTip` together) costs one call now and one after its reply, never one per
-    /// signal; the original's 10 ms single-shot timer in front of it is not translated (events, no timers): the in-flight guard
-    /// alone collapses the burst to two calls.
+    /// `StatusNotifierItemSource::refresh` + `performRefresh`: one refresh in flight per item. Until the item has a record that is
+    /// one `GetAll`, afterwards one `Get` per wanted property. A burst of signals (an item that emits `NewIcon`,
+    /// `NewAttentionIcon` and `NewToolTip` together) costs one refresh now and one after its replies, never one per signal; the
+    /// original's 10 ms single-shot timer in front of it is not translated (events, no timers): the in-flight guard alone
+    /// collapses the burst to two.
     fn refresh(&mut self, key: &str) -> zbus::Result<()> {
         let Some(slot) = self.items.get_mut(key) else { return Ok(()) };
-        if slot.refreshing {
-            slot.rerefresh = true;
+        if slot.refreshing > 0 || (slot.record.is_some() && slot.wanted.is_empty()) {
             return Ok(());
         }
-        slot.refreshing = true;
+        let wanted = std::mem::take(&mut slot.wanted);
+        let whole = slot.record.is_none();
+        slot.refreshing = if whole { 1 } else { wanted.len() };
         let (service, path) = (slot.service.clone(), slot.path.clone());
-        self.ask(Pending::Props(key.to_string()), &service, &path, PROPS, "GetAll", &(ITEM_IFACE,))
+        if whole {
+            return self.ask(Pending::Props(key.to_string()), &service, &path, PROPS, "GetAll", &(ITEM_IFACE,));
+        }
+        for prop in wanted {
+            self.ask(Pending::Prop { key: key.to_string(), prop }, &service, &path, PROPS, "Get", &(ITEM_IFACE, prop.name()))?;
+        }
+        Ok(())
+    }
+
+    /// One reply of the refresh in flight is in. With the last one the record is told and what was announced meanwhile is asked.
+    fn answered(&mut self, key: &str) {
+        let Some(slot) = self.items.get_mut(key) else { return };
+        slot.refreshing = slot.refreshing.saturating_sub(1);
+        if slot.refreshing > 0 {
+            return;
+        }
+        // a `GetAll` that could not be read leaves no record: the next signal asks for everything again
+        let told = slot.record.is_some();
+        if !slot.wanted.is_empty()
+            && let Err(e) = self.refresh(key)
+        {
+            self.drop_bad(key, &e);
+            return;
+        }
+        if told {
+            self.tell(key);
+        }
+    }
+
+    /// Hand the loop the item's whole record.
+    fn tell(&mut self, key: &str) {
+        let Some(slot) = self.items.get_mut(key) else { return };
+        let Some(record) = slot.record.clone() else { return };
+        let mut data = parse_props(key, record);
+        slot.menu = data.menu.clone();
+        let theme = self.shared.icon_theme.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        icon::resolve(&mut data, &theme);
+        (self.emit)(HostEvent::Item(Box::new(data)));
+    }
+
+    /// Another connection took the item's well-known name: nothing read from the old one stands.
+    fn replace_owner(&mut self, key: &str, owner: &str) {
+        let Some(slot) = self.items.get_mut(key) else { return };
+        slot.owner = Some(owner.to_string());
+        slot.record = None;
+        slot.refreshing = 0;
+        slot.wanted.clear();
+        self.shared.pending().retain(|_, p| !matches!(p, Pending::Props(k) | Pending::Reread(k) | Pending::Prop { key: k, .. } if k == key));
+        if let Err(e) = self.refresh(key) {
+            self.drop_bad(key, &e);
+        }
     }
 
     fn remove_item(&mut self, key: &str) {
@@ -576,7 +713,8 @@ impl Worker<'_> {
         let Some(what) = what else { return Ok(()) };
         let failed = header.message_type() == Type::Error;
         let error = header.error_name().map_or("?".to_string(), |e| e.as_str().to_string());
-        if failed {
+        // a `Get` of a property the item does not have is an answer, not a fault
+        if failed && !matches!(what, Pending::Prop { .. }) {
             log::warn("dbus-call-failed", &[("what", &format!("{what:?}")), ("error", &error)]);
         }
         match what {
@@ -613,23 +751,26 @@ impl Worker<'_> {
                     self.remove_item(&key);
                     return Ok(());
                 }
-                let Some(slot) = self.items.get_mut(&key) else { return Ok(()) };
-                // `refreshCallback`: the call is over; a refresh asked meanwhile runs now (`m_needsReRefreshing`)
-                slot.refreshing = false;
-                if std::mem::take(&mut slot.rerefresh)
-                    && let Err(e) = self.refresh(&key)
-                {
-                    self.drop_bad(&key, &e);
+                if let Some(slot) = self.items.get_mut(&key) {
+                    slot.record = msg.body().deserialize::<ItemProps>().ok();
+                }
+                self.answered(&key);
+            }
+            Pending::Prop { key, prop } => {
+                if let Some(record) = self.items.get_mut(&key).and_then(|s| s.record.as_mut()) {
+                    record.set(prop, (!failed).then(|| msg.body()).as_ref());
+                }
+                self.answered(&key);
+            }
+            Pending::Reread(key) => {
+                if failed {
+                    self.remove_item(&key);
                     return Ok(());
                 }
-                let Ok(props) = msg.body().deserialize::<ItemProps>() else { return Ok(()) };
-                let mut data = parse_props(&key, props);
-                if let Some(slot) = self.items.get_mut(&key) {
-                    slot.menu = data.menu.clone();
+                if let (Some(slot), Ok(props)) = (self.items.get_mut(&key), msg.body().deserialize::<ItemProps>()) {
+                    slot.record = Some(props);
+                    self.tell(&key);
                 }
-                let theme = self.shared.icon_theme.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                icon::resolve(&mut data, &theme);
-                (self.emit)(HostEvent::Item(Box::new(data)));
             }
             Pending::Activate { key, x, y } => {
                 // `activateResult(!reply.isError())`: any error reply is a failed activation
@@ -679,6 +820,11 @@ impl Worker<'_> {
                     } else if old.is_empty() {
                         self.register_watcher()?;
                     }
+                } else if !old.is_empty() && !new.is_empty() {
+                    let taken: Vec<String> = self.items.iter().filter(|(_, s)| s.service == name && s.owner.as_deref() == Some(old.as_str())).map(|(k, _)| k.clone()).collect();
+                    for key in taken {
+                        self.replace_owner(&key, &new);
+                    }
                 } else if new.is_empty() {
                     // an item whose owner left the bus without unregistering (the watcher tells the same; the second removal is a no-op)
                     let gone: Vec<String> = self.items.iter().filter(|(_, s)| s.service == name || s.owner.as_deref() == Some(name.as_str())).map(|(k, _)| k.clone()).collect();
@@ -698,10 +844,13 @@ impl Worker<'_> {
                 }
             }
             (ITEM_IFACE, "NewTitle" | "NewIcon" | "NewAttentionIcon" | "NewOverlayIcon" | "NewToolTip" | "NewStatus" | "NewMenu") => {
-                if let Some(key) = self.item_of_signal(&header)
-                    && let Err(e) = self.refresh(&key)
-                {
-                    self.drop_bad(&key, &e);
+                if let Some(key) = self.item_of_signal(&header) {
+                    if let Some(slot) = self.items.get_mut(&key) {
+                        slot.wanted.extend(Prop::announced_by(member.as_str()));
+                    }
+                    if let Err(e) = self.refresh(&key) {
+                        self.drop_bad(&key, &e);
+                    }
                 }
             }
             (MENU_IFACE, "LayoutUpdated" | "ItemsPropertiesUpdated") => {
@@ -860,7 +1009,7 @@ impl Host {
     pub fn refresh_items(&self, keys: &[String]) {
         for key in keys {
             let Some((service, path)) = split_key(key) else { continue };
-            self.fire("GetAll", Some(Pending::Props(key.clone())), service, path, "org.freedesktop.DBus.Properties", "GetAll", &(ITEM_IFACE,));
+            self.fire("GetAll", Some(Pending::Reread(key.clone())), service, path, "org.freedesktop.DBus.Properties", "GetAll", &(ITEM_IFACE,));
         }
     }
 }

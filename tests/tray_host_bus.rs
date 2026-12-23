@@ -114,8 +114,26 @@ struct Item {
     activate_fails: bool,
     /// `Activate` waits on this lock: an item that never answers while the test holds it
     hang: Option<Arc<Mutex<()>>>,
-    /// a property read (`GetAll`) waits on this lock: the test holds it to keep the item's answer back
+    /// a read of `Id` or `IconName` waits on this lock: the test holds it to keep the item's answer back
     read_gate: Option<Arc<Mutex<()>>>,
+    /// every property read, by name
+    reads: Calls,
+    /// `Title` (empty: `title of <id>`) and `IconName`, changed by the test
+    face: Face,
+}
+
+type Face = Arc<Mutex<(String, String)>>;
+
+impl Item {
+    fn read(&self, name: &str) {
+        self.reads.lock().unwrap().push(name.to_string());
+    }
+
+    fn gate(&self) {
+        if let Some(g) = &self.read_gate {
+            drop(g.lock().unwrap());
+        }
+    }
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -147,15 +165,16 @@ impl Item {
 
     #[zbus(property)]
     fn id(&self) -> String {
-        if let Some(g) = &self.read_gate {
-            drop(g.lock().unwrap());
-        }
+        self.read("Id");
+        self.gate();
         self.id.clone()
     }
 
     #[zbus(property)]
     fn title(&self) -> String {
-        format!("title of {}", self.id)
+        self.read("Title");
+        let title = self.face.lock().unwrap().0.clone();
+        if title.is_empty() { format!("title of {}", self.id) } else { title }
     }
 
     #[zbus(property)]
@@ -170,7 +189,15 @@ impl Item {
 
     #[zbus(property)]
     fn icon_name(&self) -> String {
-        String::new()
+        self.read("IconName");
+        self.gate();
+        self.face.lock().unwrap().1.clone()
+    }
+
+    #[zbus(property)]
+    fn attention_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        self.read("AttentionIconPixmap");
+        Vec::new()
     }
 
     #[zbus(property)]
@@ -226,6 +253,8 @@ struct App {
     keys: Vec<String>,
     item_calls: Vec<Calls>,
     menu_calls: Vec<Calls>,
+    reads: Vec<Calls>,
+    faces: Vec<Face>,
 }
 
 struct Spec {
@@ -250,22 +279,26 @@ impl App {
             b = b.name(n).unwrap();
         }
         let (mut item_calls, mut menu_calls, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut reads, mut faces) = (Vec::new(), Vec::new());
         for (i, s) in specs.into_iter().enumerate() {
+            let (rc, face): (Calls, Face) = (Arc::default(), Arc::default());
             let (ic, mc): (Calls, Calls) = (Arc::default(), Arc::default());
             let (path, menu) = (format!("/Item{i}"), format!("/Item{i}Menu"));
             b = b
-                .serve_at(path.clone(), Item { id: s.id.into(), menu: menu.clone(), calls: ic.clone(), token_method: s.token_method, activate_fails: s.activate_fails, hang: s.hang, read_gate: s.read_gate })
+                .serve_at(path.clone(), Item { id: s.id.into(), menu: menu.clone(), calls: ic.clone(), token_method: s.token_method, activate_fails: s.activate_fails, hang: s.hang, read_gate: s.read_gate, reads: rc.clone(), face: face.clone() })
                 .unwrap()
                 .serve_at(menu.clone(), Menu { calls: mc.clone(), about_to_show_fails: s.about_to_show_fails })
                 .unwrap();
             item_calls.push(ic);
             menu_calls.push(mc);
+            reads.push(rc);
+            faces.push(face);
             paths.push(path);
         }
         let conn = b.build().expect("app");
         let service = name.map_or_else(|| conn.unique_name().unwrap().to_string(), str::to_string);
         let keys = paths.iter().map(|p| format!("{service}{p}")).collect();
-        App { conn, keys, item_calls, menu_calls }
+        App { conn, keys, item_calls, menu_calls, reads, faces }
     }
 
     fn signal(&self, path: &str, iface: &str, member: &str) {
@@ -503,6 +536,81 @@ fn a_burst_of_item_signals_is_read_at_most_twice() {
     // the signals queued during the first call collapse into ONE more read; a third never comes
     let _second_came = !rig.never(500, item);
     assert!(rig.never(400, item), "a third GetAll answer: the burst was not coalesced");
+}
+
+#[test]
+fn a_burst_of_new_icon_reads_the_icon_alone_and_at_most_twice() {
+    let d = TestBus::start();
+    let w = WatcherSide::start(&d, &[]);
+    let gate = Arc::new(Mutex::new(()));
+    let mut spec = Spec::new("busy");
+    spec.read_gate = Some(gate.clone());
+    let app = App::start(&d, None, vec![spec]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-burst");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    app.reads[0].lock().unwrap().clear();
+    let held = gate.lock().unwrap();
+    app.faces[0].lock().unwrap().1 = "changed".into();
+    for _ in 0..10 {
+        app.signal("/Item0", ITEM_IFACE, "NewIcon");
+    }
+    drop(held);
+    let item = |e: &HostEvent| match e {
+        HostEvent::Item(i) => Some((i.icon.name.clone(), i.title.clone(), i.id.clone())),
+        _ => None,
+    };
+    assert_eq!(rig.wait("first round", item), ("changed".into(), "title of busy".into(), "busy".into()), "the rest of the record is kept");
+    let _second_came = !rig.never(500, item);
+    assert!(rig.never(400, item), "a third round: the burst was not coalesced");
+    let reads = calls_of(&app.reads[0]);
+    let count = |name: &str| reads.iter().filter(|r| *r == name).count();
+    assert!((1..=2).contains(&count("IconName")), "{reads:?}");
+    assert_eq!((count("Id"), count("Title"), count("AttentionIconPixmap")), (0, 0, 0), "{reads:?}");
+}
+
+#[test]
+fn a_new_title_updates_the_title_only() {
+    let d = TestBus::start();
+    let w = WatcherSide::start(&d, &[]);
+    let app = App::start(&d, None, vec![Spec::new("renamed")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-title");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&app.keys[0]);
+    rig.item(&app.keys[0]);
+    app.reads[0].lock().unwrap().clear();
+    *app.faces[0].lock().unwrap() = ("new title".into(), "unannounced".into());
+    app.signal("/Item0", ITEM_IFACE, "NewTitle");
+    let (title, icon) = rig.wait("Item after NewTitle", |e| match e {
+        HostEvent::Item(i) => Some((i.title.clone(), i.icon.name.clone())),
+        _ => None,
+    });
+    assert_eq!((title.as_str(), icon.as_str()), ("new title", ""));
+    assert_eq!(calls_of(&app.reads[0]), ["Title"]);
+}
+
+#[test]
+fn a_replaced_owner_is_read_whole_again() {
+    use zbus::fdo::RequestNameFlags;
+    const NAME: &str = "org.kde.StatusNotifierItem-4243-1";
+    let d = TestBus::start();
+    let w = WatcherSide::start(&d, &[]);
+    let old = App::start(&d, None, vec![Spec::new("old")]);
+    let new = App::start(&d, None, vec![Spec::new("new")]);
+    old.conn.request_name_with_flags(NAME, RequestNameFlags::AllowReplacement.into()).unwrap();
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-replaced");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    let key = format!("{NAME}/Item0");
+    w.registered(&key);
+    rig.item(&key);
+    new.conn.request_name_with_flags(NAME, RequestNameFlags::ReplaceExisting.into()).unwrap();
+    let id = rig.wait("Item of the new owner", |e| match e {
+        HostEvent::Item(i) => Some(i.id.clone()),
+        _ => None,
+    });
+    assert_eq!(id, "new");
+    assert!(calls_of(&new.reads[0]).contains(&"Id".to_string()));
 }
 
 // ------------------------------------------------------------------------------------------------ R-19
