@@ -703,7 +703,8 @@ mod tests {
         fs::write(old_place_path(&paths.location), "Stale Place\n").expect("stale place");
         assert!(!weather::migrate_old_place(&paths.location).expect("existing place"));
         assert_eq!(weather::read_location(&paths.location).1.as_deref(), Some("Warsaw, Poland"));
-        assert_eq!(fs::read_to_string(old_place_path(&paths.location)).expect("untouched old place"), "Stale Place\n");
+        assert!(!old_place_path(&paths.location).exists(), "the left-over old file is removed");
+        assert!(!weather::migrate_old_place(&paths.location).expect("nothing left to remove"));
     }
 
     #[test]

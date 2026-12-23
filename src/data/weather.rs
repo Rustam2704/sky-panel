@@ -110,8 +110,14 @@ pub fn migrate_old_place(location: &Path) -> io::Result<bool> {
     };
     let mut lines = text.lines();
     let coordinates = lines.next().unwrap_or_default();
-    if lines.next().is_some_and(|place| !place.trim().is_empty()) { return Ok(false); }
     let old_place = super::weather_menu::old_place_path(location);
+    if lines.next().is_some_and(|place| !place.trim().is_empty()) {
+        // `weather` already has its place: the old file is only left over
+        return match std::fs::remove_file(old_place) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(false),
+        };
+    }
     let place = match std::fs::read_to_string(&old_place) {
         Ok(place) => place,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
