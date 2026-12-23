@@ -94,8 +94,7 @@ fn simplified(s: &str) -> String {
     s.split(char::is_whitespace).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// The text of the one paragraph `draw_helper` builds from the chunks (default whitespace mode, plain `addText` spans: never a
-/// `tspan`): tab and newline become spaces, runs are simplified, and a space the chunk started or ended with survives as one space
+/// The text of the one paragraph `draw_helper` builds from the chunks (default whitespace mode, one style): tab and newline become spaces, runs are simplified, and a space the chunk started or ended with survives as one space
 /// between two chunks (`prependSpace` / `appendSpace`).
 fn paragraph(node: &TextNode) -> String {
     let mut out = String::new();

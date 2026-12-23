@@ -802,7 +802,16 @@ fn resolve_color(s: &str, current: Color) -> Option<Color> {
         }
         b'r' if t.len() >= 7 && t.ends_with(')') && t.starts_with("rgb(") => {
             let mut sv: &[u8] = &t.as_bytes()[4..];
-            let compo = parse_numbers_list(&mut sv);
+            // `rgb(100%, 50%, 0%)`: the parts are of 255 (`resolveColor`)
+            let plain = t.replace('%', " ");
+            let percent = plain.len() == t.len() && plain != t;
+            if percent {
+                sv = &plain.as_bytes()[4..];
+            }
+            let mut compo = parse_numbers_list(&mut sv);
+            if percent {
+                compo.iter_mut().for_each(|c| *c = *c * 255.0 / 100.0);
+            }
             if compo.len() == 3 {
                 Some(Color::rgb(compo[0] as i32 as u8, compo[1] as i32 as u8, compo[2] as i32 as u8))
             } else {
@@ -1221,7 +1230,8 @@ fn build_node(el: &Element, parent_visible: bool, mut current_color: Color, ctx:
         "text" => {
             let (x, _, _) = parse_length(el.attr("x").unwrap_or(""));
             let (y, _, _) = parse_length(el.attr("y").unwrap_or(""));
-            let chunks = el.children.iter().filter_map(|c| if let XmlNode::Text(s) = c { Some(s.clone()) } else { None }).collect();
+            let mut chunks = Vec::new();
+            text_chunks(el, &mut chunks);
             Kind::Text(TextNode { coord: (x, y), chunks })
         }
         "mask" => create_mask(el, ctx_view_box)?,
@@ -1713,7 +1723,8 @@ impl SvgDocument {
                 let brect = svgtext::draw_helper(p, tn, &st.font, st.anchor, true).unwrap_or(RectF::new(0.0, 0.0, 0.0, 0.0));
                 Some(t.map_rect(brect))
             }
-            Kind::Line(..) | Kind::Polyline(_) => Some(RectF::new(0.0, 0.0, 0.0, 0.0)),
+            Kind::Line(p1, p2) => Some(open_bounds(&t, &[*p1, *p2], sw, join)),
+            Kind::Polyline(poly) => Some(open_bounds(&t, poly, sw, join)),
             Kind::Polygon(poly) => {
                 if fuzzy_is_null(sw) {
                     let mapped: Vec<(f64, f64)> = poly.iter().map(|q| t.map(q.0, q.1)).collect();
@@ -2027,6 +2038,32 @@ impl SvgDocument {
     }
 }
 
+/// The bounds of a line or a row of lines: its points without a pen, else what the pen covers.
+fn open_bounds(t: &Transform, points: &[(f64, f64)], width: f64, join: Option<(JoinStyle, f64)>) -> RectF {
+    if fuzzy_is_null(width) {
+        let mapped: Vec<(f64, f64)> = points.iter().map(|q| t.map(q.0, q.1)).collect();
+        return poly_bounding_rect(&mapped);
+    }
+    let mut path = PainterPath::new();
+    path.move_to(points[0].0, points[0].1);
+    for q in &points[1..] {
+        path.line_to(q.0, q.1);
+    }
+    bounds::bounds_on_stroke(t, &path, width, join)
+}
+
+/// The character data of a `<text>` in document order, that of its `<tspan>`s too (their text is drawn in the style of the whole:
+/// a `tspan`'s own place, colour and font are not read).
+fn text_chunks(el: &Element, out: &mut Vec<String>) {
+    for child in &el.children {
+        match child {
+            XmlNode::Text(s) => out.push(s.clone()),
+            XmlNode::Element(e) if e.name == "tspan" => text_chunks(e, out),
+            XmlNode::Element(_) => {}
+        }
+    }
+}
+
 /// `QPolygonF::boundingRect`
 fn poly_bounding_rect(poly: &[(f64, f64)]) -> RectF {
     let (mut minx, mut maxx, mut miny, mut maxy) = (poly[0].0, poly[0].0, poly[0].1, poly[0].1);
@@ -2101,5 +2138,30 @@ mod tests {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><g opacity="0.5"><rect x="-1e7" y="0" width="2e7" height="32" fill="#f00"/><rect x="0" y="-1e7" width="32" height="2e7" fill="#00f"/></g><rect x="0" y="0" width="1e100" height="32" fill="#0f0" mask="url(#m)"/><defs><mask id="m"><rect width="32" height="32" fill="#fff"/></mask></defs></svg>"##;
         let (img, _) = render(svg);
         assert_eq!((img.width, img.height), (32, 32));
+    }
+
+    #[test]
+    fn every_svg_colour_name_and_percent_colours_are_drawn() {
+        let middle = |fill: &str| render(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="{fill}"/></svg>"#)).0.data[16 * 32 + 16];
+        assert_eq!(middle("orange"), 0xffff_a500);
+        assert_eq!(middle("DarkSlateGray"), 0xff2f_4f4f);
+        assert_eq!(middle("rgb(100%, 50%, 0%)"), 0xffff_7f00);
+        assert_eq!(middle("rgb(255, 128, 0)"), 0xffff_8000);
+    }
+
+    #[test]
+    fn a_tspans_text_is_part_of_its_text() {
+        let text = |inner: &str| render(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><text x="1" y="20" font-size="12">{inner}</text></svg>"#)).0;
+        assert_eq!(text("<tspan>ab</tspan>").data, text("ab").data);
+        assert!(text("ab").data.iter().any(|p| *p != 0));
+    }
+
+    #[test]
+    fn a_line_has_bounds() {
+        let t = Transform::default();
+        let r = open_bounds(&t, &[(2.0, 3.0), (10.0, 3.0), (10.0, 9.0)], 0.0, None);
+        assert_eq!((r.x, r.y, r.w, r.h), (2.0, 3.0, 8.0, 6.0));
+        let r = open_bounds(&t, &[(2.0, 3.0), (10.0, 3.0)], 2.0, None);
+        assert!(r.w >= 8.0 && (r.h - 2.0).abs() < 1e-6, "{r:?}");
     }
 }

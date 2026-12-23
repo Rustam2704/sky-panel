@@ -9,6 +9,7 @@
 //! Papirus-Dark); the chain is a parameter here so tests pin it.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
@@ -384,11 +385,21 @@ pub fn picture_device_size(logical: (f64, f64), dpr: f64) -> (u32, u32) {
     (((logical.0 * dpr).round() as u32).max(1), ((logical.1 * dpr).round() as u32).max(1))
 }
 
+/// The size a PNG file says of itself (its header: signature, `IHDR`, width, height).
+fn image_size(path: &Path) -> Option<(u32, u32)> {
+    let mut head = [0u8; 24];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let word = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+    (head.starts_with(b"\x89PNG\r\n\x1a\n") && head[12..16] == *b"IHDR").then(|| (word(16), word(20)))
+}
+
 /// Prefer an SVG beside the requested PNG, otherwise the largest numbered PNG variant.
 /// Every call decodes the original file, never a previously resized pixmap.
 pub(crate) fn picture_source(path: &Path) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_str()?;
-    let base = stem.rsplit_once('-').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(stem, |(b, _)| b);
+    // `cat-64.png` is a size of `cat` when it is 64 px large; `cat-2.png` is another picture
+    let sized = |stem: &str, path: &Path| stem.rsplit_once('-').is_some_and(|(_, n)| n.parse().is_ok_and(|n: u32| image_size(path).is_some_and(|(w, h)| n == w || n == h)));
+    let base = if sized(stem, path) { stem.rsplit_once('-').map_or(stem, |(b, _)| b) } else { stem };
     for name in [stem, base] {
         let svg = path.with_file_name(format!("{name}.svg"));
         if svg.is_file() {
@@ -402,7 +413,7 @@ pub(crate) fn picture_source(path: &Path) -> Option<PathBuf> {
             continue;
         }
         let Some(name) = candidate.file_stem().and_then(|s| s.to_str()) else { continue };
-        let variant = name == base || name.strip_prefix(base).and_then(|s| s.strip_prefix('-')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let variant = name == base || (name.rsplit_once('-').is_some_and(|(b, _)| b == base) && sized(name, &candidate));
         if !variant {
             continue;
         }
@@ -521,6 +532,11 @@ mod tests {
         let got = load_png_scaled(&small, 32, 32).unwrap();
         assert_eq!((got.width(), got.height()), (32, 32));
         assert_eq!(got.pixel(16, 16).unwrap().blue(), 255);
+        // a number that is no size makes another picture, not a size of this one
+        std::fs::copy(&small, dir.join("photo-2.png")).unwrap();
+        std::fs::copy(&large, dir.join("photo.png")).unwrap();
+        std::fs::copy(&large, dir.join("photo-3.png")).unwrap();
+        assert_eq!(picture_source(&dir.join("photo-2.png")), Some(dir.join("photo-2.png")));
         std::fs::write(dir.join("picture.svg"), b"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='#00ff00'/></svg>").unwrap();
         let got = load_png_scaled(&small, 48, 48).unwrap();
         assert_eq!(got.pixel(24, 24).unwrap().green(), 255);

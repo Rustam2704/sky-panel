@@ -22,6 +22,7 @@
 
 use std::path::Path;
 
+use freetype::bitmap::PixelMode;
 use freetype::{Face, Library, face::LoadFlag, ffi, glyph_slot::GlyphSlot, RenderMode};
 
 use super::fc::{EngineSettings, GlyphFormat};
@@ -363,25 +364,32 @@ impl QtFace {
         unsafe { ffi::FT_Library_SetLcdFilter(self._lib.raw(), ffi::FT_LCD_FILTER_NONE) };
         rendered.ok()?;
         let bmp = slot.bitmap();
-        if bmp.pixel_mode().ok() == Some(freetype::bitmap::PixelMode::Bgra) {
-            // a strike is drawn at its own size (FreeType's transform moves outlines only): scale it to the device size
-            return colour_bitmap(slot, self.strike_scale.map_or(1.0, |k| k * dpr));
-        }
         let (width, rows, pitch) = (bmp.width() as usize, bmp.rows() as usize, bmp.pitch().unsigned_abs() as usize);
         if width == 0 || rows == 0 {
             return None;
         }
+        // the picture says its own format: a strike of 1 bit per pixel answers with it in every mode
+        let format = bmp.pixel_mode().ok()?;
+        let colour = format == PixelMode::Bgra;
         let buf = bmp.buffer();
-        let mut data = Vec::with_capacity(width * rows);
-        for r in 0..rows {
-            if mono {
-                // 1 bit per pixel, most significant bit first: a set bit is full coverage (`qt_bitmapblit` paints the pen colour)
-                data.extend((0..width).map(|c| if buf[r * pitch + c / 8] & (0x80 >> (c % 8)) != 0 { 255 } else { 0 }));
-            } else {
-                data.extend_from_slice(&buf[r * pitch..r * pitch + width]);
+        let mut data = Vec::with_capacity(width * rows * if colour { 4 } else { 1 });
+        for line in buf.chunks(pitch).take(rows) {
+            match format {
+                PixelMode::Bgra => data.extend_from_slice(&line[..width * 4]),
+                // most significant bit first: a set bit is full coverage (`qt_bitmapblit` paints the pen colour)
+                PixelMode::Mono => data.extend((0..width).map(|c| if line[c / 8] & (0x80 >> (c % 8)) != 0 { 255 } else { 0 })),
+                PixelMode::Gray => data.extend_from_slice(&line[..width]),
+                _ => return None,
             }
         }
-        Some(GlyphBitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data, colour: false })
+        let glyph = GlyphBitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data, colour };
+        // a strike is drawn at its own size (FreeType's transform moves outlines only): scale it to the device size
+        match self.strike_scale.map_or(1.0, |k| k * dpr) {
+            _ if self.strike_scale.is_none() => Some(glyph),
+            factor if colour => scaled_strike::<4>(glyph, factor),
+            1.0 => Some(glyph),
+            factor => scaled_strike::<1>(glyph, factor),
+        }
     }
 
     /// `QFontEngine::subPixelPositionFor` for the x of a device position (26.6 in, 26.6 out in {0, 16, 32, 48}).
@@ -393,23 +401,21 @@ impl QtFace {
     }
 }
 
-/// The slot's premultiplied BGRA picture scaled by `factor`: each device pixel is the area average of the source pixels under it
-/// (premultiplied values, so edges do not darken); `left` / `top` scaled with it.
-fn colour_bitmap(slot: &GlyphSlot, factor: f64) -> Option<GlyphBitmap> {
-    let bmp = slot.bitmap();
-    let (w, h, pitch) = (bmp.width() as usize, bmp.rows() as usize, bmp.pitch().unsigned_abs() as usize);
+/// A strike's picture of `N` bytes per pixel (premultiplied BGRA, or coverage) scaled by `factor`: each device pixel is the area
+/// average of the source pixels under it (premultiplied values, so edges do not darken); `left` / `top` scaled with it.
+fn scaled_strike<const N: usize>(g: GlyphBitmap, factor: f64) -> Option<GlyphBitmap> {
+    let (w, h) = (g.width, g.rows);
     if w == 0 || h == 0 || factor.is_nan() || factor <= 0.0 {
         return None;
     }
-    let buf = bmp.buffer();
     let (dw, dh) = (((w as f64 * factor).round() as usize).max(1), ((h as f64 * factor).round() as usize).max(1));
     let (fx, fy) = (w as f64 / dw as f64, h as f64 / dh as f64);
-    let mut data = Vec::with_capacity(dw * dh * 4);
+    let mut data = Vec::with_capacity(dw * dh * N);
     for y in 0..dh {
         let (y0, y1) = (y as f64 * fy, (y + 1) as f64 * fy);
         for x in 0..dw {
             let (x0, x1) = (x as f64 * fx, (x + 1) as f64 * fx);
-            let (mut acc, mut area) = ([0.0f64; 4], 0.0);
+            let (mut acc, mut area) = ([0.0f64; N], 0.0);
             for sy in (y0.floor() as usize)..(y1.ceil() as usize).min(h) {
                 let wy = y1.min(sy as f64 + 1.0) - y0.max(sy as f64);
                 for sx in (x0.floor() as usize)..(x1.ceil() as usize).min(w) {
@@ -417,8 +423,8 @@ fn colour_bitmap(slot: &GlyphSlot, factor: f64) -> Option<GlyphBitmap> {
                     if wxy <= 0.0 {
                         continue;
                     }
-                    let at = sy * pitch + sx * 4;
-                    for (a, c) in acc.iter_mut().zip(&buf[at..at + 4]) {
+                    let at = (sy * w + sx) * N;
+                    for (a, c) in acc.iter_mut().zip(&g.data[at..at + N]) {
                         *a += f64::from(*c) * wxy;
                     }
                     area += wxy;
@@ -428,7 +434,7 @@ fn colour_bitmap(slot: &GlyphSlot, factor: f64) -> Option<GlyphBitmap> {
         }
     }
     let scale = |v: i32| (f64::from(v) * factor).round() as i32;
-    Some(GlyphBitmap { left: scale(slot.bitmap_left()), top: scale(slot.bitmap_top()), width: dw, rows: dh, data, colour: true })
+    Some(GlyphBitmap { left: scale(g.left), top: scale(g.top), width: dw, rows: dh, data, colour: g.colour })
 }
 
 /// The arithmetic of `QFontEngine::subPixelPositionFor` (count 4): a nonzero QFixed `v` becomes `v - floor(v) + 1` (one 26.6 unit),
@@ -505,5 +511,22 @@ mod tests {
         let mut dst = [10, 10, 10, 255];
         blend_pixel(&mut dst, [200, 200, 200, 255], 255);
         assert_eq!(dst, [200, 200, 200, 255]);
+    }
+
+    /// A font of 1-bit pictures only: drawn, scaled to the size asked for (it was read as 8 bits per pixel, past its end).
+    #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "needs an installed bitmap font")]
+    fn a_font_of_one_bit_pictures_is_drawn() {
+        let path = Path::new("/usr/share/fonts/misc/ter-u16n.otb");
+        let settings = super::super::fc::FontSettings::query(&super::super::fc::FcConfig::current(), "Terminus", 12.0, None).resolve(1.0);
+        for (size, dpr) in [(16.0, 1.0), (16.0, 2.0), (12.0, 1.4), (30.0, 1.0)] {
+            let face = QtFace::new(path, size, settings, false).expect("face");
+            let g = face.glyph_index('M').and_then(|g| face.bitmap(g, dpr, 0)).expect("a picture");
+            assert_eq!(g.data.len(), g.width * g.rows);
+            assert!(g.data.iter().any(|c| *c > 100));
+            // the picture is the whole cell: as tall as the size asked for
+            let tall = size * dpr;
+            assert!((g.rows as f64 - tall).abs() <= 1.5, "{size} at {dpr}: {} rows, {tall} wanted", g.rows);
+        }
     }
 }
