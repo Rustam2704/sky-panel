@@ -776,6 +776,8 @@ struct Hit {
     /// not a state of anybody's; its `CLOSE_WRITE` follows and is read instead (P256: a read between the writer's `write` and its
     /// `close` gave `Invalid` for a list that was settled into the default set a moment later)
     writing: bool,
+    /// the watched directory itself was removed or moved away: the descriptor will say nothing more
+    lost: bool,
 }
 
 /// Drain the inotify descriptor; which events concerned the list file.
@@ -784,6 +786,7 @@ fn drain_inotify(fd: &OwnedFd, name: &str) -> Hit {
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
     let mut reader = inotify::Reader::new(fd, &mut buf);
     while let Ok(ev) = reader.next() {
+        hit.lost |= ev.events().intersects(inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::MOVE_SELF);
         if ev.file_name().and_then(|n| n.to_str().ok()).is_some_and(|n| n == name) {
             hit.any = true;
             let flags = ev.events();
@@ -804,14 +807,22 @@ const WATCH: inotify::WatchFlags = inotify::WatchFlags::CLOSE_WRITE
     .union(inotify::WatchFlags::MODIFY)
     .union(inotify::WatchFlags::MOVED_TO)
     .union(inotify::WatchFlags::DELETE)
-    .union(inotify::WatchFlags::MOVED_FROM);
+    .union(inotify::WatchFlags::MOVED_FROM)
+    .union(inotify::WatchFlags::DELETE_SELF)
+    .union(inotify::WatchFlags::MOVE_SELF);
+
+/// Make the directory (0700, like the original's `makedirs`) and watch it.
+fn watch_dir(ino: &OwnedFd, dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    inotify::add_watch(ino, dir, WATCH)?;
+    Ok(())
+}
 
 /// Start the worker. `notify` gets the import at once (`Origin::Start`) and then every change by somebody else. The directory is
 /// created (0700, like the original's `makedirs`) and watched BEFORE the first read, so a write cannot fall between.
 pub fn spawn(paths: Paths, notify: Box<dyn Fn(Update) + Send>) -> io::Result<Handle> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(paths.dir())?;
     let ino = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-    inotify::add_watch(&ino, paths.dir(), WATCH)?;
+    watch_dir(&ino, paths.dir())?;
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
     let store = Arc::new(Store::new(paths));
@@ -869,7 +880,14 @@ fn run(store: &Store, requests: &Mutex<VecDeque<Request>>, notify: Box<dyn Fn(Up
             notify(Update { origin: Origin::Own { op }, state, result: Some(result) });
         }
         if fds[0].revents().contains(PollFlags::IN) {
-            let hit = drain_inotify(ino, &name);
+            let mut hit = drain_inotify(ino, &name);
+            if hit.lost {
+                // the directory at the path is another one now (or none): that one is watched, and what it holds is read
+                if let Err(e) = watch_dir(ino, store.paths.dir()) {
+                    log::error("source-failed", &[("source", "launchers"), ("error", &e.to_string())]);
+                }
+                (hit.any, hit.closed, hit.writing) = (true, true, false);
+            }
             if hit.writing {
                 // the writer's CLOSE_WRITE brings the content
                 reread = None;
@@ -1104,7 +1122,7 @@ mod tests {
         // the close. The drain waits for it on the inotify descriptor, as the watcher's `run` does (`poll` without a timeout)
         wait_event(&ino);
         let hit = drain_inotify(&ino, &name);
-        assert_eq!(hit, Hit { any: true, closed: true, writing: false });
+        assert_eq!(hit, Hit { any: true, closed: true, writing: false, lost: false });
         // a rename puts a finished file at the name: no writer at work, even after a MODIFY of the old one in the same batch
         let mut w = File::create(&store.paths().file).expect("open again");
         w.write_all(b"[").expect("half");

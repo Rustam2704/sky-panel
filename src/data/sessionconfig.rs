@@ -99,7 +99,7 @@ pub fn font_from_kdeglobals(text: &str) -> (String, f64) {
         if in_general && let Some(v) = line.strip_prefix("font=") {
             let mut parts = v.split(',');
             let family = parts.next().unwrap_or("").trim();
-            let size = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(10.0);
+            let size = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(10.0);
             if !family.is_empty() {
                 return (family.to_string(), size);
             }

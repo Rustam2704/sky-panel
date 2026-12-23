@@ -891,9 +891,13 @@ impl<'a> Painter<'a> {
         // the C code blends inside the span callback; collecting the batches first gives the same pixels (spans never
         // overlap within one render)
         let mut batches: Vec<Vec<Span>> = Vec::new();
-        let _ = gray::render(&outline, clip, &mut |spans: &[Span]| {
+        let done = gray::render(&outline, clip, &mut |spans: &[Span]| {
             batches.push(spans.to_vec());
         });
+        // Qt draws what it had and says "Rasterization of primitive failed"
+        if let Err(e) = done {
+            crate::log::warn("raster-failed", &[("error", &format!("{e:?}"))]);
+        }
         for b in &batches {
             self.blend_spans(&fill, b);
         }

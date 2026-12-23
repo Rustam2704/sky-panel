@@ -251,6 +251,12 @@ pub fn decode(file: &[u8]) -> Result<Decoded, String> {
                     body[11],
                     body[12],
                 ));
+                // checked before anything is unpacked: 64 million pixels are 256 MB
+                if let Some((w, h, ..)) = header
+                    && u64::from(w) * u64::from(h) > 64_000_000
+                {
+                    return Err(format!("PNG: {w}x{h} is too large"));
+                }
             }
             b"PLTE" => {
                 if plte.is_none() {

@@ -26,6 +26,9 @@ use crate::render::vector::gpu::View;
 use crate::render::vector::image::to_pixmap;
 use crate::render::vector::svg::SvgDocument;
 
+/// The largest PNG file read as an icon.
+const MAX_PNG_BYTES: u64 = 32 * 1024 * 1024;
+
 /// `Kirigami::Platform::IconSizes::roundedIconSize(int)` (platform/units.cpp:297).
 fn rounded_icon_size(size: i32) -> i32 {
     match size {
@@ -100,6 +103,10 @@ fn icon_image_mode(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64,
             centre_in_square(pm, wanted)
         }
         Some("png") => {
+            // an icon file is kilobytes; a wrong path can name anything
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_PNG_BYTES) {
+                return Err(format!("{}: larger than an icon can be", path.display()));
+            }
             let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let png = pngdec::decode(&data).map_err(|e| format!("{}: {e}", path.display()))?;
             // `KIconEngine` hands `QImageReader` the final size (the file's size scaled keeping the aspect into `wanted`); `qpng` is

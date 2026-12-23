@@ -397,8 +397,12 @@ fn session() -> Option<&'static zbus::blocking::Connection> {
 /// `calculateLaunchMode` (`systemdprocessrunner.cpp:26-55`): the manager's `Version`; none → forking, < 250 → (scope, not translated:
 /// forking), else service.
 fn launch_mode() -> LaunchMode {
+    // only an answer is remembered: a manager that did not answer once (it was reloading) is asked again at the next launch
     static MODE: std::sync::OnceLock<LaunchMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
+    if let Some(mode) = MODE.get() {
+        return *mode;
+    }
+    {
         let version = session().and_then(|bus| {
             let reply = bus.call_method(Some(SYSTEMD), SYSTEMD_PATH, Some("org.freedesktop.DBus.Properties"), "Get", &(MANAGER, "Version")).ok()?;
             let value: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
@@ -417,8 +421,11 @@ fn launch_mode() -> LaunchMode {
             Some(_) => LaunchMode::SystemdAsService,
         };
         log::info("run-app-mode", &[("mode", if mode == LaunchMode::Forking { "forking" } else { "systemd-service" })]);
+        if version.is_some() {
+            let _ = MODE.set(mode);
+        }
         mode
-    })
+    }
 }
 
 /// `KProcessRunner::escapeUnitName`: only alphanumerics, `:`, `_` and `.` stay; every other byte becomes `\xNN`.

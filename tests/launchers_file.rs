@@ -286,6 +286,24 @@ fn next(rx: &Receiver<Update>) -> Update {
     rx.recv_timeout(Duration::from_secs(10)).expect("an update within 10 s")
 }
 
+// P3-13: a directory that was replaced (a backup put back) used to end the watch without a word
+#[test]
+fn a_directory_that_was_removed_and_made_again_is_watched_again() {
+    let (_dir, paths) = sandbox("inotify-dir");
+    seed_file(&paths, launchers::dumps(&list(&["applications:a.desktop"])).as_bytes());
+    let (_h, rx) = updates(&paths);
+    assert_eq!(next(&rx).origin, Origin::Start);
+    let dir = paths.file.parent().expect("a directory").to_path_buf();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(next(&rx).state, State::Absent, "the file is gone");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["applications:b.desktop", "applications:c.desktop"] {
+        external_replace(&paths, &launchers::dumps(&list(&[name])));
+        let want = State::List(list(&[name]));
+        while next(&rx).state != want {}
+    }
+}
+
 // parity: G1-200
 // parity: DCK-002
 #[test]

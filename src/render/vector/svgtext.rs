@@ -338,6 +338,10 @@ impl SvgFace {
         let key = (glyph, sub, matrix);
         if !self.bitmaps.contains_key(&key) {
             let b = self.render(glyph, matrix, sub, mono);
+            // a label has tens of glyphs; an animated or zoomed text makes new keys for ever
+            if self.bitmaps.len() >= 2048 {
+                self.bitmaps.clear();
+            }
             self.bitmaps.insert(key, b);
         }
         self.bitmaps.get(&key).and_then(Option::as_ref)
