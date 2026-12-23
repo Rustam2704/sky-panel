@@ -899,23 +899,23 @@ impl App {
         }
     }
 
-    /// `xdg_surface.configure` of one of the dock's windows: the picture goes out.
-    pub(crate) fn dock_win_configured(&mut self, which: Which) {
+    /// `xdg_surface.configure` of one of the dock's windows: the picture goes out. A late event of an older window is ignored.
+    pub(crate) fn dock_win_configured(&mut self, which: Which, generation: u32) {
         let App { dock, globals, compositor, pool, qh, .. } = self;
         let mut env = Env { globals, compositor, pool, qh };
         match which {
             Which::List => {
-                if let Some(l) = dock.ui.list.as_mut() {
+                if let Some(l) = dock.ui.list.as_mut().filter(|l| l.win.generation == generation) {
                     l.win.configured(&mut env);
                 }
             }
             Which::Menu => {
-                if let Some(m) = dock.ui.menu.as_mut() {
+                if let Some(m) = dock.ui.menu.as_mut().filter(|m| m.win.generation == generation) {
                     m.win.configured(&mut env);
                 }
             }
             Which::WindowMenu => {
-                if let Some(m) = dock.ui.wmenu.as_mut() {
+                if let Some(m) = dock.ui.wmenu.as_mut().filter(|m| m.win.generation == generation) {
                     m.win.configured(&mut env);
                 }
             }

@@ -105,7 +105,7 @@ impl Presence for TelegramFacts {
 
 impl TelegramFacts {
     fn moved(&mut self) -> Option<TelegramState> {
-        let now = TelegramState::of(self.own.unwrap_or(self.count), &*self);
+        let now = TelegramState::of(self.own.unwrap_or(self.count).max(0), &*self);
         (now != self.fed).then(|| {
             self.fed = now;
             now

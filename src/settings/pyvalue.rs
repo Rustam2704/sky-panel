@@ -474,10 +474,15 @@ pub fn round4(x: f64) -> f64 {
 pub struct ParseError(pub String);
 
 const MAX_DEPTH: usize = 200;
+/// A settings document is a few KB; a larger text than this is not one.
+const MAX_TEXT: usize = 8 * 1024 * 1024;
 
 /// Parse like Python's `json.loads(text)` (strict mode): `NaN`/`Infinity`/`-Infinity` literals, big exponents to inf,
 /// repeated keys keep the first position and the last value, a lone surrogate escape becomes U+FFFD.
 pub fn parse(text: &str) -> Result<Value, ParseError> {
+    if text.len() > MAX_TEXT {
+        return Err(ParseError(format!("too large: {} bytes", text.len())));
+    }
     let mut p = Parser { b: text.as_bytes(), i: 0, text };
     p.ws();
     let v = p.value(0)?;
@@ -717,6 +722,12 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_far_larger_than_any_settings_file_is_refused() {
+        let text = format!("\"{}\"", "a".repeat(MAX_TEXT));
+        assert!(parse(&text).is_err_and(|e| e.0.starts_with("too large")));
+    }
 
     #[test]
     fn python_literals() {

@@ -102,7 +102,7 @@ pub struct IconThemes {
     /// Base directories that hold `<theme>/index.theme` (`~/.icons`, `$XDG_DATA_HOME/icons`, `$XDG_DATA_DIRS/icons`).
     bases: Vec<PathBuf>,
     pixmaps: Vec<PathBuf>,
-    cache: HashMap<String, Option<Theme>>,
+    cache: HashMap<String, Theme>,
     /// the KDE lookup of step 2.R2 (`kicontheme.rs`): data directories and the loaders made so far, one per current theme name
     kde_dirs: DataDirs,
     kde: HashMap<String, KIconLoader>,
@@ -126,12 +126,14 @@ impl IconThemes {
         Self { bases, pixmaps: Vec::new(), cache: HashMap::new(), kde_dirs, kde: HashMap::new() }
     }
 
+    /// A theme that is not there is asked for again at the next lookup: it may be installed while the panel runs.
     fn theme(&mut self, name: &str) -> Option<Theme> {
-        if !self.cache.contains_key(name) {
-            let t = self.load_theme(name);
-            self.cache.insert(name.to_string(), t);
+        if let Some(t) = self.cache.get(name) {
+            return Some(t.clone());
         }
-        self.cache.get(name).cloned().flatten()
+        let t = self.load_theme(name)?;
+        self.cache.insert(name.to_string(), t.clone());
+        Some(t)
     }
 
     fn load_theme(&self, name: &str) -> Option<Theme> {
@@ -492,6 +494,18 @@ pub fn icon_pixmap(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_installed_while_the_panel_runs_is_found() {
+        let dir = crate::scratch::ScratchDir::new("icons-late-theme");
+        let mut themes = IconThemes::with_bases(vec![dir.to_path_buf()]);
+        assert_eq!(themes.lookup(&["late"], "app", 48, 1), None);
+        let apps = dir.join("late/48x48/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(dir.join("late/index.theme"), "[Icon Theme]\nName=late\nDirectories=48x48/apps\n[48x48/apps]\nSize=48\nType=Fixed\n").unwrap();
+        std::fs::write(apps.join("app.svg"), "<svg/>").unwrap();
+        assert_eq!(themes.lookup(&["late"], "app", 48, 1), Some(apps.join("app.svg")));
+    }
 
     #[test]
     fn picture_loader_prefers_vector_then_largest_original() {

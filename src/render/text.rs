@@ -245,6 +245,8 @@ pub struct TextEngine {
     swash: SwashCache,
     files: Vec<LoadedFile>,
     faces: Vec<((usize, u32, EngineSettings, bool), QtFace)>,
+    /// the files (index in `files`) whose face could not be opened and was reported
+    unopened: std::collections::HashSet<usize>,
     fallback: HashMap<char, Option<usize>>,
     /// The fontconfig configuration the settings are asked from (`FcConfig::current()` = what Qt uses).
     fc: FcConfig,
@@ -271,6 +273,7 @@ impl TextEngine {
             swash: SwashCache::new(),
             files: Vec::new(),
             faces: Vec::new(),
+            unopened: std::collections::HashSet::new(),
             fallback: HashMap::new(),
             fc,
             settings: Vec::new(),
@@ -387,8 +390,17 @@ impl TextEngine {
             f64::from(style.size_px),
             engine,
             style.bold,
-        )
-        .ok()?;
+        );
+        let face = match face {
+            Ok(face) => face,
+            Err(e) => {
+                // said once per file: the text is drawn without this font from now on, and every line of it comes here again
+                if self.unopened.insert(file) {
+                    crate::log::warn("font-face-failed", &[("path", &self.files[file].path.display().to_string()), ("error", &format!("{e:?}"))]);
+                }
+                return None;
+            }
+        };
         self.faces.push((key, face));
         Some(self.faces.len() - 1)
     }

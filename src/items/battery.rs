@@ -362,6 +362,9 @@ impl Pen<'_> {
     }
 }
 
+/// The size of the digits when the font setting names none, pt.
+const FALLBACK_PT: f64 = 11.0;
+
 /// `render(pct, status, plugged, health, ac_state)` of the renderer, as values instead of files. `dpi` is `sky_text.dpi()` (144 on the
 /// owner's machine: Xft.dpi of `~/.Xresources`, M13).
 pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> Rendered {
@@ -371,7 +374,8 @@ pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi:
     let blink = shown < 15 && !reading.plugged;
     let filling = reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
 
-    let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(0.0);
+    // a font setting without a size gives the size the panel's own theme has, not invisible digits
+    let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0);
     let scale = em_px / f64::from(glyphs.em());
     let icon_w = (BOLT_RIGHT - CASE_LEFT) * UNIT;
     let x = icon_w + theme.gap_inner;

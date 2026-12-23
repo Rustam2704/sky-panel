@@ -44,13 +44,14 @@ pub enum Which {
 /// User data of the `xdg_surface` of a dock window.
 pub struct SurfData {
     pub which: Which,
+    pub generation: u32,
 }
 
 impl Dispatch2<XdgSurface, App> for SurfData {
     fn event(&self, app: &mut App, proxy: &XdgSurface, event: xdg_surface::Event, _: &Connection, _: &QueueHandle<App>) {
         if let xdg_surface::Event::Configure { serial } = event {
             proxy.ack_configure(serial);
-            app.dock_win_configured(self.which);
+            app.dock_win_configured(self.which, self.generation);
         }
     }
 }
@@ -224,7 +225,7 @@ impl Win {
             _ => None,
         };
         viewport.set_destination(spec.size.0, spec.size.1);
-        let xdg = wm.get_xdg_surface(&surface, env.qh, SurfData { which: spec.which });
+        let xdg = wm.get_xdg_surface(&surface, env.qh, SurfData { which: spec.which, generation: spec.generation });
         let p = positioner(env, spec.anchor, spec.size)?;
         let popup = xdg.get_popup(None, &p, env.qh, PopupData { which: spec.which, generation: spec.generation });
         p.destroy();
