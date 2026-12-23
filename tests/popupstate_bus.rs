@@ -36,10 +36,6 @@ fn service(d: &TestBus) -> (Handle, Receiver<Input>) {
     (handle, rx)
 }
 
-fn has_owner(c: &Connection, name: &str) -> bool {
-    DBusProxy::new(c).unwrap().name_has_owner(name.try_into().unwrap()).unwrap()
-}
-
 /// Wait until `cond` holds (the service answers in milliseconds; this only bounds the wait).
 fn wait(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -96,11 +92,13 @@ impl Changes {
 #[test]
 fn set_is_served_json_is_readable_and_every_published_change_is_announced() {
     let d = TestBus::start();
-    let (handle, rx) = service(&d);
     let client = connect_bus(&d);
-    wait("the name", || has_owner(&client, popupstate::NAME));
-    assert_eq!(json_of(&client), r#"{"centre": null, "y": null}"#, "never published: the null state");
+    // subscribed before the service exists: its one announcement at start (after it has the name) cannot be missed, and
+    // cannot arrive late in place of the first published change
     let mut changes = Changes::new(&client);
+    let (handle, rx) = service(&d);
+    assert_eq!(changes.next(), r#"{"centre": null, "y": null}"#, "announced once at start");
+    assert_eq!(json_of(&client), r#"{"centre": null, "y": null}"#, "never published: the null state");
     // the KWin script's call: one string, an empty reply
     let rows = r#"[["org.kde.plasmashell","Wi-Fi","18",1000,47,200,300]]"#;
     set_rows(&client, rows).expect("Set");
