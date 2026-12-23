@@ -966,8 +966,8 @@ impl App {
     /// `None` off the rows, on another surface, with no list open.
     pub(crate) fn dock_list_row_under(&self, surface: &WlSurface, pos: (f64, f64)) -> Option<String> {
         let l = self.dock.ui.list.as_ref().filter(|l| l.win.surface() == surface)?;
-        let wins = &self.dock.ui.lists.get(&l.target)?.wins;
-        list::row_at(wins.len(), pos).and_then(|r| wins.get(r)).map(|w| w.uuid.clone())
+        let m = self.dock.ui.lists.get(&l.target)?;
+        m.viewport.at(pos).and_then(|r| m.wins.get(r)).map(|w| w.uuid.clone())
     }
 
     /// `activationTimer.onTriggered` over a row of the list: `tasksModel.requestActivate(row)` — the activation a left click on the row

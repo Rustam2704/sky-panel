@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// One `.desktop` entry (`KService`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Service {
     /// `KService::menuId()`: `firefox.desktop`, `kde-org.kde.foo.desktop`
     pub menu_id: String,
@@ -37,6 +37,8 @@ pub struct Service {
     pub exec: String,
     pub no_display: bool,
     pub terminal: bool,
+    /// `TerminalOptions`: arguments for the terminal of a `Terminal=true` entry
+    pub terminal_options: String,
     pub path: Option<PathBuf>,
     pub alias_for: Option<String>,
     pub canonical_path: PathBuf,
@@ -153,6 +155,7 @@ fn service_from_text(menu_id: &str, path: &Path, text: &str, locales: &[String])
         exec: get("Exec"),
         no_display: truthy(&map, "NoDisplay"),
         terminal: truthy(&map, "Terminal"),
+        terminal_options: get("TerminalOptions"),
         path: map.get("Path").filter(|p| !p.is_empty()).map(PathBuf::from),
         alias_for: map.get("X-KDE-AliasFor").filter(|a| !a.is_empty()).cloned(),
         canonical_path,

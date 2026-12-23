@@ -168,17 +168,17 @@ fn the_menu_is_as_high_as_its_page_and_a_long_list_scrolls_inside_it() {
 fn a_scrolled_list_rests_on_rows_and_fades_only_where_a_row_is_cut() {
     let mut scene = scene_of(&on((0..12).map(|n| saved(&format!("Net {n}"))).collect()), None, &Edit::default());
     assert_eq!(scene.cuts(), (false, false), "a list at its top ends on a row");
-    scene.scroll = scene.wheel(-1.0);
+    scene.scroll = scene.scrolled(-3);
     assert_eq!(scene.scroll, 120.0, "a notch is three rows");
     assert_eq!(scene.cuts(), (false, false));
     let mut last = scene.scroll;
     for _ in 0..10 {
-        scene.scroll = scene.wheel(-1.0);
+        scene.scroll = scene.scrolled(-3);
         assert!(scene.scroll >= last);
         last = scene.scroll;
     }
     assert_eq!(scene.scroll, scene.max_scroll(), "the wheel ends at the end of the list");
-    scene.scroll = scene.wheel(1.0);
+    scene.scroll = scene.scrolled(3);
     assert_eq!(scene.scroll % 40.0, 0.0, "up from the end rests on a row");
     scene.scroll = 100.0;
     assert_eq!(scene.cuts(), (true, true), "a row cut at both edges fades there");
@@ -725,7 +725,7 @@ fn gallery() {
     // the states a first look misses: a long list scrolled (both edges fade), a hovered row, the pages with little to show
     let many = WifiSnapshot { rows: (0..12).map(|n| { let mut r = row(&format!("Network {n}")); r.signal = 90 - n * 5; r }).collect(), ..base.clone() };
     let mut scrolled = wifi(&many, None, &Edit::default());
-    scrolled.scroll = scrolled.wheel(-1.0);
+    scrolled.scroll = scrolled.scrolled(-3);
     gallery::save(paint::render(&mut ui, &scrolled, None, gallery::DPR), "wifi", "many-scrolled");
     // a list scrolled to part of a row (a touchpad, a row opened at the end) fades at the cut edges
     let mut fractional = wifi(&many, None, &Edit::default());

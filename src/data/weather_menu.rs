@@ -412,6 +412,9 @@ impl Service {
         Service { paths, config_home: runtime.clone(), runtime, inbox: Arc::new(Mutex::new(Vec::new())), wake, http, net }
     }
 
+    /// The person looks at the forecast and there is none younger than 15 minutes: worth a request, whatever wait a failed one left.
+    pub fn overdue(&self) -> bool { weather::State::load(&self.paths).wants_new(weather::wall_now()) }
+
     pub fn cache(&self) -> Option<Value> { weather::load_place_cache(&self.paths) }
 
     pub fn place(&self, cache: Option<&Value>) -> String {

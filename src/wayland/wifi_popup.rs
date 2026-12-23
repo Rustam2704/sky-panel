@@ -33,6 +33,7 @@ use super::input::{Button, Ev};
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
+use crate::notches::Notches;
 use crate::data::bluetooth_menu::{BtBus, BtCommand, BtHandle, BtSnapshot, SystemBluez};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{NmBus, SavedKey, SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
@@ -186,6 +187,8 @@ pub struct WifiPopup {
     /// Rows whose key line was opened by the menu itself for a failure ("check the password"); once per failure.
     key_asked: Vec<WifiRowKey>,
     scroll: f64,
+    /// what is left of a row the wheel has begun
+    wheel: Notches,
     /// The Wi-Fi item's chosen pictures, read from the settings at every opening.
     pub(crate) icons: std::collections::BTreeMap<String, String>,
 }
@@ -218,7 +221,7 @@ struct Open {
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0, icons: std::collections::BTreeMap::new() }
+        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0, wheel: Notches::default(), icons: std::collections::BTreeMap::new() }
     }
 }
 
@@ -545,8 +548,11 @@ impl WifiPopup {
                 }
             }
             Ev::Wheel { steps, pos } if o.scene.in_list(pos) => {
-                self.scroll = o.scene.wheel(steps);
-                return (true, After::Nothing);
+                // a wheel step is three rows
+                let to = o.scene.scrolled(self.wheel.take(steps * 3.0));
+                let moved = to != self.scroll;
+                self.scroll = to;
+                return (moved, After::Nothing);
             }
             _ => {}
         }
@@ -599,7 +605,6 @@ impl WifiPopup {
         self.generation = self.generation.wrapping_add(1);
         self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
         self.scroll = 0.0;
-        self.key_asked.clear();
         self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
         // the window has the height of the page it opens on
         let scene = self.scene();

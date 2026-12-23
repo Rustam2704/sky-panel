@@ -69,7 +69,10 @@ fn pointer_and_wheel() {
     assert_eq!(menu.view.month, 2);
     assert!(menu.input(Ev::Wheel { steps: -2.0, pos: (100.0, 100.0) }).0);
     assert_eq!(menu.view.month, 4);
-    assert!(!menu.input(Ev::Wheel { steps: 0.0, pos: (100.0, 100.0) }).0, "smooth moves nothing");
+    for _ in 0..3 { assert!(!menu.input(Ev::Wheel { steps: -0.25, pos: (100.0, 100.0) }).0, "a part of a step"); }
+    assert!(menu.input(Ev::Wheel { steps: -0.25, pos: (100.0, 100.0) }).0, "four quarters of a touchpad are a step");
+    assert_eq!(menu.view.month, 5);
+    assert!(menu.input(Ev::Wheel { steps: 1.0, pos: (100.0, 100.0) }).0);
     assert!(menu.input(Ev::WheelX { steps: 1.0, pos: (100.0, 100.0) }).0);
     assert_eq!(menu.view.month, 3);
     let cell = grid(&menu).cell_rect(2, 3);

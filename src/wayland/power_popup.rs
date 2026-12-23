@@ -9,6 +9,7 @@ use tiny_skia::Pixmap;
 use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
+use crate::notches::Notches;
 use crate::data::power_menu::{PowerCommand, PowerHandle, PowerSnapshot, SystemPowerBus, percent_to_raw, raw_to_percent};
 use crate::data::screens::OutputFacts;
 use crate::data::strings::Strings;
@@ -27,6 +28,8 @@ pub struct PowerMenu {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<usize>,
+    /// what is left of a percent the wheel has begun
+    wheel: Notches,
     /// What the application reads before each opening: every screen KWin knows, whether the ScreenPad has a backlight, and the
     /// battery item's chosen pictures by slot key. The icons and the touchscreens' names stand on them.
     pub(crate) facts: Vec<OutputFacts>,
@@ -41,7 +44,7 @@ pub struct PowerMenu {
 
 impl Default for PowerMenu {
     fn default() -> Self {
-        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, facts: Vec::new(), screenpad: false, icons: BTreeMap::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, wheel: Notches::default(), facts: Vec::new(), screenpad: false, icons: BTreeMap::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
     }
 }
 
@@ -184,7 +187,9 @@ impl MenuBody for PowerMenu {
                 if let Some(Hit::Slider(index)) = self.scene().hit(pos) {
                     let display = &self.snapshot.displays[index];
                     let old = raw_to_percent(display.brightness, display.max);
-                    let next = (i64::from(old) + (steps * 2.0).round() as i64).clamp(1, 100) as u32;
+                    let by = self.wheel.take(steps * 2.0);
+                    if by == 0 { return (false, After::Nothing); }
+                    let next = (i64::from(old) + i64::from(by)).clamp(1, 100) as u32;
                     return (self.set_slider(index, next), After::Nothing);
                 }
                 (false, After::Nothing)

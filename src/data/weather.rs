@@ -349,7 +349,12 @@ impl State {
 
     /// `(age is None or age > MAX_AGE) and time.time() >= retry.get("next", 0)`; the `not fetching()` part is the caller's.
     pub fn wants_fetch(&self, now: f64) -> bool {
-        self.reading().is_none_or(|r| r.age(now) > MAX_AGE || r.from_future(now)) && now >= retry_next(self.retry.as_ref())
+        self.wants_new(now) && now >= retry_next(self.retry.as_ref())
+    }
+
+    /// There is no reading younger than 15 minutes, whatever the wait after a failed request says.
+    pub fn wants_new(&self, now: f64) -> bool {
+        self.reading().is_none_or(|r| r.age(now) > MAX_AGE || r.from_future(now))
     }
 
     /// The first moment after `now` at which [`State::wants_fetch`] becomes true: `max(fetched + 900, retry.next)`.
@@ -596,6 +601,7 @@ pub fn wall_now() -> f64 {
 /// The worker's handle: `nudge` re-reads everything at once (after a screen wake), `stop` ends the thread.
 pub struct Handle {
     wake: Arc<OwnedFd>,
+    online: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -604,6 +610,12 @@ impl Handle {
     /// Wake the worker: it reloads the files and re-evaluates its deadlines (suspend and clock jumps leave a monotonic timeout wrong).
     pub fn nudge(&self) {
         let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
+    }
+
+    /// The internet answers again: the wait after a failed request is over (the request failed for the want of it).
+    pub fn back_online(&self) {
+        self.online.store(true, Ordering::SeqCst);
+        self.nudge();
     }
 
     /// End the thread and wait for it (an unfinished fetch is waited for, at most the 8 s timeout).
@@ -672,9 +684,10 @@ pub fn spawn(source: Source, notify: Box<dyn Fn(Snapshot) + Send>) -> io::Result
     )?;
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
-    let (w, s) = (Arc::clone(&wake), Arc::clone(&stop));
-    let join = std::thread::Builder::new().name("weather".into()).spawn(move || run(source, notify, &ino, &w, &s))?;
-    Ok(Handle { wake, stop, join: Some(join) })
+    let online = Arc::new(AtomicBool::new(false));
+    let (w, s, o) = (Arc::clone(&wake), Arc::clone(&stop), Arc::clone(&online));
+    let join = std::thread::Builder::new().name("weather".into()).spawn(move || run(source, notify, &ino, &w, &s, &o))?;
+    Ok(Handle { wake, online, stop, join: Some(join) })
 }
 
 fn file_name(p: &Path) -> String {
@@ -707,12 +720,14 @@ fn sleep_until(due: Option<f64>, now: &dyn Fn() -> f64, ino: &OwnedFd, wake: &Ow
     }
 }
 
-fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool) {
+fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool, online: &AtomicBool) {
     let Source { paths, http, now } = source;
     let names_owned = [file_name(&paths.cache), file_name(&paths.retry), file_name(&paths.lock)];
     let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
     let mut last: Option<Snapshot> = None;
     let mut last_attempt = f64::NEG_INFINITY;
+    // the internet came back since the last request: the next one is due whatever wait the failed one left
+    let mut back = false;
     while !stop.load(Ordering::SeqCst) {
         let t = now();
         let state = State::load(&paths);
@@ -723,13 +738,15 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
         }
         // The original's run: `(age is None or age > 900) and now >= retry.next and not fetching()` -> a detached fetch.
         let mut due: Option<f64> = None;
-        if state.wants_fetch(t) {
+        back |= online.swap(false, Ordering::SeqCst);
+        if state.wants_fetch(t) || (back && state.wants_new(t)) {
             if fetching(&paths) {
                 // another fetch (the menu's Python run): its lock closing is an event
             } else if t - last_attempt < ATTEMPT_GAP_SECS {
                 due = Some(last_attempt + ATTEMPT_GAP_SECS);
             } else {
                 last_attempt = t;
+                back = false;
                 let result = fetch_now(&paths, http.as_ref(), &*now, false);
                 let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
                 crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);

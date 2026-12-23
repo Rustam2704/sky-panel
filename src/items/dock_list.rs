@@ -11,6 +11,7 @@
 //! `Qt.callLater` in `showList` (`:281-285`) re-calls it once the group's children are ready; rows carry their children here, so the call runs at once.
 
 use super::dock::{windows_of, WinRef};
+use crate::notches::Notches;
 use crate::data::tasks::{Key, TopRow};
 
 /// `showDelay` (`:27`).
@@ -185,7 +186,7 @@ pub struct ListModel {
     pub wins: Vec<WinRef>,
     pub viewport: Viewport,
     /// the part of a wheel notch that has not made a row yet
-    wheel: f64,
+    wheel: Notches,
     /// `showTimer.slot`
     show_slot: Option<Key>,
     /// `listHover.hovered`
@@ -199,7 +200,7 @@ pub struct ListModel {
 
 impl Default for ListModel {
     fn default() -> Self {
-        ListModel { selected: None, hover: None, anchor: None, wins: Vec::new(), viewport: Viewport::new(0, usize::MAX), wheel: 0.0, show_slot: None, list_hovered: false, hover_row: None, offset: 0.0, anim: Anim::Idle }
+        ListModel { selected: None, hover: None, anchor: None, wins: Vec::new(), viewport: Viewport::new(0, usize::MAX), wheel: Notches::default(), show_slot: None, list_hovered: false, hover_row: None, offset: 0.0, anim: Anim::Idle }
     }
 }
 
@@ -219,11 +220,8 @@ impl ListModel {
 
     /// The wheel: a notch is a row, the parts of a notch a touchpad sends add up to one.
     pub fn wheel(&mut self, steps: f64) -> bool {
-        if self.wheel * steps < 0.0 { self.wheel = 0.0; }
-        self.wheel += steps;
-        let whole = self.wheel.trunc();
-        self.wheel -= whole;
-        whole != 0.0 && self.scroll(whole as i32)
+        let whole = self.wheel.take(steps);
+        whole != 0 && self.scroll(whole)
     }
 
     fn scroll(&mut self, steps: i32) -> bool {

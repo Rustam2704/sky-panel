@@ -9,6 +9,7 @@ use tiny_skia::Pixmap;
 use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
+use crate::notches::Notches;
 use crate::data::calendar::{self, Day, Grid, Key, Mode, Scroll, View};
 use crate::data::strings::Strings;
 
@@ -97,13 +98,16 @@ pub struct CalendarMenu {
     clock: fn() -> Option<Day>,
     /// The date item's `week_numbers` (`own_menu` sets it at every opening, from the one place the setting lives).
     pub week_numbers: bool,
+    /// what is left of a wheel step, down and across
+    wheel_v: Notches,
+    wheel_h: Notches,
 }
 
 impl Default for CalendarMenu {
     fn default() -> Self {
         let strings = Strings::load(&|key| std::env::var(key).ok());
         let view = View::new(today_now().unwrap_or(Day::of(1970, 1, 1)));
-        Self { strings, view, metrics: None, clock: today_now, week_numbers: true }
+        Self { strings, view, metrics: None, clock: today_now, week_numbers: true, wheel_v: Notches::default(), wheel_h: Notches::default() }
     }
 }
 
@@ -120,13 +124,11 @@ impl CalendarMenu {
         self.view.press(&m.grid, &self.strings, &|text: &str, bold: bool| m.measure(text, bold), x, y)
     }
 
-    /// One `scroll` per whole wheel step (positive = away from the user = `back`); an event of no whole step is GDK's smooth one.
-    fn wheel(&mut self, steps: f64, back: Scroll, forward: Scroll) -> bool {
-        let count = steps.abs().trunc() as u32;
-        if count == 0 { return self.view.scroll(Scroll::Smooth); }
-        let direction = if steps > 0.0 { back } else { forward };
+    /// One `scroll` per whole wheel step (positive = away from the user = `back`).
+    fn wheel(&mut self, count: i32, back: Scroll, forward: Scroll) -> bool {
+        let direction = if count > 0 { back } else { forward };
         let mut changed = false;
-        for _ in 0..count { changed |= self.view.scroll(direction); }
+        for _ in 0..count.unsigned_abs() { changed |= self.view.scroll(direction); }
         changed
     }
 }
@@ -150,8 +152,8 @@ impl MenuBody for CalendarMenu {
             Ev::Leave | Ev::Cancel => self.view.set_hover(None),
             // the original acts in `on_press`
             Ev::Button { button: Button::Left, down: true, pos } => self.press(pos),
-            Ev::Wheel { steps, .. } => self.wheel(steps, Scroll::Up, Scroll::Down),
-            Ev::WheelX { steps, .. } => self.wheel(steps, Scroll::Left, Scroll::Right),
+            Ev::Wheel { steps, .. } => { let count = self.wheel_v.take(steps); self.wheel(count, Scroll::Up, Scroll::Down) },
+            Ev::WheelX { steps, .. } => { let count = self.wheel_h.take(steps); self.wheel(count, Scroll::Left, Scroll::Right) },
             _ => false,
         };
         (changed, After::Nothing)

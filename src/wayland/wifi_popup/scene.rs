@@ -205,16 +205,18 @@ impl Scene {
         ends.filter(|end| *end <= LIST_MAX + 0.01).fold(None, |best: Option<f64>, end| Some(best.map_or(end, |b| b.max(end)))).unwrap_or(LIST_MAX)
     }
 
-    /// Where the list scrolls to after `steps` of the wheel (a step down is negative): a wheel step is three rows, and the list
-    /// rests with a row at its top.
-    pub fn wheel(&self, steps: f64) -> f64 {
+    /// Where the list scrolls to `rows` further (down is negative); it rests with a row at its top.
+    pub fn scrolled(&self, rows: i32) -> f64 {
+        if rows == 0 {
+            return self.scroll;
+        }
         let max = self.max_scroll();
         let mut stops = self.unit_tops();
         stops.retain(|top| *top < max - 0.5);
         stops.insert(0, 0.0);
         stops.push(max);
-        let rows = (steps.abs() * 3.0).round().max(1.0) as usize;
-        if steps < 0.0 {
+        let (down, rows) = (rows < 0, rows.unsigned_abs() as usize);
+        if down {
             stops.into_iter().filter(|stop| *stop > self.scroll + 0.5).nth(rows - 1).unwrap_or(max)
         } else {
             stops.into_iter().rev().filter(|stop| *stop < self.scroll - 0.5).nth(rows - 1).unwrap_or(0.0)

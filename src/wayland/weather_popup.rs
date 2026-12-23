@@ -230,7 +230,9 @@ impl MenuBody for WeatherMenu {
         self.search = Edit { value: String::new(), cursor: 0, show: true };
         self.generation = self.generation.wrapping_add(1);
         self.cities.clear(); self.searching = false; self.search_error = None;
-        if self.rows.is_none() && !self.fetch_started && let Some(service) = &self.service {
+        // what an earlier opening said of a place is no news any more; a search for the place that still runs is
+        if !self.busy { self.status.clear(); }
+        if !self.fetch_started && let Some(service) = &self.service && (self.rows.is_none() || service.overdue()) {
             self.fetch_started = true; service.fetch();
         }
     }

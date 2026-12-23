@@ -904,15 +904,16 @@ impl Surfaces {
                 let has_text = !text.is_empty();
                 self.tray_tips.insert(who.clone(), TrayTip { anchor, text });
                 self.hover = Some(who.clone());
+                self.prune_tray_tips();
                 let acts = self.model.enter(who, has_text);
                 self.run(acts, cx);
             }
             TipChange::Leave { panel, key } => {
                 let who = Owner { panel, key: tray_owner_key(&key) };
-                self.tray_tips.remove(&who);
                 if self.hover.as_ref() == Some(&who) {
                     self.hover = None;
                 }
+                self.prune_tray_tips();
                 let acts = self.model.leave(&who);
                 self.run(acts, cx);
             }
@@ -921,6 +922,14 @@ impl Surfaces {
                 self.run(acts, cx);
             }
         }
+    }
+
+    /// The facts of a cell are kept while the pointer is on it or its tooltip is on the screen: a cell just left still shows its text
+    /// until the hide timer fires, and a fact that comes meanwhile must find it.
+    fn prune_tray_tips(&mut self) {
+        let shown = self.tip.shown().map(|(o, _)| o.clone());
+        let hover = self.hover.clone();
+        self.tray_tips.retain(|o, _| Some(o) == shown.as_ref() || Some(o) == hover.as_ref());
     }
 
     /// The panel went away: its tooltip and menu go with it.
@@ -945,6 +954,7 @@ impl Surfaces {
             TimerKind::Hide => {
                 let acts = self.model.hide_fired();
                 self.run(acts, cx);
+                self.prune_tray_tips();
             }
         }
     }

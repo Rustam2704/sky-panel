@@ -21,7 +21,7 @@ use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2::ZwpTabl
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::{self, ZwpTabletPadV2};
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::{self, ZwpTabletSeatV2};
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::{ButtonState, Event as ToolEvent, ZwpTabletToolV2};
-use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::ZwpTabletV2;
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::{self, ZwpTabletV2};
 
 use super::app::{App, Plain};
 use super::input::{Button, Source, ToolState};
@@ -108,6 +108,17 @@ impl ToolData {
     }
 }
 
+/// User data of a tablet: only its end matters.
+pub struct TabletData;
+
+impl Dispatch2<ZwpTabletV2, App> for TabletData {
+    fn event(&self, _: &mut App, tablet: &ZwpTabletV2, event: zwp_tablet_v2::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let zwp_tablet_v2::Event::Removed = event {
+            tablet.destroy();
+        }
+    }
+}
+
 /// User data of a pad (it only has children to keep alive and ignore).
 pub struct PadData;
 /// User data of a pad group.
@@ -115,7 +126,7 @@ pub struct PadGroupData;
 
 impl Dispatch2<ZwpTabletSeatV2, App> for TabletSeatData {
     event_created_child!(App, ZwpTabletSeatV2, [
-        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, Plain),
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, TabletData),
         zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ToolData::fresh()),
         zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (ZwpTabletPadV2, PadData)
     ]);
@@ -133,7 +144,11 @@ impl Dispatch2<ZwpTabletPadV2, App> for PadData {
         zwp_tablet_pad_v2::EVT_GROUP_OPCODE => (ZwpTabletPadGroupV2, PadGroupData),
     ]);
 
-    fn event(&self, _: &mut App, _: &ZwpTabletPadV2, _: zwp_tablet_pad_v2::Event, _: &Connection, _: &QueueHandle<App>) {}
+    fn event(&self, _: &mut App, pad: &ZwpTabletPadV2, event: zwp_tablet_pad_v2::Event, _: &Connection, _: &QueueHandle<App>) {
+        if let zwp_tablet_pad_v2::Event::Removed = event {
+            pad.destroy();
+        }
+    }
 }
 
 impl Dispatch2<ZwpTabletPadGroupV2, App> for PadGroupData {

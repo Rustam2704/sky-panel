@@ -38,6 +38,8 @@ pub struct Sources {
     power_root: PathBuf,
     pub(crate) battery_trigger: Option<std::sync::mpsc::Sender<()>>,
     net: Option<netq::System>,
+    /// the internet answered the last ping
+    internet: bool,
     weather: Option<weather::Handle>,
     /// `launchers.json`: the single writer and its inotify watcher (step 3.6); the dock (3.2) writes through it
     pub(crate) launchers: Option<launchers::Handle>,
@@ -109,6 +111,7 @@ impl Sources {
             power_root: env("SKY_FAKE_POWER_SUPPLY").filter(|s| !s.is_empty()).map_or_else(|| PathBuf::from(sysfs::POWER_SUPPLY), PathBuf::from),
             battery_trigger: None,
             net,
+            internet: false,
             weather: None,
             launchers: None,
             _pulse: None,
@@ -451,6 +454,11 @@ impl App {
     fn net_pass(&mut self) {
         let Some(net) = self.sources.net.as_mut() else { return };
         let frame = net.iterate(data::ping::mono());
+        let answers = frame.internet.is_some_and(|i| i.fresh && i.now.is_some());
+        if answers && !std::mem::replace(&mut self.sources.internet, answers) && let Some(w) = &self.sources.weather {
+            w.back_online();
+        }
+        self.sources.internet = answers;
         self.feed(Feed::Net(Box::new(frame)));
     }
 

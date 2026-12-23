@@ -13,6 +13,7 @@ pub mod instance;
 pub mod items;
 pub mod layout;
 pub mod log;
+pub mod notches;
 pub mod notify;
 pub mod render;
 #[cfg(test)] pub(crate) mod scratch;

@@ -285,7 +285,6 @@ fn wheel() {
     assert_eq!(v.list_top, v.items().len() - LIST_ROWS);
     for _ in 0..100 { v.scroll(Scroll::Up); }
     assert_eq!(v.list_top, 0);
-    assert!(!v.scroll(Scroll::Smooth));
 }
 
 #[test]

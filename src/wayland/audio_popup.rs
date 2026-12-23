@@ -6,6 +6,7 @@ use tiny_skia::Pixmap;
 use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
+use crate::notches::Notches;
 use crate::data::audio_menu::{AudioCommand, AudioMenuHandle, AudioMenuSnapshot, SystemAudioBus};
 use crate::data::pulse::{AudioState, MuteControl};
 use crate::data::strings::Strings;
@@ -30,6 +31,8 @@ pub struct AudioMenu {
     /// later than the Pulse worker, and gets it then
     mute_control: Option<MuteControl>,
     combo: Option<(usize,usize,usize)>,
+    /// what is left of a percent or a row the wheel has begun
+    wheel: Notches,
     /// The width of the "Audio mixer…" button: its text's, measured with the menu's font (`size`, `render`); the scene has no font.
     mixer_width: f64,
     /// The audio item's chosen pictures of the switch rows by slot key, set by the application before each opening.
@@ -38,7 +41,7 @@ pub struct AudioMenu {
     #[cfg(test)] sent: Vec<AudioCommand>,
 }
 impl Default for AudioMenu {
-    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, mixer_width: 130.0, icons: std::collections::BTreeMap::new(), hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
+    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, wheel: Notches::default(), mixer_width: 130.0, icons: std::collections::BTreeMap::new(), hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
 }
 impl AudioMenu {
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
@@ -134,10 +137,11 @@ impl AudioMenu {
         After::Nothing
     }
     fn scroll_combo(&mut self, steps: f64) -> bool {
+        let rows = self.wheel.take(steps);
         let Some((kind,offset,selected))=self.combo else { return false };
         let (_, visible) = scene::combo_layout(kind, self.devices(kind).len());
         let max = self.devices(kind).len().saturating_sub(visible);
-        let new = (offset as i64 - steps.round() as i64).clamp(0,max as i64) as usize;
+        let new = (offset as i64 - i64::from(rows)).clamp(0,max as i64) as usize;
         let selected = selected.clamp(new, (new + visible.saturating_sub(1)).min(self.devices(kind).len().saturating_sub(1)));
         self.combo = Some((kind,new,selected)); new != offset
     }
@@ -184,7 +188,7 @@ impl MenuBody for AudioMenu {
                 (was_pressed,After::Nothing)
             }
             Ev::Wheel { steps,pos } => {
-                if let Some(Hit::Slider(row))=self.scene().hit(pos) { self.step_slider(row,(steps*2.0).round() as i64); }
+                if let Some(Hit::Slider(row))=self.scene().hit(pos) { let by=self.wheel.take(steps*2.0); self.step_slider(row,i64::from(by)); }
                 (false,After::Nothing)
             }
             _ => (false,After::Nothing),

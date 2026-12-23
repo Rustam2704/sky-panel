@@ -55,6 +55,9 @@ fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect(
     // three notches before the server reports anything are three steps, not three times one value
     let before=m.sent.len(); for _ in 0..3 { m.input(Ev::Wheel { steps:1.0,pos:(300.0,34.0) }); }
     assert_eq!(m.sent[before..],[AudioCommand::StepVolume(2),AudioCommand::StepVolume(2),AudioCommand::StepVolume(2)]);
+    // a touchpad's tenths of a notch are not lost
+    let before=m.sent.len(); for _ in 0..10 { m.input(Ev::Wheel { steps:-0.1,pos:(300.0,34.0) }); }
+    assert_eq!(m.sent[before..],[AudioCommand::StepVolume(-1),AudioCommand::StepVolume(-1)]);
     assert_eq!(m.scene().focus,[Hit::Slider(0),Hit::Mute(0),Hit::Combo(0),Hit::Slider(1),Hit::Mute(1),Hit::Combo(1),Hit::Keysound,Hit::Echo,Hit::Mixer,Hit::Gear]);
 }
 fn shown(m:&AudioMenu,row:usize) -> Option<u32> { m.scene().items.iter().find_map(|i| match (&i.hit,&i.draw) { (Some(Hit::Slider(r)),scene::Draw::Slider(p,_)) if *r==row => Some(*p), _ => None }) }

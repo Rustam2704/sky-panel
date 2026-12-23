@@ -37,9 +37,9 @@ pub enum Key { Left, Right, Up, Down, Escape, Enter, BackSpace, Char(char), Othe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyOutcome { pub handled: bool, pub changed: bool }
 
-/// The GDK scroll directions: Up/Left go back, Down/Right forward, Smooth moves nothing.
+/// The GDK scroll directions: Up/Left go back, Down/Right forward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scroll { Up, Down, Left, Right, Smooth }
+pub enum Scroll { Up, Down, Left, Right }
 
 /// The theme colours the original paints with (`rgb("light")`, ...).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,7 +352,7 @@ impl View {
 
     /// `on_scroll`: days -> a month, months -> a year, year -> the list, kept inside it.
     pub fn scroll(&mut self, direction: Scroll) -> bool {
-        let delta = match direction { Scroll::Up | Scroll::Left => -1, Scroll::Down | Scroll::Right => 1, Scroll::Smooth => 0 };
+        let delta = match direction { Scroll::Up | Scroll::Left => -1, Scroll::Down | Scroll::Right => 1 };
         self.changes(|v| match v.mode {
             Mode::Year => {
                 let len = v.items().len() as i64;

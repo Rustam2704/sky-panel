@@ -448,8 +448,11 @@ impl Worker {
                         }
                     }
                     // NetworkManager refuses a scan right after another: asked again shortly
-                    Err(_) if self.visible => self.next_scan = Instant::now() + Duration::from_secs(2),
-                    Err(_) => {}
+                    // (a refused request is no scan: it does not count for the limit between two)
+                    Err(_) => {
+                        self.last_requested.remove(&device);
+                        if self.visible { self.next_scan = Instant::now() + Duration::from_secs(2); }
+                    }
                 }
             }
             Message::SavedKey { connection, result } => {

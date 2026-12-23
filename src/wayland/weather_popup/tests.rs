@@ -29,7 +29,7 @@ fn forecast() -> Value {
     codes[3] = 61; codes[9] = 2;
     let mut temps: Vec<_> = (0..24).map(|i| 5.5 - i as f64 * 0.5).collect();
     temps[10] = 0.0;
-    json!({ "timezone": "Europe/Kyiv", "fetched": 1_700_000_000.0,
+    json!({ "timezone": "Europe/Kyiv", "fetched": crate::data::weather::wall_now(),
         "current": { "time": "2026-11-17T04:15", "weather_code": 3, "temperature_2m": 5.5,
             "apparent_temperature": 4.0 },
         "hourly": { "time": times, "weather_code": codes, "temperature_2m": temps,

@@ -351,7 +351,10 @@ impl App {
                 self.seat.pointer = Some(PointerState { pointer, shape, seat: seat.clone(), cursor, entered: None });
             }
             Device::Keyboard => {
-                if let Ok(keyboard) = self.seat_state.get_keyboard(qh, seat, None) {
+                // KWin leaves the repeating of a held key to the program (`repeat_info`)
+                let Some(handle) = self.loop_handle.clone() else { return };
+                let repeat = Box::new(|app: &mut App, _: &wl_keyboard::WlKeyboard, event: KeyEvent| app.key_held(event));
+                if let Ok(keyboard) = self.seat_state.get_keyboard_with_repeat(qh, seat, None, handle, repeat) {
                     self.seat.keyboard = Some((keyboard, seat.clone()));
                 }
                 // the text input follows the keyboard focus of this seat
@@ -469,6 +472,16 @@ impl PointerHandler for App {
     }
 }
 
+impl App {
+    /// A held key again: it moves and types; what acts once per press (a button, a switch, closing) does not run on.
+    fn key_held(&mut self, event: KeyEvent) {
+        if matches!(event.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Escape | Keysym::space) {
+            return;
+        }
+        if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); }
+    }
+}
+
 impl KeyboardHandler for App {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
         self.seat.keyboard_focused = true;
@@ -484,7 +497,7 @@ impl KeyboardHandler for App {
         if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); }
     }
 
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); } }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) { self.key_held(event); }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
 

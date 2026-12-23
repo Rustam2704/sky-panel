@@ -584,6 +584,10 @@ impl App {
         let db = crate::data::appdata::ServiceDb::from_env(&|k| std::env::var(k).ok());
         log::info("services-reloaded", &[("count", &db.services().len().to_string())]);
         self.dock.reload(db);
+        // the application's icon came or went with it: the theme is read again, and the bars drawn with it
+        self.inputs.live.set_icon_theme(&self.session.icon_theme);
+        self.each_panel(|p, env| p.settings_changed(env));
+        self.sync_timers();
         self.dock_changed();
     }
 
@@ -828,6 +832,11 @@ impl App {
                 log::info("action", &[("shortcut", binding.action), ("do", if menu == "wifi" { "wifi-menu" } else { "own-menu" })]);
                 self.wifi_open_at_press = None;
                 self.own_menus.open_at_press = None;
+                // one menu at a time, as with a click on the bar
+                self.surfaces.menu.close();
+                self.dock_close_menus(true);
+                self.dock_close_window_menu(true);
+                self.tray_close("shortcut");
                 // the key closes its menu on whatever screen it is
                 if menu == "wifi" && self.wifi_popup.is_open() { self.close_wifi(); return; }
                 if own_kind.is_some() && self.own_menus.kind() == own_kind { self.close_own_menu(); return; }

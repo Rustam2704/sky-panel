@@ -178,6 +178,20 @@ pub fn font_from_kdeglobals(text: &str) -> (String, f64) {
     ("Noto Sans".to_string(), 10.0)
 }
 
+/// `kdeglobals [General] TerminalApplication=`: the terminal the person chose, a command line; empty when none was chosen.
+pub fn terminal_application(env: &dyn Fn(&str) -> Option<String>) -> String {
+    let text = merged(config_layers(env).iter().filter_map(|dir| std::fs::read_to_string(dir.join("kdeglobals")).ok()));
+    let mut in_general = false;
+    for line in text.lines() {
+        if line.starts_with('[') {
+            in_general = line == "[General]";
+        } else if in_general && let Some(v) = line.strip_prefix("TerminalApplication=") {
+            return v.trim().to_string();
+        }
+    }
+    String::new()
+}
+
 /// `kdeglobals [Icons] Theme=`; the KDE default is `breeze`.
 pub fn icon_theme_from_kdeglobals(text: &str) -> String {
     let mut in_icons = false;

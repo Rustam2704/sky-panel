@@ -130,6 +130,29 @@ fn a_failed_fetch_backs_off_and_shows_the_offline_note() {
     h.stop();
 }
 
+/// The internet comes back in the middle of the fifteen minutes: asked at once; while the reading is fresh its coming back asks nothing.
+#[test]
+fn the_internet_coming_back_ends_the_wait() {
+    let (_d, paths) = sandbox("online");
+    let fake = Fake::new(None);
+    let clock = Arc::new(Mutex::new(1_000_000.0));
+    let c = Arc::clone(&clock);
+    let (h, rx) = start(&paths, &fake, Arc::new(move || *c.lock().unwrap()));
+    assert!(wait_for(&rx, 5.0, |s| s.offline).is_some());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    *fake.answer.lock().unwrap() = Some(body(7.0));
+    *clock.lock().unwrap() += 60.0;
+    h.nudge();
+    assert!(quiet(&rx, 200), "another reason to look at the files does not end the wait");
+    h.back_online();
+    assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    *clock.lock().unwrap() += 60.0;
+    h.back_online();
+    assert!(quiet(&rx, 200));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "the reading is a minute old");
+}
+
 #[test]
 fn the_menus_python_fetch_is_seen_without_a_request_of_ours() {
     let (_dir, paths) = sandbox("external");

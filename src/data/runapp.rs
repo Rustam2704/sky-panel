@@ -4,7 +4,7 @@
 //! click in the environment (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`), the process detached.
 //!
 //! Not translated (did not find them needed for the owner's applications; the log names them when met): `preferred:` URLs
-//! (`defaultApplication`, mimeapps), `Terminal=true` entries (KIO wraps them in the configured terminal emulator), D-Bus activation
+//! (`defaultApplication`, mimeapps), D-Bus activation
 //! (`DBusActivatable=true`: KIO calls `org.freedesktop.Application.Activate`; the `Exec` line is run instead), `KActivities` notification
 //! (`notifyAccessed`).
 //!
@@ -34,6 +34,9 @@ pub struct Plan {
     pub description: String,
     /// `m_desktopFilePath` (`SourcePath=` of the unit); `None` for bare commands with no desktop file
     pub entry_path: Option<PathBuf>,
+    /// `Terminal=true`: the entry's `TerminalOptions`; the terminal itself is the person's choice at the moment of the start
+    /// ([`in_terminal`])
+    pub terminal: Option<Vec<String>>,
 }
 
 fn local_path(url: &str) -> Option<PathBuf> {
@@ -202,16 +205,13 @@ fn allows_multiple(exec: &str) -> bool {
     codes(exec).iter().any(|c| "FUND".contains(*c))
 }
 
-/// Why a launcher URL gave no plan. The person is told in words (`launch.reason.*`, `dbus::notify_person`); `Terminal` is the one
-/// reason that is not told today (the terminal case is not translated and has its own place in this file's header).
+/// Why a launcher URL gave no plan. The person is told in words (`launch.reason.*`, `dbus::notify_person`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// the URL names no application: a menu id nobody has, a `.desktop` file that is gone, a `preferred:` URL
     NoEntry,
     /// the `Exec` line has no word left once the field codes are dropped
     NoCommand,
-    /// `Terminal=true`
-    Terminal,
     /// the system took the start and refused it (a failed `StartTransientUnit`, a `spawn` that failed for another reason)
     Refused,
     /// the program file is not there (`spawn` said `NotFound`)
@@ -226,7 +226,6 @@ impl Reason {
         match self {
             Reason::NoEntry => Some("launch.reason.entry"),
             Reason::NoCommand => Some("launch.reason.command"),
-            Reason::Terminal => None,
             Reason::Refused => Some("launch.reason.system"),
             Reason::Missing => Some("launch.reason.missing"),
             Reason::RemoteFile => None,
@@ -238,7 +237,6 @@ impl Reason {
         match self {
             Reason::NoEntry => "no service for the url (preferred: urls and missing entries are not resolved)",
             Reason::NoCommand => "empty Exec",
-            Reason::Terminal => "Terminal=true is not translated (KIO starts the configured terminal)",
             Reason::Refused => "the system refused the start",
             Reason::Missing => "the program file is not there",
             Reason::RemoteFile => "a remote url for an application that takes only local files (kioexec is not translated)",
@@ -267,9 +265,6 @@ pub fn try_plan(db: &ServiceDb, url: &str) -> Result<Plan, Refusal> {
     let Some(service) = service_of(db, url) else {
         return Err(Refusal { name: name_of_url(url), reason: Reason::NoEntry });
     };
-    if service.terminal {
-        return Err(Refusal { name: service.name, reason: Reason::Terminal });
-    }
     let argv = exec_argv(&service.exec, &service);
     if argv.is_empty() {
         return Err(Refusal { name: service.name, reason: Reason::NoCommand });
@@ -283,9 +278,6 @@ pub fn try_plans_with_urls(db: &ServiceDb, url: &str, urls: &[String]) -> Result
     let Some(service) = service_of(db, url) else {
         return Err(Refusal { name: name_of_url(url), reason: Reason::NoEntry });
     };
-    if service.terminal {
-        return Err(Refusal { name: service.name, reason: Reason::Terminal });
-    }
     if !has_urls(&service.exec) && urls.iter().any(|u| local_path(u).is_none()) {
         return Err(Refusal { name: service.name, reason: Reason::RemoteFile });
     }
@@ -320,7 +312,8 @@ fn plan_of(service: &Service, argv: Vec<String>) -> Plan {
         .unwrap_or_else(|| if menu_stem.is_empty() { service.entry_name.clone() } else { menu_stem.to_string() });
     let description = if service.generic_name.is_empty() { service.name.clone() } else { format!("{} - {}", service.name, service.generic_name) };
     let entry_path = service.canonical_path.clone();
-    Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path) }
+    let terminal = service.terminal.then(|| exec_argv(&service.terminal_options, service));
+    Plan { argv, cwd, app_id: service.entry_name.clone(), unit_name, description, entry_path: Some(entry_path), terminal }
 }
 
 /// The plan for a launcher URL; `None` when the URL names no application. A refusal is a journal line and, for the reasons the
@@ -366,7 +359,7 @@ fn tell_later(name: String, reason: Reason) {
 pub fn command(argv: Vec<String>) -> Option<Plan> {
     let first = argv.first().filter(|a| !a.is_empty())?;
     let name = std::path::Path::new(first).file_name()?.to_string_lossy().into_owned();
-    Some(Plan { argv, cwd: None, app_id: name.clone(), unit_name: name.clone(), description: name, entry_path: None })
+    Some(Plan { argv, cwd: None, app_id: name.clone(), unit_name: name.clone(), description: name, entry_path: None, terminal: None })
 }
 
 /// A plan for a shell command (`/bin/sh -c <text>`). `None` for empty or all-whitespace text.
@@ -378,7 +371,26 @@ pub fn shell(text: &str) -> Option<Plan> {
     let first_word = text.split_whitespace().next()?;
     let name = std::path::Path::new(first_word).file_name()?.to_string_lossy().into_owned();
     let argv = vec!["/bin/sh".to_string(), "-c".to_string(), text.to_string()];
-    Some(Plan { argv, cwd: None, app_id: name.clone(), unit_name: name.clone(), description: name, entry_path: None })
+    Some(Plan { argv, cwd: None, app_id: name.clone(), unit_name: name.clone(), description: name, entry_path: None, terminal: None })
+}
+
+/// `Terminal=true` (`DesktopExecParser::resultingArguments`): the command in the terminal of the person's choice
+/// (`TerminalApplication` of kdeglobals, a command line of its own; konsole without one), told to run it with `-e`.
+fn in_terminal(plan: &mut Plan, terminal: &str) {
+    let Some(options) = plan.terminal.take() else { return };
+    let mut argv = exec_argv(terminal, &Service::default());
+    if argv.is_empty() {
+        argv.push("konsole".into());
+    }
+    if argv == ["konsole"]
+        && let Some(dir) = &plan.cwd
+    {
+        argv.extend(["--workdir".into(), dir.display().to_string()]);
+    }
+    argv.extend(options);
+    argv.push("-e".into());
+    argv.append(&mut plan.argv);
+    plan.argv = argv;
 }
 
 /// `KProcessRunner::LaunchMode`, decided once (`SystemdProcessRunner::modeAvailable`).
@@ -599,8 +611,11 @@ fn fork_detached(plan: &Plan, env: &[(&str, String)]) {
 /// and `DESKTOP_STARTUP_ID`. Launch mode checking, D-Bus calls, and process forking run on a background worker thread so the UI event loop never waits.
 pub fn spawn(plan: &Plan, token: Option<&str>) {
     let env: Vec<(&'static str, String)> = token.filter(|t| !t.is_empty()).map(|t| crate::wayland::plasma_window::launch_env(t).to_vec()).unwrap_or_default();
-    let own = plan.clone();
+    let mut own = plan.clone();
     let started = std::thread::Builder::new().name("run-app".into()).spawn(move || {
+        if own.terminal.is_some() {
+            in_terminal(&mut own, &crate::data::sessionconfig::terminal_application(&|key| std::env::var(key).ok()));
+        }
         if launch_mode() == LaunchMode::Forking {
             fork_detached(&own, &env);
             return;
@@ -639,6 +654,7 @@ mod tests {
             exec: exec.into(),
             no_display: false,
             terminal: false,
+            terminal_options: String::new(),
             path: None,
             alias_for: None,
             canonical_path: PathBuf::from("/usr/share/applications/x.desktop"),
@@ -730,18 +746,23 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_reads_exec_path_and_refuses_terminal_apps() {
+    fn a_plan_reads_exec_path_and_wraps_terminal_apps() {
         let root = crate::scratch::ScratchDir::new("runapp-700");
         let apps = root.join("applications");
         fs::create_dir_all(&apps).expect("mkdir");
         fs::write(apps.join("kitty.desktop"), "[Desktop Entry]\nType=Application\nName=kitty\nExec=kitty --single-instance %U\nPath=/tmp\n").expect("write");
-        fs::write(apps.join("htop.desktop"), "[Desktop Entry]\nType=Application\nName=htop\nExec=htop\nTerminal=true\n").expect("write");
+        fs::write(apps.join("htop.desktop"), "[Desktop Entry]\nType=Application\nName=htop\nExec=htop -d 5\nPath=/tmp\nTerminal=true\nTerminalOptions=--hold\n").expect("write");
         let db = ServiceDb::scan(vec![apps.clone()], vec![]);
         let p = plan(&db, "applications:kitty.desktop").expect("plan");
         assert_eq!(p.argv, ["kitty", "--single-instance"]);
         assert_eq!(p.cwd, Some(PathBuf::from("/tmp")));
         assert_eq!(p.app_id, "kitty");
-        assert_eq!(try_plan(&db, "applications:htop.desktop"), Err(Refusal { name: "htop".into(), reason: Reason::Terminal }));
+        let mut p = try_plan(&db, "applications:htop.desktop").expect("plan");
+        in_terminal(&mut p, "kitty --single-instance");
+        assert_eq!(p.argv, ["kitty", "--single-instance", "--hold", "-e", "htop", "-d", "5"]);
+        let mut p = try_plan(&db, "applications:htop.desktop").expect("plan");
+        in_terminal(&mut p, "");
+        assert_eq!(p.argv, ["konsole", "--workdir", "/tmp", "--hold", "-e", "htop", "-d", "5"]);
         assert_eq!(try_plan(&db, "applications:nothing.desktop"), Err(Refusal { name: "nothing".into(), reason: Reason::NoEntry }));
         let by_file = plan(&db, &format!("file://{}", apps.join("kitty.desktop").display())).expect("file url");
         assert_eq!(by_file.argv[0], "kitty");
@@ -838,6 +859,7 @@ mod tests {
             unit_name: "kitty".to_string(),
             description: "kitty".to_string(),
             entry_path: Some(PathBuf::from("/usr/share/applications/kitty.desktop")),
+            terminal: None,
         };
         let props2 = unit_properties(&p2, vec![]);
         assert!(props2.iter().any(|(k, _)| *k == "SourcePath"), "SourcePath must be present when entry_path is Some");
@@ -863,9 +885,8 @@ mod tests {
         assert_eq!(p.cwd, Some(PathBuf::from("/custom/cwd")));
         assert_eq!(p.unit_name, "aliased-app");
 
-        // Terminal=true must still be detected and refused from pre-cached ServiceDb
-        assert!(try_plan(&db, "applications:term.desktop").is_err());
-
+        // Terminal=true too comes from the pre-cached ServiceDb
+        assert_eq!(try_plan(&db, "applications:term.desktop").expect("plan").terminal, Some(Vec::new()));
     }
 
     #[test]
@@ -879,13 +900,12 @@ mod tests {
         let gone = format!("file://{}", apps.join("gone.desktop").display());
         assert_eq!(try_plan(&db, &gone), Err(Refusal { name: "gone".into(), reason: Reason::NoEntry }));
         assert_eq!(name_of_url("applications:org.kde.dolphin.desktop?x=1"), "org.kde.dolphin");
-        // every reason but the untranslated terminal case has a sentence in the dictionary
+        // every reason the person is told has a sentence in the dictionary
         let strings = crate::data::strings::Strings::english();
         for reason in [Reason::NoEntry, Reason::NoCommand, Reason::Refused, Reason::Missing] {
             let key = reason.key().expect("told");
             assert_ne!(strings.t(key), key, "{key} is missing from en.json");
         }
-        assert_eq!(Reason::Terminal.key(), None);
         assert_ne!(strings.t("launch.title"), "launch.title");
     }
 }
