@@ -502,10 +502,14 @@ impl Worker {
                     self.scan_now = true;
                 }
             }
-            WifiCommand::SetWireless(enabled) => self.switch(Switching::Wireless(enabled), vec![NmAction::SetWireless(enabled)]),
+            WifiCommand::SetWireless(enabled) => {
+                if !enabled { self.cancel_attempts(); }
+                self.switch(Switching::Wireless(enabled), vec![NmAction::SetWireless(enabled)]);
+            }
             WifiCommand::SetAirplane(on) => {
                 // `build_airplane_commands`: on = every radio and Bluetooth off; off = Wi-Fi on, and Bluetooth if it was on before
                 let actions = if on {
+                    self.cancel_attempts();
                     self.bluetooth_was_on = self.raw.bluetooth_powered == Some(true);
                     let mut all = vec![NmAction::SetWireless(false), NmAction::SetWwan(false)];
                     if self.raw.bluetooth_powered.is_some() {
@@ -562,12 +566,25 @@ impl Worker {
                     self.pending.insert(key.clone());
                 }
                 let action = command_action(&command, &row, &self.raw);
+                // whatever the device was doing for the previous command is no longer wanted: a disconnect starts no attempt of its own
+                self.attempts.remove(&device);
                 if !matches!(command, WifiCommand::Deactivate { .. }) {
+                    // only what the device does from now on says how far this attempt got, not the network it is still on
+                    self.device_states.remove(&device);
                     let kind = match command { WifiCommand::AddAndActivate { .. } => AttemptKind::Trial, WifiCommand::Rekey { .. } => AttemptKind::Rekey, _ => AttemptKind::Saved };
                     self.attempts.insert(device.clone(), Attempt { key: key.clone(), ssid: row.ssid.clone(), origin: row.saved_connection_path.clone(), active: None, kind, deadline: Some(Instant::now() + self.activation_timeout), started: false, timed_out: false, deactivated: false, early: None });
                 }
                 self.submit(Job::Attempt { device, key, generation, action });
             }
+        }
+    }
+
+    /// The user turned the radio off: no attempt is wanted any more, its end is not a failure and its late answer is not news.
+    fn cancel_attempts(&mut self) {
+        for (device, attempt) in std::mem::take(&mut self.attempts) {
+            self.pending.remove(&attempt.key);
+            self.pending_by_device.remove(&device);
+            self.generations.entry(device).and_modify(|n| *n += 1);
         }
     }
 
@@ -711,6 +728,12 @@ impl Worker {
             self.attempts.remove(&device);
         }
         if matches!(new, 20 | 30 | 110) {
+            // an attempt lives as long as its own activation: once the device has left it, the next one to succeed is not its
+            // success. A late event of the network before it says the same states while the device is already at the attempt's own.
+            if let Some(own) = self.attempts.get(&device).filter(|a| a.started).map(|a| a.active.clone()) {
+                let now = self.bus.activating(&device).ok().flatten().map(|(active, _)| active);
+                if now != own { self.end_attempt(&device); }
+            }
             self.tracked.remove(&device);
         }
         // which profile is activating is read when the device enters prepare (and again at a later step if that read found
@@ -720,6 +743,7 @@ impl Worker {
             let activating = self.bus.activating(&device).ok().flatten();
             if let Some((active, profile)) = &activating {
                 self.tracked.insert(device.clone(), (active.clone(), profile.clone()));
+                if self.attempts.get(&device).is_some_and(|a| a.started && a.active.as_ref() != Some(active)) { self.end_attempt(&device); }
             }
             // an attempt owns the activation whose path its own activate call returned, and no other: NetworkManager's own retry
             // of a profile enters prepare too. Before the call's answer the path is not known: what is seen is only remembered.
@@ -757,29 +781,36 @@ impl Worker {
         }
     }
 
+    /// The attempt's activation is over without a result of its own (the user or NetworkManager started another network).
+    fn end_attempt(&mut self, device: &str) {
+        if let Some(attempt) = self.attempts.remove(device) { self.pending.remove(&attempt.key); }
+    }
+
     fn activated(&mut self, device: &str) {
-        let tracked = self.tracked.remove(device);
+        let tracked = self.tracked.remove(device).or_else(|| self.bus.activating(device).ok().flatten());
         if let Some((_, profile)) = &tracked {
             self.failures.remove(profile);
         }
         let ours = self.attempts.get(device).is_some_and(|a| a.started);
         if !ours { return; }
         let Some(attempt) = self.attempts.remove(device) else { return };
+        // the activation that succeeded must be the attempt's own: only then its profile is kept and the old one replaced
+        let Some((_, connection)) = tracked.filter(|(active, _)| attempt.active.as_ref() == Some(active)) else {
+            self.pending.remove(&attempt.key);
+            return;
+        };
         self.failures.remove(&attempt.ssid);
         if let Some(origin) = &attempt.origin { self.failures.remove(origin); }
         if self.last_failure.as_ref().is_some_and(|f| f.ssid == attempt.ssid) { self.last_failure = None; }
         // a trial profile (new network, or a saved one with a new key) is kept only now that it has worked
         if matches!(attempt.kind, AttemptKind::Trial | AttemptKind::Rekey) {
-            let trial = self.bus.activating(device).ok().flatten().map(|(_, profile)| profile).or(tracked.map(|(_, profile)| profile));
-            if let Some(connection) = trial {
-                let replace = if matches!(attempt.kind, AttemptKind::Rekey) { attempt.origin } else { None };
-                // the profile that is active is the saved network itself, not a trial for it: nothing to persist or replace
-                if replace.as_deref() == Some(connection.as_str()) {
-                    log::error("wifi-menu", &[("state", "persist-refused"), ("reason", "trial is the saved profile"), ("connection", &connection)]);
-                    return;
-                }
-                self.run_action(NmAction::Persist { connection, replace });
+            let replace = if matches!(attempt.kind, AttemptKind::Rekey) { attempt.origin } else { None };
+            // the profile that is active is the saved network itself, not a trial for it: nothing to persist or replace
+            if replace.as_deref() == Some(connection.as_str()) {
+                log::error("wifi-menu", &[("state", "persist-refused"), ("reason", "trial is the saved profile"), ("connection", &connection)]);
+                return;
             }
+            self.run_action(NmAction::Persist { connection, replace });
         }
     }
 

@@ -1663,6 +1663,50 @@ fn the_answer_of_the_call_asks_the_device_when_nothing_was_seen() {
     assert_persisted_trial(&fake);
 }
 
+/// A new key is tried for Alpha, and before it succeeds the device goes to Beta (started elsewhere, no failure in between): Beta's
+/// success neither saves Beta nor deletes Alpha's saved profile.
+#[test]
+fn another_network_that_succeeds_does_not_replace_the_one_a_key_was_tried_for() {
+    let fake = Arc::new(Fake::new(fixture()));
+    let handle = start_held(&fake);
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
+    handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
+    wait_actions(&fake, 1);
+    std::thread::sleep(Duration::from_millis(100));
+    fake.state(trying(fixture(), "Alpha"), 40, 30, 0);
+    let mut beta = fixture();
+    beta.actives.push(NmActive { path: "/A/beta".into(), connection_path: "/C/2".into(), device_path: "/D/1".into(), state: 1, ..NmActive::default() });
+    fake.state(beta.clone(), 40, 50, 0);
+    fake.state(connected(beta), 100, 90, 0);
+    assert_quiet(&fake, 1);
+}
+
+/// Disconnecting a network that is still connecting is the end of it: no "timed out" comes later and nothing more is sent.
+#[test]
+fn a_disconnect_while_connecting_is_not_a_failure_later() {
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let handle = start_beta(&fake, Duration::from_millis(500));
+    let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
+    handle.command(WifiCommand::Deactivate { key });
+    wait_actions(&fake, 2);
+    idle_beta(&fake, sae_beta());
+    std::thread::sleep(Duration::from_millis(700));
+    assert_quiet(&fake, 2);
+    let s = wait_for(&handle, |s| s.rows.len() == 3);
+    assert!(!s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))), "{:?}", s.rows);
+}
+
+/// The same for the radio turned off while a network is connecting.
+#[test]
+fn the_radio_turned_off_while_connecting_is_not_a_failure_later() {
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let handle = start_beta(&fake, Duration::from_millis(500));
+    handle.command(WifiCommand::SetWireless(false));
+    wait_actions(&fake, 2);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_quiet(&fake, 2);
+}
+
 /// The executor's thread is gone: the command is not left "connecting" and the menu says why.
 #[test]
 fn a_command_that_cannot_be_sent_is_not_left_connecting() {
