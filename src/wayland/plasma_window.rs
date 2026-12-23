@@ -486,6 +486,10 @@ pub fn clear_desktop_file_cache() {
 /// `QStandardPaths::locate(ApplicationsLocation, "<id>.desktop")`: `applications/` under `$XDG_DATA_HOME` and each
 /// `$XDG_DATA_DIRS` entry. Results are cached to avoid synchronous stat probes on the UI thread.
 fn desktop_file_exists(app_id: &str) -> bool {
+    // the id comes from the program: a file name, never a path
+    if app_id.is_empty() || app_id.len() > 250 || app_id.contains('/') {
+        return false;
+    }
     let cache = desktop_file_cache();
     if let Ok(guard) = cache.lock()
         && let Some(&exists) = guard.get(app_id)
@@ -497,6 +501,10 @@ fn desktop_file_exists(app_id: &str) -> bool {
     let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     let exists = home.into_iter().chain(dirs.split(':').filter(|d| !d.is_empty()).map(PathBuf::from)).any(|d| d.join("applications").join(&file).is_file());
     if let Ok(mut guard) = cache.lock() {
+        // a session has tens of programs; one that invents ids must not grow this for ever
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
         guard.insert(app_id.to_string(), exists);
     }
     exists

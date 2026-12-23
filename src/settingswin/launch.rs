@@ -21,12 +21,20 @@ pub fn start_window() {
     };
     match Command::new(&exe).arg("settings").stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
         Ok(mut child) => {
+            // the thread waits for the word to start: without a thread the window goes at once, and it is collected here
+            let (tx, rx) = std::sync::mpsc::channel::<std::process::Child>();
             let reaper = thread::Builder::new().name("reap-settings".into()).spawn(move || {
-                let _ = child.wait();
-                super::restore_after_dead_window(|k| std::env::var(k).ok());
+                if let Ok(mut child) = rx.recv() {
+                    let _ = child.wait();
+                    super::restore_after_dead_window(|k| std::env::var(k).ok());
+                }
             });
             if let Err(e) = reaper {
                 log::warn("settings-reaper-failed", &[("error", &e.to_string())]);
+                let _ = child.kill();
+                let _ = child.wait();
+            } else {
+                let _ = tx.send(child);
             }
         }
         Err(e) => log::warn("settings-spawn-failed", &[("program", &exe.to_string_lossy()), ("error", &e.to_string())]),

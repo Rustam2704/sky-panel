@@ -874,6 +874,11 @@ pub fn write_changed(path: &Path, content: &Content) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// A resolution text can be set at: `nan`, `inf`, 0 and a slip of the hand like 96000 are refused, the next source is asked.
+fn plausible_dpi(v: f64) -> Result<f64, String> {
+    if (24.0..=1200.0).contains(&v) { Ok(v) } else { Err(format!("not a resolution: {v}")) }
+}
+
 /// The `Xft.dpi` of `xrdb -query` output: the first line starting with `Xft.dpi:`, second whitespace-separated token as a
 /// float. `Err` carries Python's message (`could not convert string to float: 'abc'`, `list index out of range`).
 pub fn dpi_from_xrdb(stdout: &str) -> Option<Result<f64, String>> {
@@ -882,7 +887,8 @@ pub fn dpi_from_xrdb(stdout: &str) -> Option<Result<f64, String>> {
         None => Err("list index out of range".into()),
         Some(tok) => tok
             .parse::<f64>()
-            .map_err(|_| format!("could not convert string to float: '{tok}'")),
+            .map_err(|_| format!("could not convert string to float: '{tok}'"))
+            .and_then(plausible_dpi),
     })
 }
 
@@ -893,7 +899,8 @@ pub fn dpi_from_xresources(text: &str) -> Option<Result<f64, String>> {
     Some(
         value
             .parse::<f64>()
-            .map_err(|_| format!("could not convert string to float: '{value}'")),
+            .map_err(|_| format!("could not convert string to float: '{value}'"))
+            .and_then(plausible_dpi),
     )
 }
 

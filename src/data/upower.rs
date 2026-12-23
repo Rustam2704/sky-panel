@@ -147,7 +147,9 @@ impl Uevents {
                 }
                 Err(rustix::io::Errno::AGAIN) => return Ok(seen),
                 Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
+                // the kernel dropped messages: one of them may have been about the battery
+                Err(rustix::io::Errno::NOBUFS) => seen = true,
+                Err(e) => return if seen { Ok(true) } else { Err(e.into()) },
             }
         }
     }

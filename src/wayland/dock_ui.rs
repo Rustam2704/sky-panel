@@ -811,10 +811,10 @@ impl App {
         let anchor = (pos.0 - geo.window.0, pos.1 - geo.window.1);
         let mut env = Env { globals, compositor, pool, qh };
         let spec = Spec { which, generation, layer: &layer, anchor, size: lay.size, grab: Some((&seat, serial)), plasma_at: None, shadow: menu_shadow.as_ref() };
+        // no picture, no menu: an empty window would hold the pointer and the keyboard
+        let Some(pm) = dock_win::paint_menu(ui, &entries, &lay, None, accent, geo.dpr) else { return false };
         let Some(mut win) = Win::open(&mut env, &spec) else { return false };
-        if let Some(pm) = dock_win::paint_menu(ui, &entries, &lay, None, accent, geo.dpr) {
-            win.set_content(&mut env, pm);
-        }
+        win.set_content(&mut env, pm);
         log::info("dock-win", &[("window", &format!("{which:?}")), ("state", "open"), ("anchor", &format!("{},{}", anchor.0, anchor.1)), ("size", &format!("{}x{}", lay.size.0, lay.size.1)), ("entries", &entries.iter().map(|e| e.label).collect::<Vec<_>>().join("|"))]);
         let m = MenuWin { target: target.clone(), panel, slot: slot.clone(), row, entries, lay, win, dpr: geo.dpr, hover: None, pressed: None };
         if which == Which::Menu {

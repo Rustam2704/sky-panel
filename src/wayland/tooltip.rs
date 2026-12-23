@@ -348,6 +348,10 @@ pub struct Layout {
     pub size: (i32, i32),
 }
 
+/// The most a tooltip shows: a program's title or a tray item's text can be of any length, the screen cannot.
+const MAX_LINES: usize = 16;
+const MAX_CHARS: usize = 2000;
+
 /// Lay the text out (`DefaultToolTip.qml` + `ToolTipDialog::updateSize`): the heading wraps at 360 px; the layouts of the item
 /// (`ColumnLayout` in `RowLayout`) round their size hints UP to whole logical px (measured in Qt 6.12: a `Text` of 218.70 px has a layout
 /// `implicitWidth` of 219 and the item 235); the item is that plus `largeSpacing` on each side; the dialog grows it by the frame's margins
@@ -364,13 +368,21 @@ pub fn layout_reserving(ui: &mut Ui, text: &str, reserve: Option<&str>, dpr: f64
     let mut max_w = 0.0f64;
     let mut line_height = 0.0;
     let mut baseline = 0.0;
-    for paragraph in text.split('\n') {
+    // what does not fit is neither wrapped nor measured
+    let end = text.char_indices().nth(MAX_CHARS).map_or(text.len(), |(at, _)| at);
+    for paragraph in text[..end].split('\n').take(MAX_LINES + 1) {
         for line in ui.wrap(paragraph, &style, MAX_TEXT_WIDTH) {
             let run = ui.engine.shape(&line, &style);
             max_w = max_w.max(run.width);
             line_height = run.height;
             baseline = run.baseline;
             lines.push(line);
+        }
+    }
+    if lines.len() > MAX_LINES {
+        lines.truncate(MAX_LINES);
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
         }
     }
     if lines.is_empty() {

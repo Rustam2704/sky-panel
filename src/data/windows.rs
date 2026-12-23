@@ -357,6 +357,16 @@ pub struct Model {
     startup_timeout_ms: Option<u64>,
 }
 
+/// The longest title kept, in characters: a list row shows some forty, a tooltip a few lines; a page can set megabytes.
+const TITLE_MAX: usize = 1000;
+
+fn bounded_title(title: String) -> String {
+    match title.char_indices().nth(TITLE_MAX) {
+        Some((at, _)) => format!("{}…", &title[..at]),
+        None => title,
+    }
+}
+
 impl Model {
     pub fn new() -> Model {
         Model::default()
@@ -560,7 +570,8 @@ impl Model {
             Event::Desktop(e) => self.desktop_event(e, &mut out),
             Event::Startup(e) => self.startup_event(e, now_ms, &mut out),
             Event::Reset => {
-                *self = Model::default();
+                // the timeout is the session's setting, not a fact of the connection that went away
+                *self = Model { startup_timeout_ms: self.startup_timeout_ms, ..Model::default() };
                 out.push(Change::Reset);
             }
         }
@@ -598,7 +609,7 @@ impl Model {
                 let mut roles = Vec::new();
                 match other {
                     WindowEvent::Title(t) => {
-                        w.title = t;
+                        w.title = bounded_title(t);
                         roles.push(Role::Title);
                     }
                     WindowEvent::AppId(a) => {
@@ -1097,6 +1108,13 @@ mod tests {
 
     fn screens() -> Vec<Screen> {
         vec![Screen { name: "Virtual-0".into(), rect: Rect::new(0, 0, 1440, 900) }, Screen { name: "Virtual-1".into(), rect: Rect::new(1440, 0, 1440, 900) }]
+    }
+
+    #[test]
+    fn a_title_is_bounded_and_a_reset_keeps_the_startup_timeout() {
+        assert_eq!(bounded_title("Документ".into()), "Документ");
+        let long = bounded_title("ж".repeat(5000));
+        assert_eq!((long.chars().count(), long.ends_with('…')), (TITLE_MAX + 1, true));
     }
 
     #[test]

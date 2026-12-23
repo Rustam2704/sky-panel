@@ -87,6 +87,10 @@ pub fn memory(meminfo: &str) -> Result<Memory, ProcError> {
     let (mut total, mut free, mut available) = (None, None, None);
     for line in meminfo.lines() {
         let (key, _, rest) = split_once_keep(line);
+        // the other lines are not ours: one the kernel writes in another way is no reason to lose the numbers
+        if !matches!(key, "MemTotal" | "MemFree" | "MemAvailable") {
+            continue;
+        }
         let value = rest
             .split_whitespace()
             .next()
@@ -327,7 +331,9 @@ mod tests {
         assert_eq!(m("1000", "0", Some("1000")), Ok(Memory { pct: 0, used_mb: 0, total_mb: 0 }));
         assert_eq!(m("3", "1", Some("1")), Ok(Memory { pct: 67, used_mb: 0, total_mb: 0 }));
         assert_eq!(m("0", "0", Some("0")), Err(ProcError::NoMemory));
-        assert!(memory("MemTotal: 1 kB\nBuffers: kB\n").is_err());
+        assert!(memory("MemTotal: 1 kB\nBuffers: kB\n").is_err(), "no MemFree");
+        assert!(memory("MemTotal: kB\nMemFree: 1 kB\n").is_err());
+        assert_eq!(memory("Odd line\nMemTotal: 100 kB\nMemFree: 50 kB\nBuffers: kB\n").map(|m| m.pct), Ok(50), "a line of another kind");
     }
 
     // parity: D1-120

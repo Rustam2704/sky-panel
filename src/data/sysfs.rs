@@ -71,7 +71,8 @@ pub fn floor_div(a: i64, b: i64) -> i64 {
 }
 
 pub fn battery_health(now: i64, design: i64) -> Option<i64> {
-    (design != 0).then(|| floor_div(100 * now, design))
+    (design != 0).then_some(())?;
+    Some(floor_div(now.checked_mul(100)?, design))
 }
 
 /// Entries of `root` whose name passes `keep`, sorted as strings (`sorted(glob.glob(...))`).

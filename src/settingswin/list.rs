@@ -84,6 +84,10 @@ impl Gui<'_> {
         let off = self.scroll_offset(id ^ 0x11, r, ROW_H * rows.len() as f64);
         let hit_list = self.hit(r);
         let pointer = self.st.pointer;
+        // the rows were changed under a held handle (one removed, the file read again): the order it was dragging is of other rows
+        if self.st.list.drag.as_ref().is_some_and(|d| d.order.len() != rows.len()) {
+            self.st.list.drag = None;
+        }
         let row_at = |y: f64| -> Option<usize> {
             let i = ((y - r.y + off) / ROW_H).floor();
             (i >= 0.0 && (i as usize) < rows.len()).then_some(i as usize)
