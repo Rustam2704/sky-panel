@@ -255,7 +255,7 @@ fn picture_menu(hhmmss: &str) -> TimeMenu {
 #[test]
 #[ignore = "writes the clock menu's pictures for the comparison with the old menu"]
 fn time_popup_pictures() {
-    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-18-time-menu/new"));
+    let dir = Path::new(concat!(env!("SKY_SAMPLES"), "/2026-11-18-time-menu/new"));
     std::fs::create_dir_all(dir).expect("picture directory");
     let mut ui = ui();
     let mut menu = picture_menu("224442");

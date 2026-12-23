@@ -28,7 +28,7 @@ const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/s
 const ETHERNET: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/ethernet.svg");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf");
 const CYR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/DiabloCyr.ttf");
-const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
+const MANIFEST: &str = concat!(env!("SKY_SAMPLES"), "/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [

@@ -60,6 +60,9 @@ impl Stack {
             .env("XDG_DATA_HOME", d.join("data"))
             .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
             .env("PULSE_SERVER", self.server())
+            // PipeWire writes to the user's journal past stdout and stderr: here it writes to a file of the test
+            .env("PIPEWIRE_LOG_SYSTEMD", "false")
+            .env("PIPEWIRE_LOG", d.join("pipewire.log"))
             .env_remove("PIPEWIRE_REMOTE")
             .env_remove("PULSE_RUNTIME_PATH")
             .env_remove("WAYLAND_DISPLAY")

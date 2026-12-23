@@ -30,6 +30,10 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result
 fn main() -> io::Result<()> {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| io::Error::other("no CARGO_MANIFEST_DIR"))?);
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("no OUT_DIR"))?);
+    // The samples of the owner's machine (`--features owner-samples`): `work/samples` of the main checkout, found from a worktree under
+    // it as well. Not in git; without the feature no test opens them.
+    let samples = manifest.ancestors().map(|d| d.join("work/samples")).find(|d| d.is_dir()).unwrap_or_else(|| manifest.join("work/samples"));
+    println!("cargo:rustc-env=SKY_SAMPLES={}", samples.display());
     let root = manifest.join(PACKAGE);
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", root.display());

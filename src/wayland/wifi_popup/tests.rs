@@ -507,7 +507,7 @@ fn pictures() {
     use crate::data::sessionconfig::SessionConfig;
     let theme = include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
     let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
-    let root = std::path::Path::new("../setup/work/2026-11-11-wifi-rust/shots");
+    let root = std::path::Path::new(concat!(env!("SKY_SAMPLES"), "/2026-11-11-wifi-rust/shots"));
     std::fs::create_dir_all(root).expect("shots directory");
     let mut home = saved("Home Wi-Fi");
     home.state = WifiState::Connected;
@@ -616,7 +616,7 @@ fn key_line_picture() {
     use crate::data::wifi_menu::SavedKey;
     let theme = include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
     let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
-    let root = std::path::Path::new("../setup/work/2026-11-25-setup83/shots");
+    let root = std::path::Path::new(concat!(env!("SKY_SAMPLES"), "/2026-11-25-setup83/shots"));
     std::fs::create_dir_all(root).expect("shots directory");
     for (name, key) in [("WIFI-key", SavedKey::Known("test-password-123".into())), ("WIFI-key-open", SavedKey::None)] {
         let home = connected_home(key);

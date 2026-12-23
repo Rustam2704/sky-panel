@@ -338,7 +338,7 @@ mod tests {
     #[test]
     #[ignore = "writes fixture previews to work/2026-11-19-setup78/keys"]
     fn keys_picture() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../setup/work/2026-11-19-setup78/keys");
+        let dir = std::path::Path::new(env!("SKY_SAMPLES")).join("2026-11-19-setup78/keys");
         let empty = crate::scratch::ScratchDir::new("keys-342");
         let env = |key: &str| (key == "XDG_DATA_HOME").then(|| empty.to_string_lossy().into_owned());
         let groups = shortcuts::parse(FIXTURE, &env);

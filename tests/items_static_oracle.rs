@@ -38,7 +38,7 @@ type R = Result<(), Box<dyn Error>>;
 /// (what, bytes that differ, bytes compared, worst byte delta, lit)
 type Compared = (String, usize, usize, u8, bool);
 
-const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures/manifest.json");
+const MANIFEST: &str = concat!(env!("SKY_SAMPLES"), "/2026-11-04-panel-rust/oracle/pictures/manifest.json");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup");
 const DIABLO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf");

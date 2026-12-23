@@ -31,7 +31,7 @@ const SHARE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/s
 const FONTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop/share/fonts");
 const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
 const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/oracle/thresholds.json");
-const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures");
+const PICS: &str = concat!(env!("SKY_SAMPLES"), "/2026-11-04-panel-rust/oracle/pictures");
 const W_NOW: f64 = 1_800_000_000.0;
 
 fn json(path: &str) -> J {

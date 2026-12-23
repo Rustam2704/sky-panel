@@ -156,7 +156,10 @@ fn brightness_burst_keeps_last_per_display() {
     handle.command(PowerCommand::SetBrightness { display: "a".into(), raw: 3 });
     gate_tx.send(()).unwrap();
     await_snapshot(&handle, &rx, |s| s.displays.iter().any(|d| d.name == "a" && d.brightness == 3));
-    assert_eq!(*fake.brightness.lock().unwrap(), vec![("b".into(), 5), ("a".into(), 3)]);
+    // the menu shows a value before it is written: the next command is taken only when the write before it is done
+    handle.command(PowerCommand::SetBrightness { display: "b".into(), raw: 6 });
+    await_snapshot(&handle, &rx, |s| s.displays.iter().any(|d| d.name == "b" && d.brightness == 6));
+    assert_eq!(fake.brightness.lock().unwrap()[..2], [("b".into(), 5), ("a".into(), 3)]);
     assert_eq!(handle.snapshot().displays[0].name, "b");
 }
 
