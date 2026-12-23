@@ -44,6 +44,26 @@ pub struct Battery { pub percent: Option<u32>, pub status: BatteryStatus, pub he
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display { pub name: String, pub label: String, pub internal: bool, pub brightness: i32, pub max: i32 }
 
+impl Display {
+    /// A backlight the panel itself drives (`SystemPowerBus`: the ScreenPad's), not one of PowerDevil's displays.
+    pub fn is_own(&self) -> bool { self.name.starts_with(OWN_PREFIX) }
+    /// How many steps its slider has: an own backlight goes by its raw values 1…max (owner 18.12: 255 of them, so its dimmest ones
+    /// can be reached; never 0, which also kills the touchscreen), any other display by percent.
+    pub fn steps(&self) -> u32 { if self.is_own() { u32::try_from(self.max).unwrap_or(1).max(1) } else { 100 } }
+    /// The slider's step the display stands at, 1…[`Self::steps`].
+    pub fn level(&self) -> u32 {
+        if self.is_own() { u32::try_from(self.brightness).unwrap_or(1).clamp(1, self.steps()) } else { raw_to_percent(self.brightness, self.max) }
+    }
+    /// The brightness of a step.
+    pub fn raw(&self, level: u32) -> i32 {
+        let level = level.clamp(1, self.steps());
+        if self.is_own() { i32::try_from(level).unwrap_or(self.max) } else { percent_to_raw(level, self.max) }
+    }
+}
+
+/// How the name of an own backlight's display starts; the sysfs name follows.
+const OWN_PREFIX: &str = "backlight:";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PowerSnapshot {
     pub battery: Option<Battery>,

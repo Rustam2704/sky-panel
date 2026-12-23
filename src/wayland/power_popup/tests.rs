@@ -183,7 +183,7 @@ fn drag_and_keyboard() {
     menu.input(Ev::Motion((364.0, y)));
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 100 }));
     menu.snapshot.displays[0].brightness = 3;
-    assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(Hit::Slider(0))).map(|i| &i.draw), Some(scene::Draw::Slider { percent: 100 })));
+    assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(Hit::Slider(0))).map(|i| &i.draw), Some(scene::Draw::Slider { level: 100, steps: 100 })));
     menu.input(Ev::Button { button: Button::Left, down: false, pos: (364.0, y) });
     assert_eq!(menu.dragging, None);
     menu.snapshot.displays[0].brightness = 50;
@@ -223,6 +223,30 @@ fn switch_text_and_switch_keep_their_insets() {
         assert_eq!(r.0 + INSET, PAD, "the text starts at the one left edge");
         assert_eq!(r.0 + r.2 - INSET, f64::from(scene::WIDTH) - PAD, "the switch ends at the one right edge");
     }
+}
+
+// owner 18.12: the lower screen had two sliders, its backlight and KWin's dimming of its picture ("BOE"); the backlight stays and
+// goes by its raw values down to 1, and moving it lifts the dimming that has no slider any more
+#[test]
+fn the_lower_screen_has_one_slider_in_raw_steps() {
+    let sliders = |menu: &PowerMenu| (0..4).filter(|i| menu.scene().rect(&Hit::Slider(*i)).is_some()).collect::<Vec<_>>();
+    let mut menu = owner_menu();
+    menu.facts[1].description = "BOE".into();
+    menu.snapshot.displays[1].max = 255;
+    menu.snapshot.displays[1].brightness = 3;
+    let height = menu.scene().height;
+    menu.snapshot.displays.push(Display { name: "display3".into(), label: "BOE".into(), internal: false, brightness: 100, max: 10000 });
+    assert_eq!((sliders(&menu), icons_of(&menu).len(), menu.scene().height), (vec![0, 1, 2], 3, height), "the double has no row");
+    assert!(menu.set_slider(1, 1));
+    let pad = |raw| PowerCommand::SetBrightness { display: "backlight:asus_screenpad".into(), raw };
+    assert_eq!(menu.sent, [pad(1), PowerCommand::SetBrightness { display: "display3".into(), raw: 10000 }]);
+    assert!(!menu.set_slider(1, 0), "never 0: the touchscreen dies with it");
+    assert!(menu.set_slider(1, 255));
+    assert_eq!(menu.sent[2..], [pad(255)], "the dimming is lifted once");
+    // without a backlight of its own the screen keeps KWin's slider
+    menu.screenpad = false;
+    menu.snapshot.displays.remove(1);
+    assert_eq!(sliders(&menu), [0, 1, 2]);
 }
 
 // owner 16.12: the confirmation names the device first, the red explanation is under it, the buttons are their text wide,

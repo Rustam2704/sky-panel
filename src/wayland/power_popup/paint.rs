@@ -44,13 +44,13 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 kit::text(ui, &mut pm, text, r, Align::Left, &style);
             }
             Draw::BrightnessIcon(icon) => icon.paint(ui, &mut pm, r, dpr),
-            Draw::Slider { percent } => {
+            Draw::Slider { level, steps } => {
                 let is_dragging = matches!(item.hit,Some(Hit::Slider(index)) if dragging == Some(index));
                 // the number is drawn here, in BODY and in cells of its own, in the last 40 px of the box (as the sound menu's)
-                kit::slider(ui, &mut pm, r, f64::from(percent.saturating_sub(1)) / 99.0, "", look, is_dragging, None, dpr);
+                kit::slider(ui, &mut pm, r, f64::from(level.saturating_sub(1)) / f64::from(steps.saturating_sub(1).max(1)), "", look, is_dragging, None, dpr);
                 let mut style = kit::style(ui, BODY_PT, sky.foreground, dpr);
                 style.tabular_figures = true;
-                kit::text(ui, &mut pm, &percent.to_string(), (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
+                kit::text(ui, &mut pm, &level.to_string(), (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
             }
             Draw::Mode { title, description, chosen, runs, enabled } => {
                 if *chosen { kit::chosen_row(&mut pm, r, &sky, dpr); }

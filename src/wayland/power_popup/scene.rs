@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::wayland::kit::{R, RowIcon, inside, row_plate};
-use crate::data::power_menu::{BatteryStatus, Display, Mode, PowerSnapshot, raw_to_percent};
+use crate::data::power_menu::{BatteryStatus, Display, Mode, PowerSnapshot};
 use crate::data::screens::{OutputFacts, Role, name_key, roles};
 use crate::data::strings::Strings;
 use crate::render::menu_icons::{Badge, Glyph, Slot};
@@ -40,7 +40,8 @@ pub enum Draw {
     Title { text: String },
     /// The picture of a brightness row (the screen and a sun).
     BrightnessIcon(RowIcon),
-    Slider { percent: u32 },
+    /// The slider at step `level` of 1…`steps`.
+    Slider { level: u32, steps: u32 },
     /// `chosen`: the mode set in the menu. `runs`: on the Auto row, the name of the mode that actually runs under it.
     Mode { title: &'static str, description: String, chosen: bool, runs: Option<&'static str>, enabled: bool },
     Switch { label: String, on: bool, icon: RowIcon },
@@ -118,6 +119,15 @@ fn screen_icon(screen: Option<&Screen<'_>>, unknown: Glyph, badge: Badge, icons:
     }
 }
 
+/// The display that dims the picture of a screen whose real backlight is a slider of its own: KWin offers its software dimming for the
+/// ScreenPad ("BOE") beside the ScreenPad's backlight, one screen with two sliders (owner 18.12: one of them goes).
+pub fn doubled<'a>(displays: &'a [Display], facts: &[OutputFacts], screenpad: bool) -> Option<&'a Display> {
+    if !screenpad || !displays.iter().any(Display::is_own) { return None; }
+    let lower = roles(facts).into_iter().find(|(_, role)| *role == Role::Lower)?.0;
+    let description = &facts.iter().find(|f| f.name == lower)?.description;
+    displays.iter().find(|d| !d.is_own() && !d.internal && !d.label.is_empty() && description.starts_with(&d.label))
+}
+
 /// A switch's picture and text. With two touchscreens or more each names its screen: the main screen, the lower one (the
 /// ScreenPad on a machine that has its backlight), a monitor by the description the compositor gives it; a touchscreen mapped to
 /// no screen the compositor lists is named by its output or its device. With one touchscreen the plain name says it all.
@@ -193,20 +203,23 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     let mut y = PAD + BUTTON;
     let roles = roles(view.facts);
     let screens = display_screens(&snap.displays, view.facts, &roles);
+    let doubled = doubled(&snap.displays, view.facts, view.screenpad).map(|d| d.name.as_str());
+    let shown: Vec<usize> = (0..snap.displays.len()).filter(|i| Some(snap.displays[*i].name.as_str()) != doubled).collect();
     let icons: Vec<RowIcon> = screens.iter().zip(&snap.displays)
         .map(|(sc, display)| screen_icon(sc.as_ref(), if display.internal { Glyph::Laptop } else { Glyph::Monitor }, Badge::Sun, view.icons)).collect();
     // the label of a row stands over its slider only when the pictures of two rows are the same and cannot tell them apart
     let picture = |icon: &RowIcon| icon.chosen.clone().map_or_else(|| Err(icon.auto), Ok);
-    let many = (0..icons.len()).any(|i| (0..i).any(|j| picture(&icons[i]) == picture(&icons[j])));
-    for (i, display) in snap.displays.iter().enumerate() {
+    let many = shown.iter().enumerate().any(|(n, i)| shown[..n].iter().any(|j| picture(&icons[*i]) == picture(&icons[*j])));
+    for i in shown {
+        let display = &snap.displays[i];
         y += GROUP;
         if many {
             label(&mut items, display.label.clone(), (PAD, y, INNER, CAPTION_LINE), false);
             y += CAPTION_LINE;
         }
         items.push(Item { rect: (PAD, y, ICON, ROW), draw: Draw::BrightnessIcon(icons[i].clone()), hit: None });
-        let percent = view.dragging.filter(|(index, _)| *index == i).map_or_else(|| raw_to_percent(display.brightness, display.max), |(_, value)| value);
-        items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { percent }, hit: Some(Hit::Slider(i)) });
+        let level = view.dragging.filter(|(index, _)| *index == i).map_or_else(|| display.level(), |(_, value)| value);
+        items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { level, steps: display.steps() }, hit: Some(Hit::Slider(i)) });
         focus.push(Hit::Slider(i));
         y += ROW;
     }

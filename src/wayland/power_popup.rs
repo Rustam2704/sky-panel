@@ -10,7 +10,7 @@ use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
 use crate::notches::Notches;
-use crate::data::power_menu::{PowerCommand, PowerHandle, PowerSnapshot, SystemPowerBus, percent_to_raw, raw_to_percent};
+use crate::data::power_menu::{Display, PowerCommand, PowerHandle, PowerSnapshot, SystemPowerBus};
 use crate::data::screens::OutputFacts;
 use crate::data::strings::Strings;
 use crate::log;
@@ -28,7 +28,7 @@ pub struct PowerMenu {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<usize>,
-    /// what is left of a percent the wheel has begun
+    /// what is left of a step the wheel has begun
     wheel: Notches,
     /// What the application reads before each opening: every screen KWin knows, whether the ScreenPad has a backlight, and the
     /// battery item's chosen pictures by slot key. The icons and the touchscreens' names stand on them.
@@ -74,21 +74,28 @@ impl PowerMenu {
         #[cfg(test)] self.sent.push(command.clone());
         if let Some(handle) = &self.handle { handle.command(command); }
     }
-    fn set_slider(&mut self, index: usize, percent: u32) -> bool {
+    fn set_slider(&mut self, index: usize, level: u32) -> bool {
         let Some(display) = self.snapshot.displays.get(index) else { return false };
-        let percent = percent.clamp(1, 100);
-        let old = self.dragging.filter(|(i, _)| *i == index).map_or_else(|| raw_to_percent(display.brightness, display.max), |(_, p)| p);
-        if percent == old { return false; }
-        let command = PowerCommand::SetBrightness { display: display.name.clone(), raw: percent_to_raw(percent, display.max) };
-        if self.dragging.as_ref().is_some_and(|(i, _)| *i == index) { self.dragging = Some((index, percent)); }
-        else { self.snapshot.displays[index].brightness = percent_to_raw(percent, display.max); }
+        let level = level.clamp(1, display.steps());
+        let old = self.dragging.filter(|(i, _)| *i == index).map_or_else(|| display.level(), |(_, p)| p);
+        if level == old { return false; }
+        let raw = display.raw(level);
+        let command = PowerCommand::SetBrightness { display: display.name.clone(), raw };
+        // the screen's backlight is its one brightness: KWin's dimming of the same picture, which has no slider, is lifted
+        let lift = scene::doubled(&self.snapshot.displays, &self.facts, self.screenpad).filter(|d| display.is_own() && d.brightness != d.max)
+            .map(|d| PowerCommand::SetBrightness { display: d.name.clone(), raw: d.max });
+        if let Some(PowerCommand::SetBrightness { display, raw }) = &lift && let Some(d) = self.snapshot.displays.iter_mut().find(|d| d.name == *display) { d.brightness = *raw; }
+        if self.dragging.as_ref().is_some_and(|(i, _)| *i == index) { self.dragging = Some((index, level)); }
+        else { self.snapshot.displays[index].brightness = raw; }
         self.send(command);
+        if let Some(lift) = lift { self.send(lift); }
         true
     }
     fn slider_at(&mut self, index: usize, x: f64) -> bool {
         let Some(r) = self.scene().rect(&Hit::Slider(index)) else { return false };
-        let percent = (1.0 + ((x - (r.0 + super::kit::SLIDER_LEFT)) / (r.2 - super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0, 1.0) * 99.0).round() as u32;
-        self.set_slider(index, percent)
+        let Some(steps) = self.snapshot.displays.get(index).map(Display::steps) else { return false };
+        let along = ((x - (r.0 + super::kit::SLIDER_LEFT)) / (r.2 - super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0, 1.0);
+        self.set_slider(index, (1.0 + along * f64::from(steps - 1)).round() as u32)
     }
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
@@ -169,13 +176,13 @@ impl MenuBody for PowerMenu {
             Ev::Cancel => { self.dragging = None; self.pressed = None; self.hover = None; (true, After::Nothing) }
             Ev::Button { button: Button::Left, down: true, pos } => {
                 let hit = self.scene().hit(pos);
-                if let Some(Hit::Slider(index)) = hit { self.dragging = Some((index, raw_to_percent(self.snapshot.displays[index].brightness, self.snapshot.displays[index].max))); self.slider_at(index, pos.0); return (true, After::Nothing); }
+                if let Some(Hit::Slider(index)) = hit { self.dragging = Some((index, self.snapshot.displays[index].level())); self.slider_at(index, pos.0); return (true, After::Nothing); }
                 self.pressed = hit;
                 (true, After::Nothing)
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
-                if let Some((index, percent)) = self.dragging.take() {
-                    if let Some(display) = self.snapshot.displays.get_mut(index) { display.brightness = percent_to_raw(percent, display.max); }
+                if let Some((index, level)) = self.dragging.take() {
+                    if let Some(display) = self.snapshot.displays.get_mut(index) { display.brightness = display.raw(level); }
                     return (true, After::Nothing);
                 }
                 let hit = self.pressed.take();
@@ -186,10 +193,12 @@ impl MenuBody for PowerMenu {
             Ev::Wheel { steps, pos } => {
                 if let Some(Hit::Slider(index)) = self.scene().hit(pos) {
                     let display = &self.snapshot.displays[index];
-                    let old = raw_to_percent(display.brightness, display.max);
-                    let by = self.wheel.take(steps * 2.0);
+                    let (old, all) = (display.level(), display.steps());
+                    // a fiftieth of the travel, single steps where the backlight is nearly out
+                    let notch = if old <= 16 && display.is_own() { 1.0 } else { (f64::from(all) / 50.0).round() };
+                    let by = self.wheel.take(steps * notch);
                     if by == 0 { return (false, After::Nothing); }
-                    let next = (i64::from(old) + i64::from(by)).clamp(1, 100) as u32;
+                    let next = (i64::from(old) + i64::from(by)).clamp(1, i64::from(all)) as u32;
                     return (self.set_slider(index, next), After::Nothing);
                 }
                 (false, After::Nothing)
@@ -208,8 +217,8 @@ impl MenuBody for PowerMenu {
             MenuKey::Left | MenuKey::Right => {
                 if let Some(Hit::Slider(index)) = self.focus.and_then(|i| scene.focus.get(i)).cloned() {
                     let display = &self.snapshot.displays[index];
-                    let old = raw_to_percent(display.brightness, display.max);
-                    let next = if key == MenuKey::Left { old.saturating_sub(1).max(1) } else { (old + 1).min(100) };
+                    let old = display.level();
+                    let next = if key == MenuKey::Left { old.saturating_sub(1).max(1) } else { (old + 1).min(display.steps()) };
                     return (self.set_slider(index, next), After::Nothing);
                 }
             }

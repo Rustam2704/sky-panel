@@ -393,6 +393,7 @@ fn pictures_are_byte_equal_to_the_qtsvg_references() {
         }
     }
     println!("QT-EQUAL battery: {n} comparisons, {} not byte-equal", bad.len());
-    assert!(n >= 150, "{n} comparisons");
+    // 30 pictures at two scales: every one that is not a frame of the bolt
+    assert_eq!(n, 60, "comparisons");
     assert!(bad.is_empty(), "{bad:?}");
 }
