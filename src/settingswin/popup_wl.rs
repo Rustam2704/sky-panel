@@ -14,7 +14,11 @@
 //!
 //! Scale: `wp_fractional_scale_v1` + `wp_viewporter` when the compositor has both (as `wayland/layer.rs` and `wayland/osd.rs`),
 //! else the integer `wl_surface` scale with `set_buffer_scale`. Nothing is polled and no timer runs (no key repeat): the loop
-//! sleeps until the compositor or the content's [`Waker`] wakes it. Touch is not handled.
+//! sleeps until the compositor or the content's [`Waker`] wakes it. A finger is a left button at its place; where no pointer has
+//! been on the surface yet, the first touch is the place the box opens at.
+//!
+//! The choice made in the popup usually brings another program's window up, and the compositor wants a token of the user's last press
+//! for that. That press was the popup's: [`run_popup_activating`] asks for the token before the surface goes.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -25,15 +29,16 @@ use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
-use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardData, KeyboardHandler, Keysym, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::pointer::{PointerData, PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::touch::{TouchData, TouchHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -41,6 +46,8 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_man
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{self, XdgActivationTokenV1};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
@@ -127,6 +134,8 @@ impl Gate {
             Raw::Button { pressed: false, .. } if !self.armed => Step::Ignore,
             Raw::Button { button, pressed: false, x, y } => Step::Pass(if button == BTN_LEFT { Ev::Up(x, y) } else { Ev::Release { button, x, y } }),
             Raw::Key(Key::Escape, _) => Step::Dismiss,
+            // nothing is on the screen yet: there is nothing to choose with a key
+            Raw::Key(..) if menu.is_none() => Step::Ignore,
             Raw::Key(k, m) => Step::Pass(Ev::Key(k, m)),
         }
     }
@@ -242,6 +251,18 @@ impl Dispatch2<WpFractionalScaleV1, Popup> for LayerData {
     }
 }
 
+/// User data of the activation token.
+struct TokenData;
+
+impl Dispatch2<XdgActivationTokenV1, Popup> for TokenData {
+    fn event(&self, p: &mut Popup, token: &XdgActivationTokenV1, event: xdg_activation_token_v1::Event, _: &Connection, _: &QueueHandle<Popup>) {
+        if let xdg_activation_token_v1::Event::Done { token: value } = event {
+            token.destroy();
+            p.token = Some(value);
+        }
+    }
+}
+
 /// What the surface shows: buffer size, the box's offset in buffer px, the box's picture.
 type Shown = ((u32, u32), (i32, i32), Vec<u8>);
 
@@ -281,6 +302,13 @@ struct Popup {
     buffer: Option<Buffer>,
     dirty: bool,
     exit: Option<i32>,
+    /// the finger that is down: its id and its last place
+    finger: Option<(i32, (f64, f64))>,
+    /// the serial and the seat of the last button, key or touch
+    acted: Option<(u32, wl_seat::WlSeat)>,
+    /// the content ended in the pass of that input (not by itself and not dismissed)
+    chosen: bool,
+    token: Option<String>,
 }
 
 impl Popup {
@@ -347,7 +375,19 @@ impl Popup {
 
     fn raw(&mut self, raw: Raw) {
         let step = self.gate.step(raw, self.menu_rect());
+        let choice = matches!(step, Step::Pass(_));
+        let ended = self.exit.is_some();
         self.apply(step);
+        self.chosen |= choice && !ended && self.exit.is_some();
+    }
+
+    /// The finger's press, or the place of the box when nothing has given one yet.
+    fn finger_down(&mut self, x: f64, y: f64) {
+        let placed = self.anchor.is_some();
+        self.raw(Raw::Motion(x, y));
+        if placed && self.exit.is_none() {
+            self.raw(Raw::Button { button: BTN_LEFT, pressed: true, x, y });
+        }
     }
 
     /// The surface's buffer: transparent, with the box's picture at its place. Committed only when something on it changed.
@@ -428,6 +468,17 @@ impl Popup {
 /// Returns the content's code after the surface is gone; an error when there is no Wayland display, no layer shell, no font or
 /// no theme.
 pub fn run_popup(make: impl FnOnce(Waker) -> Box<dyn PopupContent>) -> Result<i32, Box<dyn Error>> {
+    run(make, false).map(|(code, _)| code)
+}
+
+/// [`run_popup`], and with the code the activation token (`xdg_activation_v1`) of the press or key that made the choice: with it a
+/// program started or called now may bring its window up. `None` when the popup was dismissed or ended by itself, and with a
+/// compositor that has no such protocol.
+pub fn run_popup_activating(make: impl FnOnce(Waker) -> Box<dyn PopupContent>) -> Result<(i32, Option<String>), Box<dyn Error>> {
+    run(make, true)
+}
+
+fn run(make: impl FnOnce(Waker) -> Box<dyn PopupContent>, activating: bool) -> Result<(i32, Option<String>), Box<dyn Error>> {
     let (ui, theme) = load_ui()?;
 
     let conn = Connection::connect_to_env()?;
@@ -454,6 +505,7 @@ pub fn run_popup(make: impl FnOnce(Waker) -> Box<dyn PopupContent>) -> Result<i3
     let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, Bare).ok();
     let fractional_manager = globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Bare).ok();
     let cursor_shape = globals.bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, Bare).ok();
+    let activation = if activating { globals.bind::<XdgActivationV1, _, _>(&qh, 1..=1, Bare).ok() } else { None };
 
     let surface = compositor.create_surface(&qh);
     let fractional = match (viewporter, fractional_manager) {
@@ -498,6 +550,10 @@ pub fn run_popup(make: impl FnOnce(Waker) -> Box<dyn PopupContent>) -> Result<i3
         buffer: None,
         dirty: false,
         exit: None,
+        finger: None,
+        acted: None,
+        chosen: false,
+        token: None,
     };
     WaylandSource::new(conn.clone(), event_queue).insert(event_loop.handle()).map_err(|e| e.to_string())?;
     while p.exit.is_none() {
@@ -507,8 +563,19 @@ pub fn run_popup(make: impl FnOnce(Waker) -> Box<dyn PopupContent>) -> Result<i3
         }
     }
     let code = p.exit.unwrap_or_default();
+    if let (Some(activation), true, Some((serial, seat))) = (&activation, p.chosen, &p.acted) {
+        let token = activation.get_activation_token(&qh, TokenData);
+        token.set_serial(*serial, seat);
+        token.set_surface(&p.surface);
+        token.commit();
+        // the compositor answers every commit, with a token that will be refused when it does not agree
+        while p.token.is_none() {
+            event_loop.dispatch(None, &mut p)?;
+        }
+    }
+    let token = p.token.take();
     p.destroy(&conn);
-    Ok(code)
+    Ok((code, token))
 }
 
 impl CompositorHandler for Popup {
@@ -551,6 +618,9 @@ impl SeatHandler for Popup {
                     self.cursors.push((pointer, device));
                 }
             }
+            Capability::Touch => {
+                let _ = self.seat_state.get_touch(qh, &seat);
+            }
             _ => {}
         }
     }
@@ -561,7 +631,8 @@ impl SeatHandler for Popup {
 impl KeyboardHandler for Popup {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, keyboard: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
+        self.acted = keyboard.data::<KeyboardData<Self, ()>>().map(|d| (serial, d.seat().clone()));
         if let Some(k) = key_of(event.keysym) {
             self.raw(Raw::Key(k, self.mods));
         }
@@ -580,6 +651,9 @@ impl PointerHandler for Popup {
                 continue;
             }
             let (x, y) = e.position;
+            if let PointerEventKind::Press { serial, .. } | PointerEventKind::Release { serial, .. } = e.kind {
+                self.acted = pointer.data::<PointerData<()>>().map(|d| (serial, d.seat().clone()));
+            }
             let raw = match e.kind {
                 PointerEventKind::Enter { serial } => {
                     if let Some((_, device)) = self.cursors.iter().find(|(p, _)| p == pointer) {
@@ -597,6 +671,39 @@ impl PointerHandler for Popup {
             if self.exit.is_some() {
                 return;
             }
+        }
+    }
+}
+
+impl TouchHandler for Popup {
+    fn down(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &wl_touch::WlTouch, serial: u32, _: u32, surface: wl_surface::WlSurface, id: i32, (x, y): (f64, f64)) {
+        // the first finger acts as the pointer, the others are ignored while it is down
+        if surface != self.surface || self.finger.is_some() {
+            return;
+        }
+        self.finger = Some((id, (x, y)));
+        self.acted = touch.data::<TouchData<()>>().map(|d| (serial, d.seat().clone()));
+        self.finger_down(x, y);
+    }
+    fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &wl_touch::WlTouch, serial: u32, _: u32, id: i32) {
+        if let Some((_, (x, y))) = self.finger.take_if(|(f, _)| *f == id) {
+            self.acted = touch.data::<TouchData<()>>().map(|d| (serial, d.seat().clone()));
+            self.raw(Raw::Button { button: BTN_LEFT, pressed: false, x, y });
+            self.raw(Raw::Leave);
+        }
+    }
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, (x, y): (f64, f64)) {
+        if let Some((_, at)) = self.finger.as_mut().filter(|(f, _)| *f == id) {
+            *at = (x, y);
+            self.raw(Raw::Motion(x, y));
+        }
+    }
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        // the compositor took the sequence for a gesture: no click
+        if self.finger.take().is_some() {
+            self.raw(Raw::Leave);
         }
     }
 }
@@ -627,6 +734,7 @@ mod tests {
     #[test]
     fn the_first_position_places_the_box_then_motion_reaches_it() {
         let mut g = Gate::default();
+        assert_eq!(g.step(Raw::Key(Key::Enter, NO), None), Step::Ignore, "no choice on a menu that is not on the screen");
         assert_eq!(g.step(Raw::Enter(100.4, 80.0), None), Step::Place(100.4, 80.0));
         assert_eq!(g.step(Raw::Motion(150.0, 90.0), Some(MENU)), Step::Pass(Ev::Move(150.0, 90.0)));
         assert_eq!(g.step(Raw::Leave, Some(MENU)), Step::Pass(Ev::Leave));
@@ -656,7 +764,7 @@ mod tests {
         assert_eq!(Gate::default().step(Raw::Button { button: BTN_LEFT, pressed: true, x: 0.0, y: 0.0 }, None), Step::Dismiss);
         assert_eq!(g.step(Raw::Key(Key::Escape, NO), Some(MENU)), Step::Dismiss);
         assert_eq!(g.step(Raw::Key(Key::Down, NO), Some(MENU)), Step::Pass(Ev::Key(Key::Down, NO)));
-        assert_eq!(g.step(Raw::Key(Key::Enter, NO), None), Step::Pass(Ev::Key(Key::Enter, NO)));
+        assert_eq!(g.step(Raw::Key(Key::Enter, NO), Some(MENU)), Step::Pass(Ev::Key(Key::Enter, NO)));
     }
 
     #[test]

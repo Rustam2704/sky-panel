@@ -98,7 +98,7 @@ JS
     [[ $docks == *'@Virtual-0'* && $docks == *'@Virtual-1'* ]] || { echo 'FAIL: both outputs need a dock after the unit start'; rc=1; }
     [[ $before == 'Virtual-0=47+'*' Virtual-1=47+'* ]] || { echo "FAIL: work areas not reserved: $before"; rc=1; }
     # ---- one kill -9 ----
-    base=$(journalctl --user --no-pager -o cat --since '-60 seconds' | grep -a 'RUSTFLAP' | tail -1); base=${base##* }
+    base=$(grep -a 'RUSTFLAP' "$PANEL_BENCH_DIR/kwin.log" | tail -1); base=${base##* }
     mark 'unit kill once'
     json=$($uc call "$sd/ctl.sock" kill-once "$unit"); echo "KILL_ONCE: $json"
     sleep 4
@@ -114,7 +114,7 @@ JS
         echo "WIRE: restarted process get_layer_surface=$gets set_exclusive_zone(47)=$zones"
         [[ $gets == 2 && $zones -ge 2 ]] && echo 'OK   one layer surface and one 47 px zone per output' || { echo 'FAIL: layer surface / zone count'; rc=1; }
     else echo "FAIL: no per-process log $sd/plog/panel.$newpid.log"; rc=1; fi
-    journalctl --user --no-pager -o cat --since '-40 seconds' 2>/dev/null | grep -a RUSTFLAP >"$PANEL_BENCH_DIR/flap-events.txt" || :
+    grep -a RUSTFLAP "$PANEL_BENCH_DIR/kwin.log" >"$PANEL_BENCH_DIR/flap-events.txt" || :
     kill_ms=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["kill_ms"])' "$json")
     echo "FLAP: $($uc flap "$PANEL_BENCH_DIR/flap-events.txt" "$kill_ms" "$base")   (baseline areas $base; ms after the kill; recorded, not a claim)"
     python3 - "$json" <<'PY' || rc=1

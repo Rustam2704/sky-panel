@@ -11,7 +11,6 @@ run_scenario() {
     sleep "${PANEL_RUST_COST_SETTLE:-2}"
     input-probe 100 >"$probe" 2>&1 & pid=$!
     sleep 1.5
-    # the answer comes through the journal, which a KWin that logs to its stderr does not use: the keys below are the proof
     kwin_print probe-place 'var ws = workspace.windowList(); var r = "none"; for (var i = 0; i < ws.length; i++) { var w = ws[i]; if (w.caption == "rust-bench-input-probe") { w.frameGeometry = {x: 200, y: 500, width: w.frameGeometry.width, height: w.frameGeometry.height}; workspace.activeWindow = w; r = "done" } } print("@TAG@ " + r)' || :
     at() { python3 "$here/lib/hitaim.py" areas "$PANEL_LOG" "$1" | awk -v k="$2" -v o="$([[ $1 == Virtual-1 ]] && echo 1440 || echo 0)" '$1 == k { print $2 + o, $3; exit }'; }   # the table is panel-local, screen 1 is to the right
     # keys <label>: three presses of A reach the reference window

@@ -53,7 +53,7 @@ run_scenario() {
     # --- a new secured network: its key is typed in its own line and sent with the connection ------------------------------------------
     mark 'new secured network'; n=$(log_n)
     finput left $(row 1); sleep "$pause"
-    expect_ev "$n" 'event=wifi-menu click="row:/Bench Cafe' 1 'the click on the new network' || rc=1
+    expect_ev "$n" 'event=wifi-menu click="row:/42656e63682043616665' 1 'the click on the new network' || rc=1
     expect_nm 'AddAndActivateConnection' 0 'nothing is sent before a key is typed' || rc=1
     finput key 48 18 49 46 35 25 30 31 31 2; sleep "$pause"     # b e n c h p a s s 1
     shotm wifi-menu-key
