@@ -488,12 +488,23 @@ impl Panel {
             self.present(env);
             return;
         }
+        // the same number of slots, other rows in them: what is held and hovered follows its row
+        let rows = matches!(feed, Feed::Dock(_)).then(|| env.inputs.live.dock_slots(self.output_name.as_deref(), &env.inputs.items));
+        let table = rows.filter(|rows| scene.dock_rows_changed(rows)).map(|_| scene.hit_table().clone());
         if !damage.is_empty() {
             if self.draw.visible {
                 self.commit_damages(&damage, env);
             } else {
                 self.draw.pending.add_all(&damage);
             }
+        }
+        if let (Some(table), Some(i)) = (table, self.draw.interaction.as_mut()) {
+            let lit = i.lit();
+            let mut fx = i.replace_table(table);
+            // the scene is the old one: a place that was lit for a row that moved away goes dark
+            let now = i.lit();
+            fx.extend(lit.iter().enumerate().filter(|(a, was)| **was && !now.get(*a).copied().unwrap_or(false)).map(|(area, _)| Effect::Lit { area, on: false }));
+            let _ = self.apply_input(&fx, env);
         }
     }
 

@@ -352,6 +352,13 @@ impl Live {
         self.dock_row_width_for(output, &settings)
     }
 
+    /// The rows (keys) in the dock's shown slots on the panel of `output`, left to right: the row paints from its right edge leftwards.
+    pub fn dock_slots(&self, output: Option<&str>, items: &[EffItem]) -> Vec<String> {
+        let Some(rows) = self.last.dock.as_ref().zip(output).and_then(|(feed, o)| feed.views.get(o)) else { return Vec::new() };
+        let states = super::dock::slot_states(rows, &super::dock::Settings::for_items(1.0, items));
+        states.iter().rev().filter(|s| s.shown).filter_map(|s| rows.iter().find(|r| r.index == s.row)).map(|r| r.key.clone()).collect()
+    }
+
     fn dock_row_width_for(&self, output: Option<&str>, settings: &super::dock::Settings) -> f64 {
         match (self.last.dock.as_ref(), output) {
             (Some(feed), Some(o)) => feed.views.get(o).map_or(0.0, |rows| super::dock::shown_count(rows, settings) as f64 * settings.px(44.0)),

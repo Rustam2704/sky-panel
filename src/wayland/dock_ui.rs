@@ -240,12 +240,6 @@ impl App {
         shown
     }
 
-    /// The row of the `n`-th shown slot from the left of the dock of `output`.
-    pub(crate) fn dock_slot_key(&self, output: &str, n: usize) -> Option<Key> {
-        let row = *self.dock_shown_left_to_right(output).get(n)?;
-        self.dock.rows_of(&TargetId::Dock(output.to_string())).iter().find(|r| r.index == row).map(|r| r.key.clone())
-    }
-
     /// A popup of the panel that holds a grab is open: a menu of the dock, of the tray or of an item.
     pub(crate) fn popup_grabbed(&self) -> bool {
         self.surfaces.menu_surface().is_some() || self.tray.is_open() || self.dock.ui.menu.is_some() || self.dock.ui.wmenu.is_some()
@@ -269,10 +263,7 @@ impl App {
         match target {
             TargetId::Dock(output) => {
                 let at = self.panels.iter().position(|p| p.output_name.as_deref() == Some(output))?;
-                let rows = self.dock.rows_of(target);
-                let row = rows.iter().find(|r| &r.key == key)?.index;
-                let n = self.dock_shown_left_to_right(output).iter().position(|r| *r == row)?;
-                let area = self.panels[at].areas().iter().find(|a| a.kind == "dock-slot" && a.key == format!("dock-{}", n + 1))?;
+                let area = self.panels[at].areas().iter().find(|a| a.kind == "dock-slot" && a.owner.as_ref() == Some(key))?;
                 Some((at, area.rect))
             }
             TargetId::Telegram => {
@@ -304,9 +295,7 @@ impl App {
             }
             "dock-slot" => {
                 let output = panel.output_name.clone()?;
-                let n = a.key.rsplit('-').next()?.parse::<usize>().ok()?.checked_sub(1)?;
-                let slot = self.dock_slot_key(&output, n)?;
-                Some((TargetId::Dock(output), Some(slot)))
+                Some((TargetId::Dock(output), Some(a.owner.clone()?)))
             }
             _ => None,
         }
@@ -330,21 +319,7 @@ impl App {
                     let Some((target, slot)) = self.dock_area(at, *area) else { continue };
                     // a finger holding an icon lights it (`rehover`) but does not point at it: the window list is the pointer's
                     if *enter && *source == Source::Touch { continue; }
-                    if *enter {
-                        // `onEntered: if (root.interaction && !root.dragSlot) root.interaction.enter(slot)`
-                        if !self.dock.ui.drag.active() {
-                            if matches!(target, TargetId::Telegram | TargetId::Application(_))
-                                && let Some(output) = self.panels.get(at).and_then(|p| p.output_name.clone())
-                            {
-                                self.dock.ui.list_outputs.insert(target.clone(), output);
-                            }
-                            let acts = self.dock.ui.model(&target).enter(slot);
-                            self.dock_apply(&target, acts);
-                        }
-                    } else {
-                        let acts = self.dock.ui.model(&target).exit(slot.as_ref());
-                        self.dock_apply(&target, acts);
-                    }
+                    if *enter { self.dock_entered(at, &target, slot) } else { self.dock_left(&target, slot.as_ref()) }
                 }
                 Effect::Press { area, button: Button::Left, .. } => {
                     // `onPressed` (left): `pressAt`, `dragSlot = slot`, `dragMoved = false`; only the dock's slots drag
@@ -367,6 +342,36 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// `onEntered: if (root.interaction && !root.dragSlot) root.interaction.enter(slot)`
+    fn dock_entered(&mut self, at: usize, target: &TargetId, slot: Option<Key>) {
+        if self.dock.ui.drag.active() { return; }
+        if matches!(target, TargetId::Telegram | TargetId::Application(_))
+            && let Some(output) = self.panels.get(at).and_then(|p| p.output_name.clone())
+        {
+            self.dock.ui.list_outputs.insert(target.clone(), output);
+        }
+        let acts = self.dock.ui.model(target).enter(slot);
+        self.dock_apply(target, acts);
+    }
+
+    fn dock_left(&mut self, target: &TargetId, slot: Option<&Key>) {
+        let acts = self.dock.ui.model(target).exit(slot);
+        self.dock_apply(target, acts);
+    }
+
+    /// The slots moved under a pointer that rests: the row that was under it is left, the one that is there now is entered.
+    pub(crate) fn dock_rehover(&mut self, panel: u32, m: &super::input::HoverMove) {
+        let Some(at) = self.panels.iter().position(|p| p.id == panel) else { return };
+        if let (Some(row), Some(output)) = (&m.left_owner, self.panels[at].output_name.clone()) {
+            self.dock_left(&TargetId::Dock(output), Some(row));
+        }
+        if m.source != Source::Touch
+            && let Some((target @ TargetId::Dock(_), slot)) = m.entered.and_then(|a| self.dock_area(at, a))
+        {
+            self.dock_entered(at, &target, slot);
         }
     }
 

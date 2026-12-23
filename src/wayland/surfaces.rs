@@ -1070,7 +1070,8 @@ impl App {
         }
     }
 
-    /// After an event that replaced a panel's hit table: the hover that moved with it reaches the tooltip model (review R-15).
+    /// After an event that replaced a panel's hit table: the hover that moved with it reaches the tooltip model (review R-15) and the
+    /// dock's lists.
     pub(crate) fn deliver_rehover(&mut self) {
         use super::input::Effect;
         let moves: Vec<(u32, Vec<super::input::HoverMove>)> =
@@ -1085,15 +1086,18 @@ impl App {
         let geom_of = |p: u32| geoms.iter().find(|(k, _)| *k == p).and_then(|(_, g)| *g);
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
         let mut cx = Cx { env: &mut env, areas: &areas, geoms: &geom_of, open_menu: false };
-        for (id, list) in moves {
+        for (id, list) in &moves {
             for m in list {
                 if let Some(key) = &m.left {
-                    self.surfaces.hover_left(id, key, &mut cx);
+                    self.surfaces.hover_left(*id, key, &mut cx);
                 }
                 if let Some(area) = m.entered {
-                    self.surfaces.effect(id, &Effect::Hover { area, enter: true, source: m.source }, &mut cx);
+                    self.surfaces.effect(*id, &Effect::Hover { area, enter: true, source: m.source }, &mut cx);
                 }
             }
+        }
+        for (id, list) in &moves {
+            for m in list { self.dock_rehover(*id, m); }
         }
     }
 

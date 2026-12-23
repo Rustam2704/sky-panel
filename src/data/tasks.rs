@@ -608,6 +608,10 @@ impl TasksModel {
         let old_set: HashSet<&Key> = old_filtered.iter().collect();
         let new_set: HashSet<&Key> = new_filtered.iter().collect();
 
+        // a launcher that is in the old list and in the new one is removed and inserted (as `setLauncherList` does), but for whoever
+        // points at its row (a held button, the hover, a menu) it is the same row: it keeps its identity
+        let kept: HashMap<Key, Key> = self.groups.iter().filter(|g| g.len() == 1 && forced.contains(&g[0]) && new_keys.contains(&g[0])).map(|g| (g[0].clone(), g.id.clone())).collect();
+
         // 3. the grouping proxy: rows that left, rows whose demanding flag went false, rows that entered
         for k in &old_filtered {
             if !new_set.contains(k) || forced.contains(k) {
@@ -638,8 +642,10 @@ impl TasksModel {
             match self.try_to_group(k) {
                 Some(g) => joined.push(self.groups[g][0].clone()),
                 None => {
-                    let id = format!("g:{}", self.next_group);
-                    self.next_group += 1;
+                    let id = kept.get(k).cloned().unwrap_or_else(|| {
+                        self.next_group += 1;
+                        format!("g:{}", self.next_group - 1)
+                    });
                     self.groups.push(Group { id, keys: vec![k.clone()] });
                     top_level_insert = true;
                 }
@@ -1131,6 +1137,23 @@ mod tests {
     }
 
     // parity: DCK-013 / the drag: TasksModel.move
+    #[test]
+    fn a_launcher_keeps_its_identity_when_another_is_pinned_or_unpinned() {
+        let mut m = TasksModel::default();
+        let ids = |m: &TasksModel| m.view().iter().map(|r| (r.app_id.clone(), r.key.clone())).collect::<HashMap<_, _>>();
+        m.apply(rows(vec![], vec![], &["a", "b", "c"]), None);
+        let first = ids(&m);
+        m.apply(rows(vec![], vec![], &["a", "d", "b", "c"]), None);
+        let more = ids(&m);
+        assert!(["a", "b", "c"].iter().all(|x| more[*x] == first[*x]), "{first:?} {more:?}");
+        assert!(!first.values().any(|k| *k == more["d"]), "the new one has its own");
+        m.apply(rows(vec![], vec![], &["a", "c"]), None);
+        assert_eq!((&ids(&m)["a"], &ids(&m)["c"]), (&first["a"], &first["c"]));
+        // gone and back again is a new row
+        m.apply(rows(vec![], vec![], &["a", "b", "c"]), None);
+        assert_ne!(ids(&m)["b"], first["b"]);
+    }
+
     #[test]
     fn a_launcher_moves_among_the_launchers_and_not_past_them() {
         let mut m = TasksModel::new();

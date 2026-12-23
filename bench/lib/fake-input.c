@@ -2,6 +2,7 @@
  * KWIN_WAYLAND_NO_PERMISSION_CHECKS=1; no host input device, no uinput). Superset of tools/spectre/fake-input/fake-click:
  *   fake-input move X Y                  absolute pointer motion (logical global px)
  *   fake-input left|right|middle X Y     motion + click
+ *   fake-input lefthold X Y MS           motion + left press, release after MS ms at the same place
  *   fake-input scroll X Y STEPS          motion + vertical wheel (STEPS * 15.0, negative = up)
  *   fake-input hscroll X Y STEPS         motion + horizontal wheel (axis 1; STEPS * 15.0)
  *   fake-input tap X Y [HOLD_MS]         touch down + up (touch_* requests need fake_input v2+)
@@ -94,6 +95,12 @@ int main(int argc, char **argv) {
         if (!strcmp(cmd, "hold")) {
             if (argc < 5) return usage();
             flush((unsigned)atoi(argv[4]));
+        } else if (!strcmp(cmd, "lefthold")) {
+            if (argc < 5) return usage();
+            org_kde_kwin_fake_input_button(fake, 0x110, 1);
+            flush((unsigned)atoi(argv[4]));
+            org_kde_kwin_fake_input_button(fake, 0x110, 0);
+            flush(0);
         } else if (!strcmp(cmd, "scroll")) {
             if (argc < 5) return usage();
             org_kde_kwin_fake_input_axis(fake, 0, wl_fixed_from_double(15.0 * atof(argv[4])));

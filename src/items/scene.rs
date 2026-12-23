@@ -285,7 +285,8 @@ impl Scene {
             let mut cx = StaticCx { layer: &mut base, dpr, text: inputs.text.as_mut() };
             item.paint_static(&mut cx);
         }
-        let layout_hits = HitTable::from_layout(&laid.slots);
+        let mut layout_hits = HitTable::from_layout(&laid.slots);
+        layout_hits.set_dock_rows(&inputs.live.dock_slots(inputs.build_output.as_deref(), &inputs.items));
         let dynamic = inputs.live.dynamic();
         let mut scene = Scene { items, base, size, dpr, hits: HitTable::default(), underline: None, layout_hits, tray, sni, dynamic };
         scene.hits = scene.hits_with_tray();
@@ -300,7 +301,7 @@ impl Scene {
             && let Some(hit) = t.button.borrow().hit()
         {
             let at = table.areas.iter().position(|a| a.item > t.item).unwrap_or(table.areas.len());
-            table.areas.insert(at, Area { key: hit.id.to_string(), kind: "tray".to_string(), item: t.item, rect: hit.rect, slot: hit.rect, underline: None, anchor_x: None });
+            table.areas.insert(at, Area { key: hit.id.to_string(), kind: "tray".to_string(), item: t.item, rect: hit.rect, slot: hit.rect, underline: None, anchor_x: None, owner: None });
         }
         table
     }
@@ -318,6 +319,16 @@ impl Scene {
         let change = t.button.borrow_mut().apply(event);
         let changed = self.tray_hits_changed();
         (change, changed)
+    }
+
+    /// The rows that stand in the dock's slots now (`Live::dock_slots`). True when the hit table changed; the caller gives it to
+    /// `Interaction::replace_table`.
+    pub fn dock_rows_changed(&mut self, rows: &[String]) -> bool {
+        if !self.layout_hits.set_dock_rows(rows) {
+            return false;
+        }
+        self.hits = self.hits_with_tray();
+        true
     }
 
     pub fn sni_present(&self) -> bool { self.sni.is_some() }

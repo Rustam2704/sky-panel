@@ -906,6 +906,8 @@ impl App {
         self.each_panel(|p, env| ended.push((p.id, p.input_reset(src, env))));
         // the hover that ended with the device is a leave for the tooltip too (`hoverLeaveEvent` cancels its show timer)
         for (id, fx) in ended {
+            // and for the dock: the window list hides, a held drag ends
+            if let Some(at) = self.panels.iter().position(|p| p.id == id) { self.dock_effects(at, &fx, Ev::Cancel); }
             self.surfaces_effects(id, &fx, Ev::Cancel);
         }
     }

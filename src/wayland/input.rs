@@ -126,9 +126,16 @@ pub struct Area {
     pub underline: Option<Rect>,
     /// Where a menu of this item hangs (`popupAnchor().x` before rounding, panel-local logical px; `Slot::anchor_x`).
     pub anchor_x: Option<f64>,
+    /// What stands in a place whose occupant changes: the dock's row in this slot (`key` names the place, `dock-3`).
+    pub owner: Option<String>,
 }
 
 impl Area {
+    /// What a held button and a hover belong to across a new table: the row of the dock, not the place it stood in; else the item.
+    fn id(&self) -> &str {
+        self.owner.as_deref().unwrap_or(&self.key)
+    }
+
     pub fn contains(&self, p: (f64, f64)) -> bool {
         p.0 >= self.rect.x && p.1 >= self.rect.y && p.0 < self.rect.x + self.rect.w && p.1 < self.rect.y + self.rect.h
     }
@@ -152,14 +159,14 @@ impl HitTable {
             // step 3.5: each cell of the workspace strip is its own mouse area (`MouseArea { anchors.fill: parent }` in the cell, IND:714)
             if kind == "workspace" {
                 for (n, cell) in slot.cells.iter().enumerate() {
-                    areas.push(Area { key: format!("cell-{}", n + 1), kind: "cell".to_string(), item: index, rect: *cell, slot: *cell, underline: None, anchor_x: None });
+                    areas.push(Area { key: format!("cell-{}", n + 1), kind: "cell".to_string(), item: index, rect: *cell, slot: *cell, underline: None, anchor_x: None, owner: None });
                 }
                 continue;
             }
             // step 3.3: each shown slot of the dock is its own mouse area (`MouseArea { anchors.fill: parent }` in the delegate, dock main.qml:173-204)
             if kind == "dock" {
                 for (n, cell) in slot.cells.iter().enumerate() {
-                    areas.push(Area { key: format!("dock-{}", n + 1), kind: "dock-slot".to_string(), item: index, rect: *cell, slot: *cell, underline: None, anchor_x: None });
+                    areas.push(Area { key: format!("dock-{}", n + 1), kind: "dock-slot".to_string(), item: index, rect: *cell, slot: *cell, underline: None, anchor_x: None, owner: None });
                 }
                 continue;
             }
@@ -168,9 +175,22 @@ impl HitTable {
             }
             let Some(rect) = slot.hit else { continue };
             let underline = has_popup(kind).then(|| slot.picture.or(slot.glyph).unwrap_or(slot.rect));
-            areas.push(Area { key: slot.key.clone(), kind: kind.clone(), item: index, rect, slot: slot.rect, underline, anchor_x: slot.anchor_x });
+            areas.push(Area { key: slot.key.clone(), kind: kind.clone(), item: index, rect, slot: slot.rect, underline, anchor_x: slot.anchor_x, owner: None });
         }
         HitTable { areas }
+    }
+
+    /// The rows of the dock's slots, left to right. True when a slot has another row than before.
+    pub fn set_dock_rows(&mut self, rows: &[String]) -> bool {
+        let mut changed = false;
+        for (n, a) in self.areas.iter_mut().filter(|a| a.kind == "dock-slot").enumerate() {
+            let row = rows.get(n);
+            if a.owner.as_ref() != row {
+                a.owner = row.cloned();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The area under `p` (the last one wins when areas overlap: the later slot is on top, as in the original's z order).
@@ -250,6 +270,8 @@ pub struct Interaction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverMove {
     pub left: Option<String>,
+    /// the row of the dock's slot that was left
+    pub left_owner: Option<String>,
     pub entered: Option<usize>,
     pub source: Source,
 }
@@ -293,7 +315,7 @@ impl Interaction {
         self.underline == Some(area) || self.hover.contains(&Some(area))
     }
 
-    fn lit(&self) -> Vec<bool> {
+    pub fn lit(&self) -> Vec<bool> {
         (0..self.table.areas.len()).map(|a| self.lit_of(a)).collect()
     }
 
@@ -498,11 +520,11 @@ impl Interaction {
     /// ends without a click and gives the underline back. Hover is derived again from the positions. Returns the effects that bring a
     /// FRESH scene to the current state: every lit area and the underline.
     pub fn replace_table(&mut self, table: HitTable) -> Vec<Effect> {
-        let keys: Vec<String> = self.table.areas.iter().map(|a| a.key.clone()).collect();
-        let carry = |old: Option<usize>| old.and_then(|o| keys.get(o)).and_then(|k| table.areas.iter().position(|a| &a.key == k));
+        let old = std::mem::take(&mut self.table.areas);
+        let carry = |at: Option<usize>| at.and_then(|o| old.get(o)).and_then(|was| table.areas.iter().position(|a| a.id() == was.id()));
         let underline = carry(self.underline);
         let held = self.pressed;
-        let hovered_before: Vec<Option<String>> = self.hover.iter().map(|h| h.and_then(|o| keys.get(o).cloned())).collect();
+        let hovered_before: Vec<Option<&Area>> = self.hover.iter().map(|h| h.and_then(|o| old.get(o))).collect();
         self.underline = underline;
         for (i, held) in held.into_iter().enumerate() {
             self.pressed[i] = held.and_then(|p| match p.target {
@@ -525,9 +547,9 @@ impl Interaction {
         for src in Source::ALL {
             self.rehover(src, &mut ignored);
             let entered = self.hover[src.index()];
-            let left = hovered_before[src.index()].clone();
-            if left.as_deref() != entered.map(|a| self.table.areas[a].key.as_str()) {
-                self.rehover.push(HoverMove { left, entered, source: src });
+            let left = hovered_before[src.index()];
+            if left.map(Area::id) != entered.map(|a| self.table.areas[a].id()) {
+                self.rehover.push(HoverMove { left: left.map(|a| a.key.clone()), left_owner: left.and_then(|a| a.owner.clone()), entered, source: src });
             }
         }
         let mut fx: Vec<Effect> = Vec::new();
@@ -668,7 +690,7 @@ mod tests {
 
     fn area(key: &str, kind: &str, item: usize, x: f64, w: f64) -> Area {
         let underline = has_popup(kind).then(|| rect(x + 2.0, w - 4.0));
-        Area { key: key.into(), kind: kind.into(), item, rect: rect(x, w), slot: rect(x, w), underline, anchor_x: None }
+        Area { key: key.into(), kind: kind.into(), item, rect: rect(x, w), slot: rect(x, w), underline, anchor_x: None, owner: None }
     }
 
     /// apple 0..60, wifi 100..160, telegram 200..260, audio 300..360, cpu 400..440
@@ -1100,11 +1122,50 @@ mod tests {
         assert!(fx.contains(&Effect::Underline { area: 1, on: true }) && fx.contains(&Effect::Lit { area: 1, on: true }), "{fx:?}");
         assert_eq!(i.hovered(Source::Pointer), None);
         // R-15: the hover that ended with the layout is reported by key, once
-        assert_eq!(i.take_rehover(), vec![HoverMove { left: Some("audio".to_string()), entered: None, source: Source::Pointer }]);
+        assert_eq!(i.take_rehover(), vec![HoverMove { left: Some("audio".to_string()), left_owner: None, entered: None, source: Source::Pointer }]);
         assert!(i.take_rehover().is_empty());
         // an underline whose item is gone is dropped
         let fx = i.replace_table(HitTable { areas: vec![area("apple", "apple", 0, 0.0, 60.0)] });
         assert!(fx.is_empty() && i.underline().is_none());
+    }
+
+    /// The dock with these rows in its slots, 44 px each from x = 0.
+    fn dock_table(rows: &[&str]) -> HitTable {
+        let mut t = HitTable { areas: (0..rows.len()).map(|n| area(&format!("dock-{}", n + 1), "dock-slot", 7, 44.0 * n as f64, 44.0)).collect() };
+        assert!(t.set_dock_rows(&rows.iter().map(|r| r.to_string()).collect::<Vec<_>>()));
+        t
+    }
+
+    #[test]
+    fn a_click_in_the_dock_belongs_to_the_row_that_was_pressed() {
+        let at = (60.0, 20.0); // the second slot
+        // a program started on the left while the button was down: another row stands under the pointer now, it gets no click
+        let mut i = Interaction::new(dock_table(&["a", "b", "c"]));
+        i.handle(Source::Pointer, Ev::Enter(at));
+        down(&mut i, Source::Pointer, Button::Left, at);
+        i.replace_table(dock_table(&["new", "a", "b", "c"]));
+        assert!(clicks(&up(&mut i, Source::Pointer, Button::Left, at)).is_empty());
+        // the pointer followed the pressed row: its click
+        down(&mut i, Source::Pointer, Button::Left, at);
+        i.replace_table(dock_table(&["a", "new", "b", "c"]));
+        i.handle(Source::Pointer, Ev::Motion((10.0, 20.0)));
+        assert_eq!(clicks(&up(&mut i, Source::Pointer, Button::Left, (10.0, 20.0))).len(), 1);
+        // the pressed row ended: nothing is clicked, its neighbour least of all
+        i.handle(Source::Pointer, Ev::Motion(at));
+        down(&mut i, Source::Pointer, Button::Left, at);
+        i.replace_table(dock_table(&["a", "b", "c"]));
+        assert!(clicks(&up(&mut i, Source::Pointer, Button::Left, at)).is_empty());
+    }
+
+    #[test]
+    fn a_resting_pointer_leaves_the_row_that_moved_away_and_enters_the_new_one() {
+        let mut i = Interaction::new(dock_table(&["a", "b", "c"]));
+        i.handle(Source::Pointer, Ev::Enter((60.0, 20.0)));
+        i.replace_table(dock_table(&["new", "a", "b", "c"]));
+        assert_eq!(i.take_rehover(), vec![HoverMove { left: Some("dock-2".into()), left_owner: Some("b".into()), entered: Some(1), source: Source::Pointer }]);
+        // the same rows again, or other rows elsewhere: the hover did not move
+        i.replace_table(dock_table(&["new", "a", "c", "b"]));
+        assert!(i.take_rehover().is_empty());
     }
 
     fn down(i: &mut Interaction, src: Source, b: Button, pos: (f64, f64)) -> Vec<Effect> {
@@ -1264,7 +1325,7 @@ mod tests {
     // parity: INP-025 parity: INP-026 parity: INP-027
     #[test]
     fn a_cell_takes_the_left_button_only_lights_alone_and_clicks_by_its_number() {
-        let cell = |n: usize, x: f64| Area { key: format!("cell-{n}"), kind: "cell".into(), item: 3, rect: rect(x, 58.0), slot: rect(x, 58.0), underline: None, anchor_x: None };
+        let cell = |n: usize, x: f64| Area { key: format!("cell-{n}"), kind: "cell".into(), item: 3, rect: rect(x, 58.0), slot: rect(x, 58.0), underline: None, anchor_x: None, owner: None };
         let table = HitTable { areas: vec![cell(1, 100.0), cell(2, 158.0), cell(3, 216.0)] };
         let at = |n: usize| (100.0 + 58.0 * (n as f64 - 1.0) + 29.0, 20.0);
         let press = |i: &mut Interaction, src: Source, n: usize, b: Button| {
