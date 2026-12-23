@@ -182,10 +182,11 @@ impl<S: Sink> Actions<S> {
                 log::info("action", &[item[0], item[1], item[2], ("app", id)]);
             }
             Do::Spawn(argv) => {
-                log::info("action", &[item[0], item[1], item[2], ("argv", &argv.join(" "))]);
+                log::info("action", &[item[0], item[1], item[2], ("program", argv.first().map_or("", String::as_str))]);
             }
-            Do::Shell(text) => {
-                log::info("action", &[item[0], item[1], item[2], ("command", text)]);
+            // the text of a configured command may hold anything (a token, a path): the journal gets the item only
+            Do::Shell(_) => {
+                log::info("action", &[item[0], item[1], item[2], ("command", "configured")]);
             }
         }
         what
@@ -203,7 +204,8 @@ impl<S: Sink> Actions<S> {
         if delta.is_nan() || !delta.is_finite() {
             delta = 0.0;
         }
-        delta += steps;
+        // one event is one hand movement: a broken device cannot queue thousands of volume steps (20 are the whole range)
+        delta = (delta + steps).clamp(-20.0, 20.0);
         const EPSILON: f64 = 1e-7;
         while delta >= 1.0 - EPSILON {
             delta -= 1.0;

@@ -34,6 +34,8 @@ pub const ROW_STEP: f64 = 36.0;
 /// A separator takes this much of the list (a 1 px line in the middle of a short row).
 pub const SEP_H: f64 = 9.0;
 pub const RADIUS: f64 = 4.0;
+/// The light of the row under the pointer.
+pub const HOVER: f32 = 0.22;
 pub const TEXT_PX: f32 = 14.0;
 pub const LEFT: f64 = 10.0;
 pub const RIGHT: f64 = 6.0;
@@ -145,8 +147,13 @@ fn item_from(id: i32, props: &HashMap<String, Value<'static>>, children: Vec<Men
     }
 }
 
-/// A node of the `av` children list (or the structure itself): `(ia{sv}av)`.
-pub fn node_from_value(v: &Value<'_>) -> Option<MenuItem> {
+/// The most entries one menu may bring (submenus included): what comes after them is not read. A person's menu has tens; the reply of
+/// a broken program could have millions, and every one is kept and measured. The depth is bounded by the D-Bus reader itself.
+const MAX_ITEMS: usize = 2000;
+
+/// A node of the `av` children list (or the structure itself): `(ia{sv}av)`; `left` = how many more entries this menu may bring.
+fn node_from_value(v: &Value<'_>, left: &mut usize) -> Option<MenuItem> {
+    *left = left.checked_sub(1)?;
     let Value::Structure(s) = unwrap_variant(v) else { return None };
     let f = s.fields();
     let Some(Value::I32(id)) = f.first().map(unwrap_variant) else { return None };
@@ -154,7 +161,10 @@ pub fn node_from_value(v: &Value<'_>) -> Option<MenuItem> {
     let mut children = Vec::new();
     if let Some(Value::Array(a)) = f.get(2).map(unwrap_variant) {
         for c in a.iter() {
-            if let Some(n) = node_from_value(c) {
+            if *left == 0 {
+                break;
+            }
+            if let Some(n) = node_from_value(c, left) {
                 children.push(n);
             }
         }
@@ -170,7 +180,8 @@ type WireNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 pub fn layout_from_body(body: &zbus::message::Body) -> Option<MenuItem> {
     let (_revision, (id, props, children)): (u32, WireNode) = body.deserialize().ok()?;
     let props: HashMap<String, Value<'static>> = props.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
-    let children = children.iter().filter_map(|c| node_from_value(c)).collect();
+    let mut left = MAX_ITEMS;
+    let children = children.iter().map_while(|c| (left > 0).then(|| node_from_value(c, &mut left))).flatten().collect();
     Some(item_from(id, &props, children))
 }
 
@@ -199,7 +210,7 @@ pub enum Pick {
 }
 
 /// The state of an open menu list: the layout, where in it we are, which row the pointer is over.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MenuView {
     root: MenuItem,
     /// ids of the submenus entered, outermost first
@@ -208,11 +219,14 @@ pub struct MenuView {
     /// Elided labels for the current rows and logical width.
     labels: Option<(u64, Vec<Option<String>>)>,
     hover: Option<usize>,
+    /// the greatest height of the window; rows below it are scrolled to
+    limit: Option<u32>,
+    scroll: f64,
 }
 
 impl MenuView {
     pub fn new(root: MenuItem) -> MenuView {
-        let mut view = MenuView { root, stack: Vec::new(), rows: Vec::new(), labels: None, hover: None };
+        let mut view = MenuView { root, stack: Vec::new(), rows: Vec::new(), labels: None, hover: None, limit: None, scroll: 0.0 };
         view.rebuild_rows();
         view
     }
@@ -283,6 +297,7 @@ impl MenuView {
         }
         self.rows = rows;
         self.labels = None;
+        self.scroll = self.scroll.min(self.scroll_end());
     }
 
     /// The fonts changed: the labels are elided again at the next paint.
@@ -323,7 +338,38 @@ impl MenuView {
         }
     }
 
+    /// The window is at most `limit` px high (what its screen has under the bar).
+    pub fn set_limit(&mut self, limit: i32) {
+        self.limit = u32::try_from(limit).ok();
+        self.scroll = self.scroll.min(self.scroll_end());
+    }
+
+    /// The height of the window.
+    pub fn window_height(&self) -> u32 {
+        let all = Self::height(&self.rows).ceil() as u32;
+        self.limit.map_or(all, |l| all.min(l))
+    }
+
+    fn scroll_end(&self) -> f64 {
+        (Self::height(&self.rows) - f64::from(self.window_height())).max(0.0)
+    }
+
+    /// The wheel over the list, one row a step (`steps` > 0: up). True when the list moved.
+    pub fn scroll_by(&mut self, steps: f64) -> bool {
+        let to = (self.scroll - steps * ROW_STEP).clamp(0.0, self.scroll_end());
+        let moved = to != self.scroll;
+        self.scroll = to;
+        moved
+    }
+
+    /// The entries of the list, in order: a press and its release mean the same row only while this stays the same.
+    pub fn row_ids(&self) -> Vec<Option<i32>> {
+        self.rows.iter().map(|r| if let Row::Item(m) = r { Some(m.id) } else { None }).collect()
+    }
+
+    /// The row at `y` of the window.
     pub fn row_at(&self, y: f64) -> Option<usize> {
+        let y = y + self.scroll;
         let rows = self.rows();
         Self::row_boxes(rows).iter().position(|(top, h)| y >= *top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
     }
@@ -349,6 +395,7 @@ impl MenuView {
         match rows.get(i) {
             Some(Row::Back(_)) => {
                 self.stack.pop();
+                self.scroll = 0.0;
                 self.hover = None;
                 self.rebuild_rows();
                 Pick::Back
@@ -356,6 +403,7 @@ impl MenuView {
             Some(Row::Item(m)) if m.enabled && m.submenu => {
                 let id = m.id;
                 self.stack.push(id);
+                self.scroll = 0.0;
                 self.hover = None;
                 self.rebuild_rows();
                 Pick::Enter(id)
@@ -500,6 +548,30 @@ impl MenuView {
             self.cache_labels(size.0, f);
         }
         look.paint_frame(pm);
+        if self.scroll_end() > 0.0 {
+            // the rows go to a sheet of the whole list; the window shows a part of it inside its padding, and a mark says where
+            let Some(mut sheet) = Pixmap::new(pm.width(), (Self::height(&self.rows) * dpr).ceil() as u32) else { return };
+            self.paint_rows(&mut sheet, dpr, size, look, fonts);
+            let (pad, h) = (PAD * dpr, f64::from(pm.height()));
+            let up = (self.scroll * dpr).round();
+            if let Some(part) = SkRect::from_xywh(0.0, pad as f32, pm.width() as f32, (h - 2.0 * pad) as f32) {
+                let paint = Paint {
+                    shader: tiny_skia::Pattern::new(sheet.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(0.0, -up as f32)),
+                    anti_alias: false,
+                    ..Paint::default()
+                };
+                pm.fill_rect(part, &paint, Transform::identity(), None);
+            }
+            let track = h - 2.0 * pad;
+            let mark = (track * h / f64::from(sheet.height())).max(18.0 * dpr);
+            let at = pad + (track - mark) * self.scroll / self.scroll_end();
+            fill_round(pm, f64::from(pm.width()) - 5.0 * dpr, at, 3.0 * dpr, mark, 1.5 * dpr, (look.text.0, look.text.1, look.text.2), 0.4);
+            return;
+        }
+        self.paint_rows(pm, dpr, size, look, fonts);
+    }
+
+    fn paint_rows(&self, pm: &mut Pixmap, dpr: f64, size: (f64, f64), look: &Look, mut fonts: Option<&mut Fonts>) {
         let rows = self.rows();
         let boxes = Self::row_boxes(rows);
         let labels = self.labels.as_ref().map(|(_, labels)| labels.as_slice());
@@ -519,7 +591,7 @@ impl MenuView {
                 }
                 Row::Back(_) => {
                     if hovered {
-                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, 0.22);
+                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, HOVER);
                     }
                     let mut p = PathBuilder::new();
                     let (cx, cy) = (d(PAD + LEFT + 4.0), d(top + h / 2.0));
@@ -536,7 +608,7 @@ impl MenuView {
                 }
                 Row::Item(m) => {
                     if hovered {
-                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, 0.22);
+                        fill_round(pm, d(PAD), d(top), d(inner_w), d(h), d(RADIUS), light, HOVER);
                     }
                     let alpha = if m.enabled { 1.0 } else { 0.4 };
                     let (cx, cy) = (d(PAD + LEFT + MARK_W / 2.0 - 2.0), d(top + h / 2.0));
@@ -663,6 +735,55 @@ mod tests {
         assert_eq!(kinds, ["Open", "-", "More", "Quit"]);
     }
 
+    fn long(n: i32) -> MenuItem {
+        let mut m = sample();
+        m.children = (1..=n).map(|id| leaf(id, &format!("Entry {id}"))).collect();
+        m
+    }
+
+    #[test]
+    fn a_long_menu_keeps_its_limit_and_scrolls() {
+        let mut v = MenuView::new(long(30));
+        let all = v.window_height();
+        assert!(!v.scroll_by(-3.0), "without a limit there is nothing to scroll");
+        v.set_limit(384);
+        assert_eq!(v.window_height(), 384);
+        assert_eq!(v.row_at(PAD + 1.0), Some(0));
+        assert!(v.scroll_by(-2.0));
+        assert_eq!(v.row_at(PAD + 1.0), Some(2), "two rows down");
+        assert!(v.scroll_by(-100.0));
+        assert_eq!(v.row_at(384.0 - PAD - 2.0), Some(29), "the last row is reached");
+        assert!(!v.scroll_by(-1.0), "the end");
+        v.apply(0, long(3));
+        assert_eq!((v.window_height(), v.row_at(PAD + 1.0)), (MenuView::height(v.rows()).ceil() as u32, Some(0)), "a shorter menu is whole");
+        assert!(all > 384);
+    }
+
+    #[test]
+    fn a_scrolled_menu_paints_the_rows_it_shows() {
+        let look = Look::default();
+        let paint = |hover: usize, steps: f64| {
+            let mut v = MenuView::new(long(30));
+            v.set_limit(384);
+            v.scroll_by(steps);
+            v.set_hover(Some(hover));
+            let mut pm = Pixmap::new(260, 384).expect("pixmap");
+            v.paint(&mut pm, 1.0, (260.0, 384.0), &look, None);
+            pm
+        };
+        assert!(paint(1, 0.0) != paint(29, 0.0), "the lit row is seen");
+        assert!(paint(0, -5.0) == paint(29, -5.0), "neither row is in the window: the pictures are equal");
+        assert!(paint(5, -5.0) != paint(29, -5.0));
+    }
+
+    #[test]
+    fn a_menu_brings_no_more_entries_than_the_bound() {
+        let leaf = |id: i32| Value::from((id, HashMap::<String, Value<'_>>::new(), Vec::<Value<'_>>::new()));
+        let tree = Value::from((0i32, HashMap::<String, Value<'_>>::new(), (1..=50).map(leaf).collect::<Vec<_>>()));
+        assert_eq!(node_from_value(&tree, &mut 11).expect("tree").children.len(), 10);
+        assert_eq!(node_from_value(&tree, &mut MAX_ITEMS.clone()).expect("tree").children.len(), 50);
+    }
+
     #[test]
     fn picks_click_enter_back_and_ignore_disabled() {
         let mut v = MenuView::new(sample());
@@ -751,7 +872,7 @@ mod tests {
                 node(4, vec![("label", Value::from("Sub".to_string())), ("children-display", Value::from("submenu".to_string()))], vec![node(5, vec![("label", Value::from("Deep".to_string()))], vec![])]),
             ],
         );
-        let m = node_from_value(&tree).expect("tree");
+        let m = node_from_value(&tree, &mut 100).expect("tree");
         assert_eq!(m.children.len(), 4);
         assert_eq!(m.children[0].label, "Open");
         assert!(m.children[1].separator);

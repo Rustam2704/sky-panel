@@ -341,7 +341,7 @@ impl Item for DateItem {
     fn on_second(&mut self, unix_secs: f64) -> Option<IRect> {
         let secs = unix_secs.floor() as i64;
         let minute = secs.div_euclid(60);
-        if self.checked == Some(minute) && self.raster.is_some() {
+        if self.checked == Some(minute) {
             return None;
         }
         self.checked = Some(minute);

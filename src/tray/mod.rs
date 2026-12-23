@@ -821,9 +821,11 @@ impl Worker<'_> {
             (DBUS_NAME, "NameOwnerChanged") => {
                 let Ok((name, old, new)) = msg.body().deserialize::<(String, String, String)>() else { return Ok(()) };
                 if name == WATCHER {
-                    if new.is_empty() {
+                    // a watcher that took the name from another one knows neither this host nor its items: both steps
+                    if !old.is_empty() {
                         self.lose_watcher();
-                    } else if old.is_empty() {
+                    }
+                    if !new.is_empty() {
                         self.register_watcher()?;
                     }
                 } else if !old.is_empty() && !new.is_empty() {

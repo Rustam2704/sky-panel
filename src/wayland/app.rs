@@ -1004,8 +1004,8 @@ impl App {
         let placed = |output: &wl_output::WlOutput| self.panels.iter().any(|p| &p.output == output && p.placement().is_some());
         let outputs: Vec<bool> = self.output_state.outputs().filter(|o| leaving != Some(o)).map(|o| placed(&o)).collect();
         let panels = self.panels.iter().map(|p| p.placement().is_some());
-        if self.readiness.check(outputs.into_iter().chain(panels)) {
-            crate::notify::send_ready();
+        if self.readiness.check(outputs.into_iter().chain(panels)) && !crate::notify::send_ready() {
+            self.readiness.failed();
         }
     }
 

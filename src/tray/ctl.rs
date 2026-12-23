@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use wayland_client::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
@@ -150,6 +151,9 @@ struct PendingMenu {
     asked: Instant,
 }
 
+/// Between a menu as tall as the screen allows and the screen's lower edge.
+const SCREEN_GAP: i32 = 8;
+
 /// How long after the click an empty menu may still be filled and open; later it would come up out of nowhere.
 const FILLING: Duration = Duration::from_secs(2);
 
@@ -175,11 +179,18 @@ pub struct Env<'a> {
     pub activation: Option<&'a XdgActivationV1>,
     pub seat: Option<WlSeat>,
     pub panels: &'a [crate::wayland::layer::Panel],
+    pub outputs: &'a OutputState,
 }
 
 impl<'a> Env<'a> {
     fn globals(&self) -> Option<PopupGlobals<'_>> {
         Some(PopupGlobals { wm_base: self.wm_base?, viewporter: self.viewporter, compositor: self.compositor })
+    }
+
+    /// The logical height of the screen panel `id` is on.
+    fn screen_height(&self, id: u32) -> Option<i32> {
+        let panel = self.panels.iter().find(|p| p.id == id)?;
+        self.outputs.info(&panel.output)?.logical_size.map(|s| s.1)
     }
 
     pub fn panel_surface(&self, id: u32) -> Option<&'a WlSurface> {
@@ -844,7 +855,12 @@ impl TrayCtl {
             }
             MenuEvent::Layout { parent, layout } => {
                 if let Some(m) = self.menu.as_mut().filter(|m| m.key == key) {
+                    let before = m.view.row_ids();
                     m.view.apply(parent, layout);
+                    // the rows moved under a held button: its release is not a click on what stands there now
+                    if m.view.row_ids() != before {
+                        m.held.cancel();
+                    }
                     self.refit_menu(env);
                 }
             }
@@ -883,13 +899,16 @@ impl TrayCtl {
     }
 
     fn menu_size(&mut self, view: &MenuView) -> (u32, u32) {
-        let rows = view.rows();
         let w = view.width(self.fonts.as_mut());
-        (w.ceil() as u32, MenuView::height(rows).ceil() as u32)
+        (w.ceil() as u32, view.window_height())
     }
 
     fn open_menu(&mut self, env: &mut Env<'_>, pending: PendingMenu, layout: super::menu::MenuItem) {
-        let view = MenuView::new(layout);
+        let mut view = MenuView::new(layout);
+        // a list longer than the screen scrolls: its last entries would be out of reach
+        if let Some(h) = env.screen_height(pending.panel) {
+            view.set_limit(h - geometry::HEIGHT as i32 - SCREEN_GAP);
+        }
         if view.is_empty() {
             log::info("tray-menu", &[("state", "empty"), ("key", &pending.key)]);
             // nothing in it yet: the application's word that it changed (`Changed`) reads it again
@@ -993,7 +1012,15 @@ impl TrayCtl {
                 }
             }
             Ev::Cancel => m.held.cancel(),
-            Ev::Wheel { .. } | Ev::WheelX { .. } => {}
+            Ev::Wheel { steps, pos } => {
+                if m.view.scroll_by(steps) {
+                    m.held.cancel();
+                    let row = m.view.row_at(pos.1);
+                    m.view.set_hover(row);
+                    self.draw_menu(env);
+                }
+            }
+            Ev::WheelX { .. } => {}
             Ev::Button { button, down: true, pos } => {
                 let row = m.view.row_at(pos.1);
                 m.held.press(button, row);
@@ -1161,7 +1188,7 @@ impl App {
 
     /// Build the wayland environment of a controller call from the application's own fields.
     pub(crate) fn tray_with_env<R>(&mut self, f: impl FnOnce(&mut TrayCtl, &mut Env<'_>) -> R) -> R {
-        let App { tray, compositor, pool, globals, qh, seat_state, panels, .. } = self;
+        let App { tray, compositor, pool, globals, qh, seat_state, panels, output_state, .. } = self;
         let seat = seat_state.seats().next();
         let mut env = Env {
             qh,
@@ -1172,6 +1199,7 @@ impl App {
             activation: globals.activation.as_ref(),
             seat,
             panels,
+            outputs: output_state,
         };
         f(tray, &mut env)
     }

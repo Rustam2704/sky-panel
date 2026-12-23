@@ -76,15 +76,24 @@ impl Readiness {
         self.announced = true;
         true
     }
+
+    /// The word did not reach systemd: the next event that finds every panel placed says it again.
+    pub fn failed(&mut self) {
+        self.announced = false;
+    }
 }
 
-/// Tell systemd `READY=1` (the caller does it when [`Readiness::check`] said `true`).
-pub fn send_ready() {
+/// Tell systemd `READY=1` (the caller does it when [`Readiness::check`] said `true`); `false`: the send failed.
+pub fn send_ready() -> bool {
     match send(SOCKET.get().and_then(|socket| socket.as_deref()), "READY=1") {
         Ok(true) => log::info("ready", &[("notify", "sent")]),
         Ok(false) => {}
-        Err(e) => log::warn("ready-failed", &[("error", &e.to_string())]),
+        Err(e) => {
+            log::warn("ready-failed", &[("error", &e.to_string())]);
+            return false;
+        }
     }
+    true
 }
 
 #[cfg(test)]
@@ -133,6 +142,8 @@ mod tests {
         assert!(r.check([true, true]), "all placed");
         assert!(!r.check([true, true]), "never again");
         assert!(r.announced());
+        r.failed();
+        assert!(r.check([true, true]), "a send that failed is repeated at the next event");
     }
 
     #[test]

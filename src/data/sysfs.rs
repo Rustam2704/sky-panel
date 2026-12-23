@@ -109,6 +109,19 @@ fn pair(bat: &Path, a: &str, b: &str) -> Option<i64> {
     py_int(&text)
 }
 
+/// One look for the panel: `None` while the battery is there but its files cannot be read (the kernel answers ENODEV or EIO around a
+/// suspend and while a charger is being negotiated). The picture then stays as it was: an unread battery is not an empty one.
+pub fn look(root: &Path) -> Option<Result<Reading, NoBattery>> {
+    if let Some(bat) = names(root, |n| n.starts_with("BAT")).into_iter().next().map(|n| root.join(n)) {
+        let unread = py_int(&read(&bat.join("capacity"), "")).is_none() || (adapter_file(root).is_none() && read(&bat.join("status"), "").is_empty());
+        if unread {
+            crate::log::warn("battery-unread", &[]);
+            return None;
+        }
+    }
+    Some(read_reading(root))
+}
+
 /// `main()` of the renderer, over the tree under `root` (`/sys/class/power_supply`, or a fake one).
 pub fn read_reading(root: &Path) -> Result<Reading, NoBattery> {
     let bat = names(root, |n| n.starts_with("BAT")).into_iter().next().map(|n| root.join(n)).ok_or(NoBattery)?;
@@ -129,6 +142,22 @@ pub fn read_reading(root: &Path) -> Result<Reading, NoBattery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_battery_that_cannot_be_read_is_not_an_empty_one() {
+        let root = std::env::temp_dir().join(format!("sky-panel-sysfs-look-{}", std::process::id()));
+        let bat = root.join("BAT0");
+        std::fs::create_dir_all(&bat).expect("tree");
+        std::fs::write(bat.join("status"), "Discharging\n").expect("status");
+        assert_eq!(look(&root), None, "no capacity");
+        std::fs::write(bat.join("capacity"), "57\n").expect("capacity");
+        assert_eq!(look(&root).and_then(Result::ok).map(|r| (r.pct, r.plugged)), Some((57, false)));
+        std::fs::write(bat.join("status"), "").expect("status");
+        assert_eq!(look(&root), None, "no status and no adapter to ask");
+        std::fs::remove_dir_all(&bat).expect("battery out");
+        assert_eq!(look(&root), Some(Err(NoBattery)));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn python_int_accepts_what_python_accepts() {

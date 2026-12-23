@@ -140,8 +140,9 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     let power_root = app.sources.power_root.clone();
     let tx_for_upower = tx;
     if let Err(e) = upower::spawn(Box::new(move |_w| {
-        let reading = sysfs::read_reading(&power_root);
-        let _ = tx_for_upower.send(reading);
+        if let Some(reading) = sysfs::look(&power_root) {
+            let _ = tx_for_upower.send(reading);
+        }
     })) {
         log::error("source-failed", &[("source", "upower"), ("error", &e.to_string())]);
     }
@@ -433,8 +434,9 @@ impl App {
         if let Some(tx) = &self.sources.battery_trigger {
             let _ = tx.send(());
         } else {
-            let reading = sysfs::read_reading(&self.sources.power_root);
-            self.feed(Feed::Battery(reading));
+            if let Some(reading) = sysfs::look(&self.sources.power_root) {
+                self.feed(Feed::Battery(reading));
+            }
         }
     }
 
@@ -501,8 +503,9 @@ pub(crate) fn spawn_battery_worker(
     std::thread::Builder::new().name("battery".into()).spawn(move || {
         while let Ok(()) = rx.recv() {
             while let Ok(()) = rx.try_recv() {}
-            let reading = sysfs::read_reading(&power_root);
-            emit(reading);
+            if let Some(reading) = sysfs::look(&power_root) {
+                emit(reading);
+            }
         }
     })?;
     Ok(tx)
