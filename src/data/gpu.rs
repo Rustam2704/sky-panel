@@ -294,6 +294,8 @@ pub fn find_dgpu(root: &Path) -> Option<PathBuf> {
 
 pub(crate) trait DgpuLoad {
     fn busy(&mut self, bus_id: &str) -> Option<u32>;
+    /// The card is gone, asleep or may fall asleep: nothing of it is held any more.
+    fn release(&mut self);
 }
 
 #[derive(Debug)]
@@ -338,30 +340,46 @@ impl NvmlLib {
         Some(NvmlLib { _handle: handle, init, shutdown, device, utilization })
     }
 
-    /// One measurement: `nvmlInit_v2`, the card's busy percent, `nvmlShutdown`. Init opens the NVIDIA device nodes; shut down
-    /// after each measurement, the panel holds no handle of the card between measurements (whether a held one would keep the
-    /// card from runtime suspend was not measured; this is the one place to change it).
+    /// The card's busy percent, inside a session `init` opened.
     fn busy(&self, bus_id: &str) -> Option<u32> {
         let bus = CString::new(bus_id).ok()?;
-        if unsafe { (self.init)() } != 0 { return None; }
         let mut device = std::ptr::null_mut();
         let mut rates = NvmlUtilization { gpu: 0, memory: 0 };
         let ok = unsafe { (self.device)(bus.as_ptr(), &mut device) } == 0 && !device.is_null()
             && unsafe { (self.utilization)(device, &mut rates) } == 0;
-        unsafe { (self.shutdown)(); }
         ok.then_some(rates.gpu.min(100))
     }
 }
 
-/// The NVML library, loaded at the first measurement and kept loaded; NVML itself is initialised per measurement (`NvmlLib::busy`).
+/// The NVML library, loaded at the first measurement and kept loaded. Its session (`nvmlInit_v2` opens the NVIDIA device nodes, a
+/// costly call) is kept from one measurement to the next while the card is held awake by others anyway; the sampler ends it
+/// (`release`) at the first poll that finds a card which may sleep, and a failed measurement ends it too (a reloaded driver needs a
+/// new one).
 #[derive(Debug, Default)]
-pub(crate) struct NvmlLoad { lib: Option<NvmlLib> }
+pub(crate) struct NvmlLoad { lib: Option<NvmlLib>, session: bool }
 
 impl DgpuLoad for NvmlLoad {
     fn busy(&mut self, bus_id: &str) -> Option<u32> {
         if self.lib.is_none() { self.lib = NvmlLib::open(); }
-        self.lib.as_ref()?.busy(bus_id)
+        let lib = self.lib.as_ref()?;
+        if !self.session {
+            if unsafe { (lib.init)() } != 0 { return None; }
+            self.session = true;
+        }
+        let busy = lib.busy(bus_id);
+        if busy.is_none() { self.release(); }
+        busy
     }
+
+    fn release(&mut self) {
+        if std::mem::take(&mut self.session) && let Some(lib) = &self.lib {
+            unsafe { (lib.shutdown)(); }
+        }
+    }
+}
+
+impl Drop for NvmlLoad {
+    fn drop(&mut self) { self.release(); }
 }
 
 /// The tooltip's dGPU part while the card is awake but may sleep.
@@ -448,6 +466,7 @@ impl<L: DgpuLoad> DgpuSampler<L> {
         let Some(device) = find_dgpu(&self.root) else {
             self.previous = None;
             self.previous_bus = None;
+            self.load.release();
             return Dgpu::None;
         };
         let Some(bus) = device.file_name().and_then(|s| s.to_str()) else { return Dgpu::NoData };
@@ -455,8 +474,11 @@ impl<L: DgpuLoad> DgpuSampler<L> {
             self.previous = None;
             self.previous_bus = Some(bus.to_string());
         }
-        if !awake(&device) { return Dgpu::Sleeping; }
-        if !held_awake(&device) { return Dgpu::Awake; }
+        let (awake, held) = (awake(&device), held_awake(&device));
+        if !awake || !held {
+            self.load.release();
+            return if awake { Dgpu::Awake } else { Dgpu::Sleeping };
+        }
         let Some(percent) = self.load.busy(bus) else { return Dgpu::NoData };
         let percent = f64::from(percent);
         let level = stable_level(percent, self.previous);
@@ -525,7 +547,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct FakeLoad { values: Vec<Option<u32>>, calls: usize }
+    struct FakeLoad { values: Vec<Option<u32>>, calls: usize, released: usize }
 
     impl DgpuLoad for FakeLoad {
         fn busy(&mut self, _: &str) -> Option<u32> {
@@ -533,6 +555,8 @@ mod tests {
             self.calls += 1;
             value
         }
+
+        fn release(&mut self) { self.released += 1; }
     }
 
     #[test]
@@ -551,7 +575,7 @@ mod tests {
     fn dgpu_power_gate_never_queries_a_non_awake_device() {
         let dir = crate::scratch::ScratchDir::new("gpu-pci-power");
         let path = pci_device(dir.path(), "0000:01:00.0", "0x030000", "0x10de", "nvidia", "suspended");
-        let mut sampler = DgpuSampler::new(dir.path().to_path_buf(), FakeLoad { values: vec![Some(40), None], calls: 0 });
+        let mut sampler = DgpuSampler::new(dir.path().to_path_buf(), FakeLoad { values: vec![Some(40), None], calls: 0, released: 0 });
         for status in ["suspended", "suspending", "resuming", "error"] {
             fs::write(path.join("power/runtime_status"), status).expect("status");
             assert_eq!(sampler.poll(), Dgpu::Sleeping);
@@ -594,7 +618,7 @@ mod tests {
     fn dgpu_uses_igpu_bands_and_hysteresis() {
         let dir = crate::scratch::ScratchDir::new("gpu-pci-level");
         pci_device(dir.path(), "0000:01:00.0", "0x030000", "0x10de", "nvidia", "active");
-        let mut sampler = DgpuSampler::new(dir.path().to_path_buf(), FakeLoad { values: vec![Some(0), Some(26), Some(29), Some(25), Some(21), Some(100)], calls: 0 });
+        let mut sampler = DgpuSampler::new(dir.path().to_path_buf(), FakeLoad { values: vec![Some(0), Some(26), Some(29), Some(25), Some(21), Some(100)], calls: 0, released: 0 });
         for level in [1, 1, 2, 2, 1, 4] {
             assert_eq!(sampler.poll().picture_level(), Some(level));
         }
@@ -611,15 +635,15 @@ mod tests {
         let device = pci_device(&port, "0000:01:00.0", "0x030000", "0x10de", "nvidia", "active");
         fs::write(device.join("power/control"), "auto").expect("control");
         fs::write(port.join("power/control"), "auto").expect("port control");
-        let mut sampler = DgpuSampler::new(port.clone(), FakeLoad { values: vec![Some(50)], calls: 0 });
+        let mut sampler = DgpuSampler::new(port.clone(), FakeLoad { values: vec![Some(50)], calls: 0, released: 0 });
         assert_eq!(sampler.poll(), Dgpu::Awake);
-        assert_eq!(sampler.load.calls, 0, "no NVML call while the card may sleep");
+        assert_eq!((sampler.load.calls, sampler.load.released), (0, 1), "no NVML call, no session held while the card may sleep");
         assert_eq!(Dgpu::Awake.picture_level(), Some(1));
         let watch = DgpuWatch { root: port.clone(), measured: Mutex::new(Dgpu::Load { percent: 50.0, level: 2 }) };
         assert_eq!(watch.latest(), Dgpu::Awake, "a switch to power saver shows at once");
         fs::write(port.join("power/control"), "on").expect("port control");
         assert_eq!(sampler.poll(), Dgpu::Load { percent: 50.0, level: 2 });
-        assert_eq!(sampler.load.calls, 1);
+        assert_eq!((sampler.load.calls, sampler.load.released), (1, 1), "the session is kept between measurements");
         fs::write(device.join("power/runtime_status"), "unsupported").expect("status");
         fs::write(port.join("power/control"), "auto").expect("port control");
         assert!(held_awake(&device), "no runtime PM: the card never sleeps, measuring costs nothing");

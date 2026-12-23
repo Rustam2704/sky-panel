@@ -153,7 +153,7 @@ impl FileWatch {
     }
 }
 
-fn auth_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn auth_lost(error: &(dyn std::error::Error + 'static)) -> bool {
     error.downcast_ref::<InvocationError>().is_some_and(|e| matches!(e, InvocationError::Rpc(rpc) if rpc.code == 401 || rpc.name == "AUTH_KEY_UNREGISTERED" || rpc.name == "SESSION_REVOKED"))
 }
 
@@ -283,11 +283,16 @@ pub fn spawn(emit: Box<dyn Fn(Live) + Send>) -> io::Result<JoinHandle<()>> {
             Err(_) => { off(&emit, &mut last, "failed"); return; }
         };
         loop {
+            let mut session_used = None;
             let reason = if !super::api_path().is_file() { "no-key" }
                 else if !path.is_file() { "no-session" }
                 else {
                     match (super::read_api_key(&super::api_path()), FileSession::load(path.clone())) {
-                        (Ok(api), Ok(session)) => connected(Arc::new(session), api.id, &mut watch, &mut cues, &emit, &mut last).await,
+                        (Ok(api), Ok(session)) => {
+                            let session = Arc::new(session);
+                            session_used = Some(Arc::clone(&session));
+                            connected(session, api.id, &mut watch, &mut cues, &emit, &mut last).await
+                        }
                         _ => "failed",
                     }
                 };
@@ -296,7 +301,12 @@ pub fn spawn(emit: Box<dyn Fn(Live) + Send>) -> io::Result<JoinHandle<()>> {
             // machine woke or the network came back
             loop {
                 tokio::select! {
-                    changed = watch.changed() => { if changed.is_err() { return; } break; }
+                    changed = watch.changed() => {
+                        if changed.is_err() { return; }
+                        // the lost connection wrote the file itself (it does at every connect): no reason to try again at once
+                        if reason == "failed" && session_used.as_ref().is_some_and(|s| s.file_is_own()) { continue; }
+                        break;
+                    }
                     Some(_) = cues.recv() => { if reason == "failed" { break; } }
                 }
             }

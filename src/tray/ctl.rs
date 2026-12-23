@@ -153,6 +153,11 @@ struct PendingMenu {
 /// How long after the click an empty menu may still be filled and open; later it would come up out of nowhere.
 const FILLING: Duration = Duration::from_secs(2);
 
+/// The place of a menu under a slot of the bar.
+fn under_bar(slot: Rect) -> Place {
+    Place { anchor_rect: (slot.x.round() as i32, 0, slot.w.round() as i32, geometry::HEIGHT as i32), anchor: Anchor::BottomLeft, gravity: Gravity::BottomRight, adjust: default_adjust() }
+}
+
 /// The panel and the grid's place of the latest click on a cell: where the context menu goes when that click's `Activate` fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Origin {
@@ -225,7 +230,8 @@ pub struct TrayCtl {
     pending_menu: Option<PendingMenu>,
     /// the menu the latest press on a panel closed: the click of that press on the icon the menu hung from only closes it
     pressed_shut: Option<(String, u32, MenuParent)>,
-    last_origin: Option<Origin>,
+    /// the item whose `Activate` was asked last and where it was clicked: its menu opens there if it refuses
+    last_origin: Option<(String, Origin)>,
     /// an item's picture changed (a new icon, another status) since the grid was last repainted
     dirty: bool,
     tokens: HashMap<u32, Then>,
@@ -309,9 +315,9 @@ impl TrayCtl {
         self.grid.is_some()
     }
 
-    /// The panel and place of the latest click on a cell.
-    pub fn last_origin(&self) -> Option<Origin> {
-        self.last_origin
+    /// The panel and place of the click that asked `key` to activate; `None` when another item was clicked since.
+    pub fn origin_of(&self, key: &str) -> Option<Origin> {
+        self.last_origin.as_ref().filter(|(k, _)| k == key).map(|(_, origin)| *origin)
     }
 
     pub fn owns(&self, surface: &WlSurface) -> bool {
@@ -339,10 +345,12 @@ impl TrayCtl {
 
     /// `Activate(x, y)` of the live item with this `Id`, shown or never shown, with the activation token of the press on panel
     /// `panel`: what a left click on its cell sends. `false` when no live item has the id.
-    pub fn activate_id(&mut self, env: &mut Env<'_>, id: &str, panel: u32, x: i32, y: i32) -> bool {
+    pub fn activate_id(&mut self, env: &mut Env<'_>, id: &str, panel: u32, slot: Rect) -> bool {
+        let (x, y) = ((slot.x + slot.w / 2.0).round() as i32, (slot.y + slot.h / 2.0).round() as i32);
         let shown = self.items.values().find(|d| d.id == id).map(|d| d.key.clone());
         let Some(key) = shown.or_else(|| self.hidden.iter().find(|(_, v)| v.as_str() == id).map(|(k, _)| k.clone())) else { return false };
         log::info("tray-click", &[("item", id), ("key", &key), ("button", "dock")]);
+        self.last_origin = Some((key.clone(), Origin { panel, place: under_bar(slot) }));
         let panel_surface = env.panel_surface(panel);
         self.request_token(env, Then::Act { key, action: Action::Activate, x, y }, panel_surface);
         true
@@ -519,7 +527,7 @@ impl TrayCtl {
     /// R-16: the panel (its output) is going away: the grid and the menu hung from its layer surface go first, the child before the
     /// parent (the protocol destroys the topmost popup first). `surfaces_panel_gone` does the same for the tooltip and the menu.
     pub fn panel_gone(&mut self, panel: u32) -> Outcome {
-        if self.last_origin.is_some_and(|o| o.panel == panel) {
+        if self.last_origin.as_ref().is_some_and(|(_, o)| o.panel == panel) {
             self.last_origin = None;
         }
         if self.pending_menu.as_ref().is_some_and(|p| p.panel == panel) {
@@ -771,7 +779,7 @@ impl TrayCtl {
         };
         let panel_surface = env.panel_surface(panel);
         if action == Action::Activate {
-            self.last_origin = Some(Origin { panel, place });
+            self.last_origin = Some((key.to_string(), Origin { panel, place }));
         }
         self.request_token(env, Then::Act { key: key.to_string(), action, x: cx, y: cy }, panel_surface);
         if close_grid { self.close_grid("activated") } else { Outcome::default() }
@@ -779,7 +787,7 @@ impl TrayCtl {
 
     pub fn inline_click(&mut self, env: &mut Env<'_>, id: &str, panel: u32, layer: &ZwlrLayerSurfaceV1, scale120: u32, slot: Rect, button: Button) {
         let Some(key) = self.items.values().find(|d| d.id == id).map(|d| d.key.clone()) else { return };
-        let place = Place { anchor_rect: (slot.x.round() as i32, 0, slot.w.round() as i32, geometry::HEIGHT as i32), anchor: Anchor::BottomLeft, gravity: Gravity::BottomRight, adjust: default_adjust() };
+        let place = under_bar(slot);
         let parent = MenuParent::Panel { layer: layer.clone(), scale120, place };
         let x = (slot.x + slot.w / 2.0).round() as i32;
         let y = (slot.y + slot.h / 2.0).round() as i32;
@@ -946,7 +954,7 @@ impl TrayCtl {
     /// apps using libappindicator" (`systemtray.cpp` `activate`, the single-shot `activateResult` connection). The grid closed with the
     /// click, so the menu hangs from the panel under the chevron, where the grid was (deviation M-RV-F2-1).
     pub fn activate_failed(&mut self, env: &mut Env<'_>, key: &str, x: i32, y: i32, layer: &ZwlrLayerSurfaceV1, scale120: u32) {
-        let Some(origin) = self.last_origin else { return };
+        let Some(origin) = self.origin_of(key) else { return };
         log::info("tray-activate-failed", &[("key", key)]);
         self.open_context_menu(env, key, x, y, origin.panel, MenuParent::Panel { layer: layer.clone(), scale120, place: origin.place });
     }
@@ -1187,7 +1195,7 @@ impl App {
             return;
         }
         if let HostEvent::ActivateFailed { key, x, y } = event {
-            let Some(origin) = self.tray.last_origin() else { return };
+            let Some(origin) = self.tray.origin_of(&key) else { return };
             let Some((layer, scale120)) = self.panels.iter().find(|p| p.id == origin.panel).and_then(|p| Some((p.layer().clone(), p.placement()?.scale120))) else { return };
             self.tray_with_env(|t, env| t.activate_failed(env, &key, x, y, &layer, scale120));
             return;

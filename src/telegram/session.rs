@@ -42,16 +42,18 @@ pub struct FileSession {
     data: Mutex<SessionData>,
     read_only: bool,
     written: std::sync::atomic::AtomicBool,
+    /// the bytes of the file as this session read or wrote it last
+    on_disk: Mutex<Vec<u8>>,
 }
 
 impl FileSession {
     pub fn load(path: PathBuf) -> io::Result<Self> {
-        let (data, existed) = match fs::read(&path) {
-            Ok(bytes) => (serde_json::from_slice::<StoredSession>(&bytes).map(SessionData::from).map_err(io::Error::other)?, true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (SessionData::default(), false),
+        let (data, bytes) = match fs::read(&path) {
+            Ok(bytes) => (serde_json::from_slice::<StoredSession>(&bytes).map(SessionData::from).map_err(io::Error::other)?, Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (SessionData::default(), None),
             Err(e) => return Err(e),
         };
-        Ok(Self { path, data: Mutex::new(data), read_only: false, written: std::sync::atomic::AtomicBool::new(existed) })
+        Ok(Self { path, data: Mutex::new(data), read_only: false, written: std::sync::atomic::AtomicBool::new(bytes.is_some()), on_disk: Mutex::new(bytes.unwrap_or_default()) })
     }
 
     pub fn load_read_only(path: PathBuf) -> io::Result<Self> {
@@ -59,6 +61,12 @@ impl FileSession {
         let mut session = Self::load(path)?;
         session.read_only = true;
         Ok(session)
+    }
+
+    /// The file holds what this session read or wrote last: a change of it that was seen is the session's own, not a login or a logout.
+    pub fn file_is_own(&self) -> bool {
+        let own = self.on_disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs::read(&self.path).is_ok_and(|bytes| bytes == *own)
     }
 
     pub fn delete(&self) -> io::Result<()> { fs::remove_file(&self.path) }
@@ -94,7 +102,10 @@ impl FileSession {
             fs::rename(&temp, &self.path)
         })();
         if result.is_err() { let _ = fs::remove_file(&temp); }
-        if result.is_ok() { self.written.store(true, Ordering::Relaxed); }
+        if result.is_ok() {
+            self.written.store(true, Ordering::Relaxed);
+            *self.on_disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = bytes;
+        }
         result
     }
 }
@@ -158,6 +169,25 @@ mod tests {
             let loaded = FileSession::load(path.clone()).expect("load");
             assert_eq!(loaded.home_dc_id().expect("dc"), 3);
             assert_eq!(fs::read_dir(&dir).expect("directory").count(), 1);
+        });
+    }
+
+    // a lost connection must not take its own writes for a login: it would connect again at once, for ever
+    #[test]
+    fn the_sessions_own_writes_are_told_from_a_login_and_a_logout() {
+        let dir = crate::scratch::ScratchDir::new("telegram-own-writes");
+        let path = dir.join("telegram.session");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let session = FileSession::load(path.clone()).expect("new session");
+            session.set_home_dc_id(2).await.expect("write");
+            assert!(session.file_is_own());
+            let login = FileSession::load(path.clone()).expect("second");
+            assert!(login.file_is_own(), "as read");
+            login.set_home_dc_id(4).await.expect("a login");
+            assert!(!session.file_is_own());
+            login.delete().expect("a logout");
+            assert!(!login.file_is_own());
         });
     }
 

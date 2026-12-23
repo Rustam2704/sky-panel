@@ -471,6 +471,8 @@ impl Worker {
             BtCommand::Device(path) => {
                 let Some(device) = self.data.devices.iter().find(|d| d.path == path) else { return };
                 let method = device_method(device);
+                // the message of an earlier attempt is not about this one
+                if matches!(self.status, BtStatus::Error(_) | BtStatus::AgentUnavailable) { self.status = BtStatus::None; }
                 if method == DeviceMethod::Pair && !self.agent {
                     self.status = BtStatus::AgentUnavailable;
                     return;

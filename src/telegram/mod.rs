@@ -181,7 +181,8 @@ pub fn cli(args: &[String]) -> i32 {
             Action::Login => login(&client, &api.hash).await,
             Action::Count { list } => count_command(&client, &session, list).await,
             Action::Logout => async {
-                client.sign_out().await?;
+                // a session Telegram no longer knows is signed out already: its file goes all the same
+                if let Err(error) = client.sign_out().await && !live::auth_lost(&error) { return Err(error.into()); }
                 session.delete()?;
                 println!("Signed out of Telegram.");
                 Ok(())

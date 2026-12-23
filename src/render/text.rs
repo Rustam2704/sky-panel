@@ -533,7 +533,7 @@ impl TextEngine {
                 self.face_index_for_file(file, style).unwrap_or(font)
             };
             let (family, weight, slant) = (self.files[file].family.clone(), self.files[file].weight, self.files[file].slant);
-            let shaped = self.shape_ids(&text[start..end], style, &family, cosmic_text::Weight(weight), slant);
+            let shaped = self.shape_ids(&text[start..end], style, file, &family, cosmic_text::Weight(weight), slant);
             let kerned = !self.faces[face_index].1.is_scaled_bitmap();
             let face = &self.faces[face_index].1;
             let advances = self.glyphs.get_mut();
@@ -546,7 +546,7 @@ impl TextEngine {
                 });
                 // the pair adjustment HarfBuzz applied (GPOS `kern`): the shaper's advance in font units minus the plain one; a
                 // bitmap-only face has no unscaled advance to compare with (its glyphs load at a strike), and no GPOS kern
-                let kern_units = if kerned {
+                let kern_units = if let Some(w) = w.filter(|_| kerned) {
                     (f64::from(w) * upem / f64::from(style.size_px)).round() as i64 - face.units_advance(id)
                 } else {
                     0
@@ -588,7 +588,8 @@ impl TextEngine {
 
     /// `weight`, `slant`: those of the face the glyph ids are for (the one [`TextEngine::file_for`] chose), so the shaper's own
     /// match lands on that face of the family and no other (the faces of a family need not number their glyphs alike).
-    fn shape_ids(&mut self, text: &str, style: &TextStyle, family: &str, weight: cosmic_text::Weight, slant: cosmic_text::Style) -> Vec<(u32, f32)> {
+    #[allow(clippy::too_many_arguments)]
+    fn shape_ids(&mut self, text: &str, style: &TextStyle, file: usize, family: &str, weight: cosmic_text::Weight, slant: cosmic_text::Style) -> Vec<(u32, Option<f32>)> {
         let size = style.size_px;
         let mut buffer = Buffer::new(&mut self.fs, Metrics::new(size, size));
         buffer.set_size(None, None);
@@ -606,7 +607,10 @@ impl TextEngine {
         let mut ids = Vec::new();
         for run in buffer.layout_runs() {
             for g in run.glyphs {
-                ids.push((u32::from(g.glyph_id), g.w));
+                // a character this face lacks: the shaper took another face by itself, and its glyph number means nothing in this one
+                // (the same face can be in the database twice, from two files)
+                let own = g.font_id == self.files[file].id || self.fs.db().face(g.font_id).is_some_and(|f| f.weight == weight && f.style == slant && f.families.iter().any(|(name, _)| name == family));
+                ids.push(if own { (u32::from(g.glyph_id), Some(g.w)) } else { (0, None) });
             }
         }
         ids

@@ -215,6 +215,11 @@ impl Worker {
                 && pending.iter().any(|next| matches!(next, Message::Command(PowerCommand::SetBrightness { display: name, .. }) if name == display)) {
                 continue;
             }
+            // a burst of signals (a held brightness key) is one reading: the last of them reads all the earlier ones stand for
+            if let Message::Event(change) = message
+                && pending.iter().any(|next| matches!(next, Message::Event(later) if *later == change || *later == Change::Layout)) {
+                continue;
+            }
             self.handle(message);
         }
     }

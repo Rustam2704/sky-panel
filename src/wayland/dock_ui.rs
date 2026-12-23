@@ -473,10 +473,9 @@ impl App {
                 let Some(output) = panel.output_name.clone() else { return };
                 let panel_id = panel.id;
                 let Some((_, rect)) = self.dock_slot_rect(&TargetId::Dock(output), &slot) else { return };
-                let (x, y) = ((rect.x + rect.w / 2.0).round() as i32, (rect.y + rect.h / 2.0).round() as i32);
                 // what a left click on the item's cell sends (activation token of the press, then `Activate`); the item may be one
                 // of the never-shown ones (Zoom's is), so it is reached by its id, not through a cell
-                if !self.tray_with_env(|tray, env| tray.activate_id(env, &sni_id, panel_id, x, y)) {
+                if !self.tray_with_env(|tray, env| tray.activate_id(env, &sni_id, panel_id, rect)) {
                     log::warn("dock-tray-item-gone", &[("id", &sni_id)]);
                 }
             }
