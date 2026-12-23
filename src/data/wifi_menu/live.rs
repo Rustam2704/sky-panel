@@ -288,7 +288,7 @@ impl NmBus for SystemNmBus {
                 Err(error) if error.contains("ServiceUnknown") || error.contains("NameHasNoOwner") => None,
                 // Bluetooth's trouble is not Wi-Fi's: the airplane switch goes without its half, the networks stay
                 Err(error) => {
-                    log::warn("wifi-menu", &[("state", "bluetooth-unread"), ("error", &error)]);
+                    crate::log::warn("wifi-menu", &[("state", "bluetooth-unread"), ("error", &error)]);
                     None
                 }
             },

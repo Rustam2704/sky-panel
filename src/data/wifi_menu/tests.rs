@@ -1346,6 +1346,11 @@ fn what_is_not_a_refused_password_is_left_to_the_deadline() {
     // rejected at the commit: no accepted commit before it
     fake.wpa(WpaFact::State("authenticating".into()));
     fake.wpa(WpaFact::AuthStatus(1));
+    // the confirm rejected for a reason of the AP's own: it is full (17), it asks to come later (30)
+    for status in [17, 30] {
+        fake.wpa(WpaFact::AuthStatus(0));
+        fake.wpa(WpaFact::AuthStatus(status));
+    }
     // an accepted commit of an earlier authentication does not count after the supplicant went through another state
     fake.wpa(WpaFact::AuthStatus(0));
     fake.wpa(WpaFact::State("scanning".into()));
