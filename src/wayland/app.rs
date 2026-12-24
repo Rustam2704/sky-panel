@@ -1431,7 +1431,7 @@ pub fn run(trial: Option<Box<dyn Proving>>) -> Result<(), Box<dyn Error>> {
         app.return_keyboard();
     }
     // A signal to a panel that is up is a stop in good order (a restart by hand, the end of the session). One that comes before the
-    // panel was ready may be the unit's start timeout, which is a failed start like any other.
+    // panel was ready may be the unit's start timeout: that start stays counted, and one such start does not cost the build its place.
     if let Some(trial) = &trial
         && !app.bus_lost
         && app.readiness.announced()

@@ -2,8 +2,10 @@
 //!
 //! A build that was switched to is on trial until it has worked for [`TRIAL_TIME`]. That is written down before the switch
 //! (`<root>/trial`, [`Mark`]), so it holds whatever becomes of the update that made it: `go_to` waits only for the start of the build,
-//! and it may be killed before that. The build itself reads the mark when the service starts it ([`begin`]): a second start with no
-//! word that the first was good is the sign of a build that does not work, and that start brings the previous build back.
+//! and it may be killed before that. The build itself counts its starts there when the service makes them ([`begin`]), and a stop in good
+//! order takes its own start off the count. [`BAD_STARTS`] starts with no such word are the sign of a build that does not work: the start
+//! after them brings the previous build back. One is not: a session left right after the login and a second `restart` on the heels of the
+//! first stop a good build before it is up, and from inside that looks like the unit's start timeout.
 use rustam_build::Build;
 use rustam_update::app::App;
 use rustam_update::command::{self, Back, Newer, NotHere};
@@ -299,14 +301,17 @@ const TRIAL: &str = "trial";
 /// sets for itself when its loop begins ([`Trial::passed`]); nobody watches anybody else's state by it.
 pub const TRIAL_TIME: Duration = Duration::from_secs(60);
 
+/// After how many starts that came to nothing the build on trial is taken back.
+const BAD_STARTS: u32 = 2;
+
 /// A build that was switched to and is not known to work yet.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Mark {
     id: String,
     /// the build to go back to
     back: String,
-    /// It was started, and since then it neither has proved itself nor was stopped in good order.
-    started: bool,
+    /// Its starts, without those that were stopped in good order.
+    starts: u32,
 }
 
 fn mark(dirs: &Dirs) -> Option<Mark> {
@@ -344,8 +349,10 @@ fn end_trial(dirs: &Dirs, id: &str) {
     }
 }
 
-fn set_started(dirs: &Dirs, id: &str, started: bool) {
-    if let Err(error) = change_mark(dirs, |mark| mark.map(|mark| if mark.id == id { Mark { started, ..mark } } else { mark })) {
+/// The count of the starts of `id` goes from `from` to `to`; a count that is another one by now stays.
+fn count_starts(dirs: &Dirs, id: &str, from: u32, to: u32) {
+    let change = |mark: Option<Mark>| mark.map(|mark| if mark.id == id && mark.starts == from { Mark { starts: to, ..mark } } else { mark });
+    if let Err(error) = change_mark(dirs, change) {
         crate::log::error("update-trial-mark", &[("build", id), ("error", &error.to_string())]);
     }
 }
@@ -355,6 +362,9 @@ fn set_started(dirs: &Dirs, id: &str, started: bool) {
 pub struct Trial {
     dirs: Dirs,
     id: String,
+    /// the count of starts with this one in it and without it
+    start: u32,
+    before: u32,
 }
 
 impl crate::wayland::app::Proving for Trial {
@@ -365,7 +375,7 @@ impl crate::wayland::app::Proving for Trial {
         crate::log::info("update-trial", &[("build", &self.id), ("state", "passed")]);
     }
 
-    fn stopped(&self) { set_started(&self.dirs, &self.id, false); }
+    fn stopped(&self) { count_starts(&self.dirs, &self.id, self.start, self.before); }
 }
 
 /// What a start of the panel is for its build.
@@ -373,7 +383,7 @@ impl crate::wayland::app::Proving for Trial {
 pub enum Start {
     Plain,
     OnTrial(Trial),
-    /// The build had its start and did not prove itself. The previous one is current again: this process ends with a failure, and the
+    /// The build had its starts and did not prove itself. The previous one is current again: this process ends with a failure, and the
     /// service manager starts that one.
     TakenBack,
 }
@@ -390,7 +400,7 @@ pub fn begin(dirs: &Dirs, exe: &Path, manager: &mut dyn Manager) -> Start {
             // somewhere between its steps. What was left undone is done here. The files do not tell whether the manager has read them
             // since, so it is asked to in any case; when it refuses, the next start does this again.
             if layout::current(dirs).as_ref() == Some(&mark.back) {
-                let failed = mark.started.then_some(mark.id.as_str());
+                let failed = (mark.starts > 0).then_some(mark.id.as_str());
                 if let Err(why) = files_follow_links(dirs, &lock, failed).and_then(|_changed| manager.daemon_reload()) {
                     crate::log::error("update-taken-back", &[("build", &mark.id), ("error", &why)]);
                     return Start::Plain;
@@ -400,21 +410,22 @@ pub fn begin(dirs: &Dirs, exe: &Path, manager: &mut dyn Manager) -> Start {
         }
         return Start::Plain;
     }
-    let trial = Trial { dirs: dirs.clone(), id: mark.id.clone() };
-    if !mark.started {
-        set_started(dirs, &mark.id, true);
-        crate::log::info("update-trial", &[("build", &mark.id), ("state", "started"), ("back", &mark.back)]);
-        return Start::OnTrial(trial);
+    let trial = |start: u32| Start::OnTrial(Trial { dirs: dirs.clone(), id: mark.id.clone(), start, before: mark.starts });
+    if mark.starts < BAD_STARTS {
+        let start = mark.starts + 1;
+        count_starts(dirs, &mark.id, mark.starts, start);
+        crate::log::info("update-trial", &[("build", &mark.id), ("state", "started"), ("start", &start.to_string()), ("back", &mark.back)]);
+        return trial(start);
     }
     let taken = match Lock::try_take(dirs) {
         // the update that made the switch still waits for this build, and takes it back itself; to wait for it here would hold up both
-        Ok(None) => return Start::OnTrial(trial),
+        Ok(None) => return trial(mark.starts),
         Ok(Some(lock)) => take_back(dirs, &lock, &mark, manager),
         Err(error) => Err(error.to_string()),
     };
     match taken {
         Ok(()) => {
-            crate::log::error("update-taken-back", &[("build", &mark.id), ("back", &mark.back), ("why", "it was started and did not work for its trial time")]);
+            crate::log::error("update-taken-back", &[("build", &mark.id), ("back", &mark.back), ("why", &format!("it was started {} times and did not work for its trial time", mark.starts))]);
             Start::TakenBack
         }
         Err(why) => {
@@ -485,7 +496,7 @@ pub fn go_to(
     // Before anything is switched: from here on every start of the build is a trial, with this process or without it. With no build to
     // go back to there is nothing to try it against.
     let back = was.clone().filter(|was| was != id).or_else(|| layout::previous(dirs));
-    change_mark(dirs, |_| back.map(|back| Mark { id: id.to_owned(), back, started: false })).map_err(|error| error.to_string())?;
+    change_mark(dirs, |_| back.map(|back| Mark { id: id.to_owned(), back, starts: 0 })).map_err(|error| error.to_string())?;
     let state = match make_installed(dirs, config_home, &lock, id, manager, tell).and_then(|()| manager.state(UNIT)) {
         Ok(state) => state,
         Err(why) => {
@@ -930,8 +941,15 @@ mod tests {
         fn start(&self, id: &str) -> Start { begin(&self.dirs, &self.dirs.version(id).join("sky-panel"), &mut Fake::service()) }
         fn current(&self) -> String { layout::current(&self.dirs).unwrap() }
         fn unit(&self) -> String { fs::read_to_string(self.dirs.data.join("systemd/user").join(UNIT)).unwrap() }
-        fn marked(&self, id: &str, back: &str, started: bool) {
-            assert_eq!(mark(&self.dirs), Some(Mark { id: id.into(), back: back.into(), started }));
+        fn marked(&self, id: &str, back: &str, starts: u32) {
+            assert_eq!(mark(&self.dirs), Some(Mark { id: id.into(), back: back.into(), starts }));
+        }
+        /// `new` had all the starts it has and proved itself in none.
+        fn failed_starts(&self) {
+            for nth in 1..=BAD_STARTS {
+                drop(on_trial(self.start(&self.new)));
+                self.marked(&self.new, &self.old, nth);
+            }
         }
         fn unmarked(&self) { assert!(!self.dirs.root().join(TRIAL).exists()); }
     }
@@ -959,17 +977,16 @@ mod tests {
             two.go(&two.new, &mut fake).unwrap();
             assert_eq!(fake.calls.contains(&"restart".into()), restarted, "{state:?}");
             assert_eq!(two.current(), two.new);
-            two.marked(&two.new, &two.old, false);
+            two.marked(&two.new, &two.old, 0);
         }
     }
 
     #[test]
-    fn a_build_that_died_after_ready_is_taken_back_at_its_second_start() {
+    fn a_build_that_dies_after_ready_is_taken_back_after_its_second_start() {
         let two = Two::new("trial-dies");
         two.go(&two.new, &mut Fake::running()).unwrap();
         assert_eq!(two.unit(), "[Unit]\nDescription=new\n");
-        drop(on_trial(two.start(&two.new)));
-        two.marked(&two.new, &two.old, true);
+        two.failed_starts();
         let mut fake = Fake::service();
         let exe = two.dirs.version(&two.new).join("sky-panel");
         assert!(matches!(begin(&two.dirs, &exe, &mut fake), Start::TakenBack));
@@ -986,7 +1003,7 @@ mod tests {
     fn a_build_started_without_its_update_is_on_trial_too() {
         let two = Two::new("trial-alone");
         two.go(&two.new, &mut Fake::default()).unwrap();
-        drop(on_trial(two.start(&two.new)));
+        two.failed_starts();
         assert!(matches!(two.start(&two.new), Start::TakenBack));
         assert_eq!(two.current(), two.old);
     }
@@ -1005,10 +1022,31 @@ mod tests {
     fn a_stop_in_good_order_during_the_trial_is_no_failed_start() {
         let two = Two::new("trial-stopped");
         two.go(&two.new, &mut Fake::running()).unwrap();
-        on_trial(two.start(&two.new)).stopped();
-        two.marked(&two.new, &two.old, false);
-        on_trial(two.start(&two.new)).stopped();
+        for _ in 0..=BAD_STARTS {
+            on_trial(two.start(&two.new)).stopped();
+            two.marked(&two.new, &two.old, 0);
+        }
+        // it speaks of its own start alone, and once
+        drop(on_trial(two.start(&two.new)));
+        let second = on_trial(two.start(&two.new));
+        two.marked(&two.new, &two.old, 2);
+        second.stopped();
+        second.stopped();
+        two.marked(&two.new, &two.old, 1);
         assert_eq!(two.current(), two.new);
+    }
+
+    // the session is left right after the login, or `restart` is asked for twice: the panel is told to stop before it is up
+    #[test]
+    fn one_start_that_was_cut_short_does_not_take_a_good_build_back() {
+        let two = Two::new("trial-cut-start");
+        two.go(&two.new, &mut Fake::default()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        on_trial(two.start(&two.new)).passed();
+        two.unmarked();
+        assert!(matches!(two.start(&two.new), Start::Plain));
+        assert_eq!(two.current(), two.new);
+        assert!(layout::failed(&two.dirs).is_none());
     }
 
     // B on trial is stopped by the update to C: its last word is about itself, not about C
@@ -1020,17 +1058,17 @@ mod tests {
         two.go(&two.old, &mut Fake::running()).unwrap();
         first.stopped();
         first.passed();
-        two.marked(&two.old, &two.new, false);
+        two.marked(&two.old, &two.new, 0);
     }
 
     #[test]
     fn a_mark_of_another_build_is_removed_and_nothing_is_switched() {
         let two = Two::new("trial-foreign");
-        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), started: true })).unwrap();
+        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), starts: 1 })).unwrap();
         {
             let _update = Lock::take(&two.dirs).unwrap();
             assert!(matches!(two.start(&two.old), Start::Plain));
-            two.marked(&two.new, &two.old, true);
+            two.marked(&two.new, &two.old, 1);
         }
         assert!(matches!(two.start(&two.old), Start::Plain));
         two.unmarked();
@@ -1059,13 +1097,13 @@ mod tests {
     fn a_unit_nobody_read_on_the_way_back_is_read_at_the_next_start() {
         let two = Two::new("trial-not-reloaded");
         two.go(&two.new, &mut Fake::running()).unwrap();
-        drop(on_trial(two.start(&two.new)));
+        two.failed_starts();
         let exe = |id: &str| two.dirs.version(id).join("sky-panel");
         let mut silent = Fake { refused: vec!["daemon_reload"], ..Fake::service() };
         assert!(matches!(begin(&two.dirs, &exe(&two.new), &mut silent), Start::TakenBack));
         assert_eq!((two.current(), two.unit()), (two.old.clone(), "[Unit]\nDescription=old\n".to_string()));
         assert!(matches!(begin(&two.dirs, &exe(&two.old), &mut silent), Start::Plain));
-        two.marked(&two.new, &two.old, true);
+        two.marked(&two.new, &two.old, BAD_STARTS);
         let mut fake = Fake::service();
         assert!(matches!(begin(&two.dirs, &exe(&two.old), &mut fake), Start::Plain));
         assert_eq!(fake.calls, ["daemon_reload"]);
@@ -1076,7 +1114,7 @@ mod tests {
     #[test]
     fn an_install_drops_the_mark_of_an_earlier_switch() {
         let two = Two::new("trial-installed-over");
-        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), started: true })).unwrap();
+        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), starts: 1 })).unwrap();
         install(&two.dirs, Some(&two.config), &two.temp.path().join("new"), &mut Fake::default(), &mut |_| {}).unwrap();
         assert_eq!(two.current(), two.new);
         two.unmarked();
@@ -1088,7 +1126,7 @@ mod tests {
     #[test]
     fn a_switch_that_was_never_made_leaves_nothing_behind() {
         let two = Two::new("trial-never-switched");
-        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), started: false })).unwrap();
+        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), starts: 0 })).unwrap();
         assert!(matches!(two.start(&two.old), Start::Plain));
         assert!(layout::failed(&two.dirs).is_none());
         assert_eq!(two.current(), two.old);
@@ -1099,7 +1137,7 @@ mod tests {
     fn a_build_with_nothing_to_go_back_to_goes_on() {
         let two = Two::new("trial-no-way-back");
         two.go(&two.new, &mut Fake::running()).unwrap();
-        drop(on_trial(two.start(&two.new)));
+        two.failed_starts();
         fs::remove_dir_all(two.dirs.version(&two.old)).unwrap();
         assert!(matches!(two.start(&two.new), Start::Plain));
         assert_eq!(two.current(), two.new);
@@ -1108,14 +1146,14 @@ mod tests {
 
     // the unit starts a build that failed again at once, while the update that waits for it is taking it back
     #[test]
-    fn a_second_start_leaves_the_way_back_to_an_update_at_work() {
+    fn a_start_too_many_leaves_the_way_back_to_an_update_at_work() {
         let two = Two::new("trial-update-at-work");
         two.go(&two.new, &mut Fake::running()).unwrap();
-        drop(on_trial(two.start(&two.new)));
+        two.failed_starts();
         let _update = Lock::take(&two.dirs).unwrap();
-        drop(on_trial(two.start(&two.new)));
+        on_trial(two.start(&two.new)).stopped();
         assert_eq!(two.current(), two.new);
-        two.marked(&two.new, &two.old, true);
+        two.marked(&two.new, &two.old, BAD_STARTS);
     }
 
     #[test]
@@ -1124,7 +1162,7 @@ mod tests {
         two.go(&two.new, &mut Fake::default()).unwrap();
         let exe = two.dirs.version(&two.new).join("sky-panel");
         assert!(matches!(begin(&two.dirs, &exe, &mut Fake::default()), Start::Plain));
-        two.marked(&two.new, &two.old, false);
+        two.marked(&two.new, &two.old, 0);
     }
 
     #[test]
