@@ -91,6 +91,8 @@ pub struct DockUi {
     menu_anchor: Option<(TargetId, Key)>,
     drag: Drag,
     drag_target: Option<TargetId>,
+    /// The device that holds the icon: only its own end cancels the drag, not another device's.
+    drag_source: Source,
     menu_shadow: Option<ShadowSet>,
     shadows_built: bool,
     generation: u32,
@@ -115,6 +117,7 @@ impl Default for DockUi {
             menu_anchor: None,
             drag: Drag::default(),
             drag_target: None,
+            drag_source: Source::Pointer,
             menu_shadow: None,
             shadows_built: false,
             generation: 0,
@@ -321,12 +324,13 @@ impl App {
                     if *enter && *source == Source::Touch { continue; }
                     if *enter { self.dock_entered(at, &target, slot) } else { self.dock_left(&target, slot.as_ref()) }
                 }
-                Effect::Press { area, button: Button::Left, .. } => {
+                Effect::Press { area, button: Button::Left, source } => {
                     // `onPressed` (left): `pressAt`, `dragSlot = slot`, `dragMoved = false`; only the dock's slots drag
                     if let Some((target, slot)) = self.dock_area(at, *area) {
                         if let (TargetId::Dock(_), Some(slot), Ev::Button { pos, .. }) = (&target, slot, ev) {
                             self.dock.ui.drag.press(slot, pos.0);
                             self.dock.ui.drag_target = Some(target);
+                            self.dock.ui.drag_source = *source;
                         } else {
                             self.dock.ui.drag.press_other();
                         }
@@ -1237,6 +1241,13 @@ impl App {
     fn dock_released(&mut self) {
         if self.dock.ui.drag.released() {
             self.dock_sync_launchers();
+        }
+    }
+
+    /// A device is gone: the drag it held ends, another device's goes on.
+    pub(crate) fn dock_source_gone(&mut self, src: Source) {
+        if self.dock.ui.drag_source == src {
+            self.dock_end_drag();
         }
     }
 

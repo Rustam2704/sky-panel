@@ -1,5 +1,5 @@
 //! What the network menu shows and where: the owner's menu of `netmenu.py` `build_popup` (two tabs and the settings gear;
-//! the Wi-Fi page: the state with its rescan and switch, the list of networks, airplane mode, the hotspot, "Other network…"),
+//! the Wi-Fi page: the state with its rescan and switch, the list of networks, airplane mode, the hotspot),
 //! with the three things the Python menu could not do: a row says what its network is doing, the key of a new network is typed
 //! in the row's own line, and the network in use can be left.
 //!
@@ -46,8 +46,6 @@ pub const ICON_GEAR: &str = "preferences-system-symbolic";
 /// The Wi-Fi page's text column starts this far right of `PAD`: the icon column (a network's signal, the airplane, the hotspot)
 /// stands before it, as the Bluetooth page's device icons do (owner 17.12: one column).
 pub const TEXT: f64 = 28.0;
-/// The width of the hit area of the ghost button at the page's foot ("Other network…"); it is drawn as wide as its text.
-const WIDE_GHOST: f64 = 160.0;
 /// The box of a ghost button at the right end of a row (Forget, Pair): its text ends on the column, the box reaches
 /// `BUTTON_TEXT_INSET` past it; the width holds the longest translation.
 const GHOST_RIGHT_W: f64 = 96.0;
@@ -72,7 +70,6 @@ pub enum Hit {
     Rescan,
     Airplane,
     Hotspot,
-    Other,
     BtSwitch,
     BtRefresh,
     BtReceive(ReceiveMode),
@@ -334,12 +331,6 @@ fn button(label: &str, kind: ButtonKind, rect: R, hit: Option<Hit>) -> Item {
     Item { rect, draw: Draw::Button { label: label.to_string(), kind, enabled: true, align: Side::Centre }, hit }
 }
 
-/// The ghost button at the page's foot: its text ends on the right column, under the switches' edge (owner 17.12); its rectangle
-/// reaches a button padding past it.
-fn ghost_foot(label: &str, y: f64, hit: Hit) -> Item {
-    Item { rect: (W - PAD + BUTTON_TEXT_INSET - WIDE_GHOST, y, WIDE_GHOST, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, align: Side::Right }, hit: Some(hit) }
-}
-
 /// A ghost button whose text ends on the right column, centred on a row of height `h` that starts at `y`.
 fn ghost_right(label: &str, y: f64, h: f64, hit: Hit) -> Item {
     Item { rect: (W - PAD + BUTTON_TEXT_INSET - GHOST_RIGHT_W, y + (h - BUTTON) / 2.0, GHOST_RIGHT_W, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, align: Side::Right }, hit: Some(hit) }
@@ -521,7 +512,7 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
     }
     scene.content = (y - GAP).max(0.0);
 
-    // from the top down: the list, airplane mode, the hotspot, "Other network…"; GROUP between them
+    // from the top down: the list, airplane mode, the hotspot; GROUP between them
     let mut y = place_list(scene, top);
     // the airplane and the hotspot's waves are lit only while their switch is on (owner 17.12), an outline otherwise
     let picture = |slot: Slot, auto: Glyph, y: f64, h: f64, on: bool| Item { rect: (PAD, y, TEXT - 8.0, h), draw: Draw::Picture(RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None, off: !on }), hit: None };
@@ -537,8 +528,7 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
         scene.fixed.push(row_switch(y, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
         y += ROW2 + GAP;
     }
-    scene.fixed.push(ghost_foot(s.t("net.other"), y - GAP + GROUP, Hit::Other));
-    y - GAP + GROUP + BUTTON
+    y - GAP
 }
 
 /// The words of a pairing question and, when it has one, its number (shown big on its own line).

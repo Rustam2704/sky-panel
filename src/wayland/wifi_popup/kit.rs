@@ -304,7 +304,7 @@ pub enum ButtonKind {
     Filled,
     /// A danger tone at rest (16 %), `danger` text, stronger under the pointer: an action that ends or removes something.
     Danger,
-    /// No fill: `light` text, the hover plate only (Other network…, Forget, Location).
+    /// No fill: `light` text, the hover plate only (Forget, Location).
     Ghost,
 }
 

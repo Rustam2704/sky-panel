@@ -369,6 +369,10 @@ impl MenuView {
 
     /// The row at `y` of the window.
     pub fn row_at(&self, y: f64) -> Option<usize> {
+        // a list that scrolls shows no row over its padding: what is scrolled away there cannot be clicked
+        if self.scroll_end() > 0.0 && !(PAD..f64::from(self.window_height()) - PAD).contains(&y) {
+            return None;
+        }
         let y = y + self.scroll;
         let rows = self.rows();
         Self::row_boxes(rows).iter().position(|(top, h)| y >= *top && y < top + h + (ROW_STEP - ROW_H) / 2.0).filter(|i| !matches!(rows[*i], Row::Separator))
@@ -756,6 +760,9 @@ mod tests {
         assert!(!v.scroll_by(-1.0), "the end");
         v.apply(0, long(3));
         assert_eq!((v.window_height(), v.row_at(PAD + 1.0)), (MenuView::height(v.rows()).ceil() as u32, Some(0)), "a shorter menu is whole");
+        v.set_limit(384);
+        v.scroll_by(-2.0);
+        assert_eq!((v.row_at(3.0), v.row_at(384.0 - 3.0)), (None, None), "rows scrolled under the padding are not clicked");
         assert!(all > 384);
     }
 

@@ -475,7 +475,8 @@ impl PointerHandler for App {
 impl App {
     /// A held key again: it moves and types; what acts once per press (a button, a switch, closing) does not run on.
     fn key_held(&mut self, event: KeyEvent) {
-        if matches!(event.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Escape | Keysym::space) {
+        // a keyboard that went away with a key down sends no leave: its repeats go nowhere
+        if !self.seat.keyboard_focused || matches!(event.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Escape | Keysym::space) {
             return;
         }
         if self.own_menus.is_open() { self.own_menu_key(event); } else { self.wifi_key(event); }

@@ -118,7 +118,7 @@ fn centre(scene: &Scene, hit: &Hit) -> (f64, f64) {
 fn every_control_of_the_owners_menu_is_there_and_is_hit_where_it_is_drawn() {
     let snapshot = WifiSnapshot { hotspot: Some(HotspotRow { sensitive: true, ..HotspotRow::default() }), ..on(vec![saved("Home"), row("Cafe")]) };
     let scene = scene_of(&snapshot, None, &Edit::default());
-    for hit in [Hit::Tab(Tab::Wifi), Hit::Tab(Tab::Bluetooth), Hit::Gear, Hit::WifiSwitch, Hit::Rescan, Hit::Airplane, Hit::Hotspot, Hit::Other, Hit::Row(snapshot.rows[0].key.clone()), Hit::Row(snapshot.rows[1].key.clone())] {
+    for hit in [Hit::Tab(Tab::Wifi), Hit::Tab(Tab::Bluetooth), Hit::Gear, Hit::WifiSwitch, Hit::Rescan, Hit::Airplane, Hit::Hotspot, Hit::Row(snapshot.rows[0].key.clone()), Hit::Row(snapshot.rows[1].key.clone())] {
         assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()), "{hit:?}");
     }
     // nothing lies outside the window, and no two fixed controls overlap

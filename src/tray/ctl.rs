@@ -149,6 +149,8 @@ struct PendingMenu {
     parent: MenuParent,
     /// when it was asked for: an application that fills its menu only after it was asked is waited for [`FILLING`] long
     asked: Instant,
+    /// It was answered with an empty menu; until the first answer there is no limit, a slow application's menu opens late.
+    empty: bool,
 }
 
 /// Between a menu as tall as the screen allows and the screen's lower edge.
@@ -761,6 +763,8 @@ impl TrayCtl {
 
     /// A click on a cell (`SystemTray::activate` and friends).
     fn cell_click(&mut self, env: &mut Env<'_>, cell: usize, button: Button) -> Outcome {
+        // a click of its own, not the one whose press on the bar closed a menu
+        self.pressed_shut = None;
         let Some(g) = self.grid.as_ref() else { return Outcome::default() };
         let Some(key) = g.grid.key_at(cell).map(str::to_string) else { return Outcome::default() };
         let (cx, cy) = {
@@ -881,7 +885,7 @@ impl TrayCtl {
                 // the menu awaited for a click was empty and is filled now
                 if self.menu.is_none()
                     && let Some(p) = self.pending_menu.take_if(|p| p.key == key)
-                    && p.asked.elapsed() < FILLING
+                    && (!p.empty || p.asked.elapsed() < FILLING)
                     && let (Some(host), Some(path)) = (self.host.as_ref(), self.items.get(key).and_then(|i| i.menu.clone()))
                 {
                     self.pending_menu = Some(p);
@@ -912,7 +916,7 @@ impl TrayCtl {
         if view.is_empty() {
             log::info("tray-menu", &[("state", "empty"), ("key", &pending.key)]);
             // nothing in it yet: the application's word that it changed (`Changed`) reads it again
-            self.pending_menu = Some(pending).filter(|p| p.asked.elapsed() < FILLING);
+            self.pending_menu = Some(PendingMenu { empty: true, ..pending }).filter(|p| p.asked.elapsed() < FILLING);
             return;
         }
         self.load_fonts();
@@ -964,7 +968,7 @@ impl TrayCtl {
             }
         }
         if let Some(host) = self.host.as_ref() {
-            self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent, asked: Instant::now() });
+            self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent, asked: Instant::now(), empty: false });
             host.fetch_menu(key, path, 0);
         }
     }
@@ -1361,7 +1365,7 @@ mod tests {
     #[test]
     fn a_foreign_layout_does_not_consume_the_awaited_menu() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
-        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), asked: Instant::now() });
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), asked: Instant::now(), empty: false });
         assert!(t.take_pending_menu_for("a").is_none());
         assert_eq!(t.pending_menu.as_ref().map(|p| p.key.as_str()), Some("b"));
         assert_eq!(t.take_pending_menu_for("b").map(|p| p.key), Some("b".into()));
@@ -1371,7 +1375,7 @@ mod tests {
     #[test]
     fn a_gone_item_forgets_only_its_awaited_menu() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
-        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), asked: Instant::now() });
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), asked: Instant::now(), empty: false });
         t.host_event(HostEvent::Gone("a".into()));
         assert_eq!(t.pending_menu.as_ref().map(|p| p.key.as_str()), Some("b"));
         t.host_event(HostEvent::Gone("b".into()));

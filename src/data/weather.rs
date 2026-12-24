@@ -492,7 +492,8 @@ pub fn dumps(v: &Value) -> String {
 
 /// Epoch seconds as Python prints a float (`time.time()` is one).
 fn float_value(f: f64) -> Value {
-    serde_json::from_str(&py_float_repr(f)).unwrap_or(Value::Null)
+    // the number itself: `serde_json`'s own parser rounds a float of 17 digits to its neighbour
+    Value::from(f)
 }
 
 /// `os.replace(tmp, path)` after writing `text` to `<path>.tmp`.
@@ -779,6 +780,15 @@ mod tests {
         assert!((t.tv_nsec - 500_000).abs() < 300);
         for secs in [0.0, 0.9995, 1.999999, 60.0] {
             assert!(timespec(secs).tv_nsec < 1_000_000_000);
+        }
+    }
+
+    // coordinates found by Wi-Fi have 17 digits: rounded to a neighbour, a fresh forecast was another place's and never shown
+    #[test]
+    fn stored_coordinates_come_back_the_same_number() {
+        for x in [30.622901694889702, 50.450123456789013, -0.1, 28.67, 50.0] {
+            let text = dumps(&Value::from(vec![float_value(x)]));
+            assert_eq!(parse_json(&text).and_then(|v| v.get(0).and_then(Value::as_f64)), Some(x), "{text}");
         }
     }
 
