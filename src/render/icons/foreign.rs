@@ -53,16 +53,19 @@ pub enum Kind {
     SvgFit,
     /// a PNG stretched to exactly the size
     Png,
+    /// a PNG in its own aspect ratio, at most the size, scaled as Qt's `KIconEngine` scales a launcher's icon
+    PngFit,
 }
 
 impl Kind {
-    const ALL: [Kind; 3] = [Kind::SvgStretch, Kind::SvgFit, Kind::Png];
+    const ALL: [Kind; 4] = [Kind::SvgStretch, Kind::SvgFit, Kind::Png, Kind::PngFit];
 
     fn byte(self) -> u8 {
         match self {
             Kind::SvgStretch => 1,
             Kind::SvgFit => 2,
             Kind::Png => 3,
+            Kind::PngFit => 4,
         }
     }
 
@@ -70,7 +73,7 @@ impl Kind {
     fn max_bytes(self) -> usize {
         match self {
             Kind::SvgStretch | Kind::SvgFit => super::SVG_MAX_BYTES,
-            Kind::Png => PNG_MAX_BYTES,
+            Kind::Png | Kind::PngFit => PNG_MAX_BYTES,
         }
     }
 }
@@ -105,6 +108,7 @@ pub(crate) fn draw(ask: &Ask) -> Option<Pixmap> {
         Kind::SvgStretch => super::rasterize_svg(ask.bytes, w, h),
         Kind::SvgFit => super::rasterize_svg_fit(ask.bytes, ask.size),
         Kind::Png => stretch_png(ask.bytes, w, h),
+        Kind::PngFit => super::kirigami::png_fit(ask.bytes, ask.size),
     }
 }
 
@@ -593,7 +597,7 @@ fn read_answer(from: &mut impl Read, ask: &Ask) -> io::Result<Option<Pixmap>> {
     from.read_exact(&mut head)?;
     let (w, h) = (number(&head[1..5]), number(&head[5..]));
     let asked = match ask.kind {
-        Kind::SvgFit => (1..=ask.size.0).contains(&w) && (1..=ask.size.1).contains(&h),
+        Kind::SvgFit | Kind::PngFit => (1..=ask.size.0).contains(&w) && (1..=ask.size.1).contains(&h),
         Kind::SvgStretch | Kind::Png => (w, h) == ask.size,
     };
     match head[0] {
@@ -813,7 +817,7 @@ mod tests {
     #[test]
     fn a_question_arrives_as_it_was_asked_and_one_over_the_limits_is_not_read() {
         let ask = |kind, size, bytes| Ask { kind, size, bytes };
-        for asked in [ask(Kind::SvgStretch, (1, 70_000), b"<svg/>"), ask(Kind::SvgFit, (300, 2), b""), ask(Kind::Png, (4096, 4096), b"png")] {
+        for asked in [ask(Kind::SvgStretch, (1, 70_000), b"<svg/>"), ask(Kind::SvgFit, (300, 2), b""), ask(Kind::Png, (4096, 4096), b"png"), ask(Kind::PngFit, (22, 31), b"png")] {
             let mut line = Vec::new();
             send_ask(&mut line, &asked).expect("sent");
             let mut from = line.as_slice();
@@ -823,7 +827,7 @@ mod tests {
             assert!(asked.bytes.is_empty() || read_ask(&mut &line[..line.len() - 1]).is_err(), "cut short");
         }
         let line = |kind: u8, w: u32, h: u32, length: u32| [&[kind][..], &w.to_le_bytes(), &h.to_le_bytes(), &length.to_le_bytes()].concat();
-        for (kind, w, h, length) in [(0, 1, 1, 0), (4, 1, 1, 0), (1, 0, 1, 0), (1, 1, 0, 0), (3, 4097, 4096, 0), (3, 1, 1, u32::MAX), (1, 1, 1, (1 << 20) + 1)] {
+        for (kind, w, h, length) in [(0, 1, 1, 0), (5, 1, 1, 0), (1, 0, 1, 0), (1, 1, 0, 0), (3, 4097, 4096, 0), (3, 1, 1, u32::MAX), (1, 1, 1, (1 << 20) + 1)] {
             assert_eq!(read_ask(&mut line(kind, w, h, length).as_slice()).map(|_| ()).map_err(|e| e.kind()), Err(ErrorKind::InvalidData), "{kind} {w}x{h} {length}");
         }
     }
@@ -839,7 +843,7 @@ mod tests {
         let size = |read: io::Result<Option<Pixmap>>| read.ok().flatten().map(|p| (p.width(), p.height()));
         for kind in Kind::ALL {
             assert_eq!(size(read_answer(&mut answer(4, 3).as_slice(), &ask(kind))), Some((4, 3)));
-            let fit = if kind == Kind::SvgFit { Some((3, 3)) } else { None };
+            let fit = if matches!(kind, Kind::SvgFit | Kind::PngFit) { Some((3, 3)) } else { None };
             assert_eq!(size(read_answer(&mut answer(3, 3).as_slice(), &ask(kind))), fit);
             assert!(read_answer(&mut answer(5, 3).as_slice(), &ask(kind)).is_err(), "larger than asked for");
             assert!(read_answer(&mut &answer(4, 3)[..20], &ask(kind)).is_err(), "cut short");

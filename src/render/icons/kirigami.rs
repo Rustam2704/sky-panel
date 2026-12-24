@@ -27,9 +27,6 @@ use crate::render::vector::gpu::View;
 use crate::render::vector::image::to_pixmap;
 use crate::render::vector::svg::SvgDocument;
 
-/// The largest PNG file read as an icon.
-const MAX_PNG_BYTES: u64 = 32 * 1024 * 1024;
-
 /// `Kirigami::Platform::IconSizes::roundedIconSize(int)` (platform/units.cpp:297).
 fn rounded_icon_size(size: i32) -> i32 {
     match size {
@@ -106,26 +103,32 @@ fn icon_image_mode(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64,
         }
         Some("png") => {
             // an icon file is kilobytes; a wrong path can name anything
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_PNG_BYTES) {
-                return Err(format!("{}: larger than an icon can be", path.display()));
-            }
-            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let png = pngdec::decode(&data).map_err(|e| format!("{}: {e}", path.display()))?;
-            // `KIconEngine` hands `QImageReader` the final size (the file's size scaled keeping the aspect into `wanted`); `qpng` is
-            // `QPngHandler` without a scaled size followed by `QImage::scaled(Smooth)` and `QPixmap::fromImage`
-            let final_size = scale_keep_aspect((png.width, png.height), wanted);
-            let pix = match qpng::read_scaled(png.width, png.height, png.has_alpha, &png.rgba, final_size) {
-                Ok(read) => qpng_pixmap(&read)?,
-                Err(why) => {
-                    // Qt's scaler is only modelled exactly for the SSE4.1 + AVX2 code paths (other CPUs run other code): scale keeping
-                    // aspect into wanted with bilinear draw_pixmap, then centre. Not byte-equal to Qt, never nothing.
-                    log::warn("icon-png-approximate", &[("file", &path.display().to_string()), ("reason", &why)]);
-                    scale_to_fit(premultiplied_pixmap(&png)?, wanted)?
-                }
-            };
+            let data = super::read_limited(&path, foreign::PNG_MAX_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
+            let size = (wanted.0.max(1) as u32, wanted.1.max(1) as u32);
+            let pix = foreign::picture(&Ask { kind: Kind::PngFit, size, bytes: &data }, &path)
+                .ok_or_else(|| format!("{}: not a PNG that can be drawn", path.display()))?;
             centre_in_square(pix, wanted)
         }
         _ => Err(format!("{}: only SVG and PNG icon files are translated", path.display())),
+    }
+}
+
+/// A PNG file's picture at the size `KIconEngine` asks `QImageReader` for: the file's size scaled keeping the aspect into `wanted`.
+pub(super) fn png_fit(data: &[u8], wanted: (u32, u32)) -> Option<Pixmap> {
+    // a header over the limits is refused before any decoder sees the file
+    foreign::png_head(data)?;
+    let wanted = (i32::try_from(wanted.0).ok()?, i32::try_from(wanted.1).ok()?);
+    let png = pngdec::decode(data).ok()?;
+    // `qpng` is `QPngHandler` without a scaled size followed by `QImage::scaled(Smooth)` and `QPixmap::fromImage`
+    let final_size = scale_keep_aspect((png.width, png.height), wanted);
+    match qpng::read_scaled(png.width, png.height, png.has_alpha, &png.rgba, final_size) {
+        Ok(read) => qpng_pixmap(&read).ok(),
+        Err(why) => {
+            // Qt's scaler is only modelled exactly for the SSE4.1 + AVX2 code paths (other CPUs run other code): scale keeping
+            // aspect into wanted with bilinear draw_pixmap. Not byte-equal to Qt, never nothing.
+            log::warn("icon-png-approximate", &[("reason", &why)]);
+            scale_to_fit(premultiplied_pixmap(&png).ok()?, wanted).ok()
+        }
     }
 }
 

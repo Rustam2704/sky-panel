@@ -60,6 +60,13 @@ impl Bench {
         fs::read_to_string(self.dir.path().join("started")).unwrap().lines().map(|pid| pid.parse().unwrap()).collect()
     }
 
+    /// Ends the worker from outside, as the system may.
+    fn end_worker(&self) {
+        let pid = *self.started().last().unwrap();
+        // SAFETY: `pid` is the worker, a child of this process that has not been waited for.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+
     /// Whether the worker answers, and how many there were up to that answer.
     fn starts(&self) -> usize {
         // a picture not asked for before
@@ -416,4 +423,37 @@ fn the_icon_file_of_a_program_is_drawn_by_the_worker_wherever_it_shows() {
     let (_, drawn) = launcher("launcher.svg").expect("another file by the same name");
     assert_eq!(drawn.pixel(11, 11).unwrap().green(), 255);
     assert_eq!(bench.starts(), starts + 2);
+    // a launcher takes a PNG of its own size or larger. Only a picture the worker is asked for finds that it is gone and starts
+    // the next one
+    let mut large = Pixmap::new(32, 32).unwrap();
+    large.fill(Color::from_rgba8(0, 255, 0, 255));
+    large.save_png(dir.join("launcher.png")).unwrap();
+    bench.end_worker();
+    let (_, drawn) = launcher("launcher.png").expect("a PNG");
+    assert_eq!(drawn.pixel(11, 11).unwrap().green(), 255);
+    assert_eq!(bench.started().len(), starts + 3);
+}
+
+#[test]
+fn a_png_fit_into_a_size_is_drawn_by_the_worker() {
+    let bench = Bench::new("png-fit");
+    assert_eq!(bench.starts(), 1);
+    let mut green = Pixmap::new(64, 32).unwrap();
+    green.fill(Color::from_rgba8(0, 255, 0, 255));
+    let bytes = green.encode_png().unwrap();
+    bench.end_worker();
+    let got = ask(Kind::PngFit, (22, 22), &bytes).expect("drawn");
+    assert_eq!((got.width(), got.height(), got.pixel(11, 5).unwrap().green()), (22, 11, 255));
+    assert_eq!(bench.started().len(), 2, "not asked of the worker");
+}
+
+#[test]
+fn a_png_that_says_it_is_huge_is_refused_and_the_worker_stays() {
+    let bench = Bench::new("png-huge");
+    assert_eq!(bench.starts(), 1);
+    let side = 100_000u32.to_be_bytes();
+    // the signature, IHDR of 8 bit RGBA, an empty IDAT; the checksums are not looked at before the size is
+    let bytes = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &side, &side, &[8, 6, 0, 0, 0], &[0; 4], b"\0\0\0\0IDAT", &[0; 4]].concat();
+    assert!(ask(Kind::PngFit, (22, 22), &bytes).is_none());
+    assert_eq!(bench.starts(), 1, "the same worker");
 }

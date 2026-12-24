@@ -499,7 +499,7 @@ fn sharp_source(path: &std::path::Path, pixels: i32) -> bool {
 fn png_smaller_dimension(path: &std::path::Path) -> Option<i32> {
     use std::io::Read;
     let mut header = [0u8; 24];
-    std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    super::open_file(path).ok()?.read_exact(&mut header).ok()?;
     if &header[..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
         return None;
     }
@@ -605,6 +605,32 @@ mod tests {
         }
         let loader = KIconLoader { links, generic: GenericIcons::default() };
         assert!(loader.launcher_file("test", 24).expect("png").ends_with("first/test.png"));
+    }
+
+    #[test]
+    fn a_pipe_named_like_a_png_is_an_error_at_once() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = crate::scratch::ScratchDir::new("kicontheme-pipe");
+        let path = tmp.join("pipe.png");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path without zeros");
+        // SAFETY: `name` is a C string that lives over the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (done, waited) = std::sync::mpsc::channel();
+        // nobody writes to the pipe: whoever opens it to wait stays there
+        std::thread::spawn(move || {
+            let loader = KIconLoader { links: Vec::new(), generic: GenericIcons::default() };
+            let view = crate::render::vector::gpu::View::Uniform(1.0);
+            let icon = path.display().to_string();
+            let drawn = super::super::kirigami::draw_launcher_icon(&loader, &icon, (22.0, 22.0), (0.0, 0.0), 1.0, &view);
+            // the panel's own icons take the name as it is, without a look into the file: the read of its bytes meets the pipe
+            let read = super::super::kirigami::draw_icon(&loader, &icon, (22.0, 22.0), (0.0, 0.0), 1.0, &view);
+            done.send((drawn.map(|_| ()), read.map(|_| ()), png_smaller_dimension(&path), sharp_source(&path, 1))).expect("sent");
+        });
+        let (drawn, read, smaller, sharp) = waited.recv_timeout(std::time::Duration::from_secs(5)).expect("no waiting on the pipe");
+        assert!(drawn.is_err(), "the launcher");
+        let error = read.expect_err("no picture");
+        assert!(error.contains("not a regular file"), "{error}");
+        assert_eq!((smaller, sharp), (None, false));
     }
 
     fn fixed(size: i32) -> Dir {
