@@ -375,10 +375,26 @@ impl Popup {
 
     fn raw(&mut self, raw: Raw) {
         let step = self.gate.step(raw, self.menu_rect());
+        self.stepped(step);
+    }
+
+    fn stepped(&mut self, step: Step) {
         let choice = matches!(step, Step::Pass(_));
         let ended = self.exit.is_some();
         self.apply(step);
         self.chosen |= choice && !ended && self.exit.is_some();
+    }
+
+    /// One frame of the wheel or of two fingers on the touchpad, given to the content as the settings window gives it to a surface:
+    /// where the pointer is, the wheel steps, then the frame's scrolling. Outside the box, or before there is one, it is nobody's.
+    fn scrolled(&mut self, (x, y): (f64, f64), steps: f64, scroll: Option<Ev>) {
+        if !self.menu_rect().is_some_and(|r| r.contains((x, y))) {
+            return;
+        }
+        let wheel = if steps == 0.0 { [None, None] } else { [Some(Ev::Move(x, y)), Some(Ev::Wheel(steps))] };
+        for ev in wheel.into_iter().chain([scroll]).flatten() {
+            self.stepped(Step::Pass(ev));
+        }
     }
 
     /// The finger's press, or the place of the box when nothing has given one yet.
@@ -665,7 +681,15 @@ impl PointerHandler for Popup {
                 PointerEventKind::Motion { .. } => Raw::Motion(x, y),
                 PointerEventKind::Press { button, .. } => Raw::Button { button, pressed: true, x, y },
                 PointerEventKind::Release { button, .. } => Raw::Button { button, pressed: false, x, y },
-                _ => continue,
+                PointerEventKind::Axis { ref horizontal, ref vertical, source, .. } => {
+                    // a list longer than its box is scrolled by its content; dropped here, it could not be
+                    let steps = super::wl::wheel_steps(vertical.value120, vertical.discrete, vertical.absolute);
+                    self.scrolled((x, y), steps, super::wl::scroll_event(horizontal, vertical, source));
+                    if self.exit.is_some() {
+                        return;
+                    }
+                    continue;
+                }
             };
             self.raw(raw);
             if self.exit.is_some() {
