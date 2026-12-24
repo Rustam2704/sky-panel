@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::data::calendar::Day;
 use crate::data::clock;
 use crate::data::strings::Strings;
 use crate::data::wloc;
@@ -53,13 +54,25 @@ pub fn capitalize(text: &str) -> String {
     }
 }
 
-pub fn hourly_rows(strings: &Strings, cache: Option<&Value>) -> Vec<Row> {
+/// `YYYY-MM-DDTHH` of `now` on the clock the forecast's hours are written in: the place's own (`utc_offset_seconds`), else
+/// this machine's.
+fn hour_of(cache: Option<&Value>, now: f64) -> Option<String> {
+    let secs = now.trunc() as i64;
+    let Some(offset) = cache.and_then(|c| c.get("utc_offset_seconds")).and_then(Value::as_i64) else {
+        return clock::strftime_local(secs, "%Y-%m-%dT%H");
+    };
+    let secs = secs.checked_add(offset)?;
+    let day = Day::of(1970, 1, 1).plus(secs.div_euclid(86_400));
+    Some(format!("{:04}-{:02}-{:02}T{:02}", day.year, day.month, day.day, secs.rem_euclid(86_400) / 3600))
+}
+
+/// `now` (wall seconds) marks the row of the current hour; no row of that hour, no mark.
+pub fn hourly_rows(strings: &Strings, cache: Option<&Value>, now: f64) -> Vec<Row> {
     let Some(hourly) = cache.and_then(|c| c.get("hourly")).and_then(Value::as_object) else { return Vec::new() };
     let arrays: Option<Vec<&Vec<Value>>> = ["time", "weather_code", "temperature_2m", "is_day"]
         .iter().map(|key| hourly.get(*key).and_then(Value::as_array).filter(|a| a.len() >= 24)).collect();
     let Some(arrays) = arrays else { return Vec::new() };
-    let current_hour: String = cache.and_then(|c| c.get("current")).and_then(|c| c.get("time"))
-        .and_then(Value::as_str).unwrap_or("").chars().take(13).collect();
+    let current_hour = hour_of(cache, now);
     let mut rows = Vec::with_capacity(24);
     for i in 0..24 {
         let Some(timestamp) = arrays[0][i].as_str() else { return Vec::new() };
@@ -71,7 +84,7 @@ pub fn hourly_rows(strings: &Strings, cache: Option<&Value>) -> Vec<Row> {
         let key = format!("weather.wmo.{code}");
         let label = strings.t(&key);
         let condition = capitalize(if label == key { strings.t("weather.no_data") } else { label });
-        rows.push(Row { time: format!("{hh}:00"), current: timestamp.get(..13) == Some(current_hour.as_str()), night,
+        rows.push(Row { time: format!("{hh}:00"), current: current_hour.is_some() && timestamp.get(..13) == current_hour.as_deref(), night,
             icon: weather::icon_file(Some(code), !night), condition, temperature: format_temperature(temp), sign: rounded_sign(temp) });
     }
     rows
@@ -87,9 +100,20 @@ pub fn place_name(place_file: Option<&str>, cache: Option<&Value>, lat_lon: (f64
     format!("{:.4}, {:.4}", lat_lon.0, lat_lon.1)
 }
 
-pub fn updated_text(strings: &Strings, cache: Option<&Value>) -> String {
-    let when = cache.and_then(|c| c.get("fetched")).and_then(Value::as_f64).filter(|n| n.is_finite())
-        .and_then(|n| clock::strftime_local(n.trunc() as i64, "%H:%M")).unwrap_or_else(|| "—".into());
+/// The moment the cached forecast was fetched, in wall seconds.
+pub fn fetched_at(cache: Option<&Value>) -> Option<f64> {
+    cache.and_then(|c| c.get("fetched")).and_then(Value::as_f64).filter(|n| n.is_finite())
+}
+
+/// The time of the last fetch, with its day when that is not the day of `now` (both by this machine's clock).
+pub fn updated_text(strings: &Strings, cache: Option<&Value>, now: f64) -> String {
+    let when = fetched_at(cache).and_then(|n| {
+        let secs = n.trunc() as i64;
+        let time = clock::strftime_local(secs, "%H:%M")?;
+        let day = clock::local(secs)?.date;
+        if clock::local(now.trunc() as i64)?.date == day { return Some(time); }
+        Some(format!("{} {}, {time}", day.day, strings.t(&format!("date.month.{}", day.month))))
+    }).unwrap_or_else(|| "—".into());
     strings.t1("weather.updated", &when)
 }
 
@@ -504,11 +528,43 @@ mod tests {
             "daily": { "temperature_2m_min": [0.0], "temperature_2m_max": [10.0] } })
     }
 
+    fn utc(year: i64, month: u32, day: u32, hour: i64) -> f64 {
+        ((Day::of(year, month, day).number() - Day::of(1970, 1, 1).number()) * 86_400 + hour * 3600) as f64
+    }
+
+    #[test]
+    fn the_mark_stands_on_the_hour_that_is_now() {
+        let strings = Strings::english();
+        let mut cache = forecast();
+        cache["utc_offset_seconds"] = json!(7200);
+        let marked = |now: f64| -> Vec<String> {
+            hourly_rows(&strings, Some(&cache), now).into_iter().filter(|r| r.current).map(|r| r.time).collect()
+        };
+        // 07:30 of the place, hours after the request of 04:15
+        assert_eq!(marked(utc(2026, 11, 17, 5) + 1800.0), ["07:00"]);
+        // past the end of the list: nobody's row is marked
+        assert!(marked(utc(2026, 11, 19, 5)).is_empty());
+    }
+
+    #[test]
+    fn a_forecast_of_another_day_is_dated() {
+        let strings = Strings::english();
+        // noon UTC is the same or the neighbouring hour of one day wherever the machine is; two days later is another day
+        let fetched = utc(2026, 12, 23, 12);
+        let cache = json!({ "fetched": fetched });
+        let same = updated_text(&strings, Some(&cache), fetched);
+        let later = updated_text(&strings, Some(&cache), fetched + 2.0 * 86_400.0);
+        assert!(!same.contains("December"), "{same}");
+        assert!(later.contains(" December, "), "{later}");
+    }
+
     #[test]
     fn rows_and_invalid_rows() {
         let strings = Strings::english();
         let mut cache = forecast();
-        let rows = hourly_rows(&strings, Some(&cache));
+        cache["utc_offset_seconds"] = json!(0);
+        let now = utc(2026, 11, 17, 4);
+        let rows = hourly_rows(&strings, Some(&cache), now);
         assert_eq!(rows.len(), 24);
         assert_eq!(rows[0], Row { time: "04:00".into(), current: true, night: true, icon: "overcast.png".into(),
             condition: "Overcast".into(), temperature: "+6°".into(), sign: 1 });
@@ -518,17 +574,17 @@ mod tests {
         assert!(!rows[9].night);
         assert_eq!(rows[20].time, "00:00");
         cache["hourly"]["weather_code"][0] = json!(4);
-        assert_eq!(hourly_rows(&strings, Some(&cache))[0].condition, "No data");
+        assert_eq!(hourly_rows(&strings, Some(&cache), 0.0)[0].condition, "No data");
         cache["hourly"]["time"].as_array_mut().expect("time array").pop();
-        assert!(hourly_rows(&strings, Some(&cache)).is_empty());
+        assert!(hourly_rows(&strings, Some(&cache), 0.0).is_empty());
         let mut cache = forecast();
         cache["hourly"]["temperature_2m"][5] = json!("5.3");
-        assert!(hourly_rows(&strings, Some(&cache)).is_empty());
+        assert!(hourly_rows(&strings, Some(&cache), 0.0).is_empty());
         cache["hourly"]["temperature_2m"][5] = json!(5.3);
         cache["hourly"]["time"][5] = json!("yesterday");
-        assert!(hourly_rows(&strings, Some(&cache)).is_empty());
-        assert!(hourly_rows(&strings, Some(&json!({}))).is_empty());
-        assert!(hourly_rows(&strings, None).is_empty());
+        assert!(hourly_rows(&strings, Some(&cache), 0.0).is_empty());
+        assert!(hourly_rows(&strings, Some(&json!({})), 0.0).is_empty());
+        assert!(hourly_rows(&strings, None, 0.0).is_empty());
     }
 
     #[test]
@@ -544,8 +600,8 @@ mod tests {
         assert_eq!(place_name(Some("  "), Some(&json!({ "timezone": "America/New_York" })), (0.0, 0.0)), "America/New York");
         assert_eq!(place_name(None, None, (50.26, 28.67)), "50.2600, 28.6700");
         let strings = Strings::english();
-        assert_eq!(updated_text(&strings, None), "Open-Meteo · updated —");
-        let updated = updated_text(&strings, Some(&cache));
+        assert_eq!(updated_text(&strings, None, 0.0), "Open-Meteo · updated —");
+        let updated = updated_text(&strings, Some(&cache), 1_700_000_000.0);
         let suffix = updated.rsplit_once(' ').expect("updated text").1;
         assert!(suffix.len() == 5 && suffix.as_bytes()[2] == b':' && suffix[..2].bytes().all(|b| b.is_ascii_digit())
             && suffix[3..].bytes().all(|b| b.is_ascii_digit()));

@@ -106,13 +106,13 @@ fn geometry_for_rows_status_and_fetching() {
     assert!(s.footer.0 + s.footer.2 < s.update.0);
     assert!(s.texts.footer.starts_with("Open-Meteo"));
     // the status takes the place of the "updated" caption: same height, same line
-    menu.status = "Location updated".into();
+    menu.status = Status::Note("Location updated".into());
     assert_eq!(menu.size(&mut ui), (440, 516));
     let s = menu.scene.as_ref().expect("scene");
     assert_eq!(s.texts.footer, "Location updated");
     assert_eq!(s.footer.1, 468.0);
     assert_eq!(s.update.1, 468.0);
-    menu.rows = None; menu.status.clear();
+    menu.rows = None; menu.status = Status::None;
     assert_eq!(menu.size(&mut ui), (440, 140));
     let s = menu.scene.as_ref().expect("scene");
     assert_eq!(s.fetching, Some((16.0, 62.0, 408.0, 16.0)));
@@ -120,7 +120,7 @@ fn geometry_for_rows_status_and_fetching() {
     assert_eq!(s.update.1, 92.0);
     let texts = s.texts.clone();
     let (update, more) = (s.update.2, s.more.2);
-    let big = scene::build(Some(&weather_menu::hourly_rows(&menu.strings, Some(&forecast()))), texts, 0.0, (update, more));
+    let big = scene::build(Some(&weather_menu::hourly_rows(&menu.strings, Some(&forecast()), 0.0)), texts, 0.0, (update, more));
     assert!(!big.cut_top() && !big.cut_bottom(), "a list at rest ends on whole rows");
     let mut moved = big.clone();
     moved.scroll = 20.0;
@@ -192,7 +192,7 @@ fn cache_and_fetch_lifecycle() {
     menu.refresh(); menu.opened();
     wake.recv_timeout(Duration::from_secs(5)).expect("failure wake");
     assert_eq!(menu.refresh(), Refresh::Repaint);
-    assert_eq!(menu.status, menu.strings.t("weather.unavailable"));
+    assert_eq!(menu.status_text(), menu.strings.t("weather.unavailable"));
     assert!(!menu.fetch_started);
     assert!(wake.recv_timeout(Duration::from_millis(100)).is_err());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -203,7 +203,7 @@ fn cache_and_fetch_lifecycle() {
     _temp.store(&forecast());
     assert!(menu.weather_changed());
     assert_eq!(menu.rows.as_ref().map(Vec::len), Some(24));
-    assert!(menu.status.is_empty());
+    assert!(menu.status_text().is_empty());
     assert!(!menu.fetch_started);
 }
 
@@ -253,10 +253,10 @@ fn buttons_and_location_events() {
     menu.test_events.push(Event::Located(Ok("Zhytomyr, Ukraine".into())));
     assert_eq!(menu.refresh(), Refresh::Repaint);
     assert!(!menu.busy);
-    assert_eq!(menu.status, menu.strings.t1("weather.location_updated", "Zhytomyr, Ukraine"));
+    assert_eq!(menu.status_text(), menu.strings.t1("weather.location_updated", "Zhytomyr, Ukraine"));
     menu.test_events.push(Event::Located(Err(UpdateError::Failure("Location failed".into()))));
     assert_eq!(menu.refresh(), Refresh::Repaint);
-    assert_eq!(menu.status, "Location failed");
+    assert_eq!(menu.status_text(), "Location failed");
     assert_eq!(menu.page, Page::Location);
 }
 
@@ -378,12 +378,12 @@ fn choose_city_updates_place_and_returns_to_main() {
     menu.input(Ev::Button { button: Button::Left, down: true, pos });
     menu.input(Ev::Button { button: Button::Left, down: false, pos });
     assert!(menu.busy);
-    assert_eq!(menu.status, menu.strings.t("weather.updating_location"));
+    assert_eq!(menu.status_text(), menu.strings.t("weather.updating_location"));
     wake.recv_timeout(Duration::from_secs(5)).expect("choose wake");
     menu.refresh();
     assert_eq!(menu.page, Page::Main);
     assert!(!menu.busy);
-    assert_eq!(menu.status, "Location updated: Sampleburg, Example Country");
+    assert_eq!(menu.status_text(), "Location updated: Sampleburg, Example Country");
     assert!(menu.search.value.is_empty());
     assert_eq!(fs::read_to_string(temp.0.join("config/weather")).expect("saved location"),
         "12.0 34.0\nSampleburg, Example Country\n");
@@ -400,7 +400,7 @@ fn wifi_update_with_ip_guess_keeps_saved_place() {
     menu.refresh();
     assert_eq!(menu.page, Page::Location);
     assert!(!menu.busy);
-    assert_eq!(menu.status, "Not found by Wi-Fi (IP says Example City, Example Country). Choose a city:");
+    assert_eq!(menu.status_text(), "Not found by Wi-Fi (IP says Example City, Example Country). Choose a city:");
     assert_eq!(fs::read_to_string(temp.0.join("config/weather")).expect("unchanged location"), before);
 }
 
@@ -428,10 +428,10 @@ fn picture() {
     menu.hover = None;
     menu.scroll = 0.0;
     menu.busy = true;
-    menu.status = menu.strings.t("weather.updating_location").into();
+    menu.status = Status::Note(menu.strings.t("weather.updating_location").into());
     menu.render(&mut ui, 1.4).expect("status picture").save_png(path.join("weather-status@1.4.png")).expect("save status");
     menu.busy = false;
-    menu.status.clear();
+    menu.status = Status::None;
     menu.activate(Hit::Location);
     menu.cities = [
         ("Sampleburg", "North District", 12.0),
@@ -497,13 +497,32 @@ fn gallery() {
     gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "hourly");
     menu.set_scroll(300.0);
     menu.hover = Some(Hit::Location);
-    menu.status = menu.strings.t1("weather.location_updated", "Zhytomyr, Ukraine");
+    menu.status = Status::Note(menu.strings.t1("weather.location_updated", "Zhytomyr, Ukraine"));
     gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "scrolled-status");
     menu.hover = None;
-    menu.status.clear();
+    menu.status = Status::None;
     menu.scroll = 0.0;
     menu.activate(Hit::Location);
     menu.cities = [("Zhytomyr", "Zhytomyr Oblast", 50.25), ("Zhytomyrske", "Kyiv Oblast", 50.1), ("Zhytomyr Raion", "Zhytomyr Oblast", 50.3)].into_iter()
         .map(|(name, admin, lat)| City { name: name.into(), admin: Some(admin.into()), country: "Ukraine".into(), lat, lon: 28.65, zone: None }).collect();
     gallery::save(menu.render(&mut ui, gallery::DPR), "weather", "place");
+}
+
+#[test]
+fn a_failed_fetch_is_said_over_an_old_forecast_until_a_newer_one_comes() {
+    let (mut menu, temp, _, _) = setup(false, false);
+    let mut old = forecast();
+    old["fetched"] = json!(crate::data::weather::wall_now() - 2.0 * 86_400.0);
+    temp.store(&old);
+    menu.test_events.push(Event::Fetch(Fetched::Failed));
+    assert_eq!(menu.refresh(), Refresh::Repaint);
+    assert!(menu.rows.is_some());
+    assert_eq!(menu.status_text(), menu.strings.t("weather.unavailable"));
+    menu.weather_changed();
+    assert_eq!(menu.status_text(), menu.strings.t("weather.unavailable"), "the same old forecast changes nothing");
+    let mut new = forecast();
+    new["fetched"] = json!(crate::data::weather::wall_now() + 1.0);
+    temp.store(&new);
+    assert!(menu.weather_changed());
+    assert!(menu.status_text().is_empty());
 }

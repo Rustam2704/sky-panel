@@ -13,7 +13,7 @@ use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
 use super::text_input::Change;
 use crate::data::strings::Strings;
-use crate::data::weather::Fetched;
+use crate::data::weather::{Fetched, wall_now};
 use crate::data::weather_menu::{self, City, Event, Row, Service, UpdateError};
 use crate::wayland::wifi_popup::{Edit, Key};
 use crate::{items::weather, log};
@@ -28,9 +28,17 @@ enum Drag { Viewport { y: f64, scroll: f64 }, Bar { offset: f64 } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page { Main, Location }
 
+/// The line about the last Location action or the failed fetch: the footer on the main page.
+enum Status {
+    None,
+    Note(String),
+    /// The forecast request failed at this moment (wall seconds): only a forecast fetched after it takes the line away.
+    Unavailable(f64),
+}
+
 pub struct WeatherMenu {
     strings: Strings, service: Option<Service>, cache: Option<Value>, rows: Option<Vec<Row>>, place: String,
-    busy: bool, status: String, fetch_started: bool, updated: String,
+    busy: bool, status: Status, fetch_started: bool, updated: String,
     page: Page, search: Edit, generation: u64, cities: Vec<City>, searching: bool, search_error: Option<String>,
     scene: Option<Scene>, hover: Option<Hit>, pressed: Option<Hit>, focus: Option<Hit>, drag: Option<Drag>, scroll: f64,
     icons_dir: Option<PathBuf>, icons: HashMap<(String, u32), Option<Pixmap>>,
@@ -40,9 +48,9 @@ pub struct WeatherMenu {
 impl Default for WeatherMenu {
     fn default() -> Self {
         let strings = Strings::english();
-        let updated = weather_menu::updated_text(&strings, None);
+        let updated = weather_menu::updated_text(&strings, None, 0.0);
         Self { strings, service: None, cache: None, rows: None, place: String::new(),
-            busy: false, status: String::new(), fetch_started: false, updated, scene: None, hover: None,
+            busy: false, status: Status::None, fetch_started: false, updated, scene: None, hover: None,
             page: Page::Main, search: Edit { value: String::new(), cursor: 0, show: true },
             generation: 0, cities: Vec::new(), searching: false, search_error: None,
             pressed: None, focus: None, drag: None, scroll: 0.0, icons_dir: None, icons: HashMap::new(),
@@ -70,7 +78,7 @@ impl WeatherMenu {
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
         if self.service.is_some() { return; }
         self.strings = Strings::load(&|key| std::env::var(key).ok());
-        self.updated = weather_menu::updated_text(&self.strings, self.cache.as_ref());
+        self.updated = weather_menu::updated_text(&self.strings, self.cache.as_ref(), wall_now());
         let (tx, rx): (_, Channel<()>) = channel::channel();
         if let Err(e) = loop_handle.insert_source(rx, |event, _, app: &mut super::app::App| {
             if let channel::Event::Msg(()) = event { app.own_menu_woke(); }
@@ -82,17 +90,28 @@ impl WeatherMenu {
         self.icons_dir = weather::icons_dir(&|key| std::env::var(key).ok());
     }
 
+    fn status_text(&self) -> String {
+        match &self.status {
+            Status::None => String::new(),
+            Status::Note(text) => text.clone(),
+            Status::Unavailable(_) => self.strings.t("weather.unavailable").to_string(),
+        }
+    }
+
     fn reload(&mut self) -> bool {
-        let before = (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status.clone(), self.busy);
+        let before = (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status_text(), self.busy);
         if let Some(service) = &self.service {
             self.cache = service.cache();
-            let rows = weather_menu::hourly_rows(&self.strings, self.cache.as_ref());
+            let rows = weather_menu::hourly_rows(&self.strings, self.cache.as_ref(), wall_now());
             self.rows = (!rows.is_empty()).then_some(rows);
             self.place = service.place(self.cache.as_ref());
-            self.updated = weather_menu::updated_text(&self.strings, self.cache.as_ref());
+            self.updated = weather_menu::updated_text(&self.strings, self.cache.as_ref(), wall_now());
         }
-        if self.rows.is_some() && self.status == self.strings.t("weather.unavailable") { self.status.clear(); }
-        before != (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status.clone(), self.busy)
+        if let Status::Unavailable(at) = self.status
+            && self.rows.is_some() && weather_menu::fetched_at(self.cache.as_ref()).is_some_and(|fetched| fetched > at) {
+            self.status = Status::None;
+        }
+        before != (self.rows.clone(), self.place.clone(), self.updated.clone(), self.status_text(), self.busy)
     }
 
     pub fn weather_changed(&mut self) -> bool {
@@ -125,14 +144,14 @@ impl WeatherMenu {
             }
             Hit::WifiUpdate if !self.busy => {
                 self.busy = true;
-                self.status = self.strings.t("weather.updating_location").to_string();
+                self.status = Status::Note(self.strings.t("weather.updating_location").to_string());
                 if let Some(service) = &self.service { service.locate(&self.strings); }
                 After::Nothing
             }
             Hit::City(i) if !self.busy => {
                 if let Some(city) = self.cities.get(i).cloned() {
                     self.busy = true;
-                    self.status = self.strings.t("weather.updating_location").to_string();
+                    self.status = Status::Note(self.strings.t("weather.updating_location").to_string());
                     if let Some(service) = &self.service { service.choose(city); }
                 }
                 After::Nothing
@@ -198,7 +217,8 @@ impl MenuBody for WeatherMenu {
         let buttons = (super::kit::text_button_width(ui, &update), super::kit::text_button_width(ui, &more));
         // the place is the heading, what the list shows its caption; the footer line is the status of the last Location action
         // while there is one, else when the weather was updated
-        let footer = if self.status.is_empty() { self.updated.clone() } else { self.status.clone() };
+        let status = self.status_text();
+        let footer = if status.is_empty() { self.updated.clone() } else { status.clone() };
         let texts = Texts { title: self.place.clone(), caption: self.strings.t("weather.forecast.subtitle").to_string(),
             fetching: self.strings.t("weather.fetching").to_string(), footer, update, more };
         let mut scene = scene::build(self.rows.as_deref(), texts, self.scroll, buttons);
@@ -215,7 +235,7 @@ impl MenuBody for WeatherMenu {
                 title_text: self.strings.t1("weather.location.title", &self.place),
                 placeholder: self.strings.t("weather.location.search").to_string(),
                 update_text: self.strings.t("weather.location.update").to_string(), message_text: message,
-                status_text: self.status.clone(),
+                status_text: status,
                 current_place: self.place.clone(),
             }, super::kit::text_button_width(ui, self.strings.t("weather.location.update")));
         }
@@ -231,7 +251,7 @@ impl MenuBody for WeatherMenu {
         self.generation = self.generation.wrapping_add(1);
         self.cities.clear(); self.searching = false; self.search_error = None;
         // what an earlier opening said of a place is no news any more; a search for the place that still runs is
-        if !self.busy { self.status.clear(); }
+        if !self.busy { self.status = Status::None; }
         if !self.fetch_started && let Some(service) = &self.service && (self.rows.is_none() || service.overdue()) {
             self.fetch_started = true; service.fetch();
         }
@@ -249,7 +269,7 @@ impl MenuBody for WeatherMenu {
                 Event::Fetch(Fetched::Done | Fetched::Busy) => self.fetch_started = false,
                 Event::Fetch(Fetched::Failed) => {
                     self.fetch_started = false;
-                    self.status = self.strings.t("weather.unavailable").to_string();
+                    self.status = Status::Unavailable(wall_now());
                     event_changed = true;
                 }
                 Event::Located(Ok(place)) => {
@@ -259,17 +279,17 @@ impl MenuBody for WeatherMenu {
                     self.generation = self.generation.wrapping_add(1);
                     self.cities.clear(); self.searching = false; self.search_error = None;
                     self.focus = None;
-                    self.status = self.strings.t1("weather.location_updated", &place);
+                    self.status = Status::Note(self.strings.t1("weather.location_updated", &place));
                     event_changed = true;
                 }
                 Event::Located(Err(error)) => {
                     self.busy = false; self.page = Page::Location;
-                    self.status = match error {
+                    self.status = Status::Note(match error {
                         UpdateError::Unlocated(u) => u.ip_place.map_or_else(
                             || self.strings.t("weather.location.not_found").to_string(),
                             |place| self.strings.t1("weather.location.not_found_ip", &place)),
                         UpdateError::Failure(text) => text,
-                    };
+                    });
                     event_changed = true;
                 }
                 Event::Cities(generation, result) if generation == self.generation => {
