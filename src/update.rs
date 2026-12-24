@@ -485,18 +485,30 @@ fn follow_links(dirs: &Dirs, lock: &Lock, failed: Option<&str>, manager: &mut dy
     Ok(())
 }
 
+/// Why a build is switched to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// It is new here and has to prove itself.
+    Forward,
+    /// The person wants the previous build back. It has worked here before, and the one build there would be to return to is the one the
+    /// person has just left: it is not put on trial, and a trial of the build that is left is over.
+    Back,
+}
+
 /// Makes `id` the installed build and the running panel; a build that does not come up is taken back.
 pub fn go_to(
-    dirs: &Dirs, config_home: Option<&Path>, id: &str,
+    way: Way, dirs: &Dirs, config_home: Option<&Path>, id: &str,
     manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
     let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
     let was = layout::current(dirs);
     let new_label = label(dirs, id);
-    // Before anything is switched: from here on every start of the build is a trial, with this process or without it. With no build to
-    // go back to there is nothing to try it against.
-    let back = was.clone().filter(|was| was != id).or_else(|| layout::previous(dirs));
-    change_mark(dirs, |_| back.map(|back| Mark { id: id.to_owned(), back, starts: 0 })).map_err(|error| error.to_string())?;
+    if way == Way::Forward {
+        // Before anything is switched: from here on every start of the build is a trial, with this process or without it. With no build to
+        // go back to there is nothing to try it against.
+        let back = was.clone().filter(|was| was != id).or_else(|| layout::previous(dirs));
+        change_mark(dirs, |_| back.map(|back| Mark { id: id.to_owned(), back, starts: 0 })).map_err(|error| error.to_string())?;
+    }
     let state = match make_installed(dirs, config_home, &lock, id, manager, tell).and_then(|()| manager.state(UNIT)) {
         Ok(state) => state,
         Err(why) => {
@@ -504,7 +516,12 @@ pub fn go_to(
             let undone = if was.as_deref() == Some(id) {
                 Ok(())
             } else {
-                undo_switch(dirs, &lock, id).and_then(|()| follow_links(dirs, &lock, None, manager, tell))
+                let links = match (way, &was) {
+                    // the build that was not reached stays the one to go back to
+                    (Way::Back, Some(was)) => layout::switch(dirs, &lock, was).map(|_switched| ()).map_err(|error| error.to_string()),
+                    _ => undo_switch(dirs, &lock, id),
+                };
+                links.and_then(|()| follow_links(dirs, &lock, None, manager, tell))
             };
             return Err(match undone {
                 Ok(()) => { end_trial(dirs, id); why }
@@ -512,6 +529,10 @@ pub fn go_to(
             });
         }
     };
+    // Not before the switch: a way back that is cut short on this side of it is finished by the build it leads to, which finds the mark.
+    if way == Way::Back && let Err(error) = change_mark(dirs, |_| None) {
+        crate::log::error("update-trial-mark", &[("build", id), ("error", &error.to_string())]);
+    }
     match state {
         UnitState::Running | UnitState::Starting => {}
         UnitState::Stopped | UnitState::Failed => {
@@ -613,7 +634,7 @@ pub fn update(
                 Newer::CheckFailed(why) => Err(why.text(&APP)),
                 Newer::FetchFailed(why) => Err(why.text()),
                 Newer::Fetched { fetched, one: _one, .. } => {
-                    go_to(&dirs, Some(&config_home(env)?), &fetched.id, manager, tell)
+                    go_to(Way::Forward, &dirs, Some(&config_home(env)?), &fetched.id, manager, tell)
                 }
             }
         }
@@ -621,7 +642,7 @@ pub fn update(
             Back::Busy => Err("another update is running".into()),
             Back::NoLock(why) => Err(why),
             Back::NoPrevious => Err("there is no previous build to go back to".into()),
-            Back::Previous { id, one: _one } => go_to(&dirs, Some(&config_home(env)?), &id, manager, tell),
+            Back::Previous { id, one: _one } => go_to(Way::Back, &dirs, Some(&config_home(env)?), &id, manager, tell),
         },
     }
 }
@@ -884,7 +905,7 @@ mod tests {
         install(&dirs, None, &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
         add(&dirs, &new);
         let mut fake = Fake::running();
-        go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
+        go_to(Way::Forward, &dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
         assert_eq!(layout::current(&dirs).as_deref(), Some(new.id.as_str()));
         assert_eq!(layout::previous(&dirs).as_deref(), Some(old.id.as_str()));
         assert_eq!(fake.calls.last().map(String::as_str), Some("restart"));
@@ -901,7 +922,7 @@ mod tests {
         add(&dirs, &new);
         let mut fake = Fake { restarts: VecDeque::from([Err("not READY".into()), Ok(())]), ..Fake::running() };
         let mut events = Vec::new();
-        let result = go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |event| events.push(event));
+        let result = go_to(Way::Forward, &dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |event| events.push(event));
         assert!(result.is_err());
         assert_eq!(layout::current(&dirs).as_deref(), Some(old.id.as_str()));
         assert_eq!(layout::failed(&dirs).map(|failed| failed.id), Some(new.id));
@@ -918,7 +939,7 @@ mod tests {
         install(&dirs, None, &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
         add(&dirs, &new);
         let mut fake = Fake::default();
-        go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
+        go_to(Way::Forward, &dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
         assert_eq!(layout::current(&dirs).as_deref(), Some(new.id.as_str()));
         assert!(!fake.calls.contains(&"restart".into()));
     }
@@ -936,7 +957,11 @@ mod tests {
             add(&dirs, &new);
             Self { dirs, config, old: old.id, new: new.id, temp }
         }
-        fn go(&self, id: &str, fake: &mut Fake) -> Result<(), String> { go_to(&self.dirs, Some(&self.config), id, fake, &mut |_| {}) }
+        fn go(&self, id: &str, fake: &mut Fake) -> Result<(), String> { go_to(Way::Forward, &self.dirs, Some(&self.config), id, fake, &mut |_| {}) }
+        /// `update --back`
+        fn back(&self, fake: &mut Fake) -> Result<(), String> {
+            go_to(Way::Back, &self.dirs, Some(&self.config), &layout::previous(&self.dirs).unwrap(), fake, &mut |_| {})
+        }
         /// The service starts the panel of build `id`.
         fn start(&self, id: &str) -> Start { begin(&self.dirs, &self.dirs.version(id).join("sky-panel"), &mut Fake::service()) }
         fn current(&self) -> String { layout::current(&self.dirs).unwrap() }
@@ -1120,6 +1145,53 @@ mod tests {
         two.unmarked();
         assert!(matches!(two.start(&two.new), Start::Plain));
         assert_eq!(two.current(), two.new);
+    }
+
+    // the person leaves a build that is bad now and then: what comes back has worked here, and nothing leads away from it again
+    #[test]
+    fn a_build_the_person_went_back_to_is_not_on_trial() {
+        for state in [Some(UnitState::Running), None] {
+            for proven in [true, false] {
+                let two = Two::new("back-no-trial");
+                two.go(&two.new, &mut Fake::running()).unwrap();
+                let first = on_trial(two.start(&two.new));
+                if proven { first.passed(); }
+                two.back(&mut Fake { state, ..Fake::default() }).unwrap();
+                two.unmarked();
+                // starts that come to nothing, as many as it takes
+                for _ in 0..=BAD_STARTS { assert!(matches!(two.start(&two.old), Start::Plain)); }
+                assert_eq!(two.current(), two.old);
+                assert_eq!(layout::previous(&two.dirs), Some(two.new.clone()), "the way forward again is there");
+                assert!(layout::failed(&two.dirs).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_way_back_that_could_not_be_made_leaves_everything_as_it_was() {
+        for refused in ["daemon_reload", "enable", "state"] {
+            let two = Two::new("back-refused");
+            two.go(&two.new, &mut Fake::running()).unwrap();
+            drop(on_trial(two.start(&two.new)));
+            assert!(two.back(&mut Fake { refused: vec![refused], ..Fake::running() }).is_err());
+            assert_eq!((two.current(), layout::previous(&two.dirs)), (two.new.clone(), Some(two.old.clone())), "{refused}");
+            assert_eq!(two.unit(), "[Unit]\nDescription=new\n", "{refused}");
+            two.marked(&two.new, &two.old, 1);
+        }
+    }
+
+    // killed after the switch: the build it led to finds the mark of the one that was left, and it is not a build that failed
+    #[test]
+    fn a_way_back_by_the_person_that_was_cut_short_is_finished_too() {
+        let two = Two::new("back-cut-short");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        let left = on_trial(two.start(&two.new));
+        let _switched = layout::switch(&two.dirs, &Lock::take(&two.dirs).unwrap(), &two.old).unwrap();
+        left.stopped();
+        assert!(matches!(two.start(&two.old), Start::Plain));
+        two.unmarked();
+        assert_eq!((two.current(), two.unit()), (two.old.clone(), "[Unit]\nDescription=old\n".to_string()));
+        assert!(layout::failed(&two.dirs).is_none());
     }
 
     // the update was killed between the mark and the switch
