@@ -168,7 +168,10 @@ fn cpu_times_match_the_fixture() {
 fn cpu_percent_matches_the_fixture() {
     let c = case("sysqd/cpu_percent");
     let pair = |v: &J| (v[0].as_i64().expect("idle"), v[1].as_i64().expect("total"));
-    let got: Vec<i64> = c["input"]["pairs"].as_array().expect("pairs").iter().map(|p| cpu_percent(pair(&p[1]), (!p[0].is_null()).then(|| pair(&p[0])))).collect();
+    let got: Vec<i64> = c["input"]["pairs"].as_array().expect("pairs").iter().map(|p| {
+        // the original printed 0 where there was nothing to compare with
+        cpu_percent(pair(&p[1]), (!p[0].is_null()).then(|| pair(&p[0]))).unwrap_or(0)
+    }).collect();
     let want: Vec<i64> = c["expected"]["percent"].as_array().expect("percent").iter().map(|v| v.as_i64().expect("i")).collect();
     assert_eq!(got, want);
 }
@@ -207,7 +210,7 @@ fn tooltips_and_the_click_string_match_the_markup_fixture() {
     let (icons, colors) = (icons(), colors());
     let mut cpu = CpuItem::new(&icons, &colors, Rect { x: 0.0, y: 0.0, w: 36.0 / 1.4, h: 44.0 / 1.4 }, 1.4);
     assert_eq!(cpu.tooltip(), "", "before the first pass: <tool></tool>");
-    cpu.apply(5);
+    cpu.apply(Some(5));
     assert_eq!(cpu.tooltip(), "CPU: 5%");
 }
 
@@ -231,8 +234,10 @@ fn the_daemon_loop_replays_pass_by_pass() {
             let sample = sampler.pass(input["/proc/stat"].as_str().expect("stat"), input["/proc/meminfo"].as_str().expect("mem")).expect("pass");
             let files = &output["files"];
             let mut cpu = CpuItem::new(&icons, &colors, Rect { x: 0.0, y: 0.0, w: 36.0 / 1.4, h: 44.0 / 1.4 }, 1.4);
-            cpu.apply(sample.cpu);
-            assert_eq!(format!("CPU: {}%", sample.cpu), tool(files["sysq-cpu.txt"].as_str().expect("txt")), "{name} pass {i} cpu tooltip");
+            // the original printed 0 for the first pass
+            let pct = sample.cpu.unwrap_or(0);
+            cpu.apply(Some(pct));
+            assert_eq!(format!("CPU: {pct}%"), tool(files["sysq-cpu.txt"].as_str().expect("txt")), "{name} pass {i} cpu tooltip");
             assert_eq!(sample.memory.tooltip(), tool(files["sysq-memory.txt"].as_str().expect("txt")), "{name} pass {i} memory tooltip");
             assert_eq!(sha(Kind::Cpu, i64::from(cpu.level()) * 25), files["sysq-cpu.svg"].as_str().expect("sha"), "{name} pass {i} cpu svg");
             assert_eq!(sha(Kind::Memory, i64::from(level(sample.memory.pct as f64)) * 25), files["sysq-memory.svg"].as_str().expect("sha"), "{name} pass {i} memory svg");
@@ -292,12 +297,15 @@ fn the_cpu_item_damages_the_picture_when_the_band_count_changes_and_not_for_a_to
     let bounds = item.bounds();
     assert_eq!((bounds.width(), bounds.height()), (36, 44), "the quad covers the pixels whose centres lie inside it (GPU scene graph, P64)");
     assert_eq!(item.level(), 1);
-    assert_eq!(item.apply(0), None);
-    assert_eq!(item.apply(25), None, "still band 1: only the tooltip changes");
+    assert_eq!(item.apply(Some(0)), None);
+    assert_eq!(item.apply(Some(25)), None, "still band 1: only the tooltip changes");
     assert_eq!(item.tooltip(), "CPU: 25%");
-    assert_eq!(item.apply(26), Some(bounds));
-    assert_eq!(item.apply(100), Some(bounds));
-    assert_eq!(item.apply(100), None);
+    assert_eq!(item.apply(Some(26)), Some(bounds));
+    assert_eq!(item.apply(Some(100)), Some(bounds));
+    assert_eq!(item.apply(Some(100)), None);
+    assert_eq!(item.apply(None), None, "nothing measured: the picture stays");
+    assert_eq!((item.level(), item.tooltip().as_str()), (4, ""));
+    assert_eq!(item.apply(Some(100)), None);
     let want = sky_panel::render::vector::item_picture_at(&icons.svg(Kind::Cpu, 100.0, &colors), (36.0 / 1.4, 44.0 / 1.4), (100.0, 10.0), 1.4, &sky_panel::render::vector::gpu::View::Uniform(1.4)).expect("renders");
     assert_eq!(pixels(item.drawn().expect("picture")), pixels(&want));
     assert_eq!(item.set_lit(true), Some(bounds));
@@ -339,10 +347,10 @@ fn the_sampler_reads_a_fake_proc_directory_and_the_real_one() {
     let mut sampler = Sampler::new();
     std::fs::write(dir.join("stat"), "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n").expect("stat");
     std::fs::write(dir.join("meminfo"), "MemTotal: 16000000 kB\nMemFree: 8000000 kB\nMemAvailable: 12000000 kB\n").expect("meminfo");
-    assert_eq!(sampler.poll(&dir).expect("first").cpu, 0);
+    assert_eq!(sampler.poll(&dir).expect("first").cpu, None);
     std::fs::write(dir.join("stat"), "cpu  110 0 55 880 55 0 0 0 0 0\n").expect("stat");
     let second = sampler.poll(&dir).expect("second");
-    assert_eq!((second.cpu, second.memory.pct), (15, 25));
+    assert_eq!((second.cpu, second.memory.pct), (Some(15), 25));
     assert!(sampler.poll(&dir.join("missing")).is_err());
     let mut live = Sampler::new();
     let first = live.poll(Path::new("/proc")).expect("real /proc");

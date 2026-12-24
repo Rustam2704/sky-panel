@@ -3,8 +3,9 @@
 //! (the process is the state), nothing is written to `$XDG_RUNTIME_DIR/sysq-*` (D-12).
 //!
 //! * cpu: the first line of `/proc/stat`, idle = field 3 + field 4 (idle + iowait), total = the sum of all fields; the percent is
-//!   `round(100 * (dtotal - didle) / dtotal)` (Python's round: half to even) clamped to 0..100, 0 on the first pass and while
-//!   no time passed (`dtotal <= 0`: counters that went back give 0).
+//!   `round(100 * (dtotal - didle) / dtotal)` (Python's round: half to even) clamped to 0..100, 0 while no time passed
+//!   (`dtotal <= 0`: counters that went back give 0). The first pass has nothing to compare with: it is not measured (`None`; the
+//!   original printed 0, which is a wrong number to show after every screen wake).
 //! * memory: `used = MemTotal - MemAvailable` (`MemFree` when the kernel has no `MemAvailable`), `round(100 * used / MemTotal)`,
 //!   used and total in MiB (`// 1024`, floor) although the tooltip says MB.
 //!
@@ -58,12 +59,12 @@ pub fn cpu_times(stat: &str) -> Result<(i64, i64), ProcError> {
     Ok((parts[3] + parts[4], parts.iter().sum()))
 }
 
-/// `cpu_percent(now, previous)`: 0 on the first pass; else the busy share since `previous`, clamped to 0..=100.
-pub fn cpu_percent(now: (i64, i64), previous: Option<(i64, i64)>) -> i64 {
-    let Some(previous) = previous else { return 0 };
+/// `cpu_percent(now, previous)`: `None` without previous counters; else the busy share since `previous`, clamped to 0..=100.
+pub fn cpu_percent(now: (i64, i64), previous: Option<(i64, i64)>) -> Option<i64> {
+    let previous = previous?;
     let total = now.1 - previous.1;
     let idle = now.0 - previous.0;
-    if total > 0 { (round_half_even(100.0 * (total - idle) as f64 / total as f64) as i64).clamp(0, 100) } else { 0 }
+    Some(if total > 0 { (round_half_even(100.0 * (total - idle) as f64 / total as f64) as i64).clamp(0, 100) } else { 0 })
 }
 
 /// One reading of `memory()`.
@@ -125,7 +126,8 @@ fn split_once_keep(line: &str) -> (&str, &str, &str) {
 /// One pass of the daemon's loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
-    pub cpu: i64,
+    /// `None` = not measured yet (the sampler's first pass)
+    pub cpu: Option<i64>,
     pub memory: Memory,
 }
 
@@ -184,7 +186,8 @@ impl LiveKind {
 /// One fresh reading for a shown live tooltip: it updates the item's tooltip text only (the strip's picture keeps its 2 s pass).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TipSample {
-    Cpu(i64),
+    /// `None` = the first read of a show: there is no window yet
+    Cpu(Option<i64>),
     Memory(Memory),
     Gpu(super::gpu::Reading),
 }
@@ -295,7 +298,7 @@ mod tests {
     // parity: D1-116
     #[test]
     fn busy_share_between_two_passes() {
-        let got: Vec<i64> = [
+        let got: Vec<Option<i64>> = [
             (None, (10, 20)),
             (Some((0, 0)), (0, 0)),
             (Some((100, 200)), (150, 300)),
@@ -311,7 +314,9 @@ mod tests {
         .iter()
         .map(|(p, n)| cpu_percent(*n, *p))
         .collect();
-        assert_eq!(got, [0, 0, 50, 0, 0, 0, 95, 0, 67, 100, 100]);
+        let measured = [0, 50, 0, 0, 0, 95, 0, 67, 100, 100].map(Some);
+        assert_eq!(got[0], None, "nothing to compare with");
+        assert_eq!(got[1..], measured);
     }
 
     // parity: D1-117
@@ -342,16 +347,16 @@ mod tests {
         assert_eq!(Memory { pct: 81, used_mb: 12695, total_mb: 15625 }.tooltip(), "Memory: 12695 of 15625 MB (81%)");
     }
 
-    // parity: D1-116 (first pass 0), D1-121 (counters that go back)
+    // parity: D1-116, D1-121 (counters that go back)
     #[test]
     fn the_sampler_remembers_the_previous_counters() {
         let meminfo = "MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 500 kB\n";
         let mut s = Sampler::new();
         let pass = |s: &mut Sampler, stat: &str| s.pass(stat, meminfo).map(|x| x.cpu);
-        assert_eq!(pass(&mut s, "cpu 500 0 0 500 0\n"), Ok(0));
-        assert_eq!(pass(&mut s, "cpu 1 0 0 1 0\n"), Ok(0), "went back");
-        assert_eq!(pass(&mut s, "cpu 1 0 0 1 0\n"), Ok(0), "no time passed");
-        assert_eq!(pass(&mut s, "cpu 11 0 0 11 0\n"), Ok(50));
+        assert_eq!(pass(&mut s, "cpu 500 0 0 500 0\n"), Ok(None), "the first pass measures nothing");
+        assert_eq!(pass(&mut s, "cpu 1 0 0 1 0\n"), Ok(Some(0)), "went back");
+        assert_eq!(pass(&mut s, "cpu 1 0 0 1 0\n"), Ok(Some(0)), "no time passed");
+        assert_eq!(pass(&mut s, "cpu 11 0 0 11 0\n"), Ok(Some(50)));
     }
 
     #[test]
@@ -400,12 +405,12 @@ mod tests {
             _ => None,
         };
         let mut s = TipSampler::from_env(&env);
-        assert_eq!(s.prime(LiveKind::Cpu), Some(TipSample::Cpu(0)), "the first read has no window");
+        assert_eq!(s.prime(LiveKind::Cpu), Some(TipSample::Cpu(None)), "the first read has no window");
         std::fs::write(dir.join("stat"), "cpu 175 0 0 125 0\n").expect("stat");
-        assert_eq!(s.sample(LiveKind::Cpu), Some(TipSample::Cpu(75)));
+        assert_eq!(s.sample(LiveKind::Cpu), Some(TipSample::Cpu(Some(75))));
         std::fs::write(dir.join("stat"), "cpu 180 0 0 220 0\n").expect("stat");
-        assert_eq!(s.sample(LiveKind::Cpu), Some(TipSample::Cpu(5)), "the window is the last tick only");
-        assert_eq!(s.prime(LiveKind::Cpu), Some(TipSample::Cpu(0)), "a new show starts over");
+        assert_eq!(s.sample(LiveKind::Cpu), Some(TipSample::Cpu(Some(5))), "the window is the last tick only");
+        assert_eq!(s.prime(LiveKind::Cpu), Some(TipSample::Cpu(None)), "a new show starts over");
         let mem = s.sample(LiveKind::Memory);
         assert_eq!(mem, Some(TipSample::Memory(Memory { pct: 25, used_mb: 3906, total_mb: 15625 })));
         assert_eq!(mem.map(|m| m.reserve()).as_deref(), Some("Memory: 15625 of 15625 MB (100%)"));
@@ -419,7 +424,7 @@ mod tests {
         let r = s.gpu_reading(1500.0, 525);
         assert_eq!((r.percent, r.level), (Some(75.0), 3));
         assert_eq!(s.gpu_reading(2000.0, 100).percent, None, "the counter went back");
-        assert_eq!(TipSample::Cpu(3).reserve(), "CPU: 100%");
+        assert_eq!(TipSample::Cpu(None).reserve(), "CPU: 100%");
         assert_eq!(TipSample::Gpu(r).reserve(), "GPU 100 %");
         assert_eq!(LiveKind::of("memory"), Some(LiveKind::Memory));
         assert_eq!(LiveKind::of("clock"), None);
