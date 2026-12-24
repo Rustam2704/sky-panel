@@ -390,6 +390,23 @@ mod tests {
         assert!(hits(&watch).contains(&"panel.json".to_string()));
     }
 
+    // the settings kept in a folder of dotfiles: the write happens there, the panel watches the folder of the link
+    #[test]
+    fn a_write_behind_a_link_is_heard_in_the_folder_of_the_link() {
+        let base = crate::scratch::ScratchDir::new("watch-link");
+        for folder in ["sky-desktop", "dotfiles"] {
+            std::fs::create_dir(base.join(folder)).expect("folder");
+        }
+        std::fs::write(base.join("dotfiles/panel.json"), "{}").expect("file");
+        let link = base.join("sky-desktop/panel.json");
+        std::os::unix::fs::symlink("../dotfiles/panel.json", &link).expect("link");
+        let watch = DirWatch::open_file(&link).expect("watch");
+        crate::atomic::replace(&link, b"{ }").expect("replace");
+        assert!(hits(&watch).contains(&"panel.json".to_string()));
+        crate::atomic::remove(&link).expect("remove");
+        assert!(hits(&watch).contains(&"panel.json".to_string()));
+    }
+
     #[test]
     fn a_folder_inside_a_watched_one_comes_later() {
         let base = crate::scratch::ScratchDir::new("watch-nested");

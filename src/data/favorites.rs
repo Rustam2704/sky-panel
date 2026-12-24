@@ -2,11 +2,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::appdata::{Service, ServiceDb};
-
-static TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Favorite {
@@ -58,23 +55,12 @@ pub fn read(path: &Path) -> io::Result<Vec<Favorite>> {
     match fs::read_to_string(path) { Ok(text) => Ok(parse(&text)), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()), Err(e) => Err(e) }
 }
 
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(".favorites.conf.{}.{}", std::process::id(), TEMP.fetch_add(1, Ordering::Relaxed)));
-    let result = (|| {
-        fs::write(&temp, text)?;
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() { let _ = fs::remove_file(temp); }
-    result
-}
-
 /// Read, change and atomically rewrite the file. A closure error leaves the file untouched (and does not create it).
 fn edit(path: &Path, f: impl FnOnce(&mut String) -> io::Result<()>) -> io::Result<()> {
     let mut text = match fs::read_to_string(path) { Ok(text) => text, Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(), Err(e) => return Err(e) };
     f(&mut text)?;
-    write_atomic(path, &text)
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    crate::atomic::replace(path, text.as_bytes())
 }
 
 /// The byte range of the section called `id`. A row of the file is addressed by its section name (the key the file itself keeps
@@ -197,8 +183,9 @@ pub fn set_autostart(dir: &Path, service: &Service, on: bool) -> io::Result<()> 
     let dest = dir.join(&service.menu_id);
     if on {
         fs::create_dir_all(dir)?;
-        // whole or not at all: an empty file, left by a full disk, counts as "on" and starts nothing
-        crate::atomic::replace(&dest, &marked_copy(&fs::read(&service.entry_path)?))
+        // Whole or not at all: an empty file, left by a full disk, counts as "on" and starts nothing. The entry becomes this menu's own
+        // copy: a link that stood there goes, the file it names is somebody else's.
+        crate::atomic::replace_entry(&dest, &marked_copy(&fs::read(&service.entry_path)?))
     } else {
         match fs::remove_file(dest) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
     }
@@ -222,6 +209,28 @@ mod tests {
         assert_eq!(parse(original).iter().map(|f| f.section.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
         set_workspace(&path, "First", 3).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original.replace("workspace = 2", "workspace = 3"));
+    }
+    #[test]
+    fn a_favorites_file_that_is_a_link_stays_one() {
+        let root = ScratchDir::new("favorites-link");
+        let (file, link) = (root.join("dotfiles.conf"), root.join("favorites.conf"));
+        fs::write(&file, "[First]\nclass = Special\nworkspace = 2\n").unwrap();
+        std::os::unix::fs::symlink("dotfiles.conf", &link).unwrap();
+        set_workspace(&link, "First", 3).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[First]\nclass = Special\nworkspace = 3\n");
+    }
+    #[test]
+    fn autostart_replaces_a_link_and_not_the_file_it_names() {
+        let root = ScratchDir::new("favorites-autostart-link"); let db = db(&root);
+        let service = db.by_menu_id("one.desktop").unwrap();
+        let (dir, other) = (root.join("autostart"), root.join("other.desktop"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&other, "[Desktop Entry]\nHidden=true\n").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("one.desktop")).unwrap();
+        set_autostart(&dir, service, true).unwrap();
+        assert!(autostart_on(&dir, service) && managed_autostart(&dir, service));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "[Desktop Entry]\nHidden=true\n");
     }
     #[test]
     fn add_remove_and_resolve_class() {

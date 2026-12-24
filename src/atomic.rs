@@ -4,10 +4,13 @@
 //! panel's weather menu and `sky-panel weather-locate`, S2-5) - never write into or rename away each other's file; it is removed
 //! when the write or the rename failed. Weather coordinates and place share one target, so each rename publishes a complete pair.
 //! Which writer's text stays is the order of their renames.
+//!
+//! A target that is a symbolic link (settings kept in a folder of dotfiles) stays one: the file behind it is replaced, or made when the
+//! link names a file that is not there. Whoever watches the folder the link stands in hears of it all the same ([`renew`]).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Makes the temporary names of one process distinct.
@@ -23,11 +26,66 @@ pub fn replace_with_mode(target: &Path, bytes: &[u8], mode: u32) -> io::Result<(
     write(target, bytes, mode, true)
 }
 
-/// `sync`: wait for the disk. Only a file whose loss is not repaired by the next write is worth that wait.
+/// Replace what stands at `target` itself: a link there gives way to the file, and the file it names is left alone.
+pub fn replace_entry(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    put(target, bytes, 0o666, false)
+}
+
+/// Remove the file `target` names. A link stays: it names a file that is not there, as it did before that file was made.
+pub fn remove(target: &Path) -> io::Result<()> {
+    let file = behind_links(target)?;
+    fs::remove_file(&file)?;
+    if file != target {
+        renew(target);
+    }
+    Ok(())
+}
+
+/// The file that opening `path` comes to: `path` itself, or behind a symbolic link its target, there or not.
+fn behind_links(path: &Path) -> io::Result<PathBuf> {
+    // as many links as the kernel follows
+    const LINKS: usize = 40;
+    let mut at = path.to_path_buf();
+    for _ in 0..LINKS {
+        match fs::read_link(&at) {
+            Ok(to) => at = at.parent().unwrap_or_else(|| Path::new("")).join(to),
+            // no link, or nothing there
+            Err(_) => return Ok(at),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: too many symbolic links", path.display())))
+}
+
+/// A temporary name beside `path`, the writer's own.
+fn beside(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{name}.tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Put the same link in its place again. A replaced file shows in its folder as a rename into it, and that is what everybody who follows
+/// a settings file watches for; the rename behind a link happens in another folder.
+fn renew(link: &Path) {
+    let tmp = beside(link);
+    let renewed = fs::read_link(link).and_then(|to| std::os::unix::fs::symlink(to, &tmp)).and_then(|()| fs::rename(&tmp, link));
+    if renewed.is_err() {
+        // the file is written, which was the task; a folder that takes no new link tells its watchers nothing
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn write(target: &Path, bytes: &[u8], mode: u32, sync: bool) -> io::Result<()> {
+    let file = behind_links(target)?;
+    put(&file, bytes, mode, sync)?;
+    if file != target {
+        renew(target);
+    }
+    Ok(())
+}
+
+/// `sync`: wait for the disk. Only a file whose loss is not repaired by the next write is worth that wait.
+fn put(target: &Path, bytes: &[u8], mode: u32, sync: bool) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = target.with_file_name(format!("{name}.tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = beside(target);
     let result = (|| {
         let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         file.write_all(bytes)?;
@@ -85,6 +143,58 @@ mod tests {
         assert!(replace(&target, b"{}\n").is_err());
         assert_eq!(names(&dir), ["panel.json"], "the temporary file was removed");
         assert!(target.is_dir());
+    }
+
+    #[test]
+    fn a_link_stays_a_link_and_the_file_behind_it_is_replaced() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("link");
+        for folder in ["config", "dotfiles"] {
+            fs::create_dir(dir.join(folder)).expect("folder");
+        }
+        let link = dir.join("config/panel.json");
+        // through a second link, both relative
+        symlink("../dotfiles/link.json", &link).expect("link");
+        symlink("panel.json", dir.join("dotfiles/link.json")).expect("second link");
+        // the file behind the links is made, then replaced
+        for text in ["{}\n", "{\"items\": []}\n"] {
+            replace(&link, text.as_bytes()).expect("replace");
+            assert_eq!(fs::read_to_string(dir.join("dotfiles/panel.json")).expect("the file"), text);
+            assert_eq!(fs::read_link(&link).expect("still a link"), Path::new("../dotfiles/link.json"));
+        }
+        assert_eq!(names(&dir.join("config")), ["panel.json"]);
+        assert_eq!(names(&dir.join("dotfiles")), ["link.json", "panel.json"]);
+        remove(&link).expect("remove");
+        assert_eq!(names(&dir.join("dotfiles")), ["link.json"]);
+        assert!(fs::symlink_metadata(&link).expect("the link").is_symlink());
+        assert!(remove(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn an_entry_is_replaced_whole_or_stays_the_link_it_was() {
+        let dir = temp_dir("entry");
+        let (entry, other) = (dir.join("one.desktop"), dir.join("other"));
+        fs::write(&other, "other").expect("other");
+        std::os::unix::fs::symlink("other", &entry).expect("link");
+        // no temporary file can be made beside a name this long: the write fails before anything is touched
+        let long = dir.join("n".repeat(250));
+        std::os::unix::fs::symlink("other", &long).expect("long link");
+        assert!(replace_entry(&long, b"copy").is_err());
+        assert_eq!(fs::read_link(&long).expect("still a link"), Path::new("other"));
+        fs::remove_file(&long).expect("rm");
+        replace_entry(&entry, b"copy").expect("replace");
+        assert!(fs::symlink_metadata(&entry).expect("entry").is_file());
+        assert_eq!((fs::read_to_string(&entry).expect("entry"), fs::read_to_string(&other).expect("other")), ("copy".into(), "other".into()));
+        assert_eq!(names(&dir), ["one.desktop", "other"]);
+    }
+
+    #[test]
+    fn a_link_to_itself_is_an_error_and_stays() {
+        let dir = temp_dir("loop");
+        let link = dir.join("panel.json");
+        std::os::unix::fs::symlink("panel.json", &link).expect("link");
+        assert!(replace(&link, b"{}").is_err());
+        assert_eq!(names(&dir), ["panel.json"]);
     }
 
     #[test]

@@ -112,7 +112,7 @@ pub fn restore_trial_backup(dir: &Path) -> io::Result<bool> {
     let cfg = dir.join("panel.json");
     match snapshot.split_first() {
         Some((&TAG_FILE, original)) => crate::atomic::replace(&cfg, original)?,
-        Some((&TAG_ABSENT, [])) => match fs::remove_file(&cfg) {
+        Some((&TAG_ABSENT, [])) => match crate::atomic::remove(&cfg) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -482,6 +482,27 @@ pub mod tests {
         assert_eq!(restore_trial_backup(&dir.join("sky-desktop")).ok(), Some(true));
         assert!(!cfg.exists());
         assert!(!backup_file(&dir).exists());
+    }
+
+    // settings kept in a folder of dotfiles, the file there or not yet
+    #[test]
+    fn a_panel_json_that_is_a_link_is_one_after_the_restore_too() {
+        for original in [Some("{\"items\": [],   \"look\": {}}\n"), None] {
+            let (factory, dir) = temp_factory(None);
+            let (cfg, file) = (dir.join("sky-desktop/panel.json"), dir.join("dotfile.json"));
+            if let Some(text) = original {
+                std::fs::write(&file, text).unwrap_or_default();
+            }
+            assert!(std::os::unix::fs::symlink("../dotfile.json", &cfg).is_ok());
+            let mut s = Session::open(factory());
+            s.set(&[("look.accent".into(), Some("#112233".into()))]);
+            assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#112233"));
+            assert!(std::fs::read_to_string(&file).unwrap_or_default().contains("#112233"), "the file behind the link");
+            s.close();
+            assert!(!s.dirty);
+            assert_eq!(std::fs::read_link(&cfg).ok().as_deref(), Some(Path::new("../dotfile.json")));
+            assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), original);
+        }
     }
 
     #[test]
