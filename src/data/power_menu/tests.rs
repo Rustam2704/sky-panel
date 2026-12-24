@@ -18,7 +18,10 @@ struct Fake {
     input_writes: Mutex<Vec<(String, bool)>>,
     displays: Mutex<Vec<Display>>,
     devices: Mutex<Vec<InputDevice>>,
+    /// Holds the next `apply_mode` until the test sends.
     start_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Holds the worker in its next read of the displays until the test sends.
+    read_gate: Mutex<Option<mpsc::Receiver<()>>>,
 }
 impl PowerBus for Fake {
     fn profile(&self) -> Result<Option<Profile>, String> {
@@ -41,8 +44,14 @@ impl PowerBus for Fake {
         }
     }
     fn battery(&self) -> Result<Option<Battery>, String> { Ok(None) }
-    fn displays(&self) -> Result<Vec<Display>, String> { Ok(self.displays.lock().unwrap().clone()) }
-    fn input_devices(&self) -> Result<Vec<InputDevice>, String> { Ok(self.devices.lock().unwrap().clone()) }
+    fn displays(&self) -> Result<Vec<Display>, String> {
+        let gate = self.read_gate.lock().unwrap().take();
+        if let Some(gate) = gate { let _ = gate.recv(); }
+        Ok(self.displays.lock().unwrap().clone())
+    }
+    fn input_devices(&self) -> Result<Vec<InputDevice>, String> {
+        Ok(self.devices.lock().unwrap().clone())
+    }
     fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String> {
         self.brightness.lock().unwrap().push((display.into(), raw)); Ok(())
     }
@@ -202,7 +211,7 @@ fn brightness_burst_keeps_last_per_display() {
     let fake = Arc::new(Fake::default());
     *fake.displays.lock().unwrap() = vec![display("a", false), display("b", true)];
     let (gate_tx, gate_rx) = mpsc::channel();
-    *fake.start_gate.lock().unwrap() = Some(gate_rx);
+    *fake.read_gate.lock().unwrap() = Some(gate_rx);
     let (handle, rx) = handle(Arc::clone(&fake));
     handle.command(PowerCommand::SetBrightness { display: "a".into(), raw: 1 });
     handle.command(PowerCommand::SetBrightness { display: "a".into(), raw: 2 });
@@ -283,4 +292,52 @@ fn wake_only_after_snapshot_change() {
     let (handle, rx) = handle(fake);
     handle.set_visible(false);
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+}
+
+// B14: `tlp` runs for up to four times 30 s; brightness and inputs do not wait for it
+#[test]
+fn a_slow_mode_change_holds_nothing_else() {
+    let fake = Arc::new(Fake::default());
+    *fake.assigned.lock().unwrap() = Some(Mode::Performance);
+    *fake.active.lock().unwrap() = Some(Mode::Performance);
+    *fake.displays.lock().unwrap() = vec![display("a", true)];
+    *fake.devices.lock().unwrap() = vec![device("p1", true, false, true)];
+    let (gate_tx, gate_rx) = mpsc::channel();
+    *fake.start_gate.lock().unwrap() = Some(gate_rx);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    handle.set_visible(true);
+    handle.command(PowerCommand::SetMode(Mode::Balanced));
+    handle.command(PowerCommand::SetBrightness { display: "a".into(), raw: 7 });
+    handle.command(PowerCommand::SetTouchpad(false));
+    let during = await_snapshot(&handle, &rx, |s| s.touchpad == Some(false));
+    assert!(during.mode_busy);
+    assert_eq!(*fake.brightness.lock().unwrap(), vec![("a".into(), 7)]);
+    // TLP's record moves half way, an event and a new opening read the rest but leave the mode to the reply
+    *fake.active.lock().unwrap() = Some(Mode::PowerSaver);
+    *fake.devices.lock().unwrap() = vec![device("p1", true, false, true)];
+    handle.tx.send(Message::Event(Change::Values)).unwrap();
+    let event = await_snapshot(&handle, &rx, |s| s.touchpad == Some(true));
+    assert!(event.mode_busy);
+    assert_eq!(event.mode, Mode::Auto);
+    *fake.devices.lock().unwrap() = vec![device("p1", true, false, false)];
+    handle.set_visible(true);
+    let reopened = await_snapshot(&handle, &rx, |s| s.touchpad == Some(false));
+    assert!(reopened.mode_busy);
+    assert_eq!(reopened.mode, Mode::Auto);
+    gate_tx.send(()).unwrap();
+    let done = await_snapshot(&handle, &rx, |s| !s.mode_busy);
+    assert_eq!(done.mode, Mode::Balanced);
+    assert!(!done.mode_failed);
+}
+
+#[test]
+fn only_the_reply_to_the_last_pick_ends_the_wait() {
+    let fake = Arc::new(Fake::default());
+    let (tx, _rx) = mpsc::channel();
+    let mut worker = Worker::new(fake, tx, Arc::new(Mutex::new(PowerSnapshot::default())), Box::new(|| {}));
+    worker.mode_serial = 2;
+    worker.snapshot.mode_busy = true;
+    worker.handle(Message::ModeRan { serial: 1, mode: Mode::Balanced, result: Ok(()) });
+    assert!(worker.snapshot.mode_busy);
+    assert!(!worker.snapshot.mode_failed);
 }

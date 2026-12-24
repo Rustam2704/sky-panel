@@ -122,7 +122,23 @@ pub enum Change { Layout, Values }
 
 pub struct PowerHandle { tx: mpsc::Sender<Message>, latest: Arc<Mutex<PowerSnapshot>> }
 
-enum Message { Command(PowerCommand), Visible(bool), Event(Change) }
+enum Message { Command(PowerCommand), Visible(bool), Event(Change), ModeRan { serial: u64, mode: Mode, result: Result<(), String> } }
+
+/// The mode thread: `tlp` can take up to 30 s a call, and the worker goes on with brightness and inputs meanwhile. It ends when
+/// the worker drops its end of the queue.
+fn run_modes(bus: Arc<dyn PowerBus>, picks: mpsc::Receiver<(u64, Mode)>, replies: mpsc::Sender<Message>) {
+    while let Ok((serial, mode)) = picks.recv() {
+        let mut result = bus.apply_mode(mode);
+        // `tlp` exits 0 without applying when its own run for a charger change holds the lock for over 2 s: each call
+        // waits for that lock, so the pick is given again, not timed
+        for _ in 1..MODE_ATTEMPTS {
+            // an unreadable record is logged by the worker's own read, on the reply
+            if result.is_err() || mode_shown(bus.profile().ok().flatten()) == mode { break; }
+            result = bus.apply_mode(mode);
+        }
+        if replies.send(Message::ModeRan { serial, mode, result }).is_err() { break; }
+    }
+}
 
 impl PowerHandle {
     /// Start the model on its own thread; `wake` follows only a changed snapshot.
@@ -201,11 +217,17 @@ struct Worker {
     visible: bool,
     devices: Vec<InputDevice>,
     errors: HashMap<&'static str, String>,
+    modes: mpsc::Sender<(u64, Mode)>,
+    /// The number of the last pick given to the mode thread; only its reply ends `mode_busy`.
+    mode_serial: u64,
 }
 
 impl Worker {
     fn new(bus: Arc<dyn PowerBus>, tx: mpsc::Sender<Message>, latest: Arc<Mutex<PowerSnapshot>>, wake: Box<dyn Fn() + Send>) -> Self {
-        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), visible: false, devices: Vec::new(), errors: HashMap::new() }
+        let (modes, picks) = mpsc::channel();
+        let (mode_bus, replies) = (Arc::clone(&bus), tx.clone());
+        thread::spawn(move || run_modes(mode_bus, picks, replies));
+        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), visible: false, devices: Vec::new(), errors: HashMap::new(), modes, mode_serial: 0 }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
@@ -280,7 +302,8 @@ impl Worker {
 
     fn read_visible(&mut self) {
         if let Some(battery) = self.read("battery", |bus| bus.battery()) { self.snapshot.battery = battery; }
-        self.read_mode();
+        // while a pick is under way TLP's record is half-changed: its reply reads it
+        if !self.snapshot.mode_busy { self.read_mode(); }
         self.read_displays();
         self.read_devices();
     }
@@ -297,6 +320,7 @@ impl Worker {
             Message::Event(Change::Layout) => { self.read_displays(); self.read_devices(); }
             Message::Event(Change::Values) => {}
             Message::Command(command) => self.command(command),
+            Message::ModeRan { serial, mode, result } => self.mode_ran(serial, mode, result),
         }
         self.publish();
     }
@@ -311,23 +335,12 @@ impl Worker {
             PowerCommand::SetMode(mode) => {
                 self.snapshot.mode_busy = true;
                 self.snapshot.mode_failed = false;
-                self.publish();
-                let mut applied = self.bus.apply_mode(mode);
-                let mut profile = self.read_mode().flatten();
-                // `tlp` exits 0 without applying when its own run for a charger change holds the lock for over 2 s: each call
-                // waits for that lock, so the pick is given again, not timed
-                for _ in 1..MODE_ATTEMPTS {
-                    if applied.is_err() || mode_shown(profile) == mode { break; }
-                    applied = self.bus.apply_mode(mode);
-                    profile = self.read_mode().flatten();
+                self.mode_serial += 1;
+                if self.modes.send((self.mode_serial, mode)).is_err() {
+                    self.warn("set-mode", "the mode thread is gone");
+                    self.snapshot.mode_busy = false;
+                    self.snapshot.mode_failed = true;
                 }
-                let success = match applied {
-                    Ok(()) if mode_shown(profile) == mode => true,
-                    Ok(()) => { self.warn("set-mode", "active profile does not match"); false }
-                    Err(error) => { self.warn("set-mode", &error); false }
-                };
-                self.snapshot.mode_busy = false;
-                self.snapshot.mode_failed = !success;
             }
             PowerCommand::SetTouchpad(on) => {
                 let names = self.devices.iter().filter(|d| d.touchpad).map(|d| d.name.clone()).collect();
@@ -338,6 +351,22 @@ impl Worker {
                 self.set_inputs(names, on);
             }
         }
+    }
+
+    fn mode_ran(&mut self, serial: u64, mode: Mode, result: Result<(), String>) {
+        // a later pick is still under way: its reply reads the outcome
+        if serial != self.mode_serial {
+            if let Err(error) = result { self.warn("set-mode", &error); }
+            return;
+        }
+        let profile = self.read_mode().flatten();
+        let success = match result {
+            Ok(()) if mode_shown(profile) == mode => true,
+            Ok(()) => { self.warn("set-mode", "active profile does not match"); false }
+            Err(error) => { self.warn("set-mode", &error); false }
+        };
+        self.snapshot.mode_busy = false;
+        self.snapshot.mode_failed = !success;
     }
 
     fn set_inputs(&mut self, names: Vec<String>, on: bool) {
