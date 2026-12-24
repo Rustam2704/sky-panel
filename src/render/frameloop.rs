@@ -1,9 +1,11 @@
 //! The timers of the single calloop loop (step 1.4): the 60 ms fire clock and the wall-second clock.
 //!
-//! Both (and the third, the items' own tick of step 2: the battery's bolt and blink) exist only while something needs them. [`Timers::sync`] is the one place that registers or removes them, it is
+//! Both (and the third, the items' own tick of step 2: the battery's bolt and blink, and the readings of the machine's load,
+//! [`Loads`]) exist only while something needs them. [`Timers::sync`] is the one place that registers or removes them, it is
 //! idempotent, and the owner calls it after every fact that can change the answer (a panel appears or goes, a fire verdict
-//! changes, the fire index changes). With neither wanted nothing is registered and the loop sleeps in `poll` with no timeout:
-//! zero wake-ups. There is no timer "just in case" and no timer that stops itself (state belongs to the owner, not to the callback).
+//! changes, the fire index changes, the settings change, a screen goes dark or comes back). With neither wanted nothing is
+//! registered and the loop sleeps in `poll` with no timeout: zero wake-ups. There is no timer "just in case" and no timer that
+//! stops itself (state belongs to the owner, not to the callback).
 //!
 //! * Fire: `Timer { interval: 60 }` of the strip (IND:481). Deadlines advance by exactly 60 ms from the previous deadline (no drift
 //!   from callback time); a loop that fell behind does not fire a burst, the next deadline is one step after now.
@@ -12,6 +14,7 @@
 //!   clock is set (resume, DST, `date -s`, NTP step) the kernel wakes the fd at once and `read` fails with `ECANCELED`; the panel
 //!   draws the new time immediately and re-arms from the new wall clock. The decision "what does this wake mean, when is the next
 //!   deadline" is a pure function ([`on_wall_wake`]) so a fake clock tests it; the fd is only the I/O.
+//! * Loads: the first reading at once, then one per period of the source (not wall-aligned, like the original daemons' sleeps).
 
 use std::time::{Duration, Instant};
 
@@ -23,6 +26,7 @@ use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use rustix::io::Errno;
 use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
 
+use crate::data::{gpu, proc};
 use crate::log;
 
 /// `Timer { interval: 60 }` of the strip.
@@ -129,6 +133,17 @@ pub trait Ticks {
     fn clock_jumped(&mut self) {}
     /// The items' own tick (their smallest period, aligned to the wall clock).
     fn item_tick(&mut self) {}
+    /// One reading of the graphics card's load.
+    fn gpu_tick(&mut self) {}
+    /// One reading of the processor and the memory.
+    fn proc_tick(&mut self) {}
+}
+
+/// The readings of the machine's load that somebody sees (the cpu and the memory item share one).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loads {
+    pub gpu: bool,
+    pub proc_: bool,
 }
 
 pub struct Timers<D: 'static> {
@@ -137,15 +152,38 @@ pub struct Timers<D: 'static> {
     clock: Option<RegistrationToken>,
     /// the items' timer: (period ms, token)
     items: Option<(u32, RegistrationToken)>,
+    gpu: Option<RegistrationToken>,
+    proc_: Option<RegistrationToken>,
+}
+
+/// One load's timer is there exactly while its reading is seen.
+fn sync_load<D: 'static>(handle: &LoopHandle<'static, D>, timer: &mut Option<RegistrationToken>, seen: bool, period: Duration, tick: fn(&mut D)) -> Result<(), String> {
+    match (seen, *timer) {
+        (true, None) => {
+            let token = handle
+                .insert_source(Timer::from_duration(Duration::ZERO), move |_, _, data: &mut D| {
+                    tick(data);
+                    TimeoutAction::ToDuration(period)
+                })
+                .map_err(|e| format!("load timer: {e}"))?;
+            *timer = Some(token);
+        }
+        (false, Some(token)) => {
+            handle.remove(token);
+            *timer = None;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl<D: Ticks + 'static> Timers<D> {
     pub fn new(handle: LoopHandle<'static, D>) -> Timers<D> {
-        Timers { handle, fire: None, clock: None, items: None }
+        Timers { handle, fire: None, clock: None, items: None, gpu: None, proc_: None }
     }
 
     /// Make the registered timers equal to what is wanted.
-    pub fn sync(&mut self, want_fire: bool, want_clock: bool, item_period: Option<u32>) -> Result<(), String> {
+    pub fn sync(&mut self, want_fire: bool, want_clock: bool, item_period: Option<u32>, loads: Loads) -> Result<(), String> {
         match (want_fire, self.fire) {
             (true, None) => {
                 let mut next = Instant::now() + FIRE_STEP;
@@ -227,7 +265,8 @@ impl<D: Ticks + 'static> Timers<D> {
             }
             (None, None) => {}
         }
-        Ok(())
+        sync_load(&self.handle, &mut self.gpu, loads.gpu, Duration::from_millis(gpu::PERIOD_MS), D::gpu_tick)?;
+        sync_load(&self.handle, &mut self.proc_, loads.proc_, Duration::from_millis(proc::PERIOD_MS), D::proc_tick)
     }
 
     /// The period (ms) of the registered item timer.
@@ -254,8 +293,16 @@ mod tests {
         fire: u32,
         clock: u32,
         items: u32,
+        gpu: u32,
+        proc_: u32,
     }
     impl Ticks for Counter {
+        fn gpu_tick(&mut self) {
+            self.gpu += 1;
+        }
+        fn proc_tick(&mut self) {
+            self.proc_ += 1;
+        }
         fn item_tick(&mut self) {
             self.items += 1;
         }
@@ -342,8 +389,8 @@ mod tests {
         let mut data = Counter::default();
         run_for(&mut event_loop, &mut data, 150);
         assert_eq!((data.fire, data.clock), (0, 0), "nothing wanted: nothing runs");
-        timers.sync(true, false, None).expect("sync");
-        timers.sync(true, false, None).expect("sync twice");
+        timers.sync(true, false, None, Loads::default()).expect("sync");
+        timers.sync(true, false, None, Loads::default()).expect("sync twice");
         assert_eq!(FIRE_STEP, Duration::from_millis(60));
         assert!(timers.fire_registered() && !timers.clock_registered());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -351,11 +398,28 @@ mod tests {
             event_loop.dispatch(Some(deadline.saturating_duration_since(Instant::now())), &mut data).expect("dispatch");
         }
         assert_eq!(data.fire, 1, "one timer fires after sync is called twice");
-        timers.sync(false, false, None).expect("sync");
+        timers.sync(false, false, None, Loads::default()).expect("sync");
         let stopped_at = data.fire;
         run_for(&mut event_loop, &mut data, 300);
         assert_eq!(data.fire, stopped_at, "removed timer does not fire");
         assert!(!timers.fire_registered());
+    }
+
+    #[test]
+    fn a_load_is_read_at_once_when_it_is_seen_and_not_at_all_when_it_is_not() {
+        let mut event_loop: EventLoop<'static, Counter> = EventLoop::try_new().expect("loop");
+        let mut timers = Timers::new(event_loop.handle());
+        let mut data = Counter::default();
+        timers.sync(false, false, None, Loads { gpu: true, proc_: false }).expect("sync");
+        timers.sync(false, false, None, Loads { gpu: true, proc_: false }).expect("sync twice");
+        run_for(&mut event_loop, &mut data, 100);
+        assert_eq!((data.gpu, data.proc_), (1, 0), "one timer, its first reading at once; the other load is not read");
+        timers.sync(false, false, None, Loads::default()).expect("sync");
+        run_for(&mut event_loop, &mut data, gpu::PERIOD_MS + 200);
+        assert_eq!((data.gpu, data.proc_), (1, 0), "nobody sees it: nothing is read");
+        timers.sync(false, false, None, Loads { gpu: true, proc_: true }).expect("sync");
+        run_for(&mut event_loop, &mut data, 100);
+        assert_eq!((data.gpu, data.proc_), (2, 1), "seen again: read anew at once");
     }
 
     #[test]
@@ -374,14 +438,14 @@ mod tests {
         let mut data = Counter::default();
         run_for(&mut event_loop, &mut data, 200);
         assert_eq!(data.items, 0, "no item wants a tick: nothing runs");
-        timers.sync(false, false, Some(100)).expect("sync");
-        timers.sync(false, false, Some(100)).expect("sync twice");
+        timers.sync(false, false, Some(100), Loads::default()).expect("sync");
+        timers.sync(false, false, Some(100), Loads::default()).expect("sync twice");
         assert_eq!(timers.items_registered(), Some(100));
         run_for(&mut event_loop, &mut data, 520);
         assert!((4..=6).contains(&data.items), "ticks in 520 ms at 100 ms: {}", data.items);
-        timers.sync(false, false, Some(1000)).expect("a longer period replaces the timer");
+        timers.sync(false, false, Some(1000), Loads::default()).expect("a longer period replaces the timer");
         assert_eq!(timers.items_registered(), Some(1000));
-        timers.sync(false, false, None).expect("sync");
+        timers.sync(false, false, None, Loads::default()).expect("sync");
         let stopped = data.items;
         run_for(&mut event_loop, &mut data, 1200);
         assert_eq!(data.items, stopped);
@@ -394,13 +458,13 @@ mod tests {
         let mut event_loop: EventLoop<'static, Counter> = EventLoop::try_new().expect("loop");
         let mut timers = Timers::new(event_loop.handle());
         let mut data = Counter::default();
-        timers.sync(false, true, None).expect("sync");
+        timers.sync(false, true, None, Loads::default()).expect("sync");
         let started = Instant::now();
         run_for(&mut event_loop, &mut data, 2_300);
         let elapsed = started.elapsed();
         // at least one and at most three boundaries fall into 2.3 s
         assert!((1..=3).contains(&data.clock), "clock ticks in {elapsed:?}: {}", data.clock);
-        timers.sync(false, false, None).expect("sync");
+        timers.sync(false, false, None, Loads::default()).expect("sync");
         let stopped_at = data.clock;
         run_for(&mut event_loop, &mut data, 1_200);
         assert_eq!(data.clock, stopped_at);

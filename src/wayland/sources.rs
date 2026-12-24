@@ -3,8 +3,9 @@
 //!
 //! * battery: UPower on the system bus (worker thread -> channel) and the kernel's `power_supply` uevents (netlink fd in the loop);
 //!   either one reads `/sys/class/power_supply` again (`SKY_FAKE_POWER_SUPPLY` replaces the root); no timer;
-//! * gpu: one timer every 1 s (`data::gpu::PERIOD_MS`), not wall-aligned (G1-058);
-//! * cpu and memory: one timer every 2 s (`data::proc::PERIOD_MS`), `SKY_FAKE_PROC` replaces `/proc`;
+//! * gpu: one timer every 1 s (`data::gpu::PERIOD_MS`), not wall-aligned (G1-058), while the item is visible and a screen is lit;
+//! * cpu and memory: one timer every 2 s (`data::proc::PERIOD_MS`) while one of them is visible and a screen is lit, `SKY_FAKE_PROC`
+//!   replaces `/proc`;
 //! * audio: the pulse subscription worker (channel); the first message is the state at start;
 //! * weather: the single-fetcher worker (channel); a screen wake nudges it;
 //! * wifi and ping: one timer every second runs one pass of `data::netq` (no file is written: `netq.json` has no reader left);
@@ -29,6 +30,8 @@ use crate::dbus::{autostart, keyboard, plasmashell, popupstate};
 use crate::items::telegram::TelegramState;
 use crate::items::Feed;
 use crate::log;
+use crate::render::frameloop::Loads;
+use crate::settings::EffItem;
 
 /// The state of the sources that is not in the items.
 pub struct Sources {
@@ -165,9 +168,7 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
     }
     app.battery_pass();
 
-    // gpu and cpu/memory: one timer each, first pass at once
-    timer(handle, "gpu", Duration::ZERO, Duration::from_millis(gpu::PERIOD_MS), |app| app.gpu_pass());
-    timer(handle, "proc", Duration::ZERO, Duration::from_millis(proc::PERIOD_MS), |app| app.proc_pass());
+    // gpu and cpu/memory: read while somebody sees them (`loads_seen`), by the loop's own timers (`App::sync_timers`)
 
     // wifi and ping: one pass BEFORE the first scene so that its first frame already has them
     app.net_pass();
@@ -407,6 +408,13 @@ fn timer(handle: &LoopHandle<'static, App>, name: &'static str, first: Duration,
     }
 }
 
+/// Which loads somebody sees: the item is on the panel and a panel is on a lit screen. Reading one nobody sees costs wake-ups, and
+/// asking the graphics card for its load keeps the card awake.
+pub(crate) fn loads_seen(items: &[EffItem], lit: bool) -> Loads {
+    let shown = |kinds: &[&str]| lit && items.iter().any(|i| i.visible && kinds.contains(&i.kind.as_str()));
+    Loads { gpu: shown(&["gpu"]), proc_: shown(&["cpu", "memory"]) }
+}
+
 impl App {
     /// The panel's own menu window (an own menu, the network menu) opened at `(centre, y)` (global logical px) or closed. The fact is
     /// born here, on the loop: the model takes it now, so the published state and the item's underline follow before the caller's next
@@ -440,15 +448,12 @@ impl App {
         }
     }
 
-    fn gpu_pass(&mut self) {
-        // nobody sees the load while every screen is off, and asking the card for it keeps the card awake; `sources_woke` reads anew
-        if self.power.all_off() { return; }
+    pub(crate) fn gpu_pass(&mut self) {
         let reading = self.sources.gpu.poll();
         self.feed(Feed::Gpu(reading));
     }
 
-    fn proc_pass(&mut self) {
-        if self.power.all_off() { return; }
+    pub(crate) fn proc_pass(&mut self) {
         match self.sources.sampler.poll(&self.sources.proc_root) {
             Ok(sample) => self.feed(Feed::Proc(sample)),
             // keep the last values
@@ -488,11 +493,10 @@ impl App {
         }
     }
 
-    /// The screen came back: everything is read again (the original re-ran every item at `screen_on`).
+    /// The screen came back: everything is read again (the original re-ran every item at `screen_on`). The gpu, the processor and the
+    /// memory are read by their timers, which begin with a reading when the first screen comes back.
     pub(crate) fn sources_woke(&mut self) {
         self.battery_pass();
-        self.gpu_pass();
-        self.proc_pass();
         if let Some(w) = &self.sources.weather {
             w.nudge();
         }
@@ -535,6 +539,24 @@ mod tests {
         assert!(changed_logged_native(&mut logged, "20 40"));
         assert!(!changed_logged_native(&mut logged, "20 40"));
         assert!(changed_logged_native(&mut logged, "none"));
+    }
+
+    #[test]
+    fn a_load_is_seen_only_through_a_visible_item_on_a_lit_screen() {
+        let theme = crate::settings::pyvalue::parse(include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json")).expect("theme");
+        let mut items = crate::settings::effective(&crate::settings::Config::defaults(), &theme, &crate::settings::DesktopDirs { dirs: Vec::new() }).expect("items");
+        let mut show = |kinds: &[&str]| {
+            for item in &mut items {
+                item.visible = kinds.contains(&item.kind.as_str());
+            }
+            (loads_seen(&items, true), loads_seen(&items, false))
+        };
+        let none = Loads::default();
+        assert_eq!(show(&["gpu", "cpu", "memory"]), (Loads { gpu: true, proc_: true }, none));
+        assert_eq!(show(&["memory", "clock"]), (Loads { gpu: false, proc_: true }, none), "the memory alone needs the shared reading");
+        assert_eq!(show(&["cpu"]), (Loads { gpu: false, proc_: true }, none));
+        assert_eq!(show(&["gpu"]), (Loads { gpu: true, proc_: false }, none));
+        assert_eq!(show(&["clock", "battery"]), (none, none));
     }
 
     #[test]

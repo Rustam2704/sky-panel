@@ -484,8 +484,9 @@ impl App {
         // the open clock menu follows the wall second too
         let clock = clock || self.own_menus.kind() == Some(super::own_menu::MenuKind::Time);
         let items = self.panels.iter().filter_map(Panel::item_period).min();
+        let loads = sources::loads_seen(&self.inputs.items, !self.panels.is_empty() && !self.power.all_off());
         if let Some(timers) = self.timers.as_mut()
-            && let Err(e) = timers.sync(fire, clock, items)
+            && let Err(e) = timers.sync(fire, clock, items, loads)
         {
             log::error("timer-failed", &[("error", &e)]);
         }
@@ -1085,6 +1086,14 @@ impl Ticks for App {
     fn item_tick(&mut self) {
         let now_ms = (self.inputs.now() * 1000.0) as i64;
         self.each_panel(|p, env| p.item_tick(now_ms, env));
+    }
+
+    fn gpu_tick(&mut self) {
+        self.gpu_pass();
+    }
+
+    fn proc_tick(&mut self) {
+        self.proc_pass();
     }
 }
 
