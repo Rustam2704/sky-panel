@@ -258,8 +258,9 @@ impl Scene {
                     made.unwrap_or_else(|| Box::new(Placeholder::new(k, slot_bounds(slot, dpr, size))))
                 }
                 (k, picture, _) => {
-                    // an item without a picture draws nothing, except the wifi item in the phone state (its glyph is text)
-                    let rect = picture.or_else(|| (k == "wifi").then_some(slot.rect));
+                    // an item without a picture draws nothing, except the wifi item in the phone state (its glyph is text; until the
+                    // glyph can be measured the item keeps the slot)
+                    let rect = picture.or(slot.glyph).or_else(|| (k == "wifi").then_some(slot.rect));
                     let made = rect.and_then(|r| inputs.live.make_item(k, Placed::in_slot(&slot.rect, r, View::window(logical, size)), dpr, scale));
                     match (made, k, picture) {
                         (Some(i), ..) => i,

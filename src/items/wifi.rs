@@ -159,7 +159,8 @@ pub struct WifiItem {
     ethernet: Option<String>,
     bounds: IRect,
     raster_of: Raster,
-    /// the logical rectangle of the slot (the phone's fallback text is drawn at its left edge)
+    /// the logical rectangle the item was given: of the picture, in the phone state of its fallback text (`Slot.glyph`), which is drawn
+    /// at its left edge
     slot: LRect,
     dpr: f64,
     art: Option<Art>,
@@ -176,7 +177,8 @@ pub struct WifiItem {
 }
 
 impl WifiItem {
-    /// `picture`: the logical rectangle of the picture (layout `Slot.picture`; natural size [`natural_picture`] = 52 x 30).
+    /// `picture`: the logical rectangle of the picture (layout `Slot.picture`; natural size [`natural_picture`] = 52 x 30) or of the
+    /// phone's glyph (`Slot.glyph`).
     /// `ethernet_source`: the content of `ethernet.svg` (`None`: the cable is not drawn).
     pub fn new(picture: impl Into<Placed>, dpr: f64, colors: NetColors, ethernet_source: Option<String>) -> WifiItem {
         let art: Placed = picture.into();

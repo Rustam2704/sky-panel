@@ -162,7 +162,8 @@ pub struct Slot {
     pub stretch: bool,
     /// The drawn picture (art slot).
     pub picture: Option<Rect>,
-    /// Fixed glyph image: apple (70 ref px box over a 62 slot), power (60 ref px, overflows right), launcher icon.
+    /// Fixed glyph image: apple (70 ref px box over a 62 slot), power (60 ref px, overflows right), launcher icon. Also the place of
+    /// the wifi item's text glyph in the phone state: as wide as the text, as high as the slot.
     pub glyph: Option<Rect>,
     /// Where a click is taken (`MouseArea`).
     pub hit: Option<Rect>,
@@ -288,7 +289,9 @@ fn art_width(item: &EffItem, m: &Metrics, p: &Params) -> (f64, Option<Picture>) 
     }
 }
 
-/// `Layout.preferredWidth` of one Sky item (the doubles of the original, same operand order).
+/// `Layout.preferredWidth` of one Sky item (the doubles of the original, same operand order). Never below 0: the tray slot in front
+/// can be wider than all the item needs (a small picture with a small gap, the phone glyph), and the containment takes a negative
+/// width for "not set" and gives the slot the panel's height (`find_positive`): 39 px of nothing.
 fn preferred_width(item: &EffItem, m: &Metrics, p: &Params) -> (f64, Option<Picture>) {
     let (base, pic) = match item.kind.as_str() {
         "workspace" => (workspace_ref_width(m) / REF, None),
@@ -298,7 +301,7 @@ fn preferred_width(item: &EffItem, m: &Metrics, p: &Params) -> (f64, Option<Pict
         "apple" => (m.px(62.0) / REF, None),
         _ => art_width(item, m, p),
     };
-    (base + m.gap_term(), pic)
+    ((base + m.gap_term()).max(0.0), pic)
 }
 
 /// `Layout.*` of the applet (`PlasmoidItem`), as `libplasma` propagates the representation's hints. Negative = the QML
@@ -546,6 +549,10 @@ fn finish_slot(d: &mut Draft, p: &Params) {
                 let factor = if pic.svg { m.scale } else { 1.0 };
                 let (w, h) = if item.kind == "sni" { (p.sni_icon_size, p.sni_icon_size) } else { (js_round(pic.w * factor) / REF, js_round(pic.h * factor) / REF) };
                 d.slot.picture = Some(Rect { x: centre_x(w), y: centre_y(h), w, h });
+            } else if item.kind == "wifi" {
+                // the fallback `Text` is anchored like the picture (`centerIn` with the same offset), over the tray slot
+                let w = (p.fallback_width)(&item.key);
+                d.slot.glyph = (w > 0.0).then(|| Rect { x: centre_x(w), y: r.y, w, h: r.h });
             }
             // the shared MouseArea spans the tray slot to the left (`width: compact.width + trayComp / 1.4`)
             let tray = m.tray_comp / REF;
@@ -582,6 +589,85 @@ mod tests {
         assert_eq!(cells.len(), 7);
         assert_eq!(cells[0], Rect { x: 615.0, y: 2.0, w: 44.0, h: 44.0 });
         assert_eq!(cells[6].x, 879.0);
+    }
+
+    fn item(kind: &str, gap: i64, scale: f64) -> EffItem {
+        let tray = match kind {
+            "wifi" => Some(44),
+            "battery" | "audio" => Some(42),
+            _ => None,
+        };
+        EffItem {
+            kind: kind.into(),
+            sni_id: None,
+            visible: true,
+            gap,
+            scale,
+            key: kind.into(),
+            tray,
+            width: None,
+            app: None,
+            icon: None,
+            click: None,
+            period: None,
+            by_screen: false,
+            week_numbers: true,
+            menu_icons: Default::default(),
+        }
+    }
+
+    /// The pictures of the panel at scale 1; the wifi item has none in the phone state, its text glyph is 19.6 px wide.
+    fn lay(items: &[EffItem], phone: bool, trays: TrayWidths) -> Layout {
+        let picture = |key: &str| match key {
+            "wifi" if !phone => Some(Picture { w: 52.0, h: 30.0, svg: true }),
+            "battery" => Some(Picture { w: 57.0, h: 40.0, svg: true }),
+            "weather" => Some(Picture { w: 92.0, h: 56.0, svg: false }),
+            "ping" => Some(Picture { w: 40.0, h: 40.0, svg: true }),
+            _ => None,
+        };
+        let text = |key: &str| if phone && key == "wifi" { 19.6 } else { 0.0 };
+        layout(items, &Params { window_width: 2057.0, trays, no_trays: false, dock_row: DockRow { count: 0, side: DOCK_ICON }, picture: &picture, fallback_width: &text, strip_cells: 6, sni_icon_size: 44.0 })
+    }
+
+    fn slot<'a>(l: &'a Layout, key: &str) -> &'a Slot {
+        l.slots.iter().find(|s| s.key == key).expect("slot")
+    }
+
+    /// 75 % and a gap of 11, 80 % and a gap of 8: the tray slot in front is wider than the picture and the gap need. The slot is 0 wide
+    /// then, as at 75 % and 12, not as wide as the panel is high.
+    #[test]
+    fn a_smaller_gap_never_makes_an_item_wider() {
+        for percent in (75..=150).step_by(5) {
+            let mut before = 0.0;
+            for gap in -20..=60 {
+                let l = lay(&[item("wifi", gap, f64::from(percent) / 100.0), item("ping", 6, 1.0)], false, TrayWidths::default());
+                let (wifi, next) = (slot(&l, "wifi"), slot(&l, "ping").rect.x);
+                assert_eq!(wifi.rect.w, wifi.hint, "{percent} % gap {gap}: the slot is as wide as the item asks");
+                assert!(next >= before, "{percent} % gap {gap}: the next item stands at {next}, with a gap 1 px smaller at {before}");
+                before = next;
+            }
+        }
+        let at = |gap| slot(&lay(&[item("wifi", gap, 0.75), item("ping", 6, 1.0)], false, TrayWidths::default()), "ping").rect.x;
+        assert_eq!(at(11), at(12));
+    }
+
+    /// A phone on the cable: the glyph is narrower than the tray slot, so the item's own slot is 0 wide. The glyph stands in the place the
+    /// two make, where the picture would stand, and nothing of it reaches under the next item.
+    #[test]
+    fn the_phone_glyph_has_a_place_as_wide_as_it_needs() {
+        for gap in [0, 12, 40] {
+            for scale in [0.75, 1.0, 1.5] {
+                let l = lay(&[item("wifi", gap, scale), item("ping", 6, 1.0)], true, TrayWidths::default());
+                let (tray, wifi, next) = (slot(&l, "tray-network").rect, slot(&l, "wifi"), slot(&l, "ping").rect.x);
+                let glyph = wifi.glyph.expect("glyph");
+                assert_eq!(glyph.w, 19.6);
+                assert!(glyph.x >= tray.x && glyph.right() <= wifi.rect.right() + 0.5, "gap {gap} x{scale}: {glyph:?} between {} and {}", tray.x, wifi.rect.right());
+                // the 4 px between two slots and, with a small gap, half of what the tray slot is wider than the glyph
+                assert!(next - glyph.right() < 10.5, "gap {gap} x{scale}: {} px of nothing after the glyph", next - glyph.right());
+                let hit = wifi.hit.expect("hit");
+                assert!(hit.x <= glyph.x && hit.right() + 0.5 >= glyph.right());
+            }
+        }
     }
 
     #[test]
