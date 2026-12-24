@@ -31,6 +31,7 @@ use rustix::fs::{FlockOperation, flock, inotify};
 use serde_json::Value;
 
 use crate::data::date::Strings;
+use crate::data::zone_auto::Followed;
 use crate::settings::pyvalue::{self, py_float_repr, round_half_even};
 
 /// `MAX_AGE`: refetch after 15 minutes (strictly older).
@@ -721,8 +722,9 @@ pub struct Source {
     pub now: Arc<dyn Fn() -> f64 + Send + Sync>,
     /// Called when a forecast of the place appears where there was none of it, whoever fetched it (this worker, the menu's search,
     /// the menu opened after a failed request) and once for the forecast found at the start: the zone of "Auto" follows here and
-    /// nowhere else (`zone_auto::follow`).
-    pub placed: Box<dyn Fn(&Paths) + Send>,
+    /// nowhere else (`zone_auto::follow`). After [`Followed::Failed`] the place is not taken yet: the next new forecast of it (a new
+    /// `fetched` stamp) calls again, a wake-up without one does not.
+    pub placed: Box<dyn Fn(&Paths) -> Followed + Send>,
 }
 
 /// Start the worker. `notify` gets the first snapshot at once and every later change (a new reading, the offline note, the dim). The
@@ -786,7 +788,8 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
     let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
     let mut last: Option<Snapshot> = None;
     let mut last_attempt = f64::NEG_INFINITY;
-    let mut forecast_place = None;
+    // the forecast `placed` was last told of: its place, its `fetched` stamp and whether following it failed
+    let mut told: Option<(Option<Value>, Option<Value>, bool)> = None;
     // the internet came back and it is not known yet whether a request failed in the gap
     let mut gap: Option<f64> = None;
     while !stop.load(Ordering::SeqCst) {
@@ -802,11 +805,14 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
             notify(snap.clone());
             last = Some(snap);
         }
-        let place = state.forecast_place();
-        if forecast_place != place {
-            forecast_place = place;
-            if forecast_place.is_some() {
-                placed(&paths);
+        match state.forecast_place() {
+            None => told = None,
+            Some(place) => {
+                let fetched = state.cache.as_ref().and_then(|data| data.get("fetched").cloned());
+                if told.as_ref().is_none_or(|(at, stamp, failed)| *at != place || (*failed && *stamp != fetched)) {
+                    let failed = matches!(placed(&paths), Followed::Failed(_));
+                    told = Some((place, fetched, failed));
+                }
             }
         }
         // The original's run: `(age is None or age > 900) and now >= retry.next and not fetching()` -> a detached fetch.

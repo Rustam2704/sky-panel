@@ -2,8 +2,8 @@
 //! files of [`weather::Paths`]); its zone is the forecast's own (`timezone` of the Open-Meteo answer, asked with
 //! `timezone=auto`, kept in the weather cache). Whether "Auto" is on is one file beside the location, `clock-zone-auto`: it
 //! exists while it is on. The pair "place - zone" has one keeper, the weather worker: it calls [`follow`] when a forecast of the
-//! place appears where there was none, whoever fetched it, and once at its start (`weather::Source::placed`); switching "Auto" on
-//! calls it too. Nothing polls.
+//! place appears where there was none, whoever fetched it, and once at its start (`weather::Source::placed`), and again with the
+//! next new forecast of that place after setting the zone failed; switching "Auto" on calls it too. Nothing polls.
 
 use std::fs;
 use std::io;

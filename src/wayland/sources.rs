@@ -194,7 +194,7 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, env: &dyn Fn(&str
             // SKY_FIXED_TIME: the weather clock is frozen too (a cache fetched inside 15 minutes of it never fetches)
             Some(t) => std::sync::Arc::new(move || t),
             None => std::sync::Arc::new(weather::wall_now),
-        }, placed: Box::new(|paths| { let _ = data::zone_auto::follow(paths, &data::time_menu::SystemRunner); }) };
+        }, placed: Box::new(|paths| data::zone_auto::follow(paths, &data::time_menu::SystemRunner)) };
     match weather::spawn(source, Box::new(move |s| {
         let _ = tx.send(s);
     })) {

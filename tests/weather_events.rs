@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sky_panel::data::weather::{self, Http, Paths, Snapshot, Source, UreqHttp};
+use sky_panel::data::zone_auto::Followed;
 
 fn sandbox(name: &str) -> (sky_testbus::ScratchDir, Paths) {
     let dir = sky_testbus::ScratchDir::new(&format!("weather-ev-{name}"));
@@ -68,10 +69,10 @@ impl Http for Fake {
 }
 
 fn start(paths: &Paths, fake: &Fake, now: Arc<dyn Fn() -> f64 + Send + Sync>) -> (weather::Handle, Receiver<Snapshot>) {
-    start_placed(paths, fake, now, Box::new(|_| {}))
+    start_placed(paths, fake, now, Box::new(|_| Followed::Off))
 }
 
-fn start_placed(paths: &Paths, fake: &Fake, now: Arc<dyn Fn() -> f64 + Send + Sync>, placed: Box<dyn Fn(&Paths) + Send>) -> (weather::Handle, Receiver<Snapshot>) {
+fn start_placed(paths: &Paths, fake: &Fake, now: Arc<dyn Fn() -> f64 + Send + Sync>, placed: Box<dyn Fn(&Paths) -> Followed + Send>) -> (weather::Handle, Receiver<Snapshot>) {
     let (tx, rx) = channel();
     let h = weather::spawn(Source { paths: paths.clone(), http: Box::new(fake.clone()), now, placed }, Box::new(move |s| tx.send(s).expect("send"))).expect("spawn");
     (h, rx)
@@ -296,7 +297,7 @@ fn a_forecast_that_appears_for_another_place_is_told_once() {
     let fake = Fake::new(None);
     let told = Arc::new(AtomicUsize::new(0));
     let t = Arc::clone(&told);
-    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| { t.fetch_add(1, Ordering::SeqCst); }));
+    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| { t.fetch_add(1, Ordering::SeqCst); Followed::Off }));
     let temp = |want: i64| wait_for(&rx, 5.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
     let count = |want: usize, what: &str| {
         std::thread::sleep(Duration::from_millis(100));
@@ -320,6 +321,41 @@ fn a_forecast_that_appears_for_another_place_is_told_once() {
     put(&paths.cache, &forecast(40.5, -3.5, 4.0));
     temp(4);
     count(3, "the search's forecast");
+    h.stop();
+}
+
+#[test]
+fn a_zone_that_could_not_be_set_is_tried_again_with_the_next_forecast_of_the_place() {
+    let forecast = |temp: f64, age: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&cache_text(temp, weather::wall_now() - age)).expect("json");
+        v["fetched_for"] = serde_json::json!([50.5, 28.5]);
+        v.to_string()
+    };
+    let (_d, paths) = sandbox("placed-failed");
+    put(&paths.location, "50.5 28.5\nFirst\n");
+    put(&paths.cache, &forecast(1.0, 30.0));
+    let fake = Fake::new(None);
+    let told = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&told);
+    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| {
+        if t.fetch_add(1, Ordering::SeqCst) == 0 { Followed::Failed("sudo".into()) } else { Followed::Set("Europe/Warsaw".into()) }
+    }));
+    let temp = |want: i64| wait_for(&rx, 5.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
+    let count = |want: usize, what: &str| {
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(told.load(Ordering::SeqCst), want, "{what}");
+    };
+    temp(1);
+    count(1, "the forecast found at the start");
+    h.nudge();
+    put(&paths.retry, &format!(r#"{{"next":{},"delay":15}}"#, weather::wall_now() + 900.0));
+    count(1, "woken without a new forecast");
+    put(&paths.cache, &forecast(2.0, 20.0));
+    temp(2);
+    count(2, "the next forecast of the same place");
+    put(&paths.cache, &forecast(3.0, 10.0));
+    temp(3);
+    count(2, "the place is taken");
     h.stop();
 }
 
