@@ -920,7 +920,6 @@ impl App {
             if let Some(at) = self.panels.iter().position(|p| p.id == id) { self.dock_effects(at, src, &fx, Ev::Leave); }
             self.surfaces_effects(id, &fx, Ev::Cancel);
         }
-        self.dock_source_gone(src);
     }
 
     /// One fact from the session bus.

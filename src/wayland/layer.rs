@@ -604,6 +604,11 @@ impl Panel {
         self.draw.interaction.as_ref().is_some_and(super::input::Interaction::pressed)
     }
 
+    /// Whether this button of this source is down on this panel.
+    pub fn held(&self, source: Source, button: Button) -> bool {
+        self.draw.interaction.as_ref().is_some_and(|i| i.held(source, button))
+    }
+
     /// Logical height of the surface (the last `configure`), 47 on the owner's panel.
     pub fn logical_height(&self) -> Option<u32> {
         self.logical.map(|l| l.1)
@@ -838,6 +843,9 @@ fn log_effect(i: &Interaction, e: &Effect) {
                 };
                 log::info("press", &[("item", &a.key), ("button", button.as_str()), ("source", source.as_str()), ("underline", underline)]);
             }
+        }
+        Effect::PressLost { button, source } => {
+            log::info("press-lost", &[("button", button.as_str()), ("source", source.as_str())]);
         }
         Effect::Click { area: a, button, source } => {
             if let Some(a) = area(*a) {

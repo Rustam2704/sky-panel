@@ -226,6 +226,9 @@ pub enum Effect {
     Underline { area: usize, on: bool },
     /// `onPressed` of an accepted button.
     Press { area: usize, button: Button, source: Source },
+    /// A held button ended without a release: none is coming. Once per recorded press (one that hit nothing too), before the hover
+    /// effects of the same event, so whatever the press had started is over when the hover moves.
+    PressLost { button: Button, source: Source },
     /// `onClicked`: the dispatch seam, Stage 2 fills the actions.
     Click { area: usize, button: Button, source: Source },
     /// A button the area does not accept: the stock applet's context menu gets it (step 2.5b).
@@ -236,12 +239,14 @@ pub enum Effect {
     Wheel { area: usize, steps: f64 },
 }
 
-/// The one record of a held button of one source: made by the press, ended only by [`Interaction::end_press`] (release, cancel, a
-/// fresh enter, the source gone, the pressed item gone from a new table). The release is delivered to `target`, never looked up again.
+/// The one record of a held button of one source: made by the press, ended only by [`Interaction::end_press`]: by the release, or
+/// without one by [`Interaction::lose_press`] (leave, cancel, a fresh enter, the source gone, the same button pressed again). The
+/// release is delivered to `target`, never looked up again.
 #[derive(Clone, Copy, Debug)]
 struct Pressed {
-    /// The area the press hit; `None` = the press hit nothing (a gap, the empty panel): it is still recorded, so that it ends with
-    /// the release, the leave or the cancel like any other and a later button of the chord does not start a click.
+    /// The area the press hit; `None` = the press hit nothing (a gap, the empty panel) or its item left the table while the button
+    /// was down: it is still recorded, because the button is still held, so that it ends with the release, the leave or the cancel
+    /// like any other and a later button of the chord does not start a click.
     target: Option<usize>,
     button: Button,
     /// The underline before this press while the press is the only word on it (`PopupClicks`: `pending`); `None` once
@@ -249,7 +254,8 @@ struct Pressed {
     optimistic: Option<Option<usize>>,
 }
 
-/// The state of all sources on one panel.
+/// The state of all sources on one panel. It owns the held buttons: a press that will get no release is reported as
+/// [`Effect::PressLost`].
 #[derive(Debug)]
 pub struct Interaction {
     table: HitTable,
@@ -307,6 +313,11 @@ impl Interaction {
         self.pressed.iter().any(Option::is_some)
     }
 
+    /// Whether this button of this source is down on this panel.
+    pub fn held(&self, source: Source, button: Button) -> bool {
+        self.pressed[source.index()].is_some_and(|p| p.button == button)
+    }
+
     pub fn hovered(&self, source: Source) -> Option<usize> {
         self.hover[source.index()]
     }
@@ -354,9 +365,8 @@ impl Interaction {
         match ev {
             Ev::Enter(p) => {
                 self.pos[i] = Some(p);
-                // a button still held at a fresh enter: its release went elsewhere with the grab (INP-004 keeps a press across a
-                // plain leave, the release decides); the enter is the first word that it never comes, so the press ends here
-                self.end_press(i, false);
+                // a button still recorded at a fresh enter: its release went elsewhere and will not come
+                self.lose_press(src, &mut fx);
                 self.rehover(src, &mut fx);
             }
             Ev::Motion(p) => {
@@ -365,14 +375,10 @@ impl Interaction {
             }
             Ev::Leave => {
                 self.pos[i] = None;
-                // a held button keeps its grab: the release still arrives and decides the click. A press that hit nothing has no grab
-                // to keep: it ends here.
-                if self.pressed[i].is_some_and(|p| p.target.is_none()) {
-                    self.end_press(i, false);
-                }
-                if self.pressed[i].is_none() {
-                    self.rehover(src, &mut fx);
-                }
+                // the compositor does not move the focus while a button is held (a drag past the edge arrives as motion outside), so a
+                // leave with a press recorded means something took the button away: its release goes there
+                self.lose_press(src, &mut fx);
+                self.rehover(src, &mut fx);
             }
             Ev::Button { button, down, pos } => {
                 self.pos[i] = Some(pos);
@@ -383,7 +389,7 @@ impl Interaction {
                 }
             }
             Ev::Cancel => {
-                self.end_press(i, false);
+                self.lose_press(src, &mut fx);
                 self.rehover(src, &mut fx);
             }
             // the panel's own items take no horizontal wheel (`onWheel` reads `angleDelta.y` only, IND:626-633)
@@ -408,7 +414,7 @@ impl Interaction {
         // a new down of the button already recorded means the old press is over (the compositor is the source of truth; its up never
         // reached us): the old record ends without a click, the new press starts. Only a DIFFERENT button is a chord.
         if self.pressed[i].is_some_and(|p| p.button == button) {
-            self.end_press(i, false);
+            self.lose_press(src, fx);
         }
         let Some(a) = self.table.at(pos) else {
             // nothing under the press: recorded all the same (see [`Pressed::target`]); one held button per source
@@ -451,6 +457,15 @@ impl Interaction {
             fx.push(Effect::Click { area, button, source: src });
         }
         self.rehover(src, fx);
+    }
+
+    /// A held button of a source ends without its release: no click, and the loss is told.
+    fn lose_press(&mut self, src: Source, fx: &mut Vec<Effect>) {
+        let i = src.index();
+        if let Some(p) = self.pressed[i] {
+            self.end_press(i, false);
+            fx.push(Effect::PressLost { button: p.button, source: src });
+        }
     }
 
     /// The one place a held button of a source ends. A press that ends without a click gives the underline back to what it was before
@@ -507,7 +522,7 @@ impl Interaction {
         let underline_before = self.underline;
         let mut fx = Vec::new();
         let i = src.index();
-        self.end_press(i, false);
+        self.lose_press(src, &mut fx);
         self.pos[i] = None;
         self.rehover(src, &mut fx);
         self.underline_changes(underline_before, &mut fx);
@@ -516,9 +531,9 @@ impl Interaction {
     }
 
     /// The panel was laid out again (size, scale, a tray or clock change): new table, state carried over by item key. A held button
-    /// follows its item (the release goes to the item that was pressed, whatever index it has now); when the item is gone the press
-    /// ends without a click and gives the underline back. Hover is derived again from the positions. Returns the effects that bring a
-    /// FRESH scene to the current state: every lit area and the underline.
+    /// follows its item (the release goes to the item that was pressed, whatever index it has now); when the item is gone the button
+    /// stays recorded without a target: its release is no click, and the underline goes back at once. Hover is derived again from
+    /// the positions. Returns the effects that bring a FRESH scene to the current state: every lit area and the underline.
     pub fn replace_table(&mut self, table: HitTable) -> Vec<Effect> {
         let old = std::mem::take(&mut self.table.areas);
         let carry = |at: Option<usize>| at.and_then(|o| old.get(o)).and_then(|was| table.areas.iter().position(|a| a.id() == was.id()));
@@ -527,16 +542,17 @@ impl Interaction {
         let hovered_before: Vec<Option<&Area>> = self.hover.iter().map(|h| h.and_then(|o| old.get(o))).collect();
         self.underline = underline;
         for (i, held) in held.into_iter().enumerate() {
-            self.pressed[i] = held.and_then(|p| match p.target {
-                None => Some(p),
+            self.pressed[i] = held.map(|p| match p.target {
+                None => p,
                 Some(old) => match carry(Some(old)) {
-                    Some(target) => Some(Pressed { target: Some(target), optimistic: p.optimistic.map(carry), ..p }),
+                    Some(target) => Pressed { target: Some(target), optimistic: p.optimistic.map(carry), ..p },
                     None => {
-                        // the pressed item is gone: the press ends here, no click, the underline goes back to what it was
+                        // the pressed item is gone: no click for this press any more and the underline goes back to what it was; the button
+                        // is still down, so the record stays until its release
                         if let Some(before) = p.optimistic {
                             self.underline = carry(before);
                         }
-                        None
+                        Pressed { target: None, optimistic: None, ..p }
                     }
                 },
             });
@@ -1007,16 +1023,82 @@ mod tests {
         assert_eq!(clicks(&fx), vec![(1, Button::Left, Source::Pointer)]);
     }
 
+    fn lost(fx: &[Effect]) -> usize {
+        fx.iter().filter(|e| matches!(e, Effect::PressLost { .. })).count()
+    }
+
     // parity: INP-004
     #[test]
-    fn the_surface_leave_during_a_held_button_keeps_the_grab_and_the_release_decides() {
+    fn the_surface_leave_during_a_held_button_ends_the_press() {
         let mut i = Interaction::new(table());
-        let p = at(1);
+        let p = at(1); // wifi: the press flips the underline on
         i.handle(Source::Pointer, Ev::Enter(p));
-        i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: true, pos: p });
-        i.handle(Source::Pointer, Ev::Leave);
-        let fx = i.handle(Source::Pointer, Ev::Button { button: Button::Left, down: false, pos: p });
-        assert_eq!(clicks(&fx), vec![(1, Button::Left, Source::Pointer)]);
+        down(&mut i, Source::Pointer, Button::Left, p);
+        let fx = i.handle(Source::Pointer, Ev::Leave);
+        let source = Source::Pointer;
+        assert_eq!(
+            fx,
+            vec![
+                Effect::PressLost { button: Button::Left, source },
+                Effect::Hover { area: 1, enter: false, source },
+                Effect::Underline { area: 1, on: false },
+                Effect::Lit { area: 1, on: false },
+            ]
+        );
+        assert!(!i.held(source, Button::Left) && !i.pressed());
+        assert_eq!(i.underline(), None);
+        let fx = up(&mut i, source, Button::Left, p);
+        assert!(clicks(&fx).is_empty() && lost(&fx) == 0, "a late release is no click: {fx:?}");
+        assert_eq!(lost(&i.handle(source, Ev::Enter(p))), 0, "the loss was told once");
+    }
+
+    #[test]
+    fn every_end_without_a_release_is_told_once_and_a_release_never() {
+        let p = at(1);
+        let source = Source::Pointer;
+        let gone = Effect::PressLost { button: Button::Left, source };
+        let held = || {
+            let mut i = Interaction::new(table());
+            i.handle(source, Ev::Enter(p));
+            down(&mut i, source, Button::Left, p);
+            assert!(i.held(source, Button::Left) && !i.held(source, Button::Right) && !i.held(Source::Pen, Button::Left));
+            i
+        };
+        // an enter over the recorded press: the loss before the hover of the new place
+        let fx = held().handle(source, Ev::Enter(at(3)));
+        assert_eq!((fx.first(), lost(&fx)), (Some(&gone), 1), "{fx:?}");
+        assert!(fx.contains(&Effect::Hover { area: 3, enter: true, source }), "{fx:?}");
+        let fx = held().handle(source, Ev::Cancel);
+        assert_eq!((fx.first(), lost(&fx)), (Some(&gone), 1), "{fx:?}");
+        let fx = held().reset(source);
+        assert_eq!((fx.first(), lost(&fx)), (Some(&gone), 1), "{fx:?}");
+        // the same button again: the old press is lost, then the new one starts
+        let fx = down(&mut held(), source, Button::Left, p);
+        let press = fx.iter().position(|e| matches!(e, Effect::Press { .. }));
+        assert!(fx.first() == Some(&gone) && press.is_some_and(|at| at > 0) && lost(&fx) == 1, "{fx:?}");
+        let mut i = held();
+        assert_eq!(lost(&up(&mut i, source, Button::Left, p)), 0);
+        assert_eq!(lost(&i.handle(source, Ev::Leave)), 0);
+        // a press that hit nothing is a press too
+        let mut i = Interaction::new(table());
+        down(&mut i, source, Button::Left, (80.0, 20.0));
+        assert_eq!(i.handle(source, Ev::Leave), vec![gone]);
+    }
+
+    #[test]
+    fn a_drag_whose_button_was_taken_away_does_not_follow_the_pointer() {
+        use crate::items::dock_drag::{Drag, Motion};
+        let mut i = Interaction::new(dock_table(&["a", "b"]));
+        let mut drag = Drag::default();
+        i.handle(Source::Pointer, Ev::Enter((10.0, 20.0)));
+        down(&mut i, Source::Pointer, Button::Left, (10.0, 20.0));
+        drag.press("a".into(), String::new(), 10.0);
+        i.handle(Source::Pointer, Ev::Motion((60.0, 20.0)));
+        assert!(matches!(drag.motion(60.0, i.held(Source::Pointer, Button::Left)), Motion::Started { .. }));
+        assert_eq!(lost(&i.handle(Source::Pointer, Ev::Leave)), 1);
+        assert!(drag.cancel());
+        i.handle(Source::Pointer, Ev::Enter((10.0, 20.0)));
+        assert_eq!(drag.motion(60.0, i.held(Source::Pointer, Button::Left)), Motion::Nothing);
     }
 
     // parity: INP-004
@@ -1206,7 +1288,7 @@ mod tests {
         down(&mut i, Source::Touch, Button::Left, gap);
         i.handle(Source::Touch, Ev::Cancel);
         assert!(down(&mut i, Source::Touch, Button::Left, at(1)).iter().any(|e| matches!(e, Effect::Press { area: 1, .. })));
-        // leave: nothing was grabbed, so the hover ends with the pointer (a grabbing press would keep it)
+        // leave: the record ends and the hover ends with the pointer
         let mut i = Interaction::new(table());
         i.handle(Source::Pointer, Ev::Enter(gap));
         down(&mut i, Source::Pointer, Button::Left, gap);
@@ -1242,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pressed_item_that_vanishes_ends_the_press_without_a_click_and_gives_the_underline_back() {
+    fn a_pressed_item_that_vanishes_leaves_the_button_held_without_a_click_and_gives_the_underline_back() {
         let mut i = Interaction::new(table());
         let p = at(1); // wifi: the press flips the underline on
         i.handle(Source::Pointer, Ev::Enter(p));
@@ -1250,7 +1332,17 @@ mod tests {
         assert_eq!(i.underline(), Some(1));
         i.replace_table(HitTable { areas: vec![area("apple", "apple", 0, 0.0, 60.0), area("audio", "audio", 5, 300.0, 60.0)] });
         assert_eq!(i.underline(), None, "the optimistic underline is undone, nobody else would");
-        assert!(clicks(&up(&mut i, Source::Pointer, Button::Left, p)).is_empty());
+        assert!(i.held(Source::Pointer, Button::Left), "the button is still down");
+        let fx = up(&mut i, Source::Pointer, Button::Left, p);
+        assert!(clicks(&fx).is_empty() && lost(&fx) == 0, "{fx:?}");
+        assert!(!i.held(Source::Pointer, Button::Left), "the release ends it");
+        // the surface left after the item vanished: one loss
+        let mut k = Interaction::new(table());
+        k.handle(Source::Pointer, Ev::Enter(p));
+        down(&mut k, Source::Pointer, Button::Left, p);
+        k.replace_table(HitTable { areas: vec![area("apple", "apple", 0, 0.0, 60.0)] });
+        assert_eq!(lost(&k.handle(Source::Pointer, Ev::Leave)), 1);
+        assert_eq!(lost(&k.handle(Source::Pointer, Ev::Leave)), 0);
         // a cancelled touch on a popup item undoes it too
         let mut j = Interaction::new(table());
         j.handle(Source::Touch, Ev::Motion(p));
@@ -1503,9 +1595,9 @@ mod tests {
         assert_eq!(i.underline(), None);
     }
 
-    // F-S1-3: a press whose release went with the grab ends at the next enter; the next click counts
+    // F-S1-3: a press whose release went elsewhere is over by the next enter; the next click counts
     #[test]
-    fn a_fresh_enter_ends_a_press_whose_release_never_came() {
+    fn the_next_click_counts_after_a_press_whose_release_never_came() {
         let mut i = Interaction::new(table());
         let p = at(1);
         i.handle(Source::Pointer, Ev::Enter(p));

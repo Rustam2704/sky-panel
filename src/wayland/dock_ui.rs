@@ -311,12 +311,14 @@ impl App {
     /// QML (`onEntered`, `onExited`, `onPressed`, `onReleased`, `onClicked`); the raw event carries the pointer's motion for the drag.
     /// `src`: the device. An icon belongs to the device that pressed it: a mouse that moves beside a resting finger does not drag it.
     pub(crate) fn dock_effects(&mut self, at: usize, src: Source, effects: &[Effect], ev: Ev) {
-        // `onPositionChanged` / `onReleased` / `onCanceled`: raw events, they do not depend on the area under the pointer
+        // `onPositionChanged` / `onReleased`: raw events, they do not depend on the area under the pointer
         if self.dock.ui.drag_source == src {
             match ev {
-                Ev::Motion((x, _)) => self.dock_motion(at, x),
+                Ev::Motion((x, _)) => {
+                    let left_held = self.panels.get(at).is_some_and(|p| p.held(src, Button::Left));
+                    self.dock_motion(at, x, left_held);
+                }
                 Ev::Button { button: Button::Left, down: false, .. } => self.dock_released(),
-                Ev::Cancel => self.dock_end_drag(),
                 _ => {}
             }
         }
@@ -342,6 +344,8 @@ impl App {
                         }
                     }
                 }
+                // `onCanceled`: the original saves the order here, this takes it back, as nobody let go of the icon
+                Effect::PressLost { button: Button::Left, source } if self.dock.ui.drag_source == *source => self.dock_cancel_drag(),
                 Effect::Click { area, button, source } => {
                     let Some((target, slot)) = self.dock_area(at, *area) else { continue };
                     // `onClicked`: the click that ends a drag does nothing
@@ -1222,8 +1226,8 @@ impl App {
     // ----------------------------------------------------------------------------------------------------- drag
 
     /// `onPositionChanged` (`main.qml:188-197`) and `dragTo` (`:43-47`).
-    fn dock_motion(&mut self, at: usize, x: f64) {
-        let motion = self.dock.ui.drag.motion(x, true);
+    fn dock_motion(&mut self, at: usize, x: f64, left_held: bool) {
+        let motion = self.dock.ui.drag.motion(x, left_held);
         let slot = match &motion {
             Motion::Nothing => return,
             Motion::Started { slot } | Motion::Over { slot } => slot.clone(),
@@ -1257,20 +1261,6 @@ impl App {
     /// `onReleased` of the left button (`main.qml:198`).
     fn dock_released(&mut self) {
         if self.dock.ui.drag.released() {
-            self.dock_sync_launchers();
-        }
-    }
-
-    /// A device is gone: the drag it held ends, another device's goes on.
-    pub(crate) fn dock_source_gone(&mut self, src: Source) {
-        if self.dock.ui.drag_source == src {
-            self.dock_end_drag();
-        }
-    }
-
-    /// `onCanceled: root.endDrag()` (`main.qml:199`).
-    fn dock_end_drag(&mut self) {
-        if self.dock.ui.drag.end() {
             self.dock_sync_launchers();
         }
     }
