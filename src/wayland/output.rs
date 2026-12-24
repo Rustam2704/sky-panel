@@ -110,6 +110,31 @@ pub fn after_closed(still_announced: bool) -> AfterClosed {
     if still_announced { AfterClosed::Recreate } else { AfterClosed::WaitForOutput }
 }
 
+/// Who reads what a screen is called or where it is, and is told when the compositor says something new of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follower {
+    /// the panel's own name and role, and everything kept under the name
+    Name,
+    /// the rect the kickoff host declares to plasmashell
+    Kickoff,
+    /// The dock of "each screen its own" (`by_screen`) shows a window on the screen that lies under it. The new places of the windows
+    /// may have been told before the new place of the screen, so it does not wait for a window to change.
+    Dock,
+    /// the fullscreen list names screens: a late name can change the verdict
+    Fullscreen,
+    Timers,
+}
+
+/// Who follows an `update_output` of a screen that has its panel, in this order. `known`: the name the panel has; `told`: the one the
+/// compositor gives now. What else changed (the place, the size, the scale) is not said, so an update without a new name is a move.
+pub fn after_update(known: Option<&str>, told: Option<&str>) -> &'static [Follower] {
+    if told.is_some() && told != known {
+        &[Follower::Name, Follower::Kickoff, Follower::Dock, Follower::Fullscreen]
+    } else {
+        &[Follower::Kickoff, Follower::Dock, Follower::Timers]
+    }
+}
+
 impl App {
     /// `zwlr_layer_surface_v1.closed` of panel `id`: its state is destroyed whole, then the creation path runs again if the output is
     /// still bound.
@@ -213,6 +238,18 @@ mod tests {
     fn closed_recreates_only_while_the_output_is_announced() {
         assert_eq!(after_closed(true), AfterClosed::Recreate);
         assert_eq!(after_closed(false), AfterClosed::WaitForOutput);
+    }
+
+    // the dock heard of a screen's new place only when a window changed too
+    #[test]
+    fn the_dock_follows_every_update_of_a_screen() {
+        for (known, told) in [(Some("DP-1"), Some("DP-1")), (Some("DP-1"), None), (None, None), (None, Some("DP-1")), (Some("DP-1"), Some("DP-2"))] {
+            let followers = after_update(known, told);
+            assert!(followers.contains(&Follower::Dock), "{known:?} -> {told:?}");
+            assert_eq!(followers.contains(&Follower::Name), told.is_some() && known != told, "{known:?} -> {told:?}");
+            // the kickoff host and the dock know the screen by the name it has now
+            assert!(!followers[1..].contains(&Follower::Name));
+        }
     }
 
     #[test]

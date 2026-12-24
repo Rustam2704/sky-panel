@@ -38,7 +38,7 @@ use super::seat::SeatDevices;
 use super::surfaces::Surfaces;
 use super::protocols::plasma_shell::client::org_kde_plasma_shell::OrgKdePlasmaShell;
 use super::sources::{self, Sources};
-use super::output::{log_roster, Role, Roster};
+use super::output::{after_update, log_roster, Follower, Role, Roster};
 use super::output_devices::{OutputDevices, OutputDevicesHost};
 use super::protocols::dpms::client::org_kde_kwin_dpms::{self, OrgKdeKwinDpms};
 use super::protocols::dpms::client::org_kde_kwin_dpms_manager::OrgKdeKwinDpmsManager;
@@ -379,15 +379,24 @@ impl App {
         let name = self.output_name(output);
         let Some(panel) = self.panels.iter_mut().find(|p| &p.output == output) else { return };
         panel.mark_strip_dirty();
-        if panel.output_name == name || name.is_none() {
-            if let Some(known) = panel.output_name.clone() {
-                self.kickoff_output_rect(&known, output);
+        for follower in after_update(panel.output_name.as_deref(), name.as_deref()) {
+            match follower {
+                Follower::Name => self.name_panel(output, name.clone()),
+                Follower::Kickoff => {
+                    if let Some(known) = self.panels.iter().find(|p| &p.output == output).and_then(|p| p.output_name.as_deref()) {
+                        self.kickoff_output_rect(known, output);
+                    }
+                }
+                Follower::Dock => self.dock_changed(),
+                Follower::Fullscreen => self.refresh_fire(),
+                Follower::Timers => self.sync_timers(),
             }
-            // where the screens are is a part of what the dock shows (`by_screen`), and it may be told after the windows' new places
-            self.dock_changed();
-            self.sync_timers();
-            return;
         }
+    }
+
+    /// The panel of `output` is called `name` from now on; whoever knows it by its name is told of both.
+    fn name_panel(&mut self, output: &wl_output::WlOutput, name: Option<String>) {
+        let Some(panel) = self.panels.iter_mut().find(|p| &p.output == output) else { return };
         let old_name = panel.output_name.clone();
         let role = name.as_deref().map_or(Role::Copy, |n| Role::of(n, &self.hooks.internal_outputs));
         log::info("panel-named", &[("panel", &panel.id.to_string()), ("output", name.as_deref().unwrap_or("?")), ("role", role.as_str())]);
@@ -405,12 +414,8 @@ impl App {
         }
         if let Some(n) = &name {
             self.kickoff_output_added(n);
-            self.kickoff_output_rect(n, output);
         }
         log_roster(&self.roster());
-        self.dock_changed();
-        // the fullscreen list names outputs: a late name can change the verdict
-        self.refresh_fire();
     }
 
     /// Destroy the panel of an output that went away.
