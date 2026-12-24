@@ -49,6 +49,17 @@ run_scenario() {
         expect_ev "$n" "event=click item=$k button=left source=touch( |\$)" 1 "$k: touch tap = left click" || rc=1
         expect_ev "$n" "event=click .*source=pointer" 0 "$k: a tap is not a pointer click" || rc=1
     done <<<"$aim"
+    # --- a second finger while the first is held: the newest finger is the press, the held one ends without a click. A panel that
+    # ignored every finger until the first one's release would be deaf to touch for good after one release KWin kept (owner 24.12) ---
+    local held hx hy
+    read -r held hx hy <<<"$(sed -n 1p <<<"$aim")"
+    read -r k x y <<<"$(sed -n 2p <<<"$aim")"
+    n=$(log_n); finput tap2 "$hx" "$hy" "$x" "$y" 120; sleep "$pause"
+    expect_ev "$n" "event=click item=$k button=left source=touch( |\$)" 1 "$k tapped while a finger rests on $held: the tap is the click" || rc=1
+    expect_ev "$n" "event=click item=$held " 0 "$held: the finger that was replaced clicks nothing" || rc=1
+    expect_ev "$n" 'event=touch state=replaced held=0 by=1( |$)' 1 'the journal says a held finger was replaced' || rc=1
+    n=$(log_n); finput tap "$hx" "$hy" 120; sleep "$pause"
+    expect_ev "$n" "event=click item=$held button=left source=touch( |\$)" 1 "$held: the next tap after the two fingers is a click" || rc=1
     # --- no area: strip, blank ----------------------------------------------------------------------------------------------------
     local strip blank
     strip=$(python3 "$here/lib/hitaim.py" strip "$PANEL_LOG" "$out") && blank=$(python3 "$here/lib/hitaim.py" blank "$PANEL_LOG" "$out") || { echo 'FAIL: no strip/blank aim'; return 1; }

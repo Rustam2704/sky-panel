@@ -74,7 +74,7 @@ impl CursorSurface {
     }
 }
 
-/// The first touch point (Qt synthesises mouse events from it; other fingers are ignored while it is down).
+/// The touch point the panel follows: one finger is its pointer. The newest finger is that one ([`SeatDevices::finger_down`]).
 struct TouchPoint {
     id: i32,
     surface: WlSurface,
@@ -100,6 +100,18 @@ pub struct SeatDevices {
 }
 
 impl SeatDevices {
+    /// A finger came down: it is the panel's touch point from now on. Returned: the finger that was the point until now, whose press
+    /// ends without a click.
+    ///
+    /// Qt follows the first finger and ignores the others while it is down. That rule needs the first finger's `up`, and only the
+    /// compositor can say it: a `down` it always sends, the `up` of the same finger it may keep (KWin gives a release to no client
+    /// when an effect, the window chooser or a window being moved took the touch after the press went out, and sends no `cancel`
+    /// for it). A panel that waits for that `up` hears no finger again until it is restarted, so it waits for nothing: the `down`
+    /// that arrives is the newest word about the glass, and the press it finds is over.
+    fn finger_down(&mut self, point: TouchPoint) -> Option<TouchPoint> {
+        self.primary.replace(point)
+    }
+
     pub(crate) fn pressed(&mut self, serial: u32) {
         self.press_serial = serial;
         self.interaction_serial = serial;
@@ -526,12 +538,14 @@ impl KeyboardHandler for App {
 
 impl TouchHandler for App {
     fn down(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, serial: u32, _: u32, surface: WlSurface, id: i32, position: (f64, f64)) {
-        if self.seat.primary.is_some() {
-            return;
-        }
         self.seat.pressed(serial);
         self.tray_serial(serial);
-        self.seat.primary = Some(TouchPoint { id, surface: surface.clone(), pos: position });
+        if let Some(held) = self.seat.finger_down(TouchPoint { id, surface: surface.clone(), pos: position }) {
+            // said in the journal: a finger that rests on the glass and a release that never came look the same from here
+            crate::log::info("touch", &[("state", "replaced"), ("held", &held.id.to_string()), ("by", &id.to_string())]);
+            self.deliver(&held.surface, Source::Touch, Ev::Cancel);
+            self.deliver(&held.surface, Source::Touch, Ev::Leave);
+        }
         self.deliver(&surface, Source::Touch, Ev::Motion(position));
         self.deliver(&surface, Source::Touch, Ev::Button { button: Button::Left, down: true, pos: position });
     }
