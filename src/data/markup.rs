@@ -1,5 +1,7 @@
 //! Markup written by another program (a command item's output, a tray item's title and tooltip) made into our text. Tags are dropped
-//! and the common entities decoded, each once; a `<` that opens no tag and a tag without its closing `>` are text.
+//! and the common entities decoded, each once; a `<` that opens no tag and a tag without its closing `>` are text. A tag is a name
+//! that is known (Qt's rich text and the command output format), so that `<user@host>`, `<defunct>` or `vector<int>` keep their
+//! words; comments, `<!doctype` and `<?xml` are markup too.
 
 /// What the text is made for.
 #[derive(Clone, Copy)]
@@ -85,8 +87,37 @@ fn scan(rich: &str, shape: Shape) -> String {
     out
 }
 
+/// `QTextHTMLElements` of Qt's `qtexthtmlparser_p.h`, then the tags of the command output format.
+const TAGS: &[&str] = &[
+    "qt", "body", "a", "em", "i", "big", "small", "strong", "b", "cite", "address", "var", "dfn", "h1", "h2", "h3", "h4", "h5", "h6", "p",
+    "center", "font", "ul", "ol", "li", "code", "tt", "kbd", "samp", "img", "br", "hr", "sub", "sup", "pre", "blockquote", "head", "div",
+    "span", "dl", "dt", "dd", "u", "s", "del", "nobr", "table", "tr", "td", "th", "thead", "tbody", "tfoot", "caption", "html", "style",
+    "title", "meta", "link", "script",
+    "txt", "tool", "click", "css", "frames", "size",
+];
+
+/// The length of the longest name of [`TAGS`]: no more of a name is read.
+const LONGEST: usize = {
+    let (mut longest, mut i) = (0, 0);
+    while i < TAGS.len() {
+        if TAGS[i].len() > longest {
+            longest = TAGS[i].len();
+        }
+        i += 1;
+    }
+    longest
+};
+
+/// `after`: what follows a `<`. A known name, closing or not, ended by `>`, `/` or white space; or a comment or a declaration.
 fn is_tag_start(after: &str) -> bool {
-    after.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?'))
+    let starts = |prefix: &str| after.as_bytes().get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix.as_bytes()));
+    if starts("!--") || starts("!doctype") || starts("?xml") {
+        return true;
+    }
+    let name = after.strip_prefix('/').unwrap_or(after);
+    let len = name.bytes().take(LONGEST + 1).take_while(u8::is_ascii_alphanumeric).count();
+    let (name, rest) = name.split_at(len);
+    rest.bytes().next().is_some_and(|c| matches!(c, b'>' | b'/') || c.is_ascii_whitespace()) && TAGS.iter().any(|tag| tag.eq_ignore_ascii_case(name))
 }
 
 /// `tag`: what stands between `<` and `>`. `br` in any letter case, alone, self-closed or with attributes.
@@ -128,7 +159,7 @@ mod tests {
         assert_eq!(one_line("<<x"), "<<x");
         assert_eq!(one_line("1 < 2 <i>and</i> 3 > 2"), "1 < 2 and 3 > 2");
         assert_eq!(one_line("&&amp;&lt;&nosuchentity;&"), "&&<&nosuchentity;&");
-        for marks in ["<".repeat(200_000) + &"&".repeat(200_000), "<a".repeat(200_000)] {
+        for marks in ["<".repeat(200_000) + &"&".repeat(200_000), "<a".repeat(200_000), "<a/".repeat(200_000)] {
             assert_eq!(one_line(&marks), marks);
             assert_eq!(lines(&marks), marks);
         }
@@ -151,7 +182,22 @@ mod tests {
         assert_eq!(one_line("1 < 2 <br> 3"), "1 < 2 3");
         assert_eq!(one_line("a<b>c</b>"), "ac");
         assert!(!is_tag_start(" 2"));
+        assert!(!is_tag_start("int>"));
+        assert!(!is_tag_start("b@host>"));
+        assert!(!is_tag_start("!x>"));
         assert!(is_tag_start("b>"));
+        assert!(is_tag_start("/SPAN>"));
+        assert!(is_tag_start("!DOCTYPE html>"));
+        assert!(is_tag_start("?xml version=\"1.0\"?>"));
+    }
+
+    #[test]
+    fn a_word_in_angle_brackets_that_is_no_tag_stays() {
+        for text in ["Name <user@host>", "<defunct>", "vector<int>", "a </x> b"] {
+            assert_eq!(lines(text), text);
+            assert_eq!(one_line(text), text);
+        }
+        assert_eq!(one_line("<b>a</SPAN><br/><font color=\"red\">b<!-- c -->"), "ab");
     }
 
     #[test]
@@ -164,7 +210,7 @@ mod tests {
     #[test]
     fn lines_reads_every_spelling_of_a_line_break() {
         assert_eq!(lines("a<BR>b<br/>c<br />d<Br class=\"x\">e\nf"), "a\nb\nc\nd\ne\nf");
-        assert_eq!(lines("a<break>b"), "ab");
+        assert_eq!(lines("a<break>b"), "a<break>b");
         assert_eq!(lines(" <br> a <br> "), "a");
     }
 
