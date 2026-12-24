@@ -152,9 +152,9 @@ pub struct Live {
 fn command_specs(cfg: &Config) -> Vec<Spec> {
     cfg.items
         .iter()
-        .filter(|i| i.kind == settings::Kind::Command && i.visible)
-        .filter_map(|i| {
-            let key = settings::safe_key(i.id.as_deref().unwrap_or(""));
+        .zip(settings::item_keys(cfg))
+        .filter(|(i, _)| i.kind == settings::Kind::Command && i.visible)
+        .filter_map(|(i, key)| {
             let exec = i.exec.clone()?;
             (!key.is_empty()).then(|| Spec { key, exec, period_ms: i.period.unwrap_or(1000).clamp(i64::from(crate::data::command::MIN_PERIOD_MS), i64::from(crate::data::command::MAX_PERIOD_MS)) as u32 })
         })
@@ -655,5 +655,18 @@ mod tests {
         let placed = Placed::from(crate::layout::Rect { x: 0.0, y: 0.0, w: 50.0, h: 30.0 });
         assert!(live.make_item("clock", placed, 1.0, 1.0).is_some());
         assert!(live.make_item("date", placed, 1.0, 1.0).is_some());
+    }
+
+    /// The command of an item runs under the key the panel looks its output up by, also when two ids give one key.
+    #[test]
+    fn a_command_runs_under_the_key_of_its_item() {
+        let loader = Env { fc: &SystemFcMatch, cwd: "/".into() };
+        let raw = pyvalue::parse(r#"{"items": [{"kind": "command", "id": "c a", "exec": "one"}, {"kind": "command", "id": "c+a", "exec": "two"}, {"kind": "command", "id": "cpu", "exec": "three"}]}"#).expect("json");
+        let cfg = settings::validate(&raw, false, &loader).expect("valid");
+        let rows = settings::effective(&cfg, &Value::Object(Vec::new()), &settings::DesktopDirs { dirs: Vec::new() }).expect("effective");
+        let specs = command_specs(&cfg);
+        assert_eq!(specs.iter().map(|s| s.exec.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
+        assert_eq!(specs.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), rows.iter().filter(|r| r.kind == "command").map(|r| r.key.as_str()).collect::<Vec<_>>());
+        assert!(specs.iter().enumerate().all(|(n, s)| specs[..n].iter().all(|other| other.key != s.key)));
     }
 }

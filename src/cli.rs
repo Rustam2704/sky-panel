@@ -21,8 +21,8 @@ use rustix::fs::{FlockOperation, flock};
 
 use crate::settings::pyvalue::{self, Value, parse_py_int_wide, py_str_repr, round_half_even};
 use crate::settings::{
-    Config, Env, FcMatch, SettingsError, SystemFcMatch, config_dir, default_doc_raw, default_items_raw, default_look_raw, is_hex_colour,
-    load_value_file, resolve_font, safe_key, validate,
+    BUILTIN_ORDER, Config, Env, FcMatch, KeyOf, OWN_KINDS, SettingsError, SystemFcMatch, config_dir, default_doc_raw, default_items_raw,
+    default_look_raw, is_hex_colour, load_value_file, resolve_font, safe_key, unique_keys, validate,
 };
 
 /// The commands of `valid_commands`, in the original's order (the text of the "unknown command" error).
@@ -116,6 +116,11 @@ fn truthy(v: Option<&Value>) -> bool {
 /// `it.get("id") == target or it.get("kind") == target`.
 fn matches_target(it: &Value, target: &str) -> bool {
     it.get("id").and_then(Value::as_str) == Some(target) || it.get("kind").and_then(Value::as_str) == Some(target)
+}
+
+/// An own item: a command, a launcher or a gap.
+fn is_own(it: &Value) -> bool {
+    it.get("kind").and_then(Value::as_str).is_some_and(|k| OWN_KINDS.contains(&k))
 }
 
 fn kind_repr(it: &Value) -> String {
@@ -410,24 +415,33 @@ fn handle_adopt_order(d: &mut Value, ids_val: Option<&str>) -> R<()> {
             wanted.insert(key, pos);
         }
     }
-    let key_of = |item: &Value| -> String {
-        match item.get("id") {
-            Some(id) if id.truthy() => safe_key(&id.py_str()),
-            _ => item.get("kind").map_or_else(String::new, Value::py_str),
-        }
-    };
     let items = items_vec(d);
+    let id_of = |item: &Value| item.get("id").filter(|id| id.truthy()).map(Value::py_str);
+    let names: Vec<KeyOf> = items
+        .iter()
+        .map(|item| match id_of(item).filter(|_| is_own(item)) {
+            Some(id) => KeyOf::Id(id),
+            None => KeyOf::Kind(item.get("kind").map_or_else(String::new, Value::py_str)),
+        })
+        .collect();
+    let mut keys = unique_keys(&names);
+    for (key, item) in keys.iter_mut().zip(&items) {
+        // a built-in item with an id (the tray icon on the bar) goes by it here
+        if let Some(id) = id_of(item).filter(|_| !is_own(item)) {
+            *key = safe_key(&id);
+        }
+    }
     let mut result = items.clone();
     let mut start = 0usize;
     for end in 0..=items.len() {
         if end < items.len() && !truthy(items[end].get("fixed")) {
             continue;
         }
-        let positions: Vec<usize> = (start..end).filter(|&i| wanted.contains_key(key_of(&items[i]).as_str())).collect();
-        let mut ordered: Vec<&Value> = positions.iter().map(|&i| &items[i]).collect();
-        ordered.sort_by_key(|it| wanted.get(key_of(it).as_str()).copied().unwrap_or(0));
-        for (pos, item) in positions.iter().zip(ordered) {
-            result[*pos] = item.clone();
+        let positions: Vec<usize> = (start..end).filter(|&i| wanted.contains_key(keys[i].as_str())).collect();
+        let mut ordered = positions.clone();
+        ordered.sort_by_key(|&i| wanted.get(keys[i].as_str()).copied().unwrap_or(0));
+        for (pos, from) in positions.iter().zip(ordered) {
+            result[*pos] = items[from].clone();
         }
         start = end + 1;
     }
@@ -461,6 +475,15 @@ fn handle_add(d: &mut Value, kind: Option<&str>, kv_args: &[(String, String)], e
             }
             if existing_ids.iter().any(|e| e.as_str() == Some(id)) {
                 return fail(format!("duplicate id {}", py_str_repr(id)));
+            }
+            // the panel knows the item by its key: the id with every character but A-Z a-z 0-9 _ . - replaced
+            let key = safe_key(id);
+            if BUILTIN_ORDER.contains(&key.as_str()) {
+                return fail(format!("id {} is the name of a built-in item, choose another", py_str_repr(id)));
+            }
+            let same = items_vec(d).iter().filter(|it| is_own(it)).filter_map(|it| it.get("id").map(Value::py_str)).find(|e| safe_key(e) == key);
+            if let Some(other) = same {
+                return fail(format!("id {} differs from id {} only in characters that count as the same, choose another", py_str_repr(id), py_str_repr(&other)));
             }
             id.to_string()
         }
@@ -1171,5 +1194,35 @@ mod tests {
         assert_eq!(parse_bool(" YES "), Ok(true));
         assert_eq!(parse_bool("Off"), Ok(false));
         assert_eq!(parse_bool("maybe").unwrap_err(), "invalid boolean: 'maybe'");
+    }
+
+    #[test]
+    fn add_refuses_an_id_whose_key_is_taken() {
+        let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
+        let mut d = Value::Object(Vec::new());
+        let mut add = |kind: &str, id: &str| {
+            let args = [("id", id), ("exec", "date"), ("app", "kitty")].map(|(k, v)| (k.to_string(), v.to_string()));
+            match handle_add(&mut d, Some(kind), &args, &env) {
+                Ok(_) => Ok(()),
+                Err(Fail::Exit(why) | Fail::Crash(why)) => Err(why),
+            }
+        };
+        for (kind, id) in [("command", "cpu"), ("command", "clock"), ("launcher", "layout"), ("gap", "gpu")] {
+            assert_eq!(add(kind, id), Err(format!("id '{id}' is the name of a built-in item, choose another")));
+        }
+        assert_eq!(add("command", "c a"), Ok(()));
+        assert_eq!(add("command", "c+a"), Err("id 'c+a' differs from id 'c a' only in characters that count as the same, choose another".into()));
+        assert_eq!(add("command", "c a"), Err("duplicate id 'c a'".into()));
+        assert_eq!(add("command", "c-a"), Ok(()));
+        assert_eq!(add("command", "cpu2"), Ok(()));
+    }
+
+    #[test]
+    fn adopt_order_moves_two_items_of_one_key_each_by_its_own() {
+        let item = |kind: &str, id: Option<&str>| Value::Object([("kind", Some(kind)), ("id", id)].into_iter().filter_map(|(k, v)| Some((k.to_string(), Value::Str(v?.to_string())))).collect());
+        let items = vec![item("command", Some("c a")), item("clock", None), item("command", Some("c+a")), item("sni", Some("telegram"))];
+        let mut d = Value::Object(vec![("items".into(), Value::List(items.clone()))]);
+        assert!(handle_adopt_order(&mut d, Some("c_a-2,telegram,clock,c_a")).is_ok());
+        assert_eq!(items_vec(&mut d), [2, 3, 1, 0].map(|n: usize| items[n].clone()));
     }
 }

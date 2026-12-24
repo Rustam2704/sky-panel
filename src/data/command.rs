@@ -285,7 +285,7 @@ fn read_snapshot(path: &str) -> Option<Snapshot> {
 /// One visible `command` item of `panel.json` (`CommandPanel.__init__`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
-    /// the widget key (`safe_key(id)`, `command_key`)
+    /// the widget key (`settings::item_keys`, `command_key`)
     pub key: String,
     pub exec: String,
     pub period_ms: u32,

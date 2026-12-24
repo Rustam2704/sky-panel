@@ -108,7 +108,7 @@ pub fn render_text(engine: &mut TextEngine, run: &Run, style: &TextStyle, origin
 /// The settings of one command item that the scene knows (`EffItem` + the command's `Config` row).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setup {
-    /// the widget key (`safe_key(id)`)
+    /// the widget key (`settings::item_keys`)
     pub key: String,
     pub period_ms: u32,
     /// `clickCommand` (`sh -c`, INP-007); empty = none

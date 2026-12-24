@@ -1040,6 +1040,52 @@ pub fn safe_key(item_id: &str) -> String {
     item_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect()
 }
 
+/// What the widget key of an item is made of.
+pub(crate) enum KeyOf {
+    /// a built-in item: its kind is its key
+    Kind(String),
+    /// an own item: the `safe_key` of its id
+    Id(String),
+}
+
+/// The widget keys of the items of one panel, in their order; the only place where a key is given. No two items have the same one:
+/// the panel finds an item, its picture and its command by the key. An own item whose key is taken, by a built-in kind (`cpu`) or by an
+/// id before it that differs only in replaced characters (`c a`, `c+a` -> `c_a`), gets the key with a number, `c_a-2`; the ids in the
+/// file stay as they are. An empty id has no key ("").
+pub(crate) fn unique_keys(items: &[KeyOf]) -> Vec<String> {
+    let wanted: Vec<String> = items
+        .iter()
+        .map(|i| match i {
+            KeyOf::Kind(kind) => kind.clone(),
+            KeyOf::Id(id) => safe_key(id),
+        })
+        .collect();
+    let mut given: Vec<String> = Vec::with_capacity(items.len());
+    for (item, key) in items.iter().zip(&wanted) {
+        let free = |k: &String| !BUILTIN_ORDER.contains(&k.as_str()) && !given.contains(k);
+        let key = match item {
+            // a numbered key that is somebody's own stays theirs
+            KeyOf::Id(_) if !key.is_empty() && !free(key) => (2u64..).map(|n| format!("{key}-{n}")).find(|k| free(k) && !wanted.contains(k)).unwrap_or_default(),
+            _ => key.clone(),
+        };
+        given.push(key);
+    }
+    given
+}
+
+/// [`unique_keys`] of the items of a configuration.
+pub fn item_keys(cfg: &Config) -> Vec<String> {
+    let names: Vec<KeyOf> = cfg
+        .items
+        .iter()
+        .map(|i| match &i.kind {
+            Kind::Command | Kind::Launcher | Kind::Gap => KeyOf::Id(i.id.clone().unwrap_or_default()),
+            Kind::Builtin(kind) => KeyOf::Kind(kind.clone()),
+        })
+        .collect();
+    unique_keys(&names)
+}
+
 /// Where `.desktop` files are looked up (`$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`).
 pub struct DesktopDirs {
     pub dirs: Vec<PathBuf>,
@@ -1165,7 +1211,7 @@ fn strip_desktop_suffix(app: &str) -> String {
 /// `effective(cfg)`: the rows of the panel for the layout.
 pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<Vec<EffItem>, SettingsError> {
     let mut out = Vec::new();
-    for item in &cfg.items {
+    for (item, key) in cfg.items.iter().zip(item_keys(cfg)) {
         let item_v = item.to_value();
         let lk = look(LookOf::Item(&item_v), cfg, theme)?;
         let mut gap = match lk.get("gap") {
@@ -1182,7 +1228,7 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             visible: item.visible,
             gap,
             scale,
-            key: String::new(),
+            key,
             tray: None,
             width: None,
             app: (item.kind.name() == "sni").then(|| item.app.clone()).flatten(),
@@ -1193,13 +1239,8 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             week_numbers: item.week_numbers,
             menu_icons: item.menu_icons.clone(),
         };
-        if matches!(item.kind, Kind::Command | Kind::Launcher | Kind::Gap) {
-            row.key = safe_key(item.id.as_deref().unwrap_or(""));
-            if row.key.is_empty() {
-                continue;
-            }
-        } else {
-            row.key = item.kind.name().to_string();
+        if row.key.is_empty() {
+            continue;
         }
         row.tray = item.tray;
         match item.kind {
@@ -1356,5 +1397,24 @@ mod tests {
         SystemFcMatch::clear_cache();
         assert_eq!(fc.cached("CustomTestFont"), None);
         assert_eq!(fc.cached("MockFamily"), None);
+    }
+
+    /// Own items whose ids give the key of a built-in item or of each other, as an older panel.json can have them: every item has a key
+    /// of its own, and the ids stay as they are.
+    #[test]
+    fn no_two_items_have_the_same_key() {
+        let env = Env { fc: &SystemFcMatch, cwd: PathBuf::from("/") };
+        let own = |id: &str| format!(r#"{{"kind": "command", "id": "{id}", "exec": "echo {id}"}}"#);
+        let ids = ["cpu", "c a", "c+a", "c_a-2", "c1"];
+        let raw = format!(r#"{{"items": [{{"kind": "cpu", "visible": false}}, {}, {{"kind": "gap", "id": "gpu", "width": 9}}]}}"#, ids.map(own).join(", "));
+        let cfg = validate(&pyvalue::parse(&raw).expect("json"), false, &env).expect("valid");
+        assert_eq!(cfg.items.iter().filter(|i| i.kind == Kind::Command).filter_map(|i| i.id.as_deref()).collect::<Vec<_>>(), ids);
+        let rows = effective(&cfg, &Value::Object(Vec::new()), &DesktopDirs { dirs: Vec::new() }).expect("effective");
+        assert_eq!(rows.iter().filter(|r| r.kind == "command").map(|r| r.key.as_str()).collect::<Vec<_>>(), ["cpu-2", "c_a", "c_a-3", "c_a-2", "c1"]);
+        assert_eq!(rows.iter().find(|r| r.kind == "gap").map(|r| r.key.as_str()), Some("gpu-2"));
+        assert!(rows.iter().filter(|r| BUILTIN_ORDER.contains(&r.kind.as_str())).all(|r| r.key == r.kind));
+        let keys: std::collections::HashSet<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys.len(), rows.len());
+        assert_eq!(item_keys(&cfg), rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>());
     }
 }
