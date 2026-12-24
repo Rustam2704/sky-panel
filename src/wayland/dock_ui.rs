@@ -191,6 +191,15 @@ impl DockUi {
         out
     }
 
+    /// Drops a drag that ends without a release and names the dock whose look changes with it: [`DockUi::open_map`] stops listing
+    /// the dragged slot. `None`: no drag was under way.
+    fn cancel_drag(&mut self) -> Option<TargetId> {
+        if !self.drag.cancel() {
+            return None;
+        }
+        self.drag_target.clone()
+    }
+
     fn arm(&mut self, target: &TargetId, kind: TimerKind) {
         self.cancel(target, kind);
         let Some(handle) = &self.handle else { return };
@@ -1287,13 +1296,12 @@ impl App {
 
     /// The gesture ended without a release of the button: the order goes back to what it was before it and nothing is written.
     fn dock_cancel_drag(&mut self) {
-        if !self.dock.ui.drag.cancel() {
-            return;
+        let Some(TargetId::Dock(output)) = self.dock.ui.cancel_drag() else { return };
+        if let Some(model) = self.dock.model_mut(&output) {
+            model.cancel_move();
         }
-        let Some(TargetId::Dock(output)) = self.dock.ui.drag_target.clone() else { return };
-        if self.dock.model_mut(&output).is_some_and(|m| m.cancel_move()) {
-            self.dock_changed();
-        }
+        // whether or not a row had moved: the slot's light goes out with the drag
+        self.dock_changed();
     }
 
     /// `tasks.syncLaunchers()`: the launcher order the dock shows becomes the launcher list, written through the launcher store (step 3.6); the
@@ -1385,6 +1393,19 @@ fn held_by_pointer(window_rows: usize, rows: usize, pointer: Option<(f64, f64)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_drag_that_moved_nothing_still_puts_the_slot_out() {
+        let mut ui = DockUi::default();
+        let target = TargetId::Dock("DP-1".into());
+        ui.drag.press("w:1".into(), "applications:a.desktop".into(), 0.0);
+        ui.drag_target = Some(target.clone());
+        assert!(matches!(ui.drag.motion(40.0, true), Motion::Started { .. }));
+        assert_eq!(ui.open_map().get("DP-1").map(String::as_str), Some("w:1"));
+        assert_eq!(ui.cancel_drag(), Some(target));
+        assert!(ui.open_map().is_empty());
+        assert_eq!(ui.cancel_drag(), None);
+    }
 
     #[test]
     fn rows_that_went_from_under_the_pointer_keep_the_window_until_the_pointer_is_off_them() {
