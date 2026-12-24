@@ -124,7 +124,7 @@ fn cancel_with_changes_asks_and_discard_restores_the_panel() {
     h.click(670.0 - 16.0 - 96.0 - 8.0 - 50.0, 403.0 + 15.0);
     assert!(h.shell.quit);
     h.shell.shutdown();
-    assert_eq!(h.json()["look"]["text_scale"], serde_json::json!(1.0));
+    assert!(!h.dir.join("sky-desktop/panel.json").exists(), "there was no file: there is none again");
 }
 
 #[test]

@@ -12,15 +12,18 @@
 //! - `set k=v ...`, other verbs by `run`; every change marks the session dirty (:57-60, :63-68);
 //! - `save` (OK / Apply) takes the state as the new snapshot (:71-76);
 //! - a write the helper refused leaves the state as the file has it: one `get` asks for the truth (:25-27, :31-32);
-//! - closing a dirty session restores the snapshot: `restore state=<base64 of the snapshot JSON>` (:81-86). The original detaches that
-//!   command because its runner dies with the page; here it runs before the window exits (a restore the file refuses is logged).
+//! - closing a dirty session undoes the trial edits (:81-86): `panel.json` goes back byte for byte from the copy kept below (or goes away
+//!   when there was none), then one `get` reads it. A file the panel cannot use stays the person's text, not the built-in settings
+//!   shown for it. Only without that copy (it could not be written, or is not one) the effective state is sent back:
+//!   `restore state=<base64 of the snapshot JSON>`, as the original does. The original detaches that command because its runner dies
+//!   with the page; here all of it runs before the window exits (a restore that fails is logged).
 //!
 //! A window that is killed or crashes never reaches that close (P8-3). So the session keeps the file's state "before the trial edits"
 //! beside `panel.json` (`panel.json.before-trial`): written when the session turns dirty (the first trial edit), removed when it turns
 //! clean again (`save`, or a `close` whose restore went through). The file exists exactly while unsaved trial edits may be in
-//! `panel.json`. [`restore_trial_backup`] puts it back; it is idempotent and is run by whoever sees that no window is alive: the panel
-//! the moment the window ends (`settingswin::restore_when_the_window_ends`), the start of the next window, the start of the panel
-//! (`settingswin::restore_after_dead_window`).
+//! `panel.json`. [`restore_trial_backup`] puts it back; it is idempotent and is run by the window that closes a dirty session and by
+//! whoever sees that no window is alive: the panel the moment the window ends (`settingswin::restore_when_the_window_ends`), the start
+//! of the next window, the start of the panel (`settingswin::restore_after_dead_window`).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -95,8 +98,8 @@ pub fn has_trial_backup(dir: &Path) -> bool {
 }
 
 /// Puts `panel.json` back from the snapshot and removes the snapshot; `Ok(false)` when there is none (nothing to do). Idempotent: an
-/// interruption between the two steps is finished by the next call. The caller makes sure no settings window is alive (it holds the
-/// window's single-instance lock); the write itself is under `panel.lock`, like every other write of the file.
+/// interruption between the two steps is finished by the next call. The caller is the settings window itself or holds the window's
+/// single-instance lock (no window is alive); the write itself is under `panel.lock`, like every other write of the file.
 pub fn restore_trial_backup(dir: &Path) -> io::Result<bool> {
     let snapshot_path = dir.join(BACKUP_NAME);
     let snapshot = match fs::read(&snapshot_path) {
@@ -239,13 +242,32 @@ impl Session {
         self.saved = Some(self.state.clone());
     }
 
-    /// The end of the session (Component.onDestruction): unsaved changes are restored from the snapshot.
+    /// The end of the session (Component.onDestruction): unsaved changes are undone, `panel.json` is again what it was before them.
     pub fn close(&mut self) {
         if !self.dirty {
             return;
         }
-        let Some(saved) = self.saved.clone() else { return };
-        let json = serde_json::to_string(&saved).unwrap_or_default();
+        match restore_trial_backup(&self.config_dir) {
+            Ok(true) => {
+                self.dirty = false;
+                self.exec(&["get".to_string()]);
+            }
+            // the first trial edit could not keep the file
+            Ok(false) => self.restore_saved(),
+            Err(e) => {
+                crate::log::error("settings-restore", &[("error", &e.to_string())]);
+                // what was there was no copy of the file and is gone; a copy that stayed is put back by the next window or panel start
+                if e.kind() == ErrorKind::InvalidData {
+                    self.restore_saved();
+                }
+            }
+        }
+    }
+
+    /// The way back without a copy of the file: the effective state of before the trial edits is written.
+    fn restore_saved(&mut self) {
+        let Some(saved) = &self.saved else { return };
+        let json = serde_json::to_string(saved).unwrap_or_default();
         let cmd = vec!["restore".to_string(), format!("state={}", b64_encode(json.as_bytes()))];
         if self.exec(&cmd) {
             self.dirty = false;
@@ -328,7 +350,7 @@ pub mod tests {
         assert_eq!(s.error, None);
         assert_eq!(read_json(&dir)["look"]["text_scale"], serde_json::json!(1.15));
         s.close();
-        assert_eq!(read_json(&dir)["look"]["text_scale"], serde_json::json!(1.0), "the close restores the snapshot (the default scale) too");
+        assert!(!dir.join("sky-desktop/panel.json").exists(), "the close restores too: there was no file, there is none again");
     }
 
     // P8-4: one value of the wrong type makes the whole file the built-in panel; the first write keeps the person's file beside
@@ -484,6 +506,61 @@ pub mod tests {
         s.close();
         assert!(!backup_file(&dir).exists(), "Cancel settles the edits");
         assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#112233"));
+    }
+
+    #[test]
+    fn closing_after_a_trial_edit_leaves_an_unusable_panel_json_as_the_person_wrote_it() {
+        for broken in [r#"{"items": [], "look": {"text_scale": "big"}}"#, "{ not json"] {
+            let (mut s, dir) = temp_session(Some(broken));
+            s.set(&[("look.accent".into(), Some("#112233".into()))]);
+            assert_eq!(s.error, None);
+            assert!(s.dirty);
+            s.close();
+            assert!(!s.dirty);
+            assert_eq!(std::fs::read_to_string(dir.join("sky-desktop/panel.json")).unwrap_or_default(), broken);
+            assert!(!backup_file(&dir).exists());
+        }
+    }
+
+    #[test]
+    fn closing_after_a_trial_edit_without_a_panel_json_leaves_none() {
+        let (mut s, dir) = temp_session(None);
+        s.set(&[("look.accent".into(), Some("#112233".into()))]);
+        assert!(dir.join("sky-desktop/panel.json").exists());
+        s.close();
+        assert!(!s.dirty);
+        assert!(s.look()["accent"].is_null(), "the state is read again");
+        assert!(!dir.join("sky-desktop/panel.json").exists());
+    }
+
+    // the copy of the file is missing or is not one: the state of before the edits is written back instead
+    #[test]
+    fn closing_without_a_usable_snapshot_still_rolls_the_edit_back() {
+        for garbage in [None, Some("garbage")] {
+            let (mut s, dir) = temp_session(Some(r##"{"items": [], "look": {"accent": "#abcdef"}}"##));
+            s.set(&[("look.accent".into(), Some("#112233".into()))]);
+            match garbage {
+                Some(text) => std::fs::write(backup_file(&dir), text).unwrap_or_default(),
+                None => std::fs::remove_file(backup_file(&dir)).unwrap_or_default(),
+            }
+            s.close();
+            assert!(!s.dirty);
+            assert_eq!(read_json(&dir)["look"]["accent"], serde_json::json!("#abcdef"));
+            assert!(!backup_file(&dir).exists());
+        }
+    }
+
+    #[test]
+    fn closing_after_apply_and_a_second_edit_brings_the_applied_bytes_back() {
+        let (mut s, dir) = temp_session(None);
+        let cfg = dir.join("sky-desktop/panel.json");
+        s.set(&[("look.accent".into(), Some("#112233".into()))]);
+        s.save();
+        let applied = std::fs::read(&cfg).unwrap_or_default();
+        assert!(!applied.is_empty());
+        s.set(&[("look.light".into(), Some("#445566".into()))]);
+        s.close();
+        assert_eq!(std::fs::read(&cfg).unwrap_or_default(), applied);
     }
 
     #[test]
