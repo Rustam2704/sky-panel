@@ -165,7 +165,7 @@ pub struct Slot {
     /// Fixed glyph image: apple (70 ref px box over a 62 slot), power (60 ref px, overflows right), launcher icon. Also the place of
     /// the wifi item's text glyph in the phone state: as wide as the text, as high as the slot.
     pub glyph: Option<Rect>,
-    /// Where a click is taken (`MouseArea`).
+    /// Where a click is taken (`MouseArea`): the slot, for an item with a stock tray slot in front of it from that slot's left edge.
     pub hit: Option<Rect>,
     /// Sub-areas: the workspace strip digits, the dock icons.
     pub cells: Vec<Rect>,
@@ -418,12 +418,14 @@ pub fn layout(items: &[EffItem], p: &Params) -> Layout {
     }
     let cells = arrange_row(&hints, SPACING, grid_width);
 
-    let mut slots = Vec::with_capacity(n);
+    let mut slots: Vec<Slot> = Vec::with_capacity(n);
     for (mut d, c) in drafts.into_iter().zip(&cells) {
         d.slot.rect.x = INSET + c.x;
         d.slot.rect.w = c.width;
         d.slot.cell = c.cell;
-        finish_slot(&mut d, p);
+        // the stock tray slot of an item stands right before it
+        let tray = slots.last().filter(|s| matches!(s.kind, SlotKind::Tray(_))).map(|s| s.rect);
+        finish_slot(&mut d, tray, p);
         slots.push(d.slot);
     }
     Layout { slots, grid_width }
@@ -490,8 +492,8 @@ fn panel_spacer_optimal_sizes(drafts: &[Draft], containers: &[SizeHints], root_w
         .collect()
 }
 
-/// Picture, glyph and hit rectangles of a slot whose rect is final.
-fn finish_slot(d: &mut Draft, p: &Params) {
+/// Picture, glyph and hit rectangles of a slot whose rect is final. `tray`: the stock tray slot in front of the item.
+fn finish_slot(d: &mut Draft, tray: Option<Rect>, p: &Params) {
     let r = d.slot.rect;
     let Some(item) = d.item.clone() else {
         d.slot.hit = Some(r);
@@ -554,9 +556,11 @@ fn finish_slot(d: &mut Draft, p: &Params) {
                 let w = (p.fallback_width)(&item.key);
                 d.slot.glyph = (w > 0.0).then(|| Rect { x: centre_x(w), y: r.y, w, h: r.h });
             }
-            // the shared MouseArea spans the tray slot to the left (`width: compact.width + trayComp / 1.4`)
-            let tray = m.tray_comp / REF;
-            d.slot.hit = Some(Rect { x: r.x - tray, y: r.y, w: r.w + tray, h: r.h });
+            // the shared MouseArea spans the tray slot to the left. The original adds the constant `trayComp / 1.4` (30 px, the wifi
+            // item's 31.4: a tray slot of 26 and the 4 px between); without a battery its tray slot is 4 px and the constant reaches
+            // over the item before it
+            let left = tray.map_or(r.x, |t| t.x);
+            d.slot.hit = Some(Rect { x: left, y: r.y, w: r.right() - left, h: r.h });
         }
     }
 }
@@ -666,6 +670,26 @@ mod tests {
                 assert!(next - glyph.right() < 10.5, "gap {gap} x{scale}: {} px of nothing after the glyph", next - glyph.right());
                 let hit = wifi.hit.expect("hit");
                 assert!(hit.x <= glyph.x && hit.right() + 0.5 >= glyph.right());
+            }
+        }
+    }
+
+    /// The area of an item with a tray slot in front starts where that slot starts: 30 px before the item with a battery (what the
+    /// original's constant is), 8 without one, so that the whole weather picture stays the weather's.
+    #[test]
+    fn the_area_of_the_battery_ends_where_the_item_before_it_begins() {
+        use crate::wayland::input::HitTable;
+        for (battery, reach) in [(26.0, 30.0), (4.0, 8.0)] {
+            let l = lay(&[item("weather", 12, 1.0), item("battery", 12, 1.0), item("audio", 12, 1.0)], false, TrayWidths { battery, ..TrayWidths::default() });
+            let (tray, slot_b) = (slot(&l, "tray-battery").rect, slot(&l, "battery"));
+            let hit = slot_b.hit.expect("hit");
+            assert_eq!((hit.x, slot_b.rect.x - hit.x), (tray.x, reach), "battery tray {battery}");
+            assert!((hit.right() - slot_b.rect.right()).abs() < 1e-9);
+            let table = HitTable::from_layout(&l.slots);
+            let picture = slot(&l, "weather").picture.expect("picture");
+            for i in 0..picture.w as usize {
+                let at = table.at((picture.x + i as f64, 20.0)).map(|n| table.areas[n].key.as_str());
+                assert_eq!(at, Some("weather"), "battery tray {battery}: {i} px into the picture");
             }
         }
     }
