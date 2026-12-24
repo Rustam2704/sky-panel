@@ -26,7 +26,9 @@ use crate::data::runapp;
 use crate::dbus::telegram_toggle::{self, Toggled};
 use crate::data::tasks::{Key, TopRow};
 use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
-use crate::items::dock_click::{application_click, click_slot, menu_entries, menu_request, tray_item_of_launcher, MenuEntry, MenuId, Request, TargetId};
+use crate::items::dock_click::{
+    application_click, application_occupant, click_slot, menu_entries, menu_request, tray_item_of_launcher, MenuEntry, MenuId, Occupant, Request, TargetId,
+};
 use crate::items::dock_drag::{self, Drag, Motion};
 use crate::items::dock_list::{self as list, Act, ListModel, HIDE_DELAY_MS, SHOW_DELAY_MS};
 use crate::log;
@@ -277,29 +279,35 @@ impl App {
             }
             TargetId::Application(id) => {
                 let preferred = self.dock.ui.list_outputs.get(target).and_then(|output| self.panels.iter().position(|p| p.output_name.as_deref() == Some(output)));
-                let at = preferred.or_else(|| self.panels.iter().position(|p| p.areas().iter().any(|a| a.kind == "sni" && self.inputs.items.iter().any(|i| i.key == a.key && i.app.as_deref() == Some(id)))))?;
-                self.panels[at].areas().iter().find(|a| a.kind == "sni" && self.inputs.items.iter().any(|i| i.key == a.key && i.app.as_deref() == Some(id))).map(|a| (at, a.slot))
+                let at = preferred.or_else(|| (0..self.panels.len()).find(|&at| self.application_rect(at, id).is_some()))?;
+                self.application_rect(at, id).map(|rect| (at, rect))
             }
         }
     }
 
-    /// An area of panel `at` as a `DockInteractions` instance and its slot (`None` for the Telegram indicator without a window row);
-    /// `None` when the area is not one of theirs.
-    pub(crate) fn dock_area(&self, at: usize, area: usize) -> Option<(TargetId, Option<Key>)> {
+    /// The rectangle of the indicator of the application `id` on panel `at`.
+    fn application_rect(&self, at: usize, id: &str) -> Option<crate::layout::Rect> {
+        let areas = self.panels.get(at)?.areas();
+        areas.iter().find(|a| a.kind == "sni" && self.inputs.items.iter().any(|i| i.key == a.key && i.app.as_deref() == Some(id))).map(|a| a.slot)
+    }
+
+    /// An area of panel `at` as a `DockInteractions` instance and what stands behind it; `None` when the area is not one of theirs.
+    pub(crate) fn dock_area(&self, at: usize, area: usize) -> Option<(TargetId, Occupant)> {
         let panel = self.panels.get(at)?;
         let a = panel.areas().get(area)?;
         match a.kind.as_str() {
-            "telegram" => Some((TargetId::Telegram, self.dock.telegram_key())),
+            "telegram" => Some((TargetId::Telegram, self.dock.telegram_key().map_or(Occupant::Absent, Occupant::Row))),
             "sni" => {
                 let item = self.inputs.items.iter().find(|i| i.key == a.key)?;
                 let id = item.app.clone()?;
-                let running = item.sni_id.as_deref().is_some_and(|sni_id| self.tray.items_ref().values().any(|d| d.id == sni_id));
-                let key = running.then(|| self.dock.application_key(&id)).flatten();
-                Some((TargetId::Application(id), key))
+                let tray_item = item.sni_id.as_deref().and_then(|sni| self.tray.key_of(sni));
+                let target = TargetId::Application(id.clone());
+                let occupant = application_occupant(self.dock.rows_of(&target), &id, tray_item);
+                Some((target, occupant))
             }
             "dock-slot" => {
                 let output = panel.output_name.clone()?;
-                Some((TargetId::Dock(output), Some(a.owner.clone()?)))
+                Some((TargetId::Dock(output), Occupant::Row(a.owner.clone()?)))
             }
             _ => None,
         }
@@ -325,7 +333,8 @@ impl App {
         for e in effects {
             match e {
                 Effect::Hover { area, enter, source } => {
-                    let Some((target, slot)) = self.dock_area(at, *area) else { continue };
+                    let Some((target, occupant)) = self.dock_area(at, *area) else { continue };
+                    let slot = occupant.into_row();
                     // a finger holding an icon lights it (`rehover`) but does not point at it: the window list is the pointer's
                     if *enter && *source == Source::Touch { continue; }
                     if *enter { self.dock_entered(at, &target, slot) } else { self.dock_left(&target, slot.as_ref()) }
@@ -333,8 +342,8 @@ impl App {
                 Effect::Press { area, button: Button::Left, source } => {
                     if self.dock.ui.drag.active() && self.dock.ui.drag_source != *source { continue; }
                     // `onPressed` (left): `pressAt`, `dragSlot = slot`, `dragMoved = false`; only the dock's slots drag
-                    if let Some((target, slot)) = self.dock_area(at, *area) {
-                        if let (TargetId::Dock(_), Some(slot), Ev::Button { pos, .. }) = (&target, slot, ev) {
+                    if let Some((target, occupant)) = self.dock_area(at, *area) {
+                        if let (TargetId::Dock(_), Some(slot), Ev::Button { pos, .. }) = (&target, occupant.into_row(), ev) {
                             let url = self.dock.rows_of(&target).iter().find(|r| r.key == slot).map_or_else(String::new, |r| r.launcher_url.clone());
                             self.dock.ui.drag.press(slot, url, pos.0);
                             self.dock.ui.drag_target = Some(target);
@@ -347,11 +356,11 @@ impl App {
                 // `onCanceled`: the original saves the order here, this takes it back, as nobody let go of the icon
                 Effect::PressLost { button: Button::Left, source } if self.dock.ui.drag_source == *source => self.dock_cancel_drag(),
                 Effect::Click { area, button, source } => {
-                    let Some((target, slot)) = self.dock_area(at, *area) else { continue };
+                    let Some((target, occupant)) = self.dock_area(at, *area) else { continue };
                     // `onClicked`: the click that ends a drag does nothing
                     let dragged = self.dock.ui.drag_source == *source && self.dock.ui.drag.clicked(*button == Button::Left);
                     if !dragged {
-                        self.dock_click(at, &target, slot, *button, self.seat.force_new());
+                        self.dock_click(at, &target, occupant, *button, self.seat.force_new());
                     }
                 }
                 _ => {}
@@ -385,16 +394,17 @@ impl App {
         // looked up after the leave: applying it may have replaced the table
         let entered = m.entered.as_deref().and_then(|id| self.panels[at].area_of(id));
         if m.source != Source::Touch
-            && let Some((target @ TargetId::Dock(_), slot)) = entered.and_then(|a| self.dock_area(at, a))
+            && let Some((target @ TargetId::Dock(_), occupant)) = entered.and_then(|a| self.dock_area(at, a))
         {
-            self.dock_entered(at, &target, slot);
+            self.dock_entered(at, &target, occupant.into_row());
         }
         // a drag hovers as the pointer does
         if m.source == Source::Pointer { self.dnd_follow(); }
     }
 
     /// `click(slot, button, modifiers)` (`DockInteractions.qml:171-175`). The seat supplies only modifiers actually delivered by Wayland.
-    fn dock_click(&mut self, at: usize, target: &TargetId, slot: Option<Key>, button: Button, force_new: bool) {
+    fn dock_click(&mut self, at: usize, target: &TargetId, occupant: Occupant, button: Button, force_new: bool) {
+        let slot = occupant.row().cloned();
         // `showTimer.stop(); hideList(true)`
         let now = self.dock.ui.now();
         let up = self.dock.ui.dock_list_up(target);
@@ -408,7 +418,7 @@ impl App {
                 let mut selected = self.dock.ui.selected(target);
                 // a dock launcher whose application sits in the tray without a window: the click is a click on its tray item
                 let in_tray = match target {
-                    TargetId::Dock(_) => tray_item_of_launcher(&rows, &ids, slot.as_ref(), force_new, self.tray.live_ids()),
+                    TargetId::Dock(_) => tray_item_of_launcher(&rows, &ids, target, slot.as_ref(), force_new, self.tray.live_items()),
                     _ => None,
                 };
                 let request = match (in_tray, target) {
@@ -416,7 +426,7 @@ impl App {
                         selected = slot.clone();
                         Some(request)
                     }
-                    (None, TargetId::Application(id)) => application_click(&rows, &ids, &mut selected, id, slot.is_some()),
+                    (None, TargetId::Application(id)) => application_click(&rows, &ids, &mut selected, id, &occupant),
                     (None, _) => click_slot(&rows, &ids, &mut selected, slot.as_ref(), force_new, *target == TargetId::Telegram),
                 };
                 self.dock.ui.model(target).selected = selected;
@@ -485,16 +495,21 @@ impl App {
                     log::error("telegram-toggle-failed", &[("error", &e.to_string())]);
                 }
             }
-            Request::TrayItem { sni_id, slot } => {
-                log::info("dock-request", &[("action", "tray-item"), ("id", &sni_id)]);
-                let Some(panel) = self.panels.get(at) else { return };
-                let Some(output) = panel.output_name.clone() else { return };
-                let panel_id = panel.id;
-                let Some((_, rect)) = self.dock_slot_rect(&TargetId::Dock(output), &slot) else { return };
+            Request::TrayItem { item, from, slot } => {
+                log::info("dock-request", &[("action", "tray-item"), ("key", &item)]);
+                // an indicator is the one of the panel that was clicked: another screen may have its own
+                let rect = match &from {
+                    TargetId::Application(id) => self.application_rect(at, id),
+                    TargetId::Dock(_) | TargetId::Telegram => slot.as_ref().and_then(|slot| self.dock_slot_rect(&from, slot)).map(|(_, rect)| rect),
+                };
+                let Some((panel_id, rect)) = self.panels.get(at).map(|p| p.id).zip(rect) else {
+                    log::warn("dock-tray-item-unplaced", &[("key", &item), ("reason", "the clicked area is gone")]);
+                    return;
+                };
                 // what a left click on the item's cell sends (activation token of the press, then `Activate`); the item may be one
-                // of the never-shown ones (Zoom's is), so it is reached by its id, not through a cell
-                if !self.tray_with_env(|tray, env| tray.activate_id(env, &sni_id, panel_id, rect)) {
-                    log::warn("dock-tray-item-gone", &[("id", &sni_id)]);
+                // of the never-shown ones (Zoom's is), so it is reached by its key, not through a cell
+                if !self.tray_with_env(|tray, env| tray.activate_item(env, &item, panel_id, rect)) {
+                    log::warn("dock-tray-item-gone", &[("key", &item)]);
                 }
             }
             Request::Pin { url } => self.dock_launcher_write("pin", &url, true),

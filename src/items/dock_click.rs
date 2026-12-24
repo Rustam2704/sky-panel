@@ -20,6 +20,33 @@ pub enum TargetId {
     Application(String),
 }
 
+/// What stands behind a slot or an indicator of a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Occupant {
+    /// no window and no tray item: the program does not run as far as the panel knows
+    Absent,
+    /// it runs in the tray without a window: the key of its item on the bus (`ItemData::key`)
+    InTray(String),
+    /// its row in the model (a window or a group; in the dock also a launcher or a startup row)
+    Row(Key),
+}
+
+impl Occupant {
+    pub fn row(&self) -> Option<&Key> {
+        match self {
+            Occupant::Row(key) => Some(key),
+            Occupant::Absent | Occupant::InTray(_) => None,
+        }
+    }
+
+    pub fn into_row(self) -> Option<Key> {
+        match self {
+            Occupant::Row(key) => Some(key),
+            Occupant::Absent | Occupant::InTray(_) => None,
+        }
+    }
+}
+
 /// What the interaction asks the rest of the panel to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -37,16 +64,26 @@ pub enum Request {
     Pin { url: String },
     /// `tasks.requestRemoveLauncher(url)`.
     Unpin { url: String },
-    /// A click on the tray item with this `Id` (its `Activate`), asked from the dock slot `slot`: see [`tray_item_of_launcher`].
-    TrayItem { sni_id: String, slot: Key },
+    /// A click on a tray item (its `Activate`). `item` is the item's key on the bus; `from` and `slot` say where it was asked, which is
+    /// the place given to the item: a dock launcher ([`tray_item_of_launcher`]) or an application indicator, which has no slot
+    /// ([`application_click`]).
+    TrayItem { item: String, from: TargetId, slot: Option<Key> },
 }
 
 /// A launcher whose application already runs without a window and sits in the tray: the click is a click on its tray item, not a second
 /// start. Not in `DockInteractions.qml`: there a second start is all a launcher can do, and Zoom answers it with "Exit zoom as another zoom
 /// instance is running!" and shows nothing (measured 15.11.2026: no window in 20 s; `Activate` on its item maps the window in 37 ms).
 /// The item belongs to the launcher's application when its `Id` is the name of the desktop file, compared without case (the item's `Id`
-/// is "the application name": `zoom` and `Zoom.desktop`). Ctrl/Shift (`force_new`) still starts a new instance.
-pub fn tray_item_of_launcher<'a>(rows: &[TopRow], desktop_ids: &[String], slot: Option<&Key>, force_new: bool, mut tray_ids: impl Iterator<Item = &'a str>) -> Option<Request> {
+/// is "the application name": `zoom` and `Zoom.desktop`). Ctrl/Shift (`force_new`) still starts a new instance. `items` are the live tray
+/// items as (key on the bus, `Id`); `from` is the dock the slot is in.
+pub fn tray_item_of_launcher<'a>(
+    rows: &[TopRow],
+    desktop_ids: &[String],
+    from: &TargetId,
+    slot: Option<&Key>,
+    force_new: bool,
+    mut items: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<Request> {
     let key = slot?;
     let row = rows.iter().find(|r| &r.key == key)?;
     if force_new || !row.is_launcher || !windows_of(rows, row.index, Some(row.index), desktop_ids).is_empty() {
@@ -57,8 +94,8 @@ pub fn tray_item_of_launcher<'a>(rows: &[TopRow], desktop_ids: &[String], slot: 
     if name.is_empty() {
         return None;
     }
-    let sni_id = tray_ids.find(|id| id.eq_ignore_ascii_case(name))?;
-    Some(Request::TrayItem { sni_id: sni_id.to_string(), slot: key.clone() })
+    let (item, _) = items.find(|(_, id)| id.eq_ignore_ascii_case(name))?;
+    Some(Request::TrayItem { item: item.to_string(), from: from.clone(), slot: Some(key.clone()) })
 }
 
 /// `clickSlot(slot, forceNew)` (`DockInteractions.qml:134-153`). `slot` is the row's key (`None` = the Telegram indicator without a
@@ -93,14 +130,25 @@ pub fn click_slot(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option
     Some(Request::Minimize { uuid: w.uuid.clone() })
 }
 
-/// An application indicator uses the dock decision for a live window and the dock launcher for an absent SNI.
-pub fn application_click(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, desktop_id: &str, running: bool) -> Option<Request> {
-    let key = running.then(|| application_slot(rows, desktop_id)).flatten().map(|row| &row.key);
-    if let Some(key) = key {
-        click_slot(rows, desktop_ids, selected, Some(key), false, false)
-    } else {
-        let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
-        Some(Request::NewInstance { url: format!("applications:{id}.desktop") })
+/// What stands behind an application indicator: its window before its tray item. A startup or launcher row is no window. A window whose
+/// program has no tray item (yet) counts too: the program runs, a click must not start it a second time.
+pub fn application_occupant(rows: &[TopRow], desktop_id: &str, tray_item: Option<&str>) -> Occupant {
+    match choose_row(rows.iter().filter(|r| r.is_window || r.is_group_parent), desktop_id) {
+        Some(row) => Occupant::Row(row.key.clone()),
+        None => tray_item.map_or(Occupant::Absent, |item| Occupant::InTray(item.to_string())),
+    }
+}
+
+/// A click on an application indicator: the dock's decision for a window, a click on the tray item for a program that sits in the tray
+/// (many answer a second start with nothing), the dock launcher's start for a program that does not run.
+pub fn application_click(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, desktop_id: &str, occupant: &Occupant) -> Option<Request> {
+    match occupant {
+        Occupant::Row(key) => click_slot(rows, desktop_ids, selected, Some(key), false, false),
+        Occupant::InTray(item) => Some(Request::TrayItem { item: item.clone(), from: TargetId::Application(desktop_id.to_string()), slot: None }),
+        Occupant::Absent => {
+            let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
+            Some(Request::NewInstance { url: format!("applications:{id}.desktop") })
+        }
     }
 }
 
@@ -177,6 +225,10 @@ pub fn telegram_slot(rows: &[TopRow]) -> Option<&TopRow> {
 
 /// Choose an application's window using the same attention preference as the Telegram indicator.
 pub fn application_slot<'a>(rows: &'a [TopRow], desktop_id: &str) -> Option<&'a TopRow> {
+    choose_row(rows.iter(), desktop_id)
+}
+
+fn choose_row<'a>(rows: impl Iterator<Item = &'a TopRow>, desktop_id: &str) -> Option<&'a TopRow> {
     let mut chosen: Option<&TopRow> = None;
     let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id).to_ascii_lowercase();
     for row in rows {
@@ -240,23 +292,45 @@ mod tests {
     }
 
     #[test]
-    fn application_indicator_launches_when_absent_and_uses_window_toggle_when_running() {
+    fn an_application_indicator_tells_absent_from_in_the_tray_and_from_a_window() {
         let id = "org.example.Item";
-        let rows = vec![win(0, id, false, false)];
+        let item = ":1.64/StatusNotifierItem";
+        assert_eq!(application_occupant(&[], id, None), Occupant::Absent);
+        assert_eq!(application_occupant(&[win(0, "kitty", false, false)], id, None), Occupant::Absent);
+        assert_eq!(application_occupant(&[], id, Some(item)), Occupant::InTray(item.into()));
+        assert_eq!(application_occupant(&[win(0, id, false, false)], id, Some(item)), Occupant::Row("w:0".into()));
+        assert_eq!(application_occupant(&[group(0, id, &[(false, false), (false, false)])], id, Some(item)), Occupant::Row("w:0".into()));
+        // the program runs although its tray item is not there (yet)
+        assert_eq!(application_occupant(&[win(0, id, false, false)], id, None), Occupant::Row("w:0".into()));
+        // a startup row or a launcher is no window, and does not stand in front of a window further on
+        let starting = TopRow { is_window: false, is_startup: true, ..win(0, id, false, false) };
+        for row in [starting.clone(), launcher(0, id)] {
+            assert_eq!(application_occupant(std::slice::from_ref(&row), id, None), Occupant::Absent);
+            assert_eq!(application_occupant(&[row], id, Some(item)), Occupant::InTray(item.into()));
+        }
+        assert_eq!(application_occupant(&[starting, win(1, id, false, false)], id, Some(item)), Occupant::Row("w:1".into()));
+    }
+
+    #[test]
+    fn an_application_indicator_starts_an_absent_program_clicks_the_tray_item_of_one_in_the_tray_and_toggles_a_window() {
+        let id = "org.example.Item";
+        let item = ":1.64/StatusNotifierItem";
         let mut selected = None;
-        assert_eq!(application_click(&rows, &[], &mut selected, id, false), Some(Request::NewInstance { url: format!("applications:{id}.desktop") }));
-        assert_eq!(application_click(&rows, &[], &mut selected, id, true), Some(Request::Activate { uuid: "{0}".into() }));
-        let active = vec![win(0, id, true, false)];
-        assert_eq!(application_click(&active, &[], &mut selected, id, true), Some(Request::Minimize { uuid: "{0}".into() }));
+        let mut ask = |rows: &[TopRow], occupant: Occupant| application_click(rows, &[], &mut selected, id, &occupant);
+        assert_eq!(ask(&[], Occupant::Absent), Some(Request::NewInstance { url: format!("applications:{id}.desktop") }));
+        assert_eq!(ask(&[], Occupant::InTray(item.into())), Some(Request::TrayItem { item: item.into(), from: TargetId::Application(id.into()), slot: None }));
+        assert_eq!(ask(&[win(0, id, false, false)], Occupant::Row("w:0".into())), Some(Request::Activate { uuid: "{0}".into() }));
+        assert_eq!(ask(&[win(0, id, true, false)], Occupant::Row("w:0".into())), Some(Request::Minimize { uuid: "{0}".into() }));
     }
 
     // a launcher whose application sits in the tray without a window: the click goes to its tray item (Zoom ignores a second start)
     #[test]
     fn a_launcher_of_an_app_in_the_tray_clicks_its_tray_item() {
         let rows = vec![launcher(0, "Zoom"), launcher(1, "kitty")];
-        let tray = ["TelegramDesktop", "zoom"];
-        let ask = |at: usize, force: bool| tray_item_of_launcher(&rows, &[], Some(&rows[at].key), force, tray.iter().copied());
-        assert_eq!(ask(0, false), Some(Request::TrayItem { sni_id: "zoom".into(), slot: "l:0".into() }));
+        let tray = [(":1.4/StatusNotifierItem", "TelegramDesktop"), (":1.5/StatusNotifierItem", "zoom")];
+        let dock = TargetId::Dock("DP-1".into());
+        let ask = |at: usize, force: bool| tray_item_of_launcher(&rows, &[], &dock, Some(&rows[at].key), force, tray.iter().copied());
+        assert_eq!(ask(0, false), Some(Request::TrayItem { item: ":1.5/StatusNotifierItem".into(), from: dock.clone(), slot: Some("l:0".into()) }));
         // no tray item of that application: the launcher starts it as before
         assert_eq!(ask(1, false), None);
         assert_eq!(click(&rows, 1, false), Some(Request::NewInstance { url: "applications:kitty.desktop".into() }));
@@ -264,7 +338,7 @@ mod tests {
         assert_eq!(ask(0, true), None);
         // a window of the application is there: the window decisions of clickSlot apply
         let with_window = vec![win(0, "Zoom", false, false)];
-        assert_eq!(tray_item_of_launcher(&with_window, &[], Some(&with_window[0].key), false, tray.iter().copied()), None);
+        assert_eq!(tray_item_of_launcher(&with_window, &[], &dock, Some(&with_window[0].key), false, tray.iter().copied()), None);
     }
 
     // DIX clickSlot: a launcher without windows starts the application

@@ -228,8 +228,8 @@ impl App {
     fn dnd_slot(&self, panel: u32, area_key: &str) -> Option<(usize, crate::items::dock_click::TargetId, Option<Key>)> {
         let at = self.panels.iter().position(|p| p.id == panel)?;
         let area = self.panels[at].areas().iter().position(|a| a.key == area_key)?;
-        let (target, slot) = self.dock_area(at, area)?;
-        Some((at, target, slot))
+        let (target, occupant) = self.dock_area(at, area)?;
+        Some((at, target, occupant.into_row()))
     }
 
     /// The dock slot of a panel under `pos`: the pointer's hit test (`HitTable::at`: the last area containing the point) and the dock's
@@ -241,8 +241,8 @@ impl App {
         let at = self.panels.iter().position(|p| p.surface() == surface)?;
         let panel = &self.panels[at];
         let area = panel.areas().iter().rposition(|a| a.contains(pos))?;
-        let (_, slot) = self.dock_area(at, area)?;
-        Some(Cell::Slot { panel: panel.id, area_key: panel.areas()[area].key.clone(), slot })
+        let (_, occupant) = self.dock_area(at, area)?;
+        Some(Cell::Slot { panel: panel.id, area_key: panel.areas()[area].key.clone(), slot: occupant.into_row() })
     }
 
     /// The drag left, dropped, or its device is gone: the hover ends where it was and the timer goes.

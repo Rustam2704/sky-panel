@@ -230,7 +230,7 @@ pub struct TrayCtl {
     pinned: Vec<String>,
     items: HashMap<String, ItemData>,
     /// never-shown items (`HIDDEN_IDS`) that are alive: key -> `Id`. They have no cell, but the dock reaches them (a click on the
-    /// launcher of an application that sits in the tray without a window, `activate_id`)
+    /// launcher of an application that sits in the tray without a window, `activate_item`)
     hidden: HashMap<String, String>,
     look: Look,
     font_family: String,
@@ -352,21 +352,26 @@ impl TrayCtl {
         if hidden { self.hidden.insert(key.to_string(), id.to_string()).is_none() } else { self.hidden.remove(key); false }
     }
 
-    /// The `Id` of every live item, shown or never shown.
-    pub fn live_ids(&self) -> impl Iterator<Item = &str> {
-        self.items.values().map(|d| d.id.as_str()).chain(self.hidden.values().map(String::as_str))
+    /// (key on the bus, `Id`) of every live item, the shown ones before the never shown.
+    pub fn live_items(&self) -> impl Iterator<Item = (&str, &str)> {
+        let shown = self.items.values().map(|d| (d.key.as_str(), d.id.as_str()));
+        shown.chain(self.hidden.iter().map(|(key, id)| (key.as_str(), id.as_str())))
     }
 
-    /// `Activate(x, y)` of the live item with this `Id`, shown or never shown, with the activation token of the press on panel
-    /// `panel`: what a left click on its cell sends. `false` when no live item has the id.
-    pub fn activate_id(&mut self, env: &mut Env<'_>, id: &str, panel: u32, slot: Rect) -> bool {
+    /// The key of a live item with this `Id`, shown or never shown.
+    pub fn key_of(&self, id: &str) -> Option<&str> {
+        self.live_items().find(|(_, v)| *v == id).map(|(key, _)| key)
+    }
+
+    /// `Activate(x, y)` of the live item `key`, shown or never shown, with the activation token of the press on panel `panel`: what a
+    /// left click on its cell sends. `false` when the item is gone.
+    pub fn activate_item(&mut self, env: &mut Env<'_>, key: &str, panel: u32, slot: Rect) -> bool {
         let (x, y) = ((slot.x + slot.w / 2.0).round() as i32, (slot.y + slot.h / 2.0).round() as i32);
-        let shown = self.items.values().find(|d| d.id == id).map(|d| d.key.clone());
-        let Some(key) = shown.or_else(|| self.hidden.iter().find(|(_, v)| v.as_str() == id).map(|(k, _)| k.clone())) else { return false };
-        log::info("tray-click", &[("item", id), ("key", &key), ("button", "dock")]);
-        self.last_origin = Some((key.clone(), Origin { panel, place: under_bar(slot) }));
+        let Some(id) = self.live_items().find(|(k, _)| *k == key).map(|(_, id)| id.to_string()) else { return false };
+        log::info("tray-click", &[("item", &id), ("key", key), ("button", "dock")]);
+        self.last_origin = Some((key.to_string(), Origin { panel, place: under_bar(slot) }));
         let panel_surface = env.panel_surface(panel);
-        self.request_token(env, Then::Act { key, action: Action::Activate, x, y }, panel_surface);
+        self.request_token(env, Then::Act { key: key.to_string(), action: Action::Activate, x, y }, panel_surface);
         true
     }
 
@@ -1362,18 +1367,34 @@ mod tests {
         assert!(t.pending_menu.is_none());
     }
 
-    // a never-shown item (Zoom's) has no cell, but it is alive and the dock must find it by its id
+    // a never-shown item (Zoom's) has no cell, but it is alive and the dock must find it by its id and reach it by its key
     #[test]
-    fn a_never_shown_item_is_still_a_live_id_until_it_goes() {
+    fn a_never_shown_item_is_still_a_live_item_until_it_goes() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
         t.host_event(HostEvent::Item(Box::new(ItemData { key: ":1.5/StatusNotifierItem".into(), id: "zoom".into(), ..ItemData::default() })));
         t.host_event(HostEvent::Item(Box::new(ItemData { key: ":1.6/StatusNotifierItem".into(), id: "vesktop".into(), ..ItemData::default() })));
         assert!(t.items_ref().values().all(|d| d.id != "zoom"));
-        let mut ids: Vec<&str> = t.live_ids().collect();
-        ids.sort_unstable();
-        assert_eq!(ids, ["vesktop", "zoom"]);
+        assert_eq!(t.key_of("zoom"), Some(":1.5/StatusNotifierItem"));
+        let mut items: Vec<(&str, &str)> = t.live_items().collect();
+        items.sort_unstable();
+        assert_eq!(items, [(":1.5/StatusNotifierItem", "zoom"), (":1.6/StatusNotifierItem", "vesktop")]);
         t.host_event(HostEvent::Gone(":1.5/StatusNotifierItem".into()));
-        assert_eq!(t.live_ids().collect::<Vec<_>>(), ["vesktop"]);
+        assert_eq!(t.key_of("zoom"), None);
+        assert_eq!(t.live_items().collect::<Vec<_>>(), [(":1.6/StatusNotifierItem", "vesktop")]);
+    }
+
+    #[test]
+    fn of_two_items_with_one_id_only_a_live_key_is_given() {
+        for (gone, left) in [(":1.5/StatusNotifierItem", ":1.6/StatusNotifierItem"), (":1.6/StatusNotifierItem", ":1.5/StatusNotifierItem")] {
+            for id in ["zoom", "vesktop"] {
+                let mut t = TrayCtl::new("{}", &SessionConfig::default());
+                for key in [gone, left] {
+                    t.host_event(HostEvent::Item(Box::new(ItemData { key: key.into(), id: id.into(), ..ItemData::default() })));
+                }
+                t.host_event(HostEvent::Gone(gone.into()));
+                assert_eq!(t.key_of(id), Some(left));
+            }
+        }
     }
 
     #[test]
