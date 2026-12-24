@@ -313,8 +313,14 @@ pub fn update(
     }
 }
 
+/// One line of a message. A reader that is gone (`sky-panel update | head -1`) is nobody left to tell: the failed write is
+/// ignored, and the install or the switch of builds goes on to its end.
+fn say(mut to: impl io::Write, line: &str) {
+    let _ = writeln!(to, "{line}");
+}
+
 fn usage() -> i32 {
-    eprintln!("usage: sky-panel --version | platform | package <dir> | install <dir> [--prefix <P>] | update [--check|--back] [--reopen-settings]");
+    say(io::stderr(), "usage: sky-panel --version | platform | package <dir> | install <dir> [--prefix <P>] | update [--check|--back] [--reopen-settings]");
     2
 }
 
@@ -360,19 +366,19 @@ fn reopen_settings(env: &dyn Fn(&str) -> Option<OsString>, note: &str) -> Result
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut manager = Systemctl;
-    let mut tell = |event: Event| println!("{}", event.text());
+    let mut tell = |event: Event| say(io::stdout(), &event.text());
     let env = |name: &str| std::env::var_os(name);
     match args.first().map(String::as_str) {
         Some("--version" | "-V") if args.len() == 1 => {
-            println!("{}", version_line());
+            say(io::stdout(), &version_line());
             Ok(())
         }
         Some("platform") if args.len() == 1 => {
-            println!("{}", feed::platform());
+            say(io::stdout(), feed::platform());
             Ok(())
         }
         Some("package") if args.len() == 2 => {
-            println!("{}", package(Path::new(&args[1]))?);
+            say(io::stdout(), &package(Path::new(&args[1]))?);
             Ok(())
         }
         Some("install") => {
@@ -417,7 +423,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut events = Vec::new();
             let result = std::env::current_exe().map_err(|error| error.to_string()).and_then(|exe| {
                 update(mode, &env, &exe, &mut manager, &mut |event| {
-                    println!("{}", event.text());
+                    say(io::stdout(), &event.text());
                     events.push(event);
                 })
             });
@@ -444,7 +450,7 @@ pub fn main(args: &[String]) -> Option<i32> {
         Ok(()) => Some(0),
         Err(error) if error == "usage" => Some(usage()),
         Err(error) => {
-            eprintln!("sky-panel: {error}");
+            say(io::stderr(), &format!("sky-panel: {error}"));
             Some(1)
         }
     }
