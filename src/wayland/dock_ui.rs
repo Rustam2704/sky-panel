@@ -27,7 +27,8 @@ use crate::dbus::telegram_toggle::{self, Toggled};
 use crate::data::tasks::{Key, TopRow};
 use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
 use crate::items::dock_click::{
-    application_click, application_occupant, click_slot, menu_entries, menu_request, tray_item_of_launcher, MenuEntry, MenuId, Occupant, Request, TargetId,
+    application_click, application_occupant, click_slot, kill_targets, menu_entries, menu_request, tray_item_of_launcher, window_menu_entries, window_menu_request,
+    MenuEntry, MenuId, Occupant, Request, TargetId,
 };
 use crate::items::dock_drag::{self, Drag, Motion};
 use crate::items::dock_list::{self as list, Act, ListModel, HIDE_DELAY_MS, SHOW_DELAY_MS};
@@ -471,6 +472,23 @@ impl App {
                     for u in &uuids {
                         c.close(u);
                     }
+                }
+            }
+            Request::ForceClose { uuids } => {
+                let Some(c) = self.windows.as_ref() else { return };
+                let pid_of = |uuid: &String| c.model.window(uuid).map_or(0, |w| w.pid);
+                let pids = kill_targets(uuids.iter().map(pid_of), std::process::id());
+                let listed = pids.iter().map(u32::to_string).collect::<Vec<_>>().join("|");
+                log::info("dock-request", &[("action", "force-close"), ("windows", &uuids.join("|")), ("processes", &listed)]);
+                for pid in &pids {
+                    let ended = i32::try_from(*pid).ok().and_then(rustix::process::Pid::from_raw).map(|pid| rustix::process::kill_process(pid, rustix::process::Signal::KILL));
+                    if let Some(Err(error)) = ended {
+                        log::warn("dock-force-close-failed", &[("process", &pid.to_string()), ("error", &error.to_string())]);
+                    }
+                }
+                // a window whose process the compositor does not name, or one of the panel's own, can only be asked
+                for u in uuids.iter().filter(|u| !pids.contains(&pid_of(u))) {
+                    c.close(u);
                 }
             }
             Request::NewInstance { url } => {
@@ -1156,8 +1174,7 @@ impl App {
                 let Some(global) = self.dock.ui.list.as_ref().map(|l| l.global) else { return };
                 let Some(r) = self.dock.ui.lists.get(target).and_then(|m| m.viewport.rect(row)) else { return };
                 let row_global = (global.0 + r.0.round() as i32, global.1 + r.1.round() as i32, r.2.round() as i32, r.3.round() as i32);
-                let entries = vec![MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" }];
-                self.dock_open_menu_window(at, target, &anchor, Some(win.uuid.clone()), entries, row_global, Placement::RightTop);
+                self.dock_open_menu_window(at, target, &anchor, Some(win.uuid.clone()), window_menu_entries().to_vec(), row_global, Placement::RightTop);
             }
             Button::Left => {
                 if self.dock.ui.lists.get(target).is_some_and(|m| m.viewport.on_close(row, pos)) {
@@ -1230,8 +1247,8 @@ impl App {
         match which {
             Which::WindowMenu => {
                 // `requestWindow("close", windowMenu.slot, windowMenu.win); windowMenuEnded()`
-                if let Some(uuid) = row {
-                    self.dock_request(at, Request::Close { uuids: vec![uuid] });
+                if let Some(request) = row.and_then(|uuid| window_menu_request(id, uuid)) {
+                    self.dock_request(at, request);
                 }
                 self.dock_close_window_menu(true);
             }

@@ -58,6 +58,9 @@ pub enum Request {
     Minimize { uuid: String },
     /// `tasks.requestClose(idx)`: the windows it reaches (a group closes every child, `taskgroupingproxymodel.cpp:967-985`).
     Close { uuids: Vec<String> },
+    /// Not of the original (owner 24.12.2026): the programs of these windows are ended at once, without being asked (`SIGKILL`). For a
+    /// program that does not answer "Close". What it has not saved is lost, and its other windows go with it.
+    ForceClose { uuids: Vec<String> },
     /// `tasks.requestNewInstance(idx)`: run the application of the row (`runApp(appData)`, `tasktools.cpp:553-577`).
     NewInstance { url: String },
     /// `startWithoutWindow()` (`:136`): the Telegram indicator runs `sky-telegram-toggle`.
@@ -186,6 +189,7 @@ pub enum MenuId {
     Unpin,
     Separator,
     Close,
+    ForceClose,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,7 +217,34 @@ pub fn menu_entries(row: &TopRow, allow_pin: bool) -> Vec<MenuEntry> {
     }
     if !row.is_launcher {
         if !out.is_empty() { out.push(MenuEntry { id: MenuId::Separator, label: "", icon: "" }); }
-        out.push(MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" });
+        out.extend(window_menu_entries());
+    }
+    out
+}
+
+/// The entries of a window's own menu (a row of the window list), which are also the last ones of a slot's menu: "Close" asks the
+/// window to close, "Force close" ends its program.
+pub fn window_menu_entries() -> [MenuEntry; 2] {
+    [MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" }, MenuEntry { id: MenuId::ForceClose, label: "Force close", icon: "process-stop" }]
+}
+
+/// What an entry of a window's own menu does to the window `uuid`.
+pub fn window_menu_request(id: MenuId, uuid: String) -> Option<Request> {
+    match id {
+        MenuId::Close => Some(Request::Close { uuids: vec![uuid] }),
+        MenuId::ForceClose => Some(Request::ForceClose { uuids: vec![uuid] }),
+        MenuId::NewWindow | MenuId::Pin | MenuId::Unpin | MenuId::Separator => None,
+    }
+}
+
+/// The processes to end for windows whose processes are `pids` (0: the compositor does not know it): each once, never this
+/// program itself, never the first process of the system.
+pub fn kill_targets(pids: impl Iterator<Item = u32>, own: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for pid in pids.filter(|pid| *pid > 1 && *pid != own) {
+        if !out.contains(&pid) {
+            out.push(pid);
+        }
     }
     out
 }
@@ -225,6 +256,7 @@ pub fn menu_request(id: MenuId, row: &TopRow) -> Option<Request> {
         MenuId::Pin => Some(Request::Pin { url: row.launcher_url.clone() }),
         MenuId::Unpin => Some(Request::Unpin { url: row.launcher_url.clone() }),
         MenuId::Close => Some(Request::Close { uuids: close_targets(row) }),
+        MenuId::ForceClose => Some(Request::ForceClose { uuids: close_targets(row) }),
         MenuId::Separator => None,
     }
 }
@@ -527,18 +559,18 @@ mod tests {
     fn the_menu_lists_new_window_pin_and_close_by_what_the_slot_is() {
         let mut running = win(0, "kitty", false, false);
         let ids = |r: &TopRow, pin| menu_entries(r, pin).iter().map(|e| e.id).collect::<Vec<_>>();
-        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Pin, MenuId::Separator, MenuId::Close]);
+        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Pin, MenuId::Separator, MenuId::Close, MenuId::ForceClose]);
         running.pinned = true;
-        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Unpin, MenuId::Separator, MenuId::Close]);
-        assert_eq!(ids(&running, false), [MenuId::NewWindow, MenuId::Separator, MenuId::Close], "Telegram: no pin");
+        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Unpin, MenuId::Separator, MenuId::Close, MenuId::ForceClose]);
+        assert_eq!(ids(&running, false), [MenuId::NewWindow, MenuId::Separator, MenuId::Close, MenuId::ForceClose], "Telegram: no pin");
         let mut foreign = running.clone();
         (foreign.pinned, foreign.launcher_url) = (false, String::new());
-        assert_eq!(ids(&foreign, true), [MenuId::Close], "a window of no installed program: nothing to start, nothing to pin");
+        assert_eq!(ids(&foreign, true), [MenuId::Close, MenuId::ForceClose], "a window of no installed program: nothing to start, nothing to pin");
         let mut l = launcher(1, "gimp");
         l.pinned = true;
         assert_eq!(ids(&l, true), [MenuId::NewWindow, MenuId::Unpin], "a launcher has no Close and no separator");
         let labels: Vec<_> = menu_entries(&running, true).iter().map(|e| (e.label, e.icon)).collect();
-        assert_eq!(labels, [("New window", "window-new"), ("Unpin from panel", "window-unpin"), ("", ""), ("Close", "window-close")]);
+        assert_eq!(labels, [("New window", "window-new"), ("Unpin from panel", "window-unpin"), ("", ""), ("Close", "window-close"), ("Force close", "process-stop")]);
     }
 
     #[test]
@@ -548,7 +580,22 @@ mod tests {
         assert_eq!(menu_request(MenuId::Pin, &g), Some(Request::Pin { url: "applications:kitty.desktop".into() }));
         assert_eq!(menu_request(MenuId::Unpin, &g), Some(Request::Unpin { url: "applications:kitty.desktop".into() }));
         assert_eq!(menu_request(MenuId::Close, &g), Some(Request::Close { uuids: vec!["{2.2}".into(), "{2.1}".into(), "{2.0}".into()] }), "children from the last to the second, then the first");
+        assert_eq!(menu_request(MenuId::ForceClose, &g), Some(Request::ForceClose { uuids: vec!["{2.2}".into(), "{2.1}".into(), "{2.0}".into()] }));
         assert_eq!(menu_request(MenuId::Separator, &g), None);
+    }
+
+    #[test]
+    fn a_window_of_the_list_is_asked_to_close_or_its_program_is_ended() {
+        assert_eq!(window_menu_entries().map(|e| e.id), [MenuId::Close, MenuId::ForceClose]);
+        assert_eq!(window_menu_request(MenuId::Close, "{1}".into()), Some(Request::Close { uuids: vec!["{1}".into()] }));
+        assert_eq!(window_menu_request(MenuId::ForceClose, "{1}".into()), Some(Request::ForceClose { uuids: vec!["{1}".into()] }));
+        assert_eq!(window_menu_request(MenuId::Pin, "{1}".into()), None);
+    }
+
+    #[test]
+    fn the_programs_of_the_windows_are_ended_once_each_and_never_the_panel_itself() {
+        assert_eq!(kill_targets([40, 0, 41, 40, 7, 1].into_iter(), 7), [40, 41]);
+        assert!(kill_targets([0, 1, 7].into_iter(), 7).is_empty());
     }
 
     #[test]
