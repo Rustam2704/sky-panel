@@ -204,16 +204,17 @@ impl Worker {
         self.read_default_source();
     }
 
-    fn read_default_sink(&mut self) {
-        if let Some(name) = self.run_command("default-sink", "pactl", &["get-default-sink"]) {
-            self.snapshot.default_sink = name.trim().to_string();
-        }
+    /// The default now, kept in the snapshot too; `None` when the server did not answer (the snapshot keeps the previous name).
+    fn read_default_sink(&mut self) -> Option<String> {
+        let name = self.run_command("default-sink", "pactl", &["get-default-sink"])?.trim().to_string();
+        self.snapshot.default_sink.clone_from(&name);
+        Some(name)
     }
 
-    fn read_default_source(&mut self) {
-        if let Some(name) = self.run_command("default-source", "pactl", &["get-default-source"]) {
-            self.snapshot.default_source = name.trim().to_string();
-        }
+    fn read_default_source(&mut self) -> Option<String> {
+        let name = self.run_command("default-source", "pactl", &["get-default-source"])?.trim().to_string();
+        self.snapshot.default_source.clone_from(&name);
+        Some(name)
     }
 
     /// The ids of the panel's echo cancellation modules on the server (`id TAB name TAB arguments`); `None` when the server did not
@@ -265,15 +266,20 @@ impl Worker {
                 let _ = self.run_command("echo-default-sink", "pactl", &["set-default-sink", ECHO_SINK]);
             }
         } else {
+            // Asked before the module goes: the server picks another default when it does. What was taken is given back only while
+            // the panel's own device is still the default: any other one was chosen since and stays. Without an answer the choice is
+            // not known, so nothing is changed. What was taken is forgotten in every case.
+            let source = self.previous_source.take().filter(|_| self.read_default_source().as_deref() == Some(ECHO_SOURCE));
+            let sink = self.previous_sink.take().filter(|_| self.read_default_sink().as_deref() == Some(ECHO_SINK));
             let mut left = false;
             for module in &loaded {
                 left |= self.run_command("unload-echo", "pactl", &["unload-module", module]).is_none();
             }
             self.snapshot.echo = Some(left);
-            if let Some(source) = self.previous_source.take() {
+            if let Some(source) = source {
                 let _ = self.run_command("echo-restore-source", "pactl", &["set-default-source", &source]);
             }
-            if let Some(sink) = self.previous_sink.take() {
+            if let Some(sink) = sink {
                 let _ = self.run_command("echo-restore-sink", "pactl", &["set-default-sink", &sink]);
             }
         }

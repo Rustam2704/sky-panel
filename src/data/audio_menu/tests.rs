@@ -177,6 +177,61 @@ fn echo_loads_once_and_unloads_every_module() {
     assert_eq!(bus.state.lock().unwrap().writes, vec![("echo".into(), true), ("echo".into(), false)]);
 }
 
+/// A worker that switched echo cancellation on while `speakers` and `mic` were the defaults, and the server as it is after that.
+fn echo_on() -> (Arc<FakeBus>, Worker) {
+    let bus = Arc::new(FakeBus::default());
+    bus.answer(&["pactl", "get-default-sink"], "speakers\n");
+    bus.answer(&["pactl", "get-default-source"], "mic\n");
+    let mut worker = Worker::new(bus.clone(), Arc::default(), Box::new(|| {}));
+    worker.command(AudioCommand::SetEcho(true));
+    bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n");
+    bus.answer(&["pactl", "get-default-sink"], "echo-cancel-sink\n");
+    bus.answer(&["pactl", "get-default-source"], "echo-cancel-source\n");
+    (bus, worker)
+}
+
+/// The defaults that switching echo cancellation off sets; nothing taken is held afterwards.
+fn given_back(bus: &FakeBus, worker: &mut Worker) -> Vec<Vec<String>> {
+    let before = bus.calls().len();
+    worker.command(AudioCommand::SetEcho(false));
+    assert_eq!((&worker.previous_sink, &worker.previous_source), (&None, &None));
+    bus.calls()[before..].iter().filter(|call| call[1].starts_with("set-default-")).cloned().collect()
+}
+
+#[test]
+fn echo_off_gives_both_devices_back() {
+    let (bus, mut worker) = echo_on();
+    assert_eq!(given_back(&bus, &mut worker), argv(&[
+        &["pactl", "set-default-source", "mic"],
+        &["pactl", "set-default-sink", "speakers"],
+    ]));
+}
+
+#[test]
+fn echo_off_leaves_an_output_chosen_since() {
+    let (bus, mut worker) = echo_on();
+    worker.command(AudioCommand::SetSink("headphones".into()));
+    bus.answer(&["pactl", "get-default-sink"], "headphones\n");
+    assert_eq!(given_back(&bus, &mut worker), argv(&[&["pactl", "set-default-source", "mic"]]));
+}
+
+#[test]
+fn echo_off_leaves_a_microphone_chosen_since() {
+    let (bus, mut worker) = echo_on();
+    worker.command(AudioCommand::SetSource("headset".into()));
+    bus.answer(&["pactl", "get-default-source"], "headset\n");
+    assert_eq!(given_back(&bus, &mut worker), argv(&[&["pactl", "set-default-sink", "speakers"]]));
+}
+
+#[test]
+fn echo_off_takes_nothing_over_a_default_the_server_did_not_name() {
+    let (bus, mut worker) = echo_on();
+    // the name kept from before is the panel's own: it is not an answer
+    worker.read_devices();
+    bus.fail(&["pactl", "get-default-sink"], "no server");
+    assert_eq!(given_back(&bus, &mut worker), argv(&[&["pactl", "set-default-source", "mic"]]));
+}
+
 #[test]
 fn queued_steps_of_one_slider_add_up_and_stay_in_the_slider_range() {
     let bus = Arc::new(FakeBus::default());
