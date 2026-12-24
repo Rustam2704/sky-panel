@@ -189,13 +189,13 @@ fn drag_and_keyboard() {
     assert_eq!(menu.dragging, None);
     menu.snapshot.displays[0].brightness = 50;
     menu.key(MenuKey::Tab);
-    assert_eq!(menu.scene().focus[menu.focus.expect("focus")], slider("display0"));
+    assert_eq!(menu.focus, Some(slider("display0")));
     menu.key(MenuKey::Right);
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 51 }));
     menu.key(MenuKey::Left);
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 50 }));
     for _ in 0..5 { menu.key(MenuKey::Tab); }
-    assert_eq!(menu.scene().focus[menu.focus.expect("focus")], Hit::Touchpad);
+    assert_eq!(menu.focus, Some(Hit::Touchpad));
     menu.key(MenuKey::Space);
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetTouchpad(false)));
     assert!(matches!(menu.key(MenuKey::Escape).1, After::Close));
@@ -561,4 +561,34 @@ fn a_drag_ends_when_its_screen_is_gone() {
     release_at(&mut menu, pos);
     assert_eq!(menu.sent.len(), sent);
     assert_eq!(menu.snapshot.displays, displays);
+}
+
+#[test]
+fn the_keyboard_stays_with_its_slider_when_a_screen_leaves_or_comes_above_it() {
+    let mut menu = menu(2, None);
+    menu.key(MenuKey::Tab);
+    menu.key(MenuKey::Tab);
+    assert_eq!(menu.focus, Some(slider("display1")));
+    let both = menu.snapshot.clone();
+    let mut alone = both.clone();
+    alone.displays.remove(0);
+    for (next, level) in [(alone, 51), (both, 52)] {
+        menu.adopt(next);
+        menu.snapshot.displays.iter_mut().for_each(|d| d.brightness = level - 1);
+        menu.key(MenuKey::Right);
+        assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display1".into(), raw: level }));
+    }
+}
+
+#[test]
+fn the_keyboard_is_nowhere_when_the_focused_screen_is_gone() {
+    let mut menu = menu(2, None);
+    menu.key(MenuKey::Tab);
+    menu.key(MenuKey::Tab);
+    let mut next = menu.snapshot.clone();
+    next.displays.remove(1);
+    menu.adopt(next);
+    assert_eq!(menu.focus, None);
+    for key in [MenuKey::Right, MenuKey::Enter] { menu.key(key); }
+    assert!(menu.sent.is_empty(), "{:?}", menu.sent);
 }

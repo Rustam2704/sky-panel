@@ -30,7 +30,8 @@ pub struct PowerMenu {
     refused_before: u64,
     hover: Option<Hit>,
     pressed: Option<Hit>,
-    focus: Option<usize>,
+    /// The control the keyboard is on, by what it is and not by its place: rows come and go with the snapshot.
+    focus: Option<Hit>,
     /// what is left of a step the wheel has begun
     wheel: Notches,
     /// What the application reads before each opening: every screen KWin knows, whether the ScreenPad has a backlight, and the
@@ -80,11 +81,12 @@ impl PowerMenu {
     fn display(&self, name: &str) -> Option<&Display> {
         self.snapshot.displays.iter().find(|d| d.name == name)
     }
-    /// The worker's new snapshot. A drag whose screen is not in it is over.
+    /// The worker's new snapshot. A drag whose screen is not in it is over, and so is the keyboard's focus on a control that is gone.
     fn adopt(&mut self, next: PowerSnapshot) -> Refresh {
         if next == self.snapshot { return Refresh::Same; }
         self.snapshot = next;
         if self.dragging.as_ref().is_some_and(|(name, _)| self.display(name).is_none()) { self.dragging = None; }
+        if self.focus.as_ref().is_some_and(|hit| !self.scene().focus.contains(hit)) { self.focus = None; }
         Refresh::Repaint
     }
     fn set_slider(&mut self, name: &str, level: u32) -> bool {
@@ -229,19 +231,20 @@ impl MenuBody for PowerMenu {
         let scene = self.scene();
         let len = scene.focus.len();
         if len == 0 { return (false, After::Nothing); }
+        let at = self.focus.as_ref().and_then(|hit| scene.focus.iter().position(|other| other == hit));
         match key {
-            MenuKey::Tab | MenuKey::Down => self.focus = Some(self.focus.map_or(0, |i| (i + 1) % len)),
-            MenuKey::BackTab | MenuKey::Up => self.focus = Some(self.focus.map_or(len - 1, |i| (i + len - 1) % len)),
+            MenuKey::Tab | MenuKey::Down => self.focus = scene.focus.get(at.map_or(0, |i| (i + 1) % len)).cloned(),
+            MenuKey::BackTab | MenuKey::Up => self.focus = scene.focus.get(at.map_or(len - 1, |i| (i + len - 1) % len)).cloned(),
             MenuKey::Left | MenuKey::Right => {
-                if let Some(Hit::Slider(name)) = self.focus.and_then(|i| scene.focus.get(i))
-                    && let Some((old, all)) = self.display(name).map(|d| (d.level(), d.steps()))
+                if let Some(Hit::Slider(name)) = self.focus.clone()
+                    && let Some((old, all)) = self.display(&name).map(|d| (d.level(), d.steps()))
                 {
                     let next = if key == MenuKey::Left { old.saturating_sub(1).max(1) } else { (old + 1).min(all) };
-                    return (self.set_slider(name, next), After::Nothing);
+                    return (self.set_slider(&name, next), After::Nothing);
                 }
             }
             MenuKey::Enter | MenuKey::Space => {
-                if let Some(hit) = self.focus.and_then(|i| scene.focus.get(i)).cloned() { return (true, self.activate(hit)); }
+                if let Some(hit) = self.focus.clone() { return (true, self.activate(hit)); }
             }
             _ => {}
         }
@@ -250,7 +253,7 @@ impl MenuBody for PowerMenu {
     fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<Pixmap> {
         self.measure(ui);
         let scene = self.scene();
-        let focused = self.focus.and_then(|i| scene.focus.get(i));
+        let focused = self.focus.as_ref().filter(|hit| scene.focus.contains(hit));
         paint::render(ui, &scene, self.hover.as_ref(), self.pressed.as_ref(), focused, self.dragging.as_ref().map(|(name, _)| name.as_str()), dpr)
     }
 }
