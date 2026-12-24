@@ -149,7 +149,7 @@ fn the_menu_is_as_high_as_its_page_and_a_long_list_scrolls_inside_it() {
     let many = scene_of(&on((0..12).map(|n| saved(&format!("Net {n}"))).collect()), None, &Edit::default());
     assert!(few.height < many.height);
     // the list ends on a whole row (a row is 36 and a gap 4) and stays under its cap
-    assert!(many.list.3 <= 250.0 && many.list.3 > 250.0 - 40.0 && (many.list.3 + 4.0) % 40.0 == 0.0, "{}", many.list.3);
+    assert!(many.list.3 <= 170.0 && many.list.3 > 170.0 - 40.0 && (many.list.3 + 4.0) % 40.0 == 0.0, "{}", many.list.3);
     assert!(many.max_scroll() > 0.0 && few.max_scroll() == 0.0);
     // nothing of the page lies under the window's bottom padding
     let bottom = |scene: &Scene| scene.fixed.iter().map(|i| i.rect.1 + i.rect.3).fold(scene.list.1 + scene.list.3, f64::max);
@@ -311,7 +311,7 @@ fn only_networks_in_range_or_in_use_are_listed_and_off_says_so_once() {
     // the list's place says "Wi-Fi is off" once (a CAPTION line) and the switch in the tabs' row is the way to turn it on: no
     // button, no state row, no network
     assert!(matches!(scene.rows.as_slice(), [Item { draw: Draw::Label { text, small: true, tone: Tone::Secondary }, hit: None, .. }] if text == "Wi-Fi is off"));
-    assert!(scene.fixed.iter().all(|i| !matches!(&i.draw, Draw::Head { title, .. } if title.contains("Wi-Fi"))), "no second line");
+    assert!(scene.fixed.iter().all(|i| !matches!(&i.draw, Draw::Label { text, .. } if text.contains("Wi-Fi"))), "no second line");
     assert_eq!(scene.hit(centre(&scene, &Hit::WifiSwitch)), Some(Hit::WifiSwitch));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::Rescan)), "no rescan while the radio is off");
     assert!(scene.height < scene_of(&on(vec![saved("Home"), saved("Cafe")]), None, &Edit::default()).height, "the menu is as high as its content");

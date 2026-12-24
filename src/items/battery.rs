@@ -349,6 +349,13 @@ impl Pen<'_> {
         }
         let number = if hide_digits {
             String::new()
+        } else if pct >= 100 {
+            // «MAX» of a maxed-out Diablo attribute, smaller, exactly in the place of the two digits (owner 18.12)
+            let room = glyphs.tabular_width(2, self.scale, DIGIT_GAP);
+            let scale = self.scale * (room / glyphs.text_width(FULL, self.scale)).min(1.0);
+            let baseline = (HEIGHT + glyphs.cap() * scale) / 2.0;
+            let paths: String = glyphs.text_paths(FULL, self.x, baseline, scale).iter().map(PlacedPath::svg).collect();
+            format!("<g fill=\"{colour}\">{paths}</g>")
         } else {
             let at = TabularAt { x: self.x, baseline: self.baseline, gap: DIGIT_GAP, cells: Some(2), align_right: false };
             let paths: String = glyphs.tabular_paths(digits, at, self.scale).iter().map(PlacedPath::svg).collect();
@@ -362,6 +369,9 @@ impl Pen<'_> {
     }
 }
 
+/// What stands in the place of the digits at 100 %.
+const FULL: &str = "MAX";
+
 /// The size of the digits when the font setting names none, pt.
 const FALLBACK_PT: f64 = 11.0;
 
@@ -370,7 +380,7 @@ const FALLBACK_PT: f64 = 11.0;
 pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> Rendered {
     let full = reading.pct >= 100;
     let shown = if full { 100 } else { reading.pct };
-    let digits = if shown >= 100 { "00".to_string() } else { shown.to_string() };
+    let digits = shown.to_string();
     let blink = shown < 15 && !reading.plugged;
     let filling = reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
 

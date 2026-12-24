@@ -167,6 +167,7 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
     let mut changed_labels = HashSet::new();
     let mut ran = 0;
     let mut quartered = 0;
+    let mut maxed_ran = 0;
     let base = unique_dir();
     for case in fx["cases"].as_array().expect("cases") {
         let name = case["name"].as_str().expect("name");
@@ -188,6 +189,7 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
             let epoch = step["ms"].as_i64().expect("ms") / 1000;
             let mut changed = false;
             let mut lit = (0, 0);
+            let mut maxed = false;
             match read_reading(&root) {
                 Err(NoBattery) => {
                     assert_eq!(exp["rc"], 1, "{name} step {i}: the renderer exits 1");
@@ -202,6 +204,7 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
                     // The owner's rule fills while plugged and charging below 100% and shows full only at 100%.
                     let old_full = reading.status == "Full" || (reading.plugged && reading.pct >= 97);
                     let new_full = reading.pct >= 100;
+                    maxed = new_full;
                     let old_fill = reading.plugged && !old_full && reading.pct < 60;
                     let new_fill = reading.plugged && !new_full && reading.status.eq_ignore_ascii_case("Charging");
                     changed = old_full != new_full || old_fill != new_fill;
@@ -250,6 +253,18 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
                     }
                     continue;
                 }
+                // MAX stands where the original wrote "00" (owner 18.12): everything but the digits is still the original's
+                if maxed && file == "panel-battery.svg" {
+                    let case = |svg: &str| svg.rsplit_once("</g><g fill=").expect("digits group").0.to_string();
+                    // (the multi-step case keeps only a digest of the whole picture: nothing to compare a part with)
+                    if let J::String(t) = text {
+                        assert_eq!(case(&files[file]), case(t), "{name} step {i}: {file} without its digits");
+                        maxed_ran += 1;
+                    }
+                    assert_eq!(files[file].rsplit_once("</g><g fill=").expect("digits group").1.matches("<path").count(), 3, "MAX");
+                    changed_labels.insert(format!("{name}::steps/{i}/files/{file}"));
+                    continue;
+                }
                 let segments_differ = lit.0 != lit.1 && file.ends_with(".svg");
                 match text {
                     J::String(t) if segments_differ => {
@@ -278,6 +293,7 @@ fn replay_renderer() -> (HashMap<String, String>, HashSet<String>) {
         }
     }
     assert!(ran >= 70, "{ran} renderer steps");
+    assert!(maxed_ran >= 1, "100 % is one of the cases");
     assert!(quartered >= 1, "the quarter rule is exercised by at least one oracle picture");
     println!("quarter rule: {quartered} oracle pictures recoloured and compared");
     (labels, changed_labels)
@@ -289,8 +305,8 @@ fn every_renderer_case_gives_the_original_files_byte_for_byte() {
     let (labels, changed) = replay_renderer();
     let n = labels.len();
     println!("renderer fixtures: {n} SVG files equal as strings, {} owner-rule exceptions checked by the new charging frames", changed.len());
-    // 62 since the original's five bolt frames per charging step are no longer compared (owner 16.12); was 100+
-    assert!(n >= 60, "{n}");
+    // the five bolt frames per charging step (owner 16.12) and the two pictures of 100 % (MAX, 18.12) are no longer compared; was 100+
+    assert!(n >= 58, "{n}");
 }
 
 // parity: D2-013..D2-016 IND-013 IND-014 G2-171..G2-174 G1-056: the frame the wrapper put on screen
@@ -394,6 +410,6 @@ fn pictures_are_byte_equal_to_the_qtsvg_references() {
     }
     println!("QT-EQUAL battery: {n} comparisons, {} not byte-equal", bad.len());
     // 30 pictures at two scales: every one that is not a frame of the bolt
-    assert_eq!(n, 60, "comparisons");
+    assert_eq!(n, 58, "comparisons");
     assert!(bad.is_empty(), "{bad:?}");
 }

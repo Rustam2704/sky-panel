@@ -47,14 +47,21 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
     let sky = ui.sky.clone();
     let look = Look { hover: hovered && it.hit.is_some(), ..Look::default() };
     match &it.draw {
+        Draw::Page { label, checked } => {
+            let style = kit::style(ui, BODY_PT, if *checked { sky.foreground } else { kit::secondary(&sky) }, dpr);
+            kit::pad(pm, r, RADIUS, look, &sky, dpr);
+            kit::text(ui, pm, label, r, Align::Centre, &style);
+            if *checked {
+                kit::fill(pm, (r.0 + INSET, r.1 + r.3 - 5.0, r.2 - 2.0 * INSET, 2.0), 1.0, sky.light, 1.0, dpr);
+            }
+        }
         Draw::Tab { label, checked, align } => {
             // no fill: the chosen one is foreground text with a 2 px light line under it, the others are secondary text; the
             // hover pad hugs the text, INSET on each side, so the text stands in its middle (owner 17.12: «Bluetooth» stood at
             // the left of a pad wider than the word), as the ghost buttons' pads do
             let style = kit::style(ui, BODY_PT, if *checked { sky.foreground } else { kit::secondary(&sky) }, dpr);
-            let inner = if *align == Side::Left { (r.0 + INSET, r.1, r.2 - INSET, r.3) } else { r };
-            let width = ui.shape(label, &style).width.min(inner.2);
-            let x = match align { Side::Left => inner.0, Side::Centre => r.0 + (r.2 - width) / 2.0, Side::Right => r.0 + r.2 - width };
+            let width = ui.shape(label, &style).width.min(r.2);
+            let x = match align { Side::Centre => r.0 + (r.2 - width) / 2.0, Side::Right => r.0 + r.2 - width };
             kit::pad(pm, (x - INSET, r.1, width + 2.0 * INSET, r.3), RADIUS, look, &sky, dpr);
             kit::text(ui, pm, label, (x, r.1, width, r.3), Align::Left, &style);
             if *checked {
@@ -66,18 +73,12 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             let style = kit::style(ui, if *small { CAPTION_PT } else { BODY_PT }, tone(ui, *t), dpr);
             kit::text(ui, pm, text, r, Align::Left, &style);
         }
-        Draw::Head { title, caption, big } => {
-            let title_style = kit::style(ui, if *big { TITLE_PT } else { BODY_PT }, sky.foreground, dpr);
-            let caption_style = kit::style(ui, CAPTION_PT, kit::secondary(&sky), dpr);
-            lines(ui, pm, r, (title, &title_style), (caption, &caption_style), None);
-        }
         Draw::Switch { on, enabled } => kit::switch(ui, pm, r, *on, *enabled, dpr),
         Draw::Button { label, kind, enabled, align } => {
             let look = Look { enabled: *enabled, ..look };
             // a ghost button on a column's edge is as wide as its text: the pad lights only what it is, the text on the column
             let wide = kit::text_button_width(ui, label).min(r.2);
             let r = match align {
-                Side::Left if *kind == ButtonKind::Ghost => (r.0, r.1, wide, r.3),
                 Side::Right if *kind == ButtonKind::Ghost => (r.0 + r.2 - wide, r.1, wide, r.3),
                 _ => r,
             };
@@ -89,7 +90,17 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             kit::text(ui, pm, caption, (r.0, r.1, r.2, 16.0), Align::Left, &caption_style);
             kit::text(ui, pm, value, (r.0, r.1 + 16.0, r.2, 24.0), Align::Left, &value_style);
         }
-        Draw::Picture(icon) => icon.paint(ui, pm, r, dpr),
+        Draw::Toggle { icon, label, on, enabled } => {
+            kit::text_button(ui, pm, r, label, if *on { ButtonKind::Primary } else { ButtonKind::Filled }, Look { enabled: *enabled, ..look }, dpr);
+            let at = (r.0 + INSET, r.1, ICON, r.3);
+            if *enabled {
+                icon.paint(ui, pm, at, dpr);
+            } else if let Some(mut sheet) = Pixmap::new(pm.width(), pm.height()) {
+                // as dim as the name beside it
+                icon.paint(ui, &mut sheet, at, dpr);
+                pm.draw_pixmap(0, 0, sheet.as_ref(), &PixmapPaint { opacity: 0.5, ..PixmapPaint::default() }, Transform::identity(), None);
+            }
+        }
         Draw::Net { name, caption, caption_tone, third, chosen, right, tone: t, lock, reserve, top, bars } => {
             if *chosen {
                 kit::chosen_row(pm, r, &sky, dpr);

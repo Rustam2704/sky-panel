@@ -21,11 +21,11 @@ pub const WIDTH: i32 = 400;
 const W: f64 = WIDTH as f64;
 /// The width of the text column (the first column starts at `PAD`, the last ends at `W - PAD`).
 const INNER: f64 = W - 2.0 * PAD;
-/// The list shows this much at most, then scrolls (a bit more than five networks, the one in use being two lines).
+/// The list shows this much at most, then scrolls: six devices, or two rows less of networks (owner 18.12).
 const LIST_MAX: f64 = 250.0;
-/// The page tabs: a tab's text starts `INSET` inside its box, the first tab's text on the column (x = PAD); the box is the text and
-/// room for the longest translation.
-const TAB_W: [f64; 2] = [72.0, 100.0];
+const NETWORKS_MAX: f64 = LIST_MAX - 2.0 * (ROW + GAP);
+/// The page tabs: one size, the name in the middle (owner 18.12: Wi-Fi's is as large as Bluetooth's).
+const TAB_W: f64 = 100.0;
 /// The switch (kit: 40 x 22 at the right edge of its box); the box is as high as a button, so it is as easy to hit.
 const SWITCH: (f64, f64) = (40.0, BUTTON);
 /// A network's plate with its key field: the name's line (`ROW`), the field under it, a margin.
@@ -96,11 +96,10 @@ impl Hit {
     }
 }
 
-/// Where a button's text stands: centred in its box, or on the column's left or right edge.
+/// Where a button's text stands: centred in its box, or on the column's right edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Centre,
-    Left,
     Right,
 }
 
@@ -117,19 +116,17 @@ pub enum Tone {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
-    /// A tab of the page switch, or a choice of a row of choices: no fill; the chosen one has foreground text and a 2 px light line
-    /// under it, the others secondary text. `align`: `Left` starts the text `INSET` inside the box (the page tabs), `Right` ends it on the box's right edge (the last of a row of choices, so its text ends on the column).
+    /// A tab of the page switch: as [`Draw::Tab`], but the box is the button and the name stands in its middle.
+    Page { label: String, checked: bool },
+    /// A choice of a row of choices: no fill; the chosen one has foreground text and a 2 px light line
+    /// under it, the others secondary text. `align`: `Right` ends the text on the box's right edge (the last of a row of choices, so its text ends on the column).
     Tab { label: String, checked: bool, align: Side },
     /// `kit::icon_button`: a borderless 32 x 32 hit area with an icon (settings, refresh, the eye, connect, disconnect).
     IconButton { icon: &'static str, enabled: bool },
     /// One line of text: BODY, or CAPTION when `small`.
     Label { text: String, tone: Tone, small: bool },
-    /// A name over its explanation (the caption is secondary text, and may be empty: the title is then centred); `big` is
-    /// a TITLE, otherwise a BODY.
-    Head { title: String, caption: String, big: bool },
     Switch { on: bool, enabled: bool },
-    /// `kit::text_button`; a ghost button writes its text from the column's left edge (`left`, the box starts `BUTTON_TEXT_INSET`
-    /// before it) or ending on the right column (`right`), not centred in `rect`.
+    /// `kit::text_button`; a ghost button ends its text on the right column (`right`), not centred in `rect`.
     Button { label: String, kind: ButtonKind, enabled: bool, align: Side },
     /// The code of a pairing question: its words in CAPTION over the number in VALUE.
     Code { caption: String, value: String },
@@ -139,8 +136,8 @@ pub enum Draw {
     /// field).
     /// `bars` is how many arcs of its signal glyph are lit, in the icon column before the name.
     Net { name: String, caption: String, caption_tone: Tone, third: String, chosen: bool, right: String, tone: Tone, lock: bool, reserve: f64, top: f64, bars: u8 },
-    /// A row's picture in the icon column (airplane mode, the hotspot): the chosen one or the panel's glyph.
-    Picture(RowIcon),
+    /// A button that stays pressed (airplane mode, the hotspot): its picture, the chosen one or the panel's glyph, before its name.
+    Toggle { icon: RowIcon, label: String, on: bool, enabled: bool },
     /// A Bluetooth device on a row plate: its icon, name, and its state under the name (the connected one is the chosen row);
     /// `reserve` is the width of what lies at the right end of the row (the forget button), kept clear of the name.
     Device { icon: String, name: String, state: String, tone: Tone, connected: bool, reserve: f64 },
@@ -156,7 +153,7 @@ pub struct Item {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
-    /// The window's height: the page's content, the list cut at [`LIST_MAX`].
+    /// The window's height: the page's content, the list cut at [`Scene::most`].
     pub height: i32,
     /// Items at window coordinates.
     pub fixed: Vec<Item>,
@@ -164,6 +161,8 @@ pub struct Scene {
     /// are in the list's own coordinates (before `scroll`), x as in the window.
     pub list: R,
     pub rows: Vec<Item>,
+    /// The most the list shows at once.
+    pub most: f64,
     /// Height of all rows.
     pub content: f64,
     pub scroll: f64,
@@ -191,15 +190,15 @@ impl Scene {
         self.rows.iter().filter(|i| matches!(i.draw, Draw::Net { .. } | Draw::Device { .. })).map(|i| i.rect.1).collect()
     }
 
-    /// The list's height: all of it up to [`LIST_MAX`], else up to the last whole row that fits, so the list ends on a row and
+    /// The list's height: all of it up to [`Scene::most`], else up to the last whole row that fits, so the list ends on a row and
     /// not in the middle of one.
     pub fn list_fit(&self) -> f64 {
-        if self.content <= LIST_MAX {
+        if self.content <= self.most {
             return self.content;
         }
         let tops = self.unit_tops();
         let ends = (0..tops.len()).map(|n| tops.get(n + 1).map_or(self.content, |next| next - GAP));
-        ends.filter(|end| *end <= LIST_MAX + 0.01).fold(None, |best: Option<f64>, end| Some(best.map_or(end, |b| b.max(end)))).unwrap_or(LIST_MAX)
+        ends.filter(|end| *end <= self.most + 0.01).fold(None, |best: Option<f64>, end| Some(best.map_or(end, |b| b.max(end)))).unwrap_or(self.most)
     }
 
     /// Where the list scrolls to `rows` further (down is negative); it rests with a row at its top.
@@ -308,23 +307,9 @@ fn caption(text: String, rect: R) -> Item {
     Item { rect, draw: Draw::Label { text, tone: Tone::Secondary, small: true }, hit: None }
 }
 
-fn head(title: &str, caption: String, big: bool, rect: R) -> Item {
-    Item { rect, draw: Draw::Head { title: title.to_string(), caption, big }, hit: None }
-}
-
 /// A switch whose box ends at `right`, vertically centred in a row of height `h` that starts at `y`.
 fn switch_at(right: f64, y: f64, h: f64, on: bool, enabled: bool, hit: Hit) -> Item {
     Item { rect: (right - SWITCH.0, y + (h - SWITCH.1) / 2.0, SWITCH.0, SWITCH.1), draw: Draw::Switch { on, enabled }, hit: enabled.then_some(hit) }
-}
-
-/// A switch at the right column of a row.
-fn row_switch(y: f64, h: f64, on: bool, enabled: bool, hit: Hit) -> Item {
-    switch_at(W - PAD, y, h, on, enabled, hit)
-}
-
-/// The room a head has beside the switch of its row (and what else sits left of the switch).
-fn head_width(beside: f64) -> f64 {
-    INNER - SWITCH.0 - beside
 }
 
 fn button(label: &str, kind: ButtonKind, rect: R, hit: Option<Hit>) -> Item {
@@ -395,11 +380,12 @@ fn hotspot_details(active: bool, name: &str, password: &str) -> Option<String> {
 
 /// The scene of the open menu.
 pub fn build(view: &View<'_>, s: &Strings) -> Scene {
-    let mut scene = Scene { scroll: view.scroll, ..Scene::default() };
+    let most = if view.tab == Tab::Wifi { NETWORKS_MAX } else { LIST_MAX };
+    let mut scene = Scene { scroll: view.scroll, most, ..Scene::default() };
     let mut x = PAD - INSET;
-    for (i, (tab, name)) in [(Tab::Wifi, "Wi-Fi"), (Tab::Bluetooth, "Bluetooth")].into_iter().enumerate() {
-        scene.fixed.push(Item { rect: (x, PAD, TAB_W[i], BUTTON), draw: Draw::Tab { label: name.to_string(), checked: view.tab == tab, align: Side::Left }, hit: Some(Hit::Tab(tab)) });
-        x += TAB_W[i] + GAP;
+    for (tab, name) in [(Tab::Wifi, "Wi-Fi"), (Tab::Bluetooth, "Bluetooth")] {
+        scene.fixed.push(Item { rect: (x, PAD, TAB_W, BUTTON), draw: Draw::Page { label: name.to_string(), checked: view.tab == tab }, hit: Some(Hit::Tab(tab)) });
+        x += TAB_W + GAP;
     }
     scene.fixed.push(icon_button(ICON_GEAR, true, RIGHT_ICON_X, PAD, Some(Hit::Gear)));
     let bottom = match view.tab {
@@ -512,23 +498,26 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
     }
     scene.content = (y - GAP).max(0.0);
 
-    // from the top down: the list, airplane mode, the hotspot; GROUP between them
+    // under the list: airplane mode and the hotspot, two buttons in one row (owner 18.12), and what the hotspot is or costs
     let mut y = place_list(scene, top);
-    // the airplane and the hotspot's waves are lit only while their switch is on (owner 17.12), an outline otherwise
-    let picture = |slot: Slot, auto: Glyph, y: f64, h: f64, on: bool| Item { rect: (PAD, y, TEXT - 8.0, h), draw: Draw::Picture(RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None, off: !on }), hit: None };
-    scene.fixed.push(picture(Slot::Airplane, Glyph::Airplane, y, ROW, snap.airplane == Some(true)));
-    scene.fixed.push(head(s.t("net.airplane"), String::new(), false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW)));
-    scene.fixed.push(row_switch(y, ROW, snap.airplane == Some(true), snap.airplane.is_some(), Hit::Airplane));
-    y += ROW + GAP;
+    let half = (INNER - GAP) / 2.0;
+    // the picture is lit only while its button is on (owner 17.12), an outline otherwise
+    let mut button = |x: f64, width: f64, slot: Slot, auto: Glyph, label: &str, on: bool, hit: Option<Hit>| {
+        let icon = RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None, off: !on };
+        scene.fixed.push(Item { rect: (x, y, width, BUTTON), draw: Draw::Toggle { icon, label: label.to_string(), on, enabled: hit.is_some() }, hit });
+    };
+    let airplane = snap.airplane.map(|_| Hit::Airplane);
+    button(PAD, if snap.hotspot.is_some() { half } else { INNER }, Slot::Airplane, Glyph::Airplane, s.t("net.airplane"), snap.airplane == Some(true), airplane);
     if let Some(hotspot) = &snap.hotspot {
+        button(PAD + half + GAP, half, Slot::Hotspot, Glyph::Hotspot, s.t("net.hotspot"), hotspot.active, hotspot.sensitive.then_some(Hit::Hotspot));
+        y += BUTTON + GAP;
         let hint = hotspot_details(hotspot.active, &hotspot.name, &hotspot.password)
             .unwrap_or_else(|| s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string());
-        scene.fixed.push(picture(Slot::Hotspot, Glyph::Hotspot, y, ROW2, hotspot.active));
-        scene.fixed.push(head(s.t("net.hotspot"), hint, false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW2)));
-        scene.fixed.push(row_switch(y, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
-        y += ROW2 + GAP;
+        // two buttons stand over the line: it says which one it is about
+        scene.fixed.push(caption(format!("{}  ·  {hint}", s.t("net.hotspot")), (PAD, y, INNER, KEY_LINE_H)));
+        return y + KEY_LINE_H;
     }
-    y - GAP
+    y + BUTTON
 }
 
 /// The words of a pairing question and, when it has one, its number (shown big on its own line).
