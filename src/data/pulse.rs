@@ -16,9 +16,10 @@
 //!
 //! * No `pactl` child, no 3 s query timeout (a server that does not answer leaves the last picture; its death is an event).
 //! * Loss: the context state callback (`Failed` / `Terminated`) is the event. The picture changes to "unavailable" at once (the
-//!   original showed it up to 5 s later, at the next restart tick) and the worker reconnects at once; when that fails it sleeps on an
-//!   inotify watch of the socket's directory and tries again when the socket file appears (no 5 s loop). A socket that appears
-//!   before it listens (`bind` precedes `listen`) is covered by [`SETTLE_TRIES`] short retries after an event, then it sleeps again.
+//!   original showed it up to 5 s later, at the next restart tick) and the worker reconnects at once. While the socket file exists
+//!   a failed attempt is repeated: [`SETTLE_TRIES`] short pauses, then doubling ones up to [`RETRY_MAX`]. The socket may be held
+//!   by socket activation (`pipewire-pulse.socket`): it stays as it is when the service restarts, and the connection itself is what
+//!   starts the server. Without a socket file the worker sleeps on an inotify watch of its directory until the file appears.
 //!   A server address that is not a `unix:` path (nothing to watch) is retried every [`BLIND_RETRY`], the original's period.
 //! * One connection, one worker thread (the libpulse threaded mainloop runs in its own thread; the callbacks only post messages to
 //!   the worker, which owns every decision), like `data::upower`.
@@ -48,9 +49,18 @@ pub const BATCH: Duration = Duration::from_millis(150);
 /// What `pactl` sends to the server for `@DEFAULT_SINK@` / `@DEFAULT_SOURCE@` (the server resolves the alias).
 pub const DEFAULT_SINK: &str = "@DEFAULT_SINK@";
 pub const DEFAULT_SOURCE: &str = "@DEFAULT_SOURCE@";
-/// Attempts after a socket event that still fail (the socket file exists but nothing listens yet), `SETTLE_GAP` apart.
+/// The repeats of a failed connection while the socket file exists, made by the connection's owner (not a watchdog: nothing else
+/// reports that a server behind an existing socket answers again). The first `SETTLE_TRIES` are `SETTLE_GAP` apart (a socket that
+/// is bound but does not listen yet), then the pause doubles up to `RETRY_MAX`.
 pub const SETTLE_TRIES: u32 = 20;
 pub const SETTLE_GAP: Duration = Duration::from_millis(50);
+pub const RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// The pause after the failed attempt number `tries` (from 1) of one series.
+fn retry_gap(tries: u32) -> Duration {
+    let doublings = tries.saturating_sub(SETTLE_TRIES).min(16);
+    SETTLE_GAP.saturating_mul(1 << doublings).min(RETRY_MAX)
+}
 /// `GLib.timeout_add_seconds(5, self.restart)`: kept only where there is no socket file to watch (a `tcp:` server).
 pub const BLIND_RETRY: Duration = Duration::from_secs(5);
 /// `PA_VOLUME_NORM`
@@ -664,7 +674,8 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
     let mut out = Publisher { emit, last: None };
     let mut id = 0u64;
     let mut devices = 0u64;
-    let mut settle = 0u32;
+    // failed attempts of the current series: over at a connection and at a newly created socket file
+    let mut tries = 0u32;
     while !stop.load(Ordering::SeqCst) {
         // watch BEFORE the attempt: a socket created between a failed attempt and the sleep still wakes it
         let watcher = path.as_deref().and_then(|p| Watcher::new(p).ok());
@@ -679,7 +690,7 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
                     while rx.try_recv().is_ok() {}
                     log::warn("pulse-lost", &[]);
                     out.publish(AudioState::unavailable());
-                    settle = SETTLE_TRIES;
+                    tries = 0;
                 }
             },
             Err(OpenError::Stopped) => break,
@@ -688,17 +699,21 @@ fn run(cfg: &Config, emit: &Emit, tx: &Sender<Msg>, rx: &Receiver<Msg>, wake: &O
                     log::warn("pulse-unavailable", &[("error", &why)]);
                 }
                 out.publish(AudioState::unavailable());
-                // a socket file that is there but does not answer yet: a few short retries, then sleep
-                if settle > 0 && path.as_deref().is_some_and(Path::exists) {
-                    settle -= 1;
-                    sleep(wake, Some(SETTLE_GAP));
+                // a socket file that is there: ask again after a growing pause, which a new socket file or the handle cuts short
+                if path.as_deref().is_some_and(Path::exists) {
+                    tries = tries.saturating_add(1);
+                    let gap = retry_gap(tries);
+                    match &watcher {
+                        Some(w) => if w.wait(wake, Some(gap)) { tries = 0 },
+                        None => sleep(wake, Some(gap)),
+                    }
                     continue;
                 }
                 match &watcher {
-                    Some(w) => w.wait(wake),
+                    Some(w) => { w.wait(wake, None); }
                     None => sleep(wake, Some(BLIND_RETRY)),
                 }
-                settle = SETTLE_TRIES;
+                tries = 0;
             }
         }
     }
@@ -815,17 +830,23 @@ impl Watcher {
         Ok(Watcher { ino, name })
     }
 
-    /// Sleep until the socket (or the directory leading to it) is created, or the handle is dropped.
-    fn wait(&self, wake: &OwnedFd) {
+    /// Sleep until the socket (or the directory leading to it) is created (`true`), the handle is dropped or `limit` has passed.
+    /// Other names created in the directory do not extend the limit.
+    fn wait(&self, wake: &OwnedFd, limit: Option<Duration>) -> bool {
+        let until = limit.map(|d| Instant::now() + d);
         loop {
+            let left = until.map(|t| t.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|d| d.is_zero()) {
+                return false;
+            }
             let mut fds = [PollFd::new(&self.ino, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
-            match poll(&mut fds, None) {
+            match poll(&mut fds, left.map(timespec).as_ref()) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => return,
+                Err(_) => return false,
             }
             if fds[1].revents().contains(PollFlags::IN) {
-                return;
+                return false;
             }
             let mut hit = false;
             let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
@@ -834,15 +855,19 @@ impl Watcher {
                 hit |= ev.file_name().is_some_and(|n| n.to_bytes() == self.name.as_encoded_bytes());
             }
             if hit {
-                return;
+                return true;
             }
         }
     }
 }
 
+fn timespec(d: Duration) -> rustix::time::Timespec {
+    rustix::time::Timespec { tv_sec: d.as_secs() as i64, tv_nsec: i64::from(d.subsec_nanos()) }
+}
+
 /// Sleep `gap` or until the handle is dropped.
 fn sleep(wake: &OwnedFd, gap: Option<Duration>) {
-    let timeout = gap.map(|d| rustix::time::Timespec { tv_sec: d.as_secs() as i64, tv_nsec: i64::from(d.subsec_nanos()) });
+    let timeout = gap.map(timespec);
     loop {
         let mut fds = [PollFd::new(wake, PollFlags::IN)];
         match poll(&mut fds, timeout.as_ref()) {
@@ -858,6 +883,15 @@ mod tests {
 
     fn dev(raw: Option<u32>, muted: bool) -> Option<Device> {
         Some(Device { volume: raw, muted })
+    }
+
+    #[test]
+    fn the_pause_between_attempts_doubles_after_the_quick_ones_up_to_the_limit() {
+        assert!((1..=SETTLE_TRIES).all(|n| retry_gap(n) == SETTLE_GAP));
+        assert_eq!(retry_gap(SETTLE_TRIES + 1), SETTLE_GAP * 2);
+        assert_eq!(retry_gap(SETTLE_TRIES + 2), SETTLE_GAP * 4);
+        assert_eq!(retry_gap(SETTLE_TRIES + 7), RETRY_MAX);
+        assert_eq!(retry_gap(u32::MAX), RETRY_MAX);
     }
 
     // parity: G1-099 (`pactl`'s percent of the first channel: 42575 -> 65, 98250 -> 150; weird -> 0)

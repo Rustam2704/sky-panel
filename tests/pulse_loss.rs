@@ -393,3 +393,35 @@ fn live_server_equals_pactl() {
     assert_eq!(s.recording, Recording::known(recording));
     println!("live: {s:?}");
 }
+
+// a socket that stays while its server refuses (held by socket activation): no file event ever comes, the worker itself asks again
+#[test]
+fn a_server_that_keeps_closing_is_asked_again() {
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = PathBuf::from(format!("/tmp/skp-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pulse")).expect("dir");
+    let socket = dir.join("pulse/native");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = std::sync::Arc::clone(&count);
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(connection);
+        }
+    });
+    let (h, rx) = worker(Config {
+        server: Some(format!("unix:{}", socket.display())),
+        sink: "t1".into(),
+        source: "t1.monitor".into(),
+        env: vec![("XDG_RUNTIME_DIR".into(), dir.display().to_string())],
+    });
+    expect(&rx, "unavailable", 5, |s| !s.available);
+    // past the quick attempts and into the growing pauses
+    Stack::wait_until("repeated attempts", || count.load(std::sync::atomic::Ordering::SeqCst) > pulse::SETTLE_TRIES + 5);
+    let stopping = Instant::now();
+    h.stop();
+    assert!(stopping.elapsed() < Duration::from_millis(500), "stop waited for the pause: {:?}", stopping.elapsed());
+    let _ = std::fs::remove_dir_all(&dir);
+}
