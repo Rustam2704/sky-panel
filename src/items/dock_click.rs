@@ -9,7 +9,7 @@
 //! `Qt.callLater` in `clickSlot` (`:135-139`) re-calls the click once the group's children are ready (the `DelegateModel`'s `rootIndex`
 //! follows `selectedSlot`). A row here carries its children, so the same call runs at once with `selected` already set.
 
-use super::dock::windows_of;
+use super::dock::{is_application, windows_of};
 use crate::data::launchers::without_query;
 use crate::data::tasks::{Key, TopRow};
 use crate::tray::LiveItem;
@@ -242,11 +242,10 @@ pub fn application_slot<'a>(rows: &'a [TopRow], desktop_id: &str) -> Option<&'a 
 
 fn choose_row<'a>(rows: impl Iterator<Item = &'a TopRow>, desktop_id: &str) -> Option<&'a TopRow> {
     let mut chosen: Option<&TopRow> = None;
-    let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id).to_ascii_lowercase();
+    let telegram = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id).eq_ignore_ascii_case("telegram");
     for row in rows {
-        let app_id = row.app_id.to_ascii_lowercase();
-        let launcher = row.launcher_url.to_ascii_lowercase();
-        let matches = app_id == id || launcher == format!("applications:{id}.desktop") || (id == "telegram" && (app_id.contains(&id) || launcher.contains(&id)));
+        // the rule by which the dock leaves out an application that stands on the bar; Telegram's is the original's substring
+        let matches = is_application(&row.app_id, &row.launcher_url, desktop_id) || (telegram && format!("{} {}", row.app_id, row.launcher_url).to_ascii_lowercase().contains("telegram"));
         if matches && chosen.is_none_or(|c| c.demanding && !row.demanding) {
             chosen = Some(row);
         }

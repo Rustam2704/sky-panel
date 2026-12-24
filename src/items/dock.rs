@@ -28,6 +28,7 @@ use std::rc::Rc;
 use tiny_skia::{FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, PixmapPaint, Point, SpreadMode, Transform};
 
 use super::{Feed, Item, StaticCx};
+use crate::data::launchers::without_query;
 use crate::data::tasks::{Child, Key, TopRow};
 use crate::data::unity::{LauncherState, State as UnityState};
 use crate::layout::{js_round, DockRow, Rect as LRect, DOCK_ICON};
@@ -45,21 +46,22 @@ pub const LAUNCHER_ICON_OPACITY: f64 = 0.8;
 /// The look of the dock's configuration: `Plasmoid.configuration.hidden / iconSize / itemScale` (`main.xml`, `sky-panel.js:52-56`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// lower-cased, empty entries kept (they never match)
+    /// lower-cased, empty entries kept (they never match); a part of the app id or the launcher URL is enough
     pub hidden: Vec<String>,
+    /// the applications with their own icon on the bar (desktop ids): only their own rows are hidden ([`is_application`])
+    pub on_bar: Vec<String>,
     pub scale: f64,
 }
 
 impl Settings {
     /// The built-in `hidden` is `telegram,Telegram` (`main.xml`).
     pub fn new(scale: f64) -> Settings {
-        Settings { hidden: vec!["telegram".into(), "telegram".into()], scale: if scale > 0.0 { scale } else { 1.0 } }
+        Settings { hidden: vec!["telegram".into(), "telegram".into()], on_bar: Vec::new(), scale: if scale > 0.0 { scale } else { 1.0 } }
     }
 
     pub fn for_items(scale: f64, items: &[crate::settings::EffItem]) -> Settings {
-        let mut settings = Self::new(scale);
-        settings.hidden.extend(items.iter().filter(|i| i.kind == "sni" && i.visible).filter_map(|i| i.app.as_ref()).map(|id| id.to_ascii_lowercase()));
-        settings
+        let on_bar = items.iter().filter(|i| i.kind == "sni" && i.visible).filter_map(|i| i.app.clone()).collect();
+        Settings { on_bar, ..Self::new(scale) }
     }
 
     /// `px(v)`: `Math.round(v * itemScale)` (JS rounding).
@@ -81,8 +83,16 @@ impl Settings {
     /// application that stands on the bar.
     pub fn is_hidden(&self, app_id: &str, url: &str) -> bool {
         let key = format!("{app_id} {url}").to_lowercase();
-        self.hidden.iter().any(|h| !h.is_empty() && key.contains(h.as_str()))
+        self.hidden.iter().any(|h| !h.is_empty() && key.contains(h.as_str())) || self.on_bar.iter().any(|id| is_application(app_id, url, id))
     }
+}
+
+/// Is a row with this app id and launcher URL one of the application `desktop_id`: the whole id, in either, any case. `steam` is not
+/// `steam_app_730`. The id may be written with the file's `.desktop` or without it, and may itself end so (`org.telegram.desktop`).
+pub fn is_application(app_id: &str, launcher_url: &str, desktop_id: &str) -> bool {
+    let url = without_query(launcher_url);
+    let is = |id: &str| !id.is_empty() && (app_id.eq_ignore_ascii_case(id) || url.eq_ignore_ascii_case(&format!("applications:{id}.desktop")));
+    is(desktop_id) || desktop_id.strip_suffix(".desktop").is_some_and(is)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -694,8 +704,9 @@ mod tests {
         assert!(s.is_hidden("org.telegram.desktop", "applications:org.telegram.desktop.desktop"));
         assert!(s.is_hidden("", "applications:Telegram.desktop"));
         assert!(!s.is_hidden("kitty", "applications:kitty.desktop"));
-        let none = Settings { hidden: vec![String::new()], scale: 1.0 };
+        let none = Settings { hidden: vec![String::new()], on_bar: vec![String::new()], scale: 1.0 };
         assert!(!none.is_hidden("anything", "applications:x.desktop"), "an empty entry never matches");
+        assert!(!none.is_hidden("", "applications:.desktop"));
     }
 
     #[test]
@@ -814,5 +825,28 @@ mod tests {
         it.feed(&Feed::Dock(Box::new(feed)), 0);
         assert!(it.cells().is_none(), "the dock has no strip cells: `Scene::strip_cells` must not pick it up");
         assert_eq!(it.slot_rects().len(), 2, "the slot rectangles are kept from `select`");
+    }
+
+    #[test]
+    fn an_application_on_the_bar_hides_its_own_rows_only() {
+        let theme = crate::settings::pyvalue::Value::Object(Vec::new());
+        let mut items = crate::settings::effective(&crate::settings::Config::defaults(), &theme, &crate::settings::DesktopDirs { dirs: vec![] }).expect("effective");
+        for id in ["steam", "Steam.desktop"] {
+            items.iter_mut().find(|i| i.kind == "sni").expect("sni").app = Some(id.into());
+            let s = Settings::for_items(1.0, &items);
+            assert!(s.is_hidden("steam", ""), "{id}: by the app id");
+            assert!(s.is_hidden("", "applications:Steam.desktop?iconData=x"), "{id}: by the launcher");
+            for other in ["steam_app_730", "steamwebhelper", "com.example.steam"] {
+                assert!(!s.is_hidden(other, &format!("applications:{other}.desktop")), "{id}: {other} is another program");
+            }
+            assert!(!s.is_hidden("", "file:///opt/steam/game"), "{id}: a place is not a program");
+            assert!(s.is_hidden("org.telegram.desktop", "applications:org.telegram.desktop.desktop"), "Telegram as ever");
+        }
+        // an id that ends in `.desktop` itself
+        items.iter_mut().find(|i| i.kind == "sni").expect("sni").app = Some("org.chat.desktop".into());
+        let s = Settings::for_items(1.0, &items);
+        assert!(s.is_hidden("org.chat.desktop", "") && s.is_hidden("", "applications:org.chat.desktop.desktop"));
+        items.iter_mut().find(|i| i.kind == "sni").expect("sni").visible = false;
+        assert!(!Settings::for_items(1.0, &items).is_hidden("steam", "applications:steam.desktop"), "not on the bar: in the dock");
     }
 }
