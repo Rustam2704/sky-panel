@@ -78,6 +78,9 @@ pub struct PowerSnapshot {
     pub touchpad: Option<bool>,
     /// One switch per touchscreen (owner 16.12: the UX582 has two, the main screen's and the ScreenPad's), main screens first.
     pub touchscreens: Vec<Touchscreen>,
+    /// One more for each command a device refused: the menu has drawn what it asked for, so the snapshot has to differ even when
+    /// the facts in it did not change.
+    pub refused: u64,
 }
 
 /// A touchscreen as KWin names it: its device (`event8`), the output it is mapped to (`eDP-1`; empty when unmapped) and whether
@@ -328,9 +331,15 @@ impl Worker {
     fn command(&mut self, command: PowerCommand) {
         match command {
             PowerCommand::SetBrightness { display, raw } => {
-                if let Some(row) = self.snapshot.displays.iter_mut().find(|d| d.name == display) { row.brightness = raw; }
+                let before = self.snapshot.displays.iter_mut().find(|d| d.name == display).map(|row| std::mem::replace(&mut row.brightness, raw));
                 self.publish();
-                if let Err(error) = self.bus.set_brightness(&display, raw) { self.warn("set-brightness", &error); }
+                if let Err(error) = self.bus.set_brightness(&display, raw) {
+                    self.warn("set-brightness", &error);
+                    // the old value first: it stays if the display cannot be read either
+                    if let Some(before) = before && let Some(row) = self.snapshot.displays.iter_mut().find(|d| d.name == display) { row.brightness = before; }
+                    self.read_displays();
+                    self.snapshot.refused += 1;
+                }
             }
             PowerCommand::SetMode(mode) => {
                 self.snapshot.mode_busy = true;
@@ -370,14 +379,19 @@ impl Worker {
     }
 
     fn set_inputs(&mut self, names: Vec<String>, on: bool) {
+        let mut refused = false;
         for name in names {
             match self.bus.set_input_enabled(&name, on) {
                 Ok(()) => { if let Some(device) = self.devices.iter_mut().find(|d| d.name == name) { device.enabled = on; } }
-                Err(error) => self.warn("set-input", &error),
+                Err(error) => { self.warn("set-input", &error); refused = true; }
             }
         }
         self.snapshot.touchpad = device_state(&self.devices, |d| d.touchpad);
         self.snapshot.touchscreens = touchscreens(&self.devices);
+        if refused {
+            self.read_devices();
+            self.snapshot.refused += 1;
+        }
     }
 
     fn publish(&self) {

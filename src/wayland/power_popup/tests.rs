@@ -475,3 +475,62 @@ fn gallery() {
         gallery::save(menu.render(&mut ui, gallery::DPR), "power", name);
     }
 }
+
+/// One display at 40 % and a touchpad that is on; both refuse every command.
+struct Refusing;
+impl crate::data::power_menu::PowerBus for Refusing {
+    fn profile(&self) -> Result<Option<crate::data::power_menu::Profile>, String> { Ok(None) }
+    fn apply_mode(&self, _: Mode) -> Result<(), String> { Ok(()) }
+    fn battery(&self) -> Result<Option<crate::data::power_menu::Battery>, String> { Ok(None) }
+    fn displays(&self) -> Result<Vec<Display>, String> { Ok(vec![Display { brightness: 40, ..display("display0", "Built-in Screen", true) }]) }
+    fn input_devices(&self) -> Result<Vec<crate::data::power_menu::InputDevice>, String> {
+        Ok(vec![crate::data::power_menu::InputDevice { name: "p1".into(), touchpad: true, touchscreen: false, enabled: true, output: String::new() }])
+    }
+    fn set_brightness(&self, _: &str, _: i32) -> Result<(), String> { Err("refused".into()) }
+    fn set_input_enabled(&self, _: &str, _: bool) -> Result<(), String> { Err("refused".into()) }
+    fn subscribe(&self, _: std::sync::mpsc::Sender<crate::data::power_menu::Change>) -> Result<(), String> { Ok(()) }
+}
+/// An open menu over [`Refusing`], with the worker's first snapshot, and the worker's wakes.
+fn refusing_menu() -> (PowerMenu, std::sync::mpsc::Receiver<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = PowerHandle::new(Arc::new(Refusing), Box::new(move || { let _ = tx.send(()); }));
+    let mut menu = PowerMenu { handle: Some(handle), ..PowerMenu::default() };
+    woken(&rx);
+    assert!(matches!(menu.refresh(), Refresh::Repaint));
+    (menu, rx)
+}
+fn woken(rx: &std::sync::mpsc::Receiver<()>) { rx.recv_timeout(std::time::Duration::from_secs(5)).expect("wake"); }
+
+#[test]
+fn a_refused_switch_shows_the_real_state_again() {
+    let (mut menu, rx) = refusing_menu();
+    click(&mut menu, Hit::Touchpad);
+    assert_eq!(menu.snapshot.touchpad, Some(false));
+    woken(&rx);
+    assert!(matches!(menu.refresh(), Refresh::Repaint));
+    assert_eq!(menu.snapshot.touchpad, Some(true));
+}
+
+#[test]
+fn a_release_after_the_refusal_does_not_put_the_value_back() {
+    let (mut menu, rx) = refusing_menu();
+    let pos = press_at(&mut menu, &Hit::Slider(0));
+    // the value shown at once, then its withdrawal
+    while menu.snapshot.refused == 0 {
+        woken(&rx);
+        menu.refresh();
+    }
+    release_at(&mut menu, pos);
+    assert_eq!(menu.snapshot.displays[0].brightness, 40);
+}
+
+// the worker's answer to an earlier step of the drag may come between the last step and the release
+#[test]
+fn a_release_keeps_the_last_step_over_an_earlier_steps_answer() {
+    let mut menu = menu(1, None);
+    let pos = press_at(&mut menu, &Hit::Slider(0));
+    let level = menu.dragging.expect("a drag").1;
+    menu.snapshot.displays[0].brightness = 3;
+    release_at(&mut menu, pos);
+    assert_eq!(menu.snapshot.displays[0].level(), level);
+}

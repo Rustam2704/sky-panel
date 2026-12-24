@@ -22,6 +22,10 @@ struct Fake {
     start_gate: Mutex<Option<mpsc::Receiver<()>>>,
     /// Holds the worker in its next read of the displays until the test sends.
     read_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Devices refuse every command.
+    refuse: AtomicBool,
+    /// The displays and input devices cannot be read.
+    blind: AtomicBool,
 }
 impl PowerBus for Fake {
     fn profile(&self) -> Result<Option<Profile>, String> {
@@ -47,15 +51,19 @@ impl PowerBus for Fake {
     fn displays(&self) -> Result<Vec<Display>, String> {
         let gate = self.read_gate.lock().unwrap().take();
         if let Some(gate) = gate { let _ = gate.recv(); }
+        if self.blind.load(Ordering::SeqCst) { return Err("blind".into()); }
         Ok(self.displays.lock().unwrap().clone())
     }
     fn input_devices(&self) -> Result<Vec<InputDevice>, String> {
+        if self.blind.load(Ordering::SeqCst) { return Err("blind".into()); }
         Ok(self.devices.lock().unwrap().clone())
     }
     fn set_brightness(&self, display: &str, raw: i32) -> Result<(), String> {
+        if self.refuse.load(Ordering::SeqCst) { return Err("refused".into()); }
         self.brightness.lock().unwrap().push((display.into(), raw)); Ok(())
     }
     fn set_input_enabled(&self, device: &str, enabled: bool) -> Result<(), String> {
+        if self.refuse.load(Ordering::SeqCst) { return Err("refused".into()); }
         self.input_writes.lock().unwrap().push((device.into(), enabled)); Ok(())
     }
     fn subscribe(&self, _events: mpsc::Sender<Change>) -> Result<(), String> { Ok(()) }
@@ -340,4 +348,34 @@ fn only_the_reply_to_the_last_pick_ends_the_wait() {
     worker.handle(Message::ModeRan { serial: 1, mode: Mode::Balanced, result: Ok(()) });
     assert!(worker.snapshot.mode_busy);
     assert!(!worker.snapshot.mode_failed);
+}
+
+// B15: the menu has drawn what it asked for, so a refusal must wake it with what is real
+#[test]
+fn a_refused_input_wakes_the_menu_with_the_real_state() {
+    let fake = Arc::new(Fake::default());
+    *fake.devices.lock().unwrap() = vec![device("p1", true, false, true), screen("event8", "eDP-1", true)];
+    fake.refuse.store(true, Ordering::SeqCst);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    let before = await_snapshot(&handle, &rx, |s| s.touchpad == Some(true));
+    handle.command(PowerCommand::SetTouchpad(false));
+    let after = await_snapshot(&handle, &rx, |s| s.refused == 1);
+    assert_eq!(after, PowerSnapshot { refused: 1, ..before.clone() });
+    handle.command(PowerCommand::SetTouchscreen { device: "event8".into(), on: false });
+    assert_eq!(await_snapshot(&handle, &rx, |s| s.refused == 2), PowerSnapshot { refused: 2, ..before });
+}
+
+#[test]
+fn a_refused_brightness_is_taken_back() {
+    let fake = Arc::new(Fake::default());
+    *fake.displays.lock().unwrap() = vec![Display { brightness: 40, ..display("a", true) }];
+    fake.refuse.store(true, Ordering::SeqCst);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    await_snapshot(&handle, &rx, |s| !s.displays.is_empty());
+    handle.command(PowerCommand::SetBrightness { display: "a".into(), raw: 90 });
+    assert_eq!(await_snapshot(&handle, &rx, |s| s.refused == 1).displays[0].brightness, 40);
+    // the display cannot be read either: the earlier value stays, not the wished one
+    fake.blind.store(true, Ordering::SeqCst);
+    handle.command(PowerCommand::SetBrightness { display: "a".into(), raw: 90 });
+    assert_eq!(await_snapshot(&handle, &rx, |s| s.refused == 2).displays[0].brightness, 40);
 }

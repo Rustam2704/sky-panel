@@ -25,6 +25,8 @@ pub struct PowerMenu {
     strings: Strings,
     warning: Option<Hit>,
     dragging: Option<(usize, u32)>,
+    /// `PowerSnapshot::refused` when the last brightness was asked for: another number means a refusal has come since.
+    refused_before: u64,
     hover: Option<Hit>,
     pressed: Option<Hit>,
     focus: Option<usize>,
@@ -44,7 +46,7 @@ pub struct PowerMenu {
 
 impl Default for PowerMenu {
     fn default() -> Self {
-        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, hover: None, pressed: None, focus: None, wheel: Notches::default(), facts: Vec::new(), screenpad: false, icons: BTreeMap::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, refused_before: 0, hover: None, pressed: None, focus: None, wheel: Notches::default(), facts: Vec::new(), screenpad: false, icons: BTreeMap::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
     }
 }
 
@@ -86,6 +88,7 @@ impl PowerMenu {
             .map(|d| PowerCommand::SetBrightness { display: d.name.clone(), raw: d.max });
         if level == old && lift.is_none() { return false; }
         if let Some(PowerCommand::SetBrightness { display, raw }) = &lift && let Some(d) = self.snapshot.displays.iter_mut().find(|d| d.name == *display) { d.brightness = *raw; }
+        self.refused_before = self.snapshot.refused;
         if self.dragging.as_ref().is_some_and(|(i, _)| *i == index) { self.dragging = Some((index, level)); }
         else { self.snapshot.displays[index].brightness = raw; }
         self.send(command);
@@ -183,7 +186,8 @@ impl MenuBody for PowerMenu {
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
                 if let Some((index, level)) = self.dragging.take() {
-                    if let Some(display) = self.snapshot.displays.get_mut(index) { display.brightness = display.raw(level); }
+                    // the finger's last step stays shown until the worker's answer to it; a refusal that is already here has the last word
+                    if self.snapshot.refused == self.refused_before && let Some(display) = self.snapshot.displays.get_mut(index) { display.brightness = display.raw(level); }
                     return (true, After::Nothing);
                 }
                 let hit = self.pressed.take();
