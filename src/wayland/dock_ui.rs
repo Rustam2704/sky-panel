@@ -333,7 +333,8 @@ impl App {
                     // `onPressed` (left): `pressAt`, `dragSlot = slot`, `dragMoved = false`; only the dock's slots drag
                     if let Some((target, slot)) = self.dock_area(at, *area) {
                         if let (TargetId::Dock(_), Some(slot), Ev::Button { pos, .. }) = (&target, slot, ev) {
-                            self.dock.ui.drag.press(slot, pos.0);
+                            let url = self.dock.rows_of(&target).iter().find(|r| r.key == slot).map_or_else(String::new, |r| r.launcher_url.clone());
+                            self.dock.ui.drag.press(slot, url, pos.0);
                             self.dock.ui.drag_target = Some(target);
                             self.dock.ui.drag_source = *source;
                         } else {
@@ -913,7 +914,7 @@ impl App {
         // the button that holds an icon of this panel goes up over no surface of ours: the press ends here
         let output = self.panels.iter().find(|p| p.id == id).and_then(|p| p.output_name.clone());
         if matches!((&self.dock.ui.drag_target, output), (Some(TargetId::Dock(held)), Some(gone)) if *held == gone) {
-            self.dock_end_drag();
+            self.dock_cancel_drag();
         }
         if self.dock.ui.wmenu.as_ref().is_some_and(|m| m.panel == id) {
             self.dock_close_window_menu(true);
@@ -1274,6 +1275,17 @@ impl App {
         }
     }
 
+    /// The gesture ended without a release of the button: the order goes back to what it was before it and nothing is written.
+    fn dock_cancel_drag(&mut self) {
+        if !self.dock.ui.drag.cancel() {
+            return;
+        }
+        let Some(TargetId::Dock(output)) = self.dock.ui.drag_target.clone() else { return };
+        if self.dock.model_mut(&output).is_some_and(|m| m.cancel_move()) {
+            self.dock_changed();
+        }
+    }
+
     /// `tasks.syncLaunchers()`: the launcher order the dock shows becomes the launcher list, written through the launcher store (step 3.6); the
     /// write is refused when the file changed behind the dock's back (the newer list is taken instead).
     fn dock_sync_launchers(&mut self) {
@@ -1282,11 +1294,12 @@ impl App {
             self.dock_changed();
             return;
         };
-        let Some(handle) = self.sources.launchers.as_ref() else {
-            log::warn("dock-launcher-write-skipped", &[("op", "reorder"), ("reason", "no launcher store")]);
-            return;
-        };
-        handle.queue_reorder(list);
+        match self.sources.launchers.as_ref() {
+            Some(handle) => handle.queue_reorder(list.clone()),
+            None => log::warn("dock-launcher-write-skipped", &[("op", "reorder"), ("reason", "no launcher store")]),
+        }
+        // every screen shows the new order at once; the launcher worker reconciles the dock with the file after the write
+        self.launchers_changed(&State::List(list));
     }
 
     // ----------------------------------------------------------------------------------------------------- the model changed
@@ -1322,13 +1335,13 @@ impl App {
         if wmenu_gone {
             self.dock_close_window_menu(true);
         }
-        // a dragged slot that left the model ends the drag (explicit state reset; the QML keeps a reference to a destroyed delegate)
-        let drag_gone = match (&self.dock.ui.drag_target, self.dock.ui.drag.dragged()) {
-            (Some(t), Some(k)) => !self.dock.rows_of(t).iter().any(|r| &r.key == k),
-            _ => false,
-        };
-        if drag_gone {
-            self.dock.ui.drag.end();
+        // the press stays with its program when the row is replaced; a program that left the dock ends the gesture. Last: taking the move
+        // back changes the model again, and `dock_changed` comes back here with no press held
+        if let Some(target) = self.dock.ui.drag_target.as_ref().filter(|_| self.dock.ui.drag.active()) {
+            let rows = self.dock.rows_of(target).to_vec();
+            if !self.dock.ui.drag.follow(&rows) {
+                self.dock_cancel_drag();
+            }
         }
     }
 

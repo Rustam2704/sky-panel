@@ -5,9 +5,12 @@
 //! `tasks.syncLaunchers()` turns the new launcher order into the launcher list (the caller writes it through the launcher store, step 3.6).
 //! `TasksModel` refuses moves it cannot keep (a launcher past running apps with separateLaunchers): the icon then stays where it is.
 //!
-//! The slot is identified by its row key: the delegate of the QML follows its row through a `move`, the key does the same here.
+//! The slot is identified by its row key: the delegate of the QML follows its row through a `move`, the key does the same here. A row's key
+//! ends with the row, though: a program whose window opens or closes during the gesture gets another row. So the press also remembers the
+//! program's launcher URL and goes on with the row that stands for it ([`Drag::follow`]).
 
-use crate::data::tasks::Key;
+use crate::data::launchers::without_query;
+use crate::data::tasks::{Key, TopRow};
 
 /// `Qt.styleHints.startDragDistance`: Qt's default platform hint is 10 px (`QPlatformTheme::defaultThemeHint`, `StartDragDistance`); the
 /// original does not read a KDE override of it (`did not find one` in the KDE platform theme's hint table).
@@ -28,6 +31,8 @@ pub enum Motion {
 pub struct Drag {
     /// `dragSlot`
     slot: Option<Key>,
+    /// the launcher URL of the pressed slot's program: what the press holds on to when the row is replaced
+    url: String,
     /// `dragMoved`
     moved: bool,
     /// A click from the release that ended a drag still belongs to that drag.
@@ -38,11 +43,33 @@ pub struct Drag {
 
 impl Drag {
     /// `onPressed` (left button, `main.qml:183-187`).
-    pub fn press(&mut self, slot: Key, x: f64) {
+    pub fn press(&mut self, slot: Key, url: String, x: f64) {
         self.slot = Some(slot);
+        self.url = url;
         self.moved = false;
         self.suppress_click = false;
         self.press_x = x;
+    }
+
+    /// The model's rows changed. A press whose row is gone moves to the first row of the same program; false when there is none (the
+    /// program left the dock, or the row had no launcher URL to be found by). True without a press.
+    pub fn follow(&mut self, rows: &[TopRow]) -> bool {
+        let Some(slot) = &self.slot else { return true };
+        if rows.iter().any(|r| &r.key == slot) {
+            return true;
+        }
+        let url = without_query(&self.url);
+        let Some(row) = rows.iter().find(|r| !url.is_empty() && without_query(&r.launcher_url) == url) else { return false };
+        self.slot = Some(row.key.clone());
+        true
+    }
+
+    /// The gesture is over without a release of the button: the state is reset and no click follows, so none is to be swallowed.
+    /// True when a drag was under way.
+    pub fn cancel(&mut self) -> bool {
+        let dragging = self.slot.take().is_some() && self.moved;
+        self.moved = false;
+        dragging
     }
 
     /// A press on another dock target starts a fresh click sequence without a draggable slot.
@@ -123,7 +150,7 @@ mod tests {
     #[test]
     fn a_press_released_without_moving_is_over_even_when_no_click_follows() {
         let mut d = Drag::default();
-        d.press(Key::from("a"), 10.0);
+        d.press(Key::from("a"), String::new(), 10.0);
         assert!(d.active());
         assert!(!d.released(), "nothing was dragged: no syncLaunchers()");
         assert!(!d.active(), "the press ended with the button: hover works again");
@@ -134,7 +161,7 @@ mod tests {
     fn a_motion_under_ten_pixels_is_no_drag_and_the_tenth_pixel_starts_it() {
         let mut d = Drag::default();
         assert_eq!(d.motion(100.0, true), Motion::Nothing, "no press");
-        d.press("a".into(), 100.0);
+        d.press("a".into(), String::new(), 100.0);
         assert_eq!(d.motion(109.0, true), Motion::Nothing);
         assert_eq!(d.motion(110.0, true), Motion::Started { slot: "a".into() });
         assert_eq!(d.dragged().map(String::as_str), Some("a"));
@@ -145,14 +172,14 @@ mod tests {
     #[test]
     fn a_motion_to_the_left_counts_by_its_distance() {
         let mut d = Drag::default();
-        d.press("a".into(), 100.0);
+        d.press("a".into(), String::new(), 100.0);
         assert_eq!(d.motion(90.0, true), Motion::Started { slot: "a".into() });
     }
 
     #[test]
     fn the_release_of_a_drag_asks_for_the_launcher_sync_once_and_swallows_the_click() {
         let mut d = Drag::default();
-        d.press("a".into(), 0.0);
+        d.press("a".into(), String::new(), 0.0);
         d.motion(20.0, true);
         assert!(d.released(), "syncLaunchers() runs");
         assert!(!d.released(), "once");
@@ -164,7 +191,7 @@ mod tests {
     #[test]
     fn a_later_telegram_press_is_not_swallowed_by_an_earlier_drag() {
         let mut d = Drag::default();
-        d.press("a".into(), 0.0);
+        d.press("a".into(), String::new(), 0.0);
         d.motion(20.0, true);
         assert!(d.released());
         assert!(!d.moved, "the drag ends at its own release");
@@ -175,7 +202,7 @@ mod tests {
     #[test]
     fn a_press_and_release_without_a_drag_is_a_click_and_syncs_nothing() {
         let mut d = Drag::default();
-        d.press("a".into(), 0.0);
+        d.press("a".into(), String::new(), 0.0);
         d.motion(3.0, true);
         assert!(!d.released());
         assert!(!d.clicked(true));
@@ -185,7 +212,7 @@ mod tests {
     #[test]
     fn a_right_click_leaves_the_drag_state_alone() {
         let mut d = Drag::default();
-        d.press("a".into(), 0.0);
+        d.press("a".into(), String::new(), 0.0);
         d.motion(30.0, true);
         assert!(!d.clicked(false), "a right click is never a drag end");
         assert_eq!(d.dragged().map(String::as_str), Some("a"));
@@ -194,9 +221,9 @@ mod tests {
     #[test]
     fn a_cancel_ends_the_drag_with_a_sync_only_when_it_moved() {
         let mut d = Drag::default();
-        d.press("a".into(), 0.0);
+        d.press("a".into(), String::new(), 0.0);
         assert!(!d.end());
-        d.press("a".into(), 0.0);
+        d.press("a".into(), String::new(), 0.0);
         d.motion(30.0, true);
         assert!(d.end());
         assert_eq!(d.dragged(), None);
@@ -214,5 +241,88 @@ mod tests {
         assert_eq!(move_to(Some(1), Some(1)), None);
         assert_eq!(move_to(Some(1), None), None);
         assert_eq!(move_to(None, Some(1)), None);
+    }
+
+    const APP: &str = "applications:org.example.a.desktop";
+
+    fn row(key: &str, url: &str, is_window: bool) -> TopRow {
+        TopRow {
+            index: 0,
+            key: key.into(),
+            app_id: "org.example.a".into(),
+            app_name: "A".into(),
+            launcher_url: url.into(),
+            is_window,
+            is_launcher: !is_window,
+            is_startup: false,
+            is_group_parent: false,
+            demanding: false,
+            active: false,
+            minimized: false,
+            title: "A".into(),
+            icon: None,
+            desktops: Vec::new(),
+            child_count: 0,
+            children: Vec::new(),
+            uuid: String::new(),
+            pinned: true,
+        }
+    }
+
+    #[test]
+    fn a_drag_goes_on_with_the_row_that_replaces_the_programs_row() {
+        // the window closes (window row -> launcher row) and opens (launcher row -> window row); the query of a URL does not matter
+        for (from_window, url) in [(true, APP.to_string()), (false, format!("{APP}?iconData=x"))] {
+            let mut d = Drag::default();
+            d.press("old".into(), url, 0.0);
+            d.motion(30.0, true);
+            assert!(d.follow(&[row("other", "applications:b.desktop", true), row("new", APP, !from_window)]));
+            assert_eq!(d.dragged().map(String::as_str), Some("new"));
+            assert_eq!(d.motion(40.0, true), Motion::Over { slot: "new".into() });
+            assert!(d.released(), "the order is saved");
+        }
+    }
+
+    #[test]
+    fn a_press_that_has_not_moved_drags_the_replacing_row() {
+        let mut d = Drag::default();
+        d.press("old".into(), APP.into(), 0.0);
+        assert!(d.follow(&[row("new", APP, false)]));
+        assert_eq!(d.dragged(), None);
+        assert_eq!(d.motion(30.0, true), Motion::Started { slot: "new".into() });
+    }
+
+    #[test]
+    fn a_living_row_stays_pressed_beside_another_row_of_its_program() {
+        let mut d = Drag::default();
+        assert!(d.follow(&[]), "no press");
+        d.press("mine".into(), APP.into(), 0.0);
+        d.motion(30.0, true);
+        assert!(d.follow(&[row("first", APP, true), row("mine", APP, true)]));
+        assert_eq!(d.dragged().map(String::as_str), Some("mine"));
+    }
+
+    #[test]
+    fn a_program_that_left_the_dock_is_not_followed() {
+        let mut d = Drag::default();
+        d.press("old".into(), APP.into(), 0.0);
+        assert!(!d.follow(&[row("b", "applications:b.desktop", true)]));
+        assert!(!d.follow(&[]), "an empty dock");
+        d.press("old".into(), String::new(), 0.0);
+        assert!(!d.follow(&[row("new", "", true)]), "an empty URL names no program");
+    }
+
+    #[test]
+    fn a_cancelled_gesture_swallows_no_click() {
+        let mut d = Drag::default();
+        d.press("a".into(), APP.into(), 0.0);
+        d.motion(30.0, true);
+        assert!(d.cancel());
+        assert!(!d.active());
+        assert!(!d.cancel(), "once");
+        assert!(!d.clicked(true));
+        d.press("a".into(), APP.into(), 0.0);
+        assert!(!d.cancel(), "a press that did not move");
+        assert!(!d.active());
     }
 }

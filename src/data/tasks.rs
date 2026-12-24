@@ -19,7 +19,7 @@
 //! every insertion and removal; here a row is its key (`w:<uuid>`, `s:<seq>`, `l:<url>`) and the sort map is a list of keys. The same
 //! operations are done on the keys: the new row is appended to the map (`rowsAboutToBeInserted`), a removed one leaves it, the map is
 //! sorted by the launcher rule after an insertion (`updateManualSortMap`), a group's members are made contiguous after its first member
-//! (`consolidateManualSortMapForGroup`), a drag moves one entry (`move`).
+//! (`consolidateManualSortMapForGroup`), a drag moves one entry, or a whole pinned program (`move`).
 //!
 //! **Events are a diff.** The window model delivers its changes to the panel as one batch; [`TasksModel::apply`] gets the whole new
 //! concatenation and replays what the proxies would have seen: rows that left, rows that entered (in concatenation order), rows whose
@@ -337,6 +337,17 @@ impl std::ops::DerefMut for Group {
     }
 }
 
+/// The move a drag is making: begun by the first [`TasksModel::move_row`], ended by [`TasksModel::sync_launchers`] (kept) or
+/// [`TasksModel::cancel_move`].
+#[derive(Clone, Debug)]
+struct Moving {
+    /// the sort map before the first move: what a cancelled drag goes back to
+    before: Vec<Key>,
+    /// the launcher rows (keys) in the order the drag has made; `None` while only programs without a launcher moved, and once a list
+    /// with other launchers or another order came (the newer list wins)
+    launchers: Option<Vec<Key>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TasksModel {
     /// the concatenation as the last [`TasksModel::apply`] gave it
@@ -351,8 +362,8 @@ pub struct TasksModel {
     next_group: u64,
     /// startup rows `TasksModel::filterAcceptsRow` dropped
     startup_hidden: HashSet<Key>,
-    /// `launcherSortingDirty`
-    launcher_sorting_dirty: bool,
+    /// the move that is still being made (the original's `launcherSortingDirty` and what a drag changes before it)
+    moving: Option<Moving>,
 }
 
 impl TasksModel {
@@ -379,6 +390,25 @@ impl TasksModel {
         }
         let want = without_query(url);
         self.rows.iter().filter(|r| r.kind == Kind::Launcher).position(|r| without_query(&r.launcher_url) == want)
+    }
+
+    /// The launcher rows' keys in the order the rows sort by: the one a drag has made, else the list's.
+    fn launcher_order(&self) -> Vec<Key> {
+        match self.moving.as_ref().and_then(|m| m.launchers.as_ref()) {
+            Some(order) => order.clone(),
+            None => self.rows.iter().filter(|r| r.kind == Kind::Launcher).map(|r| r.key.clone()).collect(),
+        }
+    }
+
+    /// The place of `url`'s launcher in [`TasksModel::launcher_order`]. It is what the sort goes by: a row that comes or goes during
+    /// a drag must not put the programs back into the list's order before the drag has ended.
+    fn launcher_rank(&self, url: &str) -> Option<usize> {
+        let Some(order) = self.moving.as_ref().and_then(|m| m.launchers.as_ref()) else { return self.launcher_position(url) };
+        if url.is_empty() {
+            return None;
+        }
+        let want = without_query(url);
+        order.iter().position(|k| self.row(k).is_some_and(|r| without_query(&r.launcher_url) == want))
     }
 
     pub fn launcher_count(&self) -> usize {
@@ -426,9 +456,12 @@ impl TasksModel {
     fn less(&self, l: &Row, r: &Row, only_launchers: bool) -> bool {
         let (l_launcher, r_launcher) = (l.kind == Kind::Launcher, r.kind == Kind::Launcher);
         if l_launcher && r_launcher {
-            return self.concat_index(&l.key) < self.concat_index(&r.key);
+            return match (self.launcher_rank(&l.launcher_url), self.launcher_rank(&r.launcher_url)) {
+                (Some(a), Some(b)) if a != b => a < b,
+                _ => self.concat_index(&l.key) < self.concat_index(&r.key),
+            };
         }
-        let pos = |row: &Row| self.launcher_position(&row.launcher_url).map_or(-1_i64, |p| p as i64);
+        let pos = |row: &Row| self.launcher_rank(&row.launcher_url).map_or(-1_i64, |p| p as i64);
         let (lp, rp) = (pos(l), pos(r));
         // launchInPlace
         if l_launcher && !r_launcher {
@@ -483,14 +516,18 @@ impl TasksModel {
         if self.sort_map.is_empty() {
             self.sort_map = self.rows.iter().map(|r| r.key.clone()).collect();
             self.stable_sort_map(false);
-            // consolidate the map entries of the groups
-            let groups: Vec<Vec<Key>> = self.groups.iter().filter(|g| g.len() > 1).map(|g| g.keys.clone()).collect();
-            for g in groups {
-                self.consolidate(&g);
-            }
+            self.consolidate_groups();
             return;
         }
         self.stable_sort_map(true);
+    }
+
+    /// The map entries of every group are made contiguous.
+    fn consolidate_groups(&mut self) {
+        let groups: Vec<Vec<Key>> = self.groups.iter().filter(|g| g.len() > 1).map(|g| g.keys.clone()).collect();
+        for g in groups {
+            self.consolidate(&g);
+        }
     }
 
     /// `consolidateManualSortMapForGroup`: the trailing members move to sit right after the first one, in the grouping order.
@@ -577,6 +614,9 @@ impl TasksModel {
         let mut forced: HashSet<Key> = HashSet::new();
         let mut reorder = false;
         if old_launchers != new_launchers {
+            if let Some(moving) = &mut self.moving {
+                moving.launchers = None;
+            }
             let same_set = old_launchers.len() == new_launchers.len() && new_launchers.iter().all(|k| old_launchers.contains(k));
             if same_set {
                 reorder = true;
@@ -745,14 +785,18 @@ impl TasksModel {
 
     /// `TasksModel::move(row, newPos)` for a top-level row (`tasksmodel.cpp:1617-1790`), `separateLaunchers`, no inline grouping.
     /// `tasks.move(root.dragSlot.index, target.index)` of the dock. False when the model refuses.
+    ///
+    /// A pinned program moves as a whole (its launcher and all its windows), so that the order holds while its windows open and
+    /// close before the drag ends. A program may have several rows in a row (a group and a window that demands attention): it
+    /// changes places with another only when the pointer reaches that one's far row in the direction of the move, or the row
+    /// under a pointer that stands still would jump back and forth.
     pub fn move_row(&mut self, row: usize, new_pos: usize) -> bool {
         let view = self.view();
         if row == new_pos || new_pos >= view.len() || row >= view.len() {
             return false;
         }
-        let idx = &view[row];
         // a launcher, or (launchInPlace) a window that has a launcher, moves among the launchers
-        let is_launcher_move = idx.pinned;
+        let is_launcher_move = view[row].pinned;
         // visible pinned items: launchers and running pinned tasks
         let first_task = view.iter().filter(|r| r.pinned).count();
         if is_launcher_move && new_pos >= first_task {
@@ -761,8 +805,26 @@ impl TasksModel {
         if !is_launcher_move && new_pos < first_task {
             return false;
         }
+        if is_launcher_move {
+            let (Some(from), Some(to)) = (self.launcher_rank(&view[row].launcher_url), self.launcher_rank(&view[new_pos].launcher_url)) else { return false };
+            if from == to {
+                return false;
+            }
+            let of_target = |r: &TopRow| self.launcher_rank(&r.launcher_url) == Some(to);
+            let far = if new_pos > row { view.iter().rposition(of_target) } else { view.iter().position(of_target) };
+            if far != Some(new_pos) {
+                return false;
+            }
+            let mut order = self.launcher_order();
+            let moved = order.remove(from);
+            order.insert(to, moved);
+            self.begin_move().launchers = Some(order);
+            self.stable_sort_map(true);
+            return true;
+        }
         let adjacent = view.get(new_pos).map(|r| r.key.clone());
         let (Some(from), Some(to)) = (self.top_pos(&view[row].key), self.top_pos(&view[new_pos].key)) else { return false };
+        self.begin_move();
         let k = self.sort_map.remove(from);
         self.sort_map.insert(to, k);
         // a moved group parent: its children follow
@@ -773,40 +835,33 @@ impl TasksModel {
         if let Some(g) = adjacent.and_then(|a| self.group_of(&a).filter(|g| g.len() > 1).map(<[Key]>::to_vec)) {
             self.consolidate(&g);
         }
-        self.launcher_sorting_dirty = is_launcher_move;
         true
     }
 
-    /// `TasksModel::syncLaunchers`: the launcher order the display shows, as the new `launcherList` (None when nothing was moved).
-    /// The launchers shown first in display order, the ones without a row after them in their old order.
+    /// The move under way; the first call of a drag remembers the map it started from.
+    fn begin_move(&mut self) -> &mut Moving {
+        let map = &self.sort_map;
+        self.moving.get_or_insert_with(|| Moving { before: map.clone(), launchers: None })
+    }
+
+    /// `TasksModel::syncLaunchers`: the drag ends and is kept. The launcher order it made, as the new `launcherList`; None when no
+    /// launcher was moved or a newer list has come since.
     pub fn sync_launchers(&mut self) -> Option<Vec<String>> {
-        if !self.launcher_sorting_dirty {
-            return None;
-        }
-        let view = self.view();
-        let launchers: Vec<Row> = self.rows.iter().filter(|r| r.kind == Kind::Launcher).cloned().collect();
-        let mut shown: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
-        let mut hidden: Vec<String> = Vec::new();
-        for l in &launchers {
-            let want = without_query(&l.launcher_url);
-            match view.iter().position(|v| !v.launcher_url.is_empty() && without_query(&v.launcher_url) == want) {
-                Some(row) => {
-                    shown.insert(row, l.serialised.clone());
-                }
-                None => hidden.push(l.serialised.clone()),
-            }
-        }
-        let new_list: Vec<String> = shown.into_values().chain(hidden).collect();
-        // the slots the launcher rows hold in the map are handed out in order to the launchers of the new list (the rows keep their
-        // numbers, `setLauncherList` moves their content)
-        let new_keys: Vec<Key> = new_list.iter().map(|s| format!("l:{}", Entry::parse(s).url)).collect();
-        let mut slots: Vec<usize> = self.sort_map.iter().enumerate().filter(|(_, k)| k.starts_with("l:")).map(|(i, _)| i).collect();
-        slots.sort_unstable();
-        for (slot, key) in slots.into_iter().zip(new_keys) {
-            self.sort_map[slot] = key;
-        }
-        self.launcher_sorting_dirty = false;
-        Some(new_list)
+        let order = self.moving.take()?.launchers?;
+        Some(order.iter().filter_map(|k| self.row(k)).map(|r| r.serialised.clone()).collect())
+    }
+
+    /// The drag ends and is not kept: the rows go back to where they stood before it; rows that came during it take the places new
+    /// rows take. False when nothing had been moved.
+    pub fn cancel_move(&mut self) -> bool {
+        let Some(moving) = self.moving.take() else { return false };
+        let mut map: Vec<Key> = moving.before.into_iter().filter(|k| self.sort_map.contains(k)).collect();
+        let came: Vec<Key> = self.sort_map.iter().filter(|k| !map.contains(k)).cloned().collect();
+        map.extend(came);
+        self.sort_map = map;
+        self.update_manual_sort_map();
+        self.consolidate_groups();
+        true
     }
 
     /// The sort map as keys (tests, dump).
@@ -1172,7 +1227,7 @@ mod tests {
         assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin"]);
         assert!(m.move_row(1, 2));
         assert_eq!(names(&m), ["L:kitty", "L:dolphin", "W:firefox 1"]);
-        // the shown launchers by display order, the hidden (running) one by its window's place
+        // the whole list in the order the drag made, the running program's launcher included
         let list = m.sync_launchers().expect("moved");
         assert_eq!(list, vec![url("kitty"), url("dolphin"), url("firefox")]);
         // the launcher list the file now holds is fed back: nothing changes on screen
@@ -1272,6 +1327,93 @@ mod tests {
         for m in [&mut dragged, &mut other] {
             m.apply(rows(windows(), vec![], &["dolphin", "kitty", "firefox"]), None);
             assert_eq!(names(m), shown);
+        }
+    }
+
+    #[test]
+    fn a_dragged_program_keeps_its_place_when_its_window_closes_before_the_release() {
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![win(1, "firefox", &url("firefox"))], vec![], &PINNED), None);
+        assert!(m.move_row(1, 2));
+        m.apply(rows(vec![], vec![], &PINNED), None);
+        assert_eq!(names(&m), ["L:kitty", "L:dolphin", "L:firefox"]);
+        assert_eq!(m.sync_launchers(), Some(vec![url("kitty"), url("dolphin"), url("firefox")]));
+    }
+
+    #[test]
+    fn a_dragged_order_survives_windows_that_open_before_the_release() {
+        let moved = Some(vec![url("firefox"), url("dolphin"), url("kitty")]);
+        // the dragged program's own window, then another program's
+        for (app, shown) in [("kitty", vec!["L:firefox", "L:dolphin", "W:kitty 1"]), ("gimp", vec!["L:firefox", "L:dolphin", "L:kitty", "W:gimp 1"])] {
+            let mut m = TasksModel::new();
+            m.apply(rows(vec![], vec![], &PINNED), None);
+            assert!(m.move_row(0, 2));
+            m.apply(rows(vec![win(1, app, &url(app))], vec![], &PINNED), None);
+            assert_eq!(names(&m), shown);
+            assert_eq!(m.sync_launchers(), moved);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_drag_puts_every_row_back() {
+        let gimp = || win(1, "gimp", &url("gimp"));
+        let okular = || win(2, "okular", &url("okular"));
+        let blender = || win(3, "blender", &url("blender"));
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![gimp(), okular()], vec![], &PINNED), None);
+        let start = m.sort_map().to_vec();
+        assert!(!m.cancel_move(), "nothing was moved");
+        assert!(m.move_row(0, 2) && m.move_row(3, 4));
+        assert!(m.cancel_move());
+        assert_eq!(m.sort_map(), start);
+        assert!(!m.cancel_move());
+        assert_eq!(m.sync_launchers(), None);
+        // a window opens during the drag
+        assert!(m.move_row(0, 2) && m.move_row(3, 4));
+        m.apply(rows(vec![gimp(), okular(), blender()], vec![], &PINNED), None);
+        assert!(m.cancel_move());
+        assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin", "W:gimp 1", "W:okular 2", "W:blender 3"]);
+        // one closes, and a window of the dragged program opens
+        assert!(m.move_row(0, 2) && m.move_row(3, 4));
+        m.apply(rows(vec![okular(), blender(), win(4, "kitty", &url("kitty"))], vec![], &PINNED), None);
+        assert!(m.cancel_move());
+        assert_eq!(names(&m), ["W:kitty 4", "L:firefox", "L:dolphin", "W:okular 2", "W:blender 3"]);
+        assert_eq!(m.sync_launchers(), None);
+    }
+
+    #[test]
+    fn a_program_with_two_rows_is_passed_only_at_its_far_row() {
+        let a = win(1, "firefox", &url("firefox"));
+        let b = win(2, "firefox", &url("firefox"));
+        let mut urgent = win(3, "firefox", &url("firefox"));
+        urgent.demanding = true;
+        let mut m = TasksModel::new();
+        m.apply(rows(vec![a.clone(), b.clone()], vec![], &PINNED), None);
+        m.apply(rows(vec![a, b, urgent], vec![], &PINNED), None);
+        let start = ["L:kitty", "G:firefox", "W:firefox 3", "L:dolphin"];
+        assert_eq!(names(&m), start);
+        assert!(!m.move_row(0, 1), "the near row");
+        assert!(!m.move_row(1, 2), "a program's own row");
+        assert_eq!(names(&m), start);
+        assert!(m.move_row(0, 2));
+        let passed = ["G:firefox", "W:firefox 3", "L:kitty", "L:dolphin"];
+        assert_eq!(names(&m), passed);
+        assert!(!m.move_row(2, 2));
+        assert!(!m.move_row(2, 1), "back: the near row");
+        assert_eq!(names(&m), passed);
+        assert!(m.move_row(2, 0));
+        assert_eq!(names(&m), start);
+    }
+
+    #[test]
+    fn a_new_list_during_a_drag_wins() {
+        for list in [vec!["kitty", "firefox", "dolphin", "gimp"], vec!["dolphin", "kitty", "firefox"]] {
+            let mut m = TasksModel::new();
+            m.apply(rows(vec![], vec![], &PINNED), None);
+            assert!(m.move_row(0, 1));
+            m.apply(rows(vec![], vec![], &list), None);
+            assert_eq!(names(&m), list.iter().map(|a| format!("L:{a}")).collect::<Vec<_>>());
+            assert_eq!(m.sync_launchers(), None);
         }
     }
 
