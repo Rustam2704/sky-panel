@@ -163,14 +163,11 @@ fn echo_loads_once_and_unloads_every_module() {
         &["pactl", "set-default-sink", "echo-cancel-sink"],
     ]));
     bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\n12\tmodule-echo-cancel\n");
-    worker.apply_echo();
-    assert_eq!(bus.calls()[4..], argv(&[
-        &["pactl", "list", "short", "modules"],
-        &["pactl", "set-default-source", "echo-cancel-source"],
-        &["pactl", "set-default-sink", "echo-cancel-sink"],
-    ]));
+    // a new connection with the module already there asks and changes nothing
+    worker.handle(Message::Connected);
+    assert_eq!(bus.calls()[4..], argv(&[&["pactl", "list", "short", "modules"]]));
     worker.command(AudioCommand::SetEcho(false));
-    assert_eq!(bus.calls()[7..], argv(&[
+    assert_eq!(bus.calls()[5..], argv(&[
         &["pactl", "list", "short", "modules"],
         &["pactl", "unload-module", "11"],
         &["pactl", "unload-module", "12"],
@@ -185,6 +182,7 @@ fn queued_steps_of_one_slider_add_up_and_stay_in_the_slider_range() {
     let (release_tx, release_rx) = mpsc::channel();
     *bus.startup_gate.lock().unwrap() = Some((entered_tx, release_rx));
     let handle = AudioMenuHandle::new(bus.clone(), Box::new(|| {}));
+    handle.connected();
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     for by in [2, 2, 2] { handle.command(AudioCommand::StepVolume(by)); }
     handle.command(AudioCommand::StepMicVolume(-1));
@@ -216,6 +214,7 @@ fn queued_sliders_coalesce_across_mute_and_wake_only_on_change() {
     let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let wake_count = Arc::clone(&wakes);
     let handle = AudioMenuHandle::new(bus.clone(), Box::new(move || { wake_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+    handle.connected();
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     handle.command(AudioCommand::SetVolume(10));
     handle.command(AudioCommand::SetMute(true));
@@ -299,7 +298,7 @@ fn a_device_change_reaches_the_worker_of_the_handle_it_was_given_to_and_no_other
     // the last command only marks the end: when its call is seen, everything before it has been handled
     a.command(AudioCommand::SetMute(true));
     b.command(AudioCommand::SetMute(true));
-    first.wait_for(10);
+    first.wait_for(11);
     second.wait_for(6);
     let lists = |bus: &FakeBus| bus.calls().iter().filter(|c| c[..] == ["pactl", "-f", "json", "list", "sinks"]).count();
     assert_eq!((lists(&first), lists(&second)), (2, 1));

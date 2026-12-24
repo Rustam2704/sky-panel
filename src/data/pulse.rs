@@ -105,13 +105,17 @@ pub struct AudioState {
     /// worker across connections, 0 while it has never been connected; [`state_of`] leaves it 0 and `serve` stamps it. The
     /// sound menu reads its device lists again when it moves: this state is the one way from the subscription to the menu.
     pub devices: u64,
+    /// The number of the connection to the server this state was read from, 0 while there is none; stamped by `serve` as
+    /// `devices` is. A new non-zero number is a new or restarted server (or a new panel): what was loaded into the server has
+    /// to be compared with what is wanted again (the sound menu's echo cancellation).
+    pub connection: u64,
 }
 
 impl AudioState {
     /// Every `pactl` failed (no server, no default sink): the dict of the original's `pactl-missing-OSError` case, except that the
     /// recording flag is `Unknown` (the original said "not recording" here).
     pub const fn unavailable() -> AudioState {
-        AudioState { available: false, source_available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: Recording::Unknown, devices: 0 }
+        AudioState { available: false, source_available: false, volume: 0, muted: false, mic: 0, mic_muted: false, recording: Recording::Unknown, devices: 0, connection: 0 }
     }
 }
 
@@ -153,6 +157,7 @@ pub fn state_of(r: &Replies) -> AudioState {
         mic_muted: r.source.is_some_and(|d| d.muted),
         recording: r.recording,
         devices: 0,
+        connection: 0,
     }
 }
 
@@ -791,6 +796,7 @@ fn serve(mut conn: Conn, id: u64, devices: &mut u64, out: &mut Publisher<'_>, rx
                 round.add(p);
                 if let Some(mut state) = round.take() {
                     state.devices = *devices;
+                    state.connection = id;
                     out.publish(state);
                     if sched.done() {
                         conn.query();
@@ -908,11 +914,11 @@ mod tests {
     #[test]
     fn the_state_is_the_dict_of_render() {
         let all = Replies { sink: dev(Some(42575), false), source: dev(Some(52400), true), recording: Recording::Yes };
-        assert_eq!(state_of(&all), AudioState { available: true, source_available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: Recording::Yes, devices: 0 });
+        assert_eq!(state_of(&all), AudioState { available: true, source_available: true, volume: 65, muted: false, mic: 80, mic_muted: true, recording: Recording::Yes, devices: 0, connection: 0 });
         let none = Replies { sink: None, source: None, recording: Recording::Unknown };
         assert_eq!(state_of(&none), AudioState::unavailable());
         let sources_broken = Replies { sink: dev(Some(36025), false), source: None, recording: Recording::No };
-        assert_eq!(state_of(&sources_broken), AudioState { available: true, source_available: false, volume: 55, muted: false, mic: 0, mic_muted: false, recording: Recording::No, devices: 0 });
+        assert_eq!(state_of(&sources_broken), AudioState { available: true, source_available: false, volume: 55, muted: false, mic: 0, mic_muted: false, recording: Recording::No, devices: 0, connection: 0 });
         let muted_sink_gone = Replies { sink: None, source: dev(Some(1), true), recording: Recording::No };
         let s = state_of(&muted_sink_gone);
         assert!(!s.available && !s.muted && s.mic_muted, "{s:?}");

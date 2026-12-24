@@ -7,7 +7,7 @@ fn style() -> Rc<AudioStyle> {
     let mut glyphs=Glyphs::with_override(std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf"),1.0).expect("font");
     Rc::new(AudioStyle::new(AudioColors { foreground:"#ffffff".into(),muted:"#888888".into(),light:"#0d8ecb".into(),success:"#00ff00".into(),warning:"#ffff00".into(),danger:"#ff0000".into() },MuteMark::Cross,&mut glyphs))
 }
-fn state() -> AudioState { AudioState { available:true,source_available:true,volume:65,muted:false,mic:42,mic_muted:false,recording:Recording::No,devices:0 } }
+fn state() -> AudioState { AudioState { available:true,source_available:true,volume:65,muted:false,mic:42,mic_muted:false,recording:Recording::No,devices:0,connection:0 } }
 fn menu() -> AudioMenu {
     let mut m=AudioMenu { snapshot:AudioMenuSnapshot { sinks:vec![AudioDevice { name:"sink-a".into(),description:"Speakers".into() },AudioDevice { name:"sink-b".into(),description:"Headphones".into() }],default_sink:"sink-a".into(),sources:vec![AudioDevice { name:"source-a".into(),description:"Microphone".into() }],default_source:"source-a".into(),keysound:false,echo:true,settled:[None;2] },..AudioMenu::default() };
     m.state=Some(state()); m.opened(); m
@@ -210,4 +210,27 @@ fn switch_text_and_switch_keep_the_one_edge() {
     m.state=Some(AudioState { mic_muted:true,..state() }); draw(&mut m,"mic-muted");
     m.state=Some(state()); m.snapshot.sinks.push(AudioDevice { name:"sink-c".into(),description:"HDMI / DisplayPort".into() });
     m.combo=Some((0,0,0)); draw(&mut m,"device-list");
+}
+
+/// Reports every question about the server's modules.
+struct ModuleBus(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+impl crate::data::audio_menu::AudioBus for ModuleBus {
+    fn run(&self, _program: &str, args: &[&str]) -> Result<String, String> {
+        if args == ["list", "short", "modules"] { let _ = self.0.lock().map(|tx| tx.send(())); }
+        Ok(String::new())
+    }
+    fn read_keysound(&self) -> Result<bool, String> { Ok(false) }
+    fn read_echo(&self) -> Result<bool, String> { Ok(false) }
+    fn write_keysound(&self, _on: bool) -> Result<(), String> { Ok(()) }
+    fn write_echo(&self, _on: bool) -> Result<(), String> { Ok(()) }
+}
+#[test] fn a_new_connection_reaches_the_worker_of_a_closed_menu() {
+    let (tx,rx)=std::sync::mpsc::channel();
+    let mut m=AudioMenu { handle:Some(AudioMenuHandle::new(std::sync::Arc::new(ModuleBus(std::sync::Mutex::new(tx))),Box::new(|| {}))),..AudioMenu::default() };
+    let asked=|| rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+    // the device count stays the same: only the connection's number tells
+    m.set_state(None,Some(AudioState { connection:1,..state() })); assert!(asked());
+    m.set_state(None,Some(AudioState { connection:1,volume:70,..state() }));
+    m.set_state(None,Some(AudioState { connection:2,..state() })); assert!(asked());
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a change of volume is not a connection");
 }

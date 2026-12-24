@@ -53,14 +53,20 @@ impl AudioMenu {
         }) { log::error("audio-menu",&[("state","wake-failed"),("error",&e.to_string())]); return; }
         let handle = AudioMenuHandle::new(Arc::new(SystemAudioBus::new()),Box::new(move || { let _ = tx.send(()); }));
         if let Some(control) = &self.mute_control { handle.set_mute_control(control.clone()); }
+        // a connection reported before there was a worker to tell
+        if self.connection() != 0 { handle.connected(); }
         self.handle = Some(handle);
     }
+    fn connection(&self) -> u64 { self.state.map_or(0, |s| s.connection) }
     pub fn set_mute_control(&mut self, control: MuteControl) {
         if let Some(handle) = &self.handle { handle.set_mute_control(control.clone()); }
         self.mute_control = Some(control);
     }
     pub fn set_state(&mut self, style: Option<Rc<AudioStyle>>, state: Option<AudioState>) -> bool {
         let changed = self.style != style || self.state != state;
+        // A new connection to the sound server (before the device lists: the worker may load its module here).
+        let connection = state.map_or(0, |s| s.connection);
+        if connection != 0 && connection != self.connection() && let Some(handle) = &self.handle { handle.connected(); }
         // The subscription counts the server's device changes in its state (`AudioState::devices`): a new count is the
         // worker's cue to list the devices again.
         if state.map(|s| s.devices) != self.state.map(|s| s.devices) && let Some(handle) = &self.handle { handle.devices_changed(); }
