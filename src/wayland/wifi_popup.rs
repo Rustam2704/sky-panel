@@ -184,8 +184,8 @@ pub struct WifiPopup {
     edit: Edit,
     /// The row whose key line is open, as it was last seen: kept when its network vanishes, so the line does not jump or close.
     held_row: Option<crate::data::wifi_menu::WifiRow>,
-    /// Rows whose key line was opened by the menu itself for a failure ("check the password"), once per failure, and those whose
-    /// failure came while the menu was closed.
+    /// Rows whose key line the menu itself has opened for a failure ("check the password"), once per failure, and those the last
+    /// picture still asked for when the menu was closed.
     key_asked: Vec<WifiRowKey>,
     scroll: f64,
     /// what is left of a row the wheel has begun
@@ -340,6 +340,7 @@ impl WifiPopup {
             && let Some(mut row) = self.held_row.clone() {
                 row.state = WifiState::Failed("status:gone".into());
                 row.last_error = Some("status:gone".into());
+                row.asks_key = false;
                 self.snapshot.rows.push(row);
             }
         if let Some(h) = &self.bluetooth {
@@ -362,10 +363,15 @@ impl WifiPopup {
         if stale {
             self.collapse();
         }
-        // a network that would not take the key it was given (or that said so: wpa_supplicant's word) gets its key line at once,
-        // once per failure; a failure that comes while the menu is closed is only remembered: its row says it at the next opening,
-        // and a click opens the line
-        let check: Vec<WifiRowKey> = self.snapshot.rows.iter().filter(|r| matches!(&r.state, WifiState::Failed(status) if status == "status:check_key" || status == "status:wrong_key")).map(|r| r.key.clone()).collect();
+        self.ask_key();
+    }
+
+    /// A network that would not take the key it was given while the menu was open ([`WifiRow::asks_key`]) gets its key line at
+    /// once, once per failure. With the menu closed the last picture may not yet know of the closing: what it asks for counts as asked.
+    ///
+    /// [`WifiRow::asks_key`]: crate::data::wifi_menu::WifiRow::asks_key
+    fn ask_key(&mut self) {
+        let check: Vec<WifiRowKey> = self.snapshot.rows.iter().filter(|r| r.asks_key).map(|r| r.key.clone()).collect();
         self.key_asked.retain(|k| check.contains(k));
         if self.open.is_none() {
             self.key_asked = check;

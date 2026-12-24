@@ -71,6 +71,7 @@ fn row(name: &str) -> WifiRow {
         device_state: 30,
         is_active: false,
         last_error: None,
+        asks_key: false,
         last_used: 0,
         is_slave: false,
         details: Vec::new(),
@@ -663,25 +664,23 @@ fn a_key_is_typed_only_in_an_open_menu() {
     assert_eq!((menu.menu_state(), &menu.expanded), (MenuState::Closed, &None));
 }
 
-/// The refusal comes after the menu was closed: the next opening shows the row with its word and no open line; the next refusal,
-/// with the menu open, opens the line.
+/// The refusal came while the menu was closed and the last picture read before the opening did not hold the network: the opening's
+/// read brings the row with its word and no open line; the next refusal, with the menu open, opens the line.
 #[test]
 fn a_failure_while_the_menu_is_closed_opens_no_key_line() {
     let mut network = row("Gamma");
     network.state = WifiState::Failed("status:check_key".into());
     let key = network.key.clone();
-    let mut menu = WifiPopup { snapshot: on(vec![network.clone()]), ..WifiPopup::default() };
-    menu.refresh();
-    assert_eq!(menu.expanded, None);
+    let mut menu = WifiPopup { snapshot: on(Vec::new()), ..WifiPopup::default() };
     menu.refresh();
     put_up(&mut menu);
+    menu.snapshot = on(vec![network.clone()]);
     menu.refresh();
-    assert_eq!(menu.expanded, None, "remembered, not opened");
+    assert_eq!(menu.expanded, None);
     menu.row_clicked(key.clone());
     assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())), "the line is a click away");
     menu.collapse();
-    menu.snapshot = on(vec![row("Gamma")]);
-    menu.refresh();
+    network.asks_key = true;
     menu.snapshot = on(vec![network]);
     menu.refresh();
     assert_eq!(menu.expanded, Some(Expanded::Password(key)));
@@ -692,6 +691,7 @@ fn a_failure_while_the_menu_is_closed_opens_no_key_line() {
 fn a_failure_that_asks_for_the_key_opens_the_key_line_once() {
     let mut network = row("Gamma");
     network.state = WifiState::Failed("status:check_key".into());
+    network.asks_key = true;
     let key = network.key.clone();
     let mut menu = WifiPopup { snapshot: on(vec![network.clone()]), ..WifiPopup::default() };
     put_up(&mut menu);
@@ -712,6 +712,7 @@ fn a_failure_that_asks_for_the_key_opens_the_key_line_once() {
 fn a_refused_password_opens_the_key_line_once() {
     let mut network = row("Gamma");
     network.state = WifiState::Failed("status:wrong_key".into());
+    network.asks_key = true;
     let key = network.key.clone();
     let mut menu = WifiPopup { snapshot: on(vec![network]), ..WifiPopup::default() };
     put_up(&mut menu);

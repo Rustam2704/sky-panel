@@ -1007,6 +1007,31 @@ fn a_key_that_worked_while_the_menu_was_closed_is_proven() {
     wait_for(&handle, |s| s.last_failure.as_ref().is_some_and(|f| f.key_proven));
 }
 
+/// A refusal that happened with the menu closed is no news of the next opening: its row says it and asks for nothing. One that
+/// happens with the menu open asks for the key, until the menu closes.
+#[test]
+fn only_a_refusal_with_the_menu_open_asks_for_the_key() {
+    let fake = Arc::new(Fake::new(sae_beta()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    wait_for(&handle, |s| s.rows.len() == 3);
+    let refused = |s: &WifiSnapshot, asks: bool| s.rows.iter().any(|r| r.name == "Beta" && r.state == WifiState::Failed("status:wrong_key".into()) && r.asks_key == asks);
+    fake.state(beta_going(50), 40, 30, 0);
+    fake.wpa(WpaFact::PskMismatch);
+    // the deactivation and the blocked autoconnect
+    wait_actions(&fake, 2);
+    *fake.data.lock().unwrap() = sae_beta();
+    handle.set_menu(MenuState::Open);
+    wait_for(&handle, |s| refused(s, false));
+    fake.state(beta_going(50), 40, 30, 0);
+    fake.wpa(WpaFact::PskMismatch);
+    wait_actions(&fake, 4);
+    fake.change(sae_beta());
+    wait_for(&handle, |s| refused(s, true));
+    handle.set_menu(MenuState::Closed);
+    handle.set_menu(MenuState::Open);
+    wait_for(&handle, |s| refused(s, false));
+}
+
 /// The fixture with "Alpha" connected; its profile keeps a WPA key unless `secret_key` is changed.
 fn connected_alpha() -> NmData {
     let mut data = fixture();

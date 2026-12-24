@@ -69,6 +69,8 @@ pub struct WifiRow {
     pub device_state: u32,
     pub is_active: bool,
     pub last_error: Option<String>,
+    /// The network did not take the key while the menu was open: the menu opens this row's key line by itself.
+    pub asks_key: bool,
     pub last_used: u64,
     pub is_slave: bool,
     /// Stock ConnectionDetailsModel sections, prepared by the NM model.
@@ -596,6 +598,7 @@ fn build_rows(
                 state,
                 device_state: device.state,
                 last_error: errors.get(&key).cloned(),
+                asks_key: false,
                 last_used: profile.timestamp,
                 is_slave: profile.is_slave,
                 details: wifi_details(device, ap, profile, active.is_some_and(|a| a.state == 2), profile.security),
@@ -629,6 +632,7 @@ fn build_rows(
                 device_state: device.state,
                 is_active: false,
                 last_error: errors.get(&key).cloned(),
+                asks_key: false,
                 last_used: 0,
                 is_slave: false,
                 details: wifi_details(device, Some(ap), &NmProfile { ssid: ssid.clone(), ..NmProfile::default() }, false, security_from_ap(ap)),

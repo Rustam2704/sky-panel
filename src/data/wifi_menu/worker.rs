@@ -219,6 +219,12 @@ impl WifiHandle {
     }
 }
 
+/// A failure as the worker keeps it: with whether the menu was open when it happened (and has stayed open since).
+struct Recorded {
+    failure: WifiFailure,
+    while_open: bool,
+}
+
 struct Worker {
     bus: Arc<dyn NmBus>,
     tx: mpsc::Sender<Message>,
@@ -234,7 +240,7 @@ struct Worker {
     /// NetworkManager changed since the last read.
     changed: bool,
     errors: HashMap<WifiRowKey, String>,
-    failures: HashMap<String, WifiFailure>,
+    failures: HashMap<String, Recorded>,
     last_failure: Option<WifiFailure>,
     tracked: HashMap<String, (String, String)>,
     /// The state each Wi-Fi device was last told to be in (`Device.StateChanged`).
@@ -393,6 +399,10 @@ impl Worker {
             self.key_shown = None;
             self.gone = None;
             self.action_error = None;
+            // what failed during this opening is no news of the next one
+            for recorded in self.failures.values_mut() {
+                recorded.while_open = false;
+            }
             return;
         }
         if before == MenuState::Closed {
@@ -767,10 +777,11 @@ impl Worker {
         let key = profile.unwrap_or_else(|| failure.ssid.clone());
         // what the network itself said (the password was refused) is not replaced by the vaguer word NetworkManager finds for the
         // same end; only the user's next command or a connection clears it
-        if !failure.auth_rejected && self.failures.get(&key).is_some_and(|old| old.auth_rejected && old.ssid == failure.ssid) {
+        if !failure.auth_rejected && self.failures.get(&key).is_some_and(|old| old.failure.auth_rejected && old.failure.ssid == failure.ssid) {
             return;
         }
-        self.failures.insert(key, failure.clone());
+        let while_open = self.visible();
+        self.failures.insert(key, Recorded { failure: failure.clone(), while_open });
         self.last_failure = Some(failure);
     }
 
@@ -901,7 +912,7 @@ impl Worker {
         self.failures.remove(profile);
         let name = ssid.as_deref().map(|s| String::from_utf8_lossy(s).into_owned());
         if let Some(name) = &name {
-            self.failures.retain(|_, f| &f.ssid != name);
+            self.failures.retain(|_, f| &f.failure.ssid != name);
             if self.last_failure.as_ref().is_some_and(|f| &f.ssid == name) { self.last_failure = None; }
         }
         // the row of a network without a profile (`build_rows`)
@@ -1113,13 +1124,21 @@ impl Worker {
     /// Publish a new snapshot and wake the menu, when it differs from the last one.
     fn publish(&self) {
         let mut errors = self.errors.clone();
+        let mut asking = HashSet::new();
         for row in build_rows(&self.raw, "", &HashMap::new(), &HashSet::new()) {
-            if let Some(failure) = self.failures.get(&row.key.connection_path).or_else(|| self.failures.get(&row.ssid)) {
-                errors.insert(row.key, format!("status:{}", failure.status_key().trim_start_matches("net.status.")));
+            if let Some(recorded) = self.failures.get(&row.key.connection_path).or_else(|| self.failures.get(&row.ssid)) {
+                let status = recorded.failure.status_key().trim_start_matches("net.status.");
+                if recorded.while_open && matches!(status, "check_key" | "wrong_key") {
+                    asking.insert(row.key.clone());
+                }
+                errors.insert(row.key, format!("status:{status}"));
             }
         }
         let error = self.global_error.clone().or_else(|| self.action_error.clone());
         let mut snapshot = snapshot_of(&self.raw, &self.filter, &errors, &self.pending, self.visible() && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &error);
+        for row in &mut snapshot.rows {
+            row.asks_key = matches!(row.state, WifiState::Failed(_)) && asking.contains(&row.key);
+        }
         snapshot.last_failure = self.last_failure.clone();
         snapshot.nm_down = self.nm_down;
         snapshot.switching = self.switching.map(|(_, switching)| switching);
