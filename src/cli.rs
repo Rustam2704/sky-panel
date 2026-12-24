@@ -113,9 +113,11 @@ fn truthy(v: Option<&Value>) -> bool {
     v.is_some_and(Value::truthy)
 }
 
-/// `it.get("id") == target or it.get("kind") == target`.
-fn matches_target(it: &Value, target: &str) -> bool {
-    it.get("id").and_then(Value::as_str) == Some(target) || it.get("kind").and_then(Value::as_str) == Some(target)
+/// The place of the item `target` names: the one with this id; only when no item has that id, the first of this kind (an own item of an
+/// older `panel.json` may have the name of a built-in kind as its id).
+fn find_item(items: &[Value], target: &str) -> Option<usize> {
+    let by = |field: &str| items.iter().position(|it| it.get(field).and_then(Value::as_str) == Some(target));
+    by("id").or_else(|| by("kind"))
 }
 
 /// An own item: a command, a launcher or a gap.
@@ -299,7 +301,7 @@ fn set_menu_icon(d: &mut Value, mut items: Vec<Value>, idx: usize, target: &str,
 
 fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<()> {
     let mut items = items_vec(d);
-    let Some(idx) = items.iter().position(|it| matches_target(it, target)) else {
+    let Some(idx) = find_item(&items, target) else {
         return fail(format!("item {} not found", py_str_repr(target)));
     };
     if let Some(slot) = prop.strip_prefix("menu_icon:") {
@@ -547,7 +549,7 @@ fn handle_add(d: &mut Value, kind: Option<&str>, kv_args: &[(String, String)], e
 fn handle_remove(d: &mut Value, item_id: Option<&str>, env: &Env) -> R<Config> {
     let Some(item_id) = item_id.filter(|s| !s.is_empty()) else { return fail("remove requires id=<id>") };
     let mut items = items_vec(d);
-    let Some(idx) = items.iter().position(|it| matches_target(it, item_id)) else {
+    let Some(idx) = find_item(&items, item_id) else {
         return fail(format!("item {} not found", py_str_repr(item_id)));
     };
     if truthy(items[idx].get("fixed")) {
@@ -1187,6 +1189,29 @@ mod tests {
         assert!(back.items.iter().all(|i| i.week_numbers));
         assert!(set(&mut d, "dock", "false").is_err(), "only the date item has it");
         assert!(set(&mut d, "date", "maybe").is_err(), "a word that is not a boolean");
+    }
+
+    #[test]
+    fn an_id_is_looked_for_in_all_items_before_a_kind() {
+        let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
+        let builtin = Value::Object(vec![("kind".into(), Value::Str("cpu".into()))]);
+        let own = Value::Object([("kind", "command"), ("id", "cpu"), ("exec", "date")].map(|(k, v)| (k.to_string(), Value::Str(v.into()))).into_iter().collect());
+        let start = |items: Vec<Value>| Value::Object(vec![("items".into(), Value::List(items))]);
+        let hide = |d: &mut Value| handle_set(d, &[("item.cpu.visible".to_string(), "false".to_string())], &env);
+        let shown = |cfg: &Config, kind: &str| cfg.items.iter().find(|i| i.kind.name() == kind).expect(kind).visible;
+
+        let mut d = start(vec![builtin.clone(), own.clone()]);
+        let Ok(cfg) = hide(&mut d) else { panic!("the own item takes it") };
+        assert!(!shown(&cfg, "command"));
+        assert!(shown(&cfg, "cpu"));
+        let mut d = start(vec![builtin.clone(), own]);
+        let Ok(cfg) = handle_remove(&mut d, Some("cpu"), &env) else { panic!("the own item is removed") };
+        assert!(cfg.items.iter().all(|i| i.kind.name() != "command"));
+        assert!(cfg.items.iter().any(|i| i.kind.name() == "cpu"));
+        // without an item of that id the kind names the built-in one
+        let mut d = start(vec![builtin]);
+        let Ok(cfg) = hide(&mut d) else { panic!("the built-in item takes it") };
+        assert!(!shown(&cfg, "cpu"));
     }
 
     #[test]
