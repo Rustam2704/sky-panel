@@ -382,8 +382,10 @@ impl App {
         if let (Some(row), Some(output)) = (&m.left_owner, self.panels[at].output_name.clone()) {
             self.dock_left(&TargetId::Dock(output), Some(row));
         }
+        // looked up after the leave: applying it may have replaced the table
+        let entered = m.entered.as_deref().and_then(|id| self.panels[at].area_of(id));
         if m.source != Source::Touch
-            && let Some((target @ TargetId::Dock(_), slot)) = m.entered.and_then(|a| self.dock_area(at, a))
+            && let Some((target @ TargetId::Dock(_), slot)) = entered.and_then(|a| self.dock_area(at, a))
         {
             self.dock_entered(at, &target, slot);
         }

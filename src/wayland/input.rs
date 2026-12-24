@@ -132,7 +132,7 @@ pub struct Area {
 
 impl Area {
     /// What a held button and a hover belong to across a new table: the row of the dock, not the place it stood in; else the item.
-    fn id(&self) -> &str {
+    pub(super) fn id(&self) -> &str {
         self.owner.as_deref().unwrap_or(&self.key)
     }
 
@@ -272,13 +272,14 @@ pub struct Interaction {
     rehover: Vec<HoverMove>,
 }
 
-/// One source's hover moved with a new table: the item it left (by key) and the area of the new table it entered.
+/// One source's hover moved with a new table: the item it left (by key) and the area it entered. Delivery comes later, and by then
+/// another table may stand: an index lives until the next table, so the entered area is named by its [`Area::id`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverMove {
     pub left: Option<String>,
     /// the row of the dock's slot that was left
     pub left_owner: Option<String>,
-    pub entered: Option<usize>,
+    pub entered: Option<String>,
     pub source: Source,
 }
 
@@ -303,9 +304,22 @@ impl Interaction {
         })
     }
 
-    /// The hover moves of the table replacements since the last call (see [`HoverMove`]).
+    /// The hover moves of the table replacements since the last call (see [`HoverMove`]), as far as they are still true: an area is
+    /// entered only if the source is on it now, and not left if the source is on it again. A move with nothing left is dropped.
     pub fn take_rehover(&mut self) -> Vec<HoverMove> {
-        std::mem::take(&mut self.rehover)
+        let mut moves = std::mem::take(&mut self.rehover);
+        moves.retain_mut(|m| {
+            let now = self.hover[m.source.index()].and_then(|a| self.table.areas.get(a)).map(Area::id);
+            if m.entered.as_deref() != now {
+                m.entered = None;
+            }
+            if now.is_some() && m.left_owner.as_deref().or(m.left.as_deref()) == now {
+                m.left = None;
+                m.left_owner = None;
+            }
+            m.left.is_some() || m.entered.is_some()
+        });
+        moves
     }
 
     /// Whether a button (or a finger) that went down on this panel is still down.
@@ -562,10 +576,10 @@ impl Interaction {
         let mut ignored = Vec::new();
         for src in Source::ALL {
             self.rehover(src, &mut ignored);
-            let entered = self.hover[src.index()];
+            let entered = self.hover[src.index()].map(|a| self.table.areas[a].id());
             let left = hovered_before[src.index()];
-            if left.map(Area::id) != entered.map(|a| self.table.areas[a].id()) {
-                self.rehover.push(HoverMove { left: left.map(|a| a.key.clone()), left_owner: left.and_then(|a| a.owner.clone()), entered, source: src });
+            if left.map(Area::id) != entered {
+                self.rehover.push(HoverMove { left: left.map(|a| a.key.clone()), left_owner: left.and_then(|a| a.owner.clone()), entered: entered.map(str::to_string), source: src });
             }
         }
         let mut fx: Vec<Effect> = Vec::new();
@@ -1244,10 +1258,51 @@ mod tests {
         let mut i = Interaction::new(dock_table(&["a", "b", "c"]));
         i.handle(Source::Pointer, Ev::Enter((60.0, 20.0)));
         i.replace_table(dock_table(&["new", "a", "b", "c"]));
-        assert_eq!(i.take_rehover(), vec![HoverMove { left: Some("dock-2".into()), left_owner: Some("b".into()), entered: Some(1), source: Source::Pointer }]);
+        assert_eq!(i.take_rehover(), vec![HoverMove { left: Some("dock-2".into()), left_owner: Some("b".into()), entered: Some("a".into()), source: Source::Pointer }]);
         // the same rows again, or other rows elsewhere: the hover did not move
         i.replace_table(dock_table(&["new", "a", "c", "b"]));
         assert!(i.take_rehover().is_empty());
+    }
+
+    /// A pointer resting on the second slot of a dock that then gets each of these rows in turn, none of the moves delivered yet.
+    fn rested_through(tables: &[&[&str]]) -> Interaction {
+        let mut i = Interaction::new(dock_table(&["a", "b", "c"]));
+        i.handle(Source::Pointer, Ev::Enter((60.0, 20.0)));
+        for rows in tables {
+            i.replace_table(dock_table(rows));
+        }
+        i
+    }
+
+    fn entered(moves: &[HoverMove]) -> Vec<&str> {
+        moves.iter().filter_map(|m| m.entered.as_deref()).collect()
+    }
+
+    #[test]
+    fn a_pointer_that_left_before_the_delivery_enters_nothing() {
+        let mut i = rested_through(&[&["new", "a", "b"]]);
+        i.handle(Source::Pointer, Ev::Leave);
+        let moves = i.take_rehover();
+        assert!(entered(&moves).is_empty(), "{moves:?}");
+        assert_eq!(moves.first().and_then(|m| m.left_owner.as_deref()), Some("b"));
+    }
+
+    #[test]
+    fn of_two_new_tables_only_the_area_under_the_pointer_is_entered() {
+        let moves = rested_through(&[&["a", "x", "b"], &["a", "y", "x"]]).take_rehover();
+        assert_eq!(entered(&moves), ["y"], "{moves:?}");
+    }
+
+    #[test]
+    fn a_row_that_is_back_under_the_pointer_was_not_left() {
+        let moves = rested_through(&[&["a", "c"], &["a", "b"]]).take_rehover();
+        assert_eq!(moves, vec![HoverMove { left: Some("dock-2".into()), left_owner: Some("c".into()), entered: Some("b".into()), source: Source::Pointer }]);
+    }
+
+    #[test]
+    fn an_entered_area_gone_with_the_next_table_is_not_delivered() {
+        let moves = rested_through(&[&["a", "x"], &["a"]]).take_rehover();
+        assert!(entered(&moves).is_empty(), "{moves:?}");
     }
 
     fn down(i: &mut Interaction, src: Source, b: Button, pos: (f64, f64)) -> Vec<Effect> {

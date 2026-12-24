@@ -1099,7 +1099,8 @@ impl App {
                 if let Some(key) = &m.left {
                     self.surfaces.hover_left(*id, key, &mut cx);
                 }
-                if let Some(area) = m.entered {
+                // the move names the area; its index is the one of the table that stands now
+                if let Some(area) = m.entered.as_deref().and_then(|at| panels.iter().find(|p| p.id == *id)?.area_of(at)) {
                     self.surfaces.effect(*id, &Effect::Hover { area, enter: true, source: m.source }, &mut cx);
                 }
             }

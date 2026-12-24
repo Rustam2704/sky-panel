@@ -626,6 +626,11 @@ impl Panel {
         Some(AreaInfo { key: a.key.clone(), kind: a.kind.clone(), slot: a.slot, tooltip: scene.tooltip_of(index, now) })
     }
 
+    /// The area with this [`super::input::Area::id`] in the table that stands now (indices as in [`Effect`]).
+    pub(crate) fn area_of(&self, id: &str) -> Option<usize> {
+        self.draw.interaction.as_ref()?.table().areas.iter().position(|a| a.id() == id)
+    }
+
     /// The hover moves of this panel's table replacements since the last call (review R-15).
     pub fn take_rehover(&mut self) -> Vec<super::input::HoverMove> {
         self.draw.interaction.as_mut().map(Interaction::take_rehover).unwrap_or_default()

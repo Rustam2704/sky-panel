@@ -687,6 +687,8 @@ impl App {
             self.press_ends_shell_popup(at, button, pos);
         }
         let id = self.panels[at].id;
+        // a hover moved by a new table happened before this event: it is told first, so a leave is not followed by an old enter
+        self.deliver_rehover();
         let mut env = DrawEnv { compositor: &self.compositor, pool: &mut self.pool, inputs: &mut self.inputs, qh: &self.qh, tray_entries: self.tray.entries_ref(), tray_items: self.tray.items_ref() };
         let (effects, actions, click) = self.panels[at].input(src, ev, &mut env);
         if close_after_press {
@@ -912,6 +914,7 @@ impl App {
 
     /// Step 1.5: a source is gone (its device, capability or tool was removed): hover and held buttons end on every panel.
     pub(crate) fn reset_source(&mut self, src: Source) {
+        self.deliver_rehover();
         let mut ended = Vec::new();
         self.each_panel(|p, env| ended.push((p.id, p.input_reset(src, env))));
         // the hover that ended with the device is a leave for the tooltip too (`hoverLeaveEvent` cancels its show timer)
