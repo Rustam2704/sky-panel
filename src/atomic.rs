@@ -7,6 +7,9 @@
 //!
 //! A target that is a symbolic link (settings kept in a folder of dotfiles) stays one: the file behind it is replaced, or made when the
 //! link names a file that is not there. Whoever watches the folder the link stands in hears of it all the same ([`renew`]).
+//!
+//! The file that takes a target's place has the target's mode ([`Mode::OfReplaced`]): settings their owner closed to everybody else
+//! (0600, in a folder of dotfiles or not) stay closed after the panel wrote them. Its group is the writer's, as of any new file.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -18,17 +21,17 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// `Path.write_text` into the writer's own temporary file, `os.replace` over `target`; the temporary file removed on failure.
 pub fn replace(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    write(target, bytes, 0o666, false)
+    write(target, bytes, Mode::OfReplaced, false)
 }
 
 /// Durably replace a private file. The temporary inode has its final mode before any bytes are written.
 pub fn replace_with_mode(target: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    write(target, bytes, mode, true)
+    write(target, bytes, Mode::Given(mode), true)
 }
 
 /// Replace what stands at `target` itself: a link there gives way to the file, and the file it names is left alone.
 pub fn replace_entry(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    put(target, bytes, 0o666, false)
+    put(target, bytes, Mode::Fresh, false)
 }
 
 /// Remove the file `target` names. A link stays: it names a file that is not there, as it did before that file was made.
@@ -39,6 +42,17 @@ pub fn remove(target: &Path) -> io::Result<()> {
         renew(target);
     }
     Ok(())
+}
+
+/// The mode of the file that takes a target's place.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// that of the file it replaces; where there is none, [`Mode::Fresh`]
+    OfReplaced,
+    /// what the umask leaves of 0o666, whatever stood there
+    Fresh,
+    /// this one, from creation
+    Given(u32),
 }
 
 /// The file that opening `path` comes to: `path` itself, or behind a symbolic link its target, there or not.
@@ -73,7 +87,7 @@ fn renew(link: &Path) {
     }
 }
 
-fn write(target: &Path, bytes: &[u8], mode: u32, sync: bool) -> io::Result<()> {
+fn write(target: &Path, bytes: &[u8], mode: Mode, sync: bool) -> io::Result<()> {
     let file = behind_links(target)?;
     put(&file, bytes, mode, sync)?;
     if file != target {
@@ -83,11 +97,24 @@ fn write(target: &Path, bytes: &[u8], mode: u32, sync: bool) -> io::Result<()> {
 }
 
 /// `sync`: wait for the disk. Only a file whose loss is not repaired by the next write is worth that wait.
-fn put(target: &Path, bytes: &[u8], mode: u32, sync: bool) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn put(target: &Path, bytes: &[u8], mode: Mode, sync: bool) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    const BITS: u32 = 0o7777;
     let tmp = beside(target);
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        let made = if let Mode::Given(mode) = mode { mode } else { 0o666 };
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(made).open(&tmp)?;
+        // before any byte is in the file: one closed to others is never readable by them, not for the length of a write. Asked only
+        // where the modes differ; a write that cannot keep a file closed fails and leaves the file as it was
+        if matches!(mode, Mode::OfReplaced)
+            && let Ok(replaced) = fs::metadata(target)
+            && replaced.is_file()
+        {
+            let kept = replaced.permissions().mode() & BITS;
+            if file.metadata()?.permissions().mode() & BITS != kept {
+                file.set_permissions(fs::Permissions::from_mode(kept))?;
+            }
+        }
         file.write_all(bytes)?;
         if sync {
             file.sync_all()?;
@@ -168,6 +195,30 @@ mod tests {
         assert_eq!(names(&dir.join("dotfiles")), ["link.json"]);
         assert!(fs::symlink_metadata(&link).expect("the link").is_symlink());
         assert!(remove(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn the_file_that_replaces_one_has_its_mode_also_behind_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("mode");
+        let mode = |path: &Path| fs::metadata(path).expect("the file").permissions().mode() & 0o7777;
+        let (file, link) = (dir.join("panel.json"), dir.join("link.json"));
+        std::os::unix::fs::symlink("panel.json", &link).expect("link");
+        replace(&file, b"{}\n").expect("made");
+        let fresh = mode(&file);
+        // closed to others, open to the group, read only: whatever the umask of this run, at most one of them is what a new file gets
+        for kept in [0o600, 0o640, 0o400] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(kept)).expect("chmod");
+            for (target, text) in [(&file, "{\"a\": 1}\n"), (&link, "{\"a\": 2}\n")] {
+                replace(target, text.as_bytes()).expect("replace");
+                assert_eq!((mode(&file), fs::read_to_string(&file).expect("text")), (kept, text.to_owned()), "written to {}", target.display());
+            }
+        }
+        // a link put in place of a file as itself takes no mode from the file it named
+        replace_entry(&link, b"copy").expect("entry");
+        assert_eq!((mode(&link), mode(&file)), (fresh, 0o400));
+        assert_ne!(fresh, 0o400, "no umask leaves a new file read only");
+        assert_eq!(names(&dir), ["link.json", "panel.json"]);
     }
 
     #[test]
