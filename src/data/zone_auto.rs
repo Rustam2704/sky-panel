@@ -1,7 +1,9 @@
 //! The clock's "Auto" zone: the system zone follows the weather place. The place is the one source of truth (the location
 //! files of [`weather::Paths`]); its zone is the forecast's own (`timezone` of the Open-Meteo answer, asked with
 //! `timezone=auto`, kept in the weather cache). Whether "Auto" is on is one file beside the location, `clock-zone-auto`: it
-//! exists while it is on. The zone is set only when a place was stored or "Auto" was switched on ([`follow`]): nothing polls.
+//! exists while it is on. The pair "place - zone" has one keeper, the weather worker: it calls [`follow`] when a forecast of the
+//! place appears where there was none, whoever fetched it, and once at its start (`weather::Source::placed`); switching "Auto" on
+//! calls it too. Nothing polls.
 
 use std::fs;
 use std::io;
@@ -69,8 +71,16 @@ fn same_zone(a: &str, b: &str, zoneinfo: &Path) -> bool {
     (at.dev(), at.ino()) == (bt.dev(), bt.ino()) || matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// When "Auto" is on, the system zone becomes the zone of the place the weather cache is for. Called after a place was stored
-/// and its forecast fetched, and when "Auto" is switched on.
+/// The system zone as the link `/etc/localtime` names it, where `timedatectl` itself has it from. `None`: no link, or not one into
+/// `zoneinfo`.
+fn linked_zone(runner: &dyn Runner, zoneinfo: &Path) -> Option<String> {
+    let target = runner.localtime()?;
+    let (_, zone) = target.to_str()?.split_once("/zoneinfo/")?;
+    valid_zone(zone, zoneinfo).then(|| zone.to_string())
+}
+
+/// When "Auto" is on, the system zone becomes the zone of the place the weather cache is for. It may be called at any time, any
+/// number of times: a zone that already is the place's costs the reading of a link, no program is run.
 pub fn follow(paths: &Paths, runner: &dyn Runner) -> Followed {
     follow_in(paths, runner, Path::new("/usr/share/zoneinfo"))
 }
@@ -79,7 +89,8 @@ pub fn follow_in(paths: &Paths, runner: &dyn Runner, zoneinfo: &Path) -> Followe
     if !is_on(paths) { return Followed::Off; }
     let Some(cache) = weather::load_place_cache(paths) else { return Followed::NoZone };
     let Some(zone) = place_zone(&cache, zoneinfo) else { return Followed::NoZone };
-    if time_menu::read_state(runner).zone.is_some_and(|system| same_zone(&system, zone, zoneinfo)) { return Followed::Same(zone.to_string()); }
+    let system = linked_zone(runner, zoneinfo).or_else(|| time_menu::read_state(runner).zone);
+    if system.is_some_and(|system| same_zone(&system, zone, zoneinfo)) { return Followed::Same(zone.to_string()); }
     let done = time_menu::run_job(runner, Job::SetZone(zone.to_string()));
     let followed = if done.ok { Followed::Set(zone.to_string()) } else { Followed::Failed(done.menu_error(&crate::data::strings::Strings::english())) };
     crate::data::clock::reload_zone();
@@ -107,9 +118,13 @@ mod tests {
         fn paths(&self) -> Paths { Paths::new(self.0.join("cache/panel-weather.json"), self.0.join("config/weather")) }
     }
 
-    /// `timedatectl show` says `zone`; every command is recorded.
-    struct Fake { zone: &'static str, ran: Mutex<Vec<Vec<String>>> }
+    /// `timedatectl show` says `zone`, `/etc/localtime` leads to `link`; every command is recorded.
+    struct Fake { zone: &'static str, link: Option<PathBuf>, ran: Mutex<Vec<Vec<String>>> }
+    impl Fake {
+        fn saying(zone: &'static str) -> Fake { Fake { zone, link: None, ran: Mutex::new(Vec::new()) } }
+    }
     impl Runner for Fake {
+        fn localtime(&self) -> Option<PathBuf> { self.link.clone() }
         fn run(&self, argv: &[String], _: Duration) -> Result<Output, String> {
             self.ran.lock().expect("lock").push(argv.to_vec());
             let stdout = if argv[0] == "timedatectl" { format!("Timezone={}\nNTPSynchronized=yes\n", self.zone) } else { String::new() };
@@ -140,14 +155,14 @@ mod tests {
         let paths = t.paths();
         let zi = t.0.join("zoneinfo");
         cache(&paths, "Europe/Warsaw");
-        let fake = Fake { zone: "Europe/Kyiv", ran: Mutex::new(Vec::new()) };
+        let fake = Fake::saying("Europe/Kyiv");
         assert_eq!(follow_in(&paths, &fake, &zi), Followed::Off);
         assert!(fake.ran.lock().expect("lock").is_empty());
         set(&paths, true).expect("on");
         assert!(is_on(&paths));
         assert_eq!(follow_in(&paths, &fake, &zi), Followed::Set("Europe/Warsaw".into()));
         assert!(fake.ran.lock().expect("lock").iter().any(|argv| argv.join(" ") == "sudo -n timedatectl set-timezone Europe/Warsaw"));
-        let same = Fake { zone: "Europe/Warsaw", ran: Mutex::new(Vec::new()) };
+        let same = Fake::saying("Europe/Warsaw");
         assert_eq!(follow_in(&paths, &same, &zi), Followed::Same("Europe/Warsaw".into()));
         assert!(!same.ran.lock().expect("lock").iter().any(|argv| argv[0] == "sudo"));
         cache(&paths, "Mars/Olympus");
@@ -155,6 +170,25 @@ mod tests {
         set(&paths, false).expect("off");
         set(&paths, false).expect("off twice");
         assert!(!is_on(&paths));
+    }
+
+    #[test]
+    fn a_zone_that_is_already_the_places_runs_no_program() {
+        let t = Temp::new("link");
+        let paths = t.paths();
+        let zi = t.0.join("zoneinfo");
+        cache(&paths, "Europe/Warsaw");
+        set(&paths, true).expect("on");
+        // what `timedatectl` would say is not asked for
+        let linked = |target: &str| Fake { link: Some(target.into()), ..Fake::saying("Europe/Kyiv") };
+        let same = linked("/usr/share/zoneinfo/Europe/Warsaw");
+        for _ in 0..2 { assert_eq!(follow_in(&paths, &same, &zi), Followed::Same("Europe/Warsaw".into())); }
+        assert!(same.ran.lock().expect("lock").is_empty());
+        let other = linked("../usr/share/zoneinfo/Europe/Kyiv");
+        assert_eq!(linked_zone(&other, &zi).as_deref(), Some("Europe/Kyiv"));
+        assert_eq!(follow_in(&paths, &other, &zi), Followed::Set("Europe/Warsaw".into()));
+        // a link elsewhere names no zone: `timedatectl` is asked
+        assert_eq!(linked_zone(&linked("/etc/zones/Kyiv"), &zi), None);
     }
 
     #[test]
@@ -167,7 +201,7 @@ mod tests {
         set(&paths, true).expect("on");
         for alias in ["Europe/Kiev", "Europe/Zaporozhye"] {
             cache(&paths, alias);
-            let fake = Fake { zone: "Europe/Kyiv", ran: Mutex::new(Vec::new()) };
+            let fake = Fake::saying("Europe/Kyiv");
             assert_eq!(follow_in(&paths, &fake, &zi), Followed::Same(alias.into()));
             assert!(!fake.ran.lock().expect("lock").iter().any(|argv| argv[0] == "sudo"), "{alias}");
         }

@@ -8,6 +8,7 @@
 
 use std::ffi::c_long;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -229,12 +230,17 @@ pub struct Output { pub code: i32, pub stdout: String, pub stderr: String }
 pub trait Runner: Send + Sync {
     /// Runs `argv` without a shell; `Err` is the text of a spawn or timeout failure.
     fn run(&self, argv: &[String], timeout: Duration) -> Result<Output, String>;
+    /// The target of the link `/etc/localtime`, which names the system zone (`localtime(5)`): the zone without a program. `None`: not
+    /// known this way, `timedatectl` is asked.
+    fn localtime(&self) -> Option<PathBuf> { None }
 }
 
 /// `std::process`, stdin null, stdout and stderr read to the end; killed and reaped at the timeout.
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
+    fn localtime(&self) -> Option<PathBuf> { std::fs::read_link("/etc/localtime").ok() }
+
     fn run(&self, argv: &[String], timeout: Duration) -> Result<Output, String> {
         let deadline = Instant::now() + timeout;
         let (program, args) = argv.split_first().ok_or("empty command")?;

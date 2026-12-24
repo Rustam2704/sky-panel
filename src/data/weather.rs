@@ -344,6 +344,12 @@ impl State {
         self.retry.as_ref().is_some_and(|r| truthy(r) && !wait_voided(r))
     }
 
+    /// The place the forecast is for, as the forecast names it (`None` inside: a cache from before the coordinates were kept); `None`:
+    /// there is no forecast of the chosen place.
+    fn forecast_place(&self) -> Option<Option<Value>> {
+        self.cache.as_ref().map(|data| data.get(FETCHED_FOR).cloned())
+    }
+
     pub fn snapshot(&self, now: f64) -> Snapshot {
         let reading = self.reading();
         let stale = reading.as_ref().is_some_and(|r| r.stale(now));
@@ -713,6 +719,10 @@ pub struct Source {
     pub paths: Paths,
     pub http: Box<dyn Http>,
     pub now: Arc<dyn Fn() -> f64 + Send + Sync>,
+    /// Called when a forecast of the place appears where there was none of it, whoever fetched it (this worker, the menu's search,
+    /// the menu opened after a failed request) and once for the forecast found at the start: the zone of "Auto" follows here and
+    /// nowhere else (`zone_auto::follow`).
+    pub placed: Box<dyn Fn(&Paths) + Send>,
 }
 
 /// Start the worker. `notify` gets the first snapshot at once and every later change (a new reading, the offline note, the dim). The
@@ -771,11 +781,12 @@ fn sleep_until(due: Option<f64>, now: &dyn Fn() -> f64, ino: &OwnedFd, wake: &Ow
 }
 
 fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool, online: &Mutex<Option<f64>>) {
-    let Source { paths, http, now } = source;
+    let Source { paths, http, now, placed } = source;
     let names_owned = [file_name(&paths.cache), file_name(&paths.retry), file_name(&paths.lock)];
     let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
     let mut last: Option<Snapshot> = None;
     let mut last_attempt = f64::NEG_INFINITY;
+    let mut forecast_place = None;
     // the internet came back and it is not known yet whether a request failed in the gap
     let mut gap: Option<f64> = None;
     while !stop.load(Ordering::SeqCst) {
@@ -790,6 +801,13 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
         if last.as_ref() != Some(&snap) {
             notify(snap.clone());
             last = Some(snap);
+        }
+        let place = state.forecast_place();
+        if forecast_place != place {
+            forecast_place = place;
+            if forecast_place.is_some() {
+                placed(&paths);
+            }
         }
         // The original's run: `(age is None or age > 900) and now >= retry.next and not fetching()` -> a detached fetch.
         let mut due: Option<f64> = None;
@@ -817,10 +835,6 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
                 let result = fetch_now(&paths, http.as_ref(), &*now, false);
                 let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
                 crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
-                // the first forecast of a place chosen while it could not be fetched: "Auto" follows it now
-                if matches!(result, Ok(Fetched::Done)) && state.cache.is_none() {
-                    super::zone_auto::follow(&paths, &super::time_menu::SystemRunner);
-                }
                 if !matches!(result, Ok(Fetched::Busy)) {
                     continue;
                 }

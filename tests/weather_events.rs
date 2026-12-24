@@ -68,8 +68,12 @@ impl Http for Fake {
 }
 
 fn start(paths: &Paths, fake: &Fake, now: Arc<dyn Fn() -> f64 + Send + Sync>) -> (weather::Handle, Receiver<Snapshot>) {
+    start_placed(paths, fake, now, Box::new(|_| {}))
+}
+
+fn start_placed(paths: &Paths, fake: &Fake, now: Arc<dyn Fn() -> f64 + Send + Sync>, placed: Box<dyn Fn(&Paths) + Send>) -> (weather::Handle, Receiver<Snapshot>) {
     let (tx, rx) = channel();
-    let h = weather::spawn(Source { paths: paths.clone(), http: Box::new(fake.clone()), now }, Box::new(move |s| tx.send(s).expect("send"))).expect("spawn");
+    let h = weather::spawn(Source { paths: paths.clone(), http: Box::new(fake.clone()), now, placed }, Box::new(move |s| tx.send(s).expect("send"))).expect("spawn");
     (h, rx)
 }
 
@@ -275,6 +279,48 @@ fn a_request_that_fails_after_the_return_does_not_inherit_the_old_wait() {
     assert_eq!(weather::fetch_now(&paths, &Returns(paths.retry.clone()), &|| 1000.0, false).expect("fetch"), weather::Fetched::Failed);
     let retry: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&paths.retry).expect("retry")).expect("json");
     assert_eq!((retry["delay"].as_i64(), retry["next"].as_f64()), (Some(1), Some(1060.0)));
+}
+
+/// "Auto" follows the place at the moment its first forecast is there, whoever fetched it: the worker, the menu's search, or the menu
+/// opened again after the search's own request failed.
+#[test]
+fn a_forecast_that_appears_for_another_place_is_told_once() {
+    let forecast = |lat: f64, lon: f64, temp: f64| {
+        let mut v: serde_json::Value = serde_json::from_str(&cache_text(temp, weather::wall_now())).expect("json");
+        v["fetched_for"] = serde_json::json!([lat, lon]);
+        v.to_string()
+    };
+    let (_d, paths) = sandbox("placed");
+    put(&paths.location, "50.5 28.5\nFirst\n");
+    put(&paths.cache, &forecast(50.5, 28.5, 1.0));
+    let fake = Fake::new(None);
+    let told = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&told);
+    let (h, rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| { t.fetch_add(1, Ordering::SeqCst); }));
+    let temp = |want: i64| wait_for(&rx, 5.0, |s| s.reading.as_ref().is_some_and(|r| r.temp == want)).unwrap_or_else(|| panic!("no reading of {want}"));
+    let count = |want: usize, what: &str| {
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(told.load(Ordering::SeqCst), want, "{what}");
+    };
+    temp(1);
+    count(1, "the forecast found at the start");
+    put(&paths.cache, &forecast(50.5, 28.5, 2.0));
+    temp(2);
+    count(1, "a newer forecast of the same place");
+    // another place is chosen and its request fails; the menu, opened again, gets the forecast
+    put(&paths.location, "52.25 21.0\nSecond\n");
+    h.nudge();
+    assert!(wait_for(&rx, 5.0, |s| s.reading.is_none() && s.offline).is_some());
+    count(1, "no forecast of it yet");
+    put(&paths.cache, &forecast(52.25, 21.0, 3.0));
+    temp(3);
+    count(2, "the menu's forecast of the new place");
+    // the menu's search: the place and its forecast between two looks of the worker
+    put(&paths.location, "40.5 -3.5\nThird\n");
+    put(&paths.cache, &forecast(40.5, -3.5, 4.0));
+    temp(4);
+    count(3, "the search's forecast");
+    h.stop();
 }
 
 #[test]

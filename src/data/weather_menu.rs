@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::data::clock;
 use crate::data::strings::Strings;
-use crate::data::{time_menu::SystemRunner, wloc, zone_auto};
+use crate::data::wloc;
 use crate::data::weather::{self, Fetched, Http, Paths, UreqHttp};
 use crate::settings::pyvalue::{py_float_repr, round_half_even};
 
@@ -343,12 +343,9 @@ pub fn store_location(paths: &Paths, located: &Located) -> std::io::Result<()> {
 
 fn settle(paths: &Paths, located: Located, http: &dyn Http, now: &dyn Fn() -> f64) -> Result<String, String> {
     store_location(paths, &located).map_err(|e| e.to_string())?;
+    // the zone of "Auto" follows the new forecast in the weather worker (`weather::Source::placed`)
     match weather::fetch_now(paths, http, now, true) {
-        Ok(Fetched::Done) => {
-            let followed = zone_auto::follow(paths, &SystemRunner);
-            crate::log::info("weather-menu-zone-follow", &[("result", &format!("{followed:?}"))]);
-            Ok(located.place)
-        }
+        Ok(Fetched::Done) => Ok(located.place),
         _ => Err("Weather refresh failed".into()),
     }
 }
