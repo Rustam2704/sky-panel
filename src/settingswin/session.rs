@@ -21,9 +21,11 @@
 //! A window that is killed or crashes never reaches that close (P8-3). So the session keeps the file's state "before the trial edits"
 //! beside `panel.json` (`panel.json.before-trial`): written when the session turns dirty (the first trial edit), removed when it turns
 //! clean again (`save`, or a `close` whose restore went through). The file exists exactly while unsaved trial edits may be in
-//! `panel.json`. [`restore_trial_backup`] puts it back; it is idempotent and is run by the window that closes a dirty session and by
-//! whoever sees that no window is alive: the panel the moment the window ends (`settingswin::restore_when_the_window_ends`), the start
-//! of the next window, the start of the panel (`settingswin::restore_after_dead_window`).
+//! `panel.json`; one that is there is never written over: after a restore that failed (a full disk) the next page of the window begins
+//! with the edits still in `panel.json`, and what they are undone to is the older state the snapshot holds.
+//! [`restore_trial_backup`] puts it back; it is idempotent and is run by the window that closes a dirty session and by whoever sees that
+//! no window is alive: the panel the moment the window ends (`settingswin::restore_when_the_window_ends`), the start of the next window,
+//! the start of the panel (`settingswin::restore_after_dead_window`).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -72,15 +74,19 @@ pub fn system_runner() -> Runner {
     })
 }
 
-/// Keeps `panel.json` as it is now (or the fact that it is absent) before the first trial edit.
-fn take_backup(dir: &Path) -> io::Result<()> {
+/// Keeps `panel.json` as it is now (or the fact that it is absent) before the first trial edit. False when a snapshot is there already:
+/// earlier trial edits are neither kept nor undone yet, and it stays theirs.
+fn take_backup(dir: &Path) -> io::Result<bool> {
+    if has_trial_backup(dir) {
+        return Ok(false);
+    }
     let snapshot = match fs::read(dir.join("panel.json")) {
         Ok(bytes) => [&[TAG_FILE][..], &bytes].concat(),
         Err(e) if e.kind() == ErrorKind::NotFound => vec![TAG_ABSENT],
         Err(e) => return Err(e),
     };
     fs::create_dir_all(dir)?;
-    crate::atomic::replace(&dir.join(BACKUP_NAME), &snapshot)
+    crate::atomic::replace(&dir.join(BACKUP_NAME), &snapshot).map(|()| true)
 }
 
 /// The trial edits are settled (kept or rolled back): the snapshot has no meaning any more.
@@ -198,8 +204,9 @@ impl Session {
     /// `session.run(verb, args)` (QML:63-68): the verb with the page's arguments; the answer replaces the state, a refusal is followed by one
     /// `get`.
     pub fn run(&mut self, verb: &str, args: &[String]) {
-        let was_clean = !self.dirty;
-        if was_clean {
+        // this very edit made the snapshot
+        let mut kept = false;
+        if !self.dirty {
             // what a cancel goes back to is the state before the first edit, not that of the window's opening: another program may have
             // changed the file since
             if self.exec(&["get".to_string()]) {
@@ -207,8 +214,9 @@ impl Session {
             }
             // the first trial edit since the snapshot: keep the file as it is before it changes (a refused snapshot is no reason to
             // refuse the person's edit: the window still rolls back by itself on every clean way out)
-            if let Err(e) = take_backup(&self.config_dir) {
-                crate::log::error("settings-backup-failed", &[("error", &e.to_string())]);
+            match take_backup(&self.config_dir) {
+                Ok(new) => kept = new,
+                Err(e) => crate::log::error("settings-backup-failed", &[("error", &e.to_string())]),
             }
         }
         let mut cmd = vec![verb.to_string()];
@@ -218,7 +226,7 @@ impl Session {
             self.dirty = true;
             self.runs += 1;
         } else {
-            if was_clean {
+            if kept {
                 drop_backup(&self.config_dir);
             }
             let keep = self.error.take();
@@ -582,6 +590,36 @@ pub mod tests {
         s.set(&[("look.light".into(), Some("#445566".into()))]);
         s.close();
         assert_eq!(std::fs::read(&cfg).unwrap_or_default(), applied);
+    }
+
+    // the page is left with a restore that failed (a disk error); the next page's edits do not write over what it goes back to
+    #[test]
+    fn a_snapshot_that_could_not_be_restored_outlives_the_next_edits() {
+        let original = "{\"items\": [],   \"look\": {\"accent\": \"#abcdef\"}}\n";
+        let (factory, dir) = temp_factory(Some(original));
+        let lock = dir.join("sky-desktop/panel.lock");
+        let mut first = Session::open(factory());
+        first.set(&[("look.accent".into(), Some("#112233".into()))]);
+        // the restore fails before it writes
+        std::fs::remove_file(&lock).unwrap_or_default();
+        std::fs::create_dir(&lock).unwrap_or_default();
+        first.close();
+        assert!(first.dirty);
+        std::fs::remove_dir(&lock).unwrap_or_default();
+        let kept = std::fs::read(backup_file(&dir)).unwrap_or_default();
+        assert_eq!(kept.get(1..), Some(original.as_bytes()));
+
+        let mut second = Session::open(factory());
+        // a refused first edit does not drop it either
+        second.set(&[("look.accent".into(), Some("red".into()))]);
+        assert!(second.error.is_some());
+        assert_eq!(std::fs::read(backup_file(&dir)).unwrap_or_default(), kept);
+        second.set(&[("look.light".into(), Some("#445566".into()))]);
+        assert_eq!(std::fs::read(backup_file(&dir)).unwrap_or_default(), kept);
+        second.close();
+        assert!(!second.dirty);
+        assert_eq!(std::fs::read_to_string(dir.join("sky-desktop/panel.json")).unwrap_or_default(), original);
+        assert!(!backup_file(&dir).exists());
     }
 
     #[test]
