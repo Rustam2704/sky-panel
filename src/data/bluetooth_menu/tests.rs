@@ -11,6 +11,7 @@ struct Fake {
     subscriber_end: Mutex<Option<mpsc::Sender<()>>>,
     fail_next_subscription: std::sync::atomic::AtomicBool,
     hold_power: Mutex<Option<mpsc::Receiver<()>>>,
+    hold_pair: Mutex<Option<mpsc::Receiver<()>>>,
     actions: Mutex<Vec<BtAction>>,
     events: Mutex<Option<mpsc::Sender<BtEvent>>>,
     reads: AtomicUsize,
@@ -20,7 +21,7 @@ struct Fake {
 
 impl Fake {
     fn new(data: BtData) -> Arc<Fake> {
-        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), subscriptions: AtomicUsize::new(0), subscriber_end: Mutex::new(None), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), actions: Mutex::new(Vec::new()), events: Mutex::new(None), reads: AtomicUsize::new(0), fail: Mutex::new(None) })
+        Arc::new(Fake { data: Mutex::new(data), read_error: Mutex::new(None), subscriptions: AtomicUsize::new(0), subscriber_end: Mutex::new(None), fail_next_subscription: std::sync::atomic::AtomicBool::new(false), hold_power: Mutex::new(None), hold_pair: Mutex::new(None), actions: Mutex::new(Vec::new()), events: Mutex::new(None), reads: AtomicUsize::new(0), fail: Mutex::new(None) })
     }
     fn actions(&self) -> Vec<BtAction> {
         self.actions.lock().unwrap().clone()
@@ -49,12 +50,14 @@ impl BtBus for Fake {
     }
     fn action(&self, action: BtAction) -> Result<(), String> {
         let power = matches!(action, BtAction::SetPower { .. });
+        let pair = matches!(action, BtAction::Device { method: DeviceMethod::Pair, .. });
         let failed = self.fail.lock().unwrap().as_ref().filter(|(matches, _)| matches(&action)).map(|(_, error)| error.clone());
         if failed.is_none() && let BtAction::SetReceive(mode) = action {
             self.data.lock().unwrap().receive = Some(mode);
         }
         self.actions.lock().unwrap().push(action);
         if power && let Some(release) = self.hold_power.lock().unwrap().take() { let _ = release.recv(); }
+        if pair && let Some(release) = self.hold_pair.lock().unwrap().take() { let _ = release.recv(); }
         failed.map_or(Ok(()), Err)
     }
     fn subscribe(&self, events: mpsc::Sender<BtEvent>) -> Result<(), String> {
@@ -292,6 +295,59 @@ fn a_shown_code_goes_with_the_end_of_its_pairing() {
     wait_for(&handle, |s| s.prompt.is_none());
 }
 
+/// BlueZ answers a second `Pair` of the same device with `InProgress`; the code of the first is still to be typed.
+#[test]
+fn a_second_click_on_a_device_being_paired_leaves_its_code() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |s| s.devices.len() == 4);
+    fake.send(BtEvent::Agent(true));
+    fake.send(BtEvent::Prompt(BtPrompt::Pin("0451".into()), None));
+    wait_for(&handle, |s| s.prompt.is_some());
+    let (release, gate) = mpsc::channel();
+    *fake.hold_pair.lock().unwrap() = Some(gate);
+    handle.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
+    wait_actions(&fake, 1);
+    handle.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
+    // the scan is asked for after the click: with it answered, the click was looked at
+    handle.command(BtCommand::Scan);
+    let actions = wait_actions(&fake, 2);
+    assert!(matches!(actions[1], BtAction::StartDiscovery { .. }), "{actions:?}");
+    assert_eq!(handle.snapshot().prompt, Some(BtPrompt::Pin("0451".into())));
+    release.send(()).unwrap();
+    wait_for(&handle, |s| s.prompt.is_none());
+}
+
+/// The switch pressed twice: BlueZ gets one change after the other, and the last one is what the person wanted.
+#[test]
+fn power_changes_reach_bluez_one_by_one_and_the_last_wish_wins() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |s| s.adapter);
+    let (release, gate) = mpsc::channel();
+    *fake.hold_power.lock().unwrap() = Some(gate);
+    handle.command(BtCommand::SetPower(false));
+    wait_actions(&fake, 1);
+    handle.command(BtCommand::SetPower(true));
+    wait_for(&handle, |s| s.pending_power == Some(true));
+    let power = |on| BtAction::SetPower { adapter: "/org/bluez/hci0".into(), on };
+    assert_eq!(fake.actions(), [power(false)], "the first change is still under way");
+    release.send(()).unwrap();
+    assert_eq!(wait_actions(&fake, 3), [power(false), BtAction::Unblock, power(true)]);
+    wait_for(&handle, |s| s.pending_power.is_none());
+}
+
+/// bluetoothd stops while a device is being connected: "no service" with its Start button, not the text of the refusal.
+#[test]
+fn a_refusal_of_a_service_that_is_gone_does_not_hide_its_start() {
+    let (fake, handle) = open(fixture());
+    wait_for(&handle, |s| s.devices.len() == 4);
+    *fake.fail.lock().unwrap() = Some((|a| matches!(a, BtAction::Device { .. }), "the service went away".into()));
+    handle.command(BtCommand::Device("/org/bluez/hci0/keyboard".into()));
+    wait_for(&handle, |s| s.status == BtStatus::Error("the service went away".into()));
+    fake.change(BtData::default());
+    let gone = wait_for(&handle, |s| !s.available);
+    assert_eq!(gone.status, BtStatus::None);
+}
+
 /// `show_prompt` / `_reply`: the agent's question is answered from the menu; a newer question tells the older it was replaced.
 #[test]
 fn the_agents_question_is_answered_in_the_menu() {
@@ -395,7 +451,9 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
         status: BtStatus::Scanning,
         read_failed: false,
         power_wish: None,
+        power_asked: None,
         power_done: false,
+        pairing: Vec::new(),
         subscriber_active: false,
         subscriber_retrying: false,
         subscriber_failed: false,

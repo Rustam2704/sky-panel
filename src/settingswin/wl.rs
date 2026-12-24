@@ -21,7 +21,6 @@ use calloop::EventLoop;
 use calloop::RegistrationToken;
 use calloop::generic::{Generic, NoIoDrop};
 use calloop::{Interest, Mode, PostAction, Readiness};
-use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region};
@@ -66,6 +65,7 @@ use super::geom::Rect;
 use super::input::{Ev, Key, Mods};
 use super::kit::{DevRect, Gui, GuiState, Mode as Paint, Pal, Pass};
 use super::textedit::Clip;
+use crate::ending::Ending;
 use crate::log;
 use crate::wayland::output_devices::{OutputDevice, OutputDevices, OutputDevicesHost};
 use crate::wayland::surfaces::{Ui, buffer_of, write_argb};
@@ -952,26 +952,13 @@ pub fn run_activated(make: impl FnOnce(Waker) -> Box<dyn Content>, activation_rx
 }
 
 /// The signals a window ends cleanly by.
-const ENDING: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
-
-/// For the first line of a window's process, before any thread exists: the ending signals wait for the window's loop. They are blocked
-/// per thread and a thread inherits it from its maker; one thread without it (the session bus has its own) and the signal ends the
-/// process there and then, with the trial changes left in the file.
-pub(crate) fn hold_ending_signals() {
-    // SAFETY: `set` is initialised by `sigemptyset` before it is read; the calls touch only it and this thread's mask.
-    unsafe {
-        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-        libc::sigemptyset(set.as_mut_ptr());
-        for signal in ENDING {
-            libc::sigaddset(set.as_mut_ptr(), signal as libc::c_int);
-        }
-        libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
-    }
-}
+const ENDING: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 /// Runs the app `make` builds until its [`exit_code`](App::exit_code) is set or a signal comes; returns the exit code (0 after a
 /// signal). Errors are those of starting (no compositor, no xdg shell, no font).
 pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn Error>> {
+    // before the app can make a trial change: a signal from here on waits for the loop, whose end restores them
+    let ending = Ending::take(&ENDING).map_err(|e| format!("signals: {e}"))?;
     let theme = theme_text();
     let env = |k: &str| std::env::var(k).ok();
     let session = crate::data::sessionconfig::SessionConfig::read(&env);
@@ -1053,8 +1040,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
     };
     win.reconcile();
     // a terminating signal still restores unsaved changes (the session's close)
-    let signals = Signals::new(&ENDING).map_err(|e| format!("signals: {e}"))?;
-    handle.insert_source(signals, |_, _, w: &mut Win| w.exit = true).map_err(|e| format!("signal source: {e}"))?;
+    ending.insert(&handle, |_, w: &mut Win| w.exit = true).map_err(|e| format!("signal source: {e}"))?;
 
     // Every way out of the loop goes through `shutdown` (the session's close restores unsaved trial changes): an error of the
     // event loop too. A window that is killed or aborts never gets here: the session's snapshot

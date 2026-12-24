@@ -19,16 +19,25 @@ EmptyPage {
         AutostartService.refresh();
     }
 
+    // A handler of one key accepts it unless told otherwise: with nothing being added, Escape is the launcher's own and closes it.
     Keys.onEscapePressed: event => {
-        if (AutostartService.adding) {
-            AutostartService.adding = false;
-            event.accepted = true;
-        }
+        event.accepted = AutostartService.adding;
+        AutostartService.adding = false;
     }
     Keys.onPressed: event => {
         if (event.key === Qt.Key_Back && AutostartService.adding) {
             AutostartService.adding = false;
             event.accepted = true;
+        }
+    }
+
+    // An item that is hidden keeps the keyboard: the list of rows takes it from the search field.
+    Connections {
+        target: AutostartService
+        function onAddingChanged(): void {
+            if (!AutostartService.adding && root.activeFocus) {
+                rowsView.forceActiveFocus();
+            }
         }
     }
 
@@ -85,10 +94,6 @@ EmptyPage {
                     if (AutostartService.adding) {
                         AutostartService.search(text);
                     }
-                }
-                Keys.onEscapePressed: event => {
-                    AutostartService.adding = false;
-                    event.accepted = true;
                 }
             }
 

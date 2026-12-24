@@ -300,7 +300,6 @@ pub fn now_texts() -> (String, String) {
 
 /// `sky-panel datetime [<zone>]`: returns the process exit code.
 pub fn datetime_main(zone: Option<&str>) -> i32 {
-    wl::hold_ending_signals();
     let env = |k: &str| std::env::var(k).ok();
     let Some(path) = super::lock_path_named(env, "sky-panel-datetime.lock") else {
         log::error("datetime-start", &[("error", "XDG_RUNTIME_DIR is not set")]);

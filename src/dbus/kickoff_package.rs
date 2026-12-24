@@ -176,6 +176,18 @@ mod tests {
     use super::*;
     use crate::scratch::ScratchDir;
 
+    /// Our launcher is a copy: what Plasma mends in its own does not come to it by itself. This is the Plasma whose launcher the copy was
+    /// last compared with. The installed one is newer: compare `applets/kickoff` of plasma-desktop with it, carry the changes over, and
+    /// only then write the new number here.
+    #[cfg(feature = "owner-samples")]
+    #[test]
+    fn the_copy_has_what_the_installed_plasma_mended_in_its_launcher() {
+        const COMPARED_WITH: &str = "6.8.4";
+        let session = fs::read_to_string("/usr/share/wayland-sessions/plasma.desktop").expect("Plasma's session file");
+        let installed = session.lines().find_map(|l| l.strip_prefix("X-KDE-PluginInfo-Version=")).expect("its version");
+        assert_eq!(installed, COMPARED_WITH, "compare dist/plasmoids/org.sky.kickoff with the launcher of the installed Plasma");
+    }
+
     fn stock(data: &Path, language: &str) -> PathBuf {
         let dir = data.join("locale").join(language).join("LC_MESSAGES");
         fs::create_dir_all(&dir).expect("catalogue dir");

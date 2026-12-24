@@ -497,6 +497,13 @@ impl App {
             w.nudge();
         }
     }
+
+    /// The forecast's age is counted by the wall clock, and its worker sleeps by the other one: it looks at the age again.
+    pub(crate) fn weather_clock_moved(&self) {
+        if let Some(w) = &self.sources.weather {
+            w.nudge();
+        }
+    }
 }
 
 /// Spawn a background worker that reads battery sysfs attributes off the UI thread and sends updates via `emit`.

@@ -349,7 +349,15 @@ impl State {
 
     /// `(age is None or age > MAX_AGE) and time.time() >= retry.get("next", 0)`; the `not fetching()` part is the caller's.
     pub fn wants_fetch(&self, now: f64) -> bool {
-        self.wants_new(now) && now >= retry_next(self.retry.as_ref())
+        self.wants_new(now) && now >= self.retry_due(now)
+    }
+
+    /// The end of the wait after a failed request. A wait longer than the one written down beside it is older than a clock that was set
+    /// back since: how much of it is left nobody knows, so it is over.
+    fn retry_due(&self, now: f64) -> f64 {
+        let next = retry_next(self.retry.as_ref());
+        let minutes = self.retry.as_ref().and_then(|r| r.get("delay")).and_then(Value::as_f64).unwrap_or(60.0);
+        if next - now > minutes * 60.0 + CLOCK_SLACK { f64::NEG_INFINITY } else { next }
     }
 
     /// There is no reading younger than 15 minutes, whatever the wait after a failed request says.
@@ -360,7 +368,7 @@ impl State {
     /// The first moment after `now` at which [`State::wants_fetch`] becomes true: `max(fetched + 900, retry.next)`.
     pub fn fetch_due(&self, now: f64) -> f64 {
         let aged = self.reading().filter(|r| !r.from_future(now)).map_or(f64::NEG_INFINITY, |r| r.fetched + MAX_AGE);
-        aged.max(retry_next(self.retry.as_ref()))
+        aged.max(self.retry_due(now))
     }
 
     /// The moment the dim starts (`fetched + 10800`), when it has not started.
@@ -743,7 +751,8 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
         if state.wants_fetch(t) || (back && state.wants_new(t)) {
             if fetching(&paths) {
                 // another fetch (the menu's Python run): its lock closing is an event
-            } else if t - last_attempt < ATTEMPT_GAP_SECS {
+            // (a last request later than now: the clock was set back, and the gap would last as long as it was moved)
+            } else if (0.0..ATTEMPT_GAP_SECS).contains(&(t - last_attempt)) {
                 due = Some(last_attempt + ATTEMPT_GAP_SECS);
             } else {
                 last_attempt = t;
@@ -822,6 +831,8 @@ mod tests {
         state.retry = Some(serde_json::json!({"delay": 15, "next": 5_900.0}));
         assert!(!state.wants_fetch(5_000.0));
         assert_eq!(state.fetch_due(5_000.0), 5_900.0, "not the stamp of the future");
+        state.retry = Some(serde_json::json!({"delay": 15, "next": 90_000.0}));
+        assert!(state.wants_fetch(5_000.0), "a wait of 15 minutes that would last a day was written before the clock was set back");
     }
 
     #[test]

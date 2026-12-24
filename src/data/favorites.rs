@@ -197,7 +197,8 @@ pub fn set_autostart(dir: &Path, service: &Service, on: bool) -> io::Result<()> 
     let dest = dir.join(&service.menu_id);
     if on {
         fs::create_dir_all(dir)?;
-        fs::write(dest, marked_copy(&fs::read(&service.entry_path)?))
+        // whole or not at all: an empty file, left by a full disk, counts as "on" and starts nothing
+        crate::atomic::replace(&dest, &marked_copy(&fs::read(&service.entry_path)?))
     } else {
         match fs::remove_file(dest) { Ok(()) => Ok(()), Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
     }

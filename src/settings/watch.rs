@@ -113,10 +113,12 @@ impl Filter {
     }
 }
 
-/// The inotify descriptor of the watched directory / directories, registered with the loop; only events matching `filter` count.
+/// The inotify descriptor of the watched directories, registered with the loop; only events matching `filter` count.
 struct DirWatch {
     fd: OwnedFd,
     filter: Filter,
+    /// by path: what stands there may change ([`follow`])
+    dirs: Vec<PathBuf>,
 }
 
 impl AsFd for DirWatch {
@@ -125,97 +127,140 @@ impl AsFd for DirWatch {
     }
 }
 
+/// The events of the original's monitor (a finished write, a creation, a rename into the directory, a deletion) and the end of the
+/// directory itself.
+const EVENTS: inotify::WatchFlags = inotify::WatchFlags::CLOSE_WRITE
+    .union(inotify::WatchFlags::CREATE)
+    .union(inotify::WatchFlags::MOVED_TO)
+    .union(inotify::WatchFlags::MOVED_FROM)
+    .union(inotify::WatchFlags::DELETE)
+    .union(inotify::WatchFlags::DELETE_SELF)
+    .union(inotify::WatchFlags::MOVE_SELF);
+
+/// Watch what stands at `dir` now; false while nothing does. A watch holds the inode it was put on: once the directory is removed or
+/// moved away, the one that takes its place has to be watched anew. Until it comes the parent is watched, and tells of it (the caller
+/// asks [`replaced`] of every event, and calls again). The directory is not made here: whoever moved it away may be about to put another
+/// in its place, and `mv` and `cp -r` into a directory that exists go inside it. `parent_watched`: the descriptor watches the parent for
+/// itself, with `CREATE` and `MOVED_TO` among its events.
+pub(crate) fn follow(ino: &OwnedFd, dir: &Path, events: inotify::WatchFlags, parent_watched: bool) -> io::Result<bool> {
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    // the parent first: a directory that comes between the two calls is not missed
+    let up = if parent_watched { None } else { Some(inotify::add_watch(ino, parent, inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO)?) };
+    match inotify::add_watch(ino, dir, events) {
+        Ok(_) => {
+            if let Some(up) = up {
+                inotify::remove_watch(ino, up)?;
+            }
+            Ok(true)
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The event says that another directory may stand at `dir` now, or that events were lost: watch it again and read what it holds.
+pub(crate) fn replaced(event: &inotify::Event<'_>, dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let flags = event.events();
+    flags.intersects(inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::MOVE_SELF | inotify::ReadFlags::QUEUE_OVERFLOW)
+        || (flags.intersects(inotify::ReadFlags::CREATE | inotify::ReadFlags::MOVED_TO)
+            && event.file_name().map(std::ffi::CStr::to_bytes) == dir.file_name().map(OsStrExt::as_bytes))
+}
+
 impl DirWatch {
+    fn new(filter: Filter, dirs: Vec<PathBuf>) -> io::Result<DirWatch> {
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+        Ok(DirWatch { fd, filter, dirs })
+    }
+
     /// The watch is on the DIRECTORY: `sky-panel set` (and any editor) replaces the file by a rename, which a watch on the file's inode
-    /// would not follow. The events are the ones of the original's monitor: a finished write, a creation, a rename into the directory,
-    /// a deletion.
+    /// would not follow.
     fn open_file(path: &Path) -> io::Result<DirWatch> {
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        // P101(3): a watch on a directory that does not exist yet fails and was never re-armed; the directory is the panel's own
-        // (`sky-panel set` writes the file there), so it is made first — then the watch holds from the first start on
+        // P101(3): the directory is the panel's own (`sky-panel set` writes the file there), so at the start it is made when missing
         std::fs::create_dir_all(dir)?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the settings path has no file name"))?
             .to_string();
-        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        inotify::add_watch(
-            &fd,
-            dir,
-            inotify::WatchFlags::CLOSE_WRITE
-                | inotify::WatchFlags::CREATE
-                | inotify::WatchFlags::MOVED_TO
-                | inotify::WatchFlags::MOVED_FROM
-                | inotify::WatchFlags::DELETE,
-        )?;
-        Ok(DirWatch { fd, filter: Filter::Name(name) })
+        let watch = DirWatch::new(Filter::Name(name), vec![dir.to_path_buf()])?;
+        inotify::add_watch(&watch.fd, dir, EVENTS)?;
+        Ok(watch)
     }
 
+    /// The directories of `dirs` that are there, and the coming of those that are not. A missing one whose parent is missing too is left out.
     fn open_dirs(dirs: &[PathBuf], suffix: &'static str) -> io::Result<DirWatch> {
-        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        let flags = inotify::WatchFlags::CLOSE_WRITE
-            | inotify::WatchFlags::CREATE
-            | inotify::WatchFlags::MOVED_TO
-            | inotify::WatchFlags::MOVED_FROM
-            | inotify::WatchFlags::DELETE;
-        let mut watched = 0;
+        let mut watch = DirWatch::new(Filter::Suffix(suffix), dirs.to_vec())?;
+        let mut watched = Vec::new();
         for dir in dirs {
-            if !dir.exists() {
-                log::info("watch-dir-skipped", &[("dir", &dir.display().to_string()), ("reason", "missing")]);
-                continue;
+            match watch.arm(dir) {
+                Ok(there) => {
+                    if !there {
+                        log::info("watch-dir-awaited", &[("dir", &dir.display().to_string())]);
+                    }
+                    watched.push(dir.clone());
+                }
+                Err(e) => log::info("watch-dir-skipped", &[("dir", &dir.display().to_string()), ("reason", &e.to_string())]),
             }
-            inotify::add_watch(&fd, dir, flags)?;
-            watched += 1;
         }
-        if watched == 0 {
+        if watched.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no directories could be watched"));
         }
-        Ok(DirWatch { fd, filter: Filter::Suffix(suffix) })
+        watch.dirs = watched;
+        Ok(watch)
     }
 
     /// One inotify descriptor on every directory of `dirs` (each made first, as `os.makedirs` of sky-osd:120 and [`DirWatch::open_file`]
     /// do), the same events as the other watches; only the whole file names of `names` count.
     fn open_names(dirs: &[PathBuf], names: &'static [&'static str]) -> io::Result<DirWatch> {
-        let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        let flags = inotify::WatchFlags::CLOSE_WRITE
-            | inotify::WatchFlags::CREATE
-            | inotify::WatchFlags::MOVED_TO
-            | inotify::WatchFlags::MOVED_FROM
-            | inotify::WatchFlags::DELETE;
+        let watch = DirWatch::new(Filter::Names(names), dirs.to_vec())?;
         for dir in dirs {
             std::fs::create_dir_all(dir)?;
-            inotify::add_watch(&fd, dir, flags)?;
+            inotify::add_watch(&watch.fd, dir, EVENTS)?;
         }
-        Ok(DirWatch { fd, filter: Filter::Names(names) })
+        Ok(watch)
+    }
+
+    /// [`follow`] for one of `self.dirs`.
+    fn arm(&self, dir: &Path) -> io::Result<bool> {
+        follow(&self.fd, dir, EVENTS, self.dirs.iter().any(|d| Some(d.as_path()) == dir.parent()))
     }
 
     /// Read everything queued; true when an event concerned a matching file.
     fn drain(&self) -> bool {
-        let mut hit = false;
-        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
-        let mut reader = inotify::Reader::new(&self.fd, &mut buf);
-        while let Ok(ev) = reader.next() {
-            if let Some(name) = ev.file_name().and_then(|n| n.to_str().ok())
-                && self.filter.matches(name)
-            {
-                hit = true;
-            }
-        }
-        hit
+        !self.drain_names().is_empty()
     }
 
     /// Read everything queued; the name of every event that concerned a matching file, in the queue's order (a name twice when two
-    /// events concern it).
+    /// events concern it). A directory that was replaced concerns every file.
     fn drain_names(&self) -> Vec<String> {
         let mut hits = Vec::new();
+        let mut again: Vec<&PathBuf> = Vec::new();
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&self.fd, &mut buf);
         while let Ok(ev) = reader.next() {
+            for dir in &self.dirs {
+                if !again.contains(&dir) && replaced(&ev, dir) {
+                    again.push(dir);
+                }
+            }
             if let Some(name) = ev.file_name().and_then(|n| n.to_str().ok())
                 && self.filter.matches(name)
             {
                 hits.push(name.to_string());
+            }
+        }
+        for dir in &again {
+            if let Err(e) = self.arm(dir) {
+                log::error("source-failed", &[("source", "watch-dir"), ("dir", &dir.display().to_string()), ("error", &e.to_string())]);
+            }
+        }
+        if !again.is_empty() {
+            match &self.filter {
+                Filter::Name(name) => hits.push(name.clone()),
+                Filter::Suffix(suffix) => hits.push((*suffix).to_string()),
+                Filter::Names(names) => hits.extend(names.iter().map(|n| (*n).to_string())),
             }
         }
         hits
@@ -309,6 +354,56 @@ fn restart<D: 'static>(
 
 #[cfg(test)]
 mod tests {
+    fn hits(watch: &DirWatch) -> Vec<String> {
+        let mut fds = [rustix::event::PollFd::new(&watch.fd, rustix::event::PollFlags::IN)];
+        let wait = rustix::time::Timespec { tv_sec: 20, tv_nsec: 0 };
+        assert_ne!(rustix::event::poll(&mut fds, Some(&wait)), Ok(0), "no event came");
+        watch.drain_names()
+    }
+
+    #[test]
+    fn a_folder_that_is_replaced_is_watched_again() {
+        let base = crate::scratch::ScratchDir::new("watch-replaced");
+        let folder = base.join("sky-desktop");
+        let watch = DirWatch::open_file(&folder.join("panel.json")).expect("watch");
+        // moved away: the file is gone from its path, and the folder is not made again under the hands of whoever moves it
+        std::fs::rename(&folder, base.join("sky-desktop.bak")).expect("mv");
+        assert_eq!(hits(&watch), ["panel.json"]);
+        assert!(!folder.exists());
+        // something else in the parent says nothing
+        std::fs::write(base.join("other"), "").expect("other");
+        assert!(hits(&watch).is_empty());
+        // another folder takes its place, with a file in it already
+        std::fs::create_dir(base.join("new")).expect("new");
+        std::fs::write(base.join("new/panel.json"), "{}").expect("file");
+        std::fs::rename(base.join("new"), &folder).expect("mv back");
+        assert!(hits(&watch).contains(&"panel.json".to_string()));
+        assert!(watch.drain_names().is_empty(), "the parent is not listened to any more, and its end is no event");
+        std::fs::write(folder.join("panel.json"), "{ }").expect("write");
+        assert!(hits(&watch).contains(&"panel.json".to_string()), "the new folder is watched");
+        // removed and made again
+        std::fs::remove_dir_all(&folder).expect("rm -r");
+        assert!(hits(&watch).contains(&"panel.json".to_string()));
+        std::fs::create_dir(&folder).expect("mkdir");
+        assert!(hits(&watch).contains(&"panel.json".to_string()));
+        std::fs::write(folder.join("panel.json"), "{}").expect("write");
+        assert!(hits(&watch).contains(&"panel.json".to_string()));
+    }
+
+    #[test]
+    fn a_folder_inside_a_watched_one_comes_later() {
+        let base = crate::scratch::ScratchDir::new("watch-nested");
+        let (outer, inner) = (base.join("share"), base.join("share/applications"));
+        std::fs::create_dir(&outer).expect("share");
+        let watch = DirWatch::open_dirs(&[outer.clone(), inner.clone()], ".desktop").expect("watch");
+        std::fs::create_dir(&inner).expect("applications");
+        assert!(!hits(&watch).is_empty());
+        std::fs::write(inner.join("a.desktop"), "").expect("a");
+        assert!(hits(&watch).contains(&"a.desktop".to_string()));
+        std::fs::write(outer.join("b.desktop"), "").expect("b");
+        assert!(hits(&watch).contains(&"b.desktop".to_string()), "the outer folder's own watch is still there");
+    }
+
     #[test]
     fn two_dirs_watched_and_debounced() {
         let base = crate::scratch::ScratchDir::new("watch-two-dirs");

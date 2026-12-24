@@ -36,6 +36,10 @@ run_scenario() {
         # it is still open: its own item closes it, so that click opens nothing
         n=$(log_n); click "$ax" "$ay"; opened "$n" 0 "$item: it was still open (its item closed it)" || rc=1
         keys "$item: after the moves between the screens" || rc=1
+        # Alt+Tab over the open menu takes the keyboard from it; cancelled with Escape, KWin hands the keyboard to its active window,
+        # which is the panel
+        n=$(log_n); click "$ax" "$ay"; opened "$n" 1 "$item: open for the Alt+Tab" || rc=1
+        finput chord 56 15 1; sleep .5; keys "$item: after an Alt+Tab cancelled over it" || rc=1
     done
     # one menu for another, then a click on a window
     read -r ax ay <<<"$(at Virtual-0 date)"; read -r wx wy <<<"$(at Virtual-0 wifi)"; read -r fx fy <<<"$(at Virtual-0 clock)"

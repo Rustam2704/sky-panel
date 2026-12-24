@@ -248,7 +248,6 @@ impl Content for KeysWindow {
 
 /// A second invocation asks the first window to close over the session bus.
 pub fn keys_main() -> i32 {
-    wl::hold_ending_signals();
     let (tx, rx) = mpsc::channel();
     let wake = Arc::new(Mutex::new(None));
     let bus = match claim(tx, Arc::clone(&wake)) {

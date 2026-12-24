@@ -8,6 +8,7 @@ pub mod atomic;
 pub mod cli;
 pub mod data;
 pub mod dbus;
+pub(crate) mod ending;
 pub mod geometry;
 pub mod instance;
 pub mod items;

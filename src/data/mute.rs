@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zbus::blocking::Connection;
+use zbus::message::{Flags, Message};
 
 use crate::log;
 
@@ -122,15 +123,19 @@ pub fn osd_call(kind: Kind, after: Pressed) -> (&'static str, i32) {
     let percent = if after.muted { 0 } else { after.percent.unwrap_or(0) as i32 };
     match kind { Kind::Output => ("volumeChanged", percent), Kind::Microphone => ("microphoneVolumeChanged", percent) }
 }
+/// Sent and forgotten, as plasma-pa sends it: the thread that hears the keys does not wait for a plasmashell that hangs.
+fn osd_message<B: serde::Serialize + zbus::zvariant::DynamicType>(method: &str, body: &B) -> zbus::Result<Message> {
+    Message::method_call(OSD_PATH, method)?.destination(OSD_NAME)?.interface(OSD_IFACE)?.with_flags(Flags::NoReplyExpected)?.build(body)
+}
 pub fn show_press(conn: &Connection, kind: Kind, after: Pressed) {
     let settings = OsdSettings::read();
     if !settings.mute_osd { return; }
     let (method, percent) = osd_call(kind, after);
-    let sent = match kind {
-        Kind::Output => conn.call_method(Some(OSD_NAME), OSD_PATH, Some(OSD_IFACE), method, &(percent, settings.maximum)),
-        Kind::Microphone => conn.call_method(Some(OSD_NAME), OSD_PATH, Some(OSD_IFACE), method, &(percent,)),
+    let message = match kind {
+        Kind::Output => osd_message(method, &(percent, settings.maximum)),
+        Kind::Microphone => osd_message(method, &(percent,)),
     };
-    if let Err(e) = sent { log::warn("mute-osd-failed", &[("error", &e.to_string())]); }
+    if let Err(e) = message.and_then(|m| conn.send(&m)) { log::warn("mute-osd-failed", &[("error", &e.to_string())]); }
 }
 const OSD_NAME: &str = "org.kde.plasmashell";
 const OSD_PATH: &str = "/org/kde/osdService";

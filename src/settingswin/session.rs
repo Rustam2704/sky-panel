@@ -18,8 +18,9 @@
 //! A window that is killed or crashes never reaches that close (P8-3). So the session keeps the file's state "before the trial edits"
 //! beside `panel.json` (`panel.json.before-trial`): written when the session turns dirty (the first trial edit), removed when it turns
 //! clean again (`save`, or a `close` whose restore went through). The file exists exactly while unsaved trial edits may be in
-//! `panel.json`. [`restore_trial_backup`] puts it back; it is idempotent and is run by whoever sees that no window is alive (the
-//! start of the next window, the start of the panel; see `settingswin::restore_after_dead_window`).
+//! `panel.json`. [`restore_trial_backup`] puts it back; it is idempotent and is run by whoever sees that no window is alive: the panel
+//! the moment the window ends (`settingswin::restore_when_the_window_ends`), the start of the next window, the start of the panel
+//! (`settingswin::restore_after_dead_window`).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -86,6 +87,11 @@ fn drop_backup(dir: &Path) {
     {
         crate::log::warn("settings-backup-remove-failed", &[("error", &e.to_string())]);
     }
+}
+
+/// Trial edits may be in `panel.json` now: the snapshot is there.
+pub fn has_trial_backup(dir: &Path) -> bool {
+    dir.join(BACKUP_NAME).exists()
 }
 
 /// Puts `panel.json` back from the snapshot and removes the snapshot; `Ok(false)` when there is none (nothing to do). Idempotent: an

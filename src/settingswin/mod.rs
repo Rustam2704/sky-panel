@@ -34,6 +34,7 @@ pub mod wl;
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use zbus::blocking::Connection;
 use zbus::fdo::RequestNameFlags;
@@ -124,6 +125,30 @@ pub fn restore_after_dead_window(env: impl Fn(&str) -> Option<String>) {
     }
 }
 
+/// Called by the running panel after every change of `panel.json`. While the snapshot of trial edits is there a window is making them:
+/// a thread waits for the end of that window (its lock comes free, however it ended) and puts the file back when the snapshot is still
+/// there. It does not matter who started the window: the panel, a terminal, the unit that opens it again after an update. Left for the
+/// next start of the panel, the snapshot of a window killed today would be put over settings made days later.
+pub fn restore_when_the_window_ends(env: impl Fn(&str) -> Option<String>) {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    let dir = crate::settings::config_dir(&env);
+    let Some(lock) = lock_path(&env) else { return };
+    if !session::has_trial_backup(&dir) || WAITING.swap(true, Ordering::SeqCst) { return; }
+    let spawned = std::thread::Builder::new().name("settings-trial".into()).spawn(move || {
+        let ended = acquire_waiting(&lock);
+        // before the lock is given back: the next window's first edit starts the next wait
+        WAITING.store(false, Ordering::SeqCst);
+        match ended {
+            Ok(_lock) => restore_logged(&dir),
+            Err(e) => log::warn("settings-restore-lock", &[("error", &e.to_string())]),
+        }
+    });
+    if let Err(e) = spawned {
+        WAITING.store(false, Ordering::SeqCst);
+        log::warn("settings-restore-lock", &[("error", &e.to_string())]);
+    }
+}
+
 struct SettingsArgs {
     page: shell::PageId,
     note: Option<String>,
@@ -157,7 +182,6 @@ fn parse_settings_args(args: &[String]) -> Result<SettingsArgs, String> {
 
 /// `sky-panel settings`: returns the process exit code.
 pub fn settings_main(args: &[String]) -> i32 {
-    wl::hold_ending_signals();
     let parsed = match parse_settings_args(args) {
         Ok(parsed) => parsed,
         Err(error) => { eprintln!("sky-panel: {error}"); return 2; }
@@ -281,5 +305,22 @@ mod tests {
         restore_after_dead_window(&env);
         assert_eq!(std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default(), "original\n");
         assert!(!cfg.join("panel.json.before-trial").exists());
+
+        // the running panel does not leave it to its next start: the file is put back when the window is gone, whoever started it
+        std::fs::write(cfg.join("panel.json"), "trial\n").unwrap_or_default();
+        restore_when_the_window_ends(&env);
+        assert_eq!(std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default(), "trial\n", "no snapshot: these are the person's settings");
+        std::fs::write(cfg.join("panel.json.before-trial"), b"Foriginal\n").unwrap_or_default();
+        let alive = acquire(&dir.join("run/sky-panel-settings.lock"));
+        assert!(matches!(alive, Ok(Some(_))));
+        restore_when_the_window_ends(&env);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default(), "trial\n", "the window is alive");
+        drop(alive);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while cfg.join("panel.json.before-trial").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default(), "original\n");
     }
 }

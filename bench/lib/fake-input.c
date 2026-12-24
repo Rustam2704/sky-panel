@@ -10,6 +10,7 @@
  *   fake-input hold X Y MS               motion, then keep the fake device (and its seat capabilities) alive for MS ms
  *   fake-input key CODE [CODE...]        press and release each evdev key code in turn (keyboard_key needs fake_input v4)
  *   fake-input keyhold MS CODE [CODE...] press the codes in order, keep them down for MS ms, release in reverse order (a held chord)
+ *   fake-input chord CODE CODE [CODE...] hold the first code down while each of the others is pressed and released in turn
  * Build: lib/build.sh <outdir>. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,14 +32,14 @@ static const struct wl_registry_listener listener = { global, remove_ };
 static struct wl_display *display;
 static void flush(unsigned ms) { wl_display_roundtrip(display); usleep(ms * 1000); }
 static int usage(void) {
-    fprintf(stderr, "usage: fake-input key CODE... | keyhold MS CODE... | move X Y | left|right|middle X Y | scroll X Y STEPS | hscroll X Y STEPS | hold X Y MS | tap X Y [HOLD_MS] | swipe X0 Y0 X1 Y1 [MS]\n");
+    fprintf(stderr, "usage: fake-input key CODE... | keyhold MS CODE... | chord CODE CODE... | move X Y | left|right|middle X Y | scroll X Y STEPS | hscroll X Y STEPS | hold X Y MS | tap X Y [HOLD_MS] | swipe X0 Y0 X1 Y1 [MS]\n");
     return 2;
 }
 
 int main(int argc, char **argv) {
     if (argc < 3) return usage();
     const char *cmd = argv[1];
-    int keys = !strcmp(cmd, "key");
+    int keys = !strcmp(cmd, "key"), chord = !strcmp(cmd, "chord");
     if (!keys && argc < 4) return usage();
     double x = keys ? 0 : atof(argv[2]), y = keys ? 0 : atof(argv[3]);
     display = wl_display_connect(NULL);
@@ -58,6 +59,17 @@ int main(int argc, char **argv) {
             org_kde_kwin_fake_input_keyboard_key(fake, code, 1); flush(40);
             org_kde_kwin_fake_input_keyboard_key(fake, code, 0); flush(40);
         }
+        wl_display_disconnect(display);
+        return 0;
+    }
+    if (chord) {
+        if (fake_version < 4) { fprintf(stderr, "fake_input v%u has no keyboard_key\n", fake_version); return 3; }
+        org_kde_kwin_fake_input_keyboard_key(fake, (unsigned)atoi(argv[2]), 1); flush(60);
+        for (int i = 3; i < argc; ++i) {
+            org_kde_kwin_fake_input_keyboard_key(fake, (unsigned)atoi(argv[i]), 1); flush(40);
+            org_kde_kwin_fake_input_keyboard_key(fake, (unsigned)atoi(argv[i]), 0); flush(300);
+        }
+        org_kde_kwin_fake_input_keyboard_key(fake, (unsigned)atoi(argv[2]), 0); flush(40);
         wl_display_disconnect(display);
         return 0;
     }

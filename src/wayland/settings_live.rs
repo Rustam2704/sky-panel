@@ -60,6 +60,7 @@ impl App {
     /// apply it when it comes back; or keep what is in use.
     pub(crate) fn settings_changed(&mut self) {
         let env = |k: &str| std::env::var(k).ok();
+        crate::settingswin::restore_when_the_window_ends(env);
         let path = settings::default_config_path(env);
         let Some(theme) = self.inputs.live.theme().cloned() else {
             log::error("settings-rejected", &[("path", &path.display().to_string()), ("error", "the theme of this run is not loaded"), ("kept", "last good")]);

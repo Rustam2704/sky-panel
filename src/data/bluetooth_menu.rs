@@ -204,13 +204,14 @@ enum Message {
     Done { what: Did, result: Result<(), String> },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Did {
-    Power,
+    /// the adapter was asked to go on or off
+    Power(bool),
     Scan,
     Service,
-    /// a pairing: the code shown for it goes with its answer
-    Pair,
+    /// the pairing of the device at this path: the code shown for it goes with its answer
+    Pair(String),
     Other,
 }
 
@@ -228,7 +229,7 @@ impl BtHandle {
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (worker_tx, worker_latest, worker_gone) = (tx.clone(), Arc::clone(&latest), Arc::clone(&gone));
         thread::spawn(move || match connect() {
-            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_done: false, prompt: None, agent: false, scan_until: None, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
+            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, pairing: Vec::new(), prompt: None, agent: false, scan_until: None, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
             Err(error) => {
                 crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &error)]);
                 worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -267,7 +268,13 @@ struct Worker {
     read_failed: bool,
     /// `power_wish`: the power change the user asked for, until BlueZ reports it (the switch does not flip back meanwhile).
     power_wish: Option<bool>,
+    /// The power change BlueZ is working on. One at a time: each runs on a thread of its own (and the way on begins with rfkill), so two
+    /// of them could reach BlueZ the wrong way round.
+    power_asked: Option<bool>,
     power_done: bool,
+    /// The devices being paired. A second click on one of them asks for nothing: BlueZ would refuse it, and the refusal would take away
+    /// the code that is shown for the first.
+    pairing: Vec<String>,
     subscriber_active: bool,
     subscriber_retrying: bool,
     subscriber_failed: bool,
@@ -322,6 +329,8 @@ impl Worker {
                 if self.read_failed { self.status = BtStatus::None; }
                 self.read_failed = false;
                 self.subscriber_failed = false;
+                // the service is gone, and with it whatever refused the last click: the menu offers to start it
+                if !data.available && matches!(self.status, BtStatus::Error(_)) { self.status = BtStatus::None; }
                 data
             }
             Err(error) => {
@@ -418,21 +427,32 @@ impl Worker {
             }
             Message::Done { what, result } => {
                 self.changed = true;
-                if what == Did::Power { self.power_done = true; }
-                // a code that was only shown (typed on the other device) has done its work; BlueZ sends no `Cancel` for it
-                if what == Did::Pair && self.prompt.as_ref().is_some_and(|(p, _)| !p.asks()) { self.prompt = None; }
+                if let Did::Power(asked) = what {
+                    self.power_asked = None;
+                    if self.power_wish.is_some_and(|wish| wish != asked) {
+                        // the switch was pressed again meanwhile: this answer is about a wish that is gone
+                        self.ask_power();
+                        return;
+                    }
+                    self.power_done = true;
+                }
+                if let Did::Pair(device) = &what {
+                    self.pairing.retain(|path| path != device);
+                    // a code that was only shown (typed on the other device) has done its work; BlueZ sends no `Cancel` for it
+                    if self.pairing.is_empty() && self.prompt.as_ref().is_some_and(|(p, _)| !p.asks()) { self.prompt = None; }
+                }
                 match result {
                     // `_done`: a second Refresh while scanning is not an error
                     Err(error) if error.contains("InProgress") => {}
                     Err(error) => {
                         match what {
-                            Did::Power => self.power_wish = None,
+                            Did::Power(_) => self.power_wish = None,
                             Did::Scan => self.scan_until = None,
                             _ => {}
                         }
                         self.status = match what {
                             Did::Service => BtStatus::RunStart,
-                            Did::Power if error == BLOCKED => BtStatus::Blocked,
+                            Did::Power(_) if error == BLOCKED => BtStatus::Blocked,
                             _ => BtStatus::Error(error),
                         };
                     }
@@ -449,17 +469,27 @@ impl Worker {
         }
     }
 
+    /// Ask BlueZ for the power state the switch was last put to; its answer (`Did::Power`) looks at the switch again.
+    fn ask_power(&mut self) {
+        let (Some(wanted), Some(adapter)) = (self.power_wish, self.data.adapter.clone()) else {
+            self.power_wish = None;
+            return;
+        };
+        self.power_asked = Some(wanted);
+        // the adapter may be soft-blocked by rfkill: unblock first, only then power it on
+        let mut actions = if wanted { vec![BtAction::Unblock] } else { Vec::new() };
+        actions.push(BtAction::SetPower { adapter, on: wanted });
+        self.spawn(Did::Power(wanted), actions);
+    }
+
     fn command(&mut self, command: BtCommand) {
         let adapter = self.data.adapter.clone();
         match command {
             BtCommand::SetPower(wanted) => {
-                let Some(adapter) = adapter else { return };
+                if adapter.is_none() { return; }
                 self.power_wish = Some(wanted);
                 self.power_done = false;
-                // the adapter may be soft-blocked by rfkill: unblock first, only then power it on
-                let mut actions = if wanted { vec![BtAction::Unblock] } else { Vec::new() };
-                actions.push(BtAction::SetPower { adapter, on: wanted });
-                self.spawn(Did::Power, actions);
+                if self.power_asked.is_none() { self.ask_power(); }
             }
             BtCommand::Scan => {
                 if let (Some(adapter), true) = (adapter, self.data.powered) {
@@ -471,6 +501,7 @@ impl Worker {
             BtCommand::Device(path) => {
                 let Some(device) = self.data.devices.iter().find(|d| d.path == path) else { return };
                 let method = device_method(device);
+                if method == DeviceMethod::Pair && self.pairing.contains(&path) { return; }
                 // the message of an earlier attempt is not about this one
                 if matches!(self.status, BtStatus::Error(_) | BtStatus::AgentUnavailable) { self.status = BtStatus::None; }
                 if method == DeviceMethod::Pair && !self.agent {
@@ -479,9 +510,14 @@ impl Worker {
                 }
                 let mut actions = vec![BtAction::Device { path: path.clone(), method }];
                 if method != DeviceMethod::Disconnect {
-                    actions.push(BtAction::Trust { path });
+                    actions.push(BtAction::Trust { path: path.clone() });
                 }
-                self.spawn(if method == DeviceMethod::Pair { Did::Pair } else { Did::Other }, actions);
+                if method == DeviceMethod::Pair {
+                    self.pairing.push(path.clone());
+                    self.spawn(Did::Pair(path), actions);
+                } else {
+                    self.spawn(Did::Other, actions);
+                }
             }
             BtCommand::Forget(path) => {
                 if let Some(adapter) = adapter {

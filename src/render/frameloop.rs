@@ -125,6 +125,8 @@ pub trait Ticks {
     fn fire_tick(&mut self);
     /// A wall second.
     fn clock_tick(&mut self);
+    /// The wall clock was set, or the machine slept: a deadline counted from the wall time has moved.
+    fn clock_jumped(&mut self) {}
     /// The items' own tick (their smallest period, aligned to the wall clock).
     fn item_tick(&mut self) {}
 }
@@ -187,6 +189,7 @@ impl<D: Ticks + 'static> Timers<D> {
                         }
                         if wake == WallWake::Jumped {
                             log::info("clock-jump", &[("action", "redraw-now")]);
+                            data.clock_jumped();
                         }
                         if out.tick {
                             data.clock_tick();

@@ -118,6 +118,8 @@ pub fn parse(text: &str, env: &impl Fn(&str) -> Option<String>) -> Vec<Group> {
         let friendly = fields.next().unwrap_or(action).trim();
         let keys = combinations(active);
         if keys.is_empty() { continue }
+        // these take the sign Shift makes of a digit, so that no program types it, and do nothing: "Sky Move N" is the row to show
+        if component == "kwin" && action.starts_with("Sky Quiet ") { continue }
         let display = if let Some(file) = service.filter(|_| action == "_launch") {
             desktop_name(file, env).unwrap_or_else(|| if friendly == action { file.trim_end_matches(".desktop").to_string() } else { friendly.to_string() })
         } else if friendly.is_empty() { action.to_string() } else { friendly.to_string() };
@@ -193,5 +195,12 @@ mod tests {
         assert_eq!(rows[1].action, "Friendly, with comma");
         assert_eq!(rows[1].keys.len(), 2);
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn an_action_that_only_keeps_a_sign_from_the_programs_has_no_row() {
+        let groups = parse("[kwin]\nSky Move 1=Meta+Shift+1,none,Move the window to desktop 1\nSky Quiet !=Meta+!,none,Keep the sign of Meta+Shift+digit from the program\n", &|_| None);
+        let rows: Vec<_> = groups.iter().flat_map(|g| &g.rows).map(|r| r.action.as_str()).collect();
+        assert_eq!(rows, ["Move the window to desktop 1"]);
     }
 }

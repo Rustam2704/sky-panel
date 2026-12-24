@@ -85,9 +85,24 @@ PY
     finput left ${AM_CLICK:-82 208}; sleep .6
     sleep 1.5
     am_shot am-autostart
-    mark 'CLOSE launcher'
+    # Escape closes the launcher also after a click on a switch of this page, and after "Add an application" was left with Escape
+    launcher_open() { kwin_print launcher 'print("@TAG@ " + workspace.windowList().some(w => w.appletPopup && !w.minimized))'; }
+    [[ $(launcher_open) == true ]] || { echo 'FAIL: KWin does not see the open launcher'; rc=1; }
+    finput left 480 135; sleep .6
+    finput key 1; sleep .8
+    if [[ $(launcher_open) == false ]]; then echo 'OK   Escape after a click on a switch closes the launcher'; else echo 'FAIL: Escape after a click on a switch does not close the launcher'; rc=1; fi
+    [[ $(launcher_open) == false ]] || { qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut 'activate application launcher' >/dev/null; sleep 1; }
     qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut 'activate application launcher' >/dev/null
-    sleep 1
+    sleep 1.5
+    finput left ${AM_CLICK:-82 208}; sleep 1
+    finput left 416 624; sleep .8
+    finput key 37 30; sleep .6
+    am_shot am-adding
+    finput key 1; sleep .6
+    am_shot am-added-back
+    if [[ $(launcher_open) == true ]]; then echo 'OK   the first Escape leaves "Add an application"'; else echo 'FAIL: the first Escape closes the launcher from "Add an application"'; rc=1; fi
+    finput key 1; sleep .8
+    if [[ $(launcher_open) == false ]]; then echo 'OK   the second Escape closes the launcher'; else echo 'FAIL: the second Escape does not close the launcher'; rc=1; fi
     # migration, live: the own widget is replaced by a stock kickoff with a config of its own; the panel restarts, its first ensure must
     # replace it (config copied, the stock favorites client id derived from the old widget id) and leave exactly one own widget
     local old_id

@@ -45,6 +45,7 @@ use rustix::fs::{FlockOperation, flock, inotify};
 use serde_json::Value;
 
 use crate::log;
+use crate::settings::watch;
 
 /// `NULL_UUID` (`launchertasksmodel_p.h:17`): "all activities".
 pub const NULL_UUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -777,17 +778,17 @@ struct Hit {
     /// not a state of anybody's; its `CLOSE_WRITE` follows and is read instead (P256: a read between the writer's `write` and its
     /// `close` gave `Invalid` for a list that was settled into the default set a moment later)
     writing: bool,
-    /// the watched directory itself was removed or moved away: the descriptor will say nothing more
-    lost: bool,
+    /// another directory may stand at the watched path now ([`watch::replaced`])
+    replaced: bool,
 }
 
-/// Drain the inotify descriptor; which events concerned the list file.
-fn drain_inotify(fd: &OwnedFd, name: &str) -> Hit {
+/// Drain the inotify descriptor; which events concerned the list file `name` or its directory.
+fn drain_inotify(fd: &OwnedFd, dir: &Path, name: &str) -> Hit {
     let mut hit = Hit::default();
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
     let mut reader = inotify::Reader::new(fd, &mut buf);
     while let Ok(ev) = reader.next() {
-        hit.lost |= ev.events().intersects(inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::MOVE_SELF);
+        hit.replaced |= watch::replaced(&ev, dir);
         if ev.file_name().and_then(|n| n.to_str().ok()).is_some_and(|n| n == name) {
             hit.any = true;
             let flags = ev.events();
@@ -881,10 +882,10 @@ fn run(store: &Store, requests: &Mutex<VecDeque<Request>>, notify: Box<dyn Fn(Up
             notify(Update { origin: Origin::Own { op }, state, result: Some(result) });
         }
         if fds[0].revents().contains(PollFlags::IN) {
-            let mut hit = drain_inotify(ino, &name);
-            if hit.lost {
+            let mut hit = drain_inotify(ino, store.paths.dir(), &name);
+            if hit.replaced {
                 // the directory at the path is another one now (or none): that one is watched, and what it holds is read
-                if let Err(e) = watch_dir(ino, store.paths.dir()) {
+                if let Err(e) = watch::follow(ino, store.paths.dir(), WATCH, false) {
                     log::error("source-failed", &[("source", "launchers"), ("error", &e.to_string())]);
                 }
                 (hit.any, hit.closed, hit.writing) = (true, true, false);
@@ -1114,7 +1115,7 @@ mod tests {
         let mut w = File::create(&store.paths().file).expect("open");
         w.write_all(b"[1,2]").expect("write");
         assert!(pending(&ino));
-        let hit = drain_inotify(&ino, &name);
+        let hit = drain_inotify(&ino, &dir, &name);
         assert!(hit.any && hit.writing && !hit.closed, "{hit:?}");
         assert!(!pending(&ino));
         drop(w);
@@ -1122,14 +1123,14 @@ mod tests {
         // child (`date` in `clock::tests`) gives the child a copy of `w` until its exec closes it (O_CLOEXEC), so the event can follow
         // the close. The drain waits for it on the inotify descriptor, as the watcher's `run` does (`poll` without a timeout)
         wait_event(&ino);
-        let hit = drain_inotify(&ino, &name);
-        assert_eq!(hit, Hit { any: true, closed: true, writing: false, lost: false });
+        let hit = drain_inotify(&ino, &dir, &name);
+        assert_eq!(hit, Hit { any: true, closed: true, writing: false, replaced: false });
         // a rename puts a finished file at the name: no writer at work, even after a MODIFY of the old one in the same batch
         let mut w = File::create(&store.paths().file).expect("open again");
         w.write_all(b"[").expect("half");
         fs::write(dir.join("launchers.json.tmp"), b"[]\n").expect("tmp");
         fs::rename(dir.join("launchers.json.tmp"), &store.paths().file).expect("rename");
-        let hit = drain_inotify(&ino, &name);
+        let hit = drain_inotify(&ino, &dir, &name);
         assert!(hit.any && !hit.writing, "{hit:?}");
         drop(w);
         let _ = fs::remove_dir_all(&dir);

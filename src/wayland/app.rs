@@ -8,7 +8,6 @@ use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::OutputState;
 use calloop::channel::{self, Channel};
-use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -56,6 +55,7 @@ use crate::data::windows as winmodel;
 use crate::data::strip_files::{self, PanelScreen, Publisher};
 use crate::dbus::{genmon_state, kglobalaccel, popupstate, windowmemory};
 use super::layer::PanelAction;
+use crate::ending::Ending;
 use crate::log;
 use crate::items::strip::StripWindows;
 use crate::items::telegram::{self, TelegramFacts, TelegramState};
@@ -1078,6 +1078,10 @@ impl Ticks for App {
         self.own_menu_time_tick();
     }
 
+    fn clock_jumped(&mut self) {
+        self.weather_clock_moved();
+    }
+
     fn item_tick(&mut self) {
         let now_ms = (self.inputs.now() * 1000.0) as i64;
         self.each_panel(|p, env| p.item_tick(now_ms, env));
@@ -1238,11 +1242,8 @@ impl WindowsHost for App {
 /// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout unless a visible panel has a
 /// running fire (60 ms) or a clock (wall second): nothing else wakes the loop.
 pub fn run() -> Result<(), Box<dyn Error>> {
-    // First, before any thread exists: `Signals` blocks SIGINT/SIGTERM in the calling thread only, and every thread inherits
-    // the mask it is created with. Made after `App::new` (as until 04.12.2026), the threads already running (zbus's
-    // `async-io`, libpulse's `threaded-ml`, `netlink`, `panel-calls`) kept SIGTERM unblocked, the kernel handed it to one of
-    // them and its default action killed the process: no `stop` line, no `setInactive`, no mute keys given back (P365).
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
+    // First: from here on a stop waits for the loop, which gives back what the panel holds (the shortcuts, the mute keys: P365).
+    let ending = Ending::take(&[libc::SIGINT, libc::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
     let _instance = match crate::instance::claim() {
         Ok(crate::instance::Claim::Ours(g)) => g,
         Ok(crate::instance::Claim::Taken { pid }) => {
@@ -1287,9 +1288,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.surfaces.set_loop(handle.clone());
     app.dock.set_loop(handle.clone());
     app.loop_handle = Some(handle.clone());
-    handle
-        .insert_source(signals, |_, _, app: &mut App| app.exit = true)
-        .map_err(|e| format!("signal source: {e}"))?;
+    ending.insert(&handle, |_, app: &mut App| app.exit = true).map_err(|e| format!("signal source: {e}"))?;
     app.own_menus.power.ensure_worker(&handle);
     app.own_menus.audio.ensure_worker(&handle);
     app.own_menus.weather.ensure_worker(&handle);
