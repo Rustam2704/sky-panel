@@ -422,6 +422,12 @@ impl super::wl::Content for Shell {
         }
     }
 
+    #[cfg(feature = "update")]
+    fn follows(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
+        // whichever page is open now: the one that shows the builds can be opened later
+        super::updates::layout_folder()
+    }
+
     fn woken(&mut self) {
         match &mut self.page {
             Page::Icons(page) => page.woken(),

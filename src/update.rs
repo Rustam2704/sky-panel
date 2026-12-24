@@ -354,6 +354,9 @@ pub fn install(
 /// `<root>/trial`, beside the links it speaks of; the update library neither reads nor removes it.
 const TRIAL: &str = "trial";
 
+/// What in `<root>` says which build is installed and what is known of it: whoever shows that follows these names there.
+pub(crate) const LAYOUT_FILES: &[&str] = &["current", "previous", "failed", TRIAL];
+
 /// How long a started build has to work to count as good. This is the length of the trial itself, one deadline that the build on trial
 /// sets for itself when its loop begins ([`Trial::passed`]); nobody watches anybody else's state by it.
 pub const TRIAL_TIME: Duration = Duration::from_secs(60);
@@ -749,6 +752,17 @@ fn usage() -> i32 {
     2
 }
 
+/// The beginnings of the notes that name a version as installed.
+const UPDATED_TO: &str = "Updated to ";
+const BACK_TO: &str = "Back to ";
+
+/// Whether `note` of [`result_note`] is still so with `installed` (a build's label) installed: a note that names a version is not
+/// once another one is there, every other note tells what happened and stays so.
+pub(crate) fn note_holds(note: &str, installed: &str) -> bool {
+    note.strip_prefix(UPDATED_TO).or_else(|| note.strip_prefix(BACK_TO))
+        .is_none_or(|version| installed.split_whitespace().next() == Some(version))
+}
+
 fn result_note(mode: Mode, events: &[Event], result: &Result<(), String>) -> String {
     if let Err(error) = result {
         let one_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -768,7 +782,7 @@ fn result_note(mode: Mode, events: &[Event], result: &Result<(), String>) -> Str
         _ => None,
     }) {
         let version = label.split_whitespace().next().unwrap_or(label);
-        return format!("{} {version}", if mode == Mode::Back { "Back to" } else { "Updated to" });
+        return format!("{}{version}", if mode == Mode::Back { BACK_TO } else { UPDATED_TO });
     }
     "Update failed: no result was reported".into()
 }
@@ -881,7 +895,7 @@ pub fn main(args: &[String]) -> Option<i32> {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::wayland::app::Proving;
     use std::collections::VecDeque;
@@ -898,6 +912,26 @@ mod tests {
         assert_eq!(result_note(Mode::Update, &[], &Err("network\nfailed".into())), "Update failed: network failed");
         let long = "é".repeat(210);
         assert_eq!(result_note(Mode::Update, &[], &Err(long)), format!("Update failed: {}", "é".repeat(200)));
+    }
+
+    #[test]
+    fn a_note_holds_while_the_version_it_names_is_installed() {
+        let note = |mode, label: &str| result_note(mode, &[Event::Current { label: label.into(), changed: true }], &Ok(()));
+        let updated = note(Mode::Update, "0.1.2 (abc123, 2026-12-02)");
+        let back = note(Mode::Back, "0.1.1 (def456, 2026-12-01)");
+        let current = result_note(Mode::Update, &[Event::UpToDate { label: "0.1.2".into() }], &Ok(()));
+        let failed = result_note(Mode::Update, &[], &Err("network".into()));
+        for (note, installed, holds) in [
+            (&updated, "0.1.2 (abc123, 2026-12-02)", true),
+            (&updated, "0.1.1 (def456, 2026-12-01)", false),
+            (&updated, "0.1.20", false),
+            (&back, "0.1.1", true),
+            (&back, "0.1.2", false),
+            (&current, "0.1.1", true),
+            (&failed, "0.1.1", true),
+        ] {
+            assert_eq!(note_holds(note, installed), holds, "{note} with {installed}");
+        }
     }
 
     struct Temp(crate::scratch::ScratchDir);
@@ -949,7 +983,7 @@ mod tests {
         fn inside(&self, _unit: &str) -> bool { self.inside }
     }
 
-    fn sealed(parent: &Path, name: &str, version: &str) -> Package {
+    pub(crate) fn sealed(parent: &Path, name: &str, version: &str) -> Package {
         let dir = parent.join(name);
         fs::create_dir_all(dir.join("share/systemd/user")).unwrap();
         fs::write(dir.join("sky-panel"), name).unwrap();
@@ -960,7 +994,12 @@ mod tests {
         }).unwrap()
     }
 
-    fn add(dirs: &Dirs, package: &Package) {
+    /// The mark of a trial of `id`, as a switch from `back` leaves it.
+    pub(crate) fn tried(dirs: &Dirs, id: &str, back: &str) {
+        change_mark(dirs, |_| Some(Mark { id: id.into(), back: back.into(), starts: 1 })).unwrap();
+    }
+
+    pub(crate) fn add(dirs: &Dirs, package: &Package) {
         let lock = Lock::take(dirs).unwrap();
         let _placed = command::place(dirs, &lock, &package.dir).unwrap();
     }
@@ -1057,6 +1096,15 @@ mod tests {
             add(&dirs, &new);
             Self { dirs, config, old: old.id, new: new.id, temp }
         }
+        /// A third build, with the unit file of `old`.
+        fn same_unit(&self) -> String {
+            let dir = self.temp.path().join("same");
+            let _sealed = sealed(self.temp.path(), "same", "3.0");
+            fs::copy(self.dirs.version(&self.old).join(UNIT_FILE), dir.join(UNIT_FILE)).unwrap();
+            let package = Package::seal(&APP, &dir, &Build { version: "3.0".into(), release: true, commit: None, commit_time: None, dirty: false }).unwrap();
+            add(&self.dirs, &package);
+            package.id
+        }
         fn go(&self, id: &str, fake: &mut Fake) -> Result<(), String> { go_to(Way::Forward, &self.dirs, Some(&self.config), id, fake, &mut |_| {}) }
         /// `update --back`
         fn back(&self, fake: &mut Fake) -> Result<(), String> {
@@ -1096,15 +1144,6 @@ mod tests {
 
     #[test]
     fn a_panel_on_its_way_up_is_restarted_like_a_running_one() {
-        /// A third build, with the unit file of `old`.
-        fn same_unit(&self) -> String {
-            let dir = self.temp.path().join("same");
-            let _sealed = sealed(self.temp.path(), "same", "3.0");
-            fs::copy(self.dirs.version(&self.old).join(UNIT_FILE), dir.join(UNIT_FILE)).unwrap();
-            let package = Package::seal(&APP, &dir, &Build { version: "3.0".into(), release: true, commit: None, commit_time: None, dirty: false }).unwrap();
-            add(&self.dirs, &package);
-            package.id
-        }
         for (state, restarted) in [(UnitState::Running, true), (UnitState::Starting, true), (UnitState::Stopped, false), (UnitState::Failed, false)] {
             let two = Two::new("states");
             let mut fake = Fake { state: Some(state), ..Fake::default() };
@@ -1500,6 +1539,37 @@ mod tests {
         assert!(dirs.data.join("systemd/user").join(UNIT).is_file());
     }
 
+    // the person has disabled the service, and an update fails before it comes to the unit
+    #[test]
+    fn an_update_that_does_not_come_to_the_unit_enables_nothing() {
+        for id in ["new", "same"] {
+            let two = Two::new("enable-not-due");
+            let id = if id == "new" { two.new.clone() } else { two.same_unit() };
+            // no program's link can be made here
+            let link = two.dirs.bin.join("sky-panel");
+            fs::remove_file(&link).unwrap();
+            fs::create_dir(&link).unwrap();
+            let mut fake = Fake::running();
+            assert!(two.go(&id, &mut fake).is_err());
+            assert!(!fake.calls.contains(&"enable".into()), "{:?}", fake.calls);
+            assert!(!enabling_unfinished(&two.dirs));
+        }
+    }
+
+    // the service was masked after an install that could not enable it: the updates go on, each says what is still to be done
+    #[test]
+    fn an_old_enabling_that_is_refused_again_stops_no_update() {
+        let two = Two::new("enable-masked");
+        let same = two.same_unit();
+        enabling_begins(&two.dirs).unwrap();
+        let mut fake = Fake { refused: vec!["enable"], ..Fake::running() };
+        let mut told = Vec::new();
+        go_to(Way::Forward, &two.dirs, Some(&two.config), &same, &mut fake, &mut |event| told.push(event.text())).unwrap();
+        assert_eq!(two.current(), same);
+        assert!(told.iter().any(|line| line.contains("not enabled yet")), "{told:?}");
+        assert!(enabling_unfinished(&two.dirs));
+    }
+
     // `reenable` takes the unit out of the session and puts it back in: the unit of the new build could not be put in
     #[test]
     fn an_update_that_broke_off_in_enabling_enables_the_previous_unit_again() {
@@ -1539,37 +1609,6 @@ mod tests {
     fn inside_unit_stops_before_creating_directories() {
         let temp = Temp::new("inside");
         let home = temp.path().join("home");
-    // the person has disabled the service, and an update fails before it comes to the unit
-    #[test]
-    fn an_update_that_does_not_come_to_the_unit_enables_nothing() {
-        for id in ["new", "same"] {
-            let two = Two::new("enable-not-due");
-            let id = if id == "new" { two.new.clone() } else { two.same_unit() };
-            // no program's link can be made here
-            let link = two.dirs.bin.join("sky-panel");
-            fs::remove_file(&link).unwrap();
-            fs::create_dir(&link).unwrap();
-            let mut fake = Fake::running();
-            assert!(two.go(&id, &mut fake).is_err());
-            assert!(!fake.calls.contains(&"enable".into()), "{:?}", fake.calls);
-            assert!(!enabling_unfinished(&two.dirs));
-        }
-    }
-
-    // the service was masked after an install that could not enable it: the updates go on, each says what is still to be done
-    #[test]
-    fn an_old_enabling_that_is_refused_again_stops_no_update() {
-        let two = Two::new("enable-masked");
-        let same = two.same_unit();
-        enabling_begins(&two.dirs).unwrap();
-        let mut fake = Fake { refused: vec!["enable"], ..Fake::running() };
-        let mut told = Vec::new();
-        go_to(Way::Forward, &two.dirs, Some(&two.config), &same, &mut fake, &mut |event| told.push(event.text())).unwrap();
-        assert_eq!(two.current(), same);
-        assert!(told.iter().any(|line| line.contains("not enabled yet")), "{told:?}");
-        assert!(enabling_unfinished(&two.dirs));
-    }
-
         let data = temp.path().join("data");
         let cache = temp.path().join("cache");
         let config = temp.path().join("config");

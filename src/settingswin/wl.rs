@@ -97,8 +97,12 @@ pub trait Content {
     fn frame(&mut self, g: &mut Gui, win: Rect);
     /// The compositor's close button.
     fn request_close(&mut self);
-    /// A worker thread called the [`Waker`].
+    /// A worker thread called the [`Waker`], or something [followed](Self::follows) changed.
     fn woken(&mut self) {}
+    /// A folder and the names in it whose change wakes the app ([`woken`](Self::woken)); asked once, at the start.
+    fn follows(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
+        None
+    }
     /// The screens the compositor knows, asked before every pass (what a page lists per screen).
     fn output_devices(&mut self, _devices: &[OutputDevice]) {}
     /// `Some(code)`: the window ends and the process exits with `code`.
@@ -190,8 +194,12 @@ pub trait App {
     fn wants(&self, _ev: &Ev) -> bool {
         true
     }
-    /// A worker thread called the [`Waker`]; every surface is repainted after it.
+    /// A worker thread called the [`Waker`], or something [followed](Self::follows) changed; every surface is repainted after it.
     fn woken(&mut self) {}
+    /// A folder and the names in it whose change wakes the app ([`woken`](Self::woken)); asked once, at the start.
+    fn follows(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
+        None
+    }
     /// The screens the compositor knows (every one of them, switched-off ones included), told before every pass of a surface.
     fn output_devices(&mut self, _devices: &[OutputDevice]) {}
     /// The one instant at which [`timer`](Self::timer) is to be called (a tooltip delay, a reload deadline), asked after every turn of
@@ -562,6 +570,10 @@ impl App for ContentApp {
 
     fn woken(&mut self) {
         self.content.woken();
+    }
+
+    fn follows(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
+        self.content.follows()
     }
 
     fn output_devices(&mut self, devices: &[OutputDevice]) {
@@ -974,6 +986,17 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
         })
         .map_err(|e| format!("ping source: {e}"))?;
     let mut app = make(std::sync::Arc::new(move || ping.ping()));
+    if let Some((dir, names)) = app.follows() {
+        let wake = |w: &mut Win, _: &str| {
+            w.app.woken();
+            w.dirty_all();
+        };
+        match crate::settings::watch::watch_names(&handle, &[dir], names, wake) {
+            // what changed between the app's first reading and the watch has no event
+            Ok(()) => app.woken(),
+            Err(e) => log::warn(&format!("{}-follow", app.log_name()), &[("error", &e.to_string())]),
+        }
+    }
     let pal = app.palette(&theme);
     let log_name = app.log_name();
 
