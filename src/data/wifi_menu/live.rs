@@ -15,6 +15,9 @@ const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 /// `NM_SETTINGS_UPDATE2_FLAG_BLOCK_AUTOCONNECT` (`nm-dbus-interface.h:1231`).
 const BLOCK_AUTOCONNECT: u32 = 0x20;
+/// `nm-manager.c` `impl_manager_deactivate_connection`: there is no active connection of that path (NetworkManager has ended it
+/// itself): `NM_MANAGER_ERROR_CONNECTION_NOT_ACTIVE`.
+const NOT_ACTIVE: &str = "org.freedesktop.NetworkManager.ConnectionNotActive";
 const BLUEZ: &str = "org.bluez";
 const ADAPTER: &str = "org.bluez.Adapter1";
 type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
@@ -395,7 +398,12 @@ impl NmBus for SystemNmBus {
             }
             NmAction::Deactivate { active } => {
                 let p = self.proxy(ROOT_PATH, NM_IFACE)?;
-                let _: () = p.call("DeactivateConnection", &(path(&active)?,)).map_err(err)?;
+                let answer: zbus::Result<()> = p.call("DeactivateConnection", &(path(&active)?,));
+                match answer {
+                    // already ended: what was asked for
+                    Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == NOT_ACTIVE => {}
+                    answer => answer.map_err(err)?,
+                }
             }
             NmAction::BlockAutoconnect { connection } => {
                 // `Update2(settings = {}, flags = BLOCK_AUTOCONNECT, args = {})`: no settings, so the profile itself is not changed
@@ -589,6 +597,39 @@ mod listener_tests {
         let bus = SystemNmBus { connection: crate::dbus::connect_with_timeout(&address, Duration::from_secs(5)).unwrap() };
         bus.action(NmAction::BlockAutoconnect { connection: "/org/freedesktop/NetworkManager/Settings/2".into() }).unwrap();
         assert_eq!(*calls.lock().unwrap(), vec![(0, 0x20, 0)]);
+    }
+
+    /// A connection NetworkManager has already ended is deactivated as asked; any other refusal is an error.
+    #[test]
+    fn deactivating_an_ended_connection_is_not_an_error() {
+        #[derive(zbus::DBusError, Debug)]
+        #[zbus(prefix = "org.freedesktop.NetworkManager")]
+        enum Refusal {
+            #[zbus(error)]
+            ZBus(zbus::Error),
+            ConnectionNotActive(String),
+            PermissionDenied(String),
+        }
+        struct Manager;
+        #[zbus::interface(name = "org.freedesktop.NetworkManager")]
+        impl Manager {
+            fn deactivate_connection(&self, active: OwnedObjectPath) -> Result<(), Refusal> {
+                Err(if active.as_str().ends_with("/1") {
+                    Refusal::ConnectionNotActive("The connection was not active.".into())
+                } else {
+                    Refusal::PermissionDenied("Not authorized.".into())
+                })
+            }
+        }
+        let daemon = TestBus::start();
+        let address: zbus::Address = daemon.address().parse().unwrap();
+        let nm = crate::dbus::connect(&address).unwrap();
+        nm.object_server().at(ROOT_PATH, Manager).unwrap();
+        nm.request_name(NM).unwrap();
+        let bus = SystemNmBus { connection: crate::dbus::connect_with_timeout(&address, Duration::from_secs(5)).unwrap() };
+        let deactivate = |active: &str| bus.action(NmAction::Deactivate { active: active.into() });
+        assert_eq!(deactivate("/org/freedesktop/NetworkManager/ActiveConnection/1"), Ok(String::new()));
+        assert!(deactivate("/org/freedesktop/NetworkManager/ActiveConnection/2").is_err());
     }
 
     /// A5 (review 19.11): the model dropped its receiver - the worker ends at its next news, quietly, and does not open a new
