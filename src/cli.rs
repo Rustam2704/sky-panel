@@ -22,7 +22,7 @@ use rustix::fs::{FlockOperation, flock};
 use crate::settings::pyvalue::{self, Value, parse_py_int_wide, py_str_repr, round_half_even};
 use crate::settings::{
     BUILTIN_ORDER, Config, Env, FcMatch, KeyOf, OWN_KINDS, SettingsError, SystemFcMatch, config_dir, default_doc_raw, default_items_raw,
-    default_look_raw, is_hex_colour, load_value_file, resolve_font, safe_key, unique_keys, validate,
+    default_look_raw, is_hex_colour, is_strip_key, load_value_file, resolve_font, safe_key, unique_keys, validate,
 };
 
 /// The commands of `valid_commands`, in the original's order (the text of the "unknown command" error).
@@ -482,6 +482,9 @@ fn handle_add(d: &mut Value, kind: Option<&str>, kv_args: &[(String, String)], e
             let key = safe_key(id);
             if BUILTIN_ORDER.contains(&key.as_str()) {
                 return fail(format!("id {} is the name of a built-in item, choose another", py_str_repr(id)));
+            }
+            if is_strip_key(&key) {
+                return fail(format!("id {} is the name of a cell of the workspace strip, choose another", py_str_repr(id)));
             }
             let same = items_vec(d).iter().filter(|it| is_own(it)).filter_map(|it| it.get("id").map(Value::py_str)).find(|e| safe_key(e) == key);
             if let Some(other) = same {
@@ -1240,6 +1243,8 @@ mod tests {
         assert_eq!(add("command", "c a"), Err("duplicate id 'c a'".into()));
         assert_eq!(add("command", "c-a"), Ok(()));
         assert_eq!(add("command", "cpu2"), Ok(()));
+        assert_eq!(add("command", "cell-1"), Err("id 'cell-1' is the name of a cell of the workspace strip, choose another".into()));
+        assert_eq!(add("command", "cell-x"), Ok(()));
     }
 
     #[test]
