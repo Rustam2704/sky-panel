@@ -504,42 +504,47 @@ fn services_from_pid(db: &ServiceDb, pid: u32, proc: &ProcInfo) -> Vec<Service> 
     services_from_cmd_line(db, &cmd)
 }
 
-/// `servicesFromCmdLine` (`tasktools.cpp:358-426`): `Exec=` equal to the command line, to its basename, to its first word.
+/// `servicesFromCmdLine` (`tasktools.cpp:358-426`): the services of the command line; without one, when it starts with an
+/// interpreter (`perl`), those of the line behind it. The original calls itself for the rest, once per word; a process may write
+/// itself as megabytes of `perl perl perl …`, so the whole run of interpreters is skipped at once and the rest looked up one time.
 pub fn services_from_cmd_line(db: &ServiceDb, cmd_line: &str) -> Vec<Service> {
-    let query = |want: &str| -> Vec<Service> { db.services().iter().filter(|s| s.exec == want).cloned().collect() };
-    let mut cmd = cmd_line.to_string();
-    let first_space = cmd.find(' ');
-    let mut slash: Option<usize> = Some(0);
-    let mut services = query(&cmd);
-    if services.is_empty() {
-        slash = cmd[..first_space.unwrap_or(cmd.len())].rfind('/');
-        if let Some(s) = slash.filter(|s| *s > 0) {
-            services = query(&cmd[s + 1..]);
-        }
+    let services = services_of_command(db, cmd_line);
+    if !services.is_empty() {
+        return services;
     }
-    if services.is_empty()
-        && let Some(sp) = first_space.filter(|s| *s > 0)
+    let is_interpreter = |word: &str| word == "perl" || word.rfind('/').is_some_and(|slash| slash > 0 && &word[slash + 1..] == "perl");
+    let mut rest = cmd_line;
+    // a word is skipped only when a space follows it: a line that is just `perl` has no rest
+    while let Some((word, behind)) = rest.split_once(' ')
+        && is_interpreter(word)
     {
-        cmd.truncate(sp);
-        services = query(&cmd);
-        if services.is_empty() {
-            slash = cmd.rfind('/');
-            if let Some(s) = slash.filter(|s| *s > 0) {
-                services = query(&cmd[s + 1..]);
-            }
-        }
-    }
-    if services.is_empty() {
-        let ignore = cmd == "perl" || slash.filter(|s| *s > 0).is_some_and(|s| &cmd[s + 1..] == "perl");
-        // the interpreter is skipped and the rest of the line is looked up. Only when there IS a rest: a command line that is
-        // just `perl` (or `/usr/bin/perl`) has no space, and "the rest" was the same string again - endless recursion, the panel
-        // died with a stack overflow for as long as such a window was open (P3-1)
-        if ignore && let Some(rest) = first_space.and_then(|s| cmd_line.get(s + 1..)).filter(|rest| !rest.is_empty()) {
-            return services_from_cmd_line(db, rest);
-        }
+        rest = behind;
     }
     // `QStandardPaths::findExecutable` + `new KService(processName, cmdLine, QString())` (an ad-hoc service with no desktop file and
     // no icon): not made here, the window then has no application and keeps its own icon
+    if rest.is_empty() || rest.len() == cmd_line.len() { Vec::new() } else { services_of_command(db, rest) }
+}
+
+/// `Exec=` equal to the command line, to its basename, to its first word, to the first word's basename.
+fn services_of_command(db: &ServiceDb, cmd_line: &str) -> Vec<Service> {
+    let query = |want: &str| -> Vec<Service> { db.services().iter().filter(|s| s.exec == want).cloned().collect() };
+    let first_space = cmd_line.find(' ');
+    let first_word = &cmd_line[..first_space.unwrap_or(cmd_line.len())];
+    let base = first_word.rfind('/').filter(|slash| *slash > 0).map(|slash| slash + 1);
+    let mut services = query(cmd_line);
+    if services.is_empty()
+        && let Some(base) = base
+    {
+        services = query(&cmd_line[base..]);
+    }
+    if services.is_empty() && first_space.is_some_and(|space| space > 0) {
+        services = query(first_word);
+        if services.is_empty()
+            && let Some(base) = base
+        {
+            services = query(&first_word[base..]);
+        }
+    }
     services
 }
 
@@ -610,6 +615,22 @@ mod tests {
         assert!(services_from_cmd_line(&db, "/usr/bin/perl").is_empty());
         assert!(services_from_cmd_line(&db, "perl ").is_empty(), "a trailing space leaves an empty rest");
         assert!(services_from_cmd_line(&db, "perl /usr/bin/no-such-script-for-this-test").is_empty(), "the rest is looked up, once");
+    }
+
+    #[test]
+    fn a_long_run_of_interpreters_is_skipped_without_a_call_for_each_word() {
+        // a call for every word, each with its own copy of the rest, does not fit this stack (nor, for a line of megabytes, the memory)
+        let (db, _root) = db();
+        std::thread::scope(|scope| {
+            let look_up = std::thread::Builder::new().stack_size(128 * 1024).spawn_scoped(scope, || {
+                let finds_dolphin = |lead: &str| services_from_cmd_line(&db, &format!("{lead}dolphin")).iter().any(|s| s.exec == "dolphin");
+                assert!(finds_dolphin("") && finds_dolphin("perl ") && finds_dolphin("/usr/bin/perl perl "));
+                assert!(!finds_dolphin("perl python "), "only the interpreters are skipped");
+                assert!(finds_dolphin(&"perl ".repeat(60_000)));
+                assert!(services_from_cmd_line(&db, &"perl ".repeat(60_000)).is_empty());
+            });
+            look_up.expect("thread").join().expect("the line is looked up");
+        });
     }
 
     fn db() -> (ServiceDb, crate::scratch::ScratchDir) {
