@@ -342,6 +342,20 @@ fn change_mark(dirs: &Dirs, change: impl FnOnce(Option<Mark>) -> Option<Mark>) -
     done
 }
 
+/// The build that is current and on trial. There is one trial at a time: until it is over no update goes past this build
+/// ([`Way::Forward`]), so neither its mark nor the build it is tried against is lost to another one that comes to nothing.
+pub(crate) fn on_trial(dirs: &Dirs) -> Option<String> {
+    let id = mark(dirs)?.id;
+    (layout::current(dirs).as_ref() == Some(&id)).then_some(id)
+}
+
+fn still_on_trial(dirs: &Dirs, id: &str) -> String {
+    format!(
+        "sky-panel {} is still on trial: the next update waits until the panel has worked on it for {} seconds; to leave this build now: sky-panel update --back",
+        label(dirs, id), TRIAL_TIME.as_secs(),
+    )
+}
+
 /// The mark of `id` is gone; one of another build stays.
 fn end_trial(dirs: &Dirs, id: &str) {
     if let Err(error) = change_mark(dirs, |mark| mark.filter(|mark| mark.id != id)) {
@@ -503,7 +517,11 @@ pub fn go_to(
     let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
     let was = layout::current(dirs);
     let new_label = label(dirs, id);
-    if way == Way::Forward {
+    let tried = on_trial(dirs);
+    // the update that was cut short after its switch, made again: its trial goes on with the starts it has
+    let goes_on = tried.as_deref() == Some(id);
+    if way == Way::Forward && !goes_on {
+        if let Some(tried) = tried { return Err(still_on_trial(dirs, &tried)); }
         // Before anything is switched: from here on every start of the build is a trial, with this process or without it. With no build to
         // go back to there is nothing to try it against.
         let back = was.clone().filter(|was| was != id).or_else(|| layout::previous(dirs));
@@ -524,7 +542,10 @@ pub fn go_to(
                 links.and_then(|()| follow_links(dirs, &lock, None, manager, tell))
             };
             return Err(match undone {
-                Ok(()) => { end_trial(dirs, id); why }
+                Ok(()) => {
+                    if !goes_on { end_trial(dirs, id); }
+                    why
+                }
                 Err(second) => format!("{why}; the previous build could not be put back: {second}"),
             });
         }
@@ -590,6 +611,14 @@ pub fn update(
     let dirs = Dirs::from_env(&APP, env).map_err(|error| error.to_string())?;
     let cache = fetch::cache_dir(&APP, env).map_err(|error| error.to_string())?;
     let origin = layout::origin(&dirs, exe);
+    // Whatever the build on trial finds is a third build: `go_to` would refuse it, so nothing is downloaded. An older build that runs this
+    // may be making the switch to the build on trial again; there `go_to` decides.
+    if mode == Mode::Update
+        && let Some(tried) = on_trial(&dirs)
+        && matches!(&origin, layout::Origin::Managed { id, .. } if *id == tried)
+    {
+        return Err(still_on_trial(&dirs, &tried));
+    }
     let net = Net::new(&APP.user_agent(&own()));
     let check = || feed::check(&net, &feed::address(&APP, env), &APP.keys(), &own(), feed::platform());
     match mode {
@@ -1074,12 +1103,13 @@ mod tests {
         assert!(layout::failed(&two.dirs).is_none());
     }
 
-    // B on trial is stopped by the update to C: its last word is about itself, not about C
+    // what a build says at its end is about itself, not about the build whose mark lies there by then
     #[test]
     fn a_build_on_trial_does_not_touch_the_mark_of_the_next_one() {
         let two = Two::new("trial-next");
         two.go(&two.new, &mut Fake::running()).unwrap();
         let first = on_trial(two.start(&two.new));
+        end_trial(&two.dirs, &two.new);
         two.go(&two.old, &mut Fake::running()).unwrap();
         first.stopped();
         first.passed();
@@ -1145,6 +1175,65 @@ mod tests {
         two.unmarked();
         assert!(matches!(two.start(&two.new), Start::Plain));
         assert_eq!(two.current(), two.new);
+    }
+
+    // the panel has not started on it yet, or not worked for its minute: the way back from it is all that is known to be good
+    #[test]
+    fn no_update_goes_past_a_build_on_trial() {
+        for starts in 0..=1 {
+            let two = Two::new("trial-not-passed");
+            two.go(&two.new, &mut Fake::default()).unwrap();
+            for _ in 0..starts { drop(on_trial(two.start(&two.new))); }
+            let next = sealed(two.temp.path(), "next", "3.0");
+            add(&two.dirs, &next);
+            // one that would be refused by the manager too: nothing of the trial is lost to it
+            let mut fake = Fake { refused: vec!["enable"], ..Fake::running() };
+            let why = two.go(&next.id, &mut fake).unwrap_err();
+            assert!(why.contains("2.0") && why.contains("still on trial") && why.contains("--back"), "{why}");
+            assert!(fake.calls.is_empty());
+            assert_eq!((two.current(), layout::previous(&two.dirs)), (two.new.clone(), Some(two.old.clone())));
+            two.marked(&two.new, &two.old, starts);
+            // asked of the build on trial itself, it is refused before anything is asked of the net
+            let prefix = two.temp.path().join("prefix");
+            let env = |key: &str| match key {
+                "HOME" => Some(prefix.as_os_str().to_os_string()),
+                "XDG_DATA_HOME" => Some(prefix.join("share").into_os_string()),
+                "XDG_BIN_HOME" => Some(prefix.join("bin").into_os_string()),
+                "XDG_CACHE_HOME" => Some(prefix.join("cache").into_os_string()),
+                _ => None,
+            };
+            let mut told = Vec::new();
+            let exe = two.dirs.version(&two.new).join("sky-panel");
+            assert_eq!(update(Mode::Update, &env, &exe, &mut fake, &mut |event| told.push(event)), Err(why));
+            assert!(told.is_empty() && fake.calls.is_empty());
+
+            on_trial(two.start(&two.new)).passed();
+            two.go(&next.id, &mut Fake::running()).unwrap();
+            assert_eq!(mark(&two.dirs), Some(Mark { id: next.id, back: two.new.clone(), starts: 0 }));
+        }
+    }
+
+    // the update was killed before its restart and is made again
+    #[test]
+    fn the_same_update_made_again_goes_on_with_its_trial() {
+        let two = Two::new("trial-again");
+        two.go(&two.new, &mut Fake::default()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        assert!(two.go(&two.new, &mut Fake { refused: vec!["state"], ..Fake::default() }).is_err());
+        two.marked(&two.new, &two.old, 1);
+        let mut fake = Fake::running();
+        two.go(&two.new, &mut fake).unwrap();
+        assert!(fake.calls.contains(&"restart".into()));
+        two.marked(&two.new, &two.old, 1);
+    }
+
+    // the update was killed between the mark and the switch: that build is not the one that runs, and nothing waits for it
+    #[test]
+    fn a_mark_of_a_build_that_is_not_current_holds_no_update_up() {
+        let two = Two::new("trial-elsewhere");
+        change_mark(&two.dirs, |_| Some(Mark { id: "gone".into(), back: two.old.clone(), starts: 0 })).unwrap();
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        two.marked(&two.new, &two.old, 0);
     }
 
     // the person leaves a build that is bad now and then: what comes back has worked here, and nothing leads away from it again
