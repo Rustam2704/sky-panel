@@ -1040,9 +1040,10 @@ pub fn safe_key(item_id: &str) -> String {
     item_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect()
 }
 
-/// `cell-<n>` is the key of the n-th cell of the workspace strip in a panel's hit table (`HitTable::from_layout`).
+/// `cell-<n>` is the key of the n-th cell of the workspace strip in a panel's hit table (`HitTable::from_layout`), `dock-<n>` that of the
+/// n-th slot of the dock.
 pub(crate) fn is_strip_key(key: &str) -> bool {
-    key.strip_prefix("cell-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    ["cell-", "dock-"].iter().any(|prefix| key.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// What the widget key of an item is made of.
@@ -1055,7 +1056,7 @@ pub(crate) enum KeyOf {
 
 /// The widget keys of the items of one panel, in their order; the only place where a key is given. No two items have the same one:
 /// the panel finds an item, its picture and its command by the key. An own item whose key is taken, by a built-in kind (`cpu`), by a
-/// cell of the workspace strip (`cell-1`) or by an id before it that differs only in replaced characters (`c a`, `c+a` -> `c_a`), gets
+/// cell of the workspace strip (`cell-1`), by a slot of the dock (`dock-1`) or by an id before it that differs only in replaced characters (`c a`, `c+a` -> `c_a`), gets
 /// the key with a number, `c_a-2`; the ids in the file stay as they are. An empty id has no key ("").
 pub(crate) fn unique_keys(items: &[KeyOf]) -> Vec<String> {
     let wanted: Vec<String> = items
@@ -1446,11 +1447,11 @@ mod tests {
         assert_eq!(item_keys(&cfg), rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>());
     }
 
-    /// The cells of the workspace strip are `cell-<n>` in the hit table an own item's key is looked up in.
+    /// The cells of the workspace strip are `cell-<n>` and the slots of the dock `dock-<n>` in the hit table an own item's key is looked up in.
     #[test]
     fn an_own_item_never_has_the_key_of_a_strip_cell() {
-        let ids = ["cell-1", "cell-12", "cell-x", "cell-"];
+        let ids = ["cell-1", "cell-12", "cell-x", "cell-", "dock-1", "dock-x"];
         let names: Vec<KeyOf> = ids.iter().map(|id| KeyOf::Id((*id).to_string())).collect();
-        assert_eq!(unique_keys(&names), ["cell-1-2", "cell-12-2", "cell-x", "cell-"]);
+        assert_eq!(unique_keys(&names), ["cell-1-2", "cell-12-2", "cell-x", "cell-", "dock-1-2", "dock-x"]);
     }
 }
