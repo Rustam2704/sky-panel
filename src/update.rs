@@ -146,11 +146,51 @@ fn unit_changed(steps: &[Step]) -> bool {
     steps.iter().any(|step| step.changed && step.path.ends_with("systemd/user/sky-panel.service"))
 }
 
-fn unit_ready(
-    dirs: &Dirs, config_home: Option<&Path>, steps: &[Step],
+/// The unit's files as they were before a build was made current. "The unit is enabled" is told by them alone: a unit file that is
+/// the build's own already is one an earlier install has loaded and enabled. So an install that could not do both puts them back.
+struct UnitFiles(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl UnitFiles {
+    fn read(dirs: &Dirs, config_home: Option<&Path>) -> io::Result<UnitFiles> {
+        let copy = dirs.data.join("systemd/user").join(UNIT);
+        // the old place, when `retire_old_unit` may empty it
+        let old = config_home.map(|home| home.join("systemd/user").join(UNIT)).filter(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()));
+        let mut files = Vec::new();
+        for path in [Some(copy), old].into_iter().flatten() {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            files.push((path, bytes));
+        }
+        Ok(UnitFiles(files))
+    }
+
+    /// Whether anything had to be put back.
+    fn put_back(&self) -> io::Result<bool> {
+        let mut changed = false;
+        for (path, was) in &self.0 {
+            let now = match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if now == *was { continue; }
+            match was {
+                Some(bytes) => crate::atomic::replace_with_mode(path, bytes, 0o644)?,
+                None => fs::remove_file(path)?,
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+}
+
+fn enable_unit(
+    dirs: &Dirs, config_home: &Path, steps: &[Step],
     manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
-    let Some(config_home) = config_home else { return Ok(()) };
     let old = config_home.join("systemd/user").join(UNIT);
     let removed = retire_old_unit(config_home, dirs).map_err(|error| error.to_string())?;
     if removed { tell(Event::OldUnitRemoved(old)); }
@@ -161,6 +201,33 @@ fn unit_ready(
         tell(Event::Enabled);
     }
     Ok(())
+}
+
+/// Makes `id` the current build and its unit the loaded and enabled one. When that fails the unit's files are what they were, so the
+/// next install does the whole step again; the links are the caller's to take back.
+fn make_installed(
+    dirs: &Dirs, config_home: Option<&Path>, lock: &Lock, id: &str,
+    manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let before = UnitFiles::read(dirs, config_home).map_err(|error| error.to_string())?;
+    let mut install = || {
+        let current = command::make_current(dirs, lock, id).map_err(|error| error.to_string())?;
+        tell(Event::Current { label: label(dirs, id), changed: current.changed });
+        for step in &current.steps {
+            tell(Event::File { path: step.path.clone(), changed: step.changed });
+        }
+        config_home.map_or(Ok(()), |home| enable_unit(dirs, home, &current.steps, manager, tell))
+    };
+    let Err(why) = install() else { return Ok(()) };
+    match before.put_back() {
+        Ok(false) => Err(why),
+        Ok(true) => {
+            // what the manager has loaded follows the files again, if it answers at all
+            if config_home.is_some() { let _ = manager.daemon_reload(); }
+            Err(why)
+        }
+        Err(error) => Err(format!("{why}; the unit file could not be put back: {error}")),
+    }
 }
 
 fn label(dirs: &Dirs, id: &str) -> String {
@@ -174,14 +241,22 @@ pub fn install(
     let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
     let placed = command::place(dirs, &lock, dir).map_err(|error| error.to_string())?;
     tell(Event::Placed { label: placed.label.clone(), fresh: placed.fresh });
-    let current = command::make_current(dirs, &lock, &placed.id).map_err(|error| error.to_string())?;
-    tell(Event::Current { label: placed.label, changed: current.changed });
-    for step in &current.steps {
-        tell(Event::File { path: step.path.clone(), changed: step.changed });
-    }
-    unit_ready(dirs, config_home, &current.steps, manager, tell)?;
+    make_installed(dirs, config_home, &lock, &placed.id, manager, tell)?;
     if config_home.is_some() && manager.is_active(UNIT) {
         tell(Event::Note("the running panel is the old one until: systemctl --user restart sky-panel.service".into()));
+    }
+    Ok(())
+}
+
+/// The links go back to the build before `id`, and what is copied out of a build follows them. `failed`: `id` is remembered as the
+/// build that did not work.
+fn undo_switch(dirs: &Dirs, lock: &Lock, id: &str, failed: bool, manager: &mut dyn Manager, tell: &mut dyn FnMut(Event)) -> Result<(), String> {
+    let _undone = layout::undo_switch(dirs, lock, id).map_err(|error| error.to_string())?;
+    if failed { layout::mark_failed(dirs, lock, id).map_err(|error| error.to_string())?; }
+    let steps = layout::make_true(dirs, lock).map_err(|error| error.to_string())?;
+    if unit_changed(&steps) {
+        manager.daemon_reload()?;
+        tell(Event::Reloaded);
     }
     Ok(())
 }
@@ -193,13 +268,14 @@ pub fn go_to(
 ) -> Result<(), String> {
     let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
     let was = layout::current(dirs);
-    let current = command::make_current(dirs, &lock, id).map_err(|error| error.to_string())?;
     let new_label = label(dirs, id);
-    tell(Event::Current { label: new_label.clone(), changed: current.changed });
-    for step in &current.steps {
-        tell(Event::File { path: step.path.clone(), changed: step.changed });
+    if let Err(why) = make_installed(dirs, config_home, &lock, id, manager, tell) {
+        // nothing was started: the build is as good as it was, only not installed
+        if was.as_deref() != Some(id) && let Err(second) = undo_switch(dirs, &lock, id, false, manager, tell) {
+            return Err(format!("{why}; the previous build could not be put back: {second}"));
+        }
+        return Err(why);
     }
-    unit_ready(dirs, config_home, &current.steps, manager, tell)?;
     if !manager.is_active(UNIT) {
         tell(Event::NotRunning);
         layout::clear_failed(dirs, &lock).map_err(|error| error.to_string())?;
@@ -213,13 +289,7 @@ pub fn go_to(
             Ok(())
         }
         Err(why) => {
-            let _undone = layout::undo_switch(dirs, &lock, id).map_err(|error| error.to_string())?;
-            layout::mark_failed(dirs, &lock, id).map_err(|error| error.to_string())?;
-            let steps = layout::make_true(dirs, &lock).map_err(|error| error.to_string())?;
-            if unit_changed(&steps) {
-                manager.daemon_reload()?;
-                tell(Event::Reloaded);
-            }
+            undo_switch(dirs, &lock, id, true, manager, tell)?;
             match manager.restart(UNIT) {
                 Ok(()) => {
                     let old_label = was.as_deref().map_or_else(|| "unknown".into(), |old| label(dirs, old));
@@ -488,12 +558,17 @@ mod tests {
         active: bool,
         inside: bool,
         restarts: VecDeque<Result<(), String>>,
+        /// the calls that are answered with an error
+        refused: Vec<&'static str>,
+    }
+    impl Fake {
+        fn answer(&mut self, call: &'static str) -> Result<(), String> {
+            self.calls.push(call.into());
+            if self.refused.contains(&call) { Err(format!("{call} refused")) } else { Ok(()) }
+        }
     }
     impl Manager for Fake {
-        fn daemon_reload(&mut self) -> Result<(), String> {
-            self.calls.push("daemon_reload".into());
-            Ok(())
-        }
+        fn daemon_reload(&mut self) -> Result<(), String> { self.answer("daemon_reload") }
         fn is_active(&mut self, _unit: &str) -> bool {
             self.calls.push("is_active".into());
             self.active
@@ -502,10 +577,7 @@ mod tests {
             self.calls.push("restart".into());
             self.restarts.pop_front().unwrap_or(Ok(()))
         }
-        fn enable(&mut self, _unit: &str) -> Result<(), String> {
-            self.calls.push("enable".into());
-            Ok(())
-        }
+        fn enable(&mut self, _unit: &str) -> Result<(), String> { self.answer("enable") }
         fn inside(&self, _unit: &str) -> bool { self.inside }
     }
 
@@ -602,6 +674,48 @@ mod tests {
         go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
         assert_eq!(layout::current(&dirs).as_deref(), Some(new.id.as_str()));
         assert!(!fake.calls.contains(&"restart".into()));
+    }
+
+    #[test]
+    fn an_install_that_could_not_enable_the_unit_does_it_the_next_time() {
+        for refused in ["daemon_reload", "enable"] {
+            let temp = Temp::new("enable-refused");
+            let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+            let config = temp.path().join("config");
+            let package = sealed(temp.path(), "one", "1.0");
+            // the unit of before the packages, in its old place
+            let old = config.join("systemd/user").join(UNIT);
+            fs::create_dir_all(old.parent().unwrap()).unwrap();
+            fs::write(&old, "old").unwrap();
+            let mut fake = Fake { refused: vec![refused], ..Fake::default() };
+            assert_eq!(install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}), Err(format!("{refused} refused")));
+            assert!(!dirs.data.join("systemd/user").join(UNIT).exists(), "{refused}");
+            assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+            let mut fake = Fake::default();
+            install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
+            assert_eq!(fake.calls, ["daemon_reload", "enable", "is_active"], "{refused}");
+            assert!(!old.exists());
+        }
+    }
+
+    #[test]
+    fn a_switch_whose_unit_could_not_be_made_ready_is_taken_back() {
+        for refused in ["daemon_reload", "enable"] {
+            let temp = Temp::new("unit-refused");
+            let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+            let config = temp.path().join("config");
+            let old = sealed(temp.path(), "old", "1.0");
+            let new = sealed(temp.path(), "new", "2.0");
+            install(&dirs, Some(&config), &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
+            add(&dirs, &new);
+            let mut fake = Fake { active: true, refused: vec![refused], ..Fake::default() };
+            let why = go_to(&dirs, Some(&config), &new.id, &mut fake, &mut |_| {}).unwrap_err();
+            assert!(why.contains("refused"), "{why}");
+            assert!(!fake.calls.contains(&"restart".into()), "{refused}");
+            assert_eq!(layout::current(&dirs), Some(old.id), "{refused}");
+            assert_eq!(fs::read_to_string(dirs.data.join("systemd/user").join(UNIT)).unwrap(), "[Unit]\nDescription=old\n", "{refused}");
+            assert!(layout::failed(&dirs).is_none(), "the build was not tried: {refused}");
+        }
     }
 
     #[test]
