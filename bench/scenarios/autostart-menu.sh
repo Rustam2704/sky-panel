@@ -55,6 +55,30 @@ run_scenario() {
     qdbus6 org.kde.kglobalaccel /component/plasmashell org.kde.kglobalaccel.Component.invokeShortcut 'activate application launcher' >/dev/null
     sleep 3
     am_shot am-favorites
+    # the pointer alone switches the category (the launcher's own default), and an application dragged onto Favorites becomes one
+    gcc -O1 -Wall -I"$PANEL_BENCH_DIR/bin" -o "$PANEL_BENCH_DIR/bin/fake-drag" "$here/lib/fake-drag.c" "$PANEL_BENCH_DIR/bin/fake-input-protocol.c" \
+        $(pkg-config --cflags --libs wayland-client) || { echo 'FAIL: fake-drag did not build'; rc=1; }
+    # as a hand moves: the launcher lets the first entry into the column pass (TriangleMouseFilter, blockFirstEnter)
+    for n in 122 128 134 140 146 152 158 164 168; do finput move 82 $n; sleep .05; done; sleep 1.2
+    am_shot am-hover-all
+    "$PANEL_BENCH_DIR/bin/fake-drag" 420 230 82 128 700 82 128 >>"$PANEL_BENCH_DIR/fake-input.log" 2>&1 || { echo 'FAIL: the drag'; rc=1; }
+    sleep 1
+    for n in 60 64 68 72 76 80 84; do finput move $n 126; sleep .05; done; sleep 1.2
+    am_shot am-dropped
+    # Favorites had one row of tiles; the second row's first place is empty before and holds the dropped application after
+    python3 -I - "$AM_OUT" <<'PY' || rc=1
+import sys
+from PIL import Image
+shot = lambda name: Image.open(f"{sys.argv[1]}/{name}.png").convert("L")
+scale = shot("am-favorites").width / 2057
+def ink(name, box):
+    low, high = shot(name).crop(tuple(round(v * scale) for v in box)).getextrema()
+    return high - low
+tile = (220, 205, 312, 300)
+if ink("am-favorites", tile) > 20 or ink("am-dropped", tile) < 60: sys.exit("FAIL: the dropped application is not in Favorites")
+if ink("am-hover-all", tile) < 60: sys.exit("FAIL: the pointer over All Applications does not open it")
+print("OK   hover opens the category, a drop on Favorites adds the application")
+PY
     # the sidebar's Autostart row (third row, under Favorites and All Applications; the keyboard goes to the footer from the search
     # field, so a click): 1.4 scale, logical px; AM_CLICK overrides
     finput move ${AM_CLICK:-82 208}; sleep .6

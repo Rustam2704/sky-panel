@@ -64,6 +64,60 @@ BasePage {
         // the Autostart title changes.
         property DelegateModel rowsModel: null
 
+        // One delegate for the view and for the DelegateModel below: the view puts its own in place of the model's (seen with
+        // Qt 6.12), and a model without one makes no rows.
+        delegate: rowDelegate
+        readonly property Component rowDelegate: Component {
+            KickoffListDelegate {
+                id: sideBarDelegate
+                width: sideBar.view.availableWidth
+                isCategoryListItem: true
+                // the column's rows are as large as the applications' (a stock category row is smaller)
+                icon.width: compact ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.medium
+                icon.height: compact ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.medium
+                background: PlasmaExtras.Highlight {
+                    // I have to do this for it to actually fill the item for some reason
+                    anchors.fill: parent
+                    active: false
+                    hovered: sideBarDelegate.mouseArea.containsMouse || (flashFavoriteAnimation.running && sideBarDelegate.index === 0) || ((dropAreaLoader.item as DropArea)?.containsAcceptableDrag ?? false) || sideBarDelegate.ListView.isCurrentItem
+                    visible: !sideBarDelegate.isSeparator && hovered
+                    opacity: flashFavoriteAnimation.running && sideBarDelegate.index === 0 ? root.flashFavorite : 1
+                }
+
+                component FavoritesDropArea: DropArea {
+                    // should be  "as AbstractKickoffItemDelegate", but the type system gets confused when changing view style at runtime
+                    readonly property Item draggedItem: kickoff.dragSource.sourceItem
+                    readonly property bool acceptableDrag: draggedItem && !kickoff.rootModel.favoritesModel.isFavorite(draggedItem.model.favoriteId)
+                    readonly property bool containsAcceptableDrag:  acceptableDrag && containsDrag
+                    function evaluateEvent(event: DragEvent) : void {
+                        if (acceptableDrag) {
+                            event.accept(Qt.CopyAction)
+                        } else {
+                            event.accept(Qt.IgnoreAction)
+                        }
+                    }
+                }
+
+                Loader {
+                    id: dropAreaLoader
+                    anchors.fill: parent
+                    active: sideBarDelegate.index === 0 && !!kickoff.dragSource.sourceItem
+                    sourceComponent: FavoritesDropArea {
+                        onPositionChanged: event => evaluateEvent(event)
+                        onEntered: event =>  evaluateEvent(event)
+                        onDropped: event => {
+                            if (acceptableDrag && !sideBarDelegate.ListView.isCurrentItem) {
+                                kickoff.rootModel.favoritesModel.addFavorite(draggedItem.model.favoriteId, sideBar.model.favoritesModel.count)
+                                event.accept(Qt.CopyAction)
+                            } else {
+                                event.accept(Qt.IgnoreAction)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         function rebuild() {
             const previous = rowsModel
             rowsModel = rowsModelComponent.createObject(sideBar)
@@ -119,51 +173,7 @@ BasePage {
                     return kickoff.rootModel.trigger(row > autostartRow ? row - 1 : row, actionId, argument);
                 }
 
-                delegate: KickoffListDelegate {
-                    id: sideBarDelegate
-                    width: sideBar.view.availableWidth
-                    isCategoryListItem: true
-                    background: PlasmaExtras.Highlight {
-                        // I have to do this for it to actually fill the item for some reason
-                        anchors.fill: parent
-                        active: false
-                        hovered: sideBarDelegate.mouseArea.containsMouse || (flashFavoriteAnimation.running && sideBarDelegate.index === 0) || ((dropAreaLoader.item as DropArea)?.containsAcceptableDrag ?? false) || sideBarDelegate.ListView.isCurrentItem
-                        visible: !sideBarDelegate.isSeparator && hovered
-                        opacity: flashFavoriteAnimation.running && sideBarDelegate.index === 0 ? root.flashFavorite : 1
-                    }
-
-                    component FavoritesDropArea: DropArea {
-                        // should be  "as AbstractKickoffItemDelegate", but the type system gets confused when changing view style at runtime
-                        readonly property Item draggedItem: kickoff.dragSource.sourceItem
-                        readonly property bool acceptableDrag: draggedItem && !kickoff.rootModel.favoritesModel.isFavorite(draggedItem.model.favoriteId)
-                        readonly property bool containsAcceptableDrag:  acceptableDrag && containsDrag
-                        function evaluateEvent(event: DragEvent) : void {
-                            if (acceptableDrag) {
-                                event.accept(Qt.CopyAction)
-                            } else {
-                                event.accept(Qt.IgnoreAction)
-                            }
-                        }
-                    }
-
-                    Loader {
-                        id: dropAreaLoader
-                        anchors.fill: parent
-                        active: sideBarDelegate.index === 0 && !!kickoff.dragSource.sourceItem
-                        sourceComponent: FavoritesDropArea {
-                            onPositionChanged: event => evaluateEvent(event)
-                            onEntered: event =>  evaluateEvent(event)
-                            onDropped: event => {
-                                if (acceptableDrag && !sideBarDelegate.ListView.isCurrentItem) {
-                                    kickoff.rootModel.favoritesModel.addFavorite(draggedItem.model.favoriteId, sideBar.model.favoritesModel.count)
-                                    event.accept(Qt.CopyAction)
-                                } else {
-                                    event.accept(Qt.IgnoreAction)
-                                }
-                            }
-                        }
-                    }
-                }
+                delegate: sideBar.rowDelegate
             }
         }
     }
