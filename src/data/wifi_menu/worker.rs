@@ -237,6 +237,10 @@ struct Worker {
     scan_in_flight: HashSet<String>,
     /// Scans NetworkManager accepted and has not finished yet: device -> when it was asked.
     scan_wait: HashMap<String, Instant>,
+    /// Devices whose last scan request NetworkManager refused, with its words: the next one goes when the device can scan again.
+    scan_refused: HashMap<String, String>,
+    /// Refused requests that were the user's refresh: the one sent again is the user's too.
+    user_refused: HashSet<String>,
     /// Devices whose running scan answers the user's refresh (sent for it, or already running when it was pressed).
     user_scans: HashSet<String>,
     global_error: Option<String>,
@@ -285,6 +289,8 @@ impl Worker {
             last_requested: HashMap::new(),
             scan_in_flight: HashSet::new(),
             scan_wait: HashMap::new(),
+            scan_refused: HashMap::new(),
+            user_refused: HashSet::new(),
             user_scans: HashSet::new(),
             global_error: None,
             gone: None,
@@ -393,6 +399,7 @@ impl Worker {
             Message::Event(event) => {
                 self.subscriber_retrying = false;
                 if let NmEvent::DeviceState { device, new, old, reason } = event {
+                    self.scan_again(&device, new);
                     self.device_state(device, new, old, reason);
                 }
                 self.changed = true;
@@ -443,15 +450,24 @@ impl Worker {
                     // the scan was asked at its request, and the last read may already show it over (its answer can come after the
                     // read that saw NetworkManager's new `LastScan`): only a scan the last read has not seen end is waited for
                     Ok(_) => {
+                        self.scan_refused.remove(&device);
+                        self.user_refused.remove(&device);
                         if !scan_over(&self.raw, self.read_at, &device, asked) {
                             self.scan_wait.insert(device, asked);
                         }
                     }
-                    // NetworkManager refuses a scan right after another: asked again shortly
-                    // (a refused request is no scan: it does not count for the limit between two)
-                    Err(_) => {
+                    // NetworkManager refuses while the device is unavailable, or for want of permission (older versions also while
+                    // connecting): asking again on a clock does not help. See [`Self::scan_again`]; else the usual cadence.
+                    // (A refused request is no scan: it does not count for the limit between two.)
+                    Err(error) => {
                         self.last_requested.remove(&device);
-                        if self.visible { self.next_scan = Instant::now() + Duration::from_secs(2); }
+                        if self.user_scans.contains(&device) {
+                            self.user_refused.insert(device.clone());
+                        }
+                        if self.scan_refused.get(&device) != Some(&error) {
+                            log::info("wifi-menu", &[("state", "scan-refused"), ("device", &device), ("error", &error)]);
+                            self.scan_refused.insert(device, error);
+                        }
                     }
                 }
             }
@@ -496,6 +512,16 @@ impl Worker {
             let result = bus.security_secrets(&connection).map(|secrets| secret_value(&secrets, &name));
             let _ = tx.send(Message::SavedKey { connection, result });
         });
+    }
+
+    /// A device whose scan was refused has left a connection attempt or become available (disconnected, activated, failed): it
+    /// is asked again now.
+    fn scan_again(&mut self, device: &str, new: u32) {
+        if !self.visible || !matches!(new, 30 | 100 | 120) || !self.scan_refused.contains_key(device) { return; }
+        if self.user_refused.contains(device) {
+            self.scan_now = true;
+        }
+        self.next_scan = Instant::now();
     }
 
     fn command(&mut self, command: WifiCommand) {
@@ -959,6 +985,8 @@ impl Worker {
         self.read_at = Instant::now();
         // a scan is over when the device's last scan is newer than the request
         let (raw, read_at) = (&self.raw, self.read_at);
+        self.scan_refused.retain(|path, _| raw.devices.iter().any(|d| &d.path == path));
+        self.user_refused.retain(|path| raw.devices.iter().any(|d| &d.path == path));
         self.scan_wait.retain(|path, asked| raw.devices.iter().any(|d| &d.path == path) && !scan_over(raw, read_at, path, *asked));
     }
 
@@ -969,7 +997,8 @@ impl Worker {
         let mut scheduled = Instant::now() + SCAN_INTERVAL;
         if self.raw.wireless_enabled && self.raw.hardware_enabled {
             for device in &self.raw.devices {
-                if device.state == 20 {
+                // unknown, unmanaged, unavailable: NetworkManager takes no scan request
+                if device.state < 30 {
                     continue;
                 }
                 if self.scan_in_flight.contains(&device.path) {

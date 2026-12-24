@@ -97,7 +97,7 @@ struct Fake {
     scans_seen: (Mutex<usize>, Condvar),
     /// when set, a scan request is answered only after `release_scans`
     hold_scans: bool,
-    /// this many scan requests are refused before one is taken (NetworkManager does so right after another scan)
+    /// this many scan requests are refused before one is taken (as for an unavailable device or without permission)
     refuse_scans: usize,
     scans_released: (Mutex<bool>, Condvar),
     /// `last_scan_ms` of the first device in every answer `read` gave, and the event of each answer
@@ -256,7 +256,7 @@ impl NmBus for Fake {
             while self.hold_scans && !*released {
                 released = self.scans_released.1.wait(released).unwrap();
             }
-            if *self.scans_seen.0.lock().unwrap() <= self.refuse_scans { return Err("Scanning not allowed immediately following previous scan".into()); }
+            if *self.scans_seen.0.lock().unwrap() <= self.refuse_scans { return Err("Scanning not allowed while unavailable".into()); }
         }
         if self.block_first && first {
             let mut ready = self.gate.0.lock().unwrap();
@@ -889,17 +889,20 @@ fn a_scan_answered_after_the_newer_scan_was_read_is_over() {
     wait_for(&handle, |s| !s.scanning);
 }
 
-/// A refused scan is asked again after the two seconds, not after the ten that stand between two scans.
+/// A refused scan is not asked again on a clock: it goes when the device reports a state in which it can scan.
 #[test]
-fn a_refused_scan_is_asked_again_shortly() {
+fn a_refused_scan_is_asked_again_when_the_device_can_scan() {
     let mut raw = fixture();
     raw.devices[0].last_scan_ms = 60_000;
-    let fake = Arc::new(Fake { refuse_scans: 1, ..Fake::new(raw) });
+    let fake = Arc::new(Fake { refuse_scans: 1, ..Fake::new(raw.clone()) });
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    let asked = std::time::Instant::now();
     handle.set_visible(true);
+    assert_eq!(fake.wait_scans(1), 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(fake.scans(), 1, "no timer of its own");
+    raw.devices[0].state = 30;
+    fake.state(raw, 30, 50, 0);
     assert_eq!(fake.wait_scans(2), 2);
-    assert!(asked.elapsed() < Duration::from_secs(6), "{:?}", asked.elapsed());
 }
 
 /// The fixture with "Alpha" connected; its profile keeps a WPA key unless `secret_key` is changed.
