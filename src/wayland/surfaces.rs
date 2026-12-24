@@ -376,13 +376,25 @@ impl Ui {
     /// As [`Ui::icon`], asking `first` before the session's theme (the Sky menus take their gear from `Sky-Dark-Icons` whatever
     /// the session's icon theme is: `popmenu.settings_button`).
     pub fn icon_from(&mut self, first: Option<&str>, name: &str, box_logical: u32, dpr: f64) -> Option<Pixmap> {
-        let px = (f64::from(box_logical) * dpr).round() as u32;
         let cache_key = first.map_or_else(|| name.to_string(), |theme| format!("{theme}/{name}"));
+        self.icon_cached(cache_key, first, name, box_logical, dpr, false)
+    }
+
+    /// A program's icon, found by the dock's rule ([`IconThemes::launcher_icon`]): a name the themes do not know gets the
+    /// fallback icon.
+    pub(super) fn program_icon(&mut self, name: &str, box_logical: u32, dpr: f64) -> Option<Pixmap> {
+        // no icon name holds a NUL: the fallback of a program's name is never the answer to a plain lookup of it
+        self.icon_cached(format!("\0{name}"), None, name, box_logical, dpr, true)
+    }
+
+    fn icon_cached(&mut self, cache_key: String, first: Option<&str>, name: &str, box_logical: u32, dpr: f64, program: bool) -> Option<Pixmap> {
+        let px = (f64::from(box_logical) * dpr).round() as u32;
         if let Some(cached) = self.icon_cache.get(&cache_key).and_then(|sizes| sizes.get(&(box_logical, px))) {
             return cached.clone();
         }
         let chain: Vec<&str> = first.into_iter().chain([self.icon_theme.as_str(), "breeze"]).collect();
-        let path = self.icons.lookup(&chain, name, box_logical as i32, 1);
+        let size = box_logical as i32;
+        let path = if program { self.icons.launcher_icon(&chain, name, size, 1) } else { self.icons.lookup(&chain, name, size, 1) };
         let result = match path {
             Some(ref path) if path.extension().and_then(|e| e.to_str()) == Some("svg") => {
                 crate::render::icons::read_svg(path).ok().and_then(|data| String::from_utf8(data).ok()).and_then(|text| {

@@ -394,6 +394,10 @@ fn device(v: f64, dpr: f64) -> u32 {
 /// An icon (`Kirigami.Icon`) drawn at logical (x, y), `box_logical` square, at `opacity`.
 fn draw_icon(ui: &mut Ui, pm: &mut Pixmap, name: &str, box_logical: u32, at: (f64, f64), opacity: f32, dpr: f64) {
     let Some(icon) = ui.icon(name, box_logical, dpr) else { return };
+    draw_picture(pm, &icon, at, opacity, dpr);
+}
+
+fn draw_picture(pm: &mut Pixmap, icon: &Pixmap, at: (f64, f64), opacity: f32, dpr: f64) {
     let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
     pm.draw_pixmap((at.0 * dpr).round() as i32, (at.1 * dpr).round() as i32, icon.as_ref(), &paint, Transform::identity(), None);
 }
@@ -550,8 +554,10 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
             fill_round(&mut content, (rx, ry + 6.0, 3.0, rh - 12.0), 1.0, look.accent, 1.0, dpr);
         }
         // `Kirigami.Icon { source: win.icon; 22 x 22 }`
-        if let Some(icon) = win.icon.as_deref().filter(|n| !n.is_empty()) {
-            draw_icon(ui, &mut content, icon, list::ICON as u32, (rx + list::ICON_X, ry + (rh - list::ICON) / 2.0), 1.0, dpr);
+        if let Some(icon) = win.icon.as_deref().filter(|n| !n.is_empty())
+            && let Some(picture) = ui.program_icon(icon, list::ICON as u32, dpr)
+        {
+            draw_picture(&mut content, &picture, (rx + list::ICON_X, ry + (rh - list::ICON) / 2.0), 1.0, dpr);
         }
         // `Text { elide: ElideRight; opacity: minimized ? 0.6 : 1; font.pixelSize: 14; font.bold: active }`
         let mut style = title.clone();
@@ -776,5 +782,45 @@ mod tests {
         assert!(pm_default.is_some());
         let pm_hover = paint_menu(&mut ui, &entries, &lay, Some(0), [30, 100, 200], 1.0);
         assert!(pm_hover.is_some());
+    }
+
+    #[test]
+    fn a_window_whose_icon_name_no_theme_knows_gets_the_fallback_icon_in_the_list() {
+        let dir = crate::scratch::ScratchDir::new("dock-list-fallback");
+        let apps = dir.join("icons/t/22x22/apps");
+        std::fs::create_dir_all(&apps).expect("theme directory");
+        std::fs::write(dir.join("icons/t/index.theme"), "[Icon Theme]\nName=t\nDirectories=22x22/apps\n[22x22/apps]\nSize=22\nType=Fixed\n").expect("index.theme");
+        let mut red = Pixmap::new(22, 22).expect("pixmap");
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        red.save_png(apps.join(format!("{}.png", crate::render::icons::FALLBACK_ICON))).expect("fallback icon");
+        let session = crate::data::sessionconfig::SessionConfig {
+            font_family: "Noto Sans".to_string(),
+            font_pt: 10.0,
+            icon_theme: "t".to_string(),
+            theme_name: "default".to_string(),
+            tooltip_delay_ms: 700,
+            startup: Default::default(),
+        };
+        let data = dir.to_string_lossy().into_owned();
+        let mut ui = Ui::load(&|k| (k == "XDG_DATA_DIRS").then(|| data.clone()), THEME, &session).expect("a font and a theme");
+        let mut painted = |icon: Option<&str>| {
+            let wins = vec![WinRef {
+                slot: 0,
+                child: None,
+                index: 0,
+                uuid: "u".to_string(),
+                title: "Window".to_string(),
+                icon: icon.map(str::to_string),
+                active: false,
+                minimized: false,
+                desktops: Vec::new(),
+                key: "k".to_string(),
+            }];
+            let look = ListLook { wins: &wins, viewport: list::Viewport::new(wins.len(), usize::MAX), hover: None, menu_row: None, accent: [100, 150, 200], offset: 0.0 };
+            paint_list(&mut ui, &mut None, &look, 1.0).expect("list").data().to_vec()
+        };
+        let unknown = painted(Some("no-such-window-icon-xyz"));
+        assert!(unknown != painted(None), "an icon is drawn");
+        assert!(unknown == painted(Some(crate::render::icons::FALLBACK_ICON)), "and it is the fallback icon");
     }
 }
