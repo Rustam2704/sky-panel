@@ -107,6 +107,8 @@ struct Fake {
     secrets: Mutex<HashMap<String, FakeSecrets>>,
     secrets_asked: Mutex<Vec<String>>,
     rekey_error: Option<String>,
+    /// what saving a trial profile is refused with
+    persist_error: Option<String>,
     /// how many times the worker asked which profile a device is activating
     activating_asked: std::sync::atomic::AtomicUsize,
 }
@@ -137,6 +139,7 @@ impl Fake {
             secrets: Mutex::new(HashMap::new()),
             secrets_asked: Mutex::new(Vec::new()),
             rekey_error: None,
+            persist_error: None,
             activating_asked: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -241,6 +244,7 @@ impl NmBus for Fake {
     /// `handler.cpp:207-751`: record a fake action.
     fn action(&self, action: NmAction) -> Result<String, String> {
         let rekey = matches!(action, NmAction::Rekey { .. });
+        let persist = matches!(action, NmAction::Persist { .. });
         let mut actions = self.actions.lock().unwrap();
         let scan = matches!(action, NmAction::RequestScan { .. });
         actions.push(action);
@@ -266,6 +270,9 @@ impl NmBus for Fake {
             return if self.block_ok { Ok(String::from("/A/new")) } else { Err("old reply".into()) };
         }
         if rekey && let Some(error) = &self.rekey_error {
+            return Err(error.clone());
+        }
+        if persist && let Some(error) = &self.persist_error {
             return Err(error.clone());
         }
         Ok(String::from("/A/new"))
@@ -612,7 +619,10 @@ fn a_switch_is_news_until_its_call_is_answered() {
     raw.wireless_enabled = false;
     fake.change(raw);
     let s = wait_for(&handle, |s| !s.wireless_enabled);
-    assert_eq!(status_line(&s).0, "net.status.off");
+    assert_eq!(status_line(&s).0, "net.status.error", "a read does not take the refusal away");
+    handle.set_visible(false);
+    handle.set_visible(true);
+    wait_for(&handle, |s| status_line(s).0 == "net.status.off");
 }
 
 /// `handler.cpp:600-607`: radio toggle maps to WirelessEnabled.
@@ -903,6 +913,59 @@ fn a_refused_scan_is_asked_again_when_the_device_can_scan() {
     raw.devices[0].state = 30;
     fake.state(raw, 30, 50, 0);
     assert_eq!(fake.wait_scans(2), 2);
+}
+
+/// Starts Gamma from the menu, its saving refused, and brings the trial to "activated"; the menu is closed just before if asked.
+fn refused_save(closed: bool) -> (Arc<Fake>, WifiHandle) {
+    let fake = Arc::new(Fake { persist_error: Some("save refused".into()), ..Fake::new(with_gamma()) });
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    let key = gamma_key(&handle);
+    handle.command(WifiCommand::AddAndActivate { key, psk: "right-key-123".into() });
+    wait_actions(&fake, 1);
+    let trial = trying(with_gamma(), "Gamma");
+    fake.state(trial.clone(), 40, 30, 0);
+    wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
+    if closed { handle.set_visible(false); }
+    fake.state(connected(trial), 100, 90, 0);
+    wait_actions(&fake, 2);
+    (fake, handle)
+}
+
+fn save_refused(s: &WifiSnapshot) -> bool {
+    s.error.as_deref() == Some("save refused")
+}
+
+#[test]
+fn an_actions_error_outlives_reads_until_the_next_command() {
+    let (fake, handle) = refused_save(false);
+    wait_for(&handle, save_refused);
+    let mut raw = with_gamma();
+    raw.devices[0].aps.retain(|a| a.path != "/AP/3");
+    fake.change(raw.clone());
+    let s = wait_for(&handle, |s| !s.rows.iter().any(|r| r.name == "Cafe"));
+    assert!(save_refused(&s), "{:?}", s.error);
+    // a failed read has its own word, and leaving does not take the action's away
+    *fake.read_error.lock().unwrap() = Some("read failed".into());
+    fake.change(raw.clone());
+    wait_for(&handle, |s| s.error.as_deref() == Some("read failed"));
+    *fake.read_error.lock().unwrap() = None;
+    fake.change(raw);
+    wait_for(&handle, save_refused);
+    handle.command(WifiCommand::SetWireless(true));
+    wait_for(&handle, |s| s.error.is_none());
+}
+
+#[test]
+fn an_actions_error_while_closed_is_shown_at_the_next_opening_only() {
+    let (_fake, handle) = refused_save(true);
+    wait_for(&handle, save_refused);
+    handle.set_visible(true);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(save_refused(&handle.snapshot()));
+    handle.set_visible(false);
+    handle.set_visible(true);
+    wait_for(&handle, |s| s.error.is_none());
 }
 
 /// The fixture with "Alpha" connected; its profile keeps a WPA key unless `secret_key` is changed.

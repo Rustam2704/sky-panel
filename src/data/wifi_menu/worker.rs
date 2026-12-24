@@ -8,6 +8,8 @@
 //! - What NetworkManager says about a connection wins over what the menu asked for.
 //! - A failure is the connection's, not the menu's: it is recorded from `Device.StateChanged(new, old, reason)` whether the menu is
 //!   open or closed, and stays until the user starts something else on that network or it connects.
+//! - A failure of an action (a switch, the hotspot, a save) is not the read's: it stays until the user's next command or until
+//!   the menu closes; one that came while the menu was closed is shown at the next opening.
 //! - A new network, and a new key for a saved one, are tried on a volatile profile that NetworkManager deletes when the activation
 //!   ends; only a trial that reached "activated" is written to disk (`NmAction::Persist`).
 //! - A command the user started has one deadline (`activation_timeout`): not at ip-config in time, its active connection is
@@ -46,9 +48,10 @@ enum Message {
     /// A connect/disconnect was answered.
     Done { device: String, key: WifiRowKey, generation: u64, result: Result<String, String> },
     /// A switch (radio, airplane, hotspot) was answered; the number is the one its command got.
-    Switched(u64, Result<(), String>),
-    /// An action the worker started by itself (a deadline's deactivation, a save, an autoconnect block) was answered.
-    Ran(Result<(), String>),
+    Switched(u64, Switching, Result<(), String>),
+    /// An action the worker started by itself (a deadline's deactivation, a save, an autoconnect block) was answered; the name
+    /// says which one.
+    Ran(&'static str, Result<(), String>),
     /// A scan request was answered; `asked` is when it was sent.
     ScanDone { device: String, asked: Instant, result: Result<String, String> },
     /// NetworkManager answered GetSecrets for this profile: the key, or none.
@@ -108,7 +111,7 @@ fn spawn_executor(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>) -> mpsc::Sende
         while let Ok(job) = queue.recv() {
             let message = match job {
                 Job::Attempt { device, key, generation, action } => Message::Done { device, key, generation, result: action.and_then(|action| bus.action(action)) },
-                Job::Run(action) => Message::Ran(bus.action(action).map(|_| ())),
+                Job::Run(action) => Message::Ran(action_name(&action), bus.action(action).map(|_| ())),
             };
             if tx.send(message).is_err() {
                 break;
@@ -116,6 +119,16 @@ fn spawn_executor(bus: Arc<dyn NmBus>, tx: mpsc::Sender<Message>) -> mpsc::Sende
         }
     });
     jobs
+}
+
+/// The name of an action the worker starts by itself, for the journal: never its values.
+fn action_name(action: &NmAction) -> &'static str {
+    match action {
+        NmAction::Persist { .. } => "persist",
+        NmAction::Deactivate { .. } => "deactivate",
+        NmAction::BlockAutoconnect { .. } => "block-autoconnect",
+        _ => "other",
+    }
 }
 
 /// The saved key of the shown network, by its profile's path. It lives only while that network's details are shown.
@@ -243,7 +256,11 @@ struct Worker {
     user_refused: HashSet<String>,
     /// Devices whose running scan answers the user's refresh (sent for it, or already running when it was pressed).
     user_scans: HashSet<String>,
+    /// What the last read, or the signal subscription, failed with; the next good read takes it away.
     global_error: Option<String>,
+    /// What an action failed with (a switch, the hotspot, the worker's own calls); the user's next command or the menu's close
+    /// takes it away.
+    action_error: Option<String>,
     /// A command named a network that is no longer in the list; said until the user does something else.
     gone: Option<String>,
     /// Airplane mode remembers whether Bluetooth was on, to bring it back (`BLUETOOTH_WAS_ON`).
@@ -293,6 +310,7 @@ impl Worker {
             user_refused: HashSet::new(),
             user_scans: HashSet::new(),
             global_error: None,
+            action_error: None,
             gone: None,
             bluetooth_was_on: true,
             key_shown: None,
@@ -375,6 +393,7 @@ impl Worker {
                 self.scan_wait.clear();
                 self.key_shown = None;
                 self.gone = None;
+                self.action_error = None;
             }
             Message::Editing(editing) => {
                 self.editing = editing;
@@ -429,20 +448,31 @@ impl Worker {
                 }
                 self.changed = true;
             }
-            Message::Switched(number, result) => {
+            Message::Switched(number, switching, result) => {
                 if self.switching.is_some_and(|(n, _)| n == number) {
                     self.switching = None;
                 }
-                match result {
-                    Ok(()) => self.changed = true,
-                    Err(error) => self.global_error = Some(error),
+                if let Err(error) = result {
+                    let (name, on) = match switching {
+                        Switching::Wireless(on) => ("wireless", on),
+                        Switching::Airplane(on) => ("airplane", on),
+                        Switching::Hotspot(on) => ("hotspot", on),
+                    };
+                    log::error("wifi-menu", &[("state", "switch-failed"), ("switch", name), ("on", &on.to_string()), ("error", &error)]);
+                    // an older switch's refusal is not the news any more: the user has moved a switch since
+                    if number == self.switches {
+                        self.action_error = Some(error);
+                    }
                 }
+                // some steps may have gone through before the one that failed
+                self.changed = true;
             }
-            Message::Ran(result) => {
-                match result {
-                    Ok(()) => self.changed = true,
-                    Err(error) => self.global_error = Some(error),
+            Message::Ran(action, result) => {
+                if let Err(error) = result {
+                    log::error("wifi-menu", &[("state", "action-failed"), ("action", action), ("error", &error)]);
+                    self.action_error = Some(error);
                 }
+                self.changed = true;
             }
             Message::ScanDone { device, asked, result } => {
                 self.scan_in_flight.remove(&device);
@@ -525,6 +555,10 @@ impl Worker {
     }
 
     fn command(&mut self, command: WifiCommand) {
+        // the user does something: what the previous action failed with is no longer the news
+        if !matches!(command, WifiCommand::RequestScan | WifiCommand::ShowSavedKey(_)) {
+            self.action_error = None;
+        }
         match command {
             WifiCommand::RequestScan => {
                 if self.visible && !self.editing {
@@ -557,13 +591,18 @@ impl Worker {
             WifiCommand::ShowSavedKey(key) => self.key_shown = key,
             WifiCommand::SetHotspot(wanted) => match hotspot::plan(&self.raw, wanted, hotspot::new_password) {
                 Ok(steps) => {
-                    let number = self.switched(Switching::Hotspot(wanted));
+                    let switching = Switching::Hotspot(wanted);
+                    let number = self.switched(switching);
                     let (bus, tx) = (Arc::clone(&self.bus), self.tx.clone());
                     thread::spawn(move || {
-                        let _ = tx.send(Message::Switched(number, hotspot::run(bus.as_ref(), steps)));
+                        let _ = tx.send(Message::Switched(number, switching, hotspot::run(bus.as_ref(), steps)));
                     });
                 }
-                Err(error) => self.global_error = Some(error),
+                Err(error) => {
+                    log::error("wifi-menu", &[("state", "switch-failed"), ("switch", "hotspot"), ("on", &wanted.to_string()), ("error", &error)]);
+                    self.action_error = Some(error);
+                    self.changed = true;
+                }
             },
             WifiCommand::Activate { ref key } | WifiCommand::AddAndActivate { ref key, .. } | WifiCommand::Rekey { ref key, .. } | WifiCommand::Deactivate { ref key } => {
                 let key = key.clone();
@@ -637,7 +676,7 @@ impl Worker {
                     result = Err(error);
                 }
             }
-            let _ = tx.send(Message::Switched(number, result));
+            let _ = tx.send(Message::Switched(number, switching, result));
         });
     }
 
@@ -658,7 +697,7 @@ impl Worker {
                 self.attempts.remove(&device);
                 self.errors.insert(key, error);
             }
-            Job::Run(_) => self.global_error = Some(error),
+            Job::Run(_) => self.action_error = Some(error),
         }
         self.changed = true;
     }
@@ -1040,7 +1079,8 @@ impl Worker {
                 errors.insert(row.key, format!("status:{}", failure.status_key().trim_start_matches("net.status.")));
             }
         }
-        let mut snapshot = snapshot_of(&self.raw, &self.filter, &errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &self.global_error);
+        let error = self.global_error.clone().or_else(|| self.action_error.clone());
+        let mut snapshot = snapshot_of(&self.raw, &self.filter, &errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &error);
         snapshot.last_failure = self.last_failure.clone();
         snapshot.nm_down = self.nm_down;
         snapshot.switching = self.switching.map(|(_, switching)| switching);
