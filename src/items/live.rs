@@ -302,8 +302,10 @@ impl Live {
             WeatherArt::new(&WeatherLook::from_look(&look), WeatherColors::from_look(&look)?, gap_inner, &weather::icons_dir(&env)?, &weather::number_font(&env)?).map(Rc::new)
         })();
         let file_cfg = present.then_some(&cfg);
-        self.date_style = DateStyle::load_system_with(&env, file_cfg).map_err(|e| warn("date-style", &e)).ok();
-        self.clock_style = ClockStyle::load_system_with(&env, &SystemFcMatch, file_cfg).map_err(|e| warn("clock-style", &e)).ok();
+        // of the theme this run was started with, like every other look here: `theme.json` is not read again
+        let file_look = |kind: &str| theme.clone().map(|t| dclock::Look::from_parts(kind, t, file_cfg)).ok_or_else(|| "the theme is not readable".to_string());
+        self.date_style = file_look("date").and_then(|l| DateStyle::from_look(l, &env)).map_err(|e| warn("date-style", &e)).ok();
+        self.clock_style = file_look("clock").and_then(|l| ClockStyle::of_look(&l, &env, &SystemFcMatch)).map_err(|e| warn("clock-style", &e)).ok();
         self.clock_natural = self.clock_style.as_ref().and_then(|s| super::clock::natural_picture(s).ok());
         self.command_specs = command_specs(&cfg);
         // the text engine is made once, when the first command item shows up (at start or by a later change of the file)
@@ -633,7 +635,8 @@ mod tests {
     #[test]
     fn clock_and_date_items_are_made_from_the_accepted_look_and_not_from_the_file() {
         let env: Env2 = |k| match k {
-            "SKY_THEME" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json").into()),
+            // no theme there either: it was read once, at the start
+            "SKY_THEME" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/no-config/theme.json").into()),
             "SKY_DESKTOP_SHARE" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop").into()),
             "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts").into()),
             // no `panel.json` there

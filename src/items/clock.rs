@@ -73,9 +73,13 @@ impl ClockStyle {
     /// This system: `theme.json`, `~/.Xresources`, fontconfig, and the `panel.json` the caller has read (`Some` only when the file
     /// exists).
     pub fn load_system_with(env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch, cfg: Option<&crate::settings::Config>) -> Result<ClockStyle, String> {
-        let look = Look::load_system_with("clock", env, cfg)?;
+        Self::of_look(&Look::load_system_with("clock", env, cfg)?, env, fc)
+    }
+
+    /// The same of a look already made (`Live`: its own theme and the accepted settings), with this system's fonts.
+    pub fn of_look(look: &Look, env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch) -> Result<ClockStyle, String> {
         let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
-        ClockStyle::from_look(&look, dpi, fc)
+        ClockStyle::from_look(look, dpi, fc)
     }
 }
 

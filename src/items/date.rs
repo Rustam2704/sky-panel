@@ -59,13 +59,8 @@ pub struct DateStyle {
 }
 
 impl DateStyle {
-    /// This system: theme, `~/.Xresources`, the installed fonts and strings, and the `panel.json` the caller has read (`Some` only
-    /// when the file exists).
-    pub fn load_system_with(env: &dyn Fn(&str) -> Option<String>, cfg: Option<&crate::settings::Config>) -> Result<DateStyle, String> {
-        Self::from_look(Look::load_system_with("date", env, cfg)?, env)
-    }
-
-    fn from_look(look: Look, env: &dyn Fn(&str) -> Option<String>) -> Result<DateStyle, String> {
+    /// The look (`Live`: its own theme and the accepted settings) with this system's `~/.Xresources`, installed fonts and strings.
+    pub fn from_look(look: Look, env: &dyn Fn(&str) -> Option<String>) -> Result<DateStyle, String> {
         let fonts = clock::font_dir(env).ok_or("neither SKY_FONT_DIR nor HOME is set")?;
         let share = clock::share_dir(env).ok_or("no sky-desktop share directory")?;
         let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
