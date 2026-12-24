@@ -184,8 +184,54 @@ fn unit_changed(steps: &[Step]) -> bool {
     steps.iter().any(|step| step.changed && step.path.ends_with("systemd/user/sky-panel.service"))
 }
 
-/// The unit's files as they were before a build was made current. "The unit is enabled" is told by them alone: a unit file that is
-/// the build's own already is one an earlier install has loaded and enabled. So an install that could not do both puts them back.
+/// `<root>/enabling`, an empty file: the service has been given its unit file, or is about to be, and the manager has not enabled it
+/// yet. It is written before the first of these steps and removed after the last, so a step that was refused or cut short anywhere in
+/// between (a kill, a `reenable` that disabled the unit and could not enable it again) is made again by the next install or update. The
+/// unit file itself does not tell: it is the build's own already when it is copied.
+const ENABLING: &str = "enabling";
+
+fn enabling_unfinished(dirs: &Dirs) -> bool { dirs.root().join(ENABLING).exists() }
+
+fn enabling_begins(dirs: &Dirs) -> Result<(), String> {
+    crate::atomic::replace_with_mode(&dirs.root().join(ENABLING), b"", 0o644).map_err(|error| error.to_string())
+}
+
+/// One that stays although all is done costs the next install or update one more `reenable`.
+fn enabling_done(dirs: &Dirs) {
+    if let Err(error) = fs::remove_file(dirs.root().join(ENABLING)) && error.kind() != io::ErrorKind::NotFound {
+        crate::log::error("update-enabling", &[("error", &error.to_string())]);
+    }
+}
+
+/// The manager reads the unit files as they are now and enables the service.
+fn enable(dirs: &Dirs, manager: &mut dyn Manager, tell: &mut dyn FnMut(Event)) -> Result<(), String> {
+    manager.daemon_reload()?;
+    tell(Event::Reloaded);
+    manager.enable(UNIT)?;
+    tell(Event::Enabled);
+    enabling_done(dirs);
+    Ok(())
+}
+
+fn not_enabled(why: &str) -> Event {
+    Event::Note(format!("{UNIT} is not enabled yet, the next install or update tries it again: {why}"))
+}
+
+/// What an earlier install or update left undone is done for the build that is current now, also when there turns out to be no newer build
+/// or none to go back to. A refusal is told and stays to be done; it is no reason to give up what is asked for. While somebody else holds
+/// the layout, that one is at work on it.
+fn finish_enabling(dirs: &Dirs, config_home: &Path, manager: &mut dyn Manager, tell: &mut dyn FnMut(Event)) {
+    if enabling_unfinished(dirs)
+        && let Ok(Some(lock)) = Lock::try_take(dirs)
+        && let Some(id) = layout::current(dirs)
+        && let Err(why) = make_installed(dirs, Some(config_home), &lock, &id, manager, tell)
+    {
+        tell(not_enabled(&why));
+    }
+}
+
+/// The unit's files as they were before a build was made current. An install that could not load and enable the new ones puts them back,
+/// so that what was enabled before still finds the file it names.
 struct UnitFiles(Vec<(PathBuf, Option<Vec<u8>>)>);
 
 impl UnitFiles {
@@ -203,6 +249,12 @@ impl UnitFiles {
             files.push((path, bytes));
         }
         Ok(UnitFiles(files))
+    }
+
+    /// Whether `unit` is another file than the installed one, or the old place still holds one: the service has to be enabled with it then.
+    fn differ_from(&self, unit: &Path) -> bool {
+        let unit = fs::read(unit).ok();
+        self.0.len() > 1 || self.0.iter().any(|(_, was)| *was != unit)
     }
 
     /// Whether anything had to be put back.
@@ -225,40 +277,45 @@ impl UnitFiles {
     }
 }
 
+/// `due`: this build brings another unit file ([`UnitFiles::differ_from`]). Without that a service that is enabled, or was disabled by the
+/// person, stays so, and only what an earlier install left undone is made up for: a refusal of it is told and does not stop this one.
 fn enable_unit(
-    dirs: &Dirs, config_home: &Path, steps: &[Step],
+    dirs: &Dirs, config_home: &Path, due: bool,
     manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
     let old = config_home.join("systemd/user").join(UNIT);
     let removed = retire_old_unit(config_home, dirs).map_err(|error| error.to_string())?;
     if removed { tell(Event::OldUnitRemoved(old)); }
-    if removed || unit_changed(steps) {
-        manager.daemon_reload()?;
-        tell(Event::Reloaded);
-        manager.enable(UNIT)?;
-        tell(Event::Enabled);
-    }
+    if due { return enable(dirs, manager, tell); }
+    if enabling_unfinished(dirs) && let Err(why) = enable(dirs, manager, tell) { tell(not_enabled(&why)); }
     Ok(())
 }
 
-/// Makes `id` the current build and its unit the loaded and enabled one. When that fails the unit's files are what they were, so the
-/// next install does the whole step again; the links are the caller's to take back.
+/// Makes `id` the current build and its unit the loaded and enabled one. When that fails the unit's files are what they were, and the
+/// next install or update enables the service ([`ENABLING`]); the links are the caller's to take back.
 fn make_installed(
     dirs: &Dirs, config_home: Option<&Path>, lock: &Lock, id: &str,
     manager: &mut dyn Manager, tell: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
     let before = UnitFiles::read(dirs, config_home).map_err(|error| error.to_string())?;
+    let due = config_home.is_some() && before.differ_from(&dirs.version(id).join(UNIT_FILE));
+    let begins = due && !enabling_unfinished(dirs);
+    if begins { enabling_begins(dirs)?; }
     let mut install = || {
         let current = command::make_current(dirs, lock, id).map_err(|error| error.to_string())?;
         tell(Event::Current { label: label(dirs, id), changed: current.changed });
         for step in &current.steps {
             tell(Event::File { path: step.path.clone(), changed: step.changed });
         }
-        config_home.map_or(Ok(()), |home| enable_unit(dirs, home, &current.steps, manager, tell))
+        config_home.map_or(Ok(()), |home| enable_unit(dirs, home, due, manager, tell))
     };
     let Err(why) = install() else { return Ok(()) };
     match before.put_back() {
-        Ok(false) => Err(why),
+        Ok(false) => {
+            // it did not come to the unit: the service is what it was
+            if begins { enabling_done(dirs); }
+            Err(why)
+        }
         Ok(true) => {
             // what the manager has loaded follows the files again, if it answers at all
             if config_home.is_some() { let _ = manager.daemon_reload(); }
@@ -541,6 +598,10 @@ pub fn go_to(
                 };
                 links.and_then(|()| follow_links(dirs, &lock, None, manager, tell))
             };
+            // the service had its place in the session under the build that is back, and a `reenable` that broke off half way took it
+            if undone.is_ok() && enabling_unfinished(dirs) && let Err(still) = enable(dirs, manager, tell) {
+                tell(not_enabled(&still));
+            }
             return Err(match undone {
                 Ok(()) => {
                     if !goes_on { end_trial(dirs, id); }
@@ -611,6 +672,7 @@ pub fn update(
     let dirs = Dirs::from_env(&APP, env).map_err(|error| error.to_string())?;
     let cache = fetch::cache_dir(&APP, env).map_err(|error| error.to_string())?;
     let origin = layout::origin(&dirs, exe);
+    if mode != Mode::Check { finish_enabling(&dirs, &config_home(env)?, manager, tell); }
     // Whatever the build on trial finds is a third build: `go_to` would refuse it, so nothing is downloaded. An older build that runs this
     // may be making the switch to the build on trial again; there `go_to` decides.
     if mode == Mode::Update
@@ -855,6 +917,10 @@ mod tests {
         restarts: VecDeque<Result<(), String>>,
         /// the calls that are answered with an error
         refused: Vec<&'static str>,
+        /// the same, each of them once
+        refused_once: Vec<&'static str>,
+        /// the program is killed in this call
+        killed_in: Option<&'static str>,
     }
     impl Fake {
         fn running() -> Self { Self { state: Some(UnitState::Running), ..Self::default() } }
@@ -862,6 +928,11 @@ mod tests {
         fn service() -> Self { Self { inside: true, ..Self::default() } }
         fn answer(&mut self, call: &'static str) -> Result<(), String> {
             self.calls.push(call.into());
+            if self.killed_in == Some(call) { std::panic::resume_unwind(Box::new("killed")); }
+            if let Some(at) = self.refused_once.iter().position(|once| *once == call) {
+                self.refused_once.remove(at);
+                return Err(format!("{call} refused"));
+            }
             if self.refused.contains(&call) { Err(format!("{call} refused")) } else { Ok(()) }
         }
     }
@@ -1025,6 +1096,15 @@ mod tests {
 
     #[test]
     fn a_panel_on_its_way_up_is_restarted_like_a_running_one() {
+        /// A third build, with the unit file of `old`.
+        fn same_unit(&self) -> String {
+            let dir = self.temp.path().join("same");
+            let _sealed = sealed(self.temp.path(), "same", "3.0");
+            fs::copy(self.dirs.version(&self.old).join(UNIT_FILE), dir.join(UNIT_FILE)).unwrap();
+            let package = Package::seal(&APP, &dir, &Build { version: "3.0".into(), release: true, commit: None, commit_time: None, dirty: false }).unwrap();
+            add(&self.dirs, &package);
+            package.id
+        }
         for (state, restarted) in [(UnitState::Running, true), (UnitState::Starting, true), (UnitState::Stopped, false), (UnitState::Failed, false)] {
             let two = Two::new("states");
             let mut fake = Fake { state: Some(state), ..Fake::default() };
@@ -1367,6 +1447,79 @@ mod tests {
         }
     }
 
+    /// The first install, killed in one of its calls to the manager; the unit file is in its place and nobody has enabled it.
+    fn killed_install(name: &str, call: &'static str) -> (Temp, Dirs, PathBuf, Package) {
+        let temp = Temp::new(name);
+        let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+        let config = temp.path().join("config");
+        let package = sealed(temp.path(), "one", "1.0");
+        let mut fake = Fake { killed_in: Some(call), ..Fake::default() };
+        let run = std::panic::AssertUnwindSafe(|| install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}));
+        assert!(std::panic::catch_unwind(run).is_err());
+        assert!(dirs.data.join("systemd/user").join(UNIT).is_file());
+        (temp, dirs, config, package)
+    }
+
+    #[test]
+    fn an_install_killed_before_the_unit_was_enabled_is_finished_by_the_next() {
+        for call in ["daemon_reload", "enable"] {
+            let (_temp, dirs, config, package) = killed_install("enable-killed", call);
+            let mut fake = Fake::default();
+            install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
+            assert_eq!(fake.calls, ["daemon_reload", "enable", "state"], "{call}");
+            // and once is enough: a service the person disables after it stays disabled
+            let mut fake = Fake::default();
+            install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
+            assert_eq!(fake.calls, ["state"], "{call}");
+        }
+    }
+
+    #[test]
+    fn an_install_killed_before_the_unit_was_enabled_is_finished_by_an_update_that_finds_nothing() {
+        let (temp, dirs, config, package) = killed_install("enable-killed-update", "enable");
+        let prefix = temp.path().join("prefix");
+        let env = |key: &str| match key {
+            "HOME" => Some(prefix.as_os_str().to_os_string()),
+            "XDG_DATA_HOME" => Some(prefix.join("share").into_os_string()),
+            "XDG_BIN_HOME" => Some(prefix.join("bin").into_os_string()),
+            "XDG_CACHE_HOME" => Some(prefix.join("cache").into_os_string()),
+            "XDG_CONFIG_HOME" => Some(config.as_os_str().to_os_string()),
+            _ => None,
+        };
+        let exe = dirs.version(&package.id).join("sky-panel");
+        // there is no build to go back to
+        let mut fake = Fake { refused_once: vec!["enable"], ..Fake::default() };
+        let mut told = Vec::new();
+        assert!(update(Mode::Back, &env, &exe, &mut fake, &mut |event| told.push(event.text())).is_err());
+        assert!(told.iter().any(|line| line.contains("not enabled yet")), "{told:?}");
+        assert!(enabling_unfinished(&dirs));
+        let mut fake = Fake::default();
+        assert!(update(Mode::Back, &env, &exe, &mut fake, &mut |_| {}).is_err());
+        assert_eq!(fake.calls, ["daemon_reload", "enable"]);
+        assert!(!enabling_unfinished(&dirs));
+        assert!(dirs.data.join("systemd/user").join(UNIT).is_file());
+    }
+
+    // `reenable` takes the unit out of the session and puts it back in: the unit of the new build could not be put in
+    #[test]
+    fn an_update_that_broke_off_in_enabling_enables_the_previous_unit_again() {
+        let two = Two::new("enable-half");
+        let mut fake = Fake { refused_once: vec!["enable"], ..Fake::running() };
+        assert_eq!(two.go(&two.new, &mut fake), Err("enable refused".into()));
+        assert_eq!(fake.calls.last().map(String::as_str), Some("enable"));
+        assert_eq!((two.current(), two.unit()), (two.old.clone(), "[Unit]\nDescription=old\n".to_string()));
+        assert!(!enabling_unfinished(&two.dirs));
+
+        // it is refused then too: the next one does it
+        let mut fake = Fake { refused: vec!["enable"], ..Fake::running() };
+        assert_eq!(two.go(&two.new, &mut fake), Err("enable refused".into()));
+        assert!(enabling_unfinished(&two.dirs));
+        let mut fake = Fake::default();
+        install(&two.dirs, Some(&two.config), &two.temp.path().join("old"), &mut fake, &mut |_| {}).unwrap();
+        assert_eq!(fake.calls, ["daemon_reload", "enable", "state"]);
+        assert!(!enabling_unfinished(&two.dirs));
+    }
+
     #[test]
     fn a_switch_whose_unit_could_not_be_made_ready_is_taken_back() {
         for refused in ["daemon_reload", "enable", "state"] {
@@ -1386,6 +1539,37 @@ mod tests {
     fn inside_unit_stops_before_creating_directories() {
         let temp = Temp::new("inside");
         let home = temp.path().join("home");
+    // the person has disabled the service, and an update fails before it comes to the unit
+    #[test]
+    fn an_update_that_does_not_come_to_the_unit_enables_nothing() {
+        for id in ["new", "same"] {
+            let two = Two::new("enable-not-due");
+            let id = if id == "new" { two.new.clone() } else { two.same_unit() };
+            // no program's link can be made here
+            let link = two.dirs.bin.join("sky-panel");
+            fs::remove_file(&link).unwrap();
+            fs::create_dir(&link).unwrap();
+            let mut fake = Fake::running();
+            assert!(two.go(&id, &mut fake).is_err());
+            assert!(!fake.calls.contains(&"enable".into()), "{:?}", fake.calls);
+            assert!(!enabling_unfinished(&two.dirs));
+        }
+    }
+
+    // the service was masked after an install that could not enable it: the updates go on, each says what is still to be done
+    #[test]
+    fn an_old_enabling_that_is_refused_again_stops_no_update() {
+        let two = Two::new("enable-masked");
+        let same = two.same_unit();
+        enabling_begins(&two.dirs).unwrap();
+        let mut fake = Fake { refused: vec!["enable"], ..Fake::running() };
+        let mut told = Vec::new();
+        go_to(Way::Forward, &two.dirs, Some(&two.config), &same, &mut fake, &mut |event| told.push(event.text())).unwrap();
+        assert_eq!(two.current(), same);
+        assert!(told.iter().any(|line| line.contains("not enabled yet")), "{told:?}");
+        assert!(enabling_unfinished(&two.dirs));
+    }
+
         let data = temp.path().join("data");
         let cache = temp.path().join("cache");
         let config = temp.path().join("config");
