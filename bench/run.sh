@@ -127,11 +127,14 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     unit=$(sed -n 's/^unit://p' "$XDG_RUNTIME_DIR/kwin-bench.pids" 2>/dev/null | tail -1 || :)
     "$bench" --stop
     unit_state=gone
-    [[ -z $unit ]] || { systemctl --user is-active --quiet "$unit" 2>/dev/null && unit_state=ACTIVE || :; }
+    # the user's systemd is asked on the owner's own runtime directory: on the run's private one there is no bus, every
+    # question fails and the checks below would say "gone" and "0" whatever is left
+    user_bus=/run/user/$(id -u)
+    [[ -z $unit ]] || { XDG_RUNTIME_DIR=$user_bus systemctl --user is-active --quiet "$unit" 2>/dev/null && unit_state=ACTIVE || :; }
     after=$(live_plasmashell)
     echo "LIVE_PLASMASHELL_AFTER=$after"
     echo "BENCH_UNIT=${unit:-none} STATE=$unit_state"
-    echo "KWIN_BENCH_UNITS_ACTIVE_NOW=$(systemctl --user list-units --all --no-legend 'kwin-bench*' 2>/dev/null | grep -c . || :)"
+    echo "KWIN_BENCH_UNITS_ACTIVE_NOW=$(XDG_RUNTIME_DIR=$user_bus systemctl --user list-units --all --no-legend 'kwin-bench*' 2>/dev/null | grep -c . || :)"
     [[ $before == "$after" ]] || { echo 'LIVE_PLASMASHELL_CHANGED: FAIL'; result=3; }
     [[ $unit_state == gone ]] || { echo 'KWIN_BENCH_UNIT_LEFT: FAIL'; result=3; }
     # the run dir is ended by end_run_dir on exit (above): removed only after a PASS
