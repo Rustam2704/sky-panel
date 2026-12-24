@@ -794,8 +794,9 @@ impl TasksModel {
     /// A pinned program moves as a whole (its launcher and all its windows), so that the order holds while its windows open and
     /// close before the drag ends. A program may have several rows in a row (a group and a window that demands attention): it
     /// changes places with another only when the pointer reaches that one's far row in the direction of the move, or the row
-    /// under a pointer that stands still would jump back and forth.
-    pub fn move_row(&mut self, row: usize, new_pos: usize) -> bool {
+    /// under a pointer that stands still would jump back and forth. `shown`: the numbers of the rows the dock shows, in any order;
+    /// the far row is the far one of those, since the pointer cannot reach a row that is folded away.
+    pub fn move_row(&mut self, row: usize, new_pos: usize, shown: &[usize]) -> bool {
         let view = self.view();
         if row == new_pos || new_pos >= view.len() || row >= view.len() {
             return false;
@@ -815,8 +816,8 @@ impl TasksModel {
             if from == to {
                 return false;
             }
-            let of_target = |r: &TopRow| self.launcher_rank(&r.launcher_url) == Some(to);
-            let far = if new_pos > row { view.iter().rposition(of_target) } else { view.iter().position(of_target) };
+            let of_target = shown.iter().copied().filter(|&i| view.get(i).is_some_and(|r| self.launcher_rank(&r.launcher_url) == Some(to)));
+            let far = if new_pos > row { of_target.max() } else { of_target.min() };
             if far != Some(new_pos) {
                 return false;
             }
@@ -921,6 +922,7 @@ fn stable_sort_by_less<T>(items: &mut [T], mut less: impl FnMut(&T, &T) -> bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::items::dock::{slot_states, Settings};
 
     #[test]
     fn source_rows_prunes_closed_window_cache_entries() {
@@ -982,6 +984,12 @@ mod tests {
     }
 
     const PINNED: [&str; 3] = ["kitty", "firefox", "dolphin"];
+
+    /// `move_row` as the dock calls it: with the rows it shows.
+    fn drag(m: &mut TasksModel, row: usize, new_pos: usize) -> bool {
+        let shown: Vec<usize> = slot_states(&m.view(), &Settings::new(1.0)).iter().filter(|s| s.shown).map(|s| s.row).collect();
+        m.move_row(row, new_pos, &shown)
+    }
 
     // parity: DCK-001
     #[test]
@@ -1214,10 +1222,10 @@ mod tests {
         let mut m = TasksModel::new();
         m.apply(rows(vec![win(1, "gimp", &url("gimp"))], vec![], &PINNED), None);
         assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin", "W:gimp 1"]);
-        assert!(!m.move_row(0, 3), "a launcher cannot be moved past the last launcher");
-        assert!(!m.move_row(3, 1), "a task cannot be moved into the launchers");
-        assert!(!m.move_row(1, 1) && !m.move_row(0, 9));
-        assert!(m.move_row(0, 2));
+        assert!(!drag(&mut m, 0, 3), "a launcher cannot be moved past the last launcher");
+        assert!(!drag(&mut m, 3, 1), "a task cannot be moved into the launchers");
+        assert!(!drag(&mut m, 1, 1) && !drag(&mut m, 0, 9));
+        assert!(drag(&mut m, 0, 2));
         assert_eq!(names(&m), ["L:firefox", "L:dolphin", "L:kitty", "W:gimp 1"]);
         assert_eq!(m.sync_launchers(), Some(vec![url("firefox"), url("dolphin"), url("kitty")]));
         assert_eq!(m.sync_launchers(), None, "synced once");
@@ -1230,7 +1238,7 @@ mod tests {
         let ff = win(1, "firefox", &url("firefox"));
         m.apply(rows(vec![ff.clone()], vec![], &PINNED), None);
         assert_eq!(names(&m), ["L:kitty", "W:firefox 1", "L:dolphin"]);
-        assert!(m.move_row(1, 2));
+        assert!(drag(&mut m, 1, 2));
         assert_eq!(names(&m), ["L:kitty", "L:dolphin", "W:firefox 1"]);
         // the whole list in the order the drag made, the running program's launcher included
         let list = m.sync_launchers().expect("moved");
@@ -1247,7 +1255,7 @@ mod tests {
         let kitty = |n| win(n, "kitty", &url("kitty"));
         m.apply(rows(vec![kitty(1), win(2, "gimp", &url("gimp")), win(3, "okular", &url("okular")), kitty(4)], vec![], &["firefox"]), None);
         assert_eq!(names(&m), ["L:firefox", "G:kitty", "W:gimp 2", "W:okular 3"]);
-        assert!(m.move_row(1, 3));
+        assert!(drag(&mut m, 1, 3));
         assert_eq!(names(&m), ["L:firefox", "W:gimp 2", "W:okular 3", "G:kitty"]);
         assert_eq!(m.view()[3].child_count, 2);
     }
@@ -1321,9 +1329,9 @@ mod tests {
         m.apply(rows(vec![a.clone(), b.clone()], vec![], &PINNED), None);
         m.apply(rows(vec![a, b, c, gimp], vec![], &PINNED), None);
         assert_eq!(names(&m), ["L:kitty", "G:firefox", "W:firefox 3", "L:dolphin", "W:gimp 4"]);
-        assert!(m.move_row(0, 3), "moving launcher among pinned items must succeed even when urgent pinned window is present");
+        assert!(drag(&mut m, 0, 3), "moving launcher among pinned items must succeed even when urgent pinned window is present");
         assert_eq!(names(&m), ["G:firefox", "W:firefox 3", "L:dolphin", "L:kitty", "W:gimp 4"]);
-        assert!(!m.move_row(4, 3), "unpinned task cannot be moved into pinned items");
+        assert!(!drag(&mut m, 4, 3), "unpinned task cannot be moved into pinned items");
     }
 
     // one launcher list for every panel: the model of another screen only gets the new list
@@ -1339,7 +1347,7 @@ mod tests {
         let mut dragged = TasksModel::new();
         dragged.apply(rows(windows(), vec![], &PINNED), None);
         let mut other = dragged.clone();
-        assert!(dragged.move_row(2, 0));
+        assert!(drag(&mut dragged, 2, 0));
         let list = dragged.sync_launchers().expect("moved");
         assert_eq!(list, vec![url("dolphin"), url("kitty"), url("firefox")]);
         let shown = ["L:dolphin", "L:kitty", "G:firefox", "W:gimp 2"];
@@ -1354,7 +1362,7 @@ mod tests {
     fn a_dragged_program_keeps_its_place_when_its_window_closes_before_the_release() {
         let mut m = TasksModel::new();
         m.apply(rows(vec![win(1, "firefox", &url("firefox"))], vec![], &PINNED), None);
-        assert!(m.move_row(1, 2));
+        assert!(drag(&mut m, 1, 2));
         m.apply(rows(vec![], vec![], &PINNED), None);
         assert_eq!(names(&m), ["L:kitty", "L:dolphin", "L:firefox"]);
         assert_eq!(m.sync_launchers(), Some(vec![url("kitty"), url("dolphin"), url("firefox")]));
@@ -1367,7 +1375,7 @@ mod tests {
         for (app, shown) in [("kitty", vec!["L:firefox", "L:dolphin", "W:kitty 1"]), ("gimp", vec!["L:firefox", "L:dolphin", "L:kitty", "W:gimp 1"])] {
             let mut m = TasksModel::new();
             m.apply(rows(vec![], vec![], &PINNED), None);
-            assert!(m.move_row(0, 2));
+            assert!(drag(&mut m, 0, 2));
             m.apply(rows(vec![win(1, app, &url(app))], vec![], &PINNED), None);
             assert_eq!(names(&m), shown);
             assert_eq!(m.sync_launchers(), moved);
@@ -1383,18 +1391,18 @@ mod tests {
         m.apply(rows(vec![gimp(), okular()], vec![], &PINNED), None);
         let start = m.sort_map().to_vec();
         assert!(!m.cancel_move(), "nothing was moved");
-        assert!(m.move_row(0, 2) && m.move_row(3, 4));
+        assert!(drag(&mut m, 0, 2) && drag(&mut m, 3, 4));
         assert!(m.cancel_move());
         assert_eq!(m.sort_map(), start);
         assert!(!m.cancel_move());
         assert_eq!(m.sync_launchers(), None);
         // a window opens during the drag
-        assert!(m.move_row(0, 2) && m.move_row(3, 4));
+        assert!(drag(&mut m, 0, 2) && drag(&mut m, 3, 4));
         m.apply(rows(vec![gimp(), okular(), blender()], vec![], &PINNED), None);
         assert!(m.cancel_move());
         assert_eq!(names(&m), ["L:kitty", "L:firefox", "L:dolphin", "W:gimp 1", "W:okular 2", "W:blender 3"]);
         // one closes, and a window of the dragged program opens
-        assert!(m.move_row(0, 2) && m.move_row(3, 4));
+        assert!(drag(&mut m, 0, 2) && drag(&mut m, 3, 4));
         m.apply(rows(vec![okular(), blender(), win(4, "kitty", &url("kitty"))], vec![], &PINNED), None);
         assert!(m.cancel_move());
         assert_eq!(names(&m), ["W:kitty 4", "L:firefox", "L:dolphin", "W:okular 2", "W:blender 3"]);
@@ -1402,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn a_program_with_two_rows_is_passed_only_at_its_far_row() {
+    fn a_program_whose_second_window_demands_attention_is_passed_at_its_shown_row() {
         let a = win(1, "firefox", &url("firefox"));
         let b = win(2, "firefox", &url("firefox"));
         let mut urgent = win(3, "firefox", &url("firefox"));
@@ -1412,16 +1420,39 @@ mod tests {
         m.apply(rows(vec![a, b, urgent], vec![], &PINNED), None);
         let start = ["L:kitty", "G:firefox", "W:firefox 3", "L:dolphin"];
         assert_eq!(names(&m), start);
-        assert!(!m.move_row(0, 1), "the near row");
-        assert!(!m.move_row(1, 2), "a program's own row");
-        assert_eq!(names(&m), start);
-        assert!(m.move_row(0, 2));
+        assert!(drag(&mut m, 0, 1), "forward onto the one shown row");
         let passed = ["G:firefox", "W:firefox 3", "L:kitty", "L:dolphin"];
         assert_eq!(names(&m), passed);
-        assert!(!m.move_row(2, 2));
-        assert!(!m.move_row(2, 1), "back: the near row");
+        assert!(!drag(&mut m, 2, 2), "the pointer stands still: the dragged program is under it now");
         assert_eq!(names(&m), passed);
-        assert!(m.move_row(2, 0));
+        assert!(drag(&mut m, 2, 0), "and back");
+        assert_eq!(names(&m), start);
+        assert!(!drag(&mut m, 0, 0));
+        assert_eq!(names(&m), start);
+    }
+
+    #[test]
+    fn a_program_with_two_shown_rows_is_passed_only_at_its_far_row() {
+        let a = win(1, "firefox", &url("firefox"));
+        let b = win(2, "firefox", &url("firefox"));
+        let mut urgent = win(3, "firefox", &url("firefox"));
+        urgent.demanding = true;
+        let mut m = TasksModel::new();
+        let all = [0, 1, 2, 3];
+        m.apply(rows(vec![a.clone(), b.clone()], vec![], &PINNED), None);
+        m.apply(rows(vec![a, b, urgent], vec![], &PINNED), None);
+        let start = ["L:kitty", "G:firefox", "W:firefox 3", "L:dolphin"];
+        assert_eq!(names(&m), start);
+        assert!(!m.move_row(0, 1, &all), "the near row");
+        assert!(!m.move_row(1, 2, &all), "a program's own row");
+        assert_eq!(names(&m), start);
+        assert!(m.move_row(0, 2, &all));
+        let passed = ["G:firefox", "W:firefox 3", "L:kitty", "L:dolphin"];
+        assert_eq!(names(&m), passed);
+        assert!(!m.move_row(2, 2, &all));
+        assert!(!m.move_row(2, 1, &all), "back: the near row");
+        assert_eq!(names(&m), passed);
+        assert!(m.move_row(2, 0, &all));
         assert_eq!(names(&m), start);
     }
 
@@ -1430,7 +1461,7 @@ mod tests {
         for list in [vec!["kitty", "firefox", "dolphin", "gimp"], vec!["dolphin", "kitty", "firefox"]] {
             let mut m = TasksModel::new();
             m.apply(rows(vec![], vec![], &PINNED), None);
-            assert!(m.move_row(0, 1));
+            assert!(drag(&mut m, 0, 1));
             m.apply(rows(vec![], vec![], &list), None);
             assert_eq!(names(&m), list.iter().map(|a| format!("L:{a}")).collect::<Vec<_>>());
             assert_eq!(m.sync_launchers(), None);
@@ -1447,7 +1478,7 @@ mod tests {
         assert_eq!(names(&m), ["W:gimp 1", "W:okular 2", "G:kitty"]);
         assert_eq!(m.sort_map(), &["w:1", "w:2", "w:3", "w:4"]);
 
-        assert!(m.move_row(0, 2));
+        assert!(drag(&mut m, 0, 2));
         assert_eq!(names(&m), ["W:okular 2", "G:kitty", "W:gimp 1"]);
         assert_eq!(m.sort_map(), &["w:2", "w:3", "w:4", "w:1"], "group members must remain contiguous in sort_map after move");
     }

@@ -1271,7 +1271,7 @@ impl App {
         let from = self.dock.rows_of(&target).iter().find(|r| r.key == slot).map(|r| r.index);
         let Some((from, to)) = dock_drag::move_to(from, target_row) else { return };
         // `tasks.move(root.dragSlot.index, target.index)`
-        let moved = self.dock.model_mut(output).is_some_and(|m| m.move_row(from, to));
+        let moved = self.dock.model_mut(output).is_some_and(|m| m.move_row(from, to, &order));
         log::info("dock-drag", &[("output", output), ("from", &from.to_string()), ("to", &to.to_string()), ("moved", &moved.to_string())]);
         if moved {
             self.dock_changed();
