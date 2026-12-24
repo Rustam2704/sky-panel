@@ -861,6 +861,7 @@ impl Worker {
         if let Some((active, profile)) = &tracked {
             let ssid = self.attempts.get(device).filter(|a| a.started && a.active.as_ref() == Some(active)).map(|a| a.ssid.clone());
             self.forget_failures(device, profile, ssid);
+            self.key_worked(profile);
         }
         if !ours { return; }
         let Some(attempt) = self.attempts.remove(device) else { return };
@@ -903,6 +904,14 @@ impl Worker {
             let saved = key.ap_path == device && (key.connection_path == profile || profiles.iter().any(|p| p.path == key.connection_path && Some(&p.ssid) == ssid.as_ref()));
             !saved && unsaved.as_ref() != Some(&key.ap_path)
         });
+    }
+
+    /// The profile's key has just worked. NetworkManager stamps its `timestamp` now; the last picture gets the same at once, so a
+    /// refusal that comes before the next read (the menu is closed) knows the key was good. The next read replaces it whole.
+    fn key_worked(&mut self, profile: &str) {
+        if let Some(saved) = self.raw.profiles.iter_mut().find(|p| p.path == profile && p.timestamp == 0) {
+            saved.timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs());
+        }
     }
 
     fn failed(&mut self, device: &str, old: u32, reason: u32) {

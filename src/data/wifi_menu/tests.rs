@@ -988,6 +988,26 @@ fn a_connection_forgets_the_networks_earlier_errors() {
     assert_eq!(row_named(&s, "Beta").last_error.as_deref(), Some("refused"));
 }
 
+/// A new network connects while the menu is closed: the refusal of its changed key knows the key had worked, with no read between.
+#[test]
+fn a_key_that_worked_while_the_menu_was_closed_is_proven() {
+    let mut data = sae_beta();
+    data.profiles[1].timestamp = 0;
+    let fake = Arc::new(Fake::new(data.clone()));
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    wait_for(&handle, |s| s.rows.len() == 3);
+    let mut going = beta_going(50);
+    going.profiles[1].timestamp = 0;
+    fake.state(going.clone(), 40, 30, 0);
+    fake.state(connected(going.clone()), 100, 90, 0);
+    fake.state(going, 40, 30, 0);
+    fake.wpa(WpaFact::PskMismatch);
+    let actions = wait_actions(&fake, 2);
+    assert!(actions.iter().any(|a| matches!(a, NmAction::Deactivate { .. })), "{actions:?}");
+    assert!(actions.iter().any(|a| matches!(a, NmAction::BlockAutoconnect { connection } if connection == "/C/2")), "{actions:?}");
+    wait_for(&handle, |s| s.last_failure.as_ref().is_some_and(|f| f.key_proven));
+}
+
 /// The fixture with "Alpha" connected; its profile keeps a WPA key unless `secret_key` is changed.
 fn connected_alpha() -> NmData {
     let mut data = fixture();
