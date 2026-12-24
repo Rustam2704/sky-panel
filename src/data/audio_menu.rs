@@ -21,7 +21,7 @@ pub struct AudioMenuSnapshot {
     pub sinks: Vec<AudioDevice>, pub default_sink: String,
     pub sources: Vec<AudioDevice>, pub default_source: String,
     pub keysound: bool,
-    /// Whether the sound server HAS the echo cancellation module; the saved switch is only what is wanted.
+    /// Whether the sound server HAS the panel's echo cancellation module; the saved switch is only what is wanted.
     pub echo: bool,
     /// The last executed slider command of the output (0) and of the microphone (1), with the worker's own reading.
     pub settled: [Option<Settled>; 2],
@@ -106,6 +106,12 @@ fn stream_ids(output: &str) -> impl Iterator<Item = &str> {
     output.lines().filter_map(|line| line.split_whitespace().next())
 }
 
+/// The panel's own echo cancellation devices. The source's name in a module's arguments is also what tells the panel's module from
+/// one that somebody else loaded: the server keeps no other word of who loaded it.
+const ECHO_SOURCE: &str = "echo-cancel-source";
+const ECHO_SINK: &str = "echo-cancel-sink";
+const ECHO_SOURCE_ARG: &str = "source_name=echo-cancel-source";
+
 struct Worker {
     bus: Arc<dyn AudioBus>, latest: Arc<Mutex<AudioMenuSnapshot>>,
     wake: Box<dyn Fn() + Send>, snapshot: AudioMenuSnapshot,
@@ -188,20 +194,24 @@ impl Worker {
 
     fn remember_echo_defaults(&mut self) {
         if self.previous_sink.is_none() {
-            self.previous_sink = (!self.snapshot.default_sink.is_empty() && self.snapshot.default_sink != "echo-cancel-sink")
+            self.previous_sink = (!self.snapshot.default_sink.is_empty() && self.snapshot.default_sink != ECHO_SINK)
                 .then(|| self.snapshot.default_sink.clone());
         }
         if self.previous_source.is_none() {
-            self.previous_source = (!self.snapshot.default_source.is_empty() && self.snapshot.default_source != "echo-cancel-source")
+            self.previous_source = (!self.snapshot.default_source.is_empty() && self.snapshot.default_source != ECHO_SOURCE)
                 .then(|| self.snapshot.default_source.clone());
         }
     }
 
-    /// The ids of the server's echo cancellation modules; `None` when the server did not answer.
+    /// The ids of the panel's echo cancellation modules on the server (`id TAB name TAB arguments`); `None` when the server did not
+    /// answer. A module of somebody else's is not the panel's to unload, and the switch does not show it as its own.
     fn echo_modules(&mut self) -> Option<Vec<String>> {
         let modules = self.run_command("list-modules", "pactl", &["list", "short", "modules"])?;
-        Some(modules.lines().filter(|line| line.contains("module-echo-cancel"))
-            .filter_map(|line| line.split('\t').next()).map(str::to_string).collect())
+        Some(modules.lines().filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (id, name, args) = (fields.next()?, fields.next()?, fields.next()?);
+            (name == "module-echo-cancel" && args.split_whitespace().any(|arg| arg == ECHO_SOURCE_ARG)).then(|| id.to_string())
+        }).collect())
     }
 
     /// What the server has now; an unanswered question keeps the previous fact, as in `read_devices`.
@@ -220,14 +230,14 @@ impl Worker {
             let load = loaded.is_empty();
             if load && self.run_command("load-echo", "pactl", &[
                     "load-module", "module-echo-cancel", "aec_method=webrtc",
-                    "source_name=echo-cancel-source", "sink_name=echo-cancel-sink",
+                    ECHO_SOURCE_ARG, "sink_name=echo-cancel-sink",
                     "source_properties=device.description=Microphone-echo-cancelled",
                     "sink_properties=device.description=Speakers-echo-cancelled",
                 ]).is_none() { return; }
             self.snapshot.echo = true;
             if asked || load {
-                let _ = self.run_command("echo-default-source", "pactl", &["set-default-source", "echo-cancel-source"]);
-                let _ = self.run_command("echo-default-sink", "pactl", &["set-default-sink", "echo-cancel-sink"]);
+                let _ = self.run_command("echo-default-source", "pactl", &["set-default-source", ECHO_SOURCE]);
+                let _ = self.run_command("echo-default-sink", "pactl", &["set-default-sink", ECHO_SINK]);
             }
         } else {
             let mut left = false;
@@ -381,10 +391,13 @@ mod device_event_tests {
     use super::*;
 
     struct FakeBus { state: Mutex<FakeState> }
-    struct FakeState { echo: bool, loaded: bool, fail_load: bool, fail_list: bool, sink: String, source: String, sink_reads: usize, selected: usize }
+    const OWN: &str = "7\tmodule-echo-cancel\taec_method=webrtc source_name=echo-cancel-source sink_name=echo-cancel-sink\t\n";
+    const FOREIGN: &str = "9\tmodule-echo-cancel\taec_method=webrtc\t\n";
+
+    struct FakeState { echo: bool, loaded: bool, foreign: bool, unloaded: Vec<String>, fail_load: bool, fail_list: bool, sink: String, source: String, sink_reads: usize, selected: usize }
 
     impl FakeBus {
-        fn new() -> Self { Self { state: Mutex::new(FakeState { echo: false, loaded: false, fail_load: false, fail_list: false,
+        fn new() -> Self { Self { state: Mutex::new(FakeState { echo: false, loaded: false, foreign: false, unloaded: Vec::new(), fail_load: false, fail_list: false,
             sink: "speakers".into(), source: "microphone".into(), sink_reads: 0, selected: 0 }) } }
     }
 
@@ -397,11 +410,15 @@ mod device_event_tests {
                 ["get-default-sink"] => Ok(s.sink.clone()),
                 ["get-default-source"] => Ok(s.source.clone()),
                 ["list", "short", "modules"] if s.fail_list => Err("no answer".into()),
-                ["list", "short", "modules"] => Ok(if s.loaded { "7\tmodule-echo-cancel\n" } else { "" }.into()),
+                ["list", "short", "modules"] => Ok([(s.foreign, FOREIGN), (s.loaded, OWN)].iter().filter(|(there, _)| *there).map(|(_, line)| *line).collect()),
                 ["load-module", "module-echo-cancel", ..] => {
                     if s.fail_load { Err("load failed".into()) } else { s.loaded = true; Ok("7".into()) }
                 }
-                ["unload-module", "7"] => { s.loaded = false; Ok(String::new()) }
+                ["unload-module", id] => {
+                    s.unloaded.push((*id).into());
+                    if *id == "7" { s.loaded = false; } else { s.foreign = false; }
+                    Ok(String::new())
+                }
                 ["set-default-sink", name] => { s.selected += 1; s.sink = (*name).into(); Ok(String::new()) }
                 ["set-default-source", name] => { s.source = (*name).into(); Ok(String::new()) }
                 _ => Ok(String::new()),
@@ -490,6 +507,23 @@ mod device_event_tests {
         w.handle(Message::Connected);
         assert!(w.snapshot.echo);
         assert_eq!(bus.state.lock().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn a_module_of_somebody_else_is_neither_unloaded_nor_shown_as_the_panels() {
+        let bus = Arc::new(FakeBus::new());
+        bus.state.lock().unwrap().foreign = true;
+        let mut w = worker(Arc::clone(&bus));
+        w.handle(Message::Connected);
+        w.handle(Message::Visible(true));
+        assert!(!w.snapshot.echo);
+        assert!(bus.state.lock().unwrap().unloaded.is_empty());
+        w.command(AudioCommand::SetEcho(true));
+        assert!(w.snapshot.echo && bus.state.lock().unwrap().loaded, "the panel's own is loaded beside it");
+        w.command(AudioCommand::SetEcho(false));
+        let s = bus.state.lock().unwrap();
+        assert!(!w.snapshot.echo && s.foreign);
+        assert_eq!(s.unloaded, ["7"]);
     }
 
     #[test]

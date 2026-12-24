@@ -162,7 +162,7 @@ fn echo_loads_once_and_unloads_every_module() {
         &["pactl", "set-default-source", "echo-cancel-source"],
         &["pactl", "set-default-sink", "echo-cancel-sink"],
     ]));
-    bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\n12\tmodule-echo-cancel\n");
+    bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n12\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n");
     // a new connection with the module already there asks and changes nothing
     worker.handle(Message::Connected);
     assert_eq!(bus.calls()[4..], argv(&[&["pactl", "list", "short", "modules"]]));
