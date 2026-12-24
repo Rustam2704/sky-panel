@@ -686,6 +686,28 @@ fn a_failure_while_the_menu_is_closed_opens_no_key_line() {
     assert_eq!(menu.expanded, Some(Expanded::Password(key)));
 }
 
+/// A refusal on the Bluetooth page opens no line that cannot be seen: the line opens with the Wi-Fi page, and only once.
+#[test]
+fn a_failure_on_the_bluetooth_page_opens_its_key_line_on_the_wifi_page() {
+    let mut network = row("Gamma");
+    network.state = WifiState::Failed("status:wrong_key".into());
+    network.asks_key = true;
+    let key = network.key.clone();
+    let mut menu = WifiPopup::default();
+    put_up(&mut menu);
+    menu.activate(Hit::Tab(Tab::Bluetooth));
+    menu.snapshot = on(vec![network]);
+    menu.refresh();
+    assert_eq!((menu.menu_state(), &menu.expanded), (MenuState::Open, &None));
+    menu.activate(Hit::Tab(Tab::Wifi));
+    assert_eq!(menu.expanded, Some(Expanded::Password(key)));
+    menu.collapse();
+    menu.activate(Hit::Tab(Tab::Bluetooth));
+    menu.refresh();
+    menu.activate(Hit::Tab(Tab::Wifi));
+    assert_eq!(menu.expanded, None, "the user closed it");
+}
+
 /// A network that would not take its key gets its key line open at once, and once per failure: closing it is respected.
 #[test]
 fn a_failure_that_asks_for_the_key_opens_the_key_line_once() {

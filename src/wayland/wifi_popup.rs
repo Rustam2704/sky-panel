@@ -367,7 +367,8 @@ impl WifiPopup {
     }
 
     /// A network that would not take the key it was given while the menu was open ([`WifiRow::asks_key`]) gets its key line at
-    /// once, once per failure. With the menu closed the last picture may not yet know of the closing: what it asks for counts as asked.
+    /// once, once per failure. On the Bluetooth page the line could not be seen: it waits for the Wi-Fi page. With the menu closed
+    /// the last picture may not yet know of the closing: what it asks for counts as asked.
     ///
     /// [`WifiRow::asks_key`]: crate::data::wifi_menu::WifiRow::asks_key
     fn ask_key(&mut self) {
@@ -375,7 +376,8 @@ impl WifiPopup {
         self.key_asked.retain(|k| check.contains(k));
         if self.open.is_none() {
             self.key_asked = check;
-        } else if self.expanded.is_none()
+        } else if self.tab == Tab::Wifi
+            && self.expanded.is_none()
             && let Some(key) = check.into_iter().find(|k| !self.key_asked.contains(k))
         {
             self.key_asked.push(key.clone());
@@ -497,6 +499,7 @@ impl WifiPopup {
                 self.collapse();
                 self.tab = tab;
                 self.scroll = 0.0;
+                self.ask_key();
             }
             Hit::Gear => return After::Run(vec!["systemsettings".into(), if self.tab == Tab::Bluetooth { "kcm_bluetooth" } else { "kcm_networkmanagement" }.into()]),
             Hit::WifiSwitch => self.command(WifiCommand::SetWireless(!on)),
