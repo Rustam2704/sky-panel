@@ -27,17 +27,22 @@
 //! whole file is replaced at once, so the two are never apart. A snapshot without the journal line (an older build's) is applied whole.
 //!
 //! Cancel is a three-way undo per JSON field, because somebody may write `panel.json` past the window (`sky-panel set`, an editor)
-//! and that edit must stay while the trial's go. The journal keeps, for every field the trial changed (a JSON pointer; an array is one
-//! field), the value `before` and the value the trial `wrote` last, "absent" included. It is updated under `panel.lock` before each
+//! and that edit must stay while the trial's go. The journal keeps, for every field the trial changed (a JSON pointer), the value
+//! `before` and the value the trial `wrote` last, "absent" included. It is updated under `panel.lock` before each
 //! text of the trial replaces `panel.json`. While nobody else wrote the file, the kept bytes go back exactly. Otherwise a field that
 //! still holds what the trial wrote gets its `before`, and every other field stays. A field somebody else wrote and a later trial edit
 //! covered goes back to theirs. The journal also keeps the fields as they were before its last update and the fingerprints of the two
 //! texts of that write, so a kill between the journal and `panel.json` is recognised. A `panel.json` that is gone or is not a JSON
 //! object is somebody else's last word: it stays, with a line in the log.
+//!
+//! An array is one field, except a keyed list (`items`): every element is an object with an `id`, or else a `kind`, and no two have the
+//! same. Its elements are fields by these keys (`/items/id:a/visible`, `/items/kind:clock`), and so is their order (`/items/order`,
+//! the list of the keys). The order still holds what the trial wrote while the elements that both have stand as the trial left them.
 //! [`restore_trial_backup`] is that undo; it is idempotent and is run by the window that closes a dirty session and by whoever sees that
 //! no window is alive: the panel the moment the window ends (`settingswin::restore_when_the_window_ends`), the start of the next window,
 //! the start of the panel (`settingswin::restore_after_dead_window`).
 
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -58,6 +63,8 @@ const TAG_JOURNAL: u8 = b'M';
 const TAG_FILE: u8 = b'F';
 /// First (and only) byte of the kept copy when there was no `panel.json`.
 const TAG_ABSENT: u8 = b'A';
+/// The last key of the path of a keyed list's order; an element's key has a colon and cannot be it.
+const ORDER: &str = "order";
 
 /// `Send`: the Icons page runs `apps` on a worker thread with a runner of the same factory.
 type RunFn = Box<dyn FnMut(&[String]) -> Outcome + Send>;
@@ -227,15 +234,52 @@ fn keys(path: &str) -> Vec<String> {
     path.split('/').skip(1).map(|key| key.replace("~1", "/").replace("~0", "~")).collect()
 }
 
-fn at<'a>(doc: &'a Doc, keys: &[String]) -> Option<&'a Doc> {
-    keys.iter().try_fold(doc, |value, key| value.get(key))
+/// What names an element of a list: its `id`, or else its `kind`.
+fn element_key(element: &Doc) -> Option<String> {
+    let text = |key: &str| element.get(key).and_then(Doc::as_str);
+    text("id").map(|id| format!("id:{id}")).or_else(|| text("kind").map(|kind| format!("kind:{kind}")))
 }
 
-/// Sets (or with `None` removes) the value at `keys`. Missing objects on the way are made; a value that is not an object is not
-/// written over.
+/// The keys of a list's elements in their order; none when the list is not keyed (an element without a key, two with one key).
+fn list_keys(list: &[Doc]) -> Option<Vec<String>> {
+    let mut found = Vec::with_capacity(list.len());
+    for element in list {
+        let key = element_key(element)?;
+        if found.contains(&key) {
+            return None;
+        }
+        found.push(key);
+    }
+    Some(found)
+}
+
+/// The value at `keys`. In a keyed list a key names an element, and [`ORDER`] the list of the elements' keys.
+fn at<'a>(doc: &'a Doc, keys: &[String]) -> Option<Cow<'a, Doc>> {
+    let mut value = doc;
+    for (i, key) in keys.iter().enumerate() {
+        value = match value {
+            Doc::List(list) => {
+                let found = list_keys(list)?;
+                if key == ORDER {
+                    return (i + 1 == keys.len()).then(|| Cow::Owned(Doc::List(found.into_iter().map(Doc::Str).collect())));
+                }
+                &list[found.iter().position(|k| k == key)?]
+            }
+            _ => value.get(key)?,
+        };
+    }
+    Some(Cow::Borrowed(value))
+}
+
+/// Sets (or with `None` removes) the value at `keys`. Missing objects on the way are made; a value that is neither an object nor a
+/// keyed list is not written over.
 fn put(doc: &mut Doc, keys: &[String], value: Option<Doc>) {
-    let Doc::Object(object) = doc else { return };
     let Some((key, rest)) = keys.split_first() else { return };
+    let object = match doc {
+        Doc::Object(object) => object,
+        Doc::List(list) => return put_in_list(list, key, rest, value),
+        _ => return,
+    };
     let found = object.iter().position(|(k, _)| k == key);
     if !rest.is_empty() {
         if let Some(i) = found {
@@ -257,7 +301,35 @@ fn put(doc: &mut Doc, keys: &[String], value: Option<Doc>) {
     }
 }
 
-/// The paths at which two documents differ. Objects are compared key by key (so is a non-empty object with an absent one); an array, a
+/// [`put`] into a keyed list. An element that is not there is added at the end. A new order puts the elements it names first, in its
+/// order, and the others after them as they stand.
+fn put_in_list(list: &mut Vec<Doc>, key: &str, rest: &[String], value: Option<Doc>) {
+    let Some(found) = list_keys(list) else { return };
+    if key == ORDER {
+        let Some(Doc::List(order)) = value else { return };
+        let mut left: Vec<(String, Doc)> = found.into_iter().zip(std::mem::take(list)).collect();
+        for wanted in order.iter().filter_map(Doc::as_str) {
+            if let Some(i) = left.iter().position(|(k, _)| k == wanted) {
+                list.push(left.remove(i).1);
+            }
+        }
+        list.extend(left.into_iter().map(|(_, element)| element));
+        return;
+    }
+    match (found.iter().position(|k| k == key), value) {
+        (Some(i), value) if !rest.is_empty() => put(&mut list[i], rest, value),
+        (None, _) if !rest.is_empty() => {}
+        (Some(i), Some(value)) => list[i] = value,
+        (Some(i), None) => {
+            list.remove(i);
+        }
+        (None, Some(value)) => list.push(value),
+        (None, None) => {}
+    }
+}
+
+/// The paths at which two documents differ. Objects are compared key by key (so is a non-empty object with an absent one), keyed lists
+/// element by element and by their order (an element on one side only is one path); any other array, a
 /// scalar, an empty object against nothing and an object against another kind of value are one value.
 fn differences(path: &str, old: Option<&Doc>, new: Option<&Doc>, out: &mut Vec<String>) {
     let below = |key: &str| format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
@@ -270,6 +342,25 @@ fn differences(path: &str, old: Option<&Doc>, new: Option<&Doc>, out: &mut Vec<S
                 differences(&below(key), Some(value), None, out);
             }
         }
+        (Some(Doc::List(a)), Some(Doc::List(b))) => match (list_keys(a), list_keys(b)) {
+            (Some(in_a), Some(in_b)) => {
+                for (key, value) in in_b.iter().zip(b) {
+                    match in_a.iter().position(|k| k == key) {
+                        Some(i) => differences(&below(key), Some(&a[i]), Some(value), out),
+                        None => out.push(below(key)),
+                    }
+                }
+                out.extend(in_a.iter().filter(|key| !in_b.contains(key)).map(|key| below(key)));
+                if in_a != in_b {
+                    out.push(below(ORDER));
+                }
+            }
+            _ => {
+                if compact(old) != compact(new) {
+                    out.push(path.to_string());
+                }
+            }
+        },
         (None, Some(Doc::Object(object))) | (Some(Doc::Object(object)), None) if !object.is_empty() => {
             for (key, value) in object {
                 let value = Some(value);
@@ -290,11 +381,24 @@ fn same(a: &Doc, b: &Doc) -> bool {
     out.is_empty()
 }
 
+/// The value at `keys` is still the one the trial wrote. For the order of a keyed list: the elements that both the list and the
+/// trial's order have stand in the trial's order; one added or removed since says nothing about the order.
+fn holds(doc: &Doc, keys: &[String], wrote: Option<&str>) -> bool {
+    let now = at(doc, keys);
+    let order = keys.split_last().filter(|(last, outer)| *last == ORDER && matches!(at(doc, outer).as_deref(), Some(Doc::List(_))));
+    if order.is_some()
+        && let (Some(Doc::List(now)), Some(Ok(Doc::List(wrote)))) = (now.as_deref(), wrote.map(pyvalue::parse))
+    {
+        return now.iter().filter(|key| wrote.contains(key)).eq(wrote.iter().filter(|key| now.contains(key)));
+    }
+    compact(now.as_deref()).as_deref() == wrote
+}
+
 /// Puts the field's `before` back into `doc` when the value there is still the one the trial wrote. An object that a removal leaves
 /// empty and that `base` does not have goes too.
 fn revert(doc: &mut Doc, field: &Field, base: &Doc) {
     let keys = keys(&field.path);
-    if compact(at(doc, &keys)) != field.wrote {
+    if !holds(doc, &keys, field.wrote.as_deref()) {
         return;
     }
     let before = field.before.as_deref().and_then(|text| pyvalue::parse(text).ok());
@@ -308,10 +412,19 @@ fn revert(doc: &mut Doc, field: &Field, base: &Doc) {
     }
     for end in (1..keys.len()).rev() {
         let outer = &keys[..end];
-        if !matches!(at(doc, outer), Some(Doc::Object(object)) if object.is_empty()) || at(base, outer).is_some() {
+        if !matches!(at(doc, outer).as_deref(), Some(Doc::Object(object)) if object.is_empty()) || at(base, outer).is_some() {
             break;
         }
         put(doc, outer, None);
+    }
+}
+
+/// [`revert`] of every field, the orders last: an element that another field brings back is then there to be put in its place.
+fn revert_all<'a>(doc: &mut Doc, fields: impl Iterator<Item = &'a Field>, base: &Doc) {
+    let mut fields: Vec<&Field> = fields.collect();
+    fields.sort_by_key(|field| keys(&field.path).last().is_some_and(|key| key == ORDER));
+    for field in fields {
+        revert(doc, field, base);
     }
 }
 
@@ -327,9 +440,9 @@ fn lies_below(path: &str, outer: &str) -> bool {
 fn fold(fields: &mut Vec<Field>, path: String, now: &Doc, next: &Doc, base: &Doc) {
     if let Some(i) = fields.iter().position(|field| lies_below(&path, &field.path)) {
         let outer = keys(&fields[i].path);
-        let new = compact(at(next, &outer));
+        let new = compact(at(next, &outer).as_deref());
         // the second condition: another path of this same write brought the entry up to date already
-        if fields[i].wrote == compact(at(now, &outer)) || fields[i].wrote == new {
+        if holds(now, &outer, fields[i].wrote.as_deref()) || fields[i].wrote == new {
             fields[i].wrote = new;
             return;
         }
@@ -337,19 +450,17 @@ fn fold(fields: &mut Vec<Field>, path: String, now: &Doc, next: &Doc, base: &Doc
     }
     let here = keys(&path);
     let mut earlier = now.clone();
-    for field in fields.iter().filter(|field| lies_below(&field.path, &path)) {
-        revert(&mut earlier, field, base);
-    }
+    revert_all(&mut earlier, fields.iter().filter(|field| lies_below(&field.path, &path)), base);
     fields.retain(|field| !lies_below(&field.path, &path));
-    let wrote = compact(at(next, &here));
+    let wrote = compact(at(next, &here).as_deref());
     match fields.iter_mut().find(|field| field.path == path) {
         Some(field) => {
-            if field.wrote != compact(at(now, &here)) {
-                field.before = compact(at(&earlier, &here));
+            if !holds(now, &here, field.wrote.as_deref()) {
+                field.before = compact(at(&earlier, &here).as_deref());
             }
             field.wrote = wrote;
         }
-        None => fields.push(Field { before: compact(at(&earlier, &here)), path, wrote }),
+        None => fields.push(Field { before: compact(at(&earlier, &here).as_deref()), path, wrote }),
     }
 }
 
@@ -474,9 +585,7 @@ fn undo_fields(dir: &Path, current: Option<&[u8]>, original: Option<&[u8]>, fiel
     };
     let base = document(original);
     let mut result = now.clone();
-    for field in fields {
-        revert(&mut result, field, &base);
-    }
+    revert_all(&mut result, fields.iter(), &base);
     if same(&now, &result) {
         return Ok(Settled::Left);
     }
@@ -1149,8 +1258,12 @@ pub mod tests {
         assert_eq!(read_json(&dir), serde_json::json!({"items": [], "look": {"light": "#445566"}}));
     }
 
+    fn item_of<'a>(panel: &'a Value, id: &str) -> Option<&'a Value> {
+        panel["items"].as_array()?.iter().find(|it| it["id"] == serde_json::json!(id))
+    }
+
     #[test]
-    fn items_changed_by_both_stay_as_outside_left_them_and_other_fields_are_undone() {
+    fn items_changed_by_both_are_undone_one_by_one() {
         // two items of a kind there may be many of (of `sni`, as of a built-in kind, panel.json keeps the first only)
         let initial = r##"{"items": [{"kind": "command", "id": "a", "exec": "true"}, {"kind": "command", "id": "b", "exec": "true"}], "look": {"accent": "#abcdef"}}"##;
         let (mut s, dir) = temp_session(Some(initial));
@@ -1160,10 +1273,92 @@ pub mod tests {
         s.close();
         let j = read_json(&dir);
         assert_eq!(j["look"]["accent"], serde_json::json!("#abcdef"));
-        let items = j["items"].as_array().cloned().unwrap_or_default();
-        for id in ["a", "b"] {
-            let item = items.iter().find(|it| it["id"] == serde_json::json!(id));
-            assert_eq!(item.map(|it| it["visible"].clone()), Some(serde_json::json!(false)), "{id}");
+        assert_ne!(item_of(&j, "a").map(|it| it["visible"].clone()), Some(serde_json::json!(false)));
+        assert_eq!(item_of(&j, "b").map(|it| it["visible"].clone()), Some(serde_json::json!(false)));
+    }
+
+    /// A `panel.json` of command items, each an id, its command and whether it is shown.
+    fn commands(items: &[(&str, &str, bool)]) -> String {
+        let items: Vec<Value> =
+            items.iter().map(|&(id, exec, visible)| serde_json::json!({"kind": "command", "id": id, "exec": exec, "visible": visible})).collect();
+        serde_json::json!({"items": items}).to_string()
+    }
+
+    /// Cancel after the trial wrote `trials` one by one and somebody else then wrote `theirs`, against what is `expected`.
+    fn assert_cancel(original: &str, trials: &[&str], theirs: &str, expected: &str) {
+        let (s, dir) = temp_session(Some(original));
+        std::mem::forget(s);
+        let cfg = dir.join("sky-desktop");
+        assert_eq!(take_backup(&cfg).ok(), Some(true));
+        for trial in trials {
+            assert!(record_trial_text(&cfg, trial.as_bytes()).is_ok());
+            std::fs::write(cfg.join("panel.json"), trial).unwrap_or_default();
+        }
+        std::fs::write(cfg.join("panel.json"), theirs).unwrap_or_default();
+        assert!(restore_trial_backup(&cfg).is_ok());
+        assert_eq!(read_json(&dir), serde_json::from_str::<Value>(expected).unwrap_or_default());
+    }
+
+    #[test]
+    fn another_field_of_the_item_the_trial_changed_stays_as_somebody_else_left_it() {
+        assert_cancel(
+            &commands(&[("a", "true", true)]),
+            &[&commands(&[("a", "true", false)])],
+            &commands(&[("a", "date", false)]),
+            &commands(&[("a", "date", true)]),
+        );
+    }
+
+    #[test]
+    fn a_field_of_an_item_that_somebody_else_wrote_last_stays_theirs() {
+        let theirs = commands(&[("a", "date", true)]);
+        assert_cancel(&commands(&[("a", "true", true)]), &[&commands(&[("a", "false", true)])], &theirs, &theirs);
+    }
+
+    #[test]
+    fn the_trials_order_goes_back_and_somebody_elses_field_of_an_item_stays() {
+        assert_cancel(
+            &commands(&[("a", "true", true), ("b", "true", true), ("c", "true", true)]),
+            &[&commands(&[("c", "true", true), ("a", "true", true), ("b", "true", true)])],
+            &commands(&[("c", "true", true), ("a", "date", true), ("b", "true", true)]),
+            &commands(&[("a", "date", true), ("b", "true", true), ("c", "true", true)]),
+        );
+    }
+
+    #[test]
+    fn an_item_the_trial_removed_is_back_at_its_place() {
+        let original = commands(&[("a", "true", true), ("b", "true", true), ("c", "true", true)]);
+        let theirs = commands(&[("a", "true", true), ("c", "true", false)]);
+        let expected = commands(&[("a", "true", true), ("b", "true", true), ("c", "true", false)]);
+        assert_cancel(&original, &[&commands(&[("a", "true", true), ("c", "true", true)])], &theirs, &expected);
+        // the order was in the journal before the removal
+        let reordered = commands(&[("c", "true", true), ("a", "true", true), ("b", "true", true)]);
+        let removed = commands(&[("c", "true", true), ("a", "true", true)]);
+        let theirs = commands(&[("c", "true", false), ("a", "true", true)]);
+        assert_cancel(&original, &[&reordered, &removed], &theirs, &expected);
+    }
+
+    #[test]
+    fn an_item_the_trial_added_goes_and_somebody_elses_order_stays() {
+        assert_cancel(
+            &commands(&[("a", "true", true), ("b", "true", true)]),
+            &[&commands(&[("a", "true", true), ("b", "true", true), ("x", "true", true)])],
+            &commands(&[("b", "true", true), ("a", "true", true), ("x", "true", true)]),
+            &commands(&[("b", "true", true), ("a", "true", true)]),
+        );
+    }
+
+    #[test]
+    fn a_list_with_two_equal_keys_and_a_list_of_strings_are_one_value() {
+        for (old, new) in [
+            (r#"{"l": [{"id": "a"}, {"id": "a"}]}"#, r#"{"l": [{"id": "a", "n": 1}, {"id": "a"}]}"#),
+            (r#"{"l": ["a", "b"]}"#, r#"{"l": ["b", "a"]}"#),
+        ] {
+            let (old, new) = (pyvalue::parse(old), pyvalue::parse(new));
+            assert!(old.is_ok() && new.is_ok());
+            let mut changed = Vec::new();
+            differences("", old.as_ref().ok(), new.as_ref().ok(), &mut changed);
+            assert_eq!(changed, ["/l"]);
         }
     }
 
