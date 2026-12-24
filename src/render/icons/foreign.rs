@@ -3,9 +3,12 @@
 //! the rasteriser, which panic, ask for terabytes or never end on some of them, run in a process of their own, the worker.
 //!
 //! [`picture`] is the one way in. It waits for the answer of the worker (`sky-panel picture-worker`, [`worker_main`]), which draws with
-//! the same [`draw`] this process would. A file the worker dies of, or does not finish within [`TIME`] of processor time, is no picture
-//! and is not tried again as long as its content is the same. A program that has not named a worker ([`use_worker`]: the programs that
-//! take this library) and one whose worker does not start draw in their own process.
+//! the same [`draw`] this process would. A file the worker dies of is no picture and is not tried again as long as its content is the
+//! same. One it does not finish within [`TIME`] of processor time is none at that size and is tried again only where it is a quarter
+//! of the work or less. A worker that got no processor time for it (a busy machine) says nothing of the file. A program that has not
+//! named a worker ([`use_worker`]: the programs that take this library) and one whose worker does not start draw in their own process;
+//! a worker that did not start is tried again later, when a picture is asked for, after a wait that doubles. A picture a worker was
+//! lost on is not drawn in this process.
 //!
 //! The two speak over a socket, the worker's standard input; numbers are little endian:
 //!
@@ -85,6 +88,10 @@ impl Ask<'_> {
     fn within_limits(&self) -> bool {
         within_limits(self.kind, self.size, self.bytes.len())
     }
+
+    fn pixels(&self) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1)
+    }
 }
 
 fn within_limits(kind: Kind, (w, h): (u32, u32), length: usize) -> bool {
@@ -159,8 +166,11 @@ pub const COMMAND: &str = "picture-worker";
 /// What the worker says first.
 const READY: &[u8; 8] = b"pictures";
 /// How long the panel waits for the worker's first word, and for each answer. Not what ends a picture that takes for ever: the worker's
-/// own [`TIME`] does, which a busy machine does not shorten.
-const WAIT: Duration = Duration::from_secs(3);
+/// own [`TIME`] does, which a busy machine does not shorten. It is longer than [`TIME`], so a worker that is late and has not worked
+/// for most of that time was kept from the processor, and its lateness is not the file's.
+const WAIT: Duration = Duration::from_secs(5);
+/// The longest wait before a worker that did not start is tried again, in waits for an answer.
+const AGAIN_MOST: u32 = 64;
 
 /// The pictures drawn last that are kept for the next time they are asked for: a menu asks for those of its rows at every repaint.
 const KEPT: usize = 64;
@@ -232,36 +242,55 @@ impl Drawn {
     }
 }
 
+/// A file that is no picture.
+struct Refused {
+    content: Content,
+    /// asked for with more pixels than this, it is not tried; 0: at no size
+    over: u64,
+}
+
+/// The worker did not start or did not say its first word.
+struct Failed {
+    at: Instant,
+    /// how many times in a row
+    times: u32,
+}
+
 struct Pictures {
     program: PathBuf,
     wait: Duration,
     worker: Option<Worker>,
-    /// it did not start or did not say its first word: it is not tried again
-    failed: bool,
+    /// until it starts again; meanwhile the pictures are drawn in this process
+    failed: Option<Failed>,
     /// the keys are drawn anew in each process: nobody can make a file that is taken for another one
     hasher: RandomState,
-    refused: VecDeque<Content>,
+    refused: VecDeque<Refused>,
     /// the one asked for last is at the back
     drawn: VecDeque<Drawn>,
 }
 
 impl Pictures {
     fn new(program: PathBuf, wait: Duration) -> Pictures {
-        Pictures { program, wait, worker: None, failed: false, hasher: RandomState::new(), refused: VecDeque::new(), drawn: VecDeque::new() }
+        Pictures { program, wait, worker: None, failed: None, hasher: RandomState::new(), refused: VecDeque::new(), drawn: VecDeque::new() }
     }
 
     fn ask(&mut self, ask: &Ask, from: &Path) -> Answer {
         let content = Content { hash: self.hasher.hash_one(ask.bytes), length: ask.bytes.len() };
-        if self.refused.contains(&content) {
+        let pixels = ask.pixels();
+        if self.refused.iter().any(|refused| refused.content == content && pixels > refused.over) {
             return Answer::Picture(None);
         }
         if let Some(picture) = self.kept(content, ask) {
             return Answer::Picture(picture);
         }
+        let file = from.display().to_string();
         // once more with a new worker when the first was ended from outside
-        for _ in 0..2 {
+        for again in [false, true] {
             let wait = self.wait;
-            let Some(worker) = self.ready_worker() else { return Answer::NoWorker };
+            let Some(worker) = self.ready_worker() else {
+                // what a worker was lost on is not drawn here: it may be what ended that worker
+                return if again { Answer::Picture(None) } else { Answer::NoWorker };
+            };
             let failure = match worker.draw(ask, wait) {
                 Ok(picture) => {
                     self.keep(Drawn { content, kind: ask.kind, size: ask.size, picture: picture.clone() });
@@ -269,23 +298,35 @@ impl Pictures {
                 }
                 Err(failure) => failure,
             };
-            let verdict = worker.verdict(&failure);
+            let verdict = worker.verdict(&failure, pixels);
             // at once: the next picture finds a worker that is up
             self.start();
-            let file = from.display().to_string();
             match verdict {
-                Verdict::File(reason) => {
-                    log::warn("picture-refused", &[("file", &file), ("reason", &reason)]);
-                    if self.refused.len() == REFUSED {
-                        self.refused.pop_front();
-                    }
-                    self.refused.push_back(content);
+                Verdict::File { reason, over } => {
+                    log::warn("picture-refused", &[("file", &file), ("reason", &reason), ("pixels", &pixels.to_string()), ("tried-up-to", &over.to_string())]);
+                    self.refuse(content, over);
+                    return Answer::Picture(None);
+                }
+                Verdict::Busy(reason) => {
+                    // not asked again at once: that would be the same wait on the same machine
+                    log::warn("picture-late", &[("file", &file), ("reason", &reason)]);
                     return Answer::Picture(None);
                 }
                 Verdict::Worker(reason) => log::warn("picture-worker-lost", &[("file", &file), ("reason", &reason)]),
             }
         }
         Answer::Picture(None)
+    }
+
+    fn refuse(&mut self, content: Content, over: u64) {
+        if let Some(known) = self.refused.iter_mut().find(|refused| refused.content == content) {
+            known.over = known.over.min(over);
+            return;
+        }
+        if self.refused.len() == REFUSED {
+            self.refused.pop_front();
+        }
+        self.refused.push_back(Refused { content, over });
     }
 
     /// The answer given before to the same question.
@@ -308,11 +349,15 @@ impl Pictures {
         }
     }
 
-    /// A new worker in place of the one there is, if any, which is ended first.
+    /// A new worker in place of the one there is, if any, which is ended first. One that did not start is tried again only after a
+    /// wait that doubles with each failure: asking for a picture is what brings the next try, and no try is made for nothing.
     fn start(&mut self) {
         self.worker = None;
-        if self.failed {
-            return;
+        if let Some(failed) = &self.failed {
+            let wait = self.wait.saturating_mul(AGAIN_MOST.min(1 << (failed.times - 1).min(31)));
+            if failed.at.elapsed() < wait {
+                return;
+            }
         }
         match Worker::start(&self.program) {
             Ok(worker) => self.worker = Some(worker),
@@ -324,8 +369,14 @@ impl Pictures {
         if self.worker.is_none() {
             self.start();
         }
-        if let Err(error) = self.worker.as_mut()?.wait_ready(self.wait) {
-            self.fail(&error);
+        match self.worker.as_mut()?.wait_ready(self.wait) {
+            Ok(true) => {
+                if let Some(failed) = self.failed.take() {
+                    log::info("picture-worker-back", &[("program", &self.program.display().to_string()), ("after-failures", &failed.times.to_string())]);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => self.fail(&error),
         }
         self.worker.as_mut()
     }
@@ -333,8 +384,9 @@ impl Pictures {
     /// A worker that cannot start says nothing of the picture: without this no picture would be drawn at all.
     fn fail(&mut self, error: &io::Error) {
         self.worker = None;
-        self.failed = true;
-        log::error("picture-worker-failed", &[("program", &self.program.display().to_string()), ("error", &error.to_string()), ("pictures", "drawn in this process")]);
+        let times = self.failed.as_ref().map_or(0, |failed| failed.times) + 1;
+        self.failed = Some(Failed { at: Instant::now(), times });
+        log::error("picture-worker-failed", &[("program", &self.program.display().to_string()), ("error", &error.to_string()), ("times", &times.to_string()), ("pictures", "drawn in this process until it starts")]);
     }
 }
 
@@ -356,7 +408,10 @@ enum Failure {
 
 /// Whose fault a failure is.
 enum Verdict {
-    File(String),
+    /// the file's; `over`: with how many pixels at most it may be tried again
+    File { reason: String, over: u64 },
+    /// the machine's, which gave the worker no time to draw
+    Busy(String),
     Worker(String),
 }
 
@@ -368,16 +423,24 @@ impl Worker {
         Ok(Worker { child, socket, ready: false })
     }
 
-    fn wait_ready(&mut self, wait: Duration) -> io::Result<()> {
-        if !self.ready {
-            let mut word = [0; READY.len()];
-            Until::after(&self.socket, wait).read_exact(&mut word)?;
-            if word != *READY {
-                return Err(io::Error::new(ErrorKind::InvalidData, "not a picture worker"));
-            }
-            self.ready = true;
+    /// True: it has said its first word just now.
+    fn wait_ready(&mut self, wait: Duration) -> io::Result<bool> {
+        if self.ready {
+            return Ok(false);
         }
-        Ok(())
+        let mut word = [0; READY.len()];
+        Until::after(&self.socket, wait).read_exact(&mut word)?;
+        if word != *READY {
+            return Err(io::Error::new(ErrorKind::InvalidData, "not a picture worker"));
+        }
+        self.ready = true;
+        Ok(true)
+    }
+
+    /// How long the process has been on a processor so far, by the kernel's count; none where the kernel keeps no such count.
+    fn worked(&self) -> Option<Duration> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/schedstat", self.child.id())).ok()?;
+        stat.split_ascii_whitespace().next()?.parse().ok().map(Duration::from_nanos)
     }
 
     fn draw(&mut self, ask: &Ask, wait: Duration) -> Result<Option<Pixmap>, Failure> {
@@ -390,16 +453,24 @@ impl Worker {
         })
     }
 
-    /// Whose fault it is that this worker, which is ended here, gave no answer.
-    fn verdict(&mut self, failure: &Failure) -> Verdict {
+    /// Whose fault it is that this worker, which is ended here, gave no answer to a picture of `pixels`.
+    fn verdict(&mut self, failure: &Failure, pixels: u64) -> Verdict {
+        let worked = self.worked();
         let ended = self.end();
+        // the work grows with the pixels: a quarter of them is the first size at which the answer may be another one
+        let smaller = (pixels / 4).max(1);
         match failure {
             Failure::NotAsked(error) => Verdict::Worker(format!("did not take the picture: {error}")),
-            Failure::Late(wait) => Verdict::File(format!("not drawn within {wait:?}")),
+            // a worker starts in milliseconds, so nearly all of its time on a processor went to this picture
+            Failure::Late(wait) => match worked {
+                Some(worked) if worked >= TIME / 2 => Verdict::File { reason: format!("not drawn within {wait:?}, {worked:?} of them at work"), over: smaller },
+                Some(worked) => Verdict::Busy(format!("no answer within {wait:?}, and the worker was given {worked:?} of processor time")),
+                None => Verdict::Busy(format!("no answer within {wait:?}")),
+            },
             // a process closes its descriptors after its end is decided: the signal is its own, not the one sent by `end`
             Failure::NoAnswer(error) => match ended.and_then(|status| status.signal()) {
-                Some(libc::SIGPROF) => Verdict::File(format!("not drawn within {TIME:?} of processor time")),
-                Some(signal @ (libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE)) => Verdict::File(format!("the program drawing it died of signal {signal}")),
+                Some(libc::SIGPROF) => Verdict::File { reason: format!("not drawn within {TIME:?} of processor time"), over: smaller },
+                Some(signal @ (libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE)) => Verdict::File { reason: format!("the program drawing it died of signal {signal}"), over: 0 },
                 _ => Verdict::Worker(format!("{error}, {}", ended.map_or("end unknown".to_string(), |status| status.to_string()))),
             },
         }
@@ -540,9 +611,13 @@ fn read_answer(from: &mut impl Read, ask: &Ask) -> io::Result<Option<Pixmap>> {
 // the worker's side
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The processor time of one picture. Measured at 200 x 200 on 24.12.2026 over 72 497 SVG files of the installed themes: half of them take
-/// less than 0.001 s, 99.9 % less than 0.015 s, the slowest (Adwaita `preferences-desktop-appearance-symbolic.svg`, nine masked pictures) 0.78 s.
-const TIME: Duration = Duration::from_secs(1);
+/// The processor time of one picture. Measured on 24.12.2026 over the 81 272 SVG and PNG files of the installed themes: half of them
+/// take less than 0.001 s, 99.9 % less than 0.015 s at 200 x 200. The slowest (Adwaita `preferences-desktop-appearance-symbolic.svg`,
+/// nine masked pictures, and hicolor `xsi-appearance-symbolic.svg`) take 0.26 s at 100 x 100, 0.74 s at 200 x 200 and 1.03 s at
+/// 256 x 256; every other file is under 0.45 s at 256 x 256. So the limit is more than ten times the slowest file at the sizes a panel
+/// draws icons in (up to 128 x 128) and three times at 256 x 256: a processor that runs slower (a power-saving mode) does not make a
+/// good icon into none.
+const TIME: Duration = Duration::from_secs(3);
 /// The memory of the worker: a file that asks for more ends it. Without a limit of its own it would be ended by the system, and that
 /// stops the whole unit (`OOMPolicy=stop`), the panel with it.
 const MEMORY: u64 = 512 * 1024 * 1024;

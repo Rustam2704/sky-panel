@@ -114,9 +114,9 @@ fn children_time() -> Duration {
     time(usage.ru_utime) + time(usage.ru_stime)
 }
 
-/// The limit is one second; the rest is the start of the program.
+/// The limit is three seconds; the rest is the start of the program.
 fn assert_ended_by_its_own_time(took: Duration) {
-    assert!(took > Duration::from_millis(900) && took < Duration::from_millis(2500), "{took:?}");
+    assert!(took > Duration::from_millis(2700) && took < Duration::from_millis(6000), "{took:?}");
 }
 
 /// The worker by itself: its input is the other end of the socket.
@@ -197,7 +197,7 @@ fn a_file_the_drawing_dies_of_is_no_picture_and_the_next_one_is_drawn() {
 }
 
 #[test]
-fn a_file_that_is_never_done_costs_its_second_of_processor_time_once() {
+fn a_file_that_is_never_done_costs_its_processor_time_once() {
     let bench = Bench::new("endless");
     for inside in [TURBULENCE, ARC] {
         let bytes = svg(inside);
@@ -209,6 +209,23 @@ fn a_file_that_is_never_done_costs_its_second_of_processor_time_once() {
         assert!(ask(Kind::SvgFit, (16, 16), bytes.as_bytes()).is_none(), "{inside}");
         assert_eq!(bench.starts(), starts + 1, "known now");
     }
+}
+
+// the work grows with the pixels, so a file that was too much at one size may be a picture at a much smaller one
+#[test]
+fn a_file_not_done_in_time_is_tried_again_only_at_a_quarter_of_the_pixels() {
+    let bench = Bench::new("endless-smaller");
+    let bytes = svg(TURBULENCE);
+    assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none());
+    let starts = bench.starts();
+    for side in [40, 16, 12, 9] {
+        assert!(ask(Kind::SvgStretch, (side, side), bytes.as_bytes()).is_none());
+        assert_eq!(bench.starts(), starts, "{side}: nearly the same work or more, not tried");
+    }
+    assert!(ask(Kind::SvgStretch, (8, 8), bytes.as_bytes()).is_none());
+    assert_eq!(bench.starts(), starts + 1, "a quarter of the pixels: tried, and it is none there too");
+    assert!(ask(Kind::SvgStretch, (8, 8), bytes.as_bytes()).is_none());
+    assert_eq!(bench.starts(), starts + 1, "known now");
 }
 
 #[test]
@@ -246,15 +263,55 @@ fn a_worker_that_ends_or_babbles_in_the_middle_is_not_the_fault_of_the_file() {
     }
 }
 
+// a busy machine: the worker is there and is not given the processor
 #[test]
-fn a_worker_that_does_not_answer_in_time_is_ended_and_the_file_given_up() {
-    let bench = Bench::with("late", "if [ $n = 1 ]; then printf pictures >&0; exec sleep 600; fi", Duration::from_secs(5));
-    let bytes = svg("<rect width='16' height='16'/>");
+fn a_worker_that_was_given_no_time_is_ended_and_says_nothing_of_the_file() {
+    let bench = Bench::with("late", "if [ $n = 1 ]; then printf pictures >&0; exec sleep 600; fi", Duration::from_secs(2));
+    let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
     assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none());
     let first = bench.started()[0];
     // SAFETY: signal 0 only asks whether the process is there.
     assert_eq!(unsafe { libc::kill(first, 0) }, -1, "ended and waited for");
-    assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none(), "not tried again");
+    assert_eq!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).expect("asked again, of the next worker").pixel(8, 8).unwrap().green(), 255);
+    assert_eq!(bench.started().len(), 2);
+}
+
+#[test]
+fn a_worker_that_worked_all_the_time_and_is_late_makes_the_file_no_picture() {
+    let _bench = Bench::with("late-at-work", "if [ $n = 1 ]; then printf pictures >&0; while :; do :; done; fi", Duration::from_secs(4));
+    let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
+    assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none());
+    assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none(), "not tried again, though the next worker is a good one");
+    let other = svg("<rect width='16' height='16' fill='#0000ff'/>");
+    assert_eq!(ask(Kind::SvgStretch, (16, 16), other.as_bytes()).expect("another file").pixel(8, 8).unwrap().blue(), 255);
+}
+
+#[test]
+fn a_worker_that_did_not_start_is_tried_again_later_and_draws_from_then_on() {
+    let wait = Duration::from_millis(400);
+    // the first says nothing and is ended after the wait
+    let bench = Bench::with("again", "if [ $n = 1 ]; then exec sleep 600; fi", wait);
+    let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
+    for side in [16, 17] {
+        assert!(ask(Kind::SvgStretch, (side, side), bytes.as_bytes()).is_some_and(|got| Some(got) == rasterize_svg(bytes.as_bytes(), side, side)), "drawn here");
+    }
+    assert_eq!(bench.started().len(), 1, "not tried again at once");
+    std::thread::sleep(wait + Duration::from_millis(200));
+    assert_eq!(bench.starts(), 2, "the next picture after the wait starts one, and it draws");
+    let pid = *bench.started().last().unwrap();
+    // SAFETY: `pid` is the worker, a child of this process that has not been waited for.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert_eq!(bench.starts(), 3, "it was the one that drew: without it another is started");
+}
+
+#[test]
+fn a_picture_a_worker_was_lost_on_is_not_drawn_here_when_no_other_starts() {
+    // the first takes the question and ends; none after it says its word
+    let _bench = Bench::with("lost", "if [ $n = 1 ]; then printf pictures >&0; dd bs=4096 count=1 of=/dev/null 2>/dev/null; exit 3; fi; exit 0", LONG);
+    let bytes = svg("<rect width='16' height='16' fill='#00ff00'/>");
+    assert!(ask(Kind::SvgStretch, (16, 16), bytes.as_bytes()).is_none(), "it may be what ended the worker");
+    let other = svg("<rect width='16' height='16' fill='#0000ff'/>");
+    assert!(ask(Kind::SvgStretch, (16, 16), other.as_bytes()).is_some_and(|got| Some(got) == rasterize_svg(other.as_bytes(), 16, 16)), "what no worker was lost on is drawn here");
 }
 
 #[test]
