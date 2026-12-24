@@ -67,12 +67,21 @@ pub struct MenuItem {
     pub children: Vec<MenuItem>,
 }
 
+impl MenuItem {
+    /// Whether a list of its children shows any row ([`MenuView::is_empty`]: a menu without one is not opened).
+    pub fn has_rows(&self) -> bool {
+        self.children.iter().any(|c| c.visible && !c.separator)
+    }
+}
+
 /// What the host tells the loop about a menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEvent {
     /// `GetLayout(parent)` answered: the node `parent` with its subtree.
     Layout { parent: i32, layout: MenuItem },
-    Failed(String),
+    /// The node `parent` could not be read. `request`: the reading a click asked for (the number [`super::Host::fetch_menu`] gave it);
+    /// `None`: a reading of an open menu that said it changed, nobody waits for it.
+    Failed { parent: i32, request: Option<u64>, error: String },
     /// `LayoutUpdated` / `ItemsPropertiesUpdated`: the open menu asks again.
     Changed,
 }
@@ -215,6 +224,8 @@ pub struct MenuView {
     root: MenuItem,
     /// ids of the submenus entered, outermost first
     stack: Vec<i32>,
+    /// the submenu entered last and the reading asked for it, until it has come or failed
+    awaited: Option<(i32, u64)>,
     rows: Vec<Row>,
     /// Elided labels for the current rows and logical width.
     labels: Option<(u64, Vec<Option<String>>)>,
@@ -226,7 +237,7 @@ pub struct MenuView {
 
 impl MenuView {
     pub fn new(root: MenuItem) -> MenuView {
-        let mut view = MenuView { root, stack: Vec::new(), rows: Vec::new(), labels: None, hover: None, limit: None, scroll: 0.0 };
+        let mut view = MenuView { root, stack: Vec::new(), awaited: None, rows: Vec::new(), labels: None, hover: None, limit: None, scroll: 0.0 };
         view.rebuild_rows();
         view
     }
@@ -257,6 +268,7 @@ impl MenuView {
     /// A `GetLayout(parent)` answer: replaces that node's subtree (the whole menu when `parent` is the root). A menu that changed under
     /// the open list keeps the submenu the user is in while it still exists.
     pub fn apply(&mut self, parent: i32, layout: MenuItem) {
+        self.awaited.take_if(|(id, _)| *id == parent);
         if parent == self.root.id {
             self.root = layout;
         } else if let Some(n) = Self::node_mut(&mut self.root, parent) {
@@ -415,6 +427,21 @@ impl MenuView {
             Some(Row::Item(m)) if m.enabled => Pick::Click(m.id),
             _ => Pick::Nothing,
         }
+    }
+
+    /// The submenu `parent` was entered and its rows are read by `request`.
+    pub fn awaits(&mut self, parent: i32, request: u64) {
+        self.awaited = Some((parent, request));
+    }
+
+    /// A reading of the node `parent` failed. A submenu that waits for that very reading and has nothing to show is left again (true);
+    /// a reading of another node, or one asked for earlier, says nothing about the list on screen.
+    pub fn read_failed(&mut self, parent: i32, request: Option<u64>) -> bool {
+        if self.awaited.take_if(|(id, asked)| *id == parent && Some(*asked) == request).is_none() {
+            return false;
+        }
+        let shown = self.current();
+        shown.id == parent && shown.children.is_empty() && self.depth() > 0 && self.pick(0) == Pick::Back
     }
 
     /// Width of the list: the widest label plus the columns, clamped.
@@ -693,6 +720,36 @@ mod tests {
     fn sample() -> MenuItem {
         let sub = MenuItem { id: 10, label: "More".into(), enabled: true, visible: true, submenu: true, children: vec![leaf(11, "Inner A"), leaf(12, "Inner B")], ..MenuItem::default() };
         MenuItem { id: 0, enabled: true, visible: true, children: vec![sep(1), leaf(2, "Open"), sep(3), sep(4), sub, leaf(5, "Quit"), sep(6)], ..MenuItem::default() }
+    }
+
+    // the menu is read again because it changed, and meanwhile the person enters a submenu that has no rows yet
+    #[test]
+    fn only_the_reading_a_submenu_waits_for_leaves_it_when_it_fails() {
+        let empty = |id: i32| MenuItem { id, label: "Later".into(), enabled: true, visible: true, submenu: true, ..MenuItem::default() };
+        let mut view = MenuView::new(MenuItem { id: 0, enabled: true, visible: true, children: vec![leaf(2, "Open"), empty(10)], ..MenuItem::default() });
+        assert_eq!(view.pick(1), Pick::Enter(10));
+        view.awaits(10, 7);
+        // the root's reading, a submenu entered before, an earlier reading of this one
+        for (parent, request) in [(0, None), (10, None), (0, Some(6)), (11, Some(7)), (10, Some(6))] {
+            assert!(!view.read_failed(parent, request), "{parent} {request:?}");
+            assert_eq!((view.current().id, view.depth()), (10, 1));
+        }
+        assert!(view.read_failed(10, Some(7)));
+        assert_eq!(view.depth(), 0);
+        assert!(!view.read_failed(10, Some(7)), "told twice");
+
+        // the rows came: a failure told after them is of no reading that is waited for
+        assert_eq!(view.pick(1), Pick::Enter(10));
+        view.awaits(10, 8);
+        view.apply(10, MenuItem { children: vec![leaf(11, "Inner")], ..empty(10) });
+        assert!(!view.read_failed(10, Some(8)));
+        assert_eq!(view.current().children.len(), 1);
+
+        // the person went back before it failed
+        view.awaits(10, 9);
+        assert_eq!(view.pick(0), Pick::Back);
+        assert!(!view.read_failed(10, Some(9)));
+        assert_eq!((view.current().id, view.depth()), (0, 0));
     }
 
     /// The wire form of a `GetLayout` reply, `(u(ia{sv}av))`, as dbusmenu-qt and libdbusmenu send it.

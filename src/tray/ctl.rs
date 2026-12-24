@@ -148,6 +148,8 @@ struct PendingMenu {
     key: String,
     panel: u32,
     parent: MenuParent,
+    /// the number of the fetch ([`Host::fetch_menu`]): only its own failure ends the wait
+    request: u64,
     /// when it was asked for: an application that fills its menu only after it was asked is waited for [`FILLING`] long
     asked: Instant,
     /// It was answered with an empty menu; until the first answer there is no limit, a slow application's menu opens late.
@@ -373,6 +375,11 @@ impl TrayCtl {
         let panel_surface = env.panel_surface(panel);
         self.request_token(env, Then::Act { key: key.to_string(), action: Action::Activate, x, y }, panel_surface);
         true
+    }
+
+    /// The fetch `request` of the item's menu came to nothing: the click that waits for it is over. One that waits for a later fetch goes on.
+    fn menu_not_read(&mut self, key: &str, request: Option<u64>) {
+        self.pending_menu.take_if(|p| p.key == key && Some(p.request) == request);
     }
 
     fn take_pending_menu_for(&mut self, key: &str) -> Option<PendingMenu> {
@@ -876,16 +883,10 @@ impl TrayCtl {
                     self.refit_menu(env);
                 }
             }
-            MenuEvent::Failed(e) => {
-                log::warn("tray-menu", &[("state", "failed"), ("key", key), ("error", &e)]);
-                if self.pending_menu.as_ref().is_some_and(|p| p.key == key) {
-                    self.pending_menu = None;
-                }
-                if let Some(m) = self.menu.as_mut().filter(|m| m.key == key)
-                    && m.view.current().children.is_empty()
-                    && m.view.depth() > 0
-                {
-                    m.view.pick(0);
+            MenuEvent::Failed { parent, request, error } => {
+                log::warn("tray-menu", &[("state", "failed"), ("key", key), ("parent", &parent.to_string()), ("error", &error)]);
+                self.menu_not_read(key, request);
+                if self.menu.as_mut().filter(|m| m.key == key).is_some_and(|m| m.view.read_failed(parent, request)) {
                     self.refit_menu(env);
                 }
             }
@@ -896,8 +897,8 @@ impl TrayCtl {
                     && (!p.empty || p.asked.elapsed() < FILLING)
                     && let (Some(host), Some(path)) = (self.host.as_ref(), self.items.get(key).and_then(|i| i.menu.clone()))
                 {
+                    host.refresh_awaited_menu(key, &path, p.request);
                     self.pending_menu = Some(p);
-                    host.refresh_menu(key, &path);
                     return;
                 }
                 // the item says its menu changed: ask again for the root, the open list keeps its place
@@ -976,8 +977,8 @@ impl TrayCtl {
             }
         }
         if let Some(host) = self.host.as_ref() {
-            self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent, asked: Instant::now(), empty: false });
-            host.fetch_menu(key, path, 0);
+            let request = host.fetch_menu(key, path, 0);
+            self.pending_menu = Some(PendingMenu { key: key.to_string(), panel, parent, request, asked: Instant::now(), empty: false });
         }
     }
 
@@ -1056,7 +1057,7 @@ impl TrayCtl {
                         let (key, path) = (m.key.clone(), m.path.clone());
                         let has_children = !m.view.current().children.is_empty();
                         if let Some(host) = self.host.as_ref() {
-                            host.fetch_menu(&key, &path, id);
+                            m.view.awaits(id, host.fetch_menu(&key, &path, id));
                         }
                         if has_children {
                             self.refit_menu(env);
@@ -1350,17 +1351,30 @@ mod tests {
     #[test]
     fn a_foreign_layout_does_not_consume_the_awaited_menu() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
-        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), asked: Instant::now(), empty: false });
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), request: 1, asked: Instant::now(), empty: false });
         assert!(t.take_pending_menu_for("a").is_none());
         assert_eq!(t.pending_menu.as_ref().map(|p| p.key.as_str()), Some("b"));
         assert_eq!(t.take_pending_menu_for("b").map(|p| p.key), Some("b".into()));
         assert!(t.pending_menu.is_none());
     }
 
+    // the deadline of the first click's menu comes at the moment of the second click
+    #[test]
+    fn the_failure_of_an_earlier_fetch_leaves_the_click_that_waits_for_a_later_one() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), request: 2, asked: Instant::now(), empty: false });
+        for (key, request) in [("b", Some(1)), ("b", None), ("a", Some(2))] {
+            t.menu_not_read(key, request);
+            assert!(t.pending_menu.is_some(), "{key} {request:?}");
+        }
+        t.menu_not_read("b", Some(2));
+        assert!(t.pending_menu.is_none());
+    }
+
     #[test]
     fn a_gone_item_forgets_only_its_awaited_menu() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
-        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), asked: Instant::now(), empty: false });
+        t.pending_menu = Some(PendingMenu { key: "b".into(), panel: 1, parent: MenuParent::Cell(0), request: 1, asked: Instant::now(), empty: false });
         t.host_event(HostEvent::Gone("a".into()));
         assert_eq!(t.pending_menu.as_ref().map(|p| p.key.as_str()), Some("b"));
         t.host_event(HostEvent::Gone("b".into()));

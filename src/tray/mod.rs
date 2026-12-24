@@ -45,6 +45,7 @@ pub mod popup;
 
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -486,9 +487,10 @@ enum Pending {
     /// `Activate(x, y)` of a click: an error reply is `activateResult(false)`
     Activate { key: String, x: i32, y: i32 },
     /// `AboutToShow(parent)` of a menu fetch: any answer lets `GetLayout` follow
-    AboutToShow { key: String, path: String, parent: i32 },
-    /// `GetLayout(parent, -1, [])`; `again`: the menu changed while the answer was on its way, it is asked for once more after it
-    Layout { key: String, path: String, parent: i32, again: bool },
+    AboutToShow { key: String, path: String, parent: i32, request: u64 },
+    /// `GetLayout(parent, -1, [])`. `request`: the menu fetch it belongs to, `None` when an open menu is read again; `again`: the menu
+    /// changed while the answer was on its way, it is asked for once more after it
+    Layout { key: String, path: String, parent: i32, request: Option<u64>, again: bool },
 }
 
 impl Pending {
@@ -572,6 +574,8 @@ struct Shared {
     wake: Mutex<Option<SyncSender<Event>>>,
     /// how long an answer is waited for
     timeout: Duration,
+    /// the number of the last menu fetch
+    requests: AtomicU64,
     icon_theme: Mutex<String>,
 }
 
@@ -655,6 +659,7 @@ pub fn spawn_with_timeout(connect: impl Fn() -> zbus::Result<Connection> + Send 
         pending: Mutex::new(HashMap::new()),
         wake: Mutex::new(None),
         timeout,
+        requests: AtomicU64::new(0),
         icon_theme: Mutex::new(icon_theme),
     });
     let host = Host { shared: Arc::clone(&shared), emit: Arc::clone(&emit), name: host_name.clone() };
@@ -748,12 +753,12 @@ impl Worker<'_> {
                     }
                     self.answered(&key);
                 }
-                Pending::AboutToShow { key, path, parent } => self.ask_layout(key, path, parent),
-                Pending::Layout { key, path, parent, again } => {
+                Pending::AboutToShow { key, path, parent, request } => self.ask_layout(key, path, parent, Some(request)),
+                Pending::Layout { key, path, parent, request, again } => {
                     // the click that waited for this is over, whatever comes later
-                    (self.emit)(HostEvent::Menu { key: key.clone(), event: menu::MenuEvent::Failed("GetLayout: no reply".into()) });
+                    (self.emit)(HostEvent::Menu { key: key.clone(), event: menu::MenuEvent::Failed { parent, request, error: "GetLayout: no reply".into() } });
                     // the item said meanwhile that the menu changed: an open one is read again, as after an answer
-                    if again { self.ask_layout(key, path, parent); }
+                    if again { self.ask_layout(key, path, parent, None); }
                 }
                 Pending::HasOwner | Pending::RegisterHost | Pending::Registered | Pending::Owner(_) | Pending::Pid(_) | Pending::Reread(_) | Pending::Activate { .. } => {}
             }
@@ -761,11 +766,11 @@ impl Worker<'_> {
     }
 
     /// The second step of a menu fetch: `GetLayout`, whatever `AboutToShow` came to.
-    fn ask_layout(&mut self, key: String, path: String, parent: i32) {
+    fn ask_layout(&mut self, key: String, path: String, parent: i32, request: Option<u64>) {
         let Some((service, _)) = split_key(&key) else { return };
         let names: Vec<&str> = Vec::new();
-        if let Err(e) = self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names)) {
-            (self.emit)(HostEvent::Menu { key, event: menu::MenuEvent::Failed(e.to_string()) });
+        if let Err(e) = self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, request, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names)) {
+            (self.emit)(HostEvent::Menu { key, event: menu::MenuEvent::Failed { parent, request, error: e.to_string() } });
         }
     }
 
@@ -1002,26 +1007,28 @@ impl Worker<'_> {
                     (self.emit)(HostEvent::ActivateFailed { key, x, y });
                 }
             }
-            Pending::AboutToShow { key, path, parent } => {
+            Pending::AboutToShow { key, path, parent, request } => {
                 // the answer (whether the menu changed, or an error: the item may not implement it) does not matter, the layout is asked for in
                 // any case (`DBusMenuImporter::updateMenu` -> `slotAboutToShowDBusCallFinished` -> `sendGetLayoutDBusCall`)
-                self.ask_layout(key, path, parent);
+                self.ask_layout(key, path, parent, Some(request));
             }
-            Pending::Layout { key, path, parent, again } => {
-                if again && !failed
-                    && let Some((service, _)) = split_key(&key)
-                {
-                    let names: Vec<&str> = Vec::new();
-                    self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names))?;
-                }
+            Pending::Layout { key, path, parent, request, again } => {
                 let event = if failed {
-                    menu::MenuEvent::Failed(error)
+                    menu::MenuEvent::Failed { parent, request, error }
                 } else {
                     match menu::layout_from_body(&msg.body()) {
                         Some(layout) => menu::MenuEvent::Layout { parent, layout },
-                        None => menu::MenuEvent::Failed("GetLayout: a reply this host does not understand".into()),
+                        None => menu::MenuEvent::Failed { parent, request, error: "GetLayout: a reply this host does not understand".into() },
                     }
                 };
+                if again && !failed
+                    && let Some((service, _)) = split_key(&key)
+                {
+                    // the click still waits only for a menu that came with nothing in it; one that opens now is read again as any open menu is
+                    let request = request.filter(|_| matches!(&event, menu::MenuEvent::Layout { layout, .. } if !layout.has_rows()));
+                    let names: Vec<&str> = Vec::new();
+                    self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, request, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names))?;
+                }
                 (self.emit)(HostEvent::Menu { key, event });
             }
         }
@@ -1219,23 +1226,38 @@ impl Host {
 
     /// `AboutToShow(parent)` then `GetLayout(parent, -1)` of the item's menu; the layout comes back as a [`HostEvent::Menu`]. The
     /// second call is sent by the worker when the first is answered: nobody waits. What was still asked for an earlier opening is over:
-    /// with the root (0) the whole menu is new; of the submenus one is looked at, the one entered last.
-    pub fn fetch_menu(&self, key: &str, menu_path: &str, parent: i32) {
-        let Some((service, _)) = split_key(key) else { return };
+    /// with the root (0) the whole menu is new; of the submenus one is looked at, the one entered last. The number returned is this
+    /// fetch's own: a failure that bears it is the failure of this one ([`menu::MenuEvent::Failed`]), and not of an earlier fetch whose
+    /// deadline came at the same moment.
+    #[must_use = "without the number a failure is nobody's"]
+    pub fn fetch_menu(&self, key: &str, menu_path: &str, parent: i32) -> u64 {
+        let request = self.shared.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some((service, _)) = split_key(key) else { return request };
         self.shared.pending().retain(|_, call| match &call.what {
             Pending::AboutToShow { key: k, parent: p, .. } | Pending::Layout { key: k, parent: p, .. } => k != key || (parent != 0 && *p == 0),
             _ => true,
         });
-        let tracked = Pending::AboutToShow { key: key.to_string(), path: menu_path.to_string(), parent };
+        let tracked = Pending::AboutToShow { key: key.to_string(), path: menu_path.to_string(), parent, request };
         if let Err(e) = self.send(Some(tracked), service, menu_path, MENU_IFACE, "AboutToShow", &(parent,)) {
-            (self.emit)(HostEvent::Menu { key: key.to_string(), event: menu::MenuEvent::Failed(e.to_string()) });
+            (self.emit)(HostEvent::Menu { key: key.to_string(), event: menu::MenuEvent::Failed { parent, request: Some(request), error: e.to_string() } });
         }
+        request
     }
 
     /// The item said its open menu changed: the layout is read again, without `AboutToShow` (`DBusMenuImporter::slotLayoutUpdated` ->
     /// `sendGetLayoutDBusCall`; an application that changes its menu on `AboutToShow` would answer each reading with the next
     /// change). One reading at a time: any number of changes during it is one more after it.
     pub fn refresh_menu(&self, key: &str, menu_path: &str) {
+        self.read_again(key, menu_path, None);
+    }
+
+    /// The same for a menu that a click still waits for: it came empty, and the item says it has filled it. It is a part of the fetch
+    /// `request`.
+    pub fn refresh_awaited_menu(&self, key: &str, menu_path: &str, request: u64) {
+        self.read_again(key, menu_path, Some(request));
+    }
+
+    fn read_again(&self, key: &str, menu_path: &str, request: Option<u64>) {
         let Some((service, _)) = split_key(key) else { return };
         for call in self.shared.pending().values_mut() {
             match &mut call.what {
@@ -1247,10 +1269,10 @@ impl Host {
                 _ => {}
             }
         }
-        let tracked = Pending::Layout { key: key.to_string(), path: menu_path.to_string(), parent: 0, again: false };
+        let tracked = Pending::Layout { key: key.to_string(), path: menu_path.to_string(), parent: 0, request, again: false };
         let names: Vec<&str> = Vec::new();
         if let Err(e) = self.send(Some(tracked), service, menu_path, MENU_IFACE, "GetLayout", &(0i32, -1i32, names)) {
-            log::warn("tray-menu", &[("state", "refresh-failed"), ("key", key), ("error", &e.to_string())]);
+            (self.emit)(HostEvent::Menu { key: key.to_string(), event: menu::MenuEvent::Failed { parent: 0, request, error: e.to_string() } });
         }
     }
 

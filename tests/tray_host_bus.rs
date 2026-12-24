@@ -488,7 +488,7 @@ fn a_menu_is_fetched_even_when_about_to_show_fails() {
         rig.item(k);
     }
     for (i, k) in app.keys.iter().enumerate() {
-        rig.host.fetch_menu(k, &format!("/Item{i}Menu"), 0);
+        let _ = rig.host.fetch_menu(k, &format!("/Item{i}Menu"), 0);
         let layout = rig.wait("layout", |e| match e {
             HostEvent::Menu { key, event: MenuEvent::Layout { parent: 0, layout } } if key == k => Some(layout.clone()),
             _ => None,
@@ -498,8 +498,8 @@ fn a_menu_is_fetched_even_when_about_to_show_fails() {
         assert_eq!(got, ["AboutToShow 0", "GetLayout 0 -1 0"], "AboutToShow, then GetLayout, in this order");
     }
     // a menu path that does not exist: a failed fact, not a hang
-    rig.host.fetch_menu(&app.keys[0], "/NoSuchMenu", 0);
-    rig.wait("failed", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed(_), .. }).then_some(()));
+    let _ = rig.host.fetch_menu(&app.keys[0], "/NoSuchMenu", 0);
+    rig.wait("failed", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed { .. }, .. }).then_some(()));
 }
 
 // ------------------------------------------------------------------------------------------------ R-18
@@ -894,6 +894,14 @@ fn icon_of<'a>(key: &'a str, icon: &'a str) -> impl Fn(&HostEvent) -> Option<()>
     move |e| matches!(e, HostEvent::Item(d) if d.key == key && d.icon.name == icon).then_some(())
 }
 
+/// The node that could not be read and the fetch it belongs to.
+fn failure_of(key: &str) -> impl Fn(&HostEvent) -> Option<(i32, Option<u64>)> + '_ {
+    move |e| match e {
+        HostEvent::Menu { key: k, event: MenuEvent::Failed { parent, request, .. } } if k == key => Some((*parent, *request)),
+        _ => None,
+    }
+}
+
 fn layout_of<'a>(key: &'a str, label: &'a str) -> impl Fn(&HostEvent) -> Option<()> + 'a {
     move |e| matches!(e, HostEvent::Menu { key: k, event: MenuEvent::Layout { parent: 0, layout } } if k == key && layout.children.iter().any(|c| c.label == label)).then_some(())
 }
@@ -972,7 +980,7 @@ fn a_late_whole_read_does_not_take_a_newer_icon_back() {
 fn a_menu_whose_about_to_show_is_not_answered_is_fetched_all_the_same() {
     let (_d, _w, item, rig) = scripted("mute-about", &["AboutToShow 0"]);
     rig.wait("the item", icon_of(&item.key, "first"));
-    rig.host.fetch_menu(&item.key, "/Menu", 0);
+    let _ = rig.host.fetch_menu(&item.key, "/Menu", 0);
     rig.wait("the layout", layout_of(&item.key, "first"));
     assert_eq!(calls_of(&item.calls).iter().filter(|c| c.contains("Show") || c.contains("Layout")).collect::<Vec<_>>(), ["AboutToShow 0", "GetLayout 0"]);
 }
@@ -981,12 +989,43 @@ fn a_menu_whose_about_to_show_is_not_answered_is_fetched_all_the_same() {
 fn a_layout_that_is_not_answered_is_a_failed_menu() {
     let (_d, _w, item, rig) = scripted("mute-layout", &["GetLayout 0"]);
     rig.wait("the item", icon_of(&item.key, "first"));
-    rig.host.fetch_menu(&item.key, "/Menu", 0);
-    rig.wait("the failure", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed(_), .. }).then_some(()));
+    let asked = rig.host.fetch_menu(&item.key, "/Menu", 0);
+    assert_eq!(rig.wait("the failure", failure_of(&item.key)), (0, Some(asked)));
     // its answer is no menu any more
     item.got("GetLayout 0", 1);
     item.answer("GetLayout 0", "late");
     assert!(rig.never(300, |e| matches!(e, HostEvent::Menu { .. }).then_some(())));
+}
+
+// S1: the open menu is read again and that answer never comes, while the person enters a submenu: the failure is the root's, and the
+// submenu's rows come
+#[test]
+fn a_lost_reading_of_the_root_is_no_failure_of_the_submenu() {
+    let (_d, _w, item, rig) = scripted("lost-root", &["GetLayout 0", "GetLayout 5"]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    rig.host.refresh_menu(&item.key, "/Menu");
+    item.got("GetLayout 0", 1);
+    let entered = rig.host.fetch_menu(&item.key, "/Menu", 5);
+    item.got("GetLayout 5", 1);
+    assert_eq!(rig.wait("the lost root", failure_of(&item.key)), (0, None));
+    assert_eq!(rig.wait("the lost submenu", failure_of(&item.key)), (5, Some(entered)));
+    let again = rig.host.fetch_menu(&item.key, "/Menu", 5);
+    assert_ne!(again, entered);
+    rig.wait("the submenu", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Layout { parent: 5, .. }, .. }).then_some(()));
+}
+
+// S1: the first click's deadline and the second click: what the host tells of the first bears the first one's number
+#[test]
+fn the_failure_of_a_click_is_not_that_of_the_next_one() {
+    let (_d, _w, item, rig) = scripted("two-clicks", &["GetLayout 0"]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    let first = rig.host.fetch_menu(&item.key, "/Menu", 0);
+    // the host has told of the failure, and nobody has read it yet when the next click comes
+    let told = rig.wait("the first click's failure", failure_of(&item.key));
+    let second = rig.host.fetch_menu(&item.key, "/Menu", 0);
+    assert_eq!(told, (0, Some(first)));
+    assert_ne!(told.1, Some(second));
+    rig.wait("the second click's menu", layout_of(&item.key, "first"));
 }
 
 // the menu changed again while its layout was asked for, and that answer never came: the change is not forgotten with it
@@ -998,7 +1037,7 @@ fn a_change_told_during_a_lost_layout_is_read_after_it() {
     item.got("GetLayout 0", 1);
     rig.host.refresh_menu(&item.key, "/Menu");
     // a click that waited for the menu is told, so nothing opens by itself later
-    rig.wait("the lost layout", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed(_), .. }).then_some(()));
+    rig.wait("the lost layout", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed { .. }, .. }).then_some(()));
     rig.wait("the changed menu", layout_of(&item.key, "first"));
 }
 
@@ -1013,9 +1052,9 @@ fn a_menu_asked_for_again_comes_and_is_refreshed_though_the_first_answer_never_c
     rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
     w.registered(&item.key);
     rig.wait("the item", icon_of(&item.key, "first"));
-    rig.host.fetch_menu(&item.key, "/Menu", 0);
+    let _ = rig.host.fetch_menu(&item.key, "/Menu", 0);
     item.got("AboutToShow 0", 1);
-    rig.host.fetch_menu(&item.key, "/Menu", 0);
+    let _ = rig.host.fetch_menu(&item.key, "/Menu", 0);
     rig.wait("the menu of the second click", layout_of(&item.key, "first"));
     *item.icon.lock().unwrap() = "changed".into();
     rig.host.refresh_menu(&item.key, "/Menu");
