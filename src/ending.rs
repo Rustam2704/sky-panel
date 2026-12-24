@@ -93,6 +93,13 @@ fn act(signal: i32, handler: libc::sighandler_t) -> io::Result<()> {
     if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// `signal` ends this process, whatever the program that started it had made of it: a blocked and an ignored signal are inherited.
+pub(crate) fn ends_by(signal: i32) -> io::Result<()> {
+    act(signal, libc::SIG_DFL)?;
+    unblock(&[signal]);
+    Ok(())
+}
+
 /// Whoever started this program may have had the signals blocked, and a mask is inherited: a blocked one would never reach the handler.
 fn unblock(signals: &[i32]) {
     // SAFETY: `set` is initialised by `sigemptyset` before it is read; the calls touch only it and this thread's mask.

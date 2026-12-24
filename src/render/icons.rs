@@ -14,11 +14,13 @@ use std::path::{Path, PathBuf};
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
+pub mod foreign;
 pub mod kicontheme;
 pub mod kirigami;
 pub mod pngdec;
 pub mod qpng;
 
+use self::foreign::{Ask, Kind};
 use self::kicontheme::{DataDirs, KIconLoader};
 use crate::render::vector::gpu::View;
 
@@ -319,12 +321,16 @@ const GZIP: [u8; 2] = [0x1f, 0x8b];
 
 /// The options every SVG of the panel is parsed with. An icon is often a foreign file (a program's icon, a tray icon from another
 /// program's theme path): an `<image href>` naming a file is not read (usvg's default resolver reads any path from disk); an
-/// embedded `data:` image stays drawn, except compressed SVG data.
+/// embedded `data:` image stays drawn, except compressed SVG data and a PNG that [`foreign::png_head`] refuses.
 fn svg_options() -> resvg::usvg::Options<'static> {
     let embedded = resvg::usvg::ImageHrefResolver::default_data_resolver();
     resvg::usvg::Options {
         image_href_resolver: resvg::usvg::ImageHrefResolver {
-            resolve_data: Box::new(move |mime, data, opts| if data.starts_with(&GZIP) { None } else { embedded(mime, data, opts) }),
+            // by what the data is, not by the type the file gives it
+            resolve_data: Box::new(move |mime, data, opts| {
+                let refused = data.starts_with(&GZIP) || (data.starts_with(foreign::PNG_SIGNATURE) && foreign::png_head(&data).is_none());
+                if refused { None } else { embedded(mime, data, opts) }
+            }),
             resolve_string: Box::new(|_, _| None),
         },
         ..resvg::usvg::Options::default()
@@ -339,15 +345,26 @@ fn svg_tree(data: &[u8]) -> Option<resvg::usvg::Tree> {
     resvg::usvg::Tree::from_data(data, &svg_options()).ok()
 }
 
-/// The bytes of an SVG file, read up to one byte past [`SVG_MAX_BYTES`]: a longer file is an error, not a read of all of it.
-pub fn read_svg(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+/// A regular file, opened. Opening a pipe nobody writes to would wait for a writer for ever.
+fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if file.metadata()?.is_file() { Ok(file) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")) }
+}
+
+/// The bytes of a file, read up to one byte past `limit`: a longer file is an error, not a read of all of it.
+fn read_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::new();
-    std::fs::File::open(path)?.take(SVG_MAX_BYTES as u64 + 1).read_to_end(&mut data)?;
-    if data.len() > SVG_MAX_BYTES {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {SVG_MAX_BYTES} bytes")));
+    open_file(path)?.take(limit as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {limit} bytes")));
     }
     Ok(data)
+}
+
+/// The bytes of an SVG file of at most [`SVG_MAX_BYTES`].
+pub fn read_svg(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_limited(path, SVG_MAX_BYTES)
 }
 
 /// Rasterise an SVG file to exactly `w` x `h` device pixels (stretched like `Image.fillMode: Stretch` with `sourceSize`).
@@ -356,7 +373,8 @@ pub fn rasterize_svg_file(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
     rasterize_svg(&data, w, h)
 }
 
-/// Rasterise SVG bytes to exactly `w` x `h` pixels.
+/// Rasterise SVG bytes to exactly `w` x `h` pixels, in this process: for the panel's own pictures, somebody else's go through
+/// [`foreign::picture`].
 pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
     let tree = svg_tree(data)?;
     let size = tree.size();
@@ -368,7 +386,7 @@ pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
 }
 
 /// Rasterise SVG bytes scaled into the `wanted` box keeping the picture's own aspect ratio (resvg's default size of the file): the
-/// pixmap has the scaled size, at most `wanted`. What a program's icon (a foreign file) is drawn with everywhere in the panel.
+/// pixmap has the scaled size, at most `wanted`. In this process, as [`rasterize_svg`].
 pub fn rasterize_svg_fit(data: &[u8], wanted: (u32, u32)) -> Option<Pixmap> {
     let tree = svg_tree(data)?;
     let size = tree.size();
@@ -388,59 +406,56 @@ pub fn picture_device_size(logical: (f64, f64), dpr: f64) -> (u32, u32) {
 /// The size a PNG file says of itself (its header: signature, `IHDR`, width, height).
 fn image_size(path: &Path) -> Option<(u32, u32)> {
     let mut head = [0u8; 24];
-    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    open_file(path).ok()?.read_exact(&mut head).ok()?;
     let word = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
-    (head.starts_with(b"\x89PNG\r\n\x1a\n") && head[12..16] == *b"IHDR").then(|| (word(16), word(20)))
+    (head.starts_with(foreign::PNG_SIGNATURE) && head[12..16] == *b"IHDR").then(|| (word(16), word(20)))
 }
 
-/// Prefer an SVG beside the requested PNG, otherwise the largest numbered PNG variant.
-/// Every call decodes the original file, never a previously resized pixmap.
-pub(crate) fn picture_source(path: &Path) -> Option<PathBuf> {
-    let stem = path.file_stem()?.to_str()?;
+fn is_svg(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+/// The files a PNG can be drawn from, the best first: an SVG beside it, then its numbered variants from the largest down, by the size
+/// each says of itself. Nothing is decoded to put them in order.
+fn picture_sources(path: &Path) -> Vec<PathBuf> {
+    let (Some(stem), Some(dir)) = (path.file_stem().and_then(|s| s.to_str()), path.parent()) else { return Vec::new() };
     // `cat-64.png` is a size of `cat` when it is 64 px large; `cat-2.png` is another picture
     let sized = |stem: &str, path: &Path| stem.rsplit_once('-').is_some_and(|(_, n)| n.parse().is_ok_and(|n: u32| image_size(path).is_some_and(|(w, h)| n == w || n == h)));
     let base = if sized(stem, path) { stem.rsplit_once('-').map_or(stem, |(b, _)| b) } else { stem };
-    for name in [stem, base] {
-        let svg = path.with_file_name(format!("{name}.svg"));
-        if svg.is_file() {
-            return Some(svg);
-        }
-    }
-    let mut best: Option<(u64, PathBuf)> = None;
-    for entry in std::fs::read_dir(path.parent()?).ok()?.flatten() {
+    let svg = [stem, base].into_iter().map(|name| path.with_file_name(format!("{name}.svg"))).find(|svg| svg.is_file());
+    let mut variants: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let candidate = entry.path();
         if candidate.extension().and_then(|s| s.to_str()) != Some("png") {
             continue;
         }
         let Some(name) = candidate.file_stem().and_then(|s| s.to_str()) else { continue };
         let variant = name == base || (name.rsplit_once('-').is_some_and(|(b, _)| b == base) && sized(name, &candidate));
-        if !variant {
-            continue;
-        }
-        let Ok(pm) = Pixmap::load_png(&candidate) else { continue };
-        let area = u64::from(pm.width()) * u64::from(pm.height());
-        if best.as_ref().is_none_or(|(size, _)| area > *size) {
-            best = Some((area, candidate));
+        if variant && let Some((w, h)) = image_size(&candidate) {
+            variants.push((u64::from(w) * u64::from(h), candidate));
         }
     }
-    best.map(|(_, p)| p)
+    variants.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
+    svg.into_iter().chain(variants.into_iter().map(|(_, file)| file)).collect()
 }
 
-/// A picture at exactly `w` x `h` device pixels, from the best original source.
+/// The best source of one of the panel's own pictures: an SVG beside the requested PNG, otherwise the largest numbered PNG variant that
+/// is a whole picture. Every call decodes the original file, never a previously resized pixmap.
+pub(crate) fn picture_source(path: &Path) -> Option<PathBuf> {
+    picture_sources(path).into_iter().find(|source| is_svg(source) || Pixmap::load_png(source).is_ok())
+}
+
+/// The bytes of a picture file and what they are, SVG or PNG by its name.
+fn read_picture(path: &Path) -> Option<(Kind, Vec<u8>)> {
+    let (kind, bytes) = if is_svg(path) { (Kind::SvgStretch, read_svg(path)) } else { (Kind::Png, read_limited(path, foreign::PNG_MAX_BYTES)) };
+    Some((kind, bytes.ok()?))
+}
+
+/// A picture of the panel's own at exactly `w` x `h` device pixels, from the best original source. Drawn in this process: the picture of
+/// somebody else is [`icon_pixmap`]'s.
 pub fn load_png_scaled(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
-    let source = picture_source(path)?;
-    if source.extension().and_then(|s| s.to_str()) == Some("svg") {
-        return rasterize_svg_file(&source, w, h);
-    }
-    let src = Pixmap::load_png(source).ok()?;
-    if src.width() == w && src.height() == h {
-        return Some(src);
-    }
-    let mut dst = Pixmap::new(w, h)?;
-    let t = Transform::from_scale(w as f32 / src.width() as f32, h as f32 / src.height() as f32);
-    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
-    dst.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
-    Some(dst)
+    let (kind, bytes) = read_picture(&picture_source(path)?)?;
+    foreign::draw(&Ask { kind, size: (w, h), bytes: &bytes })
 }
 
 /// `Kirigami::Units::roundedIconSize` (logical px): Kirigami.Icon draws the theme icon at the standard size at or below the
@@ -493,11 +508,16 @@ impl IconThemes {
     }
 }
 
-/// The picture of an icon file at `w` x `h`: SVG through resvg, PNG scaled.
+/// The picture of an icon file, somebody else's, at `w` x `h`: an SVG from the file itself, a PNG from the best of its variants that can
+/// be drawn.
 pub fn icon_pixmap(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
+    let drawn = |file: &Path| {
+        let (kind, bytes) = read_picture(file)?;
+        foreign::picture(&Ask { kind, size: (w, h), bytes: &bytes }, file)
+    };
     match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("svg") => rasterize_svg_file(path, w, h),
-        Some("png") => load_png_scaled(path, w, h),
+        Some("svg") => drawn(path),
+        Some("png") => picture_sources(path).iter().find_map(|source| drawn(source)),
         _ => None,
     }
 }
@@ -542,7 +562,7 @@ mod tests {
         assert_eq!(got.pixel(24, 24).unwrap().green(), 255);
     }
 
-    fn base64(data: &[u8]) -> String {
+    pub(super) fn base64(data: &[u8]) -> String {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for chunk in data.chunks(3) {
@@ -552,6 +572,41 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_broken_variant_gives_way_to_the_next_one() {
+        let dir = crate::scratch::ScratchDir::new("icons-variants");
+        let small = dir.join("app.png");
+        let mut red = Pixmap::new(16, 16).unwrap();
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        red.save_png(&small).unwrap();
+        let mut blue = Pixmap::new(64, 64).unwrap();
+        blue.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        blue.save_png(dir.join("app-64.png")).unwrap();
+        let large = std::fs::read(dir.join("app-64.png")).unwrap();
+        // says 128 x 128 and has the pixels of 64 x 64
+        let mut says_more = large.clone();
+        says_more[16..24].copy_from_slice(&[0, 0, 0, 128, 0, 0, 0, 128]);
+        std::fs::write(dir.join("app-128.png"), says_more).unwrap();
+        let blue_drawn = |got: Option<Pixmap>| got.is_some_and(|p| p.pixel(16, 16).unwrap().blue() == 255);
+        assert_eq!(picture_sources(&small), [dir.join("app-128.png"), dir.join("app-64.png"), small.clone()]);
+        assert!(blue_drawn(icon_pixmap(&small, 32, 32)), "the largest whole one");
+        std::fs::write(dir.join("app-64.png"), &large[..large.len() / 2]).unwrap();
+        assert_eq!(icon_pixmap(&small, 32, 32).expect("the small one").pixel(16, 16).unwrap().red(), 255);
+        std::fs::write(dir.join("app.svg"), "<svg").unwrap();
+        assert!(icon_pixmap(&small, 32, 32).is_some(), "a broken SVG beside it takes nothing away");
+    }
+
+    #[test]
+    fn a_pipe_is_no_picture_and_is_not_waited_for() {
+        let dir = crate::scratch::ScratchDir::new("icons-pipe");
+        for name in ["icon.svg", "icon.png"] {
+            rustix::fs::mknodat(rustix::fs::CWD, dir.join(name), rustix::fs::FileType::Fifo, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR, 0).unwrap();
+            assert!(read_svg(&dir.join(name)).is_err());
+            assert!(icon_pixmap(&dir.join(name), 16, 16).is_none());
+        }
+        assert!(read_svg(dir.path()).is_err(), "nor is a directory");
     }
 
     #[test]

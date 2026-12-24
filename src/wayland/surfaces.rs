@@ -33,7 +33,7 @@ use super::tooltip::{self, Act, Follow, IRectQ, LiveAct, LiveRefresh, Owner, Tip
 use crate::data::proc::{LiveKind, TipSample, TipSampler};
 use crate::layout::Rect;
 use crate::log;
-use crate::render::icons::IconThemes;
+use crate::render::icons::{IconThemes, foreign};
 use crate::render::ninepatch::{self, NinePatch};
 use crate::render::text::{Run, TextEngine, TextStyle};
 use crate::settings::pyvalue;
@@ -385,12 +385,12 @@ impl Ui {
         let path = self.icons.lookup(&chain, name, box_logical as i32, 1);
         let result = match path {
             Some(ref path) if path.extension().and_then(|e| e.to_str()) == Some("svg") => {
-                std::fs::read_to_string(path).ok().and_then(|text| {
+                crate::render::icons::read_svg(path).ok().and_then(|data| String::from_utf8(data).ok()).and_then(|text| {
                     let hex = format!("#{:02x}{:02x}{:02x}", self.fg[0], self.fg[1], self.fg[2]);
                     // Breeze's symbolic status icons declare ColorScheme-Text as #31363b.
                     // Recolour that palette entry exactly as the panel's other text icons.
                     let svg = scheme_text_colour(&text, &hex).replace("#232629", &hex).replace("#dfdfdf", &hex).replace("#31363b", &hex);
-                    crate::render::icons::rasterize_svg(svg.as_bytes(), px, px)
+                    foreign::picture(&foreign::Ask { kind: foreign::Kind::SvgStretch, size: (px, px), bytes: svg.as_bytes() }, path)
                 })
             }
             Some(ref path) => crate::render::icons::icon_pixmap(path, px, px),

@@ -1295,6 +1295,8 @@ pub fn run(trial: Option<Box<dyn Proving>>) -> Result<(), Box<dyn Error>> {
         }
         Err(e) => return Err(format!("cannot claim {}: {e}", crate::instance::NAME).into()),
     };
+    // ready by the time the first icon is drawn
+    crate::render::icons::foreign::warm_up();
     let (start, reset) = Start::prepare(&|k| std::env::var(k).ok())?;
     log::info("start", &[("pid", &std::process::id().to_string()), ("hooks", &start.hooks.active().join(","))]);
     for path in &reset.removed {

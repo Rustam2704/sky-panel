@@ -4,6 +4,7 @@
 
 use tiny_skia::{BlendMode, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
+use crate::render::icons::foreign::{self, Ask, Kind};
 use crate::render::menu_icons;
 use crate::render::text::{Raster, TextStyle};
 use crate::wayland::surfaces::{Sky, Ui, qt_pixel_size};
@@ -405,9 +406,10 @@ fn resolve_picture(ui: &mut Ui, (chosen, off): (Option<&str>, bool), auto: menu_
     let picked = match chosen.and_then(menu_icons::parse) {
         Some(menu_icons::Source::Builtin(glyph)) => menu_icons::builtin_in(glyph, &pal, side, off).map(|p| (p, Some(glyph))),
         Some(menu_icons::Source::Theme(name)) => ui.icon_from(None, &name, box_logical, dpr).map(|p| (p, None)),
-        Some(menu_icons::Source::File(path)) => std::fs::read(&path)
+        // an SVG whatever its name is, else what its name says
+        Some(menu_icons::Source::File(path)) => crate::render::icons::read_svg(&path)
             .ok()
-            .and_then(|bytes| crate::render::icons::rasterize_svg(&bytes, side, side))
+            .and_then(|bytes| foreign::picture(&Ask { kind: Kind::SvgStretch, size: (side, side), bytes: &bytes }, &path))
             .or_else(|| crate::render::icons::icon_pixmap(&path, side, side))
             .map(|p| (p, None)),
         None => None,
@@ -429,4 +431,33 @@ pub fn row_icon(ui: &mut Ui, pm: &mut Pixmap, r: R, chosen: (Option<&str>, bool)
     let x = (r.0 + (r.2 - scale::ICON) / 2.0) * dpr;
     let y = (r.1 + (r.3 - scale::ICON) / 2.0) * dpr;
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::sessionconfig::SessionConfig;
+
+    #[test]
+    fn a_file_chosen_for_a_row_is_drawn_and_one_that_is_no_picture_leaves_the_glyph() {
+        let theme = include_str!("../../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let mut ui = Ui::load(&|key| std::env::var(key).ok(), theme, &SessionConfig::default()).expect("theme and font");
+        let dir = crate::scratch::ScratchDir::new("row-picture");
+        let mut row = |name: &str| row_picture(&mut ui, dir.join(name).to_str(), menu_icons::Glyph::Monitor, 16, 1.0).expect("a row has a picture");
+        let glyph = row("there-is-none.svg");
+        let green = |picture: &Pixmap| picture.pixel(8, 8).is_some_and(|p| (p.red(), p.green(), p.alpha()) == (0, 255, 255));
+        assert!(!green(&glyph));
+        // an SVG by any name
+        for name in ["row.svg", "row.picture"] {
+            std::fs::write(dir.join(name), "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9' fill='#00ff00'/></svg>").expect("written");
+            assert!(green(&row(name)), "{name}");
+        }
+        let mut png = Pixmap::new(4, 4).expect("a pixmap");
+        png.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        png.save_png(dir.join("only.png")).expect("saved");
+        assert!(green(&row("only.png")));
+        // reading from a pipe nobody writes to would never end
+        rustix::fs::mknodat(rustix::fs::CWD, dir.join("pipe.svg"), rustix::fs::FileType::Fifo, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR, 0).expect("a pipe");
+        assert!(row("pipe.svg") == glyph);
+    }
 }

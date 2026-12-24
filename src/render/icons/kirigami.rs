@@ -18,6 +18,7 @@
 
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
+use super::foreign::{self, Ask, Kind};
 use super::kicontheme::KIconLoader;
 use super::{pngdec, qpng};
 use crate::log;
@@ -87,8 +88,9 @@ fn icon_image_mode(loader: &KIconLoader, name: &str, size: (f64, f64), dpr: f64,
                 // a program's icon is a foreign file: resvg draws it, as in the dock and the tray (owner 12.11). The own translation of
                 // Qt's SVG renderer below refuses what Qt does not model (gradients of Firefox, `<style>` of Papirus, Dolphin's blend
                 // modes) and stays for the panel's own pictures only.
-                let pm = super::rasterize_svg_fit(&data, (wanted.0.max(1) as u32, wanted.1.max(1) as u32))
-                    .ok_or_else(|| format!("{}: resvg cannot read the file", path.display()))?;
+                let size = (wanted.0.max(1) as u32, wanted.1.max(1) as u32);
+                let pm = foreign::picture(&Ask { kind: Kind::SvgFit, size, bytes: &data }, &path)
+                    .ok_or_else(|| format!("{}: resvg cannot draw the file", path.display()))?;
                 return centre_in_square(pm, wanted);
             }
             let doc = SvgDocument::parse(&data).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -3,6 +3,10 @@
 //! `sky-panel weather-locate` is the weather menu's "Update location" for the star-time wallpaper's place chooser, no Wayland.
 
 fn main() {
+    // the panel's own second process (`render::icons::foreign`): nothing of what follows is its business, and it owns no descriptor yet
+    if std::env::args_os().nth(1).is_some_and(|word| word == sky_panel::render::icons::foreign::COMMAND) {
+        std::process::exit(sky_panel::render::icons::foreign::worker_main());
+    }
     sky_panel::notify::take_from_environment();
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = sky_panel::update::main(&args[1..]) {
@@ -11,6 +15,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("set") {
         std::process::exit(sky_panel::cli::set_main(&args[2..]));
     }
+    // For all that follows: the pictures of other programs and of themes are drawn by a second process of this very build, whatever file
+    // has its name by then. It is started by the first picture, or by the panel's start.
+    sky_panel::render::icons::foreign::use_worker("/proc/self/exe".into());
     // step 4.2: the settings window is a process of its own
     if args.get(1).map(String::as_str) == Some("settings") {
         std::process::exit(sky_panel::settingswin::settings_main(&args[2..]));
