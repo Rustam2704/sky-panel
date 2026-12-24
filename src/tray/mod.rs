@@ -23,12 +23,17 @@
 //! tray-ICON side, not a host), `dbusmenu-zbus` 0.1.0 (interface definitions only). None covers the host duties above, so the host
 //! is written here on the panel's own zbus connection pattern (`dbus::keyboard`: one worker thread, one ordered message stream).
 //!
-//! Events, not polls: the worker sleeps in the message iterator. Every call the host makes (a click, a wheel notch, a menu
-//! fetch) is SENT at once from the caller's thread and never waited for, as the original's `QDBusConnection::asyncCall` /
-//! `call(QDBus::NoBlock, ...)` are (`statusnotifieritemsource.cpp:567-613`); a reply is consumed by the worker's own stream through
-//! the table of calls in flight ([`Shared::pending`]). No thread per call: an item that never answers costs one table row, which
-//! the bus itself ends with a `NoReply` error after its reply timeout (dbus-daemon `reply_timeout`, 5 min by default) or when the
-//! item's owner leaves (`remove_item` drops the rows of a gone item). The result of everything is a [`HostEvent`] handed to the loop.
+//! Events, not polls: the reader (`sni-host`) sleeps in the message iterator and hands every message to the worker (`tray-items`), which
+//! owns the items and sleeps on that one channel. Every call the host makes (a click, a wheel notch, a menu fetch) is SENT at once from
+//! the caller's thread and never waited for, as the original's `QDBusConnection::asyncCall` / `call(QDBus::NoBlock, ...)` are
+//! (`statusnotifieritemsource.cpp:567-613`); a reply is consumed by the worker through the table of calls in flight
+//! ([`Shared::pending`]). No thread per call: an item that never answers costs one table row.
+//!
+//! A call has an end of its own, as `asyncCall` has: the bus promises none (dbus-broker, which runs here, never ends a call whose callee
+//! is alive and silent). A row carries its deadline, [`REPLY_TIMEOUT`] after the send, and the worker wakes for the nearest one and at
+//! no other time ([`Worker::expire`]). An answer to a question about an item or the list of items is still taken when it comes later
+//! than that; a menu and a click of long ago are not. A gone item takes its rows with it (`remove_item`). The result of everything is a
+//! [`HostEvent`] handed to the loop.
 
 #![allow(clippy::too_many_arguments, clippy::chunks_exact_to_as_chunks, clippy::needless_lifetimes)]
 
@@ -40,8 +45,10 @@ pub mod popup;
 
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::message::{Flags, Message, Type};
@@ -49,6 +56,7 @@ use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value};
 use zbus::MatchRule;
 
+use crate::dbus::calls::REPLY_TIMEOUT;
 use crate::items::tray::TrayEntry;
 use crate::log;
 
@@ -156,8 +164,10 @@ pub enum HostEvent {
     Gone(String),
     /// A dbusmenu fact of one item.
     Menu { key: String, event: menu::MenuEvent },
-    /// `Activate(x, y)` was answered with an error (or not answered at all and the bus ended the call): the stock tray then opens the
-    /// item's context menu (`systemtray.cpp` `activate`, the `activateResult(false)` connection, "primarily for apps using libappindicator").
+    /// `Activate(x, y)` was answered with an error: the stock tray then opens the item's context menu (`systemtray.cpp` `activate`, the
+    /// `activateResult(false)` connection, "primarily for apps using libappindicator"). An `Activate` that is not answered at all is not
+    /// one, unlike in the original: a program that shows a modal window inside `Activate` is silent by right, and the menu would come up
+    /// by itself 25 s after the click.
     ActivateFailed { key: String, x: i32, y: i32 },
 }
 
@@ -490,7 +500,49 @@ impl Pending {
             Pending::Prop { key, .. } | Pending::Activate { key, .. } | Pending::AboutToShow { key, .. } | Pending::Layout { key, .. } => Some(key),
         }
     }
+
+    /// Is an answer that comes after the deadline still an answer? What an item is and which items there are does not go out of date
+    /// with the wait: a program that was busy for 40 s at the login is shown then. A menu or a click of long ago is over.
+    fn may_be_late(&self) -> bool {
+        match self {
+            Pending::HasOwner | Pending::Registered | Pending::Owner(_) | Pending::Pid(_) | Pending::Props(_) | Pending::Prop { .. } | Pending::Reread(_) => true,
+            Pending::RegisterHost | Pending::Activate { .. } | Pending::AboutToShow { .. } | Pending::Layout { .. } => false,
+        }
+    }
+
+    /// Does the answer to this call leave nothing to learn from the answer to `earlier`, a call sent before it? Whoever answers may
+    /// do it in any order, and what was read first must not be put over what was read last.
+    fn outdates(&self, earlier: &Pending) -> bool {
+        match (self, earlier) {
+            (Pending::Registered, Pending::Registered) => true,
+            (Pending::Prop { key, prop }, Pending::Prop { key: k, prop: p }) => key == k && prop == p,
+            (Pending::Props(key) | Pending::Reread(key), Pending::Prop { key: k, .. })
+            | (Pending::Props(key) | Pending::Reread(key) | Pending::Prop { key, .. }, Pending::Props(k) | Pending::Reread(k)) => key == k,
+            _ => false,
+        }
+    }
 }
+
+/// One row of the table of calls in flight.
+#[derive(Debug)]
+struct InFlight {
+    what: Pending,
+    /// When the wait for the answer is over; `None`: it is over, and the answer is taken if it still comes ([`Pending::may_be_late`]).
+    deadline: Option<Instant>,
+}
+
+/// What wakes the worker.
+enum Event {
+    Message(Message),
+    /// A call was sent from another thread: the nearest deadline may be a new one.
+    Sent,
+    /// The message stream ended: the session is over.
+    Closed,
+}
+
+/// Messages between the reader and the worker, as many as zbus queues for one stream: a program that talks faster than the worker
+/// listens is held up by the bus, it does not fill the panel's memory.
+const QUEUE: usize = 64;
 
 #[derive(Debug, Default)]
 struct Slot {
@@ -505,8 +557,8 @@ struct Slot {
     pid: u32,
     /// the item's properties as last read; `None` until a `GetAll` was answered
     record: Option<ItemProps>,
-    /// replies the refresh in flight still waits for (`StatusNotifierItemSource::m_refreshing`): 0 = none is in flight
-    refreshing: usize,
+    /// the calls the refresh in flight still waits for (`StatusNotifierItemSource::m_refreshing`), by serial: empty = none is in flight
+    awaited: BTreeSet<NonZeroU32>,
     /// properties announced and not asked for yet (`m_needsReRefreshing`): the next refresh asks for exactly these
     wanted: BTreeSet<Prop>,
 }
@@ -515,7 +567,11 @@ struct Slot {
 struct Shared {
     /// the connection of the worker's current session; `None` before the first and between two
     conn: Mutex<Option<Connection>>,
-    pending: Mutex<HashMap<NonZeroU32, Pending>>,
+    pending: Mutex<HashMap<NonZeroU32, InFlight>>,
+    /// the worker's channel in the current session
+    wake: Mutex<Option<SyncSender<Event>>>,
+    /// how long an answer is waited for
+    timeout: Duration,
     icon_theme: Mutex<String>,
 }
 
@@ -524,23 +580,51 @@ impl Shared {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<NonZeroU32, Pending>> {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<NonZeroU32, InFlight>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Send one method call without waiting. `what` is registered BEFORE the send: the reply cannot overtake its row.
-    fn send(&self, what: Option<Pending>, dest: &str, path: &str, iface: &str, member: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) -> zbus::Result<()> {
+    fn wake(&self) -> std::sync::MutexGuard<'_, Option<SyncSender<Event>>> {
+        self.wake.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Send one method call without waiting; its serial. `what` is registered BEFORE the send: the reply cannot overtake its row.
+    fn send(&self, what: Option<Pending>, dest: &str, path: &str, iface: &str, member: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) -> zbus::Result<NonZeroU32> {
         let conn = self.conn().clone().ok_or_else(|| zbus::Error::Failure("not connected".into()))?;
         let msg = Message::method_call(path, member)?.destination(BusName::try_from(dest)?)?.interface(iface)?.build(body)?;
         let serial = msg.primary_header().serial_num();
         if let Some(what) = what {
-            self.pending().insert(serial, what);
+            self.pending().insert(serial, InFlight { what, deadline: Some(Instant::now() + self.timeout) });
         }
         let sent = conn.send(&msg);
         if sent.is_err() {
             self.pending().remove(&serial);
         }
-        sent
+        sent.map(|()| serial)
+    }
+
+    /// When the wait for the next answer is over.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending().values().filter_map(|call| call.deadline).min()
+    }
+
+    /// The calls whose wait is over at `now`, in the order they were sent. A row whose answer is still taken later stays in the
+    /// table without a deadline, one for each question, the latest: an item that never answers does not make the table grow.
+    fn take_overdue(&self, now: Instant) -> Vec<(NonZeroU32, Pending)> {
+        let mut table = self.pending();
+        let mut overdue: Vec<(NonZeroU32, Pending)> = table.iter().filter(|(_, call)| call.deadline.is_some_and(|at| at <= now)).map(|(serial, call)| (*serial, call.what.clone())).collect();
+        overdue.sort_unstable_by_key(|(serial, _)| *serial);
+        for (serial, what) in &overdue {
+            if what.may_be_late() {
+                table.retain(|s, call| call.deadline.is_some() || s >= serial || call.what != *what);
+                if let Some(call) = table.get_mut(serial) {
+                    call.deadline = None;
+                }
+            } else {
+                table.remove(serial);
+            }
+        }
+        overdue
     }
 }
 
@@ -561,9 +645,16 @@ pub fn spawn(emit: Emit, icon_theme: String) -> std::io::Result<Host> {
 /// One rule for the worker's life: [`crate::dbus::listen`]. A session that ends takes its items with it (`run` reports each one gone
 /// and the watcher absent), the next one registers with the watcher and lists the items from the start.
 pub fn spawn_with(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit, host_name: String, icon_theme: String) -> std::io::Result<Host> {
+    spawn_with_timeout(connect, emit, host_name, icon_theme, REPLY_TIMEOUT)
+}
+
+/// [`spawn_with`] with another reply timeout (tests).
+pub fn spawn_with_timeout(connect: impl Fn() -> zbus::Result<Connection> + Send + 'static, emit: Emit, host_name: String, icon_theme: String, timeout: Duration) -> std::io::Result<Host> {
     let shared = Arc::new(Shared {
         conn: Mutex::new(None),
         pending: Mutex::new(HashMap::new()),
+        wake: Mutex::new(None),
+        timeout,
         icon_theme: Mutex::new(icon_theme),
     });
     let host = Host { shared: Arc::clone(&shared), emit: Arc::clone(&emit), name: host_name.clone() };
@@ -593,12 +684,89 @@ struct Worker<'a> {
     host_name: &'a str,
     items: HashMap<String, Slot>,
     watcher_present: bool,
-    emit: &'a dyn Fn(HostEvent),
+    emit: &'a (dyn Fn(HostEvent) + Send + Sync),
 }
 
 impl Worker<'_> {
-    fn ask<B: serde::Serialize + zbus::zvariant::DynamicType>(&mut self, what: Pending, dest: &str, path: &str, iface: &str, member: &str, body: &B) -> zbus::Result<()> {
+    /// Ask and leave the answer to [`Worker::reply`]; the call's serial. The worker needs no waking for its own calls: it looks for the
+    /// nearest deadline before every sleep.
+    fn ask<B: serde::Serialize + zbus::zvariant::DynamicType>(&mut self, what: Pending, dest: &str, path: &str, iface: &str, member: &str, body: &B) -> zbus::Result<NonZeroU32> {
         self.shared.send(Some(what), dest, path, iface, member, body)
+    }
+
+    /// The worker's life: one message after another until the stream ends, and in between the calls nobody answered in time. An answer
+    /// that waits in the queue has come in time though the worker is behind, so what was queued goes before the deadline; not more
+    /// than that, or a program that never stops talking would hold up the end of everybody's calls.
+    fn work(&mut self, conn: &Connection, events: &Receiver<Event>) {
+        let mut overdue = 0;
+        loop {
+            let left = self.shared.next_deadline().map(|at| at.saturating_duration_since(Instant::now()));
+            overdue = if left == Some(Duration::ZERO) { overdue + 1 } else { 0 };
+            let event = match left {
+                None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(_) if overdue > QUEUE => Err(RecvTimeoutError::Timeout),
+                Some(left) => events.recv_timeout(left),
+            };
+            match event {
+                Ok(Event::Message(msg)) => self.message(conn, &msg),
+                Ok(Event::Sent) => {}
+                Err(RecvTimeoutError::Timeout) => self.expire(Instant::now()),
+                Ok(Event::Closed) | Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// R-21: one message that cannot be handled is that message's failure, never the end of the host for the session. Only a dead
+    /// connection ends the session (`Live::messages`).
+    fn message(&mut self, conn: &Connection, msg: &Message) {
+        let handled = match msg.header().message_type() {
+            Type::MethodReturn | Type::Error => self.reply(msg),
+            Type::Signal => self.signal(msg),
+            Type::MethodCall => {
+                let header = msg.header();
+                if !expects_method_reply(&header) {
+                    Ok(())
+                } else {
+                    conn.reply_dbus_error(&header, zbus::fdo::Error::UnknownMethod("Unknown method".into()))
+                }
+            }
+        };
+        if let Err(e) = handled {
+            log::warn("sni-message-failed", &[("error", &e.to_string())]);
+        }
+    }
+
+    /// The calls that were not answered in time end here, as Qt ends an `asyncCall`. Silence says less than an error does: the item
+    /// is there (its owner is on the bus), so it keeps what is known of it and is not removed.
+    fn expire(&mut self, now: Instant) {
+        for (serial, what) in self.shared.take_overdue(now) {
+            log::warn("dbus-call-failed", &[("what", &format!("{what:?}")), ("error", &format!("no reply within {} ms", self.shared.timeout.as_millis()))]);
+            match what {
+                Pending::Props(key) | Pending::Prop { key, .. } => {
+                    if let Some(slot) = self.items.get_mut(&key) {
+                        slot.awaited.remove(&serial);
+                    }
+                    self.answered(&key);
+                }
+                Pending::AboutToShow { key, path, parent } => self.ask_layout(key, path, parent),
+                Pending::Layout { key, path, parent, again } => {
+                    // the click that waited for this is over, whatever comes later
+                    (self.emit)(HostEvent::Menu { key: key.clone(), event: menu::MenuEvent::Failed("GetLayout: no reply".into()) });
+                    // the item said meanwhile that the menu changed: an open one is read again, as after an answer
+                    if again { self.ask_layout(key, path, parent); }
+                }
+                Pending::HasOwner | Pending::RegisterHost | Pending::Registered | Pending::Owner(_) | Pending::Pid(_) | Pending::Reread(_) | Pending::Activate { .. } => {}
+            }
+        }
+    }
+
+    /// The second step of a menu fetch: `GetLayout`, whatever `AboutToShow` came to.
+    fn ask_layout(&mut self, key: String, path: String, parent: i32) {
+        let Some((service, _)) = split_key(&key) else { return };
+        let names: Vec<&str> = Vec::new();
+        if let Err(e) = self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names)) {
+            (self.emit)(HostEvent::Menu { key, event: menu::MenuEvent::Failed(e.to_string()) });
+        }
     }
 
     /// `registerWatcher`: tell the watcher this host exists and ask for the items it has.
@@ -607,7 +775,7 @@ impl Worker<'_> {
         (self.emit)(HostEvent::Watcher { present: true });
         let name = self.host_name.to_string();
         self.ask(Pending::RegisterHost, WATCHER, WATCHER_PATH, WATCHER, "RegisterStatusNotifierHost", &(name,))?;
-        self.ask(Pending::Registered, WATCHER, WATCHER_PATH, PROPS, "Get", &(WATCHER, "RegisteredStatusNotifierItems"))
+        self.ask(Pending::Registered, WATCHER, WATCHER_PATH, PROPS, "Get", &(WATCHER, "RegisteredStatusNotifierItems")).map(|_| ())
     }
 
     /// `unregisterWatcher`: `removeAllSNIServices`.
@@ -618,7 +786,7 @@ impl Worker<'_> {
         self.watcher_present = false;
         let keys: Vec<String> = self.items.keys().cloned().collect();
         self.items.clear();
-        self.shared.pending().retain(|_, p| p.key().is_none());
+        self.shared.pending().retain(|_, call| call.what.key().is_none());
         for key in keys {
             (self.emit)(HostEvent::Gone(key));
         }
@@ -637,8 +805,8 @@ impl Worker<'_> {
             return;
         };
         let unique = service.starts_with(':');
-        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None, pid: 0, record: None, refreshing: 0, wanted: BTreeSet::new() });
-        let started = if unique { self.refresh(key) } else { self.ask(Pending::Owner(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(service,)) };
+        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None, pid: 0, record: None, awaited: BTreeSet::new(), wanted: BTreeSet::new() });
+        let started = if unique { self.refresh(key) } else { self.ask(Pending::Owner(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(service,)).map(|_| ()) };
         if let Err(e) = started {
             self.drop_bad(key, &e);
         }
@@ -654,33 +822,55 @@ impl Worker<'_> {
     /// one `GetAll`, afterwards one `Get` per wanted property. A burst of signals (an item that emits `NewIcon`,
     /// `NewAttentionIcon` and `NewToolTip` together) costs one refresh now and one after its replies, never one per signal; the
     /// original's 10 ms single-shot timer in front of it is not translated (events, no timers): the in-flight guard alone
-    /// collapses the burst to two.
+    /// collapses the burst to two. A refresh ends when each of its calls has: by its answer, by its deadline or by the answer to a
+    /// later call.
     fn refresh(&mut self, key: &str) -> zbus::Result<()> {
         let Some(slot) = self.items.get_mut(key) else { return Ok(()) };
-        if slot.refreshing > 0 || (slot.record.is_some() && slot.wanted.is_empty()) {
+        if !slot.awaited.is_empty() || (slot.record.is_some() && slot.wanted.is_empty()) {
             return Ok(());
         }
         let wanted = std::mem::take(&mut slot.wanted);
         let whole = slot.record.is_none();
-        slot.refreshing = if whole { 1 } else { wanted.len() };
         let (service, path) = (slot.service.clone(), slot.path.clone());
+        let mut awaited = BTreeSet::new();
         if whole {
             // The order matters: the bus answers this call itself before it passes the `GetAll` on to the item, so the process is
             // known when the item is first told, and it does not have to be told a second time.
             self.ask(Pending::Pid(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetConnectionUnixProcessID", &(service.as_str(),))?;
-            return self.ask(Pending::Props(key.to_string()), &service, &path, PROPS, "GetAll", &(ITEM_IFACE,));
+            awaited.insert(self.ask(Pending::Props(key.to_string()), &service, &path, PROPS, "GetAll", &(ITEM_IFACE,))?);
+        } else {
+            for prop in wanted {
+                awaited.insert(self.ask(Pending::Prop { key: key.to_string(), prop }, &service, &path, PROPS, "Get", &(ITEM_IFACE, prop.name()))?);
+            }
         }
-        for prop in wanted {
-            self.ask(Pending::Prop { key: key.to_string(), prop }, &service, &path, PROPS, "Get", &(ITEM_IFACE, prop.name()))?;
+        if let Some(slot) = self.items.get_mut(key) {
+            slot.awaited = awaited;
         }
         Ok(())
     }
 
-    /// One reply of the refresh in flight is in. With the last one the record is told and what was announced meanwhile is asked.
+    /// The answer to `what` is in: the calls sent before it that ask what it has answered are over, their answers would be older.
+    fn outdate(&mut self, serial: NonZeroU32, what: &Pending) {
+        let mut over: Vec<(NonZeroU32, Pending)> = Vec::new();
+        self.shared.pending().retain(|s, call| {
+            let keep = *s > serial || !what.outdates(&call.what);
+            if !keep {
+                over.push((*s, call.what.clone()));
+            }
+            keep
+        });
+        for (serial, what) in over {
+            if let Some(slot) = what.key().and_then(|key| self.items.get_mut(key)) {
+                slot.awaited.remove(&serial);
+            }
+        }
+    }
+
+    /// A call that reads the item has ended. When the refresh waits for no other the record is told and what was announced meanwhile is
+    /// asked.
     fn answered(&mut self, key: &str) {
         let Some(slot) = self.items.get_mut(key) else { return };
-        slot.refreshing = slot.refreshing.saturating_sub(1);
-        if slot.refreshing > 0 {
+        if !slot.awaited.is_empty() {
             return;
         }
         // a `GetAll` that could not be read leaves no record: the next signal asks for everything again
@@ -714,9 +904,9 @@ impl Worker<'_> {
         slot.owner = Some(owner.to_string());
         slot.pid = 0;
         slot.record = None;
-        slot.refreshing = 0;
+        slot.awaited.clear();
         slot.wanted.clear();
-        self.shared.pending().retain(|_, p| !matches!(p, Pending::Pid(k) | Pending::Props(k) | Pending::Reread(k) | Pending::Prop { key: k, .. } if k == key));
+        self.shared.pending().retain(|_, call| !matches!(&call.what, Pending::Pid(k) | Pending::Props(k) | Pending::Reread(k) | Pending::Prop { key: k, .. } if k == key));
         if let Err(e) = self.refresh(key) {
             self.drop_bad(key, &e);
         }
@@ -724,15 +914,19 @@ impl Worker<'_> {
 
     fn remove_item(&mut self, key: &str) {
         if self.items.remove(key).is_some() {
-            self.shared.pending().retain(|_, p| p.key() != Some(key));
+            self.shared.pending().retain(|_, call| call.what.key() != Some(key));
             (self.emit)(HostEvent::Gone(key.to_string()));
         }
     }
 
     fn reply(&mut self, msg: &Message) -> zbus::Result<()> {
         let header = msg.header();
-        let what = header.reply_serial().and_then(|s| self.shared.pending().remove(&s));
-        let Some(what) = what else { return Ok(()) };
+        let Some(serial) = header.reply_serial() else { return Ok(()) };
+        let Some(InFlight { what, .. }) = self.shared.pending().remove(&serial) else { return Ok(()) };
+        self.outdate(serial, &what);
+        if let Some(slot) = what.key().and_then(|key| self.items.get_mut(key)) {
+            slot.awaited.remove(&serial);
+        }
         let failed = header.message_type() == Type::Error;
         let error = header.error_name().map_or("?".to_string(), |e| e.as_str().to_string());
         // a `Get` of a property the item does not have is an answer, not a fault
@@ -795,10 +989,12 @@ impl Worker<'_> {
                     self.remove_item(&key);
                     return Ok(());
                 }
-                if let (Some(slot), Ok(props)) = (self.items.get_mut(&key), msg.body().deserialize::<ItemProps>()) {
+                let Some(slot) = self.items.get_mut(&key) else { return Ok(()) };
+                if let Ok(props) = msg.body().deserialize::<ItemProps>() {
                     slot.record = Some(props);
-                    self.tell(&key);
                 }
+                // not a part of a refresh, but it may have ended one ([`Worker::outdate`])
+                if slot.awaited.is_empty() { self.answered(&key) } else { self.tell(&key) }
             }
             Pending::Activate { key, x, y } => {
                 // `activateResult(!reply.isError())`: any error reply is a failed activation
@@ -809,11 +1005,7 @@ impl Worker<'_> {
             Pending::AboutToShow { key, path, parent } => {
                 // the answer (whether the menu changed, or an error: the item may not implement it) does not matter, the layout is asked for in
                 // any case (`DBusMenuImporter::updateMenu` -> `slotAboutToShowDBusCallFinished` -> `sendGetLayoutDBusCall`)
-                let Some((service, _)) = split_key(&key) else { return Ok(()) };
-                let names: Vec<&str> = Vec::new();
-                if let Err(e) = self.ask(Pending::Layout { key: key.clone(), path: path.clone(), parent, again: false }, service, &path, MENU_IFACE, "GetLayout", &(parent, -1i32, names)) {
-                    (self.emit)(HostEvent::Menu { key, event: menu::MenuEvent::Failed(e.to_string()) });
-                }
+                self.ask_layout(key, path, parent);
             }
             Pending::Layout { key, path, parent, again } => {
                 if again && !failed
@@ -909,46 +1101,44 @@ impl Worker<'_> {
     }
 }
 
-fn run(conn: Connection, live: &crate::dbus::Live, shared: &Shared, emit: &dyn Fn(HostEvent), host_name: &str) -> zbus::Result<()> {
+fn run(conn: Connection, live: &crate::dbus::Live, shared: &Shared, emit: &(dyn Fn(HostEvent) + Send + Sync), host_name: &str) -> zbus::Result<()> {
     let dbus = DBusProxy::new(&conn)?;
     // subscribe first, ask second: nothing that happens between the two is lost
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(DBUS_NAME)?.interface(DBUS_NAME)?.member("NameOwnerChanged")?.path(DBUS_PATH)?))?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).sender(WATCHER)?.interface(WATCHER)?))?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).interface(ITEM_IFACE)?))?;
     dbus.add_match_rule(rule(MatchRule::builder().msg_type(Type::Signal).interface(MENU_IFACE)?))?;
-    let messages = live.messages(&conn);
-    // `registerService(m_serviceName)`: the name stays owned for the life of the connection
+    // `registerService(m_serviceName)`: the name stays owned for the life of the connection. This call waits for its answer, so it is
+    // made before the message stream is opened: a stream nobody reads yet holds 64 messages, and with it full zbus stops reading the
+    // socket, the answer included. No signal is lost by it: the items are asked for after the stream is open.
     if let Err(e) = conn.request_name(host_name) {
         log::warn("sni-host-name", &[("name", host_name), ("error", &e.to_string())]);
     }
+    let messages = live.messages(&conn);
     let mut w = Worker { shared, host_name, items: HashMap::new(), watcher_present: false, emit };
-    let asked = w.ask(Pending::HasOwner, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(WATCHER,));
-    if asked.is_ok() {
-        // R-21: one message that cannot be handled is that message's failure, never the end of the host for the session. Only a
-        // dead connection ends the session (`Live::messages`).
-        for msg in messages {
-            let handled = match msg.header().message_type() {
-                Type::MethodReturn | Type::Error => w.reply(&msg),
-                Type::Signal => w.signal(&msg),
-                Type::MethodCall => {
-                    let header = msg.header();
-                    if !expects_method_reply(&header) {
-                        Ok(())
-                    } else {
-                        conn.reply_dbus_error(&header, zbus::fdo::Error::UnknownMethod("Unknown method".into()))
-                    }
+    let asked = w.ask(Pending::HasOwner, DBUS_NAME, DBUS_PATH, DBUS_NAME, "NameHasOwner", &(WATCHER,)).map(|_| ());
+    let ended = asked.and_then(|()| {
+        let (tx, events) = mpsc::sync_channel(QUEUE);
+        *shared.wake() = Some(tx.clone());
+        let (worker, bus) = (&mut w, &conn);
+        let worked = thread::scope(|scope| {
+            thread::Builder::new().name("tray-items".into()).spawn_scoped(scope, move || worker.work(bus, &events)).map_err(|e| zbus::Error::InputOutput(Arc::new(e)))?;
+            for msg in messages {
+                if tx.send(Event::Message(msg)).is_err() {
+                    break;
                 }
-            };
-            if let Err(e) = handled {
-                log::warn("sni-message-failed", &[("error", &e.to_string())]);
             }
-        }
-    }
+            let _ = tx.send(Event::Closed);
+            Ok(())
+        });
+        *shared.wake() = None;
+        worked
+    });
     // The session is over: its items went with the connection, and so did every question in flight. The worker owns the list, so
     // it is the one to say so; the next session starts from an empty list.
     w.lose_watcher();
     shared.pending().clear();
-    asked
+    ended
 }
 
 fn expects_method_reply(header: &zbus::message::Header<'_>) -> bool {
@@ -986,9 +1176,20 @@ impl Host {
         &self.name
     }
 
+    /// Send one call; the worker is told of a deadline it may not know. A full channel needs no word more: the worker is awake then and
+    /// looks for the nearest deadline before it sleeps again.
+    fn send(&self, tracked: Option<Pending>, service: &str, path: &str, iface: &str, member: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) -> zbus::Result<()> {
+        let waited_for = tracked.is_some();
+        self.shared.send(tracked, service, path, iface, member, body)?;
+        if waited_for && let Some(worker) = &*self.shared.wake() {
+            let _ = worker.try_send(Event::Sent);
+        }
+        Ok(())
+    }
+
     /// One call, sent and not waited for; a failure to SEND is logged and is all that can fail here.
     fn fire(&self, what: &str, tracked: Option<Pending>, service: &str, path: &str, iface: &str, member: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) {
-        if let Err(e) = self.shared.send(tracked, service, path, iface, member, body) {
+        if let Err(e) = self.send(tracked, service, path, iface, member, body) {
             log::warn("sni-call-failed", &[("call", what), ("error", &e.to_string())]);
         }
     }
@@ -1017,11 +1218,16 @@ impl Host {
     }
 
     /// `AboutToShow(parent)` then `GetLayout(parent, -1)` of the item's menu; the layout comes back as a [`HostEvent::Menu`]. The
-    /// second call is sent by the worker when the first is answered: nobody waits.
+    /// second call is sent by the worker when the first is answered: nobody waits. What was still asked for an earlier opening is over:
+    /// with the root (0) the whole menu is new; of the submenus one is looked at, the one entered last.
     pub fn fetch_menu(&self, key: &str, menu_path: &str, parent: i32) {
         let Some((service, _)) = split_key(key) else { return };
+        self.shared.pending().retain(|_, call| match &call.what {
+            Pending::AboutToShow { key: k, parent: p, .. } | Pending::Layout { key: k, parent: p, .. } => k != key || (parent != 0 && *p == 0),
+            _ => true,
+        });
         let tracked = Pending::AboutToShow { key: key.to_string(), path: menu_path.to_string(), parent };
-        if let Err(e) = self.shared.send(Some(tracked), service, menu_path, MENU_IFACE, "AboutToShow", &(parent,)) {
+        if let Err(e) = self.send(Some(tracked), service, menu_path, MENU_IFACE, "AboutToShow", &(parent,)) {
             (self.emit)(HostEvent::Menu { key: key.to_string(), event: menu::MenuEvent::Failed(e.to_string()) });
         }
     }
@@ -1032,7 +1238,7 @@ impl Host {
     pub fn refresh_menu(&self, key: &str, menu_path: &str) {
         let Some((service, _)) = split_key(key) else { return };
         for call in self.shared.pending().values_mut() {
-            match call {
+            match &mut call.what {
                 Pending::AboutToShow { key: k, parent: 0, .. } if k == key => return,
                 Pending::Layout { key: k, parent: 0, again, .. } if k == key => {
                     *again = true;
@@ -1043,7 +1249,7 @@ impl Host {
         }
         let tracked = Pending::Layout { key: key.to_string(), path: menu_path.to_string(), parent: 0, again: false };
         let names: Vec<&str> = Vec::new();
-        if let Err(e) = self.shared.send(Some(tracked), service, menu_path, MENU_IFACE, "GetLayout", &(0i32, -1i32, names)) {
+        if let Err(e) = self.send(Some(tracked), service, menu_path, MENU_IFACE, "GetLayout", &(0i32, -1i32, names)) {
             log::warn("tray-menu", &[("state", "refresh-failed"), ("key", key), ("error", &e.to_string())]);
         }
     }

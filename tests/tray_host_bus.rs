@@ -8,7 +8,8 @@
 //! * R-18: dbusmenu signals are attributed by sender AND menu path (two items on one connection);
 //! * R-19: `Scroll` with a delta of 0 is never sent; a call to an item that never answers delays nobody and makes no thread;
 //! * R-21: an item string the bus refuses does not end the worker; the watcher leaving and returning; an owner leaving without unregistering;
-//! * the menu fetch (`AboutToShow` -> `GetLayout`) with no waiting, even when `AboutToShow` fails.
+//! * the menu fetch (`AboutToShow` -> `GetLayout`) with no waiting, even when `AboutToShow` fails;
+//! * a call nobody answers ends at its deadline (2 s here, [`impatient_host`]): the icon, the menu and the next click go on without it.
 //!
 //! `dbus-daemon` runs on a private socket; a missing daemon fails the test.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -317,13 +318,25 @@ struct Rig {
 }
 
 fn host(d: &TestBus, name: &str) -> Rig {
+    host_waiting(d, name, sky_panel::dbus::calls::REPLY_TIMEOUT)
+}
+
+/// The reply timeout of [`impatient_host`]: short for a test, long enough for an item that does answer on a loaded machine.
+const SHORT: Duration = Duration::from_secs(2);
+
+/// A host that waits [`SHORT`] for an answer.
+fn impatient_host(d: &TestBus, name: &str) -> Rig {
+    host_waiting(d, name, SHORT)
+}
+
+fn host_waiting(d: &TestBus, name: &str, timeout: Duration) -> Rig {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let emit: Emit = Arc::new(move |e| {
         let _ = tx.lock().unwrap().send(e);
     });
     let address = d.address().to_string();
-    let host = sky_panel::tray::spawn_with(move || sky_panel::dbus::connect(&address.parse()?), emit, name.to_string(), "breeze".to_string()).expect("spawn");
+    let host = sky_panel::tray::spawn_with_timeout(move || sky_panel::dbus::connect(&address.parse()?), emit, name.to_string(), "breeze".to_string(), timeout).expect("spawn");
     Rig { host, rx }
 }
 
@@ -772,6 +785,254 @@ fn a_new_icon_signal_reads_the_item_again() {
         app.signal("/Item0", ITEM_IFACE, member);
         rig.item(&app.keys[0]);
     }
+}
+
+// ------------------------------------------------------------------------------------------------ calls nobody answers
+
+/// An item (`/Item`) with its menu (`/Menu`) that answers by hand, one message after another: a call named in `silent` is kept, once for
+/// each time it is named, and answered only by [`Scripted::answer`]. The object server of the other stand-ins answers everything or
+/// blocks its whole connection.
+struct Scripted {
+    conn: Connection,
+    key: String,
+    /// every call it got: `GetAll`, `Get IconName`, `AboutToShow 0`, `GetLayout 0`, `Activate`
+    calls: Calls,
+    silent: Calls,
+    kept: Arc<Mutex<Vec<(String, zbus::Message)>>>,
+    /// `IconName` now
+    icon: Arc<Mutex<String>>,
+}
+
+impl Scripted {
+    fn start(d: &TestBus, silent: &[&str]) -> Scripted {
+        let conn = builder(d).build().expect("scripted item");
+        let messages = zbus::blocking::MessageIterator::from(&conn);
+        let key = format!("{}/Item", conn.unique_name().unwrap());
+        let item = Scripted { conn, key, calls: Arc::default(), silent: Arc::new(Mutex::new(silent.iter().map(|s| s.to_string()).collect())), kept: Arc::default(), icon: Arc::new(Mutex::new("first".into())) };
+        let (conn, calls, silent, kept, icon) = (item.conn.clone(), item.calls.clone(), item.silent.clone(), item.kept.clone(), item.icon.clone());
+        std::thread::spawn(move || {
+            for msg in messages {
+                let Ok(msg) = msg else { return };
+                if msg.message_type() != zbus::message::Type::MethodCall {
+                    continue;
+                }
+                let name = Scripted::name(&msg);
+                // kept before it is told: whoever waited for the call may answer it at once
+                let keep = {
+                    let mut silent = silent.lock().unwrap();
+                    silent.iter().position(|s| *s == name).map(|i| silent.remove(i)).is_some()
+                };
+                if keep {
+                    kept.lock().unwrap().push((name.clone(), msg.clone()));
+                }
+                calls.lock().unwrap().push(name.clone());
+                if !keep {
+                    let icon = icon.lock().unwrap().clone();
+                    Scripted::reply(&conn, &name, &msg, &icon);
+                }
+            }
+        });
+        item
+    }
+
+    fn name(msg: &zbus::Message) -> String {
+        let header = msg.header();
+        let member = header.member().map(|m| m.to_string()).unwrap_or_default();
+        match member.as_str() {
+            "Get" => format!("Get {}", msg.body().deserialize::<(String, String)>().unwrap().1),
+            "AboutToShow" => format!("AboutToShow {}", msg.body().deserialize::<i32>().unwrap()),
+            "GetLayout" => format!("GetLayout {}", msg.body().deserialize::<(i32, i32, Vec<String>)>().unwrap().0),
+            _ => member,
+        }
+    }
+
+    fn reply(conn: &Connection, name: &str, msg: &zbus::Message, icon: &str) {
+        let header = msg.header();
+        let sent = match name.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["GetAll"] => {
+                let menu = zbus::zvariant::ObjectPath::try_from("/Menu").unwrap();
+                conn.reply(&header, &HashMap::from([("Id", Value::from("scripted")), ("Status", Value::from("Active")), ("IconName", Value::from(icon)), ("Menu", Value::from(menu))]))
+            }
+            ["Get", "IconName"] => conn.reply(&header, &Value::from(icon)),
+            ["Get", _] => conn.reply_error(&header, "org.freedesktop.DBus.Error.UnknownProperty", &"not here"),
+            ["AboutToShow", _] => conn.reply(&header, &false),
+            // the label tells which state of the item the list was made of
+            ["GetLayout", parent] => {
+                let row: HashMap<String, Value<'_>> = HashMap::from([("label".to_string(), Value::from(icon))]);
+                let row = Value::Structure(Structure::from((1i32, row, Vec::<Value<'_>>::new())));
+                conn.reply(&header, &(1u32, (parent.parse::<i32>().unwrap(), HashMap::<String, Value<'_>>::new(), vec![row])))
+            }
+            _ => conn.reply(&header, &()),
+        };
+        sent.expect("reply");
+    }
+
+    /// Answer the kept call `name` now, as the item was when `icon` was its icon.
+    fn answer(&self, name: &str, icon: &str) {
+        let mut kept = self.kept.lock().unwrap();
+        let i = kept.iter().position(|(n, _)| n == name).expect("a kept call");
+        let (_, msg) = kept.remove(i);
+        Scripted::reply(&self.conn, name, &msg, icon);
+    }
+
+    fn mute(&self, name: &str) {
+        self.silent.lock().unwrap().push(name.to_string());
+    }
+
+    fn icon_is_now(&self, icon: &str) {
+        *self.icon.lock().unwrap() = icon.to_string();
+        self.conn.emit_signal(None::<&str>, "/Item", ITEM_IFACE, "NewIcon", &()).unwrap();
+    }
+
+    /// `n` calls `name` have come.
+    fn got(&self, name: &str, n: usize) {
+        wait_calls(&self.calls, name, |c| c.iter().filter(|l| *l == name).count() >= n);
+    }
+}
+
+fn icon_of<'a>(key: &'a str, icon: &'a str) -> impl Fn(&HostEvent) -> Option<()> + 'a {
+    move |e| matches!(e, HostEvent::Item(d) if d.key == key && d.icon.name == icon).then_some(())
+}
+
+fn layout_of<'a>(key: &'a str, label: &'a str) -> impl Fn(&HostEvent) -> Option<()> + 'a {
+    move |e| matches!(e, HostEvent::Menu { key: k, event: MenuEvent::Layout { parent: 0, layout } } if k == key && layout.children.iter().any(|c| c.label == label)).then_some(())
+}
+
+/// A watcher, an item that is silent for `silent`, and an impatient host that has just been told of the item.
+fn scripted(name: &str, silent: &[&str]) -> (TestBus, WatcherSide, Scripted, Rig) {
+    let d = TestBus::start();
+    let w = WatcherSide::start(&d, &[]);
+    let item = Scripted::start(&d, silent);
+    let rig = impatient_host(&d, &format!("org.kde.StatusNotifierHost-test-{name}"));
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&item.key);
+    (d, w, item, rig)
+}
+
+// one lost answer held the icon for ever: the refresh in flight never ended and every later signal waited for it
+#[test]
+fn an_icon_whose_read_was_not_answered_follows_the_next_signals() {
+    let (_d, _w, item, rig) = scripted("lost-get", &[]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    item.mute("Get IconName");
+    item.icon_is_now("second");
+    item.got("Get IconName", 1);
+    // while the first read is waited for: asked after its deadline
+    item.icon_is_now("third");
+    rig.wait("the icon after the lost answer", icon_of(&item.key, "third"));
+}
+
+// a program busy at the login answers its first GetAll later than the host waits: it is shown then
+#[test]
+fn an_item_that_answers_its_first_read_late_is_shown() {
+    let (_d, _w, item, rig) = scripted("late-first", &["GetAll"]);
+    item.got("GetAll", 1);
+    assert!(rig.never(3000, |e| matches!(e, HostEvent::Item(_) | HostEvent::Gone(_)).then_some(())), "silence neither shows nor removes an item");
+    item.answer("GetAll", "late");
+    rig.wait("the item", icon_of(&item.key, "late"));
+}
+
+#[test]
+fn a_late_answer_does_not_replace_a_newer_one() {
+    let (_d, _w, item, rig) = scripted("late-old", &[]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    item.mute("Get IconName");
+    item.icon_is_now("old");
+    item.got("Get IconName", 1);
+    item.icon_is_now("new");
+    rig.wait("the newer read", icon_of(&item.key, "new"));
+    item.answer("Get IconName", "old");
+    // whatever is told after the late answer, the title's change included, shows the newer icon
+    item.conn.emit_signal(None::<&str>, "/Item", ITEM_IFACE, "NewTitle", &()).unwrap();
+    rig.wait("the item after NewTitle", |e| match e {
+        HostEvent::Item(d) => {
+            assert_eq!(d.icon.name, "new");
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(rig.never(300, icon_of(&item.key, "old")));
+}
+
+// a whole read of the item (the icon theme changed) that comes after a newer read of its icon is the older of the two
+#[test]
+fn a_late_whole_read_does_not_take_a_newer_icon_back() {
+    let (_d, _w, item, rig) = scripted("late-whole", &[]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    item.mute("GetAll");
+    rig.host.refresh_items(std::slice::from_ref(&item.key));
+    item.got("GetAll", 2);
+    item.icon_is_now("new");
+    rig.wait("the newer read", icon_of(&item.key, "new"));
+    item.answer("GetAll", "old");
+    assert!(rig.never(300, icon_of(&item.key, "old")));
+}
+
+#[test]
+fn a_menu_whose_about_to_show_is_not_answered_is_fetched_all_the_same() {
+    let (_d, _w, item, rig) = scripted("mute-about", &["AboutToShow 0"]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    rig.host.fetch_menu(&item.key, "/Menu", 0);
+    rig.wait("the layout", layout_of(&item.key, "first"));
+    assert_eq!(calls_of(&item.calls).iter().filter(|c| c.contains("Show") || c.contains("Layout")).collect::<Vec<_>>(), ["AboutToShow 0", "GetLayout 0"]);
+}
+
+#[test]
+fn a_layout_that_is_not_answered_is_a_failed_menu() {
+    let (_d, _w, item, rig) = scripted("mute-layout", &["GetLayout 0"]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    rig.host.fetch_menu(&item.key, "/Menu", 0);
+    rig.wait("the failure", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed(_), .. }).then_some(()));
+    // its answer is no menu any more
+    item.got("GetLayout 0", 1);
+    item.answer("GetLayout 0", "late");
+    assert!(rig.never(300, |e| matches!(e, HostEvent::Menu { .. }).then_some(())));
+}
+
+// the menu changed again while its layout was asked for, and that answer never came: the change is not forgotten with it
+#[test]
+fn a_change_told_during_a_lost_layout_is_read_after_it() {
+    let (_d, _w, item, rig) = scripted("lost-layout", &["GetLayout 0"]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    rig.host.refresh_menu(&item.key, "/Menu");
+    item.got("GetLayout 0", 1);
+    rig.host.refresh_menu(&item.key, "/Menu");
+    // a click that waited for the menu is told, so nothing opens by itself later
+    rig.wait("the lost layout", |e| matches!(e, HostEvent::Menu { event: MenuEvent::Failed(_), .. }).then_some(()));
+    rig.wait("the changed menu", layout_of(&item.key, "first"));
+}
+
+// the second click does not depend on what became of the first, and the open menu follows its item
+#[test]
+fn a_menu_asked_for_again_comes_and_is_refreshed_though_the_first_answer_never_came() {
+    let d = TestBus::start();
+    let w = WatcherSide::start(&d, &[]);
+    let item = Scripted::start(&d, &["AboutToShow 0"]);
+    // the whole wait of 25 s: nothing here comes from a deadline
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-again");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&item.key);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    rig.host.fetch_menu(&item.key, "/Menu", 0);
+    item.got("AboutToShow 0", 1);
+    rig.host.fetch_menu(&item.key, "/Menu", 0);
+    rig.wait("the menu of the second click", layout_of(&item.key, "first"));
+    *item.icon.lock().unwrap() = "changed".into();
+    rig.host.refresh_menu(&item.key, "/Menu");
+    rig.wait("the menu after its change", layout_of(&item.key, "changed"));
+    // the first click's answer opens nothing
+    item.answer("AboutToShow 0", "first");
+    assert!(rig.never(300, |e| matches!(e, HostEvent::Menu { .. }).then_some(())));
+}
+
+// a program with a modal window inside `Activate` is silent by right: no menu comes up by itself
+#[test]
+fn an_activate_that_is_not_answered_is_no_failed_activate() {
+    let (_d, _w, item, rig) = scripted("mute-activate", &["Activate"]);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    rig.host.act(&item.key, Action::Activate, 1, 2, None);
+    item.got("Activate", 1);
+    assert!(rig.never(3000, |e| matches!(e, HostEvent::ActivateFailed { .. }).then_some(())));
 }
 
 // ------------------------------------------------------------------------------------------------ dbus::listen
