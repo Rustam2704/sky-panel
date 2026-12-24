@@ -383,6 +383,8 @@ impl App {
             if let Some(known) = panel.output_name.clone() {
                 self.kickoff_output_rect(&known, output);
             }
+            // where the screens are is a part of what the dock shows (`by_screen`), and it may be told after the windows' new places
+            self.dock_changed();
             self.sync_timers();
             return;
         }

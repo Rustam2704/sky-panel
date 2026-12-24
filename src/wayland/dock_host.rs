@@ -277,6 +277,25 @@ mod tests {
         assert_eq!(order(&feed, "Virtual-0")[0], "S:kitty", "the startup row stands where the launcher was");
     }
 
+    // the screens change places under windows that stay: the dock of each follows the screens it is given, no window has to change
+    #[test]
+    fn a_dock_by_screen_follows_the_place_of_its_screen() {
+        let (db, _root) = desktop_dir();
+        let mut host = DockHost::with_source(Source::with_proc(db, Box::new(|_| None)));
+        assert!(host.set_launchers(&State::List(Vec::new())));
+        let panels = vec![PanelRef { output: "Virtual-0".into(), by_screen: true }, PanelRef { output: "Virtual-1".into(), by_screen: true }];
+        let mut m = Model::new();
+        open(&mut m, "{a}", "firefox", 1500);
+        open(&mut m, "{b}", "gimp", 100);
+        let feed = host.update(&m, &screens(), &panels).expect("feed");
+        assert_eq!((order(&feed, "Virtual-0"), order(&feed, "Virtual-1")), (vec!["W:gimp".to_string()], vec!["W:firefox".to_string()]));
+        let mut moved = screens();
+        moved[0].rect.x = 1440;
+        moved[1].rect.x = 0;
+        let feed = host.update(&m, &moved, &panels).expect("the screens moved");
+        assert_eq!((order(&feed, "Virtual-0"), order(&feed, "Virtual-1")), (vec!["W:firefox".to_string()], vec!["W:gimp".to_string()]));
+    }
+
     // owner 08.11: by default (`by_screen` off) the copy panel lists every screen's windows, so a click on a running app
     // activates it instead of starting a second instance
     #[test]
