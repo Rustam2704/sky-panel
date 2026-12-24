@@ -975,11 +975,13 @@ fn list_apps(ctx: &Ctx) -> Value {
 
 /// `save_config`: `panel.json` first, then (for `seq != 0`) `panel.seq`; both by temporary file + rename (`os.replace` of a
 /// `<name>.tmp.<pid>` in the original; [`crate::atomic::replace`] adds a counter of the process to the name).
-fn save_config(cfg_path: &Path, seq_path: &Path, d: &Value, seq: i128) -> R<()> {
+fn save_config(cfg_path: &Path, seq_path: &Path, d: &Value, seq: i128, before_write: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> R<()> {
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent).map_err(|e| crash_os(&e))?;
     }
-    crate::atomic::replace(cfg_path, format!("{}\n", d.dumps_indent(2)).as_bytes()).map_err(|e| crash_os(&e))?;
+    let text = format!("{}\n", d.dumps_indent(2));
+    before_write(text.as_bytes()).map_err(|e| crash_os(&e))?;
+    crate::atomic::replace(cfg_path, text.as_bytes()).map_err(|e| crash_os(&e))?;
     if seq != 0 {
         crate::atomic::replace(seq_path, format!("{seq}\n").as_bytes()).map_err(|e| crash_os(&e))?;
     }
@@ -994,14 +996,20 @@ fn first<'a>(args: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// `sky-panel set <args>`: runs one command of the script against the files below the config dir and returns what the
 /// script would have printed and its exit code.
 pub fn run_set(args: &[String], ctx: &Ctx) -> Outcome {
-    match run_inner(args, ctx) {
+    run_trial(args, ctx, &mut |_| Ok(()))
+}
+
+/// [`run_set`] for the settings window: `before_write` gets, under `panel.lock`, the exact bytes that are about to replace
+/// `panel.json`, so that the window can tell its own texts from a later edit of somebody else. An error from it refuses the write.
+pub(crate) fn run_trial(args: &[String], ctx: &Ctx, before_write: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Outcome {
+    match run_inner(args, ctx, before_write) {
         Ok(stdout) => Outcome { code: 0, stdout, stderr: String::new() },
         Err(Fail::Exit(msg)) => Outcome { code: 2, stdout: String::new(), stderr: format!("error: {msg}\n") },
         Err(Fail::Crash(msg)) => Outcome { code: 1, stdout: String::new(), stderr: format!("{msg}\n") },
     }
 }
 
-fn run_inner(args: &[String], ctx: &Ctx) -> R<String> {
+fn run_inner(args: &[String], ctx: &Ctx, before_write: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> R<String> {
     let (cmd, raw_args) = match args.split_first() {
         Some((c, rest)) => (c.as_str(), rest),
         None => ("get", &[][..]),
@@ -1076,7 +1084,7 @@ fn run_inner(args: &[String], ctx: &Ctx) -> R<String> {
                 fs::copy(&cfg_path, &kept).map_err(|e| crash_os(&e))?;
                 crate::log::error("panel-json-set-aside", &[("kept", &kept.display().to_string()), ("why", why)]);
             }
-            save_config(&cfg_path, &seq_path, &d, seq)?;
+            save_config(&cfg_path, &seq_path, &d, seq, before_write)?;
         }
     }
     drop(lock_file);
