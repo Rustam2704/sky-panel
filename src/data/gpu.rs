@@ -414,7 +414,8 @@ type WatchEntry = (PathBuf, Weak<DgpuWatch>);
 #[derive(Debug)]
 pub struct DgpuWatch { root: PathBuf, measured: Mutex<Dgpu>, ask: mpsc::Sender<()> }
 
-/// Without a reader for this long (the screens are off) the NVML session ends: held, it would keep the card from sleeping.
+/// Without a reader for this long (the screens are off, the item is hidden) the spell of measuring ends: the NVML session ends (held, it would keep
+/// the card from sleeping) and what was measured is forgotten.
 const QUIET: Duration = Duration::from_millis(3 * PERIOD_MS);
 
 impl DgpuWatch {
@@ -443,7 +444,7 @@ impl DgpuWatch {
     }
 
     /// `None` without a card, `Sleeping` while it is not awake (both from sysfs now), else the thread's last measurement
-    /// (`NoData` before the first one of this awake spell).
+    /// (`NoData` before the first one of this awake spell, and after [`QUIET`] without a reader).
     pub fn latest(&self) -> Dgpu {
         // the next reading is measured now, for the reader's next look
         let _ = self.ask.send(());
@@ -458,13 +459,15 @@ impl DgpuWatch {
 }
 
 /// The measuring thread: one measurement for the requests that came since the last one (the bar and a tooltip ask on their own), until
-/// the last asker is gone.
+/// the last asker is gone. After `quiet` without a request it publishes `NoData`, so that the next reader is not shown a load of
+/// long ago, and lets the card go.
 fn measure_when_asked<L: DgpuLoad>(asked: &mpsc::Receiver<()>, mut sampler: DgpuSampler<L>, quiet: Duration, publish: impl Fn(Dgpu)) {
     loop {
         match asked.recv_timeout(quiet) {
             Ok(()) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                sampler.load.release();
+                publish(Dgpu::NoData);
+                sampler.let_go();
                 if asked.recv().is_err() { return; }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -487,11 +490,16 @@ impl<L: DgpuLoad> DgpuSampler<L> {
         Self { root, load, previous: None, previous_bus: None }
     }
 
+    /// Lets the card go and forgets the last level: the next measurement owes nothing to this one.
+    fn let_go(&mut self) {
+        self.load.release();
+        self.previous = None;
+    }
+
     pub(crate) fn poll(&mut self) -> Dgpu {
         let Some(device) = find_dgpu(&self.root) else {
-            self.previous = None;
             self.previous_bus = None;
-            self.load.release();
+            self.let_go();
             return Dgpu::None;
         };
         let Some(bus) = device.file_name().and_then(|s| s.to_str()) else { return Dgpu::NoData };
@@ -672,6 +680,40 @@ mod tests {
             assert_eq!((next(), next()), ("busy", "release"), "one look, one measurement, then the card is let go");
         }
         assert!(told.recv_timeout(Duration::from_millis(100)).is_err(), "and nothing more on its own");
+        drop(watch);
+        thread.join().expect("the thread ends with the last holder");
+    }
+
+    // screens on again: the first look must not show what was measured before they went off
+    #[test]
+    fn what_was_measured_is_forgotten_when_nobody_reads() {
+        #[derive(Debug)]
+        struct Told(mpsc::Sender<&'static str>);
+        impl DgpuLoad for Told {
+            fn busy(&mut self, _: &str) -> Option<u32> { let _ = self.0.send("busy"); Some(50) }
+            fn release(&mut self) { let _ = self.0.send("release"); }
+        }
+        let dir = crate::scratch::ScratchDir::new("gpu-pci-forgotten");
+        pci_device(dir.path(), "0000:01:00.0", "0x030000", "0x10de", "nvidia", "active");
+        let (watch, asked) = DgpuWatch::new(dir.path(), Dgpu::NoData);
+        let watch = Arc::new(watch);
+        let weak = Arc::downgrade(&watch);
+        let (tell, told) = mpsc::channel();
+        let (note, published) = mpsc::channel();
+        let sampler = DgpuSampler::new(dir.path().to_path_buf(), Told(tell));
+        let thread = std::thread::spawn(move || {
+            measure_when_asked(&asked, sampler, Duration::from_millis(20), |state| {
+                let _ = note.send(state.clone());
+                if let Some(watch) = weak.upgrade() { *watch.measured.lock().unwrap_or_else(PoisonError::into_inner) = state; }
+            });
+        });
+        let next = || told.recv_timeout(Duration::from_secs(20)).expect("the thread's next step");
+        assert_eq!(next(), "release", "nobody has asked yet");
+        watch.latest();
+        assert_eq!((next(), next()), ("busy", "release"));
+        // the field, not `latest`: that would ask for a new measurement
+        assert_eq!(*watch.measured.lock().unwrap(), Dgpu::NoData);
+        assert!(published.try_iter().any(|state| state == Dgpu::Load { percent: 50.0, level: 2 }), "it was measured before");
         drop(watch);
         thread.join().expect("the thread ends with the last holder");
     }
