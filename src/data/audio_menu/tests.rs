@@ -158,6 +158,8 @@ fn echo_loads_once_and_unloads_every_module() {
     worker.command(AudioCommand::SetEcho(true));
     assert_eq!(bus.calls(), argv(&[
         &["pactl", "list", "short", "modules"],
+        &["pactl", "get-default-sink"],
+        &["pactl", "get-default-source"],
         &["pactl", "load-module", "module-echo-cancel", "aec_method=webrtc", "source_name=echo-cancel-source", "sink_name=echo-cancel-sink", "source_properties=device.description=Microphone-echo-cancelled", "sink_properties=device.description=Speakers-echo-cancelled"],
         &["pactl", "set-default-source", "echo-cancel-source"],
         &["pactl", "set-default-sink", "echo-cancel-sink"],
@@ -165,9 +167,9 @@ fn echo_loads_once_and_unloads_every_module() {
     bus.answer(&["pactl", "list", "short", "modules"], "11\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n12\tmodule-echo-cancel\tsource_name=echo-cancel-source\t\n");
     // a new connection with the module already there asks and changes nothing
     worker.handle(Message::Connected);
-    assert_eq!(bus.calls()[4..], argv(&[&["pactl", "list", "short", "modules"]]));
+    assert_eq!(bus.calls()[6..], argv(&[&["pactl", "list", "short", "modules"]]));
     worker.command(AudioCommand::SetEcho(false));
-    assert_eq!(bus.calls()[5..], argv(&[
+    assert_eq!(bus.calls()[7..], argv(&[
         &["pactl", "list", "short", "modules"],
         &["pactl", "unload-module", "11"],
         &["pactl", "unload-module", "12"],
@@ -237,8 +239,8 @@ fn queued_sliders_coalesce_across_mute_and_wake_only_on_change() {
         &["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"],
     ]));
     assert!(handle.snapshot().keysound);
-    // the start-up picture, then one answer per executed slider command
-    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 3);
+    // the start-up picture, the server's answer about its modules, then one answer per executed slider command
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 4);
     assert_eq!(handle.snapshot().settled.map(|s| s.map(|s| (s.asked, s.serial))), [Some((20, 1)), Some((40, 1))]);
 }
 

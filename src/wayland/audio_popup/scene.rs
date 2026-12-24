@@ -36,7 +36,10 @@ pub const HEIGHT: i32 = (FOOTER_Y + BUTTON + PAD) as i32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit { Picture(usize), Slider(usize), Mute(usize), Combo(usize), Device(usize, usize), Keysound, Echo, Mixer, Gear }
 #[derive(Clone, Debug)]
-pub enum Draw { Picture(usize, Option<String>), Slider(u32, bool), Mute(usize, bool), Combo(String), Device(String, bool, bool), Switch(String,bool,RowIcon), Button(String), Gear }
+pub enum Draw { Picture(usize, Option<String>), Slider(u32, bool), Mute(usize, bool), Combo(String), Device(String, bool, bool),
+    /// `refused`: what the switch asks for is not so, and the text says it.
+    Switch { text: String, on: bool, refused: bool, icon: RowIcon },
+    Button(String), Gear }
 #[derive(Clone, Debug)]
 pub struct Item { pub rect: R, pub draw: Draw, pub hit: Option<Hit> }
 pub struct Scene { pub items: Vec<Item>, pub focus: Vec<Hit> }
@@ -87,12 +90,13 @@ pub fn build(v: &View<'_>, s: &Strings) -> Scene {
     }
     focus.insert(2, Hit::Combo(0));
     focus.push(Hit::Combo(1));
-    for (hit,y,key,on,slot,auto) in [
-        (Hit::Keysound,SWITCH_Y,"audio.keysound",v.snapshot.keysound,Slot::KeySounds,Glyph::KeySounds),
-        (Hit::Echo,SWITCH_Y + ROW + GAP,"audio.echo",v.snapshot.echo,Slot::EchoCancel,Glyph::EchoCancel),
+    for (hit,y,key,on,refused,slot,auto) in [
+        (Hit::Keysound,SWITCH_Y,"audio.keysound",v.snapshot.keysound,false,Slot::KeySounds,Glyph::KeySounds),
+        (Hit::Echo,SWITCH_Y + ROW + GAP,"audio.echo",v.snapshot.echo_wanted,v.snapshot.echo_refused(),Slot::EchoCancel,Glyph::EchoCancel),
     ] {
+        let text = if refused { s.t1("net.status.error",s.t(key)) } else { s.t(key).to_string() };
         let icon = RowIcon { chosen: v.icons.get(&slot.key()).cloned(), auto, badge: None, off: false };
-        items.push(Item { rect: row_plate(WIDTH_F,y,ROW), draw: Draw::Switch(s.t(key).to_string(),on,icon), hit: Some(hit.clone()) });
+        items.push(Item { rect: row_plate(WIDTH_F,y,ROW), draw: Draw::Switch { text,on,refused,icon }, hit: Some(hit.clone()) });
         focus.push(hit);
     }
     items.push(Item { rect: (PAD,FOOTER_Y,v.mixer_width,BUTTON), draw: Draw::Button(s.t("audio.mixer").to_string()), hit: Some(Hit::Mixer) });

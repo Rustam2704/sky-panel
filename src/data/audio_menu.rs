@@ -21,10 +21,18 @@ pub struct AudioMenuSnapshot {
     pub sinks: Vec<AudioDevice>, pub default_sink: String,
     pub sources: Vec<AudioDevice>, pub default_source: String,
     pub keysound: bool,
-    /// Whether the sound server HAS the panel's echo cancellation module; the saved switch is only what is wanted.
-    pub echo: bool,
+    /// Whether the sound server HAS the panel's echo cancellation module; `None` until it has answered, also while a flip of the
+    /// switch is being carried out.
+    pub echo: Option<bool>,
+    /// The saved switch: what the person wants. The menu's switch shows this and flips this; the server may refuse.
+    pub echo_wanted: bool,
     /// The last executed slider command of the output (0) and of the microphone (1), with the worker's own reading.
     pub settled: [Option<Settled>; 2],
+}
+
+impl AudioMenuSnapshot {
+    /// The server is not in the state the switch asks for: it would not load the module, or would not let it go.
+    pub fn echo_refused(&self) -> bool { self.echo.is_some_and(|has| has != self.echo_wanted) }
 }
 
 /// What the sound server holds after one executed slider command. The worker reads it back itself, right after the
@@ -174,6 +182,14 @@ impl Worker {
     fn read_switches(&mut self) {
         // `keysound_on` is a saved fact, independent of audio state.
         if let Some(on) = self.read("read-keysound", |bus| bus.read_keysound()) { self.snapshot.keysound = on; }
+        let _ = self.read_echo_wish();
+    }
+
+    /// The saved switch as the file has it now; `None` (and the previous wish stays) when it cannot be read.
+    fn read_echo_wish(&mut self) -> Option<bool> {
+        let on = self.read("read-echo", |bus| bus.read_echo())?;
+        self.snapshot.echo_wanted = on;
+        Some(on)
     }
 
     fn read_devices(&mut self) {
@@ -181,25 +197,22 @@ impl Worker {
         if let Some(raw) = self.run_command("list-sinks", "pactl", &["-f", "json", "list", "sinks"]) {
             self.snapshot.sinks = parse_sinks(&raw);
         }
-        if let Some(name) = self.run_command("default-sink", "pactl", &["get-default-sink"]) {
-            self.snapshot.default_sink = name.trim().to_string();
-        }
+        self.read_default_sink();
         if let Some(raw) = self.run_command("list-sources", "pactl", &["-f", "json", "list", "sources"]) {
             self.snapshot.sources = parse_sources(&raw);
         }
-        if let Some(name) = self.run_command("default-source", "pactl", &["get-default-source"]) {
-            self.snapshot.default_source = name.trim().to_string();
+        self.read_default_source();
+    }
+
+    fn read_default_sink(&mut self) {
+        if let Some(name) = self.run_command("default-sink", "pactl", &["get-default-sink"]) {
+            self.snapshot.default_sink = name.trim().to_string();
         }
     }
 
-    fn remember_echo_defaults(&mut self) {
-        if self.previous_sink.is_none() {
-            self.previous_sink = (!self.snapshot.default_sink.is_empty() && self.snapshot.default_sink != ECHO_SINK)
-                .then(|| self.snapshot.default_sink.clone());
-        }
-        if self.previous_source.is_none() {
-            self.previous_source = (!self.snapshot.default_source.is_empty() && self.snapshot.default_source != ECHO_SOURCE)
-                .then(|| self.snapshot.default_source.clone());
+    fn read_default_source(&mut self) {
+        if let Some(name) = self.run_command("default-source", "pactl", &["get-default-source"]) {
+            self.snapshot.default_source = name.trim().to_string();
         }
     }
 
@@ -216,26 +229,38 @@ impl Worker {
 
     /// What the server has now; an unanswered question keeps the previous fact, as in `read_devices`.
     fn read_echo_module(&mut self) {
-        if let Some(loaded) = self.echo_modules() { self.snapshot.echo = !loaded.is_empty(); }
+        if let Some(loaded) = self.echo_modules() { self.snapshot.echo = Some(!loaded.is_empty()); }
     }
 
     /// `apply_echo`: list modules, load only if absent, then select both virtual defaults. `asked` = the person has just
     /// flipped the switch. Without it (a new connection) the defaults are selected only when this call loaded the module:
     /// a module that was already there (the panel restarted, not the server) leaves the person's choice of devices alone.
     fn apply_echo(&mut self, asked: bool) {
+        // the wish is known also while the server does not answer
+        let wish = self.read_echo_wish();
         let Some(loaded) = self.echo_modules() else { return; };
-        self.snapshot.echo = !loaded.is_empty();
-        let Some(on) = self.read("read-echo", |bus| bus.read_echo()) else { return; };
+        self.snapshot.echo = Some(!loaded.is_empty());
+        let Some(on) = wish else { return; };
         if on {
             let load = loaded.is_empty();
+            let take = asked || load;
+            // read before the module is there, and with the menu closed too: the last picture of the menu may be old
+            if take { self.read_default_sink(); self.read_default_source(); }
             if load && self.run_command("load-echo", "pactl", &[
                     "load-module", "module-echo-cancel", "aec_method=webrtc",
                     ECHO_SOURCE_ARG, "sink_name=echo-cancel-sink",
                     "source_properties=device.description=Microphone-echo-cancelled",
                     "sink_properties=device.description=Speakers-echo-cancelled",
                 ]).is_none() { return; }
-            self.snapshot.echo = true;
-            if asked || load {
+            self.snapshot.echo = Some(true);
+            if take {
+                // what switching off gives back is what is taken here. A default that is the panel's own device was taken before; and after
+                // a restart of the server the default is the server's own pick while the chosen device is still not given back
+                let taken = |held: &mut Option<String>, name: &str, own: &str| {
+                    if !name.is_empty() && name != own && (asked || held.is_none()) { *held = Some(name.to_string()); }
+                };
+                taken(&mut self.previous_sink, &self.snapshot.default_sink, ECHO_SINK);
+                taken(&mut self.previous_source, &self.snapshot.default_source, ECHO_SOURCE);
                 let _ = self.run_command("echo-default-source", "pactl", &["set-default-source", ECHO_SOURCE]);
                 let _ = self.run_command("echo-default-sink", "pactl", &["set-default-sink", ECHO_SINK]);
             }
@@ -244,7 +269,7 @@ impl Worker {
             for module in &loaded {
                 left |= self.run_command("unload-echo", "pactl", &["unload-module", module]).is_none();
             }
-            self.snapshot.echo = left;
+            self.snapshot.echo = Some(left);
             if let Some(source) = self.previous_source.take() {
                 let _ = self.run_command("echo-restore-source", "pactl", &["set-default-source", &source]);
             }
@@ -319,8 +344,13 @@ impl Worker {
             AudioCommand::SetEcho(on) => {
                 // `set_echo`: save first, then reconcile the Pulse module.
                 if self.read("write-echo", |bus| bus.write_echo(on)).is_some() {
-                    if on { self.remember_echo_defaults(); }
+                    // the menu has the wish at once, so the next click flips it back: the server takes its time to load the module
+                    self.snapshot.echo_wanted = on;
+                    let was = self.snapshot.echo.take();
+                    self.publish();
                     self.apply_echo(true);
+                    // a server that did not answer has not carried it out
+                    self.snapshot.echo = self.snapshot.echo.or(was);
                 }
             }
         }
@@ -480,7 +510,7 @@ mod device_event_tests {
         for _server in 0..2 {
             w.handle(Message::Connected);
             let mut s = bus.state.lock().unwrap();
-            assert!(s.loaded && w.snapshot.echo);
+            assert!(s.loaded && w.snapshot.echo == Some(true));
             assert_eq!((&*s.sink, &*s.source), ("echo-cancel-sink", "echo-cancel-source"));
             // the server is restarted: its modules and defaults are gone
             (s.loaded, s.sink, s.source) = (false, "speakers".into(), "microphone".into());
@@ -493,10 +523,10 @@ mod device_event_tests {
         (bus.state.lock().unwrap().echo, bus.state.lock().unwrap().fail_list) = (true, true);
         let mut w = worker(Arc::clone(&bus));
         w.handle(Message::Connected);
-        assert!(!w.snapshot.echo && !bus.state.lock().unwrap().loaded);
+        assert!(w.snapshot.echo.is_none() && !bus.state.lock().unwrap().loaded);
         bus.state.lock().unwrap().fail_list = false;
         w.handle(Message::Connected);
-        assert!(w.snapshot.echo && bus.state.lock().unwrap().loaded);
+        assert!(w.snapshot.echo == Some(true) && bus.state.lock().unwrap().loaded);
     }
 
     #[test]
@@ -505,7 +535,7 @@ mod device_event_tests {
         (bus.state.lock().unwrap().echo, bus.state.lock().unwrap().loaded) = (true, true);
         let mut w = worker(Arc::clone(&bus));
         w.handle(Message::Connected);
-        assert!(w.snapshot.echo);
+        assert_eq!(w.snapshot.echo, Some(true));
         assert_eq!(bus.state.lock().unwrap().selected, 0);
     }
 
@@ -516,24 +546,102 @@ mod device_event_tests {
         let mut w = worker(Arc::clone(&bus));
         w.handle(Message::Connected);
         w.handle(Message::Visible(true));
-        assert!(!w.snapshot.echo);
+        assert!(w.snapshot.echo == Some(false) && !w.snapshot.echo_refused());
         assert!(bus.state.lock().unwrap().unloaded.is_empty());
         w.command(AudioCommand::SetEcho(true));
-        assert!(w.snapshot.echo && bus.state.lock().unwrap().loaded, "the panel's own is loaded beside it");
+        assert!(w.snapshot.echo == Some(true) && bus.state.lock().unwrap().loaded, "the panel's own is loaded beside it");
         w.command(AudioCommand::SetEcho(false));
         let s = bus.state.lock().unwrap();
-        assert!(!w.snapshot.echo && s.foreign);
+        assert!(w.snapshot.echo == Some(false) && s.foreign);
         assert_eq!(s.unloaded, ["7"]);
     }
 
     #[test]
-    fn a_wanted_module_that_cannot_be_loaded_shows_as_off() {
+    fn a_refused_switch_is_taken_back_and_the_module_does_not_come_later() {
+        let bus = Arc::new(FakeBus::new());
+        bus.state.lock().unwrap().fail_load = true;
+        let mut w = worker(Arc::clone(&bus));
+        w.handle(Message::Connected);
+        w.handle(Message::Visible(true));
+        w.command(AudioCommand::SetEcho(true));
+        assert_eq!((w.snapshot.echo_wanted, w.snapshot.echo, w.snapshot.echo_refused()), (true, Some(false), true));
+        // the person picks another device meanwhile, then flips the switch, which stands at "on"
+        w.command(AudioCommand::SetSink("headphones".into()));
+        w.command(AudioCommand::SetEcho(!w.snapshot.echo_wanted));
+        assert_eq!((w.snapshot.echo_wanted, w.snapshot.echo, w.snapshot.echo_refused()), (false, Some(false), false));
+        assert_eq!(bus.state.lock().unwrap().sink, "headphones", "nothing was taken, nothing is given back");
+        bus.state.lock().unwrap().fail_load = false;
+        w.handle(Message::Connected);
+        let s = bus.state.lock().unwrap();
+        assert!(!s.echo && !s.loaded);
+    }
+
+    #[test]
+    fn a_server_that_has_not_answered_is_no_refusal_until_it_is_asked_for_a_change() {
+        let bus = Arc::new(FakeBus::new());
+        (bus.state.lock().unwrap().echo, bus.state.lock().unwrap().fail_list) = (true, true);
+        let mut w = worker(Arc::clone(&bus));
+        w.handle(Message::Visible(true));
+        assert!(w.snapshot.echo_wanted && !w.snapshot.echo_refused());
+        bus.state.lock().unwrap().fail_list = false;
+        w.handle(Message::Connected);
+        assert_eq!((w.snapshot.echo, w.snapshot.echo_refused()), (Some(true), false));
+        bus.state.lock().unwrap().fail_list = true;
+        w.command(AudioCommand::SetEcho(false));
+        assert_eq!((w.snapshot.echo_wanted, w.snapshot.echo, w.snapshot.echo_refused()), (false, Some(true), true));
+    }
+
+    #[test]
+    fn the_wish_is_in_the_menu_before_the_server_has_carried_it_out() {
+        let bus = Arc::new(FakeBus::new());
+        let (seen, latest) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(AudioMenuSnapshot::default())));
+        let (told, picture) = (Arc::clone(&seen), Arc::clone(&latest));
+        let wake = Box::new(move || {
+            let s = picture.lock().unwrap();
+            told.lock().unwrap().push((s.echo_wanted, s.echo, s.echo_refused()));
+        });
+        let mut w = Worker::new(bus, latest, wake);
+        w.command(AudioCommand::SetEcho(true));
+        w.publish();
+        assert_eq!(*seen.lock().unwrap(), [(true, None, false), (true, Some(true), false)]);
+    }
+
+    #[test]
+    fn switching_off_gives_back_the_devices_that_were_there_when_the_module_took_them() {
+        let bus = Arc::new(FakeBus::new());
+        bus.state.lock().unwrap().fail_load = true;
+        let mut w = worker(Arc::clone(&bus));
+        w.handle(Message::Visible(true));
+        w.command(AudioCommand::SetEcho(true));
+        // the module is refused; the person picks other devices, with the menu closed; a new connection takes them
+        w.handle(Message::Visible(false));
+        {
+            let mut s = bus.state.lock().unwrap();
+            (s.sink, s.source, s.fail_load) = ("headphones".into(), "headset".into(), false);
+        }
+        w.handle(Message::Connected);
+        assert_eq!(bus.state.lock().unwrap().sink, "echo-cancel-sink");
+        // the server is restarted and picks a device by itself until the module is there again
+        {
+            let mut s = bus.state.lock().unwrap();
+            (s.loaded, s.sink, s.source) = (false, "hdmi".into(), "webcam".into());
+        }
+        w.handle(Message::Connected);
+        // asked for once more: the panel's own device is no device to give back
+        w.command(AudioCommand::SetEcho(true));
+        w.command(AudioCommand::SetEcho(false));
+        let s = bus.state.lock().unwrap();
+        assert_eq!((&*s.sink, &*s.source), ("headphones", "headset"));
+    }
+
+    #[test]
+    fn a_wanted_module_that_cannot_be_loaded_shows_as_refused() {
         let bus = Arc::new(FakeBus::new());
         (bus.state.lock().unwrap().echo, bus.state.lock().unwrap().fail_load) = (true, true);
         let mut w = worker(Arc::clone(&bus));
         w.handle(Message::Connected);
         w.handle(Message::Visible(true));
-        assert!(!w.snapshot.echo);
+        assert!(w.snapshot.echo_wanted && w.snapshot.echo == Some(false) && w.snapshot.echo_refused());
         assert!(bus.state.lock().unwrap().echo, "the wish stays saved for the next connection");
     }
 }

@@ -9,7 +9,7 @@ fn style() -> Rc<AudioStyle> {
 }
 fn state() -> AudioState { AudioState { available:true,source_available:true,volume:65,muted:false,mic:42,mic_muted:false,recording:Recording::No,devices:0,connection:0 } }
 fn menu() -> AudioMenu {
-    let mut m=AudioMenu { snapshot:AudioMenuSnapshot { sinks:vec![AudioDevice { name:"sink-a".into(),description:"Speakers".into() },AudioDevice { name:"sink-b".into(),description:"Headphones".into() }],default_sink:"sink-a".into(),sources:vec![AudioDevice { name:"source-a".into(),description:"Microphone".into() }],default_source:"source-a".into(),keysound:false,echo:true,settled:[None;2] },..AudioMenu::default() };
+    let mut m=AudioMenu { snapshot:AudioMenuSnapshot { sinks:vec![AudioDevice { name:"sink-a".into(),description:"Speakers".into() },AudioDevice { name:"sink-b".into(),description:"Headphones".into() }],default_sink:"sink-a".into(),sources:vec![AudioDevice { name:"source-a".into(),description:"Microphone".into() }],default_source:"source-a".into(),keysound:false,echo:Some(true),echo_wanted:true,settled:[None;2] },..AudioMenu::default() };
     m.state=Some(state()); m.opened(); m
 }
 fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect("rect"); let pos=(r.0+r.2/2.0,r.1+r.3/2.0); m.input(Ev::Button { button:Button::Left,down:true,pos }); m.input(Ev::Button { button:Button::Left,down:false,pos }).1 }
@@ -43,6 +43,20 @@ fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect(
     m.state=Some(state());
     for hit in [Hit::Picture(0),Hit::Mute(0)] { click(&mut m,hit); assert_eq!(m.sent.last(),Some(&AudioCommand::SetMute(true))); }
     for hit in [Hit::Picture(1),Hit::Mute(1)] { click(&mut m,hit); assert_eq!(m.sent.last(),Some(&AudioCommand::SetMicMute(true))); }
+}
+#[test] fn the_echo_switch_stands_at_the_wish_and_says_a_refusal() {
+    let echo=|m:&AudioMenu| m.scene().items.into_iter().find(|i|i.hit==Some(Hit::Echo)).map(|i|match i.draw { scene::Draw::Switch { text,on,refused,.. } => (text,on,refused), other => panic!("{other:?}") }).expect("row");
+    let mut m=menu();
+    assert_eq!(echo(&m),("Echo cancellation".to_string(),true,false));
+    // the server would not load the module: the switch stays where the person put it, and one click takes the wish back
+    m.snapshot.echo=Some(false);
+    assert_eq!(echo(&m),("Error: Echo cancellation".to_string(),true,true));
+    click(&mut m,Hit::Echo); assert_eq!(m.sent.last(),Some(&AudioCommand::SetEcho(false)));
+    // the flip is on its way: neither done nor refused
+    m.snapshot.echo=None; assert_eq!(echo(&m),("Echo cancellation".to_string(),true,false)); m.snapshot.echo=Some(false);
+    m.snapshot.echo_wanted=false;
+    assert_eq!(echo(&m),("Echo cancellation".to_string(),false,false));
+    click(&mut m,Hit::Echo); assert_eq!(m.sent.last(),Some(&AudioCommand::SetEcho(true)));
 }
 #[test] fn sliders_and_keyboard() {
     let mut m=menu();

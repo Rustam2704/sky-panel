@@ -135,7 +135,7 @@ impl AudioMenu {
             Hit::Combo(kind) => { self.combo = Some((kind,0,0)); }
             Hit::Device(kind,index) => self.choose(kind,index),
             Hit::Keysound => self.send(AudioCommand::SetKeysound(!self.snapshot.keysound)),
-            Hit::Echo => self.send(AudioCommand::SetEcho(!self.snapshot.echo)),
+            Hit::Echo => self.send(AudioCommand::SetEcho(!self.snapshot.echo_wanted)),
             Hit::Mixer => return After::Run(vec!["pavucontrol".into()]),
             Hit::Gear => return After::Run(vec!["systemsettings".into(),"kcm_pulseaudio".into()]),
             _ => {}
