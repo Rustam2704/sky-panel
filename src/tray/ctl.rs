@@ -30,6 +30,7 @@ use super::grid::{Grid, IconCache, Look, Shape};
 use super::menu::{Fonts, MenuEvent, MenuView, Pick};
 use super::popup::{default_adjust, Parent, Place, PopupGlobals, PopupSurface, TokenData};
 use super::{Action, Host, HostEvent, ItemData};
+use crate::data::markup;
 use crate::data::sessionconfig::SessionConfig;
 use crate::geometry;
 use crate::items::tray::{TrayEntry, TrayEvent, TrayModel};
@@ -1070,31 +1071,15 @@ impl TrayCtl {
 /// the tooltip carries `text` as its first line. Markup (`Text.AutoText`) is reduced to its text.
 pub fn tip_text(item: &ItemData) -> String {
     let text = if item.title.is_empty() { item.tooltip_title.as_str() } else { item.title.as_str() };
-    let mut lines = vec![plain_text(text)];
+    let mut lines = vec![markup::lines(text)];
     if !item.tooltip_title.is_empty() && item.tooltip_title != text {
-        lines.push(plain_text(&item.tooltip_title));
+        lines.push(markup::lines(&item.tooltip_title));
     }
     if !item.tooltip_text.is_empty() {
-        lines.push(plain_text(&item.tooltip_text));
+        lines.push(markup::lines(&item.tooltip_text));
     }
     lines.retain(|l| !l.trim().is_empty());
     lines.join("\n")
-}
-
-/// Rich text to plain text: `<br>` is a line break, other tags go, the common entities are read.
-fn plain_text(s: &str) -> String {
-    let s = s.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n");
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for (i, ch) in s.char_indices() {
-        match (ch, in_tag) {
-            ('<', false) if crate::items::command::is_tag_start(&s[i + 1..]) => in_tag = true,
-            ('>', true) => in_tag = false,
-            (_, true) => {}
-            (c, false) => out.push(c),
-        }
-    }
-    out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&nbsp;", " ").trim().to_string()
 }
 
 fn cell_place(grid: &Grid, cell: usize) -> Place {
@@ -1349,13 +1334,6 @@ mod tests {
         assert_eq!(tip_text(&d), "Steam - online\n3 friends & 2 downloads\npaused", "no Title: the ToolTipTitle is the text");
         let empty = ItemData { key: "k".into(), id: "x".into(), ..ItemData::default() };
         assert_eq!(tip_text(&empty), "", "nothing to say: no tooltip");
-    }
-
-    #[test]
-    fn tooltip_markup_keeps_literal_less_than_and_breaks_lines() {
-        assert_eq!(plain_text("CPU < 50%"), "CPU < 50%");
-        assert_eq!(plain_text("a<b>c</b>"), "ac");
-        assert_eq!(plain_text("x<br>y"), "x\ny");
     }
 
     #[test]

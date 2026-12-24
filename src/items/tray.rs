@@ -17,6 +17,7 @@
 
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect as SkRect, Stroke, Transform};
 
+use crate::data::markup;
 use crate::items::{Item, StaticCx};
 use crate::layout::{self, Rect};
 use crate::render::frame::IRect;
@@ -348,8 +349,9 @@ impl InlineSni {
         changed.then_some(self.bounds)
     }
 
+    /// The record's `Title` as text (it is shown in the tooltip); `None` when it says nothing.
     pub fn title(&self) -> Option<String> {
-        self.data.as_ref().map(|d| d.title.clone())
+        self.data.as_ref().map(|d| markup::lines(&d.title)).filter(|t| !t.is_empty())
     }
 
     pub fn running(&self) -> bool { self.data.is_some() }
@@ -550,5 +552,14 @@ mod tests {
         assert!(view.image.is_some());
         assert_eq!(view.update(None), Some(view.bounds()));
         assert!(!view.running());
+    }
+
+    #[test]
+    fn an_inline_title_is_shown_without_its_markup() {
+        let data = |title: &str| ItemData { key: "k".into(), id: "example.pin".into(), title: title.into(), ..ItemData::default() };
+        let mut view = InlineSni::new("example.pin".into(), rects().picture, 1.0, Some(&data("<b>Mail</b> &amp; more")), None);
+        assert_eq!(view.tooltip(0.0).as_deref(), Some("Mail & more"));
+        view.update(Some(&data("<b></b>")));
+        assert_eq!(view.tooltip(0.0), None);
     }
 }

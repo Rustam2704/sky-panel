@@ -23,6 +23,7 @@ use super::apple::GlyphPicture;
 use super::clock::{picture_box, Placed};
 use super::{Feed, Item, StaticCx};
 use crate::data::command::{Done, Hub};
+use crate::data::markup;
 use crate::layout::{Picture, Rect as LRect, SLOT_H};
 use crate::render::frame::{blit_over, IRect};
 use crate::render::text::{Run, TextEngine, TextStyle};
@@ -65,97 +66,13 @@ impl Natural {
                 return Natural::Picture(Picture { w: f64::from(w), h: f64::from(h), svg: path.ends_with(".svg") });
             }
         }
-        let plain = plain_text(&done.markup.txt());
+        let plain = markup::one_line(&done.markup.txt());
         match text {
             Some(t) if !plain.is_empty() => {
                 let width = t.engine.borrow_mut().shape(&plain, &t.style(dpr, 1.0)).width;
                 if width > 0.0 { Natural::Text(width) } else { Natural::Nothing }
             }
             _ => Natural::Nothing,
-        }
-    }
-}
-
-/// The text a `Text.RichText` shows for the content of `<txt>`: tags dropped, the common entities decoded, white space collapsed.
-pub fn plain_text(rich: &str) -> String {
-    // One pass over the text (P3-8: the output of a command is not ours, and looking for the end of every `<` from scratch made
-    // a text of lone `<` cost its length squared, twice per result, on the main thread). `rest` only shrinks, so once no `>` is
-    // left ahead none will be found later either.
-    let mut out = String::with_capacity(rich.len());
-    let mut rest = rich;
-    let mut tag_end_ahead = true;
-    while let Some(c) = rest.chars().next() {
-        let after = &rest[c.len_utf8()..];
-        match c {
-            '<' => {
-                // a tag runs to the next '>'; a lone '<' is text
-                match (is_tag_start(after) && tag_end_ahead).then(|| after.find('>')).flatten() {
-                    Some(end) => rest = &after[end + 1..],
-                    None => {
-                        if is_tag_start(after) {
-                            tag_end_ahead = false;
-                        }
-                        out.push('<');
-                        rest = after;
-                    }
-                }
-            }
-            '&' => {
-                // an entity name is short: its `;` is looked for in the next ten characters only
-                let name_end = after.char_indices().take(10).find(|(_, c)| *c == ';').map(|(i, _)| i);
-                match name_end.and_then(|end| decode_entity(&after[..end]).map(|d| (end, d))) {
-                    Some((end, decoded)) => {
-                        out.push(decoded);
-                        rest = &after[end + 1..];
-                    }
-                    None => {
-                        out.push('&');
-                        rest = after;
-                    }
-                }
-            }
-            c => {
-                out.push(c);
-                rest = after;
-            }
-        }
-    }
-    // HTML collapses white space; the paragraph drops it at both ends. `&nbsp;` (U+00A0) is not collapsed.
-    let mut collapsed = String::with_capacity(out.len());
-    let mut space = false;
-    for c in out.chars() {
-        if matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}') {
-            space = true;
-            continue;
-        }
-        if space && !collapsed.is_empty() {
-            collapsed.push(' ');
-        }
-        space = false;
-        collapsed.push(c);
-    }
-    collapsed
-}
-
-pub(crate) fn is_tag_start(after: &str) -> bool {
-    after.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?'))
-}
-
-fn decode_entity(name: &str) -> Option<char> {
-    match name {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "nbsp" => Some('\u{a0}'),
-        _ => {
-            let digits = name.strip_prefix('#')?;
-            let code = match digits.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => digits.parse().ok()?,
-            };
-            char::from_u32(code)
         }
     }
 }
@@ -235,9 +152,9 @@ impl CommandItem {
         &self.setup.key
     }
 
-    /// `<tool>`: the tooltip main text.
+    /// `<tool>`: the tooltip main text, its markup made into lines of text.
     pub fn tooltip(&self) -> String {
-        self.done.as_ref().map(|d| d.markup.tool()).unwrap_or_default()
+        self.done.as_ref().map(|d| markup::lines(&d.markup.tool())).unwrap_or_default()
     }
 
     /// `clickCommand` of the item (INP-007).
@@ -308,7 +225,7 @@ impl CommandItem {
                     self.picture = Some(self.new_picture(svg.map(|s| &*s.svg)));
                 }
             }
-            Natural::Text(_) => self.shown_text = plain_text(&done.markup.txt()),
+            Natural::Text(_) => self.shown_text = markup::one_line(&done.markup.txt()),
             Natural::Nothing => {}
         }
         Some(self.bounds)
@@ -447,38 +364,6 @@ mod tests {
         assert_eq!(actual.data().iter().zip(old.data()).filter(|(a, b)| a != b).count(), 0, "first difference: {:?}", actual.data().iter().zip(old.data()).enumerate().find(|(_, (a, b))| a != b));
     }
 
-    // P3-8: lone `<` and bare `&` are text, and a long run of them costs its length (the old code looked ahead from each one)
-    #[test]
-    fn plain_text_takes_a_long_run_of_lone_marks_in_one_pass() {
-        assert_eq!(plain_text("a<b>c<"), "ac<");
-        assert_eq!(plain_text("<<x"), "<<x");
-        assert_eq!(plain_text("1 < 2 <i>and</i> 3 > 2"), "1 < 2 and 3 > 2");
-        assert_eq!(plain_text("&&amp;&lt;&nosuchentity;&"), "&&<&nosuchentity;&");
-        let marks = "<".repeat(200_000) + &"&".repeat(200_000);
-        assert_eq!(plain_text(&marks), marks);
-    }
-
-    #[test]
-    fn plain_text_is_what_rich_text_shows_without_formatting() {
-        assert_eq!(plain_text("hello 42"), "hello 42");
-        assert_eq!(plain_text("<b>a</b> &amp; <span style=\"color:red\">b</span>"), "a & b");
-        assert_eq!(plain_text("  a \n\t b  "), "a b");
-        assert_eq!(plain_text("1 &lt; 2 &#x41;&#66;&nbsp;"), "1 < 2 AB\u{a0}");
-        assert_eq!(plain_text("a < b"), "a < b");
-        assert_eq!(plain_text("fish &chips"), "fish &chips");
-        assert_eq!(plain_text(""), "");
-    }
-
-    #[test]
-    fn tag_start_requires_markup_leader() {
-        assert_eq!(plain_text("1 < 2 <br> 3"), "1 < 2 3");
-        assert_eq!(plain_text("a<b>c</b>"), "ac");
-        assert!(!is_tag_start(" 2"));
-        assert!(is_tag_start("b>"));
-        let marks = "<".repeat(200_000);
-        assert_eq!(plain_text(&marks), marks);
-    }
-
     #[test]
     fn trait_tooltip_uses_command_markup() {
         let setup = Setup { key: "c1".into(), period_ms: 1000, click: String::new(), centre_off: 0.0 };
@@ -488,6 +373,18 @@ mod tests {
         let done = Done { key: "c1".into(), markup: Markup::new("<tool>Ready</tool>"), picture: None, png: None };
         item.apply(&done);
         assert_eq!(Item::tooltip(&item, 0.0).as_deref(), Some("Ready"));
+    }
+
+    #[test]
+    fn the_tooltip_is_the_text_of_the_tool_markup() {
+        let setup = Setup { key: "c1".into(), period_ms: 1000, click: String::new(), centre_off: 0.0 };
+        let slot = LRect { x: 0.0, y: 4.0, w: 10.0, h: 39.0 };
+        let mut item = CommandItem::new(setup, slot, slot, 1.0, None, None, Natural::Nothing);
+        let done = |markup: &str| Done { key: "c1".into(), markup: Markup::new(markup), picture: None, png: None };
+        item.apply(&done("<tool><b>Ready</b> &amp; set<br>go</tool>"));
+        assert_eq!(Item::tooltip(&item, 0.0).as_deref(), Some("Ready & set\ngo"));
+        item.apply(&done("<tool><b></b></tool>"));
+        assert_eq!(Item::tooltip(&item, 0.0), None);
     }
 
     #[test]

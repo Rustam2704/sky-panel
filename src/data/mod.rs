@@ -11,6 +11,7 @@ pub mod screens;
 pub mod state;
 pub mod gpu;
 pub mod launchers;
+pub mod markup;
 pub mod netq;
 pub mod nm;
 pub mod wifi_menu;
