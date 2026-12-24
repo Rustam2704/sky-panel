@@ -485,7 +485,7 @@ pub fn system(env: &dyn Fn(&str) -> Option<String>) -> std::io::Result<System> {
     Ok(Engine::new(Pinger::new(ROUTER_WINDOW), Pinger::new(WINDOW), link, io))
 }
 
-/// The monotonic time the engine is driven with.
+/// The time the engine is driven with ([`mono`]).
 pub fn now() -> f64 {
     mono()
 }

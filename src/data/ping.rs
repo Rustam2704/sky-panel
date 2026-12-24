@@ -31,9 +31,8 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::net::{self, AddressFamily, SendFlags, SocketFlags, SocketType, ipproto};
@@ -41,11 +40,11 @@ use rustix::net::{self, AddressFamily, SendFlags, SocketFlags, SocketType, ippro
 use crate::log;
 use crate::settings::pyvalue::round_half_even;
 
-/// `time.monotonic()` of the original: seconds on a monotonic clock. A process-wide base, so the samples of the probes and the
-/// engine's `t0` are on one clock.
+/// Seconds on a clock that never goes back, one for the samples of the probes and the engine's `t0`. It counts the time asleep too
+/// (`CLOCK_BOOTTIME`; `time.monotonic()` of the original did not): an answer from before a suspend is not fresh after it.
 pub fn mono() -> f64 {
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    BASE.get_or_init(Instant::now).elapsed().as_secs_f64()
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
 }
 
 /// A number as Python's `json` prints it: the original's summaries carried whatever `statistics.median` / `float()` made, and the
@@ -817,7 +816,7 @@ impl Drop for Pinger {
 mod tests {
     use std::os::unix::net::UnixDatagram;
     use std::sync::atomic::AtomicI64;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -835,6 +834,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = rustix::io::write(self.0, &1u64.to_ne_bytes());
         }
+    }
+
+    /// The clock goes on while the machine sleeps (on one that has slept `CLOCK_MONOTONIC` is behind it by that time).
+    #[test]
+    fn the_clock_counts_the_time_asleep() {
+        let boot = || {
+            let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+        };
+        let (before, now, after) = (boot(), mono(), boot());
+        assert!(before <= now && now <= after, "{before} {now} {after}");
+        let mut samples = Samples::new(10);
+        samples.push(now, Some(20.0));
+        assert!(samples.summary(now + 1.0).is_some_and(|s| s.fresh));
+        assert!(samples.summary(now + 3600.0).is_none(), "an answer from before an hour asleep says nothing");
     }
 
     #[test]
