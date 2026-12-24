@@ -12,8 +12,10 @@
 //!   changes (`apply`, `set_open`, `set_lit`) answer with the device rectangle that changed, and `paint_dynamic` composites the
 //!   cached chevron with the state's opacity and the underline. No timers: every change is an event.
 //! * **Data model:** [`TrayModel`] is the typed interface of the StatusNotifier host of step 4.1: the host feeds
-//!   [`TrayEvent`]s, the model keeps the known-hidden ids out, remembers first-seen order (cell positions in the popup never
-//!   reshuffle) and tells the button whether there is anything to show.
+//!   [`TrayEvent`]s, the model keeps the known-hidden ids and the icons that stand on the bar ([`chosen_key`]) out, remembers
+//!   first-seen order (cell positions in the popup never reshuffle) and tells the button whether there is anything to show.
+
+use std::collections::HashMap;
 
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect as SkRect, Stroke, Transform};
 
@@ -40,6 +42,18 @@ pub const CHEVRON_STROKE: f64 = 1.6;
 /// SNI items the panel never shows (`sky-panel.js:21`: they would draw a cell in every stock tray; 04.11 drkonqi's "Crashed
 /// Processes Viewer"). Matched on the exact id, as the stock `SystemTrayModel` does.
 pub const HIDDEN_IDS: [&str; 5] = ["zoom", "blueman", "plasmashell_microphone", "TelegramDesktop", "Crashed Processes Viewer"];
+
+/// Which of the live items `(service key, Id)` with the Id `id` has its own icon on the bar. Several programs may have one Id (two
+/// copies of a program): it is the one with the smallest key, so the picture, the click and the grid mean the same item whatever order
+/// the items are looked through in; the others keep their cells in the grid.
+pub fn chosen_key<'a>(items: impl Iterator<Item = (&'a str, &'a str)>, id: &str) -> Option<&'a str> {
+    items.filter(|(_, other)| *other == id).map(|(key, _)| key).min()
+}
+
+/// [`chosen_key`] over the host's records, which are kept by service key.
+pub fn chosen_item<'a>(items: &'a HashMap<String, ItemData>, id: &str) -> Option<&'a ItemData> {
+    chosen_key(items.values().map(|d| (d.key.as_str(), d.id.as_str())), id).and_then(|key| items.get(key))
+}
 
 /// One StatusNotifier item as the host (step 4.1) reports it. Only what the button and the popup grid need to be laid out; the
 /// icon pixmap, tooltip and menu stay with the host, keyed by `id`.
@@ -68,7 +82,7 @@ pub enum TrayEvent {
 pub struct TrayModel {
     /// every item that may be shown, in the order they appeared: what is pinned changes, this order does not
     known: Vec<TrayEntry>,
-    /// those of `known` that are not pinned
+    /// those of `known` that are not on the bar: of a pinned id one item is ([`chosen_key`])
     entries: Vec<TrayEntry>,
     pinned: Vec<String>,
 }
@@ -83,14 +97,15 @@ impl TrayModel {
         HIDDEN_IDS.contains(&id)
     }
 
-    /// Ids displayed by inline SNI views are excluded from the hidden grid.
+    /// Ids displayed by inline SNI views: of each, the item on the bar ([`chosen_key`]) is excluded from the hidden grid.
     pub fn set_pinned(&mut self, ids: &[String]) {
         self.pinned = ids.to_vec();
         self.show();
     }
 
     fn show(&mut self) -> bool {
-        let entries: Vec<TrayEntry> = self.known.iter().filter(|e| !self.pinned.contains(&e.id)).cloned().collect();
+        let on_bar: Vec<&str> = self.pinned.iter().filter_map(|id| chosen_key(self.known.iter().map(|e| (e.service.as_str(), e.id.as_str())), id)).collect();
+        let entries: Vec<TrayEntry> = self.known.iter().filter(|e| !on_bar.contains(&e.service.as_str())).cloned().collect();
         let changed = entries != self.entries;
         self.entries = entries;
         changed
@@ -112,6 +127,11 @@ impl TrayModel {
 
     pub fn entries(&self) -> &[TrayEntry] {
         &self.entries
+    }
+
+    /// Every item that may be shown, those on the bar too: what another model must be told to come to the same cells.
+    pub fn known(&self) -> &[TrayEntry] {
+        &self.known
     }
 
     pub fn is_empty(&self) -> bool {
@@ -499,6 +519,22 @@ mod tests {
         b.apply(TrayEvent::Added(entry("Steam", ":1.3/SNI")));
         assert_eq!(b.model().entries().len(), 1);
         assert_eq!(b.model().entries()[0].id, "Steam");
+    }
+
+    #[test]
+    fn of_two_items_with_a_pinned_id_the_same_one_leaves_the_grid_in_any_order_of_arrival() {
+        let services = |m: &TrayModel| m.entries().iter().map(|e| e.service.clone()).collect::<Vec<_>>();
+        for order in [[":1.1", ":1.2"], [":1.2", ":1.1"]] {
+            let mut m = TrayModel::new();
+            m.set_pinned(&["chrome_status_icon_1".into()]);
+            for service in order {
+                m.apply(TrayEvent::Added(entry("chrome_status_icon_1", service)));
+            }
+            assert_eq!(services(&m), [":1.2"], "{order:?}");
+            // the one on the bar leaves: the other one takes its place and leaves the grid
+            assert!(m.apply(TrayEvent::Removed(":1.1".into())), "{order:?}");
+            assert!(m.is_empty(), "{order:?}");
+        }
     }
 
     /// What is pinned and unpinned again returns to its old place: the order is the one the items appeared in.

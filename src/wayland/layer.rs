@@ -30,7 +30,7 @@ use crate::dbus::popupstate;
 use crate::render::frame::{BufferError, Canvas, Damage, IRect};
 use super::surfaces::{AreaInfo, AreaRef};
 use super::input::{opacity, press_flips_underline, Area, Button, Effect, Ev, HitTable, Interaction, Source};
-use crate::items::tray::{TrayChange, TrayEntry, TrayEvent};
+use crate::items::tray::{chosen_item, TrayChange, TrayEntry, TrayEvent};
 use crate::tray::ctl::TrayClick;
 
 /// What a panel asks the application to do after an input event (the application owns the bus).
@@ -663,7 +663,7 @@ impl Panel {
     /// Step 4.1: a fact of the SNI host for this panel's chevron; the hit table follows (an empty tray has no area).
     pub fn tray_event(&mut self, event: TrayEvent, env: &mut DrawEnv<'_>) -> TrayChange {
         let selected = env.inputs.items.iter().find(|i| i.kind == "sni" && i.visible).and_then(|i| i.sni_id.as_deref());
-        let data = selected.and_then(|id| env.tray_items.values().find(|d| d.id == id));
+        let data = selected.and_then(|id| chosen_item(env.tray_items, id));
         let has_slot = env.inputs.items.iter().any(|i| i.kind == "sni" && i.visible && i.app.is_some()) || data.is_some();
         if self.draw.scene.as_ref().is_some_and(|scene| scene.sni_present() != has_slot) {
             self.draw.built_for = None;

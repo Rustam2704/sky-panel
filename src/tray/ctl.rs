@@ -33,7 +33,7 @@ use super::{Action, Host, HostEvent, ItemData, LiveItem};
 use crate::data::markup;
 use crate::data::sessionconfig::SessionConfig;
 use crate::geometry;
-use crate::items::tray::{TrayEntry, TrayEvent, TrayModel};
+use crate::items::tray::{chosen_item, chosen_key, TrayEntry, TrayEvent, TrayModel};
 use crate::layout::Rect;
 use crate::log;
 use crate::wayland::app::App;
@@ -91,6 +91,17 @@ impl Held {
     fn cancel(&mut self) {
         self.button = None;
     }
+}
+
+/// Changes the open menu list; a held button is let go when the rows are others afterwards: its release is not a click on what stands
+/// there now.
+fn change_rows<T>(view: &mut MenuView, held: &mut Held, change: impl FnOnce(&mut MenuView) -> T) -> T {
+    let before = view.row_ids();
+    let out = change(view);
+    if view.row_ids() != before {
+        held.cancel();
+    }
+    out
 }
 
 struct GridPopup {
@@ -313,9 +324,11 @@ impl TrayCtl {
         );
     }
 
-    /// The items a new scene is told about (a scene rebuilt for a new size or scale starts with an empty chevron).
+    /// The items a new scene is told about (a scene rebuilt for a new size or scale starts with an empty chevron): all of them, those on
+    /// the bar too, since its button leaves those out itself. Told only the grid's cells, it would take another item of a pinned id for
+    /// the one on the bar.
     pub fn entries_ref(&self) -> &[TrayEntry] {
-        self.model.entries()
+        self.model.known()
     }
 
     pub fn items_ref(&self) -> &HashMap<String, ItemData> { &self.items }
@@ -360,9 +373,10 @@ impl TrayCtl {
         shown.chain(self.hidden.iter().map(|(key, (id, pid))| LiveItem { key, id, pid: *pid }))
     }
 
-    /// The key of a live item with this `Id`, shown or never shown.
+    /// The key of the live item meant by this `Id`: of the shown ones, else of the never shown, by [`chosen_key`].
     pub fn key_of(&self, id: &str) -> Option<&str> {
-        self.live_items().find(|i| i.id == id).map(|i| i.key)
+        chosen_key(self.items.values().map(|d| (d.key.as_str(), d.id.as_str())), id)
+            .or_else(|| chosen_key(self.hidden.iter().map(|(key, (id, _))| (key.as_str(), id.as_str())), id))
     }
 
     /// `Activate(x, y)` of the live item `key`, shown or never shown, with the activation token of the press on panel `panel`: what a
@@ -816,7 +830,7 @@ impl TrayCtl {
     }
 
     pub fn inline_click(&mut self, env: &mut Env<'_>, id: &str, panel: u32, layer: &ZwlrLayerSurfaceV1, scale120: u32, slot: Rect, button: Button) {
-        let Some(key) = self.items.values().find(|d| d.id == id).map(|d| d.key.clone()) else { return };
+        let Some(key) = chosen_item(&self.items, id).map(|d| d.key.clone()) else { return };
         let place = under_bar(slot);
         let parent = MenuParent::Panel { layer: layer.clone(), scale120, place };
         let x = (slot.x + slot.w / 2.0).round() as i32;
@@ -874,19 +888,14 @@ impl TrayCtl {
             }
             MenuEvent::Layout { parent, layout } => {
                 if let Some(m) = self.menu.as_mut().filter(|m| m.key == key) {
-                    let before = m.view.row_ids();
-                    m.view.apply(parent, layout);
-                    // the rows moved under a held button: its release is not a click on what stands there now
-                    if m.view.row_ids() != before {
-                        m.held.cancel();
-                    }
+                    change_rows(&mut m.view, &mut m.held, |view| view.apply(parent, layout));
                     self.refit_menu(env);
                 }
             }
             MenuEvent::Failed { parent, request, error } => {
                 log::warn("tray-menu", &[("state", "failed"), ("key", key), ("parent", &parent.to_string()), ("error", &error)]);
                 self.menu_not_read(key, request);
-                if self.menu.as_mut().filter(|m| m.key == key).is_some_and(|m| m.view.read_failed(parent, request)) {
+                if self.menu.as_mut().filter(|m| m.key == key).is_some_and(|m| change_rows(&mut m.view, &mut m.held, |view| view.read_failed(parent, request))) {
                     self.refit_menu(env);
                 }
             }
@@ -1326,6 +1335,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tray::menu::MenuItem;
 
     #[test]
     fn tip_text_follows_the_stock_item_rule() {
@@ -1576,6 +1586,45 @@ mod tests {
         d.title = "another title".into();
         t.host_event(HostEvent::Item(d));
         assert!(!t.dirty, "a title is not on the grid");
+    }
+
+    #[test]
+    fn a_submenu_left_because_its_reading_failed_lets_the_held_button_go() {
+        let item = |id: i32, submenu: bool| MenuItem { id, label: format!("row {id}"), enabled: true, visible: true, submenu, ..MenuItem::default() };
+        let mut view = MenuView::new(MenuItem { children: vec![item(2, false), item(10, true)], ..item(0, false) });
+        assert_eq!(view.pick(1), Pick::Enter(10));
+        view.awaits(10, 7);
+        let mut held = Held::default();
+        // a failure of another reading changes no row: the press stays
+        held.press(Button::Left, Some(0));
+        assert!(!change_rows(&mut view, &mut held, |v| v.read_failed(10, Some(6))));
+        assert_eq!(held.release(Button::Left, Some(0)), Some(0));
+        held.press(Button::Left, Some(0));
+        assert!(change_rows(&mut view, &mut held, |v| v.read_failed(10, Some(7))));
+        assert_eq!(held.release(Button::Left, Some(0)), None);
+    }
+
+    #[test]
+    fn of_two_items_with_a_pinned_id_the_bar_and_the_click_mean_one_and_the_other_keeps_its_cell() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        let pins = ["x".to_string()];
+        t.set_pinned(&pins);
+        for key in [":1.3/x", ":1.1/x", ":1.2/x"] {
+            t.host_event(HostEvent::Item(data("x", key)));
+        }
+        assert_eq!(t.keys(), [":1.3/x", ":1.2/x"]);
+        assert_eq!(t.key_of("x"), Some(":1.1/x"));
+        assert_eq!(chosen_item(t.items_ref(), "x").map(|d| d.key.as_str()), t.key_of("x"));
+        // the chevron of a rebuilt scene comes to the same cells
+        let mut rebuilt = TrayModel::new();
+        rebuilt.set_pinned(&pins);
+        for entry in t.entries_ref() {
+            rebuilt.apply(TrayEvent::Added(entry.clone()));
+        }
+        assert_eq!(rebuilt.entries(), t.model.entries());
+        t.host_event(HostEvent::Gone(":1.1/x".into()));
+        assert_eq!(t.key_of("x"), Some(":1.2/x"));
+        assert_eq!(t.keys(), [":1.3/x"]);
     }
 
     #[test]

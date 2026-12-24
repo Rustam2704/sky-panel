@@ -12,7 +12,7 @@ use tiny_skia::{Color, Paint, Pixmap, Transform};
 use super::clock::{ClockItem, Placed};
 use crate::render::vector::gpu::View;
 use super::strip::{StripItem, StripModel};
-use super::tray::{InlineSni, TrayButton, TrayChange, TrayEvent};
+use super::tray::{chosen_item, InlineSni, TrayButton, TrayChange, TrayEvent};
 use crate::tray::ItemData;
 use super::live::{Dynamic, Feed, Live};
 use super::{Item, Placeholder, StaticCx};
@@ -187,7 +187,7 @@ impl Scene {
 
     pub fn build_with_sni(inputs: &mut SceneInputs, logical: (u32, u32), size: (u32, u32), dpr: f64, sni_items: &HashMap<String, ItemData>) -> Option<Scene> {
         let selected = inputs.items.iter().find(|i| i.kind == "sni" && i.visible).and_then(|i| i.sni_id.as_deref());
-        let selected_data = selected.and_then(|id| sni_items.values().find(|d| d.id == id));
+        let selected_data = selected.and_then(|id| chosen_item(sni_items, id));
         let active_items: Vec<_> = inputs.items.iter().filter(|i| i.kind != "sni" || i.app.is_some() || selected_data.is_some()).cloned().collect();
         let dock_scale = inputs.items.iter().find(|i| i.kind == "dock").map_or(1.0, |i| i.scale);
         let dock_settings = super::dock::Settings::for_items(dock_scale, &inputs.items);
@@ -629,6 +629,23 @@ mod tests {
         let size = ((2057.0 * dpr).ceil() as u32, (47.0 * dpr).ceil() as u32);
         let scene = Scene::build(&mut inp, logical, size, dpr).expect("scene");
         (scene, Pixmap::new(size.0, size.1).expect("canvas"))
+    }
+
+    // every map has an order of its own, so several maps of several items are tried
+    #[test]
+    fn of_several_items_with_one_id_the_bar_shows_the_one_with_the_smallest_key() {
+        let (_d, fire) = fire_dir();
+        let mut inp = inputs(fire);
+        inp.items.iter_mut().find(|i| i.kind == "sni").expect("sni item").sni_id = Some("org.example.Item".into());
+        for _ in 0..8 {
+            let records: HashMap<String, ItemData> = (1..=8)
+                .map(|n| ItemData { key: format!(":1.{n}/SNI"), id: "org.example.Item".into(), title: format!("copy {n}"), ..ItemData::default() })
+                .map(|d| (d.key.clone(), d))
+                .collect();
+            let scene = Scene::build_with_sni(&mut inp, (2057, 47), (2880, 66), 1.4, &records).expect("scene");
+            let at = scene.hit_table().areas.iter().position(|a| a.kind == "sni").expect("inline area");
+            assert_eq!(scene.tooltip_of(at, 0.0).as_deref(), Some("copy 1"));
+        }
     }
 
     #[test]
