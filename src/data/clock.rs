@@ -12,7 +12,7 @@ use std::sync::Once;
 
 use crate::render::text::{XrdbResult, dpi};
 use crate::settings::pyvalue::{self, Value};
-use crate::settings::{self, Config, Env, FcMatch, LookOf};
+use crate::settings::{self, Config, LookOf};
 
 /// glibc `struct tm` (x86_64 and aarch64 Linux).
 #[repr(C)]
@@ -220,18 +220,8 @@ impl Look {
         Look { theme, item }
     }
 
-    /// Reads `theme.json` (`theme::theme_path`) and `panel.json` (`settings::default_config_path`) of this system.
-    pub fn load_system(kind: &str, env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch) -> Result<Look, String> {
-        let panel = settings::default_config_path(env);
-        let cfg = panel.is_file().then(|| {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            settings::load_file(&panel, &Env { fc, cwd })
-        });
-        Look::load_system_with(kind, env, cfg.as_ref())
-    }
-
-    /// F5a: [`Look::load_system`] with the `panel.json` the caller has already read (`Some` only when the file exists), so that one reload
-    /// of the settings shows every item the same file.
+    /// Reads `theme.json` (`theme::theme_path`) of this system; `cfg` is the `panel.json` the caller has already read (`Some` only
+    /// when the file exists), so that one reading of the settings shows every item the same file.
     pub fn load_system_with(kind: &str, env: &dyn Fn(&str) -> Option<String>, cfg: Option<&Config>) -> Result<Look, String> {
         let path = crate::theme::theme_path(env).ok_or("neither SKY_THEME, XDG_DATA_HOME nor HOME is set")?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("theme {}: {e}", path.display()))?;
@@ -308,6 +298,7 @@ pub fn process_env(key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{Env, FcMatch};
 
     #[test]
     fn iso_dates_parse_like_python() {

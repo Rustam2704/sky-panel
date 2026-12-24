@@ -70,14 +70,8 @@ impl ClockStyle {
         Ok(ClockStyle { font: dseg_font(look, fc), text_scale: look.text_scale(), foreground: token("foreground")?, light: token("light")?, dpi })
     }
 
-    /// This system: `theme.json`, `panel.json`, `~/.Xresources`, fontconfig.
-    pub fn load_system(env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch) -> Result<ClockStyle, String> {
-        let look = Look::load_system("clock", env, fc)?;
-        let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
-        ClockStyle::from_look(&look, dpi, fc)
-    }
-
-    /// F5a: the style with the `panel.json` already read (`Some` only when the file exists).
+    /// This system: `theme.json`, `~/.Xresources`, fontconfig, and the `panel.json` the caller has read (`Some` only when the file
+    /// exists).
     pub fn load_system_with(env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch, cfg: Option<&crate::settings::Config>) -> Result<ClockStyle, String> {
         let look = Look::load_system_with("clock", env, cfg)?;
         let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
@@ -109,6 +103,12 @@ impl ClockFace {
         }
         let upem = f64::from(font.units_per_em());
         Ok(ClockFace { glyphs, em: if upem > 0.0 { upem } else { EM }, style: style.clone() })
+    }
+
+    /// The style the face was made from.
+    #[cfg(test)]
+    pub(crate) fn style(&self) -> &ClockStyle {
+        &self.style
     }
 
     /// `scale(dpi)`: px per font unit.
@@ -297,12 +297,13 @@ pub struct ClockItem {
 }
 
 impl ClockItem {
-    /// `picture`: the logical rectangle of the clock's picture in the panel (layout `Slot.picture`). Style and face are this
-    /// system's (`ClockStyle::load_system`); the colour argument is not used any more (the drawing takes its colours from the theme
-    /// like the renderer did). A system whose theme or font cannot be read gets an item that keeps its slot and draws nothing, with
-    /// one error line.
+    /// The clock of a bare scene (no resources loaded, unit tests); the panel's own clock is made by `Live::make_item` from the
+    /// accepted settings. `picture`: the logical rectangle of the clock's picture in the panel (layout `Slot.picture`). Style and
+    /// face are this system's plain theme, without `panel.json`; the colour argument is not used (the drawing takes its colours from
+    /// the theme like the renderer did). A system whose theme or font cannot be read gets an item that keeps its slot and draws
+    /// nothing, with one error line.
     pub fn new(picture: impl Into<Placed>, dpr: f64, _colour: Rgb) -> ClockItem {
-        let face = ClockStyle::load_system(&clock::process_env, &SystemFcMatch).and_then(|s| ClockFace::load(&s));
+        let face = ClockStyle::load_system_with(&clock::process_env, &SystemFcMatch, None).and_then(|s| ClockFace::load(&s));
         if let Err(e) = &face {
             crate::log::error("clock-face", &[("error", e)]);
         }

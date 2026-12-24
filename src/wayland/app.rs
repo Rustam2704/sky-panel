@@ -1302,6 +1302,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.own_menus.audio.ensure_worker(&handle);
     app.own_menus.weather.ensure_worker(&handle);
     app.own_menus.time.ensure_worker(&handle);
+    app.own_menus.time.set_look(&app.inputs.live);
     // The Wi-Fi model lives from the start, not from the menu's first opening: a refused password or a failure has to be acted on
     // while the menu was never opened (live run 06.12: NetworkManager retried a changed key and asked Plasma's agent, nobody heard it).
     app.wifi_popup.ensure_worker(&handle);

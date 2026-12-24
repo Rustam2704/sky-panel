@@ -19,7 +19,6 @@ use crate::data::date::{self, Strings};
 use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
-use crate::theme::Rgb;
 
 /// Height of the picture in px (same as the sysqd icons: centred in the 66 px panel).
 pub const HEIGHT: i32 = 44;
@@ -60,12 +59,8 @@ pub struct DateStyle {
 }
 
 impl DateStyle {
-    /// This system: theme, `panel.json`, `~/.Xresources`, the installed fonts and strings.
-    pub fn load_system(env: &dyn Fn(&str) -> Option<String>, fc: &dyn crate::settings::FcMatch) -> Result<DateStyle, String> {
-        Self::from_look(Look::load_system("date", env, fc)?, env)
-    }
-
-    /// F5a: the style with the `panel.json` already read (`Some` only when the file exists).
+    /// This system: theme, `~/.Xresources`, the installed fonts and strings, and the `panel.json` the caller has read (`Some` only
+    /// when the file exists).
     pub fn load_system_with(env: &dyn Fn(&str) -> Option<String>, cfg: Option<&crate::settings::Config>) -> Result<DateStyle, String> {
         Self::from_look(Look::load_system_with("date", env, cfg)?, env)
     }
@@ -154,6 +149,12 @@ impl DateRenderer {
         Geometry { widths: (month_w, day_w, week_w, canvas), layout: (self.word_gap, 0.0, month_w + self.word_gap, canvas - week_w) }
     }
 
+    /// The lit colour of the renderer's look.
+    #[cfg(test)]
+    pub(crate) fn light(&self) -> Option<String> {
+        self.look.token("light")
+    }
+
     fn colour(&self, token: &str) -> Result<String, String> {
         self.look.token(token).ok_or_else(|| format!("KeyError: '{token}' (theme.json)"))
     }
@@ -234,16 +235,8 @@ pub struct DateItem {
 }
 
 impl DateItem {
-    /// `picture`: the logical rectangle of the date's picture (layout `Slot.picture`). Style and fonts are this system's.
-    pub fn new(picture: impl Into<Placed>, dpr: f64, _colour: Rgb) -> DateItem {
-        let style = DateStyle::load_system(&clock::process_env, &crate::settings::SystemFcMatch);
-        let rendering = style.and_then(|s| DateRenderer::new(&s).map(|r| (r, Strings::new(&s.strings))));
-        if let Err(e) = &rendering {
-            crate::log::error("date-face", &[("error", e)]);
-        }
-        DateItem::with_renderer(picture, dpr, rendering.ok(), Box::new(clock::process_env))
-    }
-
+    /// `picture`: the logical rectangle of the date's picture (layout `Slot.picture`); `rendering`: the renderer and strings of the
+    /// accepted style, `None` for an item that keeps its slot and draws nothing.
     pub fn with_renderer(picture: impl Into<Placed>, dpr: f64, rendering: Option<(DateRenderer, Strings)>, env: EnvFn) -> DateItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);

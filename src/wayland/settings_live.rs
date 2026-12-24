@@ -117,5 +117,10 @@ impl App {
             "settings-applied",
             &[("items_changed", &applied.items_changed.to_string()), ("looks_changed", &applied.looks_changed.to_string()), ("visible", &items)],
         );
+        // the clock menu draws in the clock's look: an open one is painted again
+        self.own_menus.time.set_look(&self.inputs.live);
+        if self.own_menus.kind() == Some(super::own_menu::MenuKind::Time) {
+            self.own_menu_paint();
+        }
     }
 }

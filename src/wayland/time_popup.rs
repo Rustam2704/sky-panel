@@ -14,14 +14,14 @@ use tiny_skia::Pixmap;
 use super::input::{Button, Ev};
 use super::own_menu::{After, MenuBody, MenuKey, MenuKind, Refresh};
 use super::surfaces::Ui;
-use crate::data::clock::{self, Civil, Look};
+use crate::data::clock::{self, Civil};
 use crate::data::strings::{self, Strings};
 use crate::data::time_menu::{self, Event, Job, Service, State};
 use crate::data::{weather, zone_auto};
 use crate::items::clock::{ClockFace, ClockStyle, Placed, Raster, SECONDS_DPI, picture_box};
+use crate::items::live::Live;
 use crate::layout::Rect as LRect;
 use crate::log;
-use crate::settings::SystemFcMatch;
 
 mod paint;
 mod scene;
@@ -48,6 +48,8 @@ type FaceCache = (String, u64, Option<(Pixmap, (i32, i32))>);
 
 pub struct TimeMenu {
     strings: Strings,
+    /// the language `strings` were loaded in
+    language: &'static str,
     service: Option<Service>,
     state: State,
     status: String,
@@ -81,7 +83,7 @@ pub struct TimeMenu {
 impl Default for TimeMenu {
     fn default() -> Self {
         let strings = Strings::english();
-        Self { strings, service: None, state: State::unknown(), status: String::new(), status_of: StatusOf::Idle, page: Page::Main, busy: false, zones_next: false,
+        Self { strings, language: "en", service: None, state: State::unknown(), status: String::new(), status_of: StatusOf::Idle, page: Page::Main, busy: false, zones_next: false,
             scene: None, hover: None, pressed: None, focus: None, face: None, face_cache: None, date_family: "Diablo".into(),
             reopen: None, place: None, auto: false, content_width: 0.0, zones_width: 0.0, #[cfg(test)] fixed: None, #[cfg(test)] test_events: Vec::new() }
     }
@@ -111,6 +113,8 @@ impl TimeMenu {
         if self.service.is_some() { return; }
         let env = |key: &str| std::env::var(key).ok();
         self.strings = Strings::load(&env);
+        let home = env("HOME").map(PathBuf::from).unwrap_or_default();
+        self.language = strings::language(&env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map_or_else(|| home.join(".config"), PathBuf::from));
         self.status = String::new();
         self.status_of = StatusOf::Idle;
         self.place = Some(weather::Paths::from_env(&env));
@@ -129,20 +133,21 @@ impl TimeMenu {
         self.service = Some(Service::new(Arc::new(move || {
             let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send(());
         })));
-        match Look::load_system("clock", &env, &SystemFcMatch) {
-            Ok(look) => {
-                let home = env("HOME").map(PathBuf::from).unwrap_or_default();
-                let config = env("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map_or_else(|| home.join(".config"), PathBuf::from);
-                let panel_font = look.theme_str("panel_font").unwrap_or_else(|| "Diablo 18".into());
-                self.date_family = date_family(&panel_font, strings::language(&config));
-                let face = ClockStyle::from_look(&look, SECONDS_DPI, &SystemFcMatch).and_then(|style| ClockFace::load(&style));
-                match face {
-                    Ok(face) => self.face = Some(face),
-                    Err(e) => log::error("time-menu", &[("state", "no-face"), ("error", &e)]),
-                }
+    }
+
+    /// The face and the date's font of the accepted settings (`Live` owns them): at start and after every change of `panel.json`.
+    pub fn set_look(&mut self, live: &Live) {
+        let panel_font = live.theme().and_then(|theme| theme.get("panel_font")?.as_str()).unwrap_or("Diablo 18");
+        self.date_family = date_family(panel_font, self.language);
+        self.face = match live.clock_style() {
+            Some(style) => ClockFace::load(&ClockStyle { dpi: SECONDS_DPI, ..style.clone() })
+                .map_err(|e| log::error("time-menu", &[("state", "no-face"), ("error", &e)])).ok(),
+            None => {
+                log::error("time-menu", &[("state", "no-look"), ("error", "the clock style was not made")]);
+                None
             }
-            Err(e) => log::error("time-menu", &[("state", "no-look"), ("error", &e)]),
-        }
+        };
+        self.face_cache = None;
     }
 
     /// The settings window (`current_exe() <args>`), not waited for: a reaper thread sleeps in `wait()` and sends `at` back when

@@ -15,13 +15,13 @@ use std::rc::Rc;
 use super::apple::{self, AppleItem};
 use super::audio::{AudioColors, AudioItem, AudioStyle, MuteMark};
 use super::battery::{BatteryItem, BatteryTheme};
-use super::clock::{ClockItem, Placed};
+use super::clock::{ClockFace, ClockItem, ClockStyle, Placed};
 use super::command::{self, CommandItem, CommandText, Natural};
 use super::gap::GapItem;
 use super::launcher::{self, LauncherItem};
 use super::power::{self, PowerItem};
 use super::cpu::CpuItem;
-use super::date::{DateItem, DateStyle};
+use super::date::{DateItem, DateRenderer, DateStyle};
 use super::gpu::{self, GpuArt, GpuColors, GpuItem, GpuMask};
 use super::layout::{BadgeTheme, Badges, LayoutItem};
 use super::memory::MemoryItem;
@@ -131,6 +131,8 @@ pub struct Live {
     weather_art: Option<Rc<WeatherArt>>,
     telegram_art: Option<Rc<TelegramArt>>,
     date_style: Option<DateStyle>,
+    /// the clock's style of the accepted settings: the clock item and the clock menu are drawn from it
+    clock_style: Option<ClockStyle>,
     clock_natural: Option<Picture>,
     /// step 2.1a: the theme SVGs of apple and power, the icon theme chain of the launchers, the own command items
     apple_svg: Option<String>,
@@ -236,6 +238,24 @@ impl Live {
         crate::render::icons::icon_pixmap(&path, px, px)
     }
 
+    /// The clock's style of the accepted settings (`None` for a bare `Live` or when it could not be made).
+    pub fn clock_style(&self) -> Option<&ClockStyle> {
+        self.clock_style.as_ref()
+    }
+
+    /// The clock's outlines in the kept style.
+    fn clock_face(&self) -> Option<ClockFace> {
+        let face = ClockFace::load(self.clock_style.as_ref()?);
+        face.map_err(|e| crate::log::error("clock-face", &[("error", &e)])).ok()
+    }
+
+    /// The date's renderer and strings in the kept style.
+    fn date_rendering(&self) -> Option<(DateRenderer, date::Strings)> {
+        let style = self.date_style.as_ref()?;
+        let rendering = DateRenderer::new(style).map(|r| (r, date::Strings::new(&style.strings)));
+        rendering.map_err(|e| crate::log::error("date-face", &[("error", &e)])).ok()
+    }
+
     pub fn theme_text(&self) -> &str {
         &self.theme_text
     }
@@ -282,8 +302,9 @@ impl Live {
             WeatherArt::new(&WeatherLook::from_look(&look), WeatherColors::from_look(&look)?, gap_inner, &weather::icons_dir(&env)?, &weather::number_font(&env)?).map(Rc::new)
         })();
         let file_cfg = present.then_some(&cfg);
-        self.date_style = DateStyle::load_system_with(&env, file_cfg).ok();
-        self.clock_natural = super::clock::ClockStyle::load_system_with(&env, &SystemFcMatch, file_cfg).and_then(|s| super::clock::natural_picture(&s)).ok();
+        self.date_style = DateStyle::load_system_with(&env, file_cfg).map_err(|e| warn("date-style", &e)).ok();
+        self.clock_style = ClockStyle::load_system_with(&env, &SystemFcMatch, file_cfg).map_err(|e| warn("clock-style", &e)).ok();
+        self.clock_natural = self.clock_style.as_ref().and_then(|s| super::clock::natural_picture(s).ok());
         self.command_specs = command_specs(&cfg);
         // the text engine is made once, when the first command item shows up (at start or by a later change of the file)
         if !self.command_specs.is_empty() && self.command_text.is_none() {
@@ -552,8 +573,8 @@ impl Live {
         let fonts = || self.glyphs.clone();
         let look = |name: &str| self.theme.as_ref().zip(self.cfg.as_ref()).and_then(|(t, c)| settings::look(LookOf::Name(name), c, t).ok());
         let item: Box<dyn Item> = match kind {
-            "clock" => Box::new(ClockItem::new(placed, dpr, crate::theme::Rgb(0, 0, 0))),
-            "date" => Box::new(DateItem::new(placed, dpr, crate::theme::Rgb(0, 0, 0))),
+            "clock" => Box::new(ClockItem::with_face(placed, dpr, self.clock_face())),
+            "date" => Box::new(DateItem::with_renderer(placed, dpr, self.date_rendering(), Box::new(env))),
             "battery" => Box::new(BatteryItem::new(placed, dpr, self.battery_theme.clone()?, fonts()?, self.dpi)),
             "gpu" => Box::new(GpuItem::new(picture, dpr, scale, self.gpu_art.clone())),
             "cpu" | "memory" => {
@@ -573,7 +594,6 @@ impl Live {
             }
             _ => return None,
         };
-        let _ = env;
         Some(item)
     }
 }
@@ -607,5 +627,35 @@ mod tests {
         let b1 = live.make_item("battery", placed, 1.0, 1.0);
         let b2 = live.make_item("battery", placed, 1.0, 1.0);
         assert!(b1.is_some() && b2.is_some());
+    }
+
+    // a file that was refused (or is gone) says nothing to an item: a scene built again draws in the accepted look
+    #[test]
+    fn clock_and_date_items_are_made_from_the_accepted_look_and_not_from_the_file() {
+        let env: Env2 = |k| match k {
+            "SKY_THEME" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json").into()),
+            "SKY_DESKTOP_SHARE" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop").into()),
+            "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts").into()),
+            // no `panel.json` there
+            "XDG_CONFIG_HOME" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/no-config").into()),
+            _ => None,
+        };
+        let theme_text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let mut live = Live::load(env, theme_text, "breeze");
+        let accepted = r##"{"items": [{"kind": "clock", "color": "#123456"}, {"kind": "date", "color": "#654321"}]}"##;
+        let cfg = settings::load_text(Some(accepted), &Env { fc: &SystemFcMatch, cwd: "/".into() });
+        live.apply_config(cfg, true);
+
+        assert_eq!(live.clock_style().map(|s| s.light.as_str()), Some("#123456"));
+        assert_eq!(live.date_style.as_ref().and_then(|s| s.look.token("light")).as_deref(), Some("#654321"));
+
+        // what `make_item` hands the items; the date's fonts are vendored, the clock's DSEG7 may be absent on this machine
+        assert_eq!(live.date_rendering().and_then(|(r, _)| r.light()).as_deref(), Some("#654321"));
+        if let Some(face) = live.clock_face() {
+            assert_eq!(face.style().light, "#123456");
+        }
+        let placed = Placed::from(crate::layout::Rect { x: 0.0, y: 0.0, w: 50.0, h: 30.0 });
+        assert!(live.make_item("clock", placed, 1.0, 1.0).is_some());
+        assert!(live.make_item("date", placed, 1.0, 1.0).is_some());
     }
 }
