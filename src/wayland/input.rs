@@ -1410,7 +1410,7 @@ mod tests {
     // parity: INP-002
     #[test]
     fn the_area_comes_from_the_layout_hit_rectangle_with_the_tray_slot_and_skips_the_stock_slots() {
-        use crate::layout::{Params, Picture, TrayWidths, layout};
+        use crate::layout::{DockRow, Params, Picture, TrayWidths, layout};
         use crate::settings::EffItem;
         let item = |kind: &str| EffItem {
             sni_id: None,
@@ -1436,7 +1436,7 @@ mod tests {
             _ => None,
         };
         let none = |_: &str| 0.0;
-        let params = Params { window_width: 2057.0, trays: TrayWidths::default(), no_trays: false, dock_row_width: 308.0, picture: &pic, fallback_width: &none, strip_cells: 6, sni_icon_size: 44.0 };
+        let params = Params { window_width: 2057.0, trays: TrayWidths::default(), no_trays: false, dock_row: DockRow { count: 7, side: 44.0 }, picture: &pic, fallback_width: &none, strip_cells: 6, sni_icon_size: 44.0 };
         let laid = layout(&items, &params);
         let table = HitTable::from_layout(&laid.slots);
         let keys: Vec<&str> = table.areas.iter().map(|a| a.key.as_str()).collect();

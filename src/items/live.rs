@@ -93,8 +93,8 @@ struct Last {
     unity: Option<crate::data::unity::State>,
 }
 
-/// `row.width` of the dock before its model answered: seven slots, the value of the 0.5 oracle (`geom-owner`).
-pub const DOCK_ROW_PLACEHOLDER: f64 = 308.0;
+/// The slots of the dock's row before its model answered: seven, as in the 0.5 oracle (`geom-owner`).
+pub const DOCK_ROW_PLACEHOLDER: usize = 7;
 
 /// The inputs of the layout that change with the data (a change lays the panel out again): the wifi picture exists (the phone has
 /// none) and the layout badge has been measured (KWin answered).
@@ -368,11 +368,13 @@ impl Live {
         out
     }
 
-    /// Step 3.2: the dock's `row.width` for the panel of `output`: the shown slots x `px(44)` once the dock model has answered, else the 0.5
-    /// oracle's seven slots (`DOCK_ROW_PLACEHOLDER`).
-    pub fn dock_row_width(&self, output: Option<&str>, item_scale: f64, items: &[EffItem]) -> f64 {
-        let settings = super::dock::Settings::for_items(item_scale, items);
-        self.dock_row_width_for(output, &settings)
+    /// Step 3.2: the dock's row for the panel of `output`: the shown slots once the dock model has answered, else the 0.5 oracle's seven
+    /// (`DOCK_ROW_PLACEHOLDER`).
+    pub fn dock_row(&self, output: Option<&str>, settings: &super::dock::Settings) -> crate::layout::DockRow {
+        settings.row(match (self.last.dock.as_ref(), output) {
+            (Some(feed), Some(o)) => feed.views.get(o).map_or(0, |rows| super::dock::shown_count(rows, settings)),
+            _ => DOCK_ROW_PLACEHOLDER,
+        })
     }
 
     /// The rows (keys) in the dock's shown slots on the panel of `output`, left to right: the row paints from its right edge leftwards.
@@ -382,17 +384,10 @@ impl Live {
         states.iter().rev().filter(|s| s.shown).filter_map(|s| rows.iter().find(|r| r.index == s.row)).map(|r| r.key.clone()).collect()
     }
 
-    fn dock_row_width_for(&self, output: Option<&str>, settings: &super::dock::Settings) -> f64 {
-        match (self.last.dock.as_ref(), output) {
-            (Some(feed), Some(o)) => feed.views.get(o).map_or(0.0, |rows| super::dock::shown_count(rows, settings) as f64 * settings.px(44.0)),
-            _ => DOCK_ROW_PLACEHOLDER,
-        }
-    }
-
     /// Step 3.2: the dock item of a laid-out dock slot (`None` before `load`). `laid_out` = how many slots the layout reserved.
     pub fn make_dock(&self, slot: &LRect, settings: super::dock::Settings, view: crate::render::vector::gpu::View, dpr: f64, size: (u32, u32), output: Option<&str>) -> Option<Box<dyn Item>> {
         let res = self.dock_res.clone()?;
-        let laid_out = (self.dock_row_width_for(output, &settings) / settings.px(44.0)).round().max(0.0) as usize;
+        let laid_out = self.dock_row(output, &settings).count;
         let mut item = super::dock::DockItem::new(super::dock::Geometry { dock: *slot, view, dpr, size }, settings, res, output.map(String::from), laid_out);
         if let Some(feed) = self.last.dock.as_ref() {
             item.feed(&Feed::Dock(Box::new(feed.clone())), 0);

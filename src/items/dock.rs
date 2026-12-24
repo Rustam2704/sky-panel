@@ -30,7 +30,7 @@ use tiny_skia::{FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Pa
 use super::{Feed, Item, StaticCx};
 use crate::data::tasks::{Child, Key, TopRow};
 use crate::data::unity::{LauncherState, State as UnityState};
-use crate::layout::{js_round, Rect as LRect};
+use crate::layout::{js_round, DockRow, Rect as LRect, DOCK_ICON};
 use crate::render::frame::{blit_over, IRect};
 use crate::render::icons::IconThemes;
 use crate::render::vector::gpu::{quad, View};
@@ -69,10 +69,16 @@ impl Settings {
 
     /// `iconSize`: `Math.round(44 * scale)`.
     pub fn icon_size(&self) -> f64 {
-        js_round(44.0 * self.scale)
+        js_round(DOCK_ICON * self.scale)
     }
 
-    /// `isHidden(appId, url)` (`main.qml:49-52`): any non-empty entry is a substring of `lower(appId + " " + url)`.
+    /// The row of `count` shown slots at this scale (a slot is `px(44)` wide and `iconSize` high: one number).
+    pub fn row(&self, count: usize) -> DockRow {
+        DockRow { count, side: self.icon_size() }
+    }
+
+    /// `isHidden(appId, url)` (`main.qml:49-52`): any non-empty entry is a substring of `lower(appId + " " + url)`; or a row of an
+    /// application that stands on the bar.
     pub fn is_hidden(&self, app_id: &str, url: &str) -> bool {
         let key = format!("{app_id} {url}").to_lowercase();
         self.hidden.iter().any(|h| !h.is_empty() && key.contains(h.as_str()))
@@ -280,19 +286,11 @@ pub struct SlotRect {
     pub rect: LRect,
 }
 
-/// Geometry of the row: shown slots from the right edge of the applet leftwards, `px(44)` each, vertically centred (`anchors.verticalCenter`,
-/// Qt rounds the centring: `qRound(parent / 2) - qRound(item / 2)`).
+/// The shown slots from the right edge of the applet leftwards, in the cells of the row ([`DockRow::cells`], the layout's too).
 pub fn slot_rects_from_states(dock: &LRect, states: &[SlotState], settings: &Settings) -> Vec<SlotRect> {
-    let w = settings.px(44.0);
-    let h = settings.icon_size();
-    let y = dock.y + js_round(dock.h / 2.0) - js_round(h / 2.0);
-    let mut x = dock.x + dock.w;
-    let mut out = Vec::new();
-    for s in states.iter().filter(|s| s.shown) {
-        x -= w;
-        out.push(SlotRect { row: s.row, rect: LRect { x, y, w, h } });
-    }
-    out
+    let shown: Vec<usize> = states.iter().filter(|s| s.shown).map(|s| s.row).collect();
+    let cells = settings.row(shown.len()).cells(dock);
+    shown.into_iter().zip(cells.into_iter().rev()).map(|(row, rect)| SlotRect { row, rect }).collect()
 }
 
 pub fn slot_rects(dock: &LRect, rows: &[TopRow], settings: &Settings) -> Vec<SlotRect> {

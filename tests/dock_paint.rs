@@ -13,10 +13,11 @@ use sky_panel::items::dock::{DockColours, DockFeed, DockItem, DockResources, Geo
 use sky_panel::items::{Feed, Item};
 use sky_panel::items::telegram::{Hint, TelegramArt};
 use sky_panel::theme::Rgb;
-use sky_panel::layout::Rect;
+use sky_panel::layout::{self, Params, Rect, TrayWidths};
 use sky_panel::render::frame::IRect;
 use sky_panel::render::icons::IconThemes;
 use sky_panel::render::vector::gpu::View;
+use sky_panel::wayland::input::HitTable;
 use tiny_skia::{Color, Pixmap};
 
 fn theme_dir() -> common::scratch::ScratchDir {
@@ -234,4 +235,43 @@ fn a_changed_slot_count_asks_for_a_new_layout() {
     other.views.insert("Virtual-9".into(), vec![]);
     other.views.insert("Virtual-0".into(), vec![row(0, "launcher", "a"), row(1, "launcher", "b")]);
     assert!(it.feed(&Feed::Dock(Box::new(other)), 0).is_none(), "same rows: no damage");
+}
+
+/// The icon a program is drawn as stands in the middle of the program's own mouse area, whatever the size of the dock.
+#[test]
+fn every_icon_is_drawn_in_its_own_mouse_area_at_every_size() {
+    let (width, height) = (1200u32, 47u32);
+    let theme = sky_panel::settings::pyvalue::Value::Object(Vec::new());
+    let mut items = sky_panel::settings::effective(&sky_panel::settings::Config::defaults(), &theme, &sky_panel::settings::DesktopDirs { dirs: vec![] }).expect("effective");
+    items.retain(|i| i.kind == "dock");
+    for scale in [0.75, 1.0, 1.15, 1.5] {
+        for count in [4, 8] {
+            let settings = Settings::new(scale);
+            let params = Params { window_width: f64::from(width), trays: TrayWidths::default(), no_trays: false, dock_row: settings.row(count), picture: &|_| None, fallback_width: &|_| 0.0, strip_cells: 6, sni_icon_size: 44.0 };
+            let laid = layout::layout(&items, &params);
+            let table = HitTable::from_layout(&laid.slots);
+            assert_eq!(table.areas.len(), count, "x{scale}: an area for each program");
+            for program in 0..count {
+                let dir = theme_dir();
+                let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![dir.path().to_path_buf()]), vec!["hicolor".into()], DockColours::from_theme("{}"), None));
+                let geometry = Geometry { dock: laid.slots[0].rect, view: View::Uniform(1.0), dpr: 1.0, size: (width, height) };
+                let mut it = DockItem::new(geometry, settings.clone(), res, Some("Virtual-0".into()), count);
+                // only this program has an icon the theme knows
+                let rows = (0..count).map(|n| TopRow { icon: (n == program).then(|| "foo".to_string()), ..row(n, "launcher", &format!("app{n}")) }).collect();
+                let mut feed = DockFeed::default();
+                feed.views.insert("Virtual-0".into(), rows);
+                it.feed(&Feed::Dock(Box::new(feed)), 0);
+                let mut c = Pixmap::new(width, height).expect("pixmap");
+                c.fill(Color::BLACK);
+                it.paint_dynamic(&mut c, IRect::new(0, 0, width as i32, height as i32));
+                let (x0, _, x1, _) = red_bbox(&c, 0, width);
+                // the first program is the rightmost
+                let area = &table.areas[count - 1 - program];
+                let (drawn, middle) = (f64::from(x0 + x1 + 1) / 2.0, area.rect.x + area.rect.w / 2.0);
+                assert!((drawn - middle).abs() <= 1.0, "x{scale}, program {program} of {count}: drawn around {drawn}, its area {:?}", area.rect);
+                assert_eq!(table.at((drawn, 23.0)), Some(count - 1 - program));
+                assert_eq!(it.slot_rects()[count - 1 - program].rect, area.rect, "x{scale}, program {program} of {count}");
+            }
+        }
+    }
 }

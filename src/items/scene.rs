@@ -208,8 +208,8 @@ impl Scene {
             window_width: f64::from(logical.0),
             trays,
             no_trays: false,
-            // the dock's icon row (`row.width`): the shown slots of this output's dock model x px(44); 7 x 44 (the 0.5 oracle) before it answered
-            dock_row_width: inputs.live.dock_row_width(inputs.build_output.as_deref(), dock_scale, &inputs.items),
+            // the dock's icon row: the shown slots of this output's dock model; seven (the 0.5 oracle) before it answered
+            dock_row: inputs.live.dock_row(inputs.build_output.as_deref(), &dock_settings),
             picture: &pic,
             fallback_width: &no_text,
             strip_cells: inputs.live.dynamic().strip_cells,
@@ -976,5 +976,56 @@ mod tests {
         let rows = load_items(&env, &text);
         let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
         assert!(kinds.contains(&"clock") && kinds.contains(&"workspace"), "{kinds:?}");
+    }
+
+    fn program(index: usize) -> crate::data::tasks::TopRow {
+        crate::data::tasks::TopRow {
+            index,
+            key: format!("k{index}"),
+            app_id: format!("app{index}"),
+            app_name: format!("app{index}"),
+            launcher_url: format!("applications:app{index}.desktop"),
+            is_window: false,
+            is_launcher: true,
+            is_startup: false,
+            is_group_parent: false,
+            demanding: false,
+            active: false,
+            minimized: false,
+            title: format!("app{index}"),
+            icon: None,
+            desktops: Vec::new(),
+            child_count: 0,
+            children: Vec::new(),
+            uuid: String::new(),
+            pinned: true,
+        }
+    }
+
+    /// Every program of the dock has one mouse area, as wide as its icon's slot at the dock's size, and the area knows the program;
+    /// each output by its own list.
+    #[test]
+    fn the_dock_has_one_area_for_each_program_at_every_size() {
+        let (_d, fire) = fire_dir();
+        let mut inp = inputs(fire);
+        for (scale, side) in [(0.75, 33.0), (1.0, 44.0), (1.15, 51.0), (1.5, 66.0)] {
+            inp.items.iter_mut().find(|i| i.kind == "dock").expect("dock").scale = scale;
+            for (a, b) in [(4, 8), (8, 4), (0, 1), (200, 0)] {
+                let mut feed = crate::items::dock::DockFeed::default();
+                feed.views.insert("A".into(), (0..a).map(program).collect());
+                feed.views.insert("B".into(), (0..b).map(program).collect());
+                inp.live.remember(&Feed::Dock(Box::new(feed)));
+                for (output, count) in [("A", a), ("B", b)] {
+                    inp.build_output = Some(output.to_string());
+                    let scene = Scene::build(&mut inp, (2057, 47), (2057, 47), 1.0).expect("scene");
+                    let areas: Vec<&Area> = scene.hit_table().areas.iter().filter(|a| a.kind == "dock-slot").collect();
+                    let owners: Vec<Option<String>> = areas.iter().map(|a| a.owner.clone()).collect();
+                    let want: Vec<Option<String>> = (0..count).rev().map(|n| Some(format!("k{n}"))).collect();
+                    assert_eq!(owners, want, "x{scale} {output}: the programs left to right, the first one rightmost");
+                    assert!(areas.iter().all(|a| (a.rect.w, a.rect.h) == (side, side)), "x{scale} {output}");
+                    assert!(areas.windows(2).all(|p| p[0].rect.right() == p[1].rect.x), "x{scale} {output}: no hole between the slots");
+                }
+            }
+        }
     }
 }

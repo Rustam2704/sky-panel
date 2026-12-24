@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::Value as J;
 use sky_panel::items::{Item, StaticCx};
-use sky_panel::layout::{self, Params, Picture, TrayWidths};
+use sky_panel::layout::{self, DockRow, Params, Picture, TrayWidths};
 use sky_panel::render::frame::IRect;
 use sky_panel::settings::pyvalue::{self, Value};
 use sky_panel::settings::{DesktopDirs, Env, FcFailure, FcMatch, effective, load_file};
@@ -47,7 +47,7 @@ fn layout_at(window: f64) -> layout::Layout {
     }
     let pic = |k: &str| pics.get(k).copied();
     let fb = |_: &str| 0.0;
-    let params = Params { window_width: window, trays: TrayWidths::default(), no_trays: false, dock_row_width: 308.0, picture: &pic, fallback_width: &fb, strip_cells: 6, sni_icon_size: 44.0 };
+    let params = Params { window_width: window, trays: TrayWidths::default(), no_trays: false, dock_row: DockRow { count: 7, side: 44.0 }, picture: &pic, fallback_width: &fb, strip_cells: 6, sni_icon_size: 44.0 };
     let env = Env { fc: &NoFc, cwd: Path::new("/").to_path_buf() };
     let cfg = load_file(Path::new(&format!("{FIXTURES}/panel-owner.json")), &env);
     let theme: Value = pyvalue::parse(&std::fs::read_to_string(THEME).expect("theme")).expect("theme json");

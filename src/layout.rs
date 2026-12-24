@@ -49,7 +49,7 @@ pub const TRAY_BUTTON_REF: f64 = 48.0;
 pub const DOCK_PREFERRED: f64 = 600.0;
 /// Spacer `Layout.minimumWidth` outside edit mode.
 pub const SPACER_MIN: f64 = 1.0;
-/// Dock icon box (`iconSize` 44 at scale 1; slots are 44 x 44, y = 2).
+/// Side of a dock slot at the dock's scale 1 (`iconSize` 44; slots are 44 x 44, y = 2).
 pub const DOCK_ICON: f64 = 44.0;
 /// Six equal workspace cells, with the original 472 reference px total.
 pub const STRIP_CELLS: [f64; 6] = [472.0 / 6.0; 6];
@@ -86,6 +86,30 @@ impl Default for TrayWidths {
     }
 }
 
+/// The dock's row of icons. The one geometry of its slots: the dock draws its icons in [`DockRow::cells`], and the same rectangles are
+/// the mouse areas (light, tooltip, the place of a slot's window list, the drag).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockRow {
+    /// the shown slots
+    pub count: usize,
+    /// a slot is a square of `iconSize` = `px(44)` at the dock's scale (`items::dock::Settings::row`)
+    pub side: f64,
+}
+
+impl DockRow {
+    /// `row.width`
+    pub fn width(&self) -> f64 {
+        self.count as f64 * self.side
+    }
+
+    /// The slots, left to right, in the dock's applet rectangle: right-aligned without spacing (`layoutDirection: RightToLeft`,
+    /// `anchors.right`), centred vertically (`anchors.verticalCenter`: `qRound(parent / 2) - qRound(item / 2)`).
+    pub fn cells(&self, dock: &Rect) -> Vec<Rect> {
+        let y = dock.y + js_round(dock.h / 2.0) - js_round(self.side / 2.0);
+        (0..self.count).map(|i| Rect { x: dock.right() - (self.count - i) as f64 * self.side, y, w: self.side, h: self.side }).collect()
+    }
+}
+
 /// The picture an indicator shows (natural size in reference px as `<size>` or the file header says).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picture {
@@ -102,8 +126,8 @@ pub struct Params<'a> {
     pub trays: TrayWidths,
     /// `skyNoTrays` (bench): no stock tray slots and `trayComp` = 0.
     pub no_trays: bool,
-    /// Width of the dock's icon row (`row.width`), the dock's minimum width grows to it.
-    pub dock_row_width: f64,
+    /// The dock's icon row: the dock's minimum width grows to its width, its slots are the dock's cells.
+    pub dock_row: DockRow,
     /// Natural picture of an indicator by item key; `None` = not rendered yet.
     pub picture: &'a dyn Fn(&str) -> Option<Picture>,
     /// Implicit width of the fallback text (logical px) of an indicator without picture; 0 = nothing to show.
@@ -320,7 +344,7 @@ struct Draft {
 /// Lay out `items` (hidden ones are skipped here, like the JS does).
 pub fn layout(items: &[EffItem], p: &Params) -> Layout {
     let mut drafts: Vec<Draft> = Vec::new();
-    let dock_min = (60.0 + js_round(62.0 / REF)).max(p.dock_row_width);
+    let dock_min = (60.0 + js_round(62.0 / REF)).max(p.dock_row.width());
     for item in items.iter().filter(|i| i.visible) {
         let kind = item.kind.as_str();
         // A pinned SNI has no container until its host record exists. A zero-width
@@ -481,7 +505,7 @@ fn finish_slot(d: &mut Draft, p: &Params) {
                 d.slot.glyph = Some(Rect { x: r.x, y: r.y, w: side, h: side });
                 d.slot.hit = Some(r);
             }
-            "dock" => d.slot.cells = dock_cells(r, p.dock_row_width),
+            "dock" => d.slot.cells = p.dock_row.cells(&r),
             _ => {}
         }
         return;
@@ -530,14 +554,6 @@ fn finish_slot(d: &mut Draft, p: &Params) {
     }
 }
 
-/// The dock's icon areas: 44 x 44 at y = 2, right-aligned, one per shown slot (count = `row_width / 44`).
-pub fn dock_cells(dock: Rect, row_width: f64) -> Vec<Rect> {
-    let count = (row_width / DOCK_ICON).round().max(0.0) as usize;
-    (0..count)
-        .map(|i| Rect { x: dock.right() - (count - i) as f64 * DOCK_ICON, y: 2.0, w: DOCK_ICON, h: DOCK_ICON })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,9 +578,26 @@ mod tests {
 
     #[test]
     fn dock_areas_are_right_aligned() {
-        let cells = dock_cells(Rect { x: 334.0, y: 4.0, w: 589.0, h: 39.0 }, 308.0);
+        let cells = DockRow { count: 7, side: DOCK_ICON }.cells(&Rect { x: 334.0, y: 4.0, w: 589.0, h: 39.0 });
         assert_eq!(cells.len(), 7);
-        assert_eq!(cells[0].x, 615.0);
+        assert_eq!(cells[0], Rect { x: 615.0, y: 2.0, w: 44.0, h: 44.0 });
         assert_eq!(cells[6].x, 879.0);
+    }
+
+    #[test]
+    fn a_dock_row_is_one_run_of_squares_at_every_size() {
+        let dock = Rect { x: 300.0, y: 4.0, w: 700.5, h: 39.0 };
+        for side in [22.0, 33.0, 44.0, 51.0, 66.0, 132.0] {
+            for count in [0, 1, 8, 200] {
+                let row = DockRow { count, side };
+                let cells = row.cells(&dock);
+                assert_eq!(cells.len(), count);
+                assert!(cells.iter().all(|c| (c.w, c.h) == (side, side)));
+                assert!(cells.windows(2).all(|p| p[0].right() == p[1].x));
+                if let (Some(first), Some(last)) = (cells.first(), cells.last()) {
+                    assert_eq!((last.right(), last.right() - first.x), (dock.right(), row.width()));
+                }
+            }
+        }
     }
 }

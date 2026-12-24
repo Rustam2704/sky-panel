@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::Value as J;
-use sky_panel::layout::{self, Params, Picture, SlotKind, TrayWidths};
+use sky_panel::layout::{self, DockRow, Params, Picture, SlotKind, TrayWidths};
 use sky_panel::settings::pyvalue::{self, Value};
 use sky_panel::settings::{DesktopDirs, Env, FcFailure, FcMatch, effective, load_file};
 
@@ -67,7 +67,7 @@ fn run_at(window: f64) -> layout::Layout {
         window_width: window,
         trays: TrayWidths::default(),
         no_trays: false,
-        dock_row_width: 308.0,
+        dock_row: DockRow { count: 7, side: 44.0 },
         picture: &pic,
         fallback_width: &fb,
         strip_cells: 6,
@@ -283,7 +283,7 @@ fn own_item_widths_follow_the_indicator_expressions() {
     };
     let none = |_: &str| None;
     let fb = |_: &str| 0.0;
-    let params = Params { window_width: 800.0, trays: TrayWidths::default(), no_trays: true, dock_row_width: 0.0, picture: &none, fallback_width: &fb, strip_cells: 6, sni_icon_size: 44.0 };
+    let params = Params { window_width: 800.0, trays: TrayWidths::default(), no_trays: true, dock_row: DockRow { count: 0, side: 44.0 }, picture: &none, fallback_width: &fb, strip_cells: 6, sni_icon_size: 44.0 };
     let lay = layout::layout(&[item("gap", "g", 0, 1.0, Some(30)), item("launcher", "l", 12, 1.0, None), item("launcher", "m", 12, 1.5, None)], &params);
     assert_eq!(lay.slots[0].hint, 30.0 / 1.4);
     // launcher: px(44)/1.4 + (12 - 7)/1.4, the icon px(40)/1.4 centred (+ the gap term)
