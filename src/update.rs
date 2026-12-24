@@ -1,10 +1,15 @@
 //! Install, update, and go back through the shared update library.
+//!
+//! A build that was switched to is on trial until it has worked for [`TRIAL_TIME`]. That is written down before the switch
+//! (`<root>/trial`, [`Mark`]), so it holds whatever becomes of the update that made it: `go_to` waits only for the start of the build,
+//! and it may be killed before that. The build itself reads the mark when the service starts it ([`begin`]): a second start with no
+//! word that the first was good is the sign of a build that does not work, and that start brings the previous build back.
 use rustam_build::Build;
 use rustam_update::app::App;
 use rustam_update::command::{self, Back, Newer, NotHere};
 use rustam_update::feed::{self, Check};
 use rustam_update::fetch::{self, Stage};
-use rustam_update::layout::{self, Dirs, Lock, Package, Step};
+use rustam_update::layout::{self, Dirs, Lock, Origin, Package, Step};
 use rustam_update::net::Net;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -12,6 +17,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 pub const UNIT_FILE: &str = "share/systemd/user/sky-panel.service";
 pub const UNIT: &str = "sky-panel.service";
@@ -35,9 +41,34 @@ pub const APP: App = App {
 pub fn own() -> Build { rustam_build::own!() }
 pub fn version_line() -> String { own().line("sky-panel") }
 
+/// What the user manager says of a unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitState {
+    Running,
+    /// On its way up: a start that is not READY yet, or the pause before an automatic restart.
+    Starting,
+    Stopped,
+    Failed,
+}
+
+impl UnitState {
+    /// systemd's `ActiveState`. The pause before an automatic restart is `activating` (sub-state `auto-restart`), see
+    /// `state_translation_table` in systemd's `service.c`. A unit that is `deactivating` was stopped by somebody, or it ended by itself
+    /// and will be started again by itself: neither is a start to repeat.
+    fn parse(active_state: &str) -> Option<UnitState> {
+        match active_state {
+            "active" | "reloading" | "refreshing" => Some(UnitState::Running),
+            "activating" => Some(UnitState::Starting),
+            "inactive" | "deactivating" | "maintenance" => Some(UnitState::Stopped),
+            "failed" => Some(UnitState::Failed),
+            _ => None,
+        }
+    }
+}
+
 pub trait Manager {
     fn daemon_reload(&mut self) -> Result<(), String>;
-    fn is_active(&mut self, unit: &str) -> bool;
+    fn state(&mut self, unit: &str) -> Result<UnitState, String>;
     fn restart(&mut self, unit: &str) -> Result<(), String>;
     fn enable(&mut self, unit: &str) -> Result<(), String>;
     fn inside(&self, unit: &str) -> bool;
@@ -45,11 +76,11 @@ pub trait Manager {
 
 pub struct Systemctl;
 
-fn systemctl(args: &[&str]) -> Result<(), String> {
+fn systemctl(args: &[&str]) -> Result<String, String> {
     let output = Command::new("systemctl").arg("--user").args(args)
         .stdin(Stdio::null()).output()
         .map_err(|error| format!("systemctl --user {}: {error}", args.join(" ")))?;
-    if output.status.success() { return Ok(()); }
+    if output.status.success() { return Ok(String::from_utf8_lossy(&output.stdout).into_owned()); }
     let start = output.stderr.len().saturating_sub(300);
     let detail = String::from_utf8_lossy(&output.stderr[start..]);
     let detail = detail.trim();
@@ -61,10 +92,13 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 }
 
 impl Manager for Systemctl {
-    fn daemon_reload(&mut self) -> Result<(), String> { systemctl(&["daemon-reload"]) }
-    fn is_active(&mut self, unit: &str) -> bool { systemctl(&["is-active", "--quiet", unit]).is_ok() }
-    fn restart(&mut self, unit: &str) -> Result<(), String> { systemctl(&["restart", unit]) }
-    fn enable(&mut self, unit: &str) -> Result<(), String> { systemctl(&["reenable", unit]) }
+    fn daemon_reload(&mut self) -> Result<(), String> { systemctl(&["daemon-reload"]).map(|_| ()) }
+    fn state(&mut self, unit: &str) -> Result<UnitState, String> {
+        let told = systemctl(&["show", "--property=ActiveState", "--value", unit])?;
+        UnitState::parse(told.trim()).ok_or_else(|| format!("systemctl --user show {unit}: unknown state {:?}", told.trim()))
+    }
+    fn restart(&mut self, unit: &str) -> Result<(), String> { systemctl(&["restart", unit]).map(|_| ()) }
+    fn enable(&mut self, unit: &str) -> Result<(), String> { systemctl(&["reenable", unit]).map(|_| ()) }
     fn inside(&self, unit: &str) -> bool {
         fs::read_to_string("/proc/self/cgroup").is_ok_and(|text| cgroup_names(&text, unit))
     }
@@ -104,6 +138,7 @@ pub enum Event {
     Reloaded,
     Enabled,
     NotRunning,
+    UnitFailed,
     Restarting,
     Restarted { label: String },
     CameBack { label: String, why: String },
@@ -129,6 +164,7 @@ impl Event {
             Self::Reloaded => "reloaded systemd user units".into(),
             Self::Enabled => format!("enabled {UNIT}"),
             Self::NotRunning => "the panel is not running: nothing restarted".into(),
+            Self::UnitFailed => format!("{UNIT} has failed: nothing restarted; to start it: systemctl --user restart {UNIT}"),
             Self::Restarting => format!("restarting {UNIT}"),
             Self::Restarted { label } => format!("running sky-panel {label}"),
             Self::CameBack { label, why } => format!("the new build did not come up; the panel is back on {label}: {why}"),
@@ -241,20 +277,197 @@ pub fn install(
     let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
     let placed = command::place(dirs, &lock, dir).map_err(|error| error.to_string())?;
     tell(Event::Placed { label: placed.label.clone(), fresh: placed.fresh });
-    make_installed(dirs, config_home, &lock, &placed.id, manager, tell)?;
-    if config_home.is_some() && manager.is_active(UNIT) {
+    let was = layout::current(dirs);
+    let installed = make_installed(dirs, config_home, &lock, &placed.id, manager, tell);
+    if layout::current(dirs) != was {
+        // the mark of an earlier switch says nothing about this one
+        change_mark(dirs, |_| None).map_err(|error| error.to_string())?;
+    }
+    installed?;
+    if config_home.is_some() && matches!(manager.state(UNIT), Ok(UnitState::Running | UnitState::Starting)) {
         tell(Event::Note("the running panel is the old one until: systemctl --user restart sky-panel.service".into()));
     }
     Ok(())
 }
 
-/// The links go back to the build before `id`, and what is copied out of a build follows them. `failed`: `id` is remembered as the
-/// build that did not work.
-fn undo_switch(dirs: &Dirs, lock: &Lock, id: &str, failed: bool, manager: &mut dyn Manager, tell: &mut dyn FnMut(Event)) -> Result<(), String> {
-    let _undone = layout::undo_switch(dirs, lock, id).map_err(|error| error.to_string())?;
-    if failed { layout::mark_failed(dirs, lock, id).map_err(|error| error.to_string())?; }
-    let steps = layout::make_true(dirs, lock).map_err(|error| error.to_string())?;
-    if unit_changed(&steps) {
+// ---- the trial of a build ----
+
+/// `<root>/trial`, beside the links it speaks of; the update library neither reads nor removes it.
+const TRIAL: &str = "trial";
+
+/// How long a started build has to work to count as good. This is the length of the trial itself, one deadline that the build on trial
+/// sets for itself when its loop begins ([`Trial::passed`]); nobody watches anybody else's state by it.
+pub const TRIAL_TIME: Duration = Duration::from_secs(60);
+
+/// A build that was switched to and is not known to work yet.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Mark {
+    id: String,
+    /// the build to go back to
+    back: String,
+    /// It was started, and since then it neither has proved itself nor was stopped in good order.
+    started: bool,
+}
+
+fn mark(dirs: &Dirs) -> Option<Mark> {
+    serde_json::from_slice(&fs::read(dirs.root().join(TRIAL)).ok()?).ok()
+}
+
+/// The one way the mark is written: `change` gets it as it is now (`None`: there is none, or it does not read) and says what it becomes.
+/// The lock is the folder's own, held for this step only: an update holds the layout lock through the whole restart, and the build it
+/// has started writes here meanwhile.
+fn change_mark(dirs: &Dirs, change: impl FnOnce(Option<Mark>) -> Option<Mark>) -> io::Result<()> {
+    let root = dirs.root();
+    let folder = fs::File::open(&root)?;
+    folder.lock()?;
+    let path = root.join(TRIAL);
+    let was = mark(dirs);
+    let done = match change(was.clone()) {
+        Some(mark) if was.as_ref() == Some(&mark) => Ok(()),
+        Some(mark) => serde_json::to_vec(&mark).map_err(io::Error::other).and_then(|bytes| crate::atomic::replace_with_mode(&path, &bytes, 0o644)),
+        None => match fs::remove_file(&path) {
+            // a mark that came back after a power cut would take a good build back
+            Ok(()) => folder.sync_all(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    };
+    // said, not left to the closing of the file: a program started on another thread holds a copy of it for a moment
+    let _ = folder.unlock();
+    done
+}
+
+/// The mark of `id` is gone; one of another build stays.
+fn end_trial(dirs: &Dirs, id: &str) {
+    if let Err(error) = change_mark(dirs, |mark| mark.filter(|mark| mark.id != id)) {
+        crate::log::error("update-trial-mark", &[("build", id), ("error", &error.to_string())]);
+    }
+}
+
+fn set_started(dirs: &Dirs, id: &str, started: bool) {
+    if let Err(error) = change_mark(dirs, |mark| mark.map(|mark| if mark.id == id { Mark { started, ..mark } } else { mark })) {
+        crate::log::error("update-trial-mark", &[("build", id), ("error", &error.to_string())]);
+    }
+}
+
+/// This run of the panel is the trial of its build.
+#[derive(Debug)]
+pub struct Trial {
+    dirs: Dirs,
+    id: String,
+}
+
+impl crate::wayland::app::Proving for Trial {
+    fn time(&self) -> Duration { TRIAL_TIME }
+
+    fn passed(&self) {
+        end_trial(&self.dirs, &self.id);
+        crate::log::info("update-trial", &[("build", &self.id), ("state", "passed")]);
+    }
+
+    fn stopped(&self) { set_started(&self.dirs, &self.id, false); }
+}
+
+/// What a start of the panel is for its build.
+#[derive(Debug)]
+pub enum Start {
+    Plain,
+    OnTrial(Trial),
+    /// The build had its start and did not prove itself. The previous one is current again: this process ends with a failure, and the
+    /// service manager starts that one.
+    TakenBack,
+}
+
+/// The first thing a start of the panel does. Only a start by the service counts: a panel started by hand proves nothing.
+pub fn begin(dirs: &Dirs, exe: &Path, manager: &mut dyn Manager) -> Start {
+    if !manager.inside(UNIT) { return Start::Plain; }
+    let Some(mark) = mark(dirs) else { return Start::Plain };
+    if !matches!(layout::origin(dirs, exe), Origin::Managed { id, .. } if id == mark.id) {
+        // Somebody has made another build current since. While the layout is locked an update is at work, and the mark is of the build
+        // it is about to switch to.
+        if let Ok(Some(lock)) = Lock::try_take(dirs) {
+            // The build to go back to runs, and the mark is still there: the switch or the way back was cut short (the power, a kill)
+            // somewhere between its steps. What was left undone is done here. The files do not tell whether the manager has read them
+            // since, so it is asked to in any case; when it refuses, the next start does this again.
+            if layout::current(dirs).as_ref() == Some(&mark.back) {
+                let failed = mark.started.then_some(mark.id.as_str());
+                if let Err(why) = files_follow_links(dirs, &lock, failed).and_then(|_changed| manager.daemon_reload()) {
+                    crate::log::error("update-taken-back", &[("build", &mark.id), ("error", &why)]);
+                    return Start::Plain;
+                }
+            }
+            end_trial(dirs, &mark.id);
+        }
+        return Start::Plain;
+    }
+    let trial = Trial { dirs: dirs.clone(), id: mark.id.clone() };
+    if !mark.started {
+        set_started(dirs, &mark.id, true);
+        crate::log::info("update-trial", &[("build", &mark.id), ("state", "started"), ("back", &mark.back)]);
+        return Start::OnTrial(trial);
+    }
+    let taken = match Lock::try_take(dirs) {
+        // the update that made the switch still waits for this build, and takes it back itself; to wait for it here would hold up both
+        Ok(None) => return Start::OnTrial(trial),
+        Ok(Some(lock)) => take_back(dirs, &lock, &mark, manager),
+        Err(error) => Err(error.to_string()),
+    };
+    match taken {
+        Ok(()) => {
+            crate::log::error("update-taken-back", &[("build", &mark.id), ("back", &mark.back), ("why", "it was started and did not work for its trial time")]);
+            Start::TakenBack
+        }
+        Err(why) => {
+            // tried once: this build goes on, there is no other
+            crate::log::error("update-not-taken-back", &[("build", &mark.id), ("back", &mark.back), ("error", &why)]);
+            end_trial(dirs, &mark.id);
+            Start::Plain
+        }
+    }
+}
+
+/// [`begin`] of this process.
+pub fn panel_starts() -> Start {
+    let mut manager = Systemctl;
+    let found = Dirs::from_env(&APP, &|name| std::env::var_os(name)).and_then(|dirs| Ok((dirs, std::env::current_exe()?)));
+    match found {
+        Ok((dirs, exe)) => begin(&dirs, &exe, &mut manager),
+        Err(error) => {
+            crate::log::warn("update-trial-unknown", &[("error", &error.to_string())]);
+            Start::Plain
+        }
+    }
+}
+
+fn take_back(dirs: &Dirs, lock: &Lock, mark: &Mark, manager: &mut dyn Manager) -> Result<(), String> {
+    if layout::current(dirs).as_deref() == Some(mark.id.as_str()) && layout::previous(dirs).as_deref() != Some(mark.back.as_str()) {
+        return Err(format!("build {} is not there to go back to", mark.back));
+    }
+    undo_switch(dirs, lock, &mark.id)?;
+    // The links name the previous build already: what is left undone here does not keep it from starting, and its start finds the mark
+    // and does it.
+    match follow_links(dirs, lock, Some(mark.id.as_str()), manager, &mut |_| {}) {
+        Ok(()) => end_trial(dirs, &mark.id),
+        Err(why) => crate::log::error("update-taken-back", &[("build", &mark.id), ("error", &why)]),
+    }
+    Ok(())
+}
+
+/// The links go back to the build before `id`. Its mark goes last, when all the rest is done.
+fn undo_switch(dirs: &Dirs, lock: &Lock, id: &str) -> Result<(), String> {
+    layout::undo_switch(dirs, lock, id).map(|_undone| ()).map_err(|error| error.to_string())
+}
+
+/// After the links went back: `failed` is remembered as the build that did not work, and what is copied out of a build is the current
+/// one's again. True: the unit file is another one than before.
+fn files_follow_links(dirs: &Dirs, lock: &Lock, failed: Option<&str>) -> Result<bool, String> {
+    if let Some(id) = failed { layout::mark_failed(dirs, lock, id).map_err(|error| error.to_string())?; }
+    layout::make_true(dirs, lock).map(|steps| unit_changed(&steps)).map_err(|error| error.to_string())
+}
+
+/// [`files_follow_links`], and the manager reads the unit file that changed.
+fn follow_links(dirs: &Dirs, lock: &Lock, failed: Option<&str>, manager: &mut dyn Manager, tell: &mut dyn FnMut(Event)) -> Result<(), String> {
+    if files_follow_links(dirs, lock, failed)? {
         manager.daemon_reload()?;
         tell(Event::Reloaded);
     }
@@ -269,17 +482,32 @@ pub fn go_to(
     let lock = Lock::take(dirs).map_err(|error| error.to_string())?;
     let was = layout::current(dirs);
     let new_label = label(dirs, id);
-    if let Err(why) = make_installed(dirs, config_home, &lock, id, manager, tell) {
-        // nothing was started: the build is as good as it was, only not installed
-        if was.as_deref() != Some(id) && let Err(second) = undo_switch(dirs, &lock, id, false, manager, tell) {
-            return Err(format!("{why}; the previous build could not be put back: {second}"));
+    // Before anything is switched: from here on every start of the build is a trial, with this process or without it. With no build to
+    // go back to there is nothing to try it against.
+    let back = was.clone().filter(|was| was != id).or_else(|| layout::previous(dirs));
+    change_mark(dirs, |_| back.map(|back| Mark { id: id.to_owned(), back, started: false })).map_err(|error| error.to_string())?;
+    let state = match make_installed(dirs, config_home, &lock, id, manager, tell).and_then(|()| manager.state(UNIT)) {
+        Ok(state) => state,
+        Err(why) => {
+            // nothing was started: the build is as good as it was, only not installed
+            let undone = if was.as_deref() == Some(id) {
+                Ok(())
+            } else {
+                undo_switch(dirs, &lock, id).and_then(|()| follow_links(dirs, &lock, None, manager, tell))
+            };
+            return Err(match undone {
+                Ok(()) => { end_trial(dirs, id); why }
+                Err(second) => format!("{why}; the previous build could not be put back: {second}"),
+            });
         }
-        return Err(why);
-    }
-    if !manager.is_active(UNIT) {
-        tell(Event::NotRunning);
-        layout::clear_failed(dirs, &lock).map_err(|error| error.to_string())?;
-        return Ok(());
+    };
+    match state {
+        UnitState::Running | UnitState::Starting => {}
+        UnitState::Stopped | UnitState::Failed => {
+            tell(if state == UnitState::Failed { Event::UnitFailed } else { Event::NotRunning });
+            layout::clear_failed(dirs, &lock).map_err(|error| error.to_string())?;
+            return Ok(());
+        }
     }
     tell(Event::Restarting);
     match manager.restart(UNIT) {
@@ -289,10 +517,14 @@ pub fn go_to(
             Ok(())
         }
         Err(why) => {
-            undo_switch(dirs, &lock, id, true, manager, tell)?;
+            undo_switch(dirs, &lock, id)?;
+            match follow_links(dirs, &lock, Some(id), manager, tell) {
+                Ok(()) => end_trial(dirs, id),
+                Err(why) => tell(Event::Note(why)),
+            }
             match manager.restart(UNIT) {
                 Ok(()) => {
-                    let old_label = was.as_deref().map_or_else(|| "unknown".into(), |old| label(dirs, old));
+                    let old_label = layout::current(dirs).map_or_else(|| "unknown".into(), |old| label(dirs, &old));
                     tell(Event::CameBack { label: old_label, why: why.clone() });
                     Err(format!("sky-panel {new_label} did not come up: {why}"))
                 }
@@ -528,6 +760,7 @@ pub fn main(args: &[String]) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wayland::app::Proving;
     use std::collections::VecDeque;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -555,13 +788,17 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Vec<String>,
-        active: bool,
+        /// `None`: stopped
+        state: Option<UnitState>,
         inside: bool,
         restarts: VecDeque<Result<(), String>>,
         /// the calls that are answered with an error
         refused: Vec<&'static str>,
     }
     impl Fake {
+        fn running() -> Self { Self { state: Some(UnitState::Running), ..Self::default() } }
+        /// The manager as the panel itself sees it.
+        fn service() -> Self { Self { inside: true, ..Self::default() } }
         fn answer(&mut self, call: &'static str) -> Result<(), String> {
             self.calls.push(call.into());
             if self.refused.contains(&call) { Err(format!("{call} refused")) } else { Ok(()) }
@@ -569,9 +806,8 @@ mod tests {
     }
     impl Manager for Fake {
         fn daemon_reload(&mut self) -> Result<(), String> { self.answer("daemon_reload") }
-        fn is_active(&mut self, _unit: &str) -> bool {
-            self.calls.push("is_active".into());
-            self.active
+        fn state(&mut self, _unit: &str) -> Result<UnitState, String> {
+            self.answer("state").map(|()| self.state.unwrap_or(UnitState::Stopped))
         }
         fn restart(&mut self, _unit: &str) -> Result<(), String> {
             self.calls.push("restart".into());
@@ -619,13 +855,13 @@ mod tests {
         fs::create_dir_all(config.join("systemd/user")).unwrap();
         let old = config.join("systemd/user").join(UNIT);
         fs::write(&old, "old").unwrap();
-        let mut fake = Fake { active: true, ..Fake::default() };
+        let mut fake = Fake::running();
         install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
         assert!(!old.exists());
-        assert_eq!(fake.calls, ["daemon_reload", "enable", "is_active"]);
+        assert_eq!(fake.calls, ["daemon_reload", "enable", "state"]);
         fake.calls.clear();
         install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
-        assert_eq!(fake.calls, ["is_active"]);
+        assert_eq!(fake.calls, ["state"]);
     }
 
     #[test]
@@ -636,7 +872,7 @@ mod tests {
         let new = sealed(temp.path(), "new", "2.0");
         install(&dirs, None, &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
         add(&dirs, &new);
-        let mut fake = Fake { active: true, ..Fake::default() };
+        let mut fake = Fake::running();
         go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |_| {}).unwrap();
         assert_eq!(layout::current(&dirs).as_deref(), Some(new.id.as_str()));
         assert_eq!(layout::previous(&dirs).as_deref(), Some(old.id.as_str()));
@@ -652,7 +888,7 @@ mod tests {
         let new = sealed(temp.path(), "new", "2.0");
         install(&dirs, None, &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
         add(&dirs, &new);
-        let mut fake = Fake { active: true, restarts: VecDeque::from([Err("not READY".into()), Ok(())]), ..Fake::default() };
+        let mut fake = Fake { restarts: VecDeque::from([Err("not READY".into()), Ok(())]), ..Fake::running() };
         let mut events = Vec::new();
         let result = go_to(&dirs, Some(&temp.path().join("config")), &new.id, &mut fake, &mut |event| events.push(event));
         assert!(result.is_err());
@@ -676,6 +912,240 @@ mod tests {
         assert!(!fake.calls.contains(&"restart".into()));
     }
 
+    /// Two builds, `old` installed, and the service's config folder.
+    struct Two { temp: Temp, dirs: Dirs, config: PathBuf, old: String, new: String }
+    impl Two {
+        fn new(name: &str) -> Self {
+            let temp = Temp::new(name);
+            let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
+            let config = temp.path().join("config");
+            let old = sealed(temp.path(), "old", "1.0");
+            let new = sealed(temp.path(), "new", "2.0");
+            install(&dirs, Some(&config), &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
+            add(&dirs, &new);
+            Self { dirs, config, old: old.id, new: new.id, temp }
+        }
+        fn go(&self, id: &str, fake: &mut Fake) -> Result<(), String> { go_to(&self.dirs, Some(&self.config), id, fake, &mut |_| {}) }
+        /// The service starts the panel of build `id`.
+        fn start(&self, id: &str) -> Start { begin(&self.dirs, &self.dirs.version(id).join("sky-panel"), &mut Fake::service()) }
+        fn current(&self) -> String { layout::current(&self.dirs).unwrap() }
+        fn unit(&self) -> String { fs::read_to_string(self.dirs.data.join("systemd/user").join(UNIT)).unwrap() }
+        fn marked(&self, id: &str, back: &str, started: bool) {
+            assert_eq!(mark(&self.dirs), Some(Mark { id: id.into(), back: back.into(), started }));
+        }
+        fn unmarked(&self) { assert!(!self.dirs.root().join(TRIAL).exists()); }
+    }
+
+    fn on_trial(start: Start) -> Trial {
+        match start {
+            Start::OnTrial(trial) => trial,
+            other => panic!("expected a trial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unit_states_are_read_from_systemd_words() {
+        let states = [("active", UnitState::Running), ("reloading", UnitState::Running), ("activating", UnitState::Starting),
+            ("inactive", UnitState::Stopped), ("deactivating", UnitState::Stopped), ("failed", UnitState::Failed)];
+        for (word, state) in states { assert_eq!(UnitState::parse(word), Some(state), "{word}"); }
+        assert_eq!(UnitState::parse(""), None);
+    }
+
+    #[test]
+    fn a_panel_on_its_way_up_is_restarted_like_a_running_one() {
+        for (state, restarted) in [(UnitState::Running, true), (UnitState::Starting, true), (UnitState::Stopped, false), (UnitState::Failed, false)] {
+            let two = Two::new("states");
+            let mut fake = Fake { state: Some(state), ..Fake::default() };
+            two.go(&two.new, &mut fake).unwrap();
+            assert_eq!(fake.calls.contains(&"restart".into()), restarted, "{state:?}");
+            assert_eq!(two.current(), two.new);
+            two.marked(&two.new, &two.old, false);
+        }
+    }
+
+    #[test]
+    fn a_build_that_died_after_ready_is_taken_back_at_its_second_start() {
+        let two = Two::new("trial-dies");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        assert_eq!(two.unit(), "[Unit]\nDescription=new\n");
+        drop(on_trial(two.start(&two.new)));
+        two.marked(&two.new, &two.old, true);
+        let mut fake = Fake::service();
+        let exe = two.dirs.version(&two.new).join("sky-panel");
+        assert!(matches!(begin(&two.dirs, &exe, &mut fake), Start::TakenBack));
+        assert_eq!(two.current(), two.old);
+        assert_eq!(layout::failed(&two.dirs).map(|failed| failed.id), Some(two.new.clone()));
+        assert_eq!(two.unit(), "[Unit]\nDescription=old\n");
+        assert_eq!(fake.calls, ["daemon_reload"], "the old unit is loaded again");
+        two.unmarked();
+        assert!(matches!(two.start(&two.old), Start::Plain), "the previous build has nothing to prove");
+    }
+
+    // the update was killed after the switch, or the panel was not running: nobody waits for the new build's start
+    #[test]
+    fn a_build_started_without_its_update_is_on_trial_too() {
+        let two = Two::new("trial-alone");
+        two.go(&two.new, &mut Fake::default()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        assert!(matches!(two.start(&two.new), Start::TakenBack));
+        assert_eq!(two.current(), two.old);
+    }
+
+    #[test]
+    fn a_build_that_worked_for_its_trial_time_stays() {
+        let two = Two::new("trial-passed");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        on_trial(two.start(&two.new)).passed();
+        two.unmarked();
+        assert!(matches!(two.start(&two.new), Start::Plain));
+        assert_eq!(two.current(), two.new);
+    }
+
+    #[test]
+    fn a_stop_in_good_order_during_the_trial_is_no_failed_start() {
+        let two = Two::new("trial-stopped");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        on_trial(two.start(&two.new)).stopped();
+        two.marked(&two.new, &two.old, false);
+        on_trial(two.start(&two.new)).stopped();
+        assert_eq!(two.current(), two.new);
+    }
+
+    // B on trial is stopped by the update to C: its last word is about itself, not about C
+    #[test]
+    fn a_build_on_trial_does_not_touch_the_mark_of_the_next_one() {
+        let two = Two::new("trial-next");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        let first = on_trial(two.start(&two.new));
+        two.go(&two.old, &mut Fake::running()).unwrap();
+        first.stopped();
+        first.passed();
+        two.marked(&two.old, &two.new, false);
+    }
+
+    #[test]
+    fn a_mark_of_another_build_is_removed_and_nothing_is_switched() {
+        let two = Two::new("trial-foreign");
+        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), started: true })).unwrap();
+        {
+            let _update = Lock::take(&two.dirs).unwrap();
+            assert!(matches!(two.start(&two.old), Start::Plain));
+            two.marked(&two.new, &two.old, true);
+        }
+        assert!(matches!(two.start(&two.old), Start::Plain));
+        two.unmarked();
+        assert_eq!(two.current(), two.old);
+    }
+
+    // the power went after the links had gone back and before the rest followed them
+    #[test]
+    fn a_way_back_that_was_cut_short_is_finished_by_the_build_it_led_to() {
+        let two = Two::new("trial-cut-short");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        assert!(layout::undo_switch(&two.dirs, &Lock::take(&two.dirs).unwrap(), &two.new).unwrap());
+        assert_eq!(two.unit(), "[Unit]\nDescription=new\n");
+        let mut fake = Fake::service();
+        let exe = two.dirs.version(&two.old).join("sky-panel");
+        assert!(matches!(begin(&two.dirs, &exe, &mut fake), Start::Plain));
+        assert_eq!(two.unit(), "[Unit]\nDescription=old\n");
+        assert_eq!(fake.calls, ["daemon_reload"]);
+        assert_eq!(layout::failed(&two.dirs).map(|failed| failed.id), Some(two.new.clone()));
+        two.unmarked();
+    }
+
+    // the manager did not answer on the way back: the unit file is the old build's already, and nobody has read it
+    #[test]
+    fn a_unit_nobody_read_on_the_way_back_is_read_at_the_next_start() {
+        let two = Two::new("trial-not-reloaded");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        let exe = |id: &str| two.dirs.version(id).join("sky-panel");
+        let mut silent = Fake { refused: vec!["daemon_reload"], ..Fake::service() };
+        assert!(matches!(begin(&two.dirs, &exe(&two.new), &mut silent), Start::TakenBack));
+        assert_eq!((two.current(), two.unit()), (two.old.clone(), "[Unit]\nDescription=old\n".to_string()));
+        assert!(matches!(begin(&two.dirs, &exe(&two.old), &mut silent), Start::Plain));
+        two.marked(&two.new, &two.old, true);
+        let mut fake = Fake::service();
+        assert!(matches!(begin(&two.dirs, &exe(&two.old), &mut fake), Start::Plain));
+        assert_eq!(fake.calls, ["daemon_reload"]);
+        two.unmarked();
+    }
+
+    // what an update left behind is no judgement on a build that is installed by hand afterwards
+    #[test]
+    fn an_install_drops_the_mark_of_an_earlier_switch() {
+        let two = Two::new("trial-installed-over");
+        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), started: true })).unwrap();
+        install(&two.dirs, Some(&two.config), &two.temp.path().join("new"), &mut Fake::default(), &mut |_| {}).unwrap();
+        assert_eq!(two.current(), two.new);
+        two.unmarked();
+        assert!(matches!(two.start(&two.new), Start::Plain));
+        assert_eq!(two.current(), two.new);
+    }
+
+    // the update was killed between the mark and the switch
+    #[test]
+    fn a_switch_that_was_never_made_leaves_nothing_behind() {
+        let two = Two::new("trial-never-switched");
+        change_mark(&two.dirs, |_| Some(Mark { id: two.new.clone(), back: two.old.clone(), started: false })).unwrap();
+        assert!(matches!(two.start(&two.old), Start::Plain));
+        assert!(layout::failed(&two.dirs).is_none());
+        assert_eq!(two.current(), two.old);
+        two.unmarked();
+    }
+
+    #[test]
+    fn a_build_with_nothing_to_go_back_to_goes_on() {
+        let two = Two::new("trial-no-way-back");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        fs::remove_dir_all(two.dirs.version(&two.old)).unwrap();
+        assert!(matches!(two.start(&two.new), Start::Plain));
+        assert_eq!(two.current(), two.new);
+        two.unmarked();
+    }
+
+    // the unit starts a build that failed again at once, while the update that waits for it is taking it back
+    #[test]
+    fn a_second_start_leaves_the_way_back_to_an_update_at_work() {
+        let two = Two::new("trial-update-at-work");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        let _update = Lock::take(&two.dirs).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        assert_eq!(two.current(), two.new);
+        two.marked(&two.new, &two.old, true);
+    }
+
+    #[test]
+    fn a_panel_started_by_hand_is_no_start_of_the_trial() {
+        let two = Two::new("trial-by-hand");
+        two.go(&two.new, &mut Fake::default()).unwrap();
+        let exe = two.dirs.version(&two.new).join("sky-panel");
+        assert!(matches!(begin(&two.dirs, &exe, &mut Fake::default()), Start::Plain));
+        two.marked(&two.new, &two.old, false);
+    }
+
+    #[test]
+    fn a_failed_restart_ends_the_trial_with_the_switch() {
+        let two = Two::new("trial-restart-failed");
+        let mut fake = Fake { restarts: VecDeque::from([Err("not READY".into())]), ..Fake::running() };
+        assert!(two.go(&two.new, &mut fake).is_err());
+        assert_eq!(two.current(), two.old);
+        two.unmarked();
+    }
+
+    #[test]
+    fn nothing_is_switched_before_the_trial_is_written_down() {
+        let two = Two::new("trial-unwritable");
+        fs::create_dir_all(two.dirs.root().join(TRIAL).join("in the way")).unwrap();
+        let mut fake = Fake::running();
+        assert!(two.go(&two.new, &mut fake).is_err());
+        assert_eq!(two.current(), two.old);
+        assert!(fake.calls.is_empty());
+    }
+
     #[test]
     fn an_install_that_could_not_enable_the_unit_does_it_the_next_time() {
         for refused in ["daemon_reload", "enable"] {
@@ -693,28 +1163,23 @@ mod tests {
             assert_eq!(fs::read_to_string(&old).unwrap(), "old");
             let mut fake = Fake::default();
             install(&dirs, Some(&config), &package.dir, &mut fake, &mut |_| {}).unwrap();
-            assert_eq!(fake.calls, ["daemon_reload", "enable", "is_active"], "{refused}");
+            assert_eq!(fake.calls, ["daemon_reload", "enable", "state"], "{refused}");
             assert!(!old.exists());
         }
     }
 
     #[test]
     fn a_switch_whose_unit_could_not_be_made_ready_is_taken_back() {
-        for refused in ["daemon_reload", "enable"] {
-            let temp = Temp::new("unit-refused");
-            let dirs = Dirs::under(&APP, &temp.path().join("prefix"));
-            let config = temp.path().join("config");
-            let old = sealed(temp.path(), "old", "1.0");
-            let new = sealed(temp.path(), "new", "2.0");
-            install(&dirs, Some(&config), &old.dir, &mut Fake::default(), &mut |_| {}).unwrap();
-            add(&dirs, &new);
-            let mut fake = Fake { active: true, refused: vec![refused], ..Fake::default() };
-            let why = go_to(&dirs, Some(&config), &new.id, &mut fake, &mut |_| {}).unwrap_err();
+        for refused in ["daemon_reload", "enable", "state"] {
+            let two = Two::new("unit-refused");
+            let mut fake = Fake { refused: vec![refused], ..Fake::running() };
+            let why = two.go(&two.new, &mut fake).unwrap_err();
             assert!(why.contains("refused"), "{why}");
             assert!(!fake.calls.contains(&"restart".into()), "{refused}");
-            assert_eq!(layout::current(&dirs), Some(old.id), "{refused}");
-            assert_eq!(fs::read_to_string(dirs.data.join("systemd/user").join(UNIT)).unwrap(), "[Unit]\nDescription=old\n", "{refused}");
-            assert!(layout::failed(&dirs).is_none(), "the build was not tried: {refused}");
+            assert_eq!(two.current(), two.old, "{refused}");
+            assert_eq!(two.unit(), "[Unit]\nDescription=old\n", "{refused}");
+            assert!(layout::failed(&two.dirs).is_none(), "the build was not tried: {refused}");
+            two.unmarked();
         }
     }
 

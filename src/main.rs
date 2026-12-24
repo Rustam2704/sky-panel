@@ -50,10 +50,16 @@ fn main() {
         }
         std::process::exit(if help { 0 } else { 2 });
     }
+    // First of all that a start of the panel does: a build that was just switched to counts its starts before it can fail in anything else.
+    let trial: Option<Box<dyn sky_panel::wayland::app::Proving>> = match sky_panel::update::panel_starts() {
+        sky_panel::update::Start::Plain => None,
+        sky_panel::update::Start::OnTrial(trial) => Some(Box::new(trial)),
+        sky_panel::update::Start::TakenBack => std::process::exit(1),
+    };
     // A settings window killed in an earlier life of the desktop may have left its trial edits in `panel.json`: undone here, before
     // `app::run` (start state, config load) reads the file. Only the panel run gets here; `set` and `settings` left above.
     sky_panel::settingswin::restore_after_dead_window(|k| std::env::var(k).ok());
-    if let Err(e) = sky_panel::wayland::app::run() {
+    if let Err(e) = sky_panel::wayland::app::run(trial) {
         sky_panel::log::error("fatal", &[("error", &e.to_string())]);
         std::process::exit(1);
     }

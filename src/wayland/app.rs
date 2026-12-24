@@ -1252,15 +1252,29 @@ impl WindowsHost for App {
 
 // ---------------------------------------------------------------------------------------------- run
 
+/// A run of the panel that has something to prove: the build was just switched to, and the previous one waits (`update::Trial`).
+pub trait Proving {
+    /// how long the panel has to work
+    fn time(&self) -> std::time::Duration;
+    /// it did
+    fn passed(&self);
+    /// The run ended before that for a reason that says nothing about the build.
+    fn stopped(&self);
+}
+
 /// Connect, bind, and run until a signal or a lost connection. Blocks in the poll with no timeout unless a visible panel has a
 /// running fire (60 ms) or a clock (wall second): nothing else wakes the loop.
-pub fn run() -> Result<(), Box<dyn Error>> {
+pub fn run(trial: Option<Box<dyn Proving>>) -> Result<(), Box<dyn Error>> {
+    let trial: Option<std::rc::Rc<dyn Proving>> = trial.map(Into::into);
     // First: from here on a stop waits for the loop, which gives back what the panel holds (the shortcuts, the mute keys: P365).
     let ending = Ending::take(&[libc::SIGINT, libc::SIGTERM]).map_err(|e| format!("signals: {e}"))?;
     let _instance = match crate::instance::claim() {
         Ok(crate::instance::Claim::Ours(g)) => g,
         Ok(crate::instance::Claim::Taken { pid }) => {
             log::info("second-instance", &[("name", crate::instance::NAME), ("owner_pid", &pid.map_or("unknown".to_string(), |p| p.to_string()))]);
+            if let Some(trial) = &trial {
+                trial.stopped();
+            }
             eprintln!("sky-panel: another panel already owns {} (pid {}); nothing started", crate::instance::NAME, pid.map_or("unknown".into(), |p| p.to_string()));
             return Ok(());
         }
@@ -1401,11 +1415,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     // the setup is over: with no output at all the panel is ready now; outputs are waited for through their panels
     app.check_ready(None);
+    // The end of the trial is a moment of this very run, known from its beginning: one timer, once.
+    if let Some(trial) = trial.clone()
+        && let Err(e) = handle.insert_source(Timer::from_duration(trial.time()), move |_, _, _: &mut App| {
+            trial.passed();
+            TimeoutAction::Drop
+        })
+    {
+        log::error("timer-failed", &[("error", &e.to_string())]);
+    }
     while !app.exit {
         event_loop.dispatch(None, &mut app).map_err(|e| format!("event loop: {e}"))?;
         // a layout that changed under a still pointer in this dispatch: its hover leave / enter reach the tooltip now
         app.deliver_rehover();
         app.return_keyboard();
+    }
+    // A signal to a panel that is up is a stop in good order (a restart by hand, the end of the session). One that comes before the
+    // panel was ready may be the unit's start timeout, which is a failed start like any other.
+    if let Some(trial) = &trial
+        && !app.bus_lost
+        && app.readiness.announced()
+    {
+        trial.stopped();
     }
     app.osd.destroy();
     for panel in std::mem::take(&mut app.panels) {
