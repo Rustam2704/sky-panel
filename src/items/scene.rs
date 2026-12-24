@@ -633,18 +633,19 @@ mod tests {
 
     // every map has an order of its own, so several maps of several items are tried
     #[test]
-    fn of_several_items_with_one_id_the_bar_shows_the_one_with_the_smallest_key() {
+    fn of_several_items_with_one_id_the_bar_shows_the_one_that_came_to_the_bus_first() {
         let (_d, fire) = fire_dir();
         let mut inp = inputs(fire);
         inp.items.iter_mut().find(|i| i.kind == "sni").expect("sni item").sni_id = Some("org.example.Item".into());
         for _ in 0..8 {
-            let records: HashMap<String, ItemData> = (1..=8)
+            // the numbers of the connections go from two digits to three: as texts, `:1.100` would be before `:1.97`
+            let records: HashMap<String, ItemData> = (97..=104)
                 .map(|n| ItemData { key: format!(":1.{n}/SNI"), id: "org.example.Item".into(), title: format!("copy {n}"), ..ItemData::default() })
                 .map(|d| (d.key.clone(), d))
                 .collect();
             let scene = Scene::build_with_sni(&mut inp, (2057, 47), (2880, 66), 1.4, &records).expect("scene");
             let at = scene.hit_table().areas.iter().position(|a| a.kind == "sni").expect("inline area");
-            assert_eq!(scene.tooltip_of(at, 0.0).as_deref(), Some("copy 1"));
+            assert_eq!(scene.tooltip_of(at, 0.0).as_deref(), Some("copy 97"));
         }
     }
 

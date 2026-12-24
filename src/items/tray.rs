@@ -15,6 +15,7 @@
 //!   [`TrayEvent`]s, the model keeps the known-hidden ids and the icons that stand on the bar ([`chosen_key`]) out, remembers
 //!   first-seen order (cell positions in the popup never reshuffle) and tells the button whether there is anything to show.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect as SkRect, Stroke, Transform};
@@ -44,10 +45,39 @@ pub const CHEVRON_STROKE: f64 = 1.6;
 pub const HIDDEN_IDS: [&str; 5] = ["zoom", "blueman", "plasmashell_microphone", "TelegramDesktop", "Crashed Processes Viewer"];
 
 /// Which of the live items `(service key, Id)` with the Id `id` has its own icon on the bar. Several programs may have one Id (two
-/// copies of a program): it is the one with the smallest key, so the picture, the click and the grid mean the same item whatever order
-/// the items are looked through in; the others keep their cells in the grid.
+/// copies of a program): it is the one that came to the bus first, so the picture, the click and the grid mean the same item whatever
+/// order the items are looked through in, and a copy started later never takes the place; the others keep their cells in the grid.
 pub fn chosen_key<'a>(items: impl Iterator<Item = (&'a str, &'a str)>, id: &str) -> Option<&'a str> {
-    items.filter(|(_, other)| *other == id).map(|(key, _)| key).min()
+    items.filter(|(_, other)| *other == id).map(|(key, _)| key).min_by(|a, b| in_bus_order(a, b))
+}
+
+/// The order in which the bus gave its names: the number of a connection grows (`:1.99` is before `:1.100`), so the digits of a key
+/// are compared as a number and the rest as text.
+fn in_bus_order(a: &str, b: &str) -> Ordering {
+    fn digits(text: &[u8]) -> usize {
+        text.iter().take_while(|c| c.is_ascii_digit()).count()
+    }
+    fn without_zeros(number: &[u8]) -> &[u8] {
+        &number[number.iter().position(|c| *c != b'0').unwrap_or(number.len())..]
+    }
+    let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let (m, n) = (digits(x), digits(y));
+        let (order, m, n) = if m > 0 && n > 0 {
+            let (p, q) = (without_zeros(&x[..m]), without_zeros(&y[..n]));
+            (p.len().cmp(&q.len()).then_with(|| p.cmp(q)), m, n)
+        } else {
+            match (x.first(), y.first()) {
+                (Some(c), Some(d)) => (c.cmp(d), 1, 1),
+                // the shorter one first; two keys that differ only in the zeros before a number, as texts
+                (c, d) => return c.cmp(&d).then_with(|| a.cmp(b)),
+            }
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+        (x, y) = (&x[m..], &y[n..]);
+    }
 }
 
 /// [`chosen_key`] over the host's records, which are kept by service key.
