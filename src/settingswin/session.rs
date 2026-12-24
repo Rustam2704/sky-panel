@@ -554,8 +554,9 @@ fn settle_trial_backup(dir: &Path) -> io::Result<Settled> {
                 put_back(&cfg, current.as_deref(), original)?;
                 Settled::Restored
             } else {
-                let fields = if missed { &journal.was } else { &journal.fields };
-                undo_fields(dir, current.as_deref(), original, fields)?
+                // somebody may have written after a last write that never landed: the file then holds the values of the write before
+                let fields: &[Field] = if missed { &[] } else { &journal.fields };
+                undo_fields(dir, current.as_deref(), original, [fields, &journal.was])?
             }
         }
     };
@@ -578,14 +579,16 @@ fn put_back(cfg: &Path, current: Option<&[u8]>, original: Option<&[u8]>) -> io::
 }
 
 /// Somebody else wrote `panel.json` during the trial: only the fields that still hold the trial's values go back.
-fn undo_fields(dir: &Path, current: Option<&[u8]>, original: Option<&[u8]>, fields: &[Field]) -> io::Result<Settled> {
+fn undo_fields(dir: &Path, current: Option<&[u8]>, original: Option<&[u8]>, lists: [&[Field]; 2]) -> io::Result<Settled> {
     let Some(now) = current.and_then(parse_object) else {
         log_outdated(dir);
         return Ok(Settled::Left);
     };
     let base = document(original);
     let mut result = now.clone();
-    revert_all(&mut result, fields.iter(), &base);
+    for fields in lists {
+        revert_all(&mut result, fields.iter(), &base);
+    }
     if same(&now, &result) {
         return Ok(Settled::Left);
     }
@@ -1381,6 +1384,19 @@ pub mod tests {
         let cfg = dir.join("sky-desktop");
         let never_written = std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default().replace("#112233", "#333333");
         assert!(record_trial_text(&cfg, never_written.as_bytes()).is_ok());
+        assert_eq!(restore_trial_backup(&cfg).ok(), Some(true));
+        assert_accent_back_light_kept(&dir);
+    }
+
+    #[test]
+    fn an_edit_from_outside_after_a_write_that_never_landed_stays_and_the_earlier_trial_value_goes() {
+        let (mut s, dir) = temp_session(Some(ORIGINAL));
+        let cfg = dir.join("sky-desktop");
+        s.set(&[("look.accent".into(), Some("#112233".into()))]);
+        std::mem::forget(s);
+        let never_written = std::fs::read_to_string(cfg.join("panel.json")).unwrap_or_default().replace("#112233", "#333333");
+        assert!(record_trial_text(&cfg, never_written.as_bytes()).is_ok());
+        person_sets(&dir, "look.light=#445566");
         assert_eq!(restore_trial_backup(&cfg).ok(), Some(true));
         assert_accent_back_light_kept(&dir);
     }
