@@ -38,10 +38,20 @@ pub struct WifiHandle {
     gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// What the menu is doing, as the model needs to know it. The menu derives it from its own state and tells it
+/// ([`WifiHandle::set_menu`]); one value, so "a key is typed in a closed menu" cannot be said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuState {
+    Closed,
+    /// NetworkManager is read and scanned at stock's cadence.
+    Open,
+    /// Open with a key line: the scan stands still; states and rows keep following NetworkManager (the menu holds their order).
+    Typing,
+}
+
 enum Message {
     Command(WifiCommand),
-    Visible(bool),
-    Editing(bool),
+    Menu(MenuState),
     Filter(String),
     /// NetworkManager (or BlueZ) signalled a change.
     Event(NmEvent),
@@ -194,14 +204,9 @@ impl WifiHandle {
         let _ = self.tx.send(Message::Command(command));
     }
 
-    /// The menu is open: NetworkManager is read and scanned at stock's cadence.
-    pub fn set_visible(&self, visible: bool) {
-        let _ = self.tx.send(Message::Visible(visible));
-    }
-
-    /// A key is being typed: the scan stands still; states and rows keep following NetworkManager (the menu holds their order).
-    pub fn set_editing(&self, editing: bool) {
-        let _ = self.tx.send(Message::Editing(editing));
+    /// What the menu is doing now; the same value again changes nothing.
+    pub fn set_menu(&self, menu: MenuState) {
+        let _ = self.tx.send(Message::Menu(menu));
     }
 
     pub fn set_filter(&self, filter: String) {
@@ -224,8 +229,8 @@ struct Worker {
     raw: NmData,
     read_at: Instant,
     filter: String,
-    visible: bool,
-    editing: bool,
+    /// What the menu said last.
+    menu: MenuState,
     /// NetworkManager changed since the last read.
     changed: bool,
     errors: HashMap<WifiRowKey, String>,
@@ -286,8 +291,7 @@ impl Worker {
             raw: NmData::default(),
             read_at: Instant::now(),
             filter: String::new(),
-            visible: false,
-            editing: false,
+            menu: MenuState::Closed,
             changed: false,
             errors: HashMap::new(),
             failures: HashMap::new(),
@@ -334,12 +338,12 @@ impl Worker {
             }
             while let Ok(message) = rx.try_recv() { self.handle(message); }
             self.expire_attempts();
-            if self.changed && self.visible { self.read(); }
+            if self.changed && self.visible() { self.read(); }
             self.saved_key();
             self.scan_wait.retain(|_, asked| asked.elapsed() < SCAN_WAIT);
             let (in_flight, wait) = (&self.scan_in_flight, &self.scan_wait);
             self.user_scans.retain(|d| in_flight.contains(d) || wait.contains_key(d));
-            if self.visible && !self.editing && (self.scan_now || Instant::now() >= self.next_scan) { self.scan(); }
+            if self.menu == MenuState::Open && (self.scan_now || Instant::now() >= self.next_scan) { self.scan(); }
             self.publish();
         }
     }
@@ -370,37 +374,40 @@ impl Worker {
     fn sleep(&self) -> Duration {
         let now = Instant::now();
         let deadline = self.attempts.values().filter_map(|a| a.deadline).map(|d| d.saturating_duration_since(now)).min().unwrap_or(Duration::from_secs(3600));
-        if !self.visible { return deadline; }
-        let scan = if self.editing { Duration::from_secs(3600) } else { self.next_scan.saturating_duration_since(now) };
+        if !self.visible() { return deadline; }
+        let scan = if self.menu == MenuState::Typing { Duration::from_secs(3600) } else { self.next_scan.saturating_duration_since(now) };
         let wait = self.scan_wait.values().map(|asked| (*asked + SCAN_WAIT).saturating_duration_since(now)).min().unwrap_or(Duration::from_secs(3600));
         scan.min(wait).min(deadline)
     }
 
+    fn visible(&self) -> bool {
+        self.menu != MenuState::Closed
+    }
+
+    fn menu_now(&mut self, menu: MenuState) {
+        let before = std::mem::replace(&mut self.menu, menu);
+        if menu == before { return; }
+        if menu == MenuState::Closed {
+            self.scan_now = false;
+            self.scan_wait.clear();
+            self.key_shown = None;
+            self.gone = None;
+            self.action_error = None;
+            return;
+        }
+        if before == MenuState::Closed {
+            if !self.subscriber_active {
+                self.subscriber_retrying = false;
+                self.start_subscriber();
+            }
+            self.changed = true;
+        }
+        self.next_scan = Instant::now();
+    }
+
     fn handle(&mut self, message: Message) {
         match message {
-            Message::Visible(true) => {
-                self.visible = true;
-                if !self.subscriber_active {
-                    self.subscriber_retrying = false;
-                    self.start_subscriber();
-                }
-                self.changed = true;
-                self.next_scan = Instant::now();
-            }
-            Message::Visible(false) => {
-                self.visible = false;
-                self.scan_now = false;
-                self.scan_wait.clear();
-                self.key_shown = None;
-                self.gone = None;
-                self.action_error = None;
-            }
-            Message::Editing(editing) => {
-                self.editing = editing;
-                if !editing && self.visible {
-                    self.next_scan = Instant::now();
-                }
-            }
+            Message::Menu(menu) => self.menu_now(menu),
             Message::Filter(filter) => self.filter = filter,
             Message::Event(NmEvent::Wpa { ifname, fact }) => self.wpa_fact(&ifname, fact),
             Message::Event(NmEvent::Ended(error)) => {
@@ -409,7 +416,7 @@ impl Worker {
                 self.raw = NmData::default();
                 self.global_error = Some(error);
                 self.nm_down = true;
-                if self.visible && !self.subscriber_retrying {
+                if self.visible() && !self.subscriber_retrying {
                     self.subscriber_retrying = true;
                     self.start_subscriber();
                     self.changed = true;
@@ -524,7 +531,7 @@ impl Worker {
     /// The saved key follows what is shown: asked once when the shown network is connected and its profile keeps a key,
     /// forgotten as soon as it is not shown (another network, the details closed, the menu closed, the network gone).
     fn saved_key(&mut self) {
-        let wanted = self.key_shown.as_ref().filter(|_| self.visible).and_then(|key| {
+        let wanted = self.key_shown.as_ref().filter(|_| self.visible()).and_then(|key| {
             let profile = self.raw.profiles.iter().find(|p| p.path == key.connection_path)?;
             let connected = self.raw.actives.iter().any(|a| a.connection_path == profile.path && a.device_path == key.ap_path && a.state == 2);
             connected.then(|| profile.secret_key.clone().map(|name| (profile.path.clone(), name)))?
@@ -547,7 +554,7 @@ impl Worker {
     /// A device whose scan was refused has left a connection attempt or become available (disconnected, activated, failed): it
     /// is asked again now.
     fn scan_again(&mut self, device: &str, new: u32) {
-        if !self.visible || !matches!(new, 30 | 100 | 120) || !self.scan_refused.contains_key(device) { return; }
+        if !self.visible() || !matches!(new, 30 | 100 | 120) || !self.scan_refused.contains_key(device) { return; }
         if self.user_refused.contains(device) {
             self.scan_now = true;
         }
@@ -561,7 +568,7 @@ impl Worker {
         }
         match command {
             WifiCommand::RequestScan => {
-                if self.visible && !self.editing {
+                if self.menu == MenuState::Open {
                     self.scan_now = true;
                 }
             }
@@ -1112,7 +1119,7 @@ impl Worker {
             }
         }
         let error = self.global_error.clone().or_else(|| self.action_error.clone());
-        let mut snapshot = snapshot_of(&self.raw, &self.filter, &errors, &self.pending, self.visible && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &error);
+        let mut snapshot = snapshot_of(&self.raw, &self.filter, &errors, &self.pending, self.visible() && !(self.scan_in_flight.is_empty() && self.scan_wait.is_empty()), &error);
         snapshot.last_failure = self.last_failure.clone();
         snapshot.nm_down = self.nm_down;
         snapshot.switching = self.switching.map(|(_, switching)| switching);

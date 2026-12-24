@@ -14,7 +14,7 @@ mod wpa;
 mod worker;
 pub use hotspot::HotspotConfig;
 pub use live::SystemNmBus;
-pub use worker::WifiHandle;
+pub use worker::{MenuState, WifiHandle};
 #[cfg(test)]
 mod tests;
 

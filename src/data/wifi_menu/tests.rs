@@ -29,7 +29,7 @@ fn hotspot_and_key_debug_hide_secret_values() {
 fn a_failed_read_keeps_the_rows_under_its_error_and_a_gone_service_has_none() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |snapshot| !snapshot.rows.is_empty());
     *fake.read_error.lock().unwrap() = Some("read failed".into());
     fake.change(fixture());
@@ -49,7 +49,7 @@ fn ended_wifi_subscriber_restarts_and_failed_restart_retries_at_next_open() {
     use std::sync::atomic::Ordering;
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |snapshot| !snapshot.rows.is_empty());
     fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
     for _ in 0..200 {
@@ -63,8 +63,8 @@ fn ended_wifi_subscriber_restarts_and_failed_restart_retries_at_next_open() {
     fake.subscriber_end.lock().unwrap().take().unwrap().send(()).unwrap();
     let failed = wait_for(&handle, |snapshot| snapshot.nm_down);
     assert!(failed.rows.is_empty());
-    handle.set_visible(false);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Closed);
+    handle.set_menu(MenuState::Open);
     for _ in 0..200 {
         if fake.subscriptions.load(Ordering::SeqCst) >= 4 { break; }
         std::thread::sleep(Duration::from_millis(5));
@@ -430,7 +430,7 @@ fn profile_name_is_not_ssid() {
 fn activate_exact_objects() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let row = wait_for(&handle, |s| s.rows.len() == 3).rows.remove(0);
     handle.command(WifiCommand::Activate { key: row.key });
     assert!(
@@ -547,7 +547,7 @@ fn deactivate_device() {
     });
     let fake = Arc::new(Fake::new(raw));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let row = wait_for(&handle, |s| s.rows.iter().any(|r| r.is_active))
         .rows
         .remove(0);
@@ -562,7 +562,7 @@ fn deactivate_device() {
 fn second_activate_wins() {
     let fake = Arc::new(Fake::blocked(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let rows = wait_for(&handle, |s| s.rows.len() == 3).rows;
     handle.command(WifiCommand::Activate {
         key: rows[0].key.clone(),
@@ -593,7 +593,7 @@ fn ap_removed_visible() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
     wait_for(&handle, |s| s.rows.len() == 3);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let mut raw = fixture();
     raw.devices[0].aps.retain(|a| a.path != "/AP/3");
     fake.change(raw);
@@ -606,7 +606,7 @@ fn ap_removed_visible() {
 fn a_switch_is_news_until_its_call_is_answered() {
     let fake = Arc::new(Fake::blocked(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.rows.len() == 3);
     handle.command(WifiCommand::SetWireless(false));
     let s = wait_for(&handle, |s| s.switching.is_some());
@@ -620,8 +620,8 @@ fn a_switch_is_news_until_its_call_is_answered() {
     fake.change(raw);
     let s = wait_for(&handle, |s| !s.wireless_enabled);
     assert_eq!(status_line(&s).0, "net.status.error", "a read does not take the refusal away");
-    handle.set_visible(false);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Closed);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| status_line(s).0 == "net.status.off");
 }
 
@@ -630,7 +630,7 @@ fn a_switch_is_news_until_its_call_is_answered() {
 fn wireless_off() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.rows.len() == 3);
     handle.command(WifiCommand::SetWireless(false));
     assert!(matches!(
@@ -651,14 +651,13 @@ fn editing_keeps_updates() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
     wait_for(&handle, |s| s.rows.len() == 3);
-    handle.set_editing(true);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Typing);
     let mut raw = fixture();
     raw.devices[0].aps.retain(|a| a.path != "/AP/3");
     fake.change(raw);
     wait_for(&handle, |s| s.rows.len() == 2);
     assert_eq!(fake.scans(), 0, "no scan while a key is typed");
-    handle.set_editing(false);
+    handle.set_menu(MenuState::Open);
 }
 
 /// `networkmodel.cpp:202`: explicit read-only live diagnostic.
@@ -742,7 +741,7 @@ fn an_old_hotspot_path_does_not_make_another_connection_the_hotspot() {
 fn hotspot_switch_uses_plasmas_lifecycle() {
     let fake = Arc::new(Fake::new(hotspot_fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.hotspot.is_some());
     handle.command(WifiCommand::SetHotspot(true));
     let actions = wait_actions(&fake, 2);
@@ -770,7 +769,7 @@ fn airplane_mode_switches_radios_and_remembers_bluetooth() {
     raw.bluetooth_powered = Some(true);
     let fake = Arc::new(Fake::new(raw.clone()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     assert_eq!(wait_for(&handle, |s| s.rows.len() == 3).airplane, Some(false));
     handle.command(WifiCommand::SetAirplane(true));
     let actions = wait_actions(&fake, 3);
@@ -794,7 +793,7 @@ fn airplane_mode_switches_radios_and_remembers_bluetooth() {
 fn a_failed_activation_keeps_its_reason_on_the_row() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.rows.len() == 3);
     let mut trying = fixture();
     trying.devices[0].state = 50;
@@ -809,8 +808,8 @@ fn a_failed_activation_keeps_its_reason_on_the_row() {
     fake.change(failed);
     std::thread::sleep(Duration::from_millis(50));
     assert!(handle.snapshot().rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
-    handle.set_visible(false);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Closed);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
 }
 
@@ -830,7 +829,7 @@ fn a_closed_menu_does_not_read_network_manager() {
     let mut raw = fixture();
     raw.devices[0].aps.retain(|a| a.path != "/AP/3");
     fake.change(raw);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.rows.len() == 2);
     assert!(reads() <= at_start + 2, "one read answers what changed while closed (and the scan's answer at most one more): {}", reads() - at_start);
 }
@@ -842,7 +841,7 @@ fn scanning_lasts_until_the_device_reports_a_newer_scan() {
     raw.devices[0].last_scan_ms = 60_000;
     let fake = Arc::new(Fake::new(raw.clone()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.scanning);
     assert_eq!(fake.wait_scans(1), 1);
     fake.change(raw.clone());
@@ -860,7 +859,7 @@ fn a_refresh_is_news_until_its_scan_is_done() {
     raw.devices[0].last_scan_ms = 60_000;
     let fake = Arc::new(Fake::new(raw.clone()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let s = wait_for(&handle, |s| s.scanning);
     assert!(!s.refreshing, "the menu's own scan on opening");
     assert_eq!(fake.wait_scans(1), 1);
@@ -890,7 +889,7 @@ fn a_scan_answered_after_the_newer_scan_was_read_is_over() {
     raw.devices[0].last_scan_ms = 60_000;
     let fake = Arc::new(Fake { hold_scans: true, ..Fake::new(raw.clone()) });
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     assert_eq!(fake.wait_scans(1), 1);
     raw.devices[0].last_scan_ms = 0;
     fake.change(raw);
@@ -906,7 +905,7 @@ fn a_refused_scan_is_asked_again_when_the_device_can_scan() {
     raw.devices[0].last_scan_ms = 60_000;
     let fake = Arc::new(Fake { refuse_scans: 1, ..Fake::new(raw.clone()) });
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     assert_eq!(fake.wait_scans(1), 1);
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(fake.scans(), 1, "no timer of its own");
@@ -919,14 +918,14 @@ fn a_refused_scan_is_asked_again_when_the_device_can_scan() {
 fn refused_save(closed: bool) -> (Arc<Fake>, WifiHandle) {
     let fake = Arc::new(Fake { persist_error: Some("save refused".into()), ..Fake::new(with_gamma()) });
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "right-key-123".into() });
     wait_actions(&fake, 1);
     let trial = trying(with_gamma(), "Gamma");
     fake.state(trial.clone(), 40, 30, 0);
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
-    if closed { handle.set_visible(false); }
+    if closed { handle.set_menu(MenuState::Closed); }
     fake.state(connected(trial), 100, 90, 0);
     wait_actions(&fake, 2);
     (fake, handle)
@@ -960,11 +959,11 @@ fn an_actions_error_outlives_reads_until_the_next_command() {
 fn an_actions_error_while_closed_is_shown_at_the_next_opening_only() {
     let (_fake, handle) = refused_save(true);
     wait_for(&handle, save_refused);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     std::thread::sleep(Duration::from_millis(50));
     assert!(save_refused(&handle.snapshot()));
-    handle.set_visible(false);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Closed);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.error.is_none());
 }
 
@@ -973,7 +972,7 @@ fn an_actions_error_while_closed_is_shown_at_the_next_opening_only() {
 fn a_connection_forgets_the_networks_earlier_errors() {
     let fake = Arc::new(Fake { rekey_error: Some("refused".into()), ..Fake::new(fixture()) });
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     for (name, sent) in [("Alpha", 1), ("Beta", 2)] {
         let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), name).key.clone();
         handle.command(WifiCommand::Rekey { key, psk: "some-key-123".into() });
@@ -1027,7 +1026,7 @@ fn the_saved_key_is_shown_only_while_the_details_are_open() {
     let fake = Arc::new(Fake::new(connected_alpha()));
     fake.secrets.lock().unwrap().insert("/C/1".into(), Ok(vec![("psk", "test-password-123")]));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let row = wait_for(&handle, |s| alpha(s).is_some_and(|r| r.is_active)).rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
     // the line is expected before anything is asked: the block does not grow when the key arrives
     assert_eq!(row.saved_key, SavedKey::Expected);
@@ -1041,7 +1040,7 @@ fn the_saved_key_is_shown_only_while_the_details_are_open() {
     // shown again: asked again; the menu closed: forgotten
     handle.command(WifiCommand::ShowSavedKey(Some(row.key.clone())));
     wait_for(&handle, |s| alpha(s).is_some_and(|r| matches!(r.saved_key, SavedKey::Known(_))));
-    handle.set_visible(false);
+    handle.set_menu(MenuState::Closed);
     wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::Expected));
     assert_eq!(fake.secrets_asked.lock().unwrap().len(), 2);
 }
@@ -1054,7 +1053,7 @@ fn an_open_network_has_no_key_line() {
     data.profiles[0].security = SecurityType::Open;
     let fake = Arc::new(Fake::new(data));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let row = wait_for(&handle, |s| alpha(s).is_some_and(|r| r.is_active)).rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
     assert_eq!(row.saved_key, SavedKey::None);
     handle.command(WifiCommand::ShowSavedKey(Some(row.key)));
@@ -1071,7 +1070,7 @@ fn a_refused_key_removes_the_line() {
         let fake = Arc::new(Fake::new(connected_alpha()));
         fake.secrets.lock().unwrap().insert("/C/1".into(), answer);
         let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-        handle.set_visible(true);
+        handle.set_menu(MenuState::Open);
         let row = wait_for(&handle, |s| alpha(s).is_some_and(|r| r.is_active)).rows.into_iter().find(|r| r.key.connection_path == "/C/1").unwrap();
         handle.command(WifiCommand::ShowSavedKey(Some(row.key)));
         wait_for(&handle, |s| alpha(s).is_some_and(|r| r.saved_key == SavedKey::None));
@@ -1148,7 +1147,7 @@ fn assert_quiet(fake: &Fake, count: usize) {
 fn a_wrong_key_on_a_new_network_leaves_no_profile_and_asks_for_the_key_again() {
     let fake = Arc::new(Fake::new(with_gamma()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "wrong-key-123".into() });
     let actions = wait_actions(&fake, 1);
@@ -1163,8 +1162,8 @@ fn a_wrong_key_on_a_new_network_leaves_no_profile_and_asks_for_the_key_again() {
     assert_eq!(status_line(&s), ("net.status.check_key", Some("Gamma".to_string())));
     assert_quiet(&fake, 1);
     // closed and reopened: the failure is still there (it is the connection's, not the menu's)
-    handle.set_visible(false);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Closed);
+    handle.set_menu(MenuState::Open);
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| r.name == "Gamma"));
     assert_eq!(row_named(&s, "Gamma").state, WifiState::Failed("status:check_key".into()));
     // a new try on it clears the old failure
@@ -1177,7 +1176,7 @@ fn a_wrong_key_on_a_new_network_leaves_no_profile_and_asks_for_the_key_again() {
 fn a_new_network_that_connects_is_made_permanent() {
     let fake = Arc::new(Fake::new(with_gamma()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "right-key-123".into() });
     wait_actions(&fake, 1);
@@ -1196,7 +1195,7 @@ fn a_new_key_for_a_saved_network_replaces_the_old_only_after_it_worked() {
     for works in [false, true] {
         let fake = Arc::new(Fake::new(fixture()));
         let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-        handle.set_visible(true);
+        handle.set_menu(MenuState::Open);
         let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Alpha").key.clone();
         handle.command(WifiCommand::Rekey { key, psk: "new-key-123".into() });
         wait_actions(&fake, 1);
@@ -1240,7 +1239,7 @@ fn the_trial_clone_has_a_new_identity_and_the_new_key() {
 fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_millis(80));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     let actions = wait_actions(&fake, 2);
@@ -1255,7 +1254,7 @@ fn an_activation_that_takes_too_long_is_deactivated_and_reported() {
 fn reaching_ip_config_cancels_the_deadline() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_millis(600));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     wait_actions(&fake, 1);
@@ -1273,9 +1272,9 @@ fn reaching_ip_config_cancels_the_deadline() {
 fn editing_keeps_states_live() {
     let fake = Arc::new(Fake::new(fixture()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     wait_for(&handle, |s| s.rows.len() == 3);
-    handle.set_editing(true);
+    handle.set_menu(MenuState::Typing);
     fake.change(trying(fixture(), "Alpha"));
     wait_for(&handle, |s| s.rows.iter().any(|r| r.state == WifiState::Connecting));
 }
@@ -1284,7 +1283,7 @@ fn editing_keeps_states_live() {
 fn a_command_for_a_network_that_vanished_says_so() {
     let fake = Arc::new(Fake::new(with_gamma()));
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = gamma_key(&handle);
     fake.change(fixture());
     wait_for(&handle, |s| s.rows.len() == 3);
@@ -1388,7 +1387,7 @@ fn a_failure_while_the_menu_is_closed_is_shown_on_the_next_open() {
     while fake.activating_asked.load(std::sync::atomic::Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
     fake.fail(fixture(), 5);
     std::thread::sleep(Duration::from_millis(50));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let s = wait_for(&handle, |s| s.rows.iter().any(|r| matches!(r.state, WifiState::Failed(_))));
     assert_eq!(row_named(&s, "Beta").state, WifiState::Failed("status:no_address".into()));
 }
@@ -1421,7 +1420,7 @@ fn idle_beta(fake: &Fake, mut data: NmData) {
 /// Starts Beta from the menu and brings the device to prepare(40) for it.
 fn start_beta(fake: &Arc<Fake>, timeout: Duration) -> WifiHandle {
     let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), timeout);
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     wait_actions(fake, 1);
@@ -1448,7 +1447,7 @@ fn assert_refused(fake: &Fake, handle: &WifiHandle) {
 fn a_psk_mismatch_ends_the_attempt_within_one_event() {
     let fake = Arc::new(Fake::new(with_gamma().tap(|d| d.devices[0].interface = "wlan0".into())));
     let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = gamma_key(&handle);
     handle.command(WifiCommand::AddAndActivate { key, psk: "wrong-key-123".into() });
     wait_actions(&fake, 1);
@@ -1525,7 +1524,7 @@ fn the_sae_rule_needs_an_sae_profile_and_an_activation() {
     // Beta is a plain PSK profile here
     let fake = Arc::new(Fake::new(fixture().tap(|d| d.devices[0].interface = "wlan0".into())));
     let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     // no activation yet: nothing to end
     fake.wpa(WpaFact::PskMismatch);
@@ -1550,7 +1549,7 @@ fn a_refusal_of_a_key_that_never_worked_blocks_nothing() {
     data.profiles[1].timestamp = 0;
     let fake = Arc::new(Fake::new(data.clone()));
     let handle = WifiHandle::new_with_timeout(fake.clone(), Box::new(|| {}), Duration::from_secs(30));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), "Beta").key.clone();
     handle.command(WifiCommand::Activate { key });
     wait_actions(&fake, 1);
@@ -1634,7 +1633,7 @@ fn retrying_alpha(state: u32, active_state: u32) -> NmData {
 
 fn start_held(fake: &Arc<Fake>) -> WifiHandle {
     let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
-    handle.set_visible(true);
+    handle.set_menu(MenuState::Open);
     handle
 }
 

@@ -635,6 +635,58 @@ fn key_line_picture() {
     }
 }
 
+/// The menu as it stands on the screen, with objects no compositor knows: what is sent to them goes nowhere.
+fn put_up(menu: &mut WifiPopup) {
+    use wayland_client::{Connection, Proxy};
+    let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let conn = Connection::from_socket(ours).unwrap();
+    let to = || conn.backend().downgrade();
+    let scene = menu.scene();
+    menu.open = Some(Open { generation: 1, surface: WlSurface::inert(to()), xdg: XdgSurface::inert(to()), popup: XdgPopup::inert(to()), viewport: WpViewport::inert(to()), slide: None, buffer: None, configured: false, dpr: 1.0, size: (WIDTH, scene.height), anchor: 0, panel_size: (1920, 30), token: 0, resized: false, scene, hover: None, pressed: None, over_list: false });
+}
+
+/// The model is told one thing, made of the two facts of the menu: is it open, is a key line open in it.
+#[test]
+fn a_key_is_typed_only_in_an_open_menu() {
+    let network = row("Gamma");
+    let key = network.key.clone();
+    let mut menu = WifiPopup { snapshot: on(vec![network]), ..WifiPopup::default() };
+    assert_eq!(menu.menu_state(), MenuState::Closed);
+    put_up(&mut menu);
+    assert_eq!(menu.menu_state(), MenuState::Open);
+    menu.expand(Expanded::Password(key.clone()));
+    assert_eq!(menu.menu_state(), MenuState::Typing);
+    menu.expand(Expanded::Note(key.clone()));
+    assert_eq!(menu.menu_state(), MenuState::Open);
+    menu.expand(Expanded::Password(key));
+    menu.close();
+    assert_eq!((menu.menu_state(), &menu.expanded), (MenuState::Closed, &None));
+}
+
+/// The refusal comes after the menu was closed: the next opening shows the row with its word and no open line; the next refusal,
+/// with the menu open, opens the line.
+#[test]
+fn a_failure_while_the_menu_is_closed_opens_no_key_line() {
+    let mut network = row("Gamma");
+    network.state = WifiState::Failed("status:check_key".into());
+    let key = network.key.clone();
+    let mut menu = WifiPopup { snapshot: on(vec![network.clone()]), ..WifiPopup::default() };
+    menu.refresh();
+    assert_eq!(menu.expanded, None);
+    menu.refresh();
+    put_up(&mut menu);
+    menu.refresh();
+    assert_eq!(menu.expanded, None, "remembered, not opened");
+    menu.row_clicked(key.clone());
+    assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())), "the line is a click away");
+    menu.collapse();
+    menu.snapshot = on(vec![row("Gamma")]);
+    menu.refresh();
+    menu.snapshot = on(vec![network]);
+    menu.refresh();
+    assert_eq!(menu.expanded, Some(Expanded::Password(key)));
+}
+
 /// A network that would not take its key gets its key line open at once, and once per failure: closing it is respected.
 #[test]
 fn a_failure_that_asks_for_the_key_opens_the_key_line_once() {
@@ -642,6 +694,7 @@ fn a_failure_that_asks_for_the_key_opens_the_key_line_once() {
     network.state = WifiState::Failed("status:check_key".into());
     let key = network.key.clone();
     let mut menu = WifiPopup { snapshot: on(vec![network.clone()]), ..WifiPopup::default() };
+    put_up(&mut menu);
     menu.refresh();
     assert_eq!(menu.expanded, Some(Expanded::Password(key.clone())));
     menu.collapse();
@@ -661,6 +714,7 @@ fn a_refused_password_opens_the_key_line_once() {
     network.state = WifiState::Failed("status:wrong_key".into());
     let key = network.key.clone();
     let mut menu = WifiPopup { snapshot: on(vec![network]), ..WifiPopup::default() };
+    put_up(&mut menu);
     menu.refresh();
     assert_eq!(menu.expanded, Some(Expanded::Password(key)));
     menu.collapse();

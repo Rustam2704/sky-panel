@@ -36,7 +36,7 @@ use super::surfaces::{Env, Ui, buffer_of};
 use crate::notches::Notches;
 use crate::data::bluetooth_menu::{BtBus, BtCommand, BtHandle, BtSnapshot, SystemBluez};
 use crate::data::strings::Strings;
-use crate::data::wifi_menu::{NmBus, SavedKey, SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
+use crate::data::wifi_menu::{MenuState, NmBus, SavedKey, SecurityType, SystemNmBus, WifiCommand, WifiHandle, WifiRowKey, WifiSnapshot, WifiState};
 use crate::geometry;
 use crate::log;
 
@@ -184,7 +184,8 @@ pub struct WifiPopup {
     edit: Edit,
     /// The row whose key line is open, as it was last seen: kept when its network vanishes, so the line does not jump or close.
     held_row: Option<crate::data::wifi_menu::WifiRow>,
-    /// Rows whose key line was opened by the menu itself for a failure ("check the password"); once per failure.
+    /// Rows whose key line was opened by the menu itself for a failure ("check the password"), once per failure, and those whose
+    /// failure came while the menu was closed.
     key_asked: Vec<WifiRowKey>,
     scroll: f64,
     /// what is left of a row the wheel has begun
@@ -362,10 +363,13 @@ impl WifiPopup {
             self.collapse();
         }
         // a network that would not take the key it was given (or that said so: wpa_supplicant's word) gets its key line at once,
-        // once per failure
+        // once per failure; a failure that comes while the menu is closed is only remembered: its row says it at the next opening,
+        // and a click opens the line
         let check: Vec<WifiRowKey> = self.snapshot.rows.iter().filter(|r| matches!(&r.state, WifiState::Failed(status) if status == "status:check_key" || status == "status:wrong_key")).map(|r| r.key.clone()).collect();
         self.key_asked.retain(|k| check.contains(k));
-        if self.expanded.is_none()
+        if self.open.is_none() {
+            self.key_asked = check;
+        } else if self.expanded.is_none()
             && let Some(key) = check.into_iter().find(|k| !self.key_asked.contains(k))
         {
             self.key_asked.push(key.clone());
@@ -393,13 +397,14 @@ impl WifiPopup {
     }
 
     fn collapse(&mut self) {
-        if let Some(h) = &self.handle {
-            match self.expanded {
-                Some(Expanded::Password(_)) => h.set_editing(false),
-                // the saved key is forgotten by the model, and this copy of it now
-                Some(Expanded::Active(_)) => h.command(WifiCommand::ShowSavedKey(None)),
-                _ => {}
-            }
+        self.drop_line();
+        self.tell_menu();
+    }
+
+    fn drop_line(&mut self) {
+        if matches!(self.expanded, Some(Expanded::Active(_))) {
+            // the saved key is forgotten by the model, and this copy of it now
+            self.command(WifiCommand::ShowSavedKey(None));
         }
         for row in &mut self.snapshot.rows {
             if matches!(row.saved_key, SavedKey::Known(_)) {
@@ -411,18 +416,30 @@ impl WifiPopup {
         self.edit = Edit::default();
     }
 
-    fn expand(&mut self, to: Expanded) {
-        self.collapse();
+    /// What the model has to know of this menu, from the two facts that decide it. Told after each change of either.
+    fn menu_state(&self) -> MenuState {
+        match (&self.open, &self.expanded) {
+            (None, _) => MenuState::Closed,
+            (Some(_), Some(Expanded::Password(_))) => MenuState::Typing,
+            (Some(_), _) => MenuState::Open,
+        }
+    }
+
+    fn tell_menu(&self) {
         if let Some(h) = &self.handle {
-            match &to {
-                Expanded::Password(_) => h.set_editing(true),
-                // `ConnectionItem.qml`'s details: the key of the network in use is asked for while they are shown
-                Expanded::Active(key) => h.command(WifiCommand::ShowSavedKey(Some(key.clone()))),
-                Expanded::Note(_) => {}
-            }
+            h.set_menu(self.menu_state());
+        }
+    }
+
+    fn expand(&mut self, to: Expanded) {
+        self.drop_line();
+        if let Expanded::Active(key) = &to {
+            // `ConnectionItem.qml`'s details: the key of the network in use is asked for while they are shown
+            self.command(WifiCommand::ShowSavedKey(Some(key.clone())));
         }
         let key = to.key().clone();
         self.expanded = Some(to);
+        self.tell_menu();
         // the opened line must be in view
         let scene = self.scene();
         if let Some((top, bottom)) = scene.row_span(&key) {
@@ -629,9 +646,7 @@ impl WifiPopup {
         surface.commit();
         self.panel = Some(panel);
         self.open = Some(Open { generation: self.generation, surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, size, anchor, panel_size, token: 0, resized: false, scene, hover: None, pressed: None, over_list: false });
-        if let Some(h) = &self.handle {
-            h.set_visible(true);
-        }
+        self.tell_menu();
         if let Some(h) = &self.bluetooth {
             h.set_visible(true);
         }
@@ -641,10 +656,7 @@ impl WifiPopup {
 
     fn close(&mut self) -> Option<u32> {
         let o = self.open.take()?;
-        self.collapse();
-        if let Some(h) = &self.handle {
-            h.set_visible(false);
-        }
+        self.collapse(); // tells the model too: the menu is closed
         if let Some(h) = &self.bluetooth {
             h.set_visible(false);
         }
