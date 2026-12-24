@@ -301,19 +301,23 @@ fn put(doc: &mut Doc, keys: &[String], value: Option<Doc>) {
     }
 }
 
-/// [`put`] into a keyed list. An element that is not there is added at the end. A new order puts the elements it names first, in its
-/// order, and the others after them as they stand.
+/// [`put`] into a keyed list. An element that is not there is added at the end. A new order moves the elements it names among the
+/// places they have now; one it does not name (somebody else's) stays where it stands.
 fn put_in_list(list: &mut Vec<Doc>, key: &str, rest: &[String], value: Option<Doc>) {
     let Some(found) = list_keys(list) else { return };
     if key == ORDER {
         let Some(Doc::List(order)) = value else { return };
-        let mut left: Vec<(String, Doc)> = found.into_iter().zip(std::mem::take(list)).collect();
-        for wanted in order.iter().filter_map(Doc::as_str) {
-            if let Some(i) = left.iter().position(|(k, _)| k == wanted) {
-                list.push(left.remove(i).1);
+        let mut named: Vec<usize> = Vec::new();
+        for name in order.iter().filter_map(Doc::as_str) {
+            if let Some(i) = found.iter().position(|k| k == name).filter(|i| !named.contains(i)) {
+                named.push(i);
             }
         }
-        list.extend(left.into_iter().map(|(_, element)| element));
+        let elements: Vec<Doc> = named.iter().map(|&i| list[i].clone()).collect();
+        named.sort_unstable();
+        for (place, element) in named.into_iter().zip(elements) {
+            list[place] = element;
+        }
         return;
     }
     match (found.iter().position(|k| k == key), value) {
@@ -403,6 +407,11 @@ fn revert(doc: &mut Doc, field: &Field, base: &Doc) {
     }
     let before = field.before.as_deref().and_then(|text| pyvalue::parse(text).ok());
     if before.is_some() != field.before.is_some() {
+        return;
+    }
+    // a list that somebody took away whole is theirs: what was in it is not put back, and no object is made in its place
+    let list_gone = |end: usize| at(doc, &keys[..end]).is_none() && matches!(at(base, &keys[..end]).as_deref(), Some(Doc::List(_)));
+    if (1..keys.len()).any(list_gone) {
         return;
     }
     let removes = before.is_none();
@@ -1349,6 +1358,22 @@ pub mod tests {
             &commands(&[("b", "true", true), ("a", "true", true), ("x", "true", true)]),
             &commands(&[("b", "true", true), ("a", "true", true)]),
         );
+    }
+
+    #[test]
+    fn an_item_somebody_else_added_stays_where_they_put_it_when_the_trials_order_goes_back() {
+        assert_cancel(
+            &commands(&[("a", "true", true), ("b", "true", true), ("c", "true", true)]),
+            &[&commands(&[("b", "true", true), ("c", "true", true)])],
+            &commands(&[("x", "true", true), ("b", "true", true), ("c", "true", true)]),
+            &commands(&[("x", "true", true), ("a", "true", true), ("b", "true", true), ("c", "true", true)]),
+        );
+    }
+
+    #[test]
+    fn items_that_somebody_else_took_away_whole_stay_away() {
+        let theirs = r##"{"look": {"accent": "#445566"}}"##;
+        assert_cancel(&commands(&[("a", "true", true), ("b", "true", true)]), &[&commands(&[("b", "true", true)])], theirs, theirs);
     }
 
     #[test]
