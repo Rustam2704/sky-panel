@@ -570,8 +570,10 @@ impl TasksModel {
         let old_launchers: Vec<Key> = old.iter().filter(|r| r.kind == Kind::Launcher).map(|r| r.key.clone()).collect();
         let new_launchers: Vec<Key> = self.rows.iter().filter(|r| r.kind == Kind::Launcher).map(|r| r.key.clone()).collect();
 
-        // `setLauncherList`: the same launchers in another order are MOVED (the map is not touched); any other change removes every
-        // launcher row and inserts the new list
+        // `setLauncherList`: the same launchers in another order are moved; any other change removes every launcher row and inserts
+        // the new list. In Plasma every applet has a launcher list of its own and a move leaves the sort map alone; here one list
+        // serves every panel, so each model follows it together with the windows of the pinned programs: the same order on every
+        // screen matters more than the letter of the original
         let mut forced: HashSet<Key> = HashSet::new();
         let mut reorder = false;
         if old_launchers != new_launchers {
@@ -591,14 +593,7 @@ impl TasksModel {
         for k in &inserted {
             self.sort_map.push(k.clone());
         }
-        if reorder {
-            // the launcher rows keep their numbers, their content moves: the k-th launcher slot of the map now shows the k-th new launcher
-            let slots: Vec<usize> = self.sort_map.iter().enumerate().filter(|(_, k)| new_launchers.contains(k)).map(|(i, _)| i).collect();
-            for (slot, key) in slots.into_iter().zip(&new_launchers) {
-                self.sort_map[slot] = key.clone();
-            }
-        }
-        if !inserted.is_empty() {
+        if !inserted.is_empty() || reorder {
             self.update_manual_sort_map();
         }
 
@@ -1254,6 +1249,30 @@ mod tests {
         assert!(m.move_row(0, 3), "moving launcher among pinned items must succeed even when urgent pinned window is present");
         assert_eq!(names(&m), ["G:firefox", "W:firefox 3", "L:dolphin", "L:kitty", "W:gimp 4"]);
         assert!(!m.move_row(4, 3), "unpinned task cannot be moved into pinned items");
+    }
+
+    // one launcher list for every panel: the model of another screen only gets the new list
+    #[test]
+    fn a_reordered_list_moves_the_windows_of_pinned_programs_too() {
+        let ff = || win(1, "firefox", &url("firefox"));
+        let mut other = TasksModel::new();
+        other.apply(rows(vec![ff()], vec![], &PINNED), None);
+        other.apply(rows(vec![ff()], vec![], &["firefox", "kitty", "dolphin"]), None);
+        assert_eq!(names(&other), ["W:firefox 1", "L:kitty", "L:dolphin"]);
+
+        let windows = || vec![ff(), win(2, "gimp", &url("gimp")), win(3, "firefox", &url("firefox"))];
+        let mut dragged = TasksModel::new();
+        dragged.apply(rows(windows(), vec![], &PINNED), None);
+        let mut other = dragged.clone();
+        assert!(dragged.move_row(2, 0));
+        let list = dragged.sync_launchers().expect("moved");
+        assert_eq!(list, vec![url("dolphin"), url("kitty"), url("firefox")]);
+        let shown = ["L:dolphin", "L:kitty", "G:firefox", "W:gimp 2"];
+        assert_eq!(names(&dragged), shown);
+        for m in [&mut dragged, &mut other] {
+            m.apply(rows(windows(), vec![], &["dolphin", "kitty", "firefox"]), None);
+            assert_eq!(names(m), shown);
+        }
     }
 
     #[test]
