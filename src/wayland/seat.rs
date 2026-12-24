@@ -130,6 +130,20 @@ impl SeatDevices {
         self.modifiers = Modifiers::default();
     }
 
+    /// The pointer focus is gone. Ctrl/Shift are fed by the keyboard focus too, and KWin does not send them again to a surface that
+    /// already has it (the pointer going from the panel's own menu to the bar): they stay while the panel has that focus.
+    fn pointer_left(&mut self) {
+        if !self.keyboard_focused {
+            self.clear_modifiers();
+        }
+    }
+
+    /// The keyboard focus is gone, and with it the news about Ctrl/Shift.
+    fn keyboard_left(&mut self) {
+        self.keyboard_focused = false;
+        self.clear_modifiers();
+    }
+
     pub(crate) fn set_modifiers(&mut self, modifiers: Modifiers) -> bool {
         let changed = (self.modifiers.ctrl, self.modifiers.shift) != (modifiers.ctrl, modifiers.shift);
         self.modifiers = modifiers;
@@ -403,7 +417,7 @@ impl App {
     fn end_device(&mut self, device: Device) {
         match device {
             Device::Pointer => {
-                self.seat.clear_modifiers();
+                self.seat.pointer_left();
                 self.reset_source(Source::Pointer);
             }
             Device::Keyboard => {
@@ -419,8 +433,7 @@ impl App {
 
     /// The keyboard focus is gone: `surface` was left, or (none) the keyboard itself went away.
     fn keyboard_focus_lost(&mut self, surface: Option<&WlSurface>) {
-        self.seat.keyboard_focused = false;
-        self.seat.clear_modifiers();
+        self.seat.keyboard_left();
         // the keyboard went to another window: the user turned to it, and the panel's own menu closes (it holds no grab: a grab
         // would end at the first touch of the on-screen keyboard, see `wifi_popup.rs`)
         self.menu_keyboard_left(surface);
@@ -439,7 +452,7 @@ impl PointerHandler for App {
                     self.deliver(&e.surface, src, Ev::Enter(pos));
                 }
                 PointerEventKind::Leave { .. } => {
-                    self.seat.clear_modifiers();
+                    self.seat.pointer_left();
                     if let Some(state) = self.seat.pointer.as_mut() {
                         state.entered = None;
                     }
@@ -598,12 +611,25 @@ mod tests {
         let mut seat = SeatDevices::default();
         seat.modifiers.ctrl = true;
         assert!(seat.force_new(), "Control asks for a new window");
-        seat.clear_modifiers();
-        assert!(!seat.force_new(), "pointer leave clears Control");
+        seat.pointer_left();
+        assert!(!seat.force_new(), "without the keyboard focus the pointer leave clears Control");
+        seat.keyboard_focused = true;
         seat.modifiers.shift = true;
         assert!(seat.force_new(), "Shift asks for a new window");
-        seat.clear_modifiers();
+        seat.keyboard_left();
         assert!(!seat.force_new(), "keyboard leave or capability loss clears Shift");
+        seat.modifiers.ctrl = true;
+        seat.pointer_left();
+        assert!(!seat.force_new(), "the lost keyboard focus no longer holds the modifiers");
+    }
+
+    #[test]
+    fn click_modifiers_stay_when_the_pointer_leaves_while_the_panel_has_the_keyboard() {
+        let mut seat = SeatDevices { keyboard_focused: true, ..SeatDevices::default() };
+        seat.set_modifiers(Modifiers { ctrl: true, ..Modifiers::default() });
+        seat.pointer_left();
+        seat.pointer_left();
+        assert!(seat.force_new(), "Control held over the menu still counts on the bar");
     }
 
     #[test]
