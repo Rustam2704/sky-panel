@@ -144,13 +144,137 @@ fn the_internet_coming_back_ends_the_wait() {
     *clock.lock().unwrap() += 60.0;
     h.nudge();
     assert!(quiet(&rx, 200), "another reason to look at the files does not end the wait");
-    h.back_online();
+    h.back_online(None);
     assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     *clock.lock().unwrap() += 60.0;
-    h.back_online();
+    h.back_online(None);
     assert!(quiet(&rx, 200));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "the reading is a minute old");
+}
+
+/// The internet is back, but the first request after it fails (the name server is not up yet): asked again after one minute, then two,
+/// not after the hour the waits had grown to while there was no internet.
+#[test]
+fn a_failure_after_the_internet_came_back_waits_a_minute() {
+    let (_d, paths) = sandbox("online-fails");
+    let start_at = 1_000_000.0;
+    put(&paths.retry, &format!(r#"{{"delay": 60, "next": {}}}"#, start_at + 3500.0));
+    let fake = Fake::new(None);
+    let clock = Arc::new(Mutex::new(start_at));
+    let c = Arc::clone(&clock);
+    let (h, rx) = start(&paths, &fake, Arc::new(move || *c.lock().unwrap()));
+    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    assert!(quiet(&rx, 200));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "the wait of the time without the internet");
+    let retry = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&paths.retry).expect("retry")).expect("json");
+    let asked = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while fake.calls.load(Ordering::SeqCst) < n || !retry()["online"].is_null() {
+            assert!(Instant::now() < end, "request {n} did not come: {}", retry());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), n);
+    };
+    h.back_online(None);
+    asked(1);
+    for (n, minutes) in [(2, 1), (3, 2), (4, 4)] {
+        assert_eq!((retry()["delay"].as_i64(), retry()["next"].as_f64()), (Some(minutes), Some(*clock.lock().unwrap() + minutes as f64 * 60.0)));
+        *clock.lock().unwrap() += minutes as f64 * 60.0 - 1.0;
+        h.nudge();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), n - 1, "not before its time");
+        *clock.lock().unwrap() += 1.0;
+        h.nudge();
+        asked(n);
+    }
+    *fake.answer.lock().unwrap() = Some(body(7.0));
+    *clock.lock().unwrap() += 480.0;
+    h.nudge();
+    assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
+    assert!(!paths.retry.exists());
+    h.stop();
+}
+
+/// The weather's server fails while the internet is there: a ping lost and answered again does not begin the count anew.
+#[test]
+fn a_lost_ping_does_not_end_the_wait_of_an_earlier_failure() {
+    let (_d, paths) = sandbox("online-blink");
+    let now = 1_000_000.0;
+    // failed ten minutes ago, asked again in fifty
+    let record = format!(r#"{{"delay": 60, "next": {}}}"#, now + 3000.0);
+    put(&paths.retry, &record);
+    let fake = Fake::new(None);
+    let (h, rx) = start(&paths, &fake, Arc::new(move || now));
+    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    h.back_online(Some(now - 2.0));
+    assert!(quiet(&rx, 200), "the note does not blink");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_to_string(&paths.retry).expect("retry"), record);
+    // the same failure inside the gap is the gap's
+    h.back_online(Some(now - 700.0));
+    assert!(wait_for(&rx, 5.0, |s| !s.offline).is_some());
+    h.stop();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+/// The menu's request failed while the reading was still fresh: the return ends that wait too, and nothing is asked before the reading
+/// is old.
+#[test]
+fn the_return_ends_the_wait_of_a_failure_beside_a_fresh_reading() {
+    let (_d, paths) = sandbox("online-fresh");
+    let now = weather::wall_now();
+    put(&paths.cache, &cache_text(3.0, now - 60.0));
+    put(&paths.retry, &format!(r#"{{"delay": 60, "next": {}}}"#, now + 3590.0));
+    let fake = Fake::new(None);
+    let (h, rx) = start(&paths, &fake, real_now());
+    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    h.back_online(Some(now - 30.0));
+    assert!(wait_for(&rx, 5.0, |s| !s.offline && s.reading.is_some()).is_some());
+    assert!(quiet(&rx, 200));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    h.stop();
+}
+
+/// The internet comes back while the menu's request, begun without it, is still under way: its failure waits no quarter of an hour.
+#[test]
+fn a_request_of_the_menu_that_fails_after_the_return_is_the_gaps() {
+    let (_d, paths) = sandbox("online-menu");
+    let now = weather::wall_now();
+    put(&paths.cache, &cache_text(3.0, now - 60.0));
+    let fake = Fake::new(None);
+    let (h, rx) = start(&paths, &fake, real_now());
+    assert!(!rx.recv_timeout(Duration::from_secs(2)).expect("first").offline);
+    let lock = std::fs::File::create(&paths.lock).expect("lock");
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).expect("flock");
+    h.back_online(Some(now - 30.0));
+    assert!(quiet(&rx, 200));
+    put(&paths.retry, &format!(r#"{{"delay": 15, "next": {}}}"#, weather::wall_now() + 900.0));
+    drop(lock);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&paths.retry).expect("retry").contains("online") {
+        assert!(Instant::now() < end, "the wait stayed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.stop();
+}
+
+/// A request that began without the internet and fails after its return does not bring the old wait back.
+#[test]
+fn a_request_that_fails_after_the_return_does_not_inherit_the_old_wait() {
+    struct Returns(PathBuf);
+    impl Http for Returns {
+        fn get(&self, _url: &str) -> Result<Vec<u8>, String> {
+            put(&self.0, r#"{"delay": 0, "next": 1000.0, "online": 1000.0}"#);
+            Err("offline".into())
+        }
+    }
+    let (_d, paths) = sandbox("online-midway");
+    put(&paths.retry, r#"{"delay": 60, "next": 900.0}"#);
+    assert_eq!(weather::fetch_now(&paths, &Returns(paths.retry.clone()), &|| 1000.0, false).expect("fetch"), weather::Fetched::Failed);
+    let retry: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&paths.retry).expect("retry")).expect("json");
+    assert_eq!((retry["delay"].as_i64(), retry["next"].as_f64()), (Some(1), Some(1060.0)));
 }
 
 #[test]

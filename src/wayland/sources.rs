@@ -43,6 +43,8 @@ pub struct Sources {
     net: Option<netq::System>,
     /// the internet answered the last ping
     internet: bool,
+    /// when it answered last (epoch seconds)
+    answered: Option<f64>,
     weather: Option<weather::Handle>,
     /// `launchers.json`: the single writer and its inotify watcher (step 3.6); the dock (3.2) writes through it
     pub(crate) launchers: Option<launchers::Handle>,
@@ -115,6 +117,7 @@ impl Sources {
             battery_trigger: None,
             net,
             internet: false,
+            answered: None,
             weather: None,
             launchers: None,
             _pulse: None,
@@ -467,9 +470,12 @@ impl App {
         let frame = net.iterate(data::ping::mono());
         let answers = frame.internet.is_some_and(|i| i.fresh && i.now.is_some());
         if answers && !std::mem::replace(&mut self.sources.internet, answers) && let Some(w) = &self.sources.weather {
-            w.back_online();
+            w.back_online(self.sources.answered);
         }
         self.sources.internet = answers;
+        if answers {
+            self.sources.answered = Some(data::weather::wall_now());
+        }
         self.feed(Feed::Net(Box::new(frame)));
     }
 

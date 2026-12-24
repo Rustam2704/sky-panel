@@ -5,8 +5,10 @@
 //! the reading was older than 15 minutes (or absent) and no `.retry` backoff was pending and no fetch held `panel-weather.json.lock`,
 //! it started a DETACHED `panel-weather --fetch` (so the panel never waited for the network). A failed fetch wrote
 //! `panel-weather.json.retry` = `{"delay": minutes, "next": epoch}` with the delay 15, 30, 60, 60 ... minutes. The reading is dimmed
-//! after 3 hours. The Python module was deleted on 19.11.2026 (the weather menu's fetch is the panel's own, `data/weather_menu.rs`);
-//! the file format, the paths and the lock are kept as the original had them.
+//! after 3 hours. The internet coming back voids the wait of a request that failed without it ([`Handle::back_online`]): the record
+//! becomes `{"delay": 0, "next": now, "online": now}`, and the failures that follow count anew from one minute. The Python module was
+//! deleted on 19.11.2026 (the weather menu's fetch is the panel's own, `data/weather_menu.rs`); the file format, the paths and the
+//! lock are kept as the original had them.
 //!
 //! Here one worker thread does all of it with no 60 s poll: it sleeps in `poll(2)` on an inotify descriptor (the cache directory:
 //! `panel-weather.json`, `.retry`, `.lock`, i.e. what the menu's Python fetch writes) and an eventfd (`Handle::nudge`: after a
@@ -19,7 +21,7 @@ use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -337,8 +339,9 @@ impl State {
         self.cache.as_ref().and_then(Reading::from_cache)
     }
 
+    /// A request failed and nothing has shown since that the internet is there.
     pub fn offline(&self) -> bool {
-        self.retry.as_ref().is_some_and(truthy)
+        self.retry.as_ref().is_some_and(|r| truthy(r) && !wait_voided(r))
     }
 
     pub fn snapshot(&self, now: f64) -> Snapshot {
@@ -363,6 +366,14 @@ impl State {
     /// There is no reading younger than 15 minutes, whatever the wait after a failed request says.
     pub fn wants_new(&self, now: f64) -> bool {
         self.reading().is_none_or(|r| r.age(now) > MAX_AGE || r.from_future(now))
+    }
+
+    /// Did a request fail at `since` or later? The record says when it failed: `delay` minutes before `next`.
+    fn failed_since(&self, since: f64) -> bool {
+        self.retry.as_ref().is_some_and(|r| {
+            let minutes = r.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
+            retry_next(Some(r)) - minutes * 60.0 >= since
+        })
     }
 
     /// The first moment after `now` at which [`State::wants_fetch`] becomes true: `max(fetched + 900, retry.next)`.
@@ -547,8 +558,24 @@ pub enum Fetched {
     Busy,
 }
 
-/// `delay = min(60, retry.get("delay", 0) * 2 or 15)` minutes, as the JSON number the original writes (an int stays an int).
+/// Is it the record [`void_wait`] writes (a failed request's has no `online`)?
+fn wait_voided(retry: &Value) -> bool {
+    retry.get("online").is_some()
+}
+
+/// The internet came back: the wait of the failed requests was for the want of it. The next request is due now, and that stands in
+/// the record itself until a request is over: a beginning of one, or another program's, does not use it up.
+fn void_wait(paths: &Paths, now: f64) -> io::Result<()> {
+    write_replace(&paths.retry, &dumps(&serde_json::json!({"delay": 0, "next": float_value(now), "online": float_value(now)})))
+}
+
+/// `delay = min(60, retry.get("delay", 0) * 2 or 15)` minutes, as the JSON number the original writes (an int stays an int). The
+/// first failure after the internet came back waits [`ATTEMPT_GAP_SECS`] (a name server or a router that is up a moment later), the
+/// next ones twice as long each.
 fn next_delay(retry: Option<&Value>) -> Value {
+    if retry.is_some_and(wait_voided) {
+        return Value::from((ATTEMPT_GAP_SECS / 60.0) as i64);
+    }
     let Some(old) = retry.and_then(|r| r.get("delay")) else { return Value::from(15) };
     if let Some(i) = old.as_i64() {
         return Value::from(if i == 0 { 15 } else { (i * 2).min(60) });
@@ -569,7 +596,6 @@ pub fn fetch_now(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64, force: b
         Err(rustix::io::Errno::WOULDBLOCK) => return Ok(Fetched::Busy),
         Err(e) => return Err(e.into()),
     }
-    let retry = retry_state(&paths.retry);
     let outcome = fetch(paths, http, now).and_then(|_| {
         if paths.retry.exists() {
             std::fs::remove_file(&paths.retry).map_err(|e| e.to_string())?;
@@ -582,7 +608,8 @@ pub fn fetch_now(paths: &Paths, http: &dyn Http, now: &dyn Fn() -> f64, force: b
             // the address holds the coordinates of the person: the reason goes without it
             let why = why.split("http").next().unwrap_or_default().trim_end_matches([' ', ':']).to_string();
             crate::log::warn("weather-fetch-failed", &[("error", &why)]);
-            let delay = next_delay(retry.as_ref());
+            // read now, not before the request: the internet may have come back while it ran, and its wait was voided
+            let delay = next_delay(retry_state(&paths.retry).as_ref());
             let minutes = delay.as_f64().unwrap_or(15.0);
             let record = serde_json::json!({"delay": delay, "next": float_value(now() + minutes * 60.0)});
             write_replace(&paths.retry, &dumps(&record))?;
@@ -607,10 +634,17 @@ pub fn wall_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// The internet came back and the worker has not looked yet: the moment (epoch seconds) of the last answer before the gap.
+type Returned = Arc<Mutex<Option<f64>>>;
+
+fn returned(online: &Mutex<Option<f64>>) -> std::sync::MutexGuard<'_, Option<f64>> {
+    online.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The worker's handle: `nudge` re-reads everything at once (after a screen wake), `stop` ends the thread.
 pub struct Handle {
     wake: Arc<OwnedFd>,
-    online: Arc<AtomicBool>,
+    online: Returned,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -621,9 +655,16 @@ impl Handle {
         let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
     }
 
-    /// The internet answers again: the wait after a failed request is over (the request failed for the want of it).
-    pub fn back_online(&self) {
-        self.online.store(true, Ordering::SeqCst);
+    /// The internet answers again; `answered` is when it did last before the gap (epoch seconds; `None`: not since the start). A
+    /// request that failed in the gap failed for the want of it: its wait is over, and one that fails now is asked again after a
+    /// minute, then two, four and so on up to the hour. A failure from before the gap keeps its wait: the internet was there, and one
+    /// lost ping says nothing about the weather's server.
+    pub fn back_online(&self, answered: Option<f64>) {
+        let since = answered.unwrap_or(f64::NEG_INFINITY);
+        // two gaps before the worker looks: the earlier one's failures count too
+        let mut online = returned(&self.online);
+        *online = Some(online.map_or(since, |earlier| earlier.min(since)));
+        drop(online);
         self.nudge();
     }
 
@@ -693,7 +734,7 @@ pub fn spawn(source: Source, notify: Box<dyn Fn(Snapshot) + Send>) -> io::Result
     )?;
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
-    let online = Arc::new(AtomicBool::new(false));
+    let online = Returned::default();
     let (w, s, o) = (Arc::clone(&wake), Arc::clone(&stop), Arc::clone(&online));
     let join = std::thread::Builder::new().name("weather".into()).spawn(move || run(source, notify, &ino, &w, &s, &o))?;
     Ok(Handle { wake, online, stop, join: Some(join) })
@@ -729,16 +770,21 @@ fn sleep_until(due: Option<f64>, now: &dyn Fn() -> f64, ino: &OwnedFd, wake: &Ow
     }
 }
 
-fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool, online: &AtomicBool) {
+fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool, online: &Mutex<Option<f64>>) {
     let Source { paths, http, now } = source;
     let names_owned = [file_name(&paths.cache), file_name(&paths.retry), file_name(&paths.lock)];
     let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
     let mut last: Option<Snapshot> = None;
     let mut last_attempt = f64::NEG_INFINITY;
-    // the internet came back since the last request: the next one is due whatever wait the failed one left
-    let mut back = false;
+    // the internet came back and it is not known yet whether a request failed in the gap
+    let mut gap: Option<f64> = None;
     while !stop.load(Ordering::SeqCst) {
         let t = now();
+        if let Some(since) = returned(online).take() {
+            gap = Some(gap.map_or(since, |earlier| earlier.min(since)));
+        }
+        // asked before the files are read: a request that is over has left its record
+        let under_way = gap.is_some() && fetching(&paths);
         let state = State::load(&paths);
         let snap = state.snapshot(t);
         if last.as_ref() != Some(&snap) {
@@ -747,8 +793,20 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
         }
         // The original's run: `(age is None or age > 900) and now >= retry.next and not fetching()` -> a detached fetch.
         let mut due: Option<f64> = None;
-        back |= online.swap(false, Ordering::SeqCst);
-        if state.wants_fetch(t) || (back && state.wants_new(t)) {
+        if let Some(since) = gap {
+            let failed = state.failed_since(since);
+            // the menu's request may be one that began in the gap and is yet to fail: its lock closing is an event
+            if failed || !under_way {
+                gap = None;
+            }
+            if failed {
+                match void_wait(&paths, t) {
+                    Ok(()) => continue,
+                    Err(e) => crate::log::warn("weather-retry-write-failed", &[("error", &e.to_string())]),
+                }
+            }
+        }
+        if state.wants_fetch(t) {
             if fetching(&paths) {
                 // another fetch (the menu's Python run): its lock closing is an event
             // (a last request later than now: the clock was set back, and the gap would last as long as it was moved)
@@ -756,7 +814,6 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
                 due = Some(last_attempt + ATTEMPT_GAP_SECS);
             } else {
                 last_attempt = t;
-                back = false;
                 let result = fetch_now(&paths, http.as_ref(), &*now, false);
                 let outcome = match &result { Ok(Fetched::Done) => "done", Ok(Fetched::Failed) => "failed", Ok(Fetched::Busy) => "busy", Err(_) => "io-error" };
                 crate::log::info("weather-fetch", &[("result", outcome), ("at", &format!("{:.0}", now()))]);
@@ -841,6 +898,8 @@ mod tests {
         assert_eq!(d(r#"{"delay": 15}"#), Value::from(30));
         assert_eq!(d(r#"{"delay": 40}"#), Value::from(60));
         assert_eq!(d(r#"{"delay": 0}"#), Value::from(15));
+        assert_eq!(d(r#"{"delay": 0, "next": 5.0, "online": 5.0}"#), Value::from(1), "the internet came back: the count begins at a minute");
+        assert_eq!(d(r#"{"delay": 1}"#), Value::from(2));
         assert_eq!(d(r#"[1]"#), Value::from(15));
         assert_eq!(next_delay(None), Value::from(15));
     }
