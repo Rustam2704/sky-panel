@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::data::appdata::{app_data_from_url, proc_info, window_url_from_metadata, without_query, AppData, ProcInfo, ServiceDb};
+use crate::data::appdata::{app_data_from_url, proc_info, url_of_process, window_url_from_metadata, without_query, AppData, ProcInfo, ServiceDb};
 use crate::data::launchers::Entry;
 use crate::data::windows::{state, Model, Rect, Screen, Startup, Window};
 
@@ -190,6 +190,11 @@ impl Source {
 
     pub fn db(&self) -> &ServiceDb {
         &self.db
+    }
+
+    /// The launcher URL of the program a process belongs to; empty when it is unknown.
+    pub fn program_of(&self, pid: u32) -> String {
+        url_of_process(&self.db, pid, &self.proc)
     }
 
     /// The `.desktop` database changed (`KSycoca::databaseChanged`): the cached application data is dropped.
@@ -1260,6 +1265,21 @@ mod tests {
         let mut m = TasksModel::new();
         m.apply(rows(vec![win(1, "gimp", &url("gimp")), win(2, "dolphin", &url("dolphin"))], vec![], &PINNED), None);
         assert_eq!(names(&m), ["L:kitty", "L:firefox", "W:dolphin 2", "W:gimp 1"]);
+    }
+
+    #[test]
+    fn source_program_of_names_the_application_of_a_process() {
+        let temp_dir = crate::scratch::ScratchDir::new("tasks-program-of");
+        let apps = temp_dir.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(apps.join("org.kde.kdeconnect.nonplasma.desktop"), "[Desktop Entry]\nType=Application\nName=KDE Connect Indicator\nExec=kdeconnect-indicator\n").unwrap();
+        // process ids above the kernel's limit, so that no real environment is read
+        const KNOWN: u32 = u32::MAX - 1;
+        let proc = |pid| (pid == KNOWN).then(|| ("/usr/bin/kdeconnect-indicator".to_string(), "kdeconnect-indi".to_string()));
+        let src = Source::with_proc(ServiceDb::scan(vec![apps], vec![]), Box::new(proc));
+        assert_eq!(src.program_of(KNOWN), "applications:org.kde.kdeconnect.nonplasma.desktop");
+        assert_eq!(src.program_of(u32::MAX), "");
+        assert_eq!(src.program_of(0), "");
     }
 
     #[test]

@@ -545,7 +545,17 @@ pub fn services_from_cmd_line(db: &ServiceDb, cmd_line: &str) -> Vec<Service> {
 
 /// `windowUrlFromMetadata`: `applications:<menuId>` for the window's service, `file://<entryPath>` without a menu id, empty without one.
 pub fn window_url_from_metadata(db: &ServiceDb, app_id: &str, pid: u32, resource_name: &str, proc: &ProcInfo) -> String {
-    match service_from_metadata(db, app_id, pid, resource_name, proc) {
+    url_of_service(service_from_metadata(db, app_id, pid, resource_name, proc))
+}
+
+/// The same URL for a process that has no window to name it (the owner of a tray item): its environment, then its command line.
+/// [`window_url_from_metadata`] looks at neither without an application id or a resource name.
+pub fn url_of_process(db: &ServiceDb, pid: u32, proc: &ProcInfo) -> String {
+    url_of_service(service_from_environment(db, pid, proc))
+}
+
+fn url_of_service(service: Option<Service>) -> String {
+    match service {
         Some(s) if !s.menu_id.is_empty() => format!("applications:{}", s.menu_id),
         Some(s) if !s.entry_path.as_os_str().is_empty() => file_url(&s.entry_path),
         Some(s) => file_url(Path::new(&s.exec)),

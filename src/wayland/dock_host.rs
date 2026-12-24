@@ -109,6 +109,11 @@ impl DockHost {
         self.source.db()
     }
 
+    /// The launcher URL of the program a process belongs to (`Source::program_of`).
+    pub fn program_of(&self, pid: u32) -> String {
+        self.source.program_of(pid)
+    }
+
     /// `KSycoca::databaseChanged` → `clearCacheAndRefresh`
     pub fn reload(&mut self, db: ServiceDb) {
         self.source.reload(db);

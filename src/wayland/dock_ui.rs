@@ -418,7 +418,10 @@ impl App {
                 let mut selected = self.dock.ui.selected(target);
                 // a dock launcher whose application sits in the tray without a window: the click is a click on its tray item
                 let in_tray = match target {
-                    TargetId::Dock(_) => tray_item_of_launcher(&rows, &ids, target, slot.as_ref(), force_new, self.tray.live_items()),
+                    TargetId::Dock(_) => {
+                        let items: Vec<_> = self.tray.live_items().collect();
+                        tray_item_of_launcher(&rows, &ids, target, slot.as_ref(), force_new, &items, |pid| self.dock.program_of(pid))
+                    }
                     _ => None,
                 };
                 let request = match (in_tray, target) {

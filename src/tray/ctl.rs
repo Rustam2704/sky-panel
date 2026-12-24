@@ -29,7 +29,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use super::grid::{Grid, IconCache, Look, Shape};
 use super::menu::{Fonts, MenuEvent, MenuView, Pick};
 use super::popup::{default_adjust, Parent, Place, PopupGlobals, PopupSurface, TokenData};
-use super::{Action, Host, HostEvent, ItemData};
+use super::{Action, Host, HostEvent, ItemData, LiveItem};
 use crate::data::markup;
 use crate::data::sessionconfig::SessionConfig;
 use crate::geometry;
@@ -229,9 +229,9 @@ pub struct TrayCtl {
     model: TrayModel,
     pinned: Vec<String>,
     items: HashMap<String, ItemData>,
-    /// never-shown items (`HIDDEN_IDS`) that are alive: key -> `Id`. They have no cell, but the dock reaches them (a click on the
+    /// never-shown items (`HIDDEN_IDS`) that are alive: key -> (`Id`, process). They have no cell, but the dock reaches them (a click on the
     /// launcher of an application that sits in the tray without a window, `activate_item`)
-    hidden: HashMap<String, String>,
+    hidden: HashMap<String, (String, u32)>,
     look: Look,
     font_family: String,
     icon_theme: String,
@@ -348,26 +348,26 @@ impl TrayCtl {
         id
     }
 
-    fn hidden_changed(&mut self, key: &str, id: &str, hidden: bool) -> bool {
-        if hidden { self.hidden.insert(key.to_string(), id.to_string()).is_none() } else { self.hidden.remove(key); false }
+    fn hidden_changed(&mut self, key: &str, id: &str, pid: u32, hidden: bool) -> bool {
+        if hidden { self.hidden.insert(key.to_string(), (id.to_string(), pid)).is_none() } else { self.hidden.remove(key); false }
     }
 
-    /// (key on the bus, `Id`) of every live item, the shown ones before the never shown.
-    pub fn live_items(&self) -> impl Iterator<Item = (&str, &str)> {
-        let shown = self.items.values().map(|d| (d.key.as_str(), d.id.as_str()));
-        shown.chain(self.hidden.iter().map(|(key, id)| (key.as_str(), id.as_str())))
+    /// Every live item, the shown ones before the never shown.
+    pub fn live_items(&self) -> impl Iterator<Item = LiveItem<'_>> {
+        let shown = self.items.values().map(|d| LiveItem { key: &d.key, id: &d.id, pid: d.pid });
+        shown.chain(self.hidden.iter().map(|(key, (id, pid))| LiveItem { key, id, pid: *pid }))
     }
 
     /// The key of a live item with this `Id`, shown or never shown.
     pub fn key_of(&self, id: &str) -> Option<&str> {
-        self.live_items().find(|(_, v)| *v == id).map(|(key, _)| key)
+        self.live_items().find(|i| i.id == id).map(|i| i.key)
     }
 
     /// `Activate(x, y)` of the live item `key`, shown or never shown, with the activation token of the press on panel `panel`: what a
     /// left click on its cell sends. `false` when the item is gone.
     pub fn activate_item(&mut self, env: &mut Env<'_>, key: &str, panel: u32, slot: Rect) -> bool {
         let (x, y) = ((slot.x + slot.w / 2.0).round() as i32, (slot.y + slot.h / 2.0).round() as i32);
-        let Some(id) = self.live_items().find(|(k, _)| *k == key).map(|(_, id)| id.to_string()) else { return false };
+        let Some(id) = self.live_items().find(|i| i.key == key).map(|i| i.id.to_string()) else { return false };
         log::info("tray-click", &[("item", &id), ("key", key), ("button", "dock")]);
         self.last_origin = Some((key.to_string(), Origin { panel, place: under_bar(slot) }));
         let panel_surface = env.panel_surface(panel);
@@ -420,7 +420,7 @@ impl TrayCtl {
                 // told again as it was (a program that announces the same icon with every message): nothing to draw
                 if self.items.get(&key).is_some_and(|old| *old == *data) { return None; }
                 let hidden = TrayModel::is_hidden_id(&entry.id);
-                let newly_hidden = self.hidden_changed(&key, &entry.id, hidden);
+                let newly_hidden = self.hidden_changed(&key, &entry.id, data.pid, hidden);
                 let state = match (known, hidden) {
                     (_, true) => "hidden",
                     (true, false) => "changed",
@@ -1375,12 +1375,32 @@ mod tests {
         t.host_event(HostEvent::Item(Box::new(ItemData { key: ":1.6/StatusNotifierItem".into(), id: "vesktop".into(), ..ItemData::default() })));
         assert!(t.items_ref().values().all(|d| d.id != "zoom"));
         assert_eq!(t.key_of("zoom"), Some(":1.5/StatusNotifierItem"));
-        let mut items: Vec<(&str, &str)> = t.live_items().collect();
+        let mut items: Vec<LiveItem<'_>> = t.live_items().collect();
         items.sort_unstable();
-        assert_eq!(items, [(":1.5/StatusNotifierItem", "zoom"), (":1.6/StatusNotifierItem", "vesktop")]);
+        assert_eq!(items, [LiveItem { key: ":1.5/StatusNotifierItem", id: "zoom", pid: 0 }, LiveItem { key: ":1.6/StatusNotifierItem", id: "vesktop", pid: 0 }]);
         t.host_event(HostEvent::Gone(":1.5/StatusNotifierItem".into()));
         assert_eq!(t.key_of("zoom"), None);
-        assert_eq!(t.live_items().collect::<Vec<_>>(), [(":1.6/StatusNotifierItem", "vesktop")]);
+        assert_eq!(t.live_items().collect::<Vec<_>>(), [LiveItem { key: ":1.6/StatusNotifierItem", id: "vesktop", pid: 0 }]);
+    }
+
+    // the dock finds a program by the process of its item, so both kinds of item keep it, and a new process replaces the old one
+    #[test]
+    fn live_items_carry_the_process_of_shown_and_never_shown_items() {
+        let mut t = TrayCtl::new("{}", &SessionConfig::default());
+        let tell = |t: &mut TrayCtl, key: &str, id: &str, pid: u32| {
+            t.host_event(HostEvent::Item(Box::new(ItemData { key: key.into(), id: id.into(), pid, ..ItemData::default() })));
+        };
+        let pids = |t: &TrayCtl| {
+            let mut pids: Vec<(String, u32)> = t.live_items().map(|i| (i.id.to_string(), i.pid)).collect();
+            pids.sort_unstable();
+            pids
+        };
+        tell(&mut t, ":1.5/StatusNotifierItem", "zoom", 50);
+        tell(&mut t, ":1.6/StatusNotifierItem", "slint-tray", 60);
+        assert_eq!(pids(&t), [("slint-tray".to_string(), 60), ("zoom".to_string(), 50)]);
+        tell(&mut t, ":1.5/StatusNotifierItem", "zoom", 51);
+        tell(&mut t, ":1.6/StatusNotifierItem", "slint-tray", 61);
+        assert_eq!(pids(&t), [("slint-tray".to_string(), 61), ("zoom".to_string(), 51)]);
     }
 
     #[test]
@@ -1400,12 +1420,12 @@ mod tests {
     #[test]
     fn a_hidden_icon_is_a_new_transition_only_after_visible_or_gone() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
-        assert!(t.hidden_changed("a", "zoom", true));
-        assert!(!t.hidden_changed("a", "zoom", true));
-        assert!(!t.hidden_changed("a", "zoom", false));
-        assert!(t.hidden_changed("a", "zoom", true));
+        assert!(t.hidden_changed("a", "zoom", 7, true));
+        assert!(!t.hidden_changed("a", "zoom", 7, true));
+        assert!(!t.hidden_changed("a", "zoom", 7, false));
+        assert!(t.hidden_changed("a", "zoom", 7, true));
         t.host_event(HostEvent::Gone("a".into()));
-        assert!(t.hidden_changed("a", "zoom", true));
+        assert!(t.hidden_changed("a", "zoom", 7, true));
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! follows `selectedSlot`). A row here carries its children, so the same call runs at once with `selected` already set.
 
 use super::dock::windows_of;
+use crate::data::launchers::without_query;
 use crate::data::tasks::{Key, TopRow};
+use crate::tray::LiveItem;
 
 /// Which `DockInteractions` instance: the dock of one panel (by output name) or the Telegram indicator.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -73,29 +75,39 @@ pub enum Request {
 /// A launcher whose application already runs without a window and sits in the tray: the click is a click on its tray item, not a second
 /// start. Not in `DockInteractions.qml`: there a second start is all a launcher can do, and Zoom answers it with "Exit zoom as another zoom
 /// instance is running!" and shows nothing (measured 15.11.2026: no window in 20 s; `Activate` on its item maps the window in 37 ms).
-/// The item belongs to the launcher's application when its `Id` is the name of the desktop file, compared without case (the item's `Id`
-/// is "the application name": `zoom` and `Zoom.desktop`). Ctrl/Shift (`force_new`) still starts a new instance. `items` are the live tray
-/// items as (key on the bus, `Id`); `from` is the dock the slot is in.
-pub fn tray_item_of_launcher<'a>(
+/// The item belongs to the launcher's application when the process that owns it is that application (`program_of` gives the launcher URL
+/// of a process, empty when unknown), else when its `Id` is the name of the desktop file, compared without case (the item's `Id` is "the
+/// application name": `zoom` and `Zoom.desktop`). The `Id` alone is not enough: many programs choose another one. Ctrl/Shift (`force_new`)
+/// still starts a new instance. `items` are the live tray items; `from` is the dock the slot is in. `program_of` reads `/proc`: it is
+/// called only for a launcher without a window.
+pub fn tray_item_of_launcher(
     rows: &[TopRow],
     desktop_ids: &[String],
     from: &TargetId,
     slot: Option<&Key>,
     force_new: bool,
-    mut items: impl Iterator<Item = (&'a str, &'a str)>,
+    items: &[LiveItem<'_>],
+    program_of: impl Fn(u32) -> String,
 ) -> Option<Request> {
     let key = slot?;
     let row = rows.iter().find(|r| &r.key == key)?;
     if force_new || !row.is_launcher || !windows_of(rows, row.index, Some(row.index), desktop_ids).is_empty() {
         return None;
     }
-    let file = row.launcher_url.rsplit(['/', ':']).next()?;
-    let name = file.strip_suffix(".desktop").unwrap_or(file);
-    if name.is_empty() {
-        return None;
-    }
-    let (item, _) = items.find(|(_, id)| id.eq_ignore_ascii_case(name))?;
-    Some(Request::TrayItem { item: item.to_string(), from: from.clone(), slot: Some(key.clone()) })
+    let url = without_query(&row.launcher_url);
+    let by_process = || {
+        items.iter().find(|i| {
+            let program = if i.pid == 0 { String::new() } else { program_of(i.pid) };
+            !program.is_empty() && without_query(&program) == url
+        })
+    };
+    let by_id = || {
+        let file = row.launcher_url.rsplit(['/', ':']).next()?;
+        let name = file.strip_suffix(".desktop").unwrap_or(file);
+        items.iter().find(|i| !name.is_empty() && i.id.eq_ignore_ascii_case(name))
+    };
+    let item = by_process().or_else(by_id)?;
+    Some(Request::TrayItem { item: item.key.to_string(), from: from.clone(), slot: Some(key.clone()) })
 }
 
 /// `clickSlot(slot, forceNew)` (`DockInteractions.qml:134-153`). `slot` is the row's key (`None` = the Telegram indicator without a
@@ -327,9 +339,9 @@ mod tests {
     #[test]
     fn a_launcher_of_an_app_in_the_tray_clicks_its_tray_item() {
         let rows = vec![launcher(0, "Zoom"), launcher(1, "kitty")];
-        let tray = [(":1.4/StatusNotifierItem", "TelegramDesktop"), (":1.5/StatusNotifierItem", "zoom")];
+        let tray = [LiveItem { key: ":1.4/StatusNotifierItem", id: "TelegramDesktop", pid: 0 }, LiveItem { key: ":1.5/StatusNotifierItem", id: "zoom", pid: 0 }];
         let dock = TargetId::Dock("DP-1".into());
-        let ask = |at: usize, force: bool| tray_item_of_launcher(&rows, &[], &dock, Some(&rows[at].key), force, tray.iter().copied());
+        let ask = |at: usize, force: bool| tray_item_of_launcher(&rows, &[], &dock, Some(&rows[at].key), force, &tray, |_| String::new());
         assert_eq!(ask(0, false), Some(Request::TrayItem { item: ":1.5/StatusNotifierItem".into(), from: dock.clone(), slot: Some("l:0".into()) }));
         // no tray item of that application: the launcher starts it as before
         assert_eq!(ask(1, false), None);
@@ -338,7 +350,53 @@ mod tests {
         assert_eq!(ask(0, true), None);
         // a window of the application is there: the window decisions of clickSlot apply
         let with_window = vec![win(0, "Zoom", false, false)];
-        assert_eq!(tray_item_of_launcher(&with_window, &[], &dock, Some(&with_window[0].key), false, tray.iter().copied()), None);
+        assert_eq!(tray_item_of_launcher(&with_window, &[], &dock, Some(&with_window[0].key), false, &tray, |_| String::new()), None);
+    }
+
+    // a program whose item carries another `Id` than its desktop file is found by the process of the item
+    #[test]
+    fn a_launcher_finds_its_tray_item_by_the_process_first_and_by_the_id_else() {
+        let rows = vec![launcher(0, "kdeconnect")];
+        let dock = TargetId::Dock("DP-1".into());
+        let program_of = |pid: u32| match pid {
+            10 => "applications:kdeconnect.desktop".to_string(),
+            20 => "applications:other.desktop".to_string(),
+            _ => String::new(),
+        };
+        let found = |items: &[LiveItem<'_>]| match tray_item_of_launcher(&rows, &[], &dock, Some(&rows[0].key), false, items, program_of) {
+            Some(Request::TrayItem { item, .. }) => Some(item),
+            _ => None,
+        };
+        let item = |key, id, pid| LiveItem { key, id, pid };
+        let named = item("a", "KDE Connect Indicator", 10);
+        assert_eq!(found(&[named]).as_deref(), Some("a"));
+        // the process decides over the `Id`, whatever the order
+        let by_id = item("b", "kdeconnect", 20);
+        assert_eq!(found(&[by_id, named]).as_deref(), Some("a"));
+        assert_eq!(found(&[named, by_id]).as_deref(), Some("a"));
+        // no process, or one of no known program: the `Id`
+        for pid in [0, 30] {
+            assert_eq!(found(&[item("c", "KDEConnect", pid)]).as_deref(), Some("c"));
+        }
+        // another program's process under a foreign `Id`
+        assert_eq!(found(&[item("d", "slint-tray", 20)]), None);
+        assert_eq!(found(&[]), None);
+    }
+
+    #[test]
+    fn processes_are_not_looked_up_when_the_click_is_not_for_the_tray() {
+        let asked = std::cell::Cell::new(0);
+        let program_of = |_: u32| {
+            asked.set(asked.get() + 1);
+            "applications:kitty.desktop".to_string()
+        };
+        let tray = [LiveItem { key: "a", id: "kitty", pid: 10 }];
+        let dock = TargetId::Dock("DP-1".into());
+        let launch = vec![launcher(0, "kitty")];
+        assert_eq!(tray_item_of_launcher(&launch, &[], &dock, Some(&launch[0].key), true, &tray, program_of), None);
+        let window = vec![win(0, "kitty", false, false)];
+        assert_eq!(tray_item_of_launcher(&window, &[], &dock, Some(&window[0].key), false, &tray, program_of), None);
+        assert_eq!(asked.get(), 0);
     }
 
     // DIX clickSlot: a launcher without windows starts the application

@@ -120,6 +120,17 @@ pub struct ItemData {
     /// object path of the dbusmenu (`Menu`), `None` when absent or `/NO_DBUSMENU`
     pub menu: Option<String>,
     pub item_is_menu: bool,
+    /// the process that owns the item's name on the bus; 0 = unknown
+    pub pid: u32,
+}
+
+/// A live item as the dock and the indicators find it: by its key, its `Id` or its process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LiveItem<'a> {
+    pub key: &'a str,
+    pub id: &'a str,
+    /// 0 = unknown
+    pub pid: u32,
 }
 
 impl ItemData {
@@ -370,6 +381,8 @@ pub fn parse_props(key: &str, props: ItemProps) -> ItemData {
         tooltip_text,
         menu,
         item_is_menu: matches!(get("ItemIsMenu").map(|v| &**v), Some(Value::Bool(true))),
+        // not a property of the item: the host fills in what the bus said
+        pid: 0,
     }
 }
 
@@ -452,6 +465,8 @@ enum Pending {
     RegisterHost,
     Registered,
     Owner(String),
+    /// `GetConnectionUnixProcessID` of the item's name
+    Pid(String),
     /// the `GetAll` of a refresh
     Props(String),
     /// one `Get` of a refresh
@@ -471,7 +486,7 @@ impl Pending {
     fn key(&self) -> Option<&str> {
         match self {
             Pending::HasOwner | Pending::RegisterHost | Pending::Registered => None,
-            Pending::Owner(k) | Pending::Props(k) | Pending::Reread(k) => Some(k),
+            Pending::Owner(k) | Pending::Pid(k) | Pending::Props(k) | Pending::Reread(k) => Some(k),
             Pending::Prop { key, .. } | Pending::Activate { key, .. } | Pending::AboutToShow { key, .. } | Pending::Layout { key, .. } => Some(key),
         }
     }
@@ -486,6 +501,8 @@ struct Slot {
     /// the object path of the item's dbusmenu (`Menu`), known after the first `GetAll`: a dbusmenu signal belongs to the item whose
     /// connection AND menu path it came from (`DBusMenuImporter` connects with service and path)
     menu: Option<String>,
+    /// the process of the connection that owns `service`, as the bus reports it; 0 = unknown
+    pid: u32,
     /// the item's properties as last read; `None` until a `GetAll` was answered
     record: Option<ItemProps>,
     /// replies the refresh in flight still waits for (`StatusNotifierItemSource::m_refreshing`): 0 = none is in flight
@@ -620,7 +637,7 @@ impl Worker<'_> {
             return;
         };
         let unique = service.starts_with(':');
-        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None, record: None, refreshing: 0, wanted: BTreeSet::new() });
+        self.items.insert(key.to_string(), Slot { service: service.to_string(), path: path.to_string(), owner: unique.then(|| service.to_string()), menu: None, pid: 0, record: None, refreshing: 0, wanted: BTreeSet::new() });
         let started = if unique { self.refresh(key) } else { self.ask(Pending::Owner(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetNameOwner", &(service,)) };
         if let Err(e) = started {
             self.drop_bad(key, &e);
@@ -648,6 +665,9 @@ impl Worker<'_> {
         slot.refreshing = if whole { 1 } else { wanted.len() };
         let (service, path) = (slot.service.clone(), slot.path.clone());
         if whole {
+            // The order matters: the bus answers this call itself before it passes the `GetAll` on to the item, so the process is
+            // known when the item is first told, and it does not have to be told a second time.
+            self.ask(Pending::Pid(key.to_string()), DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetConnectionUnixProcessID", &(service.as_str(),))?;
             return self.ask(Pending::Props(key.to_string()), &service, &path, PROPS, "GetAll", &(ITEM_IFACE,));
         }
         for prop in wanted {
@@ -681,6 +701,7 @@ impl Worker<'_> {
         let Some(slot) = self.items.get_mut(key) else { return };
         let Some(record) = slot.record.clone() else { return };
         let mut data = parse_props(key, record);
+        data.pid = slot.pid;
         slot.menu = data.menu.clone();
         let theme = self.shared.icon_theme.lock().unwrap_or_else(PoisonError::into_inner).clone();
         icon::resolve(&mut data, &theme);
@@ -691,10 +712,11 @@ impl Worker<'_> {
     fn replace_owner(&mut self, key: &str, owner: &str) {
         let Some(slot) = self.items.get_mut(key) else { return };
         slot.owner = Some(owner.to_string());
+        slot.pid = 0;
         slot.record = None;
         slot.refreshing = 0;
         slot.wanted.clear();
-        self.shared.pending().retain(|_, p| !matches!(p, Pending::Props(k) | Pending::Reread(k) | Pending::Prop { key: k, .. } if k == key));
+        self.shared.pending().retain(|_, p| !matches!(p, Pending::Pid(k) | Pending::Props(k) | Pending::Reread(k) | Pending::Prop { key: k, .. } if k == key));
         if let Err(e) = self.refresh(key) {
             self.drop_bad(key, &e);
         }
@@ -744,6 +766,12 @@ impl Worker<'_> {
                     if let Err(e) = self.refresh(&key) {
                         self.drop_bad(&key, &e);
                     }
+                }
+            }
+            Pending::Pid(key) => {
+                // an unknown process leaves the item as it is: it is then found by its `Id` alone
+                if let Some(slot) = self.items.get_mut(&key) {
+                    slot.pid = if failed { 0 } else { msg.body().deserialize::<u32>().unwrap_or(0) };
                 }
             }
             Pending::Props(key) => {

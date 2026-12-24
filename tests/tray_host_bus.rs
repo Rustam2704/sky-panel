@@ -406,6 +406,28 @@ fn an_item_without_the_token_method_still_gets_every_action() {
     wait_calls(&app.item_calls[0], "tokenless Activate", |c| c.contains(&"Activate 1 2".to_string()));
 }
 
+// ------------------------------------------------------------------------------------------------ the item's process
+
+// the dock names an item's program by its process: it is in the very first telling, for a unique and for a well-known name
+#[test]
+fn the_first_telling_of_an_item_carries_its_process() {
+    let d = TestBus::start();
+    let w = WatcherSide::start(&d, &[]);
+    let unique = App::start(&d, None, vec![Spec::new("unique")]);
+    let named = App::start(&d, Some("org.kde.StatusNotifierItem-4343-1"), vec![Spec::new("named")]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-pid");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    for key in [&unique.keys[0], &named.keys[0]] {
+        w.registered(key);
+        let pid = rig.wait("the first telling", |e| match e {
+            HostEvent::Item(data) if &data.key == key => Some(data.pid),
+            _ => None,
+        });
+        // the items are served by this very process
+        assert_eq!(pid, std::process::id(), "{key}");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ R-17
 
 // R-17: an Activate answered with an error is reported (the controller opens the context menu); a good one is not
