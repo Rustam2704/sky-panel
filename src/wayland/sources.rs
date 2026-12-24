@@ -453,7 +453,8 @@ impl App {
         self.feed(Feed::Gpu(reading));
     }
 
-    pub(crate) fn proc_pass(&mut self) {
+    pub(crate) fn proc_pass(&mut self, first: bool) {
+        if first { self.sources.sampler = proc::Sampler::new(); }
         match self.sources.sampler.poll(&self.sources.proc_root) {
             Ok(sample) => self.feed(Feed::Proc(sample)),
             // keep the last values

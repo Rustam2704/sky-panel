@@ -1092,8 +1092,8 @@ impl Ticks for App {
         self.gpu_pass();
     }
 
-    fn proc_tick(&mut self) {
-        self.proc_pass();
+    fn proc_tick(&mut self, first: bool) {
+        self.proc_pass(first);
     }
 }
 

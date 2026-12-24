@@ -135,8 +135,9 @@ pub trait Ticks {
     fn item_tick(&mut self) {}
     /// One reading of the graphics card's load.
     fn gpu_tick(&mut self) {}
-    /// One reading of the processor and the memory.
-    fn proc_tick(&mut self) {}
+    /// One reading of the processor and the memory; `first` = the first one since somebody sees it (the processor's load is a share
+    /// between two readings, and the one before this lies as far back as the item was hidden or the screens were off).
+    fn proc_tick(&mut self, _first: bool) {}
 }
 
 /// The readings of the machine's load that somebody sees (the cpu and the memory item share one).
@@ -157,12 +158,13 @@ pub struct Timers<D: 'static> {
 }
 
 /// One load's timer is there exactly while its reading is seen.
-fn sync_load<D: 'static>(handle: &LoopHandle<'static, D>, timer: &mut Option<RegistrationToken>, seen: bool, period: Duration, tick: fn(&mut D)) -> Result<(), String> {
+fn sync_load<D: 'static>(handle: &LoopHandle<'static, D>, timer: &mut Option<RegistrationToken>, seen: bool, period: Duration, tick: fn(&mut D, bool)) -> Result<(), String> {
     match (seen, *timer) {
         (true, None) => {
+            let mut first = true;
             let token = handle
                 .insert_source(Timer::from_duration(Duration::ZERO), move |_, _, data: &mut D| {
-                    tick(data);
+                    tick(data, std::mem::take(&mut first));
                     TimeoutAction::ToDuration(period)
                 })
                 .map_err(|e| format!("load timer: {e}"))?;
@@ -265,7 +267,7 @@ impl<D: Ticks + 'static> Timers<D> {
             }
             (None, None) => {}
         }
-        sync_load(&self.handle, &mut self.gpu, loads.gpu, Duration::from_millis(gpu::PERIOD_MS), D::gpu_tick)?;
+        sync_load(&self.handle, &mut self.gpu, loads.gpu, Duration::from_millis(gpu::PERIOD_MS), |data, _| data.gpu_tick())?;
         sync_load(&self.handle, &mut self.proc_, loads.proc_, Duration::from_millis(proc::PERIOD_MS), D::proc_tick)
     }
 
@@ -294,14 +296,15 @@ mod tests {
         clock: u32,
         items: u32,
         gpu: u32,
-        proc_: u32,
+        /// `first` of every reading
+        proc_: Vec<bool>,
     }
     impl Ticks for Counter {
         fn gpu_tick(&mut self) {
             self.gpu += 1;
         }
-        fn proc_tick(&mut self) {
-            self.proc_ += 1;
+        fn proc_tick(&mut self, first: bool) {
+            self.proc_.push(first);
         }
         fn item_tick(&mut self) {
             self.items += 1;
@@ -413,13 +416,18 @@ mod tests {
         timers.sync(false, false, None, Loads { gpu: true, proc_: false }).expect("sync");
         timers.sync(false, false, None, Loads { gpu: true, proc_: false }).expect("sync twice");
         run_for(&mut event_loop, &mut data, 100);
-        assert_eq!((data.gpu, data.proc_), (1, 0), "one timer, its first reading at once; the other load is not read");
+        assert_eq!((data.gpu, data.proc_.len()), (1, 0), "one timer, its first reading at once; the other load is not read");
         timers.sync(false, false, None, Loads::default()).expect("sync");
         run_for(&mut event_loop, &mut data, gpu::PERIOD_MS + 200);
-        assert_eq!((data.gpu, data.proc_), (1, 0), "nobody sees it: nothing is read");
+        assert_eq!((data.gpu, data.proc_.len()), (1, 0), "nobody sees it: nothing is read");
         timers.sync(false, false, None, Loads { gpu: true, proc_: true }).expect("sync");
         run_for(&mut event_loop, &mut data, 100);
-        assert_eq!((data.gpu, data.proc_), (2, 1), "seen again: read anew at once");
+        assert_eq!((data.gpu, data.proc_.len()), (2, 1), "seen again: read anew at once");
+        run_for(&mut event_loop, &mut data, proc::PERIOD_MS + 100);
+        timers.sync(false, false, None, Loads::default()).expect("sync");
+        timers.sync(false, false, None, Loads { gpu: false, proc_: true }).expect("sync");
+        run_for(&mut event_loop, &mut data, 100);
+        assert_eq!(data.proc_, [true, false, true], "the first reading of every spell is told apart");
     }
 
     #[test]
