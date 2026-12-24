@@ -298,6 +298,8 @@ impl MenuBody for TimeMenu {
         self.scene = Some(scene);
         size
     }
+    /// The face, the date and the zone line follow the second.
+    fn tick(&mut self) -> bool { true }
     fn opened(&mut self) {
         self.page = if std::mem::take(&mut self.zones_next) { Page::Zones } else { Page::Main };
         self.hover = None; self.pressed = None; self.focus = None;

@@ -158,6 +158,8 @@ pub trait MenuBody {
     /// True for a menu whose window follows its content while open (`size` is then asked before every paint, and the window is
     /// resized in place when the answer changed). The others keep the size they were opened with.
     fn follows_size(&self) -> bool { false }
+    /// A wall second while the menu is open. True when what it shows changed with it.
+    fn tick(&mut self) -> bool { false }
 }
 
 #[derive(Default)]
@@ -390,9 +392,10 @@ impl App {
         // the open clock menu wants the wall second (`sync_timers` counts it)
         if kind == MenuKind::Time { self.sync_timers(); }
     }
-    /// The wall second while the clock menu is open (`Ticks::clock_tick`): its face, date and zone line follow.
+    /// The wall second (`Ticks::clock_tick`): the open menu, whichever it is, says whether it has something new to show.
     pub(crate) fn own_menu_time_tick(&mut self) {
-        if self.own_menus.kind() == Some(MenuKind::Time) { self.own_menu_paint(); }
+        let Some(kind) = self.own_menus.kind() else { return };
+        if self.own_menus.body(kind).tick() { self.own_menu_paint(); }
     }
     /// The settings window ended with exit code 10: the clock menu opens on its zones page on the panel and under the anchor it
     /// had when its settings row was pressed (a panel that is gone: nothing).

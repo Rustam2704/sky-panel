@@ -374,6 +374,16 @@ impl View {
         })
     }
 
+    /// The day changed under an open calendar (either way: the clock can be set back). The month on screen follows only when
+    /// it was the month of the old "today" in the days face; a month the user turned to stays. False on the same day.
+    pub fn follow_today(&mut self, today: Day) -> bool {
+        self.changes(|v| {
+            let following = v.mode == Mode::Days && (v.year, v.month) == (v.today.year, v.today.month);
+            v.today = today;
+            if following { (v.year, v.month) = (today.year, today.month); }
+        })
+    }
+
     // --- drawing ---
 
     /// `on_draw` / `draw_year` as a list of paints, in their order. `measure` gives the Pango widths the original takes (the

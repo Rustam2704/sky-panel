@@ -146,6 +146,9 @@ impl MenuBody for CalendarMenu {
     }
     fn closed(&mut self) { self.view.set_hover(None); }
     fn refresh(&mut self) -> Refresh { Refresh::Same }
+    fn tick(&mut self) -> bool {
+        (self.clock)().is_some_and(|today| self.view.follow_today(today))
+    }
     fn input(&mut self, ev: Ev) -> (bool, After) {
         let changed = match ev {
             Ev::Enter(pos) | Ev::Motion(pos) => self.motion(pos),

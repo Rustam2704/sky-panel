@@ -210,3 +210,23 @@ fn gallery() {
     menu.size(&mut ui);
     gallery::save(menu.render(&mut ui, gallery::DPR), "calendar", "month-no-weeks");
 }
+
+#[test]
+fn a_new_day_reaches_the_open_calendar() {
+    let mut menu = CalendarMenu { strings: Strings::english(), clock: today, ..CalendarMenu::default() };
+    menu.opened();
+    assert!(!menu.tick(), "the same day draws nothing");
+    menu.clock = || Some(Day::of(2026, 11, 19));
+    assert!(menu.tick());
+    assert_eq!((menu.view.today, menu.view.year, menu.view.month), (Day::of(2026, 11, 19), 2026, 11));
+    assert!(!menu.tick());
+    // over the end of a month and of a year, and back: the month on screen follows
+    for day in [Day::of(2026, 12, 1), Day::of(2027, 1, 1), Day::of(2026, 12, 31)] {
+        menu.view.follow_today(day);
+        assert_eq!((menu.view.year, menu.view.month), (day.year, day.month));
+    }
+    // a month the user turned to stays
+    menu.view.month = 3;
+    assert!(menu.view.follow_today(Day::of(2027, 1, 1)));
+    assert_eq!((menu.view.today, menu.view.year, menu.view.month), (Day::of(2027, 1, 1), 2026, 3));
+}
