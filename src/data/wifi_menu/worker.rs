@@ -856,10 +856,12 @@ impl Worker {
 
     fn activated(&mut self, device: &str) {
         let tracked = self.tracked.remove(device).or_else(|| self.bus.activating(device).ok().flatten());
-        if let Some((_, profile)) = &tracked {
-            self.failures.remove(profile);
-        }
         let ours = self.attempts.get(device).is_some_and(|a| a.started);
+        // whoever started it (the menu or NetworkManager by itself), the network is connected now
+        if let Some((active, profile)) = &tracked {
+            let ssid = self.attempts.get(device).filter(|a| a.started && a.active.as_ref() == Some(active)).map(|a| a.ssid.clone());
+            self.forget_failures(device, profile, ssid);
+        }
         if !ours { return; }
         let Some(attempt) = self.attempts.remove(device) else { return };
         // the activation that succeeded must be the attempt's own: only then its profile is kept and the old one replaced
@@ -867,9 +869,6 @@ impl Worker {
             self.pending.remove(&attempt.key);
             return;
         };
-        self.failures.remove(&attempt.ssid);
-        if let Some(origin) = &attempt.origin { self.failures.remove(origin); }
-        if self.last_failure.as_ref().is_some_and(|f| f.ssid == attempt.ssid) { self.last_failure = None; }
         // a trial profile (new network, or a saved one with a new key) is kept only now that it has worked
         if matches!(attempt.kind, AttemptKind::Trial | AttemptKind::Rekey) {
             let replace = if matches!(attempt.kind, AttemptKind::Rekey) { attempt.origin } else { None };
@@ -880,6 +879,30 @@ impl Worker {
             }
             self.run_action(NmAction::Persist { connection, replace });
         }
+    }
+
+    /// The network of this profile is connected on the device: what it failed with before is forgotten — the rows' errors (of its
+    /// saved profiles and of the row it had before it was saved) and its failures. Other networks keep theirs. `ssid` is the
+    /// attempt's, when the connection is the menu's own.
+    fn forget_failures(&mut self, device: &str, profile: &str, ssid: Option<String>) {
+        if self.errors.is_empty() && self.failures.is_empty() && self.last_failure.is_none() { return; }
+        if ssid.is_none() {
+            self.know(|raw| raw.profiles.iter().any(|p| p.path == profile));
+        }
+        let ssid = ssid.map(String::into_bytes).or_else(|| self.raw.profiles.iter().find(|p| p.path == profile).map(|p| p.ssid.clone()));
+        self.failures.remove(profile);
+        let name = ssid.as_deref().map(|s| String::from_utf8_lossy(s).into_owned());
+        if let Some(name) = &name {
+            self.failures.retain(|_, f| &f.ssid != name);
+            if self.last_failure.as_ref().is_some_and(|f| &f.ssid == name) { self.last_failure = None; }
+        }
+        // the row of a network without a profile (`build_rows`)
+        let unsaved = ssid.as_ref().map(|s| format!("{}%{device}", s.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        let profiles = &self.raw.profiles;
+        self.errors.retain(|key, _| {
+            let saved = key.ap_path == device && (key.connection_path == profile || profiles.iter().any(|p| p.path == key.connection_path && Some(&p.ssid) == ssid.as_ref()));
+            !saved && unsaved.as_ref() != Some(&key.ap_path)
+        });
     }
 
     fn failed(&mut self, device: &str, old: u32, reason: u32) {

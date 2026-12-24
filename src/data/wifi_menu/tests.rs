@@ -968,6 +968,26 @@ fn an_actions_error_while_closed_is_shown_at_the_next_opening_only() {
     wait_for(&handle, |s| s.error.is_none());
 }
 
+/// A network that connects by itself forgets what it failed with; another network keeps its own.
+#[test]
+fn a_connection_forgets_the_networks_earlier_errors() {
+    let fake = Arc::new(Fake { rekey_error: Some("refused".into()), ..Fake::new(fixture()) });
+    let handle = WifiHandle::new(fake.clone(), Box::new(|| {}));
+    handle.set_visible(true);
+    for (name, sent) in [("Alpha", 1), ("Beta", 2)] {
+        let key = row_named(&wait_for(&handle, |s| s.rows.len() == 3), name).key.clone();
+        handle.command(WifiCommand::Rekey { key, psk: "some-key-123".into() });
+        wait_actions(&fake, sent);
+        wait_for(&handle, |s| row_named(s, name).last_error.is_some());
+    }
+    fake.state(connected_alpha(), 100, 90, 0);
+    wait_for(&handle, |s| row_named(s, "Alpha").state == WifiState::Connected);
+    fake.change(fixture());
+    let s = wait_for(&handle, |s| row_named(s, "Alpha").state != WifiState::Connected);
+    assert_eq!(row_named(&s, "Alpha").last_error, None);
+    assert_eq!(row_named(&s, "Beta").last_error.as_deref(), Some("refused"));
+}
+
 /// The fixture with "Alpha" connected; its profile keeps a WPA key unless `secret_key` is changed.
 fn connected_alpha() -> NmData {
     let mut data = fixture();
