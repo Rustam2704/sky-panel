@@ -10,7 +10,8 @@
 //! Whether a build is known to work is a fact about the build and not about the switch that led to it, and the mark is its one keeper:
 //! a build the person leaves during its trial keeps it, as one that was left ([`Mark::left`]), and going back to it is a trial again. Any
 //! run of the build that has the panel's name for the trial time proves it, the service's or one by hand; its starts are counted, and it
-//! is taken back, only where somebody starts it again by itself: in the service.
+//! is taken back, only where somebody starts it again by itself: in the service. Starts of the service that came to nothing are its word
+//! about the build where it has to work, and a run by hand does not take that word back: only a run of the service ends such a trial.
 use rustam_build::Build;
 use rustam_update::app::App;
 use rustam_update::command::{self, Back, Newer, NotHere};
@@ -428,8 +429,11 @@ pub(crate) fn on_trial(dirs: &Dirs) -> Option<String> {
 }
 
 fn still_on_trial(dirs: &Dirs, id: &str) -> String {
+    let starts = mark(dirs).filter(|mark| mark.id == id).map_or(0, |mark| mark.starts);
+    // a run by hand does not end such a trial, and the person has to know whose run does
+    let whose = if starts > 0 { format!(" in {UNIT}, where {starts} of its starts came to nothing so far") } else { String::new() };
     format!(
-        "sky-panel {} is still on trial: the next update waits until the panel has worked on it for {} seconds; to leave this build now: sky-panel update --back",
+        "sky-panel {} is still on trial: the next update waits until the panel has worked on it for {} seconds{whose}; to leave this build now: sky-panel update --back",
         label(dirs, id), TRIAL_TIME.as_secs(),
     )
 }
@@ -475,14 +479,26 @@ pub struct Trial {
     /// the count of starts with this one in it and without it; one number when this start is not counted
     start: u32,
     before: u32,
+    /// the service made this start
+    service: bool,
 }
 
 impl crate::wayland::app::Proving for Trial {
     fn time(&self) -> Duration { TRIAL_TIME }
 
     fn passed(&self) {
-        end_trial(&self.dirs, &self.id);
-        crate::log::info("update-trial", &[("build", &self.id), ("state", "passed")]);
+        let goes_on = Cell::new(false);
+        let proved = |mark: Option<Mark>| {
+            mark.filter(|mark| {
+                goes_on.set(mark.id == self.id && !self.service && mark.starts > 0);
+                mark.id != self.id || goes_on.get()
+            })
+        };
+        if let Err(error) = change_mark(&self.dirs, proved) {
+            crate::log::error("update-trial-mark", &[("build", &self.id), ("error", &error.to_string())]);
+        }
+        let state = if goes_on.get() { "passed by hand, the trial goes on: starts of the service came to nothing" } else { "passed" };
+        crate::log::info("update-trial", &[("build", &self.id), ("state", state)]);
     }
 
     fn stopped(&self) { count_starts(&self.dirs, &self.id, self.start, self.before); }
@@ -532,7 +548,7 @@ pub fn begin(dirs: &Dirs, exe: &Path, manager: &mut dyn Manager) -> Start {
         }
         mark = anew;
     }
-    let trial = |start: u32, before: u32| Start::OnTrial(Trial { dirs: dirs.clone(), id: mark.id.clone(), start, before });
+    let trial = |start: u32, before: u32| Start::OnTrial(Trial { dirs: dirs.clone(), id: mark.id.clone(), start, before, service });
     if !service { return trial(mark.starts, mark.starts); }
     if mark.starts < BAD_STARTS {
         let start = mark.starts + 1;
@@ -1683,7 +1699,7 @@ pub(crate) mod tests {
         two.marked(&next.id, &two.new, 0);
     }
 
-    // beside the starts of the service: they stay counted until the build has proved itself, by whichever run
+    // beside the starts of the service: they stay counted until the service's own run has proved the build
     #[test]
     fn a_run_by_hand_leaves_the_count_of_the_service_alone() {
         let two = Two::new("trial-by-hand-beside");
@@ -1693,8 +1709,22 @@ pub(crate) mod tests {
         run.stopped();
         two.marked(&two.new, &two.old, BAD_STARTS);
         run.passed();
-        assert!(matches!(two.start(&two.new), Start::Plain));
-        assert_eq!(two.current(), two.new);
+        two.marked(&two.new, &two.old, BAD_STARTS);
+        assert!(still_on_trial(&two.dirs, &two.new).contains(&format!("in {UNIT}, where {BAD_STARTS} of its starts came to nothing")));
+        assert!(matches!(two.start(&two.new), Start::TakenBack), "the build that works by hand and not in the service is taken back there");
+        assert_eq!(two.current(), two.old);
+    }
+
+    #[test]
+    fn a_run_of_the_service_proves_a_build_whose_earlier_start_came_to_nothing() {
+        let two = Two::new("trial-service-after-failure");
+        two.go(&two.new, &mut Fake::running()).unwrap();
+        drop(on_trial(two.start(&two.new)));
+        two.marked(&two.new, &two.old, 1);
+        on_trial(two.by_hand(&two.new)).passed();
+        two.marked(&two.new, &two.old, 1);
+        on_trial(two.start(&two.new)).passed();
+        two.unmarked();
     }
 
     #[test]
