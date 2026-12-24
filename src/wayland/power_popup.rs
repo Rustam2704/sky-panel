@@ -24,7 +24,8 @@ pub struct PowerMenu {
     snapshot: PowerSnapshot,
     strings: Strings,
     warning: Option<Hit>,
-    dragging: Option<(usize, u32)>,
+    /// The screen whose slider is held, by name (the snapshot's list changes under a drag), and the step shown on it
+    dragging: Option<(String, u32)>,
     /// `PowerSnapshot::refused` when the last brightness was asked for: another number means a refusal has come since.
     refused_before: u64,
     hover: Option<Hit>,
@@ -66,7 +67,7 @@ impl PowerMenu {
     }
 
     fn scene(&self) -> Scene {
-        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging, facts: &self.facts, screenpad: self.screenpad, icons: &self.icons, buttons: self.buttons }, &self.strings)
+        scene::build(&View { snapshot: &self.snapshot, warning: self.warning.clone(), dragging: self.dragging.as_ref().map(|(name, level)| (name.as_str(), *level)), facts: &self.facts, screenpad: self.screenpad, icons: &self.icons, buttons: self.buttons }, &self.strings)
     }
     /// Measures the confirmation's buttons: they are as wide as their words.
     fn measure(&mut self, ui: &mut Ui) {
@@ -76,10 +77,20 @@ impl PowerMenu {
         #[cfg(test)] self.sent.push(command.clone());
         if let Some(handle) = &self.handle { handle.command(command); }
     }
-    fn set_slider(&mut self, index: usize, level: u32) -> bool {
-        let Some(display) = self.snapshot.displays.get(index) else { return false };
+    fn display(&self, name: &str) -> Option<&Display> {
+        self.snapshot.displays.iter().find(|d| d.name == name)
+    }
+    /// The worker's new snapshot. A drag whose screen is not in it is over.
+    fn adopt(&mut self, next: PowerSnapshot) -> Refresh {
+        if next == self.snapshot { return Refresh::Same; }
+        self.snapshot = next;
+        if self.dragging.as_ref().is_some_and(|(name, _)| self.display(name).is_none()) { self.dragging = None; }
+        Refresh::Repaint
+    }
+    fn set_slider(&mut self, name: &str, level: u32) -> bool {
+        let Some(display) = self.display(name) else { return false };
         let level = level.clamp(1, display.steps());
-        let old = self.dragging.filter(|(i, _)| *i == index).map_or_else(|| display.level(), |(_, p)| p);
+        let old = self.dragging.as_ref().filter(|(n, _)| n.as_str() == name).map_or_else(|| display.level(), |(_, p)| *p);
         let raw = display.raw(level);
         let command = PowerCommand::SetBrightness { display: display.name.clone(), raw };
         // the screen's backlight is its one brightness: KWin's dimming of the same picture, which has no slider, is lifted, also by a
@@ -89,17 +100,17 @@ impl PowerMenu {
         if level == old && lift.is_none() { return false; }
         if let Some(PowerCommand::SetBrightness { display, raw }) = &lift && let Some(d) = self.snapshot.displays.iter_mut().find(|d| d.name == *display) { d.brightness = *raw; }
         self.refused_before = self.snapshot.refused;
-        if self.dragging.as_ref().is_some_and(|(i, _)| *i == index) { self.dragging = Some((index, level)); }
-        else { self.snapshot.displays[index].brightness = raw; }
+        if let Some((n, shown)) = &mut self.dragging && n.as_str() == name { *shown = level; }
+        else if let Some(d) = self.snapshot.displays.iter_mut().find(|d| d.name == name) { d.brightness = raw; }
         self.send(command);
         if let Some(lift) = lift { self.send(lift); }
         true
     }
-    fn slider_at(&mut self, index: usize, x: f64) -> bool {
-        let Some(r) = self.scene().rect(&Hit::Slider(index)) else { return false };
-        let Some(steps) = self.snapshot.displays.get(index).map(Display::steps) else { return false };
+    fn slider_at(&mut self, name: &str, x: f64) -> bool {
+        let Some(r) = self.scene().rect(&Hit::Slider(name.to_string())) else { return false };
+        let Some(steps) = self.display(name).map(Display::steps) else { return false };
         let along = ((x - (r.0 + super::kit::SLIDER_LEFT)) / (r.2 - super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0, 1.0);
-        self.set_slider(index, (1.0 + along * f64::from(steps - 1)).round() as u32)
+        self.set_slider(name, (1.0 + along * f64::from(steps - 1)).round() as u32)
     }
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
@@ -163,14 +174,12 @@ impl MenuBody for PowerMenu {
     fn refresh(&mut self) -> Refresh {
         let Some(handle) = &self.handle else { return Refresh::Same };
         let next = handle.snapshot();
-        if next == self.snapshot { return Refresh::Same; }
-        self.snapshot = next;
-        Refresh::Repaint
+        self.adopt(next)
     }
     fn input(&mut self, ev: Ev) -> (bool, After) {
         match ev {
             Ev::Motion(pos) | Ev::Enter(pos) => {
-                if let Some((index, _)) = self.dragging { return (self.slider_at(index, pos.0), After::Nothing); }
+                if let Some((name, _)) = self.dragging.clone() { return (self.slider_at(&name, pos.0), After::Nothing); }
                 let hit = self.scene().hit(pos);
                 let changed = self.hover != hit;
                 self.hover = hit;
@@ -180,14 +189,18 @@ impl MenuBody for PowerMenu {
             Ev::Cancel => { self.dragging = None; self.pressed = None; self.hover = None; (true, After::Nothing) }
             Ev::Button { button: Button::Left, down: true, pos } => {
                 let hit = self.scene().hit(pos);
-                if let Some(Hit::Slider(index)) = hit { self.dragging = Some((index, self.snapshot.displays[index].level())); self.slider_at(index, pos.0); return (true, After::Nothing); }
+                if let Some(Hit::Slider(name)) = &hit && let Some(level) = self.display(name).map(Display::level) {
+                    self.dragging = Some((name.clone(), level));
+                    self.slider_at(name, pos.0);
+                    return (true, After::Nothing);
+                }
                 self.pressed = hit;
                 (true, After::Nothing)
             }
             Ev::Button { button: Button::Left, down: false, pos } => {
-                if let Some((index, level)) = self.dragging.take() {
+                if let Some((name, level)) = self.dragging.take() {
                     // the finger's last step stays shown until the worker's answer to it; a refusal that is already here has the last word
-                    if self.snapshot.refused == self.refused_before && let Some(display) = self.snapshot.displays.get_mut(index) { display.brightness = display.raw(level); }
+                    if self.snapshot.refused == self.refused_before && let Some(display) = self.snapshot.displays.iter_mut().find(|d| d.name == name) { display.brightness = display.raw(level); }
                     return (true, After::Nothing);
                 }
                 let hit = self.pressed.take();
@@ -196,15 +209,15 @@ impl MenuBody for PowerMenu {
                 (was_pressed, After::Nothing)
             }
             Ev::Wheel { steps, pos } => {
-                if let Some(Hit::Slider(index)) = self.scene().hit(pos) {
-                    let display = &self.snapshot.displays[index];
-                    let (old, all) = (display.level(), display.steps());
+                if let Some(Hit::Slider(name)) = self.scene().hit(pos)
+                    && let Some((old, all, own)) = self.display(&name).map(|d| (d.level(), d.steps(), d.is_own()))
+                {
                     // a fiftieth of the travel, single steps where the backlight is nearly out
-                    let notch = if old <= 16 && display.is_own() { 1.0 } else { (f64::from(all) / 50.0).round() };
+                    let notch = if old <= 16 && own { 1.0 } else { (f64::from(all) / 50.0).round() };
                     let by = self.wheel.take(steps * notch);
                     if by == 0 { return (false, After::Nothing); }
                     let next = (i64::from(old) + i64::from(by)).clamp(1, i64::from(all)) as u32;
-                    return (self.set_slider(index, next), After::Nothing);
+                    return (self.set_slider(&name, next), After::Nothing);
                 }
                 (false, After::Nothing)
             }
@@ -220,11 +233,11 @@ impl MenuBody for PowerMenu {
             MenuKey::Tab | MenuKey::Down => self.focus = Some(self.focus.map_or(0, |i| (i + 1) % len)),
             MenuKey::BackTab | MenuKey::Up => self.focus = Some(self.focus.map_or(len - 1, |i| (i + len - 1) % len)),
             MenuKey::Left | MenuKey::Right => {
-                if let Some(Hit::Slider(index)) = self.focus.and_then(|i| scene.focus.get(i)).cloned() {
-                    let display = &self.snapshot.displays[index];
-                    let old = display.level();
-                    let next = if key == MenuKey::Left { old.saturating_sub(1).max(1) } else { (old + 1).min(display.steps()) };
-                    return (self.set_slider(index, next), After::Nothing);
+                if let Some(Hit::Slider(name)) = self.focus.and_then(|i| scene.focus.get(i))
+                    && let Some((old, all)) = self.display(name).map(|d| (d.level(), d.steps()))
+                {
+                    let next = if key == MenuKey::Left { old.saturating_sub(1).max(1) } else { (old + 1).min(all) };
+                    return (self.set_slider(name, next), After::Nothing);
                 }
             }
             MenuKey::Enter | MenuKey::Space => {
@@ -238,7 +251,7 @@ impl MenuBody for PowerMenu {
         self.measure(ui);
         let scene = self.scene();
         let focused = self.focus.and_then(|i| scene.focus.get(i));
-        paint::render(ui, &scene, self.hover.as_ref(), self.pressed.as_ref(), focused, self.dragging.map(|(index,_)|index), dpr)
+        paint::render(ui, &scene, self.hover.as_ref(), self.pressed.as_ref(), focused, self.dragging.as_ref().map(|(name, _)| name.as_str()), dpr)
     }
 }
 

@@ -58,6 +58,7 @@ fn menu(displays: usize, touchscreen: Option<bool>) -> PowerMenu {
     menu.opened();
     menu
 }
+fn slider(name: &str) -> Hit { Hit::Slider(name.into()) }
 fn click(menu: &mut PowerMenu, hit: Hit) {
     let r = menu.scene().rect(&hit).expect("hit rectangle");
     let pos = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
@@ -70,7 +71,7 @@ fn layout_and_titles() {
     let one = menu(1, Some(true)).scene();
     assert_eq!(one.height, 422);
     assert_eq!(one.rect(&Hit::Gear), Some((398.0, 16.0, 32.0, 32.0)), "the settings button is in the header, its glyph ends at width - PAD");
-    assert_eq!(one.rect(&Hit::Slider(0)), Some((44.0, 62.0, 380.0, 36.0)), "x and length as the sound menu's sliders");
+    assert_eq!(one.rect(&slider("display0")), Some((44.0, 62.0, 380.0, 36.0)), "x and length as the sound menu's sliders");
     for (mode, y) in [(Mode::Auto, 112.0), (Mode::Performance, 164.0), (Mode::Balanced, 216.0), (Mode::PowerSaver, 268.0)] {
         assert_eq!(one.rect(&Hit::Mode(mode)), Some((8.0, y, 424.0, 48.0)));
     }
@@ -80,8 +81,8 @@ fn layout_and_titles() {
     assert_eq!(titles, ["Auto", "Turbo", "Balance", "Eco"]);
     let two = menu(2, Some(true)).scene();
     assert_eq!(two.height, 472);  // the built-in screen (a laptop) and a monitor look different: no caption lines
-    assert_eq!(two.rect(&Hit::Slider(0)), Some((44.0, 62.0, 380.0, 36.0)));
-    assert_eq!(two.rect(&Hit::Slider(1)), Some((44.0, 112.0, 380.0, 36.0)));
+    assert_eq!(two.rect(&slider("display0")), Some((44.0, 62.0, 380.0, 36.0)));
+    assert_eq!(two.rect(&slider("display1")), Some((44.0, 112.0, 380.0, 36.0)));
     assert_eq!(two.rect(&Hit::Mode(Mode::Auto)), Some((8.0, 162.0, 424.0, 48.0)));
     let no_touchscreen = menu(1, None).scene();
     assert_eq!(no_touchscreen.height, 382);
@@ -183,12 +184,12 @@ fn drag_and_keyboard() {
     menu.input(Ev::Motion((364.0, y)));
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 100 }));
     menu.snapshot.displays[0].brightness = 3;
-    assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(Hit::Slider(0))).map(|i| &i.draw), Some(scene::Draw::Slider { level: 100, steps: 100 })));
+    assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(slider("display0"))).map(|i| &i.draw), Some(scene::Draw::Slider { level: 100, steps: 100 })));
     menu.input(Ev::Button { button: Button::Left, down: false, pos: (364.0, y) });
     assert_eq!(menu.dragging, None);
     menu.snapshot.displays[0].brightness = 50;
     menu.key(MenuKey::Tab);
-    assert_eq!(menu.scene().focus[menu.focus.expect("focus")], Hit::Slider(0));
+    assert_eq!(menu.scene().focus[menu.focus.expect("focus")], slider("display0"));
     menu.key(MenuKey::Right);
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 51 }));
     menu.key(MenuKey::Left);
@@ -229,7 +230,7 @@ fn switch_text_and_switch_keep_their_insets() {
 // goes by its raw values down to 1, and moving it lifts the dimming that has no slider any more
 #[test]
 fn the_lower_screen_has_one_slider_in_raw_steps() {
-    let sliders = |menu: &PowerMenu| (0..4).filter(|i| menu.scene().rect(&Hit::Slider(*i)).is_some()).collect::<Vec<_>>();
+    let sliders = |menu: &PowerMenu| menu.snapshot.displays.iter().enumerate().filter(|(_, d)| menu.scene().rect(&slider(&d.name)).is_some()).map(|(i, _)| i).collect::<Vec<_>>();
     let mut menu = owner_menu();
     menu.facts[1].description = "BOE".into();
     menu.snapshot.displays[1].max = 255;
@@ -237,16 +238,16 @@ fn the_lower_screen_has_one_slider_in_raw_steps() {
     let height = menu.scene().height;
     menu.snapshot.displays.push(Display { name: "display3".into(), label: "BOE".into(), internal: false, brightness: 100, max: 10000 });
     assert_eq!((sliders(&menu), icons_of(&menu).len(), menu.scene().height), (vec![0, 1, 2], 3, height), "the double has no row");
-    assert!(menu.set_slider(1, 1));
+    assert!(menu.set_slider("backlight:asus_screenpad", 1));
     let pad = |raw| PowerCommand::SetBrightness { display: "backlight:asus_screenpad".into(), raw };
     assert_eq!(menu.sent, [pad(1), PowerCommand::SetBrightness { display: "display3".into(), raw: 10000 }]);
-    assert!(!menu.set_slider(1, 0), "never 0: the touchscreen dies with it");
-    assert!(menu.set_slider(1, 255));
+    assert!(!menu.set_slider("backlight:asus_screenpad", 0), "never 0: the touchscreen dies with it");
+    assert!(menu.set_slider("backlight:asus_screenpad", 255));
     assert_eq!(menu.sent[2..], [pad(255)], "the dimming is lifted once");
     menu.snapshot.displays[3].brightness = 5000;
-    assert!(menu.set_slider(1, 255), "full, and the picture is dimmed: a push against the end lifts it");
+    assert!(menu.set_slider("backlight:asus_screenpad", 255), "full, and the picture is dimmed: a push against the end lifts it");
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display3".into(), raw: 10000 }));
-    assert!(!menu.set_slider(1, 255));
+    assert!(!menu.set_slider("backlight:asus_screenpad", 255));
     // without a backlight of its own the screen keeps KWin's slider
     menu.screenpad = false;
     menu.snapshot.displays.remove(1);
@@ -289,9 +290,9 @@ fn the_owners_screens_get_their_pictures_and_names() {
     assert_eq!(touch_rows[1], ("Main screen".to_string(), icon(Glyph::Upper, Some(Badge::Touch))));
     assert_eq!(touch_rows[2], ("ScreenPad".to_string(), icon(Glyph::Lower, Some(Badge::Touch))));
     // without captions each brightness row is a slider row and its group gap: 62 + (36 + 14) per row
-    assert_eq!(menu.scene().rect(&Hit::Slider(0)).map(|r| r.1), Some(62.0));
-    assert_eq!(menu.scene().rect(&Hit::Slider(1)).map(|r| r.1), Some(112.0));
-    assert_eq!(menu.scene().rect(&Hit::Slider(2)).map(|r| r.1), Some(162.0));
+    assert_eq!(menu.scene().rect(&slider("display0")).map(|r| r.1), Some(62.0));
+    assert_eq!(menu.scene().rect(&slider("backlight:asus_screenpad")).map(|r| r.1), Some(112.0));
+    assert_eq!(menu.scene().rect(&slider("display5")).map(|r| r.1), Some(162.0));
     // a monitor's touchscreen is named by its description
     let mut monitor = owner_menu();
     monitor.snapshot.touchscreens[1].output = "DP-2".into();
@@ -325,7 +326,7 @@ fn rows_that_look_alike_get_their_captions() {
     menu.snapshot.displays = vec![display("display1", "Left", false), display("display2", "Right", false)];
     assert_eq!(icons_of(&menu), [icon(Glyph::Monitor, Some(Badge::Sun)), icon(Glyph::Monitor, Some(Badge::Sun))]);
     assert_eq!(captions(&menu), 2);
-    assert_eq!(menu.scene().rect(&Hit::Slider(0)).map(|r| r.1), Some(76.0));
+    assert_eq!(menu.scene().rect(&slider("display1")).map(|r| r.1), Some(76.0));
     // a stored choice tells them apart
     menu.facts = vec![facts("DP-1", "Left", (476, 268), (0, 0), (1920, 1080)), facts("DP-2", "Right", (476, 268), (1920, 0), (1920, 1080))];
     menu.icons = [("screen:DP-1".to_string(), "sky:laptop".to_string())].into();
@@ -514,7 +515,7 @@ fn a_refused_switch_shows_the_real_state_again() {
 #[test]
 fn a_release_after_the_refusal_does_not_put_the_value_back() {
     let (mut menu, rx) = refusing_menu();
-    let pos = press_at(&mut menu, &Hit::Slider(0));
+    let pos = press_at(&mut menu, &slider("display0"));
     // the value shown at once, then its withdrawal
     while menu.snapshot.refused == 0 {
         woken(&rx);
@@ -528,9 +529,36 @@ fn a_release_after_the_refusal_does_not_put_the_value_back() {
 #[test]
 fn a_release_keeps_the_last_step_over_an_earlier_steps_answer() {
     let mut menu = menu(1, None);
-    let pos = press_at(&mut menu, &Hit::Slider(0));
-    let level = menu.dragging.expect("a drag").1;
+    let pos = press_at(&mut menu, &slider("display0"));
+    let level = menu.dragging.as_ref().expect("a drag").1;
     menu.snapshot.displays[0].brightness = 3;
     release_at(&mut menu, pos);
     assert_eq!(menu.snapshot.displays[0].level(), level);
+}
+
+#[test]
+fn a_drag_stays_with_its_screen_when_the_list_changes() {
+    let mut menu = menu(2, None);
+    let pos = press_at(&mut menu, &slider("display1"));
+    let mut next = menu.snapshot.clone();
+    next.displays.insert(1, display("display7", "New", false));
+    assert!(matches!(menu.adopt(next), Refresh::Repaint));
+    menu.input(Ev::Motion((pos.0 + 40.0, pos.1)));
+    assert!(matches!(menu.sent.last(), Some(PowerCommand::SetBrightness { display, .. }) if display == "display1"));
+}
+
+#[test]
+fn a_drag_ends_when_its_screen_is_gone() {
+    let mut menu = menu(2, None);
+    let pos = press_at(&mut menu, &slider("display1"));
+    let mut next = menu.snapshot.clone();
+    next.displays.remove(1);
+    next.displays.push(display("display7", "New", false));
+    menu.adopt(next);
+    assert_eq!(menu.dragging, None);
+    let (sent, displays) = (menu.sent.len(), menu.snapshot.displays.clone());
+    menu.input(Ev::Motion((pos.0 + 40.0, pos.1)));
+    release_at(&mut menu, pos);
+    assert_eq!(menu.sent.len(), sent);
+    assert_eq!(menu.snapshot.displays, displays);
 }

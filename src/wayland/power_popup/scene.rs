@@ -24,10 +24,11 @@ const BUTTON_GAP: f64 = 8.0;
 pub const SLIDER_X: f64 = PAD + 28.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// What a point of the menu stands for. `Touchscreen` carries the KWin device name of its row, not the row's place in the snapshot:
+/// What a point of the menu stands for. `Slider` carries the screen's name and `Touchscreen` the KWin device name of its row, not the
+/// row's place in the snapshot:
 /// the worker publishes a new snapshot at any time (a device added, removed, re-mapped), and a press, a confirmation and the command
-/// must stay with the device that was pressed.
-pub enum Hit { Slider(usize), Mode(Mode), Touchpad, Touchscreen(String), TurnOff, Cancel, Gear }
+/// must stay with the screen or device that was pressed.
+pub enum Hit { Slider(String), Mode(Mode), Touchpad, Touchscreen(String), TurnOff, Cancel, Gear }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
@@ -65,7 +66,7 @@ impl Scene {
 pub struct View<'a> {
     pub snapshot: &'a PowerSnapshot,
     pub warning: Option<Hit>,
-    pub dragging: Option<(usize, u32)>,
+    pub dragging: Option<(&'a str, u32)>,
     /// What KWin says about every screen, switched-off ones included: the role of a screen (its picture and its name) comes
     /// from these.
     pub facts: &'a [OutputFacts],
@@ -218,9 +219,9 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
             y += CAPTION_LINE;
         }
         items.push(Item { rect: (PAD, y, ICON, ROW), draw: Draw::BrightnessIcon(icons[i].clone()), hit: None });
-        let level = view.dragging.filter(|(index, _)| *index == i).map_or_else(|| display.level(), |(_, value)| value);
-        items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { level, steps: display.steps() }, hit: Some(Hit::Slider(i)) });
-        focus.push(Hit::Slider(i));
+        let level = view.dragging.filter(|(name, _)| *name == display.name).map_or_else(|| display.level(), |(_, value)| value);
+        items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { level, steps: display.steps() }, hit: Some(Hit::Slider(display.name.clone())) });
+        focus.push(Hit::Slider(display.name.clone()));
         y += ROW;
     }
     y += GROUP;

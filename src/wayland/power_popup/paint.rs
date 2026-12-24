@@ -13,7 +13,7 @@ fn on_baseline(ui: &mut Ui, pm: &mut Pixmap, text: &str, x: f64, baseline: f64, 
     run.width
 }
 
-pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&Hit>, focus: Option<&Hit>, dragging: Option<usize>, dpr: f64) -> Option<Pixmap> {
+pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&Hit>, focus: Option<&Hit>, dragging: Option<&str>, dpr: f64) -> Option<Pixmap> {
     let mut pm = Pixmap::new((f64::from(WIDTH) * dpr).ceil() as u32, (f64::from(scene.height) * dpr).ceil() as u32)?;
     let sky = ui.sky.clone();
     let secondary = kit::secondary(&sky);
@@ -45,7 +45,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
             }
             Draw::BrightnessIcon(icon) => icon.paint(ui, &mut pm, r, dpr),
             Draw::Slider { level, steps } => {
-                let is_dragging = matches!(item.hit,Some(Hit::Slider(index)) if dragging == Some(index));
+                let is_dragging = matches!(&item.hit, Some(Hit::Slider(name)) if dragging == Some(name.as_str()));
                 // the number is drawn here, in BODY and in cells of its own, in the last 40 px of the box (as the sound menu's)
                 kit::slider(ui, &mut pm, r, f64::from(level.saturating_sub(1)) / f64::from(steps.saturating_sub(1).max(1)), "", look, is_dragging, None, dpr);
                 let mut style = kit::style(ui, BODY_PT, sky.foreground, dpr);
