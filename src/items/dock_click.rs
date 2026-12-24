@@ -9,7 +9,7 @@
 //! `Qt.callLater` in `clickSlot` (`:135-139`) re-calls the click once the group's children are ready (the `DelegateModel`'s `rootIndex`
 //! follows `selectedSlot`). A row here carries its children, so the same call runs at once with `selected` already set.
 
-use super::dock::{is_application, windows_of};
+use super::dock::{is_application, launcher_url_of, windows_of};
 use crate::data::launchers::without_query;
 use crate::data::tasks::{Key, TopRow};
 use crate::tray::LiveItem;
@@ -152,15 +152,15 @@ pub fn application_occupant(rows: &[TopRow], desktop_id: &str, tray_item: Option
 }
 
 /// A click on an application indicator: the dock's decision for a window, a click on the tray item for a program that sits in the tray
-/// (many answer a second start with nothing), the dock launcher's start for a program that does not run.
-pub fn application_click(rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, desktop_id: &str, occupant: &Occupant) -> Option<Request> {
+/// (many answer a second start with nothing), the dock launcher's start for a program that does not run (`installed`: is there an
+/// application with this `.desktop` file name).
+pub fn application_click(
+    rows: &[TopRow], desktop_ids: &[String], selected: &mut Option<Key>, desktop_id: &str, occupant: &Occupant, installed: impl Fn(&str) -> bool,
+) -> Option<Request> {
     match occupant {
         Occupant::Row(key) => click_slot(rows, desktop_ids, selected, Some(key), false, false),
         Occupant::InTray(item) => Some(Request::TrayItem { item: item.clone(), from: TargetId::Application(desktop_id.to_string()), slot: None }),
-        Occupant::Absent => {
-            let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
-            Some(Request::NewInstance { url: format!("applications:{id}.desktop") })
-        }
+        Occupant::Absent => Some(Request::NewInstance { url: launcher_url_of(desktop_id, installed) }),
     }
 }
 
@@ -327,11 +327,30 @@ mod tests {
         let id = "org.example.Item";
         let item = ":1.64/StatusNotifierItem";
         let mut selected = None;
-        let mut ask = |rows: &[TopRow], occupant: Occupant| application_click(rows, &[], &mut selected, id, &occupant);
+        let mut ask = |rows: &[TopRow], occupant: Occupant| application_click(rows, &[], &mut selected, id, &occupant, |_| true);
         assert_eq!(ask(&[], Occupant::Absent), Some(Request::NewInstance { url: format!("applications:{id}.desktop") }));
         assert_eq!(ask(&[], Occupant::InTray(item.into())), Some(Request::TrayItem { item: item.into(), from: TargetId::Application(id.into()), slot: None }));
         assert_eq!(ask(&[win(0, id, false, false)], Occupant::Row("w:0".into())), Some(Request::Activate { uuid: "{0}".into() }));
         assert_eq!(ask(&[win(0, id, true, false)], Occupant::Row("w:0".into())), Some(Request::Minimize { uuid: "{0}".into() }));
+    }
+
+    // the id of Telegram ends in `.desktop` itself, its file is `org.telegram.desktop.desktop`
+    #[test]
+    fn an_absent_program_is_started_by_the_file_its_id_stands_for() {
+        let installed = |file: &str| ["org.telegram.desktop.desktop", "org.kde.dolphin.desktop"].contains(&file);
+        for (id, file) in [
+            ("org.telegram.desktop", "org.telegram.desktop.desktop"),
+            ("org.telegram.desktop.desktop", "org.telegram.desktop.desktop"),
+            ("org.kde.dolphin", "org.kde.dolphin.desktop"),
+            ("org.kde.dolphin.desktop", "org.kde.dolphin.desktop"),
+            ("not.there", "not.there.desktop"),
+        ] {
+            let asked = application_click(&[], &[], &mut None, id, &Occupant::Absent, installed);
+            assert_eq!(asked, Some(Request::NewInstance { url: format!("applications:{file}") }), "{id}");
+        }
+        // and its window is found by the same id
+        let rows = [win(0, "org.telegram.desktop", false, false)];
+        assert_eq!(application_occupant(&rows, "org.telegram.desktop", None), Occupant::Row("w:0".into()));
     }
 
     // a launcher whose application sits in the tray without a window: the click goes to its tray item (Zoom ignores a second start)

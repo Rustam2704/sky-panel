@@ -191,15 +191,6 @@ impl DockUi {
         out
     }
 
-    /// Drops a drag that ends without a release and names the dock whose look changes with it: [`DockUi::open_map`] stops listing
-    /// the dragged slot. `None`: no drag was under way.
-    fn cancel_drag(&mut self) -> Option<TargetId> {
-        if !self.drag.cancel() {
-            return None;
-        }
-        self.drag_target.clone()
-    }
-
     fn arm(&mut self, target: &TargetId, kind: TimerKind) {
         self.cancel(target, kind);
         let Some(handle) = &self.handle else { return };
@@ -438,7 +429,9 @@ impl App {
                         selected = slot.clone();
                         Some(request)
                     }
-                    (None, TargetId::Application(id)) => application_click(&rows, &ids, &mut selected, id, &occupant),
+                    (None, TargetId::Application(id)) => {
+                        application_click(&rows, &ids, &mut selected, id, &occupant, |file| self.dock.db().by_menu_id(file).is_some())
+                    }
                     (None, _) => click_slot(&rows, &ids, &mut selected, slot.as_ref(), force_new, *target == TargetId::Telegram),
                 };
                 self.dock.ui.model(target).selected = selected;
@@ -1294,14 +1287,9 @@ impl App {
         }
     }
 
-    /// The gesture ended without a release of the button: the order goes back to what it was before it and nothing is written.
+    /// The gesture ended without a release of the button ([`take_back_drag`]).
     fn dock_cancel_drag(&mut self) {
-        let Some(TargetId::Dock(output)) = self.dock.ui.cancel_drag() else { return };
-        if let Some(model) = self.dock.model_mut(&output) {
-            model.cancel_move();
-        }
-        // whether or not a row had moved: the slot's light goes out with the drag
-        self.dock_changed();
+        take_back_drag(self);
     }
 
     /// `tasks.syncLaunchers()`: the launcher order the dock shows becomes the launcher list, written through the launcher store (step 3.6); the
@@ -1384,6 +1372,43 @@ impl App {
     }
 }
 
+/// What a drag that is taken back acts on.
+trait DragHost {
+    fn drag_ui(&mut self) -> &mut DockUi;
+    /// The order of the dock on `output` goes back to what it was before the drag.
+    fn restore_order(&mut self, output: &str);
+    /// The dock looks different: it is drawn again.
+    fn redraw_dock(&mut self);
+}
+
+impl DragHost for App {
+    fn drag_ui(&mut self) -> &mut DockUi {
+        &mut self.dock.ui
+    }
+
+    fn restore_order(&mut self, output: &str) {
+        if let Some(model) = self.dock.model_mut(output) {
+            model.cancel_move();
+        }
+    }
+
+    fn redraw_dock(&mut self) {
+        self.dock_changed();
+    }
+}
+
+/// A drag ends without a release of the button: the order goes back to what it was before it and nothing is written. The dock is
+/// drawn again whether or not a row had moved: [`DockUi::open_map`] stops listing the dragged slot, so its light goes out.
+fn take_back_drag(host: &mut impl DragHost) {
+    let ui = host.drag_ui();
+    if !ui.drag.cancel() {
+        return;
+    }
+    let Some(TargetId::Dock(output)) = ui.drag_target.clone() else { return };
+    host.restore_order(&output);
+    host.redraw_dock();
+}
+
 /// Does the pointer hold the list's window taller than its rows? `window_rows` is what the window is sized for, `rows` what the list
 /// has now, `pointer` where the pointer is on the window. True when rows went and the pointer is below the ones that stayed.
 fn held_by_pointer(window_rows: usize, rows: usize, pointer: Option<(f64, f64)>) -> bool {
@@ -1394,17 +1419,43 @@ fn held_by_pointer(window_rows: usize, rows: usize, pointer: Option<(f64, f64)>)
 mod tests {
     use super::*;
 
+    /// A dock with no window: what was asked of it is written down.
+    #[derive(Default)]
+    struct Told {
+        ui: DockUi,
+        restored: Vec<String>,
+        /// for every redraw: was no slot lit any more when it was asked for
+        redraws: Vec<bool>,
+    }
+
+    impl DragHost for Told {
+        fn drag_ui(&mut self) -> &mut DockUi {
+            &mut self.ui
+        }
+
+        fn restore_order(&mut self, output: &str) {
+            self.restored.push(output.to_string());
+        }
+
+        fn redraw_dock(&mut self) {
+            let out = self.ui.open_map().is_empty();
+            self.redraws.push(out);
+        }
+    }
+
     #[test]
     fn a_cancelled_drag_that_moved_nothing_still_puts_the_slot_out() {
-        let mut ui = DockUi::default();
-        let target = TargetId::Dock("DP-1".into());
-        ui.drag.press("w:1".into(), "applications:a.desktop".into(), 0.0);
-        ui.drag_target = Some(target.clone());
-        assert!(matches!(ui.drag.motion(40.0, true), Motion::Started { .. }));
-        assert_eq!(ui.open_map().get("DP-1").map(String::as_str), Some("w:1"));
-        assert_eq!(ui.cancel_drag(), Some(target));
-        assert!(ui.open_map().is_empty());
-        assert_eq!(ui.cancel_drag(), None);
+        let mut dock = Told::default();
+        dock.ui.drag.press("w:1".into(), "applications:a.desktop".into(), 0.0);
+        dock.ui.drag_target = Some(TargetId::Dock("DP-1".into()));
+        assert!(matches!(dock.ui.drag.motion(40.0, true), Motion::Started { .. }));
+        assert_eq!(dock.ui.open_map().get("DP-1").map(String::as_str), Some("w:1"));
+        take_back_drag(&mut dock);
+        assert_eq!(dock.restored, ["DP-1"]);
+        assert_eq!(dock.redraws, [true]);
+        // no drag is under way any more: nothing is asked for again
+        take_back_drag(&mut dock);
+        assert_eq!(dock.redraws, [true]);
     }
 
     #[test]

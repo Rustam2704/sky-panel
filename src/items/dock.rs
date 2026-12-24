@@ -95,6 +95,14 @@ pub fn is_application(app_id: &str, launcher_url: &str, desktop_id: &str) -> boo
     is(desktop_id) || desktop_id.strip_suffix(".desktop").is_some_and(is)
 }
 
+/// The launcher URL of the application `desktop_id`, written in either way of [`is_application`]: the name of the file is the id and
+/// `.desktop`, and only an id that ends so and is no application's (`installed`, asked of a file name) is a file name itself.
+pub fn launcher_url_of(desktop_id: &str, installed: impl Fn(&str) -> bool) -> String {
+    let file = format!("{desktop_id}.desktop");
+    let is_file = desktop_id.ends_with(".desktop") && !installed(&file);
+    format!("applications:{}", if is_file { desktop_id } else { &file })
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // DockInteractions: what a slot shows
 // ---------------------------------------------------------------------------------------------------------------

@@ -1265,7 +1265,8 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             }
             Kind::Builtin(_) => {
                 if item.kind.name() == "sni" && let Some(id) = row.app.as_deref() {
-                    let icon = desktop.icon_of(&strip_desktop_suffix(id));
+                    // the id may be written with the file's `.desktop`, or end so itself (`org.telegram.desktop`)
+                    let icon = Some(desktop.icon_of(id)).filter(|icon| !icon.is_empty()).unwrap_or_else(|| desktop.icon_of(&strip_desktop_suffix(id)));
                     row.icon = Some(if icon.is_empty() { id.to_string() } else { icon });
                 }
             }
@@ -1303,6 +1304,28 @@ mod tests {
         let raw = pyvalue::parse(&format!(r#"{{"items": [{items_json}]}}"#)).expect("json");
         let env = Env { fc: &SystemFcMatch, cwd: PathBuf::from("/") };
         validate(&raw, false, &env).expect("valid").items
+    }
+
+    // `org.telegram.desktop` is an id, its file is `org.telegram.desktop.desktop`
+    #[test]
+    fn the_icon_of_an_application_on_the_bar_is_found_by_its_id_and_by_its_file_name() {
+        let data = crate::scratch::ScratchDir::new("settings-app-icon");
+        std::fs::create_dir_all(data.join("applications")).expect("dir");
+        for file in ["org.telegram.desktop.desktop", "org.example.App.desktop"] {
+            std::fs::write(data.join("applications").join(file), format!("[Desktop Entry]\nIcon=icon of {file}\n")).expect("desktop file");
+        }
+        let desktop = DesktopDirs { dirs: vec![data.path().to_path_buf()] };
+        for (id, icon) in [
+            ("org.telegram.desktop", "icon of org.telegram.desktop.desktop"),
+            ("org.example.App", "icon of org.example.App.desktop"),
+            ("org.example.App.desktop", "icon of org.example.App.desktop"),
+            ("not.there", "not.there"),
+        ] {
+            let items = read_items(&format!(r#"{{"kind": "sni", "id": "x", "desktop_id": "{id}", "visible": true}}"#));
+            let rows = effective(&Config { items, ..Config::defaults() }, &Value::Object(Vec::new()), &desktop).expect("effective");
+            let row = rows.iter().find(|row| row.kind == "sni").expect("sni row");
+            assert_eq!(row.icon.as_deref(), Some(icon), "{id}");
+        }
     }
 
     #[test]
