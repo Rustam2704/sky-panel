@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use super::nm::{Kind, LinkHandle, LinkState, escape, wired_speed_text};
+use super::nm::{Kind, LinkHandle, LinkState, wired_speed_text};
 use super::ping::{Num, Pinger, Probe, Summary, mono};
 use crate::settings::pyvalue::round_half_even;
 
@@ -220,8 +220,8 @@ pub fn link_markup(link: &LinkState, iface: Option<&str>, online: bool, speed_fi
             };
             (Art::Fan { signal: link.signal, dbm: link.dbm }, tip)
         }
-        Some(Kind::Wired) => (Art::Cable, format!("Wired connection ({}{})", escape(iface), wired_speed_text(speed_file))),
-        _ => (Art::Phone, format!("Phone or USB ({})", escape(iface))),
+        Some(Kind::Wired) => (Art::Cable, format!("Wired connection ({iface}{})", wired_speed_text(speed_file))),
+        _ => (Art::Phone, format!("Phone or USB ({iface})")),
     }
 }
 
@@ -246,9 +246,9 @@ pub struct Frame {
     pub ping_tone: Tone,
     pub ping: PingView,
     pub verdict: String,
-    /// the ping item's tooltip (`<tool>` of `netq.txt`)
+    /// the ping item's tooltip, plain text (`<tool>` of `netq.txt`, which the original wrote as markup)
     pub tooltip: String,
-    /// the wifi item's tooltip (`<tool>` of `netq-wifi.txt`)
+    /// the wifi item's tooltip, plain text (`<tool>` of `netq-wifi.txt`)
     pub wifi_tooltip: String,
     /// the text of the original's `netq.json` (no file is written; the replay tests compare it)
     pub json: String,
@@ -443,8 +443,8 @@ impl<P: Probe, L: LinkSource, S: Sources> Engine<P, L, S> {
 
         let speed_file = self.io.speed_file();
         let speed = speed_line(speed_file.as_deref());
-        let gw_text = escape(self.gw.as_deref().unwrap_or("none"));
-        let iface_text = escape(iface.as_deref().unwrap_or("none"));
+        let gw_text = self.gw.as_deref().unwrap_or("none");
+        let iface_text = iface.as_deref().unwrap_or("none");
         let tooltip = [
             link_tip.clone(),
             verdict.clone(),

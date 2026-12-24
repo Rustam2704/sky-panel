@@ -50,11 +50,6 @@ pub fn link_kind(iface: &str, device_type: Option<u32>) -> Kind {
     }
 }
 
-/// `html.escape(text, quote=False)`.
-pub fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
 /// `split_fields(line)`: `nmcli -t` escapes a colon inside a value as `\:`.
 pub fn split_fields(line: &str) -> Vec<String> {
     let (mut out, mut cur, mut escaped) = (Vec::new(), String::new(), false);
@@ -146,7 +141,7 @@ impl std::fmt::Display for NmError {
 pub struct LinkState {
     pub iface: Option<String>,
     pub kind: Option<Kind>,
-    /// already `html.escape`d
+    /// the network's name as it is (plain text, no markup escaping)
     pub ssid: Option<String>,
     pub signal: Option<i64>,
     pub dbm: Option<i64>,
@@ -197,7 +192,7 @@ impl Link {
             if line.starts_with('*') {
                 let fields = split_fields(line);
                 self.state.signal = fields.get(1).filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit())).and_then(|f| f.parse().ok());
-                self.state.ssid = fields.get(2).map(|s| escape(s));
+                self.state.ssid = fields.get(2).cloned();
                 self.state.dbm = probe.signal_dbm(iface, self.state.signal);
                 return;
             }
@@ -218,7 +213,7 @@ impl Link {
         let wifi = probe.nm_wifi(&device)?;
         if let Some((ssid, strength)) = wifi {
             self.state.signal = Some(strength);
-            self.state.ssid = Some(escape(&ssid));
+            self.state.ssid = Some(ssid);
             self.state.dbm = probe.signal_dbm(iface, Some(strength));
         }
         Ok(())
@@ -550,6 +545,35 @@ mod tests {
         }
         fn signal_dbm(&mut self, _iface: &str, _percent: Option<i64>) -> Option<i64> {
             Some(-52)
+        }
+    }
+
+    /// A network whose name has the characters markup would escape, told by NetworkManager (`answers`) or only by `nmcli`.
+    struct Named {
+        answers: bool,
+    }
+
+    impl LinkProbe for Named {
+        fn nm_device(&mut self, _iface: &str) -> Result<(String, u32), NmError> {
+            if self.answers { Ok(("/dev/1".into(), 2)) } else { Err(NmError("no NetworkManager".into())) }
+        }
+        fn nm_wifi(&mut self, _device: &str) -> Result<Option<(String, i64)>, NmError> {
+            Ok(Some(("A&B <x>".into(), 70)))
+        }
+        fn nmcli(&mut self) -> Option<String> {
+            Some("*:70:A&B <x>\n".into())
+        }
+        fn signal_dbm(&mut self, _iface: &str, _percent: Option<i64>) -> Option<i64> {
+            Some(-52)
+        }
+    }
+
+    #[test]
+    fn the_network_name_is_handed_over_as_it_is() {
+        for answers in [true, false] {
+            let mut link = Link::new();
+            link.refresh(Some("wlan0"), 100.0, &mut Named { answers });
+            assert_eq!(link.state.ssid.as_deref(), Some("A&B <x>"), "NetworkManager answers: {answers}");
         }
     }
 

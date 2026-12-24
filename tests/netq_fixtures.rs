@@ -100,6 +100,12 @@ fn art() -> PingArt {
     PingArt::new(Glyphs::diablo(Path::new(DIABLO), Path::new(CYR)).expect("fonts"), colors(), "Diablo 18", 144.0).expect("art")
 }
 
+/// `html.escape(text, quote=False)`: netqd wrote markup files, the panel holds plain text; applied where the original's text is
+/// rebuilt or compared.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn s(v: &J) -> &str {
     v.as_str().expect("string")
 }
@@ -392,7 +398,7 @@ fn link_json(state: &LinkState, at: f64) -> J {
         Some(Kind::Wifi) => "wifi".into(),
         Some(Kind::Other) => "other".into(),
     };
-    serde_json::json!({"at": at, "dbm": state.dbm, "iface": state.iface, "kind": kind, "signal": state.signal, "ssid": state.ssid})
+    serde_json::json!({"at": at, "dbm": state.dbm, "iface": state.iface, "kind": kind, "signal": state.signal, "ssid": state.ssid.as_deref().map(escape)})
 }
 
 // parity: D1-016, D1-018, D1-019, D1-038..D1-047 (Link.refresh, 13 scripted cases)
@@ -486,7 +492,7 @@ fn link_markup_replays() {
         };
         let iface = i["iface"].as_str();
         let (art, tip) = link_markup(&link, iface, i["online"].as_bool().expect("online"), i["speed_file"].as_str());
-        assert_eq!(tip, s(&want["tooltip"]), "{name} tooltip");
+        assert_eq!(escape(&tip), s(&want["tooltip"]), "{name} tooltip");
         let ping_hex = s(&i["ping_colour"]);
         let tone = [Tone::Accent, Tone::Warn, Tone::Crit].into_iter().find(|t| c.hex(*t) == tone_hex(&c, ping_hex)).expect("tone");
         let svg = art_svg(&c, &art, tone, Some(&src));
@@ -647,7 +653,7 @@ fn the_daemon_loop_replays_pass_by_pass() {
                 }
                 _ => format!("<txt>{}</txt>\n", glyph_markup(&c.accent)),
             };
-            let wifi_out = format!("{picture}<click>{MENU} wifi</click>\n<txtclick>{MENU} wifi</txtclick>\n<tool>{}</tool>\n", frame.wifi_tooltip);
+            let wifi_out = format!("{picture}<click>{MENU} wifi</click>\n<txtclick>{MENU} wifi</txtclick>\n<tool>{}</tool>\n", escape(&frame.wifi_tooltip));
             let mut refresh = Vec::new();
             if dir.last_wifi_out.as_deref() != Some(wifi_out.as_str()) {
                 dir.last_wifi_out = Some(wifi_out.clone());
@@ -659,7 +665,7 @@ fn the_daemon_loop_replays_pass_by_pass() {
             }
             let ping_svg = art.svg(&frame.ping);
             dir.write("panel-ping.svg", &ping_svg);
-            dir.files.insert("netq.txt".into(), format!("<img>{RUN}/panel-ping.svg</img>\n<click>{MENU} info</click>\n<tool>{}</tool>\n", frame.tooltip));
+            dir.files.insert("netq.txt".into(), format!("<img>{RUN}/panel-ping.svg</img>\n<click>{MENU} info</click>\n<tool>{}</tool>\n", escape(&frame.tooltip)));
             if dir.last_ping_svg.as_deref() != Some(ping_svg.as_str()) {
                 dir.last_ping_svg = Some(ping_svg);
                 refresh.push("panel-net");
@@ -683,6 +689,23 @@ fn the_daemon_loop_replays_pass_by_pass() {
     }
     assert_eq!(total, 33, "main cases");
     assert_eq!(passes, 54, "passes");
+}
+
+#[test]
+fn tooltips_carry_names_as_they_are() {
+    let wired = LinkState { kind: Some(Kind::Wired), ..LinkState::default() };
+    assert_eq!(link_markup(&wired, Some("en<1>&"), true, None).1, "Wired connection (en<1>&)");
+    assert_eq!(link_markup(&LinkState::default(), Some("weird<0>"), true, None).1, "Phone or USB (weird<0>)");
+
+    let world = Rc::new(RefCell::new(World { nm: serde_json::json!({"type": 2, "wifi": ["A&B <x>", 70]}), ..World::default() }));
+    let io = ScriptedSources { route: Rc::default(), netdev: Rc::default(), speed: Rc::default(), wired: Rc::default() };
+    *io.route.borrow_mut() = (Some("wlan0".to_string()), Some("192.168.1.1".to_string()));
+    let probe = || ScriptedProbe { log: Rc::default(), summary: Rc::default() };
+    let link = ScriptedLink { link: Link::new(), probe: FakeProbe::new(world) };
+    let frame = Engine::new(probe(), probe(), link, io).iterate(100.0);
+    for text in [&frame.link_tip, &frame.tooltip, &frame.wifi_tooltip] {
+        assert!(text.starts_with("A&B <x> ("), "{text}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
