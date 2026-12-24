@@ -87,6 +87,11 @@ impl ScreenPower {
         self.outputs.get(&key).and_then(|p| p.off)
     }
 
+    /// Every screen is off: nobody sees what the panel would read and draw.
+    pub fn all_off(&self) -> bool {
+        !self.outputs.is_empty() && self.outputs.values().all(|p| p.off == Some(true))
+    }
+
     /// The state the panel on `key` (connector `name`) acts on. With `SKY_VIRTUAL_OUTPUT=1` the fake hook of the original
     /// decides (genmond:559-567); otherwise the compositor's report.
     pub fn is_off(&self, key: u32, name: Option<&str>, hooks: &Hooks) -> Option<bool> {
@@ -105,6 +110,22 @@ mod tests {
     fn feed(p: &mut ScreenPower, key: u32, mode: u32) -> Option<Change> {
         p.mode(key, mode);
         p.done(key)
+    }
+
+    #[test]
+    fn all_off_needs_the_word_of_every_screen() {
+        let mut p = ScreenPower::new();
+        assert!(!p.all_off(), "no screen has spoken");
+        p.track(1);
+        p.track(2);
+        feed(&mut p, 1, 3);
+        assert!(!p.all_off(), "the second one has not said anything");
+        feed(&mut p, 2, 3);
+        assert!(p.all_off());
+        feed(&mut p, 1, 0);
+        assert!(!p.all_off());
+        p.forget(1);
+        assert!(p.all_off());
     }
 
     #[test]

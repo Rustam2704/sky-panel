@@ -441,11 +441,14 @@ impl App {
     }
 
     fn gpu_pass(&mut self) {
+        // nobody sees the load while every screen is off, and asking the card for it keeps the card awake; `sources_woke` reads anew
+        if self.power.all_off() { return; }
         let reading = self.sources.gpu.poll();
         self.feed(Feed::Gpu(reading));
     }
 
     fn proc_pass(&mut self) {
+        if self.power.all_off() { return; }
         match self.sources.sampler.poll(&self.sources.proc_root) {
             Ok(sample) => self.feed(Feed::Proc(sample)),
             // keep the last values
@@ -488,6 +491,8 @@ impl App {
     /// The screen came back: everything is read again (the original re-ran every item at `screen_on`).
     pub(crate) fn sources_woke(&mut self) {
         self.battery_pass();
+        self.gpu_pass();
+        self.proc_pass();
         if let Some(w) = &self.sources.weather {
             w.nudge();
         }

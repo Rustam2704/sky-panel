@@ -12,7 +12,8 @@
 use std::fs;
 use std::ffi::{CString, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
+use std::time::Duration;
 
 use serde_json::Value as J;
 
@@ -403,34 +404,39 @@ fn awake(device: &Path) -> bool {
     fs::read_to_string(device.join("power/runtime_status")).is_ok_and(|s| matches!(s.trim(), "active" | "unsupported"))
 }
 
-/// The dGPU state for the panel. The load is measured on a thread of its own every [`PERIOD_MS`] (NVML calls took 3-12 ms on the
-/// UX582, 40 ms the first, longer while a card resumes: not on the panel's Wayland thread); presence and sleep are read from
-/// sysfs at each [`DgpuWatch::latest`], so a card that went to sleep or away shows at once. One watch per PCI root for the
-/// process: the bar item and its live tooltip read the same one. The thread ends with the last holder.
+/// The dGPU state for the panel. The load is measured on a thread of its own (NVML calls took 3-12 ms on the UX582, 40 ms the
+/// first, longer while a card resumes: not on the panel's Wayland thread), once for each [`DgpuWatch::latest`]: nobody reads, nobody
+/// measures, and the card is let go after [`QUIET`]. Presence and sleep are read from sysfs at each `latest`, so a card that went to
+/// sleep or away shows at once. One watch per PCI root for the process: the bar item and its live tooltip read the same one. The
+/// thread ends with the last holder.
 type WatchEntry = (PathBuf, Weak<DgpuWatch>);
 
 #[derive(Debug)]
-pub struct DgpuWatch { root: PathBuf, measured: Mutex<Dgpu> }
+pub struct DgpuWatch { root: PathBuf, measured: Mutex<Dgpu>, ask: mpsc::Sender<()> }
+
+/// Without a reader for this long (the screens are off) the NVML session ends: held, it would keep the card from sleeping.
+const QUIET: Duration = Duration::from_millis(3 * PERIOD_MS);
 
 impl DgpuWatch {
+    fn new(root: &Path, measured: Dgpu) -> (DgpuWatch, mpsc::Receiver<()>) {
+        let (ask, asked) = mpsc::channel();
+        (DgpuWatch { root: root.to_path_buf(), measured: Mutex::new(measured), ask }, asked)
+    }
+
     pub fn shared(root: &Path) -> Arc<DgpuWatch> {
         static WATCHES: OnceLock<Mutex<Vec<WatchEntry>>> = OnceLock::new();
         let mut list = WATCHES.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
         list.retain(|(_, watch)| watch.strong_count() > 0);
         if let Some(watch) = list.iter().find(|(r, _)| r == root).and_then(|(_, watch)| watch.upgrade()) { return watch; }
-        let watch = Arc::new(DgpuWatch { root: root.to_path_buf(), measured: Mutex::new(Dgpu::NoData) });
+        let (watch, asked) = DgpuWatch::new(root, Dgpu::NoData);
+        let watch = Arc::new(watch);
         list.push((root.to_path_buf(), Arc::downgrade(&watch)));
         let weak = Arc::downgrade(&watch);
         let root = root.to_path_buf();
         let spawned = std::thread::Builder::new().name("dgpu".into()).spawn(move || {
-            let mut sampler = DgpuSampler::new(root, NvmlLoad::default());
-            loop {
-                let state = sampler.poll();
-                let Some(watch) = weak.upgrade() else { return };
-                *watch.measured.lock().unwrap_or_else(PoisonError::into_inner) = state;
-                drop(watch);
-                std::thread::sleep(std::time::Duration::from_millis(PERIOD_MS));
-            }
+            measure_when_asked(&asked, DgpuSampler::new(root, NvmlLoad::default()), QUIET, |state| {
+                if let Some(watch) = weak.upgrade() { *watch.measured.lock().unwrap_or_else(PoisonError::into_inner) = state; }
+            });
         });
         if let Err(error) = spawned { crate::log::warn("gpu", &[("what", "dgpu-thread"), ("error", &error.to_string())]); }
         watch
@@ -439,6 +445,8 @@ impl DgpuWatch {
     /// `None` without a card, `Sleeping` while it is not awake (both from sysfs now), else the thread's last measurement
     /// (`NoData` before the first one of this awake spell).
     pub fn latest(&self) -> Dgpu {
+        // the next reading is measured now, for the reader's next look
+        let _ = self.ask.send(());
         let Some(device) = find_dgpu(&self.root) else { return Dgpu::None };
         if !awake(&device) { return Dgpu::Sleeping; }
         if !held_awake(&device) { return Dgpu::Awake; }
@@ -446,6 +454,23 @@ impl DgpuWatch {
             measured @ (Dgpu::Load { .. } | Dgpu::NoData) => measured,
             Dgpu::None | Dgpu::Sleeping | Dgpu::Awake => Dgpu::NoData,
         }
+    }
+}
+
+/// The measuring thread: one measurement for the requests that came since the last one (the bar and a tooltip ask on their own), until
+/// the last asker is gone.
+fn measure_when_asked<L: DgpuLoad>(asked: &mpsc::Receiver<()>, mut sampler: DgpuSampler<L>, quiet: Duration, publish: impl Fn(Dgpu)) {
+    loop {
+        match asked.recv_timeout(quiet) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                sampler.load.release();
+                if asked.recv().is_err() { return; }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        while asked.try_recv().is_ok() {}
+        publish(sampler.poll());
     }
 }
 
@@ -601,7 +626,7 @@ mod tests {
         assert_eq!(shared.latest(), Dgpu::Sleeping);
         drop(shared);
         // the reading rules on a watch without a thread (its thread would call the real NVML for an awake fixture card)
-        let watch = DgpuWatch { root: dir.path().to_path_buf(), measured: Mutex::new(Dgpu::NoData) };
+        let (watch, _asked) = DgpuWatch::new(dir.path(), Dgpu::NoData);
         assert_eq!(watch.latest(), Dgpu::Sleeping);
         *watch.measured.lock().unwrap() = Dgpu::Load { percent: 40.0, level: 2 };
         assert_eq!(watch.latest(), Dgpu::Sleeping, "a sleeping card is shown asleep whatever was measured before");
@@ -625,6 +650,32 @@ mod tests {
         assert_eq!(sampler.load.calls, 6);
     }
 
+    // screens off: nobody reads, so nothing is measured and the session that would keep the card awake ends
+    #[test]
+    fn the_load_is_measured_for_a_reader_and_the_card_is_let_go_without_one() {
+        #[derive(Debug)]
+        struct Told(mpsc::Sender<&'static str>);
+        impl DgpuLoad for Told {
+            fn busy(&mut self, _: &str) -> Option<u32> { let _ = self.0.send("busy"); Some(50) }
+            fn release(&mut self) { let _ = self.0.send("release"); }
+        }
+        let dir = crate::scratch::ScratchDir::new("gpu-pci-asked");
+        pci_device(dir.path(), "0000:01:00.0", "0x030000", "0x10de", "nvidia", "active");
+        let (watch, asked) = DgpuWatch::new(dir.path(), Dgpu::NoData);
+        let (tell, told) = mpsc::channel();
+        let sampler = DgpuSampler::new(dir.path().to_path_buf(), Told(tell));
+        let thread = std::thread::spawn(move || measure_when_asked(&asked, sampler, Duration::from_millis(20), |_| {}));
+        let next = || told.recv_timeout(Duration::from_secs(20)).expect("the thread's next step");
+        assert_eq!(next(), "release", "nobody has asked yet");
+        for _ in 0..2 {
+            watch.latest();
+            assert_eq!((next(), next()), ("busy", "release"), "one look, one measurement, then the card is let go");
+        }
+        assert!(told.recv_timeout(Duration::from_millis(100)).is_err(), "and nothing more on its own");
+        drop(watch);
+        thread.join().expect("the thread ends with the last holder");
+    }
+
     // power saver: the card and its port are `auto`, so the card may sleep and NVML is never asked (each call would keep it
     // awake); the port held `on` (performance) lets the load be measured again
     #[test]
@@ -639,7 +690,7 @@ mod tests {
         assert_eq!(sampler.poll(), Dgpu::Awake);
         assert_eq!((sampler.load.calls, sampler.load.released), (0, 1), "no NVML call, no session held while the card may sleep");
         assert_eq!(Dgpu::Awake.picture_level(), Some(1));
-        let watch = DgpuWatch { root: port.clone(), measured: Mutex::new(Dgpu::Load { percent: 50.0, level: 2 }) };
+        let (watch, _asked) = DgpuWatch::new(&port, Dgpu::Load { percent: 50.0, level: 2 });
         assert_eq!(watch.latest(), Dgpu::Awake, "a switch to power saver shows at once");
         fs::write(port.join("power/control"), "on").expect("port control");
         assert_eq!(sampler.poll(), Dgpu::Load { percent: 50.0, level: 2 });

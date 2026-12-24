@@ -19,11 +19,11 @@ JS
     qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.run >/dev/null 2>&1 || :
     sleep 1
     local where x y
-    where=$(grep -a PROBEWIN "$PANEL_BENCH_DIR/kwin.log" | tail -1 || :)
+    where=$(grep -ao 'PROBEWIN .*' "$PANEL_BENCH_DIR/kwin.log" | tail -1 || :)
     qdbus6 org.kde.KWin "/Scripting/Script$id" org.kde.kwin.Script.stop >/dev/null 2>&1 || :
     echo "PROBE_WINDOW=${where:-unknown}"
     read -r _ x y _ _ <<<"${where:-PROBEWIN 100 100 400 300}"
-    x=$((x + 150)); y=$((y + 150))
+    x=$((${x%.*} + 150)); y=$((${y%.*} + 150))
     mark "pointer click on the reference client at $x,$y"
     finput left "$x" "$y"; sleep 1
     mark "touch tap on the reference client at $x,$y"
