@@ -75,6 +75,9 @@ pub fn classify(read: Result<usize, Errno>) -> Result<WallWake, Errno> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockWake {
     pub tick: bool,
+    /// The items get their tick too: their timer sleeps by the other clock, so a due time may have passed unseen (what is due
+    /// is for their own source to say).
+    pub items: bool,
     pub rearm: Option<Duration>,
 }
 
@@ -82,8 +85,8 @@ pub struct ClockWake {
 /// (after a jump the old deadline belongs to a timeline that no longer exists); a spurious wake does nothing.
 pub fn on_wall_wake(wake: WallWake, now: Duration) -> ClockWake {
     match wake {
-        WallWake::Expired | WallWake::Jumped => ClockWake { tick: true, rearm: Some(next_deadline(now)) },
-        WallWake::Spurious => ClockWake { tick: false, rearm: None },
+        WallWake::Expired | WallWake::Jumped => ClockWake { tick: true, items: wake == WallWake::Jumped, rearm: Some(next_deadline(now)) },
+        WallWake::Spurious => ClockWake { tick: false, items: false, rearm: None },
     }
 }
 
@@ -231,6 +234,9 @@ impl<D: Ticks + 'static> Timers<D> {
                             log::info("clock-jump", &[("action", "redraw-now")]);
                             data.clock_jumped();
                         }
+                        if out.items {
+                            data.item_tick();
+                        }
                         if out.tick {
                             data.clock_tick();
                         }
@@ -252,13 +258,7 @@ impl<D: Ticks + 'static> Timers<D> {
                     self.handle.remove(token);
                     self.items = None;
                 }
-                let token = self
-                    .handle
-                    .insert_source(Timer::from_duration(until_next_period(wall_since_epoch(), p)), move |_, _, data: &mut D| {
-                        data.item_tick();
-                        TimeoutAction::ToDuration(until_next_period(wall_since_epoch(), p))
-                    })
-                    .map_err(|e| format!("item timer: {e}"))?;
+                let token = self.item_timer(p)?;
                 self.items = Some((p, token));
             }
             (None, Some((_, token))) => {
@@ -269,6 +269,24 @@ impl<D: Ticks + 'static> Timers<D> {
         }
         sync_load(&self.handle, &mut self.gpu, loads.gpu, Duration::from_millis(gpu::PERIOD_MS), |data, _| data.gpu_tick())?;
         sync_load(&self.handle, &mut self.proc_, loads.proc_, Duration::from_millis(proc::PERIOD_MS), D::proc_tick)
+    }
+
+    fn item_timer(&self, period_ms: u32) -> Result<RegistrationToken, String> {
+        self.handle
+            .insert_source(Timer::from_duration(until_next_period(wall_since_epoch(), period_ms)), move |_, _, data: &mut D| {
+                data.item_tick();
+                TimeoutAction::ToDuration(until_next_period(wall_since_epoch(), period_ms))
+            })
+            .map_err(|e| format!("item timer: {e}"))
+    }
+
+    /// The wall clock was set, or the machine slept: the item timer's deadline was counted from the old time, so it is
+    /// registered again from the clock as it is now.
+    pub fn realign_items(&mut self) -> Result<(), String> {
+        let Some((period_ms, token)) = self.items.take() else { return Ok(()) };
+        self.handle.remove(token);
+        self.items = Some((period_ms, self.item_timer(period_ms)?));
+        Ok(())
     }
 
     /// The period (ms) of the registered item timer.
@@ -354,15 +372,15 @@ mod tests {
         assert_eq!(armed, Duration::from_millis(1_001_008));
         // the normal expiry at 1001.009
         let w = on_wall_wake(WallWake::Expired, secs(1001.009));
-        assert_eq!(w, ClockWake { tick: true, rearm: Some(Duration::from_millis(1_002_008)) });
+        assert_eq!(w, ClockWake { tick: true, items: false, rearm: Some(Duration::from_millis(1_002_008)) });
         // resume: the clock jumps forward one hour while the deadline was 1002.008: the kernel cancels the timer at the jump (1002.5 + 3600)
         let w = on_wall_wake(WallWake::Jumped, secs(4602.5));
-        assert_eq!(w, ClockWake { tick: true, rearm: Some(Duration::from_millis(4_603_008)) });
+        assert_eq!(w, ClockWake { tick: true, items: true, rearm: Some(Duration::from_millis(4_603_008)) });
         // backward: set into the past, the next deadline is in the new timeline, not 1 s after the old one
         let w = on_wall_wake(WallWake::Jumped, secs(500.4));
-        assert_eq!(w, ClockWake { tick: true, rearm: Some(Duration::from_millis(501_008)) });
+        assert_eq!(w, ClockWake { tick: true, items: true, rearm: Some(Duration::from_millis(501_008)) });
         // a wake with no data does nothing
-        assert_eq!(on_wall_wake(WallWake::Spurious, secs(5.0)), ClockWake { tick: false, rearm: None });
+        assert_eq!(on_wall_wake(WallWake::Spurious, secs(5.0)), ClockWake { tick: false, items: false, rearm: None });
     }
 
     /// The real fd: armed with the flags the kernel needs for `CANCEL_ON_SET`, expires at its deadline, and `EAGAIN` before it.
@@ -458,6 +476,20 @@ mod tests {
         run_for(&mut event_loop, &mut data, 1200);
         assert_eq!(data.items, stopped);
         assert_eq!(timers.items_registered(), None);
+    }
+
+    #[test]
+    fn a_realigned_item_timer_is_still_one_timer_of_the_same_period() {
+        let mut event_loop: EventLoop<'static, Counter> = EventLoop::try_new().expect("loop");
+        let mut timers = Timers::new(event_loop.handle());
+        let mut data = Counter::default();
+        timers.realign_items().expect("nothing registered");
+        assert_eq!(timers.items_registered(), None);
+        timers.sync(false, false, Some(100), Loads::default()).expect("sync");
+        timers.realign_items().expect("realign");
+        assert_eq!(timers.items_registered(), Some(100));
+        run_for(&mut event_loop, &mut data, 520);
+        assert!((4..=6).contains(&data.items), "ticks in 520 ms at 100 ms: {}", data.items);
     }
 
     // parity: G1-058

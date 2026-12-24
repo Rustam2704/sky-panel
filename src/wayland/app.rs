@@ -808,11 +808,15 @@ impl App {
                 Do::Spawn(argv) => {
                     if let Some(plan) = runapp::command(argv) {
                         self.launch(at, plan);
+                    } else {
+                        log::warn("run-app-skipped", &[("key", c.key.as_str()), ("reason", "the command names no program")]);
                     }
                 }
                 Do::Shell(text) => {
                     if let Some(plan) = runapp::shell(&text) {
                         self.launch(at, plan);
+                    } else {
+                        log::warn("run-app-skipped", &[("key", c.key.as_str()), ("reason", "the command is empty")]);
                     }
                 }
                 _ => {}
@@ -1090,6 +1094,12 @@ impl Ticks for App {
 
     fn clock_jumped(&mut self) {
         self.weather_clock_moved();
+        // the items' tick itself comes from the frame loop (`ClockWake::items`)
+        if let Some(timers) = self.timers.as_mut()
+            && let Err(e) = timers.realign_items()
+        {
+            log::error("timer-failed", &[("error", &e)]);
+        }
     }
 
     fn item_tick(&mut self) {

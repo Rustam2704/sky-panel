@@ -363,13 +363,11 @@ pub fn command(argv: Vec<String>) -> Option<Plan> {
 }
 
 /// A plan for a shell command (`/bin/sh -c <text>`). `None` for empty or all-whitespace text.
-/// The unit stem is the basename of the first whitespace-separated word of `text`.
+/// The unit stem is the basename of the first whitespace-separated word of `text`; a word that is no file name (`.` of
+/// `. env && program`, `..`, `/`) gives `sh`: the command does not depend on what its unit is called.
 pub fn shell(text: &str) -> Option<Plan> {
-    if text.trim().is_empty() {
-        return None;
-    }
     let first_word = text.split_whitespace().next()?;
-    let name = std::path::Path::new(first_word).file_name()?.to_string_lossy().into_owned();
+    let name = std::path::Path::new(first_word).file_name().map_or_else(|| "sh".to_string(), |name| name.to_string_lossy().into_owned());
     let argv = vec!["/bin/sh".to_string(), "-c".to_string(), text.to_string()];
     Some(Plan { argv, cwd: None, app_id: name.clone(), unit_name: name.clone(), description: name, entry_path: None, terminal: None })
 }
@@ -843,6 +841,15 @@ mod tests {
         assert_eq!(p.entry_path, None);
         assert!(shell("   ").is_none());
         assert!(shell("").is_none());
+    }
+
+    #[test]
+    fn a_shell_command_whose_first_word_is_no_file_name_still_runs() {
+        for text in [". ~/.config/env && program", ".. && ls", "/ ; true", "./ x"] {
+            let p = shell(text).unwrap_or_else(|| panic!("no plan for {text}"));
+            assert_eq!(p.argv, ["/bin/sh", "-c", text]);
+            assert_eq!(p.unit_name, "sh", "{text}");
+        }
     }
 
     #[test]
