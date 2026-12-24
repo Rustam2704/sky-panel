@@ -343,7 +343,11 @@ fn host_waiting(d: &TestBus, name: &str, timeout: Duration) -> Rig {
 impl Rig {
     /// The next event satisfying `pick`, others dropped.
     fn wait<T>(&self, what: &str, pick: impl Fn(&HostEvent) -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        self.wait_within(Duration::from_secs(5), what, pick)
+    }
+
+    fn wait_within<T>(&self, limit: Duration, what: &str, pick: impl Fn(&HostEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + limit;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
@@ -1028,6 +1032,49 @@ fn the_failure_of_a_click_is_not_that_of_the_next_one() {
     rig.wait("the second click's menu", layout_of(&item.key, "first"));
 }
 
+// T1: the host waits 25 s for an answer, a click does not: the menu comes without the answer to AboutToShow, or not at all
+#[test]
+fn a_menu_does_not_come_up_long_after_its_click() {
+    let d = TestBus::start();
+    let w = WatcherSide::start(&d, &[]);
+    let item = Scripted::start(&d, &["AboutToShow 0"]);
+    let rig = host(&d, "org.kde.StatusNotifierHost-test-click-deadline");
+    rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
+    w.registered(&item.key);
+    rig.wait("the item", icon_of(&item.key, "first"));
+    // the deadlines are 3 s and 4 s, the rest is for a loaded machine; the 25 s of the host are far away
+    let limit = Duration::from_secs(15);
+    let _ = rig.host.fetch_menu(&item.key, "/Menu", 0);
+    rig.wait_within(limit, "the menu without AboutToShow", layout_of(&item.key, "first"));
+    item.answer("AboutToShow 0", "first");
+    assert!(rig.never(300, |e| matches!(e, HostEvent::Menu { .. }).then_some(())), "the late answer opens nothing");
+
+    item.mute("GetLayout 0");
+    let asked = rig.host.fetch_menu(&item.key, "/Menu", 0);
+    assert_eq!(rig.wait_within(limit, "the click is over", failure_of(&item.key)), (0, Some(asked)));
+    item.answer("GetLayout 0", "late");
+    assert!(rig.never(300, |e| matches!(e, HostEvent::Menu { .. }).then_some(())), "nor does the late menu");
+
+    // a menu that came empty and was filled then: its reading is still the click's
+    item.mute("GetLayout 0");
+    rig.host.refresh_awaited_menu(&item.key, "/Menu", asked);
+    assert_eq!(rig.wait_within(limit, "the filled menu is lost", failure_of(&item.key)), (0, Some(asked)));
+    item.answer("GetLayout 0", "late");
+
+    // the menu changes while it is on its way: it opens, and the reading after it is that of an open menu, which nobody waits for
+    item.mute("GetLayout 0");
+    item.mute("GetLayout 0");
+    let asked = rig.host.fetch_menu(&item.key, "/Menu", 0);
+    item.got("GetLayout 0", 4);
+    rig.host.refresh_awaited_menu(&item.key, "/Menu", asked);
+    item.answer("GetLayout 0", "opened");
+    rig.wait("the menu", layout_of(&item.key, "opened"));
+    item.got("GetLayout 0", 5);
+    assert!(rig.never(6000, failure_of(&item.key)));
+    item.answer("GetLayout 0", "changed");
+    rig.wait("its change", layout_of(&item.key, "changed"));
+}
+
 // the menu changed again while its layout was asked for, and that answer never came: the change is not forgotten with it
 #[test]
 fn a_change_told_during_a_lost_layout_is_read_after_it() {
@@ -1047,7 +1094,7 @@ fn a_menu_asked_for_again_comes_and_is_refreshed_though_the_first_answer_never_c
     let d = TestBus::start();
     let w = WatcherSide::start(&d, &[]);
     let item = Scripted::start(&d, &["AboutToShow 0"]);
-    // the whole wait of 25 s: nothing here comes from a deadline
+    // nothing here comes from a deadline: the host's is 25 s, and the first click's wait ends with the second click
     let rig = host(&d, "org.kde.StatusNotifierHost-test-again");
     rig.wait("watcher", |e| matches!(e, HostEvent::Watcher { present: true }).then_some(()));
     w.registered(&item.key);

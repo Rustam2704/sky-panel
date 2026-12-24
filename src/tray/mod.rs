@@ -32,7 +32,8 @@
 //! A call has an end of its own, as `asyncCall` has: the bus promises none (dbus-broker, which runs here, never ends a call whose callee
 //! is alive and silent). A row carries its deadline, [`REPLY_TIMEOUT`] after the send, and the worker wakes for the nearest one and at
 //! no other time ([`Worker::expire`]). An answer to a question about an item or the list of items is still taken when it comes later
-//! than that; a menu and a click of long ago are not. A gone item takes its rows with it (`remove_item`). The result of everything is a
+//! than that; a menu and a click of long ago are not. The two calls that make the menu of a click have shorter deadlines
+//! ([`ABOUT_TO_SHOW_TIMEOUT`], [`LAYOUT_TIMEOUT`]). A gone item takes its rows with it (`remove_item`). The result of everything is a
 //! [`HostEvent`] handed to the loop.
 
 #![allow(clippy::too_many_arguments, clippy::chunks_exact_to_as_chunks, clippy::needless_lifetimes)]
@@ -68,6 +69,13 @@ const PROPS: &str = "org.freedesktop.DBus.Properties";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const MENU_IFACE: &str = "com.canonical.dbusmenu";
+
+/// How long a click waits for the answer to `AboutToShow` before the menu is read without it, and then for the menu itself before nothing
+/// is shown: `ABOUT_TO_SHOW_TIMEOUT` and `REFRESH_TIMEOUT` of libdbusmenu-qt (`src/dbusmenuimporter.cpp`). A deviation from Plasma 6.8.4,
+/// whose own copy of that importer has neither and waits libdbus' 25 s for each call: the menu of a program that was busy would come up
+/// by itself up to 50 s after the click, over whatever the person does by then.
+pub const ABOUT_TO_SHOW_TIMEOUT: Duration = Duration::from_secs(3);
+pub const LAYOUT_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// An icon image of the `a(iiay)` properties: width, height, ARGB32 bytes in network order (A R G B per pixel).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,7 +580,7 @@ struct Shared {
     pending: Mutex<HashMap<NonZeroU32, InFlight>>,
     /// the worker's channel in the current session
     wake: Mutex<Option<SyncSender<Event>>>,
-    /// how long an answer is waited for
+    /// how long an answer is waited for (the menu of a click: [`Shared::patience`])
     timeout: Duration,
     /// the number of the last menu fetch
     requests: AtomicU64,
@@ -598,13 +606,23 @@ impl Shared {
         let msg = Message::method_call(path, member)?.destination(BusName::try_from(dest)?)?.interface(iface)?.build(body)?;
         let serial = msg.primary_header().serial_num();
         if let Some(what) = what {
-            self.pending().insert(serial, InFlight { what, deadline: Some(Instant::now() + self.timeout) });
+            let deadline = Some(Instant::now() + self.patience(&what));
+            self.pending().insert(serial, InFlight { what, deadline });
         }
         let sent = conn.send(&msg);
         if sent.is_err() {
             self.pending().remove(&serial);
         }
         sent.map(|()| serial)
+    }
+
+    /// How long the answer to `what` is waited for.
+    fn patience(&self, what: &Pending) -> Duration {
+        match what {
+            Pending::AboutToShow { .. } => self.timeout.min(ABOUT_TO_SHOW_TIMEOUT),
+            Pending::Layout { request: Some(_), .. } => self.timeout.min(LAYOUT_TIMEOUT),
+            _ => self.timeout,
+        }
     }
 
     /// When the wait for the next answer is over.
@@ -745,7 +763,7 @@ impl Worker<'_> {
     /// is there (its owner is on the bus), so it keeps what is known of it and is not removed.
     fn expire(&mut self, now: Instant) {
         for (serial, what) in self.shared.take_overdue(now) {
-            log::warn("dbus-call-failed", &[("what", &format!("{what:?}")), ("error", &format!("no reply within {} ms", self.shared.timeout.as_millis()))]);
+            log::warn("dbus-call-failed", &[("what", &format!("{what:?}")), ("error", &format!("no reply within {} ms", self.shared.patience(&what).as_millis()))]);
             match what {
                 Pending::Props(key) | Pending::Prop { key, .. } => {
                     if let Some(slot) = self.items.get_mut(&key) {
@@ -1252,7 +1270,7 @@ impl Host {
     }
 
     /// The same for a menu that a click still waits for: it came empty, and the item says it has filled it. It is a part of the fetch
-    /// `request`.
+    /// `request` and has the deadline of one.
     pub fn refresh_awaited_menu(&self, key: &str, menu_path: &str, request: u64) {
         self.read_again(key, menu_path, Some(request));
     }

@@ -152,7 +152,7 @@ struct PendingMenu {
     request: u64,
     /// when it was asked for: an application that fills its menu only after it was asked is waited for [`FILLING`] long
     asked: Instant,
-    /// It was answered with an empty menu; until the first answer there is no limit, a slow application's menu opens late.
+    /// It was answered with an empty menu; until the first answer the limit is the host's (`ABOUT_TO_SHOW_TIMEOUT`, `LAYOUT_TIMEOUT`).
     empty: bool,
 }
 
