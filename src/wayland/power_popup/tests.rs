@@ -243,6 +243,10 @@ fn the_lower_screen_has_one_slider_in_raw_steps() {
     assert!(!menu.set_slider(1, 0), "never 0: the touchscreen dies with it");
     assert!(menu.set_slider(1, 255));
     assert_eq!(menu.sent[2..], [pad(255)], "the dimming is lifted once");
+    menu.snapshot.displays[3].brightness = 5000;
+    assert!(menu.set_slider(1, 255), "full, and the picture is dimmed: a push against the end lifts it");
+    assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display3".into(), raw: 10000 }));
+    assert!(!menu.set_slider(1, 255));
     // without a backlight of its own the screen keeps KWin's slider
     menu.screenpad = false;
     menu.snapshot.displays.remove(1);

@@ -7,7 +7,7 @@
 //! and the badge with that token hides at once. A visible badge follows `sky-genmon/active-screen`.
 //!
 //! The layout is born in KWin, so the last one known starts as KWin's own answer to the panel's `getLayout()` ([`Input::Current`]),
-//! a start value and never a switch. The original took it from `sky-layout` at its start (sky-osd:110-114); that file outlives the
+//! a start value and never a switch; before that answer the first name heard is the start value. The original took it from `sky-layout` at its start (sky-osd:110-114); that file outlives the
 //! session (`/run/user/<uid>` stays with Linger), so a previous session's name swallowed the first switch to it, and with no file a
 //! start publication of sky-chords showed a badge without a switch. The file is only the switch signal here.
 //!
@@ -312,7 +312,10 @@ impl Model {
         if name.is_empty() || self.last.as_deref() == Some(name.as_str()) {
             return Vec::new();
         }
-        self.last = Some(name.clone());
+        // nothing known yet (a login: the panel is up before KWin has its keyboard service): this is the layout now, not a switch
+        if self.last.replace(name.clone()).is_none() {
+            return Vec::new();
+        }
         self.visible = true;
         self.token = fresh_token();
         let mut outs = vec![Out::Show { look: self.theme.look(&name), name, output: self.active_screen.clone() }];
@@ -353,8 +356,12 @@ mod tests {
         OsdTheme::from_json(&std::fs::read_to_string(THEME).expect("theme")).expect("osd theme")
     }
 
+    /// A badge whose start value is known, a layout none of the tests switches to.
     fn model(active: Option<&str>) -> Model {
-        Model::new(theme(), active)
+        let mut m = Model::new(theme(), active);
+        assert_eq!(m.apply(file("ZZ"), &mut || None), vec![], "the first name heard is the layout now, not a switch (P252)");
+        assert!(!m.visible());
+        m
     }
 
     /// "t1", "t2", ...
@@ -382,7 +389,7 @@ mod tests {
     #[test]
     fn no_file_at_start_then_the_first_publication_is_not_news() {
         let mut t = counter();
-        let mut m = model(None);
+        let mut m = Model::new(theme(), None);
         assert_eq!(m.last(), None, "nothing known before KWin answers");
         m.apply(names(&["us", "ru", "ua"]), &mut t);
         assert_eq!(m.apply(Input::Current(1), &mut t), vec![], "a start value shows nothing");
@@ -409,7 +416,7 @@ mod tests {
     #[test]
     fn a_start_value_outside_the_list_is_ignored_and_a_later_one_is_not_a_switch() {
         let mut t = counter();
-        let mut m = model(None);
+        let mut m = Model::new(theme(), None);
         m.apply(names(&[]), &mut t);
         assert_eq!(m.apply(Input::Current(0), &mut t), vec![]);
         assert_eq!(m.last(), None);

@@ -272,15 +272,17 @@ fn the_interface_removed_and_back() {
 /// A wire that is a datagram socket: the far end answers only while `answer` is set.
 struct PairWire {
     near: UnixDatagram,
+    /// When each request went out. A reply is stamped 1 ms after its request, however late this machine lets the other thread answer.
+    sent: std::collections::HashMap<u16, sky_panel::data::ping::Nanos>,
 }
 
 impl Wire for PairWire {
-    // the wire's clock: the samples' clock in nanoseconds; a reply is stamped when it is read, as the ICMP socket does without
-    // kernel stamps
+    // the wire's clock: the samples' clock in nanoseconds
     fn now(&self) -> sky_panel::data::ping::Nanos {
         (mono() * 1e9) as sky_panel::data::ping::Nanos
     }
     fn send(&mut self, seq: u16) -> std::io::Result<()> {
+        self.sent.insert(seq, self.now());
         self.near.send(&seq.to_be_bytes()).map(|_| ())
     }
     fn fd(&self) -> BorrowedFd<'_> {
@@ -289,7 +291,10 @@ impl Wire for PairWire {
     fn recv(&mut self) -> std::io::Result<Option<sky_panel::data::ping::Heard>> {
         let mut b = [0u8; 2];
         match self.near.recv(&mut b) {
-            Ok(_) => Ok(Some(sky_panel::data::ping::Heard::Reply { seq: u16::from_be_bytes(b), at: self.now() })),
+            Ok(_) => {
+                let seq = u16::from_be_bytes(b);
+                Ok(self.sent.get(&seq).map(|sent| sky_panel::data::ping::Heard::Reply { seq, at: sent + 1_000_000 }))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),
         }
@@ -311,7 +316,7 @@ fn pinger(window: i64, answer: Arc<AtomicBool>, done: Arc<AtomicBool>) -> Pinger
                 }
             }
         });
-        Ok(Box::new(PairWire { near }) as Box<dyn Wire>)
+        Ok(Box::new(PairWire { near, sent: std::collections::HashMap::new() }) as Box<dyn Wire>)
     });
     Pinger::with_connect(window, connect)
 }

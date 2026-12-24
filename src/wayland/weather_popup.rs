@@ -245,13 +245,13 @@ impl MenuBody for WeatherMenu {
         let mut event_changed = false;
         for event in events {
             match event {
-                Event::Fetch(Fetched::Done) => self.fetch_started = false,
+                // busy: another fetch runs and its result comes through the cache; this request is over, a later opening may ask again
+                Event::Fetch(Fetched::Done | Fetched::Busy) => self.fetch_started = false,
                 Event::Fetch(Fetched::Failed) => {
                     self.fetch_started = false;
                     self.status = self.strings.t("weather.unavailable").to_string();
                     event_changed = true;
                 }
-                Event::Fetch(Fetched::Busy) => {}
                 Event::Located(Ok(place)) => {
                     self.busy = false;
                     self.page = Page::Main;

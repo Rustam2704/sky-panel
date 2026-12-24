@@ -78,12 +78,13 @@ impl PowerMenu {
         let Some(display) = self.snapshot.displays.get(index) else { return false };
         let level = level.clamp(1, display.steps());
         let old = self.dragging.filter(|(i, _)| *i == index).map_or_else(|| display.level(), |(_, p)| p);
-        if level == old { return false; }
         let raw = display.raw(level);
         let command = PowerCommand::SetBrightness { display: display.name.clone(), raw };
-        // the screen's backlight is its one brightness: KWin's dimming of the same picture, which has no slider, is lifted
+        // the screen's backlight is its one brightness: KWin's dimming of the same picture, which has no slider, is lifted, also by a
+        // push against the end of a slider that is full already
         let lift = scene::doubled(&self.snapshot.displays, &self.facts, self.screenpad).filter(|d| display.is_own() && d.brightness != d.max)
             .map(|d| PowerCommand::SetBrightness { display: d.name.clone(), raw: d.max });
+        if level == old && lift.is_none() { return false; }
         if let Some(PowerCommand::SetBrightness { display, raw }) = &lift && let Some(d) = self.snapshot.displays.iter_mut().find(|d| d.name == *display) { d.brightness = *raw; }
         if self.dragging.as_ref().is_some_and(|(i, _)| *i == index) { self.dragging = Some((index, level)); }
         else { self.snapshot.displays[index].brightness = raw; }
