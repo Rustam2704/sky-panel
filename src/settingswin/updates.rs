@@ -59,9 +59,7 @@ impl UpdatesPage {
     }
 
     pub fn open(waker: Waker, note: Option<String>) -> Self {
-        let env = |name: &str| std::env::var_os(name);
-        let dirs = layout::Dirs::from_env(&crate::update::APP, &env).ok();
-        let read = layout_reader(dirs, std::env::current_exe().ok());
+        let read = layout_reader(installed_builds(), std::env::current_exe().ok());
         let mut page = Self::open_with(read(), waker, check_release);
         page.read = Box::new(read);
         page.note = note;
@@ -225,11 +223,16 @@ fn last_chars(s: &str, n: usize) -> String {
     s.chars().rev().take(n).collect::<String>().chars().rev().collect()
 }
 
-/// The folder of the installed builds and the names in it that change what the page says. `None` when there is no such folder:
-/// whoever follows it would make it, and nothing may be made here.
-pub(super) fn layout_folder() -> Option<(PathBuf, &'static [&'static str])> {
+/// Where this user's builds are installed, by the environment.
+pub(super) fn installed_builds() -> Option<layout::Dirs> {
     let env = |name: &str| std::env::var_os(name);
-    let root = layout::Dirs::from_env(&crate::update::APP, &env).ok()?.root();
+    layout::Dirs::from_env(&crate::update::APP, &env).ok()
+}
+
+/// The folder of the installed builds `dirs` and the names in it that change what the page says. `None` when there is no such folder:
+/// whoever follows it would make it, and nothing may be made here.
+pub(super) fn layout_folder(dirs: Option<&layout::Dirs>) -> Option<(PathBuf, &'static [&'static str])> {
+    let root = dirs?.root();
     root.is_dir().then_some((root, crate::update::LAYOUT_FILES))
 }
 
@@ -290,6 +293,7 @@ mod tests {
     use crate::settingswin::kit::{GuiState, Pal, Pass, id_of};
     use crate::settingswin::session::system_runner;
     use crate::settingswin::shell::Shell;
+    use crate::settingswin::wl;
     use crate::wayland::surfaces::Ui;
     use std::sync::{Arc, Mutex};
     use tiny_skia::Pixmap;
@@ -387,20 +391,40 @@ mod tests {
         assert!(!page.modal_open());
     }
 
+    /// The loop's data of a window without a compositor.
+    struct Loop { app: Box<dyn wl::App>, repaints: u32 }
+
+    impl wl::Followed for Loop {
+        fn followed(&mut self) -> &mut dyn wl::App { &mut *self.app }
+
+        fn repaint_every_surface(&mut self) { self.repaints += 1; }
+    }
+
+    /// Through everything the window process puts between the loop and the page: the app of the window, the shell, the page.
     #[test]
     fn a_change_of_the_layout_reaches_the_page() {
         let layout = Switched::new("updates-watch");
         let mut page = layout.page(Check::UpToDate);
-        let mut events: calloop::EventLoop<UpdatesPage> = calloop::EventLoop::try_new().unwrap();
-        crate::settings::watch::watch_names(&events.handle(), &[layout.dirs.root()], crate::update::LAYOUT_FILES, |page: &mut UpdatesPage, _| page.woken()).unwrap();
-        // the events are queued by the time the change returns: the wait is only a bound for a watch that says nothing
-        let wait = Some(std::time::Duration::from_secs(2));
+        let seen = Arc::new(Mutex::new(Vec::<Facts>::new()));
+        let log = seen.clone();
+        let read = std::mem::replace(&mut page.read, Box::new(|| facts(false, false)));
+        page.read = Box::new(move || {
+            let now = read();
+            log.lock().unwrap().push(now.clone());
+            now
+        });
+        let shell = Shell::showing_updates(page, layout.dirs.clone());
+        let mut data = Loop { app: wl::content_app(Box::new(shell), None), repaints: 0 };
+        let mut events: calloop::EventLoop<Loop> = calloop::EventLoop::try_new().unwrap();
+        // the trial ends between the page's first reading and the watch: it is read again as soon as the watch is there
         layout.passed();
-        events.dispatch(wait, &mut page).unwrap();
-        assert!(!page.facts.trial);
+        wl::follow(&events.handle(), &mut *data.app);
+        assert!(seen.lock().unwrap().last().is_some_and(|facts| !facts.trial));
         layout.taken_back();
-        events.dispatch(wait, &mut page).unwrap();
-        assert_eq!(page.facts.previous, None);
+        // the events are queued by the time the change returns: the wait is only a bound for a watch that says nothing
+        events.dispatch(Some(std::time::Duration::from_secs(2)), &mut data).unwrap();
+        assert!(seen.lock().unwrap().last().is_some_and(|facts| facts.previous.is_none()));
+        assert!(data.repaints > 0);
     }
 
     fn draw_with_state(page: &mut UpdatesPage, event: Option<Ev>, state: &mut GuiState) {

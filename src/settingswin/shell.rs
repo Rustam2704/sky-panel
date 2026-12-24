@@ -97,6 +97,9 @@ pub struct Shell {
     waker: super::wl::Waker,
     #[cfg(feature = "update")]
     updates_note: Option<String>,
+    /// where the builds are installed: the window follows that folder
+    #[cfg(feature = "update")]
+    builds: Option<rustam_update::layout::Dirs>,
     page: Page,
     /// the Apply button's enabled state (`wasConfigurationChangedSignalSent`)
     pub apply_enabled: bool,
@@ -150,7 +153,35 @@ impl Shell {
         };
         #[cfg(not(feature = "update"))]
         let _ = note;
-        Shell { factory, page, waker, #[cfg(feature = "update")] updates_note: note, apply_enabled: false, seen_runs: 0, prompt: None, quit: false }
+        Shell {
+            factory,
+            page,
+            waker,
+            #[cfg(feature = "update")]
+            updates_note: note,
+            #[cfg(feature = "update")]
+            builds: super::updates::installed_builds(),
+            apply_enabled: false,
+            seen_runs: 0,
+            prompt: None,
+            quit: false,
+        }
+    }
+
+    /// A shell that shows `page` over the builds installed in `builds`.
+    #[cfg(all(test, feature = "update"))]
+    pub(super) fn showing_updates(page: UpdatesPage, builds: rustam_update::layout::Dirs) -> Shell {
+        Shell {
+            factory: Box::new(super::session::system_runner),
+            waker: std::sync::Arc::new(|| {}),
+            updates_note: None,
+            builds: Some(builds),
+            page: Page::Updates(Box::new(page)),
+            apply_enabled: false,
+            seen_runs: 0,
+            prompt: None,
+            quit: false,
+        }
     }
 
     pub fn current(&self) -> PageId {
@@ -425,7 +456,7 @@ impl super::wl::Content for Shell {
     #[cfg(feature = "update")]
     fn follows(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
         // whichever page is open now: the one that shows the builds can be opened later
-        super::updates::layout_folder()
+        super::updates::layout_folder(self.builds.as_ref())
     }
 
     fn woken(&mut self) {

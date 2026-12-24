@@ -958,9 +958,44 @@ pub fn run(make: impl FnOnce(Waker) -> Box<dyn Content>) -> Result<i32, Box<dyn 
 pub fn run_activated(make: impl FnOnce(Waker) -> Box<dyn Content>, activation_rx: Option<std::sync::mpsc::Receiver<String>>) -> Result<i32, Box<dyn Error>> {
     run_app(|wake| {
         let content = make(wake);
-        let spec = content.spec();
-        Box::new(ContentApp { content, spec, activation_rx })
+        content_app(content, activation_rx)
     })
+}
+
+/// The app of the one window that draws `content`.
+pub(super) fn content_app(content: Box<dyn Content>, activation_rx: Option<std::sync::mpsc::Receiver<String>>) -> Box<dyn App> {
+    let spec = content.spec();
+    Box::new(ContentApp { content, spec, activation_rx })
+}
+
+/// The loop's data as the watch of what an app [follows](App::follows) sees it.
+pub(super) trait Followed {
+    fn followed(&mut self) -> &mut dyn App;
+    fn repaint_every_surface(&mut self);
+}
+
+impl Followed for Win {
+    fn followed(&mut self) -> &mut dyn App {
+        &mut *self.app
+    }
+
+    fn repaint_every_surface(&mut self) {
+        self.dirty_all();
+    }
+}
+
+/// Watches what `app` [follows](App::follows): every change there wakes it and has every surface painted again.
+pub(super) fn follow<D: Followed + 'static>(handle: &LoopHandle<'static, D>, app: &mut dyn App) {
+    let Some((dir, names)) = app.follows() else { return };
+    let wake = |data: &mut D, _: &str| {
+        data.followed().woken();
+        data.repaint_every_surface();
+    };
+    match crate::settings::watch::watch_names(handle, &[dir], names, wake) {
+        // what changed between the app's first reading and the watch has no event
+        Ok(()) => app.woken(),
+        Err(e) => log::warn(&format!("{}-follow", app.log_name()), &[("error", &e.to_string())]),
+    }
 }
 
 /// The signals a window ends cleanly by.
@@ -986,17 +1021,7 @@ pub fn run_app(make: impl FnOnce(Waker) -> Box<dyn App>) -> Result<i32, Box<dyn 
         })
         .map_err(|e| format!("ping source: {e}"))?;
     let mut app = make(std::sync::Arc::new(move || ping.ping()));
-    if let Some((dir, names)) = app.follows() {
-        let wake = |w: &mut Win, _: &str| {
-            w.app.woken();
-            w.dirty_all();
-        };
-        match crate::settings::watch::watch_names(&handle, &[dir], names, wake) {
-            // what changed between the app's first reading and the watch has no event
-            Ok(()) => app.woken(),
-            Err(e) => log::warn(&format!("{}-follow", app.log_name()), &[("error", &e.to_string())]),
-        }
-    }
+    follow(&handle, &mut *app);
     let pal = app.palette(&theme);
     let log_name = app.log_name();
 
