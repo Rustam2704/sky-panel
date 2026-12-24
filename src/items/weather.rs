@@ -292,8 +292,9 @@ pub struct WeatherArt {
 }
 
 impl WeatherArt {
-    /// `font_file`: the override of `look` when it opens, else the default Consolas file. A font that does not open is skipped for the
-    /// next candidate (the original raises and draws nothing: deviation M-2.2f-7).
+    /// The digits' font: the override of `look`, else the default Consolas file. A font that does not open or cannot draw every digit
+    /// (an icon font, a font of colour pictures) is skipped for the next candidate (the original raises and draws nothing: deviation
+    /// M-2.2f-7). `None` when no candidate is left.
     pub fn new(look: &Look, colors: Colors, gap_inner: i64, icons: &Path, default_font: &Path) -> Option<WeatherArt> {
         let mut candidates: Vec<(&Path, bool)> = Vec::new();
         if let Some(f) = &look.font {
@@ -302,13 +303,12 @@ impl WeatherArt {
         candidates.push((default_font, false));
         for (path, is_override) in candidates {
             let Ok(mut font) = OutlineFont::open(path) else { continue };
-            let cell_top = if is_override {
-                let upem = f64::from(font.units_per_em());
-                let g = font.glyph('0')?;
-                Some((f64::from(g.advance) / upem, bounds(&g.path).map_or(0.0, |b| b.3) / upem))
-            } else {
-                None
-            };
+            if !('1'..='9').all(|digit| font.y_bounds_of(digit).is_some()) {
+                continue;
+            }
+            let Some((zero, (.., top))) = font.glyph('0').and_then(|g| bounds(&g.path).map(|b| (g, b))) else { continue };
+            let upem = f64::from(font.units_per_em());
+            let cell_top = is_override.then(|| (f64::from(zero.advance) / upem, top / upem));
             return Some(WeatherArt { dir: icons.to_path_buf(), metrics: Metrics::new(look, gap_inner, cell_top), colors, font: RefCell::new(font), icons: RefCell::new(HashMap::new()) });
         }
         None
@@ -943,5 +943,26 @@ mod tests {
         // Hover at fetched + 7200s -> "2 hours ago" computed dynamically from now
         let tip_2h = Item::tooltip(&item, 8200.0).expect("tooltip");
         assert_eq!(tip_2h, "Body: Clear sky, temp +20, age 2 hours ago\nTest Credit");
+    }
+
+    /// A font without digits is chosen: the default one draws them, in its own measure.
+    #[test]
+    fn a_font_without_digits_is_passed_over_like_one_that_does_not_open() {
+        let root = sky_testbus::ScratchDir::new("weather-no-digits");
+        let diablo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf"));
+        // the same font with its character map under a tag nobody reads
+        let mut bytes = std::fs::read(diablo).expect("font");
+        let tag = bytes.windows(4).position(|w| w == b"cmap").expect("cmap");
+        bytes[tag..tag + 4].copy_from_slice(b"cmaq");
+        let no_digits = root.join("symbols.ttf");
+        std::fs::write(&no_digits, bytes).expect("write");
+        assert!(OutlineFont::open(&no_digits).expect("the font opens").glyph('0').is_none());
+        let colors = Colors { light: Rgb(255, 255, 255), warning: Rgb(255, 50, 0), text: Rgb(255, 255, 255), muted: Rgb(80, 80, 80) };
+        let look = |font: &Path| Look { font: Some(font.to_path_buf()), ..Look::DEFAULT };
+        let art = WeatherArt::new(&look(&no_digits), colors, 6, &root, diablo).expect("the default font");
+        assert_eq!(*art.metrics(), Metrics::new(&Look::DEFAULT, 6, None));
+        let own = WeatherArt::new(&look(diablo), colors, 6, &root, &no_digits).expect("the chosen font");
+        assert_ne!(own.metrics().digit_cell, art.metrics().digit_cell, "a chosen font has its own measure");
+        assert!(WeatherArt::new(&look(&no_digits), colors, 6, &root, &no_digits).is_none(), "no font is left");
     }
 }

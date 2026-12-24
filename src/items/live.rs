@@ -301,6 +301,9 @@ impl Live {
             let gap_inner = serde_json::from_str::<serde_json::Value>(theme_text).ok()?.get("panel_gap_inner")?.as_i64()?;
             WeatherArt::new(&WeatherLook::from_look(&look), WeatherColors::from_look(&look)?, gap_inner, &weather::icons_dir(&env)?, &weather::number_font(&env)?).map(Rc::new)
         })();
+        if self.weather_art.is_none() {
+            warn("weather", "colours or a font with digits");
+        }
         let file_cfg = present.then_some(&cfg);
         // of the theme this run was started with, like every other look here: `theme.json` is not read again
         let file_look = |kind: &str| theme.clone().map(|t| dclock::Look::from_parts(kind, t, file_cfg)).ok_or_else(|| "the theme is not readable".to_string());
