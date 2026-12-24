@@ -324,16 +324,18 @@ fn a_forecast_that_appears_for_another_place_is_told_once() {
     h.stop();
 }
 
+/// A forecast of the place `50.5 28.5`, `age` seconds old.
+fn forecast_here(temp: f64, age: f64) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&cache_text(temp, weather::wall_now() - age)).expect("json");
+    v["fetched_for"] = serde_json::json!([50.5, 28.5]);
+    v.to_string()
+}
+
 #[test]
 fn a_zone_that_could_not_be_set_is_tried_again_with_the_next_forecast_of_the_place() {
-    let forecast = |temp: f64, age: f64| {
-        let mut v: serde_json::Value = serde_json::from_str(&cache_text(temp, weather::wall_now() - age)).expect("json");
-        v["fetched_for"] = serde_json::json!([50.5, 28.5]);
-        v.to_string()
-    };
     let (_d, paths) = sandbox("placed-failed");
     put(&paths.location, "50.5 28.5\nFirst\n");
-    put(&paths.cache, &forecast(1.0, 30.0));
+    put(&paths.cache, &forecast_here(1.0, 30.0));
     let fake = Fake::new(None);
     let told = Arc::new(AtomicUsize::new(0));
     let t = Arc::clone(&told);
@@ -350,13 +352,74 @@ fn a_zone_that_could_not_be_set_is_tried_again_with_the_next_forecast_of_the_pla
     h.nudge();
     put(&paths.retry, &format!(r#"{{"next":{},"delay":15}}"#, weather::wall_now() + 900.0));
     count(1, "woken without a new forecast");
-    put(&paths.cache, &forecast(2.0, 20.0));
+    put(&paths.cache, &forecast_here(2.0, 20.0));
     temp(2);
     count(2, "the next forecast of the same place");
-    put(&paths.cache, &forecast(3.0, 10.0));
+    put(&paths.cache, &forecast_here(3.0, 10.0));
     temp(3);
     count(2, "the place is taken");
     h.stop();
+}
+
+#[test]
+fn a_forecast_that_names_no_zone_is_followed_again_with_the_next_one() {
+    let (_d, paths) = sandbox("placed-nozone");
+    put(&paths.location, "50.5 28.5\nFirst\n");
+    put(&paths.cache, &forecast_here(1.0, 30.0));
+    let fake = Fake::new(None);
+    let (told, followed) = channel();
+    let (h, _rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| {
+        told.send(()).expect("told");
+        Followed::NoZone
+    }));
+    followed.recv_timeout(Duration::from_secs(5)).expect("the forecast found at the start");
+    put(&paths.cache, &forecast_here(2.0, 20.0));
+    followed.recv_timeout(Duration::from_secs(5)).expect("the next forecast of the same place");
+    h.stop();
+}
+
+#[test]
+fn asking_to_follow_reaches_the_place_already_taken_and_a_failure_is_tried_again() {
+    let (_d, paths) = sandbox("asked");
+    put(&paths.location, "50.5 28.5\nFirst\n");
+    put(&paths.cache, &forecast_here(1.0, 30.0));
+    let fake = Fake::new(None);
+    let (told, followed) = channel();
+    let calls = AtomicUsize::new(0);
+    // "Auto" is off at the start and on when asked, and then the zone cannot be set
+    let (h, _rx) = start_placed(&paths, &fake, real_now(), Box::new(move |_| {
+        let outcome = if calls.fetch_add(1, Ordering::SeqCst) == 0 { Followed::Off } else { Followed::Failed("sudo".into()) };
+        told.send(()).expect("told");
+        outcome
+    }));
+    followed.recv_timeout(Duration::from_secs(5)).expect("the forecast found at the start");
+    let answer = weather::follow_zone(&paths).expect("a running worker");
+    assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(Followed::Failed("sudo".into())));
+    followed.try_recv().expect("followed for the asker");
+    assert!(followed.try_recv().is_err(), "once for one request");
+    put(&paths.cache, &forecast_here(2.0, 20.0));
+    followed.recv_timeout(Duration::from_secs(5)).expect("the next forecast of the same place");
+    h.stop();
+}
+
+#[test]
+fn asking_without_a_forecast_is_answered() {
+    let (_d, paths) = sandbox("asked-empty");
+    let fake = Fake::new(None);
+    let (h, _rx) = start_placed(&paths, &fake, real_now(), Box::new(|_| Followed::NoZone));
+    let answer = weather::follow_zone(&paths).expect("a running worker");
+    assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(Followed::NoZone));
+    h.stop();
+}
+
+#[test]
+fn asking_where_no_worker_runs_never_waits() {
+    let (_d, paths) = sandbox("asked-nobody");
+    assert!(weather::follow_zone(&paths).is_none());
+    let fake = Fake::new(None);
+    let (h, _rx) = start(&paths, &fake, real_now());
+    h.stop();
+    assert!(weather::follow_zone(&paths).is_none());
 }
 
 #[test]

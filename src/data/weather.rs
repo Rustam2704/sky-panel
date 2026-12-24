@@ -21,7 +21,7 @@ use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -644,8 +644,31 @@ pub fn wall_now() -> f64 {
 /// The internet came back and the worker has not looked yet: the moment (epoch seconds) of the last answer before the gap.
 type Returned = Arc<Mutex<Option<f64>>>;
 
-fn returned(online: &Mutex<Option<f64>>) -> std::sync::MutexGuard<'_, Option<f64>> {
-    online.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The way to a running worker for who has no [`Handle`] of it. The worker's thread owns it: it goes with the thread, also with one
+/// that panicked, and the senders left in it go with it, so that nobody waits for an answer that cannot come.
+struct Door {
+    wake: Arc<OwnedFd>,
+    paths: Paths,
+    /// who waits for the outcome of the next following of the place
+    asked: Mutex<Vec<mpsc::Sender<Followed>>>,
+}
+
+/// The doors of this process's workers, the newest last.
+static RUNNING: Mutex<Vec<Weak<Door>>> = Mutex::new(Vec::new());
+
+/// Asks the worker of these files to follow the place now ([`Source::placed`]), whatever it was told before: "Auto" was switched on.
+/// The outcome arrives on the channel; a worker that ends without giving it drops the sender. `None`: no worker of these files runs.
+pub fn follow_zone(paths: &Paths) -> Option<mpsc::Receiver<Followed>> {
+    let door = locked(&RUNNING).iter().rev().filter_map(Weak::upgrade).find(|door| door.paths == *paths)?;
+    let (answer, answered) = mpsc::channel();
+    locked(&door.asked).push(answer);
+    let _ = rustix::io::write(&*door.wake, &1u64.to_ne_bytes());
+    // `door` is let go here, before the caller waits: were the worker already gone, the sender goes with this last hold
+    Some(answered)
 }
 
 /// The worker's handle: `nudge` re-reads everything at once (after a screen wake), `stop` ends the thread.
@@ -669,7 +692,7 @@ impl Handle {
     pub fn back_online(&self, answered: Option<f64>) {
         let since = answered.unwrap_or(f64::NEG_INFINITY);
         // two gaps before the worker looks: the earlier one's failures count too
-        let mut online = returned(&self.online);
+        let mut online = locked(&self.online);
         *online = Some(online.map_or(since, |earlier| earlier.min(since)));
         drop(online);
         self.nudge();
@@ -721,9 +744,10 @@ pub struct Source {
     pub http: Box<dyn Http>,
     pub now: Arc<dyn Fn() -> f64 + Send + Sync>,
     /// Called when a forecast of the place appears where there was none of it, whoever fetched it (this worker, the menu's search,
-    /// the menu opened after a failed request) and once for the forecast found at the start: the zone of "Auto" follows here and
-    /// nowhere else (`zone_auto::follow`). After [`Followed::Failed`] the place is not taken yet: the next new forecast of it (a new
-    /// `fetched` stamp) calls again, a wake-up without one does not.
+    /// the menu opened after a failed request), once for the forecast found at the start, and whenever [`follow_zone`] asks, with or
+    /// without a forecast: the zone of "Auto" follows here and nowhere else (`zone_auto::follow`). After [`Followed::Failed`] or
+    /// [`Followed::NoZone`] the place is not taken yet: the next new forecast of it (a new `fetched` stamp) calls again, a wake-up
+    /// without one does not.
     pub placed: Box<dyn Fn(&Paths) -> Followed + Send>,
 }
 
@@ -747,8 +771,14 @@ pub fn spawn(source: Source, notify: Box<dyn Fn(Snapshot) + Send>) -> io::Result
     let wake = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?);
     let stop = Arc::new(AtomicBool::new(false));
     let online = Returned::default();
-    let (w, s, o) = (Arc::clone(&wake), Arc::clone(&stop), Arc::clone(&online));
-    let join = std::thread::Builder::new().name("weather".into()).spawn(move || run(source, notify, &ino, &w, &s, &o))?;
+    let door = Arc::new(Door { wake: Arc::clone(&wake), paths: source.paths.clone(), asked: Mutex::default() });
+    let entry = Arc::downgrade(&door);
+    let (s, o) = (Arc::clone(&stop), Arc::clone(&online));
+    let join = std::thread::Builder::new().name("weather".into()).spawn(move || run(source, notify, &ino, &door, &s, &o))?;
+    let mut running = locked(&RUNNING);
+    running.retain(|door| door.strong_count() > 0);
+    running.push(entry);
+    drop(running);
     Ok(Handle { wake, online, stop, join: Some(join) })
 }
 
@@ -782,21 +812,24 @@ fn sleep_until(due: Option<f64>, now: &dyn Fn() -> f64, ino: &OwnedFd, wake: &Ow
     }
 }
 
-fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake: &OwnedFd, stop: &AtomicBool, online: &Mutex<Option<f64>>) {
+fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, door: &Door, stop: &AtomicBool, online: &Mutex<Option<f64>>) {
     let Source { paths, http, now, placed } = source;
     let names_owned = [file_name(&paths.cache), file_name(&paths.retry), file_name(&paths.lock)];
     let names: Vec<&str> = names_owned.iter().map(String::as_str).collect();
     let mut last: Option<Snapshot> = None;
     let mut last_attempt = f64::NEG_INFINITY;
-    // the forecast `placed` was last told of: its place, its `fetched` stamp and whether following it failed
+    // the forecast `placed` was last told of: its place, its `fetched` stamp and whether following it is settled (not after a zone
+    // that could not be set or a forecast that names none)
     let mut told: Option<(Option<Value>, Option<Value>, bool)> = None;
     // the internet came back and it is not known yet whether a request failed in the gap
     let mut gap: Option<f64> = None;
     while !stop.load(Ordering::SeqCst) {
         let t = now();
-        if let Some(since) = returned(online).take() {
+        if let Some(since) = locked(online).take() {
             gap = Some(gap.map_or(since, |earlier| earlier.min(since)));
         }
+        // taken before the files are read: what the asker wrote before asking is seen
+        let asked = std::mem::take(&mut *locked(&door.asked));
         // asked before the files are read: a request that is over has left its record
         let under_way = gap.is_some() && fetching(&paths);
         let state = State::load(&paths);
@@ -805,14 +838,22 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
             notify(snap.clone());
             last = Some(snap);
         }
-        match state.forecast_place() {
-            None => told = None,
-            Some(place) => {
-                let fetched = state.cache.as_ref().and_then(|data| data.get("fetched").cloned());
-                if told.as_ref().is_none_or(|(at, stamp, failed)| *at != place || (*failed && *stamp != fetched)) {
-                    let failed = matches!(placed(&paths), Followed::Failed(_));
-                    told = Some((place, fetched, failed));
-                }
+        let place = state.forecast_place();
+        let fetched = state.cache.as_ref().and_then(|data| data.get("fetched").cloned());
+        let news = place.as_ref().is_some_and(|place| {
+            told.as_ref().is_none_or(|(at, stamp, settled)| at != place || (!*settled && *stamp != fetched))
+        });
+        if place.is_none() {
+            told = None;
+        }
+        if news || !asked.is_empty() {
+            let followed = placed(&paths);
+            if let Some(place) = place {
+                told = Some((place, fetched, !matches!(followed, Followed::Failed(_) | Followed::NoZone)));
+            }
+            for asker in asked {
+                // an asker that left wants no answer
+                let _ = asker.send(followed.clone());
             }
         }
         // The original's run: `(age is None or age > 900) and now >= retry.next and not fetching()` -> a detached fetch.
@@ -851,7 +892,7 @@ fn run(source: Source, notify: Box<dyn Fn(Snapshot) + Send>, ino: &OwnedFd, wake
         if let Some(s) = state.stale_due(t) {
             due = Some(due.map_or(s, |d| d.min(s)));
         }
-        sleep_until(due, &*now, ino, wake, &names);
+        sleep_until(due, &*now, ino, &door.wake, &names);
     }
 }
 

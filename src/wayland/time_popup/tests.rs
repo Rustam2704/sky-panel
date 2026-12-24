@@ -274,11 +274,20 @@ fn time_popup_pictures() {
 /// marked; a zone chosen by hand ends it.
 #[test]
 fn auto_follows_the_weather_place_and_a_hand_choice_ends_it() {
+    struct NoNet;
+    impl weather::Http for NoNet {
+        fn get(&self, _: &str) -> Result<Vec<u8>, String> { Err("offline".into()) }
+    }
     let dir = crate::scratch::ScratchDir::new("tests-254");
     let place = weather::Paths::new(dir.join("cache/panel-weather.json"), dir.join("config/weather"));
     std::fs::create_dir_all(dir.join("cache")).expect("dir");
     std::fs::write(&place.cache, r#"{"timezone":"Europe/Warsaw","fetched":1.0,"current":{"weather_code":3,"temperature_2m":1.0,"apparent_temperature":0.0},"daily":{"temperature_2m_min":[0.0],"temperature_2m_max":[2.0]}}"#).expect("cache");
     let (mut menu, fake, wake) = setup(false);
+    // the zone is the weather worker's to set: the menu asks it
+    let runner = Arc::clone(&fake);
+    let placed = Box::new(move |paths: &weather::Paths| zone_auto::follow(paths, &*runner));
+    let source = weather::Source { paths: place.clone(), http: Box::new(NoNet), now: Arc::new(weather::wall_now), placed };
+    let worker = weather::spawn(source, Box::new(|_| {})).expect("worker");
     menu.place = Some(place.clone());
     menu.opened();
     wait(&mut menu, &wake);
@@ -301,6 +310,7 @@ fn auto_follows_the_weather_place_and_a_hand_choice_ends_it() {
     wait(&mut menu, &wake);
     assert!(!zone_auto::is_on(&place));
     assert!(!menu.auto);
+    worker.stop();
 }
 
 /// The gallery of the dropdown menus (`wayland::gallery`): the main page and the page of the time zones.

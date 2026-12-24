@@ -338,13 +338,17 @@ impl Service {
     /// The job, then a state read -> [`Event::Finished`].
     pub fn start(&self, job: Job) { self.spawn("time-menu-job", move |runner| Event::Finished(run_job(runner, job))); }
 
-    /// "Auto" on: the flag file, then the zone of the weather place ([`zone_auto::follow`](crate::data::zone_auto::follow)), then
-    /// a state read -> [`Event::Auto`]. A failed flag write is [`Followed::Failed`](crate::data::zone_auto::Followed::Failed).
+    /// "Auto" on: the flag file, then the weather worker is asked to follow its place
+    /// ([`weather::follow_zone`](crate::data::weather::follow_zone)) and answers with the outcome, then a state read ->
+    /// [`Event::Auto`]. A failed flag write, or no worker to answer, is
+    /// [`Followed::Failed`](crate::data::zone_auto::Followed::Failed).
     pub fn auto_on(&self, paths: crate::data::weather::Paths) {
+        use crate::data::weather;
         use crate::data::zone_auto::{self, Followed};
         self.spawn("time-menu-auto", move |runner| {
             let followed = match zone_auto::set(&paths, true) {
-                Ok(()) => zone_auto::follow(&paths, runner),
+                Ok(()) => weather::follow_zone(&paths).and_then(|answer| answer.recv().ok())
+                    .unwrap_or_else(|| Followed::Failed("the weather is not running".into())),
                 Err(e) => Followed::Failed(e.to_string()),
             };
             Event::Auto(followed, read_state(runner))
@@ -499,6 +503,22 @@ mod tests {
         assert_eq!(fake.seen(), [state_argv()]);
         let failed = Fake::new(vec![(state_argv(), output(1, FULL, "boom"))]);
         assert_eq!(one_event(failed, Service::read), Event::State(State::unknown()));
+    }
+
+    #[test]
+    fn auto_on_leaves_following_to_the_weather_worker() {
+        use crate::data::weather::Paths;
+        use crate::data::zone_auto::{self, Followed};
+        let dir = crate::scratch::ScratchDir::new("src-data-time-menu-auto");
+        let paths = Paths::new(dir.join("cache/panel-weather.json"), dir.join("config/weather"));
+        std::fs::create_dir_all(dir.join("cache")).expect("dir");
+        // a forecast with a zone, another than the system's: whoever follows it here would run `sudo`
+        std::fs::write(&paths.cache, r#"{"timezone":"Europe/Warsaw","fetched":1.0,"current":{"weather_code":3,"temperature_2m":1.0,"apparent_temperature":0.0},"daily":{"temperature_2m_min":[0.0],"temperature_2m_max":[2.0]}}"#).expect("cache");
+        let fake = Fake::new(vec![(state_argv(), output(0, FULL, ""))]);
+        let event = one_event(Arc::clone(&fake), |s| s.auto_on(paths.clone()));
+        assert_eq!(event, Event::Auto(Followed::Failed("the weather is not running".into()), parse_state(FULL)));
+        assert_eq!(fake.seen(), [state_argv()]);
+        assert!(zone_auto::is_on(&paths));
     }
 
     #[test]
