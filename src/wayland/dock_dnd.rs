@@ -47,10 +47,11 @@ use crate::log;
 /// `activationTimer.interval` (`MouseHandler.qml:151`).
 pub const ACTIVATION_DELAY: Duration = Duration::from_millis(250);
 
-/// What is under the drag: a dock slot (the panel by id and the key of its mouse area) or a row of the open window list (its window).
+/// What is under the drag: a dock slot (the panel by id, the key of its mouse area, which names a place, and the row that is there now)
+/// or a row of the open window list (its window).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cell {
-    Slot { panel: u32, area_key: String },
+    Slot { panel: u32, area_key: String, slot: Option<Key> },
     Row { uuid: String },
 }
 
@@ -139,8 +140,8 @@ pub fn drag_activation(rows: &[TopRow], desktop_ids: &[String], slot: Option<&Ke
 pub struct DockDnd {
     manager: Option<DataDeviceManagerState>,
     device: Option<(DataDevice, wl_seat::WlSeat)>,
-    /// the surface the drag is over (a panel's, a dock list's, a tray popup's)
-    surface: Option<WlSurface>,
+    /// the surface the drag is over (a panel's, a dock list's, a tray popup's) and where on it
+    at: Option<(WlSurface, (f64, f64))>,
     hover: DragHover,
     timer: Option<RegistrationToken>,
     /// what the current offer was last answered: `Some(application URL)` = taken as `text/uri-list` / copy
@@ -187,8 +188,15 @@ impl App {
     /// The drag is at `pos` over `surface`: the hover goes to the surface as the pointer's, and the slot under it (if any) arms the timer.
     fn dnd_at(&mut self, surface: WlSurface, pos: (f64, f64), ev: Ev) {
         self.deliver(&surface, Source::Pointer, ev);
+        self.dnd.at = Some((surface, pos));
+        self.dnd_follow();
+    }
+
+    /// What the drag is over now: after its own motion, and after the slots or the rows moved under a drag that rests (a window opened or
+    /// closed), when the drop and the timer are the new one's.
+    pub(crate) fn dnd_follow(&mut self) {
+        let Some((surface, pos)) = self.dnd.at.clone() else { return };
         let cell = self.dnd_cell(&surface, pos);
-        self.dnd.surface = Some(surface);
         self.dnd_answer(cell.as_ref());
         let arm = self.dnd.hover.over(cell);
         self.dnd_arm(arm);
@@ -200,7 +208,7 @@ impl App {
         let Some(offer) = self.dnd_offer() else { return };
         let urls = offer.with_mime_types(offers_urls);
         let want = match cell {
-            Some(Cell::Slot { panel, area_key }) if urls => self.dnd_slot(*panel, area_key).and_then(|(_, target, slot)| drop_app(self.dock.rows_of(&target), slot.as_ref())),
+            Some(Cell::Slot { panel, area_key, .. }) if urls => self.dnd_slot(*panel, area_key).and_then(|(_, target, slot)| drop_app(self.dock.rows_of(&target), slot.as_ref())),
             _ => None,
         };
         if self.dnd.taken.as_ref() == Some(&want) {
@@ -233,13 +241,13 @@ impl App {
         let at = self.panels.iter().position(|p| p.surface() == surface)?;
         let panel = &self.panels[at];
         let area = panel.areas().iter().rposition(|a| a.contains(pos))?;
-        self.dock_area(at, area)?;
-        Some(Cell::Slot { panel: panel.id, area_key: panel.areas()[area].key.clone() })
+        let (_, slot) = self.dock_area(at, area)?;
+        Some(Cell::Slot { panel: panel.id, area_key: panel.areas()[area].key.clone(), slot })
     }
 
     /// The drag left, dropped, or its device is gone: the hover ends where it was and the timer goes.
     fn dnd_end(&mut self) {
-        if let Some(surface) = self.dnd.surface.take() {
+        if let Some((surface, _)) = self.dnd.at.take() {
             self.deliver(&surface, Source::Pointer, Ev::Leave);
         }
         let arm = self.dnd.hover.end();
@@ -278,7 +286,7 @@ impl App {
                 log::info("dock-drag-hover", &[("row", &uuid), ("activate", &done.to_string())]);
                 return;
             }
-            Cell::Slot { panel, area_key } => (panel, area_key),
+            Cell::Slot { panel, area_key, .. } => (panel, area_key),
         };
         let Some((at, target, slot)) = self.dnd_slot(panel, &area_key) else { return };
         let ids = self.dock_ids();
@@ -347,7 +355,7 @@ impl DataDeviceHandler for App {
     }
 
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
-        let Some(surface) = self.dnd.surface.clone() else { return };
+        let Some((surface, _)) = self.dnd.at.clone() else { return };
         self.dnd_at(surface, (x, y), Ev::Motion((x, y)));
     }
 
@@ -375,7 +383,17 @@ mod tests {
     use super::*;
 
     fn cell(n: usize) -> Option<Cell> {
-        Some(Cell::Slot { panel: 1, area_key: format!("dock-{n}") })
+        Some(Cell::Slot { panel: 1, area_key: format!("dock-{n}"), slot: Some(format!("w:{n}")) })
+    }
+
+    #[test]
+    fn another_row_in_the_same_place_is_another_cell() {
+        let mut h = DragHover::default();
+        h.over(cell(1));
+        // a window opened to the left: the same place of the panel holds the row that stood before it
+        let shifted = Some(Cell::Slot { panel: 1, area_key: "dock-1".into(), slot: Some("w:0".into()) });
+        assert_eq!(h.over(shifted.clone()), Arm::Start);
+        assert_eq!(h.cell(), shifted.as_ref());
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use super::kit::scale::{BUTTON, BUTTON_TEXT_INSET, GAP, GROUP, INSET, OPTICAL, PAD, ROW, ROW2};
 use super::kit::{ButtonKind, R, RowIcon, inside, row_plate};
 use super::{Edit, Expanded};
-use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, ReceiveMode};
+use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, DeviceMethod, ReceiveMode};
 use crate::data::strings::Strings;
 use crate::data::wifi_menu::{SavedKey, SecurityType, WifiRow, WifiRowKey, WifiSnapshot, WifiState, status_line};
 use crate::render::menu_icons::{Glyph, Slot, signal_bars};
@@ -605,13 +605,20 @@ fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
         let has_pair = pair != "net.bt.pair";
         let mut row_y = 0.0;
         for device in &bt.devices {
-            let (state, tone) = if device.connected { (s.t("net.bt.connected"), Tone::Light) } else { (s.t(if device.paired { "net.bt.paired" } else { "net.bt.new" }), Tone::Secondary) };
+            let busy = bt.busy.iter().find(|(path, _)| *path == device.path).map(|(_, method)| *method);
+            // at work: the words and the tones of a network's row
+            let (state, tone) = match busy {
+                Some(DeviceMethod::Disconnect) => (s.t("net.row.disconnecting"), Tone::Muted),
+                Some(DeviceMethod::Connect | DeviceMethod::Pair) => (s.t("net.row.connecting"), Tone::Light),
+                None if device.connected => (s.t("net.bt.connected"), Tone::Light),
+                None => (s.t(if device.paired { "net.bt.paired" } else { "net.bt.new" }), Tone::Secondary),
+            };
             let name = if device.name.is_empty() { s.t("net.bt.unknown_device") } else { device.name.as_str() };
-            let button_here = device.paired || has_pair;
+            let button_here = device.paired || (has_pair && busy.is_none());
             scene.rows.push(Item { rect: plate(row_y, ROW2), draw: Draw::Device { icon: device.icon.clone(), name: name.to_string(), state: state.to_string(), tone, connected: device.connected, reserve: if button_here { reserve } else { 0.0 } }, hit: Some(Hit::BtDevice(device.path.clone())) });
             if device.paired {
                 scene.rows.push(ghost_right(s.t("net.bt.forget"), row_y, ROW2, Hit::BtForget(device.path.clone())));
-            } else if has_pair {
+            } else if button_here {
                 scene.rows.push(ghost_right(pair, row_y, ROW2, Hit::BtPair(device.path.clone())));
             }
             row_y += ROW2 + GAP;

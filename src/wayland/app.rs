@@ -693,7 +693,7 @@ impl App {
             self.close_own_menu();
         }
         self.act(at, &effects);
-        self.dock_effects(at, &effects, ev);
+        self.dock_effects(at, src, &effects, ev);
         self.surfaces_effects(id, &effects, ev);
         let output = self.panels[at].output_name.clone();
         for action in actions {
@@ -916,7 +916,7 @@ impl App {
         // the hover that ended with the device is a leave for the tooltip too (`hoverLeaveEvent` cancels its show timer)
         for (id, fx) in ended {
             // and for the dock: the window list hides
-            if let Some(at) = self.panels.iter().position(|p| p.id == id) { self.dock_effects(at, &fx, Ev::Leave); }
+            if let Some(at) = self.panels.iter().position(|p| p.id == id) { self.dock_effects(at, src, &fx, Ev::Leave); }
             self.surfaces_effects(id, &fx, Ev::Cancel);
         }
         self.dock_source_gone(src);

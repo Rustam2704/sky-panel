@@ -139,16 +139,20 @@ pub struct MenuEntry {
 /// "Unpin from panel" only when the instance `allowPin` (`menu.pinned = allowPin && launcherPosition(url) >= 0`); and, for a slot that is not a
 /// launcher (`menu.running = !slot.isLauncher`), a separator and "Close".
 pub fn menu_entries(row: &TopRow, allow_pin: bool) -> Vec<MenuEntry> {
-    let mut out = vec![MenuEntry { id: MenuId::NewWindow, label: "New window", icon: "window-new" }];
-    if allow_pin {
-        if row.pinned {
-            out.push(MenuEntry { id: MenuId::Unpin, label: "Unpin from panel", icon: "window-unpin" });
-        } else {
-            out.push(MenuEntry { id: MenuId::Pin, label: "Pin to panel", icon: "window-pin" });
+    let mut out = Vec::new();
+    // a window that belongs to no installed program (`window_url_from_metadata` found none) has nothing to start or to pin
+    if crate::data::launchers::valid_url(&row.launcher_url) {
+        out.push(MenuEntry { id: MenuId::NewWindow, label: "New window", icon: "window-new" });
+        if allow_pin {
+            if row.pinned {
+                out.push(MenuEntry { id: MenuId::Unpin, label: "Unpin from panel", icon: "window-unpin" });
+            } else {
+                out.push(MenuEntry { id: MenuId::Pin, label: "Pin to panel", icon: "window-pin" });
+            }
         }
     }
     if !row.is_launcher {
-        out.push(MenuEntry { id: MenuId::Separator, label: "", icon: "" });
+        if !out.is_empty() { out.push(MenuEntry { id: MenuId::Separator, label: "", icon: "" }); }
         out.push(MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" });
     }
     out
@@ -377,6 +381,9 @@ mod tests {
         running.pinned = true;
         assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Unpin, MenuId::Separator, MenuId::Close]);
         assert_eq!(ids(&running, false), [MenuId::NewWindow, MenuId::Separator, MenuId::Close], "Telegram: no pin");
+        let mut foreign = running.clone();
+        (foreign.pinned, foreign.launcher_url) = (false, String::new());
+        assert_eq!(ids(&foreign, true), [MenuId::Close], "a window of no installed program: nothing to start, nothing to pin");
         let mut l = launcher(1, "gimp");
         l.pinned = true;
         assert_eq!(ids(&l, true), [MenuId::NewWindow, MenuId::Unpin], "a launcher has no Close and no separator");

@@ -307,6 +307,7 @@ fn a_second_click_on_a_device_being_paired_leaves_its_code() {
     *fake.hold_pair.lock().unwrap() = Some(gate);
     handle.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
     wait_actions(&fake, 1);
+    wait_for(&handle, |s| s.busy == [("/org/bluez/hci0/Mouse".to_string(), DeviceMethod::Pair)]);
     handle.command(BtCommand::Device("/org/bluez/hci0/Mouse".into()));
     // the scan is asked for after the click: with it answered, the click was looked at
     handle.command(BtCommand::Scan);
@@ -314,7 +315,7 @@ fn a_second_click_on_a_device_being_paired_leaves_its_code() {
     assert!(matches!(actions[1], BtAction::StartDiscovery { .. }), "{actions:?}");
     assert_eq!(handle.snapshot().prompt, Some(BtPrompt::Pin("0451".into())));
     release.send(()).unwrap();
-    wait_for(&handle, |s| s.prompt.is_none());
+    wait_for(&handle, |s| s.prompt.is_none() && s.busy.is_empty());
 }
 
 /// The switch pressed twice: BlueZ gets one change after the other, and the last one is what the person wanted.
@@ -453,7 +454,7 @@ fn scan_completion_after_close_stops_unconfirmed_discovery() {
         power_wish: None,
         power_asked: None,
         power_done: false,
-        pairing: Vec::new(),
+        busy: Vec::new(),
         subscriber_active: false,
         subscriber_retrying: false,
         subscriber_failed: false,

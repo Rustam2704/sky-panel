@@ -411,6 +411,8 @@ impl TrayCtl {
                 let key = data.key.clone();
                 let known = self.items.contains_key(&key) || self.model.entries().iter().any(|e| e.service == key);
                 let entry = data.entry();
+                // told again as it was (a program that announces the same icon with every message): nothing to draw
+                if self.items.get(&key).is_some_and(|old| *old == *data) { return None; }
                 let hidden = TrayModel::is_hidden_id(&entry.id);
                 let newly_hidden = self.hidden_changed(&key, &entry.id, hidden);
                 let state = match (known, hidden) {
@@ -1441,7 +1443,10 @@ mod tests {
     fn host_facts_feed_the_model_and_hidden_ids_never_show() {
         let mut t = TrayCtl::new("{}", &SessionConfig::default());
         assert!(matches!(t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI"))), Some(TrayEvent::Added(_))));
-        assert!(matches!(t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI"))), Some(TrayEvent::Changed(_))));
+        assert_eq!(t.host_event(HostEvent::Item(data("Steam", ":1.1/SNI"))), None, "the same again");
+        let mut titled = data("Steam", ":1.1/SNI");
+        titled.title = "Steam: 2 messages".into();
+        assert!(matches!(t.host_event(HostEvent::Item(titled)), Some(TrayEvent::Changed(_))));
         assert_eq!(t.entries_ref().len(), 1);
         // a known hidden id: the model drops it (D4: hidden as today), no item data is kept
         t.host_event(HostEvent::Item(data("zoom", ":1.2/SNI")));

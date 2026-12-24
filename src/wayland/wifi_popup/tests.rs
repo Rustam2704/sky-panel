@@ -319,7 +319,7 @@ fn only_networks_in_range_or_in_use_are_listed_and_off_says_so_once() {
 
 #[test]
 fn the_bluetooth_page_has_the_python_tabs_controls() {
-    use crate::data::bluetooth_menu::{BtPrompt, BtStatus};
+    use crate::data::bluetooth_menu::{BtPrompt, BtStatus, DeviceMethod};
     let devices = vec![bt_device("Headphones", "audio-headset", true, true), bt_device("Mouse", "input-mouse", false, false)];
     let scene = bt_scene(&bt_on(devices), &Edit::default());
     for hit in [Hit::Tab(Tab::Wifi), Hit::Gear, Hit::BtSwitch, Hit::BtRefresh, Hit::BtDevice("/dev/Headphones".into()), Hit::BtForget("/dev/Headphones".into()), Hit::BtDevice("/dev/Mouse".into()), Hit::BtPair("/dev/Mouse".into())] {
@@ -328,6 +328,15 @@ fn the_bluetooth_page_has_the_python_tabs_controls() {
     assert!(scene.rows.iter().all(|i| i.hit != Some(Hit::BtForget("/dev/Mouse".into()))), "only a paired device can be forgotten");
     let texts: Vec<(&str, &str)> = scene.rows.iter().filter_map(|i| match &i.draw { Draw::Device { name, state, .. } => Some((name.as_str(), state.as_str())), _ => None }).collect();
     assert_eq!(texts, [("Headphones", "Connected"), ("Mouse", "New")]);
+    // a click is at work: the row says what it does, in the words of a network's row, and "Pair" is not offered again
+    let at_work = BtSnapshot {
+        busy: vec![("/dev/Headphones".into(), DeviceMethod::Disconnect), ("/dev/Mouse".into(), DeviceMethod::Pair)],
+        ..bt_on(vec![bt_device("Headphones", "audio-headset", true, true), bt_device("Mouse", "input-mouse", false, false)])
+    };
+    let busy = bt_scene(&at_work, &Edit::default());
+    let states: Vec<&str> = busy.rows.iter().filter_map(|i| match &i.draw { Draw::Device { state, .. } => Some(state.as_str()), _ => None }).collect();
+    assert_eq!(states, ["Disconnecting…", "Connecting…"]);
+    assert!(busy.rows.iter().all(|i| i.hit != Some(Hit::BtPair("/dev/Mouse".into()))));
     // off: the status says so, nothing to scan, no rows
     let off = BtSnapshot { powered: false, ..bt_on(vec![bt_device("x", "phone", true, false)]) };
     let scene = bt_scene(&off, &Edit::default());

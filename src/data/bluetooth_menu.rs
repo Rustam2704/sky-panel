@@ -171,6 +171,8 @@ pub struct BtSnapshot {
     /// The user's wish while the action and its following read are pending.
     pub pending_power: Option<bool>,
     pub devices: Vec<BtDevice>,
+    /// The devices a click is working on, and what it asked of them.
+    pub busy: Vec<(String, DeviceMethod)>,
     pub receive: Option<ReceiveMode>,
     pub status: BtStatus,
     pub prompt: Option<BtPrompt>,
@@ -210,8 +212,8 @@ enum Did {
     Power(bool),
     Scan,
     Service,
-    /// the pairing of the device at this path: the code shown for it goes with its answer
-    Pair(String),
+    /// a click on the device at this path: it was asked to pair, to connect or to go
+    Device(String),
     Other,
 }
 
@@ -229,7 +231,7 @@ impl BtHandle {
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (worker_tx, worker_latest, worker_gone) = (tx.clone(), Arc::clone(&latest), Arc::clone(&gone));
         thread::spawn(move || match connect() {
-            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, pairing: Vec::new(), prompt: None, agent: false, scan_until: None, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
+            Ok(bus) => Worker { bus, tx: worker_tx, latest: worker_latest, wake, data: BtData::default(), visible: false, changed: true, status: BtStatus::None, read_failed: false, power_wish: None, power_asked: None, power_done: false, busy: Vec::new(), prompt: None, agent: false, scan_until: None, subscriber_active: false, subscriber_retrying: false, subscriber_failed: false }.run(rx),
             Err(error) => {
                 crate::log::error("bluetooth-menu", &[("state", "bus-failed"), ("error", &error)]);
                 worker_gone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -272,9 +274,9 @@ struct Worker {
     /// of them could reach BlueZ the wrong way round.
     power_asked: Option<bool>,
     power_done: bool,
-    /// The devices being paired. A second click on one of them asks for nothing: BlueZ would refuse it, and the refusal would take away
-    /// the code that is shown for the first.
-    pairing: Vec<String>,
+    /// The devices a click is working on: their rows say so, and a second click on one of them asks for nothing (BlueZ would refuse a
+    /// second pairing, and the refusal would take away the code that is shown for the first).
+    busy: Vec<(String, DeviceMethod)>,
     subscriber_active: bool,
     subscriber_retrying: bool,
     subscriber_failed: bool,
@@ -436,10 +438,13 @@ impl Worker {
                     }
                     self.power_done = true;
                 }
-                if let Did::Pair(device) = &what {
-                    self.pairing.retain(|path| path != device);
-                    // a code that was only shown (typed on the other device) has done its work; BlueZ sends no `Cancel` for it
-                    if self.pairing.is_empty() && self.prompt.as_ref().is_some_and(|(p, _)| !p.asks()) { self.prompt = None; }
+                if let Did::Device(device) = &what {
+                    let paired = self.busy.iter().any(|(path, method)| path == device && *method == DeviceMethod::Pair);
+                    self.busy.retain(|(path, _)| path != device);
+                    // a code that was only shown (typed on the other device) goes with the answer of its pairing; BlueZ sends no `Cancel`
+                    // for it
+                    let another = self.busy.iter().any(|(_, method)| *method == DeviceMethod::Pair);
+                    if paired && !another && self.prompt.as_ref().is_some_and(|(p, _)| !p.asks()) { self.prompt = None; }
                 }
                 match result {
                     // `_done`: a second Refresh while scanning is not an error
@@ -500,8 +505,8 @@ impl Worker {
             }
             BtCommand::Device(path) => {
                 let Some(device) = self.data.devices.iter().find(|d| d.path == path) else { return };
+                if self.busy.iter().any(|(busy, _)| *busy == path) { return; }
                 let method = device_method(device);
-                if method == DeviceMethod::Pair && self.pairing.contains(&path) { return; }
                 // the message of an earlier attempt is not about this one
                 if matches!(self.status, BtStatus::Error(_) | BtStatus::AgentUnavailable) { self.status = BtStatus::None; }
                 if method == DeviceMethod::Pair && !self.agent {
@@ -512,12 +517,8 @@ impl Worker {
                 if method != DeviceMethod::Disconnect {
                     actions.push(BtAction::Trust { path: path.clone() });
                 }
-                if method == DeviceMethod::Pair {
-                    self.pairing.push(path.clone());
-                    self.spawn(Did::Pair(path), actions);
-                } else {
-                    self.spawn(Did::Other, actions);
-                }
+                self.busy.push((path.clone(), method));
+                self.spawn(Did::Device(path), actions);
             }
             BtCommand::Forget(path) => {
                 if let Some(adapter) = adapter {
@@ -546,6 +547,7 @@ impl Worker {
             powered: self.data.powered,
             pending_power: self.power_wish,
             devices: if self.data.powered { self.data.devices.clone() } else { Vec::new() },
+            busy: self.busy.clone(),
             receive: self.data.receive,
             status: self.status.clone(),
             prompt: self.prompt.as_ref().map(|(p, _)| p.clone()),
