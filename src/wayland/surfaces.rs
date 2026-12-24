@@ -724,9 +724,8 @@ impl Surfaces {
     fn show(&mut self, owner: &Owner, cx: &mut Cx<'_, '_>) {
         if !self.try_show(owner, cx, false) {
             log::warn("tooltip", &[("state", "show-failed"), ("item", &owner.key)]);
-            self.model.show_failed();
-            let live = self.live.hidden();
-            self.live_act(live);
+            let acts = self.model.show_failed();
+            self.run(acts, cx);
         }
     }
 
@@ -842,8 +841,7 @@ impl Surfaces {
             Follow::Redraw(owner) => {
                 if !self.try_show(&owner, cx, true) {
                     log::warn("tooltip", &[("state", "refresh-failed"), ("item", &owner.key)]);
-                    self.model.show_failed();
-                    let acts = vec![Act::CancelHide, Act::Hide];
+                    let acts = self.model.show_failed();
                     self.run(acts, cx);
                 }
             }

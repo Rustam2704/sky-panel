@@ -157,10 +157,13 @@ impl TipModel {
     }
 
     /// A `Show` could not make a window (no text, no geometry, no font, no buffer): nobody owns a dialog, nothing is visible, and
-    /// the next hover waits for the full delay again (review R-25).
-    pub fn show_failed(&mut self) {
+    /// the next hover waits for the full delay again (review R-25). The window of an earlier owner may still be up (a show at once on
+    /// the next item, a redraw): it goes too, since a model that sees nothing would never hide it.
+    #[must_use]
+    pub fn show_failed(&mut self) -> Vec<Act> {
         self.owner = None;
         self.visible = false;
+        vec![Act::CancelHide, Act::Hide]
     }
 
     /// The panel of the owner went away: the dialog goes with it.
@@ -636,9 +639,22 @@ mod tests {
         m.shown();
         assert!(m.visible());
         // R-25: a show that made no window leaves nothing behind: the next enter waits the full delay
-        m.show_failed();
+        assert_eq!(m.show_failed(), vec![Act::CancelHide, Act::Hide]);
         assert!(!m.visible() && m.owner().is_none());
         assert_eq!(m.enter(who("gpu"), true), vec![Act::ArmShow(700)]);
+    }
+
+    #[test]
+    fn a_failed_show_on_the_next_item_takes_the_previous_window_down() {
+        let mut m = TipModel::new(DELAY_MS);
+        m.show_fired(who("gpu"));
+        m.shown();
+        assert_eq!(m.leave(&who("gpu")), vec![Act::ArmHide(200), Act::CancelShow]);
+        assert_eq!(m.enter(who("cpu"), true), vec![Act::CancelHide, Act::Show(who("cpu"))]);
+        // the hide timer is already stopped and the window of "gpu" is still up: the failure itself has to hide it
+        assert_eq!(m.show_failed(), vec![Act::CancelHide, Act::Hide]);
+        assert!(!m.visible() && m.owner().is_none());
+        assert_eq!(m.enter(who("cpu"), true), vec![Act::ArmShow(700)]);
     }
 
     // parity: TIP-001
