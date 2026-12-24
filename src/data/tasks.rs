@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use crate::data::appdata::{app_data_from_url, proc_info, url_of_process, window_url_from_metadata, without_query, AppData, ProcInfo, ServiceDb};
 use crate::data::launchers::Entry;
 use crate::data::windows::{state, Model, Rect, Screen, Startup, Window};
+use crate::render::icons::FALLBACK_ICON;
 
 pub type Key = String;
 
@@ -237,8 +238,11 @@ impl Source {
             r.app_name = app.name.clone();
             r.launcher_url = app.url.clone();
             r.title = w.title.clone();
-            // `Private::icon`: the app data icon, else the window's own
-            r.icon = app.icon.clone().or_else(|| (!w.themed_icon.is_empty()).then(|| w.themed_icon.clone()));
+            // `Private::icon`: the app data icon, else the window's own by its name. A window with neither (X11 without a .desktop file:
+            // KWin has only its picture and says so with an empty name) gets the icon an unknown name gets; the picture itself
+            // (`org_kde_plasma_window.get_icon`) is not read
+            let own = (!w.themed_icon.is_empty()).then(|| w.themed_icon.clone());
+            r.icon = app.icon.clone().or(own).or_else(|| Some(FALLBACK_ICON.to_string()));
             r.active = model.is_active(&w.uuid);
             r.minimized = w.state & state::MINIMIZED != 0;
             r.demanding = model.demands_attention(w);
@@ -1481,5 +1485,30 @@ mod tests {
         assert!(drag(&mut m, 0, 2));
         assert_eq!(names(&m), ["W:okular 2", "G:kitty", "W:gimp 1"]);
         assert_eq!(m.sort_map(), &["w:2", "w:3", "w:4", "w:1"], "group members must remain contiguous in sort_map after move");
+    }
+
+    /// An X11 window without a .desktop file: KWin has only its picture and sends an empty icon name.
+    #[test]
+    fn a_window_without_any_icon_name_gets_the_fallback_icon() {
+        use crate::data::windows::{Event, WindowEvent};
+        let mut model = Model::default();
+        for (uuid, app, themed) in [("{a}", "game.exe", None), ("{b}", "game.exe", Some("")), ("{c}", "own", Some("wayland"))] {
+            model.apply(Event::Created { uuid: uuid.into() }, 0);
+            let events = [WindowEvent::AppId(app.into()), WindowEvent::Title(app.into())].into_iter().chain(themed.map(|n| WindowEvent::ThemedIcon(n.into()))).chain([WindowEvent::IconChanged, WindowEvent::InitialState]);
+            for event in events {
+                model.apply(Event::Window { uuid: uuid.into(), event }, 0);
+            }
+        }
+        let mut source = Source::with_proc(ServiceDb::scan(vec![], vec![]), Box::new(|_| None));
+        let got = source.rows(&model, &[], &[]);
+        assert_eq!(got.iter().map(|r| r.icon.as_deref()).collect::<Vec<_>>(), [Some(FALLBACK_ICON), Some(FALLBACK_ICON), Some("wayland")]);
+        // the slot and both lines of its list
+        let mut tasks = TasksModel::new();
+        tasks.apply(got, None);
+        let top = tasks.view();
+        let game = top.iter().find(|r| r.app_id == "game.exe").expect("game");
+        assert_eq!(game.icon.as_deref(), Some(FALLBACK_ICON));
+        let listed = crate::items::dock::windows_of(&top, game.index, Some(game.index), &[]);
+        assert_eq!(listed.iter().map(|w| w.icon.as_deref()).collect::<Vec<_>>(), [Some(FALLBACK_ICON); 2]);
     }
 }
