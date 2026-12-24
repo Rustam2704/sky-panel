@@ -269,8 +269,67 @@ fn q_round_f(d: f64) -> i32 {
     super::color::q_round(d)
 }
 
-/// `QOutlineMapper::convertPath(QVectorPath)` + `endOutline` (no path clipping: pictures are small, the trigger rect is
-/// `deviceRect` +- 1024 px).
+/// How far (device px) an outline may reach over the picture before it is clipped: `mw` of `QOutlineMapper::setClipRect`.
+const CLIP_MARGIN: f64 = 1024.0;
+
+/// A rectangle by its edges, device px.
+#[derive(Clone, Copy, Debug)]
+struct Edges {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Edges {
+    /// `m_clip_trigger_rect`: the device rectangle with [`CLIP_MARGIN`] on every side.
+    fn around((x, y, w, h): (i32, i32, i32, i32)) -> Edges {
+        let (x, y, w, h) = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+        Edges { left: x - CLIP_MARGIN, top: y - CLIP_MARGIN, right: x + w + CLIP_MARGIN, bottom: y + h + CLIP_MARGIN }
+    }
+
+    /// False for a point that is not a number too.
+    fn contains(&self, (x, y): (f64, f64)) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+/// The part of a closed contour inside `edges` (Sutherland-Hodgman, one side after the other): what lay outside runs along the
+/// edges, so every point inside keeps its winding number. Empty when the contour does not reach the inside. The scan converter walks
+/// a sloping edge row by row, also where nothing is seen, so an outline must not reach further than this (`QOutlineMapper::clipElements`,
+/// "avoid rasterizing outside cliprect"; it cuts with a path intersection at the device rectangle itself).
+fn clip_contour(contour: &[(f64, f64)], edges: &Edges) -> Vec<(f64, f64)> {
+    // what is not a number is 0 for the scan converter; beyond any coordinate a file can mean, differences stay finite
+    let real = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(-1e150, 1e150) };
+    let mut points: Vec<(f64, f64)> = contour.iter().map(|&(x, y)| (real(x), real(y))).collect();
+    type Swap = fn((f64, f64)) -> (f64, f64);
+    let (as_is, swapped): (Swap, Swap) = (|p| p, |(x, y)| (y, x));
+    // the coordinate a side is on comes first; `sign` turns "at most" into "at least"
+    for (view, bound, sign) in [(as_is, edges.left, 1.0), (as_is, edges.right, -1.0), (swapped, edges.top, 1.0), (swapped, edges.bottom, -1.0)] {
+        let inside = |p: (f64, f64)| (view(p).0 - bound) * sign >= 0.0;
+        // from the inner end, whichever way the edge runs: two contours that share an edge are cut at the same point
+        let cut = |inner: (f64, f64), outer: (f64, f64)| {
+            let ((a, b), (c, d)) = (view(inner), view(outer));
+            view((bound, b + (d - b) * ((bound - a) / (c - a))))
+        };
+        let Some(&last) = points.last() else { break };
+        let mut from = last;
+        let mut kept = Vec::with_capacity(points.len() + 4);
+        for &to in &points {
+            match (inside(from), inside(to)) {
+                (true, true) => kept.push(to),
+                (true, false) => kept.push(cut(from, to)),
+                (false, true) => kept.extend([cut(to, from), to]),
+                (false, false) => {}
+            }
+            from = to;
+        }
+        points = kept;
+    }
+    points
+}
+
+/// `QOutlineMapper::convertPath(QVectorPath)` + `endOutline`; a contour that reaches over [`Edges::around`] the picture is clipped.
 struct Mapped {
     points: Vec<Vector>,
     tags: Vec<u8>,
@@ -368,32 +427,31 @@ fn convert_path(vp: &VectorPath, m: &Transform, clip_rect: (i32, i32, i32, i32),
     }
 
     let mut points = Vec::with_capacity(elements.len());
-    let mut tags = Vec::with_capacity(elements.len());
     let mut contours: Vec<i32> = Vec::new();
     let fixed = |f: f64| -> i32 { q_round_f(f * 64.0) };
-    if vtypes.is_some() {
-        for (i, e) in elements.iter().enumerate() {
-            match types[i] {
-                ElementType::MoveTo => {
-                    if i != 0 {
-                        contours.push(points.len() as i32 - 1);
-                    }
-                    points.push(Vector { x: fixed(e.0), y: fixed(e.1) });
-                    tags.push(gray::TAG_ON);
-                }
-                _ => {
-                    points.push(Vector { x: fixed(e.0), y: fixed(e.1) });
-                    tags.push(gray::TAG_ON);
-                }
-            }
-        }
-    } else {
-        for e in &elements {
-            points.push(Vector { x: fixed(e.0), y: fixed(e.1) });
-            tags.push(gray::TAG_ON);
+    let edges = Edges::around(clip_rect);
+    let mut start = 0;
+    while start < elements.len() {
+        // a contour ends before the next `MoveTo`; a plain polygon (no types) is one
+        let len = types[(start + 1).min(types.len())..].iter().position(|t| *t == ElementType::MoveTo).map_or(elements.len() - start, |n| n + 1);
+        let contour = &elements[start..start + len];
+        start += len;
+        let clipped;
+        let contour = if contour.iter().all(|p| edges.contains(*p)) {
+            contour
+        } else {
+            clipped = clip_contour(contour, &edges);
+            &clipped
+        };
+        if !contour.is_empty() {
+            points.extend(contour.iter().map(|e| Vector { x: fixed(e.0), y: fixed(e.1) }));
+            contours.push(points.len() as i32 - 1);
         }
     }
-    contours.push(points.len() as i32 - 1);
+    if points.is_empty() {
+        return None;
+    }
+    let tags = vec![gray::TAG_ON; points.len()];
     let flags = if vp.has_winding_fill() { 0 } else { gray::FLAG_EVEN_ODD_FILL };
     Some(Mapped { points, tags, contours, flags })
 }
@@ -1327,5 +1385,138 @@ impl<'a> Painter<'a> {
         if !spans.is_empty() {
             self.blend_spans(&fill, &spans);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::svg::SvgDocument;
+    use super::*;
+
+    fn draw(body: &str, (w, h): (i32, i32)) -> Image {
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">{body}</svg>"##);
+        let (image, unsupported) = SvgDocument::parse(svg.as_bytes()).expect("parses").render_scaled(w, h);
+        assert_eq!(unsupported, Vec::<String>::new(), "{body}");
+        image
+    }
+
+    fn path(d: &str, attributes: &str) -> String {
+        format!(r##"<path d="{d}" fill="#48daf9" {attributes}/>"##)
+    }
+
+    /// FNV-1a of the pixels
+    fn hash(image: &Image) -> u64 {
+        image.data.iter().flat_map(|p| p.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// Pictures whose outlines stay near the picture: their pixels are those of the port before outlines were clipped.
+    #[test]
+    fn an_outline_near_the_picture_is_drawn_as_it_always_was() {
+        let pictures: [(&str, u64); 5] = [
+            (r##"<rect x="3" y="2" width="40" height="20" rx="4" fill="#48daf9"/><circle cx="30" cy="16" r="9.3" fill="#ff5555" opacity="0.5"/>"##, 0xe281_e0bd_3a74_bdba),
+            (r##"<path d="M4 40C10 -20 50 80 60 4L33.3 41.7z" fill="#fff" stroke="#1e66f5" stroke-width="2.5" stroke-linejoin="round"/>"##, 0x4f98_813e_c1bc_5348),
+            (r##"<path d="M2 2H60V44H2zM10 10V36H50V10z" fill="#a6e3a1"/><polyline points="1,40 12,8.5 23,33 41,3 63,45" fill="none" stroke="#fff" stroke-width="1.7"/>"##, 0x500d_2fb3_8bc0_08df),
+            // over the edges of the picture, inside the margin
+            (r##"<path d="M-900 -30L70 20L20 1000z" fill="#f38ba8"/><ellipse cx="60" cy="48" rx="300" ry="21.5" fill="#fab387" fill-opacity="0.7"/>"##, 0x251c_b94a_76d2_6be9),
+            (r##"<g transform="rotate(17 30 20) scale(0.8)"><path d="M0 0L30 5A12 9 20 0 1 44 30Q20 60 3 33z" fill="#cba6f7" stroke="#000"/></g>"##, 0x0db2_81c3_2cd7_c222),
+        ];
+        let drawn: Vec<u64> = pictures.iter().map(|(body, _)| hash(&draw(body, (64, 48)))).collect();
+        let kept: Vec<u64> = pictures.iter().map(|p| p.1).collect();
+        assert_eq!(drawn, kept, "{drawn:#018x?}");
+    }
+
+    /// A point far outside costs nothing and changes nothing that is seen: the shape cut by hand has the same pixels.
+    #[test]
+    fn a_shape_with_a_far_point_is_drawn_like_the_same_shape_cut_by_hand() {
+        let same: [(&str, &str, &str); 7] = [
+            ("M0 0L300 3e7L0 3e7Z", "M0 0L0.0104 1040L0 1040Z", ""),
+            ("M0 0L5 30000000L10 0z", "M0 0L0.0001733 1040L9.9998267 1040L10 0z", ""),
+            ("M0 0L4294967295 4294967295L0 4294967295z", "M0 0L1040 1040L0 1040z", ""),
+            ("M3 4294967295L3 -4294967295L9.5 -4294967295L9.5 4294967295z", "M3 1000L3 -1000L9.5 -1000L9.5 1000z", ""),
+            ("M-1e30 -1e30L1e30 -1e30L1e30 1e30L-1e30 1e30zM4 4L12 4L12 12L4 12z", "M0 0H16V16H0zM4 4L12 4L12 12L4 12z", r#"fill-rule="evenodd""#),
+            ("M-1e9 -1e9L1e9 -1e9L1e9 1e9L-1e9 1e9zM4 4L4 12L12 12L12 4z", "M0 0H16V16H0zM4 4L4 12L12 12L12 4z", ""),
+            ("M5 5L3e7 5", "M5 5L1040 5", r##"stroke="#fff" stroke-width="3""##),
+        ];
+        for (far, near, attributes) in same {
+            assert_eq!(draw(&path(far, attributes), (16, 16)).data, draw(&path(near, attributes), (16, 16)).data, "{far}");
+        }
+    }
+
+    fn outline(contours: &[Vec<(f64, f64)>], m: &Transform) -> Option<Mapped> {
+        let mut vp = VectorPath { points: Vec::new(), types: Some(Vec::new()), hints: VectorPath::WINDING_FILL };
+        for contour in contours {
+            for (i, p) in contour.iter().enumerate() {
+                vp.points.push(*p);
+                vp.types.get_or_insert_default().push(if i == 0 { ElementType::MoveTo } else { ElementType::LineTo });
+            }
+        }
+        convert_path(&vp, m, (0, 0, 16, 16), 0.25)
+    }
+
+    /// The scan converter takes a step for every row and column of an edge: none is longer than the picture and its margin.
+    #[test]
+    fn no_outline_reaches_further_than_the_margin() {
+        let far = [0.0, 5.0, -3e7, 3e7, 4_294_967_295.0, -1e30, 1e128, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let limit = (16 + 1024) * 64;
+        for x in far {
+            for y in far {
+                for shape in [vec![(0.0, 0.0), (x, y), (0.0, y)], vec![(x, y), (8.0, 8.0), (y, x), (-x, 3.0)]] {
+                    let Some(m) = outline(&[shape], &Transform::from_scale(1.5, 1.0)) else { continue };
+                    assert!(m.points.iter().all(|p| (-1024 * 64..=limit).contains(&p.x) && (-1024 * 64..=limit).contains(&p.y)), "{x} {y}: {:?}", m.points);
+                    assert_eq!((m.tags.len(), m.contours.last().copied()), (m.points.len(), Some(m.points.len() as i32 - 1)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_contour_outside_is_dropped_and_its_neighbour_inside_is_not_touched() {
+        let near = vec![(1.0, 1.0), (9.3, 2.0), (4.0, 1039.9), (1.0, 1.0)];
+        let ident = Transform::new();
+        let alone = outline(std::slice::from_ref(&near), &ident).expect("drawn").points;
+        // past one side; past a corner without reaching it; all the way round it is another matter: that covers the picture
+        let left = vec![(-5000.0, 3.0), (-1025.0, 900.0), (-9e9, 7.0)];
+        let corner = vec![(1000.0, 3000.0), (3000.0, 1000.0), (3000.0, 3000.0)];
+        for outside in [left, corner] {
+            assert!(outline(std::slice::from_ref(&outside), &ident).is_none());
+            let both = outline(&[outside, near.clone()], &ident).expect("drawn");
+            assert_eq!((both.points, both.contours), (alone.clone(), vec![3]));
+        }
+        let round = vec![(-9e9, -9e9), (9e9, -9e9), (9e9, 9e9), (-9e9, 9e9)];
+        assert_eq!(outline(&[round], &ident).expect("drawn").points.len(), 4);
+        // a contour that only touches the corner has no area there
+        let touching = vec![(1040.0, 1040.0), (5000.0, 1040.0), (1040.0, 5000.0)];
+        assert!(outline(&[touching], &ident).is_none_or(|m| m.points.iter().all(|p| *p == Vector { x: 1040 * 64, y: 1040 * 64 })));
+    }
+
+    /// Nested, crossing and opposite contours: both fill rules see the winding number they saw.
+    #[test]
+    fn clipping_keeps_the_winding_number_of_every_point_of_the_picture() {
+        fn winding(contour: &[(f64, f64)], (x, y): (f64, f64)) -> i32 {
+            let ends = contour.iter().zip(contour.iter().cycle().skip(1));
+            ends.map(|(a, b)| {
+                if (a.1 <= y) == (b.1 <= y) || a.0 + (b.0 - a.0) * ((y - a.1) / (b.1 - a.1)) <= x { 0 } else if a.1 <= y { 1 } else { -1 }
+            })
+            .sum()
+        }
+        let edges = Edges::around((0, 0, 16, 16));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |span: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as f64 / f64::from(1u32 << 31) - 0.5) * 2.0 * span
+        };
+        let mut wound = 0;
+        for round in 0..4000 {
+            let span = [60.0, 1500.0, 4000.0, 1e6][round % 4];
+            let contour: Vec<(f64, f64)> = (0..3 + round % 7).map(|_| (random(span), random(span))).collect();
+            let clipped = clip_contour(&contour, &edges);
+            for _ in 0..8 {
+                let p = (8.0 + random(8.0), 8.0 + random(8.0));
+                let want = winding(&contour, p);
+                wound += i32::from(want != 0);
+                assert_eq!(winding(&clipped, p), want, "{p:?} of {contour:?}");
+            }
+        }
+        assert!(wound > 1000, "the shapes cover the picture: {wound}");
     }
 }

@@ -37,6 +37,12 @@ pub const ALIGNED_UP_TO_MS: u32 = 1000;
 /// is a few ms early must not skip a run.
 const SLACK_MS: i64 = 50;
 
+/// Output past this many bytes is no longer read: the run is over. 4000 characters ([`finish`]) take at most 16 000.
+const OUTPUT_MAX: usize = 64 * 1024;
+
+/// A picture with a longer side (reference px) has no size: no slot of a panel shows it, and the size a file names is any number.
+const PICTURE_SIDE_MAX: u32 = 16384;
+
 /// `Panel.finish(out)`: `panel-run`'s rules. Python's `len` counts characters.
 pub fn finish(out: &str) -> String {
     let trimmed = out.trim_end_matches('\n');
@@ -48,8 +54,8 @@ pub fn finish(out: &str) -> String {
 }
 
 /// `subprocess.Popen(["sh", "-c", exec], stdout=PIPE, stderr=DEVNULL, env=ENV, text=True, errors="replace")` + `communicate(timeout=10)`:
-/// the exit code and the standard output, `None` when the shell could not start or did not finish in time (its process group is killed
-/// then). `ENV` is the daemon's environment with `LC_ALL=C` (G1-010). Same contract as [`super::nm::run_with_timeout`], which cannot
+/// the exit code and the standard output, `None` when the shell could not start, did not finish in time or wrote more than
+/// [`OUTPUT_MAX`] (its process group is killed then). `ENV` is the daemon's environment with `LC_ALL=C` (G1-010). Same contract as [`super::nm::run_with_timeout`], which cannot
 /// set the environment.
 ///
 /// `communicate(timeout)` reads until EOF AND waits for the exit, both inside the one deadline: so does this, on the calling thread
@@ -104,7 +110,12 @@ fn run_shell(exec: &str, timeout: Duration) -> Option<(i32, String)> {
         // readable (data, or the end of the pipe): one read does not block
         match stdout.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                bytes.extend_from_slice(&buf[..n]);
+                if bytes.len() > OUTPUT_MAX {
+                    return give_up(child);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return give_up(child),
         }
@@ -235,7 +246,18 @@ pub struct Snapshot {
 /// alone, a percentage, none: `ok` is False, so no `<size>`, G1-022); `px`/unitless as they are, `pt` x 1.25, `pc` x 15, `in` x 90,
 /// `cm` x 35.43, `mm` x 3.543 (librsvg's 90 dpi), the value narrowed to `f32` as librsvg returns it. `em`, `ex` and anything else:
 /// not translated (no size), reported in deviations.md M-2.1a-6.
+///
+/// A size no panel can show ([`PICTURE_SIDE_MAX`]) is none either.
 pub fn svg_intrinsic_size(svg: &str) -> Option<(u32, u32)> {
+    svg_named_size(svg).filter(|size| can_be_shown(*size))
+}
+
+fn can_be_shown((w, h): (u32, u32)) -> bool {
+    (1..=PICTURE_SIDE_MAX).contains(&w) && (1..=PICTURE_SIDE_MAX).contains(&h)
+}
+
+/// The size the file names, whatever it is (`u32::MAX` stands for everything above).
+fn svg_named_size(svg: &str) -> Option<(u32, u32)> {
     let root = crate::render::vector::xml::parse(svg).ok()?;
     if root.name != "svg" {
         return None;
@@ -271,11 +293,15 @@ pub fn png_size(path: &str) -> Option<(u32, u32)> {
     Some((u32::from_be_bytes(head[16..20].try_into().ok()?), u32::from_be_bytes(head[20..24].try_into().ok()?)))
 }
 
-/// `snapshot_svg`: the bytes of the file (`None` for an unreadable file or one that is not text).
-fn read_snapshot(path: &str) -> Option<Snapshot> {
-    let svg: Arc<str> = std::fs::read_to_string(path).ok()?.into();
+/// `snapshot_svg`: the bytes of the file.
+///
+/// # Errors
+/// The file cannot be read, is longer than `icons::SVG_MAX_BYTES` or is not text.
+fn read_snapshot(path: &str) -> std::io::Result<Snapshot> {
+    let bytes = crate::render::icons::read_svg(std::path::Path::new(path))?;
+    let svg: Arc<str> = String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?.into();
     let size = svg_intrinsic_size(&svg);
-    Some(Snapshot { path: path.to_string(), svg, size })
+    Ok(Snapshot { path: path.to_string(), svg, size })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -300,6 +326,21 @@ pub struct Done {
     pub picture: Option<Snapshot>,
     /// `png_size` of a named PNG when the markup has no `<size>` (G1-081)
     pub png: Option<(u32, u32)>,
+}
+
+impl Done {
+    /// `pictureSize` of the picture at `path`: what the SVG names, else `<size>`, else the PNG's; `None` when there is none that a panel
+    /// can show. Every size the item is laid out and drawn with comes from here.
+    pub fn picture_size(&self, path: &str) -> Option<(u32, u32)> {
+        let svg = self.picture.as_ref().filter(|s| s.path == path).and_then(|s| s.size);
+        svg.or_else(|| self.markup.picture_size()).or(self.png).filter(|size| can_be_shown(*size))
+    }
+
+    /// The size of its picture that was refused, for the journal.
+    fn refused_size(&self) -> Option<(u32, u32)> {
+        let named = self.picture.as_ref().and_then(|s| svg_named_size(&s.svg));
+        [named, self.markup.picture_size(), self.png].into_iter().flatten().find(|size| !can_be_shown(*size))
+    }
 }
 
 /// The state of one command item between runs.
@@ -435,7 +476,7 @@ impl Hub {
         while let Some((spec, generation)) = next.take() {
             let markup = run(&spec.exec);
             let svg = svg_path(&markup);
-            let snapshot = svg.as_deref().and_then(read_snapshot);
+            let snapshot = svg.as_deref().map(read_snapshot);
             let png = if markup.contains("<size>") { None } else { png_path(&markup).and_then(|p| png_size(&p)) };
             let (done, pending_again) = {
                 let mut entries = self.lock();
@@ -445,14 +486,18 @@ impl Hub {
                     return;
                 }
                 entry.running = false;
-                let picture = match (svg.is_some(), snapshot) {
-                    (true, Some(s)) => {
+                let mut unread = None;
+                let picture = match snapshot {
+                    Some(Ok(s)) => {
                         entry.last_picture = Some(s.clone());
                         Some(s)
                     }
                     // the file is gone: the previous picture stays (G1-079)
-                    (true, None) => entry.last_picture.clone(),
-                    (false, _) => None,
+                    Some(Err(e)) => {
+                        unread = Some(e);
+                        entry.last_picture.clone()
+                    }
+                    None => None,
                 };
                 let done = Done { key: spec.key.clone(), markup: Markup(markup), picture, png };
                 let changed = entry.sent.as_ref() != Some(&done);
@@ -463,9 +508,16 @@ impl Hub {
                 if again {
                     entry.running = true;
                 }
-                (changed.then_some(done), again)
+                (changed.then_some((done, unread)), again)
             };
-            if let Some(done) = done {
+            // one line for each result that is news, not one for each run
+            if let Some((done, unread)) = done {
+                if let (Some(e), Some(path)) = (unread, &svg) {
+                    crate::log::warn("command-picture-unread", &[("key", &done.key), ("path", path), ("error", &e.to_string())]);
+                }
+                if let Some((w, h)) = done.refused_size() {
+                    crate::log::warn("command-picture-refused", &[("key", &done.key), ("size", &format!("{w}x{h}")), ("most", &PICTURE_SIDE_MAX.to_string())]);
+                }
                 (self.inner.sink)(done);
             }
             if pending_again {
@@ -540,6 +592,57 @@ mod tests {
         assert_eq!(svg_intrinsic_size(&svg("width=\"50%\" height=\"50%\" viewBox=\"0 0 10 20\"")), None);
         assert_eq!(svg_intrinsic_size(&svg("")), None);
         assert_eq!(svg_intrinsic_size("not xml"), None);
+    }
+
+    #[test]
+    fn a_picture_no_panel_can_show_has_no_size() {
+        let svg = |w: &str, h: &str| format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\"></svg>");
+        assert_eq!(svg_intrinsic_size(&svg("16384", "44")), Some((16384, 44)));
+        for (w, h) in [("100000", "100000"), ("16384.5", "44"), ("44", "4000000000"), ("44", "4e9"), ("-5", "44"), ("0", "44"), ("nan", "44"), (&"9".repeat(400), "44")] {
+            assert_eq!(svg_intrinsic_size(&svg(w, h)), None, "{w} x {h}");
+        }
+        let done = |markup: &str, size: Option<(u32, u32)>, png: Option<(u32, u32)>| Done {
+            key: "k".into(),
+            markup: Markup::new(markup),
+            picture: size.map(|size| Snapshot { path: "/a.svg".into(), svg: svg(&size.0.to_string(), &size.1.to_string()).into(), size: Some(size).filter(|s| can_be_shown(*s)) }),
+            png,
+        };
+        let huge = Some((100_000, 100_000));
+        assert_eq!(done("<img>/a.svg</img>", Some((86, 44)), None).picture_size("/a.svg"), Some((86, 44)));
+        assert_eq!(done("<img>/a.svg</img>", huge, None).picture_size("/a.svg"), None);
+        assert_eq!(done("<img>/a.svg</img><size>86,44</size>", huge, None).picture_size("/a.svg"), Some((86, 44)), "the size the command names");
+        assert_eq!(done("<img>/a.svg</img><size>4000000000,44</size>", None, None).picture_size("/a.svg"), None);
+        assert_eq!(done("<img>/a.png</img>", None, Some((u32::MAX, u32::MAX))).picture_size("/a.png"), None);
+        // the journal names what was refused, and only that
+        assert_eq!(done("<img>/a.svg</img>", huge, None).refused_size(), huge);
+        assert_eq!(done("<img>/a.svg</img>", Some((86, 44)), None).refused_size(), None);
+        assert_eq!(done("<txt>x</txt>", None, None).refused_size(), None);
+    }
+
+    #[test]
+    fn a_picture_file_is_read_up_to_the_limit_of_every_svg() {
+        let dir = crate::scratch::ScratchDir::new("command-picture");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            read_snapshot(&path.display().to_string())
+        };
+        let small = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="9"/>"#;
+        assert_eq!(file("small.svg", small).unwrap().size, Some((8, 9)));
+        let mut long = small.to_vec();
+        long.resize(crate::render::icons::SVG_MAX_BYTES + 1, b' ');
+        assert!(file("long.svg", &long).is_err());
+        assert!(file("bytes.svg", &[0xff, 0xfe, 0x00]).is_err());
+    }
+
+    #[test]
+    fn a_command_that_does_not_stop_writing_is_ended_at_once() {
+        let start = std::time::Instant::now();
+        assert_eq!(run_with("yes '<txt>x</txt>'", Duration::from_secs(120)), EMPTY);
+        assert!(start.elapsed() < Duration::from_secs(60), "not at the end of its time: {:?}", start.elapsed());
+        // the longest output that is shown is far from the limit
+        let shown = "ы".repeat(3980);
+        assert_eq!(run_with(&format!("printf '<txt>{shown}</txt>'"), Duration::from_secs(120)), format!("<txt>{shown}</txt>"));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! `QGradient` stops and the colour table of `QGradientCache::generateGradientColorTable`
 //! (qpaintengine_raster.cpp 4207-4430) with `QGradient::ComponentInterpolation` or `ColorInterpolation`.
 
+use std::sync::Arc;
+
 use super::color::{q_round, Color};
 
 pub const GRADIENT_STOPTABLE_SIZE: usize = 1024;
@@ -16,7 +18,8 @@ pub enum Spread {
 pub struct LinearGradient {
     pub start: (f64, f64),
     pub final_stop: (f64, f64),
-    pub stops: Vec<(f64, Color)>,
+    /// in ascending order; shared with the gradients that take them by `xlink:href`
+    pub stops: Arc<Vec<(f64, Color)>>,
     pub spread: Spread,
     /// `QGradient::ColorInterpolation` (premultiply first) when true, `ComponentInterpolation` (QtSvg's choice) when false.
     pub color_interpolation: bool,
@@ -30,7 +33,7 @@ impl LinearGradient {
         LinearGradient {
             start: (x1, y1),
             final_stop: (x2, y2),
-            stops: Vec::new(),
+            stops: Arc::default(),
             spread: Spread::Pad,
             color_interpolation: false,
             object_mode: false,
@@ -42,14 +45,11 @@ impl LinearGradient {
         if !(0.0..=1.0).contains(&pos) {
             return;
         }
-        let mut index = 0;
-        while index < self.stops.len() && self.stops[index].0 < pos {
-            index += 1;
-        }
-        if index < self.stops.len() && self.stops[index].0 == pos {
-            self.stops[index].1 = color;
-        } else {
-            self.stops.insert(index, (pos, color));
+        let stops = Arc::make_mut(&mut self.stops);
+        let index = stops.partition_point(|stop| stop.0 < pos);
+        match stops.get_mut(index) {
+            Some(stop) if stop.0 == pos => stop.1 = color,
+            _ => stops.insert(index, (pos, color)),
         }
     }
 }

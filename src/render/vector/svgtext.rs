@@ -224,7 +224,21 @@ struct SvgFace {
     fs: FontSystem,
     family: String,
     bitmaps: HashMap<(u32, i64, [i64; 4]), Option<Bitmap>>,
+    /// the pixels held by `bitmaps`
+    bitmap_bytes: usize,
 }
+
+/// The most pixels a glyph drawn from FreeType's raster may have along one axis. `QT_MAX_CACHED_GLYPH_SIZE` looks at the area of the em
+/// square alone, and a transform that stretches one axis and squeezes the other leaves it small.
+const GLYPH_SIDE_MAX: i64 = 512;
+/// What the rasters of one face may hold (at least eight of the largest): the sizes come from a file, which is not ours to bound.
+const BITMAP_BYTES_MAX: usize = 2 << 20;
+/// A label has tens of glyphs; an animated or zoomed text makes new keys for ever.
+const BITMAPS_MAX: usize = 2048;
+
+/// The raster of a glyph would be longer than [`GLYPH_SIDE_MAX`]: it is not made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TooLarge;
 
 impl SvgFace {
     fn new(path: &Path, index: i32, family: &str, pixel_size: i32, bold: bool, italic: bool) -> Option<SvgFace> {
@@ -265,6 +279,7 @@ impl SvgFace {
             fs,
             family: family_name,
             bitmaps: HashMap::new(),
+            bitmap_bytes: 0,
         })
     }
 
@@ -328,7 +343,7 @@ impl SvgFace {
 
     /// `QFontEngineFT::loadGlyphFor` + `loadGlyph` (`qfontengine_ft.cpp:2814`, `1783`): the glyph rendered with the 16.16 matrix of
     /// `QTransformToFTMatrix(t)` and the sub-pixel offset `sub` (26.6, 0 for the mono format), FreeType's normal render mode.
-    fn bitmap(&mut self, glyph: u32, t: &Transform, sub: i64) -> Option<&Bitmap> {
+    fn bitmap(&mut self, glyph: u32, t: &Transform, sub: i64) -> Result<Option<&Bitmap>, TooLarge> {
         // QTransformToFTMatrix: FT_Fixed(m * 65536) truncates
         let fixed = |m: f64| (m * 65536.0) as i64;
         let matrix = [fixed(t.m11()), fixed(-t.m21()), fixed(-t.m12()), fixed(t.m22())];
@@ -336,31 +351,44 @@ impl SvgFace {
         let sub = if mono { 0 } else { sub };
         let key = (glyph, sub, matrix);
         if !self.bitmaps.contains_key(&key) {
-            let b = self.render(glyph, matrix, sub, mono);
-            // a label has tens of glyphs; an animated or zoomed text makes new keys for ever
-            if self.bitmaps.len() >= 2048 {
+            let b = self.render(glyph, matrix, sub, mono)?;
+            let bytes = b.as_ref().map_or(0, |b| b.data.len());
+            if self.bitmaps.len() >= BITMAPS_MAX || self.bitmap_bytes + bytes > BITMAP_BYTES_MAX {
                 self.bitmaps.clear();
+                self.bitmap_bytes = 0;
             }
+            self.bitmap_bytes += bytes;
             self.bitmaps.insert(key, b);
         }
-        self.bitmaps.get(&key).and_then(Option::as_ref)
+        Ok(self.bitmaps.get(&key).and_then(Option::as_ref))
     }
 
-    fn render(&self, glyph: u32, matrix: [i64; 4], sub: i64, mono: bool) -> Option<Bitmap> {
+    fn render(&self, glyph: u32, matrix: [i64; 4], sub: i64, mono: bool) -> Result<Option<Bitmap>, TooLarge> {
         let mut m = ffi::FT_Matrix { xx: matrix[0] as ffi::FT_Fixed, xy: matrix[1] as ffi::FT_Fixed, yx: matrix[2] as ffi::FT_Fixed, yy: matrix[3] as ffi::FT_Fixed };
         let mut delta = ffi::FT_Vector { x: sub as ffi::FT_Pos, y: 0 };
         self.face.set_transform(&mut m, &mut delta);
-        self.face.load_glyph(glyph, self.load_flags()).ok()?;
+        if self.face.load_glyph(glyph, self.load_flags()).is_err() {
+            return Ok(None);
+        }
         if self.embolden {
             // SAFETY: the slot of the face just loaded.
             unsafe { ffi::FT_GlyphSlot_Embolden(self.face.raw().glyph) };
         }
         let slot = self.face.glyph();
-        slot.render_glyph(if mono { RenderMode::Mono } else { RenderMode::Normal }).ok()?;
+        // the outline is under the matrix already: its box is the raster FreeType would allocate
+        let mut cbox = ffi::FT_BBox { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
+        // SAFETY: the slot of the face just loaded (a glyph without an outline has an empty one) and a box of our own.
+        unsafe { ffi::FT_Outline_Get_CBox(&(*self.face.raw().glyph).outline, &mut cbox) };
+        if (cbox.xMax - cbox.xMin).max(cbox.yMax - cbox.yMin) > GLYPH_SIDE_MAX * 64 {
+            return Err(TooLarge);
+        }
+        if slot.render_glyph(if mono { RenderMode::Mono } else { RenderMode::Normal }).is_err() {
+            return Ok(None);
+        }
         let bmp = slot.bitmap();
         let (width, rows, pitch) = (bmp.width() as usize, bmp.rows() as usize, bmp.pitch().unsigned_abs() as usize);
         if width == 0 || rows == 0 {
-            return None;
+            return Ok(None);
         }
         let buf = bmp.buffer();
         let mut data = Vec::with_capacity(width * rows);
@@ -371,7 +399,7 @@ impl SvgFace {
                 data.extend_from_slice(&buf[r * pitch..r * pitch + width]);
             }
         }
-        Some(Bitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data })
+        Ok(Some(Bitmap { left: slot.bitmap_left(), top: slot.bitmap_top(), width, rows, data }))
     }
 }
 
@@ -517,9 +545,10 @@ fn draw_item(p: &mut Painter<'_>, node: &TextNode, font: &FontSpec, pixel_size: 
         p.unsupported.push("text under a shear / projective transform (QPaintEngineEx::drawTextItem path fill)".into());
         return;
     }
+    const GLYPH_PATHS: &str = "text above the glyph cache size (QT_MAX_CACHED_GLYPH_SIZE: glyph paths)";
     let size = f64::from(pixel_size);
     if size * size * world.determinant().abs() > 64.0 * 64.0 {
-        p.unsupported.push("text above the glyph cache size (QT_MAX_CACHED_GLYPH_SIZE: glyph paths)".into());
+        p.unsupported.push(GLYPH_PATHS.into());
         return;
     }
     let mut matrix = world.clone();
@@ -547,16 +576,61 @@ fn draw_item(p: &mut Painter<'_>, node: &TextNode, font: &FontSpec, pixel_size: 
     for (&glyph, &(px, py)) in layout.ids.iter().zip(&positions) {
         let sub = subpixel_quarter(px);
         let placed = with_face(font, pixel_size, |face| {
-            face.bitmap(glyph, &matrix, sub).map(|b| {
+            let bitmap = face.bitmap(glyph, &matrix, sub)?;
+            Ok(bitmap.map(|b| {
                 // x = qFloor(position.x) + alphaMap->x, y = qRound(position.y) - alphaMap->y
                 let gx = (px >> 6) as i32 + b.left;
                 let gy = (((py + 32) & !63) >> 6) as i32 - b.top;
                 (gx, gy, b.width, b.rows, b.data.clone())
-            })
-        })
-        .flatten();
-        if let Some((gx, gy, w, h, data)) = placed {
+            }))
+        });
+        if let Some(Err(TooLarge)) = placed {
+            p.unsupported.push(GLYPH_PATHS.into());
+            return;
+        }
+        if let Some(Ok(Some((gx, gy, w, h, data)))) = placed {
             p.blend_a8_map(brush, gx, gy, w, h, &data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unsupported(size: u32, transform: &str) -> Vec<String> {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><g transform="{transform}"><text x="1" y="1" font-size="{size}">HM</text></g></svg>"#);
+        super::super::svg::SvgDocument::parse(svg.as_bytes()).expect("parse").render_scaled(32, 32).1
+    }
+
+    // The area of the em square stays under Qt's limit (size * size * |det| <= 64 * 64) while one side of the glyph is thousands of
+    // pixels: whether FreeType takes such a thin matrix or drops it, the raster it would make is longer than the limit on one axis.
+    #[test]
+    fn a_glyph_stretched_along_one_axis_is_not_rastered_however_small_its_area() {
+        assert!(unsupported(20, "scale(0.5 2)").is_empty());
+        for transform in ["scale(0.001 1)", "scale(1 0.001)", "rotate(30) scale(0.001 1)", "scale(0.0005 2)"] {
+            assert!(unsupported(2000, transform).iter().any(|reason| reason.contains("glyph paths")), "{transform}");
+        }
+    }
+
+    #[test]
+    fn the_rasters_a_face_keeps_are_bounded_in_bytes() {
+        let held = || {
+            FACES.with(|faces| {
+                let faces = faces.borrow();
+                let bytes = |face: &SvgFace| face.bitmaps.values().flatten().map(|b| b.data.len()).sum::<usize>();
+                assert!(faces.values().all(|face| bytes(face) == face.bitmap_bytes));
+                faces.values().map(bytes).max().unwrap_or(0)
+            })
+        };
+        // every step is another matrix, so two more rasters of some 60 px: more of them than the limit holds, fewer than BITMAPS_MAX
+        let (mut most, mut made) = (0, 0);
+        for step in 0..1000 {
+            let before = held();
+            assert!(unsupported(64, &format!("scale({})", 1.0 - f64::from(step) / 20000.0)).is_empty());
+            made += held().saturating_sub(before);
+            most = most.max(held());
+        }
+        assert!(made > BITMAP_BYTES_MAX && most <= BITMAP_BYTES_MAX, "made {made}, held {most}");
     }
 }

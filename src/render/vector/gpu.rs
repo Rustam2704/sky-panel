@@ -17,7 +17,7 @@
 //!    framebuffer the 8-bit result of `c * 0.62` goes DOWN on an exact `.5` tie (`mul_opacity`).
 
 use super::engine::Image;
-use super::image::{render_svg, CutImage};
+use super::image::{render_svg_part, CutImage};
 
 /// The window an item is drawn into: its logical size (what the projection spans) and its pixel buffer (the viewport).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +70,15 @@ pub fn covered(origin: (f64, f64), size: (f64, f64), view: &View) -> Option<(i32
     (r.2 > r.0 && r.3 > r.1).then_some(r)
 }
 
+/// The part of [`covered`] that lies inside the window: what the viewport leaves of the quad. `None` when nothing of it is seen.
+#[must_use]
+pub fn visible(origin: (f64, f64), size: (f64, f64), view: &View) -> Option<(i32, i32, i32, i32)> {
+    let (x0, y0, x1, y1) = covered(origin, size, view)?;
+    let View::Window { device, .. } = *view else { return Some((x0, y0, x1, y1)) };
+    let r = (x0.max(0), y0.max(0), x1.min(device.0), y1.min(device.1));
+    (r.2 > r.0 && r.3 > r.1).then_some(r)
+}
+
 /// `c * opacity` as the bench GPU stores it in an 8-bit channel: round to nearest, an exact `.5` goes down.
 #[must_use]
 pub fn mul_opacity(c: u8, opacity: f64) -> u8 {
@@ -83,16 +92,43 @@ pub fn mul_opacity(c: u8, opacity: f64) -> u8 {
 /// # Errors
 /// The SVG text is not parsable.
 pub fn render(svg: &[u8], source_size: (i32, i32), size: (f64, f64), origin: (f64, f64), dpr: f64, view: &View, opacity: f64) -> Result<(Option<CutImage>, Vec<String>), String> {
+    render_cut(svg, source_size, size, origin, dpr, view, opacity, covered(origin, size, view), false)
+}
+
+/// [`render`] cut to [`visible`], for a picture whose size comes from a file: neither the pixels nor the texture are larger than the
+/// window asks for, whatever the size. A picture that lies inside the window is [`render`]'s, byte for byte.
+///
+/// # Errors
+/// As [`render`].
+pub fn render_visible(svg: &[u8], source_size: (i32, i32), size: (f64, f64), origin: (f64, f64), dpr: f64, view: &View, opacity: f64) -> Result<(Option<CutImage>, Vec<String>), String> {
+    let seen = visible(origin, size, view);
+    render_cut(svg, source_size, size, origin, dpr, view, opacity, seen, seen != covered(origin, size, view))
+}
+
+/// The pixels `cut` of the quad; `sampled_only`: of the texture only the texels those pixels read are drawn.
+#[allow(clippy::too_many_arguments)]
+fn render_cut(svg: &[u8], source_size: (i32, i32), size: (f64, f64), origin: (f64, f64), dpr: f64, view: &View, opacity: f64, cut: Option<(i32, i32, i32, i32)>, sampled_only: bool) -> Result<(Option<CutImage>, Vec<String>), String> {
     let (tw, th) = (super::color::q_round(f64::from(source_size.0) * dpr).max(1), super::color::q_round(f64::from(source_size.1) * dpr).max(1));
-    let (tex, unsupported) = render_svg(svg, tw, th)?;
-    let Some((px0, py0, px1, py1)) = covered(origin, size, view) else { return Ok((None, unsupported)) };
+    let Some((px0, py0, px1, py1)) = cut else {
+        // nothing is seen; what the picture would need of Qt is still told
+        return Ok((None, render_svg_part(svg, tw, th, (0, 0, 1, 1))?.1));
+    };
     let (x0, x1, y0, y1) = quad(origin, size, view);
+    // the texel a pixel's centre reads
+    let texel = |p: i32, from: f64, to: f64, texels: i32| (((f64::from(p) + 0.5 - from) / (to - from) * f64::from(texels)).floor().max(0.0) as i32).min(texels - 1);
+    let part = if sampled_only {
+        let (left, top) = (texel(px0, x0, x1, tw), texel(py0, y0, y1, th));
+        (left, top, texel(px1 - 1, x0, x1, tw) + 1 - left, texel(py1 - 1, y0, y1, th) + 1 - top)
+    } else {
+        (0, 0, tw, th)
+    };
+    let (tex, unsupported) = render_svg_part(svg, tw, th, part)?;
     let mut out = Image::new(px1 - px0, py1 - py0);
-    let column: Vec<usize> = (px0..px1).map(|p| (((f64::from(p) + 0.5 - x0) / (x1 - x0) * f64::from(tw)).floor().max(0.0) as usize).min(tw as usize - 1)).collect();
+    let column: Vec<usize> = (px0..px1).map(|p| (texel(p, x0, x1, tw) - part.0) as usize).collect();
     for py in py0..py1 {
-        let ty = (((f64::from(py) + 0.5 - y0) / (y1 - y0) * f64::from(th)).floor().max(0.0) as usize).min(th as usize - 1);
+        let ty = (texel(py, y0, y1, th) - part.1) as usize;
         for (i, tx) in column.iter().enumerate() {
-            let s = tex.data[ty * tw as usize + tx];
+            let s = tex.data[ty * part.2 as usize + tx];
             out.data[(py - py0) as usize * out.width as usize + i] = scale_pixel(s, opacity);
         }
     }
@@ -195,5 +231,51 @@ mod tests {
         assert_eq!(covered((10.5, 5.0), (4.0, 2.0), &view), Some((10, 5, 14, 7)), "centre 10.5 is on the left edge: inside; 14.5 on the right: outside");
         assert_eq!(covered((10.6, 5.0), (4.0, 2.0), &view), Some((11, 5, 15, 7)));
         assert_eq!(covered((10.0, 5.0), (0.0, 2.0), &view), None);
+    }
+
+    /// Stripes, a round shape and a group with opacity (a buffer of its own) over `w` x `h`.
+    fn striped(w: u32, h: u32) -> String {
+        let stripes: String = (0..w / 7).map(|i| format!(r##"<rect x="{}" y="0" width="3.4" height="{h}" fill="#{:06x}"/>"##, i * 7, (0x10_20_30 + i * 0x05_03_07) & 0xff_ffff)).collect();
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">{stripes}<circle cx="60" cy="30" r="25.5" fill="#fff"/><g opacity="0.5"><rect x="5" y="9" width="70" height="8" fill="#f00"/><rect x="50" y="5" width="9" height="40" fill="#00f"/></g></svg>"##)
+    }
+
+    #[test]
+    fn a_picture_inside_the_window_is_the_same_cut_or_not() {
+        let view = View::window((2057, 47), (2880, 66));
+        let (svg, size) = (striped(86, 44), (86.0 / 1.4, 44.0 / 1.4));
+        let origin = (1900.0, 8.0);
+        let whole = render(svg.as_bytes(), (86, 44), size, origin, 1.4, &view, 0.62).expect("renders").0.expect("drawn");
+        let seen = render_visible(svg.as_bytes(), (86, 44), size, origin, 1.4, &view, 0.62).expect("renders").0.expect("drawn");
+        assert_eq!((whole.0, whole.1.data), (seen.0, seen.1.data));
+    }
+
+    #[test]
+    fn a_picture_over_the_windows_edges_is_drawn_and_kept_only_where_it_is_seen() {
+        let view = View::window((300, 47), (420, 66));
+        let (svg, size) = (striped(700, 90), (700.0 / 1.4, 90.0 / 1.4));
+        for origin in [(-40.0, -9.0), (200.0, 8.0), (-120.0, -20.0)] {
+            let (at, whole) = render(svg.as_bytes(), (700, 90), size, origin, 1.4, &view, 1.0).expect("renders").0.expect("drawn");
+            let (cut, seen) = render_visible(svg.as_bytes(), (700, 90), size, origin, 1.4, &view, 1.0).expect("renders").0.expect("drawn");
+            assert_eq!(Some(cut), visible(origin, size, &view));
+            assert!(cut.0 >= 0 && cut.1 >= 0 && cut.2 <= 420 && cut.3 <= 66);
+            for y in cut.1..cut.3 {
+                for x in cut.0..cut.2 {
+                    let (a, b) = (whole.data[((y - at.1) * whole.width + x - at.0) as usize], seen.data[((y - cut.1) * seen.width + x - cut.0) as usize]);
+                    assert_eq!(a, b, "{origin:?}: {x},{y}");
+                }
+            }
+        }
+    }
+
+    /// 70 GB as a whole.
+    #[test]
+    fn a_picture_of_any_size_takes_the_memory_of_the_window() {
+        let view = View::window((2057, 47), (2880, 66));
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"><rect width="100000" height="100000" fill="#48daf9"/></svg>"##;
+        let size = (100_000.0 / 1.4, 100_000.0 / 1.4);
+        let (cut, picture) = render_visible(svg.as_bytes(), (100_000, 100_000), size, (100.0, -30.0), 1.4, &view, 1.0).expect("renders").0.expect("drawn");
+        assert_eq!((cut, picture.data.len()), ((140, 0, 2880, 66), 2740 * 66));
+        assert!(picture.data.iter().all(|p| *p == 0xff48_daf9));
+        assert_eq!(render_visible(svg.as_bytes(), (100_000, 100_000), size, (3000.0, 0.0), 1.4, &view, 1.0).expect("renders").0.map(|c| c.0), None);
     }
 }

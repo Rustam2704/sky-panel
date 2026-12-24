@@ -70,12 +70,26 @@ pub fn node_origin(ancestors: (f64, f64), local: (f64, f64)) -> (f64, f64) {
 /// cannot be drawn exactly (never a different drawing, see [`render_svg`]) or nothing is drawn.
 #[must_use]
 pub fn item_picture_at(svg: &str, size: (f64, f64), origin: (f64, f64), dpr: f64, view: &gpu::View) -> Option<Pixmap> {
-    let source = ((size.0 * dpr).round() as i32, (size.1 * dpr).round() as i32);
-    let (cut, unsupported) = gpu::render(svg.as_bytes(), source, size, origin, dpr, view, 1.0).ok()?;
+    let (cut, unsupported) = gpu::render(svg.as_bytes(), device_size(size, dpr), size, origin, dpr, view, 1.0).ok()?;
     if !unsupported.is_empty() {
         return None;
     }
     image::to_pixmap(&cut?.1)
+}
+
+/// [`item_picture_at`] for a picture whose size comes from a file: only what the window shows of it is made. The rectangle
+/// `(x0, y0, x1, y1)` ([`gpu::visible`]) and its pixels, `None` as there. A picture inside the window is the same byte for byte.
+#[must_use]
+pub fn visible_picture_at(svg: &str, size: (f64, f64), origin: (f64, f64), dpr: f64, view: &gpu::View) -> Option<((i32, i32, i32, i32), Pixmap)> {
+    let (cut, unsupported) = gpu::render_visible(svg.as_bytes(), device_size(size, dpr), size, origin, dpr, view, 1.0).ok()?;
+    let (rect, image) = cut.filter(|_| unsupported.is_empty())?;
+    Some((rect, image::to_pixmap(&image)?))
+}
+
+/// `PanelScale.device` (main.qml:548-584), the `sourceSize` of an item's picture. Qt multiplies a `sourceSize` by the pixel ratio once
+/// more for its texture: the panel's pictures were always drawn larger than shown and sampled down.
+fn device_size(size: (f64, f64), dpr: f64) -> (i32, i32) {
+    ((size.0 * dpr).round() as i32, (size.1 * dpr).round() as i32)
 }
 
 /// The picture of a panel item as the SOFTWARE scene graph shows it at the window origin (the 2.R oracle's setting; the panel

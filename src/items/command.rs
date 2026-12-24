@@ -27,6 +27,7 @@ use crate::data::markup;
 use crate::layout::{Picture, Rect as LRect, SLOT_H};
 use crate::render::frame::{blit_over, IRect};
 use crate::render::text::{Run, TextEngine, TextStyle};
+use crate::render::vector::{gpu, visible_picture_at};
 
 /// `font.family: "Diablo"`, `font.pointSize: 18` (96 dpi: 24 logical px).
 pub const FAMILY: &str = "Diablo";
@@ -60,11 +61,10 @@ impl Natural {
     pub fn of(done: Option<&Done>, text: Option<&CommandText>, dpr: f64) -> Natural {
         let Some(done) = done else { return Natural::Nothing };
         let path = done.markup.image_path();
-        if !path.is_empty() {
-            let size = done.picture.as_ref().filter(|s| s.path == path).and_then(|s| s.size).or_else(|| done.markup.picture_size()).or(done.png);
-            if let Some((w, h)) = size {
-                return Natural::Picture(Picture { w: f64::from(w), h: f64::from(h), svg: path.ends_with(".svg") });
-            }
+        if !path.is_empty()
+            && let Some((w, h)) = done.picture_size(&path)
+        {
+            return Natural::Picture(Picture { w: f64::from(w), h: f64::from(h), svg: path.ends_with(".svg") });
         }
         let plain = markup::one_line(&done.markup.txt());
         match text {
@@ -75,6 +75,13 @@ impl Natural {
             _ => Natural::Nothing,
         }
     }
+}
+
+/// Where the picture of the slot is seen. Its size comes from a file of any program, so unlike the panel's own pictures it is cut to the
+/// window ([`gpu::visible`]); a picture that is not seen at all keeps its box.
+fn picture_bounds(placed: Placed, dpr: f64) -> IRect {
+    let size = (placed.picture.w, placed.picture.h);
+    gpu::visible(placed.node, size, &placed.view_at(dpr)).map_or_else(|| picture_box(placed, dpr).0, |(x0, y0, x1, y1)| IRect::new(x0, y0, x1, y1))
 }
 
 /// `qRound` of QQuickAnchors: half away from zero.
@@ -144,7 +151,7 @@ impl CommandItem {
     pub fn new(setup: Setup, placed: impl Into<Placed>, slot: LRect, dpr: f64, text: Option<Rc<CommandText>>, hub: Option<Hub>, laid_out: Natural) -> CommandItem {
         let placed: Placed = placed.into();
         let slot_box = IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr);
-        let bounds = if matches!(laid_out, Natural::Picture(_)) { picture_box(placed, dpr).0 } else { slot_box };
+        let bounds = if matches!(laid_out, Natural::Picture(_)) { picture_bounds(placed, dpr) } else { slot_box };
         CommandItem { setup, hub, text, placed, slot, dpr, bounds, laid_out, natural: laid_out, done: None, shown_text: String::new(), picture: None, background: [0, 0, 0, 0], ready: None, lit: false }
     }
 
@@ -177,7 +184,9 @@ impl CommandItem {
     }
 
     fn new_picture(&self, svg: Option<&str>) -> GlyphPicture {
-        let mut picture = GlyphPicture::from_svg(self.placed, self.dpr, svg);
+        let size = (self.placed.picture.w, self.placed.picture.h);
+        let drawn = svg.and_then(|svg| visible_picture_at(svg, size, self.placed.node, self.dpr, &self.placed.view_at(self.dpr)));
+        let mut picture = GlyphPicture::from_pixmap(self.bounds, drawn.map(|(_, pixmap)| pixmap));
         picture.set_lit(self.lit);
         picture
     }
@@ -362,6 +371,30 @@ mod tests {
         assert_eq!((actual.width(), actual.height()), (130, 60));
         assert!(actual.data().as_chunks::<4>().0.iter().any(|px| *px != [0, 0, 0, 255]), "the comparison must include glyph pixels");
         assert_eq!(actual.data().iter().zip(old.data()).filter(|(a, b)| a != b).count(), 0, "first difference: {:?}", actual.data().iter().zip(old.data()).enumerate().find(|(_, (a, b))| a != b));
+    }
+
+    #[test]
+    fn a_picture_larger_than_the_panel_is_drawn_where_it_is_seen() {
+        let setup = Setup { key: "c1".into(), period_ms: 1000, click: String::new(), centre_off: 0.0 };
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16384" height="16384"><rect width="16384" height="16384" fill="#48daf9"/></svg>"##;
+        let size = crate::data::command::svg_intrinsic_size(svg);
+        let picture = Some(crate::data::command::Snapshot { path: "/a.svg".into(), svg: svg.into(), size });
+        let done = Done { key: "c1".into(), markup: Markup::new("<img>/a.svg</img>"), picture, png: None };
+        let natural = Natural::of(Some(&done), None, 1.4);
+        assert_eq!(natural, Natural::Picture(Picture { w: 16384.0, h: 16384.0, svg: true }));
+        let slot = LRect { x: 100.0, y: 4.0, w: 16384.0 / 1.4, h: 39.0 };
+        let art = LRect { x: 100.0, y: -5800.0, w: 16384.0 / 1.4, h: 16384.0 / 1.4 };
+        let placed = Placed::in_slot(&slot, art, gpu::View::window((2057, 47), (2880, 66)));
+        let mut item = CommandItem::new(setup, placed, slot, 1.4, None, None, natural);
+        item.apply(&done);
+        let bounds = Item::bounds(&item);
+        assert_eq!((bounds.x0, bounds.y0, bounds.x1, bounds.y1), (140, 0, 2880, 66));
+        let drawn = item.drawn().expect("drawn");
+        assert_eq!((drawn.width(), drawn.height()), (2740, 66));
+        assert!(drawn.pixels().iter().all(|p| p.alpha() == 255));
+        // larger still: not a picture
+        let huge = Done { picture: None, markup: Markup::new("<img>/a.svg</img><size>100000,100000</size><txt></txt>"), ..done };
+        assert_eq!(Natural::of(Some(&huge), None, 1.4), Natural::Nothing);
     }
 
     #[test]

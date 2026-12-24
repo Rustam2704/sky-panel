@@ -7,6 +7,8 @@
 #![allow(clippy::collapsible_if, clippy::too_many_arguments, clippy::needless_range_loop, clippy::manual_clamp)]
 
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use super::bounds;
 use super::color::{color_from_name, Color};
@@ -709,7 +711,7 @@ enum Kind {
 struct SvgNode {
     kind: Kind,
     style: Style,
-    children: Vec<SvgNode>,
+    children: Vec<Rc<SvgNode>>,
     visible: bool,
     display_none: bool,
     mask_id: Option<String>,
@@ -724,17 +726,20 @@ pub struct SvgDocument {
     height_set: bool,
     view_box: RectF,
     paint_servers: HashMap<String, Server>,
-    /// `mask` elements by id
-    masks: HashMap<String, SvgNode>,
+    /// `mask` elements by id: the nodes of the tree itself
+    masks: HashMap<String, Rc<SvgNode>>,
     unsupported: Vec<String>,
-    /// A mask uses itself: the drawing would never end, so [`SvgDocument::render_scaled`] does not start it (the reason is in `unsupported`)
-    masks_loop: bool,
+    /// The drawing would not end, or not in a time the panel can wait: [`SvgDocument::render_scaled`] does not start it (the reason is
+    /// in `unsupported`)
+    refused: bool,
 }
 
 struct ParseCtx {
     paint_servers: HashMap<String, Server>,
     /// QtSvg features of the document this port does not have (strict: reported, never silently drawn differently)
     unsupported: Vec<String>,
+    /// gradient stops copied so far because a gradient adds its own to those it takes by `xlink:href`
+    stops_copied: usize,
 }
 
 /// Attribute set of one element after `style=""` has been merged (QSvgAttributes + css attributes).
@@ -1086,7 +1091,7 @@ struct Server {
     href: Option<String>,
 }
 
-fn parse_gradient(el: &Element, ctx: &ParseCtx) -> Server {
+fn parse_gradient(el: &Element, ctx: &mut ParseCtx) -> Server {
     let conv = |v: Option<&str>, d: f64| -> f64 {
         match v {
             Some(s) if !s.is_empty() => {
@@ -1105,9 +1110,17 @@ fn parse_gradient(el: &Element, ctx: &ParseCtx) -> Server {
     let mut transform = Transform::new();
     if let Some(h) = &href {
         if let Some(inh) = ctx.paint_servers.get(h) {
-            g.stops = inh.gradient.stops.clone();
+            g.stops = Arc::clone(&inh.gradient.stops);
             stops_set = !inh.gradient.stops.is_empty();
             transform = inh.transform.clone();
+        }
+    }
+    let own_stop = |child: &XmlNode| matches!(child, XmlNode::Element(e) if e.name == "stop");
+    if stops_set && el.children.iter().any(own_stop) {
+        ctx.stops_copied = ctx.stops_copied.saturating_add(g.stops.len());
+        if ctx.stops_copied > STOPS_COPIED_MAX {
+            ctx.unsupported.push("gradients that copy too many stops of others".into());
+            return Server { gradient: g, transform, href };
         }
     }
     if let Some(tr) = el.attr("gradientTransform").filter(|s| !s.is_empty()) {
@@ -1166,8 +1179,7 @@ fn parse_gradient(el: &Element, ctx: &ParseCtx) -> Server {
         if offset > 1.0 {
             let n = g.stops.len();
             if n == 1 || g.stops[n - 2].0 < 1.0 - f64::from(f32::EPSILON) {
-                let last = g.stops.len() - 1;
-                g.stops[last].0 = 1.0 - f64::from(f32::EPSILON);
+                Arc::make_mut(&mut g.stops)[n - 1].0 = 1.0 - f64::from(f32::EPSILON);
             }
             offset = 1.0;
         }
@@ -1260,7 +1272,7 @@ fn build_node(el: &Element, parent_visible: bool, mut current_color: Color, ctx:
                     if let Some(n) = build_node(ce, visible, current_color, ctx, ctx_view_box, depth + 1) {
                         // QtSvg creates no node for elements it only parses (title, desc, metadata, unknown ones)
                         if !matches!(n.kind, Kind::Other) {
-                            children.push(n);
+                            children.push(Rc::new(n));
                         }
                     }
                 }
@@ -1321,54 +1333,96 @@ fn parse_view_box(s: &str) -> Option<RectF> {
     }
 }
 
-fn collect_masks(n: &SvgNode, out: &mut HashMap<String, SvgNode>) {
-    if let (Kind::Mask(_), Some(id)) = (&n.kind, &n.id) {
-        out.insert(id.clone(), n.clone());
-    }
+fn collect_masks(n: &SvgNode, out: &mut HashMap<String, Rc<SvgNode>>) {
     for c in &n.children {
+        if let (Kind::Mask(_), Some(id)) = (&c.kind, &c.id) {
+            out.insert(id.clone(), Rc::clone(c));
+        }
         collect_masks(c, out);
     }
 }
 
-/// Ids of the masks used by `n` and the nodes below it that `draw_node` reaches (`Defs`, `Mask` and `display:none` nodes are not drawn).
-fn mask_refs<'a>(n: &'a SvgNode, out: &mut Vec<&'a str>) {
-    if n.display_none || matches!(n.kind, Kind::Defs | Kind::Mask(_)) {
-        return;
-    }
-    if let Some(id) = n.mask_id.as_deref() {
-        out.push(id);
-    }
-    for c in &n.children {
-        mask_refs(c, out);
+/// The most stops the gradients of one file may copy from each other.
+const STOPS_COPIED_MAX: usize = 100_000;
+
+/// The most nodes one picture may draw, each counted as often as it is drawn: a node under a mask draws the content of the mask, and
+/// that may be masked in turn, so a short file can ask for any number.
+const DRAWINGS_MAX: u64 = 100_000;
+
+/// What drawing a node or the content of a mask takes.
+#[derive(Clone, Copy, Default)]
+struct Load {
+    /// nodes drawn
+    drawings: u64,
+    /// nodes and masks drawn inside each other at the deepest place, that is, how deep the drawing calls itself
+    nesting: usize,
+}
+
+impl Load {
+    fn and(self, other: Load) -> Load {
+        Load { drawings: self.drawings.saturating_add(other.drawings), nesting: self.nesting.max(other.nesting) }
     }
 }
 
-/// True when drawing some mask would draw that mask again (a cycle in "mask -> masks used by its content"), or when a chain of
-/// masks is deeper than the depth the parser accepts; either one is a file the painter cannot finish.
-fn masks_reach_themselves(masks: &HashMap<String, SvgNode>) -> bool {
-    fn visit<'a>(id: &'a str, depth: usize, masks: &'a HashMap<String, SvgNode>, state: &mut HashMap<&'a str, bool>) -> bool {
-        match state.get(id) {
-            Some(true) => return false,
-            Some(false) => return true,
+/// Counts what a document asks the painter for before anything is drawn. Each mask is counted once.
+struct Counting<'a> {
+    masks: &'a HashMap<String, Rc<SvgNode>>,
+    /// `None`: being counted now
+    counted: HashMap<&'a str, Option<Load>>,
+}
+
+impl<'a> Counting<'a> {
+    /// Why the painter must not start on this document, if it must not.
+    fn refusal(root: &'a SvgNode, masks: &'a HashMap<String, Rc<SvgNode>>) -> Result<(), String> {
+        let mut counting = Counting { masks, counted: HashMap::new() };
+        for id in masks.keys() {
+            counting.mask(id, 0)?;
+        }
+        let drawings = counting.nodes(&root.children, 0)?.drawings;
+        if drawings > DRAWINGS_MAX {
+            return Err(format!("{drawings} nodes to draw, masks included (at most {DRAWINGS_MAX})"));
+        }
+        Ok(())
+    }
+
+    /// `depth`: how deep inside each other the nodes are drawn. The parser bounds the nesting of the elements; masks that use masks add
+    /// theirs to it.
+    fn nodes(&mut self, nodes: &'a [Rc<SvgNode>], depth: usize) -> Result<Load, String> {
+        nodes.iter().try_fold(Load::default(), |sum, n| Ok(sum.and(self.node(n, depth)?)))
+    }
+
+    fn node(&mut self, n: &'a SvgNode, depth: usize) -> Result<Load, String> {
+        if !n.visible || n.display_none || matches!(n.kind, Kind::Defs | Kind::Mask(_)) {
+            // not drawn
+            return Ok(Load::default());
+        }
+        Self::fits(depth)?;
+        let mask = n.mask_id.as_deref().map_or(Ok(Load::default()), |id| self.mask(id, depth + 1))?;
+        let inside = mask.and(self.nodes(&n.children, depth + 1)?);
+        Ok(Load { drawings: inside.drawings.saturating_add(1), nesting: inside.nesting + 1 })
+    }
+
+    fn mask(&mut self, id: &'a str, depth: usize) -> Result<Load, String> {
+        match self.counted.get(id) {
+            Some(Some(load)) => {
+                Self::fits(depth + load.nesting)?;
+                return Ok(*load);
+            }
+            Some(None) => return Err("mask that uses itself".into()),
             None => {}
         }
-        if depth > xml::MAX_DEPTH {
-            return true;
-        }
-        let Some(mask) = masks.get(id) else { return false };
-        state.insert(id, false);
-        let mut refs = Vec::new();
-        for c in &mask.children {
-            mask_refs(c, &mut refs);
-        }
-        if refs.into_iter().any(|r| visit(r, depth + 1, masks, state)) {
-            return true;
-        }
-        state.insert(id, true);
-        false
+        // `mask="url(#none)"`: drawn without one
+        let Some(mask) = self.masks.get(id) else { return Ok(Load::default()) };
+        self.counted.insert(id, None);
+        let inside = self.nodes(&mask.children, depth + 1)?;
+        let load = Load { nesting: inside.nesting + 1, ..inside };
+        self.counted.insert(id, Some(load));
+        Ok(load)
     }
-    let mut state = HashMap::new();
-    masks.keys().any(|id| visit(id, 0, masks, &mut state))
+
+    fn fits(depth: usize) -> Result<(), String> {
+        if depth > xml::MAX_DEPTH { Err(format!("groups and masks nested deeper than {}", xml::MAX_DEPTH)) } else { Ok(()) }
+    }
 }
 
 impl SvgDocument {
@@ -1415,16 +1469,17 @@ impl SvgDocument {
         } else {
             RectF::new(0.0, 0.0, 0.0, 0.0)
         };
-        let mut ctx = ParseCtx { paint_servers: HashMap::new(), unsupported: Vec::new() };
+        let mut ctx = ParseCtx { paint_servers: HashMap::new(), unsupported: Vec::new(), stops_copied: 0 };
         let node = build_node(&root, true, Color::rgb(0, 0, 0), &mut ctx, view_box, 0).ok_or("bad root")?;
         let mut masks = HashMap::new();
         collect_masks(&node, &mut masks);
-        let masks_loop = masks_reach_themselves(&masks);
-        if masks_loop {
-            // a mask whose own content uses it (directly or through other masks) cannot be drawn: the picture is not supported
-            ctx.unsupported.push("mask that uses itself".into());
+        let refusal = Counting::refusal(&node, &masks).err();
+        let refused = refusal.is_some();
+        if let Some(reason) = refusal {
+            crate::log::warn("svg-refused", &[("reason", &reason)]);
+            ctx.unsupported.push(reason);
         }
-        Ok(SvgDocument { root: node, width: size_w, height: size_h, width_set: w_set, height_set: h_set, view_box, paint_servers: ctx.paint_servers, masks, unsupported: ctx.unsupported, masks_loop })
+        Ok(SvgDocument { root: node, width: size_w, height: size_h, width_set: w_set, height_set: h_set, view_box, paint_servers: ctx.paint_servers, masks, unsupported: ctx.unsupported, refused })
     }
 
     /// `QSvgDocument::size()` (integer default size).
@@ -1480,13 +1535,13 @@ impl SvgDocument {
                         break;
                     }
                     let Some(next) = self.paint_servers.get(&l) else { break };
-                    g.stops = next.gradient.stops.clone();
+                    g.stops = Arc::clone(&next.gradient.stops);
                     visited.push(l);
                     link = next.href.clone();
                 }
                 // if the gradient is marked as empty, insert transparent black
                 if g.stops.is_empty() {
-                    g.stops.push((0.0, Color::TRANSPARENT));
+                    g.stops = Arc::new(vec![(0.0, Color::TRANSPARENT)]);
                 }
                 Brush { style: BrushStyle::LinearGradient(g), transform: server.transform.clone() }
             }
@@ -2016,6 +2071,13 @@ impl SvgDocument {
     /// the document is rendered into `final_w` x `final_h` ARGB32_Premultiplied pixels.
     #[must_use]
     pub fn render_scaled(&self, final_w: i32, final_h: i32) -> (Image, Vec<String>) {
+        self.render_part(final_w, final_h, (0, 0, final_w, final_h))
+    }
+
+    /// The rectangle `(x, y, w, h)` of what [`SvgDocument::render_scaled`] gives: only its pixels are made. (An edge exactly between two
+    /// 1/64 px steps may be rounded the other way when the rectangle does not start at the corner.)
+    #[must_use]
+    pub fn render_part(&self, final_w: i32, final_h: i32, (x, y, w, h): (i32, i32, i32, i32)) -> (Image, Vec<String>) {
         let (dw, dh) = self.size();
         let mut bounds = RectF::new(0.0, 0.0, f64::from(dw), f64::from(dh));
         if dw > 0 && dh > 0 {
@@ -2025,11 +2087,14 @@ impl SvgDocument {
             t.scale(scx, scy);
             bounds = t.map_rect(bounds);
         }
-        let mut image = Image::new(final_w, final_h);
+        let mut image = Image::new(w, h);
         let mut unsupported = self.unsupported.clone();
         {
             let mut p = Painter::new(&mut image);
-            if !self.masks_loop {
+            if (x, y) != (0, 0) {
+                p.translate(-f64::from(x), -f64::from(y));
+            }
+            if !self.refused {
                 self.draw_document(&mut p, bounds);
             }
             unsupported.append(&mut p.unsupported);
@@ -2131,6 +2196,50 @@ mod tests {
         // a mask inside another one, without a loop, stays supported
         let fine = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><defs><mask id="a"><rect width="9" height="9" mask="url(#b)"/></mask><mask id="b"><rect width="9" height="9" fill="#fff"/></mask></defs><rect width="32" height="32" mask="url(#a)"/></svg>"##;
         assert!(render(fine).1.is_empty());
+    }
+
+    #[test]
+    fn masks_that_multiply_the_drawing_are_refused_before_it_starts() {
+        let file = |masks: usize, content: &dyn Fn(usize) -> String| {
+            let defs: String = (0..masks).map(|i| format!(r##"<mask id="m{i}">{}</mask>"##, content(i))).collect();
+            format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><defs>{defs}</defs><rect width="32" height="32" mask="url(#m0)"/></svg>"##)
+        };
+        let two = |i: usize| format!(r##"<rect width="32" height="32" fill="#fff" mask="url(#m{})"/>"##, i + 1).repeat(2);
+        // every mask draws the next one twice: 2^40 rectangles
+        for masks in [24, 40, 100] {
+            let (image, unsupported) = render(&file(masks, &two));
+            assert!(unsupported.len() == 1 && unsupported[0].contains("nodes to draw"), "{masks}: {unsupported:?}");
+            assert!(image.data.iter().all(|p| *p == 0));
+        }
+        assert!(render(&file(5, &two)).1.is_empty(), "a few are drawn");
+        // one mask used by many is a mask drawn many times, not a deep one
+        let many = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><defs><mask id="m"><rect width="9" height="9" fill="#fff"/></mask></defs>{}</svg>"##, r##"<rect width="8" height="8" mask="url(#m)"/>"##.repeat(300));
+        assert!(render(&many).1.is_empty());
+        // groups inside masks inside masks: the stack holds them all at once
+        let deep = |i: usize| format!(r##"{}<rect width="9" height="9" mask="url(#m{})"/>{}"##, "<g>".repeat(100), i + 1, "</g>".repeat(100));
+        let (_, unsupported) = render(&file(200, &deep));
+        assert!(unsupported.len() == 1 && unsupported[0].contains("nested deeper"), "{unsupported:?}");
+    }
+
+    #[test]
+    fn a_mask_is_the_node_of_the_tree_and_a_gradient_shares_the_stops_it_takes() {
+        let stops = r##"<stop offset="0" stop-color="#f00"/><stop offset="0.4" stop-color="#0f0"/><stop offset="1" stop-color="#00f"/>"##;
+        let svg = |gradients: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="32" height="32"><defs><mask id="m"><g><mask id="n"><rect width="9" height="9"/></mask></g></mask>{gradients}</defs><rect width="32" height="32" fill="url(#b)"/></svg>"##);
+        let shared = svg(&format!(r##"<linearGradient id="a">{stops}</linearGradient><linearGradient id="b" xlink:href="#a"/>"##));
+        let doc = SvgDocument::parse(shared.as_bytes()).expect("parse");
+        assert!(Arc::ptr_eq(&doc.paint_servers["a"].gradient.stops, &doc.paint_servers["b"].gradient.stops));
+        assert_eq!(doc.masks.len(), 2);
+        assert!(doc.masks.values().all(|mask| Rc::strong_count(mask) == 2), "the tree and the table");
+        assert_eq!(render(&shared).0.data, render(&svg(&format!(r##"<linearGradient id="b">{stops}</linearGradient>"##))).0.data);
+        // its own stop beside those it takes: a copy, and the copies of a file are bounded
+        let own = r##"<linearGradient id="b" xlink:href="#a"><stop offset="1" stop-color="#fff"/></linearGradient>"##;
+        let added = svg(&format!(r##"<linearGradient id="a">{stops}</linearGradient>{own}"##));
+        let doc = SvgDocument::parse(added.as_bytes()).expect("parse");
+        assert_eq!((doc.paint_servers["a"].gradient.stops.len(), doc.paint_servers["b"].gradient.stops.len()), (3, 4));
+        assert!(render(&added).1.is_empty());
+        let long: String = (0..1000).map(|i| format!(r##"<stop offset="{}"/>"##, f64::from(i) / 1000.0)).collect();
+        let copies = svg(&format!(r##"<linearGradient id="a">{long}</linearGradient>{}"##, own.repeat(101)));
+        assert!(render(&copies).1.iter().any(|reason| reason.contains("stops")));
     }
 
     #[test]

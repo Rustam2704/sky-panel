@@ -18,8 +18,15 @@ use super::transform::{RectF, Transform};
 /// # Errors
 /// The SVG text is not parsable. The second value lists Qt behaviours the port does not have yet and that the picture needed.
 pub fn render_svg(svg: &[u8], w: i32, h: i32) -> Result<(Image, Vec<String>), String> {
-    let doc = SvgDocument::parse(svg)?;
-    Ok(doc.render_scaled(w, h))
+    render_svg_part(svg, w, h, (0, 0, w, h))
+}
+
+/// The rectangle `part` (`x, y, w, h`) of [`render_svg`]'s picture; the memory is that of the rectangle.
+///
+/// # Errors
+/// As [`render_svg`].
+pub fn render_svg_part(svg: &[u8], w: i32, h: i32, part: (i32, i32, i32, i32)) -> Result<(Image, Vec<String>), String> {
+    Ok(SvgDocument::parse(svg)?.render_part(w, h, part))
 }
 
 fn mul_f(v: i32, dpr: f64) -> i32 {
