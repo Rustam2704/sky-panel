@@ -162,21 +162,27 @@ fn chevron_at_rest_matches_closed_png() {
 }
 
 // parity: PJS-005 (open: lit 1.0 + underline #39a3da, 4 device px)
+// The mockup has the underline in the slot's last rows (56..60), where Plasma drew it. Owner 25.12: it lay over the foot of a
+// picture as high as the slot, so it is the bar's last rows now (62..66); the mockup still says what the lit chevron looks like.
 #[test]
-fn open_state_matches_open_png_with_the_underline() {
+fn open_state_matches_open_png_above_the_underline() {
     let mut b = button(1.4);
     b.apply(TrayEvent::Added(entry()));
     assert!(b.set_open(true).is_some());
     let mut canvas = black_panel();
     b.paint_dynamic(&mut canvas, IRect::full((2880, 66)));
-    let d = diff(&crop(&canvas), &load("tray-open-crop.png"), true).expect("same size");
+    let chevron = |p: &Pixmap| p.clone_rect(tiny_skia::IntRect::from_xywh(0, 0, 66, 55).expect("rect")).expect("rows above the underline");
+    let d = diff(&chevron(&crop(&canvas)), &chevron(&load("tray-open-crop.png")), true).expect("same size");
     eprintln!("open: mae {:.4} max {} bad {:.5}", d.mae, d.max, d.bad);
     assert!(d.mae <= MAE_MAX && d.max <= MAX_DELTA && d.bad <= BAD_MAX, "mae {} max {} bad {}", d.mae, d.max, d.bad);
-    // the underline rows are exactly the mockup's: x 80..128, y 56..60, #39a3da
-    let p = canvas.pixel(100, 57).expect("px");
-    assert_eq!((p.red(), p.green(), p.blue()), (0x39, 0xa3, 0xda));
-    assert_ne!(canvas.pixel(100, 55).expect("px").blue(), 0xda, "row 55 is above the underline");
-    assert_eq!(canvas.pixel(100, 60).expect("px").blue(), 0, "row 60 is below it");
+    // the underline: as wide as the mockup's (x 80..128), in the bar's last rows 62..66, #39a3da
+    for (x, y) in [(80, 62), (100, 63), (127, 65)] {
+        let p = canvas.pixel(x, y).expect("px");
+        assert_eq!((p.red(), p.green(), p.blue()), (0x39, 0xa3, 0xda), "{x},{y}");
+    }
+    for (x, y) in [(100, 57), (100, 61), (79, 63), (128, 63)] {
+        assert_ne!(canvas.pixel(x, y).expect("px").blue(), 0xda, "{x},{y} is outside the underline");
+    }
 }
 
 #[test]

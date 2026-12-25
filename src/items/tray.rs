@@ -4,7 +4,7 @@
 //!   owner's panel; the picture box is 34.29 x 34.29 at the slot's top-left). Every other slot keeps the x and width of the 0.5
 //!   oracle; the slot is reserved whether the tray is empty or full, so adding or removing a program's icon never moves anything.
 //! * **What:** a chevron (11 x 6 logical, stroke 1.6, theme colour `text`), opacity 0.62 at rest and 1.0 while lit (pointer over it
-//!   or the popup open: the owner's dim/lit rule), plus a 4 device px underline (`#39a3da`) at the bottom of the slot while the popup
+//!   or the popup open: the owner's dim/lit rule), plus a 4 device px underline (`#39a3da`) at the bottom edge of the bar while the popup
 //!   is open (indicator `main.qml:482,524-532`).
 //! * **Empty tray:** the glyph is not drawn and the slot has no hit area (the slot itself stays 39 px). The first icon makes the
 //!   glyph appear, the last one leaving makes it disappear (and closes the popup: it never opens empty). Paint change only.
@@ -210,7 +210,8 @@ impl TrayButton {
         let px = |v: f64| (v * dpr).round() as i32;
         // the mockup places the box at `round(x * dpr)` and sizes it as the distance between the two rounded edges
         let box_px = IRect::new(px(picture.x), px(picture.y), px(picture.x + picture.w), px(picture.y + picture.h));
-        let bottom = px(slot.y + slot.h);
+        // at the bottom edge of the bar, like the underline of every other item (`Scene::underline_rect`)
+        let bottom = px(f64::from(crate::geometry::HEIGHT));
         let underline = IRect::new(box_px.x0, bottom - UNDERLINE_PX, box_px.x1, bottom);
         let bounds = IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr).union(box_px).union(underline);
         TrayButton { slot, picture, dpr, colour, model: TrayModel::new(), open: false, lit: false, box_px, bounds, underline, chevron: None, static_paints: 0 }
@@ -516,9 +517,9 @@ mod tests {
     #[test]
     fn device_boxes_follow_the_mockups_rounding() {
         let b = button();
-        // mockup (2880 px wide): box x 80 w 48, slot bottom 60, underline rows 56..60
+        // mockup (2880 px wide): box x 80 w 48, slot bottom 60; the underline is the bar's last rows 62..66, under the slot
         assert_eq!(b.picture_px(), IRect::new(80, 6, 128, 54));
-        assert_eq!(b.underline_px(), IRect::new(80, 56, 128, 60));
+        assert_eq!(b.underline_px(), IRect::new(80, 62, 128, 66));
         assert!(b.bounds().contains(&b.picture_px()) && b.bounds().contains(&b.underline_px()));
         let one = TrayButton::new(rects(), 1.0, Rgb(1, 2, 3));
         assert_eq!(one.picture_px(), IRect::new(57, 4, 91, 38));

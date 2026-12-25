@@ -407,12 +407,13 @@ impl Scene {
         &self.hits
     }
 
-    /// The device rectangle of the underline: the width of the item's drawn picture, `4 / 1.4` logical px high, at the bottom of the
-    /// slot (`Rectangle { x: underlineItem.x; width: underlineItem.width; anchors.bottom: parent.bottom }`, qml `main.qml:526-533`),
-    /// edges rounded to the nearest device pixel (a non-antialiased rectangle covers the pixels whose centre is inside).
+    /// The device rectangle of the underline: the width of the item's drawn picture, `4 / 1.4` logical px high, at the bottom edge of
+    /// the bar, under the slot (owner 25.12: at the bottom of the slot, where Plasma had it, it lay over the foot of a picture as high
+    /// as the slot; the strip between the slot and the menu is free), edges rounded to the nearest device pixel (a non-antialiased
+    /// rectangle covers the pixels whose centre is inside).
     fn underline_rect(&self) -> Option<IRect> {
         let u = self.hits.areas.get(self.underline?)?.underline?;
-        let bottom = layout::SLOT_Y + layout::SLOT_H;
+        let bottom = f64::from(crate::geometry::HEIGHT);
         let top = bottom - UNDERLINE_REF_PX / layout::REF;
         let px = |v: f64| (v * self.dpr).round() as i32;
         Some(IRect::new(px(u.x), px(top), px(u.x + u.w), px(bottom)).clip_to(self.size))
@@ -958,9 +959,10 @@ mod tests {
             let damage = scene.set_underline(Some(area));
             assert_eq!(damage.rects().len(), 1, "underline damage");
             scene.paint_rect(&mut canvas, damage.rects()[0]);
-            // the rectangle: the picture's width, 4/1.4 logical px high, ending at the slot's bottom (43)
+            // the rectangle: the picture's width, 4/1.4 logical px high, ending at the bar's bottom edge (47), under the slot (4..43)
             let (x0, x1) = ((pic.x * dpr).round() as i32, ((pic.x + pic.w) * dpr).round() as i32);
-            let (y0, y1) = (((43.0 - 4.0 / 1.4) * dpr).round() as i32, (43.0 * dpr).round() as i32);
+            let (y0, y1) = (((47.0 - 4.0 / 1.4) * dpr).round() as i32, (47.0 * dpr).round() as i32);
+            assert!(f64::from(y0) >= 43.0 * dpr - 0.5, "clear of a picture as high as the slot, dpr {dpr}");
             assert_eq!(damage.rects(), &[IRect::new(x0, y0, x1, y1)], "dpr {dpr}");
             let px = |c: &Pixmap, x: i32, y: i32| {
                 let p = c.pixel(x as u32, y as u32).expect("pixel");
