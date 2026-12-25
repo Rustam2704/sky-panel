@@ -1081,6 +1081,10 @@ impl App {
         if fx.iter().all(|e| !matches!(e, Effect::Hover { .. } | Effect::Press { .. } | Effect::Unaccepted { .. } | Effect::Background { .. })) {
             return;
         }
+        // an item under the pointer may move from now on, one the pointer left may stand
+        if fx.iter().any(|e| matches!(e, Effect::Hover { .. })) {
+            self.sync_timers();
+        }
         let now = self.inputs.now();
         let mut open_menu = false;
         {
