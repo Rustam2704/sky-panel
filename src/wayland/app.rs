@@ -682,6 +682,7 @@ impl App {
             self.surfaces.menu.close();
             self.dock_close_menus(true);
             self.dock_close_window_menu(true);
+            self.dock_press_beside_list();
             self.tray_panel_press(at, button, pos);
             self.wifi_open_at_press = self.wifi_popup.panel();
             self.own_menus.open_at_press = self.own_menus.open_on();

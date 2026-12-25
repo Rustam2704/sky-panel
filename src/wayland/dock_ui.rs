@@ -59,6 +59,9 @@ struct ListWin {
     pressed: Option<(String, list::Part, Button)>,
     /// a `frame` callback is outstanding
     frame_pending: bool,
+    /// The window holds a grab, as a menu does: the compositor ends it for a press on another program (`popup_done`). The window of
+    /// a list a finger asked for ([`ListModel::held`]); the pointer's list holds none.
+    grabbed: bool,
 }
 
 /// The menu of a slot or of a row: entries, layout, the pointer.
@@ -360,13 +363,41 @@ impl App {
                     let Some((target, occupant)) = self.dock_area(at, *area) else { continue };
                     // `onClicked`: the click that ends a drag does nothing
                     let dragged = self.dock.ui.drag_source == *source && self.dock.ui.drag.clicked(*button == Button::Left);
-                    if !dragged {
-                        self.dock_click(at, &target, occupant, *button, self.seat.force_new());
-                    }
+                    if dragged { continue; }
+                    // the right button of touch is a held finger (`seat.rs`): on an icon with windows it asks for their list, which a
+                    // finger cannot hover into view; on an icon without one, for what the right button opens
+                    if *button == Button::Right && *source == Source::Touch && self.dock_hold(&target, &occupant) { continue; }
+                    self.dock_click(at, &target, occupant, *button, self.seat.force_new());
                 }
                 _ => {}
             }
         }
+    }
+
+    /// A finger held on a slot of the dock: the list of its windows comes at once and stays ([`ListModel::hold`]). `false`: the slot
+    /// lists nothing (a launcher, a program that is starting) or is not the dock's, and nothing was done.
+    fn dock_hold(&mut self, target: &TargetId, occupant: &Occupant) -> bool {
+        let (TargetId::Dock(_), Some(slot)) = (target, occupant.row().cloned()) else { return false };
+        let rows: Vec<TopRow> = self.dock.rows_of(target).to_vec();
+        let ids = self.dock_ids();
+        // a list the pointer opened stands without a grab: a held one is another window, so that one goes first
+        if self.dock.ui.list.as_ref().is_some_and(|l| l.target == *target && !l.grabbed) && self.dock_list_close(target) {
+            self.dock_changed();
+        }
+        let now = self.dock.ui.now();
+        let up = self.dock.ui.dock_list_up(target);
+        let Some(acts) = self.dock.ui.model(target).hold(&rows, &ids, &slot, now, up) else { return false };
+        log::info("dock-hold", &[("slot", &slot), ("windows", &self.dock.ui.model(target).wins.len().to_string())]);
+        self.dock_apply(target, acts);
+        true
+    }
+
+    /// A press on a panel: a list that a finger asked for ends, as the dock's menus do (`deliver`).
+    pub(crate) fn dock_press_beside_list(&mut self) {
+        let Some(target) = self.dock.ui.list.as_ref().map(|l| l.target.clone()) else { return };
+        let now = self.dock.ui.now();
+        let acts = self.dock.ui.model(&target).press_beside(now, true);
+        self.dock_apply(&target, acts);
     }
 
     /// `onEntered: if (root.interaction && !root.dragSlot) root.interaction.enter(slot)`
@@ -686,9 +717,13 @@ impl App {
         let panel = self.panels[at].id;
         let layer = self.panels[at].layer().clone();
         let accent = self.dock.ui.accent;
+        // a list a finger asked for takes a grab with the serial of that finger's press: nothing hovers over it afterwards, so only
+        // the compositor can say that the next tap went elsewhere
+        let held = self.dock.ui.lists.get(target).is_some_and(|m| m.held);
+        let grab = self.seat.press_seat().cloned().filter(|_| held).map(|seat| (seat, self.seat.press_serial));
         let App { dock, globals, compositor, pool, qh, .. } = self;
         let mut env = Env { globals, compositor, pool, qh };
-        let spec = Spec { which: Which::List, generation, layer: &layer, anchor: anchor_local, size, grab: None, plasma_at: Some(global), shadow: None };
+        let spec = Spec { which: Which::List, generation, layer: &layer, anchor: anchor_local, size, grab: grab.as_ref().map(|(seat, serial)| (seat, *serial)), plasma_at: Some(global), shadow: None };
         let Some(mut win) = Win::open(&mut env, &spec) else {
             log::warn("dock-win", &[("window", "List"), ("state", "open-failed")]);
             return false;
@@ -699,8 +734,8 @@ impl App {
             win.set_shown(list::shown(viewport.visible(), offset));
             win.set_content(&mut env, pm);
         }
-        log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string())]);
-        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: viewport.visible(), pointer: None, hover: None, pressed: None, frame_pending: false });
+        log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string()), ("held", if grab.is_some() { "yes" } else { "no" })]);
+        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: viewport.visible(), pointer: None, hover: None, pressed: None, frame_pending: false, grabbed: grab.is_some() });
         true
     }
 
@@ -870,7 +905,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn dock_try_open_menu(&mut self, panel_at: usize, target: &TargetId, slot: &Key, row: Option<String>, entries: Vec<MenuEntry>, slot_global: dock_win::IRect4, placement: Placement) -> bool {
         let Some(geo) = self.dock_geo(panel_at) else { return false };
-        let Some(seat) = self.seat.pointer_seat().cloned() else { return false };
+        let Some(seat) = self.seat.press_seat().cloned() else { return false };
         let serial = self.seat.press_serial;
         let panel = self.panels[panel_at].id;
         let layer = self.panels[panel_at].layer().clone();

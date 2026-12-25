@@ -74,11 +74,52 @@ impl CursorSurface {
     }
 }
 
+/// How long a finger rests on one place before it is held, ms. The original has no long press (`pressAndHold` is not connected,
+/// `input.rs`); the owner asked for it on 25.12.2026. Half a second is the long press of GTK (`gtk-long-press-time`) and of iOS.
+const HOLD_MS: u64 = 500;
+/// How far a finger may wander from where it came down and still be resting, logical px: `Qt.styleHints.startDragDistance`, the
+/// distance at which the dock takes the same finger for a drag (`dock_drag.rs`).
+const HOLD_SLOP: f64 = 10.0;
+
+/// Whether a finger rests where it came down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rest {
+    /// where it came down
+    origin: (f64, f64),
+    /// it left [`HOLD_SLOP`] around `origin`: a finger that moves is not held, wherever it rests afterwards
+    wandered: bool,
+    /// it was held ([`App::finger_held`]): what it asked for is done, and the rest of its time on the glass says nothing
+    held: bool,
+}
+
+impl Rest {
+    fn at(origin: (f64, f64)) -> Rest {
+        Rest { origin, wandered: false, held: false }
+    }
+
+    fn moved_to(&mut self, pos: (f64, f64)) {
+        if (pos.0 - self.origin.0).hypot(pos.1 - self.origin.1) > HOLD_SLOP {
+            self.wandered = true;
+        }
+    }
+
+    /// [`HOLD_MS`] after it came down: is it held now? True once.
+    fn hold(&mut self) -> bool {
+        let held = !self.wandered && !self.held;
+        self.held |= held;
+        held
+    }
+}
+
 /// The touch point the panel follows: one finger is its pointer. The newest finger is that one ([`SeatDevices::finger_down`]).
 struct TouchPoint {
     id: i32,
     surface: WlSurface,
     pos: (f64, f64),
+    /// which finger of all that ever came down this is: what the timer of its hold names it by (an `id` comes back with the next
+    /// finger)
+    nth: u64,
+    rest: Rest,
 }
 
 /// All devices of the seat.
@@ -90,6 +131,8 @@ pub struct SeatDevices {
     modifiers: Modifiers,
     touch: Option<(WlTouch, wl_seat::WlSeat)>,
     primary: Option<TouchPoint>,
+    /// how many fingers came down so far ([`TouchPoint::nth`])
+    fingers: u64,
     pub tablet: TabletDevices,
     /// The last pointer, touch, or tablet press (the menu's `xdg_popup.grab` needs it).
     pub press_serial: u32,
@@ -108,8 +151,22 @@ impl SeatDevices {
     /// when an effect, the window chooser or a window being moved took the touch after the press went out, and sends no `cancel`
     /// for it). A panel that waits for that `up` hears no finger again until it is restarted, so it waits for nothing: the `down`
     /// that arrives is the newest word about the glass, and the press it finds is over.
-    fn finger_down(&mut self, point: TouchPoint) -> Option<TouchPoint> {
-        self.primary.replace(point)
+    fn finger_down(&mut self, id: i32, surface: WlSurface, pos: (f64, f64)) -> (u64, Option<TouchPoint>) {
+        self.fingers += 1;
+        let nth = self.fingers;
+        (nth, self.primary.replace(TouchPoint { id, surface, pos, nth, rest: Rest::at(pos) }))
+    }
+
+    /// Finger `nth` has been down for [`HOLD_MS`]: it is held if it is still the panel's touch point and has rested where it came
+    /// down. Returned once per finger: the surface it holds and where.
+    fn finger_rested(&mut self, nth: u64) -> Option<(WlSurface, (f64, f64))> {
+        let t = self.primary.as_mut().filter(|t| t.nth == nth)?;
+        t.rest.hold().then(|| (t.surface.clone(), t.pos))
+    }
+
+    /// The seat a press comes from, for the grab of a menu it opens: the pointer's, or the touch's on a seat without a pointer.
+    pub fn press_seat(&self) -> Option<&wl_seat::WlSeat> {
+        self.pointer_seat().or(self.touch.as_ref().map(|(_, seat)| seat))
     }
 
     pub(crate) fn pressed(&mut self, serial: u32) {
@@ -536,11 +593,46 @@ impl KeyboardHandler for App {
     }
 }
 
+impl App {
+    /// Whether a finger held on `surface` means something there: on a bar and on the grid of the hidden tray icons, where the
+    /// right button does (a held finger is that button, [`App::finger_held`]). Not on the windows that take no right button: there a
+    /// finger that rests before it is lifted or dragged (a slow tap on a menu entry, a slider held before it is moved) stays the
+    /// left press it began.
+    fn takes_hold(&self, surface: &WlSurface) -> bool {
+        self.panels.iter().any(|p| p.surface() == surface) || self.tray_owns_grid(surface)
+    }
+
+    /// Finger `nth` just came down on a surface that takes a hold: in [`HOLD_MS`] it is asked whether it rested. The timer names
+    /// the finger and is not taken back when the finger goes: it then asks about a finger that is not the touch point any more.
+    fn await_hold(&mut self, nth: u64) {
+        let Some(handle) = self.loop_handle.clone() else { return };
+        let timer = calloop::timer::Timer::from_duration(std::time::Duration::from_millis(HOLD_MS));
+        if let Err(e) = handle.insert_source(timer, move |_, _, app: &mut App| {
+            app.finger_held(nth);
+            calloop::timer::TimeoutAction::Drop
+        }) {
+            crate::log::error("timer-failed", &[("timer", "touch-hold"), ("error", &e.to_string())]);
+        }
+    }
+
+    /// A finger rested for [`HOLD_MS`]: it is the right button of touch. The left press it began ends without a click, the right
+    /// button is pressed and released where the finger is, and what that opens (the menu of the panel, of an item, of a tray icon;
+    /// the dock's list of an icon's windows, `dock_effects`) is there while the finger is still down. Lifting it then does nothing.
+    fn finger_held(&mut self, nth: u64) {
+        let Some((surface, pos)) = self.seat.finger_rested(nth) else { return };
+        crate::log::info("touch", &[("state", "held"), ("x", &format!("{:.0}", pos.0)), ("y", &format!("{:.0}", pos.1))]);
+        self.deliver(&surface, Source::Touch, Ev::Cancel);
+        self.deliver(&surface, Source::Touch, Ev::Button { button: Button::Right, down: true, pos });
+        self.deliver(&surface, Source::Touch, Ev::Button { button: Button::Right, down: false, pos });
+    }
+}
+
 impl TouchHandler for App {
     fn down(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, serial: u32, _: u32, surface: WlSurface, id: i32, position: (f64, f64)) {
         self.seat.pressed(serial);
         self.tray_serial(serial);
-        if let Some(held) = self.seat.finger_down(TouchPoint { id, surface: surface.clone(), pos: position }) {
+        let (nth, before) = self.seat.finger_down(id, surface.clone(), position);
+        if let Some(held) = before {
             // said in the journal: a finger that rests on the glass and a release that never came look the same from here
             crate::log::info("touch", &[("state", "replaced"), ("held", &held.id.to_string()), ("by", &id.to_string())]);
             self.deliver(&held.surface, Source::Touch, Ev::Cancel);
@@ -548,6 +640,9 @@ impl TouchHandler for App {
         }
         self.deliver(&surface, Source::Touch, Ev::Motion(position));
         self.deliver(&surface, Source::Touch, Ev::Button { button: Button::Left, down: true, pos: position });
+        if self.takes_hold(&surface) {
+            self.await_hold(nth);
+        }
     }
 
     fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: u32, _: u32, id: i32) {
@@ -555,7 +650,10 @@ impl TouchHandler for App {
             return;
         }
         if let Some(t) = self.seat.primary.take() {
-            self.deliver(&t.surface, Source::Touch, Ev::Button { button: Button::Left, down: false, pos: t.pos });
+            // a finger that was held has had its say: lifting it is no click
+            if !t.rest.held {
+                self.deliver(&t.surface, Source::Touch, Ev::Button { button: Button::Left, down: false, pos: t.pos });
+            }
             // A lifted finger is nowhere: unlike a pointer it does not stay over what it tapped. The surface hears that it
             // left, so no list, menu or row keeps a hover that no later event would take away.
             self.deliver(&t.surface, Source::Touch, Ev::Leave);
@@ -565,6 +663,10 @@ impl TouchHandler for App {
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: u32, id: i32, position: (f64, f64)) {
         let Some(t) = self.seat.primary.as_mut().filter(|t| t.id == id) else { return };
         t.pos = position;
+        t.rest.moved_to(position);
+        if t.rest.held {
+            return;
+        }
         let surface = t.surface.clone();
         self.deliver(&surface, Source::Touch, Ev::Motion(position));
     }
@@ -664,6 +766,20 @@ mod tests {
     fn a_lost_pointer_is_released_and_its_hover_ended() {
         let wanted = ALL.with(Device::Pointer, false);
         assert_eq!(plan(ALL, wanted), vec![Action::Release(Device::Pointer), Action::End(Device::Pointer)]);
+    }
+
+    #[test]
+    fn a_finger_is_held_once_when_it_rested_and_never_after_it_wandered() {
+        let mut rest = Rest::at((100.0, 20.0));
+        rest.moved_to((104.0, 23.0));
+        rest.moved_to((100.0 + HOLD_SLOP, 20.0));
+        assert!(rest.hold(), "the trembling of a resting finger is within the slop");
+        assert!(!rest.hold(), "one hold per finger");
+        let mut dragged = Rest::at((100.0, 20.0));
+        dragged.moved_to((100.0 + HOLD_SLOP + 0.5, 20.0));
+        dragged.moved_to((100.0, 20.0));
+        assert!(!dragged.hold(), "a finger that moved an icon and came back is not held");
+        assert!(!dragged.held);
     }
 
     #[test]

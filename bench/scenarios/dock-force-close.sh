@@ -1,8 +1,9 @@
 # dock-force-close (owner 24.12.2026: a program that does not answer "Close" is ended from the panel; 25.12: by a red button left
-# of the close button of a row of the window list, not by a menu entry): real pointer events.
+# of the close button of a row of the window list, not by a menu entry): real pointer and touch events.
 # A: one window; the slot's menu has no such entry; the pointer opens the list, a click on the row's red button ends the window's
 # process by SIGKILL, nothing is asked of the window. B: two windows; the button of the first row ends that window's program only,
-# and the list stays with the other row.
+# and the list stays with the other row. C: by touch; a held finger opens the list of the window that is left, a tap on the red
+# button ends its program and the list goes with its last row.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/state.sh"
 P=rust-bench-pin; O=rust-bench-other; T=rust-bench-third
@@ -63,7 +64,7 @@ killed() {
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
-    local rc=0 n i X Y W H slot sx sy ex ey a b c pid_a pid_b pid_c left resting
+    local rc=0 n i X Y W H slot sx sy ex ey a b c pid_a pid_b pid_c left last resting
 
     echo 'CASE A: the red button of the row of one window'
     start_window rust-bench-a; pid_a=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
@@ -102,9 +103,23 @@ run_scenario() {
     [[ $b =~ (^|[[:space:]])there$ ]] && left=$((left + 1))
     [[ $c =~ (^|[[:space:]])there$ ]] && left=$((left + 1))
     if (( left == 1 )); then echo 'OK   B: one of the two windows is gone, the other one stays'; else echo "FAIL B: windows left: b=[$b] c=[$c]"; rc=1; fi
-    if [[ $b =~ (^|[[:space:]])none$ ]]; then killed "$pid_b"; else killed "$pid_c"; fi
+    if [[ $b =~ (^|[[:space:]])none$ ]]; then killed "$pid_b"; last=$pid_c; else killed "$pid_c"; last=$pid_b; fi
     if [[ $? == 0 ]]; then echo 'OK   B: the process of the row'"'"'s window was ended by SIGKILL'; else echo 'FAIL B: the process of the row'"'"'s window was not ended by SIGKILL'; rc=1; fi
     wait "$resting"; finput move 700 600; sleep 1
+
+    echo 'CASE C: by touch'
+    slot_position || return 1
+    n=$(log_n); finput tap "$sx" "$sy" 900; sleep 1
+    expect_ev "$n" 'event=touch state=held ' 1 'C: the finger was held' || rc=1
+    expect_ev "$n" 'event=dock-win window=List state=open .* rows=1 held=yes' 1 'C: the held finger opened the list of the window that is left' || rc=1
+    expect_ev "$n" 'event=dock-request ' 0 'C: lifting the held finger asks nothing of the window' || rc=1
+    expect_ev "$n" 'event=dock-win window=List state=closed' 0 'C: the list stays when the finger is lifted' || rc=1
+    placed List "$n" || return 1
+    kill_button 0
+    n=$(log_n); finput tap "$ex" "$ey" 80; sleep 2
+    expect_ev "$n" 'event=dock-request action=force-close .* processes=[0-9]+$' 1 'C: a tap on the red button asks to end one process' || rc=1
+    if killed "$last"; then echo 'OK   C: the process of the window was ended by SIGKILL'; else echo 'FAIL C: the process of the window was not ended by SIGKILL'; rc=1; fi
+    expect_ev "$n" 'event=dock-win window=List state=closed' 1 'C: the list went with its last row' || rc=1
 
     finput move 700 600; sleep 1
     kill "$pid_b" "$pid_c" 2>/dev/null

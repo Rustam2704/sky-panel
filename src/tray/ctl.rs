@@ -353,6 +353,11 @@ impl TrayCtl {
         self.grid.as_ref().is_some_and(|g| g.surface.surface() == surface) || self.menu.as_ref().is_some_and(|m| m.surface.surface() == surface)
     }
 
+    /// Whether `surface` is the grid of the hidden icons: the one tray window whose cells take the right button.
+    pub fn owns_grid(&self, surface: &WlSurface) -> bool {
+        self.grid.as_ref().is_some_and(|g| g.surface.surface() == surface)
+    }
+
     fn keys(&self) -> Vec<String> {
         self.model.entries().iter().map(|e| e.service.clone()).collect()
     }
@@ -1298,6 +1303,10 @@ impl App {
 
     pub(crate) fn tray_owns(&self, surface: &WlSurface) -> bool {
         self.tray.owns(surface)
+    }
+
+    pub(crate) fn tray_owns_grid(&self, surface: &WlSurface) -> bool {
+        self.tray.owns_grid(surface)
     }
 
     pub(crate) fn tray_input(&mut self, surface: &WlSurface, _src: Source, ev: Ev) {

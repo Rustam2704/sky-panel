@@ -223,11 +223,15 @@ pub struct ListModel {
     /// `drop.dropOffset`
     offset: f64,
     anim: Anim,
+    /// Not of the original: a finger held on the slot asked for this list ([`ListModel::hold`]). A finger rests nowhere once it is
+    /// lifted, so no hover holds such a list up: it stays until a tap ends it (on a row, on the panel, or anywhere else, which the
+    /// compositor tells its window) or until the pointer takes the list over by entering a slot.
+    pub held: bool,
 }
 
 impl Default for ListModel {
     fn default() -> Self {
-        ListModel { selected: None, hover: None, anchor: None, wins: Vec::new(), viewport: Viewport::new(0, usize::MAX), wheel: Notches::default(), show_slot: None, list_hovered: false, hover_row: None, offset: 0.0, anim: Anim::Idle }
+        ListModel { selected: None, hover: None, anchor: None, wins: Vec::new(), viewport: Viewport::new(0, usize::MAX), wheel: Notches::default(), show_slot: None, list_hovered: false, hover_row: None, offset: 0.0, anim: Anim::Idle, held: false }
     }
 }
 
@@ -288,6 +292,7 @@ impl ListModel {
         self.anchor = None;
         self.hover_row = None;
         self.list_hovered = false;
+        self.held = false;
     }
 
     /// The ONE place where the model ends the list (`hideList(true)` and the end of `dropOut`): the window goes with it.
@@ -320,6 +325,8 @@ impl ListModel {
 
     /// `enter(slot)` (`:156`).
     pub fn enter(&mut self, slot: Option<Key>) -> Vec<Act> {
+        // the pointer is on a slot: the list is its own from here on, and goes when it leaves
+        self.held = false;
         self.selected = slot.clone();
         self.hover = slot.clone();
         self.show_slot = slot;
@@ -382,7 +389,27 @@ impl ListModel {
     /// `hideTimer.onTriggered: if (!listHover.hovered && !root.hoverSlot && !root.windowMenuOpen) root.hideList(false)` (`:303`).
     /// `row_menu_open` is `windowMenuOpen`: whether the window of a row's menu exists.
     pub fn hide_fired(&mut self, now: f64, up: bool, row_menu_open: bool) -> Vec<Act> {
-        if !self.list_hovered && self.hover.is_none() && !row_menu_open { self.hide(false, now, up) } else { Vec::new() }
+        if !self.list_hovered && self.hover.is_none() && !row_menu_open && !self.held { self.hide(false, now, up) } else { Vec::new() }
+    }
+
+    /// Not of the original: a finger held on `slot` asks for the list of its windows. It comes at once (the wait before the list is
+    /// the pointer's, which may only be passing) and is [`ListModel::held`]. `up`: whether a list window stands, which must be one
+    /// that a tap elsewhere ends (the Wayland side sees to it). `None`: the slot has no window to list, and nothing changed.
+    pub fn hold(&mut self, rows: &[TopRow], ids: &[String], slot: &Key, now: f64, up: bool) -> Option<Vec<Act>> {
+        let row = rows.iter().find(|r| &r.key == slot)?;
+        if windows_of(rows, row.index, Some(row.index), ids).is_empty() {
+            return None;
+        }
+        self.held = true;
+        self.show_slot = None;
+        let mut acts = vec![Act::CancelShow, Act::CancelHide];
+        acts.extend(self.show(rows, ids, slot, now, up));
+        Some(acts)
+    }
+
+    /// A press on the panel while a held list is up: a tap beside a list a finger asked for ends it, as it ends a menu.
+    pub fn press_beside(&mut self, now: f64, up: bool) -> Vec<Act> {
+        if self.held { self.hide(true, now, up) } else { Vec::new() }
     }
 
     /// `showList(slot)` (`:279-292`).
@@ -503,7 +530,7 @@ impl ListModel {
     /// `windowMenuEnded()` (`:182-186`): `if (!hoverSlot) hideList(false)`.
     pub fn window_menu_ended(&mut self, now: f64, up: bool) -> Vec<Act> {
         let mut acts = vec![Act::Redraw];
-        if self.hover.is_none() {
+        if self.hover.is_none() && !self.held {
             acts.extend(self.hide(false, now, up));
         }
         acts
@@ -674,6 +701,62 @@ mod tests {
         assert_eq!(m.hide_fired(60.0, up, false), [], "already dropping out");
         assert_eq!(track(m.tick(80.0), &mut up), [Act::Vanish, Act::Unmap], "the last picture is the empty one, then the window goes");
         assert!(!up);
+        assert_eq!(m.anchor, None);
+    }
+
+    #[test]
+    fn a_list_a_held_finger_asked_for_comes_at_once_and_stays_until_a_tap_ends_it() {
+        let rows = vec![win(0, false)];
+        let mut m = ListModel::default();
+        let mut up = false;
+        let slot = "w:0".to_string();
+        let acts = track(m.hold(&rows, &[], &slot, 0.0, up).unwrap(), &mut up);
+        assert_eq!(acts, [Act::CancelShow, Act::CancelHide, Act::Map, Act::Animate], "no wait: the finger is not passing by");
+        assert!(up && m.held);
+        assert_eq!(m.anchor, Some(slot.clone()));
+        m.tick(40.0);
+        // the finger is lifted: it rests nowhere, on the slot or on the list, and the list stays
+        assert_eq!(m.hide_fired(50.0, up, false), []);
+        // a tap on a button of a row comes and goes over the list
+        m.list_hover(true);
+        m.list_hover(false);
+        assert_eq!(m.hide_fired(60.0, up, false), []);
+        // the menu of a row that closes leaves it too
+        assert_eq!(m.window_menu_ended(70.0, up), [Act::Redraw]);
+        // a press on the panel ends it at once
+        assert_eq!(track(m.press_beside(80.0, up), &mut up), [Act::Unmap]);
+        assert!(!up && !m.held);
+        assert_eq!(m.press_beside(90.0, up), [], "nothing is held any more");
+    }
+
+    #[test]
+    fn a_held_finger_on_a_slot_without_windows_asks_for_no_list() {
+        let rows = vec![launcher()];
+        let mut m = ListModel::default();
+        let key = rows[0].key.clone();
+        assert_eq!(m.hold(&rows, &[], &key, 0.0, false), None);
+        assert!(!m.held);
+        assert_eq!(m.hold(&rows, &[], &"gone".to_string(), 0.0, false), None);
+    }
+
+    #[test]
+    fn a_held_list_is_the_pointers_once_the_pointer_enters_a_slot_and_goes_when_its_window_goes() {
+        let rows = vec![win(0, false)];
+        let mut m = ListModel::default();
+        let mut up = false;
+        let slot = "w:0".to_string();
+        track(m.hold(&rows, &[], &slot, 0.0, up).unwrap(), &mut up);
+        m.tick(40.0);
+        m.enter(Some(slot.clone()));
+        assert!(!m.held);
+        m.exit(Some(&slot));
+        assert_eq!(m.hide_fired(50.0, up, false), [Act::Animate], "it hides as any list the pointer left");
+        // the compositor took the window of a held list (a tap on another program): the model keeps nothing of it
+        let mut m = ListModel::default();
+        let mut up = false;
+        track(m.hold(&rows, &[], &slot, 0.0, up).unwrap(), &mut up);
+        m.window_gone();
+        assert!(!m.held);
         assert_eq!(m.anchor, None);
     }
 

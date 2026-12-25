@@ -1142,7 +1142,7 @@ impl App {
     fn open_menu_at(&mut self, id: u32, ev: super::input::Ev) {
         let super::input::Ev::Button { pos, .. } = ev else { return };
         let Some(geom) = self.panel_geom(id) else { return };
-        let Some(seat) = self.seat.pointer_seat().cloned() else { return };
+        let Some(seat) = self.seat.press_seat().cloned() else { return };
         let serial = self.seat.press_serial;
         let Some(panel) = self.panels.iter().find(|p| p.id == id) else { return };
         let layer = panel.layer().clone();
