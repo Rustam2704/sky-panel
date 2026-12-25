@@ -50,14 +50,17 @@ PY
     is_rest() { local r g b; IFS=, read -r r g b <<<"$1"; (( r < 30 && g < 30 && b > 120 )); }
     is_lit() { local r g b; IFS=, read -r r g b <<<"$1"; (( r > 230 && b < 30 )); }
     local p; p=$(pixel rest); if is_rest "$p"; then echo "OK   at rest: rest.png ($p)"; else echo "FAIL: at rest the button is $p"; rc=1; fi
-    "$BENCH_FAKE" hold "$x" "$y" 14000 >>"$PANEL_BENCH_DIR/fake-input.log" 2>&1 & local holder=$!
-    sleep 1
+    n=$(log_n); "$BENCH_FAKE" hold "$x" "$y" 16000 >>"$PANEL_BENCH_DIR/fake-input.log" 2>&1 & local holder=$!
+    wait_ev "$n" "event=hover item=power state=enter" 1 8 || { echo "FAIL: the pointer did not reach the button"; rc=1; }
+    sleep .3
     for i in 1 2 3 4; do p=$(pixel "turn-$i"); is_lit "$p" || { echo "FAIL: under the pointer the button is $p"; rc=1; }; seen+=("$p"); done
     n=$(printf '%s\n' "${seen[@]}" | sort -u | wc -l)
     if (( n > 1 )); then echo "OK   it turns under the pointer: ${seen[*]}"; else echo "FAIL: four screenshots show one picture: ${seen[*]}"; rc=1; fi
     wait "$holder"; sleep 1
     p=$(pixel away); if is_rest "$p"; then echo "OK   the pointer is away: rest.png again ($p)"; else echo "FAIL: after the pointer left the button is $p"; rc=1; fi
-    write_panel drawn drawn; sleep 2
+    n=$(log_n); write_panel drawn drawn
+    wait_ev "$n" "event=settings-applied " 1 10 || { echo "FAIL: the panel did not take the setting"; rc=1; }
+    sleep .5
     p=$(pixel drawn); if is_rest "$p"; then echo "FAIL: the drawn icon did not come back ($p)"; rc=1; else echo "OK   without a picture the drawn icon is back ($p)"; fi
     return $rc
 }
