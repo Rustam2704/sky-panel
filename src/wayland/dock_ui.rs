@@ -18,6 +18,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::app::App;
 use super::dock_win::{self, Env, ListLook, MenuLayout, Placement, Spec, Which, Win};
+use super::drag::DragScroll;
 use super::input::{Button, Effect, Ev, Source};
 use super::surfaces::{ShadowSet, Ui};
 use crate::data::sessionconfig::SessionConfig;
@@ -56,6 +57,8 @@ struct ListWin {
     hover: Option<(usize, list::Part)>,
     bar_hover: Option<usize>,
     bar_pressed: Option<usize>,
+    /// a left press on the rows of a list that scrolls: dragged, it scrolls the rows and is no tap ([`DragScroll`])
+    drag: Option<DragScroll>,
     /// a press on a row: its window (the rows may move before the button goes up), the part of the row that was pressed, and the
     /// button (`TapHandler`)
     pressed: Option<(String, list::Part, Button)>,
@@ -673,8 +676,9 @@ impl App {
         let ids = self.dock_ids();
         let up = self.dock.ui.dock_list_up(target);
         let row_menu_open = self.dock.ui.dock_row_menu_open(target);
+        let menu_open = self.dock.ui.menu.is_some() || self.dock.ui.wmenu.is_some();
         let acts = match kind {
-            TimerKind::Show => self.dock.ui.model(target).show_fired(&rows, &ids, now, up),
+            TimerKind::Show => self.dock.ui.model(target).show_fired(&rows, &ids, now, up, menu_open),
             TimerKind::Hide => self.dock.ui.model(target).hide_fired(now, up, row_menu_open),
         };
         self.dock_apply(target, acts);
@@ -745,7 +749,7 @@ impl App {
             win.set_content(&mut env, pm);
         }
         log::info("dock-win", &[("window", "List"), ("state", "open"), ("anchor", &format!("{},{}", anchor_local.0, anchor_local.1)), ("size", &format!("{}x{}", size.0, size.1)), ("rows", &wins.len().to_string()), ("held", if grab.is_some() { "yes" } else { "no" })]);
-        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: viewport.visible(), pointer: None, hover: None, bar_hover: None, bar_pressed: None, pressed: None, frame_pending: false, grabbed: grab.is_some() });
+        dock.ui.list = Some(ListWin { target: target.clone(), panel, win, global, dpr: geo.dpr, rows: viewport.visible(), pointer: None, hover: None, bar_hover: None, bar_pressed: None, drag: None, pressed: None, frame_pending: false, grabbed: grab.is_some() });
         true
     }
 
@@ -974,9 +978,13 @@ impl App {
 
     /// Close the slot's menu and the row's menu. `notify`: tell the list that the row menu ended (`onStatusChanged: Closed -> windowMenuEnded`).
     pub(crate) fn dock_close_menus(&mut self, notify: bool) {
+        let had = self.dock.ui.menu.is_some() || self.dock.ui.wmenu.is_some();
         let row_menu = self.dock_drop_menus();
         if notify && let Some(target) = row_menu {
             self.dock_window_menu_ended(&target);
+        }
+        if had {
+            self.dock_menus_ended();
         }
     }
 
@@ -984,6 +992,19 @@ impl App {
         let Some(target) = self.dock_drop_window_menu() else { return };
         if notify {
             self.dock_window_menu_ended(&target);
+        }
+        if self.dock.ui.menu.is_none() {
+            self.dock_menus_ended();
+        }
+    }
+
+    /// No menu of the dock is open any more: the pointer they held is the bar's again, and the slot it rests on is due its list (the
+    /// show timer does nothing under a menu: [`ListModel::show_fired`]).
+    fn dock_menus_ended(&mut self) {
+        let targets: Vec<TargetId> = self.dock.ui.lists.keys().cloned().collect();
+        for target in targets {
+            let acts = self.dock.ui.model(&target).menu_ended();
+            self.dock_apply(&target, acts);
         }
     }
 
@@ -1142,15 +1163,29 @@ impl App {
         let mut acts: Vec<Act> = Vec::new();
         let mut tapped: Option<(usize, Button, list::Part)> = None;
         let mut bar_tapped = None;
-        let scrolled = if let Ev::Wheel { steps, .. } = ev {
-            self.dock.ui.model(&target).wheel(steps)
-        } else { false };
+        // a held press that was dragged: the rows follow it, a row for each row's height (`began`: on this event it stopped being a tap)
+        let dragged = if let Ev::Motion(p) = ev {
+            let want = self.dock.ui.list.as_mut().and_then(|l| l.drag.as_mut()).and_then(|drag| drag.moved_to(p.1));
+            want.map(|(want, began)| (self.dock.ui.model(&target).scroll_to((want / list::ROW_STEP).round().max(0.0) as usize), began))
+        } else { None };
+        let scrolled = match ev {
+            Ev::Wheel { steps, .. } => self.dock.ui.model(&target).wheel(steps),
+            _ => dragged.is_some_and(|(moved, _)| moved),
+        };
         let viewport = if scrolled { self.dock.ui.lists[&target].viewport } else { viewport };
         {
             let DockUi { list, lists, .. } = &mut self.dock.ui;
             let Some(l) = list.as_mut() else { return };
             let window_at = |p: (f64, f64)| viewport.part_at(p).and_then(|(row, part)| Some((part, lists.get(&target)?.wins.get(row)?.uuid.clone(), row)));
             match ev {
+                Ev::Motion(p) if dragged.is_some() => {
+                    l.pointer = Some(p);
+                    (l.pressed, l.bar_pressed) = (None, None);
+                    let lit = l.hover.take().is_some() | l.bar_hover.take().is_some();
+                    if lit || scrolled {
+                        acts.push(Act::Redraw);
+                    }
+                }
                 Ev::Enter(p) | Ev::Motion(p) => {
                     l.pointer = Some(p);
                     let new = viewport.part_at(p);
@@ -1168,6 +1203,7 @@ impl App {
                     l.pointer = None;
                     l.pressed = None;
                     l.bar_pressed = None;
+                    l.drag = None;
                     let had_hover = l.hover.take().is_some();
                     let had_bar_hover = l.bar_hover.take().is_some();
                     if had_hover || had_bar_hover {
@@ -1178,10 +1214,15 @@ impl App {
                     l.pointer = Some(pos);
                     l.pressed = window_at(pos).map(|(part, uuid, _)| (uuid, part, button));
                     l.bar_pressed = (button == Button::Left).then(|| viewport.bar_at(pos)).flatten();
+                    if button == Button::Left {
+                        l.drag = (viewport.has_scroll() && viewport.part_at(pos).is_some()).then(|| DragScroll::begin(pos.1, viewport.first() as f64 * list::ROW_STEP));
+                    }
                 }
                 Ev::Button { button, down: false, pos } => {
                     if button == Button::Left {
                         bar_tapped = l.bar_pressed.take().filter(|i| viewport.bar_at(pos) == Some(*i));
+                        // the press scrolled the rows: its release is nobody's tap (the press was dropped when the scroll began)
+                        l.drag = None;
                     }
                     // a left press that drifts from one part of the row to another is no tap: neither the button it began on nor
                     // the one it ended on acts

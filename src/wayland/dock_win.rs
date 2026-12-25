@@ -527,8 +527,9 @@ fn paint_bar(ui: &mut Ui, pm: &mut Pixmap, entries: &[MenuEntry], pinned: bool, 
         let icon_at = (at.0 + (w - content_w) / 2.0, at.1 + (h - 16.0) / 2.0);
         let opacity = if hovered || active_pin { 1.0 } else if is_pin { 0.55 } else { 0.7 };
         if entry.id == MenuId::Close {
+            // the red of the cross is what the button says: it is not dimmed with the other pictures
             if let Some(icon) = ui.icon(entry.icon, 16, dpr).and_then(|icon| in_colour(&icon, KILL)) {
-                draw_picture(pm, &icon, icon_at, opacity, dpr);
+                draw_picture(pm, &icon, icon_at, 1.0, dpr);
             }
         } else {
             draw_icon(ui, pm, entry.icon, 16, icon_at, opacity, dpr);

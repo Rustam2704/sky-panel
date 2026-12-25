@@ -146,6 +146,8 @@ impl Viewport {
         self.first = self.first.min(self.count.saturating_sub(self.visible()));
         self
     }
+    /// The row at the top of what is seen.
+    pub fn first(self) -> usize { self.first }
     pub fn scroll(mut self, rows: i32) -> Self {
         self.first = (self.first as i64 - i64::from(rows)).clamp(0, self.count.saturating_sub(self.visible()) as i64) as usize;
         self
@@ -294,6 +296,12 @@ impl ListModel {
         whole != 0 && self.scroll(whole)
     }
 
+    /// A dragged press: the list rests with row `first` at its top, as far as it goes. True when it moved.
+    pub fn scroll_to(&mut self, first: usize) -> bool {
+        let by = self.viewport.first as i64 - i64::try_from(first).unwrap_or(i64::MAX);
+        self.scroll(by.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    }
+
     fn scroll(&mut self, steps: i32) -> bool {
         let next = self.viewport.scroll(steps);
         if next == self.viewport { return false; }
@@ -423,7 +431,10 @@ impl ListModel {
     // ------------------------------------------------------------------------------------------------ the timers
 
     /// `showTimer.onTriggered: root.showList(slot)` (`:302`).
-    pub fn show_fired(&mut self, rows: &[TopRow], ids: &[String], now: f64, up: bool) -> Vec<Act> {
+    /// `menu_open`: a menu of the dock is open. It holds the pointer (the panel of the original hears no hover under its menu), so no
+    /// list comes up over it; [`ListModel::menu_ended`] arms the timer again for the slot the pointer rests on.
+    pub fn show_fired(&mut self, rows: &[TopRow], ids: &[String], now: f64, up: bool, menu_open: bool) -> Vec<Act> {
+        if menu_open { return Vec::new(); }
         match self.show_slot.clone() {
             Some(slot) => self.show(rows, ids, &slot, now, up),
             None => Vec::new(),
@@ -574,6 +585,12 @@ impl ListModel {
         vec![Act::CancelHide, Act::Redraw]
     }
 
+    /// The menus of the dock are gone and the pointer rests on a slot: its list is due as after `enter` (the show timer that fired
+    /// under the menu showed nothing).
+    pub fn menu_ended(&self) -> Vec<Act> {
+        if self.hover.is_some() && self.show_slot.is_some() { vec![Act::ArmShow] } else { Vec::new() }
+    }
+
     /// `windowMenuEnded()` (`:182-186`): `if (!hoverSlot) hideList(false)`.
     pub fn window_menu_ended(&mut self, now: f64, up: bool) -> Vec<Act> {
         let mut acts = vec![Act::Redraw];
@@ -650,6 +667,41 @@ mod tests {
         assert_eq!(part_of(0, (6.0 + 200.0, 6.0 + 17.0)), Part::Body);
         assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 2.0)), Part::Body, "above the button, on the row");
         assert_eq!(window_menu_anchor(1), (306.0, 42.0));
+    }
+
+    #[test]
+    fn no_list_comes_up_under_a_menu_of_the_dock_and_the_slot_gets_it_when_the_menu_ends() {
+        let rows = vec![win(0, false)];
+        let slot: Key = "w:0".into();
+        let mut m = ListModel::default();
+        assert_eq!(m.menu_ended(), [], "the pointer is on no slot");
+        assert_eq!(m.enter(Some(slot.clone())), [Act::CancelHide, Act::ArmShow]);
+        assert_eq!(m.show_fired(&rows, &[], 0.0, false, true), [], "the menu holds the pointer");
+        assert!(m.wins.is_empty() && m.anchor.is_none());
+        assert_eq!(m.menu_ended(), [Act::ArmShow]);
+        assert_eq!(m.show_fired(&rows, &[], 50.0, false, false), [Act::Map, Act::Animate]);
+        assert_eq!(m.anchor.as_ref(), Some(&slot));
+        // the pointer left the slot while the menu was open: nothing is due
+        let mut m = ListModel::default();
+        m.enter(Some(slot.clone()));
+        m.exit(Some(&slot));
+        assert_eq!(m.menu_ended(), []);
+    }
+
+    #[test]
+    fn a_dragged_press_rests_the_list_with_a_row_at_its_top() {
+        let mut m = ListModel { viewport: Viewport::new(12, 5), ..ListModel::default() };
+        assert!(m.scroll_to(3));
+        assert_eq!(m.viewport.first(), 3);
+        assert!(!m.scroll_to(3), "it is there already");
+        assert!(m.scroll_to(100));
+        assert_eq!(m.viewport.first(), 7, "the last five rows are seen");
+        assert!(!m.scroll_to(usize::MAX));
+        assert!(m.scroll_to(0));
+        assert_eq!(m.viewport.first(), 0);
+        // a list that is seen whole has nowhere to go
+        m.viewport = Viewport::new(4, 5);
+        assert!(!m.scroll_to(2));
     }
 
     #[test]
@@ -748,7 +800,7 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        let acts = track(m.show_fired(&rows, &[], 100.0, up), &mut up);
+        let acts = track(m.show_fired(&rows, &[], 100.0, up, false), &mut up);
         assert_eq!(acts, [Act::Map, Act::Animate]);
         assert!(up);
         assert_eq!(m.anchor.as_deref(), Some("w:0"));
@@ -765,7 +817,7 @@ mod tests {
         let rows = vec![launcher()];
         let mut m = ListModel::default();
         m.enter(Some("l:0".into()));
-        assert_eq!(m.show_fired(&rows, &[], 0.0, false), []);
+        assert_eq!(m.show_fired(&rows, &[], 0.0, false, false), []);
         assert_eq!(m.anchor, None);
     }
 
@@ -775,7 +827,7 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         m.tick(40.0);
         m.exit(Some(&"w:0".to_string()));
         m.list_hover(true);
@@ -852,14 +904,14 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         m.tick(30.0);
         m.exit(Some(&"w:0".to_string()));
         m.hide_fired(100.0, up, false);
         let mid = m.offset_at(112.0);
         assert!(mid < 0.0);
         m.enter(Some("w:0".into()));
-        let acts = track(m.show_fired(&rows, &[], 112.0, up), &mut up);
+        let acts = track(m.show_fired(&rows, &[], 112.0, up, false), &mut up);
         assert_eq!(acts, [Act::Animate], "no new window: the same one drops in again");
         assert!(up);
         assert!((m.offset_at(112.0) - mid).abs() < 1e-9, "from the current offset");
@@ -871,10 +923,10 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         m.tick(40.0);
         m.enter(Some("w:1".into()));
-        let acts = track(m.show_fired(&rows, &[], 50.0, up), &mut up);
+        let acts = track(m.show_fired(&rows, &[], 50.0, up, false), &mut up);
         // the Dialog is one object: it is already visible, so it is placed at the new slot, not mapped again
         assert_eq!(acts, [Act::Resize, Act::Animate]);
         assert!(up);
@@ -888,11 +940,11 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         assert_eq!(track(m.click_began(10.0, up), &mut up), [Act::CancelShow, Act::Unmap]);
         assert!(!up);
         m.enter(Some("w:0".into()));
-        track(m.show_fired(&rows, &[], 100.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 100.0, up, false), &mut up);
         let acts = m.drag_started(110.0, up);
         assert_eq!(acts, [Act::CancelShow, Act::CancelHide, Act::Unmap]);
         assert_eq!(m.hover, None);
@@ -904,7 +956,7 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         let acts = track(m.slot_gone(&"w:0".to_string(), 10.0, up), &mut up);
         assert!(acts.contains(&Act::CancelShow) && acts.contains(&Act::Unmap), "{acts:?}");
         assert_eq!((m.hover.clone(), m.selected.clone(), m.anchor.clone(), up), (None, None, None, false));
@@ -916,7 +968,7 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         assert_eq!(m.refresh(&rows, &[], 5.0, up), [], "nothing changed");
         let mut active = rows.clone();
         active[0].active = true;
@@ -934,7 +986,7 @@ mod tests {
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
         let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         m.tick(40.0);
         m.exit(Some(&"w:0".to_string()));
         assert_eq!(m.window_menu_opened(), [Act::CancelHide, Act::Redraw]);
@@ -944,7 +996,7 @@ mod tests {
         let mut m = ListModel::default();
         let mut up = false;
         m.enter(Some("w:0".into()));
-        track(m.show_fired(&rows, &[], 0.0, up), &mut up);
+        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         m.tick(40.0);
         m.window_menu_opened();
         assert_eq!(m.window_menu_ended(50.0, up), [Act::Redraw]);
@@ -956,14 +1008,14 @@ mod tests {
         let rows = vec![win(0, false)];
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
-        m.show_fired(&rows, &[], 0.0, false);
+        m.show_fired(&rows, &[], 0.0, false, false);
         m.tick(40.0);
         m.exit(Some(&"w:0".to_string()));
         m.window_menu_opened();
         assert_eq!(m.hide_fired(50.0, true, false), [Act::Animate], "no menu window: the list hides");
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
-        m.show_fired(&rows, &[], 0.0, false);
+        m.show_fired(&rows, &[], 0.0, false, false);
         m.tick(40.0);
         m.exit(Some(&"w:0".to_string()));
         m.window_menu_opened();
@@ -977,7 +1029,7 @@ mod tests {
         let mut m = ListModel::default();
         assert_eq!(m.hide(true, 0.0, true), [Act::Unmap], "a fresh model");
         m.enter(Some("w:0".into()));
-        m.show_fired(&rows, &[], 0.0, false);
+        m.show_fired(&rows, &[], 0.0, false, false);
         m.exit(Some(&"w:0".to_string()));
         m.hide_fired(10.0, true, false);
         assert!(m.animating());
@@ -991,12 +1043,12 @@ mod tests {
         let rows = vec![win(0, false)];
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
-        assert_eq!(m.show_fired(&rows, &[], 0.0, false), [Act::Map, Act::Animate]);
+        assert_eq!(m.show_fired(&rows, &[], 0.0, false, false), [Act::Map, Act::Animate]);
         assert!(m.animating());
         m.window_gone();
         assert!(!m.animating());
         assert_eq!(m.anchor, None);
-        assert_eq!(m.show_fired(&rows, &[], 5.0, false), [Act::Map, Act::Animate], "mapped anew, not resized");
+        assert_eq!(m.show_fired(&rows, &[], 5.0, false, false), [Act::Map, Act::Animate], "mapped anew, not resized");
     }
 
     #[test]
@@ -1009,7 +1061,7 @@ mod tests {
         let rows = vec![g];
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
-        m.show_fired(&rows, &[], 0.0, false);
+        m.show_fired(&rows, &[], 0.0, false, false);
         assert_eq!(m.wins.len(), 2);
         assert_eq!(m.hover_row(Some(1)), [Act::Redraw]);
         assert_eq!(m.hover_row(Some(1)), []);
