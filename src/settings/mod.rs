@@ -210,6 +210,9 @@ pub struct Item {
     /// `by_screen` of the dock item: copy panels list only the windows of their own screen (Plasma's `filterByScreen`).
     /// Off by default (owner 08.11): every panel shows one and the same list, a click on a running app activates its window.
     pub by_screen: bool,
+    /// `force_close` of the dock item: a row of its window lists has a red button that ends the program at once, without asking it
+    /// (nothing is saved). Off by default (owner 25.12.2026: it is for those who know what it does); only a JSON `true` turns it on.
+    pub force_close: bool,
     /// `week_numbers` of the date item: the calendar behind it (and behind the clock menu's date) has the week-number column.
     /// On by default; only a JSON `false` turns it off (anything else is read as the default).
     pub week_numbers: bool,
@@ -257,6 +260,7 @@ impl Item {
             app: None,
             width: None,
             by_screen: false,
+            force_close: false,
             week_numbers: true,
             split: true,
             picture: None,
@@ -319,6 +323,9 @@ impl Item {
                 }
                 if self.by_screen {
                     o.push(("by_screen".into(), Value::Bool(true)));
+                }
+                if self.force_close {
+                    o.push(("force_close".into(), Value::Bool(true)));
                 }
                 if self.kind.name() == "date" && !self.week_numbers {
                     o.push(("week_numbers".into(), Value::Bool(false)));
@@ -784,6 +791,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: (kind == "sni").then(|| obj_get(item, "desktop_id").map(Value::py_str)).flatten(),
                 width: None,
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
+                force_close: kind == "dock" && matches!(obj_get(item, "force_close"), Some(Value::Bool(true))),
                 week_numbers: !(kind == "date" && matches!(obj_get(item, "week_numbers"), Some(Value::Bool(false)))),
                 split: !(kind == "gpu" && matches!(obj_get(item, "split"), Some(Value::Bool(false)))),
                 picture: picture_of(kind, obj_get(item, "picture")),
@@ -828,6 +836,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: None,
                 width: None,
                 by_screen: false,
+                force_close: false,
                 week_numbers: true,
                 split: true,
                 picture: None,
@@ -866,6 +875,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: Some(app.to_string()),
                 width: None,
                 by_screen: false,
+                force_close: false,
                 week_numbers: true,
                 split: true,
                 picture: None,
@@ -893,6 +903,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 app: None,
                 width: Some(width),
                 by_screen: false,
+                force_close: false,
                 week_numbers: true,
                 split: true,
                 picture: None,
@@ -1232,6 +1243,8 @@ pub struct EffItem {
     pub period: Option<i64>,
     /// dock only: filter the copy panels' lists by their own screen (see `Item::by_screen`).
     pub by_screen: bool,
+    /// dock only: the button that ends a program in the window lists (see `Item::force_close`).
+    pub force_close: bool,
     /// date only: the calendar's week-number column (see `Item::week_numbers`).
     pub week_numbers: bool,
     /// battery and audio only: the chosen pictures of the menu's rows (see `Item::menu_icons`).
@@ -1271,6 +1284,9 @@ impl EffItem {
         }
         if self.by_screen {
             o.push(("by_screen".into(), Value::Bool(true)));
+        }
+        if self.force_close {
+            o.push(("force_close".into(), Value::Bool(true)));
         }
         if !self.week_numbers {
             o.push(("week_numbers".into(), Value::Bool(false)));
@@ -1324,6 +1340,7 @@ pub fn effective(cfg: &Config, theme: &Value, desktop: &DesktopDirs) -> Result<V
             click: None,
             period: None,
             by_screen: item.by_screen,
+            force_close: item.force_close,
             week_numbers: item.week_numbers,
             menu_icons: item.menu_icons.clone(),
         };
@@ -1446,6 +1463,23 @@ mod tests {
             assert_eq!(items.iter().find(|i| i.kind.name() == kind).expect(kind).menu_icons.len(), 1, "{kind}");
         }
         assert!(rows.iter().filter(|r| r.kind != "audio").all(|r| r.to_value().get("menu_icons").is_none()));
+    }
+
+    #[test]
+    fn force_close_is_the_docks_and_off_unless_it_is_true() {
+        let read = |kind: &str, value: &str| {
+            let raw = pyvalue::parse(&format!(r#"{{"items": [{{"kind": "{kind}", "visible": true{value}}}]}}"#)).expect("json");
+            let env = Env { fc: &SystemFcMatch, cwd: PathBuf::from("/") };
+            let cfg = validate(&raw, false, &env).expect("lenient");
+            let item = cfg.items.iter().find(|i| i.kind.name() == kind).expect("the item").clone();
+            (item.force_close, obj_get(&item.to_value(), "force_close").is_some())
+        };
+        assert_eq!(read("dock", ""), (false, false));
+        assert_eq!(read("dock", r#", "force_close": true"#), (true, true));
+        for other in ["false", "1", r#""true""#, "null"] {
+            assert_eq!(read("dock", &format!(r#", "force_close": {other}"#)), (false, false), "{other}");
+        }
+        assert_eq!(read("clock", r#", "force_close": true"#), (false, false));
     }
 
     #[test]

@@ -635,7 +635,7 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
         let mut style = title.clone();
         style.bold = win.active;
         style.opacity = if win.minimized { 0.6 } else { 1.0 };
-        let text = elide(ui, &win.title, &style, list::TEXT_W);
+        let text = elide(ui, &win.title, &style, list::text_w(look.viewport.kill));
         let run = ui.shape(&text, &style);
         ui.engine.draw(&mut content, &run, &style, rx + list::TEXT_X, ry + (rh - run.height) / 2.0, Raster::Freetype);
         // the close button: `Rectangle { radius: 4; opacity: closeHover ? 0.35 : 0 }` and the 16 px `window-close` at 0.55 / 1
@@ -645,6 +645,9 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
             fill_round(&mut content, (cx, cy, list::CLOSE, list::CLOSE), 4.0, look.accent, 0.35, dpr);
         }
         draw_icon(ui, &mut content, "window-close", 16, (cx + (list::CLOSE - 16.0) / 2.0, cy + (list::CLOSE - 16.0) / 2.0), if close_hover { 1.0 } else { 0.55 }, dpr);
+        if !look.viewport.kill {
+            continue;
+        }
         // the button that ends the program (not of the original): the close button's shape left of it, its picture and its plate in
         // the colour of what cannot be taken back
         let kill_hover = look.hover == Some((row, list::Part::Kill));

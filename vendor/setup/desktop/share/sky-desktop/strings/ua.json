@@ -745,6 +745,8 @@
   "settings.art": "Значок",
   "settings.art.drawn": "Мальований",
   "settings.dbm": "Сигнал у dBm",
+  "settings.window_list": "Список вікон",
+  "settings.force_close": "червона кнопка: закрити програму одразу, без збереження",
   "settings.gpu_split": "Дві половини",
   "settings.layout_colour": "Літери",
   "settings.week_numbers": "Номери тижнів",

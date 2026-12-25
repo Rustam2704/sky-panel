@@ -278,6 +278,7 @@ fn own_item_widths_follow_the_indicator_expressions() {
         click: None,
         period: None,
         by_screen: false,
+        force_close: false,
         week_numbers: true,
         menu_icons: Default::default(),
     };

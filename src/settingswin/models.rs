@@ -229,6 +229,15 @@ pub fn picture_call(key: &str, id: &str) -> Vec<(String, Option<String>)> {
     item_call(key, "picture", Some(id.to_string()))
 }
 
+/// The dock's `force_close`: the button that ends a program in the window lists (the key is absent while it is off).
+pub fn force_close_of(it: &Value) -> bool {
+    it["force_close"].as_bool().unwrap_or(false)
+}
+
+pub fn force_close_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
+    item_call(key, "force_close", Some(on.to_string()))
+}
+
 /// The Wi-Fi item's `dbm`: the strength of the signal is written on the icon (the key is absent while it is on).
 pub fn dbm_of(it: &Value) -> bool {
     it["dbm"].as_bool().unwrap_or(true)

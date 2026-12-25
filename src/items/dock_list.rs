@@ -43,10 +43,12 @@ pub const ICON_X: f64 = ROW_LEFT;
 pub const TEXT_X: f64 = ROW_LEFT + ICON + ROW_SPACING;
 pub const CLOSE_X: f64 = ROW_W - ROW_RIGHT - CLOSE;
 /// Not of the original (owner 25.12.2026): a second button of the close button's size, left of it at the row's spacing. It ends the
-/// window's program at once.
+/// window's program at once. Only with the dock item's `force_close`: without it the title has this place.
 pub const KILL_X: f64 = CLOSE_X - ROW_SPACING - CLOSE;
-/// The title's width (`Layout.fillWidth`): the row without both margins, the icon, the two buttons and the three gaps.
-pub const TEXT_W: f64 = KILL_X - ROW_SPACING - TEXT_X;
+/// The title's width (`Layout.fillWidth`): the row without both margins, the icon, its buttons (`kill`: two of them) and the gaps.
+pub fn text_w(kill: bool) -> f64 {
+    (if kill { KILL_X } else { CLOSE_X }) - ROW_SPACING - TEXT_X
+}
 
 /// What of a row a point is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,11 +84,13 @@ pub struct Viewport {
     pub capacity: usize,
     pub first: usize,
     pub bar_count: usize,
+    /// the rows have the button that ends the program (`force_close` of the dock item)
+    pub kill: bool,
 }
 
 impl Viewport {
     pub fn new(count: usize, capacity: usize) -> Self {
-        Self { count, capacity: capacity.max(1), first: 0, bar_count: 0 }
+        Self { count, capacity: capacity.max(1), first: 0, bar_count: 0, kill: false }
     }
 
     pub fn fitting(count: usize, room: i32) -> Option<Self> {
@@ -102,6 +106,11 @@ impl Viewport {
 
     pub fn with_bar(mut self, bar_count: usize) -> Self {
         self.bar_count = bar_count.min(3);
+        self
+    }
+
+    pub fn with_kill(mut self, kill: bool) -> Self {
+        self.kill = kill;
         self
     }
 
@@ -130,7 +139,7 @@ impl Viewport {
     }
     /// The part of the visible row `row` under `p`; `None` for a row that is not in the window.
     pub fn part(self, row: usize, p: (f64, f64)) -> Option<Part> {
-        self.rect(row).map(|_| part_of(row - self.first, p))
+        self.rect(row).map(|_| part_of(row - self.first, p, self.kill))
     }
     /// The row under `p` and the part of it.
     pub fn part_at(self, p: (f64, f64)) -> Option<(usize, Part)> {
@@ -182,14 +191,14 @@ pub fn row_at(n: usize, p: (f64, f64)) -> Option<usize> {
 }
 
 /// The part of row `i` a point of it is on: the close button is the 24 x 24 item at the row's right margin, vertically centred
-/// (`:218-223`), the button that ends the program the same square left of it.
-pub fn part_of(i: usize, p: (f64, f64)) -> Part {
+/// (`:218-223`), the button that ends the program the same square left of it in a list that has it (`kill`).
+pub fn part_of(i: usize, p: (f64, f64), kill: bool) -> Part {
     let r = row_rect(i);
     let y = r.1 + (ROW_H - CLOSE) / 2.0;
     let on = |x: f64| p.0 >= r.0 + x && p.0 < r.0 + x + CLOSE && p.1 >= y && p.1 < y + CLOSE;
     if on(CLOSE_X) {
         Part::Close
-    } else if on(KILL_X) {
+    } else if kill && on(KILL_X) {
         Part::Kill
     } else {
         Part::Body
@@ -288,6 +297,13 @@ impl ListModel {
             self.offset = -self.height();
             self.anim = Anim::In { from: self.offset, start };
         }
+    }
+
+    /// The rows have the button that ends the program, or not. True when that is new.
+    pub fn set_kill(&mut self, kill: bool) -> bool {
+        let new = self.viewport.kill != kill;
+        self.viewport.kill = kill;
+        new
     }
 
     /// The wheel: a notch is a row, the parts of a notch a touchpad sends add up to one.
@@ -481,7 +497,7 @@ impl ListModel {
         let old = self.wins.len();
         self.wins = windows_of(rows, row.index, Some(row.index), ids);
         let bar_count = if self.held { menu_entries(row, self.allow_pin).len() } else { 0 };
-        self.viewport = if moved { Viewport::new(self.wins.len(), self.viewport.capacity) } else { self.viewport.with_count(self.wins.len()) }.with_bar(bar_count);
+        self.viewport = if moved { Viewport::new(self.wins.len(), self.viewport.capacity).with_kill(self.viewport.kill) } else { self.viewport.with_count(self.wins.len()) }.with_bar(bar_count);
         if self.wins.is_empty() {
             return self.hide(false, now, up);
         }
@@ -656,16 +672,20 @@ mod tests {
         assert_eq!(TEXT_X, 40.0);
         assert_eq!(CLOSE_X, 270.0);
         assert_eq!(KILL_X, 238.0);
-        assert_eq!(TEXT_W, 190.0, "the title gives up the second button and its gap");
+        assert_eq!(text_w(true), 190.0, "the title gives up the second button and its gap");
         assert_eq!(row_at(2, (10.0, 8.0)), Some(0));
         assert_eq!(row_at(2, (10.0, 41.0)), None, "the two px between rows are no row");
         assert_eq!(row_at(2, (10.0, 45.0)), Some(1));
         assert_eq!(row_at(2, (2.0, 8.0)), None, "the padding");
-        assert_eq!(part_of(0, (6.0 + 275.0, 6.0 + 17.0)), Part::Close);
-        assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 17.0)), Part::Kill);
-        assert_eq!(part_of(0, (6.0 + 265.0, 6.0 + 17.0)), Part::Body, "the gap between the two buttons is neither");
-        assert_eq!(part_of(0, (6.0 + 200.0, 6.0 + 17.0)), Part::Body);
-        assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 2.0)), Part::Body, "above the button, on the row");
+        assert_eq!(part_of(0, (6.0 + 275.0, 6.0 + 17.0), true), Part::Close);
+        assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 17.0), true), Part::Kill);
+        assert_eq!(part_of(0, (6.0 + 265.0, 6.0 + 17.0), true), Part::Body, "the gap between the two buttons is neither");
+        assert_eq!(part_of(0, (6.0 + 200.0, 6.0 + 17.0), true), Part::Body);
+        assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 2.0), true), Part::Body, "above the button, on the row");
+        // without the option its place is the row's, and the title reaches the close button
+        assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 17.0), false), Part::Body);
+        assert_eq!(part_of(0, (6.0 + 275.0, 6.0 + 17.0), false), Part::Close);
+        assert_eq!(text_w(false), 222.0);
         assert_eq!(window_menu_anchor(1), (306.0, 42.0));
     }
 
@@ -745,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_bounded_list_scrolls_whole_rows_and_clamps_after_removal() {
-        let mut view = Viewport::fitting(24, size(12).1).unwrap();
+        let mut view = Viewport::fitting(24, size(12).1).unwrap().with_kill(true);
         assert_eq!(view.capacity, 12);
         assert_eq!(view.size(), size(12));
         assert_eq!(view.at((10.0, 8.0)), Some(0));

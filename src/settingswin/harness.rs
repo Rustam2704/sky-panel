@@ -422,6 +422,8 @@ fn battery_selected() -> H {
     h
 }
 
+const DOCK_SWITCH_X: f64 = 344.0;
+
 // the details block of the 900 x 700 window starts at y 276; the section's rows start at y 474, 38 px each; the buttons are at the right
 const MICONS_CHANGE_X: f64 = 760.0;
 const MICONS_RESET_X: f64 = 849.0;
@@ -543,6 +545,25 @@ fn the_look_of_the_weather_menus_sky_is_one_of_two() {
 }
 
 /// The row with the worn picture and its dialog: a click on a picture wears it, the first one is the panel's own.
+#[test]
+fn the_dock_page_switches_the_button_that_ends_a_program() {
+    let mut h = H::new();
+    // the third row of the list: Apple menu, the space, the dock
+    h.click(400.0, 46.8 * 2.5);
+    // the row under Gap (y 454)
+    let switch = (DOCK_SWITCH_X, 469.0);
+    if let Ok(folder) = std::env::var("SETTINGS_PICTURES") {
+        h.save_picture(1.5, &std::path::Path::new(&folder).join("dock-off.png"));
+    }
+    h.click(switch.0, switch.1);
+    assert_eq!(item_of(&h, "dock")["force_close"], Value::Bool(true));
+    if let Ok(folder) = std::env::var("SETTINGS_PICTURES") {
+        h.save_picture(1.5, &std::path::Path::new(&folder).join("dock-on.png"));
+    }
+    h.click(switch.0, switch.1);
+    assert_eq!(item_of(&h, "dock")["force_close"], Value::Null, "off is the default and is not written");
+}
+
 #[test]
 fn the_picture_of_a_bar_icon_is_chosen_in_a_dialog() {
     let mut h = battery_selected();

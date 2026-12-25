@@ -615,6 +615,7 @@ mod tests {
             click: None,
             period: None,
             by_screen: false,
+            force_close: false,
             week_numbers: true,
             menu_icons: Default::default(),
         }

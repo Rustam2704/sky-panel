@@ -745,6 +745,8 @@
   "settings.art": "Значок",
   "settings.art.drawn": "Рисованный",
   "settings.dbm": "Сигнал в dBm",
+  "settings.window_list": "Список окон",
+  "settings.force_close": "красная кнопка: закрыть программу сразу, без сохранения",
   "settings.gpu_split": "Две половины",
   "settings.layout_colour": "Буквы",
   "settings.week_numbers": "Номера недель",

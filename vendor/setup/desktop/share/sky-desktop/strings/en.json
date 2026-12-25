@@ -745,6 +745,8 @@
   "settings.art": "Icon",
   "settings.art.drawn": "Drawn",
   "settings.dbm": "Signal in dBm",
+  "settings.window_list": "Window list",
+  "settings.force_close": "red button: end the program at once, without saving",
   "settings.gpu_split": "Two halves",
   "settings.layout_colour": "Letters",
   "settings.week_numbers": "Week numbers",

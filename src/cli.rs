@@ -350,6 +350,10 @@ fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<
             only("week_numbers", "date")?;
             Value::Bool(parse_bool(val).or_else(fail)?)
         }
+        "force_close" => {
+            only("force_close", "dock")?;
+            Value::Bool(parse_bool(val).or_else(fail)?)
+        }
         "split" => {
             only("split", "gpu")?;
             Value::Bool(parse_bool(val).or_else(fail)?)
@@ -1270,6 +1274,9 @@ mod tests {
         let Ok(cfg) = set(&mut d, "wifi", "dbm", "false") else { panic!("the Wi-Fi item takes it") };
         assert!(cfg.items.iter().all(|i| i.dbm == (i.kind.name() != "wifi")));
         assert!(set(&mut d, "ping", "dbm", "false").is_err());
+        let Ok(cfg) = set(&mut d, "dock", "force_close", "true") else { panic!("the dock takes it") };
+        assert!(cfg.items.iter().all(|i| i.force_close == (i.kind.name() == "dock")));
+        assert!(set(&mut d, "clock", "force_close", "true").is_err());
     }
 
     #[test]

@@ -684,6 +684,11 @@ impl App {
         self.dock_apply(target, acts);
     }
 
+    /// `force_close` of the dock item: the rows of a window list have the button that ends the program.
+    fn dock_force_close(&self) -> bool {
+        self.inputs.items.iter().any(|i| i.kind == "dock" && i.force_close)
+    }
+
     /// What the list looks like now.
     fn dock_list_look(&mut self, target: &TargetId) -> Option<LookParts> {
         let now = self.dock.ui.now();
@@ -721,6 +726,8 @@ impl App {
         let bar_count = self.dock.ui.lists.get(target).map_or(0, |m| m.viewport.bar_count);
         let Some(fitting) = list::Viewport::fitting_bar(0, room, bar_count) else { return false };
         self.dock.ui.model(target).set_capacity(fitting.capacity);
+        let kill = self.dock_force_close();
+        self.dock.ui.model(target).set_kill(kill);
         let Some((wins, viewport, hover, menu_row, offset)) = self.dock_list_look(target) else { return false };
         let (bar_entries, bar_pinned) = self.dock_list_bar(target);
         let size = viewport.size();
@@ -1458,6 +1465,7 @@ impl App {
     pub(crate) fn dock_refresh(&mut self) {
         let now = self.dock.ui.now();
         let ids = self.dock_ids();
+        let kill = self.dock_force_close();
         let targets: Vec<TargetId> = self.dock.ui.lists.keys().cloned().collect();
         for target in targets {
             let rows: Vec<TopRow> = self.dock.rows_of(&target).to_vec();
@@ -1469,6 +1477,10 @@ impl App {
                 acts.extend(self.dock.ui.model(&target).slot_gone(key, now, up));
             }
             acts.extend(self.dock.ui.model(&target).refresh(&rows, &ids, now, up));
+            // the setting changed under an open list
+            if self.dock.ui.model(&target).set_kill(kill) && up && !acts.contains(&Act::Redraw) {
+                acts.push(Act::Redraw);
+            }
             self.dock_apply_quiet(&target, acts);
         }
         // `if (menuAnchor === slot) { menu.close(); menuAnchor = null }`
@@ -1618,7 +1630,7 @@ mod tests {
 
     /// What `dock_list_input` makes of a left press and a release on one row: a tap on the part both are on.
     fn left_tap(pressed: (f64, f64), released: (f64, f64)) -> Option<list::Part> {
-        let (down, up) = (list::part_of(0, pressed), list::part_of(0, released));
+        let (down, up) = (list::part_of(0, pressed, true), list::part_of(0, released, true));
         (down == up).then_some(up)
     }
 

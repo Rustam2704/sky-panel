@@ -3,7 +3,8 @@
 # A: one window; the slot's row of buttons has no such button; the pointer opens the list, a click on the row's red button ends the window's
 # process by SIGKILL, nothing is asked of the window. B: two windows; the button of the first row ends that window's program only,
 # and the list stays with the other row. C: by touch; a held finger opens the list of the window that is left, a tap on the red
-# button ends its program and the list goes with its last row.
+# button ends its program and the list goes with its last row. D: the button is an option of the dock (`force_close`, off by default;
+# A to C run with it on): taken away while the panel runs, its place belongs to the row, and a click there activates the window.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/state.sh"
 P=rust-bench-pin; O=rust-bench-other; T=rust-bench-third
@@ -16,6 +17,9 @@ scenario_prepare() {
     printf '[Desktop Entry]\nType=Application\nName=Bench Pin\nIcon=application-x-executable\nExec=true\nStartupWMClass=%s\n' "$BENCH_WINDOW_APP" >"$apps/$P.desktop"
     printf '%s\n' "[\"applications:$P.desktop\",\"applications:$O.desktop\",\"applications:$T.desktop\"]" >"$XDG_CONFIG_HOME/sky-desktop/launchers.json"
 }
+# the option, through the panel's own command line
+force_close() { "$PANEL_BENCH_DIR/bin/sky-panel" set set "item.dock.force_close=$1" >>"$PANEL_BENCH_DIR/set.log" 2>&1 || { echo "FAIL: item.dock.force_close=$1 was not written"; tail -3 "$PANEL_BENCH_DIR/set.log"; return 1; }; }
+scenario_pre_panel() { force_close true; }
 kwin_has() {
     kwin_print "$1" 'var ws = workspace.windowList(); var r = "none";
 for (var i = 0; i < ws.length; i++) { if (ws[i].caption == "'"$2"'") { r = "there" } }
@@ -63,8 +67,8 @@ killed() {
 }
 run_scenario() {
     need_panel || return $?
-    source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
-    local rc=0 n i X Y W H slot sx sy ex ey a b c pid_a pid_b pid_c left last resting
+    source "$here/lib/outputs.sh"; source "$here/lib/state.sh"; source "$here/lib/popup.sh"
+    local rc=0 n i X Y W H slot sx sy ex ey a b c d pid_a pid_b pid_c pid_d left last resting
 
     echo 'CASE A: the red button of the row of one window'
     start_window rust-bench-a; pid_a=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
@@ -75,6 +79,7 @@ run_scenario() {
     hover_list 1
     expect_ev "$n" 'event=dock-win window=List state=open .* rows=1 held=no' 1 'A: the list of the one window opened for the pointer' || rc=1
     placed List "$n" || return 1
+    shotm list-with-button
     kill_button 0
     n=$(log_n); finput left "$ex" "$ey"; sleep 2
     expect_ev "$n" 'event=dock-request action=force-close .* processes=[0-9]+$' 1 'A: one force-close request that names one process' || rc=1
@@ -121,6 +126,24 @@ run_scenario() {
     expect_ev "$n" 'event=dock-win window=List state=closed' 1 'C: the list went with its last row' || rc=1
 
     finput move 700 600; sleep 1
-    kill "$pid_b" "$pid_c" 2>/dev/null
+
+    echo 'CASE D: without the option'
+    n=$(log_n); force_close false || rc=1
+    wait_ev "$n" 'event=settings-applied ' 1 10 || :
+    expect_ev "$n" 'event=settings-applied ' 1 'D: the panel took the setting while it runs' || rc=1
+    start_window rust-bench-d; pid_d=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
+    slot_position || return 1
+    hover_list 1
+    placed List "$n" || return 1
+    shotm list-without-button
+    kill_button 0
+    n=$(log_n); finput left "$ex" "$ey"; sleep 2
+    expect_ev "$n" 'event=dock-request action=force-close' 0 'D: no force-close request from the place where the red button was' || rc=1
+    d=$(kwin_has check-d rust-bench-d)
+    if [[ $d =~ (^|[[:space:]])there$ ]] && kill -0 "$pid_d" 2>/dev/null; then echo 'OK   D: the window and its process are there'; else echo "FAIL D: the window is gone: [$d]"; rc=1; fi
+    wait "$resting"
+
+    finput move 700 600; sleep 1
+    kill "$pid_b" "$pid_c" "$pid_d" 2>/dev/null
     return "$rc"
 }

@@ -451,6 +451,17 @@ impl IconsPage {
                     self.session.set(&models::week_numbers_call(&key, v));
                 }
             }
+            "dock" => {
+                // a row of the window list can have the button that ends its program at once
+                let label = format!("{}:", self.strings.t("settings.window_list"));
+                g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &label, T::NORMAL, Align::Right);
+                let r = Rect::new(fx, y, 420.0, FIELD_H);
+                let on = sel.as_ref().is_some_and(models::force_close_of);
+                if let Some(v) = g.checkbox("icons.force_close", r, on, form) {
+                    self.session.set(&models::force_close_call(&key, v));
+                }
+                g.text_in(Rect::new(r.x + 26.0, y, r.w - 26.0, FIELD_H), self.strings.t("settings.force_close"), T::NORMAL, Align::Left);
+            }
             "wifi" => {
                 // the strength of the signal over the icon
                 let label = format!("{}:", self.strings.t("settings.dbm"));
