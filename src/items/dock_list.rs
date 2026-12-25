@@ -38,8 +38,22 @@ pub const CLOSE: f64 = 24.0;
 pub const ICON_X: f64 = ROW_LEFT;
 pub const TEXT_X: f64 = ROW_LEFT + ICON + ROW_SPACING;
 pub const CLOSE_X: f64 = ROW_W - ROW_RIGHT - CLOSE;
-/// The title's width (`Layout.fillWidth`): the row without both margins, the icon, the close button and the two gaps.
-pub const TEXT_W: f64 = CLOSE_X - ROW_SPACING - TEXT_X;
+/// Not of the original (owner 25.12.2026): a second button of the close button's size, left of it at the row's spacing. It ends the
+/// window's program at once.
+pub const KILL_X: f64 = CLOSE_X - ROW_SPACING - CLOSE;
+/// The title's width (`Layout.fillWidth`): the row without both margins, the icon, the two buttons and the three gaps.
+pub const TEXT_W: f64 = KILL_X - ROW_SPACING - TEXT_X;
+
+/// What of a row a point is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// the icon, the title, the gaps
+    Body,
+    /// the close button (`:218-223`)
+    Close,
+    /// the button that ends the program
+    Kill,
+}
 
 /// The window's size: `implicitWidth: 300 + 2 * pad; implicitHeight: max(34, 36 * n - 2) + 2 * pad` (`:241`).
 pub fn size(n: usize) -> (i32, i32) {
@@ -76,8 +90,13 @@ impl Viewport {
     pub fn rect(self, row: usize) -> Option<(f64, f64, f64, f64)> {
         (row >= self.first && row < self.first + self.visible()).then(|| row_rect(row - self.first))
     }
-    pub fn on_close(self, row: usize, p: (f64, f64)) -> bool {
-        self.rect(row).is_some_and(|_| on_close_button(row - self.first, p))
+    /// The part of the visible row `row` under `p`; `None` for a row that is not in the window.
+    pub fn part(self, row: usize, p: (f64, f64)) -> Option<Part> {
+        self.rect(row).map(|_| part_of(row - self.first, p))
+    }
+    /// The row under `p` and the part of it.
+    pub fn part_at(self, p: (f64, f64)) -> Option<(usize, Part)> {
+        self.at(p).and_then(|row| Some((row, self.part(row, p)?)))
     }
     pub fn with_count(mut self, count: usize) -> Self {
         self.count = count;
@@ -122,11 +141,19 @@ pub fn row_at(n: usize, p: (f64, f64)) -> Option<usize> {
     })
 }
 
-/// Is the point on the close button of row `i` (`:218-223`: the 24 x 24 item at the row's right margin, vertically centred)?
-pub fn on_close_button(i: usize, p: (f64, f64)) -> bool {
+/// The part of row `i` a point of it is on: the close button is the 24 x 24 item at the row's right margin, vertically centred
+/// (`:218-223`), the button that ends the program the same square left of it.
+pub fn part_of(i: usize, p: (f64, f64)) -> Part {
     let r = row_rect(i);
-    let (x, y) = (r.0 + CLOSE_X, r.1 + (ROW_H - CLOSE) / 2.0);
-    p.0 >= x && p.0 < x + CLOSE && p.1 >= y && p.1 < y + CLOSE
+    let y = r.1 + (ROW_H - CLOSE) / 2.0;
+    let on = |x: f64| p.0 >= r.0 + x && p.0 < r.0 + x + CLOSE && p.1 >= y && p.1 < y + CLOSE;
+    if on(CLOSE_X) {
+        Part::Close
+    } else if on(KILL_X) {
+        Part::Kill
+    } else {
+        Part::Body
+    }
 }
 
 /// Where a menu opened for row `i` hangs (`RightPosedTopAlignedPopup` of `windowMenu`, `:309`): the row's right edge and top, window coordinates.
@@ -537,13 +564,17 @@ mod tests {
         assert_eq!(row_rect(2), (6.0, 78.0, 300.0, 34.0));
         assert_eq!(TEXT_X, 40.0);
         assert_eq!(CLOSE_X, 270.0);
-        assert_eq!(TEXT_W, 222.0);
+        assert_eq!(KILL_X, 238.0);
+        assert_eq!(TEXT_W, 190.0, "the title gives up the second button and its gap");
         assert_eq!(row_at(2, (10.0, 8.0)), Some(0));
         assert_eq!(row_at(2, (10.0, 41.0)), None, "the two px between rows are no row");
         assert_eq!(row_at(2, (10.0, 45.0)), Some(1));
         assert_eq!(row_at(2, (2.0, 8.0)), None, "the padding");
-        assert!(on_close_button(0, (6.0 + 275.0, 6.0 + 17.0)));
-        assert!(!on_close_button(0, (6.0 + 200.0, 6.0 + 17.0)));
+        assert_eq!(part_of(0, (6.0 + 275.0, 6.0 + 17.0)), Part::Close);
+        assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 17.0)), Part::Kill);
+        assert_eq!(part_of(0, (6.0 + 265.0, 6.0 + 17.0)), Part::Body, "the gap between the two buttons is neither");
+        assert_eq!(part_of(0, (6.0 + 200.0, 6.0 + 17.0)), Part::Body);
+        assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 2.0)), Part::Body, "above the button, on the row");
         assert_eq!(window_menu_anchor(1), (306.0, 42.0));
     }
 
@@ -557,7 +588,9 @@ mod tests {
         assert_eq!(view.first, 3);
         assert_eq!(view.at((10.0, 8.0)), Some(3));
         assert_eq!(view.at((10.0, 8.0 + 11.0 * ROW_STEP)), Some(14));
-        assert!(view.on_close(3, (6.0 + 275.0, 6.0 + 17.0)));
+        assert_eq!(view.part_at((6.0 + 275.0, 6.0 + 17.0)), Some((3, Part::Close)));
+        assert_eq!(view.part_at((6.0 + 243.0, 6.0 + 17.0)), Some((3, Part::Kill)));
+        assert_eq!(view.part(2, (6.0 + 275.0, 6.0 + 17.0)), None, "a row above the window has no part");
         assert_eq!(view.rect(3), Some(row_rect(0)));
         assert_eq!(view.scroll(-100).first, 12);
         let (top, _) = Viewport::new(24, 12).mark(f64::from(size(12).1)).unwrap();

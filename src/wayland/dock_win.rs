@@ -402,6 +402,20 @@ fn draw_picture(pm: &mut Pixmap, icon: &Pixmap, at: (f64, f64), opacity: f32, dp
     pm.draw_pixmap((at.0 * dpr).round() as i32, (at.1 * dpr).round() as i32, icon.as_ref(), &paint, Transform::identity(), None);
 }
 
+/// The shape of `icon` in one colour: every pixel keeps its coverage and takes `rgb`.
+fn in_colour(icon: &Pixmap, rgb: [u8; 3]) -> Option<Pixmap> {
+    let mut out = Pixmap::new(icon.width(), icon.height())?;
+    for (to, from) in out.pixels_mut().iter_mut().zip(icon.pixels()) {
+        let a = from.alpha();
+        let part = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+        // premultiplied: each channel is the colour times the coverage, so it never passes the alpha
+        if let Some(pixel) = tiny_skia::PremultipliedColorU8::from_rgba(part(rgb[0]), part(rgb[1]), part(rgb[2]), a) {
+            *to = pixel;
+        }
+    }
+    Some(out)
+}
+
 /// Qt's `Text.ElideRight`: the longest prefix whose text with an ellipsis fits `max` (the rule is `render::elide`, shared with the tray menu).
 fn elide(ui: &mut Ui, text: &str, style: &TextStyle, max: f64) -> String {
     elide_right(text, max, |s| ui.shape(s, style).width)
@@ -510,12 +524,17 @@ pub fn paint_menu(ui: &mut Ui, entries: &[MenuEntry], lay: &MenuLayout, hover: O
 
 // ----------------------------------------------------------------------------------------------- the list (`listWindow`, `ListRow`)
 
+/// The picture of the button that ends a window's program, and its colour: Breeze's `NegativeText` (`#da4453`), the red of what
+/// destroys.
+pub const KILL_ICON: &str = "process-stop";
+const KILL: [u8; 3] = [0xda, 0x44, 0x53];
+
 /// What the list's picture shows besides the rows.
 pub struct ListLook<'a> {
     pub wins: &'a [WinRef],
     pub viewport: list::Viewport,
-    /// the row under the pointer (`hover.hovered`) and whether the pointer is on its close button (`closeHover.hovered`)
-    pub hover: Option<(usize, bool)>,
+    /// the row under the pointer (`hover.hovered`) and the part of it (`closeHover.hovered`: the close button)
+    pub hover: Option<(usize, list::Part)>,
     /// the row a window menu is open for (`windowMenu.row === rowItem && windowMenuOpen`)
     pub menu_row: Option<usize>,
     pub accent: [u8; 3],
@@ -527,7 +546,7 @@ pub struct ListLook<'a> {
 pub struct ListCache {
     wins: Vec<WinRef>,
     viewport: list::Viewport,
-    hover: Option<(usize, bool)>,
+    hover: Option<(usize, list::Part)>,
     menu_row: Option<usize>,
     accent: [u8; 3],
     /// foreground colour used for text and separators; a theme change must miss the cache
@@ -567,12 +586,22 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
         let run = ui.shape(&text, &style);
         ui.engine.draw(&mut content, &run, &style, rx + list::TEXT_X, ry + (rh - run.height) / 2.0, Raster::Freetype);
         // the close button: `Rectangle { radius: 4; opacity: closeHover ? 0.35 : 0 }` and the 16 px `window-close` at 0.55 / 1
-        let close_hover = look.hover == Some((row, true));
+        let close_hover = look.hover == Some((row, list::Part::Close));
         let (cx, cy) = (rx + list::CLOSE_X, ry + (rh - list::CLOSE) / 2.0);
         if close_hover {
             fill_round(&mut content, (cx, cy, list::CLOSE, list::CLOSE), 4.0, look.accent, 0.35, dpr);
         }
         draw_icon(ui, &mut content, "window-close", 16, (cx + (list::CLOSE - 16.0) / 2.0, cy + (list::CLOSE - 16.0) / 2.0), if close_hover { 1.0 } else { 0.55 }, dpr);
+        // the button that ends the program (not of the original): the close button's shape left of it, its picture and its plate in
+        // the colour of what cannot be taken back
+        let kill_hover = look.hover == Some((row, list::Part::Kill));
+        let kx = rx + list::KILL_X;
+        if kill_hover {
+            fill_round(&mut content, (kx, cy, list::CLOSE, list::CLOSE), 4.0, KILL, 0.35, dpr);
+        }
+        if let Some(icon) = ui.icon(KILL_ICON, 16, dpr).and_then(|icon| in_colour(&icon, KILL)) {
+            draw_picture(&mut content, &icon, (kx + (list::CLOSE - 16.0) / 2.0, cy + (list::CLOSE - 16.0) / 2.0), if kill_hover { 1.0 } else { 0.7 }, dpr);
+        }
     }
     Some(content)
 }
@@ -755,13 +784,13 @@ mod tests {
         let look_hover = ListLook {
             wins: &wins,
             viewport: list::Viewport::new(wins.len(), usize::MAX),
-            hover: Some((0, false)),
+            hover: Some((0, list::Part::Body)),
             menu_row: None,
             accent,
             offset: 0.0,
         };
         let _pm3 = paint_list(&mut ui, &mut cache, &look_hover, dpr).expect("hover paint_list frame");
-        assert_eq!(cache.as_ref().expect("cache updated").hover, Some((0, false)));
+        assert_eq!(cache.as_ref().expect("cache updated").hover, Some((0, list::Part::Body)));
     }
 
     #[test]

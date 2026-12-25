@@ -1,7 +1,8 @@
-# dock-force-close (owner 24.12.2026: a program that does not answer "Close" is ended from the panel): real pointer events.
-# A: one window; the right button on its slot opens the slot's menu, whose last entry "Force close" is chosen: the window's process
-# is ended by SIGKILL, nothing is asked of the window. B: two windows; the list of the group, the right button on its first row opens
-# the row's menu, "Force close" there ends the program of that window only.
+# dock-force-close (owner 24.12.2026: a program that does not answer "Close" is ended from the panel; 25.12: by a red button left
+# of the close button of a row of the window list, not by a menu entry): real pointer events.
+# A: one window; the slot's menu has no such entry; the pointer opens the list, a click on the row's red button ends the window's
+# process by SIGKILL, nothing is asked of the window. B: two windows; the button of the first row ends that window's program only,
+# and the list stays with the other row.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/state.sh"
 P=rust-bench-pin; O=rust-bench-other; T=rust-bench-third
@@ -41,8 +42,18 @@ placed() {
         echo "FAIL $1 placement: no coordinates found"; return 1
     fi
 }
-# the last entry of a menu: its rows end 4 px above the bottom edge and are about 30 px high
-last_entry() { ex=$((X + W / 2)); ey=$((Y + H - 18)); }
+# the middle of the red button and of the close button of row <i> of the list placed at X,Y (`dock_list.rs`: rows of 34 px at a 36 px
+# step inside 6 px of padding; the buttons are 24 px squares at 238 and 270 px of the row)
+kill_button() { ex=$((X + 6 + 238 + 12)); ey=$((Y + 6 + 36 * $1 + 17)); }
+# hover_list <rows>: the pointer rests on the slot until the list of that many rows is up; n is the log line before it, resting the
+# injector that keeps the pointer there for 4 s
+hover_list() {
+    n=$(log_n); finput move "$sx" "$sy"; finput hold "$sx" "$sy" 4000 & resting=$!; sleep .15
+    for ((i=0; i<30; ++i)); do
+        [[ $(ev_since "$n" | grep -aEc "event=dock-win window=List state=open .* rows=$1 " || :) -ge 1 ]] && break
+        sleep .05
+    done
+}
 # killed <pid>: the child of this shell was ended by SIGKILL
 killed() {
     local code
@@ -52,42 +63,40 @@ killed() {
 run_scenario() {
     need_panel || return $?
     source "$here/lib/outputs.sh"; source "$here/lib/state.sh"
-    local rc=0 n X Y W H slot sx sy ex ey a b c pid_a pid_b pid_c left
+    local rc=0 n i X Y W H slot sx sy ex ey a b c pid_a pid_b pid_c left resting
 
-    echo 'CASE A: the menu of a slot'
+    echo 'CASE A: the red button of the row of one window'
     start_window rust-bench-a; pid_a=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
     slot_position || return 1
     n=$(log_n); finput right "$sx" "$sy"; sleep 1
-    expect_ev "$n" 'event=dock-win window=Menu state=open ' 1 'A: the right button opens the menu of the slot' || rc=1
-    placed Menu "$n" || return 1
-    last_entry
+    expect_ev "$n" 'event=dock-win window=Menu state=open .* entries=".*Close"$' 1 'A: the menu of the slot ends with Close' || rc=1
+    expect_ev "$n" 'event=dock-win window=Menu state=open .*Force close' 0 'A: the menu of the slot has no Force close' || rc=1
+    finput left 700 600; sleep 1
+    hover_list 1
+    expect_ev "$n" 'event=dock-win window=List state=open .* rows=1 held=no' 1 'A: the list of the one window opened for the pointer' || rc=1
+    placed List "$n" || return 1
+    kill_button 0
     n=$(log_n); finput left "$ex" "$ey"; sleep 2
     expect_ev "$n" 'event=dock-request action=force-close .* processes=[0-9]+$' 1 'A: one force-close request that names one process' || rc=1
-    expect_ev "$n" 'event=dock-request action=close ' 0 'A: the window is not asked to close' || rc=1
+    expect_ev "$n" 'event=dock-request action=(close|activate) ' 0 'A: the window is neither asked to close nor activated' || rc=1
     expect_ev "$n" 'event=dock-force-close-failed' 0 'A: the signal was sent' || rc=1
     if killed "$pid_a"; then echo 'OK   A: the process of the window was ended by SIGKILL'; else echo 'FAIL A: the process of the window was not ended by SIGKILL'; rc=1; fi
     a=$(kwin_has check-a rust-bench-a)
     if [[ $a =~ (^|[[:space:]])none$ ]]; then echo 'OK   A: KWin has no such window any more'; else echo "FAIL A: KWin still has the window: [$a]"; rc=1; fi
+    wait "$resting"; finput move 700 600; sleep 1
 
-    echo 'CASE B: the menu of a row of the window list'
-    finput move 700 600; sleep 1
+    echo 'CASE B: the red button of one row of two'
     start_window rust-bench-b; pid_b=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
     start_window rust-bench-c; pid_c=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
     slot_position || return 1
-    n=$(log_n); finput move "$sx" "$sy"; finput hold "$sx" "$sy" 3000 & sleep .15
-    for ((i=0; i<20; ++i)); do
-        [[ $(ev_since "$n" | grep -aEc 'event=dock-win window=List state=open .* rows=2' || :) -ge 1 ]] && break
-        sleep .05
-    done
-    expect_ev "$n" 'event=dock-win window=List state=open .* rows=2' 1 'B: the two-row list opened' || rc=1
+    hover_list 2
+    expect_ev "$n" 'event=dock-win window=List state=open .* rows=2 ' 1 'B: the two-row list opened' || rc=1
     placed List "$n" || return 1
-    n=$(log_n); finput right "$((X + 150))" "$((Y + 23))"; sleep 1
-    expect_ev "$n" 'event=dock-win window=WindowMenu state=open ' 1 'B: the right button on a row opens its menu' || rc=1
-    placed WindowMenu "$n" || return 1
-    last_entry
+    kill_button 0
     n=$(log_n); finput left "$ex" "$ey"; sleep 2
     expect_ev "$n" 'event=dock-request action=force-close .* processes=[0-9]+$' 1 'B: one force-close request that names one process' || rc=1
-    expect_ev "$n" 'event=dock-request action=close ' 0 'B: no window is asked to close' || rc=1
+    expect_ev "$n" 'event=dock-request action=(close|activate) ' 0 'B: no window is asked to close or activated' || rc=1
+    expect_ev "$n" 'event=dock-win window=List state=closed' 0 'B: the list stays with the row that is left' || rc=1
     b=$(kwin_has check-b rust-bench-b); c=$(kwin_has check-c rust-bench-c)
     left=0
     [[ $b =~ (^|[[:space:]])there$ ]] && left=$((left + 1))
@@ -95,6 +104,7 @@ run_scenario() {
     if (( left == 1 )); then echo 'OK   B: one of the two windows is gone, the other one stays'; else echo "FAIL B: windows left: b=[$b] c=[$c]"; rc=1; fi
     if [[ $b =~ (^|[[:space:]])none$ ]]; then killed "$pid_b"; else killed "$pid_c"; fi
     if [[ $? == 0 ]]; then echo 'OK   B: the process of the row'"'"'s window was ended by SIGKILL'; else echo 'FAIL B: the process of the row'"'"'s window was not ended by SIGKILL'; rc=1; fi
+    wait "$resting"; finput move 700 600; sleep 1
 
     finput move 700 600; sleep 1
     kill "$pid_b" "$pid_c" 2>/dev/null

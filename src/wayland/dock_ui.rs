@@ -27,7 +27,7 @@ use crate::dbus::telegram_toggle::{self, Toggled};
 use crate::data::tasks::{Key, TopRow};
 use crate::items::dock::{slot_states, DockColours, Settings, WinRef};
 use crate::items::dock_click::{
-    application_click, application_occupant, click_slot, kill_targets, menu_entries, menu_request, tray_item_of_launcher, window_menu_entries, window_menu_request,
+    application_click, application_occupant, click_slot, kill_targets, menu_entries, menu_request, tray_item_of_launcher,
     MenuEntry, MenuId, Occupant, Request, TargetId,
 };
 use crate::items::dock_drag::{self, Drag, Motion};
@@ -52,11 +52,11 @@ struct ListWin {
     /// the number of rows the window is as tall as: the list's, or more while the pointer rests where rows were ([`held_by_pointer`])
     rows: usize,
     pointer: Option<(f64, f64)>,
-    /// the row and whether the close button is hovered (what the picture shows)
-    hover: Option<(usize, bool)>,
-    /// a press on a row: its window (the rows may move before the button goes up), whether the close button was pressed, and the button
-    /// (`TapHandler`)
-    pressed: Option<(String, bool, Button)>,
+    /// the row and the part of it that is hovered (what the picture shows)
+    hover: Option<(usize, list::Part)>,
+    /// a press on a row: its window (the rows may move before the button goes up), the part of the row that was pressed, and the
+    /// button (`TapHandler`)
+    pressed: Option<(String, list::Part, Button)>,
     /// a `frame` callback is outstanding
     frame_pending: bool,
 }
@@ -224,7 +224,7 @@ impl DockUi {
 }
 
 /// What the list's picture is made of: the windows, the hovered row (and close button), the row a menu is open for, the drop offset.
-type LookParts = (Vec<WinRef>, list::Viewport, Option<(usize, bool)>, Option<usize>, f64);
+type LookParts = (Vec<WinRef>, list::Viewport, Option<(usize, list::Part)>, Option<usize>, f64);
 
 /// Panel geometry in global logical px.
 struct Geo {
@@ -763,7 +763,7 @@ impl App {
         let n = viewport.visible();
         let Some(l) = self.dock.ui.list.as_mut().filter(|l| &l.target == target) else { return };
         // the rows moved under a pointer that did not: what it is on now
-        l.hover = l.pointer.and_then(|p| viewport.at(p).map(|r| (r, viewport.on_close(r, p))));
+        l.hover = l.pointer.and_then(|p| viewport.part_at(p));
         if held_by_pointer(l.rows, n, l.pointer) {
             self.dock_list_draw(target);
         } else {
@@ -1089,7 +1089,7 @@ impl App {
         let n = viewport.visible();
         let now = self.dock.ui.now();
         let mut acts: Vec<Act> = Vec::new();
-        let mut tapped: Option<(usize, Button, (f64, f64))> = None;
+        let mut tapped: Option<(usize, Button, list::Part)> = None;
         let scrolled = if let Ev::Wheel { steps, .. } = ev {
             self.dock.ui.model(&target).wheel(steps)
         } else { false };
@@ -1097,11 +1097,11 @@ impl App {
         {
             let DockUi { list, lists, .. } = &mut self.dock.ui;
             let Some(l) = list.as_mut() else { return };
-            let window_at = |p: (f64, f64)| viewport.at(p).and_then(|row| Some((row, lists.get(&target)?.wins.get(row)?.uuid.clone())));
+            let window_at = |p: (f64, f64)| viewport.part_at(p).and_then(|(row, part)| Some((part, lists.get(&target)?.wins.get(row)?.uuid.clone(), row)));
             match ev {
                 Ev::Enter(p) | Ev::Motion(p) => {
                     l.pointer = Some(p);
-                    let new = viewport.at(p).map(|r| (r, viewport.on_close(r, p)));
+                    let new = viewport.part_at(p);
                     if l.hover != new {
                         l.hover = new;
                         acts.push(Act::Redraw);
@@ -1116,25 +1116,25 @@ impl App {
                 }
                 Ev::Button { button, down: true, pos } => {
                     l.pointer = Some(pos);
-                    l.pressed = window_at(pos).map(|(row, uuid)| (uuid, viewport.on_close(row, pos), button));
+                    l.pressed = window_at(pos).map(|(part, uuid, _)| (uuid, part, button));
                 }
                 Ev::Button { button, down: false, pos } => {
-                    if let Some((pressed, pressed_close, b)) = l.pressed.take()
+                    // a left press that drifts from one part of the row to another is no tap: neither the button it began on nor
+                    // the one it ended on acts
+                    if let Some((pressed, pressed_part, b)) = l.pressed.take()
                         && b == button
-                        && let Some((row, uuid)) = window_at(pos)
+                        && let Some((part, uuid, row)) = window_at(pos)
                         && uuid == pressed
+                        && (b != Button::Left || pressed_part == part)
                     {
-                        let released_close = viewport.on_close(row, pos);
-                        if b != Button::Left || pressed_close == released_close {
-                            tapped = Some((row, button, pos));
-                        }
+                        tapped = Some((row, button, part));
                     }
                 }
                 Ev::Wheel { pos, .. } => {
                     l.pointer = Some(pos);
                     if scrolled {
                         l.pressed = None;
-                        l.hover = viewport.at(pos).map(|r| (r, viewport.on_close(r, pos)));
+                        l.hover = viewport.part_at(pos);
                         acts.push(Act::Redraw);
                     }
                 }
@@ -1157,14 +1157,15 @@ impl App {
         if settle && self.dock.ui.list.as_ref().is_some_and(|l| l.target == target && l.rows > n) {
             self.dock_list_place(&target);
         }
-        if let Some((row, button, pos)) = tapped {
-            self.dock_row_tapped(&target, row, button, pos, now);
+        if let Some((row, button, part)) = tapped {
+            self.dock_row_tapped(&target, row, button, part, now);
         }
     }
 
     /// `TapHandler.onTapped` of a row (`:244-252`): right = the row's menu; left on the close button = `requestWindow("close")`; left elsewhere =
-    /// `requestWindow("activate")` and `hideList(true)`.
-    fn dock_row_tapped(&mut self, target: &TargetId, row: usize, button: Button, pos: (f64, f64), now: f64) {
+    /// `requestWindow("activate")` and `hideList(true)`. Not of the original: left on the button left of the close button ends the
+    /// window's program, and the list stays, as it does for "close".
+    fn dock_row_tapped(&mut self, target: &TargetId, row: usize, button: Button, part: list::Part, now: f64) {
         let Some(win) = self.dock.ui.lists.get(target).and_then(|m| m.wins.get(row).cloned()) else { return };
         let Some(anchor) = self.dock.ui.lists.get(target).and_then(|m| m.anchor.clone()) else { return };
         let Some((at, _)) = self.dock_slot_rect(target, &anchor) else { return };
@@ -1174,18 +1175,19 @@ impl App {
                 let Some(global) = self.dock.ui.list.as_ref().map(|l| l.global) else { return };
                 let Some(r) = self.dock.ui.lists.get(target).and_then(|m| m.viewport.rect(row)) else { return };
                 let row_global = (global.0 + r.0.round() as i32, global.1 + r.1.round() as i32, r.2.round() as i32, r.3.round() as i32);
-                self.dock_open_menu_window(at, target, &anchor, Some(win.uuid.clone()), window_menu_entries().to_vec(), row_global, Placement::RightTop);
+                let entries = vec![MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" }];
+                self.dock_open_menu_window(at, target, &anchor, Some(win.uuid.clone()), entries, row_global, Placement::RightTop);
             }
-            Button::Left => {
-                if self.dock.ui.lists.get(target).is_some_and(|m| m.viewport.on_close(row, pos)) {
-                    self.dock_request(at, Request::Close { uuids: vec![win.uuid.clone()] });
-                } else {
+            Button::Left => match part {
+                list::Part::Close => self.dock_request(at, Request::Close { uuids: vec![win.uuid.clone()] }),
+                list::Part::Kill => self.dock_request(at, Request::ForceClose { uuids: vec![win.uuid.clone()] }),
+                list::Part::Body => {
                     self.dock_request(at, Request::Activate { uuid: win.uuid.clone() });
                     let up = self.dock.ui.dock_list_up(target);
                     let acts = self.dock.ui.model(target).click_began(now, up);
                     self.dock_apply(target, acts);
                 }
-            }
+            },
         }
     }
 
@@ -1247,8 +1249,8 @@ impl App {
         match which {
             Which::WindowMenu => {
                 // `requestWindow("close", windowMenu.slot, windowMenu.win); windowMenuEnded()`
-                if let Some(request) = row.and_then(|uuid| window_menu_request(id, uuid)) {
-                    self.dock_request(at, request);
+                if let Some(uuid) = row {
+                    self.dock_request(at, Request::Close { uuids: vec![uuid] });
                 }
                 self.dock_close_window_menu(true);
             }
@@ -1490,36 +1492,24 @@ mod tests {
         assert!(!held_by_pointer(2, 2, on_row(1)));
     }
 
-    #[test]
-    fn close_button_press_release_disambiguation() {
-        let close_pos = (6.0 + 275.0, 6.0 + 17.0);
-        let body_pos = (6.0 + 200.0, 6.0 + 17.0);
-        let n = 1;
-        assert_eq!(list::row_at(n, close_pos), Some(0));
-        assert_eq!(list::row_at(n, body_pos), Some(0));
-        assert!(list::on_close_button(0, close_pos));
-        assert!(!list::on_close_button(0, body_pos));
-
-        // Press on close button, release on close button: accepted as close
-        let pressed = list::row_at(n, close_pos).map(|r| (r, list::on_close_button(r, close_pos), Button::Left));
-        assert_eq!(pressed, Some((0, true, Button::Left)));
-        let (row, pressed_close, b) = pressed.unwrap();
-        let released_close = list::on_close_button(row, close_pos);
-        assert!(b != Button::Left || pressed_close == released_close);
-
-        // Press on close button, drift to row body: cancelled (neither activate nor close)
-        let released_close = list::on_close_button(row, body_pos);
-        assert!(!(b != Button::Left || pressed_close == released_close));
-
-        // Press on row body, drift to close button: cancelled
-        let pressed_body = list::row_at(n, body_pos).map(|r| (r, list::on_close_button(r, body_pos), Button::Left));
-        assert_eq!(pressed_body, Some((0, false, Button::Left)));
-        let (row, pressed_close, b) = pressed_body.unwrap();
-        let released_close = list::on_close_button(row, close_pos);
-        assert!(!(b != Button::Left || pressed_close == released_close));
-
-        // Press on row body, release on row body: accepted as activate
-        let released_close = list::on_close_button(row, body_pos);
-        assert!(b != Button::Left || pressed_close == released_close);
+    /// What `dock_list_input` makes of a left press and a release on one row: a tap on the part both are on.
+    fn left_tap(pressed: (f64, f64), released: (f64, f64)) -> Option<list::Part> {
+        let (down, up) = (list::part_of(0, pressed), list::part_of(0, released));
+        (down == up).then_some(up)
     }
+
+    #[test]
+    fn a_tap_on_a_row_is_for_the_part_it_began_and_ended_on() {
+        let close = (6.0 + 275.0, 6.0 + 17.0);
+        let kill = (6.0 + 243.0, 6.0 + 17.0);
+        let body = (6.0 + 200.0, 6.0 + 17.0);
+        assert_eq!(left_tap(close, close), Some(list::Part::Close));
+        assert_eq!(left_tap(kill, kill), Some(list::Part::Kill));
+        assert_eq!(left_tap(body, body), Some(list::Part::Body));
+        // a press that drifts to another part acts on neither: nothing is closed, ended or activated by a slip
+        for (pressed, released) in [(close, body), (body, close), (kill, close), (close, kill), (kill, body), (body, kill)] {
+            assert_eq!(left_tap(pressed, released), None);
+        }
+    }
+
 }
