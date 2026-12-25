@@ -427,7 +427,9 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
     let shown = if full { 100 } else { reading.pct };
     let digits = shown.to_string();
     let blink = shown < 15 && !reading.plugged;
-    let filling = reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
+    // while the machine saves power the bolt of a charging battery stands still: nothing is redrawn for it (owner 25.12)
+    let saving = mode == Some(PowerMode::PowerSaver);
+    let filling = !saving && reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
 
     // a font setting without a size gives the size the panel's own theme has, not invisible digits
     let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0);
@@ -897,6 +899,24 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
             assert_eq!(render_with(&reading(64, false), Some(mode), &it.theme, &mut it.glyphs, it.dpi).width, plain + MARK_ROOM);
         }
         assert_eq!(render(&reading(100, true), &it.theme, &mut it.glyphs, it.dpi).width, plain);
+    }
+
+    #[test]
+    fn the_bolt_of_a_charging_battery_stands_still_while_the_machine_saves_power() {
+        let it = &mut item();
+        // with the case and its segments, and with the vessel in their place
+        for vessel in [false, true] {
+            let theme = BatteryTheme { vessel, ..it.theme.clone() };
+            assert_eq!(render_with(&reading(50, true), Some(PowerMode::Balanced), &theme, &mut it.glyphs, it.dpi).mode, Mode::Fill, "vessel {vessel}");
+            let saving = render_with(&reading(50, true), Some(PowerMode::PowerSaver), &theme, &mut it.glyphs, it.dpi);
+            assert_eq!(saving.mode, Mode::Steady, "vessel {vessel}");
+            assert!(saving.bolt.is_none(), "vessel {vessel}");
+            // the bolt is in the picture that stays
+            let unplugged = render_with(&reading(50, false), Some(PowerMode::PowerSaver), &theme, &mut it.glyphs, it.dpi);
+            assert_ne!(saving.steady, unplugged.steady, "vessel {vessel}");
+            // the warning of a battery that runs out still blinks
+            assert_eq!(render_with(&reading(10, false), Some(PowerMode::PowerSaver), &theme, &mut it.glyphs, it.dpi).mode, Mode::Blink, "vessel {vessel}");
+        }
     }
 
     // owner 25.12: the marks are small, their colour says the mode: red burns the battery, green spares it

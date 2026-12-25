@@ -118,6 +118,9 @@ pub struct StripItem {
     spin_cache: Option<Option<Arc<Frames>>>,
     /// `fireVisible` of step 1.7
     visible: bool,
+    /// The machine saves power (the profile in force is the saver's): the fire stands on the frame it reached and asks for no
+    /// clock, so the screens are not redrawn 16 times a second for it (owner 25.12).
+    still: bool,
     /// `fireTick` (kept while the clock is stopped, like the QML property)
     tick: u32,
     /// how many times the digits were drawn (not per tick)
@@ -161,6 +164,7 @@ impl StripItem {
             fire_cache: HashMap::new(),
             spin_cache: None,
             visible: true,
+            still: false,
             tick: 0,
             static_paints: 0,
             output: None,
@@ -595,6 +599,11 @@ impl Item for StripItem {
         match feed {
             Feed::Desktops(d) => self.set_desktops(d),
             Feed::StripWindows(w) => self.set_windows(w),
+            // nothing to repaint: the frame that is shown stays
+            Feed::PowerMode(mode) => {
+                self.still = *mode == Some(crate::data::power_menu::Mode::PowerSaver);
+                None
+            }
             _ => None,
         }
     }
@@ -631,7 +640,7 @@ impl Item for StripItem {
     }
 
     fn fire_running(&self) -> bool {
-        self.visible && self.sprites.is_some()
+        self.visible && !self.still && self.sprites.is_some()
     }
 
     fn on_fire_tick(&mut self) -> Option<IRect> {
@@ -891,6 +900,23 @@ mod tests {
         );
         s.set_fire_visible(true);
         assert!(s.fire_running());
+    }
+
+    #[test]
+    fn the_fire_stands_still_while_the_machine_saves_power() {
+        use crate::data::power_menu::Mode;
+        let (_d, assets) = fire_dir(true);
+        let mut s = strip(1.4);
+        s.set_fire(&assets, 1.4);
+        s.on_fire_tick();
+        assert_eq!(s.feed(&Feed::PowerMode(Some(Mode::PowerSaver)), 0), None);
+        assert!(!s.fire_running(), "no clock is asked for");
+        assert_eq!(s.on_fire_tick(), None);
+        assert_eq!(s.tick(), 1, "the frame it reached is the one that stays");
+        for mode in [Some(Mode::Balanced), Some(Mode::Performance), None] {
+            s.feed(&Feed::PowerMode(mode), 0);
+            assert!(s.fire_running(), "{mode:?}");
+        }
     }
 
     // parity: STR-008 parity: STR-010
