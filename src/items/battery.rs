@@ -10,8 +10,11 @@
 //!   The picture without digits appears on odd seconds while blinking (`now % 2`).
 //! * Data: `data::sysfs::read_reading` on an event (`data::upower`, M1), no 30 s cache and no `ac_watch` poll.
 
+use std::rc::Rc;
+
 use tiny_skia::Pixmap;
 
+use super::art::{self, Vessel};
 use super::{Feed, Item};
 use crate::data::power_menu::Mode as PowerMode;
 use crate::data::sysfs::{NoBattery, Reading};
@@ -24,6 +27,11 @@ const HEIGHT: f64 = 44.0;
 const UNIT: f64 = 44.0 / 30.0;
 const CASE_LEFT: f64 = 1.1;
 const BOLT_RIGHT: f64 = 23.6;
+const CASE_W: f64 = (BOLT_RIGHT - CASE_LEFT) * UNIT;
+/// The side of the vessel that may stand in the place of the case, in the middle of the canvas' height, and what it adds to the
+/// picture's width.
+pub const VESSEL: f64 = 42.0;
+pub const VESSEL_ROOM: f64 = VESSEL - CASE_W;
 /// A segment that is not lit.
 const DEAD: &str = "#23404a";
 /// y of the band edges of the bolt, bottom to top.
@@ -51,6 +59,8 @@ pub struct BatteryTheme {
     pub gap_inner: f64,
     /// `panel_font`, e.g. `Diablo 18`
     pub panel_font: String,
+    /// a vessel (`items::art`) stands in the place of the case and its segments
+    pub vessel: bool,
 }
 
 impl BatteryTheme {
@@ -70,6 +80,7 @@ impl BatteryTheme {
             danger: s("danger")?,
             gap_inner: v.get("panel_gap_inner").and_then(|x| x.as_f64()).ok_or("theme.json: token `panel_gap_inner` missing")?,
             panel_font: s("panel_font")?,
+            vessel: false,
         })
     }
 
@@ -329,8 +340,9 @@ impl Pen<'_> {
             "<g fill=\"none\" stroke=\"{}\" stroke-width=\"1.8\" stroke-linejoin=\"round\"><rect x=\"2\" y=\"4\" width=\"16\" height=\"22\" rx=\"2\"/><path d=\"M7 4V2h6v2\"/></g>",
             t.text
         );
+        let case = if t.vessel { String::new() } else { case };
         let mut bars = String::new();
-        for (index, y) in SEGMENT_Y.iter().enumerate() {
+        for (index, y) in SEGMENT_Y.iter().enumerate().filter(|_| !t.vessel) {
             let on = index >= 4 - lit;
             bars.push_str(&format!("<rect x=\"5\" y=\"{y}\" width=\"10\" height=\"3\" rx=\".7\" fill=\"{}\"/>", if on { self.segment_colour(index) } else { DEAD }));
         }
@@ -413,7 +425,7 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
     // a font setting without a size gives the size the panel's own theme has, not invisible digits
     let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0);
     let scale = em_px / f64::from(glyphs.em());
-    let icon_w = (BOLT_RIGHT - CASE_LEFT) * UNIT;
+    let icon_w = CASE_W + if theme.vessel { VESSEL_ROOM } else { 0.0 };
     let x = icon_w + theme.gap_inner;
     let digits_end = x + glyphs.tabular_width(2, scale, DIGIT_GAP);
     let baseline = (HEIGHT + glyphs.cap() * scale) / 2.0;
@@ -437,6 +449,13 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
         Mode::Steady
     };
     Rendered { mode, steady, base, off, bolt, tooltip: format!("Battery: {shown}% ({}){health}", reading.status), width }
+}
+
+/// The width of the picture without the mark of a power mode, reference px: every charge has it.
+pub fn natural_width(theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> f64 {
+    let scale = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0) / f64::from(glyphs.em());
+    let icon_w = CASE_W + if theme.vessel { VESSEL_ROOM } else { 0.0 };
+    icon_w + theme.gap_inner + glyphs.tabular_width(2, scale, DIGIT_GAP)
 }
 
 /// What the wrapper's frame choice puts on screen at `now_ms` (D2-013..D2-015).
@@ -532,6 +551,7 @@ pub struct BatteryItem {
     pictures: Option<Pictures>,
     pick: Pick,
     lit: bool,
+    vessel: Option<Rc<Vessel>>,
 }
 
 impl BatteryItem {
@@ -539,7 +559,14 @@ impl BatteryItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false }
+        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false, vessel: None }
+    }
+
+    /// The vessel in the place of the case (`None`: the case).
+    pub fn with_vessel(mut self, vessel: Option<Rc<Vessel>>) -> BatteryItem {
+        self.theme.vessel = vessel.is_some();
+        self.vessel = vessel;
+        self
     }
 
     /// A new look at the power supplies (an event of `data::upower`, or the start). `now_ms` is the displayed wall clock. Answers with
@@ -562,6 +589,7 @@ impl BatteryItem {
             return None;
         }
         let same_pictures = match (&new, &self.rendered) {
+            // (the digits say every percent, so a new level of the vessel is a new text too)
             (Some(n), Some(o)) => (&n.steady, &n.base, &n.off, &n.bolt, n.mode) == (&o.steady, &o.base, &o.off, &o.bolt, o.mode),
             _ => false,
         };
@@ -577,7 +605,13 @@ impl BatteryItem {
 
     fn rasterise(&self, r: &Rendered) -> Option<Pictures> {
         let one = |svg: &str| {
-            let full = self.raster_of.svg(svg)?;
+            let mut full = self.raster_of.svg(svg)?;
+            if let Some(vessel) = &self.vessel {
+                let px = f64::from(full.height()) / HEIGHT;
+                let level = self.reading.as_ref().map_or(0.0, |r| r.pct as f64 / 100.0);
+                let glass = vessel.filled(level, (VESSEL * px).round() as u32)?;
+                full = art::under(&full, &glass, (0, ((HEIGHT - VESSEL) / 2.0 * px).round() as i32))?;
+            }
             let compact = crate::render::vector::fade(&full, crate::wayland::input::opacity(false));
             Some(Prepared { full, compact })
         };

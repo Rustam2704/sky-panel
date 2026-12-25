@@ -110,11 +110,40 @@ pub fn badge_svg(name: &str, names: &[&str], dpi: f64, theme: &BadgeTheme, glyph
     )
 }
 
+/// A letter's window and the gap between two, reference px.
+const PANE: f64 = 30.0;
+const PANE_GAP: f64 = 1.0;
+/// The letters on glass: nearly white in a dark edge, whatever the glass (owner 25.12: the code is read first, its colour is a hint).
+const ON_GLASS: &str = "#fff6de";
+const GLASS_EDGE: &str = "#0c0806";
+
+/// The letters of `name` over their windows, on the canvas of both.
+fn glass_letters(name: &str, theme: &BadgeTheme, glyphs: &mut Glyphs, dpi: f64) -> String {
+    let widest = NAMES.concat().chars().map(|c| glyphs.text_width(c.encode_utf8(&mut [0; 4]), 1.0)).fold(1.0, f64::max);
+    let scale = (glyphs.em_px(&theme.panel_font, dpi).unwrap_or(0.0) / f64::from(glyphs.em())).min((PANE - 3.0) / widest);
+    // the middle of the glass is under the middle of the window: its top is an arch
+    let baseline = (BADGE_CANVAS + glyphs.cap() * scale) / 2.0 + 4.0;
+    let mut letters = String::new();
+    for (i, c) in name.chars().enumerate() {
+        let c = c.to_string();
+        let x = i as f64 * (PANE + PANE_GAP) + (PANE - glyphs.text_width(&c, scale)) / 2.0;
+        letters.extend(glyphs.text_paths(&c, x, baseline, scale).iter().map(|p| p.svg()));
+    }
+    let width = 2.0 * PANE + PANE_GAP;
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{BADGE_CANVAS}\" viewBox=\"0 0 {width} {BADGE_CANVAS}\">\
+         <g fill=\"{GLASS_EDGE}\" stroke=\"{GLASS_EDGE}\" stroke-width=\"{:.3}\" stroke-linejoin=\"round\">{letters}</g><g fill=\"{ON_GLASS}\">{letters}</g></svg>",
+        3.0 / scale
+    )
+}
+
 /// The three pictures `sky-layout-badges` draws (G2-062), as SVG texts, drawn once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Badges {
     svgs: [String; 3],
     width: f64,
+    /// the window behind each letter, in the colour of its language
+    windows: Option<[Pixmap; 3]>,
 }
 
 impl Badges {
@@ -124,7 +153,30 @@ impl Badges {
         let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(0.0);
         let scale = em_px / f64::from(glyphs.em());
         let ink = NAMES.iter().map(|n| glyphs.text_width(n, scale)).fold(f64::NEG_INFINITY, f64::max);
-        Badges { svgs, width: ink + 2.0 * (theme.gap_inner + FRAME) }
+        Badges { svgs, width: ink + 2.0 * (theme.gap_inner + FRAME), windows: None }
+    }
+
+    /// The codes on stained glass: each letter in a `window` (grey) of its language's colour.
+    pub fn on_glass(theme: &BadgeTheme, glyphs: &mut Glyphs, dpi: f64, window: &Pixmap) -> Badges {
+        let windows = NAMES.map(|n| {
+            let colour = crate::theme::parse_hex(theme.colour(n)).map_or([128; 3], |c| [c.0, c.1, c.2]);
+            super::art::tinted(window, colour)
+        });
+        Badges { svgs: NAMES.map(|n| glass_letters(n, theme, glyphs, dpi)), width: 2.0 * PANE + PANE_GAP, windows: Some(windows) }
+    }
+
+    /// The picture of `NAMES[i]` at the size `raster` makes.
+    fn picture(&self, i: usize, raster: &Raster) -> Option<Pixmap> {
+        let letters = raster.svg(&self.svgs[i])?;
+        let Some(windows) = &self.windows else { return Some(letters) };
+        let px = f64::from(letters.width()) / self.width;
+        let pane = super::art::sized(&windows[i], (PANE * px).round() as u32, letters.height())?;
+        let mut out = Pixmap::new(letters.width(), letters.height())?;
+        let whole = IRect::new(0, 0, letters.width() as i32, letters.height() as i32);
+        blit_over(&mut out, &pane, 0, 0, whole);
+        blit_over(&mut out, &pane, letters.width() as i32 - pane.width() as i32, 0, whole);
+        blit_over(&mut out, &letters, 0, 0, whole);
+        Some(out)
     }
 
     /// `<code>.svg`; `None` for a code that is not drawn.
@@ -164,7 +216,7 @@ impl LayoutItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
         let raster = Raster::new(&art, dpr);
-        let pictures = NAMES.map(|n| badges.svg(n).and_then(|svg| raster.svg(svg)));
+        let pictures = std::array::from_fn(|i| badges.picture(i, &raster));
         LayoutItem { bounds, pictures, code: None, lit: false, shown: None }
     }
 

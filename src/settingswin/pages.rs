@@ -11,6 +11,7 @@ use super::models::{self, AddForm, AppEntry, OwnFields};
 use super::session::{Runner, Session};
 use super::wl::Waker;
 use crate::data::strings::Strings;
+use crate::items::art;
 use crate::settings::SkyStyle;
 use std::sync::mpsc::{self, Receiver};
 
@@ -370,6 +371,14 @@ impl IconsPage {
 
         // the own item's fields (Icons:307-355): one stack, the rows keep their place
         let kind = sel.as_ref().map_or("", |s| models::kind_of(s)).to_string();
+        // the picture in the place of the drawn icon, offered while its files are there
+        if art::dir(&|name| std::env::var(name).ok()).is_some_and(|dir| art::is_there(&dir, &kind)) {
+            label(g, y, &format!("{}:", self.strings.t("settings.art")));
+            if let Some(v) = g.checkbox("icons.art", Rect::new(fx, y, 22.0, FIELD_H), sel.as_ref().is_none_or(models::art_of), form) {
+                self.session.set(&models::art_call(&key, v));
+            }
+            y += 34.0;
+        }
         let (ox, ow) = (area.x + 16.0, (area.w - 32.0).min(560.0));
         let field_x = ox + 126.0 + 16.0;
         let field_w = (ow - 126.0 - 16.0).max(80.0);

@@ -12,6 +12,7 @@
 //! [`scene::Scene::build`] and keeps the same trait.
 
 pub mod apple;
+pub mod art;
 pub mod audio;
 pub mod battery;
 pub mod clock;

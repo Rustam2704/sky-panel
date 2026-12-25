@@ -13,6 +13,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::apple::{self, AppleItem};
+use super::art::BarArt;
 use super::audio::{AudioColors, AudioItem, AudioStyle, MuteMark};
 use super::battery::{BatteryItem, BatteryTheme};
 use super::clock::{ClockFace, ClockItem, ClockStyle, Placed};
@@ -126,6 +127,10 @@ pub struct Live {
     dpi: f64,
     fonts: Option<(std::path::PathBuf, std::path::PathBuf)>,
     glyphs: Option<Glyphs>,
+    /// the letters of the items with a font of their own (`panel.json`)
+    own_glyphs: HashMap<&'static str, Glyphs>,
+    /// the family of the Wi-Fi item's number, when one is chosen
+    wifi_family: Option<String>,
     battery_theme: Option<BatteryTheme>,
     gpu_art: Option<Rc<GpuArt>>,
     sys_icons: Option<SysIcons>,
@@ -133,6 +138,8 @@ pub struct Live {
     ethernet: Option<String>,
     audio_style: Option<Rc<AudioStyle>>,
     badges: Option<Rc<Badges>>,
+    /// the person's own pictures in the place of drawn icons
+    art: BarArt,
     weather_art: Option<Rc<WeatherArt>>,
     telegram_art: Option<Rc<TelegramArt>>,
     date_style: Option<DateStyle>,
@@ -254,6 +261,30 @@ impl Live {
         crate::render::icons::icon_pixmap(&path, px, px)
     }
 
+    /// The letters of an item: of its own font, else the panel's.
+    fn glyphs_of(&self, kind: &str) -> Option<Glyphs> {
+        self.own_glyphs.get(kind).or(self.glyphs.as_ref()).cloned()
+    }
+
+    fn ping_art(&self) -> Option<PingArt> {
+        let theme = self.theme.as_ref()?;
+        PingArt::new(self.glyphs_of("ping")?, self.net_colors.clone()?, theme.get("panel_font")?.as_str()?, self.dpi)
+    }
+
+    /// The battery's picture without the mark of a power mode: with the panel's letters its known size, else as wide as the digits need.
+    fn battery_picture(&self) -> Option<Picture> {
+        let vessel = self.art.health.is_some();
+        let known = placeholder_picture("battery")?;
+        let w = match (self.own_glyphs.get("battery"), &self.battery_theme) {
+            (Some(glyphs), Some(theme)) => {
+                let theme = BatteryTheme { vessel, ..theme.clone() };
+                super::battery::natural_width(&theme, &mut glyphs.clone(), self.dpi).ceil()
+            }
+            _ => known.w + if vessel { super::battery::VESSEL_ROOM } else { 0.0 },
+        };
+        Some(Picture { w, ..known })
+    }
+
     /// The clock's style of the accepted settings (`None` for a bare `Live` or when it could not be made).
     pub fn clock_style(&self) -> Option<&ClockStyle> {
         self.clock_style.as_ref()
@@ -292,6 +323,17 @@ impl Live {
         let look = |name: &str, theme: &Option<Value>| theme.as_ref().and_then(|t| settings::look(LookOf::Name(name), &cfg, t).ok());
         let theme = &self.theme;
 
+        // the font chosen for an item, else for the whole panel; without one the letters are the panel's Diablo
+        let font = |kind: &str, what: &str| look(kind, theme).and_then(|l| l.get(what).and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_string));
+        self.own_glyphs = ["battery", "layout", "ping", "audio"]
+            .into_iter()
+            .filter_map(|kind| {
+                let file = font(kind, "font_file")?;
+                Glyphs::with_override(Path::new(&file), 1.0).map_err(|e| warn("item-font", &format!("{kind}: {e}"))).ok().map(|g| (kind, g))
+            })
+            .collect();
+        self.wifi_family = font("wifi", "font_family");
+        self.art = super::art::dir(&env).map_or_else(BarArt::default, |dir| BarArt::load(&dir, |kind| cfg.items.iter().find(|i| i.kind.name() == kind).is_none_or(|i| i.art)));
         let item_light = |name: &str| look(name, theme).and_then(|l| l.get("color").filter(|c| c.truthy()).and_then(Value::as_str).map(str::to_string));
         self.battery_theme = match BatteryTheme::from_json(theme_text) {
             Ok(t) => Some(t.with_light(item_light("battery").as_deref())),
@@ -301,8 +343,12 @@ impl Live {
             }
         };
         self.badges = (|| {
-            let mut glyphs = self.glyphs.clone()?;
-            Some(Rc::new(Badges::render(&badge_theme(theme_text, &cfg)?, &mut glyphs, self.dpi)))
+            let mut glyphs = self.glyphs_of("layout")?;
+            let theme = badge_theme(theme_text, &cfg)?;
+            Some(Rc::new(match &self.art.window {
+                Some(window) => Badges::on_glass(&theme, &mut glyphs, self.dpi, window),
+                None => Badges::render(&theme, &mut glyphs, self.dpi),
+            }))
         })();
         self.gpu_art = (|| {
             let mask = GpuMask::load(&gpu::mask_path(env)?)?;
@@ -312,7 +358,7 @@ impl Live {
             warn("gpu", "mask or colours");
         }
         self.audio_style = (|| {
-            let mut glyphs = self.glyphs.clone()?;
+            let mut glyphs = self.glyphs_of("audio")?;
             let colors = AudioColors::from_look(&look("audio", theme)?)?;
             Some(Rc::new(AudioStyle::new(colors, MuteMark::Letter, &mut glyphs)))
         })();
@@ -466,11 +512,15 @@ impl Live {
                 "weather" => {
                     out.insert(key, self.weather_art.as_ref().map(|a| a.metrics().picture()));
                 }
-                "battery" if dynamic.power_mark => {
-                    out.insert(key, placeholder_picture("battery").map(|p| Picture { w: p.w + super::battery::MARK_ROOM, ..p }));
+                "battery" => {
+                    let mark = if dynamic.power_mark { super::battery::MARK_ROOM } else { 0.0 };
+                    out.insert(key, self.battery_picture().map(|p| Picture { w: p.w + mark, ..p }));
+                }
+                "ping" if self.own_glyphs.contains_key("ping") => {
+                    out.insert(key, self.ping_art().map(|mut art| art.natural()));
                 }
                 "wifi" => {
-                    out.insert(key, dynamic.wifi_has_picture.then(wifi::natural_picture));
+                    out.insert(key, wifi::picture_of(self.last.net.as_ref().map_or(&Art::Off, |f| &f.art), self.art.mana.is_some()));
                 }
                 "layout" => {
                     out.insert(key, self.badges.as_ref().filter(|_| dynamic.layout_answered).map(|b| b.natural_picture()));
@@ -571,7 +621,7 @@ impl Live {
             "apple" => Box::new(AppleItem::new(placed, slot, dpr, self.apple_svg.as_deref())),
             "power" => {
                 let theme = serde_json::from_str::<serde_json::Value>(&self.theme_text).ok()?;
-                Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref(), theme.get("foreground")?.as_str()?))
+                Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref(), theme.get("foreground")?.as_str()?).with_skull(self.art.skull.as_deref()))
             }
             "gap" => Box::new(GapItem::new(IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr))),
             "launcher" => {
@@ -599,12 +649,11 @@ impl Live {
         }
         let env = self.env?;
         let picture = placed.picture;
-        let fonts = || self.glyphs.clone();
         let look = |name: &str| self.theme.as_ref().zip(self.cfg.as_ref()).and_then(|(t, c)| settings::look(LookOf::Name(name), c, t).ok());
         let item: Box<dyn Item> = match kind {
             "clock" => Box::new(ClockItem::with_face(placed, dpr, self.clock_face())),
             "date" => Box::new(DateItem::with_renderer(placed, dpr, self.date_rendering(), Box::new(env))),
-            "battery" => Box::new(BatteryItem::new(placed, dpr, self.battery_theme.clone()?, fonts()?, self.dpi)),
+            "battery" => Box::new(BatteryItem::new(placed, dpr, self.battery_theme.clone()?, self.glyphs_of(kind)?, self.dpi).with_vessel(self.art.health.clone())),
             "gpu" => Box::new({
                 let split = self.cfg.as_ref().and_then(|c| c.items.iter().find(|i| i.kind.name() == "gpu")).is_none_or(|i| i.split);
                 GpuItem::new(picture, dpr, scale, self.gpu_art.clone()).split(split)
@@ -618,11 +667,15 @@ impl Live {
             "layout" => Box::new(LayoutItem::new(placed, dpr, self.badges.as_ref()?)),
             "weather" => Box::new(WeatherItem::new(placed, dpr, self.weather_art.clone())),
             "telegram" => Box::new(TelegramItem::new(placed, dpr, self.telegram_art.clone())),
-            "wifi" => Box::new(WifiItem::new(placed, dpr, self.net_colors.clone()?, self.ethernet.clone())),
+            "wifi" => {
+                let mut colors = self.net_colors.clone()?;
+                if let Some(family) = &self.wifi_family {
+                    colors.font.clone_from(family);
+                }
+                Box::new(WifiItem::new(placed, dpr, colors, self.ethernet.clone()).with_vessel(self.art.mana.clone()))
+            }
             "ping" => {
-                let panel_font = serde_json::from_str::<serde_json::Value>(&self.theme_text).ok()?.get("panel_font")?.as_str()?.to_string();
-                let art = PingArt::new(fonts()?, self.net_colors.clone()?, &panel_font, self.dpi)?;
-                Box::new(PingItem::new(art, placed, dpr))
+                Box::new(PingItem::new(self.ping_art()?, placed, dpr))
             }
             _ => return None,
         };
@@ -659,6 +712,39 @@ mod tests {
         let b1 = live.make_item("battery", placed, 1.0, 1.0);
         let b2 = live.make_item("battery", placed, 1.0, 1.0);
         assert!(b1.is_some() && b2.is_some());
+    }
+
+    /// A font chosen for the panel or for one item reaches every item that writes letters, and the bar makes room for them.
+    #[test]
+    fn a_chosen_font_is_the_font_of_the_battery_the_ping_the_layout_and_the_wifi() {
+        let env: Env2 = |k| match k {
+            "SKY_DESKTOP_SHARE" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop").into()),
+            "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts").into()),
+            "XDG_CONFIG_HOME" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/no-config").into()),
+            _ => None,
+        };
+        let theme_text = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        let mut live = Live::load(env, theme_text, "breeze");
+        // the Cyrillic companion stands for a font of the person's own: its letters are its own, its digits have another width
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/DiabloCyr.ttf");
+        let font = format!(r#"{{"file": "{file}", "family": "Diablo Cyr"}}"#);
+        let load = |text: String| settings::load_text(Some(&text), &Env { fc: &SystemFcMatch, cwd: "/".into() });
+        assert!(live.own_glyphs.is_empty() && live.wifi_family.is_none());
+
+        live.apply_config(load(format!(r#"{{"items": [{{"kind": "battery", "font": {font}}}]}}"#)), true);
+        assert_eq!(live.own_glyphs.keys().copied().collect::<Vec<_>>(), ["battery"], "one item's font is that item's only");
+        assert!(live.wifi_family.is_none());
+
+        live.apply_config(load(format!(r#"{{"look": {{"font": {font}}}}}"#)), true);
+        let mut kinds: Vec<_> = live.own_glyphs.keys().copied().collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["audio", "battery", "layout", "ping"]);
+        assert_eq!(live.wifi_family.as_deref(), Some("Diablo Cyr"));
+        assert!(live.battery_picture().is_some_and(|p| p.w > 30.0));
+
+        live.apply_config(load("{}".into()), true);
+        assert!(live.own_glyphs.is_empty() && live.wifi_family.is_none(), "the panel's own again");
+        assert_eq!(live.battery_picture().map(|p| p.w), placeholder_picture("battery").map(|p| p.w));
     }
 
     // a file that was refused (or is gone) says nothing to an item: a scene built again draws in the accepted look

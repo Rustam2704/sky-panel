@@ -11,8 +11,12 @@
 //!   indicator drew it as its fallback `Text` (LAY-009). [`WifiItem::fallback`] says what that text is; the layout / scene own its
 //!   drawing and width, and [`WifiItem::picture`] is `None` then, so the layout reserves the text's width instead of 52 x 30.
 
+use std::rc::Rc;
+
 use tiny_skia::Pixmap;
 
+use super::art::{self, Vessel};
+use super::battery::VESSEL;
 use super::{Feed, Item, StaticCx};
 use super::clock::{faded, picture_box, Placed, Raster};
 use crate::data::netq::{Art, Frame, NetColors, TETHER, TETHER_FAMILY, TETHER_SIZE, Tone};
@@ -172,6 +176,8 @@ pub struct WifiItem {
     natural: Option<Picture>,
     /// natural size the layout was made for
     laid_out: Option<Picture>,
+    /// the vessel in the place of the fan
+    vessel: Option<Rc<Vessel>>,
     /// how many times the picture was rasterised
     pub renders: u32,
 }
@@ -184,33 +190,58 @@ impl WifiItem {
         let art: Placed = picture.into();
         let picture = art.picture;
         let (bounds, _) = picture_box(art, dpr);
-        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, renders: 0 }
+        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, vessel: None, renders: 0 }
+    }
+
+    /// The vessel in the place of the fan, as full as the signal is strong (`None`: the fan). The cable and the phone stay as they are.
+    pub fn with_vessel(mut self, vessel: Option<Rc<Vessel>>) -> WifiItem {
+        self.vessel = vessel;
+        if self.vessel.is_some() {
+            // which of the two the layout made room for is seen in the rectangle: the vessel is higher than wide, the cable is not
+            let vessel = self.slot.w < self.slot.h;
+            self.laid_out = picture_of(if vessel { &Art::Off } else { &Art::Cable }, vessel);
+        }
+        self
     }
 
     /// A new pass of the loop: the device rectangle that looks different now (`None` when the picture is the same: the original
     /// wrote the SVG file only when its text changed, `write_changed`).
     pub fn apply(&mut self, frame: &Frame) -> Option<IRect> {
         self.tooltip = frame.wifi_tooltip.clone();
-        let svg = art_svg(&self.colors, &frame.art, frame.ping_tone, self.ethernet.as_deref());
-        self.natural = match &frame.art {
-            Art::Phone => None,
-            _ => Some(natural_picture()),
+        let level = signal_level(&frame.art).filter(|_| self.vessel.is_some());
+        let svg = match (&frame.art, level) {
+            (Art::Fan { dbm, .. }, Some(_)) => Some(vessel_label(&self.colors, &dbm.map_or_else(|| "---".to_string(), |d| d.to_string()), self.colors.hex(frame.ping_tone))),
+            (_, Some(_)) => Some(vessel_label(&self.colors, "off", &self.colors.accent)),
+            _ => art_svg(&self.colors, &frame.art, frame.ping_tone, self.ethernet.as_deref()),
         };
+        self.natural = picture_of(&frame.art, self.vessel.is_some());
         if self.laid_out.is_none() {
             self.laid_out = self.natural;
         }
-        let unchanged = self.art.is_some() && svg == self.svg;
+        let unchanged = self.art.as_ref().is_some_and(|old| level.is_none() || signal_level(old) == level) && svg == self.svg;
         self.art = Some(frame.art.clone());
         if unchanged {
             return None;
         }
-        let raster = svg.as_deref().and_then(|s| self.raster_of.svg(s));
+        let raster = svg.as_deref().and_then(|s| self.raster_of.svg(s)).and_then(|label| match (&self.vessel, level) {
+            (Some(vessel), Some(level)) => {
+                let side = label.width();
+                art::under(&label, &vessel.filled(level, side)?, (0, (label.height() as i32 - side as i32) / 2))
+            }
+            _ => Some(label),
+        });
         let changed = raster.is_some() || self.raster.is_some();
         self.svg = svg;
         self.raster = raster;
         self.ready = None;
         self.renders += 1;
         changed.then_some(self.bounds)
+    }
+
+    /// A state for a picture of the item.
+    #[cfg(test)]
+    pub(crate) fn preview(&mut self, signal: i64, dbm: i64) {
+        self.apply(&tests::frame(Art::Fan { signal: Some(signal), dbm: Some(dbm) }));
     }
 
     /// `<tool>` of `netq-wifi.txt`: the link line and `Click: Wi-Fi networks`; empty until the first pass.
@@ -245,6 +276,33 @@ impl WifiItem {
     }
 }
 
+/// How full the vessel is for this state (0…1), `None` for what is no Wi-Fi.
+fn signal_level(art: &Art) -> Option<f64> {
+    match art {
+        Art::Off => Some(0.0),
+        Art::Fan { signal, .. } => Some(signal.map_or(0, |s| s.clamp(0, 100)) as f64 / 100.0),
+        Art::Cable | Art::Phone => None,
+    }
+}
+
+/// The strength in dBm over the vessel, in the colour of the ping as on the fan, with a dark edge.
+fn vessel_label(colors: &NetColors, label: &str, colour: &str) -> String {
+    let text = |dx: f64, dy: f64, fill: &str| {
+        format!("<text x=\"{:?}\" y=\"{:?}\" text-anchor=\"middle\" font-family=\"{}\" font-size=\"15\" font-weight=\"700\" fill=\"{fill}\">{label}</text>", VESSEL / 2.0 + dx, 27.0 + dy, colors.font)
+    };
+    let edge: String = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].iter().map(|(dx, dy)| text(*dx, *dy, "black")).collect();
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{VESSEL}\" height=\"44\" viewBox=\"0 0 {VESSEL} 44\">{edge}{}</svg>", text(0.0, 0.0, colour))
+}
+
+/// The natural picture of a state, `None` for the phone; `vessel`: a vessel stands in the place of the fan.
+pub fn picture_of(art: &Art, vessel: bool) -> Option<Picture> {
+    match art {
+        Art::Phone => None,
+        Art::Off | Art::Fan { .. } if vessel => Some(Picture { w: VESSEL, h: 44.0, svg: true }),
+        _ => Some(natural_picture()),
+    }
+}
+
 /// The natural picture of the fan and the cable: `ceil(svg width, height)` = 52 x 30 reference px.
 pub fn natural_picture() -> Picture {
     Picture { w: 52.0, h: 30.0, svg: true }
@@ -275,6 +333,11 @@ impl Item for WifiItem {
             Feed::Net(frame) => self.apply(frame),
             _ => None,
         }
+    }
+
+    /// The vessel and the cable have different sizes; the phone, which has no picture, is a fact of the scene (`Dynamic`).
+    fn needs_relayout(&self) -> bool {
+        self.vessel.is_some() && self.natural.is_some() && WifiItem::needs_relayout(self)
     }
 
     fn kind(&self) -> &str {
@@ -315,6 +378,24 @@ mod tests {
 
     const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
 
+    pub(super) fn frame(art: Art) -> Frame {
+        Frame {
+            art,
+            link_tip: String::new(),
+            ping_tone: Tone::Accent,
+            ping: crate::data::netq::PingView::Off,
+            verdict: String::new(),
+            tooltip: String::new(),
+            wifi_tooltip: "x\nClick: Wi-Fi networks".into(),
+            json: String::new(),
+            iface: None,
+            gateway: None,
+            internet: None,
+            router: None,
+            speed: None,
+        }
+    }
+
     fn colors() -> NetColors {
         NetColors::from_theme(&std::fs::read_to_string(THEME).expect("theme")).expect("colours")
     }
@@ -347,26 +428,35 @@ mod tests {
     }
 
     #[test]
+    fn the_vessel_shows_the_signal_and_gives_its_place_to_the_cable() {
+        let vessel = Some(Rc::new(Vessel::plain([0, 0, 200, 255], [40, 40, 40, 255])));
+        let slot = picture_of(&Art::Off, true).expect("vessel");
+        let mut item = WifiItem::new(LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h }, 1.0, colors(), None).with_vessel(vessel);
+        assert!(!Item::needs_relayout(&item), "nothing is known yet");
+        let fan = |signal| frame(Art::Fan { signal: Some(signal), dbm: Some(-52) });
+        // the column at the left edge, away from the number
+        let blue = |item: &WifiItem| {
+            let art = item.raster.as_ref().expect("picture");
+            (0..art.height()).filter(|y| art.pixel(1, *y).is_some_and(|p| p.blue() > 150)).count()
+        };
+        assert!(item.apply(&fan(100)).is_some());
+        let full = blue(&item);
+        assert!(item.apply(&fan(50)).is_some(), "the same number over less mana is another picture");
+        assert!(full >= 40 && blue(&item).abs_diff(full / 2) <= 1, "{full} {}", blue(&item));
+        assert!(item.apply(&fan(50)).is_none(), "nothing changed");
+        assert!(!Item::needs_relayout(&item));
+        item.apply(&frame(Art::Off));
+        assert_eq!((blue(&item), Item::needs_relayout(&item)), (0, false));
+        item.apply(&frame(Art::Cable));
+        assert!(Item::needs_relayout(&item), "the cable is wider than the vessel");
+    }
+
+    #[test]
     #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the fonts of the owner's machine (DSEG7, DejaVu, Noto Sans) or his samples")]
     fn the_phone_has_no_picture_and_a_fallback_text() {
         let c = colors();
         let mut item = WifiItem::new(LRect { x: 100.0, y: 4.0, w: 52.0 / 1.4, h: 30.0 / 1.4 }, 1.4, c.clone(), None);
         assert!(!item.needs_relayout() && item.fallback().is_none());
-        let frame = |art: Art| Frame {
-            art,
-            link_tip: String::new(),
-            ping_tone: Tone::Accent,
-            ping: crate::data::netq::PingView::Off,
-            verdict: String::new(),
-            tooltip: String::new(),
-            wifi_tooltip: "x\nClick: Wi-Fi networks".into(),
-            json: String::new(),
-            iface: None,
-            gateway: None,
-            internet: None,
-            router: None,
-            speed: None,
-        };
         assert!(item.apply(&frame(Art::Fan { signal: Some(70), dbm: Some(-52) })).is_some());
         assert_eq!(item.picture(), Some(natural_picture()));
         assert!(item.apply(&frame(Art::Fan { signal: Some(70), dbm: Some(-52) })).is_none(), "same text, no damage");

@@ -13,6 +13,7 @@
 use tiny_skia::Pixmap;
 
 use super::apple::GlyphPicture;
+use super::art::{Skull, sized};
 use super::clock::Placed;
 use super::Item;
 use crate::render::frame::IRect;
@@ -41,6 +42,17 @@ impl PowerItem {
     pub fn new(placed: impl Into<Placed>, dpr: f64, svg: Option<&str>, ink: &str) -> PowerItem {
         let (placed, sign) = (placed.into(), sign(ink));
         PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), disc: GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign))), hover: false }
+    }
+
+    /// The skull in the place of the sign and the disc (`None`: the sign and the disc).
+    pub fn with_skull(mut self, skull: Option<&Skull>) -> PowerItem {
+        if let Some(skull) = skull {
+            let bounds = self.rest.bounds();
+            let (w, h) = ((bounds.x1 - bounds.x0).max(1) as u32, (bounds.y1 - bounds.y0).max(1) as u32);
+            self.rest = GlyphPicture::from_pixmap(bounds, sized(&skull.rest, w, h));
+            self.disc = GlyphPicture::from_pixmap(bounds, sized(&skull.lit, w, h));
+        }
+        self
     }
 
     fn glyph(&self) -> &GlyphPicture {

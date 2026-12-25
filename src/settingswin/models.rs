@@ -219,6 +219,16 @@ pub fn layout_colour_call(key: &str, code: &str, value: Option<&str>) -> Vec<(St
     item_call(key, &format!("layout_color:{code}"), value.map(str::to_string))
 }
 
+/// The item's `art` (the key is absent while it is on).
+pub fn art_of(it: &Value) -> bool {
+    it["art"].as_bool().unwrap_or(true)
+}
+
+/// The person's own picture or the drawn icon: `item.<key>.art`.
+pub fn art_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
+    item_call(key, "art", Some(on.to_string()))
+}
+
 /// Two halves of the GPU picture or one whole: `item.<key>.split`.
 pub fn split_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
     item_call(key, "split", Some(on.to_string()))

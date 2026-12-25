@@ -216,6 +216,9 @@ pub struct Item {
     /// `split` of the GPU item: with two video cards the picture is two halves, one for each (owner 18.12). On by default; a JSON
     /// `false` keeps the picture whole, at the level of the busier card.
     pub split: bool,
+    /// `art` of the items in [`crate::items::art::KINDS`]: the person's own picture stands in the place of the drawn icon, when its files
+    /// are there. On by default; a JSON `false` is the drawn icon.
+    pub art: bool,
     /// `sky` of the weather item: how the top of its menu shows the weather. A JSON `"flat"` is the drawn sky with a remark; anything
     /// else is read as the default, the scenic one.
     pub sky: SkyStyle,
@@ -247,6 +250,7 @@ impl Item {
             by_screen: false,
             week_numbers: true,
             split: true,
+            art: true,
             sky: SkyStyle::Epic,
             menu_icons: BTreeMap::new(),
             layout_colors: BTreeMap::new(),
@@ -308,6 +312,9 @@ impl Item {
                 }
                 if self.kind.name() == "date" && !self.week_numbers {
                     o.push(("week_numbers".into(), Value::Bool(false)));
+                }
+                if crate::items::art::KINDS.contains(&self.kind.name()) && !self.art {
+                    o.push(("art".into(), Value::Bool(false)));
                 }
                 if self.kind.name() == "gpu" && !self.split {
                     o.push(("split".into(), Value::Bool(false)));
@@ -766,6 +773,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
                 week_numbers: !(kind == "date" && matches!(obj_get(item, "week_numbers"), Some(Value::Bool(false)))),
                 split: !(kind == "gpu" && matches!(obj_get(item, "split"), Some(Value::Bool(false)))),
+                art: !(crate::items::art::KINDS.contains(&kind) && matches!(obj_get(item, "art"), Some(Value::Bool(false)))),
                 sky: if kind == "weather" { obj_get(item, "sky").and_then(Value::as_str).and_then(SkyStyle::from_id).unwrap_or_default() } else { SkyStyle::Epic },
                 menu_icons: if MENU_ICON_KINDS.contains(&kind) { text_map_of(item, "menu_icons") } else { BTreeMap::new() },
                 layout_colors: if kind == "layout" { text_map_of(item, "layout_colors") } else { BTreeMap::new() },
@@ -808,6 +816,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 by_screen: false,
                 week_numbers: true,
                 split: true,
+                art: true,
                 sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),
@@ -844,6 +853,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 by_screen: false,
                 week_numbers: true,
                 split: true,
+                art: true,
                 sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),
@@ -869,6 +879,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 by_screen: false,
                 week_numbers: true,
                 split: true,
+                art: true,
                 sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),

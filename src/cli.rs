@@ -354,6 +354,12 @@ fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<
             only("split", "gpu")?;
             Value::Bool(parse_bool(val).or_else(fail)?)
         }
+        "art" => {
+            if !items[idx].get("kind").and_then(Value::as_str).is_some_and(|k| crate::items::art::KINDS.contains(&k)) {
+                return fail(format!("art is only for {}", crate::items::art::KINDS.join(", ")));
+            }
+            Value::Bool(parse_bool(val).or_else(fail)?)
+        }
         "sky" => {
             only("sky", "weather")?;
             match SkyStyle::from_id(val) {
@@ -1237,6 +1243,20 @@ mod tests {
         let Ok(back) = set(&mut d, "gpu", "true") else { panic!("back on") };
         assert_eq!(split(&back), Some(true));
         assert!(set(&mut d, "dock", "false").is_err(), "only the GPU item has it");
+    }
+
+    #[test]
+    fn the_drawn_icon_comes_back_by_the_art_setting_of_the_items_that_have_a_picture() {
+        let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
+        let mut d = Value::Object(Vec::new());
+        let set = |d: &mut Value, target: &str, val: &str| handle_set(d, &[(format!("item.{target}.art"), val.to_string())], &env);
+        for kind in crate::items::art::KINDS {
+            let Ok(cfg) = set(&mut d, kind, "false") else { panic!("{kind} takes it") };
+            assert!(cfg.items.iter().all(|i| i.art == (i.kind.name() != kind)));
+            let Ok(back) = set(&mut d, kind, "true") else { panic!("back on") };
+            assert!(back.items.iter().all(|i| i.art));
+        }
+        assert!(set(&mut d, "clock", "false").is_err() && set(&mut d, "wifi", "maybe").is_err());
     }
 
     #[test]
