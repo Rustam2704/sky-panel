@@ -198,27 +198,61 @@ pub struct MenuEntry {
     pub icon: &'static str,
 }
 
-/// The entries of the slot's menu (`PlasmaExtras.Menu { id: menu }`, `DockInteractions.qml:313-337`): "New window"; "Pin to panel" /
-/// "Unpin from panel" only when the instance `allowPin` (`menu.pinned = allowPin && launcherPosition(url) >= 0`); and, for a slot that is not a
-/// launcher (`menu.running = !slot.isLauncher`), a separator and "Close".
+/// The buttons of a slot's action bar, in their left-to-right order.
 pub fn menu_entries(row: &TopRow, allow_pin: bool) -> Vec<MenuEntry> {
     let mut out = Vec::new();
     // a window that belongs to no installed program (`window_url_from_metadata` found none) has nothing to start or to pin
     if crate::data::launchers::valid_url(&row.launcher_url) {
-        out.push(MenuEntry { id: MenuId::NewWindow, label: "New window", icon: "window-new" });
+        out.push(MenuEntry { id: MenuId::NewWindow, label: "New", icon: "list-add" });
         if allow_pin {
             if row.pinned {
-                out.push(MenuEntry { id: MenuId::Unpin, label: "Unpin from panel", icon: "window-unpin" });
+                out.push(MenuEntry { id: MenuId::Unpin, label: "Unpin", icon: "window-pin" });
             } else {
-                out.push(MenuEntry { id: MenuId::Pin, label: "Pin to panel", icon: "window-pin" });
+                out.push(MenuEntry { id: MenuId::Pin, label: "Pin", icon: "window-pin" });
             }
         }
     }
     if !row.is_launcher {
-        if !out.is_empty() { out.push(MenuEntry { id: MenuId::Separator, label: "", icon: "" }); }
-        out.push(MenuEntry { id: MenuId::Close, label: "Close", icon: "window-close" });
+        out.push(MenuEntry { id: MenuId::Close, label: "CLOSE ALL", icon: "window-close" });
     }
     out
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+
+    fn row() -> TopRow {
+        TopRow {
+            index: 0, key: "slot".into(), app_id: "kitty".into(), app_name: "kitty".into(),
+            launcher_url: "applications:kitty.desktop".into(), is_window: true, is_launcher: false,
+            is_startup: false, is_group_parent: false, demanding: false, active: false,
+            minimized: false, title: "Window".into(), icon: None, desktops: Vec::new(),
+            child_count: 0, children: Vec::new(), uuid: "window".into(), pinned: false,
+        }
+    }
+
+    #[test]
+    fn menu_entries_use_bar_labels_and_no_separator() {
+        let row = row();
+        let entries = menu_entries(&row, true);
+        assert_eq!(entries.iter().map(|e| (e.id, e.label, e.icon)).collect::<Vec<_>>(), [
+            (MenuId::NewWindow, "New", "list-add"),
+            (MenuId::Pin, "Pin", "window-pin"),
+            (MenuId::Close, "CLOSE ALL", "window-close"),
+        ]);
+        let pinned = menu_entries(&TopRow { pinned: true, ..row }, true);
+        assert_eq!((pinned[1].id, pinned[1].label, pinned[1].icon), (MenuId::Unpin, "Unpin", "window-pin"));
+        assert!(!pinned.iter().any(|e| e.id == MenuId::Separator));
+    }
+
+    #[test]
+    fn launcher_without_windows_and_unknown_program_have_their_own_buttons() {
+        let launcher = TopRow { is_launcher: true, is_window: false, ..row() };
+        assert_eq!(menu_entries(&launcher, true).iter().map(|e| e.id).collect::<Vec<_>>(), [MenuId::NewWindow, MenuId::Pin]);
+        let unknown = TopRow { launcher_url: String::new(), ..row() };
+        assert_eq!(menu_entries(&unknown, true).iter().map(|e| e.id).collect::<Vec<_>>(), [MenuId::Close]);
+    }
 }
 
 /// The processes to end for windows whose processes are `pids` (0: the compositor does not know it): each once, never this
@@ -542,10 +576,10 @@ mod tests {
     fn the_menu_lists_new_window_pin_and_close_by_what_the_slot_is() {
         let mut running = win(0, "kitty", false, false);
         let ids = |r: &TopRow, pin| menu_entries(r, pin).iter().map(|e| e.id).collect::<Vec<_>>();
-        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Pin, MenuId::Separator, MenuId::Close]);
+        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Pin, MenuId::Close]);
         running.pinned = true;
-        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Unpin, MenuId::Separator, MenuId::Close]);
-        assert_eq!(ids(&running, false), [MenuId::NewWindow, MenuId::Separator, MenuId::Close], "Telegram: no pin");
+        assert_eq!(ids(&running, true), [MenuId::NewWindow, MenuId::Unpin, MenuId::Close]);
+        assert_eq!(ids(&running, false), [MenuId::NewWindow, MenuId::Close], "Telegram: no pin");
         let mut foreign = running.clone();
         (foreign.pinned, foreign.launcher_url) = (false, String::new());
         assert_eq!(ids(&foreign, true), [MenuId::Close], "a window of no installed program: nothing to start, nothing to pin");
@@ -553,7 +587,7 @@ mod tests {
         l.pinned = true;
         assert_eq!(ids(&l, true), [MenuId::NewWindow, MenuId::Unpin], "a launcher has no Close and no separator");
         let labels: Vec<_> = menu_entries(&running, true).iter().map(|e| (e.label, e.icon)).collect();
-        assert_eq!(labels, [("New window", "window-new"), ("Unpin from panel", "window-unpin"), ("", ""), ("Close", "window-close")]);
+        assert_eq!(labels, [("New", "list-add"), ("Unpin", "window-pin"), ("CLOSE ALL", "window-close")]);
     }
 
     #[test]

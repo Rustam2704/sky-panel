@@ -443,6 +443,9 @@ pub const MENU_SHADOW: (u32, u32, u32, u32) = (26, 21, 26, 31);
 
 pub struct MenuLayout {
     pub size: (i32, i32),
+    bar: bool,
+    bar_count: usize,
+    pinned: bool,
     /// `(entry index, x, y, w, h)` of the rows that are items (separators have none)
     pub rows: Vec<(usize, f64, f64, f64, f64)>,
     separators: Vec<(f64, f64, f64)>,
@@ -491,18 +494,59 @@ pub fn menu_layout(ui: &mut Ui, entries: &[MenuEntry], dpr: f64) -> MenuLayout {
         }
     }
     let size = ((row_w + 2.0 * MENU_MARGIN) as i32, (y + MENU_MARGIN) as i32);
-    MenuLayout { size, rows, separators, text_top: ITEM_MARGIN_H + ((inner_h - text_h) / 2.0).trunc(), ascent, runs }
+    MenuLayout { size, bar: false, bar_count: 0, pinned: false, rows, separators, text_top: ITEM_MARGIN_H + ((inner_h - text_h) / 2.0).trunc(), ascent, runs }
+}
+
+pub fn bar_layout(pinned: bool, count: usize) -> MenuLayout {
+    MenuLayout { size: ((list::ROW_W + 2.0 * list::PAD) as i32, (list::ROW_H + 2.0 * list::PAD) as i32), bar: true, bar_count: count, pinned, rows: Vec::new(), separators: Vec::new(), text_top: 0.0, ascent: 0.0, runs: Vec::new() }
 }
 
 /// The entry under a point (an index into the entries).
 pub fn menu_row_at(lay: &MenuLayout, p: (f64, f64)) -> Option<usize> {
+    if lay.bar { return list::bar_cell_at(lay.bar_count, (p.0 - list::PAD, p.1 - list::PAD)); }
     lay.rows.iter().find(|r| p.0 >= r.1 && p.0 < r.1 + r.3 && p.1 >= r.2 && p.1 < r.2 + r.4).map(|r| r.0)
+}
+
+/// Draw the same action cells in a slot popup and below a held list.
+#[allow(clippy::too_many_arguments)]
+fn paint_bar(ui: &mut Ui, pm: &mut Pixmap, entries: &[MenuEntry], pinned: bool, hover: Option<usize>, origin: (f64, f64), accent: [u8; 3], dpr: f64) {
+    let mut style = ui.style(1.0, dpr);
+    style.size_px = 14.0;
+    style.bold = false;
+    for (i, (x, y, w, h)) in list::bar_cells(entries.len()).enumerate() {
+        let Some(entry) = entries.get(i) else { continue };
+        let at = (origin.0 + x, origin.1 + y);
+        let is_pin = matches!(entry.id, MenuId::Pin | MenuId::Unpin);
+        let active_pin = is_pin && pinned;
+        let hovered = hover == Some(i);
+        let plate = if active_pin { if hovered { 0.6 } else { 0.45 } } else if hovered { f64::from(HOVER) } else { 0.0 };
+        if plate > 0.0 { fill_round(pm, (at.0, at.1, w, h), 4.0, accent, plate, dpr); }
+        let label = if is_pin { "" } else { entry.label };
+        let run = (!label.is_empty()).then(|| ui.shape(label, &style));
+        let content_w = 16.0 + run.as_ref().map_or(0.0, |r| 6.0 + r.width);
+        let icon_at = (at.0 + (w - content_w) / 2.0, at.1 + (h - 16.0) / 2.0);
+        let opacity = if hovered || active_pin { 1.0 } else if is_pin { 0.55 } else { 0.7 };
+        if entry.id == MenuId::Close {
+            if let Some(icon) = ui.icon(entry.icon, 16, dpr).and_then(|icon| in_colour(&icon, KILL)) {
+                draw_picture(pm, &icon, icon_at, opacity, dpr);
+            }
+        } else {
+            draw_icon(ui, pm, entry.icon, 16, icon_at, opacity, dpr);
+        }
+        if let Some(run) = run {
+            ui.engine.draw(pm, &run, &style, icon_at.0 + 22.0, at.1 + (h - run.height) / 2.0, Raster::Freetype);
+        }
+    }
 }
 
 /// The menu's picture; `hover` = the entry the pointer is on (the highlight is the accent at 0.22, as the list's: not verified against Breeze).
 pub fn paint_menu(ui: &mut Ui, entries: &[MenuEntry], lay: &MenuLayout, hover: Option<usize>, accent: [u8; 3], dpr: f64) -> Option<Pixmap> {
     let (w, h) = lay.size;
     let mut pm = ui.frame(device(f64::from(w), dpr), device(f64::from(h), dpr), dpr)?;
+    if lay.bar {
+        paint_bar(ui, &mut pm, entries, lay.pinned, hover, (list::PAD, list::PAD), accent, dpr);
+        return Some(pm);
+    }
     let style = ui.style(1.0, dpr);
     let contents_left = MENU_MARGIN + ITEM_MARGIN_W + TEXT_LEFT_MARGIN;
     let icon_x = contents_left + ((ICON_COLUMN - f64::from(ICON_BOX)) / 2.0).trunc();
@@ -535,6 +579,9 @@ const KILL: [u8; 3] = [0xda, 0x44, 0x53];
 pub struct ListLook<'a> {
     pub wins: &'a [WinRef],
     pub viewport: list::Viewport,
+    pub bar_entries: &'a [MenuEntry],
+    pub bar_pinned: bool,
+    pub bar_hover: Option<usize>,
     /// the row under the pointer (`hover.hovered`) and the part of it (`closeHover.hovered`: the close button)
     pub hover: Option<(usize, list::Part)>,
     /// the row a window menu is open for (`windowMenu.row === rowItem && windowMenuOpen`)
@@ -548,6 +595,9 @@ pub struct ListLook<'a> {
 pub struct ListCache {
     wins: Vec<WinRef>,
     viewport: list::Viewport,
+    bar_entries: Vec<MenuEntry>,
+    bar_pinned: bool,
+    bar_hover: Option<usize>,
     hover: Option<(usize, list::Part)>,
     menu_row: Option<usize>,
     accent: [u8; 3],
@@ -605,6 +655,11 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
             draw_picture(&mut content, &icon, (kx + (list::CLOSE - 16.0) / 2.0, cy + (list::CLOSE - 16.0) / 2.0), if kill_hover { 1.0 } else { 0.7 }, dpr);
         }
     }
+    if let Some((x, y, _, _)) = look.viewport.bar_rect() {
+        let fg = [ui.fg[0], ui.fg[1], ui.fg[2]];
+        fill_round(&mut content, (x + 4.0, y - 5.0, list::ROW_W - 8.0, 1.0), 0.0, fg, 0.25, dpr);
+        paint_bar(ui, &mut content, look.bar_entries, look.bar_pinned, look.bar_hover, (x, y), look.accent, dpr);
+    }
     Some(content)
 }
 
@@ -614,11 +669,11 @@ pub fn paint_list(ui: &mut Ui, cache: &mut Option<ListCache>, look: &ListLook<'_
     let (dw, dh) = (device(f64::from(w), dpr), device(f64::from(h), dpr));
     let dpr_bits = dpr.to_bits();
     let hit = cache.as_ref().is_some_and(|c| {
-        c.wins == look.wins && c.viewport == look.viewport && c.hover == look.hover && c.menu_row == look.menu_row && c.accent == look.accent && c.fg == ui.fg && c.dpr_bits == dpr_bits
+        c.wins == look.wins && c.viewport == look.viewport && c.bar_entries == look.bar_entries && c.bar_pinned == look.bar_pinned && c.bar_hover == look.bar_hover && c.hover == look.hover && c.menu_row == look.menu_row && c.accent == look.accent && c.fg == ui.fg && c.dpr_bits == dpr_bits
     });
     if !hit {
         let content = paint_list_content(ui, look, dw, dh, dpr)?;
-        *cache = Some(ListCache { wins: look.wins.to_vec(), viewport: look.viewport, hover: look.hover, menu_row: look.menu_row, accent: look.accent, fg: ui.fg, dpr_bits, content });
+        *cache = Some(ListCache { wins: look.wins.to_vec(), viewport: look.viewport, bar_entries: look.bar_entries.to_vec(), bar_pinned: look.bar_pinned, bar_hover: look.bar_hover, hover: look.hover, menu_row: look.menu_row, accent: look.accent, fg: ui.fg, dpr_bits, content });
     }
     let c = cache.as_ref()?;
     let mut out = Pixmap::new(dw, dh)?;
@@ -750,6 +805,7 @@ mod tests {
         let look_frame1 = ListLook {
             wins: &wins,
             viewport: list::Viewport::new(wins.len(), usize::MAX),
+            bar_entries: &[], bar_pinned: false, bar_hover: None,
             hover: None,
             menu_row: None,
             accent,
@@ -769,6 +825,7 @@ mod tests {
         let look_frame2 = ListLook {
             wins: &wins,
             viewport: list::Viewport::new(wins.len(), usize::MAX),
+            bar_entries: &[], bar_pinned: false, bar_hover: None,
             hover: None,
             menu_row: None,
             accent,
@@ -786,6 +843,7 @@ mod tests {
         let look_hover = ListLook {
             wins: &wins,
             viewport: list::Viewport::new(wins.len(), usize::MAX),
+            bar_entries: &[], bar_pinned: false, bar_hover: None,
             hover: Some((0, list::Part::Body)),
             menu_row: None,
             accent,
@@ -813,6 +871,17 @@ mod tests {
         assert!(pm_default.is_some());
         let pm_hover = paint_menu(&mut ui, &entries, &lay, Some(0), [30, 100, 200], 1.0);
         assert!(pm_hover.is_some());
+    }
+
+    #[test]
+    fn bar_picture_shows_pinned_state() {
+        let mut ui = test_ui();
+        let pin = [MenuEntry { id: MenuId::Pin, label: "Pin", icon: "window-pin" }];
+        let unpin = [MenuEntry { id: MenuId::Unpin, label: "Unpin", icon: "window-pin" }];
+        let plain = paint_menu(&mut ui, &pin, &bar_layout(false, 1), None, [13, 142, 203], 1.0).expect("unpinned bar");
+        let pinned = paint_menu(&mut ui, &unpin, &bar_layout(true, 1), None, [13, 142, 203], 1.0).expect("pinned bar");
+        assert_eq!((plain.width(), plain.height()), (312, 46));
+        assert_ne!(plain.data(), pinned.data());
     }
 
     #[test]
@@ -847,7 +916,7 @@ mod tests {
                 desktops: Vec::new(),
                 key: "k".to_string(),
             }];
-            let look = ListLook { wins: &wins, viewport: list::Viewport::new(wins.len(), usize::MAX), hover: None, menu_row: None, accent: [100, 150, 200], offset: 0.0 };
+            let look = ListLook { wins: &wins, viewport: list::Viewport::new(wins.len(), usize::MAX), bar_entries: &[], bar_pinned: false, bar_hover: None, hover: None, menu_row: None, accent: [100, 150, 200], offset: 0.0 };
             paint_list(&mut ui, &mut None, &look, 1.0).expect("list").data().to_vec()
         };
         let unknown = painted(Some("no-such-window-icon-xyz"));
