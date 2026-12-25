@@ -20,6 +20,8 @@ struct Fake {
     devices: Mutex<Vec<InputDevice>>,
     /// Holds the next `apply_mode` until the test sends.
     start_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// How many `apply_mode` calls have begun.
+    applying: std::sync::atomic::AtomicUsize,
     /// Holds the worker in its next read of the displays until the test sends.
     read_gate: Mutex<Option<mpsc::Receiver<()>>>,
     /// Devices refuse every command.
@@ -33,6 +35,7 @@ impl PowerBus for Fake {
         Ok(self.active.lock().unwrap().map(|active| Profile { active, assigned: *self.assigned.lock().unwrap(), manual: self.manual.load(Ordering::SeqCst) }))
     }
     fn apply_mode(&self, mode: Mode) -> Result<(), String> {
+        self.applying.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = self.start_gate.lock().unwrap().take() { let _ = gate.recv(); }
         if self.fail.load(Ordering::SeqCst) { Err("failed".into()) } else {
             self.writes.lock().unwrap().push(mode);
@@ -320,22 +323,90 @@ fn a_slow_mode_change_holds_nothing_else() {
     let during = await_snapshot(&handle, &rx, |s| s.touchpad == Some(false));
     assert!(during.mode_busy);
     assert_eq!(*fake.brightness.lock().unwrap(), vec![("a".into(), 7)]);
+    // the pick is shown while TLP works
+    assert_eq!((during.mode, during.active), (Mode::Balanced, Some(Mode::Balanced)));
     // TLP's record moves half way, an event and a new opening read the rest but leave the mode to the reply
     *fake.active.lock().unwrap() = Some(Mode::PowerSaver);
     *fake.devices.lock().unwrap() = vec![device("p1", true, false, true)];
     handle.tx.send(Message::Event(Change::Values)).unwrap();
     let event = await_snapshot(&handle, &rx, |s| s.touchpad == Some(true));
     assert!(event.mode_busy);
-    assert_eq!(event.mode, Mode::Auto);
+    assert_eq!(event.mode, Mode::Balanced);
     *fake.devices.lock().unwrap() = vec![device("p1", true, false, false)];
     handle.set_visible(true);
     let reopened = await_snapshot(&handle, &rx, |s| s.touchpad == Some(false));
     assert!(reopened.mode_busy);
-    assert_eq!(reopened.mode, Mode::Auto);
+    assert_eq!(reopened.mode, Mode::Balanced);
     gate_tx.send(()).unwrap();
     let done = await_snapshot(&handle, &rx, |s| !s.mode_busy);
     assert_eq!(done.mode, Mode::Balanced);
     assert!(!done.mode_failed);
+}
+
+// owner 25.12: the mode buttons stay in use while TLP works; of the picks made meanwhile only the newest is carried out
+#[test]
+fn picks_made_during_a_switch_leave_only_the_newest_to_run() {
+    let fake = Arc::new(Fake::default());
+    *fake.assigned.lock().unwrap() = Some(Mode::Performance);
+    *fake.active.lock().unwrap() = Some(Mode::Performance);
+    let (gate_tx, gate_rx) = mpsc::channel();
+    *fake.start_gate.lock().unwrap() = Some(gate_rx);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    handle.command(PowerCommand::SetMode(Mode::Balanced));
+    // TLP is at work on the first pick when the next two are made
+    for _ in 0..400 {
+        if fake.applying.load(Ordering::SeqCst) == 1 { break; }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake.applying.load(Ordering::SeqCst), 1);
+    handle.command(PowerCommand::SetMode(Mode::PowerSaver));
+    handle.command(PowerCommand::SetMode(Mode::Performance));
+    // every pick is shown as soon as it is made
+    let picked = await_snapshot(&handle, &rx, |s| s.mode == Mode::Performance);
+    assert!(picked.mode_busy);
+    assert_eq!(picked.active, Some(Mode::Performance));
+    gate_tx.send(()).unwrap();
+    let done = await_snapshot(&handle, &rx, |s| !s.mode_busy);
+    assert_eq!(done.mode, Mode::Performance);
+    assert!(!done.mode_failed);
+    assert_eq!(*fake.writes.lock().unwrap(), vec![Mode::Balanced, Mode::Performance]);
+}
+
+#[test]
+fn a_pick_that_failed_gives_way_to_what_tlp_holds() {
+    let fake = Arc::new(Fake::default());
+    *fake.assigned.lock().unwrap() = Some(Mode::Performance);
+    *fake.active.lock().unwrap() = Some(Mode::Performance);
+    let (gate_tx, gate_rx) = mpsc::channel();
+    *fake.start_gate.lock().unwrap() = Some(gate_rx);
+    fake.fail.store(true, Ordering::SeqCst);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    handle.command(PowerCommand::SetMode(Mode::PowerSaver));
+    let picked = await_snapshot(&handle, &rx, |s| s.mode == Mode::PowerSaver);
+    assert!(picked.mode_busy);
+    gate_tx.send(()).unwrap();
+    let done = await_snapshot(&handle, &rx, |s| !s.mode_busy);
+    assert!(done.mode_failed);
+    assert_eq!((done.mode, done.active), (Mode::Auto, Some(Mode::Performance)));
+}
+
+#[test]
+fn a_pick_whose_outcome_cannot_be_read_shows_what_was_shown_before_it() {
+    let fake = Arc::new(Fake::default());
+    *fake.assigned.lock().unwrap() = Some(Mode::Performance);
+    *fake.active.lock().unwrap() = Some(Mode::Performance);
+    let (gate_tx, gate_rx) = mpsc::channel();
+    *fake.start_gate.lock().unwrap() = Some(gate_rx);
+    let (handle, rx) = handle(Arc::clone(&fake));
+    let before = await_snapshot(&handle, &rx, |s| s.active == Some(Mode::Performance));
+    handle.command(PowerCommand::SetMode(Mode::Balanced));
+    handle.command(PowerCommand::SetMode(Mode::PowerSaver));
+    await_snapshot(&handle, &rx, |s| s.mode == Mode::PowerSaver);
+    fake.unreadable.store(true, Ordering::SeqCst);
+    gate_tx.send(()).unwrap();
+    let done = await_snapshot(&handle, &rx, |s| !s.mode_busy);
+    assert!(done.mode_failed);
+    assert_eq!((done.mode, done.active), (before.mode, before.active));
 }
 
 #[test]

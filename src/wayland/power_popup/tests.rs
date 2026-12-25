@@ -111,9 +111,10 @@ fn modes_and_switch_warning() {
     let mut menu = menu(1, Some(true));
     click(&mut menu, Hit::Mode(Mode::Performance));
     assert_eq!(menu.sent, [PowerCommand::SetMode(Mode::Performance)]);
+    // a mode picked while the last pick is still being applied is sent as well: the menu does not wait for TLP
     menu.snapshot.mode_busy = true;
-    menu.activate(Hit::Mode(Mode::Balanced));
-    assert_eq!(menu.sent.len(), 1);
+    click(&mut menu, Hit::Mode(Mode::Balanced));
+    assert_eq!(menu.sent, [PowerCommand::SetMode(Mode::Performance), PowerCommand::SetMode(Mode::Balanced)]);
     menu.snapshot.mode_busy = false;
     click(&mut menu, Hit::Touchpad);
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetTouchpad(false)));

@@ -143,7 +143,9 @@ enum Message { Command(PowerCommand), Visible(bool), Event(Change), ModeRan { se
 /// The mode thread: `tlp` can take up to 30 s a call, and the worker goes on with brightness and inputs meanwhile. It ends when
 /// the worker drops its end of the queue.
 fn run_modes(bus: Arc<dyn PowerBus>, picks: mpsc::Receiver<(u64, Mode)>, replies: mpsc::Sender<Message>) {
-    while let Ok((serial, mode)) = picks.recv() {
+    while let Ok((mut serial, mut mode)) = picks.recv() {
+        // picks made while the last one ran: only the newest is carried out, the worker waits for no other
+        while let Ok(newer) = picks.try_recv() { (serial, mode) = newer; }
         let mut result = bus.apply_mode(mode);
         // `tlp` exits 0 without applying when its own run for a charger change holds the lock for over 2 s: each call
         // waits for that lock, so the pick is given again, not timed
@@ -236,6 +238,8 @@ struct Worker {
     modes: mpsc::Sender<(u64, Mode)>,
     /// The number of the last pick given to the mode thread; only its reply ends `mode_busy`.
     mode_serial: u64,
+    /// What the snapshot showed before the picks that are under way: shown again when their outcome cannot be read.
+    mode_before: Option<(Mode, Option<Mode>)>,
 }
 
 impl Worker {
@@ -243,7 +247,7 @@ impl Worker {
         let (modes, picks) = mpsc::channel();
         let (mode_bus, replies) = (Arc::clone(&bus), tx.clone());
         thread::spawn(move || run_modes(mode_bus, picks, replies));
-        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), visible: false, devices: Vec::new(), errors: HashMap::new(), modes, mode_serial: 0 }
+        Self { bus, tx, latest, wake, snapshot: PowerSnapshot::default(), visible: false, devices: Vec::new(), errors: HashMap::new(), modes, mode_serial: 0, mode_before: None }
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
@@ -341,8 +345,8 @@ impl Worker {
             Message::Visible(false) => self.visible = false,
             Message::Event(_) if self.visible => self.read_visible(),
             Message::Event(Change::Layout) => { self.read_displays(); self.read_devices(); }
-            // the bar's battery shows the profile in force while the menu is closed
-            Message::Event(Change::Values) => { self.read_mode(); }
+            // the bar's battery shows the profile in force while the menu is closed; a pick under way reads it with its reply
+            Message::Event(Change::Values) => { if !self.snapshot.mode_busy { self.read_mode(); } }
             Message::Command(command) => self.command(command),
             Message::ModeRan { serial, mode, result } => self.mode_ran(serial, mode, result),
         }
@@ -379,11 +383,17 @@ impl Worker {
                 }
             }
             PowerCommand::SetMode(mode) => {
+                // The pick is shown at once and the menu stays in use while TLP works (owner 25.12: the menu must not wait for
+                // what runs behind it); the reply of the newest pick puts what TLP holds then in its place.
+                self.mode_before.get_or_insert((self.snapshot.mode, self.snapshot.active));
+                self.snapshot.mode = mode;
+                if mode != Mode::Auto { self.snapshot.active = Some(mode); }
                 self.snapshot.mode_busy = true;
                 self.snapshot.mode_failed = false;
                 self.mode_serial += 1;
                 if self.modes.send((self.mode_serial, mode)).is_err() {
                     self.warn("set-mode", "the mode thread is gone");
+                    self.mode_unread();
                     self.snapshot.mode_busy = false;
                     self.snapshot.mode_failed = true;
                 }
@@ -405,7 +415,10 @@ impl Worker {
             if let Err(error) = result { self.warn("set-mode", &error); }
             return;
         }
-        let profile = self.read_mode().flatten();
+        let read = self.read_mode();
+        if read.is_none() { self.mode_unread(); }
+        self.mode_before = None;
+        let profile = read.flatten();
         let success = match result {
             Ok(()) if mode_shown(profile) == mode => true,
             Ok(()) => { self.warn("set-mode", "active profile does not match"); false }
@@ -413,6 +426,14 @@ impl Worker {
         };
         self.snapshot.mode_busy = false;
         self.snapshot.mode_failed = !success;
+    }
+
+    /// The outcome of the picks cannot be read: the snapshot shows what it showed before them.
+    fn mode_unread(&mut self) {
+        if let Some((mode, active)) = self.mode_before.take() {
+            self.snapshot.mode = mode;
+            self.snapshot.active = active;
+        }
     }
 
     fn set_inputs(&mut self, names: Vec<String>, on: bool) {
