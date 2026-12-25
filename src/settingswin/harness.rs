@@ -541,24 +541,3 @@ fn the_look_of_the_weather_menus_sky_is_one_of_two() {
     h.click(scenic.0, scenic.1);
     assert_eq!(sky(&h), Some(Value::Null), "the default is not written");
 }
-
-/// An item whose picture is there can go back to its drawn icon.
-#[test]
-fn the_picture_of_the_battery_is_a_switch_when_its_files_are_there() {
-    let mut h = battery_selected();
-    let art = crate::scratch::ScratchDir::new("settings-art");
-    for file in ["hp.png", "hp-empty.png"] {
-        std::fs::write(art.join(file), b"").expect("file");
-    }
-    let shell = std::mem::replace(&mut h.shell, Shell::new(Box::new(super::session::system_runner)));
-    h.shell = shell.with_art(Some(art.to_path_buf()));
-    h.pass(None, true);
-    if let Ok(folder) = std::env::var("SETTINGS_PICTURES") { h.save_picture(1.0, &std::path::Path::new(&folder).join("battery-art.png")); }
-    // the row under Gap, where the section of the menu's icons begins without it
-    let switch = (344.0, 469.0);
-    h.click(switch.0, switch.1);
-    assert_eq!(item_of(&h, "battery")["art"], Value::Bool(false));
-    h.click(switch.0, switch.1);
-    assert_eq!(item_of(&h, "battery")["art"], Value::Null, "the default is not written");
-    assert_eq!(item_of(&h, "battery")["menu_icons"], Value::Null, "the click is the switch's only");
-}

@@ -6,12 +6,12 @@ use super::dialogs::{ColourDialog, DialogOut, FontDialog, installed_families};
 use super::geom::Rect;
 use super::kit::{Align, Gui, T};
 use super::list::ListOut;
+use super::bar_icons::{self, BarIconDialog, Choices};
 use super::menu_icons::{self, IconChooser, Out as MenuIconOut};
 use super::models::{self, AddForm, AppEntry, OwnFields};
 use super::session::{Runner, Session};
 use super::wl::Waker;
 use crate::data::strings::Strings;
-use crate::items::art;
 use crate::settings::SkyStyle;
 use std::sync::mpsc::{self, Receiver};
 
@@ -198,8 +198,11 @@ pub struct IconsPage {
     strings: Strings,
     /// the theme's colour of each language's letters: what an unset colour field shows
     layout_colours: std::collections::BTreeMap<String, [u8; 3]>,
-    /// the kinds of item whose picture is there (`items::art`)
-    pictured: Vec<&'static str>,
+    /// the collection of pictures for the icons (`items::art`)
+    art_dir: Option<std::path::PathBuf>,
+    /// what the selected item can wear (`Some(None)`-like: read, nothing there), kept until another kind is selected
+    choices: Option<(String, Option<Choices>)>,
+    bar_icon: Option<BarIconDialog>,
 }
 
 /// The backlight of the ASUS ScreenPad: with it the lower screen is the ScreenPad (`data::screens::name_key`).
@@ -240,7 +243,7 @@ impl IconsPage {
             let _ = sender.send(loader());
             wake();
         });
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours(), pictured: Vec::new() }
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours(), art_dir: None, choices: None, bar_icon: None }
     }
 
     pub fn woken(&mut self) {
@@ -255,13 +258,13 @@ impl IconsPage {
         if let Some(chooser) = &mut self.chooser { chooser.woken(); }
     }
 
-    /// Looks which items have their picture in `dir`.
     pub fn set_art_dir(&mut self, dir: Option<&std::path::Path>) {
-        self.pictured = art::KINDS.into_iter().filter(|kind| dir.is_some_and(|dir| art::is_there(dir, kind))).collect();
+        self.art_dir = dir.map(std::path::Path::to_path_buf);
+        self.choices = None;
     }
 
     pub fn modal_open(&self) -> bool {
-        self.chooser.is_some() || self.add.is_some() || self.menu_icon.is_some()
+        self.chooser.is_some() || self.add.is_some() || self.menu_icon.is_some() || self.bar_icon.is_some()
     }
 
     /// The screens of the compositor, from the window's connection (asked before every pass).
@@ -378,17 +381,24 @@ impl IconsPage {
 
         // the own item's fields (Icons:307-355): one stack, the rows keep their place
         let kind = sel.as_ref().map_or("", |s| models::kind_of(s)).to_string();
-        // the picture in the place of the drawn icon, offered while its files are there
-        if self.pictured.contains(&kind.as_str()) {
-            label(g, y, &format!("{}:", self.strings.t("settings.art")));
-            if let Some(v) = g.checkbox("icons.art", Rect::new(fx, y, 22.0, FIELD_H), sel.as_ref().is_none_or(models::art_of), form) {
-                self.session.set(&models::art_call(&key, v));
-            }
-            y += 34.0;
-        }
         let (ox, ow) = (area.x + 16.0, (area.w - 32.0).min(560.0));
         let field_x = ox + 126.0 + 16.0;
         let field_w = (ow - 126.0 - 16.0).max(80.0);
+        // the picture of the icon: one of the collection or the panel's own
+        if crate::items::art::KINDS.contains(&kind.as_str()) {
+            if self.choices.as_ref().is_none_or(|(k, _)| *k != kind) {
+                self.choices = Some((kind.clone(), Choices::read(self.art_dir.as_deref(), &kind, &self.strings)));
+            }
+            if let (Some((_, Some(choices))), Some(sel)) = (&self.choices, sel.as_ref()) {
+                label(g, y, &format!("{}:", self.strings.t("settings.art")));
+                if bar_icons::row(g, (fx, y), choices, models::picture_of(sel), &self.strings, form) {
+                    // (read again: a folder may have come since)
+                    self.bar_icon = Choices::read(self.art_dir.as_deref(), &kind, &self.strings).map(|c| BarIconDialog::open(&key, c, models::picture_of(sel)));
+                    self.choices = None;
+                }
+                y += 36.0;
+            }
+        }
         match kind.as_str() {
             "command" => {
                 g.text_in(Rect::new(ox, y, 126.0, FIELD_H), "Command:", T::NORMAL, Align::Left);
@@ -439,6 +449,15 @@ impl IconsPage {
                 let on = sel.as_ref().is_none_or(models::week_numbers_of);
                 if let Some(v) = g.checkbox("icons.week_numbers", Rect::new(fx, y, 22.0, FIELD_H), on, form) {
                     self.session.set(&models::week_numbers_call(&key, v));
+                }
+            }
+            "wifi" => {
+                // the strength of the signal over the icon
+                let label = format!("{}:", self.strings.t("settings.dbm"));
+                g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &label, T::NORMAL, Align::Right);
+                let on = sel.as_ref().is_none_or(models::dbm_of);
+                if let Some(v) = g.checkbox("icons.dbm", Rect::new(fx, y, 22.0, FIELD_H), on, form) {
+                    self.session.set(&models::dbm_call(&key, v));
                 }
             }
             "gpu" => {
@@ -513,6 +532,15 @@ impl IconsPage {
         chooser_frame(&mut self.chooser, g, win, &mut self.session);
         if self.add.is_some() {
             self.add_frame(g, win);
+        }
+        if let Some(mut dialog) = self.bar_icon.take() {
+            let (done, id) = dialog.frame(g, win, &self.strings);
+            if let Some(id) = id {
+                self.session.set(&models::picture_call(&dialog.item, &id));
+            }
+            if !done {
+                self.bar_icon = Some(dialog);
+            }
         }
         if let Some(mut chooser) = self.menu_icon.take() {
             let (done, value) = chooser.frame(g, win, &self.strings);

@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 
+use super::art::{LevelArt, Show};
 use super::{Feed, Item};
 use crate::data::gpu::Reading;
 use crate::layout::{Picture, Rect as LRect};
@@ -61,6 +62,12 @@ pub struct GpuColors {
 }
 
 impl GpuColors {
+    /// From the `#rrggbb` texts of the bands and of what is dark.
+    pub fn of(bands: [&str; 4], muted: &str) -> Option<GpuColors> {
+        let [a, b, c, d] = bands.map(|s| parse_hex(s).ok());
+        Some(GpuColors { bands: [a?, b?, c?, d?], muted: parse_hex(muted).ok()? })
+    }
+
     /// From `look("gpu")` of the settings (`Value` object: the theme's `#rrggbb` tokens with the look's `light`/`muted`
     /// overrides already applied; an item colour replaces `light`, as `sky_theme` does for the renderer).
     pub fn from_look(look: &Value) -> Option<GpuColors> {
@@ -369,6 +376,8 @@ pub struct GpuItem {
     lit: bool,
     /// two cards are two halves of the picture (the item's `split`)
     split: bool,
+    /// a picture of the collection in the place of the silhouette
+    worn: Option<(Rc<LevelArt>, GpuColors)>,
     pub paints: u32,
 }
 
@@ -390,10 +399,25 @@ impl GpuItem {
             drawn: None,
             lit: false,
             split: true,
+            worn: None,
             paints: 0,
         };
         item.drawn = item.make_picture(0, None);
         item
+    }
+
+    /// A picture of the collection in the place of the silhouette (`None`: the silhouette).
+    pub fn with_art(mut self, art: Option<(Rc<LevelArt>, GpuColors)>) -> GpuItem {
+        self.worn = art;
+        if self.worn.is_some() {
+            let size = |v: f64| (v * self.dpr).round().max(1.0) as i32;
+            let (x, y) = (self.shown_at.x0, self.shown_at.y0);
+            self.shown_at = IRect::new(x, y, x + size(self.logical.0), y + size(self.logical.1));
+            self.bounds = self.shown_at;
+            let (level, right) = self.levels();
+            self.drawn = self.make_picture(level, right);
+        }
+        self
     }
 
     /// Whether two cards are shown as two halves (the default) or as one whole at the level of the busier one.
@@ -409,6 +433,11 @@ impl GpuItem {
     }
 
     fn make_picture(&self, level: u8, right: Option<u8>) -> Option<Pixmap> {
+        if let Some((art, colours)) = &self.worn {
+            let part = |level: u8| f64::from(level) / 4.0;
+            let show = right.map_or(Show::Level(part(level)), |right| Show::Halves(part(level), part(right)));
+            return art.drawn(show, colours, self.shown_at.width() as u32, self.shown_at.height() as u32);
+        }
         let art = self.art.as_ref()?;
         let device = crate::render::icons::picture_device_size(self.logical, self.dpr).0;
         Some(art.picture_split(device, level, right)?.as_ref().clone())

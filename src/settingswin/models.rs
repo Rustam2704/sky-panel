@@ -219,14 +219,23 @@ pub fn layout_colour_call(key: &str, code: &str, value: Option<&str>) -> Vec<(St
     item_call(key, &format!("layout_color:{code}"), value.map(str::to_string))
 }
 
-/// The item's `art` (the key is absent while it is on).
-pub fn art_of(it: &Value) -> bool {
-    it["art"].as_bool().unwrap_or(true)
+/// The id of the item's picture in the collection (`items::art`); `drawn` = the panel's own icon (the key is absent then).
+pub fn picture_of(it: &Value) -> &str {
+    it["picture"].as_str().unwrap_or(crate::items::art::DRAWN)
 }
 
-/// The person's own picture or the drawn icon: `item.<key>.art`.
-pub fn art_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
-    item_call(key, "art", Some(on.to_string()))
+/// `item.<key>.picture`: an id of the collection or `drawn`.
+pub fn picture_call(key: &str, id: &str) -> Vec<(String, Option<String>)> {
+    item_call(key, "picture", Some(id.to_string()))
+}
+
+/// The Wi-Fi item's `dbm`: the strength of the signal is written on the icon (the key is absent while it is on).
+pub fn dbm_of(it: &Value) -> bool {
+    it["dbm"].as_bool().unwrap_or(true)
+}
+
+pub fn dbm_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
+    item_call(key, "dbm", Some(on.to_string()))
 }
 
 /// Two halves of the GPU picture or one whole: `item.<key>.split`.

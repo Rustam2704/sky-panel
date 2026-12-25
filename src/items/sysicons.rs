@@ -10,10 +10,13 @@
 //! of step 2.R replaces resvg.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
+use super::art::{LevelArt, Show};
 use super::clock::{picture_box, Placed, Raster};
+use super::gpu::GpuColors;
 use crate::layout::Picture;
 use crate::render::frame::IRect;
 use crate::render::glyphs::{OutlineFont, PathCmd, bounds, svg_path_commands_with};
@@ -214,6 +217,14 @@ pub fn rasterise(svg: &str, w: u32, h: u32) -> Option<Pixmap> {
     crate::render::vector::render_svg(svg.as_bytes(), (w, h)).ok()
 }
 
+/// A picture of the collection in the place of a drawn one.
+struct Worn {
+    art: Rc<LevelArt>,
+    colours: GpuColors,
+    show: Show,
+    drawn: Option<Pixmap>,
+}
+
 /// One band icon in the panel: the four level pictures at device size, the level on screen, the item's light.
 pub struct BandIcon {
     bounds: IRect,
@@ -221,6 +232,7 @@ pub struct BandIcon {
     pictures: Vec<Option<Pixmap>>,
     level: u8,
     lit: bool,
+    worn: Option<Worn>,
 }
 
 impl BandIcon {
@@ -231,7 +243,29 @@ impl BandIcon {
         let (bounds, _) = picture_box(art, dpr);
         let raster = Raster::new(&art, dpr);
         let pictures = (1..=4u32).map(|n| raster.svg(&icons.svg(kind, f64::from(n * 25), colors))).collect();
-        BandIcon { bounds, pictures, level: 1, lit: false }
+        BandIcon { bounds, pictures, level: 1, lit: false, worn: None }
+    }
+
+    /// A picture of the collection (`None`: the drawn one).
+    pub fn with_art(mut self, art: Option<Rc<LevelArt>>, colors: &SysColors) -> BandIcon {
+        let colours = GpuColors::of(colors.bands.each_ref().map(String::as_str), &colors.muted);
+        self.worn = art.zip(colours).map(|(art, colours)| Worn { show: Show::None, drawn: None, art, colours });
+        self.wear(0.0);
+        self
+    }
+
+    /// The worn picture shows `pct` now; is it another picture?
+    fn wear(&mut self, pct: f64) -> bool {
+        let size = (self.bounds.width() as u32, self.bounds.height() as u32);
+        let Some(worn) = &mut self.worn else { return false };
+        // (like the drawn icons: the first band is never dark)
+        let show = worn.art.seen(Show::Level((pct / 100.0).max(0.01)));
+        if show == worn.show {
+            return false;
+        }
+        worn.show = show;
+        worn.drawn = worn.art.drawn(show, &worn.colours, size.0, size.1);
+        true
     }
 
     pub fn bounds(&self) -> IRect {
@@ -244,6 +278,9 @@ impl BandIcon {
 
     /// The picture on screen (device px, premultiplied, before the opacity).
     pub fn picture(&self) -> Option<&Pixmap> {
+        if let Some(worn) = &self.worn {
+            return worn.drawn.as_ref();
+        }
         self.pictures.get(usize::from(self.level) - 1)?.as_ref()
     }
 
@@ -251,10 +288,11 @@ impl BandIcon {
     /// only rewrote the SVG when the level changed, D1-121).
     pub fn set_pct(&mut self, pct: f64) -> Option<IRect> {
         let new = level(pct);
-        if new == self.level {
+        let moved = new != self.level;
+        self.level = new;
+        if !(if self.worn.is_some() { self.wear(pct) } else { moved }) {
             return None;
         }
-        self.level = new;
         Some(self.bounds)
     }
 
@@ -302,5 +340,19 @@ mod tests {
         assert_eq!(Kind::Cpu.canvas_box(), (0.0, 4.0, 36.0, 36.0));
         assert_eq!(Kind::Memory.canvas_box(), (0.0, 10.0, 38.0, 24.0));
         assert_eq!((Kind::Cpu.natural().w, Kind::Memory.natural().w, Kind::Cpu.natural().h), (36.0, 38.0, 44.0));
+    }
+
+    #[test]
+    fn a_picture_of_the_collection_shows_every_percent_of_a_fill() {
+        let outline = || Outline { path: "M0 0H10V10H0Z".into(), bounds: (0.0, 0.0, 10.0, 10.0) };
+        let icons = SysIcons { cpu: outline(), memory: outline() };
+        let colors = SysColors { bands: ["#0000c8", "#00c800", "#c8c800", "#c80000"].map(str::to_string), muted: "#404040".into() };
+        let art = LevelArt::plain(r#"{"how":"fill","height":40}"#, [200, 0, 0]);
+        let place = crate::layout::Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 };
+        let mut icon = BandIcon::new(Kind::Cpu, &icons, &colors, place, 1.0).with_art(Some(art), &colors);
+        let red = |icon: &BandIcon| icon.picture().expect("picture").pixels().iter().filter(|p| p.red() == 200).count() / 40;
+        assert_eq!((icon.set_pct(50.0), red(&icon)), (Some(icon.bounds()), 20));
+        assert_eq!(icon.set_pct(50.0), None);
+        assert_eq!((icon.set_pct(55.0), red(&icon)), (Some(icon.bounds()), 22));
     }
 }

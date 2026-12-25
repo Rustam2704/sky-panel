@@ -26,11 +26,14 @@ use std::thread;
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 use zbus::blocking::Connection;
 
+use super::art::{LevelArt, Show, sized, tinted};
+use super::gpu::GpuColors;
 use super::{Feed, Item};
 use super::clock::{picture_box, Placed, Raster};
 use crate::data::pulse::{AudioState, Recording};
 use crate::log;
-use crate::render::frame::IRect;
+use crate::layout::Picture;
+use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::Glyphs;
 use crate::settings::pyvalue::{Value, round_half_even};
 
@@ -163,6 +166,62 @@ pub fn svg_for_state(style: &AudioStyle, s: &AudioState) -> String {
     )
 }
 
+/// The room of the microphone beside a picture of the collection, and the height of the drawn one, reference px.
+const MIC_ROOM: f64 = 26.0;
+const MIC_H: f64 = 38.0;
+const MIC_GAP: f64 = 4.0;
+
+/// The natural picture with the collection's picture in the place of the speaker: the microphone keeps its slot on the left.
+pub fn picture_with(art: &LevelArt) -> Picture {
+    let p = art.natural();
+    Picture { w: (mic_room(art) + MIC_GAP + p.w).round(), h: p.h.max(MIC_H), svg: true }
+}
+
+fn mic_room(art: &LevelArt) -> f64 {
+    art.mic.as_ref().map_or(MIC_ROOM, |[mic, _]| (art.natural().h * f64::from(mic.width()) / f64::from(mic.height())).round())
+}
+
+/// The microphone (of the same style when the collection has one) and the picture beside it, `w` × `h` device px.
+fn with_art(style: &AudioStyle, art: &LevelArt, s: &AudioState, (w, h): (u32, u32)) -> Option<Pixmap> {
+    let c = &style.colors;
+    // from the quiet to the loud, as the arcs of the speaker; red is kept for "the sound is off" and for a recording
+    let colours = GpuColors::of([&c.warning, &c.success, &c.light, &c.foreground], &c.muted)?;
+    let danger = crate::theme::parse_hex(&c.danger).ok()?;
+    let (whole, own, room) = (picture_with(art), art.natural(), mic_room(art));
+    let px = f64::from(h) / whole.h;
+    let at = |v: f64| (v * px).round();
+    let mut svg = String::new();
+    if art.mic.is_none() {
+        svg.push_str(&mic_group(c, s.recording, s.mic_muted, &format!("translate(-19 {:.3})", (whole.h - MIC_H) / 2.0 - 12.0)));
+    }
+    if s.muted && !art.has_mute() {
+        // the picture has none of its own: the red mark of the speaker over its middle
+        svg.push_str(&format!("<g transform=\"translate({:.3} {:.3})\">{}</g>", room + MIC_GAP + own.w / 2.0 - 45.0, whole.h / 2.0 - 32.0, style.mark));
+    }
+    let marks = rasterise(&format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">{svg}</svg>", whole.w, whole.h, whole.w, whole.h), w, h)?;
+    let top = |height: f64| at((whole.h - height) / 2.0) as i32;
+    let picture = art.drawn(show(s), &colours, at(own.w) as u32, at(own.h) as u32)?;
+    let mut out = Pixmap::new(w, h)?;
+    let clip = IRect::new(0, 0, w as i32, h as i32);
+    blit_over(&mut out, &picture, w as i32 - picture.width() as i32, top(own.h), clip);
+    if let Some([mic, muted]) = &art.mic {
+        let mic = sized(if s.mic_muted { muted } else { mic }, at(room) as u32, at(own.h) as u32)?;
+        let mic = if s.recording == Recording::Yes && !s.mic_muted { tinted(&mic, [danger.0, danger.1, danger.2]) } else { mic };
+        blit_over(&mut out, &mic, 0, top(own.h), clip);
+    }
+    blit_over(&mut out, &marks, 0, 0, clip);
+    Some(out)
+}
+
+/// What a picture of the collection has to show. A volume of 0 that is not muted still lights the lowest part, as on the speaker.
+fn show(s: &AudioState) -> Show {
+    match s {
+        AudioState { available: false, .. } => Show::None,
+        AudioState { muted: true, .. } => Show::Muted,
+        _ => Show::Level((f64::from(s.volume) / 100.0).max(0.01)),
+    }
+}
+
 /// The `<tool>` text of `render_markup(state)`.
 pub fn tooltip(s: &AudioState) -> String {
     let mut tip = if !s.available {
@@ -191,6 +250,7 @@ pub fn rasterise(svg: &str, w: u32, h: u32) -> Option<Pixmap> {
 /// same key draw the same pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
+    /// arcs; with a picture of the collection the percent it shows
     lit: usize,
     available: bool,
     muted: bool,
@@ -198,8 +258,13 @@ struct Key {
     mic_muted: bool,
 }
 
-fn key_of(s: &AudioState) -> Key {
-    Key { lit: lit_arcs(s.volume, s.muted, s.available), available: s.available, muted: s.muted, recording: s.recording, mic_muted: s.mic_muted }
+fn key_of(s: &AudioState, art: Option<&LevelArt>) -> Key {
+    let lit = match art.map(|a| a.seen(show(s))) {
+        Some(Show::Level(part)) => (part * 100.0).round() as usize,
+        Some(_) => 0,
+        None => lit_arcs(s.volume, s.muted, s.available),
+    };
+    Key { lit, available: s.available, muted: s.muted, recording: s.recording, mic_muted: s.mic_muted }
 }
 
 pub struct AudioItem {
@@ -212,6 +277,7 @@ pub struct AudioItem {
     cache: HashMap<(Key, Rc<AudioStyle>), Option<Pixmap>>,
     tooltip: String,
     lit: bool,
+    art: Option<Rc<LevelArt>>,
 }
 
 impl AudioItem {
@@ -219,7 +285,13 @@ impl AudioItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, style: Rc<AudioStyle>) -> AudioItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        AudioItem { bounds, raster_of: Raster::new(&art, dpr), style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false }
+        AudioItem { bounds, raster_of: Raster::new(&art, dpr), style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false, art: None }
+    }
+
+    /// A picture of the collection in the place of the speaker (`None`: the speaker).
+    pub fn with_art(mut self, art: Option<Rc<LevelArt>>) -> AudioItem {
+        self.art = art;
+        self
     }
 
     /// A new state from `data::pulse` (or the start). Answers with the device rectangle that looks different now.
@@ -229,14 +301,21 @@ impl AudioItem {
         }
         self.state = Some(state);
         self.tooltip = tooltip(&state);
-        let key = (key_of(&state), Rc::clone(&self.style));
+        let key = (key_of(&state, self.art.as_deref()), Rc::clone(&self.style));
         if self.shown_key.as_ref() == Some(&key) {
             return None;
         }
         self.shown_key = Some(key.clone());
         if !self.cache.contains_key(&key) {
-            let svg = svg_for_state(&self.style, &state);
-            self.cache.insert(key, self.raster_of.svg(&svg));
+            // a picture that shows every percent has a hundred of them: the few seen last are enough
+            if self.cache.len() >= 16 {
+                self.cache.clear();
+            }
+            let picture = match &self.art {
+                Some(art) => with_art(&self.style, art, &state, (self.bounds.width() as u32, self.bounds.height() as u32)),
+                None => self.raster_of.svg(&svg_for_state(&self.style, &state)),
+            };
+            self.cache.insert(key, picture);
         }
         Some(self.bounds)
     }
@@ -303,7 +382,9 @@ impl Item for AudioItem {
         let local = IntRect::from_xywh(area.x0 - self.bounds.x0, area.y0 - self.bounds.y0, area.width() as u32, area.height() as u32);
         let Some(part) = local.and_then(|r| pm.clone_rect(r)) else { return };
         // the GPU scene graph multiplies the texel by qt_Opacity per 8-bit channel (`vector::fade`), tiny-skia's opacity rounds otherwise
-        let part = crate::render::vector::fade(&part, crate::wayland::input::opacity(self.lit));
+        // the sign of a picture that the sound is off is never dimmed (owner 25.12: it has to be seen at once)
+        let off = self.art.is_some() && self.state.is_some_and(|s| s.muted);
+        let part = crate::render::vector::fade(&part, crate::wayland::input::opacity(self.lit || off));
         let paint = PixmapPaint::default();
         canvas.draw_pixmap(area.x0, area.y0, part.as_ref(), &paint, Transform::identity(), None);
     }
@@ -479,7 +560,7 @@ mod tests {
         assert_ne!(idle, unknown);
         assert!(unknown.contains(&format!("stroke=\"{}\" stroke-linecap", style.colors().muted)));
         assert!(!unknown.contains(&style.colors().danger));
-        assert_ne!(key_of(&state(50, false)), key_of(&AudioState { recording: Recording::Unknown, ..state(50, false) }));
+        assert_ne!(key_of(&state(50, false), None), key_of(&AudioState { recording: Recording::Unknown, ..state(50, false) }, None));
         let mut it = item();
         it.apply(state(50, false));
         assert!(it.apply(AudioState { recording: Recording::Unknown, ..state(50, false) }).is_some(), "the change repaints");
@@ -540,5 +621,25 @@ mod tests {
         assert_eq!(shortcut_for(-2.5), Some("decrease_volume"));
         assert_eq!(shortcut_for(0.0), None);
         assert_eq!(shortcut_for(f64::NAN), None);
+    }
+
+    #[test]
+    fn a_muted_picture_of_the_collection_is_never_dimmed() {
+        let art = LevelArt::plain(r#"{"how":"fill","height":44}"#, [0, 0, 200]);
+        let whole = picture_with(&art);
+        assert_eq!((whole.w, whole.h), (74.0, 44.0));
+        let place = crate::layout::Rect { x: 0.0, y: 0.0, w: whole.w, h: whole.h };
+        let mut item = AudioItem::new(place, 1.0, style()).with_art(Some(art));
+        let brightest = |item: &mut AudioItem| {
+            let mut canvas = Pixmap::new(74, 44).expect("canvas");
+            item.paint_dynamic(&mut canvas, IRect::new(0, 0, 74, 44));
+            canvas.pixel(60, 40).map(|p| (p.red(), p.blue()))
+        };
+        assert!(item.apply(state(50, false)).is_some());
+        let on = brightest(&mut item);
+        assert!(on.is_some_and(|(r, b)| r == 0 && b < 140), "{on:?}: at rest it is dimmed");
+        assert!(item.apply(state(50, true)).is_some());
+        assert_eq!(brightest(&mut item), Some((255, 255)));
+        assert!(item.apply(state(70, true)).is_none(), "muted is muted");
     }
 }

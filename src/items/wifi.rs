@@ -15,8 +15,8 @@ use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
-use super::art::{self, Vessel};
-use super::battery::VESSEL;
+use super::art::{self, LevelArt, Show};
+use super::gpu::GpuColors;
 use super::{Feed, Item, StaticCx};
 use super::clock::{faded, picture_box, Placed, Raster};
 use crate::data::netq::{Art, Frame, NetColors, TETHER, TETHER_FAMILY, TETHER_SIZE, Tone};
@@ -37,6 +37,12 @@ pub fn ethernet_path(env: impl Fn(&str) -> Option<String>) -> Option<std::path::
 
 /// `write_wifi_icon(signal, dbm, online, ping_colour)`: the fan as an SVG text. Python's `round` is half to even.
 pub fn wifi_svg(colors: &NetColors, signal: Option<i64>, dbm: Option<i64>, online: bool, ping_colour: &str) -> String {
+    let label = if online { dbm.map_or_else(|| "---".to_string(), |d| d.to_string()) } else { "off".to_string() };
+    fan_svg(colors, signal, &label, online, ping_colour)
+}
+
+/// The fan with `label` over it (empty: none).
+fn fan_svg(colors: &NetColors, signal: Option<i64>, label: &str, online: bool, ping_colour: &str) -> String {
     let signal = signal.map_or(0, |s| s.clamp(0, 100));
     let steps = 8i64;
     let lit = if online { (crate::settings::pyvalue::round_half_even(signal as f64 * steps as f64 / 100.0) as i64).clamp(1, steps) } else { 0 };
@@ -59,11 +65,6 @@ pub fn wifi_svg(colors: &NetColors, signal: Option<i64>, dbm: Option<i64>, onlin
     for k in 1..steps {
         body.push_str(&divider(radius * k as f64 / steps as f64));
     }
-    let label = if !online {
-        "off".to_string()
-    } else {
-        dbm.map_or_else(|| "---".to_string(), |d| d.to_string())
-    };
     let text = format!("<text x=\"{}\" y=\"14\" text-anchor=\"middle\" font-family=\"{}\" font-size=\"13\" font-weight=\"700\" letter-spacing=\"0.1\"", fl(cx), colors.font);
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"52\" height=\"30\" viewBox=\"2 3 52 30\">\n  <mask id=\"unlit\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"56\" height=\"35\">\n    <rect width=\"56\" height=\"35\" fill=\"white\"/>{}\n  </mask>\n  {body}\n  {text} fill=\"black\">{label}</text>\n  {text} fill=\"{ping_colour}\" mask=\"url(#unlit)\">{label}</text>\n</svg>",
@@ -176,8 +177,10 @@ pub struct WifiItem {
     natural: Option<Picture>,
     /// natural size the layout was made for
     laid_out: Option<Picture>,
-    /// the vessel in the place of the fan
-    vessel: Option<Rc<Vessel>>,
+    /// a picture of the collection in the place of the fan
+    worn: Option<(Rc<LevelArt>, GpuColors)>,
+    /// the strength of the signal is written on the icon
+    dbm: bool,
     /// how many times the picture was rasterised
     pub renders: u32,
 }
@@ -190,31 +193,43 @@ impl WifiItem {
         let art: Placed = picture.into();
         let picture = art.picture;
         let (bounds, _) = picture_box(art, dpr);
-        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, vessel: None, renders: 0 }
+        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, worn: None, dbm: true, renders: 0 }
     }
 
-    /// The vessel in the place of the fan, as full as the signal is strong (`None`: the fan). The cable and the phone stay as they are.
-    pub fn with_vessel(mut self, vessel: Option<Rc<Vessel>>) -> WifiItem {
-        self.vessel = vessel;
-        if self.vessel.is_some() {
-            // which of the two the layout made room for is seen in the rectangle: the vessel is higher than wide, the cable is not
-            let vessel = self.slot.w < self.slot.h;
-            self.laid_out = picture_of(if vessel { &Art::Off } else { &Art::Cable }, vessel);
-        }
+    /// A picture of the collection in the place of the fan, as full as the signal is strong (`None`: the fan). The cable and the phone
+    /// stay as they are. `laid_out`: the picture the layout made room for.
+    pub fn with_art(mut self, art: Option<Rc<LevelArt>>, laid_out: Option<Picture>) -> WifiItem {
+        let c = &self.colors;
+        let colours = GpuColors::of([&c.crit, &c.warn, &c.accent, &c.accent], &c.fan_dark);
+        self.worn = art.zip(colours);
+        self.laid_out = laid_out;
         self
+    }
+
+    /// Is the strength of the signal written on the icon (it is by default)?
+    pub fn with_dbm(mut self, dbm: bool) -> WifiItem {
+        self.dbm = dbm;
+        self
+    }
+
+    fn worn(&self) -> Option<&LevelArt> {
+        self.worn.as_ref().map(|(art, _)| &**art)
     }
 
     /// A new pass of the loop: the device rectangle that looks different now (`None` when the picture is the same: the original
     /// wrote the SVG file only when its text changed, `write_changed`).
     pub fn apply(&mut self, frame: &Frame) -> Option<IRect> {
         self.tooltip = frame.wifi_tooltip.clone();
-        let level = signal_level(&frame.art).filter(|_| self.vessel.is_some());
+        let level = signal_level(&frame.art).filter(|_| self.worn.is_some());
         let svg = match (&frame.art, level) {
-            (Art::Fan { dbm, .. }, Some(_)) => Some(vessel_label(&self.colors, &dbm.map_or_else(|| "---".to_string(), |d| d.to_string()), self.colors.hex(frame.ping_tone))),
-            (_, Some(_)) => Some(vessel_label(&self.colors, "off", &self.colors.accent)),
+            (_, Some(_)) if !self.dbm => Some(String::new()),
+            (Art::Fan { dbm, .. }, Some(_)) => self.label(&dbm.map_or_else(|| "---".to_string(), |d| d.to_string()), self.colors.hex(frame.ping_tone)),
+            (_, Some(_)) => self.label("off", &self.colors.accent),
+            (Art::Fan { signal, .. }, None) if !self.dbm => Some(fan_svg(&self.colors, *signal, "", true, self.colors.hex(frame.ping_tone))),
+            (Art::Off, None) if !self.dbm => Some(fan_svg(&self.colors, None, "", false, &self.colors.accent)),
             _ => art_svg(&self.colors, &frame.art, frame.ping_tone, self.ethernet.as_deref()),
         };
-        self.natural = picture_of(&frame.art, self.vessel.is_some());
+        self.natural = picture_of(&frame.art, self.worn());
         if self.laid_out.is_none() {
             self.laid_out = self.natural;
         }
@@ -223,13 +238,19 @@ impl WifiItem {
         if unchanged {
             return None;
         }
-        let raster = svg.as_deref().and_then(|s| self.raster_of.svg(s)).and_then(|label| match (&self.vessel, level) {
-            (Some(vessel), Some(level)) => {
-                let side = label.width();
-                art::under(&label, &vessel.filled(level, side)?, (0, (label.height() as i32 - side as i32) / 2))
+        let label = svg.as_deref().filter(|s| !s.is_empty()).and_then(|s| self.raster_of.svg(s));
+        let raster = match (&self.worn, level) {
+            (Some((art, colours)), Some(level)) => {
+                // no network at all is an empty picture, the weakest one is not
+                let show = if frame.art == Art::Off { Show::None } else { Show::Level(level.max(0.01)) };
+                let picture = art.drawn(show, colours, self.bounds.width() as u32, self.bounds.height() as u32);
+                match label {
+                    Some(label) => picture.and_then(|p| art::under(&label, &p, (0, 0))),
+                    None => picture,
+                }
             }
-            _ => Some(label),
-        });
+            _ => label,
+        };
         let changed = raster.is_some() || self.raster.is_some();
         self.svg = svg;
         self.raster = raster;
@@ -238,10 +259,14 @@ impl WifiItem {
         changed.then_some(self.bounds)
     }
 
-    /// A state for a picture of the item.
-    #[cfg(test)]
-    pub(crate) fn preview(&mut self, signal: i64, dbm: i64) {
-        self.apply(&tests::frame(Art::Fan { signal: Some(signal), dbm: Some(dbm) }));
+    /// The strength in dBm over the picture, in the colour of the ping as on the fan, with a dark edge.
+    fn label(&self, label: &str, colour: &str) -> Option<String> {
+        let Picture { w, h, .. } = self.worn()?.natural();
+        let text = |dx: f64, dy: f64, fill: &str| {
+            format!("<text x=\"{:?}\" y=\"{:?}\" text-anchor=\"middle\" font-family=\"{}\" font-size=\"15\" font-weight=\"700\" fill=\"{fill}\">{label}</text>", w / 2.0 + dx, h / 2.0 + 5.0 + dy, self.colors.font)
+        };
+        let edge: String = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].iter().map(|(dx, dy)| text(*dx, *dy, "black")).collect();
+        Some(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">{edge}{}</svg>", text(0.0, 0.0, colour)))
     }
 
     /// `<tool>` of `netq-wifi.txt`: the link line and `Click: Wi-Fi networks`; empty until the first pass.
@@ -276,7 +301,7 @@ impl WifiItem {
     }
 }
 
-/// How full the vessel is for this state (0…1), `None` for what is no Wi-Fi.
+/// How strong the signal is in this state (0…1), `None` for what is no Wi-Fi.
 fn signal_level(art: &Art) -> Option<f64> {
     match art {
         Art::Off => Some(0.0),
@@ -285,20 +310,11 @@ fn signal_level(art: &Art) -> Option<f64> {
     }
 }
 
-/// The strength in dBm over the vessel, in the colour of the ping as on the fan, with a dark edge.
-fn vessel_label(colors: &NetColors, label: &str, colour: &str) -> String {
-    let text = |dx: f64, dy: f64, fill: &str| {
-        format!("<text x=\"{:?}\" y=\"{:?}\" text-anchor=\"middle\" font-family=\"{}\" font-size=\"15\" font-weight=\"700\" fill=\"{fill}\">{label}</text>", VESSEL / 2.0 + dx, 27.0 + dy, colors.font)
-    };
-    let edge: String = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].iter().map(|(dx, dy)| text(*dx, *dy, "black")).collect();
-    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{VESSEL}\" height=\"44\" viewBox=\"0 0 {VESSEL} 44\">{edge}{}</svg>", text(0.0, 0.0, colour))
-}
-
-/// The natural picture of a state, `None` for the phone; `vessel`: a vessel stands in the place of the fan.
-pub fn picture_of(art: &Art, vessel: bool) -> Option<Picture> {
-    match art {
-        Art::Phone => None,
-        Art::Off | Art::Fan { .. } if vessel => Some(Picture { w: VESSEL, h: 44.0, svg: true }),
+/// The natural picture of a state, `None` for the phone; `worn`: the picture in the place of the fan.
+pub fn picture_of(art: &Art, worn: Option<&LevelArt>) -> Option<Picture> {
+    match (art, worn) {
+        (Art::Phone, _) => None,
+        (Art::Off | Art::Fan { .. }, Some(worn)) => Some(worn.natural()),
         _ => Some(natural_picture()),
     }
 }
@@ -337,7 +353,7 @@ impl Item for WifiItem {
 
     /// The vessel and the cable have different sizes; the phone, which has no picture, is a fact of the scene (`Dynamic`).
     fn needs_relayout(&self) -> bool {
-        self.vessel.is_some() && self.natural.is_some() && WifiItem::needs_relayout(self)
+        self.worn.is_some() && self.natural.is_some() && WifiItem::needs_relayout(self)
     }
 
     fn kind(&self) -> &str {
@@ -373,7 +389,7 @@ impl Item for WifiItem {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
@@ -429,9 +445,9 @@ mod tests {
 
     #[test]
     fn the_vessel_shows_the_signal_and_gives_its_place_to_the_cable() {
-        let vessel = Some(Rc::new(Vessel::plain([0, 0, 200, 255], [40, 40, 40, 255])));
-        let slot = picture_of(&Art::Off, true).expect("vessel");
-        let mut item = WifiItem::new(LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h }, 1.0, colors(), None).with_vessel(vessel);
+        let vessel = LevelArt::plain(r#"{"how":"fill","height":52.5}"#, [0, 0, 200]);
+        let slot = picture_of(&Art::Off, Some(&vessel)).expect("vessel");
+        let mut item = WifiItem::new(LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h }, 1.0, colors(), None).with_art(Some(vessel), Some(slot));
         assert!(!Item::needs_relayout(&item), "nothing is known yet");
         let fan = |signal| frame(Art::Fan { signal: Some(signal), dbm: Some(-52) });
         // the column at the left edge, away from the number
@@ -442,13 +458,29 @@ mod tests {
         assert!(item.apply(&fan(100)).is_some());
         let full = blue(&item);
         assert!(item.apply(&fan(50)).is_some(), "the same number over less mana is another picture");
-        assert!(full >= 40 && blue(&item).abs_diff(full / 2) <= 1, "{full} {}", blue(&item));
+        assert!(full >= 50 && blue(&item).abs_diff(full / 2) <= 1, "{full} {}", blue(&item));
         assert!(item.apply(&fan(50)).is_none(), "nothing changed");
         assert!(!Item::needs_relayout(&item));
         item.apply(&frame(Art::Off));
         assert_eq!((blue(&item), Item::needs_relayout(&item)), (0, false));
         item.apply(&frame(Art::Cable));
         assert!(Item::needs_relayout(&item), "the cable is wider than the vessel");
+    }
+
+    #[test]
+    fn without_the_number_a_change_of_dbm_alone_draws_nothing() {
+        let place = LRect { x: 0.0, y: 0.0, w: 52.0, h: 30.0 };
+        let fan = |dbm| frame(Art::Fan { signal: Some(70), dbm: Some(dbm) });
+        for art in [None, Some(LevelArt::plain(r#"{"how":"fill","height":30}"#, [0, 0, 200]))] {
+            let natural = picture_of(&Art::Off, art.as_deref());
+            let mut plain = WifiItem::new(place, 1.0, colors(), None).with_art(art.clone(), natural).with_dbm(false);
+            assert!(plain.apply(&fan(-52)).is_some());
+            assert!(!plain.svg().unwrap_or("").contains("-52"), "no number");
+            assert!(plain.apply(&fan(-61)).is_none(), "nothing to see");
+            let mut numbered = WifiItem::new(place, 1.0, colors(), None).with_art(art, natural);
+            numbered.apply(&fan(-52));
+            assert!(numbered.svg().unwrap_or("").contains("-52") && numbered.apply(&fan(-61)).is_some());
+        }
     }
 
     #[test]

@@ -13,26 +13,31 @@
 use tiny_skia::Pixmap;
 
 use super::apple::GlyphPicture;
-use super::art::{Skull, sized};
+use super::art::{ButtonArt, sized};
 use super::clock::Placed;
 use super::Item;
-use crate::render::frame::IRect;
+use crate::render::frame::{IRect, blit_over};
 
 /// The theme's `system-shutdown` at 64 px (the original: `.../48x48/categories/system-shutdown.svg`, main.qml:583).
 pub const SVG_FILE: &str = "/usr/share/icons/Papirus-Dark/64x64/apps/system-shutdown.svg";
 
 /// The disc's own sign without the disc: the bar and the arc of the theme's drawing (stroke 6, radius 18 of 64) at 0.915 of their
 /// size, so that the ink is 27 logical px high in the 60 reference px box, and centred in it.
-fn sign(ink: &str) -> String {
+pub(crate) fn sign(ink: &str) -> String {
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\"><path fill=\"none\" stroke=\"{ink}\" stroke-width=\"5.5\" \
          stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M22.85 19.2A16.5 16.5 0 1 0 41.15 19.2M32 14.7V31\"/></svg>"
     )
 }
 
+/// How long one picture of a turning sign stands (the game turns its pentagram at 20 pictures a second; here it is calmer).
+const TURN_MS: u32 = 80;
+
 pub struct PowerItem {
     rest: GlyphPicture,
-    disc: GlyphPicture,
+    /// under the pointer: the disc, or the pictures of the collection that turn
+    over: Vec<GlyphPicture>,
+    turn: usize,
     hover: bool,
 }
 
@@ -41,22 +46,31 @@ impl PowerItem {
     /// under the pointer too); `ink`: the theme's text colour.
     pub fn new(placed: impl Into<Placed>, dpr: f64, svg: Option<&str>, ink: &str) -> PowerItem {
         let (placed, sign) = (placed.into(), sign(ink));
-        PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), disc: GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign))), hover: false }
+        PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), over: vec![GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign)))], turn: 0, hover: false }
     }
 
-    /// The skull in the place of the sign and the disc (`None`: the sign and the disc).
-    pub fn with_skull(mut self, skull: Option<&Skull>) -> PowerItem {
-        if let Some(skull) = skull {
+    /// Pictures of the collection in the place of the sign and the disc (`None`: the sign and the disc).
+    pub fn with_art(mut self, art: Option<&ButtonArt>) -> PowerItem {
+        if let Some(art) = art {
             let bounds = self.rest.bounds();
-            let (w, h) = ((bounds.x1 - bounds.x0).max(1) as u32, (bounds.y1 - bounds.y0).max(1) as u32);
-            self.rest = GlyphPicture::from_pixmap(bounds, sized(&skull.rest, w, h));
-            self.disc = GlyphPicture::from_pixmap(bounds, sized(&skull.lit, w, h));
+            let picture = |p: &Pixmap| {
+                // as high as its room; the room is square, a picture need not be
+                let part = (f64::from(bounds.width()) / f64::from(p.width())).min(f64::from(bounds.height()) / f64::from(p.height()));
+                let size = |v: u32| ((f64::from(v) * part).round() as u32).max(1);
+                let small = sized(p, size(p.width()), size(p.height()))?;
+                let mut out = Pixmap::new(bounds.width() as u32, bounds.height() as u32)?;
+                let at = |room: i32, own: u32| (room - own as i32) / 2;
+                blit_over(&mut out, &small, at(bounds.width(), small.width()), at(bounds.height(), small.height()), IRect::new(0, 0, bounds.width(), bounds.height()));
+                Some(out)
+            };
+            self.rest = GlyphPicture::from_pixmap(bounds, picture(&art.rest));
+            self.over = art.lit.iter().map(|p| GlyphPicture::from_pixmap(bounds, picture(p))).collect();
         }
         self
     }
 
     fn glyph(&self) -> &GlyphPicture {
-        if self.hover { &self.disc } else { &self.rest }
+        self.over.get(self.turn).filter(|_| self.hover).unwrap_or(&self.rest)
     }
 
     /// The picture on screen (premultiplied RGBA, before the item's opacity).
@@ -79,8 +93,8 @@ impl Item for PowerItem {
     }
 
     fn set_lit(&mut self, lit: bool) -> Option<IRect> {
-        let changed = [self.rest.set_lit(lit), self.disc.set_lit(lit)];
-        changed.into_iter().flatten().next()
+        let over: Vec<_> = self.over.iter_mut().map(|p| p.set_lit(lit)).collect();
+        self.rest.set_lit(lit).or(over.into_iter().flatten().next())
     }
 
     fn set_hover(&mut self, hover: bool) -> Option<IRect> {
@@ -88,7 +102,21 @@ impl Item for PowerItem {
     }
 
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
-        if self.hover { self.disc.paint(canvas, clip) } else { self.rest.paint(canvas, clip) }
+        match self.over.get_mut(self.turn).filter(|_| self.hover) {
+            Some(over) => over.paint(canvas, clip),
+            None => self.rest.paint(canvas, clip),
+        }
+    }
+
+    /// The pictures of the collection turn under the pointer, as in the game; at rest nothing is drawn again.
+    fn tick_period_ms(&self) -> Option<u32> {
+        (self.hover && self.over.len() > 1).then_some(TURN_MS)
+    }
+
+    fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        self.tick_period_ms()?;
+        let turn = now_ms.div_euclid(i64::from(TURN_MS)).rem_euclid(self.over.len() as i64) as usize;
+        (std::mem::replace(&mut self.turn, turn) != turn).then(|| self.bounds())
     }
 }
 
@@ -164,5 +192,27 @@ mod tests {
             power.paint_dynamic(&mut canvas, whole);
         }
         gallery::save(Some(canvas), "bar", "power-rest-open-hover");
+    }
+
+    #[test]
+    fn a_picture_with_several_turns_under_the_pointer_and_stands_at_rest() {
+        let plain = |rgb: [u8; 3]| {
+            let mut p = Pixmap::new(30, 20).expect("pixmap");
+            p.data_mut().as_chunks_mut::<4>().0.fill([rgb[0], rgb[1], rgb[2], 255]);
+            p
+        };
+        let art = ButtonArt { rest: plain([200, 200, 200]), lit: vec![plain([200, 0, 0]), plain([0, 200, 0])] };
+        let mut power = item(1.0).with_art(Some(&art));
+        assert_eq!((power.tick_period_ms(), red(&painted(&mut power))), (None, 0));
+        // as wide as its room, not stretched to its height
+        let canvas = painted(&mut power);
+        assert_eq!((canvas.pixel(8, 21).map(|p| p.alpha() > 0), canvas.pixel(8, 2).map(|p| p.alpha())), (Some(true), Some(0)));
+        power.set_hover(true);
+        assert_eq!(power.tick_period_ms(), Some(TURN_MS));
+        assert!(red(&painted(&mut power)) > 500);
+        assert_eq!(power.on_tick(i64::from(TURN_MS)), Some(power.bounds()));
+        assert_eq!((red(&painted(&mut power)), power.on_tick(i64::from(TURN_MS) + 1)), (0, None));
+        power.set_hover(false);
+        assert_eq!((power.tick_period_ms(), power.on_tick(0)), (None, None));
     }
 }

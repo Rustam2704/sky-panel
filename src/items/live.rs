@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
+use tiny_skia::Pixmap;
+
 use super::apple::{self, AppleItem};
 use super::art::BarArt;
 use super::audio::{AudioColors, AudioItem, AudioStyle, MuteMark};
@@ -261,6 +263,51 @@ impl Live {
         crate::render::icons::icon_pixmap(&path, px, px)
     }
 
+    /// The panel's own drawn icon of an item, as it comes without any settings, in a usual state: its preview in the settings window.
+    pub fn drawn_icon(kind: &str) -> Option<Pixmap> {
+        /// The person's environment without their settings.
+        fn bare(name: &str) -> Option<String> {
+            match name {
+                "XDG_CONFIG_HOME" => Some("/nonexistent".into()),
+                _ => std::env::var(name).ok(),
+            }
+        }
+        const H: f64 = 96.0;
+        let theme = crate::theme::BUILT_IN;
+        let live = Live::load(bare, theme, "");
+        let sys = |kind: sysicons::Kind| {
+            let colors = SysColors::from_look(&settings::look(LookOf::Name(kind.name()), live.cfg.as_ref()?, live.theme.as_ref()?).ok()?)?;
+            Some((live.sys_icons.as_ref()?.svg(kind, 75.0, &colors), kind.natural().w / kind.natural().h))
+        };
+        let (svg, shape) = match kind {
+            "battery" => {
+                let reading = BatteryReading { pct: 78, status: "Discharging".into(), plugged: false, health: None, ac_signature: String::new() };
+                let drawn = super::battery::render(&reading, live.battery_theme.as_ref()?, &mut live.glyphs_of(kind)?, live.dpi);
+                (drawn.steady, drawn.width / 44.0)
+            }
+            "wifi" => {
+                let colors = live.net_colors.as_ref()?;
+                (wifi::wifi_svg(colors, Some(72), Some(-54), true, &colors.accent), 52.0 / 30.0)
+            }
+            "cpu" => sys(sysicons::Kind::Cpu)?,
+            "memory" => sys(sysicons::Kind::Memory)?,
+            "gpu" => return Some(live.gpu_art.as_ref()?.picture_split(H as u32, 3, None)?.as_ref().clone()),
+            "audio" => {
+                let state = AudioState { available: true, source_available: true, volume: 80, recording: crate::data::pulse::Recording::No, ..AudioState::unavailable() };
+                (super::audio::svg_for_state(live.audio_style.as_ref()?, &state), 85.5 / 38.0)
+            }
+            "layout" => (live.badges.as_ref()?.svg("EN")?.to_string(), live.badges.as_ref()?.width() / 44.0),
+            "power" => (super::power::sign(serde_json::from_str::<serde_json::Value>(theme).ok()?.get("foreground")?.as_str()?), 1.0),
+            _ => return None,
+        };
+        crate::render::vector::render_svg(svg.as_bytes(), ((H * shape).round() as u32, H as u32)).ok()
+    }
+
+    /// The accepted settings of a built-in item.
+    fn item_cfg(&self, kind: &str) -> Option<&settings::Item> {
+        self.cfg.as_ref()?.items.iter().find(|i| i.kind.name() == kind)
+    }
+
     /// The letters of an item: of its own font, else the panel's.
     fn glyphs_of(&self, kind: &str) -> Option<Glyphs> {
         self.own_glyphs.get(kind).or(self.glyphs.as_ref()).cloned()
@@ -271,18 +318,23 @@ impl Live {
         PingArt::new(self.glyphs_of("ping")?, self.net_colors.clone()?, theme.get("panel_font")?.as_str()?, self.dpi)
     }
 
+    /// The Wi-Fi item's picture for the last pass of the network loop.
+    fn wifi_picture(&self) -> Option<Picture> {
+        wifi::picture_of(self.last.net.as_ref().map_or(&Art::Off, |f| &f.art), self.art.level("wifi").as_deref())
+    }
+
     /// The battery's picture without the mark of a power mode: with the panel's letters its known size, else as wide as the digits need.
     fn battery_picture(&self) -> Option<Picture> {
-        let vessel = self.art.health.is_some();
+        let place = self.art.level("battery").as_deref().map(super::battery::ArtPlace::of);
         let known = placeholder_picture("battery")?;
         let w = match (self.own_glyphs.get("battery"), &self.battery_theme) {
             (Some(glyphs), Some(theme)) => {
-                let theme = BatteryTheme { vessel, ..theme.clone() };
+                let theme = BatteryTheme { place, ..theme.clone() };
                 super::battery::natural_width(&theme, &mut glyphs.clone(), self.dpi).ceil()
             }
-            _ => known.w + if vessel { super::battery::VESSEL_ROOM } else { 0.0 },
+            _ => place.map_or(known.w, |p| p.w + if p.inside { 0.0 } else { known.w - super::battery::CASE_W }),
         };
-        Some(Picture { w, ..known })
+        Some(Picture { w, h: place.map_or(known.h, |p| p.h.max(known.h)), ..known })
     }
 
     /// The clock's style of the accepted settings (`None` for a bare `Live` or when it could not be made).
@@ -333,7 +385,7 @@ impl Live {
             })
             .collect();
         self.wifi_family = font("wifi", "font_family");
-        self.art = super::art::dir(&env).map_or_else(BarArt::default, |dir| BarArt::load(&dir, |kind| cfg.items.iter().find(|i| i.kind.name() == kind).is_none_or(|i| i.art)));
+        self.art = super::art::dir(&env).map_or_else(BarArt::default, |dir| BarArt::load(&dir, |kind| cfg.items.iter().find(|i| i.kind.name() == kind).and_then(|i| i.picture.clone())));
         let item_light = |name: &str| look(name, theme).and_then(|l| l.get("color").filter(|c| c.truthy()).and_then(Value::as_str).map(str::to_string));
         self.battery_theme = match BatteryTheme::from_json(theme_text) {
             Ok(t) => Some(t.with_light(item_light("battery").as_deref())),
@@ -345,13 +397,14 @@ impl Live {
         self.badges = (|| {
             let mut glyphs = self.glyphs_of("layout")?;
             let theme = badge_theme(theme_text, &cfg)?;
-            Some(Rc::new(match &self.art.window {
-                Some(window) => Badges::on_glass(&theme, &mut glyphs, self.dpi, window),
+            Some(Rc::new(match &self.art.codes {
+                Some(art) => Badges::with_art(&theme, &mut glyphs, self.dpi, art),
                 None => Badges::render(&theme, &mut glyphs, self.dpi),
             }))
         })();
         self.gpu_art = (|| {
-            let mask = GpuMask::load(&gpu::mask_path(env)?)?;
+            let own = self.art.mask.as_deref().and_then(GpuMask::load);
+            let mask = own.or_else(|| GpuMask::load(&gpu::mask_path(env)?))?;
             Some(Rc::new(GpuArt::new(mask, GpuColors::from_look(&look("gpu", theme)?)?)))
         })();
         if self.gpu_art.is_none() {
@@ -506,6 +559,19 @@ impl Live {
                         }
                     }
                 }
+                "cpu" | "memory" => {
+                    if let Some(art) = self.art.level(&key) {
+                        out.insert(key, Some(art.natural()));
+                    }
+                }
+                "audio" => {
+                    if let Some(art) = self.art.level("audio") {
+                        out.insert(key, Some(super::audio::picture_with(&art)));
+                    }
+                }
+                "gpu" if self.art.level("gpu").is_some() => {
+                    out.insert(key, self.art.level("gpu").map(|a| a.natural()));
+                }
                 "gpu" => {
                     out.insert(key, self.gpu_art.as_ref().map(|_| gpu::natural_picture(item.scale)));
                 }
@@ -520,7 +586,7 @@ impl Live {
                     out.insert(key, self.ping_art().map(|mut art| art.natural()));
                 }
                 "wifi" => {
-                    out.insert(key, wifi::picture_of(self.last.net.as_ref().map_or(&Art::Off, |f| &f.art), self.art.mana.is_some()));
+                    out.insert(key, self.wifi_picture());
                 }
                 "layout" => {
                     out.insert(key, self.badges.as_ref().filter(|_| dynamic.layout_answered).map(|b| b.natural_picture()));
@@ -621,7 +687,7 @@ impl Live {
             "apple" => Box::new(AppleItem::new(placed, slot, dpr, self.apple_svg.as_deref())),
             "power" => {
                 let theme = serde_json::from_str::<serde_json::Value>(&self.theme_text).ok()?;
-                Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref(), theme.get("foreground")?.as_str()?).with_skull(self.art.skull.as_deref()))
+                Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref(), theme.get("foreground")?.as_str()?).with_art(self.art.button.as_deref()))
             }
             "gap" => Box::new(GapItem::new(IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr))),
             "launcher" => {
@@ -653,17 +719,18 @@ impl Live {
         let item: Box<dyn Item> = match kind {
             "clock" => Box::new(ClockItem::with_face(placed, dpr, self.clock_face())),
             "date" => Box::new(DateItem::with_renderer(placed, dpr, self.date_rendering(), Box::new(env))),
-            "battery" => Box::new(BatteryItem::new(placed, dpr, self.battery_theme.clone()?, self.glyphs_of(kind)?, self.dpi).with_vessel(self.art.health.clone())),
+            "battery" => Box::new(BatteryItem::new(placed, dpr, self.battery_theme.clone()?, self.glyphs_of(kind)?, self.dpi).with_art(self.art.level(kind))),
             "gpu" => Box::new({
-                let split = self.cfg.as_ref().and_then(|c| c.items.iter().find(|i| i.kind.name() == "gpu")).is_none_or(|i| i.split);
-                GpuItem::new(picture, dpr, scale, self.gpu_art.clone()).split(split)
+                let split = self.item_cfg(kind).is_none_or(|i| i.split);
+                let art = self.art.level(kind).zip(look(kind).as_ref().and_then(GpuColors::from_look));
+                GpuItem::new(picture, dpr, scale, self.gpu_art.clone()).split(split).with_art(art)
             }),
             "cpu" | "memory" => {
                 let icons = self.sys_icons.as_ref()?;
                 let colors = SysColors::from_look(&look(kind)?)?;
-                if kind == "cpu" { Box::new(CpuItem::new(icons, &colors, placed, dpr)) } else { Box::new(MemoryItem::new(icons, &colors, placed, dpr)) }
+                if kind == "cpu" { Box::new(CpuItem::new(icons, &colors, placed, dpr).with_art(self.art.level(kind), &colors)) } else { Box::new(MemoryItem::new(icons, &colors, placed, dpr).with_art(self.art.level(kind), &colors)) }
             }
-            "audio" => Box::new(AudioItem::new(placed, dpr, self.audio_style.clone()?)),
+            "audio" => Box::new(AudioItem::new(placed, dpr, self.audio_style.clone()?).with_art(self.art.level(kind))),
             "layout" => Box::new(LayoutItem::new(placed, dpr, self.badges.as_ref()?)),
             "weather" => Box::new(WeatherItem::new(placed, dpr, self.weather_art.clone())),
             "telegram" => Box::new(TelegramItem::new(placed, dpr, self.telegram_art.clone())),
@@ -672,7 +739,7 @@ impl Live {
                 if let Some(family) = &self.wifi_family {
                     colors.font.clone_from(family);
                 }
-                Box::new(WifiItem::new(placed, dpr, colors, self.ethernet.clone()).with_vessel(self.art.mana.clone()))
+                Box::new(WifiItem::new(placed, dpr, colors, self.ethernet.clone()).with_art(self.art.level(kind), self.wifi_picture()).with_dbm(self.item_cfg(kind).is_none_or(|i| i.dbm)))
             }
             "ping" => {
                 Box::new(PingItem::new(self.ping_art()?, placed, dpr))

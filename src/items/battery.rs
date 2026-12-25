@@ -14,10 +14,12 @@ use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
-use super::art::{self, Vessel};
+use super::art::{self, LevelArt, Number, Show};
+use super::gpu::GpuColors;
 use super::{Feed, Item};
 use crate::data::power_menu::Mode as PowerMode;
 use crate::data::sysfs::{NoBattery, Reading};
+use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
 use super::clock::{picture_box, Placed, Raster};
@@ -27,11 +29,7 @@ const HEIGHT: f64 = 44.0;
 const UNIT: f64 = 44.0 / 30.0;
 const CASE_LEFT: f64 = 1.1;
 const BOLT_RIGHT: f64 = 23.6;
-const CASE_W: f64 = (BOLT_RIGHT - CASE_LEFT) * UNIT;
-/// The side of the vessel that may stand in the place of the case, in the middle of the canvas' height, and what it adds to the
-/// picture's width.
-pub const VESSEL: f64 = 42.0;
-pub const VESSEL_ROOM: f64 = VESSEL - CASE_W;
+pub const CASE_W: f64 = (BOLT_RIGHT - CASE_LEFT) * UNIT;
 /// A segment that is not lit.
 const DEAD: &str = "#23404a";
 /// y of the band edges of the bolt, bottom to top.
@@ -41,6 +39,52 @@ const BOLT_FRAME_COUNT: usize = 24;
 const BOLT_FRAME_MS: i64 = 100;
 /// The segments' y from the top (the colours come from the theme: accent `light`, then the window buttons' colours).
 const SEGMENT_Y: [&str; 4] = ["7.0", "11.5", "16.0", "20.5"];
+
+/// The room of a picture that stands in the place of the drawn case.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArtPlace {
+    /// its size, reference px
+    pub w: f64,
+    pub h: f64,
+    /// the number stands in the picture and not beside it
+    pub inside: bool,
+    /// the picture has no look of its own for the charger: the bolt is drawn over it
+    pub bolt: bool,
+}
+
+impl ArtPlace {
+    pub fn of(art: &LevelArt) -> ArtPlace {
+        let Picture { w, h, .. } = art.natural();
+        ArtPlace { w, h, inside: art.number == Number::Inside, bolt: !art.has_charging() }
+    }
+}
+
+impl BatteryTheme {
+    /// The height of the picture's canvas; everything on it is centred in it.
+    fn canvas(&self) -> f64 {
+        self.place.map_or(HEIGHT, |p| p.h.max(HEIGHT))
+    }
+
+    /// What of the picture's width is the case or what stands in its place.
+    fn icon_width(&self) -> f64 {
+        self.place.map_or(CASE_W, |p| p.w)
+    }
+
+    /// The left top corner of the drawn 44 px canvas of the case and its bolt: the bolt keeps its size in the middle of a picture.
+    fn case_at(&self) -> (f64, f64) {
+        const BOLT_MIDDLE: f64 = (16.2 - CASE_LEFT) * UNIT;
+        self.place.map_or((0.0, 0.0), |p| ((p.w / 2.0 - BOLT_MIDDLE).max(0.0), (self.canvas() - HEIGHT) / 2.0))
+    }
+
+    /// Where the case and the bolt are drawn, as the attribute of their group.
+    fn case_transform(&self) -> String {
+        let at = match self.case_at() {
+            (0.0, 0.0) => String::new(),
+            (x, y) => format!("translate({x:.3} {y:.3}) "),
+        };
+        format!("{at}scale({UNIT:.5}) translate({} 0)", -CASE_LEFT)
+    }
+}
 
 /// The theme tokens the battery picture uses (`sky_theme.THEME`; `light` may carry the item's own colour).
 #[derive(Clone, Debug, PartialEq)]
@@ -59,8 +103,8 @@ pub struct BatteryTheme {
     pub gap_inner: f64,
     /// `panel_font`, e.g. `Diablo 18`
     pub panel_font: String,
-    /// a vessel (`items::art`) stands in the place of the case and its segments
-    pub vessel: bool,
+    /// a picture of the collection (`items::art`) stands in the place of the case and its segments
+    pub place: Option<ArtPlace>,
 }
 
 impl BatteryTheme {
@@ -80,7 +124,7 @@ impl BatteryTheme {
             danger: s("danger")?,
             gap_inner: v.get("panel_gap_inner").and_then(|x| x.as_f64()).ok_or("theme.json: token `panel_gap_inner` missing")?,
             panel_font: s("panel_font")?,
-            vessel: false,
+            place: None,
         })
     }
 
@@ -128,8 +172,10 @@ pub struct Rendered {
     pub bolt: Option<Vec<String>>,
     /// `Battery: N% (Status)` and, when known, `\nHealth: N% of design capacity` (what the wrapper prints in `<tool>`)
     pub tooltip: String,
-    /// the picture's width in reference px (its height is 44)
+    /// the picture's width in reference px
     pub width: f64,
+    /// the number that stands over the animated bolt (inside a picture; else empty)
+    pub over: String,
 }
 
 impl Rendered {
@@ -287,9 +333,10 @@ fn animated_bolt(theme: &BatteryTheme, points: &[(f64, f64)], frame: usize) -> S
     )
 }
 
-fn bolt_layer_svg(theme: &BatteryTheme, width: f64, frame: usize) -> String {
+fn bolt_layer_svg(theme: &BatteryTheme, width: f64, frame: usize, over: &str) -> String {
     let bolt = animated_bolt(theme, &bolt_points(), frame);
-    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.3}\" height=\"44\" viewBox=\"0 0 {width:.3} 44\"><g transform=\"scale({UNIT:.5}) translate({left} 0)\">{bolt}</g></svg>", left = -CASE_LEFT)
+    let (h, at) = (theme.canvas(), theme.case_transform());
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.3}\" height=\"{h}\" viewBox=\"0 0 {width:.3} {h}\"><g transform=\"{at}\">{bolt}</g>{over}</svg>")
 }
 
 /// How many of the four segments are lit, from the bottom, by quarters: 1..=25 % one, 26..=50 two, 51..=75 three, 76+ four,
@@ -331,23 +378,56 @@ impl Pen<'_> {
         }
     }
 
+    fn inside(&self) -> bool {
+        self.theme.place.is_some_and(|p| p.inside)
+    }
+
+    /// The number: over a picture it is nearly white in a dark edge, for the liquid behind it has a colour of its own.
+    fn number(&self, paths: &str, colour: &str, scale: f64) -> String {
+        if !self.inside() {
+            return format!("<g fill=\"{colour}\">{paths}</g>");
+        }
+        format!("<g fill=\"{EDGE_DARK}\" stroke=\"{EDGE_DARK}\" stroke-width=\"{:.3}\" stroke-linejoin=\"round\">{paths}</g><g fill=\"{INSIDE}\">{paths}</g>", 4.0 / scale)
+    }
+
+    /// The number of the reading, or what stands in its place at 100 %.
+    fn digits(&self, glyphs: &mut Glyphs, state: &State<'_>) -> String {
+        let State { pct, digits, colour, .. } = *state;
+        let t = self.theme;
+        if pct >= 100 {
+            // «MAX» of a maxed-out Diablo attribute, smaller, exactly in the place of the two digits (owner 18.12)
+            let room = glyphs.tabular_width(2, self.scale, DIGIT_GAP);
+            let scale = self.scale * (room / glyphs.text_width(FULL, self.scale)).min(1.0);
+            let baseline = (t.canvas() + glyphs.cap() * scale) / 2.0;
+            let paths: String = glyphs.text_paths(FULL, self.x, baseline, scale).iter().map(PlacedPath::svg).collect();
+            self.number(&paths, colour, scale)
+        } else {
+            // in a picture one digit stands in its middle, not at the place of the tens
+            let cells = if self.inside() { digits.len() } else { 2 };
+            let x = self.x + (glyphs.tabular_width(2, self.scale, DIGIT_GAP) - glyphs.tabular_width(cells, self.scale, DIGIT_GAP)) / 2.0;
+            let at = TabularAt { x, baseline: self.baseline, gap: DIGIT_GAP, cells: Some(cells), align_right: false };
+            let paths: String = glyphs.tabular_paths(digits, at, self.scale).iter().map(PlacedPath::svg).collect();
+            self.number(&paths, colour, self.scale)
+        }
+    }
+
     /// `write_icon`: one picture, every state on the same canvas.
     fn icon(&self, glyphs: &mut Glyphs, state: &State<'_>, hide_digits: bool, bolt_paint: BoltPaint) -> String {
-        let State { pct, plugged, digits, colour } = *state;
+        let State { pct, plugged, .. } = *state;
         let lit = lit_segments(pct);
         let t = self.theme;
         let case = format!(
             "<g fill=\"none\" stroke=\"{}\" stroke-width=\"1.8\" stroke-linejoin=\"round\"><rect x=\"2\" y=\"4\" width=\"16\" height=\"22\" rx=\"2\"/><path d=\"M7 4V2h6v2\"/></g>",
             t.text
         );
-        let case = if t.vessel { String::new() } else { case };
+        let case = if t.place.is_some() { String::new() } else { case };
         let mut bars = String::new();
-        for (index, y) in SEGMENT_Y.iter().enumerate().filter(|_| !t.vessel) {
+        for (index, y) in SEGMENT_Y.iter().enumerate().filter(|_| t.place.is_none()) {
             let on = index >= 4 - lit;
             bars.push_str(&format!("<rect x=\"5\" y=\"{y}\" width=\"10\" height=\"3\" rx=\".7\" fill=\"{}\"/>", if on { self.segment_colour(index) } else { DEAD }));
         }
         let mut bolt = String::new();
-        if plugged {
+        if plugged && t.place.is_none_or(|p| p.bolt) {
             let points = bolt_points();
             bolt = match bolt_paint {
                 BoltPaint::Absent => String::new(),
@@ -356,28 +436,22 @@ impl Pen<'_> {
                 BoltPaint::Animated(frame) => animated_bolt(t, &points, frame),
             };
         }
-        let number = if hide_digits {
-            String::new()
-        } else if pct >= 100 {
-            // «MAX» of a maxed-out Diablo attribute, smaller, exactly in the place of the two digits (owner 18.12)
-            let room = glyphs.tabular_width(2, self.scale, DIGIT_GAP);
-            let scale = self.scale * (room / glyphs.text_width(FULL, self.scale)).min(1.0);
-            let baseline = (HEIGHT + glyphs.cap() * scale) / 2.0;
-            let paths: String = glyphs.text_paths(FULL, self.x, baseline, scale).iter().map(PlacedPath::svg).collect();
-            format!("<g fill=\"{colour}\">{paths}</g>")
-        } else {
-            let at = TabularAt { x: self.x, baseline: self.baseline, gap: DIGIT_GAP, cells: Some(2), align_right: false };
-            let paths: String = glyphs.tabular_paths(digits, at, self.scale).iter().map(PlacedPath::svg).collect();
-            format!("<g fill=\"{colour}\">{paths}</g>")
-        };
+        let number = if hide_digits { String::new() } else { self.digits(glyphs, state) };
         format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"44\" viewBox=\"0 0 {w:.3} 44\"><g transform=\"scale({UNIT:.5}) translate({left} 0)\">{case}{bars}{bolt}</g>{number}{mark}</svg>",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"{h}\" viewBox=\"0 0 {w:.3} {h}\"><g transform=\"{at}\">{case}{bars}{bolt}</g>{number}{mark}</svg>",
             w = self.width,
-            left = -CASE_LEFT,
+            h = t.canvas(),
+            at = t.case_transform(),
             mark = self.mark,
         )
     }
 }
+
+/// The number inside a picture and its edge.
+const INSIDE: &str = "#fff6de";
+const EDGE_DARK: &str = "#0c0806";
+/// The part of a picture's width the number inside it may take.
+const INSIDE_PART: f64 = 0.66;
 
 /// What stands in the place of the digits at 100 %.
 const FULL: &str = "MAX";
@@ -424,11 +498,16 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
 
     // a font setting without a size gives the size the panel's own theme has, not invisible digits
     let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0);
-    let scale = em_px / f64::from(glyphs.em());
-    let icon_w = CASE_W + if theme.vessel { VESSEL_ROOM } else { 0.0 };
-    let x = icon_w + theme.gap_inner;
-    let digits_end = x + glyphs.tabular_width(2, scale, DIGIT_GAP);
-    let baseline = (HEIGHT + glyphs.cap() * scale) / 2.0;
+    let mut scale = em_px / f64::from(glyphs.em());
+    let icon_w = theme.icon_width();
+    let (x, digits_end) = if theme.place.is_some_and(|p| p.inside) {
+        scale = scale.min(INSIDE_PART * icon_w / glyphs.tabular_width(2, 1.0, 0.0));
+        ((icon_w - glyphs.tabular_width(2, scale, DIGIT_GAP)) / 2.0, icon_w)
+    } else {
+        let x = icon_w + theme.gap_inner;
+        (x, x + glyphs.tabular_width(2, scale, DIGIT_GAP))
+    };
+    let baseline = (theme.canvas() + glyphs.cap() * scale) / 2.0;
     let mode = mode.filter(|m| *m != PowerMode::Auto);
     let mark = mode.map_or_else(String::new, |m| mark_svg(theme, glyphs, m, digits_end + MARK_GAP, baseline - glyphs.cap() * scale - MARK_RISE));
     let width = digits_end + if mode.is_some() { MARK_ROOM } else { 0.0 };
@@ -440,6 +519,7 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
     let base = filling.then(|| pen.icon(glyphs, &state, false, BoltPaint::Absent));
     let bolt = filling.then(|| (0..BOLT_FRAME_COUNT).map(|frame| pen.icon(glyphs, &state, false, BoltPaint::Animated(frame))).collect());
     let off = blink.then(|| pen.icon(glyphs, &state, true, BoltPaint::Steady));
+    let over = if filling && pen.inside() { pen.digits(glyphs, &state) } else { String::new() };
     let health = reading.health.map(|h| format!("\nHealth: {h}% of design capacity")).unwrap_or_default();
     let mode = if blink {
         Mode::Blink
@@ -448,13 +528,16 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
     } else {
         Mode::Steady
     };
-    Rendered { mode, steady, base, off, bolt, tooltip: format!("Battery: {shown}% ({}){health}", reading.status), width }
+    Rendered { mode, steady, base, off, bolt, tooltip: format!("Battery: {shown}% ({}){health}", reading.status), width, over }
 }
 
 /// The width of the picture without the mark of a power mode, reference px: every charge has it.
 pub fn natural_width(theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> f64 {
+    let icon_w = theme.icon_width();
+    if theme.place.is_some_and(|p| p.inside) {
+        return icon_w;
+    }
     let scale = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0) / f64::from(glyphs.em());
-    let icon_w = CASE_W + if theme.vessel { VESSEL_ROOM } else { 0.0 };
     icon_w + theme.gap_inner + glyphs.tabular_width(2, scale, DIGIT_GAP)
 }
 
@@ -516,13 +599,14 @@ impl Pictures {
 
 /// Crop the prepared animation to the bolt's device-pixel rectangle. Both opacity variants
 /// share the same bounds; the case and digits live in one static pixmap.
-fn bolt_crop(full: &Pixmap, svg_width: f64) -> (u32, u32, u32, u32) {
+fn bolt_crop(theme: &BatteryTheme, full: &Pixmap, svg_width: f64) -> (u32, u32, u32, u32) {
     let sx = f64::from(full.width()) / svg_width;
-    let sy = f64::from(full.height()) / HEIGHT;
-    let x0 = ((8.3 - CASE_LEFT) * UNIT * sx).floor().max(0.0) as u32;
-    let x1 = ((24.1 - CASE_LEFT) * UNIT * sx).ceil().min(f64::from(full.width())) as u32;
-    let y0 = (UNIT * sy).floor().max(0.0) as u32;
-    let y1 = (27.2 * UNIT * sy).ceil().min(f64::from(full.height())) as u32;
+    let sy = f64::from(full.height()) / theme.canvas();
+    let (left, top) = theme.case_at();
+    let x0 = ((left + (8.3 - CASE_LEFT) * UNIT) * sx).floor().max(0.0) as u32;
+    let x1 = ((left + (24.1 - CASE_LEFT) * UNIT) * sx).ceil().min(f64::from(full.width())) as u32;
+    let y0 = ((top + UNIT) * sy).floor().max(0.0) as u32;
+    let y1 = ((top + 27.2 * UNIT) * sy).ceil().min(f64::from(full.height())) as u32;
     (x0, y0, x1, y1)
 }
 
@@ -551,7 +635,7 @@ pub struct BatteryItem {
     pictures: Option<Pictures>,
     pick: Pick,
     lit: bool,
-    vessel: Option<Rc<Vessel>>,
+    art: Option<(Rc<LevelArt>, GpuColors)>,
 }
 
 impl BatteryItem {
@@ -559,13 +643,14 @@ impl BatteryItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false, vessel: None }
+        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false, art: None }
     }
 
-    /// The vessel in the place of the case (`None`: the case).
-    pub fn with_vessel(mut self, vessel: Option<Rc<Vessel>>) -> BatteryItem {
-        self.theme.vessel = vessel.is_some();
-        self.vessel = vessel;
+    /// A picture of the collection in the place of the case (`None`: the case).
+    pub fn with_art(mut self, art: Option<Rc<LevelArt>>) -> BatteryItem {
+        self.theme.place = art.as_deref().map(ArtPlace::of);
+        let colours = GpuColors::of([&self.theme.danger, &self.theme.warning, &self.theme.success, &self.theme.light], &self.theme.muted);
+        self.art = art.zip(colours);
         self
     }
 
@@ -589,7 +674,7 @@ impl BatteryItem {
             return None;
         }
         let same_pictures = match (&new, &self.rendered) {
-            // (the digits say every percent, so a new level of the vessel is a new text too)
+            // (the digits say every percent, so a new level of the picture is a new text too)
             (Some(n), Some(o)) => (&n.steady, &n.base, &n.off, &n.bolt, n.mode) == (&o.steady, &o.base, &o.off, &o.bolt, o.mode),
             _ => false,
         };
@@ -606,11 +691,12 @@ impl BatteryItem {
     fn rasterise(&self, r: &Rendered) -> Option<Pictures> {
         let one = |svg: &str| {
             let mut full = self.raster_of.svg(svg)?;
-            if let Some(vessel) = &self.vessel {
-                let px = f64::from(full.height()) / HEIGHT;
-                let level = self.reading.as_ref().map_or(0.0, |r| r.pct as f64 / 100.0);
-                let glass = vessel.filled(level, (VESSEL * px).round() as u32)?;
-                full = art::under(&full, &glass, (0, ((HEIGHT - VESSEL) / 2.0 * px).round() as i32))?;
+            if let Some(((art, colours), place)) = self.art.as_ref().zip(self.theme.place) {
+                let px = f64::from(full.height()) / self.theme.canvas();
+                let level = |r: &Reading| r.pct as f64 / 100.0;
+                let show = self.reading.as_ref().map_or(Show::None, |r| if r.plugged { Show::Charging(level(r)) } else { Show::Level(level(r)) });
+                let picture = art.drawn(show, colours, (place.w * px).round() as u32, (place.h * px).round() as u32)?;
+                full = art::under(&full, &picture, (0, ((self.theme.canvas() - place.h) / 2.0 * px).round() as i32))?;
             }
             let compact = crate::render::vector::fade(&full, crate::wayland::input::opacity(false));
             Some(Prepared { full, compact })
@@ -619,10 +705,10 @@ impl BatteryItem {
         let (mut bolt, mut bolt_frame) = (Vec::new(), Vec::new());
         let mut bolt_origin = (0, 0);
         if let Some(frames) = &r.bolt {
-            let crop = bolt_crop(&steady.full, r.width);
+            let crop = bolt_crop(&self.theme, &steady.full, r.width);
             bolt_origin = (crop.0 as i32, crop.1 as i32);
             for frame in 0..frames.len() {
-                let full = crop_pixmap(&self.raster_of.svg(&bolt_layer_svg(&self.theme, r.width, frame))?, crop)?;
+                let full = crop_pixmap(&self.raster_of.svg(&bolt_layer_svg(&self.theme, r.width, frame, &r.over))?, crop)?;
                 match bolt.iter().position(|p: &Prepared| p.full.data() == full.data()) {
                     Some(same) => bolt_frame.push(same),
                     None => {
@@ -948,7 +1034,7 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
         let pictures = it.rasterise(&rendered).expect("prepared pictures");
         let (x0, y0) = pictures.bolt_origin;
         for frame in 0..BOLT_FRAME_COUNT {
-            let full = it.raster_of.svg(&bolt_layer_svg(&it.theme, rendered.width, frame)).expect("full bolt layer");
+            let full = it.raster_of.svg(&bolt_layer_svg(&it.theme, rendered.width, frame, &rendered.over)).expect("full bolt layer");
             let cropped = &pictures.bolt_layer(frame).expect("layer").full;
             let box_end = (x0 + cropped.width() as i32, y0 + cropped.height() as i32);
             for y in 0..full.height() as i32 {

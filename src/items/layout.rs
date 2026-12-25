@@ -21,6 +21,7 @@ use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
+use super::art::CodeArt;
 use super::{Feed, Item};
 use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
@@ -137,13 +138,30 @@ fn glass_letters(name: &str, theme: &BadgeTheme, glyphs: &mut Glyphs, dpi: f64) 
     )
 }
 
+/// The code in the middle of a picture of `size`.
+fn code_over(name: &str, theme: &BadgeTheme, glyphs: &mut Glyphs, dpi: f64, (width, height): (f64, f64)) -> String {
+    let widest = NAMES.iter().map(|n| glyphs.text_width(n, 1.0)).fold(1.0, f64::max);
+    let scale = (glyphs.em_px(&theme.panel_font, dpi).unwrap_or(0.0) / f64::from(glyphs.em())).min(0.74 * width / widest);
+    let (x, baseline) = ((width - glyphs.text_width(name, scale)) / 2.0, (height + glyphs.cap() * scale) / 2.0);
+    let letters: String = glyphs.text_paths(name, x, baseline, scale).iter().map(|p| p.svg()).collect();
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\">\
+         <g fill=\"{GLASS_EDGE}\" stroke=\"{GLASS_EDGE}\" stroke-width=\"{:.3}\" stroke-linejoin=\"round\">{letters}</g><g fill=\"{ON_GLASS}\">{letters}</g></svg>",
+        4.0 / scale
+    )
+}
+
 /// The three pictures `sky-layout-badges` draws (G2-062), as SVG texts, drawn once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Badges {
     svgs: [String; 3],
     width: f64,
+    /// the canvas' height, reference px
+    height: f64,
     /// the window behind each letter, in the colour of its language
     windows: Option<[Pixmap; 3]>,
+    /// the picture of each language behind its code
+    pictures: Option<[Pixmap; 3]>,
 }
 
 impl Badges {
@@ -153,7 +171,7 @@ impl Badges {
         let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(0.0);
         let scale = em_px / f64::from(glyphs.em());
         let ink = NAMES.iter().map(|n| glyphs.text_width(n, scale)).fold(f64::NEG_INFINITY, f64::max);
-        Badges { svgs, width: ink + 2.0 * (theme.gap_inner + FRAME), windows: None }
+        Badges { svgs, width: ink + 2.0 * (theme.gap_inner + FRAME), height: BADGE_CANVAS, windows: None, pictures: None }
     }
 
     /// The codes on stained glass: each letter in a `window` (grey) of its language's colour.
@@ -162,11 +180,33 @@ impl Badges {
             let colour = crate::theme::parse_hex(theme.colour(n)).map_or([128; 3], |c| [c.0, c.1, c.2]);
             super::art::tinted(window, colour)
         });
-        Badges { svgs: NAMES.map(|n| glass_letters(n, theme, glyphs, dpi)), width: 2.0 * PANE + PANE_GAP, windows: Some(windows) }
+        Badges { svgs: NAMES.map(|n| glass_letters(n, theme, glyphs, dpi)), width: 2.0 * PANE + PANE_GAP, height: BADGE_CANVAS, windows: Some(windows), pictures: None }
+    }
+
+    /// A picture for each language, `height` reference px high, with its code over it (`letters`) or without.
+    pub fn on_pictures(theme: &BadgeTheme, glyphs: &mut Glyphs, dpi: f64, pictures: &[Pixmap; 3], height: f64, letters: bool) -> Badges {
+        let width = (height * f64::from(pictures[0].width()) / f64::from(pictures[0].height())).round();
+        let svgs = NAMES.map(|n| if letters { code_over(n, theme, glyphs, dpi, (width, height)) } else { String::new() });
+        Badges { svgs, width, height, windows: None, pictures: Some(pictures.clone()) }
+    }
+
+    /// What the collection has for this item.
+    pub fn with_art(theme: &BadgeTheme, glyphs: &mut Glyphs, dpi: f64, art: &CodeArt) -> Badges {
+        match art {
+            CodeArt::Glass(window) => Badges::on_glass(theme, glyphs, dpi, window),
+            CodeArt::Codes { pictures, letters, height } => Badges::on_pictures(theme, glyphs, dpi, pictures, *height, *letters),
+        }
     }
 
     /// The picture of `NAMES[i]` at the size `raster` makes.
-    fn picture(&self, i: usize, raster: &Raster) -> Option<Pixmap> {
+    fn picture(&self, i: usize, raster: &Raster, (w, h): (u32, u32)) -> Option<Pixmap> {
+        if let Some(pictures) = &self.pictures {
+            let picture = super::art::sized(&pictures[i], w, h)?;
+            if self.svgs[i].is_empty() {
+                return Some(picture);
+            }
+            return super::art::under(&raster.svg(&self.svgs[i])?, &picture, (0, 0));
+        }
         let letters = raster.svg(&self.svgs[i])?;
         let Some(windows) = &self.windows else { return Some(letters) };
         let px = f64::from(letters.width()) / self.width;
@@ -193,7 +233,7 @@ impl Badges {
     /// 84.8 -> 84: the sizes of the 0.6 pictures at DPR 1.4, which equal the natural size). The layout input of `Scene::build` (the
     /// item scale is applied by the layout, LAY-006: `.svg`).
     pub fn natural_picture(&self) -> Picture {
-        Picture { w: self.width.trunc(), h: BADGE_CANVAS, svg: true }
+        Picture { w: self.width.trunc(), h: self.height, svg: true }
     }
 }
 
@@ -216,7 +256,7 @@ impl LayoutItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
         let raster = Raster::new(&art, dpr);
-        let pictures = std::array::from_fn(|i| badges.picture(i, &raster));
+        let pictures = std::array::from_fn(|i| badges.picture(i, &raster, (bounds.width() as u32, bounds.height() as u32)));
         LayoutItem { bounds, pictures, code: None, lit: false, shown: None }
     }
 

@@ -2,8 +2,11 @@
 //! `Memory: USED of TOTAL MB (P%)`, click = btop (2.1b, [`CLICK_COMMAND`]). Data: `data::proc::Sampler` every 2 s (used =
 //! `MemTotal - MemAvailable`). Same picture rules as the cpu item ([`super::sysicons`]).
 
+use std::rc::Rc;
+
 use tiny_skia::Pixmap;
 
+use super::art::LevelArt;
 use super::{Feed, Item};
 use super::clock::Placed;
 use super::sysicons::{BandIcon, Kind, SysColors, SysIcons};
@@ -41,6 +44,14 @@ impl MemoryItem {
     /// The picture on screen now (premultiplied RGBA, before the item's opacity), for tests and the oracle comparison.
     pub fn drawn(&self) -> Option<&Pixmap> {
         self.icon.picture()
+    }
+}
+
+impl MemoryItem {
+    /// A picture of the collection in the place of the drawn icon (`None`: the drawn one).
+    pub fn with_art(mut self, art: Option<Rc<LevelArt>>, colors: &SysColors) -> MemoryItem {
+        self.icon = self.icon.with_art(art, colors);
+        self
     }
 }
 

@@ -354,10 +354,19 @@ fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<
             only("split", "gpu")?;
             Value::Bool(parse_bool(val).or_else(fail)?)
         }
-        "art" => {
-            if !items[idx].get("kind").and_then(Value::as_str).is_some_and(|k| crate::items::art::KINDS.contains(&k)) {
-                return fail(format!("art is only for {}", crate::items::art::KINDS.join(", ")));
+        // an id of the collection (`items::art`), or `drawn`; whether its folder is there is known to the panel, not to the settings
+        "picture" => {
+            use crate::items::art;
+            if !items[idx].get("kind").and_then(Value::as_str).is_some_and(|k| art::KINDS.contains(&k)) {
+                return fail(format!("picture is only for {}", art::KINDS.join(", ")));
             }
+            if !art::is_id(val) {
+                return fail(format!("picture is the name of a folder of the collection or `{}`, not {}", art::DRAWN, py_str_repr(val)));
+            }
+            Value::Str(val.into())
+        }
+        "dbm" => {
+            only("dbm", "wifi")?;
             Value::Bool(parse_bool(val).or_else(fail)?)
         }
         "sky" => {
@@ -1246,17 +1255,21 @@ mod tests {
     }
 
     #[test]
-    fn the_drawn_icon_comes_back_by_the_art_setting_of_the_items_that_have_a_picture() {
+    fn the_picture_of_an_icon_is_an_id_of_the_collection_and_the_drawn_one_is_not_written() {
         let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
         let mut d = Value::Object(Vec::new());
-        let set = |d: &mut Value, target: &str, val: &str| handle_set(d, &[(format!("item.{target}.art"), val.to_string())], &env);
+        let set = |d: &mut Value, target: &str, prop: &str, val: &str| handle_set(d, &[(format!("item.{target}.{prop}"), val.to_string())], &env);
         for kind in crate::items::art::KINDS {
-            let Ok(cfg) = set(&mut d, kind, "false") else { panic!("{kind} takes it") };
-            assert!(cfg.items.iter().all(|i| i.art == (i.kind.name() != kind)));
-            let Ok(back) = set(&mut d, kind, "true") else { panic!("back on") };
-            assert!(back.items.iter().all(|i| i.art));
+            let Ok(cfg) = set(&mut d, kind, "picture", "flask-2") else { panic!("{kind} takes it") };
+            assert!(cfg.items.iter().all(|i| i.picture.as_deref() == (i.kind.name() == kind).then_some("flask-2")));
+            let Ok(back) = set(&mut d, kind, "picture", "drawn") else { panic!("back") };
+            assert!(back.items.iter().all(|i| i.picture.is_none()));
         }
-        assert!(set(&mut d, "clock", "false").is_err() && set(&mut d, "wifi", "maybe").is_err());
+        assert!(set(&mut d, "clock", "picture", "flask").is_err());
+        assert!(set(&mut d, "wifi", "picture", "../flask").is_err() && set(&mut d, "wifi", "picture", "").is_err());
+        let Ok(cfg) = set(&mut d, "wifi", "dbm", "false") else { panic!("the Wi-Fi item takes it") };
+        assert!(cfg.items.iter().all(|i| i.dbm == (i.kind.name() != "wifi")));
+        assert!(set(&mut d, "ping", "dbm", "false").is_err());
     }
 
     #[test]

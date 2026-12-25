@@ -4,8 +4,11 @@
 //! A pass that measured nothing (the sampler's first) leaves the picture as it was and the tooltip empty.
 //! The picture is the SVG of `sysicons.py` (see [`super::sysicons`]), rasterised once per level.
 
+use std::rc::Rc;
+
 use tiny_skia::Pixmap;
 
+use super::art::LevelArt;
 use super::{Feed, Item};
 use super::clock::Placed;
 use super::sysicons::{BandIcon, Kind, SysColors, SysIcons};
@@ -63,6 +66,14 @@ impl CpuItem {
     /// The picture on screen now (premultiplied RGBA, before the item's opacity), for tests and the oracle comparison.
     pub fn drawn(&self) -> Option<&Pixmap> {
         self.icon.picture()
+    }
+}
+
+impl CpuItem {
+    /// A picture of the collection in the place of the drawn icon (`None`: the drawn one).
+    pub fn with_art(mut self, art: Option<Rc<LevelArt>>, colors: &SysColors) -> CpuItem {
+        self.icon = self.icon.with_art(art, colors);
+        self
     }
 }
 

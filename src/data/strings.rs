@@ -16,6 +16,7 @@ const LANGUAGES: [&str; 3] = ["en", "ua", "ru"];
 pub struct Strings {
     chosen: HashMap<String, String>,
     english: HashMap<String, String>,
+    lang: &'static str,
 }
 
 fn dictionary(text: &str) -> HashMap<String, String> {
@@ -38,12 +39,17 @@ impl Strings {
         let data = env("XDG_DATA_HOME").filter(|s| !s.is_empty()).map_or_else(|| home.join(".local/share"), PathBuf::from);
         let lang = language(&config);
         let chosen = if lang == "en" { HashMap::new() } else { std::fs::read_to_string(data.join(format!("sky-desktop/strings/{lang}.json"))).map(|t| dictionary(&t)).unwrap_or_default() };
-        Strings { chosen, english: dictionary(EN) }
+        Strings { chosen, english: dictionary(EN), lang }
     }
 
     /// English only (tests, pictures).
     pub fn english() -> Strings {
-        Strings { chosen: HashMap::new(), english: dictionary(EN) }
+        Strings { chosen: HashMap::new(), english: dictionary(EN), lang: "en" }
+    }
+
+    /// The language chosen (`en`, `ua`, `ru`).
+    pub fn language(&self) -> &'static str {
+        self.lang
     }
 
     /// `t(key)`.
