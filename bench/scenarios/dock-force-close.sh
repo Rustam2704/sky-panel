@@ -1,6 +1,6 @@
 # dock-force-close (owner 24.12.2026: a program that does not answer "Close" is ended from the panel; 25.12: by a red button left
 # of the close button of a row of the window list, not by a menu entry): real pointer and touch events.
-# A: one window; the slot's menu has no such entry; the pointer opens the list, a click on the row's red button ends the window's
+# A: one window; the slot's row of buttons has no such button; the pointer opens the list, a click on the row's red button ends the window's
 # process by SIGKILL, nothing is asked of the window. B: two windows; the button of the first row ends that window's program only,
 # and the list stays with the other row. C: by touch; a held finger opens the list of the window that is left, a tap on the red
 # button ends its program and the list goes with its last row.
@@ -70,8 +70,7 @@ run_scenario() {
     start_window rust-bench-a; pid_a=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
     slot_position || return 1
     n=$(log_n); finput right "$sx" "$sy"; sleep 1
-    expect_ev "$n" 'event=dock-win window=Menu state=open .* entries=".*Close"$' 1 'A: the menu of the slot ends with Close' || rc=1
-    expect_ev "$n" 'event=dock-win window=Menu state=open .*Force close' 0 'A: the menu of the slot has no Force close' || rc=1
+    expect_ev "$n" 'event=dock-win window=Menu state=open .* entries="New\|Unpin\|CLOSE ALL"$' 1 'A: the buttons of the slot are New, the pin and CLOSE ALL: none of them ends a program by force' || rc=1
     finput left 700 600; sleep 1
     hover_list 1
     expect_ev "$n" 'event=dock-win window=List state=open .* rows=1 held=no' 1 'A: the list of the one window opened for the pointer' || rc=1

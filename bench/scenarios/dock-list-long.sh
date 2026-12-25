@@ -1,5 +1,7 @@
 # dock-list-long (P475 P12-12): a program with more windows than the screen has room for. The list is as tall as the screen allows
 # (whole rows, 8 px free at the end), the wheel moves it by rows, a click on the first visible row brings up THAT row's window.
+# Owner 25.12.2026 ("a press that is held and dragged scrolls"): the list a held finger opened follows a finger dragged over its
+# rows, a row for each row's height, the drag activates nothing, and a tap then brings up the window of the row under it.
 # Screenshots go to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-dock-list-long-out).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x480 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/state.sh"
@@ -77,7 +79,24 @@ run_scenario() {
     expect_ev "$n" 'event=dock-request action=activate ' 1 'step 3: one activate request' || rc=1
     active=$(kwin_print active 'print("@TAG@ " + (workspace.activeWindow ? workspace.activeWindow.caption : "none"))')
     if [[ $active == *rust-bench-3 ]]; then echo 'OK   step 3: the third window is active'; else echo "FAIL step 3: active is [$active], not rust-bench-3"; rc=1; fi
-    for i in L1-top L2-scrolled; do cp "$PANEL_BENCH_DIR/$i.png" "$out/$i.png" || rc=1; done
+    finput move 700 300; sleep 1.5
+
+    echo 'STEP 4: a finger held on the slot opens the list, dragged three rows up it scrolls three rows and activates nothing'
+    n=$(log_n); finput tap "$sx" "$sy" 900; sleep 1
+    expect_ev "$n" "event=dock-win window=List state=open .* rows=$count held=yes" 1 'step 4: the held finger opened the list' || rc=1
+    placed_position || return 1
+    h=$(ev_since "$n" | grep -a 'event=dock-win window=List state=placed ' | tail -1 | sed -nE 's/.* size=[0-9]+x([0-9]+).*/\1/p')
+    if [[ $h =~ ^[0-9]+$ ]] && (( Y + h <= 480 - 8 && (h - 89) % 36 == 0 && h >= 89 + 36 * 4 )); then echo "OK   step 4: $h px: whole rows and the row of buttons, inside the screen"
+    else echo "FAIL step 4: the held list is '$h' px high from $Y on a screen of 480"; rc=1; fi
+    n=$(log_n); finput swipe "$((X + 100))" "$((Y + 23 + 108))" "$((X + 100))" "$((Y + 23))" 600; sleep 1
+    shotm L3-dragged
+    expect_ev "$n" 'event=dock-request ' 0 'step 4: the drag asked nothing of any window' || rc=1
+    expect_ev "$n" 'event=dock-win window=List state=closed' 0 'step 4: and the list stays' || rc=1
+    n=$(log_n); finput tap "$((X + 100))" "$((Y + 23))" 80; sleep 1.5
+    expect_ev "$n" 'event=dock-request action=activate ' 1 'step 4: a tap on the first visible row: one activate request' || rc=1
+    active=$(kwin_print active4 'print("@TAG@ " + (workspace.activeWindow ? workspace.activeWindow.caption : "none"))')
+    if [[ $active == *rust-bench-4 ]]; then echo 'OK   step 4: the fourth window is active: the list had moved three rows'; else echo "FAIL step 4: active is [$active], not rust-bench-4"; rc=1; fi
+    for i in L1-top L2-scrolled L3-dragged; do cp "$PANEL_BENCH_DIR/$i.png" "$out/$i.png" || rc=1; done
     panel_alive || { echo PANEL_DEAD; rc=1; }
     return "$rc"
 }

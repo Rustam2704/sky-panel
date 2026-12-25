@@ -2,10 +2,10 @@
 # windows"): real touch events on the REAL sky-panel in the bench KWin.
 # A finger that rests for half a second is the right button of touch. A: on an empty place of the bar it opens the panel's menu, and
 # a tap on the menu's entry runs it. B: on an item it opens the same menu and the item is not clicked. C: on a launcher without a
-# window it opens the menu of the slot. D: on a slot with a window it opens the list of the slot's windows, and the list stays when
-# the finger is lifted. E: a tap on a row activates the window and ends the list. F: a tap on another program ends the list. G: a tap
-# on the bar ends the list. H: a short tap still clicks. I: a finger that moves is not held. J: a finger still drags an icon of the
-# dock to another place.
+# window it opens the row of buttons of the slot. D: on a slot with a window it opens the list of the slot's windows with that row
+# under them (its buttons are pressed in `dock-bar`), and the list stays when the finger is lifted. E: a tap on a row activates the
+# window and ends the list. F: a tap on another program ends the list. G: a tap on the bar ends the list. H: a short tap still
+# clicks. I: a finger that moves is not held. J: a finger still drags an icon of the dock to another place.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/state.sh"
 P=rust-bench-pin; O=rust-bench-other
@@ -76,7 +76,7 @@ run_scenario() {
     slots || return 1
     hold "$ox" "$oy"
     expect_ev "$n" 'event=touch state=held ' 1 'C: the finger was held' || rc=1
-    expect_ev "$n" 'event=dock-win window=Menu state=open .* entries="New window' 1 'C: the menu of the slot opened' || rc=1
+    expect_ev "$n" 'event=dock-win window=Menu state=open .* size=312x46 entries="New\|Unpin"$' 1 'C: the row of buttons of the slot opened' || rc=1
     expect_ev "$n" 'event=dock-win window=List state=open' 0 'C: no list of no windows' || rc=1
     expect_ev "$n" 'event=dock-request ' 0 'C: nothing was started' || rc=1
     m=$(log_n); finput tap "$bx" "$by" 80; sleep 1
@@ -89,7 +89,7 @@ run_scenario() {
     hold "$px" "$py"
     expect_ev "$n" 'event=touch state=held ' 1 'D: the finger was held' || rc=1
     expect_ev "$n" 'event=dock-hold ' 1 'D: the slot was held' || rc=1
-    expect_ev "$n" 'event=dock-win window=List state=open .* rows=1 held=yes' 1 'D: the list of the window opened' || rc=1
+    expect_ev "$n" 'event=dock-win window=List state=open .* size=312x89 rows=1 held=yes' 1 'D: the list of the window opened, the row of buttons under it' || rc=1
     expect_ev "$n" 'event=dock-win window=Menu state=open' 0 'D: the menu of the slot did not' || rc=1
     expect_ev "$n" 'event=dock-request ' 0 'D: lifting the finger asked nothing of the window' || rc=1
     expect_ev "$n" 'event=dock-win window=List state=(closed|done)' 0 'D: the list stays when the finger is lifted' || rc=1
