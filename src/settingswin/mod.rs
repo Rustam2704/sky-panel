@@ -216,7 +216,7 @@ pub fn settings_main(args: &[String]) -> i32 {
     if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN") && !token.is_empty() { let _ = tx.send(token); }
     match wl::run_activated(|waker| {
         if let Ok(mut slot) = wake.lock() { *slot = Some(waker.clone()); }
-        Box::new(shell::Shell::with_options(Box::new(session::system_runner), waker, parsed.page, parsed.note.clone()))
+        Box::new(shell::Shell::with_options(Box::new(session::system_runner), waker, parsed.page, parsed.note.clone()).with_art(crate::items::art::dir(&|name| std::env::var(name).ok())))
     }, Some(rx)) {
         Ok(code) => code,
         Err(e) => {

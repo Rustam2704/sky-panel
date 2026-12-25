@@ -198,6 +198,8 @@ pub struct IconsPage {
     strings: Strings,
     /// the theme's colour of each language's letters: what an unset colour field shows
     layout_colours: std::collections::BTreeMap<String, [u8; 3]>,
+    /// the kinds of item whose picture is there (`items::art`)
+    pictured: Vec<&'static str>,
 }
 
 /// The backlight of the ASUS ScreenPad: with it the lower screen is the ScreenPad (`data::screens::name_key`).
@@ -238,7 +240,7 @@ impl IconsPage {
             let _ = sender.send(loader());
             wake();
         });
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours() }
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours(), pictured: Vec::new() }
     }
 
     pub fn woken(&mut self) {
@@ -251,6 +253,11 @@ impl IconsPage {
             }
         }
         if let Some(chooser) = &mut self.chooser { chooser.woken(); }
+    }
+
+    /// Looks which items have their picture in `dir`.
+    pub fn set_art_dir(&mut self, dir: Option<&std::path::Path>) {
+        self.pictured = art::KINDS.into_iter().filter(|kind| dir.is_some_and(|dir| art::is_there(dir, kind))).collect();
     }
 
     pub fn modal_open(&self) -> bool {
@@ -372,7 +379,7 @@ impl IconsPage {
         // the own item's fields (Icons:307-355): one stack, the rows keep their place
         let kind = sel.as_ref().map_or("", |s| models::kind_of(s)).to_string();
         // the picture in the place of the drawn icon, offered while its files are there
-        if art::dir(&|name| std::env::var(name).ok()).is_some_and(|dir| art::is_there(&dir, &kind)) {
+        if self.pictured.contains(&kind.as_str()) {
             label(g, y, &format!("{}:", self.strings.t("settings.art")));
             if let Some(v) = g.checkbox("icons.art", Rect::new(fx, y, 22.0, FIELD_H), sel.as_ref().is_none_or(models::art_of), form) {
                 self.session.set(&models::art_call(&key, v));

@@ -100,6 +100,8 @@ pub struct Shell {
     /// where the builds are installed: the window follows that folder
     #[cfg(feature = "update")]
     builds: Option<rustam_update::layout::Dirs>,
+    /// where the pictures of bar items live (`items::art`); `None`: the window offers no such choice
+    art_dir: Option<std::path::PathBuf>,
     page: Page,
     /// the Apply button's enabled state (`wasConfigurationChangedSignalSent`)
     pub apply_enabled: bool,
@@ -155,6 +157,7 @@ impl Shell {
         let _ = note;
         Shell {
             factory,
+            art_dir: None,
             page,
             waker,
             #[cfg(feature = "update")]
@@ -176,12 +179,22 @@ impl Shell {
             waker: std::sync::Arc::new(|| {}),
             updates_note: None,
             builds: Some(builds),
+            art_dir: None,
             page: Page::Updates(Box::new(page)),
             apply_enabled: false,
             seen_runs: 0,
             prompt: None,
             quit: false,
         }
+    }
+
+    /// The Icons page offers the pictures in `dir` for the items that have them there.
+    pub fn with_art(mut self, dir: Option<std::path::PathBuf>) -> Shell {
+        if let Page::Icons(page) = &mut self.page {
+            page.set_art_dir(dir.as_deref());
+        }
+        self.art_dir = dir;
+        self
     }
 
     pub fn current(&self) -> PageId {
@@ -197,6 +210,9 @@ impl Shell {
             #[cfg(feature = "update")]
             PageId::Updates => Page::Updates(Box::new(UpdatesPage::open(self.waker.clone(), self.updates_note.clone()))),
         };
+        if let Page::Icons(page) = &mut self.page {
+            page.set_art_dir(self.art_dir.as_deref());
+        }
         self.apply_enabled = false;
         self.seen_runs = 0;
     }
