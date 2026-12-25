@@ -52,22 +52,21 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 style.tabular_figures = true;
                 kit::text(ui, &mut pm, &level.to_string(), (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
             }
-            Draw::Mode { icon, plate, runs, enabled } => {
-                kit::plate(&mut pm, r, *plate, Look { enabled: *enabled, ..look }, &sky, dpr);
+            Draw::Mode { icon, plate, runs } => {
+                kit::plate(&mut pm, r, *plate, look, &sky, dpr);
                 let lit = if *plate == Plate::On { Lit::On } else { Lit::Dim };
-                let opacity = if *enabled { 1.0 } else { 0.5 };
                 match runs {
                     // the robot, an arrow, the mode it picked
                     Some(glyph) => {
                         let picked = RowIcon { chosen: None, auto: *glyph, badge: None, off: false };
                         let half = STATE_ICON / 2.0 + 10.0;
                         let centre = r.0 + r.2 / 2.0;
-                        kit::state_picture(ui, &mut pm, (centre - 2.0 * half, r.1, 2.0 * half - 8.0, r.3), icon, lit, opacity, dpr);
-                        kit::state_picture(ui, &mut pm, (centre + 8.0, r.1, 2.0 * half - 8.0, r.3), &picked, lit, opacity, dpr);
+                        kit::state_picture(ui, &mut pm, (centre - 2.0 * half, r.1, 2.0 * half - 8.0, r.3), icon, lit, 1.0, dpr);
+                        kit::state_picture(ui, &mut pm, (centre + 8.0, r.1, 2.0 * half - 8.0, r.3), &picked, lit, 1.0, dpr);
                         let style = kit::style(ui, BODY_PT, sky.light, dpr);
                         kit::text(ui, &mut pm, "→", (centre - 8.0, r.1, 16.0, r.3), Align::Centre, &style);
                     }
-                    None => kit::state_picture(ui, &mut pm, r, icon, lit, opacity, dpr),
+                    None => kit::state_picture(ui, &mut pm, r, icon, lit, 1.0, dpr),
                 }
             }
             Draw::Switch { on, icon } => {

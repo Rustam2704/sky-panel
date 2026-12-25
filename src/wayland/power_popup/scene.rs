@@ -50,7 +50,7 @@ pub enum Draw {
     /// The slider at step `level` of 1…`steps`.
     Slider { level: u32, steps: u32 },
     /// A mode: `runs` on the chosen Auto is the picture of the mode that actually runs under it.
-    Mode { icon: RowIcon, plate: Plate, runs: Option<Glyph>, enabled: bool },
+    Mode { icon: RowIcon, plate: Plate, runs: Option<Glyph> },
     Switch { on: bool, icon: RowIcon },
     Button { label: String, danger: bool },
     Gear,
@@ -256,8 +256,8 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         let plate = if snap.mode == mode { Plate::On } else if runs == Some(mode) { Plate::Runs } else { Plate::Off };
         let icon = RowIcon { chosen: None, auto: glyph, badge: None, off: false };
         let title = picked.map_or_else(|| title.to_string(), |m| format!("{title} → {}", m.1));
-        let draw = Draw::Mode { icon, plate, runs: picked.map(|m| m.2), enabled: !snap.mode_busy };
-        items.push(Item { rect: button_box(i, y), draw, hit: (!snap.mode_busy).then_some(hit.clone()), hint: Some((title, s.t(desc).to_string())) });
+        let draw = Draw::Mode { icon, plate, runs: picked.map(|m| m.2) };
+        items.push(Item { rect: button_box(i, y), draw, hit: Some(hit.clone()), hint: Some((title, s.t(desc).to_string())) });
         focus.push(hit);
     }
     y += STATE_BUTTON;

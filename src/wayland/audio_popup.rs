@@ -4,6 +4,7 @@ use std::sync::Arc;
 use calloop::channel::{self, Channel};
 use tiny_skia::Pixmap;
 use super::input::{Button, Ev};
+use super::drag::DragScroll;
 use super::kit::{Hint, R};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
@@ -32,6 +33,7 @@ pub struct AudioMenu {
     /// later than the Pulse worker, and gets it then
     mute_control: Option<MuteControl>,
     combo: Option<(usize,usize,usize)>,
+    combo_drag: Option<DragScroll>,
     /// what is left of a percent or a row the wheel has begun
     wheel: Notches,
     /// The greatest height of the menu's window (`MenuBody::set_limit`): an open device list fits in it.
@@ -42,7 +44,7 @@ pub struct AudioMenu {
     #[cfg(test)] sent: Vec<AudioCommand>,
 }
 impl Default for AudioMenu {
-    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, wheel: Notches::default(), limit: i32::MAX, icons: std::collections::BTreeMap::new(), hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
+    fn default() -> Self { Self { handle: None, snapshot: AudioMenuSnapshot::default(), strings: Strings::english(), style: None, state: None, dragging: None, hold: None, ack_base: 0, mute_control: None, combo: None, combo_drag: None, wheel: Notches::default(), limit: i32::MAX, icons: std::collections::BTreeMap::new(), hover: None, pressed: None, focus: None, #[cfg(test)] sent: Vec::new() } }
 }
 impl AudioMenu {
     pub fn ensure_worker(&mut self, loop_handle: &calloop::LoopHandle<'static, super::app::App>) {
@@ -127,6 +129,7 @@ impl AudioMenu {
             self.send(if kind == 0 { AudioCommand::SetSink(name) } else { AudioCommand::SetSource(name) });
         }
         self.combo = None;
+        self.combo_drag = None;
     }
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
@@ -144,10 +147,15 @@ impl AudioMenu {
     }
     fn scroll_combo(&mut self, steps: f64) {
         let rows = self.wheel.take(steps);
-        let Some((kind,offset,selected))=self.combo else { return };
+        let Some((_,offset,_))=self.combo else { return };
+        let new = (offset as i64 - i64::from(rows)).max(0) as usize;
+        self.set_combo_offset(new);
+    }
+    fn set_combo_offset(&mut self, offset: usize) {
+        let Some((kind,_,selected))=self.combo else { return };
         let (_, visible) = scene::combo_layout(kind, self.devices(kind).len(), self.limit);
         let max = self.devices(kind).len().saturating_sub(visible);
-        let new = (offset as i64 - i64::from(rows)).clamp(0,max as i64) as usize;
+        let new = offset.min(max);
         let selected = selected.clamp(new, (new + visible.saturating_sub(1)).min(self.devices(kind).len().saturating_sub(1)));
         self.combo = Some((kind,new,selected));
     }
@@ -166,25 +174,44 @@ impl MenuBody for AudioMenu {
         let scene=self.scene();
         scene.list.or_else(|| scene.focus.get(self.focus?).and_then(|hit| scene.rect(hit)))
     }
-    fn dragging(&self) -> bool { self.dragging.is_some() }
-    fn opened(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(true); } }
-    fn closed(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(false); } }
+    fn dragging(&self) -> bool { self.dragging.is_some() || self.combo.is_some() }
+    fn opened(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.combo_drag=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(true); } }
+    fn closed(&mut self) { self.dragging=None; self.hold=None; self.combo=None; self.combo_drag=None; self.hover=None; self.pressed=None; self.focus=None; if let Some(h)=&self.handle { h.set_visible(false); } }
     fn refresh(&mut self) -> Refresh { let Some(h)=&self.handle else { return Refresh::Same }; let next=h.snapshot(); if next==self.snapshot { Refresh::Same } else { self.snapshot=next; self.follow(); Refresh::Repaint } }
     fn input(&mut self, ev: Ev) -> (bool,After) {
         if self.combo.is_some() {
             match ev {
                 // the open list keeps the wheel at its ends too: the menu under it does not scroll away
                 Ev::Wheel { steps,.. } => { self.scroll_combo(steps); return (true,After::Nothing) }
-                Ev::Leave => return (self.hover.take().is_some(),After::Nothing),
-                Ev::Cancel => { self.pressed=None; self.hover=None; return (true,After::Nothing) }
-                Ev::Button { button: Button::Left, down: true, pos } => { self.pressed=self.scene().hit(pos); return (true,After::Nothing) }
+                Ev::Leave => { self.combo_drag=None; return (self.hover.take().is_some(),After::Nothing) }
+                Ev::Cancel => { self.combo_drag=None; self.pressed=None; self.hover=None; return (true,After::Nothing) }
+                Ev::Button { button: Button::Left, down: true, pos } => {
+                    self.pressed=self.scene().hit(pos);
+                    if let Some((kind,offset,_))=self.combo {
+                        let (_,visible)=scene::combo_layout(kind,self.devices(kind).len(),self.limit);
+                        let in_list=self.scene().list.is_some_and(|r| (r.0..r.0+r.2).contains(&pos.0) && (r.1..r.1+r.3).contains(&pos.1));
+                        self.combo_drag=(in_list && self.devices(kind).len()>visible).then(|| DragScroll::begin(pos.1,offset as f64*scene::DEVICE_ROW_HEIGHT));
+                    }
+                    return (true,After::Nothing)
+                }
                 Ev::Button { button: Button::Left, down: false, pos } => {
+                    if self.combo_drag.take().is_some_and(|drag| drag.scrolling()) { return (true,After::Nothing); }
                     let hit=self.scene().hit(pos);
                     if let Some(Hit::Device(kind,index))=hit.filter(|h| self.pressed.as_ref()==Some(h)) { self.choose(kind,index); }
-                    else { self.combo=None; }
+                    else { self.combo=None; self.combo_drag=None; }
                     self.pressed=None; return (true,After::Nothing)
                 }
-                Ev::Motion(pos) | Ev::Enter(pos) => { let hit=self.scene().hit(pos).filter(|h| matches!(h,Hit::Device(_,_))); let changed=self.hover!=hit; self.hover=hit; return (changed,After::Nothing) }
+                Ev::Motion(pos) | Ev::Enter(pos) => {
+                    if let Ev::Motion(_) = ev
+                        && let Some((want,began))=self.combo_drag.as_mut().and_then(|drag| drag.moved_to(pos.1)) {
+                        if began { self.pressed=None; }
+                        let hover_changed=self.hover.take().is_some();
+                        let before=self.combo;
+                        self.set_combo_offset((want/scene::DEVICE_ROW_HEIGHT).round().max(0.0) as usize);
+                        return (hover_changed || self.combo!=before,After::Nothing);
+                    }
+                    let hit=self.scene().hit(pos).filter(|h| matches!(h,Hit::Device(_,_))); let changed=self.hover!=hit; self.hover=hit; return (changed,After::Nothing)
+                }
                 _ => return (false,After::Nothing),
             }
         }
@@ -221,7 +248,7 @@ impl MenuBody for AudioMenu {
         if let Some((kind,offset,selected))=self.combo {
             let len=self.devices(kind).len();
             match key {
-                MenuKey::Escape => { self.combo=None; return (true,After::Nothing); }
+                MenuKey::Escape => { self.combo=None; self.combo_drag=None; return (true,After::Nothing); }
                 MenuKey::Up | MenuKey::Down if len>0 => {
                     let selected=if key==MenuKey::Up { selected.saturating_sub(1) } else { (selected+1).min(len-1) };
                     let (_,visible)=scene::combo_layout(kind,len,self.limit);

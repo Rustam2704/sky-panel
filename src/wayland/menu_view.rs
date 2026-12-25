@@ -5,6 +5,7 @@
 use tiny_skia::{BlendMode, FillRule, Paint, Pixmap, PixmapPaint, Transform};
 
 use super::input::{Button, Ev};
+use super::drag::DragScroll;
 use super::kit::{self, R};
 use super::own_menu::{After, MenuBody, MenuKey};
 use super::surfaces::Ui;
@@ -13,8 +14,6 @@ use super::surfaces::Ui;
 const SCREEN_PART: f64 = 0.4;
 /// One notch of the wheel over a menu that scrolls, in logical px.
 const NOTCH: f64 = 48.0;
-/// A held press that moved this far up or down is a scroll and no longer a click.
-const DRAG_START: f64 = 8.0;
 /// The corner radius of a menu.
 const CORNER: f64 = 8.0;
 
@@ -23,16 +22,12 @@ pub fn limit(screen: Option<i32>) -> i32 {
     screen.filter(|h| *h > 0).map_or(i32::MAX, |h| (f64::from(h) * SCREEN_PART).floor() as i32)
 }
 
-/// A held press on a menu that scrolls.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Grab { y: f64, scroll: f64, moved: bool }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuView {
     limit: i32,
     content: i32,
     scroll: f64,
-    grab: Option<Grab>,
+    grab: Option<DragScroll>,
     /// What the last event brought into sight: a body that grew by that event is measured after it, so it is shown again then.
     shown: Option<R>,
 }
@@ -60,23 +55,20 @@ impl MenuView {
         match ev {
             Ev::Enter(p) => body.input(Ev::Enter(inner(self.scroll, p))),
             Ev::Motion(p) => {
-                if let Some(grab) = self.grab.filter(|_| self.travel() > 0.0 && !body.dragging()) {
-                    let up = grab.y - p.1;
-                    if grab.moved || up.abs() > DRAG_START {
-                        if !grab.moved { let _ = body.input(Ev::Cancel); }
-                        self.grab = Some(Grab { moved: true, ..grab });
-                        let changed = self.scroll_to(grab.scroll + up);
-                        return (changed || !grab.moved, After::Nothing);
-                    }
+                if self.travel() > 0.0 && !body.dragging()
+                    && let Some((want, began)) = self.grab.as_mut().and_then(|grab| grab.moved_to(p.1)) {
+                    if began { let _ = body.input(Ev::Cancel); }
+                    let changed = self.scroll_to(want);
+                    return (changed || began, After::Nothing);
                 }
                 body.input(Ev::Motion(inner(self.scroll, p)))
             }
             Ev::Button { button, down, pos } => {
                 if button == Button::Left {
                     let ended = self.grab.take();
-                    if down { self.grab = Some(Grab { y: pos.1, scroll: self.scroll, moved: false }); }
+                    if down { self.grab = Some(DragScroll::begin(pos.1, self.scroll)); }
                     // the body's press was cancelled when the scroll began: its release is nobody's click
-                    else if ended.is_some_and(|g| g.moved) { return (true, After::Nothing); }
+                    else if ended.is_some_and(|g| g.scrolling()) { return (true, After::Nothing); }
                 }
                 let before = body.focus_rect();
                 let (changed, after) = body.input(Ev::Button { button, down, pos: inner(self.scroll, pos) });
@@ -114,7 +106,7 @@ impl MenuView {
         let whole = body.render(ui, dpr)?;
         let height = (f64::from(self.height()) * dpr).ceil() as u32;
         let mut pm = if whole.height() <= height { whole } else { self.seen(ui, &whole, height, dpr)? };
-        if let Some(hint) = body.hint().filter(|_| !self.grab.is_some_and(|g| g.moved)) {
+        if let Some(hint) = body.hint().filter(|_| !self.grab.is_some_and(|g| g.scrolling())) {
             let r = hint.rect;
             let window = (f64::from(pm.width()) / dpr, f64::from(self.height()));
             kit::hint(ui, &mut pm, window, (r.0, r.1 - self.scroll, r.2, r.3), &hint.title, &hint.note, dpr);
@@ -213,6 +205,18 @@ mod tests {
         view.input(&mut body, press(20.0, true));
         view.input(&mut body, Ev::Motion((90.0, 120.0)));
         assert_eq!((view.scroll, body.seen.last()), (0.0, Some(&Ev::Motion((90.0, 120.0)))));
+    }
+
+    #[test]
+    fn a_body_drag_keeps_the_page_still_from_the_press() {
+        let (mut view, mut body) = (MenuView::new(200, 300), Body::default());
+        view.input(&mut body, press(20.0, true));
+        assert!(body.dragging());
+        view.input(&mut body, Ev::Motion((10.0, 110.0)));
+        view.input(&mut body, press(110.0, false));
+        assert_eq!(view.scroll, 0.0);
+        assert_eq!(body.seen.last(), Some(&press(110.0, false)));
+        assert!(!body.seen.contains(&Ev::Cancel));
     }
 
     #[test]

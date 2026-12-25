@@ -127,7 +127,7 @@ impl PowerMenu {
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
             // a marked row is sent too: a profile set from outside is marked but not held by TLP until it is picked
-            Hit::Mode(mode) if !self.snapshot.mode_busy => self.send(PowerCommand::SetMode(mode)),
+            Hit::Mode(mode) => self.send(PowerCommand::SetMode(mode)),
             Hit::Touchpad | Hit::Touchscreen(_) => {
                 // turning off the last input that is still on leaves only the keyboard: asked first
                 let inputs = scene::inputs(&self.snapshot);

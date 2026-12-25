@@ -37,6 +37,7 @@ use crate::items::tray::{chosen_item, chosen_key, TrayEntry, TrayEvent, TrayMode
 use crate::layout::Rect;
 use crate::log;
 use crate::wayland::app::App;
+use crate::wayland::drag::DragScroll;
 use crate::wayland::input::{Button, Ev};
 use crate::wayland::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 
@@ -124,6 +125,7 @@ struct MenuPopup {
     surface: PopupSurface,
     view: MenuView,
     held: Held,
+    drag: Option<DragScroll>,
     /// the panel the menu belongs to (`remove_panel` closes it with the panel)
     panel: u32,
     anchor: MenuAnchor,
@@ -958,7 +960,7 @@ impl TrayCtl {
             }
         };
         log::info("tray-menu", &[("state", "open"), ("key", &pending.key), ("rows", &view.rows().len().to_string()), ("size", &format!("{}x{}", size.0, size.1))]);
-        self.menu = Some(MenuPopup { key: pending.key, path, surface, view, held: Held::default(), panel: pending.panel, anchor, parent: pending.parent });
+        self.menu = Some(MenuPopup { key: pending.key, path, surface, view, held: Held::default(), drag: None, panel: pending.panel, anchor, parent: pending.parent });
     }
 
     /// `SystemTray::openContextMenu`: the item's dbusmenu when it has one (`StatusNotifierItemSource::contextMenu` -> `updateMenu`), else
@@ -1001,6 +1003,7 @@ impl TrayCtl {
 
     /// The list changed (a layout answer, a submenu entered or left): new size when the rows differ, then repaint.
     fn refit_menu(&mut self, env: &mut Env<'_>) {
+        if let Some(m) = self.menu.as_mut() { m.drag = None; }
         let Some(view) = self.menu.as_ref().map(|m| m.view.clone()) else { return };
         let size = self.menu_size(&view);
         let Some(globals) = env.globals() else { return };
@@ -1022,17 +1025,25 @@ impl TrayCtl {
         let Some(m) = self.menu.as_mut() else { return Outcome::default() };
         match ev {
             Ev::Enter(pos) | Ev::Motion(pos) => {
+                if let Ev::Motion(_) = ev
+                    && let Some((want,began)) = m.drag.as_mut().and_then(|drag| drag.moved_to(pos.1)) {
+                    if began { m.held.cancel(); }
+                    let hover_changed = m.view.set_hover(None);
+                    if m.view.scroll_to(want) || hover_changed { self.draw_menu(env); }
+                    return Outcome::default();
+                }
                 let row = m.view.row_at(pos.1);
                 if m.view.set_hover(row) {
                     self.draw_menu(env);
                 }
             }
             Ev::Leave => {
+                m.drag = None;
                 if m.view.set_hover(None) {
                     self.draw_menu(env);
                 }
             }
-            Ev::Cancel => m.held.cancel(),
+            Ev::Cancel => { m.drag = None; m.held.cancel(); }
             Ev::Wheel { steps, pos } => {
                 if m.view.scroll_by(steps) {
                     m.held.cancel();
@@ -1045,8 +1056,12 @@ impl TrayCtl {
             Ev::Button { button, down: true, pos } => {
                 let row = m.view.row_at(pos.1);
                 m.held.press(button, row);
+                if button == Button::Left {
+                    m.drag = m.view.scrolls().then(|| DragScroll::begin(pos.1, m.view.scroll()));
+                }
             }
             Ev::Button { button, down: false, pos } => {
+                if button == Button::Left && m.drag.take().is_some_and(|drag| drag.scrolling()) { return Outcome::default(); }
                 let row = m.view.row_at(pos.1);
                 let Some(clicked) = m.held.release(button, row) else { return Outcome::default() };
                 if button != Button::Left {
