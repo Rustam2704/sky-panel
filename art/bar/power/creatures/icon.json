@@ -1,0 +1,10 @@
+{
+ "name": {
+  "en": "Creatures",
+  "ru": "Существа",
+  "ua": "Істоти"
+ },
+ "how": "button",
+ "height": 60,
+ "order": 102
+}

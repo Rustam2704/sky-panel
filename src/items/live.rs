@@ -403,8 +403,7 @@ impl Live {
             }))
         })();
         self.gpu_art = (|| {
-            let own = self.art.mask.as_deref().and_then(GpuMask::load);
-            let mask = own.or_else(|| GpuMask::load(&gpu::mask_path(env)?))?;
+            let mask = self.art.mask.clone().or_else(|| GpuMask::load(&gpu::mask_path(env)?))?;
             Some(Rc::new(GpuArt::new(mask, GpuColors::from_look(&look("gpu", theme)?)?)))
         })();
         if self.gpu_art.is_none() {

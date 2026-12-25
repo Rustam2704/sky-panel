@@ -1,0 +1,10 @@
+{
+ "name": {
+  "en": "Stained glass",
+  "ru": "Витраж",
+  "ua": "Вітраж"
+ },
+ "how": "glass",
+ "height": 44,
+ "order": 10
+}

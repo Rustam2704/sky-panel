@@ -2,6 +2,7 @@
 //! person can add his own). The drawn icons are the panel's; every other one is a folder with an `icon.json` beside its pictures:
 //!
 //! `$SKY_DESKTOP_SHARE/bar/<item>/<id>/` (else `~/.local/share/sky-desktop/bar/...`), chosen with the item's setting `picture` = `<id>`.
+//! Those of the repository's `art/bar` are built in; a folder of the same name on disk takes their place.
 //!
 //! `icon.json`: `{"name": {"en": "...", "ru": "..."}, "how": "...", "height": 52.5, "order": 10}`; `height` is in the panel's reference px
 //! (44 = the drawn icons, 60 = the whole bar). `how` says what the pictures are (all pictures of a folder have one size):
@@ -19,14 +20,15 @@
 //!
 //! Pictures of the first Diablo are Blizzard's: they live on the owner's machine only and are no part of the panel.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use serde::Deserialize;
 use tiny_skia::Pixmap;
 
-use super::gpu::{GpuColors, pillow};
+use super::gpu::{GpuColors, GpuMask, pillow};
 use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
 use crate::theme::Rgb;
@@ -63,12 +65,54 @@ struct Spec {
 fn drawn_height() -> f64 { 44.0 }
 
 /// One choice of an item.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub id: String,
     pub name: String,
     /// the picture that shows the choice in the settings window (`None`: there is none)
-    pub preview: Option<PathBuf>,
+    pub preview: Option<Pixmap>,
+}
+
+include!(concat!(env!("OUT_DIR"), "/bar_art_files.rs"));
+
+/// Where the files of one choice are.
+enum Folder {
+    Disk(PathBuf),
+    /// its path in [`BAR_ART`], with a slash at the end
+    BuiltIn(String),
+}
+
+impl Folder {
+    /// The folder of a choice: the person's own, else the built-in one.
+    fn of(dir: &Path, kind: &str, id: &str) -> Folder {
+        let own = dir.join(kind).join(id);
+        if own.is_dir() { Folder::Disk(own) } else { Folder::BuiltIn(format!("{kind}/{id}/")) }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        match self {
+            Folder::Disk(dir) => dir.join(name).is_file(),
+            Folder::BuiltIn(_) => self.read(name).is_ok(),
+        }
+    }
+
+    fn read(&self, name: &str) -> Result<Cow<'static, [u8]>, String> {
+        match self {
+            Folder::Disk(dir) => std::fs::read(dir.join(name)).map(Cow::Owned).map_err(|e| format!("{name}: {e}")),
+            Folder::BuiltIn(prefix) => {
+                let found = BAR_ART.iter().find(|(path, _)| path.strip_prefix(prefix.as_str()) == Some(name));
+                found.map(|(_, bytes)| Cow::Borrowed(*bytes)).ok_or_else(|| format!("{name}: not there"))
+            }
+        }
+    }
+
+    fn picture(&self, name: &str) -> Result<Pixmap, String> {
+        Pixmap::decode_png(&self.read(name)?).map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn spec(&self) -> Result<Spec, String> {
+        serde_json::from_slice(&self.read("icon.json")?).map_err(|e| format!("icon.json: {e}"))
+    }
 }
 
 /// Where the collection lives.
@@ -76,35 +120,28 @@ pub fn dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::weather::icons_dir(env)?.parent().map(|share| share.join("bar"))
 }
 
-fn spec(folder: &Path) -> Result<Spec, String> {
-    let text = std::fs::read_to_string(folder.join("icon.json")).map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
-}
-
 /// A name of a folder that can be an id: nothing that leads out of the collection.
 pub fn is_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// The choices for an item besides the drawn icon, in their order. A folder without a readable `icon.json` is left out.
+/// The choices for an item besides the drawn icon, in their order. One without a readable `icon.json` is left out.
 pub fn collection(dir: &Path, kind: &str, lang: &str) -> Vec<Entry> {
-    let Ok(folders) = std::fs::read_dir(dir.join(kind)) else { return Vec::new() };
-    let mut found: Vec<(i32, Entry)> = folders
-        .flatten()
-        .filter_map(|f| {
-            let id = f.file_name().into_string().ok().filter(|id| is_id(id) && id != DRAWN)?;
-            let spec = spec(&f.path()).ok()?;
+    let on_disk = std::fs::read_dir(dir.join(kind)).into_iter().flatten().flatten().filter_map(|f| f.file_name().into_string().ok());
+    let built_in = BAR_ART.iter().filter_map(|(path, _)| path.strip_prefix(kind)?.strip_prefix('/')?.split_once('/')).map(|(id, _)| id.to_string());
+    let ids: BTreeSet<String> = on_disk.chain(built_in).filter(|id| is_id(id) && id != DRAWN).collect();
+    let mut found: Vec<(i32, Entry)> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let folder = Folder::of(dir, kind, &id);
+            let spec = folder.spec().ok()?;
             let name = spec.name.get(lang).or_else(|| spec.name.get("en")).cloned().unwrap_or_else(|| id.clone());
-            Some((spec.order, Entry { preview: preview(&f.path()), id, name }))
+            Some((spec.order, Entry { preview: folder.picture("preview.png").ok(), id, name }))
         })
         .collect();
-    found.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.id.cmp(&y.id)));
+    // (the sort is stable: equal ones stay by their ids)
+    found.sort_by_key(|(order, _)| *order);
     found.into_iter().map(|(_, entry)| entry).collect()
-}
-
-/// `preview.png` of a folder of the collection.
-pub fn preview(folder: &Path) -> Option<PathBuf> {
-    Some(folder.join("preview.png")).filter(|p| p.is_file())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -150,11 +187,11 @@ fn quarters(level: f64) -> f64 {
 }
 
 impl LevelArt {
-    fn load(folder: &Path, spec: &Spec) -> Result<LevelArt, String> {
-        let read = |name: &str| Pixmap::load_png(folder.join(name)).map_err(|e| format!("{name}: {e}"));
-        let maybe = |name: &str| folder.join(name).is_file().then(|| read(name)).transpose();
+    fn load(folder: &Folder, spec: &Spec) -> Result<LevelArt, String> {
+        let read = |name: &str| folder.picture(name);
+        let maybe = |name: &str| folder.has(name).then(|| read(name)).transpose();
         let pictures = match spec.how {
-            How::Steps => (1..=16).map(|n| format!("{n}.png")).take_while(|n| folder.join(n).is_file()).map(|n| read(&n)).collect::<Result<Vec<_>, _>>()?,
+            How::Steps => (1..=16).map(|n| format!("{n}.png")).take_while(|n| folder.has(n)).map(|n| read(&n)).collect::<Result<Vec<_>, _>>()?,
             How::Fill => {
                 let full = read("full.png")?;
                 let empty = maybe("empty.png")?.unwrap_or_else(|| shaded(&full, |v| [0.09 + 0.42 * v; 3]));
@@ -294,8 +331,8 @@ pub struct ButtonArt {
     pub lit: Vec<Pixmap>,
 }
 
-fn code_art(folder: &Path, spec: &Spec) -> Result<CodeArt, String> {
-    let read = |name: &str| Pixmap::load_png(folder.join(name)).map_err(|e| format!("{name}: {e}"));
+fn code_art(folder: &Folder, spec: &Spec) -> Result<CodeArt, String> {
+    let read = |name: &str| folder.picture(name);
     if spec.how == How::Glass {
         return read("window.png").map(CodeArt::Glass);
     }
@@ -303,9 +340,9 @@ fn code_art(folder: &Path, spec: &Spec) -> Result<CodeArt, String> {
     Ok(CodeArt::Codes { pictures: [en?, ru?, ua?], letters: spec.letters, height: spec.height })
 }
 
-fn button_art(folder: &Path) -> Result<ButtonArt, String> {
-    let read = |name: &str| Pixmap::load_png(folder.join(name)).map_err(|e| format!("{name}: {e}"));
-    let turning: Vec<Pixmap> = (1..=32).map(|n| format!("lit-{n}.png")).take_while(|n| folder.join(n).is_file()).map(|n| read(&n)).collect::<Result<_, _>>()?;
+fn button_art(folder: &Folder) -> Result<ButtonArt, String> {
+    let read = |name: &str| folder.picture(name);
+    let turning: Vec<Pixmap> = (1..=32).map(|n| format!("lit-{n}.png")).take_while(|n| folder.has(n)).map(|n| read(&n)).collect::<Result<_, _>>()?;
     Ok(ButtonArt { rest: read("rest.png")?, lit: if turning.is_empty() { vec![read("lit.png")?] } else { turning } })
 }
 
@@ -314,7 +351,7 @@ fn button_art(folder: &Path) -> Result<ButtonArt, String> {
 pub struct BarArt {
     levels: BTreeMap<&'static str, Rc<LevelArt>>,
     /// the silhouette of the GPU item
-    pub mask: Option<PathBuf>,
+    pub mask: Option<GpuMask>,
     pub codes: Option<Rc<CodeArt>>,
     pub button: Option<Rc<ButtonArt>>,
 }
@@ -325,19 +362,19 @@ impl BarArt {
         let mut art = BarArt::default();
         for kind in KINDS {
             let Some(id) = chosen(kind).filter(|id| id != DRAWN) else { continue };
-            if let Err(e) = art.take(kind, &dir.join(kind).join(&id)) {
+            if let Err(e) = art.take(kind, &Folder::of(dir, kind, &id)) {
                 crate::log::error("bar-art", &[("item", kind), ("picture", &id), ("error", &e)]);
             }
         }
         art
     }
 
-    fn take(&mut self, kind: &'static str, folder: &Path) -> Result<(), String> {
-        let spec = spec(folder)?;
+    fn take(&mut self, kind: &'static str, folder: &Folder) -> Result<(), String> {
+        let spec = folder.spec()?;
         match (kind, spec.how) {
             ("layout", How::Glass | How::Codes) => self.codes = Some(Rc::new(code_art(folder, &spec)?)),
             ("power", How::Button) => self.button = Some(Rc::new(button_art(folder)?)),
-            ("gpu", How::Mask) => self.mask = Some(folder.join("full.png")),
+            ("gpu", How::Mask) => self.mask = Some(GpuMask::from_png(&folder.read("full.png")?).ok_or("full.png: no picture")?),
             ("battery" | "wifi" | "cpu" | "memory" | "gpu" | "audio", How::Fill | How::Bands | How::Steps) => {
                 self.levels.insert(kind, Rc::new(LevelArt::load(folder, &spec)?));
             }
@@ -519,6 +556,24 @@ mod tests {
         let px = |grey: u8| row(&tinted(&plain(1, 1, [grey, grey, grey, 255]), brown), 0);
         assert!(px(0).iter().all(|c| *c < 20) && px(255)[0] > 200);
         assert!(px(158).iter().zip(brown).all(|(a, b)| a.abs_diff(b) <= 1));
+    }
+
+    #[test]
+    fn every_built_in_picture_can_be_worn_and_has_a_preview() {
+        let shelf = Shelf::new();
+        let mut seen = 0;
+        for kind in KINDS {
+            for entry in collection(shelf.0.path(), kind, "ru") {
+                let mut art = BarArt::default();
+                assert_eq!(art.take(kind, &Folder::of(shelf.0.path(), kind, &entry.id)), Ok(()), "{kind}/{}", entry.id);
+                assert!(entry.preview.is_some() && entry.name != entry.id, "{kind}/{}", entry.id);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 25);
+        // a person's folder of the same name takes the place of the built-in one
+        shelf.put("layout", "glass", r#"{"how":"glass","name":{"en":"Mine"}}"#, &[("window.png", plain(4, 4, [9, 9, 9, 255]))]);
+        assert_eq!(collection(shelf.0.path(), "layout", "en").iter().filter(|e| e.id == "glass").map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
     }
 
     /// `XDG_CONFIG_HOME=<empty folder> SKY_DESKTOP_SHARE=<share> cargo test --lib bar_art_pictures -- --ignored` draws the bar as the

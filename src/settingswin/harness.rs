@@ -541,3 +541,40 @@ fn the_look_of_the_weather_menus_sky_is_one_of_two() {
     h.click(scenic.0, scenic.1);
     assert_eq!(sky(&h), Some(Value::Null), "the default is not written");
 }
+
+/// The row with the worn picture and its dialog: a click on a picture wears it, the first one is the panel's own.
+#[test]
+fn the_picture_of_a_bar_icon_is_chosen_in_a_dialog() {
+    let mut h = battery_selected();
+    let own = crate::scratch::ScratchDir::new("settings-art");
+    let folder = own.join("battery/flask");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(folder.join("icon.json"), r#"{"how":"fill","name":{"en":"Health"}}"#).expect("json");
+    tiny_skia::Pixmap::new(8, 8).expect("pixmap").save_png(folder.join("preview.png")).expect("png");
+    let wear = |h: &mut H, shelf: &std::path::Path| {
+        let shell = std::mem::replace(&mut h.shell, Shell::new(Box::new(super::session::system_runner)));
+        h.shell = shell.with_art(Some(shelf.to_path_buf()));
+        h.pass(None, true);
+    };
+    // the row under Gap (y 454), «Change…» at x 563; the dialog of two lines of cells (the six built-in pictures and this one): 580 x 290, centred
+    let (change, drawn, flask) = ((610.0, 469.0), (240.0, 288.0), (376.0, 288.0));
+    wear(&mut h, own.path());
+    h.click(change.0, change.1);
+    h.click(flask.0, flask.1);
+    assert_eq!(item_of(&h, "battery")["picture"], Value::from("flask"));
+    h.click(change.0, change.1);
+    h.click(drawn.0, drawn.1);
+    assert_eq!(item_of(&h, "battery")["picture"], Value::Null, "the default is not written");
+    h.click(change.0, change.1);
+    h.key(Key::Escape);
+    h.click(change.0, change.1);
+    h.click(flask.0, flask.1);
+    assert_eq!(item_of(&h, "battery")["picture"], Value::from("flask"), "Escape closed the dialog and nothing else");
+    // `SETTINGS_ART=<a collection> SETTINGS_PICTURES=<folder>`: the same places with a real collection, for a look
+    if let (Ok(shelf), Ok(folder)) = (std::env::var("SETTINGS_ART"), std::env::var("SETTINGS_PICTURES")) {
+        wear(&mut h, std::path::Path::new(&shelf));
+        h.save_picture(1.5, &std::path::Path::new(&folder).join("battery-row.png"));
+        h.click(change.0, change.1);
+        h.save_picture(1.5, &std::path::Path::new(&folder).join("battery-dialog.png"));
+    }
+}

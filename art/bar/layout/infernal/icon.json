@@ -1,0 +1,10 @@
+{
+ "name": {
+  "en": "Lantern",
+  "ru": "Фонарь",
+  "ua": "Ліхтар"
+ },
+ "how": "codes",
+ "height": 50,
+ "order": 101
+}

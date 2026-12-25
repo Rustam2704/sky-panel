@@ -1,7 +1,7 @@
 //! The picture of a bar icon on the Icons page: one row with the picture worn now, and the dialog with every choice of the collection
 //! (`items::art`), the panel's own drawn icon first.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tiny_skia::Pixmap;
 
@@ -46,8 +46,7 @@ impl Choices {
             return None;
         }
         let own = Choice { id: DRAWN.into(), name: strings.t("settings.art.drawn").into(), picture: Live::drawn_icon(kind) };
-        let load = |p: PathBuf| Pixmap::load_png(p).ok();
-        let all = std::iter::once(own).chain(found.into_iter().map(|e| Choice { id: e.id, name: e.name, picture: e.preview.and_then(load) })).collect();
+        let all = std::iter::once(own).chain(found.into_iter().map(|e| Choice { id: e.id, name: e.name, picture: e.preview })).collect();
         Some(Choices { kind: kind.into(), all })
     }
 
