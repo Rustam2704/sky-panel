@@ -22,11 +22,12 @@ AbstractKickoffItemDelegate {
 
     leftPadding: KickoffSingleton.listItemMetrics.margins.left
     rightPadding: KickoffSingleton.listItemMetrics.margins.right
-    topPadding: Kirigami.Units.smallSpacing * 2
-    bottomPadding: Kirigami.Units.smallSpacing * 2
+    // The icon takes half of the stock padding above and below: 56 instead of 48 in a cell of the same height.
+    topPadding: Kirigami.Units.smallSpacing
+    bottomPadding: Kirigami.Units.smallSpacing
 
-    icon.width: Kirigami.Units.iconSizes.large
-    icon.height: Kirigami.Units.iconSizes.large
+    icon.width: Kirigami.Units.iconSizes.large + Kirigami.Units.smallSpacing * 2
+    icon.height: Kirigami.Units.iconSizes.large + Kirigami.Units.smallSpacing * 2
 
     labelTruncated: label.truncated
     descriptionVisible: false
@@ -43,6 +44,7 @@ AbstractKickoffItemDelegate {
             Layout.alignment: Qt.AlignHCenter | Qt.AlignBottom
 
             animated: false
+            roundToIconSize: false
             selected: root.iconAndLabelsShouldlookSelected
             source: root.removalPlaceholderActive ? "list-remove" : (root.decoration || root.icon.name || root.icon.source)
 

@@ -111,6 +111,9 @@ fn row_x() -> (f64, f64) {
     (icon, text)
 }
 
+/// The light of the row under the pointer, of 255 (owner 18.12: half as strong again as Breeze's 77).
+const HOVER: u8 = 116;
+
 fn focus_row(pm: &mut Pixmap, row: (f64, f64, f64, f64), dpr: f64, focus: [u8; 3], text: [u8; 4], pressed: bool) {
     let (x, y, w, h) = (row.0 * dpr, row.1 * dpr, row.2 * dpr, row.3 * dpr);
     let radius = 3.0 * dpr;
@@ -127,7 +130,7 @@ fn focus_row(pm: &mut Pixmap, row: (f64, f64, f64, f64), dpr: f64, focus: [u8; 3
     path.close();
     let Some(path) = path.finish() else { return };
     let mut fill = Paint::default();
-    fill.set_color(Color::from_rgba8(focus[0], focus[1], focus[2], if pressed { 255 } else { 77 }));
+    fill.set_color(Color::from_rgba8(focus[0], focus[1], focus[2], if pressed { 255 } else { HOVER }));
     fill.anti_alias = true;
     pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
     let outline = if pressed { focus } else {

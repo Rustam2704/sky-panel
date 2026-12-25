@@ -5,6 +5,7 @@
 use serde_json::Value;
 
 use super::list::Row;
+use crate::settings::SkyStyle;
 
 /// JS `Math.round`: halves go up.
 pub fn js_round(x: f64) -> f64 {
@@ -201,6 +202,36 @@ pub fn scale_call(key: &str, pct: i32) -> Vec<(String, Option<String>)> {
 /// The date item's `week_numbers` (the key is absent while it is on).
 pub fn week_numbers_of(it: &Value) -> bool {
     it["week_numbers"].as_bool().unwrap_or(true)
+}
+
+/// The GPU item's `split` (the key is absent while it is on).
+pub fn split_of(it: &Value) -> bool {
+    it["split"].as_bool().unwrap_or(true)
+}
+
+/// The colour chosen for a language's letters, "" = the theme's.
+pub fn layout_colour_of(it: &Value, code: &str) -> String {
+    it["layout_colors"][code].as_str().unwrap_or("").to_string()
+}
+
+/// `item.<key>.layout_color:<code>`; `None` = the theme's again.
+pub fn layout_colour_call(key: &str, code: &str, value: Option<&str>) -> Vec<(String, Option<String>)> {
+    item_call(key, &format!("layout_color:{code}"), value.map(str::to_string))
+}
+
+/// Two halves of the GPU picture or one whole: `item.<key>.split`.
+pub fn split_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
+    item_call(key, "split", Some(on.to_string()))
+}
+
+/// The weather item's `sky` (the key is absent for the scenic one).
+pub fn sky_of(it: &Value) -> SkyStyle {
+    it["sky"].as_str().and_then(SkyStyle::from_id).unwrap_or_default()
+}
+
+/// The look of the sky in the weather menu: `item.<key>.sky`.
+pub fn sky_call(key: &str, style: SkyStyle) -> Vec<(String, Option<String>)> {
+    item_call(key, "sky", Some(style.id().to_string()))
 }
 
 /// The switch of the date item's calendar column: `item.<key>.week_numbers`.

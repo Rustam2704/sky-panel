@@ -82,6 +82,26 @@ fn keyboard_focus_and_escape() {
     assert_eq!(menu.focus, Some(0));
 }
 
+/// Red pixels appear with the pointer or the keyboard on "Shut down" and nowhere else.
+#[test]
+fn shut_down_is_red_only_under_the_pointer_or_the_focus() {
+    let (mut menu, _) = menu();
+    let mut ui = ui();
+    menu.size(&mut ui);
+    let mut red = |menu: &mut SessionMenu| {
+        let pm = menu.render(&mut ui, 1.0).expect("picture");
+        pm.pixels().iter().filter(|p| i32::from(p.red()) > i32::from(p.green().max(p.blue())) + 24).count()
+    };
+    assert_eq!(red(&mut menu), 0, "at rest");
+    menu.hover = Some(Action::Reboot);
+    assert_eq!(red(&mut menu), 0, "another row");
+    menu.hover = Some(Action::Shutdown);
+    assert!(red(&mut menu) > 0);
+    menu.hover = None;
+    menu.focus = Some(3);
+    assert!(red(&mut menu) > 0);
+}
+
 #[test]
 #[ignore = "writes a picture for review"]
 fn picture() {

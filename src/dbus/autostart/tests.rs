@@ -50,6 +50,11 @@ fn rows_candidates_and_mutations_preserve_favorite_semantics() {
     assert_eq!(first["rows"][0]["desktop"], 2);
     assert_eq!(first["rows"][0]["at_login"], false);
     assert_eq!(first["labels"]["title"], "Autostart");
+    // every label the page shows is a sentence of the string table, not its key
+    for (name, label) in first["labels"].as_object().unwrap() {
+        let label = label.as_str().unwrap();
+        assert!(!label.is_empty() && !label.starts_with("menu."), "{name}: {label}");
+    }
     let offered: Value = serde_json::from_str(&candidates_json(&logic, "tWo").unwrap()).unwrap();
     assert_eq!(offered.as_array().unwrap().len(), 1);
     assert_eq!(offered[0]["menu_id"], "two.desktop");

@@ -34,8 +34,8 @@ pub const ROW_STEP: f64 = 36.0;
 /// A separator takes this much of the list (a 1 px line in the middle of a short row).
 pub const SEP_H: f64 = 9.0;
 pub const RADIUS: f64 = 4.0;
-/// The light of the row under the pointer.
-pub const HOVER: f32 = 0.22;
+/// The light of the row under the pointer (owner 18.12: half as strong again as the original's 0.22).
+pub const HOVER: f32 = 0.33;
 pub const TEXT_PX: f32 = 14.0;
 pub const LEFT: f64 = 10.0;
 pub const RIGHT: f64 = 6.0;
@@ -350,7 +350,7 @@ impl MenuView {
         }
     }
 
-    /// The window is at most `limit` px high (what its screen has under the bar).
+    /// The window is at most `limit` px high (`wayland::menu_view::limit` of its screen).
     pub fn set_limit(&mut self, limit: i32) {
         self.limit = u32::try_from(limit).ok();
         self.scroll = self.scroll.min(self.scroll_end());

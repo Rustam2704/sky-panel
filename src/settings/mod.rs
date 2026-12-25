@@ -166,6 +166,28 @@ impl Kind {
     }
 }
 
+/// The two looks of the sky at the top of the weather menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SkyStyle {
+    /// A photographic sky under the numbers.
+    #[default]
+    Epic,
+    /// A drawn sky with one remark.
+    Flat,
+}
+
+impl SkyStyle {
+    pub fn id(self) -> &'static str {
+        match self { SkyStyle::Epic => "epic", SkyStyle::Flat => "flat" }
+    }
+    pub fn from_id(id: &str) -> Option<SkyStyle> {
+        [SkyStyle::Epic, SkyStyle::Flat].into_iter().find(|s| s.id() == id)
+    }
+    pub fn other(self) -> SkyStyle {
+        match self { SkyStyle::Epic => SkyStyle::Flat, SkyStyle::Flat => SkyStyle::Epic }
+    }
+}
+
 /// One validated item. Fields that do not exist for a kind in the original dict are `None`/absent here as well
 /// (a `gap` item has no gap/scale/visible/colour/font keys; only built-ins carry `tray`/`fixed`).
 #[derive(Clone, Debug, PartialEq)]
@@ -191,9 +213,17 @@ pub struct Item {
     /// `week_numbers` of the date item: the calendar behind it (and behind the clock menu's date) has the week-number column.
     /// On by default; only a JSON `false` turns it off (anything else is read as the default).
     pub week_numbers: bool,
+    /// `split` of the GPU item: with two video cards the picture is two halves, one for each (owner 18.12). On by default; a JSON
+    /// `false` keeps the picture whole, at the level of the busier card.
+    pub split: bool,
+    /// `sky` of the weather item: how the top of its menu shows the weather. A JSON `"flat"` is the drawn sky with a remark; anything
+    /// else is read as the default, the scenic one.
+    pub sky: SkyStyle,
     /// `menu_icons` of the battery (power menu) and audio (sound menu) items: the chosen picture of a row, by slot key
     /// (`screen:<connector>`, `touchpad`, `key_sounds`, `echo_cancel`) → `sky:<glyph>`, a theme icon name or a file.
     pub menu_icons: BTreeMap<String, String>,
+    /// `layout_colors` of the layout item (owner 18.12): the colour of a language's letters by its badge code (`EN`), absent = the theme's
+    pub layout_colors: BTreeMap<String, String>,
 }
 
 impl Item {
@@ -216,7 +246,10 @@ impl Item {
             width: None,
             by_screen: false,
             week_numbers: true,
+            split: true,
+            sky: SkyStyle::Epic,
             menu_icons: BTreeMap::new(),
+            layout_colors: BTreeMap::new(),
         })
     }
 
@@ -276,8 +309,17 @@ impl Item {
                 if self.kind.name() == "date" && !self.week_numbers {
                     o.push(("week_numbers".into(), Value::Bool(false)));
                 }
+                if self.kind.name() == "gpu" && !self.split {
+                    o.push(("split".into(), Value::Bool(false)));
+                }
+                if self.kind.name() == "weather" && self.sky == SkyStyle::Flat {
+                    o.push(("sky".into(), Value::Str(self.sky.id().into())));
+                }
                 if !self.menu_icons.is_empty() {
-                    o.push(("menu_icons".into(), menu_icons_value(&self.menu_icons)));
+                    o.push(("menu_icons".into(), text_map_value(&self.menu_icons)));
+                }
+                if !self.layout_colors.is_empty() {
+                    o.push(("layout_colors".into(), text_map_value(&self.layout_colors)));
                 }
             }
         }
@@ -288,14 +330,14 @@ impl Item {
 /// The items whose menus have rows with a picture of the user's choice.
 pub const MENU_ICON_KINDS: [&str; 3] = ["battery", "audio", "wifi"];
 
-/// The `menu_icons` object of an item as written in the file.
-fn menu_icons_value(map: &BTreeMap<String, String>) -> Value {
+/// The `menu_icons` or `layout_colors` object of an item as written in the file.
+fn text_map_value(map: &BTreeMap<String, String>) -> Value {
     Value::Object(map.iter().map(|(k, v)| (k.clone(), Value::Str(v.clone()))).collect())
 }
 
-/// `menu_icons` read leniently: anything that is not an object is no choice; a value that is not a non-empty string is dropped.
-fn menu_icons_of(item: &Value) -> BTreeMap<String, String> {
-    match obj_get(item, "menu_icons") {
+/// Such an object read leniently: anything that is not an object is no choice; a value that is not a non-empty string is dropped.
+fn text_map_of(item: &Value, key: &str) -> BTreeMap<String, String> {
+    match obj_get(item, key) {
         Some(Value::Object(o)) => o.iter().filter_map(|(k, v)| v.as_str().filter(|s| !s.is_empty()).map(|s| (k.clone(), s.to_string()))).collect(),
         _ => BTreeMap::new(),
     }
@@ -723,7 +765,10 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: None,
                 by_screen: kind == "dock" && obj_get(item, "by_screen").is_some_and(Value::truthy),
                 week_numbers: !(kind == "date" && matches!(obj_get(item, "week_numbers"), Some(Value::Bool(false)))),
-                menu_icons: if MENU_ICON_KINDS.contains(&kind) { menu_icons_of(item) } else { BTreeMap::new() },
+                split: !(kind == "gpu" && matches!(obj_get(item, "split"), Some(Value::Bool(false)))),
+                sky: if kind == "weather" { obj_get(item, "sky").and_then(Value::as_str).and_then(SkyStyle::from_id).unwrap_or_default() } else { SkyStyle::Epic },
+                menu_icons: if MENU_ICON_KINDS.contains(&kind) { text_map_of(item, "menu_icons") } else { BTreeMap::new() },
+                layout_colors: if kind == "layout" { text_map_of(item, "layout_colors") } else { BTreeMap::new() },
             });
         } else if kind == "command" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -762,7 +807,10 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: None,
                 by_screen: false,
                 week_numbers: true,
+                split: true,
+                sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
+                layout_colors: BTreeMap::new(),
             });
         } else if kind == "launcher" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -795,7 +843,10 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: None,
                 by_screen: false,
                 week_numbers: true,
+                split: true,
+                sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
+                layout_colors: BTreeMap::new(),
             });
         } else if kind == "gap" {
             let item_id = obj_get(item, "id").map(Value::py_str).unwrap_or_default();
@@ -817,7 +868,10 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 width: Some(width),
                 by_screen: false,
                 week_numbers: true,
+                split: true,
+                sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
+                layout_colors: BTreeMap::new(),
             });
         }
     }
@@ -1194,7 +1248,7 @@ impl EffItem {
             o.push(("week_numbers".into(), Value::Bool(false)));
         }
         if !self.menu_icons.is_empty() {
-            o.push(("menu_icons".into(), menu_icons_value(&self.menu_icons)));
+            o.push(("menu_icons".into(), text_map_value(&self.menu_icons)));
         }
         Value::Object(o)
     }

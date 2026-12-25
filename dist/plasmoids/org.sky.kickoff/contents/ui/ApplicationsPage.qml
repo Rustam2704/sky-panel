@@ -7,9 +7,11 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQml.Models
+import QtQuick.Layouts
 import QtQuick.Templates as T
 import org.kde.plasma.private.kicker as Kicker
 import org.kde.kirigami as Kirigami
+import org.kde.ksvg as KSvg
 import org.kde.plasma.plasmoid
 import org.kde.plasma.extras as PlasmaExtras
 
@@ -75,6 +77,7 @@ BasePage {
                 // the column's rows are as large as the applications' (a stock category row is smaller)
                 icon.width: compact ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.medium
                 icon.height: compact ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.medium
+                ownIcon: sideBar.ownIconOf(viewIndex, isSeparator)
                 background: PlasmaExtras.Highlight {
                     // I have to do this for it to actually fill the item for some reason
                     anchors.fill: parent
@@ -118,6 +121,13 @@ BasePage {
             }
         }
 
+        function ownIconOf(row: int, separator: bool): url {
+            if (row === 0) {
+                return Qt.resolvedUrl("icons/favorites-star.svg");
+            }
+            return row === 2 && !separator ? Qt.resolvedUrl("icons/autostart-ring.svg") : "";
+        }
+
         function rebuild() {
             const previous = rowsModel
             rowsModel = rowsModelComponent.createObject(sideBar)
@@ -125,6 +135,84 @@ BasePage {
         }
 
         Component.onCompleted: rebuild()
+
+        // System Settings, pinned under the rows. It is a list of its own with the one entry, so that the entry is drawn, named
+        // and started exactly as every other application of the launcher.
+        footer: ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+            visible: settingsView.count > 0
+
+            KSvg.SvgItem {
+                Layout.fillWidth: true
+                Layout.preferredHeight: KickoffSingleton.lineSvg.horLineHeight
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                Layout.leftMargin: sideBar.view.leftMargin
+                Layout.rightMargin: sideBar.view.rightMargin + sideBar.rightPadding
+                svg: KickoffSingleton.lineSvg
+                elementId: "horizontal-line"
+            }
+
+            ListView {
+                id: settingsView
+                Layout.fillWidth: true
+                Layout.preferredHeight: contentHeight
+                Layout.rightMargin: sideBar.rightPadding
+                Layout.bottomMargin: KickoffSingleton.listItemMetrics.margins.bottom
+                leftMargin: sideBar.view.leftMargin
+                rightMargin: sideBar.view.rightMargin
+                interactive: false
+                keyNavigationEnabled: false
+                model: Kicker.SimpleFavoritesModel {
+                    favorites: ["applications:systemsettings.desktop"]
+                }
+
+                Keys.onReturnPressed: (currentItem as KickoffListDelegate)?.action.trigger()
+                Keys.onEnterPressed: (currentItem as KickoffListDelegate)?.action.trigger()
+                Keys.onUpPressed: sideBar.view.currentItem?.forceActiveFocus(Qt.BacktabFocusReason)
+
+                delegate: KickoffListDelegate {
+                    id: settingsDelegate
+                    width: settingsView.width - settingsView.leftMargin - settingsView.rightMargin
+                    isCategoryListItem: true
+                    ownIcon: Qt.resolvedUrl("icons/sysset-monitor.svg")
+                    ownIconIsMask: false
+                    // as large as the rows above
+                    icon.width: compact ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.medium
+                    icon.height: compact ? Kirigami.Units.iconSizes.smallMedium : Kirigami.Units.iconSizes.medium
+                    background: Item {
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: Kirigami.Units.cornerRadius
+                            color: "transparent"
+                            border.color: Qt.alpha(Kirigami.Theme.textColor, 0.25)
+                        }
+                        PlasmaExtras.Highlight {
+                            anchors.fill: parent
+                            hovered: true
+                            visible: settingsDelegate.activeFocus || settingsDelegate.mouseArea.containsMouse
+                        }
+                    }
+                }
+            }
+        }
+
+        // from the last row on to System Settings, and from there to the menu's footer
+        Keys.onDownPressed: event => {
+            if (settingsView.count > 0 && !settingsView.activeFocus) {
+                settingsView.forceActiveFocus(Qt.TabFocusReason);
+            } else {
+                event.accepted = false;
+            }
+        }
+
+        Connections {
+            target: kickoff
+            function onExpandedChanged() {
+                if (!kickoff.expanded) {
+                    sideBar.view.focus = true;
+                }
+            }
+        }
 
         Connections {
             target: kickoff.rootModel
@@ -154,7 +242,7 @@ BasePage {
                         items.insert(autostartRow, {
                             display: AutostartService.title,
                             compactName: AutostartService.title,
-                            decoration: "system-run",
+                            decoration: "",
                             description: "",
                             url: "",
                             isMultilineText: false,

@@ -7,10 +7,11 @@ use calloop::channel::{self, Channel};
 use tiny_skia::Pixmap;
 
 use super::input::{Button, Ev};
+use super::kit::{Hint, R};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::surfaces::Ui;
 use crate::notches::Notches;
-use crate::data::power_menu::{Display, PowerCommand, PowerHandle, PowerSnapshot, SystemPowerBus};
+use crate::data::power_menu::{Display, Mode, PowerCommand, PowerHandle, PowerSnapshot, SystemPowerBus};
 use crate::data::screens::OutputFacts;
 use crate::data::strings::Strings;
 use crate::log;
@@ -42,13 +43,15 @@ pub struct PowerMenu {
     /// The widths of the confirmation's two buttons (turn off, cancel): the width of their texts in the menu's font, measured
     /// when the menu is sized and drawn (the scene has no font); the numbers before the first measurement stand for tests only.
     buttons: [f64; 2],
+    /// the wheel over the bar's battery, its whole notches
+    pub(crate) notches: Notches,
     #[cfg(test)]
     sent: Vec<PowerCommand>,
 }
 
 impl Default for PowerMenu {
     fn default() -> Self {
-        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, refused_before: 0, hover: None, pressed: None, focus: None, wheel: Notches::default(), facts: Vec::new(), screenpad: false, icons: BTreeMap::new(), buttons: [96.0, 84.0], #[cfg(test)] sent: Vec::new() }
+        Self { handle: None, snapshot: PowerSnapshot::default(), strings: Strings::english(), warning: None, dragging: None, refused_before: 0, hover: None, pressed: None, focus: None, wheel: Notches::default(), facts: Vec::new(), screenpad: false, icons: BTreeMap::new(), buttons: [96.0, 84.0], notches: Notches::default(), #[cfg(test)] sent: Vec::new() }
     }
 }
 
@@ -73,6 +76,13 @@ impl PowerMenu {
     /// Measures the confirmation's buttons: they are as wide as their words.
     fn measure(&mut self, ui: &mut Ui) {
         self.buttons = ["power.input.turn_off", "power.input.cancel"].map(|key| super::kit::text_button_width(ui, self.strings.t(key)));
+    }
+    /// The profile TLP runs now, for the bar's battery (under Auto the one it picked).
+    pub(crate) fn profile_in_force(&self) -> Option<Mode> { self.snapshot.active }
+    /// Every screen brighter or darker by `percent`; the worker starts from what the screens say.
+    pub(crate) fn step_all(&mut self, percent: i32) {
+        let lift = scene::doubled(&self.snapshot.displays, &self.facts, self.screenpad).map(|d| d.name.clone());
+        self.send(PowerCommand::StepBrightness { percent, lift });
     }
     fn send(&mut self, command: PowerCommand) {
         #[cfg(test)] self.sent.push(command.clone());
@@ -157,6 +167,14 @@ impl MenuBody for PowerMenu {
     /// before the worker's first answer, and the answer makes it taller (owner 06.12: the battery menu opened and closed at once, and
     /// opened only at the second click — it closed on every change of height, a rule from before the windows could be resized).
     fn follows_size(&self) -> bool { true }
+    fn hint(&self) -> Option<Hint> {
+        if self.dragging.is_some() { return None; }
+        self.hover.as_ref().and_then(|hit| self.scene().hint(hit))
+    }
+    fn focus_rect(&self) -> Option<R> {
+        self.scene().rect(self.focus.as_ref()?)
+    }
+    fn dragging(&self) -> bool { self.dragging.is_some() }
     fn opened(&mut self) {
         self.warning = None;
         self.dragging = None;

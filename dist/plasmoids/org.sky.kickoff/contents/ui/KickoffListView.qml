@@ -90,6 +90,9 @@ EmptyPage {
 
         Accessible.role: Accessible.List
 
+        // the page clips at its own edges, and the sidebar's footer lies inside them
+        clip: root.isSidebar && height < contentHeight
+
         implicitWidth: {
             let totalMargins = leftMargin + rightMargin
             if (root.mainContentView) {
@@ -179,7 +182,8 @@ EmptyPage {
             id: verticalScrollBar
             parent: root
             z: 2
-            height: root.height
+            // the sidebar's footer stays in place while the rows above it scroll
+            height: root.height - (root.isSidebar ? root.footer.height : 0)
             anchors.right: parent.right
         }
 

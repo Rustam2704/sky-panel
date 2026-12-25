@@ -111,6 +111,7 @@ impl App {
         self.each_panel(|p, env| p.settings_changed(env));
         // the dock reads its own settings (`by_screen`) when its rows are computed: without this they waited for the next window event
         self.dock_changed();
+        self.weather_sky_setting();
         self.sync_timers();
         let items = self.inputs.items.iter().filter(|i| i.visible).map(|i| i.key.as_str()).collect::<Vec<_>>().join(",");
         log::info(

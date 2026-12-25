@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::data::power_menu::{Display, Mode, Touchscreen};
 use crate::data::screens::OutputFacts;
 use crate::render::menu_icons::{Badge, Glyph};
-use crate::wayland::kit::RowIcon;
+use crate::wayland::kit::{Plate, RowIcon};
 
 fn facts(name: &str, description: &str, mm: (i32, i32), position: (i32, i32), size: (i32, i32)) -> OutputFacts {
     OutputFacts { name: name.into(), description: description.into(), physical_mm: mm, position, size }
@@ -33,9 +33,12 @@ fn icons_of(menu: &PowerMenu) -> Vec<RowIcon> {
     menu.scene().items.iter().filter_map(|i| if let scene::Draw::BrightnessIcon(icon) = &i.draw { Some(icon.clone()) } else { None }).collect()
 }
 fn switches(menu: &PowerMenu) -> Vec<(String, RowIcon)> {
-    menu.scene().items.iter().filter_map(|i| if let scene::Draw::Switch { label, icon, .. } = &i.draw { Some((label.clone(), icon.clone())) } else { None }).collect()
+    menu.scene().items.iter().filter_map(|i| if let scene::Draw::Switch { icon, .. } = &i.draw { Some((i.hint.clone().expect("a picture button has a name").0, icon.clone())) } else { None }).collect()
 }
-fn captions(menu: &PowerMenu) -> usize { menu.scene().items.iter().filter(|i| matches!(i.draw, scene::Draw::Label { danger: false, .. })).count() }
+/// The names the brightness sliders give under the pointer.
+fn slider_names(menu: &PowerMenu) -> Vec<String> {
+    menu.scene().items.iter().filter(|i| matches!(i.draw, scene::Draw::Slider { .. })).map(|i| i.hint.clone().expect("name").0).collect()
+}
 fn icon(auto: Glyph, badge: Option<Badge>) -> RowIcon { RowIcon { chosen: None, auto, badge, off: false } }
 
 fn sample(displays: usize, touchscreen: Option<bool>) -> PowerSnapshot {
@@ -67,26 +70,26 @@ fn click(menu: &mut PowerMenu, hit: Hit) {
 }
 
 #[test]
-fn layout_and_titles() {
+fn layout_and_names() {
+    // owner 18.12: two sliders in a row, the four modes in one, the touch surfaces under them
     let one = menu(1, Some(true)).scene();
-    assert_eq!(one.height, 422);
+    assert_eq!(one.height, 216);
     assert_eq!(one.rect(&Hit::Gear), Some((398.0, 16.0, 32.0, 32.0)), "the settings button is in the header, its glyph ends at width - PAD");
-    assert_eq!(one.rect(&slider("display0")), Some((44.0, 62.0, 380.0, 36.0)), "x and length as the sound menu's sliders");
-    for (mode, y) in [(Mode::Auto, 112.0), (Mode::Performance, 164.0), (Mode::Balanced, 216.0), (Mode::PowerSaver, 268.0)] {
-        assert_eq!(one.rect(&Hit::Mode(mode)), Some((8.0, y, 424.0, 48.0)));
+    assert_eq!(one.rect(&slider("display0")), Some((40.0, 62.0, 170.0, 36.0)));
+    for (i, mode) in [Mode::Performance, Mode::Balanced, Mode::PowerSaver, Mode::Auto].into_iter().enumerate() {
+        assert_eq!(one.rect(&Hit::Mode(mode)), Some((16.0 + 104.0 * i as f64, 112.0, 96.0, 40.0)));
     }
-    assert_eq!(one.rect(&Hit::Touchpad), Some((8.0, 330.0, 424.0, 36.0)));
-    assert_eq!(one.rect(&Hit::Touchscreen("event8".into())), Some((8.0, 370.0, 424.0, 36.0)));
-    let titles: Vec<_> = one.items.iter().filter_map(|i| if let scene::Draw::Mode { title, .. } = &i.draw { Some(*title) } else { None }).collect();
-    assert_eq!(titles, ["Auto", "Turbo", "Balance", "Eco"]);
+    assert_eq!(one.rect(&Hit::Touchpad), Some((16.0, 160.0, 96.0, 40.0)));
+    assert_eq!(one.rect(&Hit::Touchscreen("event8".into())), Some((120.0, 160.0, 96.0, 40.0)));
+    let names: Vec<_> = scene::MODES.iter().map(|m| one.hint(&Hit::Mode(m.0)).expect("hint").title).collect();
+    assert_eq!(names, ["Turbo", "Balance", "Eco", "Auto"]);
     let two = menu(2, Some(true)).scene();
-    assert_eq!(two.height, 472);  // the built-in screen (a laptop) and a monitor look different: no caption lines
-    assert_eq!(two.rect(&slider("display0")), Some((44.0, 62.0, 380.0, 36.0)));
-    assert_eq!(two.rect(&slider("display1")), Some((44.0, 112.0, 380.0, 36.0)));
-    assert_eq!(two.rect(&Hit::Mode(Mode::Auto)), Some((8.0, 162.0, 424.0, 48.0)));
-    let no_touchscreen = menu(1, None).scene();
-    assert_eq!(no_touchscreen.height, 382);
-    assert_eq!(no_touchscreen.rect(&Hit::Gear), one.rect(&Hit::Gear), "the gear does not move with the content");
+    assert_eq!(two.height, one.height, "the second slider stands beside the first");
+    assert_eq!(two.rect(&slider("display1")), Some((254.0, 62.0, 170.0, 36.0)));
+    let three = menu(3, Some(true)).scene();
+    assert_eq!(three.height, 256);
+    assert_eq!(three.rect(&slider("display2")), Some((40.0, 102.0, 170.0, 36.0)));
+    assert_eq!(menu(1, None).scene().height, 216, "the touchpad alone still has its row");
 }
 
 // owner 16.12: the charge is the one big value of the menu, the state and the health are its caption
@@ -118,7 +121,7 @@ fn modes_and_switch_warning() {
     let mut warned = self::menu(1, Some(false));
     click(&mut warned, Hit::Touchpad);
     assert_eq!(warned.warning, Some(Hit::Touchpad));
-    assert_eq!(warned.scene().height, 422 - 76 + 80, "the confirmation is as high as its own content");
+    assert_eq!(warned.scene().height, 216 - 48 + 14 + 80, "the confirmation is as high as its own content");
     assert!(warned.sent.is_empty());
     click(&mut warned, Hit::Cancel);
     assert!(warned.sent.is_empty());
@@ -132,9 +135,9 @@ fn modes_and_switch_warning() {
 #[test]
 fn two_touchscreens_switch_apart() {
     let mut menu = two_screens(true, true);
-    let labels: Vec<_> = menu.scene().items.iter().filter_map(|i| if let scene::Draw::Switch { label, .. } = &i.draw { Some(label.clone()) } else { None }).collect();
+    let labels: Vec<_> = switches(&menu).into_iter().map(|s| s.0).collect();
     assert_eq!(labels, ["Touchpad", "Main screen", "ScreenPad"]);
-    assert_eq!(menu.scene().height, 500 + 40 - 2 * 14, "one more switch row, and no caption lines: the upper screen and the monitor look different");
+    assert_eq!(menu.scene().height, 216, "three buttons in the one row");
     click(&mut menu, Hit::Touchscreen("event14".into()));
     assert_eq!(menu.sent, [PowerCommand::SetTouchscreen { device: "event14".into(), on: false }]);
     assert!(menu.snapshot.touchscreens[0].on && !menu.snapshot.touchscreens[1].on);
@@ -147,32 +150,33 @@ fn two_touchscreens_switch_apart() {
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetTouchscreen { device: "event8".into(), on: false }));
     let mut one = self::menu(1, Some(true));
     one.facts = owner_facts();
-    let label = one.scene().items.iter().find(|i| i.hit == Some(Hit::Touchscreen("event8".into()))).map(|i| i.draw.clone());
-    assert_eq!(label, Some(scene::Draw::Switch { label: "Touchscreen".into(), on: true, icon: icon(Glyph::Upper, Some(Badge::Touch)) }), "one touchscreen keeps the plain name; the picture still shows its screen");
+    assert_eq!(switches(&one)[1], ("Touchscreen".to_string(), icon(Glyph::Upper, Some(Badge::Touch))), "one touchscreen keeps the plain name; the picture still shows its screen");
 }
 
-// owner 26.11: on battery Auto runs Eco (TLP_PROFILE_BAT=SAV); owner 16.12: only Auto is the chosen row and says what runs
-// (" → Eco" after its description), Eco has no mark of its own; owner 23.12: a tap on Eco picks it by hand, though it runs already
+// owner 26.11: on battery Auto runs Eco (TLP_PROFILE_BAT=SAV); owner 18.12: the Auto button shows the mode it picked, that
+// mode's button is ringed; owner 23.12: a tap on Eco picks it by hand, though it runs already
 #[test]
 fn auto_marks_the_profile_tlp_runs() {
     let mut menu = menu(1, Some(true));
     menu.snapshot.active = Some(Mode::PowerSaver);
-    let marks = |menu: &PowerMenu| -> Vec<(Mode, bool, Option<&'static str>)> { menu.scene().items.iter().filter_map(|item| match (&item.draw, &item.hit) {
-        (scene::Draw::Mode { chosen, runs, .. }, Some(Hit::Mode(mode))) => Some((*mode, *chosen, *runs)),
+    let marks = |menu: &PowerMenu| -> Vec<(Mode, Plate, Option<Glyph>)> { menu.scene().items.iter().filter_map(|item| match (&item.draw, &item.hit) {
+        (scene::Draw::Mode { plate, runs, .. }, Some(Hit::Mode(mode))) => Some((*mode, *plate, *runs)),
         _ => None,
     }).collect() };
-    assert_eq!(marks(&menu), [(Mode::Auto, true, Some("Eco")), (Mode::Performance, false, None), (Mode::Balanced, false, None), (Mode::PowerSaver, false, None)]);
+    let off = |mode| (mode, Plate::Off, None);
+    assert_eq!(marks(&menu), [off(Mode::Performance), off(Mode::Balanced), (Mode::PowerSaver, Plate::Runs, None), (Mode::Auto, Plate::On, Some(Glyph::Eco))]);
+    assert_eq!(menu.scene().hint(&Hit::Mode(Mode::Auto)).expect("hint").title, "Auto → Eco");
     let picks = [Mode::Auto, Mode::PowerSaver, Mode::Balanced];
     for mode in picks { click(&mut menu, Hit::Mode(mode)); }
     assert_eq!(menu.sent, picks.map(PowerCommand::SetMode));
     // a mode set by hand runs as itself: one chosen row, nothing after it
     menu.snapshot.mode = Mode::Balanced;
     menu.snapshot.active = Some(Mode::Balanced);
-    assert_eq!(marks(&menu), [(Mode::Auto, false, None), (Mode::Performance, false, None), (Mode::Balanced, true, None), (Mode::PowerSaver, false, None)]);
+    assert_eq!(marks(&menu), [off(Mode::Performance), (Mode::Balanced, Plate::On, None), off(Mode::PowerSaver), off(Mode::Auto)]);
     // Auto that runs as Auto (the profile is not known yet) says nothing
     menu.snapshot.mode = Mode::Auto;
     menu.snapshot.active = None;
-    assert_eq!(marks(&menu)[0], (Mode::Auto, true, None));
+    assert_eq!(marks(&menu)[3], (Mode::Auto, Plate::On, None));
 }
 
 #[test]
@@ -181,11 +185,11 @@ fn drag_and_keyboard() {
     let y = 80.0;
     menu.input(Ev::Button { button: Button::Left, down: true, pos: (55.0, y) });
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 1 }));
-    menu.input(Ev::Motion((364.0, y)));
+    menu.input(Ev::Motion((160.0, y)));
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 100 }));
     menu.snapshot.displays[0].brightness = 3;
     assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(slider("display0"))).map(|i| &i.draw), Some(scene::Draw::Slider { level: 100, steps: 100 })));
-    menu.input(Ev::Button { button: Button::Left, down: false, pos: (364.0, y) });
+    menu.input(Ev::Button { button: Button::Left, down: false, pos: (160.0, y) });
     assert_eq!(menu.dragging, None);
     menu.snapshot.displays[0].brightness = 50;
     menu.key(MenuKey::Tab);
@@ -205,39 +209,25 @@ fn drag_and_keyboard() {
 fn a_changed_height_resizes_the_open_window() {
     let mut menu = menu(1, Some(true));
     let before = menu.size_now();
-    menu.snapshot = sample(2, Some(true));
+    menu.snapshot = sample(3, Some(true));
     assert_ne!(menu.size_now(), before);
     // the open shell follows the body's size (reposition) instead of closing the menu
     assert!(menu.follows_size());
     assert_eq!(menu.refresh(), Refresh::Same, "no worker: nothing new");
 }
 
-// one left edge: the text of a switch starts at PAD inside its plate, the switch ends at width - PAD, the plate reaches INSET out
-#[test]
-fn switch_text_and_switch_keep_their_insets() {
-    use crate::wayland::kit::scale::{INSET, PAD};
-    let scene = menu(1, Some(true)).scene();
-    for hit in [Hit::Touchpad, Hit::Touchscreen("event8".into())] {
-        let r = scene.rect(&hit).expect("switch row");
-        assert_eq!(r.0, PAD - INSET);
-        assert_eq!(r.0 + r.2, f64::from(scene::WIDTH) - PAD + INSET);
-        assert_eq!(r.0 + INSET, PAD, "the text starts at the one left edge");
-        assert_eq!(r.0 + r.2 - INSET, f64::from(scene::WIDTH) - PAD, "the switch ends at the one right edge");
-    }
-}
-
 // owner 18.12: the lower screen had two sliders, its backlight and KWin's dimming of its picture ("BOE"); the backlight stays and
 // goes by its raw values down to 1, and moving it lifts the dimming that has no slider any more
 #[test]
 fn the_lower_screen_has_one_slider_in_raw_steps() {
-    let sliders = |menu: &PowerMenu| menu.snapshot.displays.iter().enumerate().filter(|(_, d)| menu.scene().rect(&slider(&d.name)).is_some()).map(|(i, _)| i).collect::<Vec<_>>();
     let mut menu = owner_menu();
     menu.facts[1].description = "BOE".into();
     menu.snapshot.displays[1].max = 255;
     menu.snapshot.displays[1].brightness = 3;
-    let height = menu.scene().height;
     menu.snapshot.displays.push(Display { name: "display3".into(), label: "BOE".into(), internal: false, brightness: 100, max: 10000 });
-    assert_eq!((sliders(&menu), icons_of(&menu).len(), menu.scene().height), (vec![0, 1, 2], 3, height), "the double has no row");
+    assert_eq!(slider_names(&menu), ["Main screen", "ScreenPad", "Hewlett Packard HP E222"]);
+    assert_eq!(menu.scene().rect(&slider("display3")), None);
+    assert_eq!(menu.scene().height, 256);
     assert!(menu.set_slider("backlight:asus_screenpad", 1));
     let pad = |raw| PowerCommand::SetBrightness { display: "backlight:asus_screenpad".into(), raw };
     assert_eq!(menu.sent, [pad(1), PowerCommand::SetBrightness { display: "display3".into(), raw: 10000 }]);
@@ -249,9 +239,10 @@ fn the_lower_screen_has_one_slider_in_raw_steps() {
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display3".into(), raw: 10000 }));
     assert!(!menu.set_slider("backlight:asus_screenpad", 255));
     // without a backlight of its own the screen keeps KWin's slider
-    menu.screenpad = false;
-    menu.snapshot.displays.remove(1);
-    assert_eq!(sliders(&menu), [0, 1, 2]);
+    let mut plain = menu;
+    plain.screenpad = false;
+    plain.snapshot.displays.remove(1);
+    assert_eq!(slider_names(&plain), ["Main screen", "Hewlett Packard HP E222", "BOE"]);
 }
 
 // owner 16.12: the confirmation names the device first, the red explanation is under it, the buttons are their text wide,
@@ -284,15 +275,11 @@ fn the_owners_screens_get_their_pictures_and_names() {
     let menu = owner_menu();
     assert_eq!(icons_of(&menu), [icon(Glyph::Upper, Some(Badge::Sun)), icon(Glyph::Lower, Some(Badge::Sun)), icon(Glyph::Monitor, Some(Badge::Sun))]);
     assert_eq!(menu.scene().items.iter().filter(|i| matches!(i.draw, scene::Draw::BrightnessIcon(_))).count(), 3, "three sliders");
-    assert_eq!(captions(&menu), 0, "three different pictures: no caption lines");
+    assert_eq!(slider_names(&menu), ["Main screen", "ScreenPad", "Hewlett Packard HP E222"]);
     let touch_rows = switches(&menu);
     assert_eq!(touch_rows[0], ("Touchpad".to_string(), icon(Glyph::Touchpad, None)));
     assert_eq!(touch_rows[1], ("Main screen".to_string(), icon(Glyph::Upper, Some(Badge::Touch))));
     assert_eq!(touch_rows[2], ("ScreenPad".to_string(), icon(Glyph::Lower, Some(Badge::Touch))));
-    // without captions each brightness row is a slider row and its group gap: 62 + (36 + 14) per row
-    assert_eq!(menu.scene().rect(&slider("display0")).map(|r| r.1), Some(62.0));
-    assert_eq!(menu.scene().rect(&slider("backlight:asus_screenpad")).map(|r| r.1), Some(112.0));
-    assert_eq!(menu.scene().rect(&slider("display5")).map(|r| r.1), Some(162.0));
     // a monitor's touchscreen is named by its description
     let mut monitor = owner_menu();
     monitor.snapshot.touchscreens[1].output = "DP-2".into();
@@ -320,20 +307,12 @@ fn a_chosen_picture_reaches_the_row_of_its_screen() {
 }
 
 #[test]
-fn rows_that_look_alike_get_their_captions() {
+fn sliders_that_look_alike_are_told_apart_by_their_names() {
     // two external displays that match no screen: both are a monitor with a sun
     let mut menu = menu(0, Some(true));
     menu.snapshot.displays = vec![display("display1", "Left", false), display("display2", "Right", false)];
     assert_eq!(icons_of(&menu), [icon(Glyph::Monitor, Some(Badge::Sun)), icon(Glyph::Monitor, Some(Badge::Sun))]);
-    assert_eq!(captions(&menu), 2);
-    assert_eq!(menu.scene().rect(&slider("display1")).map(|r| r.1), Some(76.0));
-    // a stored choice tells them apart
-    menu.facts = vec![facts("DP-1", "Left", (476, 268), (0, 0), (1920, 1080)), facts("DP-2", "Right", (476, 268), (1920, 0), (1920, 1080))];
-    menu.icons = [("screen:DP-1".to_string(), "sky:laptop".to_string())].into();
-    assert_eq!(captions(&menu), 0);
-    // the same stored choice on both makes them alike again
-    menu.icons.insert("screen:DP-2".into(), "sky:laptop".into());
-    assert_eq!(captions(&menu), 2);
+    assert_eq!(slider_names(&menu), ["Left", "Right"]);
 }
 
 #[test]
@@ -370,15 +349,15 @@ fn pictures() {
 fn mode_descriptions_come_from_the_tlp_keys_of_every_language() {
     let snapshot = sample(1, Some(true));
     let scene = scene::build(&scene::View { snapshot: &snapshot, warning: None, dragging: None, facts: &[], screenpad: false, icons: &BTreeMap::new(), buttons: [90.0, 70.0] }, &crate::data::strings::Strings::english());
-    let descriptions: Vec<_> = scene.items.iter().filter_map(|i| if let scene::Draw::Mode { description, .. } = &i.draw { Some(description.as_str()) } else { None }).collect();
-    assert_eq!(descriptions, ["Performance on the charger, power saver on battery", "Full speed, turbo on", "Balanced speed and power use", "No turbo, CPU capped at 60 %, deepest PCIe power saving"]);
+    let descriptions: Vec<_> = scene::MODES.iter().map(|m| scene.hint(&Hit::Mode(m.0)).expect("hint").note).collect();
+    assert_eq!(descriptions, ["Full speed, turbo on", "Balanced speed and power use", "No turbo, CPU capped at 60 %, deepest PCIe power saving", "Performance on the charger, power saver on battery"]);
     for (lang, text) in [
         ("en", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/en.json")),
         ("ua", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ua.json")),
         ("ru", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ru.json")),
     ] {
         let dict: std::collections::HashMap<String, serde_json::Value> = serde_json::from_str(text).expect("strings file");
-        for (_, _, key) in scene::MODES {
+        for (_, _, _, key) in scene::MODES {
             assert!(dict.get(key).and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty()), "{lang}: {key}");
         }
         assert!(!dict.keys().any(|k| k.contains("whitebook")), "{lang}: a key still names the removed machine");
@@ -474,6 +453,18 @@ fn gallery() {
         menu.strings = strings.clone();
         menu.size(&mut ui);
         gallery::save(menu.render(&mut ui, gallery::DPR), "power", name);
+    }
+    // as the window shows it, with the hint of the control under the pointer; and on the ScreenPad, where it scrolls
+    let mut boe = owner_menu();
+    boe.strings = strings.clone();
+    boe.snapshot.battery = battery(BatteryStatus::Discharging);
+    boe.snapshot.active = Some(Mode::PowerSaver);
+    boe.snapshot.touchscreens[1].on = false;
+    let content = boe.size(&mut ui).1;
+    for (name, screen, hover) in [("hint-mode", 960, Hit::Mode(Mode::PowerSaver)), ("hint-touch", 960, Hit::Touchscreen("event14".into())), ("hint-slider", 960, slider("display1")), ("screenpad", 489, slider("display0"))] {
+        boe.hover = Some(hover);
+        let view = crate::wayland::menu_view::MenuView::new(crate::wayland::menu_view::limit(Some(screen)), content);
+        gallery::save(view.picture(&mut boe, &mut ui, gallery::DPR), "power", name);
     }
 }
 

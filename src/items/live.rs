@@ -53,6 +53,8 @@ pub enum Feed {
     Gpu(crate::data::gpu::Reading),
     Proc(Sample),
     Battery(Result<BatteryReading, NoBattery>),
+    /// the power profile in force (under Auto the one it picked); `None` while TLP has applied none
+    PowerMode(Option<crate::data::power_menu::Mode>),
     Audio(AudioState),
     Weather(Snapshot),
     /// one pass of the net loop (wifi and ping share it)
@@ -80,6 +82,7 @@ struct Last {
     gpu: Option<crate::data::gpu::Reading>,
     proc_: Option<Sample>,
     battery: Option<Result<BatteryReading, NoBattery>>,
+    power_mode: Option<crate::data::power_menu::Mode>,
     audio: Option<AudioState>,
     weather: Option<Snapshot>,
     net: Option<Frame>,
@@ -107,6 +110,8 @@ pub struct Dynamic {
     /// the machine has a battery: the stock battery tray then shows its icon (a slot of 26 like network and volume), else it is the
     /// empty tray of 4 (what the bench without UPower measured in 0.5). True until the first reading says otherwise.
     pub battery_present: bool,
+    /// a power profile is known: the battery picture carries its mark and is wider by it
+    pub power_mark: bool,
 }
 
 #[derive(Default)]
@@ -168,6 +173,16 @@ fn warn(what: &str, error: &str) {
     crate::log::error("live-resource", &[("what", what), ("error", error)]);
 }
 
+/// The theme of the layout badge with the colours the person chose for the languages.
+fn badge_theme(theme_text: &str, cfg: &Config) -> Option<BadgeTheme> {
+    let mut theme = BadgeTheme::from_json(theme_text).ok()?;
+    let chosen = cfg.items.iter().find(|i| i.kind.name() == "layout").map(|i| &i.layout_colors);
+    for (code, colour) in chosen.into_iter().flatten().filter(|(_, c)| crate::theme::parse_hex(c).is_ok()) {
+        theme.layouts.insert(code.clone(), colour.clone());
+    }
+    Some(theme)
+}
+
 impl Live {
     /// Load every resource the Stage 2 items need. A resource that fails is logged once and its items stay placeholders (the original's
     /// renderer raised and the indicator showed nothing).
@@ -199,11 +214,6 @@ impl Live {
             }
         };
         live.ethernet = wifi::ethernet_path(env).and_then(|p| std::fs::read_to_string(p).ok());
-        live.badges = (|| {
-            let mut glyphs = live.glyphs.clone()?;
-            let badge_theme = BadgeTheme::from_json(theme_text).ok()?;
-            Some(Rc::new(Badges::render(&badge_theme, &mut glyphs, live.dpi)))
-        })();
         live.telegram_art = (|| {
             // telegram_panel.py: THEME["accent"] (sky-telegram-watch runs without SKY_PANEL_KIND: the theme file's own value), font "Consolas" bold
             let accent = crate::theme::parse_hex(serde_json::from_str::<serde_json::Value>(theme_text).ok()?.get("accent")?.as_str()?).ok()?;
@@ -217,6 +227,12 @@ impl Live {
         live.power_svg = std::fs::read_to_string(power::SVG_FILE).map_err(|e| warn("power-svg", &e.to_string())).ok();
         live.set_icon_theme(icon_theme);
         live
+    }
+
+    /// The colour of each layout's code, as the bar's badge has it; a value that is no colour is left out.
+    pub fn layout_colours(&self) -> BTreeMap<String, [u8; 3]> {
+        let theme = self.cfg.as_ref().map_or_else(|| BadgeTheme::from_json(&self.theme_text).ok(), |cfg| badge_theme(&self.theme_text, cfg));
+        theme.into_iter().flat_map(|t| t.layouts).filter_map(|(code, c)| crate::theme::parse_hex(&c).ok().map(|c| (code, [c.0, c.1, c.2]))).collect()
     }
 
     pub fn set_icon_theme(&mut self, icon_theme: &str) {
@@ -284,6 +300,10 @@ impl Live {
                 None
             }
         };
+        self.badges = (|| {
+            let mut glyphs = self.glyphs.clone()?;
+            Some(Rc::new(Badges::render(&badge_theme(theme_text, &cfg)?, &mut glyphs, self.dpi)))
+        })();
         self.gpu_art = (|| {
             let mask = GpuMask::load(&gpu::mask_path(env)?)?;
             Some(Rc::new(GpuArt::new(mask, GpuColors::from_look(&look("gpu", theme)?)?)))
@@ -326,6 +346,7 @@ impl Live {
 
     pub fn audio_style(&self) -> Option<Rc<AudioStyle>> { self.audio_style.clone() }
     pub fn audio_state(&self) -> Option<crate::data::pulse::AudioState> { self.last.audio }
+    pub fn power_mode(&self) -> Option<crate::data::power_menu::Mode> { self.last.power_mode }
     pub fn net_frame(&self) -> Option<&Frame> { self.last.net.as_ref() }
 
     /// Remember a fact; a scene built later replays it.
@@ -334,6 +355,7 @@ impl Live {
             Feed::Gpu(r) => self.last.gpu = Some(r.clone()),
             Feed::Proc(s) => self.last.proc_ = Some(*s),
             Feed::Battery(b) => self.last.battery = Some(b.clone()),
+            Feed::PowerMode(m) => self.last.power_mode = *m,
             Feed::Audio(a) => self.last.audio = Some(*a),
             Feed::Weather(w) => self.last.weather = Some(w.clone()),
             Feed::Net(f) => self.last.net = Some((**f).clone()),
@@ -357,6 +379,7 @@ impl Live {
         let mut out = Vec::new();
         out.extend(l.gpu.clone().map(Feed::Gpu));
         out.extend(l.proc_.map(Feed::Proc));
+        out.extend(l.power_mode.map(|m| Feed::PowerMode(Some(m))));
         out.extend(l.battery.clone().map(Feed::Battery));
         out.extend(l.audio.map(Feed::Audio));
         out.extend(l.weather.clone().map(Feed::Weather));
@@ -404,7 +427,7 @@ impl Live {
     /// The layout inputs that follow the data.
     pub fn dynamic(&self) -> Dynamic {
         let phone = matches!(self.last.net.as_ref().map(|f| &f.art), Some(Art::Phone));
-        Dynamic { wifi_has_picture: !phone, layout_answered: self.last.short_name.is_some(), strip_cells: self.last.strip_windows.as_ref().map_or(6, |w| w.count), battery_present: !matches!(self.last.battery, Some(Err(_))) }
+        Dynamic { wifi_has_picture: !phone, layout_answered: self.last.short_name.is_some(), strip_cells: self.last.strip_windows.as_ref().map_or(6, |w| w.count), battery_present: !matches!(self.last.battery, Some(Err(_))), power_mark: self.last.power_mode.is_some() }
     }
 
     fn wall_day(&self, now: f64) -> Option<Civil> {
@@ -442,6 +465,9 @@ impl Live {
                 }
                 "weather" => {
                     out.insert(key, self.weather_art.as_ref().map(|a| a.metrics().picture()));
+                }
+                "battery" if dynamic.power_mark => {
+                    out.insert(key, placeholder_picture("battery").map(|p| Picture { w: p.w + super::battery::MARK_ROOM, ..p }));
                 }
                 "wifi" => {
                     out.insert(key, dynamic.wifi_has_picture.then(wifi::natural_picture));
@@ -543,7 +569,10 @@ impl Live {
         }
         let item: Box<dyn Item> = match eff.kind.as_str() {
             "apple" => Box::new(AppleItem::new(placed, slot, dpr, self.apple_svg.as_deref())),
-            "power" => Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref())),
+            "power" => {
+                let theme = serde_json::from_str::<serde_json::Value>(&self.theme_text).ok()?;
+                Box::new(PowerItem::new(placed, dpr, self.power_svg.as_deref(), theme.get("foreground")?.as_str()?))
+            }
             "gap" => Box::new(GapItem::new(IRect::covering(slot.x, slot.y, slot.w, slot.h, dpr))),
             "launcher" => {
                 let icon = self.icon_themes.as_ref().and_then(|t| launcher::icon_picture(&mut t.borrow_mut(), &self.icon_chain, eff.icon.as_deref().unwrap_or(""), &placed, dpr));
@@ -576,7 +605,10 @@ impl Live {
             "clock" => Box::new(ClockItem::with_face(placed, dpr, self.clock_face())),
             "date" => Box::new(DateItem::with_renderer(placed, dpr, self.date_rendering(), Box::new(env))),
             "battery" => Box::new(BatteryItem::new(placed, dpr, self.battery_theme.clone()?, fonts()?, self.dpi)),
-            "gpu" => Box::new(GpuItem::new(picture, dpr, scale, self.gpu_art.clone())),
+            "gpu" => Box::new({
+                let split = self.cfg.as_ref().and_then(|c| c.items.iter().find(|i| i.kind.name() == "gpu")).is_none_or(|i| i.split);
+                GpuItem::new(picture, dpr, scale, self.gpu_art.clone()).split(split)
+            }),
             "cpu" | "memory" => {
                 let icons = self.sys_icons.as_ref()?;
                 let colors = SysColors::from_look(&look(kind)?)?;

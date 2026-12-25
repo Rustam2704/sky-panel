@@ -1,9 +1,9 @@
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
-use super::scene::{Draw, Hit, Item, Scene, WIDTH, HEIGHT};
+use super::scene::{Draw, Hit, Item, Scene, WIDTH};
 use crate::data::pulse::AudioState;
 use crate::items::audio::rasterise;
-use crate::wayland::kit::scale::{BODY_PT, ICON, INSET, PAD, RADIUS};
-use crate::wayland::kit::{self, Align, ButtonKind, Look};
+use crate::wayland::kit::scale::{BODY_PT, INSET, PAD, RADIUS};
+use crate::wayland::kit::{self, Align, Lit, Look, Plate};
 use crate::wayland::surfaces::Ui;
 
 /// The speaker starts at PAD (4:3, 24 px wide, so 18 px high); the microphone's own drawing fills about half of its
@@ -12,21 +12,14 @@ const SPEAKER: (f64, f64) = (24.0, 18.0);
 const MICROPHONE: f64 = 31.0;
 /// The width of the microphone drawing's ink: it is centred so that its left edge stands at PAD like the speaker's.
 const MICROPHONE_INK: f64 = 12.5;
-/// The mute buttons' glyph boxes: the muted speaker's ink is as wide and as high as the speaker's ([`SPEAKER`]); the muted
-/// microphone is drawn in the microphone's box.
-const MUTE_ICON: [f64; 2] = [32.0, MICROPHONE];
-/// How strongly the danger colour tints a mute button that is on.
-const MUTE_TINT: f64 = 0.20;
 /// The 100 % mark across the trough is this high (the trough is 8).
 const MARK_HEIGHT: f64 = 12.0;
-/// The mute button's icon of the row: the speaker, or the microphone.
-fn mute_icon(row: usize) -> &'static str { if row == 0 { "audio-volume-muted-symbolic" } else { "microphone-sensitivity-muted-symbolic" } }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Option<&Hit>, pressed: Option<&Hit>, focus: Option<&Hit>, dragging: Option<usize>, dpr: f64) -> Option<Pixmap> {
-    let mut pm = Pixmap::new((f64::from(WIDTH)*dpr).ceil() as u32,(f64::from(HEIGHT)*dpr).ceil() as u32)?;
+    let mut pm = Pixmap::new((f64::from(WIDTH)*dpr).ceil() as u32,(f64::from(scene.height)*dpr).ceil() as u32)?;
     let sky = ui.sky.clone();
-    kit::boxed(&mut pm,(0.0,0.0,f64::from(WIDTH),f64::from(HEIGHT)),8.0,sky.background,0.9,sky.border,dpr);
+    kit::boxed(&mut pm,(0.0,0.0,f64::from(WIDTH),f64::from(scene.height)),8.0,sky.background,0.9,sky.border,dpr);
     // a list that is open: the field it hangs from stays lit over a scrim that darkens the rest of the menu
     let open = scene.items.iter().find_map(|item| match item.hit { Some(Hit::Device(kind, _)) => Some(kind), _ => None });
     let mut order: Vec<&Item> = scene.items.iter().collect();
@@ -38,7 +31,7 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
     for item in order {
         if matches!(item.draw, Draw::Device(..)) { continue; }
         if open.is_some() && !scrimmed && combo_open(item) {
-            kit::fill(&mut pm,(0.0,0.0,f64::from(WIDTH),f64::from(HEIGHT)),8.0,sky.background,0.55,dpr);
+            kit::fill(&mut pm,(0.0,0.0,f64::from(WIDTH),f64::from(scene.height)),8.0,sky.background,0.55,dpr);
             scrimmed = true;
         }
         let r = item.rect;
@@ -65,38 +58,29 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
                 style.tabular_figures = true;
                 kit::text(ui,&mut pm,&value.to_string(),(r.0 + r.2 - 40.0,r.1,40.0,r.3),Align::Right,&style);
             }
-            Draw::Mute(row,on) => {
-                // a mute that is on: a danger tint under the button and its icon in danger; nothing else changes
-                if *on && look.enabled { kit::fill(&mut pm,r,RADIUS,sky.danger,MUTE_TINT,dpr); }
-                kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
-                let (colour,opacity) = if *on { (sky.danger,1.0) } else { (sky.foreground,if look.enabled { 0.6 } else { 0.5 }) };
-                // the muted glyph as big as the picture at the row's start (the same set: its ink at the same size)
-                kit::tinted_icon_sized(ui,&mut pm,Some("Sky-Dark-Icons"),mute_icon(*row),r,MUTE_ICON[*row],colour,opacity,dpr);
-            }
             Draw::Combo(text) => { kit::control(&mut pm,r,RADIUS,sky.surface,look,&sky,dpr); let t=kit::style(ui,BODY_PT,sky.foreground,dpr); kit::text(ui,&mut pm,text,(r.0+12.0,r.1,r.2-44.0,r.3),Align::Left,&t); kit::down_arrow(&mut pm,(r.0+r.2-18.0,r.1+r.3/2.0),sky.foreground,dpr); }
-            Draw::Switch { text,on,refused,icon } => {
-                kit::pad(&mut pm,r,RADIUS,look,&sky,dpr);
-                // the picture stands at the first column, the text where the tracks and the device fields start
-                icon.paint(ui,&mut pm,(PAD,r.1,ICON,r.3),dpr);
-                let t=kit::style(ui,BODY_PT,if *refused { sky.danger } else { sky.foreground },dpr);
-                let x=super::scene::SLIDER_X+super::scene::TROUGH_INSET; kit::text(ui,&mut pm,text,(x,r.1,r.0+r.2-INSET-48.0-x,r.3),Align::Left,&t);
-                kit::switch(ui,&mut pm,(r.0,r.1,r.2-INSET,r.3),*on,true,dpr); }
-            Draw::Button(text) => kit::text_button(ui,&mut pm,r,text,ButtonKind::Filled,look,dpr),
+            Draw::Switch { on,refused,icon } => {
+                kit::plate(&mut pm,r,if *on { Plate::On } else { Plate::Off },look,&sky,dpr);
+                // the plate is the wish; a wish the server did not grant has the picture of what is so
+                kit::state_picture(ui,&mut pm,r,icon,if *on != *refused { Lit::On } else { Lit::Struck },1.0,dpr);
+                if *refused { kit::outline(&mut pm,r,RADIUS,sky.danger,dpr); }
+            }
+            Draw::Action(icon) => {
+                kit::plate(&mut pm,r,Plate::Off,look,&sky,dpr);
+                kit::state_picture(ui,&mut pm,r,icon,Lit::Dim,1.0,dpr);
+            }
             Draw::Gear => kit::icon_button(ui,&mut pm,r,Some("Sky-Dark-Icons"),"preferences-system-symbolic",look,dpr),
             Draw::Device(..) => {}
         }
-        if matches!(item.draw,Draw::Picture(0,..)|Draw::Slider(..)|Draw::Mute(..)) && r.1 < super::scene::MIC_Y && state.is_none_or(|s| !s.available) { kit::fill(&mut pm,r,0.0,sky.background,0.5,dpr); }
+        if matches!(item.draw,Draw::Picture(0,..)|Draw::Slider(..)) && r.1 < super::scene::MIC_Y && state.is_none_or(|s| !s.available) { kit::fill(&mut pm,r,0.0,sky.background,0.5,dpr); }
     }
-    let devices: Vec<&Item> = scene.items.iter().filter(|item| matches!(item.draw,Draw::Device(..))).collect();
-    if let Some(first) = devices.first() {
+    if let Some(r) = scene.list {
         // the list: opaque, framed, with a shadow, as wide as its field and as high as its rows
-        let (pad, count) = (super::scene::LIST_PAD, devices.len() as f64);
-        let r = (first.rect.0-pad,first.rect.1-pad,first.rect.2+2.0*pad,count*super::scene::DEVICE_ROW_HEIGHT+2.0*pad);
         for (grow,alpha) in [(6.0,0.05),(4.0,0.10),(2.0,0.18)] {
             kit::fill(&mut pm,(r.0-grow,r.1-grow+2.0,r.2+2.0*grow,r.3+2.0*grow),RADIUS+grow,[0,0,0],alpha,dpr);
         }
         kit::boxed(&mut pm,r,RADIUS+2.0,sky.surface_raised,1.0,sky.border,dpr);
-        for item in devices {
+        for item in &scene.items {
             let r=item.rect;
             let Draw::Device(text,chosen,selected)=&item.draw else { continue };
             let look=Look { hover: item.hit.as_ref() == hover || *selected, pressed: item.hit.as_ref() == pressed, ..Look::default() };

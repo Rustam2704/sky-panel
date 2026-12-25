@@ -491,6 +491,17 @@ fn menu_icons_pictures_for_the_eye() {
     h.save_picture(1.0, &dir.join("chooser.png"));
 }
 
+/// The languages' colours of the layout item: three fields, a picture to look at (`target/gallery/layout-settings/`), and the reset.
+#[test]
+fn the_layout_item_has_a_colour_for_each_language() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/gallery/layout-settings");
+    std::fs::create_dir_all(&dir).expect("gallery folder");
+    let mut h = H::new();
+    // the rows above the end: power, clock, date, layout
+    select_from_end(&mut h, 3);
+    h.save_picture(1.0, &dir.join("layout.png"));
+}
+
 #[test]
 fn a_long_section_scrolls_with_the_wheel_and_the_last_row_is_reachable() {
     use super::wl::Content;
@@ -510,4 +521,23 @@ fn a_long_section_scrolls_with_the_wheel_and_the_last_row_is_reachable() {
     h.click(MICONS_CHANGE_X, 602.0 - 19.0);
     h.click(glyph_at(0).0, glyph_at(0).1);
     assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("sky:touchpad"));
+}
+
+/// The weather item has two looks of its menu's sky under its Gap row; one is always marked.
+#[test]
+fn the_look_of_the_weather_menus_sky_is_one_of_two() {
+    let mut h = H::new();
+    let sky = |h: &H| h.json()["items"].as_array().and_then(|items| items.iter().find(|i| i["kind"] == "weather")).map(|i| i["sky"].clone());
+    let (scenic, remarks) = ((342.0, 469.0), (482.0, 469.0));
+    // the first row, then down to the weather (the fixed `kickoff` is not in the list)
+    h.click(400.0, 24.0);
+    let row = crate::settings::BUILTIN_ORDER.iter().filter(|kind| **kind != "kickoff").position(|kind| *kind == "weather");
+    for _ in 0..row.expect("a built-in item") { h.key(Key::Down); }
+    if let Ok(folder) = std::env::var("SETTINGS_PICTURES") { h.save_picture(1.0, &std::path::Path::new(&folder).join("weather-settings.png")); }
+    h.click(remarks.0, remarks.1);
+    assert_eq!(sky(&h), Some(Value::from("flat")));
+    h.click(remarks.0, remarks.1);
+    assert_eq!(sky(&h), Some(Value::from("flat")), "a press on the marked one leaves it marked");
+    h.click(scenic.0, scenic.1);
+    assert_eq!(sky(&h), Some(Value::Null), "the default is not written");
 }

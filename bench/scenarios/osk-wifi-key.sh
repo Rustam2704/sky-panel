@@ -66,7 +66,7 @@ run_scenario() {
     read -r px py <<<"$(ev_since 0 | sed -n 's/.*event=wifi-menu state=placed x=\([-0-9]*\) y=\([-0-9]*\).*/\1 \2/p' | tail -1)"
     mark 'key field'; n=$(log_n); o=$(osk_n)
     finput tap $(row 1); sleep 2
-    expect_ev "$n" 'event=wifi-menu click="row:/Bench Cafe' 1 'the tap on the new secured network (its key field is open)' || rc=1
+    expect_ev "$n" 'event=wifi-menu click="?row:/42656e63682043616665%' 1 'the tap on the new secured network (its key field is open)' || rc=1
     shotm osk-wifi-key-field
     local shown=1
     say "$o" 'zwp_input_method_v1 activate' 'key field: KWin activated the input method' || shown=0

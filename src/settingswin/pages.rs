@@ -11,6 +11,7 @@ use super::models::{self, AddForm, AppEntry, OwnFields};
 use super::session::{Runner, Session};
 use super::wl::Waker;
 use crate::data::strings::Strings;
+use crate::settings::SkyStyle;
 use std::sync::mpsc::{self, Receiver};
 
 /// Kirigami `Units.gridUnit` of the window's default font (the line height of Noto Sans 10).
@@ -27,6 +28,8 @@ pub enum Target {
     Look(&'static str),
     /// `item.<key>.color` / `item.<key>.font`
     Item(String),
+    /// a language of the layout item, by its badge code
+    Layout(String, &'static str),
 }
 
 pub enum Chooser {
@@ -62,6 +65,7 @@ fn chooser_frame(chooser: &mut Option<Chooser>, g: &mut Gui, win: Rect, session:
                 match target {
                     Target::Look(p) => models::look_call(p, Some(&v)),
                     Target::Item(k) => models::item_call(k, "color", Some(v)),
+                    Target::Layout(k, code) => models::layout_colour_call(k, code, Some(&v)),
                 },
             )
         }
@@ -72,7 +76,7 @@ fn chooser_frame(chooser: &mut Option<Chooser>, g: &mut Gui, win: Rect, session:
                 out,
                 match target {
                     Target::Look(p) => models::look_call(p, Some(&v)),
-                    Target::Item(k) => models::item_call(k, "font", Some(v)),
+                    Target::Item(k) | Target::Layout(k, _) => models::item_call(k, "font", Some(v)),
                 },
             )
         }
@@ -191,6 +195,8 @@ pub struct IconsPage {
     menu_icon: Option<IconChooser>,
     /// the window's words (the date item's "Week numbers" switch; the rest of this page is still English literals)
     strings: Strings,
+    /// the theme's colour of each language's letters: what an unset colour field shows
+    layout_colours: std::collections::BTreeMap<String, [u8; 3]>,
 }
 
 /// The backlight of the ASUS ScreenPad: with it the lower screen is the ScreenPad (`data::screens::name_key`).
@@ -200,6 +206,11 @@ const ICONS_LIST_MIN_H: f64 = 80.0;
 
 pub(super) fn icons_min_content_height() -> f64 {
     DETAILS_H + ICONS_LIST_MIN_H
+}
+
+fn theme_layout_colours() -> std::collections::BTreeMap<String, [u8; 3]> {
+    let theme = crate::items::layout::BadgeTheme::from_json(crate::theme::BUILT_IN).ok();
+    theme.into_iter().flat_map(|t| t.layouts).filter_map(|(code, c)| crate::theme::parse_hex(&c).ok().map(|c| (code, [c.0, c.1, c.2]))).collect()
 }
 
 fn icons_layout(area: Rect) -> (Rect, Rect) {
@@ -226,7 +237,7 @@ impl IconsPage {
             let _ = sender.send(loader());
             wake();
         });
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()) }
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours() }
     }
 
     pub fn woken(&mut self) {
@@ -412,6 +423,44 @@ impl IconsPage {
                 let on = sel.as_ref().is_none_or(models::week_numbers_of);
                 if let Some(v) = g.checkbox("icons.week_numbers", Rect::new(fx, y, 22.0, FIELD_H), on, form) {
                     self.session.set(&models::week_numbers_call(&key, v));
+                }
+            }
+            "gpu" => {
+                // one half of the picture for each of two video cards, or the whole picture for the busier one
+                let label = format!("{}:", self.strings.t("settings.gpu_split"));
+                g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &label, T::NORMAL, Align::Right);
+                let on = sel.as_ref().is_none_or(models::split_of);
+                if let Some(v) = g.checkbox("icons.gpu_split", Rect::new(fx, y, 22.0, FIELD_H), on, form) {
+                    self.session.set(&models::split_call(&key, v));
+                }
+            }
+            "weather" => {
+                // the sky at the top of the weather menu: one of two looks, each with its own mark
+                let label = format!("{}:", self.strings.t("weather.sky"));
+                g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &label, T::NORMAL, Align::Right);
+                let now = sel.as_ref().map(models::sky_of).unwrap_or_default();
+                for (i, style) in [SkyStyle::Epic, SkyStyle::Flat].into_iter().enumerate() {
+                    let r = Rect::new(fx + i as f64 * 140.0, y, 134.0, FIELD_H);
+                    let name = crate::data::weather_menu::capitalize(self.strings.t(&format!("weather.sky.{}", style.id())));
+                    if g.checkbox(&format!("icons.sky.{}", style.id()), r, now == style, form) == Some(true) {
+                        self.session.set(&models::sky_call(&key, style));
+                    }
+                    g.text_in(Rect::new(r.x + 26.0, y, r.w - 26.0, FIELD_H), &name, T::NORMAL, Align::Left);
+                }
+            }
+            "layout" => {
+                // the colour of each language's letters, on the bar and in its menu
+                for code in crate::items::layout::NAMES {
+                    let title = format!("{}: {code}", self.strings.t("settings.layout_colour"));
+                    g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &title, T::NORMAL, Align::Right);
+                    let value = sel.as_ref().map(|s| models::layout_colour_of(s, code)).unwrap_or_default();
+                    let shown = self.layout_colours.get(code).copied().unwrap_or(GREY);
+                    match g.colour_field(&format!("icons.layout.{code}"), fx, y, &value, shown, form) {
+                        Act::Open => self.chooser = Some(Chooser::colour(Target::Layout(key.clone(), code), &title, &value, shown)),
+                        Act::Reset => self.session.set(&models::layout_colour_call(&key, code, None)),
+                        Act::None => {}
+                    }
+                    y += 34.0;
                 }
             }
             _ => {}

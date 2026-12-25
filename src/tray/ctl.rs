@@ -167,9 +167,6 @@ struct PendingMenu {
     empty: bool,
 }
 
-/// Between a menu as tall as the screen allows and the screen's lower edge.
-const SCREEN_GAP: i32 = 8;
-
 /// How long after the click an empty menu may still be filled and open; later it would come up out of nowhere.
 const FILLING: Duration = Duration::from_secs(2);
 
@@ -932,10 +929,7 @@ impl TrayCtl {
 
     fn open_menu(&mut self, env: &mut Env<'_>, pending: PendingMenu, layout: super::menu::MenuItem) {
         let mut view = MenuView::new(layout);
-        // a list longer than the screen scrolls: its last entries would be out of reach
-        if let Some(h) = env.screen_height(pending.panel) {
-            view.set_limit(h - geometry::HEIGHT as i32 - SCREEN_GAP);
-        }
+        view.set_limit(crate::wayland::menu_view::limit(env.screen_height(pending.panel)));
         if view.is_empty() {
             log::info("tray-menu", &[("state", "empty"), ("key", &pending.key)]);
             // nothing in it yet: the application's word that it changed (`Changed`) reads it again

@@ -36,11 +36,16 @@ pub const IFACE: &str = "org.kde.KeyboardLayouts";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
+/// One entry of `getLayoutsList()`: the layout's short name ("us"), the owner's label for it (often empty), its long name in the
+/// session's language ("English (US)").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout { pub short: String, pub display: String, pub long: String }
+
 /// A fact about the layout service, in the order the bus delivered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// `getLayoutsList()` answered (short names only: the indicator reads nothing else), or errored (empty).
-    List(Vec<String>),
+    /// `getLayoutsList()` answered, or errored (empty).
+    List(Vec<Layout>),
     /// the current layout index: `getLayout()` answered, or an error (0). The layout OSD takes it as its start value, never a switch.
     Layout(u32),
     /// KWin's `layoutChanged(index)` signal (the layout OSD shows on this one only, as sky-osd listened to the signal only).
@@ -50,7 +55,7 @@ pub enum Event {
 /// What the indicator's `KeyboardLayout` object holds (`mLayoutsList`, `mLayout`): empty list and index 0 until the first replies.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
-    list: Vec<String>,
+    list: Vec<Layout>,
     layout: u32,
 }
 
@@ -67,14 +72,18 @@ impl State {
 
     /// `layoutsList[layout].shortName`: `None` when the index is outside the list (`undefined` in QML).
     pub fn short_name(&self) -> Option<&str> {
-        self.list.get(self.layout as usize).map(String::as_str)
+        self.list.get(self.layout as usize).map(|l| l.short.as_str())
+    }
+
+    pub fn short_names(&self) -> Vec<&str> {
+        self.list.iter().map(|l| l.short.as_str()).collect()
     }
 
     pub fn layout(&self) -> u32 {
         self.layout
     }
 
-    pub fn list(&self) -> &[String] {
+    pub fn list(&self) -> &[Layout] {
         &self.list
     }
 }
@@ -147,7 +156,7 @@ impl Worker<'_> {
             }
             // keyboardlayout.cpp:97 `out = reply.value()`: an error stores the default value
             Pending::List => {
-                let list = if failed { Vec::new() } else { msg.body().deserialize::<Vec<(String, String, String)>>().map(|l| l.into_iter().map(|n| n.0).collect()).unwrap_or_default() };
+                let list = if failed { Vec::new() } else { msg.body().deserialize::<Vec<(String, String, String)>>().map(|l| l.into_iter().map(|(short, display, long)| Layout { short, display, long }).collect()).unwrap_or_default() };
                 (self.emit)(Event::List(list));
             }
             Pending::Layout => {
@@ -214,7 +223,7 @@ mod tests {
     use super::*;
 
     fn list(names: &[&str]) -> Event {
-        Event::List(names.iter().map(|s| s.to_string()).collect())
+        Event::List(names.iter().map(|s| Layout { short: s.to_string(), ..Layout::default() }).collect())
     }
 
     // parity: IND-030 (`layoutsList[layout].shortName`; nothing until both answers are in)

@@ -1,9 +1,9 @@
 use tiny_skia::Pixmap;
 
-use super::scene::{Draw, Hit, SLIDER_X, Scene, WIDTH};
+use super::scene::{Draw, Hit, Scene, WIDTH};
 use crate::render::text::{Raster, TextStyle};
-use crate::wayland::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, PAD, RADIUS, TITLE_PT, VALUE_PT};
-use crate::wayland::kit::{self, Align, ButtonKind, Look};
+use crate::wayland::kit::scale::{BODY_PT, CAPTION_PT, STATE_ICON, TITLE_PT, VALUE_PT};
+use crate::wayland::kit::{self, Align, ButtonKind, Lit, Look, Plate, RowIcon};
 use crate::wayland::surfaces::Ui;
 
 /// One line whose baseline is at `baseline` (logical px from the top of the picture); returns its width.
@@ -52,36 +52,27 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 style.tabular_figures = true;
                 kit::text(ui, &mut pm, &level.to_string(), (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
             }
-            Draw::Mode { title, description, chosen, runs, enabled } => {
-                if *chosen { kit::chosen_row(&mut pm, r, &sky, dpr); }
-                kit::pad(&mut pm, r, RADIUS, look, &sky, dpr);
-                let (title_colour, caption_colour) = if *enabled { (sky.foreground, secondary) } else { (sky.muted, sky.muted) };
-                let x = r.0 + INSET;
-                let width = r.2 - 2.0 * INSET;
-                let title_style = kit::style(ui, TITLE_PT, title_colour, dpr);
-                let description_style = kit::style(ui, CAPTION_PT, caption_colour, dpr);
-                let (top, bottom) = ((r.1 + 6.0, 22.0), (r.1 + 6.0 + 22.0, 16.0));
-                kit::text(ui, &mut pm, title, (x, top.0, width, top.1), Align::Left, &title_style);
-                // on the Auto row: what runs now, "→ Eco", at the right end of the name line (the description is never cut for it)
-                if let Some(name) = runs {
-                    let suffix_style = kit::style(ui, CAPTION_PT, if *enabled { sky.light } else { sky.muted }, dpr);
-                    let run = ui.shape(title, &title_style);
-                    let baseline = top.0 + (top.1 - run.height) / 2.0 + run.baseline;
-                    let suffix = format!("→ {name}");
-                    let suffix_width = ui.shape(&suffix, &suffix_style).width;
-                    on_baseline(ui, &mut pm, &suffix, x + width - suffix_width, baseline, &suffix_style);
+            Draw::Mode { icon, plate, runs, enabled } => {
+                kit::plate(&mut pm, r, *plate, Look { enabled: *enabled, ..look }, &sky, dpr);
+                let lit = if *plate == Plate::On { Lit::On } else { Lit::Dim };
+                let opacity = if *enabled { 1.0 } else { 0.5 };
+                match runs {
+                    // the robot, an arrow, the mode it picked
+                    Some(glyph) => {
+                        let picked = RowIcon { chosen: None, auto: *glyph, badge: None, off: false };
+                        let half = STATE_ICON / 2.0 + 10.0;
+                        let centre = r.0 + r.2 / 2.0;
+                        kit::state_picture(ui, &mut pm, (centre - 2.0 * half, r.1, 2.0 * half - 8.0, r.3), icon, lit, opacity, dpr);
+                        kit::state_picture(ui, &mut pm, (centre + 8.0, r.1, 2.0 * half - 8.0, r.3), &picked, lit, opacity, dpr);
+                        let style = kit::style(ui, BODY_PT, sky.light, dpr);
+                        kit::text(ui, &mut pm, "→", (centre - 8.0, r.1, 16.0, r.3), Align::Centre, &style);
+                    }
+                    None => kit::state_picture(ui, &mut pm, r, icon, lit, opacity, dpr),
                 }
-                kit::text(ui, &mut pm, description, (x, bottom.0, width, bottom.1), Align::Left, &description_style);
             }
-            Draw::Switch { label, on, icon } => {
-                kit::pad(&mut pm, r, RADIUS, look, &sky, dpr);
-                // the picture stands at the first column, the text where the sliders' tracks start
-                icon.paint(ui, &mut pm, (PAD, r.1, ICON, r.3), dpr);
-                let style = kit::style(ui, BODY_PT, sky.foreground, dpr);
-                let x = SLIDER_X + kit::scale::TROUGH_INSET;
-                kit::text(ui, &mut pm, label, (x, r.1, r.0 + r.2 - INSET - 48.0 - x, r.3), Align::Left, &style);
-                // the switch ends at the right column, width - PAD (the plate reaches INSET beyond it)
-                kit::switch(ui, &mut pm, (r.0, r.1, r.2 - INSET, r.3), *on, true, dpr);
+            Draw::Switch { on, icon } => {
+                kit::plate(&mut pm, r, if *on { Plate::On } else { Plate::Off }, look, &sky, dpr);
+                kit::state_picture(ui, &mut pm, r, icon, if *on { Lit::On } else { Lit::Struck }, 1.0, dpr);
             }
             Draw::Button { label, danger } => kit::text_button(ui, &mut pm, r, label, if *danger { ButtonKind::Danger } else { ButtonKind::Ghost }, look, dpr),
             Draw::Gear => kit::icon_button(ui, &mut pm, r, Some("Sky-Dark-Icons"), "preferences-system-symbolic", look, dpr),

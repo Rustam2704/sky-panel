@@ -430,6 +430,12 @@ impl Scene {
         self.items.get_mut(item)?.set_lit(on)
     }
 
+    /// The pointer came over an area of the hit table or left it: the rectangle that looks different now.
+    pub fn set_hover(&mut self, area: usize, on: bool) -> Option<IRect> {
+        let item = self.hits.areas.get(area)?.item;
+        self.items.get_mut(item)?.set_hover(on)
+    }
+
     /// Step 3.5: the connector name of this scene's output reaches the items that look themselves up by it (the strip).
     pub fn set_output(&mut self, name: Option<&str>) -> Damage {
         let mut damage = Damage::new();
@@ -773,6 +779,28 @@ mod tests {
         let damage = scene.on_second(0.0);
         assert_eq!(damage.rects(), &[left, right]);
         assert!(damage.area() * 10 < i64::from(left.union(right).width()) * i64::from(left.union(right).height()));
+    }
+
+    #[test]
+    fn the_pointer_and_not_a_finger_gives_the_power_item_its_look() {
+        use crate::wayland::input::{Effect, Ev, Interaction, Source};
+        let (_d, fire) = fire_dir();
+        let (mut scene, _) = build(1.4, fire);
+        let mut inter = Interaction::new(scene.hit_table().clone());
+        let area = scene.hit_table().areas.iter().position(|a| a.kind == "power").expect("power area");
+        // this scene has no theme files: the item itself goes into its place
+        let (r, place) = (scene.hit_table().areas[area].rect, scene.hit_table().areas[area].item);
+        scene.items[place] = Box::new(crate::items::power::PowerItem::new(r, 1.4, None, "#ffffff"));
+        let over = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        inter.handle(Source::Touch, Ev::Motion(over));
+        assert!(!inter.under_pointer(area));
+        for (source, ev, hover) in [(Source::Pointer, Ev::Motion(over), true), (Source::Pen, Ev::Motion(over), true), (Source::Pen, Ev::Leave, true), (Source::Pointer, Ev::Leave, false)] {
+            let fx = inter.handle(source, ev);
+            assert!(fx.iter().any(|e| matches!(e, Effect::Hover { area: a, .. } if *a == area)), "{fx:?}");
+            assert_eq!(inter.under_pointer(area), hover);
+            let changed = scene.set_hover(area, hover);
+            assert_eq!(changed.is_some(), source == Source::Pointer, "only the first arrival and the last departure change the picture");
+        }
     }
 
     #[test]

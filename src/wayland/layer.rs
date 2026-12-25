@@ -334,8 +334,13 @@ impl Panel {
                 Vec::new()
             }
         };
-        for e in &restore {
-            visual(&mut scene, e);
+        if let Some(i) = &self.draw.interaction {
+            for e in &restore {
+                visual(&mut scene, i, e);
+            }
+            for a in (0..i.table().areas.len()).filter(|a| i.under_pointer(*a)) {
+                scene.set_hover(a, true);
+            }
         }
         // 2.4b: the span of an item moved with the new layout: the published popup is looked at again
         if let (Some((active, geometry)), Some(i)) = (self.draw.popup, self.draw.interaction.as_mut()) {
@@ -343,7 +348,7 @@ impl Panel {
             for e in &i.popup_state(target) {
                 // a real change of the underline (the layout moved the item under a published centre): logged like any other
                 log_effect(i, e);
-                visual(&mut scene, e);
+                visual(&mut scene, i, e);
             }
         }
         self.draw.canvas = Some(canvas);
@@ -703,7 +708,7 @@ impl Panel {
         let mut actions = Vec::new();
         for e in fx {
             log_effect(i, e);
-            damage.add_all(&visual(scene, e));
+            damage.add_all(&visual(scene, i, e));
             // step 3.5: a click on a digit asks for that desktop (`QueueSwitch(<this output>, n)`, IND:714)
             if let Effect::Click { area, button: Button::Left, .. } = e
                 && let Some(a) = i.table().areas.get(*area)
@@ -808,10 +813,12 @@ impl Panel {
     }
 }
 
-/// What an effect changes in the picture (the light of an item, the popup underline); everything else is only logged.
-fn visual(scene: &mut Scene, e: &Effect) -> Damage {
+/// What an effect changes in the picture (the light of an item, its look under the pointer, the popup underline); everything else is only logged.
+fn visual(scene: &mut Scene, i: &Interaction, e: &Effect) -> Damage {
     match e {
         Effect::Lit { area, on } => scene.set_lit(*area, *on).map_or_else(Damage::new, Damage::of),
+        // what is under any pointer, not what this event says: two sources can be over one item
+        Effect::Hover { area, .. } => scene.set_hover(*area, i.under_pointer(*area)).map_or_else(Damage::new, Damage::of),
         Effect::Underline { area, on: true } => scene.set_underline(Some(*area)),
         Effect::Underline { area, on: false } if scene.underline() == Some(*area) => scene.set_underline(None),
         _ => Damage::new(),

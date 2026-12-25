@@ -28,9 +28,10 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<Action>, focus: Option<A
         // the owner's icon theme first, as in the other own menus (the old GTK menu drew these from it: Sky-Dark-Icons -> Papirus-Dark)
         let size = ICON as u32;
         let shown = if ui.icon_from(THEME, icon, size, dpr).is_some() { icon } else { fallback };
+        // the action that ends everything turns red under the pointer or the focus only (owner 18.12: no red at rest)
         if item.action == Action::Shutdown {
-            // the action that ends everything: its icon is in the danger colour at rest (the name keeps the text colour)
-            kit::tinted_icon(ui, &mut pm, THEME, shown, item.icon, sky.danger, 1.0, dpr);
+            let ink = if hot || focused { sky.danger } else { sky.foreground };
+            kit::tinted_icon(ui, &mut pm, THEME, shown, item.icon, ink, 1.0, dpr);
         } else {
             kit::icon(ui, &mut pm, THEME, shown, item.icon, size, dpr);
         }

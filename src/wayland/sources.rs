@@ -57,6 +57,8 @@ pub struct Sources {
     kickoff: Option<plasmashell::Handle>,
     /// the keyboard layout worker runs (started when the first visible layout item exists)
     keyboard_started: bool,
+    /// KWin's layouts and the one in force: the panel's one copy (the badge, the OSD and the language menu are fed from it)
+    pub(crate) keyboard: keyboard::State,
     /// F5a: the `panel.json` watch (its debounce timer)
     pub(crate) settings: crate::settings::watch::Debounce,
     pub(crate) services: crate::settings::watch::Debounce,
@@ -124,6 +126,7 @@ impl Sources {
             popup: PopupModel::default(),
             kickoff: None,
             keyboard_started: false,
+            keyboard: keyboard::State::default(),
             settings: crate::settings::watch::Debounce::default(),
             services: crate::settings::watch::Debounce::default(),
         }
@@ -369,17 +372,17 @@ pub(crate) fn ensure_keyboard(handle: &LoopHandle<'static, App>, app: &mut App) 
     }
     app.sources.keyboard_started = true;
     let (tx, rx): (_, Channel<keyboard::Event>) = channel::channel();
-    let mut model = keyboard::State::default();
     insert_channel(handle, rx, "keyboard", move |app, event| {
         // the OSD announces KWin's signal only; a `getLayout()` answer is not a switch, it is the OSD's start value
         let osd = match &event {
-            keyboard::Event::List(list) => data::layout_osd::Input::Names(list.clone()),
+            keyboard::Event::List(list) => data::layout_osd::Input::Names(list.iter().map(|l| l.short.clone()).collect()),
             keyboard::Event::Changed(index) => data::layout_osd::Input::Kwin(*index),
             keyboard::Event::Layout(index) => data::layout_osd::Input::Current(*index),
         };
         // an answer (also an empty one after an error) is KWin having answered; the layout item keeps its width from then on
-        model.apply(event);
-        app.feed(Feed::Layout(model.short_name().map(str::to_string)));
+        app.sources.keyboard.apply(event);
+        app.feed(Feed::Layout(app.sources.keyboard.short_name().map(str::to_string)));
+        app.own_menu_layouts();
         app.osd_input(osd);
     });
     if let Err(e) = keyboard::spawn(Box::new(move |ev| {

@@ -21,7 +21,7 @@
 #   * the dock has NO launchers here (a private empty launchers.json): without the file the panel seeds its default list and a click on
 #     a slot starts the REAL program (rustdesk, dolphin, firefox with the owner's HOME). The dock's clicks are scenario `dock`.
 # Table (actions.rs): apple = invokeShortcut("activate application launcher"); launcher = runApp(<app>.desktop); command = `sh -c <click>`;
-# layout = switchToNextLayout; wifi = the Wi-Fi window; ping, weather, clock, date, power (session), battery (power menu), audio = own menus;
+# layout = the language menu; wifi = the Wi-Fi window; ping, weather, clock, date, power (session), battery (power menu), audio = own menus;
 # cpu/memory/gpu = `kitty --class btop-float -e btop` (INP-015, M12); telegram and the pinned tray icon (sni) belong to the dock's rules, not
 # to the table. The wheel over audio = kmix increase_volume / decrease_volume (one call per event). A right click opens no menu here.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=2880x1800 SCENARIO_SCALE=1.4 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
@@ -72,7 +72,7 @@ run_scenario() {
     echo "AREAS: $(tr '\n' ';' <<<"$aim")"
     # the items whose click opens an own menu window, with the panel's name of that menu (actions.rs `Do::Own(MenuKind::..)`; wifi opens
     # the Wi-Fi window: scenario wifi-menu)
-    declare -A MENU=([ping]=Ping [weather]=Weather [clock]=Time [date]=Calendar [power]=Session [battery]=Power [audio]=Audio)
+    declare -A MENU=([layout]=language [ping]=Ping [weather]=Weather [clock]=Time [date]=Calendar [power]=Session [battery]=Power [audio]=Audio)
     local button=left
         while read -r k x y; do
             local ma ms mk
@@ -99,7 +99,6 @@ run_scenario() {
                 C1) for _ in 1 2 3 4 5; do [[ -e $PANEL_BENCH_DIR/cmd-ran ]] && break; sleep .3; done
                     [[ -e $PANEL_BENCH_DIR/cmd-ran ]] && echo "OK   command $button: the click shell line ran" || { echo "FAIL: command $button: click line did not run"; rc=1; }
                     rm -f "$PANEL_BENCH_DIR/cmd-ran" ;;
-                layout) fexpect "$K" 'member=switchToNextLayout' "$mk" 1 "layout $button: switchToNextLayout" || rc=1 ;;
                 cpu|memory|gpu) fexpect "$S" '^kitty --class btop-float -e btop$' "$ms" 1 "$k $button: kitty btop-float" || rc=1 ;;
                 wifi)
                     expect_ev "$n" "event=action item=wifi button=$button do=wifi-menu" 1 "wifi $button: the panel's own menu" || rc=1

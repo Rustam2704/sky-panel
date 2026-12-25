@@ -1,5 +1,5 @@
 # ping-menu (P196 item 1: the ping menu is the panel's own window): a real click on the ping item opens the own menu (four lines and
-# the speed-test button, 192 px high: the line of the last speed test is always there), a second click on the item closes it. The button is NEVER pressed here: it would run the speed
+# the speed-test button, 192 px high: the line of the last speed test has its place from the start), a second click on the item closes it. The button is NEVER pressed here: it would run the speed
 # test (35 MB over the network). The screenshot goes to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-ping-menu-out).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 run_scenario() {

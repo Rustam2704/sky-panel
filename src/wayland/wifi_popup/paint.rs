@@ -5,7 +5,7 @@
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 use super::kit::scale::{BODY_PT, CAPTION_PT, ICON, INSET, RADIUS, TITLE_PT, VALUE_PT};
-use super::kit::{self, Align, ButtonKind, Look, R};
+use super::kit::{self, Align, ButtonKind, Lit, Look, Plate, R};
 use super::scene::{Draw, Hit, Item, Scene, Side, TEXT, Tone, WIDTH};
 use crate::render::menu_icons;
 use crate::render::text::TextStyle;
@@ -42,6 +42,19 @@ fn lines(ui: &mut Ui, pm: &mut Pixmap, r: R, title: (&str, &TextStyle), caption:
     }
 }
 
+/// The first character of a long line that is seen: the end of the line stays in view, so it is the first one from which the text up
+/// to the caret fits `room`. `width(from)` shapes the text from `from` to the caret; it only shrinks as `from` grows, so half of
+/// what is left is ruled out by each shaping.
+fn first_seen(caret: usize, room: f64, mut width: impl FnMut(usize) -> f64) -> usize {
+    let (mut low, mut high) = (0, caret);
+    let mut at = 0;
+    while low < high {
+        if width(at) > room { low = at + 1 } else { high = at }
+        at = (low + high) / 2;
+    }
+    low
+}
+
 fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
     let r = it.rect;
     let sky = ui.sky.clone();
@@ -57,8 +70,7 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
         }
         Draw::Tab { label, checked, align } => {
             // no fill: the chosen one is foreground text with a 2 px light line under it, the others are secondary text; the
-            // hover pad hugs the text, INSET on each side, so the text stands in its middle (owner 17.12: «Bluetooth» stood at
-            // the left of a pad wider than the word), as the ghost buttons' pads do
+            // hover pad hugs the text, INSET on each side, so the text stands in its middle (owner 17.12), as the ghost buttons' pads do
             let style = kit::style(ui, BODY_PT, if *checked { sky.foreground } else { kit::secondary(&sky) }, dpr);
             let width = ui.shape(label, &style).width.min(r.2);
             let x = match align { Side::Centre => r.0 + (r.2 - width) / 2.0, Side::Right => r.0 + r.2 - width };
@@ -90,16 +102,9 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
             kit::text(ui, pm, caption, (r.0, r.1, r.2, 16.0), Align::Left, &caption_style);
             kit::text(ui, pm, value, (r.0, r.1 + 16.0, r.2, 24.0), Align::Left, &value_style);
         }
-        Draw::Toggle { icon, label, on, enabled } => {
-            kit::text_button(ui, pm, r, label, if *on { ButtonKind::Primary } else { ButtonKind::Filled }, Look { enabled: *enabled, ..look }, dpr);
-            let at = (r.0 + INSET, r.1, ICON, r.3);
-            if *enabled {
-                icon.paint(ui, pm, at, dpr);
-            } else if let Some(mut sheet) = Pixmap::new(pm.width(), pm.height()) {
-                // as dim as the name beside it
-                icon.paint(ui, &mut sheet, at, dpr);
-                pm.draw_pixmap(0, 0, sheet.as_ref(), &PixmapPaint { opacity: 0.5, ..PixmapPaint::default() }, Transform::identity(), None);
-            }
+        Draw::State { icon, on, enabled } => {
+            kit::plate(pm, r, if *on { Plate::On } else { Plate::Off }, Look { enabled: *enabled, ..look }, &sky, dpr);
+            kit::state_picture(ui, pm, r, icon, if *on { Lit::On } else { Lit::Struck }, if *enabled { 1.0 } else { 0.5 }, dpr);
         }
         Draw::Net { name, caption, caption_tone, third, chosen, right, tone: t, lock, reserve, top, bars } => {
             if *chosen {
@@ -158,17 +163,14 @@ fn item(ui: &mut Ui, pm: &mut Pixmap, it: &Item, hovered: bool, dpr: f64) {
                 kit::text(ui, pm, placeholder, inner, Align::Left, &style);
             }
             let style = kit::style(ui, BODY_PT, sky.foreground, dpr);
-            // the end of a long key stays in view: the text is shown from the character that keeps the caret inside
             let chars: Vec<char> = shown.chars().collect();
-            let mut first = 0;
-            while first < *caret && ui.shape(&chars[first..*caret].iter().collect::<String>(), &style).width > inner.2 - 2.0 {
-                first += 1;
-            }
+            let caret = (*caret).min(chars.len());
+            let first = first_seen(caret, inner.2 - 2.0, |from| ui.shape(&chars[from..caret].iter().collect::<String>(), &style).width);
             let visible: String = chars[first..].iter().collect();
             if !visible.is_empty() {
                 kit::text(ui, pm, &visible, inner, Align::Left, &style);
             }
-            let before: String = chars[first..(*caret).min(chars.len())].iter().collect();
+            let before: String = chars[first..caret].iter().collect();
             let x = inner.0 + ui.shape(&before, &style).width;
             kit::fill(pm, (x.min(inner.0 + inner.2), r.1 + 8.0, 1.0, r.3 - 16.0), 0.0, sky.light, 1.0, dpr);
         }
@@ -227,4 +229,23 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, dpr: f64) -> Opti
         }
     }
     Some(pm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_seen;
+
+    #[test]
+    fn the_seen_part_of_the_longest_key_takes_a_few_shapings() {
+        for caret in 0..=64_usize {
+            for room in [0.0, 6.0, 95.0, 100.0, 1000.0] {
+                let mut shaped = 0;
+                let first = first_seen(caret, room, |from| { shaped += 1; (caret - from) as f64 * 10.0 });
+                let one_by_one = (0..=caret).find(|from| (caret - from) as f64 * 10.0 <= room).unwrap();
+                assert_eq!(first, one_by_one, "caret {caret}, room {room}");
+                assert!(shaped <= 8, "{shaped} shapings");
+                assert!(shaped <= 1 || caret as f64 * 10.0 > room, "a line that fits is shaped once");
+            }
+        }
+    }
 }

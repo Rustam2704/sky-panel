@@ -204,11 +204,37 @@ fn gallery() {
     let _ = menu.refresh();
     menu.opened();
     menu.size(&mut ui);
-    gallery::save(menu.render(&mut ui, gallery::DPR), "calendar", "month");
+    gallery::save_window(&mut menu, &mut ui, gallery::MAIN, "calendar", "month");
+    gallery::save_window(&mut menu, &mut ui, gallery::SCREENPAD, "calendar", "month-screenpad");
+    // Saturday of the third week
+    let saturday = grid(&menu).cell_rect(2, 5);
+    menu.input(Ev::Motion(at(saturday)));
+    gallery::save_window(&mut menu, &mut ui, gallery::MAIN, "calendar", "month-hover");
+    menu.input(Ev::Leave);
     // the date item's `week_numbers: false`
     menu.week_numbers = false;
-    menu.size(&mut ui);
-    gallery::save(menu.render(&mut ui, gallery::DPR), "calendar", "month-no-weeks");
+    gallery::save_window(&mut menu, &mut ui, gallery::MAIN, "calendar", "month-no-weeks");
+    menu.week_numbers = true;
+    // a month that starts on a Sunday
+    (menu.view.year, menu.view.month) = (2026, 11);
+    gallery::save_window(&mut menu, &mut ui, gallery::MAIN, "calendar", "month-from-sunday");
+}
+
+/// The plates lie under the weekend, found by the weekday and not by the place of the column.
+#[test]
+fn the_weekend_columns_are_brighter() {
+    let mut ui = ui();
+    let mut menu = menu(&mut ui);
+    let grid = grid(&menu);
+    let pm = menu.render(&mut ui, 1.0).expect("picture");
+    // the corner of a day's cell in the last week, clear of the number
+    let tone = |day: usize| {
+        let r = grid.cell_rect(4, day);
+        pm.pixel(r.0 as u32 + 3, r.1 as u32 + 2).expect("inside").green()
+    };
+    let (plain, zebra, weekend) = (tone(0), tone(1), tone(5));
+    assert!(plain < zebra && zebra < weekend, "{plain} {zebra} {weekend}");
+    assert_eq!((tone(2), tone(3), tone(4), tone(6)), (plain, zebra, plain, weekend));
 }
 
 #[test]

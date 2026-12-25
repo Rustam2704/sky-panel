@@ -13,6 +13,7 @@
 use tiny_skia::Pixmap;
 
 use super::{Feed, Item};
+use crate::data::power_menu::Mode as PowerMode;
 use crate::data::sysfs::{NoBattery, Reading};
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
@@ -302,6 +303,8 @@ struct Pen<'a> {
     width: f64,
     baseline: f64,
     x: f64,
+    /// the power mode's mark, the same in every picture of the set
+    mark: &'a str,
 }
 
 impl Pen<'_> {
@@ -334,16 +337,10 @@ impl Pen<'_> {
         let mut bolt = String::new();
         if plugged {
             let points = bolt_points();
-            let bolt_path = path_d(&points);
             bolt = match bolt_paint {
                 BoltPaint::Absent => String::new(),
-                BoltPaint::Steady => {
-                    let mut bands = String::new();
-                    for i in 0..4 {
-                        bands.push_str(&format!("<path d=\"{}\" fill=\"{}\"/>", path_d(&slab(&points, BOLT_CUTS[i + 1], BOLT_CUTS[i])), t.warning));
-                    }
-                    format!("<path d=\"{bolt_path}\" fill=\"{}\"/>{bands}<path d=\"{bolt_path}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.1\" stroke-linejoin=\"round\"/>", t.dim, t.background)
-                }
+                // one bolt in every state: at rest it is the charged bolt of the animation (owner 18.12: two shapes looked like two icons)
+                BoltPaint::Steady => animated_bolt(t, &points, FILL_FRAMES),
                 BoltPaint::Animated(frame) => animated_bolt(t, &points, frame),
             };
         }
@@ -362,22 +359,51 @@ impl Pen<'_> {
             format!("<g fill=\"{colour}\">{paths}</g>")
         };
         format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"44\" viewBox=\"0 0 {w:.3} 44\"><g transform=\"scale({UNIT:.5}) translate({left} 0)\">{case}{bars}{bolt}</g>{number}</svg>",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"44\" viewBox=\"0 0 {w:.3} 44\"><g transform=\"scale({UNIT:.5}) translate({left} 0)\">{case}{bars}{bolt}</g>{number}{mark}</svg>",
             w = self.width,
             left = -CASE_LEFT,
+            mark = self.mark,
         )
     }
 }
 
 /// What stands in the place of the digits at 100 %.
 const FULL: &str = "MAX";
+/// The mark of the power mode at the top right of the digits, like a degree sign: its size and the gap before it, reference px.
+const MARK: f64 = 13.0;
+const MARK_GAP: f64 = 3.0;
+/// How far the mark rises over the digits' top.
+const MARK_RISE: f64 = 5.0;
+/// What the mark adds to the picture's width (none while no power profile is known).
+pub const MARK_ROOM: f64 = MARK + MARK_GAP;
+
+/// The mode's mark on a 10-unit square: a rocket, «67», a leaf; solid shapes, for lines this small would be hairs. `Auto` is not
+/// a mode of its own here: the mark is the profile Auto has picked.
+fn mark_svg(theme: &BatteryTheme, glyphs: &mut Glyphs, mode: PowerMode, x: f64, y: f64) -> String {
+    let fill = &theme.text;
+    let shape = match mode {
+        PowerMode::Performance => "<path fill-rule=\"evenodd\" d=\"M5 0.3C7.4 2 8 4.6 7.4 7.2L9 9.4L6.6 8.8H3.4L1 9.4L2.6 7.2C2 4.6 2.6 2 5 0.3ZM5 3.1A1.1 1.1 0 1 0 5 5.3A1.1 1.1 0 1 0 5 3.1Z\"/>".to_string(),
+        PowerMode::PowerSaver => format!("<path d=\"M1 9C0.4 4.4 3.6 0.9 9.3 0.7C9.5 6.2 6.2 9.6 1 9Z\"/><path d=\"M1.6 8.4L6.4 3.6\" stroke=\"{}\" stroke-width=\"0.9\" fill=\"none\"/>", theme.background),
+        PowerMode::Balanced => {
+            let scale = 10.0 / glyphs.text_width("67", 1.0);
+            glyphs.text_paths("67", 0.0, (10.0 + glyphs.cap() * scale) / 2.0, scale).iter().map(PlacedPath::svg).collect()
+        }
+        PowerMode::Auto => return String::new(),
+    };
+    format!("<g fill=\"{fill}\" transform=\"translate({x:.3} {y:.3}) scale({:.3})\">{shape}</g>", MARK / 10.0)
+}
 
 /// The size of the digits when the font setting names none, pt.
 const FALLBACK_PT: f64 = 11.0;
 
+/// [`render_with`] without a power mode.
+pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> Rendered {
+    render_with(reading, None, theme, glyphs, dpi)
+}
+
 /// `render(pct, status, plugged, health, ac_state)` of the renderer, as values instead of files. `dpi` is `sky_text.dpi()` (144 on the
 /// owner's machine: Xft.dpi of `~/.Xresources`, M13).
-pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> Rendered {
+pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi: f64) -> Rendered {
     let full = reading.pct >= 100;
     let shown = if full { 100 } else { reading.pct };
     let digits = shown.to_string();
@@ -389,9 +415,12 @@ pub fn render(reading: &Reading, theme: &BatteryTheme, glyphs: &mut Glyphs, dpi:
     let scale = em_px / f64::from(glyphs.em());
     let icon_w = (BOLT_RIGHT - CASE_LEFT) * UNIT;
     let x = icon_w + theme.gap_inner;
-    let width = x + glyphs.tabular_width(2, scale, DIGIT_GAP);
+    let digits_end = x + glyphs.tabular_width(2, scale, DIGIT_GAP);
     let baseline = (HEIGHT + glyphs.cap() * scale) / 2.0;
-    let pen = Pen { theme, scale, width, baseline, x };
+    let mode = mode.filter(|m| *m != PowerMode::Auto);
+    let mark = mode.map_or_else(String::new, |m| mark_svg(theme, glyphs, m, digits_end + MARK_GAP, baseline - glyphs.cap() * scale - MARK_RISE));
+    let width = digits_end + if mode.is_some() { MARK_ROOM } else { 0.0 };
+    let pen = Pen { theme, scale, width, baseline, x, mark: &mark };
     let colour = pen.digit_colour(shown).to_string();
 
     let state = State { pct: shown, plugged: reading.plugged, digits: &digits, colour: &colour };
@@ -496,6 +525,9 @@ pub struct BatteryItem {
     theme: BatteryTheme,
     glyphs: Glyphs,
     dpi: f64,
+    /// the two facts the picture is drawn from: the reading (`None` without a battery) and the power profile in force
+    reading: Option<Reading>,
+    power: Option<PowerMode>,
     rendered: Option<Rendered>,
     pictures: Option<Pictures>,
     pick: Pick,
@@ -507,14 +539,25 @@ impl BatteryItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, rendered: None, pictures: None, pick: Pick::Steady, lit: false }
+        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false }
     }
 
     /// A new look at the power supplies (an event of `data::upower`, or the start). `now_ms` is the displayed wall clock. Answers with
     /// the device rectangle that looks different now. No battery: nothing is drawn and the tooltip is empty (the renderer exits 1 and the
     /// wrapper prints an empty indicator, D2-012/D2-052).
     pub fn set_reading(&mut self, reading: Result<Reading, NoBattery>, now_ms: i64) -> Option<IRect> {
-        let new = reading.ok().map(|r| render(&r, &self.theme, &mut self.glyphs, self.dpi));
+        self.reading = reading.ok();
+        self.redraw(now_ms)
+    }
+
+    /// The power profile in force changed.
+    pub fn set_power_mode(&mut self, mode: Option<PowerMode>, now_ms: i64) -> Option<IRect> {
+        self.power = mode;
+        self.redraw(now_ms)
+    }
+
+    fn redraw(&mut self, now_ms: i64) -> Option<IRect> {
+        let new = self.reading.as_ref().map(|r| render_with(r, self.power, &self.theme, &mut self.glyphs, self.dpi));
         if new == self.rendered {
             return None;
         }
@@ -639,6 +682,7 @@ impl Item for BatteryItem {
     fn feed(&mut self, feed: &Feed, now_ms: i64) -> Option<IRect> {
         match feed {
             Feed::Battery(reading) => self.set_reading(reading.clone(), now_ms),
+            Feed::PowerMode(mode) => self.set_power_mode(*mode, now_ms),
             _ => None,
         }
     }
@@ -768,6 +812,50 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
 "#;
         let result = std::process::Command::new("python3").args(["-I", "-c", script]).arg(&dir).status().expect("Pillow preview");
         assert!(result.success(), "assemble preview");
+    }
+
+    /// The bar's battery in every state with every mark at the owner's scale, to look at (`target/gallery/<stage>/bar-battery.png`).
+    #[test]
+    #[ignore = "gallery"]
+    fn bar_battery_pictures() {
+        let stage = std::env::var("GALLERY_STAGE").unwrap_or_else(|_| "latest".into());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/gallery").join(stage);
+        std::fs::create_dir_all(&dir).expect("gallery dir");
+        let mut sheet = Pixmap::new(1200, 480).expect("sheet");
+        sheet.fill(tiny_skia::Color::BLACK);
+        let idle = Reading { status: "Not charging".into(), ..reading(80, true) };
+        let states = [reading(100, true), idle, reading(42, true), reading(64, false)];
+        for (row, state) in states.iter().enumerate() {
+            for (column, mode) in [None, Some(PowerMode::Performance), Some(PowerMode::Balanced), Some(PowerMode::PowerSaver)].into_iter().enumerate() {
+                let mut it = item();
+                let width = render_with(state, mode, &it.theme, &mut it.glyphs, it.dpi).width;
+                let mut it = BatteryItem::new(LRect { x: 0.0, y: 0.0, w: width, h: HEIGHT }, 2.25, it.theme, it.glyphs, it.dpi);
+                it.set_lit(true);
+                it.set_power_mode(mode, 0);
+                it.set_reading(Ok(state.clone()), 800);
+                let picture = it.composed().expect("picture");
+                blit_over(&mut sheet, &picture, 20 + 290 * column as i32, 10 + 115 * row as i32, IRect::new(0, 0, 1200, 480));
+            }
+        }
+        sheet.save_png(dir.join("bar-battery.png")).expect("png");
+    }
+
+    #[test]
+    fn at_rest_the_bolt_has_the_shape_of_the_charging_one() {
+        let it = &mut item();
+        let idle = Reading { status: "Not charging".into(), ..reading(80, true) };
+        let still = render(&idle, &it.theme, &mut it.glyphs, it.dpi).steady;
+        assert!(still.contains(&animated_bolt(&it.theme, &bolt_points(), FILL_FRAMES)));
+    }
+
+    #[test]
+    fn the_mark_widens_the_picture_and_full_is_the_word_in_the_digits_place() {
+        let it = &mut item();
+        let plain = render(&reading(64, false), &it.theme, &mut it.glyphs, it.dpi).width;
+        for mode in [PowerMode::Performance, PowerMode::Balanced, PowerMode::PowerSaver] {
+            assert_eq!(render_with(&reading(64, false), Some(mode), &it.theme, &mut it.glyphs, it.dpi).width, plain + MARK_ROOM);
+        }
+        assert_eq!(render(&reading(100, true), &it.theme, &mut it.glyphs, it.dpi).width, plain);
     }
 
     #[test]

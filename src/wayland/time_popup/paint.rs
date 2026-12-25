@@ -2,8 +2,8 @@
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
-use super::scene::{Action, DATE_PT, Page, ROW_PT, Scene, SMALL_PT};
-use crate::wayland::kit::scale::{ICON, RADIUS, TITLE_PT};
+use super::scene::{Action, DATE_PT, Page, Picture, ROW_PT, Scene, SMALL_PT};
+use crate::wayland::kit::scale::{RADIUS, TITLE_PT};
 use crate::wayland::kit::{self, Align, Look};
 use crate::wayland::surfaces::Ui;
 
@@ -49,13 +49,13 @@ pub fn render(ui: &mut Ui, scene: &Scene, texts: &Texts<'_>, face: Option<(&Pixm
         // while busy GTK drew the insensitive rows unchanged (old time-main-busy.png): only hover and focus are gone
         let live = !busy;
         let look = Look { hover: live && hover == Some(i), focus: live && focus == Some(i), ..Look::default() };
-        if row.action == Action::Back {
-            kit::icon_button(ui, &mut pm, row.rect, THEME, row.icon_name, look, dpr);
+        if row.action.is_button() {
+            if let Some(Picture::Theme(name)) = row.picture { kit::icon_button(ui, &mut pm, row.rect, THEME, name, look, dpr); }
             continue;
         }
         if row.marked { kit::chosen_row(&mut pm, row.rect, &sky, dpr); }
         kit::pad(&mut pm, row.rect, RADIUS, look, &sky, dpr);
-        if !row.icon_name.is_empty() { kit::icon(ui, &mut pm, THEME, row.icon_name, row.icon, ICON as u32, dpr); }
+        if let Some(Picture::Own(glyph)) = row.picture { kit::row_icon(ui, &mut pm, row.icon, (None, false), glyph, None, dpr); }
         let label = kit::style(ui, ROW_PT, sky.foreground, dpr);
         let used = kit::text(ui, &mut pm, &row.text, row.label, Align::Left, &label);
         // the main page's status stands in the row of "Sync now", at the right edge of the column

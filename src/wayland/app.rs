@@ -775,7 +775,7 @@ impl App {
         };
         // Phase 2: wheel — no launch needed, sink handles it.
         for (kind, steps) in wheels {
-            self.actions.wheel(&kind, steps);
+            if kind == "battery" { self.step_brightness(steps); } else { self.actions.wheel(&kind, steps); }
         }
         for c in clicks.iter().filter(|c| c.kind == "sni") {
             let Some(item) = self.inputs.items.iter().find(|i| i.key == c.key) else { continue };
@@ -1337,6 +1337,7 @@ pub fn run(trial: Option<Box<dyn Proving>>) -> Result<(), Box<dyn Error>> {
     app.own_menus.power.ensure_worker(&handle);
     app.own_menus.audio.ensure_worker(&handle);
     app.own_menus.weather.ensure_worker(&handle);
+    app.weather_sky_setting();
     app.own_menus.time.ensure_worker(&handle);
     app.own_menus.time.set_look(&app.inputs.live);
     // The Wi-Fi model lives from the start, not from the menu's first opening: a refused password or a failure has to be acted on

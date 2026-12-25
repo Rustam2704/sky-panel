@@ -425,6 +425,8 @@ fn elide(ui: &mut Ui, text: &str, style: &TextStyle, max: f64) -> String {
 
 // The numbers are the ones `popup.rs` documents for the panel's own right-click menu (Breeze `QMenu`, oracle 192 x 37 for one entry); copied here
 // so the dock's menu does not depend on that file's constants.
+use crate::tray::menu::HOVER;
+
 const MENU_MARGIN: f64 = 4.0;
 const ITEM_MARGIN_W: f64 = 4.0;
 const ITEM_MARGIN_H: f64 = 4.0;
@@ -508,7 +510,7 @@ pub fn paint_menu(ui: &mut Ui, entries: &[MenuEntry], lay: &MenuLayout, hover: O
     for (&(i, x, y, rw, rh), run) in lay.rows.iter().zip(&lay.runs) {
         let e = &entries[i];
         if hover == Some(i) {
-            fill_round(&mut pm, (x, y, rw, rh), 3.0, accent, 0.22, dpr);
+            fill_round(&mut pm, (x, y, rw, rh), 3.0, accent, f64::from(HOVER), dpr);
         }
         let contents_h = rh - 2.0 * ITEM_MARGIN_H;
         let icon_y = y + ITEM_MARGIN_H + ((contents_h - ICON_COLUMN) / 2.0).trunc() + ((ICON_COLUMN - f64::from(ICON_BOX)) / 2.0).trunc();
@@ -566,7 +568,7 @@ fn paint_list_content(ui: &mut Ui, look: &ListLook<'_>, dw: u32, dh: u32, dpr: f
         let lit = look.hover.is_some_and(|(r, _)| r == row) || look.menu_row == Some(row);
         // `Rectangle { radius: 4; color: accent; opacity: hovered || menu row ? 0.22 : 0 }`
         if lit {
-            fill_round(&mut content, (rx, ry, rw, rh), 4.0, look.accent, 0.22, dpr);
+            fill_round(&mut content, (rx, ry, rw, rh), 4.0, look.accent, f64::from(HOVER), dpr);
         }
         // `Rectangle { visible: win.active; width: 3; height: parent.height - 12; radius: 1; anchors.verticalCenter }`
         if win.active {

@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use crate::wayland::kit::{R, RowIcon, inside, row_plate};
+use crate::wayland::kit::{Hint, Plate, R, RowIcon, inside};
 use crate::data::power_menu::{BatteryStatus, Display, Mode, PowerSnapshot};
 use crate::data::screens::{OutputFacts, Role, name_key, roles};
 use crate::data::strings::Strings;
 use crate::render::menu_icons::{Badge, Glyph, Slot};
 
-use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, ICON, OPTICAL, PAD, ROW, ROW2};
+use crate::wayland::kit::scale::{BUTTON, GAP, GROUP, ICON, OPTICAL, PAD, ROW, STATE_BUTTON};
 
 pub const WIDTH: i32 = 440;
 /// The width between the first and the last column.
@@ -19,9 +19,15 @@ const CAPTION_LINE: f64 = 14.0;
 const TITLE_LINE: f64 = 20.0;
 /// Between the two buttons of the confirmation.
 const BUTTON_GAP: f64 = 8.0;
-/// The slider's box starts here: the icon's glyph stands at PAD, the slider after the icon column (the same x and the same box
-/// length as the volume sliders of the sound menu: its width is this menu's plus the mute button and a gap).
-pub const SLIDER_X: f64 = PAD + 28.0;
+/// Two brightness sliders stand side by side, this far apart.
+const COLUMN_GAP: f64 = 20.0;
+const COLUMN: f64 = (INNER - COLUMN_GAP) / 2.0;
+/// The slider's box starts this far into its column: its picture stands at the column's edge.
+const SLIDER_IN: f64 = 24.0;
+/// Four picture buttons fill a row (the modes; the touch surfaces stand under them in the same columns).
+const PER_ROW: usize = 4;
+const BUTTONS_GAP: f64 = 8.0;
+const BUTTON_WIDTH: f64 = (INNER - (PER_ROW as f64 - 1.0) * BUTTONS_GAP) / PER_ROW as f64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// What a point of the menu stands for. `Slider` carries the screen's name and `Touchscreen` the KWin device name of its row, not the
@@ -39,19 +45,25 @@ pub enum Draw {
     Label { text: String, danger: bool },
     /// The name of what a confirmation asks about.
     Title { text: String },
-    /// The picture of a brightness row (the screen and a sun).
+    /// The picture of a brightness slider (the screen and a sun).
     BrightnessIcon(RowIcon),
     /// The slider at step `level` of 1…`steps`.
     Slider { level: u32, steps: u32 },
-    /// `chosen`: the mode set in the menu. `runs`: on the Auto row, the name of the mode that actually runs under it.
-    Mode { title: &'static str, description: String, chosen: bool, runs: Option<&'static str>, enabled: bool },
-    Switch { label: String, on: bool, icon: RowIcon },
+    /// A mode: `runs` on the chosen Auto is the picture of the mode that actually runs under it.
+    Mode { icon: RowIcon, plate: Plate, runs: Option<Glyph>, enabled: bool },
+    Switch { on: bool, icon: RowIcon },
     Button { label: String, danger: bool },
     Gear,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Item { pub rect: R, pub draw: Draw, pub hit: Option<Hit> }
+pub struct Item {
+    pub rect: R,
+    pub draw: Draw,
+    pub hit: Option<Hit>,
+    /// The control's name and what it does, for a picture without words.
+    pub hint: Option<(String, String)>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene { pub items: Vec<Item>, pub focus: Vec<Hit>, pub height: i32 }
@@ -59,6 +71,10 @@ pub struct Scene { pub items: Vec<Item>, pub focus: Vec<Hit>, pub height: i32 }
 impl Scene {
     pub fn hit(&self, pos: (f64, f64)) -> Option<Hit> {
         self.items.iter().rev().find(|i| i.hit.is_some() && inside(i.rect, pos)).and_then(|i| i.hit.clone())
+    }
+    pub fn hint(&self, hit: &Hit) -> Option<Hint> {
+        let item = self.items.iter().find(|i| i.hit.as_ref() == Some(hit))?;
+        item.hint.clone().map(|(title, note)| Hint { rect: item.rect, title, note })
     }
     pub fn rect(&self, hit: &Hit) -> Option<R> { self.items.iter().find(|i| i.hit.as_ref() == Some(hit)).map(|i| i.rect) }
 }
@@ -105,6 +121,15 @@ fn display_screens<'a>(displays: &[Display], facts: &'a [OutputFacts], roles: &[
     }).collect()
 }
 
+/// The display that dims the picture of a screen whose real backlight is a slider of its own: KWin offers its software dimming for the
+/// ScreenPad ("BOE") beside the ScreenPad's backlight, one screen with two sliders (owner 18.12: one of them goes).
+pub fn doubled<'a>(displays: &'a [Display], facts: &[OutputFacts], screenpad: bool) -> Option<&'a Display> {
+    if !screenpad || !displays.iter().any(Display::is_own) { return None; }
+    let lower = roles(facts).into_iter().find(|(_, role)| *role == Role::Lower)?.0;
+    let description = &facts.iter().find(|f| f.name == lower)?.description;
+    displays.iter().find(|d| !d.is_own() && !d.internal && !d.label.is_empty() && description.starts_with(&d.label))
+}
+
 fn role_glyph(role: Role) -> Glyph {
     match role { Role::Upper => Glyph::Upper, Role::Lower => Glyph::Lower, Role::Laptop => Glyph::Laptop, Role::Monitor => Glyph::Monitor }
 }
@@ -118,15 +143,6 @@ fn screen_icon(screen: Option<&Screen<'_>>, unknown: Glyph, badge: Badge, icons:
         badge: Some(badge),
         off: false,
     }
-}
-
-/// The display that dims the picture of a screen whose real backlight is a slider of its own: KWin offers its software dimming for the
-/// ScreenPad ("BOE") beside the ScreenPad's backlight, one screen with two sliders (owner 18.12: one of them goes).
-pub fn doubled<'a>(displays: &'a [Display], facts: &[OutputFacts], screenpad: bool) -> Option<&'a Display> {
-    if !screenpad || !displays.iter().any(Display::is_own) { return None; }
-    let lower = roles(facts).into_iter().find(|(_, role)| *role == Role::Lower)?.0;
-    let description = &facts.iter().find(|f| f.name == lower)?.description;
-    displays.iter().find(|d| !d.is_own() && !d.internal && !d.label.is_empty() && description.starts_with(&d.label))
 }
 
 /// A switch's picture and text. With two touchscreens or more each names its screen: the main screen, the lower one (the
@@ -160,16 +176,22 @@ fn input_row(hit: &Hit, snap: &PowerSnapshot, view: &View<'_>, roles: &[(String,
     (label, icon)
 }
 
-/// The mode rows: the mode, its title, the key of its description in `strings/<lang>.json` (the TLP profiles of this machine).
-pub const MODES: [(Mode, &str, &str); 4] = [
-    (Mode::Auto, "Auto", "power.mode.auto.tlp.desc"),
-    (Mode::Performance, "Turbo", "power.mode.performance.tlp.desc"),
-    (Mode::Balanced, "Balance", "power.mode.balanced.tlp.desc"),
-    (Mode::PowerSaver, "Eco", "power.mode.saver.tlp.desc"),
+/// The mode buttons in their order: the mode, its name, its picture, the key of its description in `strings/<lang>.json` (the TLP
+/// profiles of this machine).
+pub const MODES: [(Mode, &str, Glyph, &str); 4] = [
+    (Mode::Performance, "Turbo", Glyph::Turbo, "power.mode.performance.tlp.desc"),
+    (Mode::Balanced, "Balance", Glyph::Balance, "power.mode.balanced.tlp.desc"),
+    (Mode::PowerSaver, "Eco", Glyph::Eco, "power.mode.saver.tlp.desc"),
+    (Mode::Auto, "Auto", Glyph::Auto, "power.mode.auto.tlp.desc"),
 ];
 
+/// The box of picture button `i` of a group whose first row is at `y`.
+fn button_box(i: usize, y: f64) -> R {
+    (PAD + (i % PER_ROW) as f64 * (BUTTON_WIDTH + BUTTONS_GAP), y + (i / PER_ROW) as f64 * (STATE_BUTTON + BUTTONS_GAP), BUTTON_WIDTH, STATE_BUTTON)
+}
+
 fn label(items: &mut Vec<Item>, text: String, rect: R, danger: bool) {
-    items.push(Item { rect, draw: Draw::Label { text, danger }, hit: None });
+    items.push(Item { rect, draw: Draw::Label { text, danger }, hit: None, hint: None });
 }
 
 /// The battery as a value and a caption: `78 %` and `discharging · health 91%` (with the length of the state part and whether it
@@ -199,67 +221,72 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     let snap = view.snapshot;
     let width = f64::from(WIDTH);
     let (value, caption, state_len, charging) = battery_header(snap, s);
-    items.push(Item { rect: (PAD, PAD, INNER - BUTTON, BUTTON), draw: Draw::Header { value, caption, state_len, charging }, hit: None });
-    items.push(Item { rect: (width - PAD + OPTICAL - BUTTON, PAD, BUTTON, BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear) });
+    items.push(Item { rect: (PAD, PAD, INNER - BUTTON, BUTTON), draw: Draw::Header { value, caption, state_len, charging }, hit: None, hint: None });
+    items.push(Item { rect: (width - PAD + OPTICAL - BUTTON, PAD, BUTTON, BUTTON), draw: Draw::Gear, hit: Some(Hit::Gear), hint: None });
     let mut y = PAD + BUTTON;
     let roles = roles(view.facts);
     let screens = display_screens(&snap.displays, view.facts, &roles);
     let doubled = doubled(&snap.displays, view.facts, view.screenpad).map(|d| d.name.as_str());
     let shown: Vec<usize> = (0..snap.displays.len()).filter(|i| Some(snap.displays[*i].name.as_str()) != doubled).collect();
-    let icons: Vec<RowIcon> = screens.iter().zip(&snap.displays)
-        .map(|(sc, display)| screen_icon(sc.as_ref(), if display.internal { Glyph::Laptop } else { Glyph::Monitor }, Badge::Sun, view.icons)).collect();
-    // the label of a row stands over its slider only when the pictures of two rows are the same and cannot tell them apart
-    let picture = |icon: &RowIcon| icon.chosen.clone().map_or_else(|| Err(icon.auto), Ok);
-    let many = shown.iter().enumerate().any(|(n, i)| shown[..n].iter().any(|j| picture(&icons[*i]) == picture(&icons[*j])));
-    for i in shown {
+    let mut last_row = 0.0;
+    for (place, i) in shown.into_iter().enumerate() {
         let display = &snap.displays[i];
-        y += GROUP;
-        if many {
-            label(&mut items, display.label.clone(), (PAD, y, INNER, CAPTION_LINE), false);
-            y += CAPTION_LINE;
+        let x = if place % 2 == 0 { PAD } else { PAD + COLUMN + COLUMN_GAP };
+        if place % 2 == 0 {
+            y += if place == 0 { GROUP } else { GAP + ROW };
         }
-        items.push(Item { rect: (PAD, y, ICON, ROW), draw: Draw::BrightnessIcon(icons[i].clone()), hit: None });
+        let screen = screens[i].as_ref();
+        let icon = screen_icon(screen, if display.internal { Glyph::Laptop } else { Glyph::Monitor }, Badge::Sun, view.icons);
+        items.push(Item { rect: (x, y, ICON, ROW), draw: Draw::BrightnessIcon(icon), hit: None, hint: None });
         let level = view.dragging.filter(|(name, _)| *name == display.name).map_or_else(|| display.level(), |(_, value)| value);
-        items.push(Item { rect: (SLIDER_X, y, width - PAD - SLIDER_X, ROW), draw: Draw::Slider { level, steps: display.steps() }, hit: Some(Hit::Slider(display.name.clone())) });
+        let name = screen.and_then(|sc| name_key(sc.role, view.screenpad)).map_or_else(|| display.label.clone(), |key| s.t(key).to_string());
+        items.push(Item {
+            rect: (x + SLIDER_IN, y, COLUMN - SLIDER_IN, ROW), draw: Draw::Slider { level, steps: display.steps() }, hit: Some(Hit::Slider(display.name.clone())),
+            hint: Some((name, s.t("power.hint.brightness").to_string())),
+        });
         focus.push(Hit::Slider(display.name.clone()));
-        y += ROW;
+        last_row = ROW;
     }
-    y += GROUP;
-    for (i, (mode, title, desc)) in MODES.into_iter().enumerate() {
-        if i > 0 { y += GAP; }
+    y += last_row + GROUP;
+    let runs = (snap.mode == Mode::Auto).then_some(snap.active).flatten().filter(|active| *active != Mode::Auto);
+    for (i, (mode, title, glyph, desc)) in MODES.into_iter().enumerate() {
         let hit = Hit::Mode(mode);
-        // Auto is the row that says what it runs now; the mode that runs has no mark of its own
-        let runs = (mode == Mode::Auto && snap.mode == Mode::Auto).then_some(snap.active).flatten()
-            .filter(|active| *active != Mode::Auto).and_then(|active| MODES.iter().find(|m| m.0 == active).map(|m| m.1));
-        let draw = Draw::Mode { title, description: s.t(desc).to_string(), chosen: snap.mode == mode, runs, enabled: !snap.mode_busy };
-        items.push(Item { rect: row_plate(width, y, ROW2), draw, hit: (!snap.mode_busy).then_some(hit.clone()) });
+        // Auto shows the mode it picked, and that mode's own button is ringed
+        let picked = runs.filter(|_| mode == Mode::Auto).and_then(|active| MODES.iter().find(|m| m.0 == active));
+        let plate = if snap.mode == mode { Plate::On } else if runs == Some(mode) { Plate::Runs } else { Plate::Off };
+        let icon = RowIcon { chosen: None, auto: glyph, badge: None, off: false };
+        let title = picked.map_or_else(|| title.to_string(), |m| format!("{title} → {}", m.1));
+        let draw = Draw::Mode { icon, plate, runs: picked.map(|m| m.2), enabled: !snap.mode_busy };
+        items.push(Item { rect: button_box(i, y), draw, hit: (!snap.mode_busy).then_some(hit.clone()), hint: Some((title, s.t(desc).to_string())) });
         focus.push(hit);
-        y += ROW2;
     }
+    y += STATE_BUTTON;
     let present = inputs(snap);
     if !present.is_empty() {
-        y += GROUP;
         if let Some(asked) = &view.warning {
-            items.push(Item { rect: (PAD, y, INNER, TITLE_LINE), draw: Draw::Title { text: input_row(asked, snap, view, &roles, s).0 }, hit: None });
+            y += GROUP;
+            items.push(Item { rect: (PAD, y, INNER, TITLE_LINE), draw: Draw::Title { text: input_row(asked, snap, view, &roles, s).0 }, hit: None, hint: None });
             label(&mut items, s.t("power.input.warning").to_string(), (PAD, y + TITLE_LINE, INNER, CAPTION_LINE), true);
             let buttons_y = y + TITLE_LINE + CAPTION_LINE + GROUP;
             let [turn_off, cancel] = view.buttons;
             // right to left, like the Wi-Fi password line: the action that ends something is the right-most
             let turn_off_x = width - PAD - turn_off;
             for (hit, text, x, w, danger) in [(Hit::TurnOff, s.t("power.input.turn_off"), turn_off_x, turn_off, true), (Hit::Cancel, s.t("power.input.cancel"), turn_off_x - BUTTON_GAP - cancel, cancel, false)] {
-                items.push(Item { rect: (x, buttons_y, w, BUTTON), draw: Draw::Button { label: text.to_string(), danger }, hit: Some(hit.clone()) });
+                items.push(Item { rect: (x, buttons_y, w, BUTTON), draw: Draw::Button { label: text.to_string(), danger }, hit: Some(hit.clone()), hint: None });
                 focus.push(hit);
             }
             // the confirmation takes the place of the switches and is as high as its own content (no empty strip under it)
             y += TITLE_LINE + CAPTION_LINE + GROUP + BUTTON;
         } else {
+            y += BUTTONS_GAP;
+            let rows = present.len().div_ceil(PER_ROW) as f64;
             for (i, (hit, on)) in present.into_iter().enumerate() {
-                if i > 0 { y += GAP; }
                 let (label, icon) = input_row(&hit, snap, view, &roles, s);
-                items.push(Item { rect: row_plate(width, y, ROW), draw: Draw::Switch { label, on, icon }, hit: Some(hit.clone()) });
+                let note = s.t(if on { "power.hint.on" } else { "power.hint.off" }).to_string();
+                items.push(Item { rect: button_box(i, y), draw: Draw::Switch { on, icon }, hit: Some(hit.clone()), hint: Some((label, note)) });
                 focus.push(hit);
-                y += ROW;
             }
+            y += rows * STATE_BUTTON + (rows - 1.0) * BUTTONS_GAP;
         }
     }
     if snap.mode_failed {
