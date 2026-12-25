@@ -74,7 +74,7 @@ run_scenario() {
     start_window rust-bench-a; pid_a=$win_pid; sleep "${PANEL_RUST_DOCK_SETTLE:-1.5}"
     slot_position || return 1
     n=$(log_n); finput right "$sx" "$sy"; sleep 1
-    expect_ev "$n" 'event=dock-win window=Menu state=open .* entries="New\|Unpin\|CLOSE ALL"$' 1 'A: the buttons of the slot are New, the pin and CLOSE ALL: none of them ends a program by force' || rc=1
+    expect_ev "$n" 'event=dock-win window=Menu state=open .* size=274x46 entries="New\|Unpin\|Close ALL"$' 1 'A: the buttons of the slot are New, the pin and Close ALL: none of them ends a program by force' || rc=1
     finput left 700 600; sleep 1
     hover_list 1
     expect_ev "$n" 'event=dock-win window=List state=open .* rows=1 held=no' 1 'A: the list of the one window opened for the pointer' || rc=1

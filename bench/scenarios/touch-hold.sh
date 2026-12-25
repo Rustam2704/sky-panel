@@ -76,7 +76,7 @@ run_scenario() {
     slots || return 1
     hold "$ox" "$oy"
     expect_ev "$n" 'event=touch state=held ' 1 'C: the finger was held' || rc=1
-    expect_ev "$n" 'event=dock-win window=Menu state=open .* size=312x46 entries="New\|Unpin"$' 1 'C: the row of buttons of the slot opened' || rc=1
+    expect_ev "$n" 'event=dock-win window=Menu state=open .* size=138x46 entries="New\|Unpin"$' 1 'C: the row of buttons of the slot opened' || rc=1
     expect_ev "$n" 'event=dock-win window=List state=open' 0 'C: no list of no windows' || rc=1
     expect_ev "$n" 'event=dock-request ' 0 'C: nothing was started' || rc=1
     m=$(log_n); finput tap "$bx" "$by" 80; sleep 1
