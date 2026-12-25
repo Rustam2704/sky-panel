@@ -4,7 +4,8 @@
 # a tap on the menu's entry runs it. B: on an item it opens the same menu and the item is not clicked. C: on a launcher without a
 # window it opens the menu of the slot. D: on a slot with a window it opens the list of the slot's windows, and the list stays when
 # the finger is lifted. E: a tap on a row activates the window and ends the list. F: a tap on another program ends the list. G: a tap
-# on the bar ends the list. H: a short tap still clicks. I: a finger that moves is not held.
+# on the bar ends the list. H: a short tap still clicks. I: a finger that moves is not held. J: a finger still drags an icon of the
+# dock to another place.
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1440x900 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 source "$here/lib/state.sh"
 P=rust-bench-pin; O=rust-bench-other
@@ -124,6 +125,13 @@ run_scenario() {
     n=$(log_n); finput swipe "$bx" "$by" "$((${bx%.*} + 60))" "$by" 900; sleep 1
     expect_ev "$n" 'event=touch state=held' 0 'I: a finger that moved 60 px in 0.9 s is not held' || rc=1
     expect_ev "$n" 'event=menu state=open' 0 'I: and opens no menu' || rc=1
+
+    echo 'CASE J: a finger that drags an icon'
+    n=$(log_n); finput swipe "$px" "$py" "$ox" "$oy" 900; sleep 1
+    expect_ev "$n" 'event=touch state=held' 0 'J: the dragging finger is not held' || rc=1
+    if [[ $(ev_since "$n" | grep -aEc 'event=dock-drag .* moved=true' || :) -ge 1 ]]; then echo 'OK   J: the icon moved to the other slot'; else echo 'FAIL J: the icon did not move'; ev_since "$n" | head -20 | sed 's/^/     /'; rc=1; fi
+    expect_ev "$n" 'event=dock-request ' 0 'J: the release that ends the drag is no click' || rc=1
+    expect_ev "$n" 'event=dock-win window=(List|Menu) state=open' 0 'J: and opens nothing' || rc=1
 
     expect_ev 0 'event=dock-win window=[A-Za-z]+ state=open-failed' 0 'no window of the dock failed to open' || rc=1
     kill "$pid" 2>/dev/null

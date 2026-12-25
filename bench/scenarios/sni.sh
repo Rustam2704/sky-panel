@@ -130,6 +130,16 @@ PY
     sl=$(wc -l <"$L"); n=$(log_n); finput left $((px + mx + 30)) $((py + my + 6 + 17)); sleep 1.5
     calls=$(tail -n +"$((sl + 1))" "$L" | grep -aE '^(item6|menu6) ' | awk '{ print $1 ":" $2 }' | tr '\n' ' ')
     [[ $calls == 'item6:ProvideXdgActivationToken menu6:Event ' ]] && echo "OK   a menu row: token, then Event ($calls)" || { echo "NOTE/FAIL: row click calls [$calls] (M-RV-F2-2 wants the token first)"; rc=1; }
+    # owner 25.12.2026: a finger held on a cell is the right button of touch: the same menu opens, and a tap on its row clicks it
+    open_grid
+    sl=$(wc -l <"$L"); n=$(log_n); finput tap "$(cell_x 3)" "$(cell_y)" 900; sleep 2
+    expect_ev "$n" 'event=touch state=held ' 1 'a finger was held on the cell of item 6' || rc=1
+    expect_ev "$n" 'event=tray-menu state=open key=[^ ]+ rows=2 ' 1 'the held finger opens the dbusmenu of item 6' || rc=1
+    expect_ev "$n" 'event=tray-act key=[^ ]+ action=Activate' 0 'lifting the held finger does not activate the item' || rc=1
+    read -r mx my mw mh <<<"$(ev_since "$n" | grep -a 'tray-popup-placed popup=menu' | tail -1 | sed -E 's/.* x=(-?[0-9]+) y=(-?[0-9]+) w=([0-9]+) h=([0-9]+).*/\1 \2 \3 \4/')"
+    sl=$(wc -l <"$L"); n=$(log_n); finput tap $((px + mx + 30)) $((py + my + 6 + 17)) 80; sleep 1.5
+    calls=$(tail -n +"$((sl + 1))" "$L" | grep -aE '^(item6|menu6) ' | awk '{ print $1 ":" $2 }' | tr '\n' ' ')
+    [[ $calls == 'item6:ProvideXdgActivationToken menu6:Event ' ]] && echo "OK   a tap on a menu row: token, then Event ($calls)" || { echo "FAIL: a tap on a menu row: calls [$calls]"; rc=1; }
     # R-16 (two outputs only): the grid is open on the output that is switched off
     if [[ ${KWIN_BENCH_OUTPUT_COUNT:-1} == 2 ]]; then
         open_grid
