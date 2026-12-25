@@ -79,6 +79,47 @@ fn row(name: &str) -> WifiRow {
     }
 }
 
+#[test]
+fn dragging_the_network_list_scrolls_without_activating_a_row() {
+    let mut menu = WifiPopup::default();
+    menu.snapshot = on((0..14).map(|i| row(&format!("Network {i}"))).collect());
+    menu.order = menu.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+    menu.shown = menu.scene();
+    assert!(menu.shown.max_scroll() > 40.0);
+    let pos = (menu.shown.list.0 + 40.0, menu.shown.list.1 + 20.0);
+    assert!(menu.shown.hit(pos).is_some());
+    assert_eq!(menu.shown.hit(pos), menu.shown.hit((pos.0, pos.1 - 5.0)));
+    let press = |down, pos| Ev::Button { button: Button::Left, down, pos };
+    menu.input(press(true, pos));
+    assert!(menu.dragging());
+    menu.input(Ev::Motion((pos.0, pos.1 - 40.0)));
+    assert_eq!(menu.scroll, 40.0);
+    assert_eq!(menu.hover, None);
+    menu.input(press(false, (pos.0, pos.1 - 40.0)));
+    assert!(menu.expanded.is_none());
+    assert!(!menu.dragging());
+
+    menu.scroll = 0.0;
+    menu.shown = menu.scene();
+    menu.input(press(true, pos));
+    menu.input(Ev::Motion((pos.0, pos.1 - 5.0)));
+    assert_eq!(menu.scroll, 0.0);
+    menu.input(press(false, (pos.0, pos.1 - 5.0)));
+    assert!(menu.expanded.is_some(), "a short movement still activates the row");
+}
+
+#[test]
+fn a_network_list_that_fits_does_not_take_the_drag() {
+    let mut menu = WifiPopup::default();
+    menu.snapshot = on(vec![row("Nearby")]);
+    menu.order = menu.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+    menu.shown = menu.scene();
+    assert_eq!(menu.shown.max_scroll(), 0.0);
+    let pos = (menu.shown.list.0 + 40.0, menu.shown.list.1 + 40.0);
+    menu.input(Ev::Button { button: Button::Left, down: true, pos });
+    assert!(!menu.dragging());
+}
+
 fn saved(name: &str) -> WifiRow {
     let mut r = row(name);
     r.key = WifiRowKey { ap_path: "/d".into(), connection_path: format!("/profile/{name}") };

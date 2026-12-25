@@ -171,7 +171,7 @@ pub trait MenuBody {
     fn hint(&self) -> Option<Hint> { None }
     /// The control the keyboard is on: a menu higher than its window scrolls to it.
     fn focus_rect(&self) -> Option<R> { None }
-    /// A held press moves something of the body's own (a slider): it is not a scroll of the menu.
+    /// A held press moves something of the body's own (a slider or an inner list): it is not a scroll of the menu.
     fn dragging(&self) -> bool { false }
 }
 

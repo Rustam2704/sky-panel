@@ -366,12 +366,21 @@ impl MenuView {
         (Self::height(&self.rows) - f64::from(self.window_height())).max(0.0)
     }
 
+    /// The current scroll in logical px.
+    pub fn scroll(&self) -> f64 { self.scroll }
+
+    /// Whether the list extends beyond its window.
+    pub fn scrolls(&self) -> bool { self.scroll_end() > 0.0 }
+
+    /// Move the list to `to` logical px, bounded by its content. True when it moved.
+    pub fn scroll_to(&mut self, to: f64) -> bool {
+        let to = to.clamp(0.0, self.scroll_end());
+        std::mem::replace(&mut self.scroll, to) != to
+    }
+
     /// The wheel over the list, one row a step (`steps` > 0: up). True when the list moved.
     pub fn scroll_by(&mut self, steps: f64) -> bool {
-        let to = (self.scroll - steps * ROW_STEP).clamp(0.0, self.scroll_end());
-        let moved = to != self.scroll;
-        self.scroll = to;
-        moved
+        self.scroll_to(self.scroll - steps * ROW_STEP)
     }
 
     /// The entries of the list, in order: a press and its release mean the same row only while this stays the same.
@@ -687,6 +696,22 @@ impl MenuView {
 mod tests {
     use super::*;
     use crate::render::elide::ELIDE_INPUT_MAX;
+
+    #[test]
+    fn scroll_to_clamps_and_reports_movement() {
+        let children = (0..20).map(|id| MenuItem { id, label: format!("Item {id}"), enabled: true, visible: true, ..MenuItem::default() }).collect();
+        let mut view = MenuView::new(MenuItem { children, ..MenuItem::default() });
+        view.set_limit(150);
+        assert!(view.scrolls());
+        assert_eq!(view.scroll(), 0.0);
+        assert!(!view.scroll_to(-20.0));
+        assert!(view.scroll_to(40.0));
+        assert_eq!(view.scroll(), 40.0);
+        assert!(!view.scroll_to(40.0));
+        assert!(view.scroll_to(f64::MAX));
+        assert_eq!(view.scroll(), view.scroll_end());
+        assert!(!view.scroll_to(f64::MAX));
+    }
 
     // P4-3: the longest prefix that fits, found by halving; a label longer than any row is cut where it enters
     #[test]

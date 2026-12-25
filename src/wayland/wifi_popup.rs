@@ -29,6 +29,7 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use super::app::{App, Plain};
+use super::drag::DragScroll;
 use super::input::{Button, Ev};
 use super::menu_view::{self, MenuView};
 use super::own_menu::{After, MenuBody, MenuKey, Refresh};
@@ -199,6 +200,7 @@ pub struct WifiPopup {
     shown: Scene,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    list_drag: Option<DragScroll>,
     /// The pointer is over the list: its rows keep their places until it leaves (a row must not move under a click).
     over_list: bool,
     /// The line that was opened or typed in must be in view in the next picture.
@@ -230,7 +232,7 @@ struct Open {
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0, wheel: Notches::default(), limit: i32::MAX, view: MenuView::new(i32::MAX, 0), least: 0, tab_width: 80.0, shown: Scene::default(), hover: None, pressed: None, over_list: false, show_line: false, icons: std::collections::BTreeMap::new() }
+        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0, wheel: Notches::default(), limit: i32::MAX, view: MenuView::new(i32::MAX, 0), least: 0, tab_width: 80.0, shown: Scene::default(), hover: None, pressed: None, list_drag: None, over_list: false, show_line: false, icons: std::collections::BTreeMap::new() }
     }
 }
 
@@ -361,7 +363,7 @@ impl WifiPopup {
             self.pin = Edit { show: true, ..Edit::default() };
         }
         let model: Vec<WifiRowKey> = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
-        let held = self.over_list || matches!(self.expanded, Some(Expanded::Password(_)));
+        let held = self.over_list || self.list_drag.is_some() || matches!(self.expanded, Some(Expanded::Password(_)));
         self.order = next_order(&self.order, &model, held);
         let stale = self.expanded.as_ref().is_some_and(|e| match self.snapshot.rows.iter().find(|r| &r.key == e.key()) {
             None => true,
@@ -719,6 +721,7 @@ impl MenuBody for WifiPopup {
     fn opened(&mut self) {
         self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
         self.scroll = 0.0;
+        self.list_drag = None;
         self.key_asked.clear();
         (self.hover, self.pressed, self.over_list) = (None, None, false);
         self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
@@ -727,6 +730,7 @@ impl MenuBody for WifiPopup {
 
     fn closed(&mut self) {
         self.collapse();
+        self.list_drag = None;
         (self.hover, self.pressed, self.over_list) = (None, None, false);
         self.scroll = 0.0;
         if let Some(h) = &self.bluetooth { h.set_visible(false); }
@@ -740,6 +744,14 @@ impl MenuBody for WifiPopup {
     fn input(&mut self, ev: Ev) -> (bool, After) {
         match ev {
             Ev::Motion(pos) | Ev::Enter(pos) => {
+                if let Ev::Motion(_) = ev
+                    && let Some((want, began)) = self.list_drag.as_mut().and_then(|drag| drag.moved_to(pos.1)) {
+                    if began { self.pressed = None; }
+                    let hover_changed = self.hover.take().is_some();
+                    let scroll = want.clamp(0.0, self.shown.max_scroll());
+                    let scrolled = std::mem::replace(&mut self.scroll, scroll) != scroll;
+                    return (scrolled || hover_changed, After::Nothing);
+                }
                 let (hover, over_list) = (self.shown.hit(pos), self.shown.in_list(pos));
                 let left_list = std::mem::replace(&mut self.over_list, over_list) && !over_list;
                 if left_list {
@@ -750,12 +762,17 @@ impl MenuBody for WifiPopup {
                 return (changed || left_list, After::Nothing);
             }
             Ev::Leave | Ev::Cancel => {
+                self.list_drag = None;
                 (self.hover, self.pressed, self.over_list) = (None, None, false);
                 WifiPopup::refresh(self);
                 return (true, After::Nothing);
             }
-            Ev::Button { button: Button::Left, down: true, pos } => self.pressed = self.shown.hit(pos),
+            Ev::Button { button: Button::Left, down: true, pos } => {
+                self.pressed = self.shown.hit(pos);
+                self.list_drag = (self.shown.in_list(pos) && self.shown.max_scroll() > 0.0).then(|| DragScroll::begin(pos.1, self.scroll));
+            }
             Ev::Button { button: Button::Left, down: false, pos } => {
+                if self.list_drag.take().is_some_and(|drag| drag.scrolling()) { return (true, After::Nothing); }
                 if let Some(hit) = self.pressed.take().filter(|hit| self.shown.hit(pos).as_ref() == Some(hit)) {
                     let after = self.activate(hit);
                     return (true, after);
@@ -794,6 +811,8 @@ impl MenuBody for WifiPopup {
     fn hint(&self) -> Option<kit::Hint> {
         self.hover.as_ref().and_then(|hit| self.shown.hint(hit))
     }
+
+    fn dragging(&self) -> bool { self.list_drag.is_some() }
 
     /// The line that is open on the page: the network's row with its key or its details, or the pairing question.
     fn focus_rect(&self) -> Option<kit::R> {

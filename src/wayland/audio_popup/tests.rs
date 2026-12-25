@@ -13,6 +13,30 @@ fn menu() -> AudioMenu {
     m.state=Some(state()); m.opened(); m
 }
 fn click(m:&mut AudioMenu,hit:Hit) -> After { let r=m.scene().rect(&hit).expect("rect"); let pos=(r.0+r.2/2.0,r.1+r.3/2.0); m.input(Ev::Button { button:Button::Left,down:true,pos }); m.input(Ev::Button { button:Button::Left,down:false,pos }).1 }
+#[test] fn dragging_an_open_device_list_scrolls_without_choosing() {
+    let mut m=menu();
+    m.snapshot.sinks=(0..10).map(|i| AudioDevice { name:format!("sink-{i}"),description:format!("Device {i}") }).collect();
+    click(&mut m,Hit::Combo(0));
+    assert_eq!(m.combo,Some((0,0,0)));
+    let r=m.scene().rect(&Hit::Device(0,3)).expect("device row");
+    let pos=(r.0+r.2/2.0,r.1+r.3/2.0);
+    m.input(Ev::Button { button:Button::Left,down:true,pos });
+    assert!(m.combo_drag.is_some());
+    let end=(pos.0,pos.1-2.0*scene::DEVICE_ROW_HEIGHT);
+    m.input(Ev::Motion(end));
+    assert_eq!(m.combo.map(|(_,offset,_)| offset),Some(2));
+    m.input(Ev::Button { button:Button::Left,down:false,pos:end });
+    assert!(m.combo.is_some(), "the list stays open after a scroll");
+    assert!(m.sent.is_empty(), "no device was chosen");
+    assert!(m.combo_drag.is_none());
+
+    let r=m.scene().rect(&Hit::Device(0,2)).expect("device row after scroll");
+    let pos=(r.0+r.2/2.0,r.1+r.3/2.0);
+    m.input(Ev::Button { button:Button::Left,down:true,pos });
+    m.input(Ev::Button { button:Button::Left,down:false,pos });
+    assert_eq!(m.sent,vec![AudioCommand::SetSink("sink-2".into())]);
+    assert!(m.combo.is_none());
+}
 #[test] fn layout() {
     let s=menu().scene();
     // a picture button whose glyph stands at PAD, the slider from PAD + 28 with its number, the gear beside the first one whose
