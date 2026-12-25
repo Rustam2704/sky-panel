@@ -48,14 +48,34 @@ pub struct ArtPlace {
     pub h: f64,
     /// the number stands in the picture and not beside it
     pub inside: bool,
-    /// the picture has no look of its own for the charger: the bolt is drawn over it
-    pub bolt: bool,
+    /// what says "on the charger" on it
+    pub charger: Charger,
+}
+
+/// What says "on the charger" on a picture of the collection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Charger {
+    /// the picture has a look of its own for it
+    Own,
+    /// the drawn bolt, over the picture
+    Bolt,
+    /// the set's own picture in the bolt's place: its size, reference px
+    Picture { w: f64, h: f64 },
 }
 
 impl ArtPlace {
     pub fn of(art: &LevelArt) -> ArtPlace {
         let Picture { w, h, .. } = art.natural();
-        ArtPlace { w, h, inside: art.number == Number::Inside, bolt: !art.has_charging() }
+        let charger = match art.bolt() {
+            _ if art.has_charging() => Charger::Own,
+            // (it stays inside the picture it stands on)
+            Some(bolt) => {
+                let k = (w / bolt.w).min(h / bolt.h).min(1.0);
+                Charger::Picture { w: bolt.w * k, h: bolt.h * k }
+            }
+            None => Charger::Bolt,
+        };
+        ArtPlace { w, h, inside: art.number == Number::Inside, charger }
     }
 }
 
@@ -74,6 +94,18 @@ impl BatteryTheme {
     fn case_at(&self) -> (f64, f64) {
         const BOLT_MIDDLE: f64 = (16.2 - CASE_LEFT) * UNIT;
         self.place.map_or((0.0, 0.0), |p| ((p.w / 2.0 - BOLT_MIDDLE).max(0.0), (self.canvas() - HEIGHT) / 2.0))
+    }
+
+    /// Is the bolt drawn: neither a picture's own look for the charger nor a picture in the bolt's place stands for it.
+    fn draws_bolt(&self) -> bool {
+        self.place.is_none_or(|p| p.charger == Charger::Bolt)
+    }
+
+    /// The picture that stands in the bolt's place: its left top corner and its size, reference px.
+    fn bolt_picture(&self) -> Option<(f64, f64, f64, f64)> {
+        let place = self.place?;
+        let Charger::Picture { w, h } = place.charger else { return None };
+        Some(((place.w - w) / 2.0, (self.canvas() - h) / 2.0, w, h))
     }
 
     /// Where the case and the bolt are drawn, as the attribute of their group.
@@ -333,6 +365,19 @@ fn animated_bolt(theme: &BatteryTheme, points: &[(f64, f64)], frame: usize) -> S
     )
 }
 
+/// The charged part of a picture in the bolt's place in `frame`, from the top of the picture (0) to its bottom (1): the bolt's own
+/// fronts, so both tell one story.
+fn charge_part(frame: usize) -> Option<(f64, f64)> {
+    let part = |y: f64| ((y - BOLT_TOP) / (BOLT_BOTTOM - BOLT_TOP)).clamp(0.0, 1.0);
+    charge_span(frame).map(|(top, bottom)| (part(top), part(bottom)))
+}
+
+/// The number that stands over the bolt, alone on the picture's canvas.
+fn over_svg(theme: &BatteryTheme, width: f64, over: &str) -> String {
+    let h = theme.canvas();
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.3}\" height=\"{h}\" viewBox=\"0 0 {width:.3} {h}\">{over}</svg>")
+}
+
 fn bolt_layer_svg(theme: &BatteryTheme, width: f64, frame: usize, over: &str) -> String {
     let bolt = animated_bolt(theme, &bolt_points(), frame);
     let (h, at) = (theme.canvas(), theme.case_transform());
@@ -427,7 +472,7 @@ impl Pen<'_> {
             bars.push_str(&format!("<rect x=\"5\" y=\"{y}\" width=\"10\" height=\"3\" rx=\".7\" fill=\"{}\"/>", if on { self.segment_colour(index) } else { DEAD }));
         }
         let mut bolt = String::new();
-        if plugged && t.place.is_none_or(|p| p.bolt) {
+        if plugged && t.draws_bolt() {
             let points = bolt_points();
             bolt = match bolt_paint {
                 BoltPaint::Absent => String::new(),
@@ -503,8 +548,8 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
     let blink = shown < 15 && !reading.plugged;
     // while the machine saves power the bolt of a charging battery stands still: nothing is redrawn for it (owner 25.12)
     let saving = mode == Some(PowerMode::PowerSaver);
-    // (a picture with a look of its own for the charger has no bolt over it)
-    let filling = !saving && theme.place.is_none_or(|p| p.bolt) && reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
+    // (a picture with a look of its own for the charger has nothing over it that fills)
+    let filling = !saving && theme.place.is_none_or(|p| p.charger != Charger::Own) && reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
 
     // a font setting without a size gives the size the panel's own theme has, not invisible digits
     let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0);
@@ -607,11 +652,16 @@ impl Pictures {
     }
 }
 
-/// Crop the prepared animation to the bolt's device-pixel rectangle. Both opacity variants
-/// share the same bounds; the case and digits live in one static pixmap.
+/// Crop the prepared animation to the bolt's device-pixel rectangle (of a picture in the bolt's place: to the picture's). Both opacity
+/// variants share the same bounds; the case and digits live in one static pixmap.
 fn bolt_crop(theme: &BatteryTheme, full: &Pixmap, svg_width: f64) -> (u32, u32, u32, u32) {
     let sx = f64::from(full.width()) / svg_width;
     let sy = f64::from(full.height()) / theme.canvas();
+    if let Some((x, y, w, h)) = theme.bolt_picture() {
+        let (x0, y0) = (((x * sx).round().max(0.0) as u32).min(full.width() - 1), ((y * sy).round().max(0.0) as u32).min(full.height() - 1));
+        let (w, h) = ((w * sx).round().max(1.0) as u32, (h * sy).round().max(1.0) as u32);
+        return (x0, y0, (x0 + w).min(full.width()), (y0 + h).min(full.height()));
+    }
     let (left, top) = theme.case_at();
     let x0 = ((left + (8.3 - CASE_LEFT) * UNIT) * sx).floor().max(0.0) as u32;
     let x1 = ((left + (24.1 - CASE_LEFT) * UNIT) * sx).ceil().min(f64::from(full.width())) as u32;
@@ -646,6 +696,8 @@ pub struct BatteryItem {
     pick: Pick,
     lit: bool,
     art: Option<(Rc<LevelArt>, GpuColors)>,
+    /// what the collection's picture shows in `pictures` (`None`: there is none)
+    pictured: Option<Show>,
 }
 
 impl BatteryItem {
@@ -653,7 +705,7 @@ impl BatteryItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false, art: None }
+        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false, art: None, pictured: None }
     }
 
     /// A picture of the collection in the place of the case (`None`: the case).
@@ -683,14 +735,17 @@ impl BatteryItem {
         if new == self.rendered {
             return None;
         }
-        let same_pictures = match (&new, &self.rendered) {
-            // (the digits say every percent, so a new level of the picture is a new text too)
-            (Some(n), Some(o)) => (&n.steady, &n.base, &n.off, &n.bolt, n.mode) == (&o.steady, &o.base, &o.off, &o.bolt, o.mode),
-            _ => false,
-        };
+        // (a picture of the collection is no part of the texts: on and off the charger it can differ where they do not)
+        let pictured = self.art.as_ref().map(|(art, _)| art.seen(self.show()));
+        let same_pictures = pictured == self.pictured
+            && match (&new, &self.rendered) {
+                (Some(n), Some(o)) => (&n.steady, &n.base, &n.off, &n.bolt, n.mode) == (&o.steady, &o.base, &o.off, &o.bolt, o.mode),
+                _ => false,
+            };
         if !same_pictures {
             self.pictures = new.as_ref().and_then(|n| self.rasterise(n));
         }
+        self.pictured = pictured;
         let old_pick = self.pick;
         self.rendered = new;
         self.pick = self.rendered.as_ref().map_or(Pick::Steady, |r| pick(r.mode, now_ms));
@@ -698,27 +753,62 @@ impl BatteryItem {
         (!same_pictures || old_pick != self.pick).then_some(self.bounds)
     }
 
+    /// What a picture of the collection has to show for the reading.
+    fn show(&self) -> Show {
+        let level = |r: &Reading| r.pct as f64 / 100.0;
+        self.reading.as_ref().map_or(Show::None, |r| if r.plugged { Show::Charging(level(r)) } else { Show::Level(level(r)) })
+    }
+
     fn rasterise(&self, r: &Rendered) -> Option<Pictures> {
-        let one = |svg: &str| {
+        // the set's picture in the bolt's place and where it stands in a picture `full`
+        let own_bolt = |full: &Pixmap, lit: Option<(f64, f64)>| {
+            self.theme.bolt_picture()?;
+            let at = bolt_crop(&self.theme, full, r.width);
+            Some((self.art.as_ref()?.0.bolt_drawn(lit, at.2 - at.0, at.3 - at.1)?, at))
+        };
+        // `whole_bolt`: on the charger with nothing to fill, the picture in the bolt's place stands whole
+        let one = |svg: &str, whole_bolt: bool| {
             let mut full = self.raster_of.svg(svg)?;
             if let Some(((art, colours), place)) = self.art.as_ref().zip(self.theme.place) {
                 let px = f64::from(full.height()) / self.theme.canvas();
-                let level = |r: &Reading| r.pct as f64 / 100.0;
-                let show = self.reading.as_ref().map_or(Show::None, |r| if r.plugged { Show::Charging(level(r)) } else { Show::Level(level(r)) });
-                let picture = art.drawn(show, colours, (place.w * px).round() as u32, (place.h * px).round() as u32)?;
-                full = art::under(&full, &picture, (0, ((self.theme.canvas() - place.h) / 2.0 * px).round() as i32))?;
+                let mut picture = art.drawn(self.show(), colours, (place.w * px).round() as u32, (place.h * px).round() as u32)?;
+                let mut top = ((self.theme.canvas() - place.h) / 2.0 * px).round() as i32;
+                if let Some((bolt, at)) = own_bolt(&full, Some((0.0, 1.0))).filter(|_| whole_bolt) {
+                    let whole = IRect::new(0, 0, full.width() as i32, full.height() as i32);
+                    let mut both = Pixmap::new(full.width(), full.height())?;
+                    blit_over(&mut both, &picture, 0, top, whole);
+                    blit_over(&mut both, &bolt, at.0 as i32, at.1 as i32, whole);
+                    (picture, top) = (both, 0);
+                }
+                full = art::under(&full, &picture, (0, top))?;
             }
             let compact = crate::render::vector::fade(&full, crate::wayland::input::opacity(false));
             Some(Prepared { full, compact })
         };
-        let steady = one(r.base.as_deref().unwrap_or(&r.steady))?;
+        let plugged = self.reading.as_ref().is_some_and(|r| r.plugged);
+        let steady = one(r.base.as_deref().unwrap_or(&r.steady), plugged && r.bolt.is_none())?;
         let (mut bolt, mut bolt_frame) = (Vec::new(), Vec::new());
         let mut bolt_origin = (0, 0);
         if let Some(frames) = &r.bolt {
             let crop = bolt_crop(&self.theme, &steady.full, r.width);
             bolt_origin = (crop.0 as i32, crop.1 as i32);
+            // (the number of a picture stands over what is in the bolt's place)
+            let number = if self.theme.bolt_picture().is_some() && !r.over.is_empty() {
+                Some(crop_pixmap(&self.raster_of.svg(&over_svg(&self.theme, r.width, &r.over))?, crop)?)
+            } else {
+                None
+            };
             for frame in 0..frames.len() {
-                let full = crop_pixmap(&self.raster_of.svg(&bolt_layer_svg(&self.theme, r.width, frame, &r.over))?, crop)?;
+                let full = match own_bolt(&steady.full, charge_part(frame)) {
+                    Some((mut bolt, _)) => {
+                        if let Some(number) = &number {
+                            let whole = IRect::new(0, 0, bolt.width() as i32, bolt.height() as i32);
+                            blit_over(&mut bolt, number, 0, 0, whole);
+                        }
+                        bolt
+                    }
+                    None => crop_pixmap(&self.raster_of.svg(&bolt_layer_svg(&self.theme, r.width, frame, &r.over))?, crop)?,
+                };
                 match bolt.iter().position(|p: &Prepared| p.full.data() == full.data()) {
                     Some(same) => bolt_frame.push(same),
                     None => {
@@ -731,7 +821,7 @@ impl BatteryItem {
         }
         Some(Pictures {
             steady,
-            off: r.off.as_deref().and_then(one),
+            off: r.off.as_deref().and_then(|svg| one(svg, false)),
             bolt,
             bolt_frame,
             bolt_origin,
@@ -993,7 +1083,7 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
         let it = &mut item();
         // with the case and its segments, and with a picture in their place
         for vessel in [false, true] {
-            let place = vessel.then_some(ArtPlace { w: 52.0, h: 52.5, inside: false, bolt: true });
+            let place = vessel.then_some(ArtPlace { w: 52.0, h: 52.5, inside: false, charger: Charger::Bolt });
             let theme = BatteryTheme { place, ..it.theme.clone() };
             assert_eq!(render_with(&reading(50, true), Some(PowerMode::Balanced), &theme, &mut it.glyphs, it.dpi).mode, Mode::Fill, "vessel {vessel}");
             let saving = render_with(&reading(50, true), Some(PowerMode::PowerSaver), &theme, &mut it.glyphs, it.dpi);
@@ -1232,5 +1322,61 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
         assert!((25..=28).contains(&half) && number > 20, "{half} {number}");
         assert!(it.set_reading(Ok(reading(100, false)), 0).is_some());
         assert!(look(&it).0 >= 52);
+    }
+
+    // owner 25.12: what stands in the bolt's place can be a picture of the set (the healer of the game): it fills while the battery
+    // charges and is whole once the battery is charged
+    #[test]
+    fn a_picture_in_the_bolts_place_fills_while_charging_and_is_whole_when_charged() {
+        for number in ["beside", "inside"] {
+            let art = LevelArt::plain_with_bolt(&format!(r#"{{"how":"fill","height":52.5,"bolt_height":40,"number":"{number}"}}"#), [200, 0, 0], [0, 200, 0]);
+            let old = item();
+            assert_eq!(ArtPlace::of(&art).charger, Charger::Picture { w: 16.0, h: 40.0 });
+            let theme = BatteryTheme { place: Some(ArtPlace::of(&art)), ..old.theme.clone() };
+            let mut glyphs = old.glyphs;
+            let width = natural_width(&theme, &mut glyphs, 144.0) + MARK_ROOM;
+            let place = LRect { x: 0.0, y: 0.0, w: width, h: 52.5 };
+            // the grey of its part that waits (no other grey of the picture)
+            let grey = art.bolt_drawn(None, 8, 20).and_then(|p| p.pixel(0, 0)).map(|c| c.red()).expect("the picture");
+            assert_ne!(grey, 30);
+            let mut it = BatteryItem::new(place, 1.0, old.theme, glyphs, 144.0).with_art(Some(art));
+            it.set_lit(true);
+            // of the picture in the bolt's place: the pixels that are lit and those that wait
+            let look = |it: &BatteryItem| {
+                let p = it.composed().expect("picture");
+                let count = |of: &dyn Fn(&tiny_skia::PremultipliedColorU8) -> bool| p.pixels().iter().filter(|c| of(c)).count();
+                (count(&|c| c.green() == 200 && c.red() == 0), count(&|c| c.alpha() == 255 && [c.red(), c.green(), c.blue()] == [grey; 3]))
+            };
+            assert!(it.set_reading(Ok(reading(50, false)), 0).is_some());
+            assert_eq!(look(&it), (0, 0), "{number}: nothing of it on the battery");
+
+            assert!(it.set_reading(Ok(reading(50, true)), 0).is_some());
+            assert_eq!(it.tick_period_ms(), Some(100), "{number}");
+            let first = look(&it);
+            assert!(first.0 > 0 && first.1 > 0, "{number}: partly lit at the start, {first:?}");
+            assert!(it.tick(500).is_some());
+            let later = look(&it);
+            assert!(later.0 > first.0 && later.1 < first.1, "{number}: the charge rises, {first:?} then {later:?}");
+            assert!(it.tick(100 * (FILL_FRAMES as i64 - 1)).is_some());
+            let whole = look(&it);
+            assert!(whole.0 > later.0 && whole.1 == 0, "{number}: whole at the hold, {whole:?}");
+            assert!(it.tick(100 * (BOLT_FRAME_COUNT as i64 - 1)).is_some());
+            let pause = look(&it);
+            assert!(pause.0 == 0 && pause.1 > first.1, "{number}: dark in the pause, {pause:?}");
+            let texts = it.rendered.as_ref().map(|r| format!("{}{}", r.steady, r.bolt.iter().flatten().cloned().collect::<String>())).expect("rendered");
+            assert!(!texts.contains("#charge") && !texts.contains("stroke-width=\"1.1\""), "{number}: no drawn bolt");
+
+            // charged, and on the charger while the machine saves power: whole and still
+            assert!(it.set_reading(Ok(reading(100, true)), 0).is_some());
+            // (the number of a charged battery is another word, so not the same pixels of it are covered)
+            let charged = look(&it);
+            assert!(it.tick_period_ms().is_none() && charged.0 > later.0 && charged.1 == 0, "{number}: charged, {charged:?}");
+            // off the charger with the same charge: the same texts, yet another picture
+            assert_eq!(it.set_reading(Ok(reading(100, false)), 0), Some(it.bounds()), "{number}: unplugged");
+            assert_eq!(look(&it), (0, 0), "{number}: unplugged");
+            assert!(it.set_reading(Ok(reading(50, true)), 0).is_some());
+            assert!(it.set_power_mode(Some(PowerMode::PowerSaver), 0).is_some());
+            assert_eq!((it.tick_period_ms(), look(&it).1), (None, 0), "{number}: saving power");
+        }
     }
 }

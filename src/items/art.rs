@@ -10,13 +10,18 @@
 //! * `fill`: `full.png` up to the level over `empty.png` (without it: the picture itself, dark and grey);
 //! * `bands`: `full.png` in the four colours of a load, a quarter of the height each, dark above the level;
 //! * `steps`: `1.png`, `2.png`, ... from the lowest level to the highest; `charging.png` for a battery on the charger;
+//! * `tiers`: `1.png`, `2.png`, ... are one picture in other colours, from the lowest level to the highest: the one of the level is
+//!   shown up to the level, dark and grey above it;
 //! * `mask`: `full.png` is a silhouette, painted like the drawn GPU picture;
 //! * `glass`: `window.png`, a grey pane that takes the colour of the language behind each letter;
 //! * `codes`: `EN.png`, `RU.png`, `UA.png`; `"letters": true` writes the code over the picture;
 //! * `button`: `rest.png`, and under the pointer `lit.png` or the turning `lit-1.png`, `lit-2.png`, ...
 //!
 //! Beside `fill`, `bands` and `steps`: `mute.png` = the sound is off; `mic.png`, `mic-mute.png` = a microphone of the same style;
-//! `"number": "inside"` = the battery's number stands in the picture and not beside it.
+//! `"number": "inside"` = the battery's number stands in the picture and not beside it; `bolt.png` = a picture in the place of the
+//! drawn bolt of a battery on the charger (it fills as the bolt does while the battery charges), `"bolt_height"` reference px high
+//! (without it: as high as the picture); `"halves": false` = the picture is never cut into a left and a right half for two cards
+//! (a figure): it shows the larger of the two loads.
 //!
 //! Pictures of the first Diablo are Blizzard's: they live on the owner's machine only and are no part of the panel.
 
@@ -40,7 +45,7 @@ pub const DRAWN: &str = "drawn";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum How { Fill, Bands, Steps, Mask, Glass, Codes, Button }
+pub enum How { Fill, Bands, Steps, Tiers, Mask, Glass, Codes, Button }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,7 +64,13 @@ struct Spec {
     number: Number,
     #[serde(default)]
     letters: bool,
+    #[serde(default)]
+    bolt_height: Option<f64>,
+    #[serde(default = "yes")]
+    halves: bool,
 }
+
+fn yes() -> bool { true }
 
 /// The canvas height of the drawn icons.
 fn drawn_height() -> f64 { 44.0 }
@@ -165,15 +176,44 @@ pub struct LevelArt {
     how: How,
     pub number: Number,
     height: f64,
-    /// `fill`: full and empty; `bands`: the picture; `steps`: all of them
+    /// `fill`: full and empty; `bands`: the picture; `steps` and `tiers`: all of them
     pictures: Vec<Pixmap>,
     charging: Option<Pixmap>,
+    bolt: Option<Bolt>,
     mute: Option<Pixmap>,
     pub mic: Option<[Pixmap; 2]>,
+    /// the picture can be cut into a left and a right half that show two levels
+    pub halves: bool,
     /// the rows of the picture that are not empty, as parts of its height: a level counts from the lowest to the highest of them
     ink: (f64, f64),
     /// the grey that is the full colour of a band
     bright: f64,
+}
+
+/// A picture in the place of the drawn bolt.
+struct Bolt {
+    picture: Pixmap,
+    /// reference px
+    height: f64,
+    ink: (f64, f64),
+}
+
+/// The rows of a picture that are not empty, as parts of its height.
+fn ink(picture: &Pixmap) -> (f64, f64) {
+    let rows = picture.data().chunks_exact(picture.width() as usize * 4);
+    let inked: Vec<usize> = rows.enumerate().filter(|(_, row)| row.as_chunks::<4>().0.iter().any(|p| p[3] > 32)).map(|(y, _)| y).collect();
+    let h = f64::from(picture.height());
+    inked.first().zip(inked.last()).map_or((0.0, 1.0), |(a, b)| (*a as f64 / h, (*b + 1) as f64 / h))
+}
+
+/// A picture that waits for its level: itself, dark and grey.
+fn unlit(picture: &Pixmap) -> Pixmap {
+    shaded(picture, |v| [0.09 + 0.42 * v; 3])
+}
+
+/// [`unlit`] for a picture whose own colours can be grey (a figure of the game): darker, so that the lit grey still stands out.
+fn unlit_deep(picture: &Pixmap) -> Pixmap {
+    shaded(picture, |v| [0.04 + 0.24 * v; 3])
 }
 
 /// The light of a premultiplied pixel, 0...1.
@@ -191,40 +231,52 @@ impl LevelArt {
         let read = |name: &str| folder.picture(name);
         let maybe = |name: &str| folder.has(name).then(|| read(name)).transpose();
         let pictures = match spec.how {
-            How::Steps => (1..=16).map(|n| format!("{n}.png")).take_while(|n| folder.has(n)).map(|n| read(&n)).collect::<Result<Vec<_>, _>>()?,
+            How::Steps | How::Tiers => (1..=16).map(|n| format!("{n}.png")).take_while(|n| folder.has(n)).map(|n| read(&n)).collect::<Result<Vec<_>, _>>()?,
             How::Fill => {
                 let full = read("full.png")?;
-                let empty = maybe("empty.png")?.unwrap_or_else(|| shaded(&full, |v| [0.09 + 0.42 * v; 3]));
+                let empty = maybe("empty.png")?.unwrap_or_else(|| unlit(&full));
                 vec![full, empty]
             }
             _ => vec![read("full.png")?],
         };
         let mic = maybe("mic.png")?.zip(maybe("mic-mute.png")?).map(|(a, b)| [a, b]);
-        LevelArt::of(spec, pictures, maybe("charging.png")?, maybe("mute.png")?, mic)
+        let mut art = LevelArt::of(spec, pictures, maybe("charging.png")?, maybe("mute.png")?, mic)?;
+        art.bolt = maybe("bolt.png")?.map(|picture| Bolt { ink: ink(&picture), height: spec.bolt_height.unwrap_or(spec.height), picture });
+        Ok(art)
     }
 
     fn of(spec: &Spec, pictures: Vec<Pixmap>, charging: Option<Pixmap>, mute: Option<Pixmap>, mic: Option<[Pixmap; 2]>) -> Result<LevelArt, String> {
         let first = pictures.first().ok_or("1.png: not there")?;
-        let rows = first.data().chunks_exact(first.width() as usize * 4);
-        let inked: Vec<usize> = rows.enumerate().filter(|(_, row)| row.as_chunks::<4>().0.iter().any(|p| p[3] > 32)).map(|(y, _)| y).collect();
-        let h = f64::from(first.height());
-        let ink = inked.first().zip(inked.last()).map_or((0.0, 1.0), |(a, b)| (*a as f64 / h, (*b + 1) as f64 / h));
+        let ink = ink(first);
         let mut lights: Vec<f64> = first.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 128).map(light).collect();
         lights.sort_by(f64::total_cmp);
         let bright = lights.get(lights.len() * 97 / 100).copied().unwrap_or(1.0).max(0.05);
-        Ok(LevelArt { how: spec.how, number: spec.number, height: spec.height, charging, mute, mic, ink, bright, pictures })
+        Ok(LevelArt { how: spec.how, number: spec.number, height: spec.height, charging, bolt: None, mute, mic, halves: spec.halves, ink, bright, pictures })
     }
 
     /// A one-coloured picture that fills (`json`: its description), over a dark one; with a white one for "muted".
     #[cfg(test)]
     pub(crate) fn plain(json: &str, rgb: [u8; 3]) -> Rc<LevelArt> {
-        let one = |rgb: [u8; 3]| {
-            let mut p = Pixmap::new(20, 20).expect("pixmap");
+        Rc::new(LevelArt::plain_one(json, rgb, None))
+    }
+
+    /// [`Self::plain`] with a one-coloured picture in the bolt's place, 8 × 20 px.
+    #[cfg(test)]
+    pub(crate) fn plain_with_bolt(json: &str, rgb: [u8; 3], bolt: [u8; 3]) -> Rc<LevelArt> {
+        Rc::new(LevelArt::plain_one(json, rgb, Some(bolt)))
+    }
+
+    #[cfg(test)]
+    fn plain_one(json: &str, rgb: [u8; 3], bolt: Option<[u8; 3]>) -> LevelArt {
+        let one = |rgb: [u8; 3], w: u32| {
+            let mut p = Pixmap::new(w, 20).expect("pixmap");
             p.data_mut().as_chunks_mut::<4>().0.fill([rgb[0], rgb[1], rgb[2], 255]);
             p
         };
-        let spec = serde_json::from_str(json).expect("icon.json");
-        Rc::new(LevelArt::of(&spec, vec![one(rgb), one([30, 30, 30])], None, Some(one([255, 255, 255])), None).expect("picture"))
+        let spec: Spec = serde_json::from_str(json).expect("icon.json");
+        let mut art = LevelArt::of(&spec, vec![one(rgb, 20), one([30, 30, 30], 20)], None, Some(one([255, 255, 255], 20)), None).expect("picture");
+        art.bolt = bolt.map(|rgb| Bolt { ink: (0.0, 1.0), height: spec.bolt_height.unwrap_or(spec.height), picture: one(rgb, 8) });
+        art
     }
 
     /// Its place on the bar, reference px.
@@ -236,12 +288,36 @@ impl LevelArt {
     /// Has it a picture of its own for a battery on the charger?
     pub fn has_charging(&self) -> bool { self.charging.is_some() }
 
+    /// The place of its picture for the bolt, reference px (`None`: it has none).
+    pub fn bolt(&self) -> Option<Picture> {
+        let Bolt { picture, height, .. } = self.bolt.as_ref()?;
+        Some(Picture { w: (height * f64::from(picture.width()) / f64::from(picture.height())).round(), h: *height, svg: true })
+    }
+
+    /// The picture for the bolt at `w` × `h` device px. `lit`: the part that is charged, from the top of the picture's ink (0) to its
+    /// bottom (1); the rest is dark and grey.
+    pub fn bolt_drawn(&self, lit: Option<(f64, f64)>, w: u32, h: u32) -> Option<Pixmap> {
+        let bolt = self.bolt.as_ref()?;
+        let full = sized(&bolt.picture, w, h)?;
+        let mut out = unlit_deep(&full);
+        if let Some((top, bottom)) = lit {
+            let (first, last) = (bolt.ink.0 * f64::from(h), bolt.ink.1 * f64::from(h));
+            let row = |part: f64| (first + (last - first) * part.clamp(0.0, 1.0)).round() as usize * w as usize * 4;
+            let (from, to) = (row(top), row(bottom));
+            if from < to {
+                out.data_mut()[from..to].copy_from_slice(&full.data()[from..to]);
+            }
+        }
+        Some(out)
+    }
+
     /// Has it a picture of its own for "muted"?
     pub fn has_mute(&self) -> bool { self.mute.is_some() }
 
     /// The level as this picture tells it: two levels of one value look the same.
     pub fn seen(&self, show: Show) -> Show {
-        let step = |v: f64| if self.how == How::Fill { (v.clamp(0.0, 1.0) * 100.0).round() / 100.0 } else { quarters(v) };
+        let fine = matches!(self.how, How::Fill | How::Tiers);
+        let step = |v: f64| if fine { (v.clamp(0.0, 1.0) * 100.0).round() / 100.0 } else { quarters(v) };
         match show {
             Show::Level(v) => Show::Level(step(v)),
             Show::Halves(a, b) => Show::Halves(step(a), step(b)),
@@ -282,6 +358,15 @@ impl LevelArt {
             }
             How::Fill => {
                 let (full, mut out) = (sized(&self.pictures[0], w, h)?, sized(&self.pictures[1], w, h)?);
+                let from = if level >= 1.0 { 0 } else { row_of(level) * w as usize * 4 };
+                out.data_mut()[from..].copy_from_slice(&full.data()[from..]);
+                Some(out)
+            }
+            How::Tiers => {
+                let n = self.pictures.len();
+                let full = sized(&self.pictures[((level * n as f64).ceil() as usize).clamp(1, n) - 1], w, h)?;
+                // (the part that waits is the same whichever colour the level has)
+                let mut out = unlit_deep(&sized(&self.pictures[0], w, h)?);
                 let from = if level >= 1.0 { 0 } else { row_of(level) * w as usize * 4 };
                 out.data_mut()[from..].copy_from_slice(&full.data()[from..]);
                 Some(out)
@@ -375,7 +460,7 @@ impl BarArt {
             ("layout", How::Glass | How::Codes) => self.codes = Some(Rc::new(code_art(folder, &spec)?)),
             ("power", How::Button) => self.button = Some(Rc::new(button_art(folder)?)),
             ("gpu", How::Mask) => self.mask = Some(GpuMask::from_png(&folder.read("full.png")?).ok_or("full.png: no picture")?),
-            ("battery" | "wifi" | "cpu" | "memory" | "gpu" | "audio", How::Fill | How::Bands | How::Steps) => {
+            ("battery" | "wifi" | "cpu" | "memory" | "gpu" | "audio", How::Fill | How::Bands | How::Steps | How::Tiers) => {
                 self.levels.insert(kind, Rc::new(LevelArt::load(folder, &spec)?));
             }
             (_, how) => return Err(format!("`{how:?}` is not for this item")),
@@ -488,6 +573,45 @@ mod tests {
         assert_eq!(at(0.3), [[0, 0, 200], [0, 200, 0], dark, dark]);
         assert_eq!(at(1.0)[3], [200, 0, 0]);
         assert_eq!(brain.seen(Show::Level(0.26)), brain.seen(Show::Level(0.5)), "one quarter is one picture");
+    }
+
+    // owner 25.12: one figure in the colours of its kinds; the load picks the colour and fills it from the bottom
+    #[test]
+    fn tiers_show_the_colour_of_the_level_up_to_the_level() {
+        let shelf = Shelf::new();
+        let pictures = [("1.png", [120, 120, 120]), ("2.png", [200, 200, 0]), ("3.png", [200, 0, 0]), ("4.png", [0, 0, 200])].map(|(n, c)| (n, plain(10, 20, [c[0], c[1], c[2], 255])));
+        shelf.put("gpu", "witch", r#"{"how":"tiers"}"#, &pictures);
+        let witch = shelf.level("gpu", "witch");
+        let at = |v: f64| { let p = witch.drawn(Show::Level(v), &COLOURS, 10, 20).expect("p"); [19, 12, 7, 0].map(|y| row(&p, y)) };
+        let dark = at(0.0)[0];
+        assert!(dark[0] < 100 && dark[0] == dark[1] && dark[1] == dark[2], "{dark:?}");
+        assert_eq!(at(0.0), [dark; 4]);
+        assert_eq!(at(0.25), [[120, 120, 120], dark, dark, dark]);
+        assert_eq!(at(0.5), [[200, 200, 0], [200, 200, 0], dark, dark]);
+        assert_eq!(at(0.75), [[200, 0, 0], [200, 0, 0], [200, 0, 0], dark]);
+        assert_eq!(at(1.0), [[0, 0, 200]; 4]);
+        assert_ne!(witch.seen(Show::Level(0.26)), witch.seen(Show::Level(0.5)), "the level is told by the percent");
+    }
+
+    #[test]
+    fn a_picture_for_the_bolt_is_lit_where_the_charge_is() {
+        let shelf = Shelf::new();
+        let red = plain(10, 20, [200, 0, 0, 255]);
+        shelf.put("battery", "flask", r#"{"how":"fill","height":60,"bolt_height":40}"#, &[("full.png", red.clone()), ("bolt.png", plain(5, 20, [0, 200, 0, 255]))]);
+        let flask = shelf.level("battery", "flask");
+        assert!(!flask.has_charging());
+        assert_eq!(flask.bolt().map(|p| (p.w, p.h)), Some((10.0, 40.0)));
+        let lit = |part: Option<(f64, f64)>| { let p = flask.bolt_drawn(part, 5, 20).expect("p"); (0..20).filter(|y| row(&p, *y)[1] == 200).collect::<Vec<_>>() };
+        assert_eq!(lit(None), Vec::<usize>::new());
+        assert_eq!(lit(Some((0.5, 1.0))), (10..20).collect::<Vec<_>>());
+        assert_eq!(lit(Some((0.0, 0.25))), (0..5).collect::<Vec<_>>());
+        assert_eq!(lit(Some((0.0, 1.0))).len(), 20);
+        let waits = row(&flask.bolt_drawn(None, 5, 20).expect("p"), 3);
+        assert!(waits[0] == waits[1] && waits[1] == waits[2] && waits[0] < 100, "{waits:?}: dark and grey");
+
+        shelf.put("battery", "bare", r#"{"how":"fill","height":60}"#, &[("full.png", red)]);
+        let bare = shelf.level("battery", "bare");
+        assert!(bare.bolt().is_none() && bare.bolt_drawn(None, 5, 20).is_none());
     }
 
     #[test]
@@ -614,7 +738,7 @@ mod tests {
                     Feed::Net(Box::new(super::super::wifi::tests::frame(netq::Art::Fan { signal: Some(signal), dbm: Some(-30 - (100 - signal) / 2) }))),
                 ];
                 for feed in &feeds {
-                    scene.feed(feed, 1500);
+                    scene.feed(feed, 600);
                 }
                 for area in 0..KINDS.len() + 4 {
                     scene.set_lit(area, lit);

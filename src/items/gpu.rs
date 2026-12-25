@@ -429,7 +429,9 @@ impl GpuItem {
     /// The lit bands of the picture: the left half or the whole, and the right half.
     fn levels(&self) -> (u8, Option<u8>) {
         let (first, second) = (self.reading.level.clamp(0, 4) as u8, self.reading.dgpu.picture_level());
-        if self.split { (first, second) } else { (first.max(second.unwrap_or(0)), None) }
+        // (a picture that is one figure is not cut in two, whatever the setting says)
+        let halves = self.split && self.worn.as_ref().is_none_or(|(art, _)| art.halves);
+        if halves { (first, second) } else { (first.max(second.unwrap_or(0)), None) }
     }
 
     fn make_picture(&self, level: u8, right: Option<u8>) -> Option<Pixmap> {
@@ -706,6 +708,18 @@ mod tests {
                 let got = item.drawn().expect("drawn");
                 assert_eq!(got.data(), art.picture(got.width(), lit as u8).expect("device picture").data(), "dpr {dpr} L{lit}");
             }
+        }
+    }
+
+    // owner 25.12 (the succubus of the game): a set that is one figure stays whole even with two cards
+    #[test]
+    fn a_picture_that_is_one_figure_is_not_cut_in_two() {
+        for (json, levels) in [(r#"{"how":"fill"}"#, (1, Some(3))), (r#"{"how":"fill","halves":false}"#, (3, None))] {
+            let colors = GpuColors { bands: [Rgb(12, 150, 220); 4], muted: Rgb(80, 90, 100) };
+            let mut it = item(1.4, None).with_art(Some((LevelArt::plain(json, [200, 0, 0]), colors)));
+            let two = Reading { level: 1, percent: Some(20.0), present: true, dgpu: crate::data::gpu::Dgpu::Load { percent: 60.0, level: 3 } };
+            assert!(it.apply(two).is_some(), "{json}");
+            assert_eq!(it.levels(), levels, "{json}");
         }
     }
 
