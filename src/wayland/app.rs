@@ -763,7 +763,7 @@ impl App {
         };
         // Phase 2: wheel — no launch needed, sink handles it.
         for (kind, steps) in wheels {
-            self.actions.wheel(&kind, steps);
+            if kind == "battery" { self.step_brightness(steps); } else { self.actions.wheel(&kind, steps); }
         }
         for c in clicks.iter().filter(|c| c.kind == "sni") {
             let Some(item) = self.inputs.items.iter().find(|i| i.key == c.key) else { continue };
@@ -986,8 +986,8 @@ impl App {
         let placed = |output: &wl_output::WlOutput| self.panels.iter().any(|p| &p.output == output && p.placement().is_some());
         let outputs: Vec<bool> = self.output_state.outputs().filter(|o| leaving != Some(o)).map(|o| placed(&o)).collect();
         let panels = self.panels.iter().map(|p| p.placement().is_some());
-        if self.readiness.check(outputs.into_iter().chain(panels)) {
-            crate::notify::send_ready();
+        if self.readiness.check(outputs.into_iter().chain(panels)) && !crate::notify::send_ready() {
+            self.readiness.failed();
         }
     }
 
@@ -1274,6 +1274,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     app.own_menus.power.ensure_worker(&handle);
     app.own_menus.audio.ensure_worker(&handle);
     app.own_menus.weather.ensure_worker(&handle);
+    app.weather_sky_setting();
     app.own_menus.time.ensure_worker(&handle);
     // The Wi-Fi model lives from the start, not from the menu's first opening: a refused password or a failure has to be acted on
     // while the menu was never opened (live run 06.12: NetworkManager retried a changed key and asked Plasma's agent, nobody heard it).

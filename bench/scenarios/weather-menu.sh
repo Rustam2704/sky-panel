@@ -1,9 +1,9 @@
 # weather-menu (P196 item 1: the hourly forecast menu is the panel's own window): a real click on the weather item opens the own menu
-# with 24 hourly rows from the cache (no call to the Python menu daemon, no network: the cache is fresh); a wheel step scrolls the
-# list; the window follows its content while open (a cache without the hourly part -> the short "Fetching…" window, the hourly part
+# with the hours of the day in one line (six in view) from the cache (no call to the Python menu daemon, no network: the cache is fresh); a wheel step moves the
+# hours; the window follows its content while open (a cache without the hourly part -> the short "Fetching…" window, the hourly part
 # back -> the list again); a second click on the item closes it. "Update location" is NEVER pressed here: it sends the Wi-Fi networks
 # around the laptop to an outside service and rewrites the owner's location file. "more" is not pressed either (it opens a browser).
-# The window does not depend on the screen scale: 440x516 with the hourly list, 440x140 with "Fetching…".
+# The window does not depend on the screen scale: 440x333 with the hourly list, 440x222 with "Fetching…".
 # The screenshots go to $PANEL_BENCH_OUT (default /tmp/panel-rust-bench-weather-menu-out).
 SCENARIO_OUTPUTS=1 SCENARIO_SIZE=1920x1200 SCENARIO_SCALE=1 SCENARIO_FAKE_INTERNAL_OUTPUT=Virtual-0
 
@@ -43,25 +43,27 @@ run_scenario() {
     echo 'STEP 1: a click on the weather item opens the own menu with the hourly list'
     n=$(log_n); finput move "$px" "$py"; finput left "$px" "$py"; sleep 1.5
     expect_ev "$n" 'event=action .*do=own-menu' 1 'step 1: the click is an own-menu action' || rc=1
-    expect_ev "$n" 'event=own-menu state=placed .* size=440x516' 1 'step 1: the menu window is placed, 440x516' || rc=1
+    expect_ev "$n" 'event=own-menu state=placed .* size=440x333' 1 'step 1: the menu window is placed, 440x333' || rc=1
     expect_ev "$n" 'do=menu' 0 'step 1: no call to the Python menu daemon' || rc=1
     expect_ev "$n" 'event=weather-fetch' 0 'step 1: no forecast request (the cache is fresh and complete)' || rc=1
     shotm weather-menu-open
 
-    echo 'STEP 2: one wheel step over the list scrolls it'
+    echo 'STEP 2: one wheel step over the hours moves them by one'
     finput scroll "$px" 300 1
     sleep 0.7
     shotm weather-menu-scrolled
+    if cmp -s "$PANEL_BENCH_DIR/weather-menu-open.png" "$PANEL_BENCH_DIR/weather-menu-scrolled.png"; then echo 'FAIL step 2: the picture did not change'; rc=1
+    else echo 'OK   step 2: the hours moved'; fi
 
     echo 'STEP 3: the forecast file loses its hourly part: the open window becomes the short one'
     n=$(log_n); weather_cache plain 11.0; sleep 1.5
-    expect_ev "$n" 'event=own-menu state=resized .* size=440x140' 1 'step 3: the open window is 440x140 now' || rc=1
+    expect_ev "$n" 'event=own-menu state=resized .* size=440x222' 1 'step 3: the open window is 440x222 now' || rc=1
     expect_ev "$n" 'event=weather-fetch' 0 'step 3: no forecast request started by the change' || rc=1
     shotm weather-menu-short
 
     echo 'STEP 4: the hourly part is back: the open window is the list again'
     n=$(log_n); weather_cache hourly 4.0; sleep 1.5
-    expect_ev "$n" 'event=own-menu state=resized .* size=440x516' 1 'step 4: the open window is 440x516 again' || rc=1
+    expect_ev "$n" 'event=own-menu state=resized .* size=440x333' 1 'step 4: the open window is 440x333 again' || rc=1
     shotm weather-menu-again
 
     echo 'STEP 5: a second click on the item closes it'

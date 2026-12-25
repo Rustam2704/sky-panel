@@ -165,6 +165,16 @@ pub fn bold_font_file(family: &str) -> Option<PathBuf> {
         .map(|m| m.file)
 }
 
+/// `FC_WEIGHT_LIGHT`: fontconfig's weight of a light style (300).
+const FC_WEIGHT_LIGHT: c_int = 50;
+
+/// The light file of `family`, accepted only when fontconfig answers with that family at a light weight.
+pub fn light_font_file(family: &str) -> Option<PathBuf> {
+    fc_match(family, Some(FC_WEIGHT_LIGHT))
+        .filter(|m| m.family.eq_ignore_ascii_case(family) && m.weight <= FC_WEIGHT_LIGHT)
+        .map(|m| m.file)
+}
+
 /// `dialogs/background.svg` of the Sky Plasma theme (tokens `@COLOUR_SURFACE@`, `@COLOUR_BORDER@`); the installer substitutes them from
 /// `theme.json`, here they are substituted the same way from the text the panel already read.
 const FRAME_SVG: &str = include_str!("../../vendor/setup/desktop-hosts/spectre/share/plasma/desktoptheme/sky/dialogs/background.svg");

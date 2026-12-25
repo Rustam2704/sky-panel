@@ -107,18 +107,18 @@ impl GpuArt {
         GpuArt { mask, colors, shapes: RefCell::new(HashMap::new()), pictures: RefCell::new(HashMap::new()) }
     }
 
-    /// `icon_image(mask, lit, size)` as straight (non-premultiplied) RGBA, `size * size * 4` bytes: what Pillow saves to the PNG.
+    /// `icon_image(mask, lit, size)` as straight (non-premultiplied) RGBA, `size * size * 4` bytes: what Pillow saves to the PNG, with
+    /// the original's pinstripes. The panel draws [`Self::render_rgba_split`]; this one holds the resampling to Pillow's pixels.
     pub fn render_rgba(&self, size: u32, lit: u8) -> Vec<u8> {
         let size = size.max(1) as usize;
         let shape = self.shape(size as u32);
-        icon_rgba(&shape, size, lit.min(4) as usize, &self.colors)
+        icon_rgba(&shape, size, lit.min(4) as usize, None, Cuts::Pinstripes, &self.colors)
     }
 
     pub fn render_rgba_split(&self, size: u32, left_lit: u8, right: Option<u8>) -> Vec<u8> {
-        let Some(right) = right else { return self.render_rgba(size, left_lit) };
         let size = size.max(1) as usize;
         let shape = self.shape(size as u32);
-        icon_rgba_split(&shape, size, left_lit.min(4) as usize, right.min(4) as usize, &self.colors)
+        icon_rgba(&shape, size, left_lit.min(4) as usize, right.map(|n| n.min(4) as usize), Cuts::Clean, &self.colors)
     }
 
     fn shape(&self, size: u32) -> Rc<Vec<u8>> {
@@ -156,43 +156,10 @@ impl GpuArt {
     }
 }
 
-fn icon_rgba_split(shape: &[u8], size: usize, left_lit: usize, right_lit: usize, colors: &GpuColors) -> Vec<u8> {
-    let big = size * SS;
-    let mut rgb = vec![0u8; big * big * 3];
-    let band = big as f64 / 4.0;
-    let mut gap = big as f64 / 26.0;
-    if size < 26 { gap = gap.max(SS as f64 * 0.5); }
-    for i in 0..4 {
-        let bottom = big as f64 - i as f64 * band;
-        let top = bottom - band;
-        let (y0, y1) = ((top + if i < 3 { gap } else { 0.0 }) as i64, bottom as i64);
-        for (x0, x1, lit) in [(0, big / 2, left_lit), (big / 2, big, right_lit)] {
-            let Rgb(r, g, b) = if i < lit { colors.bands[i] } else { colors.muted };
-            for y in y0.max(0)..=y1.min(big as i64 - 1) {
-                for x in x0..x1 {
-                    let o = (y as usize * big + x) * 3;
-                    rgb[o..o + 3].copy_from_slice(&[r, g, b]);
-                }
-            }
-        }
-    }
-    let width = gap as usize;
-    let x0 = (big - width) / 2;
-    for y in 0..big {
-        for x in x0..x0 + width {
-            rgb[(y * big + x) * 3..(y * big + x) * 3 + 3].fill(0);
-        }
-    }
-    let mut out = vec![0u8; big * big * 4];
-    for (i, &m) in shape.iter().enumerate() {
-        let m = u32::from(m);
-        for c in 0..3 {
-            out[i * 4 + c] = pillow::div255(u32::from(rgb[i * 3 + c]) * m) as u8;
-        }
-        out[i * 4 + 3] = pillow::div255(255 * m) as u8;
-    }
-    pillow::resize_rgba(&out, big, big, size, size)
-}
+/// How the picture is cut: the original's black pinstripes between the bands, or the owner's (18.12: the cross of cuts made the picture
+/// look broken) - bands that touch, and one clean gap down the middle between two cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cuts { Pinstripes, Clean }
 
 /// A premultiplied pixmap from straight RGBA bytes (tiny-skia's rounding, the one `Pixmap::load_png` applies).
 pub fn pixmap_from_straight(rgba: &[u8], w: u32, h: u32) -> Option<Pixmap> {
@@ -205,37 +172,45 @@ pub fn pixmap_from_straight(rgba: &[u8], w: u32, h: u32) -> Option<Pixmap> {
 
 /// Pillow's `ImageDraw.rectangle([x0, y0, x1, y1], fill)` on an RGB image: float coordinates are cut to integers and both ends
 /// are inside the rectangle; what falls outside the picture is dropped.
-fn fill_rect(rgb: &mut [u8], big: usize, y0: f64, y1: f64, colour: Rgb) {
+fn fill_rect(rgb: &mut [u8], big: usize, (x0, x1): (usize, usize), y0: f64, y1: f64, colour: Rgb) {
     let (y0, y1) = (y0 as i64, y1 as i64);
     let Rgb(r, g, b) = colour;
     for y in y0.max(0)..=y1.min(big as i64 - 1) {
-        for x in 0..big {
+        for x in x0..x1 {
             let o = (y as usize * big + x) * 3;
             rgb[o..o + 3].copy_from_slice(&[r, g, b]);
         }
     }
 }
 
-/// `icon_image` (the picture of the design handoff's `render.py`): `shape` is the mask already resized to `8 * size`.
-fn icon_rgba(shape: &[u8], size: usize, lit: usize, colors: &GpuColors) -> Vec<u8> {
+/// `icon_image` (the picture of the design handoff's `render.py`): `shape` is the mask already resized to `8 * size`. `right`: the lit
+/// bands of the second card's half; `None` = one whole picture.
+fn icon_rgba(shape: &[u8], size: usize, left: usize, right: Option<usize>, cuts: Cuts, colors: &GpuColors) -> Vec<u8> {
     let big = size * SS;
     let mut rgb = vec![0u8; big * big * 3];
     let band = big as f64 / 4.0;
-    let mut gap = (SS * size) as f64 / 26.0;
+    let mut gap = big as f64 / 26.0;
     if size < 26 {
         gap = gap.max(SS as f64 * 0.5);
     }
+    let halves = match right {
+        Some(right) => vec![(0, big / 2, left), (big / 2, big, right)],
+        None => vec![(0, big, left)],
+    };
     for i in 0..4 {
         let bottom = big as f64 - i as f64 * band;
-        let top = bottom - band;
-        let colour = if i < lit { colors.bands[i] } else { colors.muted };
-        fill_rect(&mut rgb, big, top + if i < 3 { gap } else { 0.0 }, bottom, colour);
+        let top = bottom - band + if cuts == Cuts::Pinstripes && i < 3 { gap } else { 0.0 };
+        for &(x0, x1, lit) in &halves {
+            fill_rect(&mut rgb, big, (x0, x1), top, bottom, if i < lit { colors.bands[i] } else { colors.muted });
+        }
     }
     // out = Image.new("RGBA", transparent); out.paste(colour, mask=shape): per channel DIV255(dst * (255 - m) + src * m), dst = 0
-    // and the colour image's alpha is 255
+    // and the colour image's alpha is 255; the gap between two halves is a hole in the shape
+    let width = gap as usize;
+    let hole = right.map(|_| (big - width) / 2..(big - width) / 2 + width);
     let mut out = vec![0u8; big * big * 4];
     for (i, &m) in shape.iter().enumerate() {
-        let m = u32::from(m);
+        let m = if hole.as_ref().is_some_and(|h| h.contains(&(i % big))) { 0 } else { u32::from(m) };
         for c in 0..3 {
             out[i * 4 + c] = pillow::div255(u32::from(rgb[i * 3 + c]) * m) as u8;
         }
@@ -392,6 +367,8 @@ pub struct GpuItem {
     /// the picture of the level shown, at device size
     drawn: Option<Pixmap>,
     lit: bool,
+    /// two cards are two halves of the picture (the item's `split`)
+    split: bool,
     pub paints: u32,
 }
 
@@ -412,10 +389,23 @@ impl GpuItem {
             tip: None,
             drawn: None,
             lit: false,
+            split: true,
             paints: 0,
         };
         item.drawn = item.make_picture(0, None);
         item
+    }
+
+    /// Whether two cards are shown as two halves (the default) or as one whole at the level of the busier one.
+    pub fn split(mut self, split: bool) -> GpuItem {
+        self.split = split;
+        self
+    }
+
+    /// The lit bands of the picture: the left half or the whole, and the right half.
+    fn levels(&self) -> (u8, Option<u8>) {
+        let (first, second) = (self.reading.level.clamp(0, 4) as u8, self.reading.dgpu.picture_level());
+        if self.split { (first, second) } else { (first.max(second.unwrap_or(0)), None) }
     }
 
     fn make_picture(&self, level: u8, right: Option<u8>) -> Option<Pixmap> {
@@ -439,15 +429,14 @@ impl GpuItem {
 
     /// A new poll result. The device rectangle that looks different now: the picture rectangle when the level changed.
     pub fn apply(&mut self, reading: Reading) -> Option<IRect> {
-        let changed = reading.level != self.reading.level
-            || reading.dgpu.picture_level() != self.reading.dgpu.picture_level()
-            || std::mem::discriminant(&reading.dgpu) != std::mem::discriminant(&self.reading.dgpu);
+        let before = self.levels();
         self.reading = reading;
         self.tip = None;
-        if !changed {
+        let (level, right) = self.levels();
+        if (level, right) == before {
             return None;
         }
-        self.drawn = self.make_picture(self.reading.level.clamp(0, 4) as u8, self.reading.dgpu.picture_level());
+        self.drawn = self.make_picture(level, right);
         Some(self.bounds)
     }
 
@@ -515,7 +504,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_picture_uses_independent_bands_and_a_black_centre() {
+    fn split_picture_uses_independent_bands_and_a_clean_gap() {
         let colors = GpuColors { bands: [Rgb(12, 150, 220), Rgb(20, 200, 40), Rgb(240, 180, 30), Rgb(250, 50, 60)], muted: Rgb(80, 90, 100) };
         let art = GpuArt::new(GpuMask { alpha: vec![255], w: 1, h: 1, vector: None }, colors);
         let size = 208;
@@ -523,8 +512,13 @@ mod tests {
         let pixel = |x: usize, y: usize| &rgba[(y * size as usize + x) * 4..(y * size as usize + x) * 4 + 4];
         assert_eq!(pixel(52, 180), &[12, 150, 220, 255]);
         assert_eq!(pixel(156, 180), &[80, 90, 100, 255]);
-        assert_eq!(pixel(104, 180), &[0, 0, 0, 255]);
-        assert_eq!(art.render_rgba_split(40, 3, None), art.render_rgba(40, 3));
+        assert_eq!(pixel(104, 180)[3], 0, "the gap is a hole");
+        // no cuts between the bands, in a half or in the whole picture
+        let whole = art.render_rgba_split(size, 2, None);
+        for x in [52usize, 104] {
+            assert!((0..size as usize).all(|y| whole[(y * size as usize + x) * 4 + 3] == 255), "column {x}");
+        }
+        assert!((0..size as usize).all(|y| pixel(52, y)[3] == 255 && pixel(52, y)[..3] != [0, 0, 0]));
     }
 
     #[test]
@@ -534,10 +528,15 @@ mod tests {
         let mut item = item(1.4, Some(art));
         let reading = |percent, dgpu| Reading { level: 2, percent: Some(percent), present: true, dgpu };
         assert!(item.apply(reading(30.0, crate::data::gpu::Dgpu::Sleeping)).is_some());
-        assert!(item.apply(reading(31.0, crate::data::gpu::Dgpu::NoData)).is_some());
+        assert_eq!(item.apply(reading(31.0, crate::data::gpu::Dgpu::NoData)), None, "the same picture");
         assert!(item.apply(reading(31.0, crate::data::gpu::Dgpu::Load { percent: 40.0, level: 2 })).is_some());
         assert_eq!(item.apply(reading(31.0, crate::data::gpu::Dgpu::Load { percent: 41.0, level: 2 })), None);
         assert!(item.apply(reading(31.0, crate::data::gpu::Dgpu::None)).is_some());
+        // whole: the busier card decides
+        let mut item = item.split(false);
+        assert_eq!(item.apply(reading(31.0, crate::data::gpu::Dgpu::Load { percent: 10.0, level: 1 })), None);
+        assert!(item.apply(reading(31.0, crate::data::gpu::Dgpu::Load { percent: 90.0, level: 4 })).is_some());
+        assert_eq!(item.levels(), (4, None));
     }
 
     #[test]
@@ -563,8 +562,6 @@ mod tests {
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     const MASK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/desktop-hosts/spectre/share/sky-desktop/gpu/catgirl-mask-1024.png");
     const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
-    const PICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../setup/work/2026-11-04-panel-rust/oracle/pictures");
-    const THRESHOLDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/oracle/thresholds.json");
 
     fn theme() -> Value {
         crate::settings::pyvalue::parse(&std::fs::read_to_string(THEME).expect("theme")).expect("theme json")
@@ -596,7 +593,7 @@ mod tests {
         for right in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
             for left in 0..=4 {
                 let rgba = art.render_rgba_split(128, left, right);
-                let png = tiny_skia::Pixmap::from_vec(rgba, tiny_skia::IntSize::from_wh(128, 128).expect("size")).expect("pixmap");
+                let png = pixmap_from_straight(&rgba, 128, 128).expect("pixmap");
                 let name = right.map_or_else(|| format!("igpu-only-{left}.png"), |r| format!("left-{left}-right-{r}.png"));
                 png.save_png(root.join(name)).expect("save png");
             }
@@ -620,7 +617,7 @@ mod tests {
         for size in [30u32, 40, 48, 52, 60] {
             for lit in 0..=4u8 {
                 let want = Pixmap::load_png(format!("{FIXTURES}/gpu-L{lit}-{size}.png")).expect("fixture png");
-                let got = art.picture(size, lit).expect("picture");
+                let got = pixmap_from_straight(&art.render_rgba(size, lit), size, size).expect("picture");
                 assert_eq!((got.width(), got.height()), (size, size));
                 let bad = got.pixels().iter().zip(want.pixels()).filter(|(a, b)| a != b).count();
                 assert_eq!(bad, 0, "L{lit} size {size}: {bad} pixels differ");
@@ -667,102 +664,20 @@ mod tests {
         assert_eq!(n, 7);
     }
 
-    fn json(path: &str) -> J {
-        serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json")
-    }
-
-    /// The method of `thresholds.json`: composite over black (premultiplied = over black), blur both, per-channel difference.
-    fn diff(a: &Pixmap, b: &Pixmap) -> (f64, f64, f64) {
-        assert_eq!((a.width(), a.height()), (b.width(), b.height()), "size is exact");
-        let (w, h) = (a.width() as usize, a.height() as usize);
-        let rgb = |p: &Pixmap| -> Vec<[f64; 3]> { p.pixels().iter().map(|q| [f64::from(q.red()), f64::from(q.green()), f64::from(q.blue())]).collect() };
-        let blur = |v: Vec<[f64; 3]>| -> Vec<[f64; 3]> {
-            let k = [1.0, 2.0, 1.0];
-            let mut tmp = v.clone();
-            for y in 0..h {
-                for x in 0..w {
-                    let mut acc = [0.0; 3];
-                    for (i, kk) in k.iter().enumerate() {
-                        let xx = (x as i64 + i as i64 - 1).clamp(0, w as i64 - 1) as usize;
-                        for c in 0..3 {
-                            acc[c] += v[y * w + xx][c] * kk / 4.0;
-                        }
-                    }
-                    tmp[y * w + x] = acc;
-                }
-            }
-            let mut out = tmp.clone();
-            for y in 0..h {
-                for x in 0..w {
-                    let mut acc = [0.0; 3];
-                    for (i, kk) in k.iter().enumerate() {
-                        let yy = (y as i64 + i as i64 - 1).clamp(0, h as i64 - 1) as usize;
-                        for c in 0..3 {
-                            acc[c] += tmp[yy * w + x][c] * kk / 4.0;
-                        }
-                    }
-                    out[y * w + x] = acc;
-                }
-            }
-            out
-        };
-        let (ra, rb) = (blur(rgb(a)), blur(rgb(b)));
-        let (mut sum, mut max, mut bad) = (0.0, 0.0f64, 0usize);
-        for (pa, pb) in ra.iter().zip(&rb) {
-            let mut m = 0.0f64;
-            for c in 0..3 {
-                let d = (pa[c] - pb[c]).abs();
-                sum += d;
-                m = m.max(d);
-            }
-            max = max.max(m);
-            if m > 32.0 {
-                bad += 1;
-            }
-        }
-        (sum / (3.0 * (w * h) as f64), max, bad as f64 / (w * h) as f64)
-    }
-
-    /// The panel's pictures against what Qt drew (oracle 0.6) at both scales: DPR 1.4 draws the PNG 1:1, DPR 1.0 has Qt
-    /// scale it to `round(size / 1.4)` px.
+    /// The item's picture is composed at device size, never a scaled one.
     #[test]
     #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
-    fn pictures_are_inside_the_oracle_thresholds() {
-        let th = &json(THRESHOLDS)["items"]["gpu"]["threshold"];
-        let (t_mae, t_max, t_bad) = (th["mae"].as_f64().expect("mae"), th["max_delta"].as_f64().expect("max"), th["bad_fraction_gt32"].as_f64().expect("bad"));
+    fn the_picture_is_composed_at_device_size() {
         let art = Rc::new(art());
-        let mut worst = (0.0f64, 0.0f64, 0.0f64);
-        let mut n = 0;
-        for dpr in [1.4, 1.0] {
-            for size in [30u32, 40, 48, 52, 60] {
-                for lit in 0..=4i64 {
-                    let dir = if dpr == 1.4 { "dpr1.4" } else { "dpr1.0" };
-                    let prefix = format!("gpu-L{lit}-{size}.png-");
-                    let file = std::fs::read_dir(format!("{PICS}/{dir}/gpu")).expect("dir").flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with(&prefix))).expect("oracle picture");
-                    let want = Pixmap::load_png(&file).expect("png");
-                    let side = f64::from(size) / 1.4;
-                    let mut item = GpuItem::new(LRect { x: 100.0, y: 10.0, w: side, h: side }, dpr, f64::from(size) / ICON_PX, Some(Rc::clone(&art)));
-                    item.apply(Reading { level: lit, percent: Some(50.0), present: true, dgpu: crate::data::gpu::Dgpu::None });
-                    let got = item.drawn().expect("drawn");
-                    // The reference of DPR 1.4 at size 30 (item scale 0.75, 21.43 logical px) lacks its last row and column: Qt snapped
-                    // the fractional rectangle of the grabbed item to 29 px (fractional placement is not part of the oracle, 0.6
-                    // caveat). Everything else of that picture is compared; deviations.md records the cut.
-                    let cut = |p: &Pixmap| p.clone_rect(IntRect::from_xywh(0, 0, p.width() - 1, p.height() - 1).expect("rect")).expect("crop");
-                    let d = if dpr == 1.4 && size == 30 { diff(&cut(got), &cut(&want)) } else { diff(got, &want) };
-                    println!("dpr {dpr} size {size} L{lit}: mae {:.3} max {:.0} bad {:.4}", d.0, d.1, d.2);
-                    if dpr == 1.4 {
-                        worst = (worst.0.max(d.0), worst.1.max(d.1), worst.2.max(d.2));
-                    } else {
-                        let direct = art.picture(got.width(), lit as u8).expect("device picture");
-                        assert_eq!(got.data(), direct.data(), "dpr {dpr} size {size} L{lit} is composed at device size");
-                    }
-                    n += 1;
-                }
+        for dpr in [1.4, 1.0, 2.25] {
+            for lit in 0..=4i64 {
+                let side = ICON_PX / 1.4;
+                let mut item = GpuItem::new(LRect { x: 100.0, y: 10.0, w: side, h: side }, dpr, 1.0, Some(Rc::clone(&art)));
+                item.apply(Reading { level: lit, percent: Some(50.0), present: true, dgpu: crate::data::gpu::Dgpu::None });
+                let got = item.drawn().expect("drawn");
+                assert_eq!(got.data(), art.picture(got.width(), lit as u8).expect("device picture").data(), "dpr {dpr} L{lit}");
             }
         }
-        assert_eq!(n, 50);
-        println!("worst: mae {:.3} (<= {t_mae}) max {:.0} (<= {t_max}) bad {:.4} (<= {t_bad})", worst.0, worst.1, worst.2);
-        assert!(worst.0 <= t_mae && worst.1 <= t_max && worst.2 <= t_bad);
     }
 
     fn item(dpr: f64, art: Option<Rc<GpuArt>>) -> GpuItem {

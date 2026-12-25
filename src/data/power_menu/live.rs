@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::Value;
-use super::{Battery, BatteryStatus, Change, Display, InputDevice, Mode, PowerBus, Profile};
+use super::{OWN_PREFIX, Battery, BatteryStatus, Change, Display, InputDevice, Mode, PowerBus, Profile};
 
 const BRIGHTNESS: &str = "org.kde.ScreenBrightness";
 const BRIGHTNESS_PATH: &str = "/org/kde/ScreenBrightness";
@@ -24,8 +24,6 @@ const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 /// The lower-screen backlights the panel serves itself, because PowerDevil does not take them: (sysfs name, label). The ScreenPad's
 /// is asus-wmi's raw backlight, written through logind (no root).
 const OWN_BACKLIGHTS: [(&str, &str); 1] = [("asus_screenpad", "ScreenPad")];
-/// A display of the menu that is one of [`OWN_BACKLIGHTS`] is named `backlight:<sysfs name>`.
-const OWN_PREFIX: &str = "backlight:";
 /// TLP's record of the profile it applied last (`tlp-func-base`: `PWRRUNFILE=$RUNDIR/last_pwr`, written by `write_sysf`, removed
 /// by `rm -f`): the active profile the menu shows. No bus signal tells of it, so its changes come from [`FileWatch`].
 const TLP_STATE: &str = "/run/tlp/last_pwr";

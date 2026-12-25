@@ -44,6 +44,34 @@ pub struct Battery { pub percent: Option<u32>, pub status: BatteryStatus, pub he
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display { pub name: String, pub label: String, pub internal: bool, pub brightness: i32, pub max: i32 }
 
+impl Display {
+    /// A backlight the panel itself drives (`SystemPowerBus`: the ScreenPad's), not one of PowerDevil's displays.
+    pub fn is_own(&self) -> bool { self.name.starts_with(OWN_PREFIX) }
+    /// How many steps its slider has: an own backlight goes by its raw values 1…max (owner 18.12: 255 of them, so its dimmest ones
+    /// can be reached; never 0, which also kills the touchscreen), any other display by percent.
+    pub fn steps(&self) -> u32 { if self.is_own() { u32::try_from(self.max).unwrap_or(1).max(1) } else { 100 } }
+    /// The slider's step the display stands at, 1…[`Self::steps`].
+    pub fn level(&self) -> u32 {
+        if self.is_own() { u32::try_from(self.brightness).unwrap_or(1).clamp(1, self.steps()) } else { raw_to_percent(self.brightness, self.max) }
+    }
+    /// The brightness of a step.
+    /// The raw value `percent` of the whole range away from the present one: at least one step, never dark.
+    pub fn stepped(&self, percent: i32) -> i32 {
+        let steps = i32::try_from(self.steps()).unwrap_or(i32::MAX);
+        let by = (f64::from(steps) * f64::from(percent) / 100.0).round() as i32;
+        let by = if by == 0 { percent.signum() } else { by };
+        let level = i32::try_from(self.level()).unwrap_or(steps).saturating_add(by).clamp(1, steps);
+        self.raw(u32::try_from(level).unwrap_or(1))
+    }
+    pub fn raw(&self, level: u32) -> i32 {
+        let level = level.clamp(1, self.steps());
+        if self.is_own() { i32::try_from(level).unwrap_or(self.max) } else { percent_to_raw(level, self.max) }
+    }
+}
+
+/// How the name of an own backlight's display starts; the sysfs name follows.
+const OWN_PREFIX: &str = "backlight:";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PowerSnapshot {
     pub battery: Option<Battery>,
@@ -66,7 +94,12 @@ pub struct PowerSnapshot {
 pub struct Touchscreen { pub device: String, pub output: String, pub on: bool }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PowerCommand { SetBrightness { display: String, raw: i32 }, SetMode(Mode), SetTouchpad(bool), SetTouchscreen { device: String, on: bool } }
+pub enum PowerCommand {
+    SetBrightness { display: String, raw: i32 },
+    /// Every screen brighter or darker by so many percent, from what it is now (the wheel over the bar's battery). `lift`: the
+    /// display that dims the picture of another one in software and has no slider: it goes to its maximum instead.
+    StepBrightness { percent: i32, lift: Option<String> },
+    SetMode(Mode), SetTouchpad(bool), SetTouchscreen { device: String, on: bool } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputDevice { pub name: String, pub touchpad: bool, pub touchscreen: bool, pub enabled: bool, pub output: String }
@@ -215,6 +248,13 @@ impl Worker {
                 && pending.iter().any(|next| matches!(next, Message::Command(PowerCommand::SetBrightness { display: name, .. }) if name == display)) {
                 continue;
             }
+            // notches that piled up behind a slow display are one step
+            if let Message::Command(PowerCommand::StepBrightness { percent, .. }) = message
+                && let Some(Message::Command(PowerCommand::StepBrightness { percent: next, .. })) = pending.iter_mut()
+                    .find(|next| matches!(next, Message::Command(PowerCommand::StepBrightness { .. }))) {
+                *next += percent;
+                continue;
+            }
             self.handle(message);
         }
     }
@@ -270,7 +310,8 @@ impl Worker {
             Message::Visible(false) => self.visible = false,
             Message::Event(_) if self.visible => self.read_visible(),
             Message::Event(Change::Layout) => { self.read_displays(); self.read_devices(); }
-            Message::Event(Change::Values) => {}
+            // the bar's battery shows the profile in force while the menu is closed
+            Message::Event(Change::Values) => { self.read_mode(); }
             Message::Command(command) => self.command(command),
         }
         self.publish();
@@ -282,6 +323,22 @@ impl Worker {
                 if let Some(row) = self.snapshot.displays.iter_mut().find(|d| d.name == display) { row.brightness = raw; }
                 self.publish();
                 if let Err(error) = self.bus.set_brightness(&display, raw) { self.warn("set-brightness", &error); }
+            }
+            PowerCommand::StepBrightness { percent, lift } => {
+                // the brightness keys move it while the menu is closed: the step starts from what the screens say now
+                self.read_displays();
+                let mut wanted = Vec::new();
+                for row in &mut self.snapshot.displays {
+                    let raw = if lift.as_ref() == Some(&row.name) { row.max } else { row.stepped(percent) };
+                    if raw != row.brightness {
+                        row.brightness = raw;
+                        wanted.push((row.name.clone(), raw));
+                    }
+                }
+                self.publish();
+                for (display, raw) in wanted {
+                    if let Err(error) = self.bus.set_brightness(&display, raw) { self.warn("set-brightness", &error); }
+                }
             }
             PowerCommand::SetMode(mode) => {
                 self.snapshot.mode_busy = true;
@@ -379,14 +436,26 @@ mod event_tests {
     }
 
     #[test]
-    fn closed_event_does_not_read_power_facts() {
+    fn closed_event_reads_the_profile_alone() {
         let bus = Arc::new(FakeBus::default());
         let mut worker = worker(Arc::clone(&bus));
         worker.handle(Message::Visible(true));
         worker.handle(Message::Visible(false));
         let before = bus.reads.load(Ordering::SeqCst);
+        bus.state.lock().unwrap().1 = Mode::PowerSaver;
         worker.handle(Message::Event(Change::Values));
-        assert_eq!(bus.reads.load(Ordering::SeqCst), before);
+        assert_eq!(bus.reads.load(Ordering::SeqCst), before + 1, "the profile, which the bar's battery shows");
+        assert_eq!(worker.snapshot.active, Some(Mode::PowerSaver));
+    }
+
+    // owner 18.12: the wheel over the battery moves every screen; none goes dark, and a software dimming without a slider is lifted
+    #[test]
+    fn a_brightness_step_moves_every_display_from_its_own_level() {
+        let display = |name: &str, brightness, max| Display { name: name.into(), label: name.into(), internal: false, brightness, max };
+        let ends = [display("a", 5000, 10000), display("b", 200, 10000), display("backlight:pad", 100, 255)];
+        assert_eq!(ends.each_ref().map(|d| d.stepped(5)), [5500, 700, 113]);
+        assert_eq!(ends.each_ref().map(|d| d.stepped(-5)), [4500, 100, 87]);
+        assert_eq!(display("a", 9900, 10000).stepped(5), 10000);
     }
 
     // owner 16.12: displays and devices that appear while the menu is closed are read then, battery and profile are not

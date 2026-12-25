@@ -30,6 +30,8 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
 use super::app::{App, Plain};
 use super::input::{Button, Ev};
+use super::menu_view::{self, MenuView};
+use super::own_menu::{After, MenuBody, MenuKey, Refresh};
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -73,6 +75,9 @@ pub enum Key {
     Text,
 }
 
+/// The longest key there is: 64 hexadecimal digits of a WPA key (a passphrase has at most 63 characters).
+const KEY_MAX: usize = 64;
+
 /// The key being typed. `cursor` counts characters, never bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
@@ -104,7 +109,7 @@ impl Edit {
             Key::End => self.cursor = count,
             Key::Text => {
                 let at = self.byte(self.cursor);
-                let safe: String = text.chars().filter(|c| !c.is_control()).collect();
+                let safe: String = text.chars().filter(|c| !c.is_control()).take(KEY_MAX.saturating_sub(count)).collect();
                 self.value.insert_str(at, &safe);
                 self.cursor += safe.chars().count();
             }
@@ -161,14 +166,6 @@ impl Expanded {
     }
 }
 
-/// What a click asks of the application besides the menu's own state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum After {
-    Nothing,
-    /// Close the menu and run this (`systemsettings kcm_…`, `kitty … nmtui-connect`).
-    Run(Vec<String>),
-}
-
 pub struct WifiPopup {
     /// The one channel through which the models wake the event loop: its source is inserted once, every model gets a clone.
     wake: Option<channel::Sender<()>>,
@@ -191,7 +188,23 @@ pub struct WifiPopup {
     held_row: Option<crate::data::wifi_menu::WifiRow>,
     /// Rows whose key line was opened by the menu itself for a failure ("check the password"); once per failure.
     key_asked: Vec<WifiRowKey>,
+    /// Where the list is scrolled to.
     scroll: f64,
+    /// The greatest height of the window on the screen it opens on, and what is seen of a page higher than that.
+    limit: i32,
+    view: MenuView,
+    /// The least height of the page: the window's where the compositor cannot move its edge, else none.
+    least: i32,
+    /// The width of both page tabs, measured with the menu's font before each picture (a number for the tests until then).
+    tab_width: f64,
+    /// The page as it was last laid out: the pointer is tested against what is shown.
+    shown: Scene,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    /// The pointer is over the list: its rows keep their places until it leaves (a row must not move under a click).
+    over_list: bool,
+    /// The line that was opened or typed in must be in view in the next picture.
+    show_line: bool,
     /// The Wi-Fi item's chosen pictures, read from the settings at every opening.
     pub(crate) icons: std::collections::BTreeMap<String, String>,
 }
@@ -206,7 +219,7 @@ struct Open {
     buffer: Option<Buffer>,
     configured: bool,
     dpr: f64,
-    /// The window's logical size: its height follows the page ([`Scene::height`]).
+    /// The window's logical size: its height follows the page ([`MenuView::height`]).
     size: (i32, i32),
     /// Where it was opened (`open`'s arguments), for a later new height.
     anchor: i32,
@@ -215,16 +228,11 @@ struct Open {
     token: u32,
     /// A new size was asked for: the viewport and the window geometry go with the next attached picture.
     resized: bool,
-    scene: Scene,
-    hover: Option<Hit>,
-    pressed: Option<Hit>,
-    /// The pointer is over the list: its rows keep their places until it leaves (a row must not move under a click).
-    over_list: bool,
 }
 
 impl Default for WifiPopup {
     fn default() -> Self {
-        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0, icons: std::collections::BTreeMap::new() }
+        Self { wake: None, handle: None, snapshot: WifiSnapshot::default(), bluetooth: None, bt_snapshot: BtSnapshot::default(), pin: Edit { show: true, ..Edit::default() }, strings: Strings::english(), open: None, generation: 0, panel: None, tab: Tab::Wifi, order: Vec::new(), expanded: None, edit: Edit::default(), held_row: None, key_asked: Vec::new(), scroll: 0.0, limit: i32::MAX, view: MenuView::new(i32::MAX, 0), least: 0, tab_width: 80.0, shown: Scene::default(), hover: None, pressed: None, over_list: false, show_line: false, icons: std::collections::BTreeMap::new() }
     }
 }
 
@@ -262,6 +270,7 @@ impl WifiPopup {
         if !self.line_typed() {
             return false;
         }
+        self.show_line = true;
         let line = if self.tab == Tab::Bluetooth { &mut self.pin } else { &mut self.edit };
         for change in changes {
             match change {
@@ -344,14 +353,16 @@ impl WifiPopup {
                 row.last_error = Some("status:gone".into());
                 self.snapshot.rows.push(row);
             }
+        let asked = self.bt_snapshot.prompt.is_some();
         if let Some(h) = &self.bluetooth {
             self.bt_snapshot = h.snapshot();
         }
+        self.show_line |= self.tab == Tab::Bluetooth && !asked && self.bt_snapshot.prompt.is_some();
         if !self.bt_snapshot.prompt.as_ref().is_some_and(|p| p.typed()) {
             self.pin = Edit { show: true, ..Edit::default() };
         }
         let model: Vec<WifiRowKey> = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
-        let held = self.open.as_ref().is_some_and(|o| o.over_list) || matches!(self.expanded, Some(Expanded::Password(_)));
+        let held = self.over_list || matches!(self.expanded, Some(Expanded::Password(_)));
         self.order = next_order(&self.order, &model, held);
         let stale = self.expanded.as_ref().is_some_and(|e| match self.snapshot.rows.iter().find(|r| &r.key == e.key()) {
             None => true,
@@ -424,13 +435,8 @@ impl WifiPopup {
                 Expanded::Note(_) => {}
             }
         }
-        let key = to.key().clone();
         self.expanded = Some(to);
-        // the opened line must be in view
-        let scene = self.scene();
-        if let Some((top, bottom)) = scene.row_span(&key) {
-            self.scroll = self.scroll.min(top).max(bottom - scene.list.3).max(0.0);
-        }
+        self.show_line = true;
     }
 
     /// A click on a network's row (`ConnectionItem.qml` `changeState`, with this menu's lines in place of the stock applet's
@@ -489,13 +495,13 @@ impl WifiPopup {
                 self.collapse();
                 self.command(WifiCommand::Deactivate { key });
             }
+            Hit::Airplane if self.snapshot.airplane.is_none() => {}
             Hit::Airplane => self.command(WifiCommand::SetAirplane(self.snapshot.airplane != Some(true))),
             Hit::Hotspot => {
-                if let Some(hotspot) = &self.snapshot.hotspot {
+                if let Some(hotspot) = self.snapshot.hotspot.as_ref().filter(|h| h.sensitive) {
                     self.command(WifiCommand::SetHotspot(!hotspot.active));
                 }
             }
-            Hit::Other => return After::Run(["kitty", "--class", "nmtui", "-e", "nmtui-connect"].map(String::from).to_vec()),
             Hit::BtSwitch => self.bt_command(BtCommand::SetPower(!self.bt_snapshot.pending_power.unwrap_or(self.bt_snapshot.powered))),
             Hit::BtRefresh => self.bt_command(BtCommand::Scan),
             Hit::BtReceive(mode) => {
@@ -513,58 +519,13 @@ impl WifiPopup {
         After::Nothing
     }
 
-    /// Returns whether the picture changed, and what the application has to do.
-    fn input(&mut self, ev: Ev) -> (bool, After) {
-        let Some(o) = self.open.as_mut() else { return (false, After::Nothing) };
-        match ev {
-            Ev::Motion(pos) | Ev::Enter(pos) => {
-                let (hover, over_list) = (o.scene.hit(pos), o.scene.in_list(pos));
-                let left_list = o.over_list && !over_list;
-                o.over_list = over_list;
-                if left_list {
-                    self.refresh();
-                    if let Some(o) = self.open.as_mut() {
-                        o.hover = hover;
-                    }
-                    return (true, After::Nothing);
-                }
-                if hover != o.hover {
-                    o.hover = hover;
-                    return (true, After::Nothing);
-                }
-            }
-            Ev::Leave | Ev::Cancel => {
-                o.hover = None;
-                o.pressed = None;
-                o.over_list = false;
-                self.refresh();
-                return (true, After::Nothing);
-            }
-            Ev::Button { button: Button::Left, down: true, pos } => o.pressed = o.scene.hit(pos),
-            Ev::Button { button: Button::Left, down: false, pos } => {
-                let pressed = o.pressed.take();
-                if let Some(hit) = pressed
-                    && Some(&hit) == o.scene.hit(pos).as_ref()
-                {
-                    let after = self.activate(hit);
-                    return (true, after);
-                }
-            }
-            Ev::Wheel { steps, pos } if o.scene.in_list(pos) => {
-                self.scroll = o.scene.wheel(steps);
-                return (true, After::Nothing);
-            }
-            _ => {}
-        }
-        (false, After::Nothing)
-    }
-
     /// A key while the menu is open: only the line being typed takes text — the key of a network, or the agent's PIN.
     fn key(&mut self, key: Key, text: &str) -> bool {
         if self.tab == Tab::Bluetooth {
             if !self.bt_snapshot.prompt.as_ref().is_some_and(|p| p.typed()) {
                 return false;
             }
+            self.show_line = true;
             if key == Key::Enter {
                 self.confirm_pin();
             } else {
@@ -575,6 +536,7 @@ impl WifiPopup {
         if !matches!(self.expanded, Some(Expanded::Password(_))) {
             return false;
         }
+        self.show_line = true;
         if key == Key::Enter {
             self.connect_typed();
         } else {
@@ -584,7 +546,38 @@ impl WifiPopup {
     }
 
     fn scene(&self) -> Scene {
-        scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll, bluetooth: &self.bt_snapshot, pin: &self.pin, icons: &self.icons }, &self.strings)
+        scene::build(&View { tab: self.tab, snapshot: &self.snapshot, order: &self.order, expanded: self.expanded.as_ref(), edit: &self.edit, scroll: self.scroll, bluetooth: &self.bt_snapshot, pin: &self.pin, icons: &self.icons, hover: self.hover.as_ref(), limit: self.limit, tab_width: self.tab_width }, &self.strings)
+    }
+
+    /// Both page tabs are as wide as the wider word and its hover pad.
+    fn measure(&mut self, ui: &mut Ui) {
+        let style = kit::style(ui, kit::scale::BODY_PT, ui.sky.foreground, 1.0);
+        self.tab_width = scene::PAGES.iter().map(|(_, word)| ui.shape(word, &style).width).fold(0.0, f64::max).ceil() + 2.0 * kit::scale::INSET;
+    }
+
+    /// Lays the page out anew; a line that must be in view is scrolled to, in the list and then in the page.
+    fn lay(&mut self) {
+        let mut scene = self.scene();
+        scene.height = scene.height.max(self.least);
+        let show = std::mem::take(&mut self.show_line);
+        if show && let Some((top, bottom)) = self.expanded.as_ref().and_then(|e| scene.row_span(e.key())) {
+            scene.scroll = scene.scroll.min(top).max(bottom - scene.list.3).clamp(0.0, scene.max_scroll());
+        }
+        self.scroll = scene.scroll;
+        self.view.set_content(scene.height);
+        self.shown = scene;
+        if show && let Some(line) = self.focus_rect() {
+            self.view.reveal(line);
+        }
+    }
+
+    /// An event of the window: the page that is higher than it scrolls, the rest is the menu's ([`MenuBody::input`]). Returns
+    /// whether the picture changed, and what the application has to do.
+    fn pointer(&mut self, ev: Ev) -> (bool, After) {
+        let mut view = self.view;
+        let done = view.input(self, ev);
+        self.view = view;
+        done
     }
 
     /// Under the panel, centred on `anchor` and kept inside the panel's width; the compositor may slide it to stay on the screen.
@@ -603,13 +596,12 @@ impl WifiPopup {
     fn open(&mut self, env: &mut Env<'_>, panel: u32, layer: &ZwlrLayerSurfaceV1, anchor: i32, panel_size: (i32, i32), dpr: f64) -> bool {
         let Some(wm) = env.globals.wm_base.as_ref() else { return false };
         self.generation = self.generation.wrapping_add(1);
-        self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
-        self.scroll = 0.0;
-        self.key_asked.clear();
-        self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+        self.opened();
+        self.view = MenuView::new(self.limit, 0);
+        self.least = 0;
+        self.lay();
         // the window has the height of the page it opens on
-        let scene = self.scene();
-        let size = (WIDTH, scene.height);
+        let size = (WIDTH, self.view.height());
         let surface = env.compositor.create_surface(env.qh);
         let viewport = env.globals.viewporter.get_viewport(&surface, env.qh, Plain);
         viewport.set_destination(size.0, size.1);
@@ -630,12 +622,11 @@ impl WifiPopup {
         xdg.set_window_geometry(0, 0, size.0, size.1);
         surface.commit();
         self.panel = Some(panel);
-        self.open = Some(Open { generation: self.generation, surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, size, anchor, panel_size, token: 0, resized: false, scene, hover: None, pressed: None, over_list: false });
-        if let Some(h) = &self.handle {
-            h.set_visible(true);
-        }
-        if let Some(h) = &self.bluetooth {
-            h.set_visible(true);
+        self.open = Some(Open { generation: self.generation, surface, xdg, popup, viewport, slide, buffer: None, configured: false, dpr, size, anchor, panel_size, token: 0, resized: false });
+        // an older compositor cannot move the window's edge: the page is then at least as high as the window, and scrolls in it
+        if self.open.as_ref().is_some_and(|o| o.popup.version() < 3) {
+            self.least = size.1;
+            self.view = MenuView::new(size.1, size.1);
         }
         log::info("wifi-menu", &[("state", "open"), ("panel", &panel.to_string()), ("x", &anchor.to_string())]);
         true
@@ -643,14 +634,7 @@ impl WifiPopup {
 
     fn close(&mut self) -> Option<u32> {
         let o = self.open.take()?;
-        self.collapse();
-        if let Some(h) = &self.handle {
-            h.set_visible(false);
-        }
-        if let Some(h) = &self.bluetooth {
-            h.set_visible(false);
-        }
-        self.scroll = 0.0;
+        self.closed();
         if let Some(slide) = o.slide {
             slide.release();
         }
@@ -665,13 +649,12 @@ impl WifiPopup {
     }
 
     fn paint(&mut self, ui: &mut Ui, env: &mut Env<'_>) {
-        let scene = self.scene();
-        self.scroll = scene.scroll;
+        self.measure(ui);
+        self.lay();
         let Some(o) = self.open.as_mut() else { return };
-        o.scene = scene;
         // the window takes the page's height in place (`xdg_popup.reposition`, xdg_wm_base version 3): the compositor answers
         // with a configure, and the picture of the new size is attached then, with the new viewport and window geometry
-        let size = (WIDTH, o.scene.height);
+        let size = (WIDTH, self.view.height());
         if size != o.size && let Some(wm) = env.globals.wm_base.as_ref() && o.popup.version() >= 3 {
             let positioner = Self::positioner(env, wm, o.anchor, o.panel_size, size);
             o.token = o.token.wrapping_add(1);
@@ -684,10 +667,10 @@ impl WifiPopup {
         if !o.configured {
             return;
         }
-        // an older compositor cannot move the window's edge: the page is then drawn as high as the window is
-        let stretched;
-        let shown = if o.scene.height == o.size.1 { &o.scene } else { stretched = Scene { height: o.size.1, ..o.scene.clone() }; &stretched };
-        let Some(pm) = paint::render(ui, shown, o.hover.as_ref(), o.dpr) else { return };
+        let dpr = o.dpr;
+        let view = self.view;
+        let Some(pm) = view.picture(self, ui, dpr) else { return };
+        let Some(o) = self.open.as_mut() else { return };
         let Some(buffer) = buffer_of(env.pool, &pm) else { return };
         if buffer.attach_to(&o.surface).is_err() {
             return;
@@ -699,6 +682,103 @@ impl WifiPopup {
         o.surface.damage_buffer(0, 0, pm.width() as i32, pm.height() as i32);
         o.surface.commit();
         o.buffer = Some(buffer);
+    }
+}
+
+impl MenuBody for WifiPopup {
+    fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
+        self.measure(ui);
+        (WIDTH, self.scene().height)
+    }
+    fn follows_size(&self) -> bool { true }
+
+    fn opened(&mut self) {
+        self.tab = Tab::Wifi; // the Wi-Fi item always opens on Wi-Fi (`netmenu.menu`: `LAST_TAB = "wifi"`)
+        self.scroll = 0.0;
+        self.key_asked.clear();
+        (self.hover, self.pressed, self.over_list) = (None, None, false);
+        self.order = self.snapshot.rows.iter().map(|r| r.key.clone()).collect();
+        if let Some(h) = &self.handle { h.set_visible(true); }
+        if let Some(h) = &self.bluetooth { h.set_visible(true); }
+    }
+
+    fn closed(&mut self) {
+        self.collapse();
+        (self.hover, self.pressed, self.over_list) = (None, None, false);
+        self.scroll = 0.0;
+        if let Some(h) = &self.handle { h.set_visible(false); }
+        if let Some(h) = &self.bluetooth { h.set_visible(false); }
+    }
+
+    fn refresh(&mut self) -> Refresh {
+        WifiPopup::refresh(self);
+        Refresh::Repaint
+    }
+
+    fn input(&mut self, ev: Ev) -> (bool, After) {
+        match ev {
+            Ev::Motion(pos) | Ev::Enter(pos) => {
+                let (hover, over_list) = (self.shown.hit(pos), self.shown.in_list(pos));
+                let left_list = std::mem::replace(&mut self.over_list, over_list) && !over_list;
+                if left_list {
+                    WifiPopup::refresh(self);
+                }
+                let changed = hover != self.hover;
+                self.hover = hover;
+                return (changed || left_list, After::Nothing);
+            }
+            Ev::Leave | Ev::Cancel => {
+                (self.hover, self.pressed, self.over_list) = (None, None, false);
+                WifiPopup::refresh(self);
+                return (true, After::Nothing);
+            }
+            Ev::Button { button: Button::Left, down: true, pos } => self.pressed = self.shown.hit(pos),
+            Ev::Button { button: Button::Left, down: false, pos } => {
+                if let Some(hit) = self.pressed.take().filter(|hit| self.shown.hit(pos).as_ref() == Some(hit)) {
+                    let after = self.activate(hit);
+                    return (true, after);
+                }
+            }
+            // a list that is shown whole leaves the wheel to the page
+            Ev::Wheel { steps, pos } if self.shown.in_list(pos) => {
+                let scroll = self.shown.wheel(steps);
+                return (std::mem::replace(&mut self.scroll, scroll) != scroll, After::Nothing);
+            }
+            _ => {}
+        }
+        (false, After::Nothing)
+    }
+
+    fn key(&mut self, key: MenuKey) -> (bool, After) {
+        let mut buffer = [0; 4];
+        let (key, text): (Key, &str) = match key {
+            MenuKey::Escape => return (false, After::Close),
+            MenuKey::Enter => (Key::Enter, ""),
+            MenuKey::BackSpace => (Key::Backspace, ""),
+            MenuKey::Left => (Key::Left, ""),
+            MenuKey::Right => (Key::Right, ""),
+            MenuKey::Space => (Key::Text, " "),
+            MenuKey::Char(c) => (Key::Text, c.encode_utf8(&mut buffer)),
+            _ => return (false, After::Nothing),
+        };
+        (WifiPopup::key(self, key, text), After::Nothing)
+    }
+
+    fn render(&mut self, ui: &mut Ui, dpr: f64) -> Option<tiny_skia::Pixmap> {
+        paint::render(ui, &self.shown, self.hover.as_ref(), dpr)
+    }
+
+    fn hint(&self) -> Option<kit::Hint> {
+        self.hover.as_ref().and_then(|hit| self.shown.hint(hit))
+    }
+
+    /// The line that is open on the page: the network's row with its key or its details, or the pairing question.
+    fn focus_rect(&self) -> Option<kit::R> {
+        if self.tab == Tab::Bluetooth {
+            return self.shown.prompt;
+        }
+        let (top, bottom) = self.shown.row_span(self.expanded.as_ref()?.key())?;
+        Some((self.shown.list.0, self.shown.list.1 + top - self.shown.scroll, self.shown.list.2, bottom - top))
     }
 }
 
@@ -793,7 +873,10 @@ impl App {
         self.wifi_paint();
     }
     pub(crate) fn wifi_input(&mut self, ev: Ev) {
-        let (changed, after) = self.wifi_popup.input(ev);
+        if !self.wifi_popup.is_open() {
+            return;
+        }
+        let (changed, after) = self.wifi_popup.pointer(ev);
         if let After::Run(argv) = after {
             let at = self.wifi_popup.panel().and_then(|id| self.panels.iter().position(|p| p.id == id));
             self.close_wifi();
@@ -844,12 +927,14 @@ impl App {
             return;
         };
         let origin = self.origin_of(panel);
+        let limit = menu_view::limit(self.output_state.info(&panel.output).and_then(|i| i.logical_size).map(|s| s.1));
         let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
         let size = (placement.logical.0 as i32, placement.logical.1 as i32);
         if let Some(h) = self.loop_handle.clone() {
             self.wifi_popup.ensure_worker(&h);
         }
         self.wifi_popup.icons = self.inputs.items.iter().find(|i| i.kind == "wifi").map(|i| i.menu_icons.clone()).unwrap_or_default();
+        self.wifi_popup.limit = limit;
         self.wifi_popup.refresh();
         layer.set_keyboard_interactivity(interactivity(true));
         surface.commit();

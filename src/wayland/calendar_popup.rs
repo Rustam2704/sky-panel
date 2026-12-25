@@ -177,7 +177,9 @@ impl MenuBody for CalendarMenu {
         if self.metrics.is_none() { self.size(ui); }
         let m = self.metrics.as_ref()?;
         let scene = self.view.scene(&m.grid, &self.strings, &|text: &str, bold: bool| m.measure(text, bold));
-        paint::render(ui, m.size(), &m.grid, self.view.mode == Mode::Days, &scene, dpr)
+        // the weekday of each column of the days face, as the grid of this month has them
+        let columns = (self.view.mode == Mode::Days).then(|| calendar::month_weeks(self.view.year, self.view.month)[0].map(Day::weekday));
+        paint::render(ui, m.size(), &m.grid, columns, &scene, dpr)
     }
 }
 

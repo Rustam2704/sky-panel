@@ -91,11 +91,11 @@ fn on(rows: Vec<WifiRow>) -> WifiSnapshot {
 
 fn scene_of(snapshot: &WifiSnapshot, expanded: Option<&Expanded>, edit: &Edit) -> Scene {
     let order: Vec<WifiRowKey> = snapshot.rows.iter().map(|r| r.key.clone()).collect();
-    build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default(), icons: &Default::default() }, &Strings::english())
+    build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default(), icons: &Default::default(), hover: None, limit: i32::MAX, tab_width: 80.0 }, &Strings::english())
 }
 
 fn bt_scene(bluetooth: &BtSnapshot, pin: &Edit) -> Scene {
-    build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth, pin, icons: &Default::default() }, &Strings::english())
+    build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth, pin, icons: &Default::default(), hover: None, limit: i32::MAX, tab_width: 80.0 }, &Strings::english())
 }
 
 fn bt_device(name: &str, icon: &str, paired: bool, connected: bool) -> crate::data::bluetooth_menu::BtDevice {
@@ -118,7 +118,7 @@ fn centre(scene: &Scene, hit: &Hit) -> (f64, f64) {
 fn every_control_of_the_owners_menu_is_there_and_is_hit_where_it_is_drawn() {
     let snapshot = WifiSnapshot { hotspot: Some(HotspotRow { sensitive: true, ..HotspotRow::default() }), ..on(vec![saved("Home"), row("Cafe")]) };
     let scene = scene_of(&snapshot, None, &Edit::default());
-    for hit in [Hit::Tab(Tab::Wifi), Hit::Tab(Tab::Bluetooth), Hit::Gear, Hit::WifiSwitch, Hit::Rescan, Hit::Airplane, Hit::Hotspot, Hit::Other, Hit::Row(snapshot.rows[0].key.clone()), Hit::Row(snapshot.rows[1].key.clone())] {
+    for hit in [Hit::Tab(Tab::Wifi), Hit::Tab(Tab::Bluetooth), Hit::Gear, Hit::WifiSwitch, Hit::Rescan, Hit::Airplane, Hit::Hotspot, Hit::Row(snapshot.rows[0].key.clone()), Hit::Row(snapshot.rows[1].key.clone())] {
         assert_eq!(scene.hit(centre(&scene, &hit)), Some(hit.clone()), "{hit:?}");
     }
     // nothing lies outside the window, and no two fixed controls overlap
@@ -148,8 +148,8 @@ fn the_menu_is_as_high_as_its_page_and_a_long_list_scrolls_inside_it() {
     let few = scene_of(&on(vec![saved("Home")]), None, &Edit::default());
     let many = scene_of(&on((0..12).map(|n| saved(&format!("Net {n}"))).collect()), None, &Edit::default());
     assert!(few.height < many.height);
-    // the list ends on a whole row (a row is 36 and a gap 4) and stays under its cap
-    assert!(many.list.3 <= 250.0 && many.list.3 > 250.0 - 40.0 && (many.list.3 + 4.0) % 40.0 == 0.0, "{}", many.list.3);
+    // four networks at once, the list ends on a whole row (a row is 36 and a gap 4)
+    assert!(many.list.3 == 4.0 * 40.0 - 4.0, "{}", many.list.3);
     assert!(many.max_scroll() > 0.0 && few.max_scroll() == 0.0);
     // nothing of the page lies under the window's bottom padding
     let bottom = |scene: &Scene| scene.fixed.iter().map(|i| i.rect.1 + i.rect.3).fold(scene.list.1 + scene.list.3, f64::max);
@@ -311,7 +311,7 @@ fn only_networks_in_range_or_in_use_are_listed_and_off_says_so_once() {
     // the list's place says "Wi-Fi is off" once (a CAPTION line) and the switch in the tabs' row is the way to turn it on: no
     // button, no state row, no network
     assert!(matches!(scene.rows.as_slice(), [Item { draw: Draw::Label { text, small: true, tone: Tone::Secondary }, hit: None, .. }] if text == "Wi-Fi is off"));
-    assert!(scene.fixed.iter().all(|i| !matches!(&i.draw, Draw::Head { title, .. } if title.contains("Wi-Fi"))), "no second line");
+    assert!(scene.fixed.iter().all(|i| !matches!(&i.draw, Draw::Label { text, .. } if text.contains("Wi-Fi"))), "no second line");
     assert_eq!(scene.hit(centre(&scene, &Hit::WifiSwitch)), Some(Hit::WifiSwitch));
     assert!(scene.fixed.iter().all(|i| i.hit != Some(Hit::Rescan)), "no rescan while the radio is off");
     assert!(scene.height < scene_of(&on(vec![saved("Home"), saved("Cafe")]), None, &Edit::default()).height, "the menu is as high as its content");
@@ -679,76 +679,243 @@ fn the_key_line_stays_when_its_network_vanishes() {
     assert!(menu.order.contains(&key));
 }
 
-/// The gallery of the dropdown menus (`wayland::gallery`): six networks, a key line open, Wi-Fi off, the Bluetooth page.
+/// A menu without a window, laid out for a screen `screen` logical px high.
+fn menu_on(screen: i32, snapshot: WifiSnapshot) -> WifiPopup {
+    let limit = menu_view::limit(Some(screen));
+    let order = snapshot.rows.iter().map(|r| r.key.clone()).collect();
+    let mut menu = WifiPopup { snapshot, order, limit, view: MenuView::new(limit, 0), ..WifiPopup::default() };
+    menu.lay();
+    menu
+}
+
+fn many(count: u8) -> Vec<WifiRow> {
+    (0..count).map(|n| { let mut r = row(&format!("Network {n}")); r.signal = 90 - n * 5; r }).collect()
+}
+
+fn hotspot(active: bool) -> Option<HotspotRow> {
+    Some(HotspotRow { active, sensitive: true, client: !active, name: "hotspot".into(), password: "0123456789ABCDEF".into() })
+}
+
+fn press(at: (f64, f64), down: bool) -> Ev { Ev::Button { button: Button::Left, down, pos: at } }
+
+#[test]
+fn the_window_keeps_under_its_limit_in_every_state_and_only_the_list_gives_way() {
+    use crate::data::bluetooth_menu::{BtPrompt, BtStatus};
+    let main = menu_view::limit(Some(960));
+    let mut wifi = menu_on(960, WifiSnapshot { hotspot: hotspot(false), ..on(many(12)) });
+    let height = wifi.view.height();
+    assert_eq!((height, wifi.shown.height), (62 + 156 + 70, height), "header, four networks, the two buttons");
+    wifi.expand(Expanded::Password(wifi.order[11].clone()));
+    wifi.lay();
+    let line = wifi.focus_rect().expect("the key line");
+    assert!(line.1 >= wifi.shown.list.1 && line.1 + line.3 <= wifi.shown.list.1 + wifi.shown.list.3 + 0.01, "the opened line is in the list's view");
+    assert!(wifi.view.height() <= main && wifi.shown.height == wifi.view.height());
+    let devices: Vec<_> = (0..6).map(|n| bt_device(&format!("Device {n}"), "phone", true, n == 0)).collect();
+    for prompt in [None, Some(BtPrompt::EnterPin), Some(BtPrompt::Confirm(1)), Some(BtPrompt::Allow), Some(BtPrompt::Passkey(1))] {
+        for status in [BtStatus::None, BtStatus::Error("org.bluez.Error.Failed".into())] {
+            let mut menu = menu_on(960, WifiSnapshot::default());
+            menu.tab = Tab::Bluetooth;
+            menu.bt_snapshot = BtSnapshot { receive: Some(ReceiveMode::Ask), prompt: prompt.clone(), status, ..bt_on(devices.clone()) };
+            menu.lay();
+            assert!(menu.shown.height <= main, "{prompt:?}: {}", menu.shown.height);
+            assert!(menu.shown.max_scroll() > 0.0 && menu.shown.list.3 >= 100.0, "{prompt:?}: at least two devices, the rest scrolls");
+        }
+    }
+}
+
+/// On the ScreenPad two rows do not fit between the header and the buttons: the list is whole and the page scrolls, by the wheel
+/// over the list too, and an opened line comes into view.
+#[test]
+fn on_a_low_screen_the_page_scrolls_and_not_the_list() {
+    let mut menu = menu_on(489, WifiSnapshot { hotspot: hotspot(false), ..on(many(12)) });
+    assert_eq!((menu.view.height(), menu.shown.max_scroll()), (195, 0.0));
+    let at = (200.0, 150.0);
+    let first = menu.shown.hit(at);
+    assert!(menu.pointer(Ev::Wheel { steps: -1.0, pos: at }).0);
+    assert!(menu.hover.is_some() && menu.hover != first, "another network is under the pointer");
+    menu.pointer(Ev::Wheel { steps: -99.0, pos: at });
+    let buttons = (30.0, 195.0 - 16.0 - 20.0);
+    menu.pointer(Ev::Motion(buttons));
+    assert_eq!(menu.hover, Some(Hit::Airplane), "the page's foot stands at the window's");
+    menu.expand(Expanded::Password(menu.order[2].clone()));
+    menu.lay();
+    let line = menu.focus_rect().expect("the key line");
+    menu.pointer(Ev::Motion((200.0, 16.0 + 10.0)));
+    assert_eq!(menu.hover, Some(Hit::Row(menu.order[2].clone())), "the line {line:?} is at the window's top");
+    // one network fits under the limit whole
+    assert_eq!(menu_on(489, on(many(1))).shown.height, 62 + 36 + 70);
+}
+
+/// Three networks and the line about the search: the list's height does not fall back when the search starts.
+#[test]
+fn the_search_line_takes_no_network_from_the_list() {
+    let quiet = menu_on(960, on(many(12)));
+    let search = menu_on(960, WifiSnapshot { scanning: true, ..on(many(4)) });
+    assert_eq!(quiet.shown.list.3, search.shown.list.3);
+}
+
+#[test]
+fn airplane_and_the_hotspot_are_two_buttons_whose_words_are_hints() {
+    let mut menu = menu_on(960, WifiSnapshot { hotspot: hotspot(false), ..on(many(2)) });
+    let rect = |menu: &WifiPopup, hit: Hit| menu.shown.fixed.iter().find(|i| i.hit.as_ref() == Some(&hit)).unwrap().rect;
+    let (plane, spot) = (rect(&menu, Hit::Airplane), rect(&menu, Hit::Hotspot));
+    assert_eq!((plane.1, plane.2, plane.3, spot.2, spot.3), (spot.1, spot.2, 40.0, plane.2, 40.0));
+    let words = |menu: &WifiPopup| menu.shown.fixed.iter().find_map(|i| match &i.draw { Draw::Label { text, .. } => Some((text.clone(), i.rect)), _ => None });
+    assert_eq!(words(&menu), None, "nothing is said until it is asked");
+    let height = menu.shown.height;
+    menu.pointer(Ev::Motion((spot.0 + 5.0, spot.1 + 5.0)));
+    menu.lay();
+    let (text, at) = words(&menu).expect("what the hotspot costs");
+    assert_eq!((text.as_str(), at.1, at.3), ("Turning it on drops the current Wi-Fi", spot.1, spot.3));
+    assert_eq!(menu.shown.height, height);
+    let hint = MenuBody::hint(&menu).expect("hint");
+    assert_eq!((hint.title.as_str(), hint.note.as_str()), ("Hotspot", "off · click to turn on"));
+    menu.pointer(Ev::Leave);
+    menu.snapshot.hotspot = hotspot(true);
+    menu.lay();
+    assert_eq!(words(&menu).map(|w| w.0).as_deref(), Some("Disconnects Wi-Fi while on"), "while it is on, without the pointer");
+    menu.pointer(Ev::Motion((spot.0 + 5.0, spot.1 + 5.0)));
+    assert_eq!(MenuBody::hint(&menu).unwrap().note, "hotspot  ·  0123456789ABCDEF  ·  on · click to turn off");
+    // the chosen pictures of the two slots stand on the buttons
+    menu.icons.insert("hotspot".into(), "sky:airplane".into());
+    menu.lay();
+    assert!(menu.shown.fixed.iter().any(|i| i.hit == Some(Hit::Hotspot) && matches!(&i.draw, Draw::State { icon, on: true, .. } if icon.chosen.as_deref() == Some("sky:airplane"))));
+}
+
+#[test]
+fn a_footer_button_that_cannot_be_used_sends_nothing_and_says_why() {
+    let (mut menu, capture) = captured_menu("Home", SecurityType::WpaPsk);
+    menu.snapshot = WifiSnapshot { wireless_enabled: false, airplane: None, hotspot: Some(HotspotRow::default()), ..on(Vec::new()) };
+    menu.lay();
+    for hit in [Hit::Airplane, Hit::Hotspot] {
+        let at = centre(&menu.shown, &hit);
+        menu.pointer(Ev::Motion(at));
+        assert_eq!(MenuBody::hint(&menu).unwrap().note, "Wi-Fi is off");
+        menu.pointer(press(at, true));
+        menu.pointer(press(at, false));
+    }
+    // the worker takes its commands in order: had a click above sent one, it would come before this one (airplane mode turns the radio off)
+    menu.activate(Hit::WifiSwitch);
+    let actions = captured_actions(&capture);
+    assert!(matches!(actions.first(), Some(NmAction::SetWireless(true))), "{actions:?}");
+}
+
+#[test]
+fn both_tabs_have_the_size_of_the_wider_word() {
+    let mut ui = crate::wayland::gallery::ui();
+    let mut menu = menu_on(960, on(Vec::new()));
+    menu.measure(&mut ui);
+    menu.lay();
+    let tab = |tab| menu.shown.fixed.iter().find(|i| i.hit == Some(Hit::Tab(tab))).unwrap().rect;
+    let (wifi, bluetooth) = (tab(Tab::Wifi), tab(Tab::Bluetooth));
+    assert_eq!((wifi.1, wifi.2, wifi.3), (bluetooth.1, bluetooth.2, bluetooth.3));
+    let style = kit::style(&ui, kit::scale::BODY_PT, ui.sky.foreground, 1.0);
+    assert!(wifi.2 >= ui.shape("Bluetooth", &style).width + 16.0);
+}
+
+/// The lines of the page that are cut when they are too long, in every language of the menu.
+#[test]
+fn the_words_of_the_page_fit_their_places_in_every_language() {
+    let mut ui = crate::wayland::gallery::ui();
+    let style = kit::style(&ui, kit::scale::CAPTION_PT, ui.sky.foreground, 1.0);
+    for json in [include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/en.json"), include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ru.json"), include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ua.json")] {
+        let words: std::collections::HashMap<String, serde_json::Value> = serde_json::from_str(json).expect("strings");
+        for (key, room) in [("net.hotspot_off_hint", 256.0), ("net.hotspot_client_hint", 256.0), ("net.enterprise", 340.0)] {
+            let text = words[key].as_str().unwrap();
+            let width = ui.shape(text, &style).width;
+            assert!(width <= room, "{key}: {text} is {width} wide");
+        }
+    }
+}
+
+#[test]
+fn a_key_takes_64_characters_and_no_more() {
+    let mut e = Edit::default();
+    e.key(Key::Text, &"a".repeat(60));
+    e.key(Key::Text, "bcdefgh");
+    assert_eq!((e.value.chars().count(), e.cursor), (64, 64));
+    assert!(e.value.ends_with("bcde") && e.valid(SecurityType::WpaPsk));
+    e.key(Key::Home, "");
+    e.key(Key::Text, "x");
+    assert_eq!((e.value.chars().next(), e.cursor), (Some('a'), 0), "a full line takes nothing");
+    e.key(Key::Delete, "");
+    e.key(Key::Text, "ж");
+    assert_eq!((e.value.chars().next(), e.value.chars().count()), (Some('ж'), 64));
+}
+
+/// The gallery of the dropdown menus (`wayland::gallery`): both pages as their window shows them, in the states a first look misses.
 #[test]
 #[ignore = "gallery"]
 fn gallery() {
+    use crate::data::bluetooth_menu::BtPrompt;
     use crate::data::wifi_menu::SavedKey;
     use crate::wayland::gallery;
     let mut ui = gallery::ui();
-    let strings = gallery::strings();
-    let home = connected_home(SavedKey::None);
-    let mut cafe = saved("Cafe 5G");
-    cafe.signal = 62;
-    let mut flat = saved("Flat 12");
-    flat.signal = 55;
-    let mut neighbour = row("TP-Link 4F2A");
-    neighbour.signal = 66;
-    let mut guest = row("Guest");
-    guest.security = SecurityType::Open;
-    guest.signal = 48;
-    let mut far = row("Kitchen");
-    far.signal = 18;
-    let hotspot = Some(HotspotRow { active: false, sensitive: true, client: true, name: "hotspot".into(), password: "0123456789ABCDEF".into() });
-    let base = WifiSnapshot { hotspot: hotspot.clone(), ..on(vec![home.clone(), cafe, flat, neighbour.clone(), guest, far]) };
-    let typed = Edit { value: "secret-key".into(), cursor: 10, show: false };
-    let wifi = |snapshot: &WifiSnapshot, expanded: Option<&Expanded>, edit: &Edit| {
-        let order: Vec<WifiRowKey> = snapshot.rows.iter().map(|r| r.key.clone()).collect();
-        let mut scene = build(&View { tab: Tab::Wifi, snapshot, order: &order, expanded, edit, scroll: 0.0, bluetooth: &BtSnapshot::default(), pin: &Edit::default(), icons: &Default::default() }, &strings);
-        if let Some((_, bottom)) = expanded.and_then(|e| scene.row_span(e.key())) { scene.scroll = (bottom - scene.list.3).max(0.0); }
-        scene
+    let mut save = |mut menu: WifiPopup, hover: Option<Hit>, page: &str, name: &str| {
+        menu.strings = gallery::strings();
+        menu.hover = hover;
+        menu.measure(&mut ui);
+        menu.lay();
+        let view = menu.view;
+        println!("{page}-{name}: {} of {}", view.height(), menu.shown.height);
+        gallery::save(view.picture(&mut menu, &mut ui, gallery::DPR), page, name);
     };
+    let home = connected_home(SavedKey::Known("test-password-123".into()));
+    let with = |name: &str, signal, saved_one: bool| { let mut r = if saved_one { saved(name) } else { row(name) }; r.signal = signal; r };
+    let mut guest = with("Guest", 48, false);
+    guest.security = SecurityType::Open;
+    let neighbour = with("TP-Link 4F2A", 66, false);
+    let rows = vec![home.clone(), with("Cafe 5G", 62, true), neighbour.clone(), with("Flat 12", 55, true), guest, with("Kitchen", 18, false)];
+    let base = WifiSnapshot { hotspot: hotspot(false), ..on(rows) };
+    let long = WifiSnapshot { rows: std::iter::once(home.clone()).chain(many(11)).collect(), ..base.clone() };
+    let open = |screen: i32, snapshot: &WifiSnapshot, line: Expanded, edit: Edit| { let mut menu = menu_on(screen, snapshot.clone()); menu.expand(line); menu.edit = edit; menu };
+    let typed = |n: usize, show: bool| Edit { value: "0123456789abcdef".repeat(4)[..n].into(), cursor: n, show };
+    save(menu_on(960, long.clone()), None, "wifi", "networks-12");
+    let mut scrolled = menu_on(960, long.clone());
+    scrolled.scroll = 100.0;
+    save(scrolled, None, "wifi", "networks-12-part");
+    save(menu_on(960, base.clone()), Some(Hit::Row(base.rows[1].key.clone())), "wifi", "hover-row");
+    save(menu_on(960, base.clone()), Some(Hit::Tab(Tab::Bluetooth)), "wifi", "hover-tab");
+    save(menu_on(960, base.clone()), Some(Hit::Hotspot), "wifi", "hotspot-hover");
+    let spot = WifiSnapshot { hotspot: hotspot(true), rows: base.rows[1..].to_vec(), ..base.clone() };
+    save(menu_on(960, spot.clone()), None, "wifi", "hotspot-on");
+    save(menu_on(960, spot), Some(Hit::Hotspot), "wifi", "hotspot-on-hover");
+    let plane = WifiSnapshot { wireless_enabled: false, hardware_enabled: true, airplane: Some(true), hotspot: Some(HotspotRow::default()), ..WifiSnapshot::default() };
+    save(menu_on(960, plane), Some(Hit::Airplane), "wifi", "airplane-on");
     let key_line = Expanded::Password(neighbour.key.clone());
-    let details = Expanded::Active(home.key.clone());
-    let off = WifiSnapshot { wireless_enabled: false, hardware_enabled: true, airplane: Some(true), hotspot: Some(HotspotRow::default()), ..WifiSnapshot::default() };
-    for (name, scene) in [
-        ("networks", wifi(&base, None, &Edit::default())),
-        ("key-line", wifi(&base, Some(&key_line), &typed)),
-        ("connected-details", wifi(&base, Some(&details), &Edit::default())),
-        ("off", wifi(&off, None, &Edit::default())),
-    ] {
-        gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "wifi", name);
-    }
-    let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", true, false), bt_device("Phone", "phone", false, false)];
+    save(open(960, &base, key_line.clone(), typed(10, false)), None, "wifi", "key-line");
+    save(open(960, &base, key_line.clone(), typed(64, true)), None, "wifi", "key-line-64");
+    let mut details = open(960, &base, Expanded::Active(home.key.clone()), Edit::default());
+    details.snapshot = base.clone(); // the key the model answers with
+    save(details, None, "wifi", "details");
+    let mut failing = base.clone();
+    failing.rows[1].state = WifiState::Failed("reason:11".into());
+    failing.rows[2].state = WifiState::Failed("status:wrong_key".into());
+    failing.rows[3].state = WifiState::Connecting;
+    failing.scanning = true;
+    save(menu_on(960, failing.clone()), None, "wifi", "failures");
+    save(open(960, &failing, key_line.clone(), Edit::default()), None, "wifi", "failure-key-line");
+    let mut login = base.clone();
+    login.rows[2].security = SecurityType::Enterprise;
+    save(open(960, &login, Expanded::Note(neighbour.key.clone()), Edit::default()), None, "wifi", "login-note");
+    save(menu_on(489, long.clone()), None, "screenpad", "wifi-top");
+    let mut bottom = menu_on(489, long.clone());
+    bottom.pointer(Ev::Wheel { steps: -99.0, pos: (200.0, 100.0) });
+    save(bottom, None, "screenpad", "wifi-bottom");
+    let mut bottom = menu_on(489, long);
+    bottom.pointer(Ev::Wheel { steps: -99.0, pos: (200.0, 100.0) });
+    save(bottom, Some(Hit::Hotspot), "screenpad", "wifi-bottom-hotspot");
+    save(open(489, &base, key_line, typed(10, false)), None, "screenpad", "wifi-key-line");
+    let devices = vec![bt_device("Studio Headphones", "audio-headset", true, true), bt_device("Travel Mouse", "input-mouse", true, false), bt_device("Compact Keyboard", "input-keyboard", true, false), bt_device("Phone", "phone", false, false), bt_device("TV", "video-display", false, false), bt_device("Speaker", "audio-card", false, false)];
     let bluetooth = BtSnapshot { receive: Some(ReceiveMode::Ask), ..bt_on(devices) };
-    let scene = build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: &bluetooth, pin: &Edit::default(), icons: &Default::default() }, &strings);
-    gallery::save(paint::render(&mut ui, &scene, None, gallery::DPR), "bluetooth", "devices");
-    // the states a first look misses: a long list scrolled (both edges fade), a hovered row, the pages with little to show
-    let many = WifiSnapshot { rows: (0..12).map(|n| { let mut r = row(&format!("Network {n}")); r.signal = 90 - n * 5; r }).collect(), ..base.clone() };
-    let mut scrolled = wifi(&many, None, &Edit::default());
-    scrolled.scroll = scrolled.wheel(-1.0);
-    gallery::save(paint::render(&mut ui, &scrolled, None, gallery::DPR), "wifi", "many-scrolled");
-    // a list scrolled to part of a row (a touchpad, a row opened at the end) fades at the cut edges
-    let mut fractional = wifi(&many, None, &Edit::default());
-    fractional.scroll = 100.0;
-    gallery::save(paint::render(&mut ui, &fractional, None, gallery::DPR), "wifi", "many-fractional");
-    gallery::save(paint::render(&mut ui, &wifi(&base, None, &Edit::default()), Some(&Hit::Row(base.rows[1].key.clone())), gallery::DPR), "wifi", "hover");
-    let key_known = connected_home(SavedKey::Known("test-password-123".into()));
-    let with_key = WifiSnapshot { rows: vec![key_known.clone(), saved("Guest")], ..base.clone() };
-    gallery::save(paint::render(&mut ui, &wifi(&with_key, Some(&Expanded::Active(key_known.key.clone())), &Edit::default()), None, gallery::DPR), "wifi", "details-key");
-    let bt_scene_of = |snapshot: &BtSnapshot, pin: &Edit| build(&View { tab: Tab::Bluetooth, snapshot: &WifiSnapshot::default(), order: &[], expanded: None, edit: &Edit::default(), scroll: 0.0, bluetooth: snapshot, pin, icons: &Default::default() }, &strings);
-    use crate::data::bluetooth_menu::BtPrompt;
-    for (name, snapshot, pin) in [
-        ("off", BtSnapshot { powered: false, ..bt_on(Vec::new()) }, Edit::default()),
-        ("no-service", BtSnapshot::default(), Edit::default()),
-        ("pin", BtSnapshot { prompt: Some(BtPrompt::EnterPin), receive: Some(ReceiveMode::Ask), ..bluetooth.clone() }, Edit { value: "0000".into(), cursor: 4, show: true }),
-        ("confirm", BtSnapshot { prompt: Some(BtPrompt::Confirm(123456)), ..bluetooth.clone() }, Edit::default()),
-    ] {
-        gallery::save(paint::render(&mut ui, &bt_scene_of(&snapshot, &pin), None, gallery::DPR), "bluetooth", name);
-    }
-    // the hover pads of the tabs and of the choices hug their words (owner 17.12)
-    gallery::save(paint::render(&mut ui, &wifi(&base, None, &Edit::default()), Some(&Hit::Tab(Tab::Bluetooth)), gallery::DPR), "wifi", "hover-tab");
-    let receive = BtSnapshot { receive: Some(ReceiveMode::Ask), ..bluetooth.clone() };
-    gallery::save(paint::render(&mut ui, &bt_scene_of(&receive, &Edit::default()), Some(&Hit::BtReceive(ReceiveMode::Always)), gallery::DPR), "bluetooth", "hover-always");
-    gallery::save(paint::render(&mut ui, &bt_scene_of(&receive, &Edit::default()), Some(&Hit::BtReceive(ReceiveMode::Trusted)), gallery::DPR), "bluetooth", "hover-trusted");
+    let page = |screen: i32, snapshot: BtSnapshot| { let mut menu = menu_on(screen, WifiSnapshot::default()); menu.tab = Tab::Bluetooth; menu.bt_snapshot = snapshot; menu.show_line = true; menu };
+    save(page(960, bluetooth.clone()), None, "bluetooth", "devices-6");
+    save(page(960, bluetooth.clone()), Some(Hit::BtReceive(ReceiveMode::Always)), "bluetooth", "hover-always");
+    save(page(960, BtSnapshot { powered: false, ..bt_on(Vec::new()) }), None, "bluetooth", "off");
+    save(page(960, BtSnapshot::default()), None, "bluetooth", "no-service");
+    let mut pin = page(960, BtSnapshot { prompt: Some(BtPrompt::EnterPin), ..bluetooth.clone() });
+    pin.pin = Edit { value: "0000".into(), cursor: 4, show: true };
+    save(pin, None, "bluetooth", "pin");
+    save(page(960, BtSnapshot { prompt: Some(BtPrompt::Confirm(123456)), ..bluetooth.clone() }), None, "bluetooth", "confirm");
+    save(page(489, BtSnapshot { prompt: Some(BtPrompt::Confirm(123456)), ..bluetooth }), None, "screenpad", "bluetooth-confirm");
 }

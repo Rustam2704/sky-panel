@@ -21,7 +21,7 @@ use rustix::fs::{FlockOperation, flock};
 
 use crate::settings::pyvalue::{self, Value, parse_py_int_wide, py_str_repr, round_half_even};
 use crate::settings::{
-    Config, Env, FcMatch, SettingsError, SystemFcMatch, config_dir, default_doc_raw, default_items_raw, default_look_raw, is_hex_colour,
+    Config, Env, FcMatch, SettingsError, SkyStyle, SystemFcMatch, config_dir, default_doc_raw, default_items_raw, default_look_raw, is_hex_colour,
     load_value_file, resolve_font, safe_key, validate,
 };
 
@@ -273,23 +273,40 @@ fn set_menu_icon(d: &mut Value, mut items: Vec<Value>, idx: usize, target: &str,
     if crate::render::menu_icons::Slot::from_key(slot).is_none() {
         return fail(format!("unknown menu_icon slot {} of item {}", py_str_repr(slot), py_str_repr(target)));
     }
-    let mut map: Vec<(String, Value)> = match items[idx].get("menu_icons") {
+    let value = (!(val.is_empty() || is_null_word(val))).then(|| Value::Str(val.to_string()));
+    set_in_map(&mut items[idx], "menu_icons", slot, value);
+    dset(d, "items", Value::List(items));
+    Ok(())
+}
+
+/// `item.layout.layout_color:<code>=<#rrggbb>`: the colour of one language's letters, on the bar and in the language menu. Empty or
+/// `null` takes it out: the theme's colour again.
+fn set_layout_color(d: &mut Value, mut items: Vec<Value>, idx: usize, target: &str, code: &str, val: &str) -> R<()> {
+    if items[idx].get("kind").and_then(Value::as_str) != Some("layout") {
+        return fail(format!("layout_color only valid for the layout kind, not {}", kind_repr(&items[idx])));
+    }
+    if !crate::items::layout::NAMES.contains(&code) {
+        return fail(format!("unknown layout {} of item {}", py_str_repr(code), py_str_repr(target)));
+    }
+    let value = if val.is_empty() { Value::Null } else { colour_arg(val, true)? };
+    set_in_map(&mut items[idx], "layout_colors", code, Some(value).filter(|v| *v != Value::Null));
+    dset(d, "items", Value::List(items));
+    Ok(())
+}
+
+/// One entry of an item's object `name` put, replaced or (`None`) taken out; an empty object is no object.
+fn set_in_map(item: &mut Value, name: &str, entry: &str, value: Option<Value>) {
+    let mut map: Vec<(String, Value)> = match item.get(name) {
         Some(Value::Object(o)) => o.clone(),
         _ => Vec::new(),
     };
-    map.retain(|(k, _)| k != slot);
-    if !(val.is_empty() || is_null_word(val)) {
-        map.push((slot.to_string(), Value::Str(val.to_string())));
+    map.retain(|(k, _)| k != entry);
+    map.extend(value.map(|v| (entry.to_string(), v)));
+    if !map.is_empty() {
+        dset(item, name, Value::Object(map));
+    } else if let Value::Object(o) = item {
+        o.retain(|(k, _)| k != name);
     }
-    if map.is_empty() {
-        if let Value::Object(o) = &mut items[idx] {
-            o.retain(|(k, _)| k != "menu_icons");
-        }
-    } else {
-        dset(&mut items[idx], "menu_icons", Value::Object(map));
-    }
-    dset(d, "items", Value::List(items));
-    Ok(())
 }
 
 fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<()> {
@@ -297,6 +314,9 @@ fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<
     let Some(idx) = items.iter().position(|it| matches_target(it, target)) else {
         return fail(format!("item {} not found", py_str_repr(target)));
     };
+    if let Some(code) = prop.strip_prefix("layout_color:") {
+        return set_layout_color(d, items, idx, target, code, val);
+    }
     if let Some(slot) = prop.strip_prefix("menu_icon:") {
         return set_menu_icon(d, items, idx, target, slot, val);
     }
@@ -322,6 +342,17 @@ fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<
         "week_numbers" => {
             only("week_numbers", "date")?;
             Value::Bool(parse_bool(val).or_else(fail)?)
+        }
+        "split" => {
+            only("split", "gpu")?;
+            Value::Bool(parse_bool(val).or_else(fail)?)
+        }
+        "sky" => {
+            only("sky", "weather")?;
+            match SkyStyle::from_id(val) {
+                Some(style) => Value::Str(style.id().into()),
+                None => return fail(format!("sky must be epic or flat: {}", py_str_repr(val))),
+            }
         }
         "gap" => match gap_int(val) {
             Ok(v) => v,
@@ -1114,6 +1145,21 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_colour_is_written_read_back_and_removed() {
+        let item = |v: &str| Value::Object(vec![("kind".into(), Value::Str(v.into()))]);
+        let mut d = Value::Object(vec![("items".into(), Value::List(vec![item("layout"), item("clock")]))]);
+        let mut set = |target: &str, prop: &str, val: &str| {
+            let items = items_vec(&mut d);
+            let idx = items.iter().position(|i| matches_target(i, target)).expect("item");
+            set_layout_color(&mut d, items, idx, target, prop, val).map_err(drop)?;
+            Ok::<_, ()>(items_vec(&mut d)[idx].get("layout_colors").cloned())
+        };
+        assert_eq!(set("layout", "RU", "#c08040"), Ok(Some(Value::Object(vec![("RU".into(), Value::Str("#c08040".into()))]))));
+        assert!(set("layout", "XX", "#c08040").is_err() && set("layout", "RU", "brownish").is_err() && set("clock", "RU", "#c08040").is_err());
+        assert_eq!(set("layout", "RU", "null"), Ok(None), "the theme's colour again");
+    }
+
+    #[test]
     fn the_menu_icons_of_the_battery_and_audio_items_are_written_read_back_and_removed() {
         let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
         let mut d = Value::Object(Vec::new());
@@ -1142,6 +1188,38 @@ mod tests {
         assert!(set(&mut d, "date", "touchpad", "sky:touchpad").is_err());
         assert!(set(&mut d, "battery", "bogus", "sky:lower").is_err());
         assert!(set(&mut d, "battery", "screen:", "sky:lower").is_err());
+    }
+
+    #[test]
+    fn the_settings_window_writes_split_to_the_gpu_item_only() {
+        let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
+        let mut d = Value::Object(Vec::new());
+        let set = |d: &mut Value, target: &str, val: &str| handle_set(d, &[(format!("item.{target}.split"), val.to_string())], &env);
+        let split = |cfg: &crate::settings::Config| cfg.items.iter().find(|i| i.kind.name() == "gpu").map(|i| i.split);
+        let Ok(cfg) = set(&mut d, "gpu", "false") else { panic!("the GPU item takes it") };
+        assert_eq!(split(&cfg), Some(false));
+        let Ok(back) = set(&mut d, "gpu", "true") else { panic!("back on") };
+        assert_eq!(split(&back), Some(true));
+        assert!(set(&mut d, "dock", "false").is_err(), "only the GPU item has it");
+    }
+
+    #[test]
+    fn the_sky_of_the_weather_menu_is_an_option_of_its_item() {
+        let env = Env { fc: &SystemFcMatch, cwd: std::path::PathBuf::from("/") };
+        let mut d = Value::Object(Vec::new());
+        let set = |d: &mut Value, target: &str, val: &str| handle_set(d, &[(format!("item.{target}.sky"), val.to_string())], &env);
+        let sky = |cfg: &crate::settings::Config| cfg.items.iter().find(|i| i.kind.name() == "weather").map(|i| {
+            let Value::Object(saved) = i.to_value() else { panic!("an item is an object") };
+            (i.sky, saved.into_iter().find(|(key, _)| key == "sky").map(|(_, value)| value))
+        });
+        let Ok(cfg) = set(&mut d, "weather", "flat") else { panic!("the weather item takes it") };
+        let (style, saved) = sky(&cfg).expect("weather item");
+        assert_eq!((style, saved), (SkyStyle::Flat, Some(Value::Str("flat".into()))));
+        let Ok(back) = set(&mut d, "weather", "epic") else { panic!("back") };
+        let (style, saved) = sky(&back).expect("weather item");
+        assert_eq!((style, saved), (SkyStyle::Epic, None), "the default is not written");
+        assert!(set(&mut d, "weather", "blue").is_err());
+        assert!(set(&mut d, "gpu", "flat").is_err(), "only the weather item has it");
     }
 
     #[test]

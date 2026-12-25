@@ -12,13 +12,14 @@ use calloop::channel::{self, Channel, Sender};
 use tiny_skia::Pixmap;
 
 use super::input::{Button, Ev};
+use super::kit::{Hint, R};
 use super::own_menu::{After, MenuBody, MenuKey, MenuKind, Refresh};
 use super::surfaces::Ui;
 use crate::data::clock::{self, Civil, Look};
 use crate::data::strings::{self, Strings};
 use crate::data::time_menu::{self, Event, Job, Service, State};
 use crate::data::{weather, zone_auto};
-use crate::items::clock::{ClockFace, ClockStyle, Placed, Raster, SECONDS_DPI, picture_box};
+use crate::items::clock::{ClockFace, ClockStyle, Placed, Raster, SECONDS_DPI, SECONDS_HEIGHT, picture_box};
 use crate::layout::Rect as LRect;
 use crate::log;
 use crate::settings::SystemFcMatch;
@@ -35,7 +36,7 @@ impl StatusOf {
     fn of(job: &Job) -> Self { if *job == Job::SyncNow { Self::Sync } else { Self::Zone } }
 }
 
-/// Where the menu was open when its settings row started the window: (panel id, anchor).
+/// Where the menu was open when its settings gear started the window: (panel id, anchor).
 pub type At = (u32, i32);
 
 /// The exit code of `sky-panel datetime` after its "Change…" button: the clock menu opens on its zones page.
@@ -199,7 +200,7 @@ impl TimeMenu {
             if let Some(family) = ui.engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&self.date_family)) { style.family = family; }
             ui.shape(&text, &style).width
         });
-        face.max(date)
+        scene::content_width(face, date)
     }
 
     /// The widest row name of the zones page.
@@ -271,8 +272,8 @@ impl TimeMenu {
         if !fresh {
             let picture = self.face.as_ref().and_then(|face| {
                 let svg = face.svg_seconds(hhmmss).ok()?;
-                let w = face.canvas_of(clock_ghost()).ok()?;
-                let placed = Placed::from(LRect { x: scene::FACE.0, y: scene::FACE.1, w, h: scene::FACE.3 });
+                let (w, h) = (face.canvas_of(clock_ghost()).ok()? * scene::FACE_SCALE, f64::from(SECONDS_HEIGHT) * scene::FACE_SCALE);
+                let placed = Placed::from(LRect { x: scene::FACE_AT.0, y: scene::FACE_AT.1, w, h });
                 let (rect, _) = picture_box(placed, dpr);
                 Raster::new(&placed, dpr).svg(&svg).map(|pm| (pm, (rect.x0, rect.y0)))
             });
@@ -385,6 +386,11 @@ impl MenuBody for TimeMenu {
     }
     /// The zones page is taller than the main page: the window follows.
     fn follows_size(&self) -> bool { true }
+    fn hint(&self) -> Option<Hint> {
+        let row = self.scene.as_ref()?.rows.get(self.hover?)?;
+        row.action.is_button().then(|| Hint { rect: row.rect, title: row.text.clone(), note: String::new() })
+    }
+    fn focus_rect(&self) -> Option<R> { self.scene.as_ref()?.rows.get(self.focus?).map(|row| row.rect) }
 }
 
 #[cfg(test)]

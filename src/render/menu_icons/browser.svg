@@ -1,0 +1,1 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"><path stroke="@FOREGROUND@" d="M28 12H14A5 5 0 0 0 9 17V50A5 5 0 0 0 14 55H47A5 5 0 0 0 52 50V36"/><path stroke="@LIGHT@" d="M39 9H55V25M55 9L30 34"/></g></svg>

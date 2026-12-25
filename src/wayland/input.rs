@@ -17,7 +17,7 @@
 //! * Press on a popup kind flips the underline in the same frame: `PopupClicks.press(anchor, !popupOpen)` (IND:613-618), telegram only
 //!   for the Right button. The underline is the optimistic `desiredCentre`; popupd (step 2.4b) clears it when the popup starts closing
 //!   ([`Interaction::popup_closed`]).
-//! * Wheel: `onWheel` accepts only the audio indicator, `steps = angleDelta.y / 120` (IND:626-633).
+//! * Wheel: `onWheel` accepts the audio indicator and the battery (owner 18.12: brightness), `steps = angleDelta.y / 120` (IND:626-633).
 //!
 //! Sources: `pointer`, `touch` (Qt turns the first touch point into mouse press/release when no item takes touch: tap = Left click, no
 //! long press, R1 §3.2) and `pen` (a `zwp_tablet_tool_v2` tool: Qt's `QWaylandTabletToolV2` collects a frame and sends one tablet
@@ -98,7 +98,7 @@ pub fn accepts(kind: &str, button: Button) -> bool {
 
 /// `hasPopup` (IND:36).
 pub fn has_popup(kind: &str) -> bool {
-    matches!(kind, "tray" | "wifi" | "ping" | "battery" | "audio" | "weather" | "date" | "clock" | "power" | "telegram")
+    matches!(kind, "tray" | "wifi" | "ping" | "battery" | "audio" | "layout" | "weather" | "date" | "clock" | "power" | "telegram")
 }
 
 /// Does a press of `button` on `kind` flip the underline (IND:613-618: popup kinds, telegram only for the Right button).
@@ -212,7 +212,7 @@ pub enum Effect {
     Unaccepted { area: usize, button: Button, source: Source },
     /// A right press on no item (a gap of the panel): the panel's own context menu opens, as the containment's does.
     Background { button: Button, source: Source },
-    /// `onWheel` accepted (audio only).
+    /// `onWheel` accepted (the volume over audio; the brightness of the screens over the battery, owner 18.12).
     Wheel { area: usize, steps: f64 },
 }
 
@@ -282,6 +282,11 @@ impl Interaction {
 
     pub fn hovered(&self, source: Source) -> Option<usize> {
         self.hover[source.index()]
+    }
+
+    /// A pointer or a pen is over the area (a finger never hovers).
+    pub fn under_pointer(&self, area: usize) -> bool {
+        self.hover.contains(&Some(area))
     }
 
     fn lit_of(&self, area: usize) -> bool {
@@ -364,7 +369,7 @@ impl Interaction {
             Ev::Wheel { steps, pos } => {
                 self.pos[i] = Some(pos);
                 if let Some(a) = self.table.at(pos)
-                    && self.table.areas[a].kind == "audio"
+                    && matches!(self.table.areas[a].kind.as_str(), "audio" | "battery" | "layout")
                     && steps != 0.0
                 {
                     fx.push(Effect::Wheel { area: a, steps });

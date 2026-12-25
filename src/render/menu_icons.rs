@@ -19,6 +19,17 @@ pub enum Glyph {
     EchoCancel,
     Airplane,
     Hotspot,
+    Turbo,
+    Balance,
+    Eco,
+    Auto,
+    Mixer,
+    Place,
+    Browser,
+    SkyStyle,
+    Sync,
+    Globe,
+    Calendar,
 }
 
 impl Glyph {
@@ -33,7 +44,7 @@ impl Glyph {
         match self { Glyph::Upper | Glyph::Laptop | Glyph::Monitor => 28, _ => 0 }
     }
 
-    pub const ALL: [Glyph; 9] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot];
+    pub const ALL: [Glyph; 20] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot, Glyph::Turbo, Glyph::Balance, Glyph::Eco, Glyph::Auto, Glyph::Mixer, Glyph::Place, Glyph::Browser, Glyph::SkyStyle, Glyph::Sync, Glyph::Globe, Glyph::Calendar];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -46,7 +57,24 @@ impl Glyph {
             Glyph::EchoCancel => "echo-cancel",
             Glyph::Airplane => "airplane",
             Glyph::Hotspot => "hotspot",
+            Glyph::Turbo => "mode-turbo",
+            Glyph::Balance => "mode-balance",
+            Glyph::Eco => "mode-eco",
+            Glyph::Auto => "mode-auto",
+            Glyph::Mixer => "mixer",
+            Glyph::Place => "place",
+            Glyph::Browser => "browser",
+            Glyph::SkyStyle => "sky-style",
+            Glyph::Sync => "sync",
+            Glyph::Globe => "globe",
+            Glyph::Calendar => "calendar",
         }
+    }
+
+    /// The picture stands for a row whose picture the user may choose. The others (the power modes, the mixer, the weather's buttons, the clock menu's rows) name an action of
+    /// their own menu and are no choice for another row.
+    pub fn is_choice(self) -> bool {
+        !matches!(self, Glyph::Turbo | Glyph::Balance | Glyph::Eco | Glyph::Auto | Glyph::Mixer | Glyph::Place | Glyph::Browser | Glyph::SkyStyle | Glyph::Sync | Glyph::Globe | Glyph::Calendar)
     }
 
     pub fn from_id(id: &str) -> Option<Glyph> {
@@ -64,6 +92,17 @@ impl Glyph {
             Glyph::EchoCancel => include_str!("menu_icons/echo-cancel.svg"),
             Glyph::Airplane => include_str!("menu_icons/airplane.svg"),
             Glyph::Hotspot => include_str!("menu_icons/hotspot.svg"),
+            Glyph::Turbo => include_str!("menu_icons/mode-turbo.svg"),
+            Glyph::Balance => include_str!("menu_icons/mode-balance.svg"),
+            Glyph::Eco => include_str!("menu_icons/mode-eco.svg"),
+            Glyph::Auto => include_str!("menu_icons/mode-auto.svg"),
+            Glyph::Mixer => include_str!("menu_icons/mixer.svg"),
+            Glyph::Place => include_str!("menu_icons/place.svg"),
+            Glyph::Browser => include_str!("menu_icons/browser.svg"),
+            Glyph::SkyStyle => include_str!("menu_icons/sky-style.svg"),
+            Glyph::Sync => include_str!("menu_icons/sync.svg"),
+            Glyph::Globe => include_str!("menu_icons/globe.svg"),
+            Glyph::Calendar => include_str!("menu_icons/calendar.svg"),
         }
     }
 }

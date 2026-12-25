@@ -355,6 +355,24 @@ pub fn rasterize_svg_file(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
     rasterize_svg(&data, w, h)
 }
 
+/// A JPEG picture of the panel's own that covers exactly `w` x `h` pixels (what is over on two sides is cut).
+pub fn rasterize_jpeg(data: &'static [u8], w: u32, h: u32) -> Option<Pixmap> {
+    use resvg::usvg::{ImageHrefResolver, ImageKind, Options, Tree};
+    let picture = std::sync::Arc::new(data.to_vec());
+    let options = Options {
+        image_href_resolver: ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(move |_, _| Some(ImageKind::JPEG(picture.clone()))),
+        },
+        ..Options::default()
+    };
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><image href="picture" width="{w}" height="{h}" preserveAspectRatio="xMidYMid slice"/></svg>"#);
+    let tree = Tree::from_str(&svg, &options).ok()?;
+    let mut pm = Pixmap::new(w, h)?;
+    resvg::render(&tree, Transform::identity(), &mut pm.as_mut());
+    Some(pm)
+}
+
 /// Rasterise SVG bytes to exactly `w` x `h` pixels.
 pub fn rasterize_svg(data: &[u8], w: u32, h: u32) -> Option<Pixmap> {
     let tree = svg_tree(data)?;

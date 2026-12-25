@@ -69,15 +69,25 @@ impl Live {
     pub fn messages<'a>(&'a self, conn: &Connection) -> impl Iterator<Item = zbus::Message> + use<'a> {
         let mut stream = zbus::blocking::MessageIterator::from(conn);
         self.open.set(true);
+        let mut bad = 0u32;
         std::iter::from_fn(move || {
             loop {
                 match stream.next()? {
                     Ok(msg) => {
+                        bad = 0;
                         self.seen.set(self.seen.get() + 1);
                         return Some(msg);
                     }
                     Err(zbus::Error::InputOutput(_)) => return None,
-                    Err(e) => crate::log::warn("dbus-message-skipped", &[("worker", self.worker), ("error", &e.to_string())]),
+                    Err(e) => {
+                        crate::log::warn("dbus-message-skipped", &[("worker", self.worker), ("error", &e.to_string())]);
+                        // one unreadable message is skipped; a stream of nothing else is a broken connection: the session ends and a
+                        // new one is made, as after a lost bus
+                        bad += 1;
+                        if bad >= MAX_BAD {
+                            return None;
+                        }
+                    }
                 }
             }
         })
@@ -90,6 +100,9 @@ impl Live {
         self.seen.set(self.seen.get() + n);
     }
 }
+
+/// So many unreadable messages in a row end a session.
+const MAX_BAD: u32 = 100;
 
 /// Two sessions in a row that lived shorter than this mean there is no bus to hold on to.
 const SHORT_SESSION: std::time::Duration = std::time::Duration::from_secs(2);

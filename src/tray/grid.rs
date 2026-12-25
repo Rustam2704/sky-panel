@@ -305,7 +305,7 @@ impl Grid {
         if self.pressed == Some(cell) {
             fill_round(pm, px(x), px(y), px(x + w) - px(x), px(y + h) - px(y), RADIUS * dpr, (look.light.0, look.light.1, look.light.2), 0.35);
         } else if self.hover == Some(cell) {
-            fill_round(pm, px(x), px(y), px(x + w) - px(x), px(y + h) - px(y), RADIUS * dpr, (look.light.0, look.light.1, look.light.2), 0.22);
+            fill_round(pm, px(x), px(y), px(x + w) - px(x), px(y + h) - px(y), RADIUS * dpr, (look.light.0, look.light.1, look.light.2), super::menu::HOVER);
         }
         let icon_px = px(ICON) as u32;
         let Some(item) = items.get(key) else { return };

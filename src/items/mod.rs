@@ -108,6 +108,12 @@ pub trait Item {
         None
     }
 
+    /// The pointer came over the item or left it (`Effect::Hover`; unlike the light, an open popup of the item does not count): for an
+    /// item with a look of its own under the pointer. Answers with the device rectangle that looks different now.
+    fn set_hover(&mut self, _hover: bool) -> Option<IRect> {
+        None
+    }
+
     /// The item shows the wall clock and wants the second tick.
     fn wants_clock(&self) -> bool {
         false

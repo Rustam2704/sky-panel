@@ -23,6 +23,9 @@ AbstractKickoffItemDelegate {
     id: root
 
     property bool compact: Plasmoid.configuration.compactMode
+    // A picture of this package in place of the model's icon; as a mask it is drawn in the text colour, like the symbolic ones.
+    property url ownIcon
+    property bool ownIconIsMask: true
 
     leftPadding: KickoffSingleton.listItemMetrics.margins.left
         + (mirrored ? KickoffSingleton.fontMetrics.descent : 0)
@@ -53,7 +56,8 @@ AbstractKickoffItemDelegate {
 
             animated: false
             selected: root.iconAndLabelsShouldlookSelected
-            source: root.removalPlaceholderActive ? "list-remove" : (root.decoration || root.icon.name || root.icon.source)
+            isMask: root.ownIcon.toString() !== "" && root.ownIconIsMask && !root.removalPlaceholderActive
+            source: root.removalPlaceholderActive ? "list-remove" : (root.ownIcon.toString() || root.decoration || root.icon.name || root.icon.source)
         }
 
         Item {

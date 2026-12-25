@@ -11,7 +11,7 @@
 //! | apple | `invokeShortcut("activate application launcher")` | IND:244-250, INP-005 |
 //! | launcher | `runApp(applications:<appId>.desktop)` via runapp | INP-006, M12 |
 //! | command | `runapp::shell(text)` | INP-007 |
-//! | layout | `org.kde.keyboard` `switchToNextLayout` | INP-008 |
+//! | layout | the language menu; the wheel: `org.kde.keyboard` `switchToNextLayout` / `switchToPreviousLayout` | INP-008 |
 //! | wifi | the panel's network menu window | INP-013 |
 //! | ping / weather / clock / date / power / battery / audio | the panel's own menu window of that kind | INP-010..INP-014, D-1 |
 //! | cpu / memory / gpu | `runapp::command(btop())` | INP-015, M12 |
@@ -38,7 +38,6 @@ pub enum Do {
     Launcher,
     Wifi,
     Own(MenuKind),
-    SwitchLayout,
     /// A desktop application by id (`applications:<id>` URL); the caller launches via runapp.
     App(String),
     /// A process by argv (M12); the caller launches via runapp.
@@ -54,7 +53,6 @@ impl Do {
             Do::Launcher => "launcher",
             Do::Wifi => "wifi-menu",
             Do::Own(_) => "own-menu",
-            Do::SwitchLayout => "layout",
             Do::App(_) => "app",
             Do::Spawn(_) => "spawn",
             Do::Shell(_) => "shell",
@@ -91,7 +89,7 @@ pub fn resolve(kind: &str, button: Button, target: &Target) -> Do {
             Some(c) if !c.is_empty() => Do::Shell(c.to_string()),
             _ => Do::Nothing,
         },
-        "layout" => Do::SwitchLayout,
+        "layout" => Do::Own(MenuKind::Language),
         "wifi" => Do::Wifi,
         "ping" => Do::Own(MenuKind::Ping),
         "weather" => Do::Own(MenuKind::Weather),
@@ -119,7 +117,9 @@ pub trait Sink {
     /// The stock launcher.
     fn launcher(&self);
     fn volume(&self, steps: f64);
-    fn switch_layout(&self);
+    /// The layout after (`next`) or before the one in force.
+    fn switch_layout(&self, next: bool);
+    fn set_layout(&self, index: u32);
 }
 
 fn targets_of(items: &[EffItem]) -> HashMap<String, Target> {
@@ -131,6 +131,25 @@ pub struct Actions<S: Sink = Bus> {
     targets: HashMap<String, Target>,
     sink: S,
     wheel_delta: Cell<f64>,
+    /// the wheel over the layout item, its whole notches
+    layout_notches: Cell<Notches>,
+}
+
+/// Whole notches out of the fractions a touchpad or a fine wheel sends; what is left waits for the next event.
+#[derive(Debug, Default)]
+pub struct Notches(f64);
+
+impl Notches {
+    pub fn take(&mut self, steps: f64) -> i32 {
+        const EPSILON: f64 = 1e-7;
+        if !steps.is_finite() { return 0; }
+        // a turn back starts at once
+        if self.0 * steps < 0.0 { self.0 = 0.0; }
+        self.0 += steps;
+        let whole = (self.0 + EPSILON.copysign(self.0)).trunc();
+        self.0 -= whole;
+        whole as i32
+    }
 }
 
 impl Actions<Bus> {
@@ -142,7 +161,7 @@ impl Actions<Bus> {
 
 impl<S: Sink> Actions<S> {
     pub fn with_sink(items: &[EffItem], sink: S) -> Actions<S> {
-        Actions { targets: targets_of(items), sink, wheel_delta: Cell::new(0.0) }
+        Actions { targets: targets_of(items), sink, wheel_delta: Cell::new(0.0), layout_notches: Cell::default() }
     }
 
     /// F5a: the click targets of a changed `panel.json` (every row of the new effective list); the sink and its threads stay.
@@ -174,18 +193,15 @@ impl<S: Sink> Actions<S> {
                 }
                 log::info("action", &item);
             }
-            Do::SwitchLayout => {
-                log::info("action", &item);
-                self.sink.switch_layout();
-            }
             Do::App(id) => {
                 log::info("action", &[item[0], item[1], item[2], ("app", id)]);
             }
             Do::Spawn(argv) => {
-                log::info("action", &[item[0], item[1], item[2], ("argv", &argv.join(" "))]);
+                log::info("action", &[item[0], item[1], item[2], ("program", argv.first().map_or("", String::as_str))]);
             }
-            Do::Shell(text) => {
-                log::info("action", &[item[0], item[1], item[2], ("command", text)]);
+            // the text of a configured command may hold anything (a token, a path): the journal gets the item only
+            Do::Shell(_) => {
+                log::info("action", &[item[0], item[1], item[2], ("command", "configured")]);
             }
         }
         what
@@ -196,6 +212,7 @@ impl<S: Sink> Actions<S> {
     /// Fractional steps are accumulated until the absolute magnitude reaches or exceeds 1.0 step,
     /// dispatching a volume shortcut and decrementing by 1.0 step per action.
     pub fn wheel(&self, kind: &str, steps: f64) {
+        if kind == "layout" { return self.wheel_layout(steps); }
         if kind != "audio" || steps.is_nan() || !steps.is_finite() || steps == 0.0 {
             return;
         }
@@ -203,7 +220,8 @@ impl<S: Sink> Actions<S> {
         if delta.is_nan() || !delta.is_finite() {
             delta = 0.0;
         }
-        delta += steps;
+        // one event is one hand movement: a broken device cannot queue thousands of volume steps (20 are the whole range)
+        delta = (delta + steps).clamp(-20.0, 20.0);
         const EPSILON: f64 = 1e-7;
         while delta >= 1.0 - EPSILON {
             delta -= 1.0;
@@ -226,6 +244,24 @@ impl<S: Sink> Actions<S> {
             }
         }
         self.wheel_delta.set(delta);
+    }
+
+    /// The wheel over the layout item: away from the user the previous layout, towards the user the next one, a layout a notch.
+    /// The calls are relative, so notches that come before KWin's answer are not lost.
+    fn wheel_layout(&self, steps: f64) {
+        let mut notches = self.layout_notches.take();
+        let whole = notches.take(steps);
+        self.layout_notches.set(notches);
+        for _ in 0..whole.unsigned_abs() {
+            log::info("action", &[("item", "layout"), ("do", if whole < 0 { "next-layout" } else { "previous-layout" })]);
+            self.sink.switch_layout(whole < 0);
+        }
+    }
+
+    /// The language menu's choice.
+    pub fn set_layout(&self, index: u32) {
+        log::info("action", &[("item", "layout"), ("do", "set-layout"), ("index", &index.to_string())]);
+        self.sink.set_layout(index);
     }
 
     pub fn sink(&self) -> &S {
@@ -280,8 +316,13 @@ impl Sink for Bus {
         }
     }
 
-    fn switch_layout(&self) {
-        self.warn_call("layout-switch", keyboard::NAME, keyboard::PATH, keyboard::IFACE, "switchToNextLayout", &());
+    fn switch_layout(&self, next: bool) {
+        let member = if next { "switchToNextLayout" } else { "switchToPreviousLayout" };
+        self.warn_call("layout-switch", keyboard::NAME, keyboard::PATH, keyboard::IFACE, member, &());
+    }
+
+    fn set_layout(&self, index: u32) {
+        self.warn_call("layout-set", keyboard::NAME, keyboard::PATH, keyboard::IFACE, "setLayout", &(index,));
     }
 }
 
@@ -310,7 +351,7 @@ mod tests {
             ("weather", Do::Own(MenuKind::Weather)),
             ("battery", Do::Own(MenuKind::Power)),
             ("audio", Do::Own(MenuKind::Audio)),
-            ("layout", Do::SwitchLayout),
+            ("layout", Do::Own(MenuKind::Language)),
             ("date", Do::Own(MenuKind::Calendar)),
             ("clock", Do::Own(MenuKind::Time)),
             ("power", Do::Own(MenuKind::Session)),
@@ -351,8 +392,11 @@ mod tests {
         fn volume(&self, steps: f64) {
             self.0.borrow_mut().push(format!("volume {steps}"));
         }
-        fn switch_layout(&self) {
-            self.0.borrow_mut().push("layout".into());
+        fn switch_layout(&self, next: bool) {
+            self.0.borrow_mut().push(if next { "next layout" } else { "previous layout" }.into());
+        }
+        fn set_layout(&self, index: u32) {
+            self.0.borrow_mut().push(format!("layout {index}"));
         }
     }
 
@@ -426,11 +470,23 @@ mod tests {
         assert_eq!(a.click(&click("files", "launcher", L)), Do::App("org.kde.dolphin.desktop".into()));
         assert_eq!(a.click(&click("note", "command", L)), Do::Shell("touch /tmp/x".into()));
         assert_eq!(a.click(&click("cpu", "cpu", L)), Do::Spawn(btop()));
-        assert_eq!(a.click(&click("layout", "layout", L)), Do::SwitchLayout);
+        assert_eq!(a.click(&click("layout", "layout", L)), Do::Own(MenuKind::Language));
         assert_eq!(a.click(&click("gpu", "gpu", L)), Do::Spawn(btop()));
         assert_eq!(a.click(&click("telegram", "telegram", Button::Right)), Do::Nothing);
-        // only the layout switch goes through the sink; app/spawn/shell do not
-        assert_eq!(*rec.0.borrow(), ["layout"]);
+        // none of them goes through the sink
+        assert!(rec.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_wheel_over_the_layout_item_switches_a_layout_a_notch() {
+        let rec = Rec::default();
+        let a = actions(&rec);
+        a.wheel("layout", -1.0);
+        a.wheel("layout", -0.5);
+        a.wheel("layout", -0.5);
+        a.wheel("layout", 1.0);
+        a.set_layout(2);
+        assert_eq!(*rec.0.borrow(), ["next layout", "next layout", "previous layout", "layout 2"]);
     }
 
     // parity: INP-025 (a menu kind whose slot has no anchor opens nothing instead of a menu at 0,0)
@@ -439,6 +495,13 @@ mod tests {
         let rec = Rec::default();
         assert_eq!(actions(&rec).click(&Click { anchor_x: None, ..click("wifi", "wifi", L) }), Do::Nothing);
         assert!(rec.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn notches_come_whole_and_a_turn_back_starts_at_once() {
+        let mut n = Notches::default();
+        assert_eq!([0.4, 0.4, 0.2, 2.5, -0.5, -0.5].map(|s| n.take(s)), [0, 0, 1, 2, 0, -1]);
+        assert_eq!(n.take(f64::NAN), 0);
     }
 
     // parity: INP-016 INP-017 (one call per full step for audio, by sign; none for 0; other items take no wheel)

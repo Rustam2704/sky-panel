@@ -1,5 +1,5 @@
 //! What the network menu shows and where: the owner's menu of `netmenu.py` `build_popup` (two tabs and the settings gear;
-//! the Wi-Fi page: the state with its rescan and switch, the list of networks, airplane mode, the hotspot, "Other network…"),
+//! the Wi-Fi page: the state with its rescan and switch, the list of networks, airplane mode and the hotspot as two picture buttons),
 //! with the three things the Python menu could not do: a row says what its network is doing, the key of a new network is typed
 //! in the row's own line, and the network in use can be left.
 //!
@@ -7,8 +7,8 @@
 //! and its click target cannot disagree.
 
 
-use super::kit::scale::{BUTTON, BUTTON_TEXT_INSET, GAP, GROUP, INSET, OPTICAL, PAD, ROW, ROW2};
-use super::kit::{ButtonKind, R, RowIcon, inside, row_plate};
+use super::kit::scale::{BUTTON, BUTTON_TEXT_INSET, GAP, GROUP, INSET, OPTICAL, PAD, ROW, ROW2, STATE_BUTTON};
+use super::kit::{ButtonKind, Hint, R, RowIcon, inside, row_plate};
 use super::{Edit, Expanded};
 use crate::data::bluetooth_menu::{BtPrompt, BtSnapshot, BtStatus, ReceiveMode};
 use crate::data::strings::Strings;
@@ -21,11 +21,12 @@ pub const WIDTH: i32 = 400;
 const W: f64 = WIDTH as f64;
 /// The width of the text column (the first column starts at `PAD`, the last ends at `W - PAD`).
 const INNER: f64 = W - 2.0 * PAD;
-/// The list shows this much at most, then scrolls (a bit more than five networks, the one in use being two lines).
-const LIST_MAX: f64 = 250.0;
-/// The page tabs: a tab's text starts `INSET` inside its box, the first tab's text on the column (x = PAD); the box is the text and
-/// room for the longest translation.
-const TAB_W: [f64; 2] = [72.0, 100.0];
+/// The list shows this much at most, then scrolls (the network in use, two lines high, and three more, or two that say why
+/// they failed; three devices).
+const LIST_MAX: f64 = 176.0;
+/// The width of a picture button of the footer, and the gap between the buttons and the line beside them.
+const STATE_W: f64 = 48.0;
+const STATE_TEXT_GAP: f64 = 12.0;
 /// The switch (kit: 40 x 22 at the right edge of its box); the box is as high as a button, so it is as easy to hit.
 const SWITCH: (f64, f64) = (40.0, BUTTON);
 /// A network's plate with its key field: the name's line (`ROW`), the field under it, a margin.
@@ -43,11 +44,9 @@ pub const ICON_CONNECT: &str = "go-next-symbolic";
 pub const ICON_DISCONNECT: &str = "network-disconnect-symbolic";
 pub const ICON_REFRESH: &str = "view-refresh-symbolic";
 pub const ICON_GEAR: &str = "preferences-system-symbolic";
-/// The Wi-Fi page's text column starts this far right of `PAD`: the icon column (a network's signal, the airplane, the hotspot)
+/// The Wi-Fi page's text column starts this far right of `PAD`: the icon column (a network's signal)
 /// stands before it, as the Bluetooth page's device icons do (owner 17.12: one column).
 pub const TEXT: f64 = 28.0;
-/// The width of the hit area of the ghost button at the page's foot ("Other network…"); it is drawn as wide as its text.
-const WIDE_GHOST: f64 = 160.0;
 /// The box of a ghost button at the right end of a row (Forget, Pair): its text ends on the column, the box reaches
 /// `BUTTON_TEXT_INSET` past it; the width holds the longest translation.
 const GHOST_RIGHT_W: f64 = 96.0;
@@ -58,6 +57,9 @@ pub enum Tab {
     Wifi,
     Bluetooth,
 }
+
+/// The pages and their words (the same in every language).
+pub const PAGES: [(Tab, &str); 2] = [(Tab::Wifi, "Wi-Fi"), (Tab::Bluetooth, "Bluetooth")];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -72,7 +74,6 @@ pub enum Hit {
     Rescan,
     Airplane,
     Hotspot,
-    Other,
     BtSwitch,
     BtRefresh,
     BtReceive(ReceiveMode),
@@ -99,11 +100,10 @@ impl Hit {
     }
 }
 
-/// Where a button's text stands: centred in its box, or on the column's left or right edge.
+/// Where a button's text stands: centred in its box, or on the column's right edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Centre,
-    Left,
     Right,
 }
 
@@ -120,19 +120,18 @@ pub enum Tone {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
-    /// A tab of the page switch, or a choice of a row of choices: no fill; the chosen one has foreground text and a 2 px light line
-    /// under it, the others secondary text. `align`: `Left` starts the text `INSET` inside the box (the page tabs), `Right` ends it on the box's right edge (the last of a row of choices, so its text ends on the column).
+    /// A page of the menu: its word in the middle of the box (both boxes have one size), no fill; the open one has foreground text and
+    /// a 2 px light line under it, the other secondary text.
+    Page { label: String, checked: bool },
+    /// A choice of a row of choices, drawn as the pages are, the pad hugging the word; `Right` ends the text on the box's right edge
+    /// (the last choice, so its text ends on the column).
     Tab { label: String, checked: bool, align: Side },
     /// `kit::icon_button`: a borderless 32 x 32 hit area with an icon (settings, refresh, the eye, connect, disconnect).
     IconButton { icon: &'static str, enabled: bool },
     /// One line of text: BODY, or CAPTION when `small`.
     Label { text: String, tone: Tone, small: bool },
-    /// A name over its explanation (the caption is secondary text, and may be empty: the title is then centred); `big` is
-    /// a TITLE, otherwise a BODY.
-    Head { title: String, caption: String, big: bool },
     Switch { on: bool, enabled: bool },
-    /// `kit::text_button`; a ghost button writes its text from the column's left edge (`left`, the box starts `BUTTON_TEXT_INSET`
-    /// before it) or ending on the right column (`right`), not centred in `rect`.
+    /// `kit::text_button`; a ghost button may write its text ending on the right column (`Right`), not centred in `rect`.
     Button { label: String, kind: ButtonKind, enabled: bool, align: Side },
     /// The code of a pairing question: its words in CAPTION over the number in VALUE.
     Code { caption: String, value: String },
@@ -142,8 +141,8 @@ pub enum Draw {
     /// field).
     /// `bars` is how many arcs of its signal glyph are lit, in the icon column before the name.
     Net { name: String, caption: String, caption_tone: Tone, third: String, chosen: bool, right: String, tone: Tone, lock: bool, reserve: f64, top: f64, bars: u8 },
-    /// A row's picture in the icon column (airplane mode, the hotspot): the chosen one or the panel's glyph.
-    Picture(RowIcon),
+    /// A picture button (airplane mode, the hotspot): the chosen picture or the panel's glyph, struck through while it is off.
+    State { icon: RowIcon, on: bool, enabled: bool },
     /// A Bluetooth device on a row plate: its icon, name, and its state under the name (the connected one is the chosen row);
     /// `reserve` is the width of what lies at the right end of the row (the forget button), kept clear of the name.
     Device { icon: String, name: String, state: String, tone: Tone, connected: bool, reserve: f64 },
@@ -170,6 +169,10 @@ pub struct Scene {
     /// Height of all rows.
     pub content: f64,
     pub scroll: f64,
+    /// The pairing question at the page's foot.
+    pub prompt: Option<R>,
+    /// The name and the state of the picture buttons, which have no words of their own.
+    pub names: Vec<(Hit, String, String)>,
 }
 
 impl Scene {
@@ -189,20 +192,30 @@ impl Scene {
         self.rows.iter().rev().find(|i| i.hit.is_some() && inside(i.rect, q)).and_then(|i| i.hit.clone())
     }
 
-    /// The tops of the list's units (a network with what belongs to it, a device).
-    fn unit_tops(&self) -> Vec<f64> {
-        self.rows.iter().filter(|i| matches!(i.draw, Draw::Net { .. } | Draw::Device { .. })).map(|i| i.rect.1).collect()
+    /// The hint of a picture button.
+    pub fn hint(&self, hit: &Hit) -> Option<Hint> {
+        let (_, title, note) = self.names.iter().find(|(named, ..)| named == hit)?;
+        let rect = self.fixed.iter().find(|i| i.hit.as_ref() == Some(hit))?.rect;
+        Some(Hint { rect, title: title.clone(), note: note.clone() })
     }
 
-    /// The list's height: all of it up to [`LIST_MAX`], else up to the last whole row that fits, so the list ends on a row and
-    /// not in the middle of one.
-    pub fn list_fit(&self) -> f64 {
-        if self.content <= LIST_MAX {
+    /// The tops of the list's units: a network with what belongs to it, a device, the line about the whole list (it starts on the
+    /// column; a network's own line stands under its name).
+    fn unit_tops(&self) -> Vec<f64> {
+        self.rows.iter().filter(|i| matches!(i.draw, Draw::Net { .. } | Draw::Device { .. }) || matches!(i.draw, Draw::Label { .. }) && i.rect.0 == PAD).map(|i| i.rect.1).collect()
+    }
+
+    /// The list's height where the page has `room` for it: all of it up to [`LIST_MAX`], else up to the last whole row that fits,
+    /// so the list ends on a row and not in the middle of one. Where not even two rows fit (the ScreenPad) the list is whole and
+    /// the page scrolls instead (`menu_view`): one thing scrolls, never a list inside a page.
+    fn list_fit(&self, room: f64) -> f64 {
+        let tops = self.unit_tops();
+        let end = |n: usize| tops.get(n + 1).map_or(self.content, |next| next - GAP);
+        let most = LIST_MAX.min(room);
+        if self.content <= most || room < end(1) {
             return self.content;
         }
-        let tops = self.unit_tops();
-        let ends = (0..tops.len()).map(|n| tops.get(n + 1).map_or(self.content, |next| next - GAP));
-        ends.filter(|end| *end <= LIST_MAX + 0.01).fold(None, |best: Option<f64>, end| Some(best.map_or(end, |b| b.max(end)))).unwrap_or(LIST_MAX)
+        (0..tops.len()).map(end).filter(|end| *end <= most + 0.01).reduce(f64::max).unwrap_or(most)
     }
 
     /// Where the list scrolls to after `steps` of the wheel (a step down is negative): a wheel step is three rows, and the list
@@ -253,6 +266,12 @@ pub struct View<'a> {
     pub pin: &'a Edit,
     /// The Wi-Fi item's chosen pictures (`item.wifi.menu_icons`): slot key -> value.
     pub icons: &'a std::collections::BTreeMap<String, String>,
+    /// The control under the pointer (the hotspot's button says what it costs before it is pressed).
+    pub hover: Option<&'a Hit>,
+    /// The greatest height of the window (`menu_view::limit`).
+    pub limit: i32,
+    /// The width of both page tabs: the wider word's, measured by the menu with its font.
+    pub tab_width: f64,
 }
 
 /// Is this network one the list shows: in range, or doing something.
@@ -309,33 +328,13 @@ fn caption(text: String, rect: R) -> Item {
     Item { rect, draw: Draw::Label { text, tone: Tone::Secondary, small: true }, hit: None }
 }
 
-fn head(title: &str, caption: String, big: bool, rect: R) -> Item {
-    Item { rect, draw: Draw::Head { title: title.to_string(), caption, big }, hit: None }
-}
-
 /// A switch whose box ends at `right`, vertically centred in a row of height `h` that starts at `y`.
 fn switch_at(right: f64, y: f64, h: f64, on: bool, enabled: bool, hit: Hit) -> Item {
     Item { rect: (right - SWITCH.0, y + (h - SWITCH.1) / 2.0, SWITCH.0, SWITCH.1), draw: Draw::Switch { on, enabled }, hit: enabled.then_some(hit) }
 }
 
-/// A switch at the right column of a row.
-fn row_switch(y: f64, h: f64, on: bool, enabled: bool, hit: Hit) -> Item {
-    switch_at(W - PAD, y, h, on, enabled, hit)
-}
-
-/// The room a head has beside the switch of its row (and what else sits left of the switch).
-fn head_width(beside: f64) -> f64 {
-    INNER - SWITCH.0 - beside
-}
-
 fn button(label: &str, kind: ButtonKind, rect: R, hit: Option<Hit>) -> Item {
     Item { rect, draw: Draw::Button { label: label.to_string(), kind, enabled: true, align: Side::Centre }, hit }
-}
-
-/// The ghost button at the page's foot: its text ends on the right column, under the switches' edge (owner 17.12); its rectangle
-/// reaches a button padding past it.
-fn ghost_foot(label: &str, y: f64, hit: Hit) -> Item {
-    Item { rect: (W - PAD + BUTTON_TEXT_INSET - WIDE_GHOST, y, WIDE_GHOST, BUTTON), draw: Draw::Button { label: label.to_string(), kind: ButtonKind::Ghost, enabled: true, align: Side::Right }, hit: Some(hit) }
 }
 
 /// A ghost button whose text ends on the right column, centred on a row of height `h` that starts at `y`.
@@ -404,9 +403,9 @@ fn hotspot_details(active: bool, name: &str, password: &str) -> Option<String> {
 pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     let mut scene = Scene { scroll: view.scroll, ..Scene::default() };
     let mut x = PAD - INSET;
-    for (i, (tab, name)) in [(Tab::Wifi, "Wi-Fi"), (Tab::Bluetooth, "Bluetooth")].into_iter().enumerate() {
-        scene.fixed.push(Item { rect: (x, PAD, TAB_W[i], BUTTON), draw: Draw::Tab { label: name.to_string(), checked: view.tab == tab, align: Side::Left }, hit: Some(Hit::Tab(tab)) });
-        x += TAB_W[i] + GAP;
+    for (tab, name) in PAGES {
+        scene.fixed.push(Item { rect: (x, PAD, view.tab_width, BUTTON), draw: Draw::Page { label: name.to_string(), checked: view.tab == tab }, hit: Some(Hit::Tab(tab)) });
+        x += view.tab_width + GAP;
     }
     scene.fixed.push(icon_button(ICON_GEAR, true, RIGHT_ICON_X, PAD, Some(Hit::Gear)));
     let bottom = match view.tab {
@@ -426,9 +425,10 @@ fn header_controls(scene: &mut Scene, refresh: (bool, Hit), switch: (bool, bool,
     scene.fixed.push(icon_button(ICON_REFRESH, refresh.0, refresh_x, PAD, refresh.0.then_some(refresh.1)));
 }
 
-/// Puts the list of `rows` (already in `scene.rows`, `content` high) at `y`, cut at a whole row; returns the y under it.
-fn place_list(scene: &mut Scene, y: f64) -> f64 {
-    let height = scene.list_fit();
+/// Puts the list of `rows` (already in `scene.rows`, `content` high) at `y`, in the height that `limit` and the `under` px below the
+/// list leave it; returns the y of what follows it.
+fn place_list(scene: &mut Scene, y: f64, under: f64, limit: i32) -> f64 {
+    let height = scene.list_fit(f64::from(limit) - y - under);
     if height <= 0.0 {
         return y;
     }
@@ -519,24 +519,31 @@ fn wifi_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
     }
     scene.content = (y - GAP).max(0.0);
 
-    // from the top down: the list, airplane mode, the hotspot, "Other network…"; GROUP between them
-    let mut y = place_list(scene, top);
-    // the airplane and the hotspot's waves are lit only while their switch is on (owner 17.12), an outline otherwise
-    let picture = |slot: Slot, auto: Glyph, y: f64, h: f64, on: bool| Item { rect: (PAD, y, TEXT - 8.0, h), draw: Draw::Picture(RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None, off: !on }), hit: None };
-    scene.fixed.push(picture(Slot::Airplane, Glyph::Airplane, y, ROW, snap.airplane == Some(true)));
-    scene.fixed.push(head(s.t("net.airplane"), String::new(), false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW)));
-    scene.fixed.push(row_switch(y, ROW, snap.airplane == Some(true), snap.airplane.is_some(), Hit::Airplane));
-    y += ROW + GAP;
-    if let Some(hotspot) = &snap.hotspot {
-        let hint = hotspot_details(hotspot.active, &hotspot.name, &hotspot.password)
-            .unwrap_or_else(|| s.t(if hotspot.client { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" }).to_string());
-        scene.fixed.push(picture(Slot::Hotspot, Glyph::Hotspot, y, ROW2, hotspot.active));
-        scene.fixed.push(head(s.t("net.hotspot"), hint, false, (PAD + TEXT, y, head_width(GAP) - TEXT, ROW2)));
-        scene.fixed.push(row_switch(y, ROW2, hotspot.active, hotspot.sensitive, Hit::Hotspot));
-        y += ROW2 + GAP;
+    let y = place_list(scene, top, GROUP + STATE_BUTTON + PAD, view.limit);
+    footer(view, s, scene, y, if !on || snap.switching.is_some() { &status } else { "" });
+    y + STATE_BUTTON
+}
+
+/// The two picture buttons at the page's foot, airplane mode and the hotspot, and what the hotspot costs beside them while it is on
+/// or under the pointer. `why` is the state of the radio that keeps a button from being used.
+fn footer(view: &View<'_>, s: &Strings, scene: &mut Scene, y: f64, why: &str) {
+    let snap = view.snapshot;
+    let mut x = PAD;
+    let mut state_button = |slot: Slot, auto: Glyph, on: bool, enabled: bool, hit: Hit, title: &str, details: Option<String>| {
+        let icon = RowIcon { chosen: view.icons.get(&slot.key()).cloned(), auto, badge: None, off: false };
+        scene.fixed.push(Item { rect: (x, y, STATE_W, STATE_BUTTON), draw: Draw::State { icon, on, enabled }, hit: Some(hit.clone()) });
+        let state = if enabled { s.t(if on { "power.hint.on" } else { "power.hint.off" }) } else { why };
+        scene.names.push((hit, title.to_string(), details.into_iter().chain((!state.is_empty()).then(|| state.to_string())).collect::<Vec<_>>().join("  ·  ")));
+        x += STATE_W + GAP;
+    };
+    state_button(Slot::Airplane, Glyph::Airplane, snap.airplane == Some(true), snap.airplane.is_some(), Hit::Airplane, s.t("net.airplane"), None);
+    let Some(hotspot) = &snap.hotspot else { return };
+    state_button(Slot::Hotspot, Glyph::Hotspot, hotspot.active, hotspot.sensitive, Hit::Hotspot, s.t("net.hotspot"), hotspot_details(hotspot.active, &hotspot.name, &hotspot.password));
+    if hotspot.active || view.hover == Some(&Hit::Hotspot) {
+        let words = s.t(if hotspot.client && !hotspot.active { "net.hotspot_client_hint" } else { "net.hotspot_off_hint" });
+        let left = x - GAP + STATE_TEXT_GAP;
+        scene.fixed.push(caption(words.to_string(), (left, y, W - PAD - left, STATE_BUTTON)));
     }
-    scene.fixed.push(ghost_foot(s.t("net.other"), y - GAP + GROUP, Hit::Other));
-    y - GAP + GROUP + BUTTON
 }
 
 /// The words of a pairing question and, when it has one, its number (shown big on its own line).
@@ -582,6 +589,7 @@ fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
     let can_scan = ready && bt.powered;
     header_controls(scene, (can_scan, Hit::BtRefresh), (bt.pending_power.unwrap_or(bt.powered) && ready, ready, Hit::BtSwitch));
     let state = bluetooth_status(bt, s);
+    let asked = bt.prompt.as_ref().map(|prompt| question(prompt, view.pin, s));
     let mut y = PAD + BUTTON + GROUP;
     // what is wrong with an adapter that works is a line above the list
     if can_scan && matches!(bt.status, BtStatus::Error(_) | BtStatus::AgentUnavailable) {
@@ -641,42 +649,52 @@ fn bluetooth_page(view: &View<'_>, s: &Strings, scene: &mut Scene) -> f64 {
             row_y += ROW + GAP;
         }
         scene.content = (row_y - GAP).max(0.0);
-        y = place_list(scene, y);
+        let under = asked.as_ref().map_or(PAD, |(_, height)| GROUP + height + PAD);
+        y = place_list(scene, y, under, view.limit);
     }
-    if let Some(prompt) = &bt.prompt {
-        let (confirm_w, cancel_w, pin_w) = (92.0, 80.0, 96.0);
-        let (words, number) = prompt_parts(prompt, s);
-        if let Some(number) = number {
-            // the code: its words over its number, the answer under it
-            scene.fixed.push(Item { rect: (PAD, y, INNER, CODE_H), draw: Draw::Code { caption: words.clone(), value: number }, hit: None });
-            y += CODE_H;
-            if !prompt.asks() {
-                return y;
-            }
-            y += GAP * 2.0;
-        } else if prompt.typed() {
-            // a typed answer has the question on a line of its own, the field and the buttons under it
-            scene.fixed.push(label(&words, (PAD, y, INNER, BUTTON)));
-            y += BUTTON + GAP;
-        }
-        // Confirm (the main answer) ends on the column, Cancel before it
-        let mut left = W - PAD;
-        if prompt.asks() {
-            left -= confirm_w;
-            scene.fixed.push(button(s.t("net.bt.confirm"), ButtonKind::Primary, (left, y, confirm_w, BUTTON), Some(Hit::BtConfirm)));
-            left -= GAP + cancel_w;
-            scene.fixed.push(button(s.t("net.cancel"), ButtonKind::Ghost, (left, y, cancel_w, BUTTON), Some(Hit::BtCancel)));
-        }
-        if prompt.typed() {
-            // the field takes what the buttons leave, with GAP * 2 between
-            scene.fixed.push(Item { rect: (PAD, y, (left - GAP * 2.0 - PAD).max(pin_w), BUTTON), draw: Draw::Entry { shown: view.pin.value.clone(), placeholder: String::new(), caret: view.pin.cursor }, hit: Some(Hit::BtPin) });
-        } else if matches!(prompt, BtPrompt::Allow) {
-            scene.fixed.push(label(&words, (PAD, y, (left - GAP - PAD).max(0.0), BUTTON)));
-        }
-        return y + BUTTON;
+    if let Some((items, height)) = asked {
+        scene.fixed.extend(items.into_iter().map(|i| Item { rect: (i.rect.0, i.rect.1 + y, i.rect.2, i.rect.3), ..i }));
+        scene.prompt = Some((PAD, y, INNER, height));
+        return y + height;
     }
     // the page ends where its last group does, without the gap that was left for a next one
     y - GROUP
+}
+
+/// The pairing agent's question, laid out from y = 0, and its height.
+fn question(prompt: &BtPrompt, pin: &Edit, s: &Strings) -> (Vec<Item>, f64) {
+    let (confirm_w, cancel_w, pin_w) = (92.0, 80.0, 96.0);
+    let (words, number) = prompt_parts(prompt, s);
+    let mut items = Vec::new();
+    let mut y = 0.0;
+    if let Some(number) = number {
+        // the code: its words over its number, the answer under it
+        items.push(Item { rect: (PAD, y, INNER, CODE_H), draw: Draw::Code { caption: words.clone(), value: number }, hit: None });
+        y += CODE_H;
+        if !prompt.asks() {
+            return (items, y);
+        }
+        y += GAP * 2.0;
+    } else if prompt.typed() {
+        // a typed answer has the question on a line of its own, the field and the buttons under it
+        items.push(label(&words, (PAD, y, INNER, BUTTON)));
+        y += BUTTON + GAP;
+    }
+    // Confirm (the main answer) ends on the column, Cancel before it
+    let mut left = W - PAD;
+    if prompt.asks() {
+        left -= confirm_w;
+        items.push(button(s.t("net.bt.confirm"), ButtonKind::Primary, (left, y, confirm_w, BUTTON), Some(Hit::BtConfirm)));
+        left -= GAP + cancel_w;
+        items.push(button(s.t("net.cancel"), ButtonKind::Ghost, (left, y, cancel_w, BUTTON), Some(Hit::BtCancel)));
+    }
+    if prompt.typed() {
+        // the field takes what the buttons leave, with GAP * 2 between
+        items.push(Item { rect: (PAD, y, (left - GAP * 2.0 - PAD).max(pin_w), BUTTON), draw: Draw::Entry { shown: pin.value.clone(), placeholder: String::new(), caret: pin.cursor }, hit: Some(Hit::BtPin) });
+    } else if matches!(prompt, BtPrompt::Allow) {
+        items.push(label(&words, (PAD, y, (left - GAP - PAD).max(0.0), BUTTON)));
+    }
+    (items, y + BUTTON)
 }
 
 #[cfg(test)]

@@ -347,6 +347,8 @@ pub struct DockItem {
     /// slots whose list / menu is open or that are dragged (keys), plus the hovered one
     open: Option<Key>,
     hover: Option<Key>,
+    /// the cell whose light `hover` is
+    hover_cell: Option<usize>,
     bounds: IRect,
     layer: Option<Pixmap>,
     paints: u32,
@@ -361,7 +363,7 @@ impl DockItem {
         // the icons overflow their slot by 8 % and the panel window clips them, not the applet
         let pad = 5.0;
         let bounds = IRect::covering(dock.x - pad, dock.y - pad, dock.w + 2.0 * pad, dock.h + 2.0 * pad, dpr).clip_to(size);
-        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), unity: UnityState::new(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, bounds, layer: None, paints: 0, slot_rects: Vec::new() }
+        DockItem { dock, settings, view, dpr, res, output, feed: DockFeed::default(), unity: UnityState::new(), rows: Vec::new(), states: Vec::new(), laid_out, open: None, hover: None, hover_cell: None, bounds, layer: None, paints: 0, slot_rects: Vec::new() }
     }
 
     pub fn rows(&self) -> &[TopRow] {
@@ -556,8 +558,15 @@ impl Item for DockItem {
     }
 
     fn set_lit_cell(&mut self, cell: usize, lit: bool) -> Option<IRect> {
-        let key = self.slot_rects.get(cell).and_then(|s| self.rows.iter().find(|r| r.index == s.row)).map(|r| r.key.clone())?;
-        let new = if lit { Some(key.clone()) } else if self.hover.as_ref() == Some(&key) { None } else { return None };
+        let new = if lit {
+            Some(self.slot_rects.get(cell).and_then(|s| self.rows.iter().find(|r| r.index == s.row)).map(|r| r.key.clone())?)
+        } else if self.hover_cell == Some(cell) {
+            // the pointer leaves the cell it lit, whoever stands there by now (the rows may have been put in another order meanwhile)
+            None
+        } else {
+            return None;
+        };
+        self.hover_cell = lit.then_some(cell);
         if self.hover == new {
             return None;
         }
@@ -820,5 +829,22 @@ mod tests {
         it.feed(&Feed::Dock(Box::new(feed)), 0);
         assert!(it.cells().is_none(), "the dock has no strip cells: `Scene::strip_cells` must not pick it up");
         assert_eq!(it.slot_rects().len(), 2, "the slot rectangles are kept from `select`");
+    }
+
+    #[test]
+    fn the_light_goes_out_when_the_rows_changed_places_under_the_pointer() {
+        let feed = |names: [&str; 2]| {
+            let mut feed = DockFeed::default();
+            feed.views.insert("Virtual-0".into(), names.iter().enumerate().map(|(i, n)| launcher(i, n)).collect());
+            Feed::Dock(Box::new(feed))
+        };
+        let res = Rc::new(DockResources::new(IconThemes::with_bases(vec![]), vec![], DockColours::from_theme("{}"), None));
+        let mut it = DockItem::new(Geometry { dock: LRect { x: 100.0, y: 4.0, w: 300.0, h: 39.0 }, view: View::Uniform(1.0), dpr: 1.0, size: (600, 47) }, Settings::new(1.0), res, Some("Virtual-0".into()), 2);
+        it.feed(&feed(["kitty", "firefox"]), 0);
+        assert!(it.set_lit_cell(0, true).is_some());
+        it.feed(&feed(["firefox", "kitty"]), 0);
+        assert!(it.set_lit_cell(1, false).is_none(), "a cell that is not the lit one");
+        assert!(it.set_lit_cell(0, false).is_some(), "the pointer left the cell");
+        assert_eq!(it.hover, None);
     }
 }

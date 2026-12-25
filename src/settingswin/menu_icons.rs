@@ -157,7 +157,7 @@ impl IconChooser {
     pub fn frame(&mut self, g: &mut Gui, win: Rect, strings: &Strings) -> (bool, Option<String>) {
         // a screen's row is offered the screen glyphs, the other rows the others: a glyph that cannot mean the row is no choice
         let screen = self.slot.starts_with("screen:");
-        let glyphs: Vec<Glyph> = Glyph::ALL.into_iter().filter(|g| g.is_screen() == screen).collect();
+        let glyphs: Vec<Glyph> = Glyph::ALL.into_iter().filter(|g| g.is_choice() && g.is_screen() == screen).collect();
         let grid_w = glyphs.len() as f64 * GLYPH_BOX + (glyphs.len() as f64 - 1.0) * GLYPH_GAP;
         let f = g.dialog_frame(win, (grid_w.max(DIALOG_MIN_W - 32.0) + 32.0, 250.0), &self.title);
         let x = f.x + 16.0;

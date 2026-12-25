@@ -15,6 +15,14 @@ pub fn inside(r: R, p: (f64, f64)) -> bool {
     p.0 >= r.0 && p.0 < r.0 + r.2 && p.1 >= r.1 && p.1 < r.1 + r.3
 }
 
+/// The light a control takes under the pointer and while it is pressed, over its own fill; all four are 1.5 times what they were
+/// until 18.12 (owner: brighter under the pointer in every menu).
+const HOVER: f64 = 0.15;
+const PRESSED: f64 = 0.30;
+/// The same for a control without a fill of its own (a row, an icon button).
+const PAD_HOVER: f64 = 0.12;
+const PAD_PRESSED: f64 = 0.24;
+
 fn inset(r: R, d: f64) -> R {
     (r.0 + d, r.1 + d, (r.2 - 2.0 * d).max(0.0), (r.3 - 2.0 * d).max(0.0))
 }
@@ -35,6 +43,24 @@ fn rounded(r: R, radius: f64, dpr: f64) -> Option<Path> {
     pb.cubic_to(x0, y0 + rad - k, x0 + rad - k, y0, x0 + rad, y0);
     pb.close();
     pb.finish()
+}
+
+/// Everything between the rectangle's bounds and its rounded shape (`FillRule::EvenOdd`): the corners.
+pub fn around(r: R, radius: f64, dpr: f64) -> Option<Path> {
+    let shape = rounded(r, radius, dpr)?;
+    let bounds = tiny_skia::Rect::from_ltrb((r.0 * dpr) as f32, (r.1 * dpr) as f32, ((r.0 + r.2) * dpr) as f32, ((r.1 + r.3) * dpr) as f32)?;
+    let mut pb = PathBuilder::new();
+    pb.push_rect(bounds);
+    pb.push_path(&shape);
+    pb.finish()
+}
+
+/// A 1 px border inside a rounded rectangle.
+pub fn outline(pm: &mut Pixmap, r: R, radius: f64, rgb: [u8; 3], dpr: f64) {
+    if let Some(path) = rounded(inset(r, 0.5), radius - 0.5, dpr) {
+        let stroke = Stroke { width: dpr as f32, ..Stroke::default() };
+        pm.stroke_path(&path, &paint_of(rgb, 1.0, false), &stroke, Transform::identity(), None);
+    }
 }
 
 fn paint_of(rgb: [u8; 3], alpha: f64, replace: bool) -> Paint<'static> {
@@ -83,7 +109,7 @@ pub fn control(pm: &mut Pixmap, r: R, radius: f64, background: [u8; 3], look: Lo
         pm.fill_path(&path, &paint_of(background, opacity, false), FillRule::Winding, Transform::identity(), None);
     }
     if look.enabled && (look.hover || look.pressed) {
-        fill(pm, inset(r, 1.0), radius - 1.0, sky.light, if look.pressed { 0.20 } else { 0.10 }, dpr);
+        fill(pm, inset(r, 1.0), radius - 1.0, sky.light, if look.pressed { PRESSED } else { HOVER }, dpr);
     }
 }
 
@@ -91,7 +117,7 @@ pub fn control(pm: &mut Pixmap, r: R, radius: f64, background: [u8; 3], look: Lo
 pub fn pad(pm: &mut Pixmap, r: R, radius: f64, look: Look, sky: &Sky, dpr: f64) {
     if !look.enabled { return; }
     if look.hover || look.pressed {
-        fill(pm, r, radius, sky.light, if look.pressed { 0.16 } else { 0.08 }, dpr);
+        fill(pm, r, radius, sky.light, if look.pressed { PAD_PRESSED } else { PAD_HOVER }, dpr);
     }
     if look.focus && let Some(path) = rounded(inset(r, 0.5), radius - 0.5, dpr) {
         let stroke = Stroke { width: dpr as f32, ..Stroke::default() };
@@ -259,6 +285,9 @@ pub mod scale {
     pub const ROW2: f64 = 48.0;
     /// A button's height; a square icon button is `BUTTON x BUTTON`.
     pub const BUTTON: f64 = 32.0;
+    /// A picture button with two states (a touch surface, the airplane) or one of several (the power modes), and its picture.
+    pub const STATE_BUTTON: f64 = 40.0;
+    pub const STATE_ICON: f64 = 24.0;
     /// An icon inside a row or a button.
     pub const ICON: f64 = 20.0;
     /// Corner radius of rows, buttons and fields.
@@ -284,8 +313,13 @@ pub fn secondary(sky: &Sky) -> [u8; 3] {
 
 /// A chosen row: an accent tint and a 3 px accent bar at its left edge, so the text keeps its own colours.
 pub fn chosen_row(pm: &mut Pixmap, r: R, sky: &Sky, dpr: f64) {
-    fill(pm, r, scale::RADIUS, sky.accent, scale::CHOSEN_ALPHA, dpr);
-    fill(pm, (r.0, r.1 + 6.0, 3.0, (r.3 - 12.0).max(0.0)), 1.5, sky.light, 1.0, dpr);
+    tinted_row(pm, r, sky.accent, scale::CHOSEN_ALPHA, sky.light, dpr);
+}
+
+/// A chosen row in colours of its own: the tint and the mark at its left edge.
+pub fn tinted_row(pm: &mut Pixmap, r: R, tint: [u8; 3], alpha: f64, mark: [u8; 3], dpr: f64) {
+    fill(pm, r, scale::RADIUS, tint, alpha, dpr);
+    fill(pm, (r.0, r.1 + 6.0, 3.0, (r.3 - 12.0).max(0.0)), 1.5, mark, 1.0, dpr);
 }
 
 /// The plate of a list row in a menu `menu_width` wide: from `PAD - INSET` to `menu_width - PAD + INSET`, so the text inside it
@@ -322,7 +356,7 @@ pub fn text_button(ui: &mut Ui, pm: &mut Pixmap, r: R, label: &str, kind: Button
         fill(pm, r, scale::RADIUS, rgb, rest_alpha * opacity, dpr);
     }
     if look.enabled && (look.hover || look.pressed) {
-        fill(pm, r, scale::RADIUS, tint, if look.pressed { 0.20 } else { 0.10 }, dpr);
+        fill(pm, r, scale::RADIUS, tint, if look.pressed { PRESSED } else { HOVER }, dpr);
     }
     pad(pm, r, scale::RADIUS, Look { hover: false, pressed: false, ..look }, &sky, dpr);
     let colour = match kind {
@@ -348,6 +382,138 @@ pub fn icon_button(ui: &mut Ui, pm: &mut Pixmap, r: R, theme: Option<&str>, name
     icon_faded(ui, pm, theme, name, r, scale::ICON as u32, if look.enabled { 1.0 } else { 0.5 }, dpr);
 }
 
+/// What a picture button says at rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plate {
+    Off,
+    /// Switched on, or the chosen one of several: the accent tint and a lamp at the bottom.
+    On,
+    /// Not chosen, but what runs now (the mode Auto picked): a dashed ring.
+    Runs,
+}
+
+/// The plate of a picture button; the picture goes over it ([`state_picture`]).
+pub fn plate(pm: &mut Pixmap, r: R, plate: Plate, look: Look, sky: &Sky, dpr: f64) {
+    let opacity = if look.enabled { 1.0 } else { 0.5 };
+    if plate == Plate::On {
+        fill(pm, r, scale::RADIUS, sky.accent, scale::CHOSEN_ALPHA * opacity, dpr);
+        outline_faded(pm, r, scale::RADIUS, sky.accent, 0.7 * opacity, None, dpr);
+        fill(pm, (r.0 + r.2 / 2.0 - 9.0, r.1 + r.3 - 5.0, 18.0, 3.0), 1.5, sky.light, opacity, dpr);
+    } else {
+        fill(pm, r, scale::RADIUS, sky.light, 0.03, dpr);
+        outline_faded(pm, r, scale::RADIUS, sky.border, opacity, None, dpr);
+    }
+    if plate == Plate::Runs {
+        outline_faded(pm, inset(r, 2.0), scale::RADIUS - 2.0, sky.light, 0.8 * opacity, Some([3.0, 3.0]), dpr);
+    }
+    pad(pm, r, scale::RADIUS, look, sky, dpr);
+}
+
+fn outline_faded(pm: &mut Pixmap, r: R, radius: f64, rgb: [u8; 3], opacity: f64, dash: Option<[f64; 2]>, dpr: f64) {
+    if let Some(path) = rounded(inset(r, 0.5), radius - 0.5, dpr) {
+        let dash = dash.and_then(|d| tiny_skia::StrokeDash::new(d.map(|v| (v * dpr) as f32).to_vec(), 0.0));
+        let stroke = Stroke { width: dpr as f32, dash, ..Stroke::default() };
+        pm.stroke_path(&path, &paint_of(rgb, opacity, false), &stroke, Transform::identity(), None);
+    }
+}
+
+/// How a picture stands on its [`plate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lit {
+    /// In its own colours.
+    On,
+    /// In the secondary colour (one of several that is not chosen).
+    Dim,
+    /// In the secondary colour and struck through (a switch that is off).
+    Struck,
+}
+
+/// A row's picture at [`scale::STATE_ICON`] px centred in `r`.
+pub fn state_picture(ui: &mut Ui, pm: &mut Pixmap, r: R, icon: &RowIcon, lit: Lit, opacity: f32, dpr: f64) {
+    let pal = menu_palette(&ui.sky);
+    let size = scale::STATE_ICON;
+    let Some((mut picture, glyph)) = resolve_picture(ui, (icon.chosen.as_deref(), false), icon.auto, size as u32, dpr) else { return };
+    if let Some(badge) = icon.badge { picture = menu_icons::with_badge(picture, badge, glyph, &pal); }
+    if lit != Lit::On { recolour(&mut picture, pal.secondary); }
+    if lit == Lit::Struck { strike(&mut picture, pal.secondary); }
+    let x = (r.0 + (r.2 - size) / 2.0) * dpr;
+    let y = (r.1 + (r.3 - size) / 2.0) * dpr;
+    pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
+}
+
+/// The picture's shape in one colour.
+fn recolour(picture: &mut Pixmap, rgb: [u8; 3]) {
+    for px in picture.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+        let alpha = u16::from(px[3]);
+        for (channel, value) in px.iter_mut().zip(rgb) {
+            *channel = (u16::from(value) * alpha / 255) as u8;
+        }
+    }
+}
+
+/// A line from the lower left to the upper right corner with a gap around it, so it reads over a filled picture too.
+fn strike(picture: &mut Pixmap, rgb: [u8; 3]) {
+    let unit = picture.width() as f32 / 64.0;
+    let mut pb = PathBuilder::new();
+    pb.move_to(9.0 * unit, 55.0 * unit);
+    pb.line_to(55.0 * unit, 9.0 * unit);
+    let Some(path) = pb.finish() else { return };
+    let line = |width: f32| Stroke { width: width * unit, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() };
+    let clear = Paint { blend_mode: BlendMode::Clear, anti_alias: true, ..Paint::default() };
+    picture.stroke_path(&path, &clear, &line(13.0), Transform::identity(), None);
+    picture.stroke_path(&path, &paint_of(rgb, 1.0, false), &line(4.5), Transform::identity(), None);
+}
+
+/// The name of the control under the pointer, and what it does: a picture button has no words of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hint { pub rect: R, pub title: String, pub note: String }
+
+/// The hint of the control at `r` in a menu `window` wide and high: over the control, or under it where the room over it is
+/// too small; it never leaves the menu.
+pub fn hint(ui: &mut Ui, pm: &mut Pixmap, window: (f64, f64), r: R, title: &str, note: &str, dpr: f64) {
+    const EDGE: f64 = 6.0;
+    const SIDE: f64 = 12.0;
+    const TOP: f64 = 7.0;
+    const AWAY: f64 = 8.0;
+    let sky = ui.sky.clone();
+    let title_style = style(ui, scale::BODY_PT, sky.foreground, dpr);
+    let note_style = style(ui, scale::CAPTION_PT, secondary(&sky), dpr);
+    let most = window.0 - 2.0 * (EDGE + SIDE);
+    let mut lines = vec![(fit(ui, title, &title_style, most), true)];
+    lines.extend(wrap(ui, note, &note_style, most).into_iter().map(|l| (l, false)));
+    let (mut width, mut height) = (0.0_f64, 2.0 * TOP);
+    for (line, first) in &lines {
+        width = width.max(ui.shape(line, if *first { &title_style } else { &note_style }).width);
+        height += if *first { 18.0 } else { 15.0 };
+    }
+    let width = width.ceil() + 2.0 * SIDE;
+    let x = (r.0 + (r.2 - width) / 2.0).clamp(EDGE, (window.0 - EDGE - width).max(EDGE));
+    let over = r.1 - AWAY - height;
+    let under = r.1 + r.3 + AWAY;
+    let above = over >= EDGE || under + height > window.1 - EDGE && over > window.1 - under - height;
+    let y = if above { over } else { under }.clamp(EDGE, (window.1 - EDGE - height).max(EDGE));
+    boxed(pm, (x, y, width, height), scale::RADIUS, sky.surface_raised, 1.0, sky.muted, dpr);
+    let mut line_y = y + TOP;
+    for (line, first) in &lines {
+        let h = if *first { 18.0 } else { 15.0 };
+        text(ui, pm, line, (x + SIDE, line_y, width - 2.0 * SIDE + 1.0, h), Align::Left, if *first { &title_style } else { &note_style });
+        line_y += h;
+    }
+}
+
+/// `text` in lines of at most `max` logical px, broken between words.
+fn wrap(ui: &mut Ui, text: &str, style: &TextStyle, max: f64) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let longer = lines.last().map(|line| format!("{line} {word}"));
+        match longer.filter(|l| ui.shape(l, style).width <= max) {
+            Some(longer) => { lines.pop(); lines.push(longer); }
+            None => { let word = fit(ui, word, style, max); lines.push(word); }
+        }
+    }
+    lines
+}
+
 /// A theme icon in one colour `rgb` (its own shape, its alpha), [`scale::ICON`] px centred in `r`: an icon whose own colours
 /// would say the wrong thing (the muted speaker of the owner's set is red at rest; the shut-down icon is tinted danger).
 #[allow(clippy::too_many_arguments)]
@@ -360,12 +526,7 @@ pub fn tinted_icon(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str
 #[allow(clippy::too_many_arguments)]
 pub fn tinted_icon_sized(ui: &mut Ui, pm: &mut Pixmap, theme: Option<&str>, name: &str, r: R, size: f64, rgb: [u8; 3], opacity: f32, dpr: f64) {
     let Some(mut picture) = ui.icon_from(theme, name, size as u32, dpr) else { return };
-    for px in picture.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u16::from(px[3]);
-        for (channel, value) in px.iter_mut().zip(rgb) {
-            *channel = (u16::from(value) * alpha / 255) as u8;
-        }
-    }
+    recolour(&mut picture, rgb);
     let x = (r.0 + (r.2 - size) / 2.0) * dpr;
     let y = (r.1 + (r.3 - size) / 2.0) * dpr;
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);

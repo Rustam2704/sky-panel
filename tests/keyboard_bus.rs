@@ -135,7 +135,7 @@ fn start_state_is_two_calls_and_a_signal_moves_the_index_at_once() {
     let rx = worker(&d);
     let mut s = State::default();
     pump(&rx, &mut s, "start state", |s| s.short_name() == Some("ru"));
-    assert_eq!(s.list(), ["us", "ru", "ua"]);
+    assert_eq!(s.short_names(), ["us", "ru", "ua"]);
     kwin.changed(2);
     pump(&rx, &mut s, "layoutChanged", |s| s.short_name() == Some("ua"));
     kwin.changed(0);
@@ -152,7 +152,7 @@ fn a_list_change_asks_for_the_list_and_the_index_again() {
     pump(&rx, &mut s, "start", |s| s.list().len() == 2);
     kwin.list_changed(&["ua", "us", "ru"], 2);
     pump(&rx, &mut s, "new list", |s| s.list().len() == 3 && s.short_name() == Some("ru"));
-    assert_eq!(s.list(), ["ua", "us", "ru"]);
+    assert_eq!(s.short_names(), ["ua", "us", "ru"]);
 }
 
 // parity: IND-030 (QDBusServiceWatcher WatchForRegistration: the service that is not there yet is picked up when it registers)
@@ -178,7 +178,7 @@ fn the_service_going_away_keeps_the_last_badge_and_its_return_is_asked_again() {
     assert_eq!(drain(&rx, 300), [], "the loss is no event");
     assert_eq!(s.short_name(), Some("ru"), "the last badge stays");
     let _kwin = Kwin::start(&d, &["ru", "us"], 1);
-    pump(&rx, &mut s, "return", |s| s.list() == ["ru", "us"] && s.short_name() == Some("us"));
+    pump(&rx, &mut s, "return", |s| s.short_names() == ["ru", "us"] && s.short_name() == Some("us"));
 }
 
 // parity: IND-030 (keyboardlayout.cpp:97: an error reply stores the default value, an empty list)
@@ -188,7 +188,7 @@ fn an_error_reply_gives_an_empty_list_and_index_zero() {
     let _kwin = Kwin::start_with(&d, &["us", "ru"], 1, true);
     let rx = worker(&d);
     let mut s = State::default();
-    s.apply(Event::List(vec!["us".into(), "ru".into()]));
+    s.apply(Event::List(["us", "ru"].map(|short| keyboard::Layout { short: short.into(), ..Default::default() }).to_vec()));
     pump(&rx, &mut s, "error reply", |s| s.list().is_empty());
     assert_eq!(s.short_name(), None);
 }

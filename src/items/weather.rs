@@ -323,9 +323,10 @@ impl WeatherArt {
         if let Some(i) = self.icons.borrow().get(&key) {
             return i.clone();
         }
-        let icon = Icon::load_at(&self.dir.join(name), device_slot).map(Rc::new);
-        self.icons.borrow_mut().insert(key, icon.clone());
-        icon
+        // a picture that could not be read is not remembered: the file may be there at the next reading
+        let icon = Rc::new(Icon::load_at(&self.dir.join(name), device_slot)?);
+        self.icons.borrow_mut().insert(key, Some(Rc::clone(&icon)));
+        Some(icon)
     }
 
     /// `draw(code, temp, colour, is_day)`: the picture at the PNG's own size (opaque, premultiplied = straight).

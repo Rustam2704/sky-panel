@@ -15,6 +15,8 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 
 use super::app::{App, Plain};
 use super::input::Ev;
+use super::kit::{Hint, R};
+use super::menu_view::{self, MenuView};
 use super::power_popup::PowerMenu;
 use super::audio_popup::AudioMenu;
 use super::session_popup::SessionMenu;
@@ -22,6 +24,7 @@ use super::ping_popup::PingMenu;
 use super::weather_popup::WeatherMenu;
 use super::calendar_popup::CalendarMenu;
 use super::time_popup::TimeMenu;
+use super::language_popup::LanguageMenu;
 use super::protocols::layer_shell::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use super::protocols::slide::client::org_kde_kwin_slide::OrgKdeKwinSlide;
 use super::surfaces::{Env, Ui, buffer_of};
@@ -130,7 +133,7 @@ impl MenuWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind { Power, Audio, Session, Ping, Weather, Calendar, Time }
+pub enum MenuKind { Power, Audio, Session, Ping, Weather, Calendar, Time, Language }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKey { Escape, Enter, Space, Tab, BackTab, Up, Down, Left, Right, BackSpace, Char(char), Other }
 pub enum After {
@@ -143,6 +146,8 @@ pub enum After {
     /// The menu closes and the panel's own binary starts with these arguments as a window process (the clock menu's
     /// "Date & time settings"); its exit code 10 brings the clock menu back on its zones page where it was.
     Window(Vec<String>),
+    /// The menu closes and KWin takes this layout of its list.
+    Layout(u32),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh { Same, Repaint, Close }
@@ -158,11 +163,20 @@ pub trait MenuBody {
     /// True for a menu whose window follows its content while open (`size` is then asked before every paint, and the window is
     /// resized in place when the answer changed). The others keep the size they were opened with.
     fn follows_size(&self) -> bool { false }
+    /// The greatest height of the window on the screen the menu opens on: what a body lays over itself (an open list) fits in it.
+    fn set_limit(&mut self, _limit: i32) {}
+    /// The name of the control under the pointer when it has no words of its own; its rectangle is in the body's coordinates.
+    fn hint(&self) -> Option<Hint> { None }
+    /// The control the keyboard is on: a menu higher than its window scrolls to it.
+    fn focus_rect(&self) -> Option<R> { None }
+    /// A held press moves something of the body's own (a slider): it is not a scroll of the menu.
+    fn dragging(&self) -> bool { false }
 }
 
 #[derive(Default)]
 pub struct OwnMenus {
     open: Option<(MenuKind, MenuWindow, u32)>,
+    view: Option<MenuView>,
     generation: u32,
     /// The menu that was open when the panel was pressed: that press closed it, and the click it ends must not open the same
     /// menu again. A click on the other menu's item opens that other menu.
@@ -174,6 +188,7 @@ pub struct OwnMenus {
     pub weather: WeatherMenu,
     pub calendar: CalendarMenu,
     pub time: TimeMenu,
+    pub language: LanguageMenu,
 }
 
 impl OwnMenus {
@@ -183,7 +198,7 @@ impl OwnMenus {
     pub fn anchor(&self) -> Option<i32> { self.open.as_ref().map(|o| o.1.anchor()) }
     pub fn surface(&self) -> Option<&WlSurface> { self.open.as_ref().map(|o| o.1.surface()) }
     fn body(&mut self, kind: MenuKind) -> &mut dyn MenuBody {
-        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather, MenuKind::Calendar => &mut self.calendar, MenuKind::Time => &mut self.time }
+        match kind { MenuKind::Power => &mut self.power, MenuKind::Audio => &mut self.audio, MenuKind::Session => &mut self.session, MenuKind::Ping => &mut self.ping, MenuKind::Weather => &mut self.weather, MenuKind::Calendar => &mut self.calendar, MenuKind::Time => &mut self.time, MenuKind::Language => &mut self.language }
     }
 }
 
@@ -224,7 +239,45 @@ impl Dispatch2<XdgPopup, App> for PopupData {
 }
 
 impl App {
+    /// The bar's battery shows the power profile the battery menu's worker has read.
+    fn tell_power_mode(&mut self) {
+        let mode = self.own_menus.power.profile_in_force();
+        if mode != self.inputs.live.power_mode() { self.feed(crate::items::Feed::PowerMode(mode)); }
+    }
+    /// What the battery menu knows of the screens and of its chosen pictures: every screen KWin lists, the ScreenPad's backlight.
+    fn tell_power_menu(&mut self) {
+        let facts = match &self.output_devices {
+            Some(registry) => registry.devices().into_iter().map(|d| OutputFacts {
+                description: format!("{} {}", d.make, d.model).trim().to_string(),
+                name: d.name, physical_mm: d.physical_mm, position: d.position, size: d.logical_size,
+            }).collect(),
+            None => self.output_state.outputs().filter_map(|output| self.output_state.info(&output))
+                .filter_map(|info| Some(OutputFacts {
+                    name: info.name?,
+                    description: info.description.unwrap_or_default(),
+                    physical_mm: info.physical_size,
+                    position: info.logical_position.unwrap_or_default(),
+                    size: info.logical_size.unwrap_or_default(),
+                })).collect(),
+        };
+        let power = &mut self.own_menus.power;
+        power.facts = facts;
+        power.screenpad = std::path::Path::new("/sys/class/backlight/asus_screenpad").exists();
+        power.icons = self.inputs.items.iter().find(|i| i.kind == "battery").map(|i| i.menu_icons.clone()).unwrap_or_default();
+    }
+    /// The wheel over the bar's battery: every screen by 5 % a notch.
+    pub(crate) fn step_brightness(&mut self, steps: f64) {
+        let notches = self.own_menus.power.notches.take(steps);
+        if notches == 0 { return; }
+        self.tell_power_menu();
+        self.own_menus.power.step_all(5 * notches);
+        if self.own_menus.kind() == Some(MenuKind::Power) { self.own_menu_paint(); }
+    }
     pub(crate) fn own_menu_woke(&mut self) {
+        self.woken_menus();
+        self.tell_power_mode();
+    }
+    fn woken_menus(&mut self) {
         let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else {
             let _ = self.own_menus.power.refresh();
             let _ = self.own_menus.audio.refresh();
@@ -243,15 +296,23 @@ impl App {
         self.sync_text_input();
         let Some((kind, dpr)) = self.own_menus.open.as_ref().map(|o| (o.0, o.1.dpr)) else { return };
         let Some(ui) = self.surfaces.menu_mut().1 else { return };
+        let mut view = self.own_menus.view;
         let body = self.own_menus.body(kind);
-        let wanted = if body.follows_size() { Some(body.size(ui)) } else { None };
+        let Some(view) = view.as_mut() else { return };
+        let wanted = if body.follows_size() {
+            let (width, content) = body.size(ui);
+            view.set_content(content);
+            Some((width, view.height()))
+        } else { None };
+        let view = *view;
+        self.own_menus.view = Some(view);
         if let Some(size) = wanted && self.own_menus.open.as_ref().is_some_and(|o| o.1.size() != size) {
             let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
             // the picture of the new size is painted when the compositor has configured it (`own_menu_configured`)
             if !self.own_menus.open.as_mut().is_some_and(|o| o.1.resize(&mut env, size)) { self.close_own_menu(); }
             return;
         }
-        let Some(pm) = self.own_menus.body(kind).render(ui, dpr) else { return };
+        let Some(pm) = view.picture(self.own_menus.body(kind), ui, dpr) else { return };
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.present(&mut env, &pm); }
     }
@@ -270,6 +331,15 @@ impl App {
     pub(crate) fn own_menu_weather_state(&mut self) {
         if self.own_menus.kind() != Some(MenuKind::Weather) { return; }
         if self.own_menus.weather.weather_changed() { self.own_menu_paint(); }
+    }
+    /// The look of the sky as `panel.json` has it (the weather item's `sky`): at the start and after every change of the file.
+    pub(crate) fn weather_sky_setting(&mut self) {
+        let style = self.inputs.live.config().and_then(|c| c.items.iter().find(|i| i.kind.name() == "weather")).map(|i| i.sky).unwrap_or_default();
+        if self.own_menus.weather.set_style(style) && self.own_menus.kind() == Some(MenuKind::Weather) { self.own_menu_paint(); }
+    }
+    /// KWin's layouts or the one in force moved.
+    pub(crate) fn own_menu_layouts(&mut self) {
+        if self.own_menus.language.set_state(&self.sources.keyboard) && self.own_menus.kind() == Some(MenuKind::Language) { self.own_menu_paint(); }
     }
     pub(crate) fn own_menu_configured(&mut self) {
         if let Some((_, window, _)) = self.own_menus.open.as_mut() { window.configured = true; }
@@ -295,6 +365,7 @@ impl App {
                 self.close_own_menu();
                 if let (Some(at), Some(anchor)) = (at, anchor) { self.toggle_own_menu(kind, at, anchor); }
             }
+            After::Layout(index) => { self.close_own_menu(); self.actions.set_layout(index); }
             After::Window(args) => {
                 let place = self.own_menus.panel().zip(self.own_menus.anchor());
                 self.close_own_menu();
@@ -304,7 +375,9 @@ impl App {
     }
     pub(crate) fn own_menu_input(&mut self, ev: Ev) {
         let Some(kind) = self.own_menus.open.as_ref().map(|o| o.0) else { return };
-        let (changed, after) = self.own_menus.body(kind).input(ev);
+        let Some(mut view) = self.own_menus.view else { return };
+        let (changed, after) = view.input(self.own_menus.body(kind), ev);
+        self.own_menus.view = Some(view);
         self.own_menu_after(changed, after);
     }
     pub(crate) fn own_menu_key(&mut self, event: KeyEvent) {
@@ -322,7 +395,9 @@ impl App {
             Keysym::BackSpace => MenuKey::BackSpace,
             _ => text_char(event.utf8.as_deref()).map_or(MenuKey::Other, MenuKey::Char),
         };
-        let (changed, after) = self.own_menus.body(kind).key(key);
+        let Some(mut view) = self.own_menus.view else { return };
+        let (changed, after) = view.key(self.own_menus.body(kind), key);
+        self.own_menus.view = Some(view);
         self.own_menu_after(changed, after);
     }
     pub(crate) fn toggle_own_menu(&mut self, kind: MenuKind, at: usize, anchor: i32) {
@@ -332,33 +407,20 @@ impl App {
         let Some(panel) = self.panels.get(at) else { return };
         let Some(placement) = panel.placement() else { return };
         let origin = self.origin_of(panel);
+        let limit = menu_view::limit(self.output_state.info(&panel.output).and_then(|i| i.logical_size).map(|s| s.1));
         let (id, layer, surface) = (panel.id, panel.layer().clone(), panel.surface().clone());
         let panel_size = (placement.logical.0 as i32, placement.logical.1 as i32);
         self.close_wifi();
+        self.own_menus.body(kind).set_limit(limit);
         if kind == MenuKind::Audio { self.own_menu_audio_state(); }
+        if kind == MenuKind::Language {
+            self.own_menu_layouts();
+            self.own_menus.language.colours = self.inputs.live.layout_colours();
+        }
         if kind == MenuKind::Ping { self.own_menus.ping.set_state(self.inputs.live.net_frame()); }
         // what the power menu's icons stand on, read at every opening: the screens (every one KWin knows, switched-off ones too; the
         // enabled ones of `wl_output` when KWin's registry is missing), the ScreenPad's backlight and the battery item's chosen pictures
-        if kind == MenuKind::Power {
-            let facts = match &self.output_devices {
-                Some(registry) => registry.devices().into_iter().map(|d| OutputFacts {
-                    description: format!("{} {}", d.make, d.model).trim().to_string(),
-                    name: d.name, physical_mm: d.physical_mm, position: d.position, size: d.logical_size,
-                }).collect(),
-                None => self.output_state.outputs().filter_map(|output| self.output_state.info(&output))
-                    .filter_map(|info| Some(OutputFacts {
-                        name: info.name?,
-                        description: info.description.unwrap_or_default(),
-                        physical_mm: info.physical_size,
-                        position: info.logical_position.unwrap_or_default(),
-                        size: info.logical_size.unwrap_or_default(),
-                    })).collect(),
-            };
-            let power = &mut self.own_menus.power;
-            power.facts = facts;
-            power.screenpad = std::path::Path::new("/sys/class/backlight/asus_screenpad").exists();
-            power.icons = self.inputs.items.iter().find(|i| i.kind == "battery").map(|i| i.menu_icons.clone()).unwrap_or_default();
-        }
+        if kind == MenuKind::Power { self.tell_power_menu(); }
         if kind == MenuKind::Audio {
             self.own_menus.audio.icons = self.inputs.items.iter().find(|i| i.kind == "audio").map(|i| i.menu_icons.clone()).unwrap_or_default();
         }
@@ -371,7 +433,9 @@ impl App {
         body.opened();
         // the size is measured with the menus' `Ui`; without it there is no picture either, and the body is told it did not open
         let Some(ui) = self.surfaces.menu_mut().1 else { body.closed(); return };
-        let size = body.size(ui);
+        let (width, content) = body.size(ui);
+        let view = MenuView::new(limit, content);
+        let size = (width, view.height());
         layer.set_keyboard_interactivity(super::wifi_popup::interactivity(true));
         surface.commit();
         let mut env = Env { globals: &self.globals, compositor: &self.compositor, pool: &mut self.pool, qh: &self.qh, tip_shadow: None, menu_shadow: None };
@@ -383,6 +447,7 @@ impl App {
             return;
         };
         self.own_menus.open = Some((kind, window, id));
+        self.own_menus.view = Some(view);
         self.sync_text_input();
         self.panel_menu(Some((f64::from(origin.0 + anchor), f64::from(origin.1 + panel_size.1))));
         // the open clock menu wants the wall second (`sync_timers` counts it)
@@ -410,6 +475,7 @@ impl App {
     }
     pub(crate) fn close_own_menu(&mut self) {
         let Some((kind, window, id)) = self.own_menus.open.take() else { return };
+        self.own_menus.view = None;
         self.own_menus.body(kind).closed();
         self.sync_text_input();
         window.close();

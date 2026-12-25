@@ -82,6 +82,8 @@ fn pair(v: &J) -> Result<(u32, u32), String> {
 /// Paint `item` (lit or not) into a transparent canvas of the window and cut its rectangle out: premultiplied RGBA.
 fn painted(item: &mut dyn Item, lit: bool, window: (u32, u32)) -> Result<(IRect, Vec<u8>), String> {
     item.set_lit(lit);
+    // the power item shows the theme's red disc only under the pointer
+    item.set_hover(lit);
     let mut canvas = Pixmap::new(window.0, window.1).ok_or("canvas")?;
     let whole = IRect::new(0, 0, window.0 as i32, window.1 as i32);
     item.paint_dynamic(&mut canvas, whole);
@@ -128,7 +130,7 @@ fn item_vs_raw(p: &J, scale: &str) -> Result<Compared, Box<dyn Error>> {
     let lit = opacity >= 1.0;
     let mut boxed: Box<dyn Item> = match item {
         "apple" => Box::new(AppleItem::new(placed, &rect, dpr, Some(&svg))),
-        "power" => Box::new(PowerItem::new(placed, dpr, Some(&svg))),
+        "power" => Box::new(PowerItem::new(placed, dpr, Some(&svg), "#ffffff")),
         other => return Err(format!("{id}: item {other}").into()),
     };
     let (b, got) = painted(boxed.as_mut(), lit, size)?;

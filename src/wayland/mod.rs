@@ -15,6 +15,7 @@ pub mod popup;
 pub mod wifi_popup;
 /// The widget kit of the own menus; the file lies with the first menu that used it (`wifi_popup/kit.rs`).
 pub(crate) use wifi_popup::kit;
+pub mod menu_view;
 pub mod own_menu;
 pub mod osd;
 pub mod power_popup;
@@ -24,6 +25,7 @@ pub mod ping_popup;
 pub mod weather_popup;
 pub mod calendar_popup;
 pub mod time_popup;
+pub mod language_popup;
 pub mod protocols;
 pub mod seat;
 pub mod seat_tablet;

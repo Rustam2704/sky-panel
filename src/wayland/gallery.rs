@@ -1,6 +1,8 @@
 //! The gallery of the dropdown menus: every menu in several states at the scale of the owner's screen, as PNG files for the
 //! design waves. `GALLERY_STAGE=<name> cargo test --lib gallery -- --ignored` writes `target/gallery/<name>/<menu>-<state>.png`
 //! (each menu's `gallery` test in its `tests.rs` draws its own states through [`save`]); `tools/gallery-sheet.py` joins them.
+use super::menu_view::MenuView;
+use super::own_menu::MenuBody;
 use std::path::PathBuf;
 
 use tiny_skia::Pixmap;
@@ -29,6 +31,16 @@ pub(crate) fn directory() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/gallery").join(stage);
     std::fs::create_dir_all(&dir).expect("gallery directory");
     dir
+}
+
+/// The heights of a menu's window on the main screen and on the ScreenPad (40 % of each).
+pub(crate) const MAIN: i32 = 384;
+pub(crate) const SCREENPAD: i32 = 195;
+
+/// Writes the menu as its window shows it: no higher than `limit`, with the hint of the control under the pointer.
+pub(crate) fn save_window(body: &mut dyn MenuBody, ui: &mut Ui, limit: i32, menu: &str, state: &str) {
+    let content = body.size(ui).1;
+    save(MenuView::new(limit, content).picture(body, ui, DPR), menu, state);
 }
 
 /// Writes one picture as `<menu>-<state>.png`; a menu that drew nothing fails the test.
