@@ -343,7 +343,7 @@ impl IconsPage {
         let top = details_r.y;
         g.fill(Rect::new(area.x, top, area.w, 1.0), 0.0, g.pal.border);
         let sel = self.sel().cloned();
-        let title = sel.as_ref().map_or_else(|| "Select an item to change its size, colour, font and gap".to_string(), models::label_of);
+        let title = sel.as_ref().map_or_else(|| "Select an item to change its icon, size, colour, font and gap".to_string(), models::label_of);
         g.text_in(Rect::new(area.x + 8.0, top + 6.0, area.w - 16.0, 24.0), &title, T::BOLD, Align::Left);
         let d = models::details_of(sel.as_ref());
         let key = self.sel_key.clone();
@@ -384,12 +384,14 @@ impl IconsPage {
         let (ox, ow) = (area.x + 16.0, (area.w - 32.0).min(560.0));
         let field_x = ox + 126.0 + 16.0;
         let field_w = (ow - 126.0 - 16.0).max(80.0);
-        // the picture of the icon: one of the collection or the panel's own
-        if crate::items::art::KINDS.contains(&kind.as_str()) {
-            if self.choices.as_ref().is_none_or(|(k, _)| *k != kind) {
-                self.choices = Some((kind.clone(), Choices::read(self.art_dir.as_deref(), &kind, &self.strings)));
-            }
-            if let (Some((_, Some(choices))), Some(sel)) = (&self.choices, sel.as_ref()) {
+        // the picture of the icon: one of the collection or the panel's own. With nothing selected the row is there too and says
+        // where the choice is (owner 25.12: "no settings of the icons anywhere"); an item without pictures has no such row
+        let has_art = crate::items::art::KINDS.contains(&kind.as_str());
+        if has_art && self.choices.as_ref().is_none_or(|(k, _)| *k != kind) {
+            self.choices = Some((kind.clone(), Choices::read(self.art_dir.as_deref(), &kind, &self.strings)));
+        }
+        match (&self.choices, sel.as_ref()) {
+            (Some((of, Some(choices))), Some(sel)) if has_art && *of == kind => {
                 label(g, y, &format!("{}:", self.strings.t("settings.art")));
                 if bar_icons::row(g, (fx, y), choices, models::picture_of(sel), &self.strings, form) {
                     // (read again: a folder may have come since)
@@ -398,6 +400,12 @@ impl IconsPage {
                 }
                 y += 36.0;
             }
+            (_, None) => {
+                label(g, y, &format!("{}:", self.strings.t("settings.art")));
+                let names: Vec<&str> = crate::items::art::KINDS.into_iter().map(models::kind_name).collect();
+                g.text_in(Rect::new(fx, y, (area.right() - fx - 16.0).max(0.0), FIELD_H), &format!("Pictures to choose from: {}", names.join(", ")), T::SMALL, Align::Left);
+            }
+            _ => {}
         }
         match kind.as_str() {
             "command" => {

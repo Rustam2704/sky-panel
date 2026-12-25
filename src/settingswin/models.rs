@@ -70,6 +70,7 @@ pub fn kind_name(kind: &str) -> &str {
         "date" => "Date",
         "clock" => "Clock",
         "power" => "Power",
+        "sni" => "Tray icons",
         other => other,
     }
 }

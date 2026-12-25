@@ -482,6 +482,8 @@ fn the_sound_item_has_its_own_two_rows_and_a_screen_row_is_keyed_by_connector() 
 fn menu_icons_pictures_for_the_eye() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/gallery/micons-settings");
     std::fs::create_dir_all(&dir).expect("gallery folder");
+    // the page as it opens: nothing is selected, and the form says where the choice of pictures is
+    H::new().save_picture(1.0, &dir.join("nothing-selected.png"));
     let mut h = battery_selected();
     h.click(MICONS_CHANGE_X, micons_row_y(1));
     h.click(glyph_at(3).0, glyph_at(3).1);
