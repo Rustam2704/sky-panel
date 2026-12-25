@@ -124,7 +124,7 @@ mod minimum_tests {
 
     #[test]
     fn icons_page_sets_minimum_window_height() {
-        assert_eq!(minimum_window_size(), (560, 560));
+        assert_eq!(minimum_window_size(), (560, 596));
     }
 }
 

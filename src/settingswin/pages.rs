@@ -206,6 +206,8 @@ pub struct IconsPage {
     choices: Option<(String, Option<Choices>)>,
     /// One collection read per kind for the miniature bar.
     strip: BTreeMap<String, Option<Choices>>,
+    /// the selection the strip has brought into view (its rows are walked to a new selection once, then the wheel is free)
+    strip_sel: String,
     bar_icon: Option<BarIconDialog>,
 }
 
@@ -213,10 +215,22 @@ pub struct IconsPage {
 const SCREENPAD_BACKLIGHT: &str = "/sys/class/backlight/asus_screenpad";
 const DETAILS_H: f64 = 372.0;
 const ICONS_LIST_MIN_H: f64 = 80.0;
-const STRIP_H: f64 = 56.0;
+/// The strip of the bar's items: cells of this height, rows this far apart, at most this many rows seen at once.
+const STRIP_CELL_H: f64 = 32.0;
+const STRIP_ROW_GAP: f64 = 4.0;
+const STRIP_ROWS_SEEN: usize = 2;
+/// Between two cells of a row; the smaller one is tried before the cells go to a second row.
+const STRIP_GAP: f64 = 4.0;
+const STRIP_GAP_TIGHT: f64 = 2.0;
+
+/// The height of the strip with `rows` rows of cells: 8 px around its plate, 4 px inside it.
+fn strip_height(rows: usize) -> f64 {
+    let seen = rows.clamp(1, STRIP_ROWS_SEEN) as f64;
+    16.0 + 8.0 + seen * (STRIP_CELL_H + STRIP_ROW_GAP) - STRIP_ROW_GAP
+}
 
 pub(super) fn icons_min_content_height() -> f64 {
-    STRIP_H + DETAILS_H + ICONS_LIST_MIN_H
+    strip_height(STRIP_ROWS_SEEN) + DETAILS_H + ICONS_LIST_MIN_H
 }
 
 fn theme_layout_colours() -> std::collections::BTreeMap<String, [u8; 3]> {
@@ -224,9 +238,9 @@ fn theme_layout_colours() -> std::collections::BTreeMap<String, [u8; 3]> {
     theme.into_iter().flat_map(|t| t.layouts).filter_map(|(code, c)| crate::theme::parse_hex(&c).ok().map(|c| (code, [c.0, c.1, c.2]))).collect()
 }
 
-fn icons_layout(area: Rect) -> (Rect, Rect, Rect) {
-    let strip = Rect::new(area.x, area.y, area.w, STRIP_H);
-    let list = Rect::new(area.x, area.y + STRIP_H, area.w, (area.h - STRIP_H - DETAILS_H).max(ICONS_LIST_MIN_H));
+fn icons_layout(area: Rect, strip_rows: usize) -> (Rect, Rect, Rect) {
+    let strip = Rect::new(area.x, area.y, area.w, strip_height(strip_rows));
+    let list = Rect::new(area.x, strip.bottom(), area.w, (area.h - strip.h - DETAILS_H).max(ICONS_LIST_MIN_H));
     let details = Rect::new(area.x, list.bottom(), area.w, DETAILS_H);
     (strip, list, details)
 }
@@ -239,27 +253,47 @@ struct StripCell<'a> {
     width: f64,
 }
 
-fn strip_geometry(widths: &[f64], spacer: Option<usize>, inner: Rect) -> (Vec<f64>, f64) {
-    let count = widths.len() - usize::from(spacer.is_some());
-    let total: f64 = widths.iter().sum();
-    let space = if total + 4.0 * count.saturating_sub(1) as f64 > inner.w { 2.0 } else { 4.0 };
-    let overflow = (total + space * count.saturating_sub(1) as f64 - inner.w).max(0.0);
-    let right_width = spacer.map_or(0.0, |at| {
-        let after = widths.len() - at - 1;
-        widths.iter().skip(at + 1).sum::<f64>() + space * after.saturating_sub(1) as f64
-    });
-    let mut x = inner.x;
-    let mut positions = Vec::with_capacity(widths.len());
-    for (index, &width) in widths.iter().enumerate() {
-        if spacer == Some(index) {
-            positions.push(x);
-            if overflow == 0.0 { x = inner.right() - right_width; }
-        } else {
-            positions.push(x);
-            x += width + space;
-        }
+/// Where the cells of the strip stand in a row `room` wide: `(x, row)` of each (the spacer's is where the free space begins) and
+/// the number of rows. While they fit in one row they stand as on the bar, the cells after the spacer ending at the right edge;
+/// else they go row after row from the left, so that every item is seen without scrolling.
+fn strip_places(widths: &[f64], spacer: Option<usize>, room: f64) -> (Vec<(f64, usize)>, usize) {
+    let cells = || widths.iter().enumerate().filter(move |(i, _)| spacer != Some(*i)).map(|(_, w)| *w);
+    let (count, total) = (cells().count(), cells().sum::<f64>());
+    let fits = |gap: f64| total + gap * count.saturating_sub(1) as f64 <= room;
+    if let Some(gap) = [STRIP_GAP, STRIP_GAP_TIGHT].into_iter().find(|gap| fits(*gap)) {
+        let after = spacer.map_or(0.0, |at| {
+            let right = &widths[at + 1..];
+            right.iter().sum::<f64>() + gap * right.len().saturating_sub(1) as f64
+        });
+        let mut x = 0.0;
+        let places = widths
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let at = x;
+                x = if spacer == Some(i) { room - after } else { x + w + gap };
+                (at, 0)
+            })
+            .collect();
+        return (places, 1);
     }
-    (positions, overflow)
+    let (mut x, mut row) = (0.0, 0);
+    let places = widths
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            if spacer == Some(i) {
+                return (x, row);
+            }
+            if x > 0.0 && x + w > room {
+                (x, row) = (0.0, row + 1);
+            }
+            let at = (x, row);
+            x += w + STRIP_GAP;
+            at
+        })
+        .collect();
+    (places, row + 1)
 }
 
 impl IconsPage {
@@ -280,7 +314,7 @@ impl IconsPage {
             let _ = sender.send(loader());
             wake();
         });
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours(), art_dir: None, choices: None, strip: BTreeMap::new(), bar_icon: None }
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours(), art_dir: None, choices: None, strip: BTreeMap::new(), strip_sel: String::new(), bar_icon: None }
     }
 
     pub fn woken(&mut self) {
@@ -312,13 +346,9 @@ impl IconsPage {
         }
     }
 
-    fn strip_frame(&mut self, g: &mut Gui, area: Rect, items: &[serde_json::Value], rows: &[Row]) -> Option<String> {
-        let plate = Rect::new(area.x + 8.0, area.y + 8.0, area.w - 16.0, 40.0);
-        let inner = Rect::new(plate.x + 8.0, plate.y, plate.w - 16.0, plate.h);
-        g.fill(plate, 6.0, [0, 0, 0, 255]);
-        g.stroke(plate, 6.0, g.pal.border, 1.0);
-
-        let cells: Vec<StripCell<'_>> = rows.iter().filter(|row| row.vis).filter_map(|row| {
+    /// The cells of the strip: the items the bar shows, in its order, each as wide as its picture or its name needs.
+    fn strip_cells<'a>(&mut self, g: &mut Gui, items: &'a [serde_json::Value], rows: &[Row]) -> Vec<StripCell<'a>> {
+        rows.iter().filter(|row| row.vis).filter_map(|row| {
             let item = items.iter().find(|item| models::key_of(item) == row.key)?;
             let kind = models::kind_of(item);
             let art = crate::items::art::KINDS.contains(&kind);
@@ -342,40 +372,49 @@ impl IconsPage {
                 },
             };
             Some(StripCell { item, key: row.key.clone(), kind, label, width })
-        }).collect();
-        let spacer = cells.iter().position(|cell| cell.kind == "spacer");
-        let widths: Vec<f64> = cells.iter().map(|cell| cell.width).collect();
-        let (positions, overflow) = strip_geometry(&widths, spacer, inner);
+        }).collect()
+    }
 
+    /// The strip in `area` with its cells at `places` (of [`strip_places`], `rows` rows of them); the key of a cell that was clicked.
+    /// More rows than the strip shows are walked with the wheel.
+    fn strip_frame(&self, g: &mut Gui, area: Rect, cells: &[StripCell<'_>], places: &[(f64, usize)], rows: usize, reveal: bool) -> Option<String> {
+        let plate = Rect::new(area.x + 8.0, area.y + 8.0, area.w - 16.0, area.h - 16.0);
+        g.fill(plate, 6.0, [0, 0, 0, 255]);
+        g.stroke(plate, 6.0, g.pal.border, 1.0);
+
+        let step = STRIP_CELL_H + STRIP_ROW_GAP;
+        let overflow = rows.saturating_sub(STRIP_ROWS_SEEN) as f64 * step;
         let id = g.id("icons.strip");
         let mut off = g.st.scroll.get(&id).copied().unwrap_or(0.0).clamp(0.0, overflow);
         if overflow > 0.0 && g.hit(plate) && let Some(Ev::Wheel(delta)) = g.ev {
-            off = (off + delta * 40.0).clamp(0.0, overflow);
+            off = (off + delta * step).clamp(0.0, overflow);
             g.consume();
+        }
+        if reveal && let Some((_, (_, row))) = cells.iter().zip(places).find(|(cell, _)| cell.key == self.sel_key) {
+            // as little as brings the row of the selected item among the rows seen
+            let top = *row as f64 * step;
+            off = off.clamp((top - (STRIP_ROWS_SEEN - 1) as f64 * step).max(0.0), top).clamp(0.0, overflow);
         }
         g.st.scroll.insert(id, off);
 
         let mut picked = None;
         g.clipped(plate, |g| {
-            for (cell, &x) in cells.iter().zip(&positions) {
+            for (cell, &(x, row)) in cells.iter().zip(places) {
                 if cell.kind == "spacer" {
                     continue;
                 }
-                let r = Rect::new(x - off, plate.y + 4.0, cell.width, 32.0);
-                if r.right() <= plate.x || r.x >= plate.right() {
+                let r = Rect::new(plate.x + 8.0 + x, plate.y + 4.0 + row as f64 * step - off, cell.width, STRIP_CELL_H);
+                if r.bottom() <= plate.y || r.y >= plate.bottom() {
                     continue;
                 }
-                let (clicked, hit) = g.clickable(g.id(&format!("icons.strip.{}", cell.key)), r, true);
-                if crate::items::art::KINDS.contains(&cell.kind) {
-                    if let Some(Some(choices)) = self.strip.get(cell.kind) {
-                        choices.picture_at(g, models::picture_of(cell.item), 28.0, r.x + 4.0, r.y + 2.0);
-                    } else {
+                let (clicked, hit) = g.clickable(g.id(&format!("icons.strip.{}", cell.key)), r.intersect(&plate), true);
+                match self.strip.get(cell.kind) {
+                    Some(Some(choices)) => drop(choices.picture_at(g, models::picture_of(cell.item), 28.0, r.x + 4.0, r.y + 2.0)),
+                    _ if cell.kind == "gap" => {}
+                    _ => {
                         g.stroke(r, 4.0, g.pal.border, 1.0);
                         g.text_in(Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h), &cell.label, T::SMALL, Align::Centre);
                     }
-                } else if cell.kind != "gap" {
-                    g.stroke(r, 4.0, g.pal.border, 1.0);
-                    g.text_in(Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h), &cell.label, T::SMALL, Align::Centre);
                 }
                 if cell.key == self.sel_key {
                     g.stroke(r, 4.0, g.pal.light, 2.0);
@@ -447,8 +486,14 @@ impl IconsPage {
         let enabled = self.session.ready();
 
         // ---- the miniature bar and the list (Icons:122-181)
-        let (strip_r, list_r, details_r) = icons_layout(area);
-        if let Some(key) = self.strip_frame(g, strip_r, &items, &rows)
+        let cells = self.strip_cells(g, &items, &rows);
+        let widths: Vec<f64> = cells.iter().map(|cell| cell.width).collect();
+        // (the plate stands 8 px inside the area and its cells 8 px inside the plate)
+        let (places, strip_rows) = strip_places(&widths, cells.iter().position(|cell| cell.kind == "spacer"), area.w - 32.0);
+        let (strip_r, list_r, details_r) = icons_layout(area, strip_rows);
+        let reveal = self.strip_sel != self.sel_key;
+        self.strip_sel.clone_from(&self.sel_key);
+        if let Some(key) = self.strip_frame(g, strip_r, &cells, &places, strip_rows, reveal)
             && let Some(index) = rows.iter().position(|row| row.key == key)
         {
             self.sel_key = key;
@@ -774,10 +819,10 @@ mod tests {
 
     #[test]
     fn icons_layout_keeps_list_and_details_apart_at_minimum_and_taller() {
-        for height in [icons_min_content_height(), 648.0] {
+        for (height, rows) in [(icons_min_content_height(), 1), (icons_min_content_height(), 5), (648.0, 2)] {
             let area = Rect::new(171.0, 0.0, 389.0, height);
-            let (strip, list, details) = icons_layout(area);
-            assert_eq!(strip.h, STRIP_H);
+            let (strip, list, details) = icons_layout(area, rows);
+            assert_eq!(strip.h, [56.0, 92.0][rows.min(STRIP_ROWS_SEEN) - 1]);
             assert_eq!(list.y, strip.bottom());
             assert!(list.h >= ICONS_LIST_MIN_H);
             assert!(list.bottom() <= details.y);
@@ -787,23 +832,22 @@ mod tests {
     }
 
     #[test]
-    fn spacer_anchors_the_last_cell_eight_pixels_inside_the_plate() {
-        let plate = Rect::new(179.0, 8.0, 373.0, 40.0);
-        let inner = Rect::new(plate.x + 8.0, plate.y, plate.w - 16.0, plate.h);
-        let (positions, overflow) = strip_geometry(&[32.0, 0.0, 40.0], Some(1), inner);
-        assert_eq!(overflow, 0.0);
-        assert_eq!(positions[0], inner.x);
-        assert_eq!(positions[2] + 40.0, plate.right() - 8.0);
+    fn cells_that_fit_stand_as_on_the_bar_with_the_right_side_at_the_edge() {
+        let (places, rows) = strip_places(&[32.0, 20.0, 0.0, 40.0, 10.0], Some(2), 357.0);
+        assert_eq!(rows, 1);
+        assert_eq!(places, [(0.0, 0), (36.0, 0), (60.0, 0), (303.0, 0), (347.0, 0)]);
+        // no spacer: all from the left; a row that is too full by 4 px gaps takes the 2 px ones first
+        assert_eq!(strip_places(&[31.0, 31.0, 31.0], None, 100.0), (vec![(0.0, 0), (33.0, 0), (66.0, 0)], 1));
     }
 
     #[test]
-    fn crowded_cells_reduce_spacing_before_they_overflow() {
-        let inner = Rect::new(0.0, 0.0, 100.0, 40.0);
-        let (positions, overflow) = strip_geometry(&[31.0, 31.0, 31.0], None, inner);
-        assert_eq!(positions, [0.0, 33.0, 66.0]);
-        assert_eq!(overflow, 0.0);
-        let (_, overflow) = strip_geometry(&[31.0; 30], None, inner);
-        assert!(overflow > 0.0);
+    fn cells_that_do_not_fit_go_to_the_next_row_and_none_is_cut() {
+        let (places, rows) = strip_places(&[40.0, 40.0, 0.0, 40.0, 40.0, 40.0], Some(2), 100.0);
+        assert_eq!(rows, 3);
+        assert_eq!(places, [(0.0, 0), (44.0, 0), (88.0, 0), (0.0, 1), (44.0, 1), (0.0, 2)]);
+        assert!(places.iter().zip([40.0, 40.0, 0.0, 40.0, 40.0, 40.0]).all(|((x, _), w)| x + w <= 100.0 || w == 0.0));
+        // a cell wider than the row still has a row of its own
+        assert_eq!(strip_places(&[150.0, 20.0], None, 100.0), (vec![(0.0, 0), (0.0, 1)], 2));
     }
 
     #[test]

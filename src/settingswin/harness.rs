@@ -181,7 +181,7 @@ fn switching_the_category_with_changes_asks_first() {
 fn dragging_a_row_moves_the_item_around_the_hidden_kickoff() {
     let mut h = H::new();
     // rows: apple, spacer (fixed), dock, workspace ...; kickoff is not a row. Row height 46.8, handle x 171..201.
-    let (x, y0, y1) = (185.0, 56.0 + 2.0 * 46.8 + 20.0, 56.0 + 3.0 * 46.8 + 20.0);
+    let (x, y0, y1) = (185.0, LIST_Y + 2.0 * 46.8 + 20.0, LIST_Y + 3.0 * 46.8 + 20.0);
     h.send(Ev::Move(x, y0));
     h.send(Ev::Down(x, y0));
     h.send(Ev::Move(x, y1));
@@ -195,15 +195,15 @@ fn a_fixed_row_cannot_be_dragged_and_nothing_crosses_it() {
     let mut h = H::new();
     let x = 185.0;
     // drag the spacer (row 1, fixed)
-    h.send(Ev::Move(x, 56.0 + 46.8 + 20.0));
-    h.send(Ev::Down(x, 56.0 + 46.8 + 20.0));
-    h.send(Ev::Move(x, 56.0 + 3.0 * 46.8 + 20.0));
-    h.send(Ev::Up(x, 56.0 + 3.0 * 46.8 + 20.0));
+    h.send(Ev::Move(x, LIST_Y + 46.8 + 20.0));
+    h.send(Ev::Down(x, LIST_Y + 46.8 + 20.0));
+    h.send(Ev::Move(x, LIST_Y + 3.0 * 46.8 + 20.0));
+    h.send(Ev::Up(x, LIST_Y + 3.0 * 46.8 + 20.0));
     // drag dock (row 2) up over the spacer: refused
-    h.send(Ev::Move(x, 56.0 + 2.0 * 46.8 + 20.0));
-    h.send(Ev::Down(x, 56.0 + 2.0 * 46.8 + 20.0));
-    h.send(Ev::Move(x, 56.0 + 20.0));
-    h.send(Ev::Up(x, 56.0 + 20.0));
+    h.send(Ev::Move(x, LIST_Y + 2.0 * 46.8 + 20.0));
+    h.send(Ev::Down(x, LIST_Y + 2.0 * 46.8 + 20.0));
+    h.send(Ev::Move(x, LIST_Y + 20.0));
+    h.send(Ev::Up(x, LIST_Y + 20.0));
     let doc = h.json();
     let kinds: Vec<&str> = doc["items"].as_array().map(|a| a.iter().map(|i| i["kind"].as_str().unwrap_or("")).collect()).unwrap_or_default();
     // no `move` was made: either the file does not exist yet or the order is the default one
@@ -408,6 +408,9 @@ fn item_of(h: &H, kind: &str) -> Value {
 }
 
 /// Scrolls the item list to its end (the battery and sound items are among its last rows) and clicks the row `from_end` rows above the end.
+/// The top of the Icons page's list in the harness window: the strip of the default items takes two rows there.
+const LIST_Y: f64 = 92.0;
+
 fn select_from_end(h: &mut H, from_end: usize) {
     h.send(Ev::Move(400.0, 100.0));
     h.send(Ev::Wheel(20.0));
@@ -416,15 +419,15 @@ fn select_from_end(h: &mut H, from_end: usize) {
     for _ in 0..from_end { h.key(Key::Up); }
 }
 
-fn selected_strip_x(h: &H) -> f64 {
+/// The middle of the strip cell that wears the outline of the selected item.
+fn selected_strip_at(h: &H) -> (f64, f64) {
     let colour = h.pal.light;
     let pixels = h.pm.data();
-    let xs: Vec<usize> = (180..885).filter(|&x| (12..16).any(|y| {
-        let at = (y * 900 + x) * 4;
-        pixels[at..at + 4] == colour
-    })).collect();
-    assert!(!xs.is_empty(), "the selected strip cell must be on screen");
-    (xs[0] + xs[xs.len() - 1]) as f64 / 2.0
+    let lit: Vec<(usize, usize)> = (8..LIST_Y as usize - 8).flat_map(|y| (180..892).map(move |x| (x, y))).filter(|&(x, y)| pixels[(y * 900 + x) * 4..][..4] == colour).collect();
+    assert!(!lit.is_empty(), "the selected strip cell must be on screen");
+    let (xs, ys) = (lit.iter().map(|p| p.0), lit.iter().map(|p| p.1));
+    let middle = |low: Option<usize>, high: Option<usize>| (low.unwrap_or(0) + high.unwrap_or(0)) as f64 / 2.0;
+    (middle(xs.clone().min(), xs.max()), middle(ys.clone().min(), ys.max()))
 }
 
 fn battery_art_fixture() -> crate::scratch::ScratchDir {
@@ -446,20 +449,17 @@ fn clicking_the_battery_picture_selects_it_and_shows_its_list_row() {
     let mut h = H::new();
     h.use_art(art.path());
     select_from_end(&mut h, 5);
-    h.send(Ev::Move(500.0, 28.0));
-    h.send(Ev::Wheel(100.0));
-    h.send(Ev::Move(400.0, 100.0));
-    let battery_x = selected_strip_x(&h);
+    let battery = selected_strip_at(&h);
     select_from_end(&mut h, 1);
     h.click(452.0, 327.0);
     let before = item_of(&h, "battery");
     let clock = item_of(&h, "clock");
-    h.click(battery_x, 28.0);
+    h.click(battery.0, battery.1);
     let rows = super::models::rows_of(h.json()["items"].as_array().expect("items"));
     let index = rows.iter().position(|row| row.key == "battery").expect("battery row");
     let off = h.gst.scroll[&(super::kit::id_of("icons.list") ^ 0x11)];
     assert!(index as f64 * 46.8 >= off - 0.01);
-    assert!((index + 1) as f64 * 46.8 <= off + 220.0 + 0.01);
+    assert!((index + 1) as f64 * 46.8 <= off + (276.0 - LIST_Y) + 0.01);
     h.click(452.0, 327.0);
     assert_ne!(item_of(&h, "battery"), before);
     assert_eq!(item_of(&h, "clock"), clock);
@@ -469,22 +469,36 @@ fn clicking_the_battery_picture_selects_it_and_shows_its_list_row() {
 fn clicking_the_clock_text_cell_selects_it() {
     let mut h = H::new();
     select_from_end(&mut h, 1);
-    h.send(Ev::Move(500.0, 28.0));
-    h.send(Ev::Wheel(100.0));
-    h.send(Ev::Move(400.0, 100.0));
-    let clock_x = selected_strip_x(&h);
+    let clock_at = selected_strip_at(&h);
     select_from_end(&mut h, 5);
     h.click(452.0, 327.0);
     let before = item_of(&h, "clock");
     let battery = item_of(&h, "battery");
-    h.click(clock_x, 28.0);
+    h.click(clock_at.0, clock_at.1);
     h.click(452.0, 327.0);
     assert_ne!(item_of(&h, "clock"), before);
     assert_eq!(item_of(&h, "battery"), battery);
 }
 
+/// Every item of the default bar has its cell in the strip without any scrolling: the cells that do not fit one row stand in a second.
 #[test]
-fn thirty_extra_cells_scroll_sideways_and_the_last_one_is_clickable() {
+fn the_strip_shows_every_default_item_at_once() {
+    let mut h = H::new();
+    // the rows of the list (the fixed `kickoff` is not one)
+    let kinds: Vec<&str> = crate::settings::BUILTIN_ORDER.iter().copied().filter(|kind| *kind != "kickoff").collect();
+    let mut seen = Vec::new();
+    for (from_end, kind) in kinds.iter().rev().enumerate().filter(|(_, kind)| **kind != "spacer") {
+        select_from_end(&mut h, from_end);
+        let at = selected_strip_at(&h);
+        assert!(!seen.contains(&at), "{kind} has a cell of its own");
+        seen.push(at);
+    }
+    assert_eq!(seen.len(), kinds.len() - 1);
+    assert!(!h.gst.scroll.contains_key(&super::kit::id_of("icons.strip")) || h.gst.scroll[&super::kit::id_of("icons.strip")] == 0.0);
+}
+
+#[test]
+fn thirty_extra_cells_take_more_rows_and_the_wheel_brings_the_last_one() {
     let mut base = H::new();
     select_from_end(&mut base, 1);
     base.click(452.0, 327.0);
@@ -494,11 +508,22 @@ fn thirty_extra_cells_scroll_sideways_and_the_last_one_is_clickable() {
         items.push(serde_json::json!({"kind":"command","id":format!("strip-{i}"),"exec":format!("echo {i}"),"period":1000,"visible":true}));
     }
     let mut h = H::with_panel(Some(&initial.to_string()));
-    let before = item_by_id(&h, "strip-29");
+    let strip = super::kit::id_of("icons.strip");
     h.send(Ev::Move(500.0, 28.0));
     h.send(Ev::Wheel(100.0));
-    assert!(h.gst.scroll[&super::kit::id_of("icons.strip")] > 0.0);
-    h.click(865.0, 28.0);
+    assert!(h.gst.scroll[&strip] > 0.0);
+    h.send(Ev::Wheel(-100.0));
+    assert_eq!(h.gst.scroll[&strip], 0.0);
+    // the last item, selected in the list (walked to its end), has its row of the strip brought up; then another selection (the
+    // strip stays where it is: that item's row is seen too) and a click where the last one's cell was shown
+    h.send(Ev::Move(400.0, 100.0));
+    h.send(Ev::Wheel(500.0));
+    select_from_end(&mut h, 0);
+    assert!(h.gst.scroll[&strip] > 0.0);
+    let last = selected_strip_at(&h);
+    select_from_end(&mut h, 1);
+    let before = item_by_id(&h, "strip-29");
+    h.click(last.0, last.1);
     h.click(452.0, 327.0);
     assert_ne!(item_by_id(&h, "strip-29"), before);
 }
@@ -583,12 +608,9 @@ fn menu_icons_pictures_for_the_eye() {
     let mut strip = H::new();
     strip.use_art(art.path());
     select_from_end(&mut strip, 5);
-    strip.send(Ev::Move(500.0, 28.0));
-    strip.send(Ev::Wheel(100.0));
-    strip.send(Ev::Move(400.0, 100.0));
-    let battery_x = selected_strip_x(&strip);
+    let battery = selected_strip_at(&strip);
     select_from_end(&mut strip, 1);
-    strip.click(battery_x, 28.0);
+    strip.click(battery.0, battery.1);
     strip.save_picture(1.0, &dir.join("strip-battery.png"));
     let mut h = battery_selected();
     h.click(MICONS_CHANGE_X, micons_row_y(1));
@@ -641,7 +663,7 @@ fn the_look_of_the_weather_menus_sky_is_one_of_two() {
     let sky = |h: &H| h.json()["items"].as_array().and_then(|items| items.iter().find(|i| i["kind"] == "weather")).map(|i| i["sky"].clone());
     let (scenic, remarks) = ((342.0, 469.0), (482.0, 469.0));
     // the first row, then down to the weather (the fixed `kickoff` is not in the list)
-    h.click(400.0, 56.0 + 24.0);
+    h.click(400.0, LIST_Y + 24.0);
     let row = crate::settings::BUILTIN_ORDER.iter().filter(|kind| **kind != "kickoff").position(|kind| *kind == "weather");
     for _ in 0..row.expect("a built-in item") { h.key(Key::Down); }
     if let Ok(folder) = std::env::var("SETTINGS_PICTURES") { h.save_picture(1.0, &std::path::Path::new(&folder).join("weather-settings.png")); }
@@ -658,7 +680,7 @@ fn the_look_of_the_weather_menus_sky_is_one_of_two() {
 fn the_dock_page_switches_the_button_that_ends_a_program() {
     let mut h = H::new();
     // the third row of the list: Apple menu, the space, the dock
-    h.click(400.0, 56.0 + 46.8 * 2.5);
+    h.click(400.0, LIST_Y + 46.8 * 2.5);
     // the row under Gap (y 454)
     let switch = (DOCK_SWITCH_X, 469.0);
     if let Ok(folder) = std::env::var("SETTINGS_PICTURES") {
