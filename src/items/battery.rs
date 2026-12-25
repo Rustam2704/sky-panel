@@ -392,7 +392,14 @@ pub const MARK_ROOM: f64 = MARK + MARK_GAP;
 /// The mode's mark on a 10-unit square: a rocket, «67», a leaf; solid shapes, for lines this small would be hairs. `Auto` is not
 /// a mode of its own here: the mark is the profile Auto has picked.
 fn mark_svg(theme: &BatteryTheme, glyphs: &mut Glyphs, mode: PowerMode, x: f64, y: f64) -> String {
-    let fill = &theme.text;
+    // the colour says the mode before the shape is made out (owner 25.12: the marks are small): what burns the battery is red,
+    // what spares it is green
+    let fill = match mode {
+        PowerMode::Performance => &theme.danger,
+        PowerMode::Balanced => &theme.warning,
+        PowerMode::PowerSaver => &theme.success,
+        PowerMode::Auto => return String::new(),
+    };
     let shape = match mode {
         PowerMode::Performance => "<path fill-rule=\"evenodd\" d=\"M5 0.3C7.4 2 8 4.6 7.4 7.2L9 9.4L6.6 8.8H3.4L1 9.4L2.6 7.2C2 4.6 2.6 2 5 0.3ZM5 3.1A1.1 1.1 0 1 0 5 5.3A1.1 1.1 0 1 0 5 3.1Z\"/>".to_string(),
         PowerMode::PowerSaver => format!("<path d=\"M1 9C0.4 4.4 3.6 0.9 9.3 0.7C9.5 6.2 6.2 9.6 1 9Z\"/><path d=\"M1.6 8.4L6.4 3.6\" stroke=\"{}\" stroke-width=\"0.9\" fill=\"none\"/>", theme.background),
@@ -890,6 +897,22 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
             assert_eq!(render_with(&reading(64, false), Some(mode), &it.theme, &mut it.glyphs, it.dpi).width, plain + MARK_ROOM);
         }
         assert_eq!(render(&reading(100, true), &it.theme, &mut it.glyphs, it.dpi).width, plain);
+    }
+
+    // owner 25.12: the marks are small, their colour says the mode: red burns the battery, green spares it
+    #[test]
+    fn the_mark_has_the_colour_of_its_mode() {
+        let it = &mut item();
+        let theme = it.theme.clone();
+        for (mode, colour) in [(PowerMode::Performance, &theme.danger), (PowerMode::Balanced, &theme.warning), (PowerMode::PowerSaver, &theme.success)] {
+            let picture = render_with(&reading(64, false), Some(mode), &theme, &mut it.glyphs, it.dpi).steady;
+            let plain = render(&reading(64, false), &theme, &mut it.glyphs, it.dpi).steady;
+            let mark = format!("<g fill=\"{colour}\" transform=");
+            assert!(picture.contains(&mark), "{mode:?}: no mark in {colour}");
+            assert!(!plain.contains(&mark), "{mode:?}: the picture without a mode has no mark");
+        }
+        assert_ne!(theme.danger, theme.success);
+        assert_ne!(theme.warning, theme.success);
     }
 
     #[test]
