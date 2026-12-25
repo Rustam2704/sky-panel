@@ -66,8 +66,21 @@ class DriverGuardTest(unittest.TestCase):
         text = (HERE / "run.sh").read_text()
         outer = text.split("inside the bench (kwin-bench session script)", 1)[0]
         code = "\n".join(l for l in outer.splitlines() if not l.lstrip().startswith("#"))
-        for pattern in (r"\bkwin_wayland\b", r"(^|[;&|(]\s*)plasmashell\s", r"\bpkill\b", r"\bkillall\b", r"/run/user", r"/bus\b"):
+        for pattern in (r"\bkwin_wayland\b", r"(^|[;&|(]\s*)plasmashell\s", r"\bpkill\b", r"\bkillall\b", r"/bus\b"):
             self.assertIsNone(re.search(pattern, code, re.M), pattern)
+
+    def test_driver_asks_the_live_session_only_whether_bench_units_are_left(self):
+        # The bench's units are units of the user's systemd, and only it can say whether one is left after a run. The driver
+        # names the owner's runtime folder once, and uses it for nothing but read-only questions to that systemd.
+        text = (HERE / "run.sh").read_text()
+        outer = text.split("inside the bench (kwin-bench session script)", 1)[0]
+        code = "\n".join(l for l in outer.splitlines() if not l.lstrip().startswith("#"))
+        self.assertEqual([l.strip() for l in code.splitlines() if "/run/user" in l], ["user_bus=/run/user/$(id -u)"])
+        uses = re.findall(r"[A-Za-z_]*=?\$\{?user_bus\b[^|;&)]*", code)
+        self.assertEqual(len(uses), code.count("user_bus") - 1, uses)
+        self.assertTrue(uses)
+        for use in uses:
+            self.assertRegex(use, r"^XDG_RUNTIME_DIR=\$user_bus systemctl --user (is-active|list-units) ", use)
 
 
 RS_LOG = """\
