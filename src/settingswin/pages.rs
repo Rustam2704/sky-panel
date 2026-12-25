@@ -4,8 +4,9 @@
 use super::composite::{Act, FIELD_H, dialog_start};
 use super::dialogs::{ColourDialog, DialogOut, FontDialog, installed_families};
 use super::geom::Rect;
+use super::input::Ev;
 use super::kit::{Align, Gui, T};
-use super::list::ListOut;
+use super::list::{ListOut, Row};
 use super::bar_icons::{self, BarIconDialog, Choices};
 use super::menu_icons::{self, IconChooser, Out as MenuIconOut};
 use super::models::{self, AddForm, AppEntry, OwnFields};
@@ -13,6 +14,7 @@ use super::session::{Runner, Session};
 use super::wl::Waker;
 use crate::data::strings::Strings;
 use crate::settings::SkyStyle;
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver};
 
 /// Kirigami `Units.gridUnit` of the window's default font (the line height of Noto Sans 10).
@@ -202,6 +204,8 @@ pub struct IconsPage {
     art_dir: Option<std::path::PathBuf>,
     /// what the selected item can wear (`Some(None)`-like: read, nothing there), kept until another kind is selected
     choices: Option<(String, Option<Choices>)>,
+    /// One collection read per kind for the miniature bar.
+    strip: BTreeMap<String, Option<Choices>>,
     bar_icon: Option<BarIconDialog>,
 }
 
@@ -209,9 +213,10 @@ pub struct IconsPage {
 const SCREENPAD_BACKLIGHT: &str = "/sys/class/backlight/asus_screenpad";
 const DETAILS_H: f64 = 372.0;
 const ICONS_LIST_MIN_H: f64 = 80.0;
+const STRIP_H: f64 = 56.0;
 
 pub(super) fn icons_min_content_height() -> f64 {
-    DETAILS_H + ICONS_LIST_MIN_H
+    STRIP_H + DETAILS_H + ICONS_LIST_MIN_H
 }
 
 fn theme_layout_colours() -> std::collections::BTreeMap<String, [u8; 3]> {
@@ -219,10 +224,42 @@ fn theme_layout_colours() -> std::collections::BTreeMap<String, [u8; 3]> {
     theme.into_iter().flat_map(|t| t.layouts).filter_map(|(code, c)| crate::theme::parse_hex(&c).ok().map(|c| (code, [c.0, c.1, c.2]))).collect()
 }
 
-fn icons_layout(area: Rect) -> (Rect, Rect) {
-    let list = Rect::new(area.x, area.y, area.w, (area.h - DETAILS_H).max(ICONS_LIST_MIN_H));
+fn icons_layout(area: Rect) -> (Rect, Rect, Rect) {
+    let strip = Rect::new(area.x, area.y, area.w, STRIP_H);
+    let list = Rect::new(area.x, area.y + STRIP_H, area.w, (area.h - STRIP_H - DETAILS_H).max(ICONS_LIST_MIN_H));
     let details = Rect::new(area.x, list.bottom(), area.w, DETAILS_H);
-    (list, details)
+    (strip, list, details)
+}
+
+struct StripCell<'a> {
+    item: &'a serde_json::Value,
+    key: String,
+    kind: &'a str,
+    label: String,
+    width: f64,
+}
+
+fn strip_geometry(widths: &[f64], spacer: Option<usize>, inner: Rect) -> (Vec<f64>, f64) {
+    let count = widths.len() - usize::from(spacer.is_some());
+    let total: f64 = widths.iter().sum();
+    let space = if total + 4.0 * count.saturating_sub(1) as f64 > inner.w { 2.0 } else { 4.0 };
+    let overflow = (total + space * count.saturating_sub(1) as f64 - inner.w).max(0.0);
+    let right_width = spacer.map_or(0.0, |at| {
+        let after = widths.len() - at - 1;
+        widths.iter().skip(at + 1).sum::<f64>() + space * after.saturating_sub(1) as f64
+    });
+    let mut x = inner.x;
+    let mut positions = Vec::with_capacity(widths.len());
+    for (index, &width) in widths.iter().enumerate() {
+        if spacer == Some(index) {
+            positions.push(x);
+            if overflow == 0.0 { x = inner.right() - right_width; }
+        } else {
+            positions.push(x);
+            x += width + space;
+        }
+    }
+    (positions, overflow)
 }
 
 impl IconsPage {
@@ -243,7 +280,7 @@ impl IconsPage {
             let _ = sender.send(loader());
             wake();
         });
-        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours(), art_dir: None, choices: None, bar_icon: None }
+        IconsPage { session, sel_key: String::new(), loaded_key: None, own: OwnFields::default(), apps: Vec::new(), apps_receiver: Some(receiver), waker, chooser: None, add: None, screens: Vec::new(), screenpad: std::path::Path::new(SCREENPAD_BACKLIGHT).exists(), menu_icon: None, strings: Strings::load(&|k| std::env::var(k).ok()), layout_colours: theme_layout_colours(), art_dir: None, choices: None, strip: BTreeMap::new(), bar_icon: None }
     }
 
     pub fn woken(&mut self) {
@@ -261,6 +298,7 @@ impl IconsPage {
     pub fn set_art_dir(&mut self, dir: Option<&std::path::Path>) {
         self.art_dir = dir.map(std::path::Path::to_path_buf);
         self.choices = None;
+        self.strip.clear();
     }
 
     pub fn modal_open(&self) -> bool {
@@ -272,6 +310,85 @@ impl IconsPage {
         if self.screens != screens {
             self.screens = screens;
         }
+    }
+
+    fn strip_frame(&mut self, g: &mut Gui, area: Rect, items: &[serde_json::Value], rows: &[Row]) -> Option<String> {
+        let plate = Rect::new(area.x + 8.0, area.y + 8.0, area.w - 16.0, 40.0);
+        let inner = Rect::new(plate.x + 8.0, plate.y, plate.w - 16.0, plate.h);
+        g.fill(plate, 6.0, [0, 0, 0, 255]);
+        g.stroke(plate, 6.0, g.pal.border, 1.0);
+
+        let cells: Vec<StripCell<'_>> = rows.iter().filter(|row| row.vis).filter_map(|row| {
+            let item = items.iter().find(|item| models::key_of(item) == row.key)?;
+            let kind = models::kind_of(item);
+            let art = crate::items::art::KINDS.contains(&kind);
+            let choice = if art {
+                Some(self.strip.entry(kind.to_string()).or_insert_with(|| Choices::read(self.art_dir.as_deref(), kind, &self.strings)))
+            } else {
+                None
+            };
+            let label = if matches!(kind, "command" | "launcher") {
+                let name = models::label_of(item);
+                if name.chars().count() > 12 { format!("{}…", name.chars().take(12).collect::<String>()) } else { name }
+            } else {
+                models::kind_name(kind).to_string()
+            };
+            let width = match kind {
+                "spacer" => 0.0,
+                "gap" => 8.0,
+                _ => match choice.and_then(|c| c.as_ref()) {
+                    Some(c) => c.picture_width(models::picture_of(item), 28.0) + 8.0,
+                    None => g.text_w(&label, T::SMALL) + 12.0,
+                },
+            };
+            Some(StripCell { item, key: row.key.clone(), kind, label, width })
+        }).collect();
+        let spacer = cells.iter().position(|cell| cell.kind == "spacer");
+        let widths: Vec<f64> = cells.iter().map(|cell| cell.width).collect();
+        let (positions, overflow) = strip_geometry(&widths, spacer, inner);
+
+        let id = g.id("icons.strip");
+        let mut off = g.st.scroll.get(&id).copied().unwrap_or(0.0).clamp(0.0, overflow);
+        if overflow > 0.0 && g.hit(plate) && let Some(Ev::Wheel(delta)) = g.ev {
+            off = (off + delta * 40.0).clamp(0.0, overflow);
+            g.consume();
+        }
+        g.st.scroll.insert(id, off);
+
+        let mut picked = None;
+        g.clipped(plate, |g| {
+            for (cell, &x) in cells.iter().zip(&positions) {
+                if cell.kind == "spacer" {
+                    continue;
+                }
+                let r = Rect::new(x - off, plate.y + 4.0, cell.width, 32.0);
+                if r.right() <= plate.x || r.x >= plate.right() {
+                    continue;
+                }
+                let (clicked, hit) = g.clickable(g.id(&format!("icons.strip.{}", cell.key)), r, true);
+                if crate::items::art::KINDS.contains(&cell.kind) {
+                    if let Some(Some(choices)) = self.strip.get(cell.kind) {
+                        choices.picture_at(g, models::picture_of(cell.item), 28.0, r.x + 4.0, r.y + 2.0);
+                    } else {
+                        g.stroke(r, 4.0, g.pal.border, 1.0);
+                        g.text_in(Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h), &cell.label, T::SMALL, Align::Centre);
+                    }
+                } else if cell.kind != "gap" {
+                    g.stroke(r, 4.0, g.pal.border, 1.0);
+                    g.text_in(Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h), &cell.label, T::SMALL, Align::Centre);
+                }
+                if cell.key == self.sel_key {
+                    g.stroke(r, 4.0, g.pal.light, 2.0);
+                }
+                if hit {
+                    g.stroke(r, 4.0, g.pal.accent, 2.0);
+                }
+                if clicked {
+                    picked = Some(cell.key.clone());
+                }
+            }
+        });
+        picked
     }
 
     fn sel(&self) -> Option<&serde_json::Value> {
@@ -329,8 +446,14 @@ impl IconsPage {
         }
         let enabled = self.session.ready();
 
-        // ---- the list (Icons:122-181)
-        let (list_r, details_r) = icons_layout(area);
+        // ---- the miniature bar and the list (Icons:122-181)
+        let (strip_r, list_r, details_r) = icons_layout(area);
+        if let Some(key) = self.strip_frame(g, strip_r, &items, &rows)
+            && let Some(index) = rows.iter().position(|row| row.key == key)
+        {
+            self.sel_key = key;
+            g.row_list_show("icons.list", list_r, index, rows.len());
+        }
         for out in g.row_list("icons.list", list_r, &rows, &self.sel_key) {
             match out {
                 ListOut::Select(k) => self.sel_key = k,
@@ -343,7 +466,7 @@ impl IconsPage {
         let top = details_r.y;
         g.fill(Rect::new(area.x, top, area.w, 1.0), 0.0, g.pal.border);
         let sel = self.sel().cloned();
-        let title = sel.as_ref().map_or_else(|| "Select an item to change its icon, size, colour, font and gap".to_string(), models::label_of);
+        let title = sel.as_ref().map_or_else(|| "Click an item above or in the list to change its icon, size, colour, font and gap".to_string(), models::label_of);
         g.text_in(Rect::new(area.x + 8.0, top + 6.0, area.w - 16.0, 24.0), &title, T::BOLD, Align::Left);
         let d = models::details_of(sel.as_ref());
         let key = self.sel_key.clone();
@@ -397,6 +520,7 @@ impl IconsPage {
                     // (read again: a folder may have come since)
                     self.bar_icon = Choices::read(self.art_dir.as_deref(), &kind, &self.strings).map(|c| BarIconDialog::open(&key, c, models::picture_of(sel)));
                     self.choices = None;
+                    self.strip.clear();
                 }
                 y += 36.0;
             }
@@ -556,6 +680,8 @@ impl IconsPage {
             let (done, id) = dialog.frame(g, win, &self.strings);
             if let Some(id) = id {
                 self.session.set(&models::picture_call(&dialog.item, &id));
+                self.choices = None;
+                self.strip.clear();
             }
             if !done {
                 self.bar_icon = Some(dialog);
@@ -650,11 +776,34 @@ mod tests {
     fn icons_layout_keeps_list_and_details_apart_at_minimum_and_taller() {
         for height in [icons_min_content_height(), 648.0] {
             let area = Rect::new(171.0, 0.0, 389.0, height);
-            let (list, details) = icons_layout(area);
+            let (strip, list, details) = icons_layout(area);
+            assert_eq!(strip.h, STRIP_H);
+            assert_eq!(list.y, strip.bottom());
             assert!(list.h >= ICONS_LIST_MIN_H);
             assert!(list.bottom() <= details.y);
             assert!(details.bottom() <= area.bottom());
+            assert_eq!(details.y, area.bottom() - DETAILS_H);
         }
+    }
+
+    #[test]
+    fn spacer_anchors_the_last_cell_eight_pixels_inside_the_plate() {
+        let plate = Rect::new(179.0, 8.0, 373.0, 40.0);
+        let inner = Rect::new(plate.x + 8.0, plate.y, plate.w - 16.0, plate.h);
+        let (positions, overflow) = strip_geometry(&[32.0, 0.0, 40.0], Some(1), inner);
+        assert_eq!(overflow, 0.0);
+        assert_eq!(positions[0], inner.x);
+        assert_eq!(positions[2] + 40.0, plate.right() - 8.0);
+    }
+
+    #[test]
+    fn crowded_cells_reduce_spacing_before_they_overflow() {
+        let inner = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let (positions, overflow) = strip_geometry(&[31.0, 31.0, 31.0], None, inner);
+        assert_eq!(positions, [0.0, 33.0, 66.0]);
+        assert_eq!(overflow, 0.0);
+        let (_, overflow) = strip_geometry(&[31.0; 30], None, inner);
+        assert!(overflow > 0.0);
     }
 
     #[test]

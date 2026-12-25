@@ -58,6 +58,26 @@ impl Choices {
     fn worn(&self, id: &str) -> &Choice {
         self.all.iter().find(|c| c.id == id).unwrap_or(&self.all[0])
     }
+
+    pub(super) fn picture_width(&self, id: &str, h: f64) -> f64 {
+        self.worn(id).picture.as_ref().map_or(h, |pm| h * f64::from(pm.width()) / f64::from(pm.height()))
+    }
+
+    /// Draw the worn choice at its bar proportions, using the same cache as the details swatch.
+    pub(super) fn picture_at(&self, g: &mut Gui, id: &str, h: f64, x: f64, y: f64) -> f64 {
+        let choice = self.worn(id);
+        let w = self.picture_width(id, h);
+        let Some(pm) = choice.picture.as_ref().filter(|_| g.paint) else { return w };
+        let key = (format!("bar-icon|{}|{}", self.kind, choice.id), h.round() as u32, g.dpr.to_bits());
+        if !g.st.icons.contains_key(&key) {
+            let px = |v: f64| ((v * g.dpr).round() as u32).max(1);
+            g.st.icons.insert(key.clone(), art::sized(pm, px(w), px(h)));
+        }
+        if let Some(Some(pm)) = g.st.icons.get(&key).cloned() {
+            g.picture(&pm, x, y);
+        }
+        w
+    }
 }
 
 impl Gui<'_> {

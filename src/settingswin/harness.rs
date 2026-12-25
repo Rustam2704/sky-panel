@@ -75,6 +75,12 @@ impl H {
         g.finish();
         pm.save_png(path).expect("settings picture");
     }
+
+    fn use_art(&mut self, shelf: &std::path::Path) {
+        let shell = std::mem::replace(&mut self.shell, Shell::new(Box::new(super::session::system_runner)));
+        self.shell = shell.with_art(Some(shelf.to_path_buf()));
+        self.pass(None, true);
+    }
 }
 
 // the Look page: the category (5..165, 49..89), Text size row at y 54, spin x 333..465 (minus 333..359, field 359..439, plus 439..465)
@@ -175,7 +181,7 @@ fn switching_the_category_with_changes_asks_first() {
 fn dragging_a_row_moves_the_item_around_the_hidden_kickoff() {
     let mut h = H::new();
     // rows: apple, spacer (fixed), dock, workspace ...; kickoff is not a row. Row height 46.8, handle x 171..201.
-    let (x, y0, y1) = (185.0, 2.0 * 46.8 + 20.0, 3.0 * 46.8 + 20.0);
+    let (x, y0, y1) = (185.0, 56.0 + 2.0 * 46.8 + 20.0, 56.0 + 3.0 * 46.8 + 20.0);
     h.send(Ev::Move(x, y0));
     h.send(Ev::Down(x, y0));
     h.send(Ev::Move(x, y1));
@@ -189,15 +195,15 @@ fn a_fixed_row_cannot_be_dragged_and_nothing_crosses_it() {
     let mut h = H::new();
     let x = 185.0;
     // drag the spacer (row 1, fixed)
-    h.send(Ev::Move(x, 46.8 + 20.0));
-    h.send(Ev::Down(x, 46.8 + 20.0));
-    h.send(Ev::Move(x, 3.0 * 46.8 + 20.0));
-    h.send(Ev::Up(x, 3.0 * 46.8 + 20.0));
+    h.send(Ev::Move(x, 56.0 + 46.8 + 20.0));
+    h.send(Ev::Down(x, 56.0 + 46.8 + 20.0));
+    h.send(Ev::Move(x, 56.0 + 3.0 * 46.8 + 20.0));
+    h.send(Ev::Up(x, 56.0 + 3.0 * 46.8 + 20.0));
     // drag dock (row 2) up over the spacer: refused
-    h.send(Ev::Move(x, 2.0 * 46.8 + 20.0));
-    h.send(Ev::Down(x, 2.0 * 46.8 + 20.0));
-    h.send(Ev::Move(x, 20.0));
-    h.send(Ev::Up(x, 20.0));
+    h.send(Ev::Move(x, 56.0 + 2.0 * 46.8 + 20.0));
+    h.send(Ev::Down(x, 56.0 + 2.0 * 46.8 + 20.0));
+    h.send(Ev::Move(x, 56.0 + 20.0));
+    h.send(Ev::Up(x, 56.0 + 20.0));
     let doc = h.json();
     let kinds: Vec<&str> = doc["items"].as_array().map(|a| a.iter().map(|i| i["kind"].as_str().unwrap_or("")).collect()).unwrap_or_default();
     // no `move` was made: either the file does not exist yet or the order is the default one
@@ -405,8 +411,96 @@ fn item_of(h: &H, kind: &str) -> Value {
 fn select_from_end(h: &mut H, from_end: usize) {
     h.send(Ev::Move(400.0, 100.0));
     h.send(Ev::Wheel(20.0));
-    // the list view is 276 px tall; its last row ends at the bottom
-    h.click(400.0, 276.0 - 46.8 * (from_end as f64 + 0.5));
+    // The list starts below the strip. Its last row stays at y 276; keys bring earlier rows into view.
+    h.click(400.0, 276.0 - 46.8 / 2.0);
+    for _ in 0..from_end { h.key(Key::Up); }
+}
+
+fn selected_strip_x(h: &H) -> f64 {
+    let colour = h.pal.light;
+    let pixels = h.pm.data();
+    let xs: Vec<usize> = (180..885).filter(|&x| (12..16).any(|y| {
+        let at = (y * 900 + x) * 4;
+        pixels[at..at + 4] == colour
+    })).collect();
+    assert!(!xs.is_empty(), "the selected strip cell must be on screen");
+    (xs[0] + xs[xs.len() - 1]) as f64 / 2.0
+}
+
+fn battery_art_fixture() -> crate::scratch::ScratchDir {
+    let own = crate::scratch::ScratchDir::new("settings-strip-art");
+    let folder = own.join("battery/flask");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(folder.join("icon.json"), r#"{"how":"fill","name":{"en":"Health"}}"#).expect("json");
+    tiny_skia::Pixmap::new(8, 8).expect("pixmap").save_png(folder.join("preview.png")).expect("png");
+    own
+}
+
+fn item_by_id(h: &H, id: &str) -> Value {
+    h.json()["items"].as_array().and_then(|items| items.iter().find(|item| item["id"] == id)).cloned().unwrap_or(Value::Null)
+}
+
+#[test]
+fn clicking_the_battery_picture_selects_it_and_shows_its_list_row() {
+    let art = battery_art_fixture();
+    let mut h = H::new();
+    h.use_art(art.path());
+    select_from_end(&mut h, 5);
+    h.send(Ev::Move(500.0, 28.0));
+    h.send(Ev::Wheel(100.0));
+    h.send(Ev::Move(400.0, 100.0));
+    let battery_x = selected_strip_x(&h);
+    select_from_end(&mut h, 1);
+    h.click(452.0, 327.0);
+    let before = item_of(&h, "battery");
+    let clock = item_of(&h, "clock");
+    h.click(battery_x, 28.0);
+    let rows = super::models::rows_of(h.json()["items"].as_array().expect("items"));
+    let index = rows.iter().position(|row| row.key == "battery").expect("battery row");
+    let off = h.gst.scroll[&(super::kit::id_of("icons.list") ^ 0x11)];
+    assert!(index as f64 * 46.8 >= off - 0.01);
+    assert!((index + 1) as f64 * 46.8 <= off + 220.0 + 0.01);
+    h.click(452.0, 327.0);
+    assert_ne!(item_of(&h, "battery"), before);
+    assert_eq!(item_of(&h, "clock"), clock);
+}
+
+#[test]
+fn clicking_the_clock_text_cell_selects_it() {
+    let mut h = H::new();
+    select_from_end(&mut h, 1);
+    h.send(Ev::Move(500.0, 28.0));
+    h.send(Ev::Wheel(100.0));
+    h.send(Ev::Move(400.0, 100.0));
+    let clock_x = selected_strip_x(&h);
+    select_from_end(&mut h, 5);
+    h.click(452.0, 327.0);
+    let before = item_of(&h, "clock");
+    let battery = item_of(&h, "battery");
+    h.click(clock_x, 28.0);
+    h.click(452.0, 327.0);
+    assert_ne!(item_of(&h, "clock"), before);
+    assert_eq!(item_of(&h, "battery"), battery);
+}
+
+#[test]
+fn thirty_extra_cells_scroll_sideways_and_the_last_one_is_clickable() {
+    let mut base = H::new();
+    select_from_end(&mut base, 1);
+    base.click(452.0, 327.0);
+    let mut initial = base.json();
+    let items = initial["items"].as_array_mut().expect("items");
+    for i in 0..30 {
+        items.push(serde_json::json!({"kind":"command","id":format!("strip-{i}"),"exec":format!("echo {i}"),"period":1000,"visible":true}));
+    }
+    let mut h = H::with_panel(Some(&initial.to_string()));
+    let before = item_by_id(&h, "strip-29");
+    h.send(Ev::Move(500.0, 28.0));
+    h.send(Ev::Wheel(100.0));
+    assert!(h.gst.scroll[&super::kit::id_of("icons.strip")] > 0.0);
+    h.click(865.0, 28.0);
+    h.click(452.0, 327.0);
+    assert_ne!(item_by_id(&h, "strip-29"), before);
 }
 
 fn device(name: &str, make: &str, model: &str, at: (i32, i32)) -> crate::wayland::output_devices::OutputDevice {
@@ -484,6 +578,18 @@ fn menu_icons_pictures_for_the_eye() {
     std::fs::create_dir_all(&dir).expect("gallery folder");
     // the page as it opens: nothing is selected, and the form says where the choice of pictures is
     H::new().save_picture(1.0, &dir.join("nothing-selected.png"));
+    H::new().save_picture(1.0, &dir.join("strip.png"));
+    let art = battery_art_fixture();
+    let mut strip = H::new();
+    strip.use_art(art.path());
+    select_from_end(&mut strip, 5);
+    strip.send(Ev::Move(500.0, 28.0));
+    strip.send(Ev::Wheel(100.0));
+    strip.send(Ev::Move(400.0, 100.0));
+    let battery_x = selected_strip_x(&strip);
+    select_from_end(&mut strip, 1);
+    strip.click(battery_x, 28.0);
+    strip.save_picture(1.0, &dir.join("strip-battery.png"));
     let mut h = battery_selected();
     h.click(MICONS_CHANGE_X, micons_row_y(1));
     h.click(glyph_at(3).0, glyph_at(3).1);
@@ -535,7 +641,7 @@ fn the_look_of_the_weather_menus_sky_is_one_of_two() {
     let sky = |h: &H| h.json()["items"].as_array().and_then(|items| items.iter().find(|i| i["kind"] == "weather")).map(|i| i["sky"].clone());
     let (scenic, remarks) = ((342.0, 469.0), (482.0, 469.0));
     // the first row, then down to the weather (the fixed `kickoff` is not in the list)
-    h.click(400.0, 24.0);
+    h.click(400.0, 56.0 + 24.0);
     let row = crate::settings::BUILTIN_ORDER.iter().filter(|kind| **kind != "kickoff").position(|kind| *kind == "weather");
     for _ in 0..row.expect("a built-in item") { h.key(Key::Down); }
     if let Ok(folder) = std::env::var("SETTINGS_PICTURES") { h.save_picture(1.0, &std::path::Path::new(&folder).join("weather-settings.png")); }
@@ -552,7 +658,7 @@ fn the_look_of_the_weather_menus_sky_is_one_of_two() {
 fn the_dock_page_switches_the_button_that_ends_a_program() {
     let mut h = H::new();
     // the third row of the list: Apple menu, the space, the dock
-    h.click(400.0, 46.8 * 2.5);
+    h.click(400.0, 56.0 + 46.8 * 2.5);
     // the row under Gap (y 454)
     let switch = (DOCK_SWITCH_X, 469.0);
     if let Ok(folder) = std::env::var("SETTINGS_PICTURES") {

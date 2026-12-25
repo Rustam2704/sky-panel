@@ -76,6 +76,19 @@ impl Gui<'_> {
         self.st.scroll.insert(id_of(name) ^ 0x11, f64::MAX);
     }
 
+    /// Move only as far as needed to show a whole row in the list viewport.
+    pub fn row_list_show(&mut self, name: &str, r: Rect, index: usize, count: usize) {
+        if index >= count {
+            return;
+        }
+        let id = id_of(name) ^ 0x11;
+        let limit = (ROW_H * count as f64 - r.h).max(0.0);
+        let off = self.st.scroll.get(&id).copied().unwrap_or(0.0).clamp(0.0, limit);
+        let top = index as f64 * ROW_H;
+        let shown = if top < off { top } else if top + ROW_H > off + r.h { top + ROW_H - r.h } else { off };
+        self.st.scroll.insert(id, shown.clamp(0.0, limit));
+    }
+
     /// The list. `selected` is the key of the selected row. Returns what the user did in this pass.
     pub fn row_list(&mut self, name: &str, r: Rect, rows: &[Row], selected: &str) -> Vec<ListOut> {
         let id = self.id(name);
