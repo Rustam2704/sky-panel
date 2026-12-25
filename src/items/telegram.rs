@@ -593,6 +593,16 @@ impl TelegramArt {
         })
     }
 
+    /// The file the digits are written with.
+    pub fn font(&self) -> &Path {
+        &self.font_path
+    }
+
+    /// The same art with the digits of another font file; `None`: the file does not open as a font.
+    pub fn with_font(&self, font: PathBuf) -> Option<TelegramArt> {
+        TelegramArt::load(&self.icons, self.accent, font, self.hint)
+    }
+
     /// The picture of an art state (reference px, 45 x 37), `None` when a badge could not be made.
     pub fn picture(&self, art: &Art) -> Option<Rc<Pixmap>> {
         match art {
@@ -804,6 +814,20 @@ mod tests {
     fn art() -> TelegramArt {
         // the owner's fontconfig: hintslight
         TelegramArt::load(&icons(), Rgb(0x0d, 0x8e, 0xcb), font(), Hint::Light).expect("art")
+    }
+
+    /// The digits take another font file, and a file that is no font changes nothing.
+    #[test]
+    #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
+    fn the_counter_takes_another_font_file() {
+        let art = art();
+        assert_eq!(art.font(), font());
+        let other = repo().join("desktop/share/fonts/consola.ttf");
+        let with = art.with_font(other.clone()).expect("the regular Consolas");
+        assert_eq!(with.font(), other);
+        let (bold, regular) = (art.picture(&Art::Badge("7".into())).expect("badge"), with.picture(&Art::Badge("7".into())).expect("badge"));
+        assert_ne!(bold.data(), regular.data(), "the digit is drawn with the other file");
+        assert!(art.with_font(repo().join("desktop/share/sky-desktop/theme.json")).is_none());
     }
 
     // parity: G2-252 (label), G2-259 (the three states: running() or count > 0 decides off, then count decides plain / badge)

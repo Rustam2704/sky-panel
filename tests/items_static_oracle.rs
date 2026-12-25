@@ -299,7 +299,7 @@ fn command_text_through_render_text_is_byte_equal_to_the_qt_pictures() -> R {
 #[test]
 #[cfg_attr(not(feature = "owner-samples"), ignore = "reads the owner's samples, Consolas or the GPU mask from ../setup")]
 fn command_natural_width_is_the_oracle_pictures_text_width() -> R {
-    let text_engine = CommandText { engine: std::cell::RefCell::new(engine()?), colour: [0x48, 0xda, 0xf9, 255] };
+    let text_engine = CommandText::new(engine()?, [0x48, 0xda, 0xf9, 255]);
     for (item, string) in [("fallback-cmd-output", "hello 42"), ("fallback-text-88", "88")] {
         for (dir, dpr) in [("dpr1.0", 1.0), ("dpr1.4", 1.4)] {
             let want = load(&format!("{dir}/command/{item}.png"));

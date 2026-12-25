@@ -15,6 +15,8 @@
 //! and white space collapsed; bold, italic, colour spans and `<br>` are not translated (deviation M-2.1a-3).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use tiny_skia::Pixmap;
@@ -33,15 +35,42 @@ use crate::render::vector::{gpu, visible_picture_at};
 pub const FAMILY: &str = "Diablo";
 pub const FONT_PX: f32 = 24.0;
 
-/// What the fallback text needs and every command item shares: the text engine and the colour (`@COLOUR_LIGHT@`).
+/// What the fallback text needs and every command item shares: the text engine, the colour (`@COLOUR_LIGHT@`) and the font each
+/// item was given in the settings.
 pub struct CommandText {
     pub engine: RefCell<TextEngine>,
     pub colour: [u8; 4],
+    /// the family of an item's own font, by the item's key; an item without one is written in [`FAMILY`]
+    families: RefCell<HashMap<String, String>>,
 }
 
 impl CommandText {
-    fn style(&self, dpr: f64, opacity: f64) -> TextStyle {
-        TextStyle { family: FAMILY.to_string(), size_px: FONT_PX, colour: self.colour, tabular_figures: false, bold: false, dpr, opacity }
+    pub fn new(engine: TextEngine, colour: [u8; 4]) -> CommandText {
+        CommandText { engine: RefCell::new(engine), colour, families: RefCell::default() }
+    }
+
+    /// The font files chosen for the items (key, file): all of them at once, at every change of the settings. A file that does not
+    /// open or holds no font leaves its item in [`FAMILY`]; the names of those files are returned.
+    pub fn set_fonts(&self, chosen: &[(String, PathBuf)]) -> Vec<PathBuf> {
+        let mut engine = self.engine.borrow_mut();
+        let (mut families, mut unread) = (HashMap::new(), Vec::new());
+        for (key, file) in chosen {
+            match engine.load_face(file, 0) {
+                Ok(Some(family)) => drop(families.insert(key.clone(), family)),
+                _ => unread.push(file.clone()),
+            }
+        }
+        *self.families.borrow_mut() = families;
+        unread
+    }
+
+    /// The family the item `key` is written in.
+    pub fn family_of(&self, key: &str) -> String {
+        self.families.borrow().get(key).cloned().unwrap_or_else(|| FAMILY.to_string())
+    }
+
+    fn style(&self, key: &str, dpr: f64, opacity: f64) -> TextStyle {
+        TextStyle { family: self.family_of(key), size_px: FONT_PX, colour: self.colour, tabular_figures: false, bold: false, dpr, opacity }
     }
 }
 
@@ -69,7 +98,7 @@ impl Natural {
         let plain = markup::one_line(&done.markup.txt());
         match text {
             Some(t) if !plain.is_empty() => {
-                let width = t.engine.borrow_mut().shape(&plain, &t.style(dpr, 1.0)).width;
+                let width = t.engine.borrow_mut().shape(&plain, &t.style(&done.key, dpr, 1.0)).width;
                 if width > 0.0 { Natural::Text(width) } else { Natural::Nothing }
             }
             _ => Natural::Nothing,
@@ -206,7 +235,7 @@ impl CommandItem {
         }
         if self.ready.as_ref().map(|r| r.0) != Some(self.lit) {
             let text = self.text.clone()?;
-            let style = text.style(self.dpr, crate::wayland::input::opacity(self.lit));
+            let style = text.style(&self.setup.key, self.dpr, crate::wayland::input::opacity(self.lit));
             let mut engine = text.engine.borrow_mut();
             let run = engine.shape(&self.shown_text, &style);
             let origin = text_origin(&self.slot, run.width, run.height, self.setup.centre_off);
@@ -318,6 +347,24 @@ impl Item for CommandItem {
 mod tests {
     use super::*;
     use crate::data::command::Markup;
+
+    /// An item is written in the font chosen for it and the others in the panel's; a file that is no font is named and changes
+    /// nothing; the choice is taken back with the next list.
+    #[test]
+    fn a_command_item_is_written_in_the_font_chosen_for_it() {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/setup/desktop/share/fonts");
+        let text = CommandText::new(TextEngine::new(&[fonts.join("Diablo.ttf").as_path()]).expect("engine"), [255; 4]);
+        assert_eq!(text.style("a", 1.0, 1.0).family, FAMILY);
+        let no_font = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let unread = text.set_fonts(&[("a".into(), fonts.join("DiabloCyr.ttf")), ("b".into(), no_font.clone())]);
+        assert_eq!(unread, [no_font]);
+        assert_eq!((text.style("a", 1.4, 1.0).family.as_str(), text.style("b", 1.4, 1.0).family.as_str()), ("Diablo Cyr", FAMILY));
+        // the width the layout reserves is asked under the item's key
+        let done = Done { key: "a".into(), markup: Markup::new("<txt>42</txt>".to_string()), picture: None, png: None };
+        assert!(matches!(Natural::of(Some(&done), Some(&text), 1.0), Natural::Text(w) if w > 0.0));
+        assert!(text.set_fonts(&[]).is_empty());
+        assert_eq!(text.style("a", 1.0, 1.0).family, FAMILY);
+    }
 
     fn render_text_from_window_origin(engine: &mut TextEngine, text: &str, style: &TextStyle, origin: (f64, f64), bounds: IRect, background: [u8; 4]) -> Option<Pixmap> {
         let (w, h) = (u32::try_from(bounds.x1.max(1)).ok()?, u32::try_from(bounds.y1.max(1)).ok()?);

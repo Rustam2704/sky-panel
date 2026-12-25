@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use tiny_skia::Pixmap;
@@ -385,6 +385,15 @@ impl Live {
             })
             .collect();
         self.wifi_family = font("wifi", "font_family");
+        // the digits of the Telegram counter: the font chosen for the item or for the panel, else the bold Consolas of `load`
+        // (the dock's own badge keeps the art it was given)
+        let digits = font("telegram", "font_file").map(PathBuf::from).or_else(|| telegram::bold_font(&env));
+        if let Some((art, file)) = self.telegram_art.as_ref().zip(digits).filter(|(art, file)| art.font() != file) {
+            match art.with_font(file.clone()) {
+                Some(art) => self.telegram_art = Some(Rc::new(art)),
+                None => warn("item-font", &format!("telegram: {} is not a font", file.display())),
+            }
+        }
         self.art = super::art::dir(&env).map_or_else(BarArt::default, |dir| BarArt::load(&dir, |kind| cfg.items.iter().find(|i| i.kind.name() == kind).and_then(|i| i.picture.clone())));
         let item_light = |name: &str| look(name, theme).and_then(|l| l.get("color").filter(|c| c.truthy()).and_then(Value::as_str).map(str::to_string));
         self.battery_theme = match BatteryTheme::from_json(theme_text) {
@@ -435,8 +444,15 @@ impl Live {
                 let engine = super::scene::load_text_engine(&env).map_err(|e| warn("command-text", &e)).ok()?;
                 let light = self.theme.as_ref()?.get("light")?.as_str()?;
                 let crate::theme::Rgb(r, g, b) = crate::theme::parse_hex(light).ok()?;
-                Some(Rc::new(CommandText { engine: RefCell::new(engine), colour: [r, g, b, 255] }))
+                Some(Rc::new(CommandText::new(engine, [r, g, b, 255])))
             })();
+        }
+        // the font chosen for a command item, or for the panel: every item's, at every change of the file
+        if let Some(text) = &self.command_text {
+            let chosen: Vec<(String, PathBuf)> = self.command_specs.iter().filter_map(|spec| Some((spec.key.clone(), PathBuf::from(font(&spec.key, "font_file")?)))).collect();
+            for file in text.set_fonts(&chosen) {
+                warn("item-font", &format!("command: {} is not a font", file.display()));
+            }
         }
         self.cfg = Some(cfg);
         self.cfg_present = present;
@@ -811,6 +827,30 @@ mod tests {
         live.apply_config(load("{}".into()), true);
         assert!(live.own_glyphs.is_empty() && live.wifi_family.is_none(), "the panel's own again");
         assert_eq!(live.battery_picture().map(|p| p.w), placeholder_picture("battery").map(|p| p.w));
+    }
+
+    /// The font chosen for a command item is that item's; another command keeps the panel's, and so does the first one again when
+    /// its font is taken out of the settings.
+    #[test]
+    fn a_chosen_font_is_the_font_of_a_command_item() {
+        let env: Env2 = |k| match k {
+            "SKY_DESKTOP_SHARE" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop").into()),
+            "SKY_FONT_DIR" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts").into()),
+            "XDG_CONFIG_HOME" => Some(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/no-config").into()),
+            _ => None,
+        };
+        let mut live = Live::load(env, include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json"), "breeze");
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/DiabloCyr.ttf");
+        let font = format!(r#"{{"file": "{file}", "family": "Diablo Cyr"}}"#);
+        let load = |text: String| settings::load_text(Some(&text), &Env { fc: &SystemFcMatch, cwd: "/".into() });
+
+        live.apply_config(load(format!(r#"{{"items": [{{"kind": "command", "id": "one", "exec": "true", "font": {font}}}, {{"kind": "command", "id": "two", "exec": "true"}}]}}"#)), true);
+        let keys: Vec<String> = live.command_specs.iter().map(|s| s.key.clone()).collect();
+        let text = live.command_text.clone().expect("the text of the command items");
+        assert_eq!((text.family_of(&keys[0]).as_str(), text.family_of(&keys[1]).as_str()), ("Diablo Cyr", command::FAMILY));
+
+        live.apply_config(load(r#"{"items": [{"kind": "command", "id": "one", "exec": "true"}, {"kind": "command", "id": "two", "exec": "true"}]}"#.into()), true);
+        assert_eq!(text.family_of(&keys[0]), command::FAMILY, "the panel's own again");
     }
 
     // a file that was refused (or is gone) says nothing to an item: a scene built again draws in the accepted look
