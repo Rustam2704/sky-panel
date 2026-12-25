@@ -153,6 +153,8 @@ pub struct Details {
     /// `FormLayout.enabled`: an item is selected and it is not fixed (QML:258, `selEditable`)
     pub editable: bool,
     pub size_enabled: bool,
+    /// the item writes letters that follow the font chosen for it ([`WRITES_LETTERS`])
+    pub font_enabled: bool,
     pub size_pct: i32,
     pub colour: String,
     pub font: String,
@@ -163,6 +165,10 @@ pub struct Details {
     pub gap_value: i32,
 }
 
+/// The items whose letters follow the font chosen for them. The others write nothing, or their digits belong to a picture: the
+/// desktops' digits stand in the sheets of the fire, drawn for one family.
+const WRITES_LETTERS: [&str; 10] = ["battery", "wifi", "ping", "layout", "audio", "weather", "date", "clock", "telegram", "command"];
+
 pub fn details_of(sel: Option<&Value>) -> Details {
     let editable = sel.is_some_and(|s| !is_fixed(s));
     let kind = sel.map_or("", kind_of);
@@ -170,6 +176,7 @@ pub fn details_of(sel: Option<&Value>) -> Details {
     Details {
         editable,
         size_enabled: editable && !is_gap,
+        font_enabled: editable && WRITES_LETTERS.contains(&kind),
         size_pct: sel.map_or(100, |s| if num_or(&s["scale"], 0.0) != 0.0 { js_round(num_or(&s["scale"], 0.0) * 100.0) as i32 } else { 100 }),
         colour: sel.map_or("", |s| text_of(&s["color"])).to_string(),
         font: sel.map_or("", |s| font_family(&s["font"])).to_string(),
@@ -562,6 +569,10 @@ mod tests {
         assert!(!none.editable && none.gap_value == 0);
         let dock = details_of(Some(&it[6]));
         assert!(dock.size_enabled && !dock.gap_enabled);
+        // a font is offered where letters follow it: the dock writes none, the desktops' digits are the fire's
+        let font_of = |kind: &str| details_of(Some(&serde_json::json!({"kind": kind}))).font_enabled;
+        assert!(!dock.font_enabled && !font_of("workspace") && !font_of("cpu") && !font_of("gap"));
+        assert!(font_of("clock") && font_of("battery") && font_of("telegram") && font_of("command"));
         assert_eq!((dock.size_pct, dock.colour.as_str(), dock.font.as_str()), (125, "#112233", "Consolas"));
         let gap = details_of(Some(&it[5]));
         assert!(!gap.size_enabled && gap.gap_enabled);

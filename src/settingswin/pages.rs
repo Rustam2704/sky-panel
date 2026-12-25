@@ -533,7 +533,7 @@ impl IconsPage {
         }
         y += 34.0;
         label(g, y, "Font:");
-        match g.font_field("icons.font", fx, y, &d.font, form && d.size_enabled) {
+        match g.font_field("icons.font", fx, y, &d.font, form && d.font_enabled) {
             Act::Open => self.chooser = Some(Chooser::font(g, Target::Item(key.clone()), &d.font, self.waker.clone())),
             Act::Reset => self.session.set(&models::item_call(&key, "font", None)),
             Act::None => {}
