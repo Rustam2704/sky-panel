@@ -503,7 +503,8 @@ pub fn render_with(reading: &Reading, mode: Option<PowerMode>, theme: &BatteryTh
     let blink = shown < 15 && !reading.plugged;
     // while the machine saves power the bolt of a charging battery stands still: nothing is redrawn for it (owner 25.12)
     let saving = mode == Some(PowerMode::PowerSaver);
-    let filling = !saving && reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
+    // (a picture with a look of its own for the charger has no bolt over it)
+    let filling = !saving && theme.place.is_none_or(|p| p.bolt) && reading.plugged && shown < 100 && reading.status.eq_ignore_ascii_case("Charging");
 
     // a font setting without a size gives the size the panel's own theme has, not invisible digits
     let em_px = glyphs.em_px(&theme.panel_font, dpi).unwrap_or(FALLBACK_PT * dpi / 72.0);
@@ -990,9 +991,10 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
     #[test]
     fn the_bolt_of_a_charging_battery_stands_still_while_the_machine_saves_power() {
         let it = &mut item();
-        // with the case and its segments, and with the vessel in their place
+        // with the case and its segments, and with a picture in their place
         for vessel in [false, true] {
-            let theme = BatteryTheme { vessel, ..it.theme.clone() };
+            let place = vessel.then_some(ArtPlace { w: 52.0, h: 52.5, inside: false, bolt: true });
+            let theme = BatteryTheme { place, ..it.theme.clone() };
             assert_eq!(render_with(&reading(50, true), Some(PowerMode::Balanced), &theme, &mut it.glyphs, it.dpi).mode, Mode::Fill, "vessel {vessel}");
             let saving = render_with(&reading(50, true), Some(PowerMode::PowerSaver), &theme, &mut it.glyphs, it.dpi);
             assert_eq!(saving.mode, Mode::Steady, "vessel {vessel}");
@@ -1193,5 +1195,42 @@ double[0].save(root / 'anim-2x.gif', save_all=True, append_images=double[1:], du
         assert_eq!(it.set_reading(Err(NoBattery), t), Some(it.bounds()));
         assert_eq!((it.tooltip(), it.shown().is_none(), it.natural_size()), ("", true, None));
     }
-}
 
+    // owner 25.12: a vessel is as large as the bar allows, and its state never moves the neighbours
+    #[test]
+    fn a_picture_has_one_width_in_every_state_with_the_number_beside_or_inside_it() {
+        for number in ["beside", "inside"] {
+            let art = LevelArt::plain(&format!(r#"{{"how":"fill","height":52.5,"number":"{number}"}}"#), [200, 0, 0]);
+            let mut it = item();
+            let theme = BatteryTheme { place: Some(ArtPlace::of(&art)), ..it.theme.clone() };
+            let width = natural_width(&theme, &mut it.glyphs, it.dpi);
+            for (pct, plugged) in [(0, false), (7, false), (64, true), (99, true), (100, true)] {
+                let drawn = render_with(&reading(pct, plugged), None, &theme, &mut it.glyphs, it.dpi);
+                assert!((drawn.width - width).abs() < 1e-9, "{number} {pct}");
+                assert!(drawn.steady.contains("viewBox=\"0 0 ") && drawn.steady.contains(" 52.5\""), "{number} {pct}: the canvas is as high as the picture");
+                assert_eq!(drawn.over.is_empty(), number == "beside" || drawn.mode != Mode::Fill, "{number} {pct}: the number stands over the moving bolt");
+            }
+            assert_eq!(number == "inside", (width - 53.0).abs() < 1.5, "{number}: {width}");
+        }
+    }
+
+    #[test]
+    fn the_level_and_the_number_of_a_picture_are_on_the_bar() {
+        let art = LevelArt::plain(r#"{"how":"fill","height":52.5,"number":"inside"}"#, [200, 0, 0]);
+        let natural = art.natural();
+        let old = item();
+        let place = LRect { x: 0.0, y: 0.0, w: natural.w, h: natural.h };
+        let mut it = BatteryItem::new(place, 1.0, old.theme, old.glyphs, 144.0).with_art(Some(art));
+        let look = |it: &BatteryItem| {
+            let p = it.composed().expect("picture");
+            let red = (0..p.height()).filter(|y| p.pixel(0, *y).is_some_and(|c| c.red() > 110 && c.blue() < 30)).count();
+            let number = p.pixels().iter().filter(|c| c.green() > 130).count();
+            (red, number)
+        };
+        assert!(it.set_reading(Ok(reading(50, false)), 0).is_some());
+        let (half, number) = look(&it);
+        assert!((25..=28).contains(&half) && number > 20, "{half} {number}");
+        assert!(it.set_reading(Ok(reading(100, false)), 0).is_some());
+        assert!(look(&it).0 >= 52);
+    }
+}

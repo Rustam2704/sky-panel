@@ -394,7 +394,7 @@ pub(super) mod tests {
 
     const THEME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/sky-desktop/theme.json");
 
-    pub(super) fn frame(art: Art) -> Frame {
+    pub(in crate::items) fn frame(art: Art) -> Frame {
         Frame {
             art,
             link_tip: String::new(),

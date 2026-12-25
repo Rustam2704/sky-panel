@@ -157,7 +157,7 @@ impl LevelArt {
             How::Steps => (1..=16).map(|n| format!("{n}.png")).take_while(|n| folder.join(n).is_file()).map(|n| read(&n)).collect::<Result<Vec<_>, _>>()?,
             How::Fill => {
                 let full = read("full.png")?;
-                let empty = maybe("empty.png")?.unwrap_or_else(|| shaded(&full, |v| [0.33 * v; 3]));
+                let empty = maybe("empty.png")?.unwrap_or_else(|| shaded(&full, |v| [0.09 + 0.42 * v; 3]));
                 vec![full, empty]
             }
             _ => vec![read("full.png")?],
@@ -535,7 +535,7 @@ mod tests {
         std::fs::create_dir_all(panel.parent().expect("folder")).expect("folder");
         let choices = KINDS.map(|k| std::iter::once(DRAWN.to_string()).chain(collection(&shelf, k, "en").into_iter().map(|e| e.id)).collect::<Vec<_>>());
         let sets = choices.iter().map(Vec::len).max().unwrap_or(0);
-        let (w, h) = (1400u32, 90u32);
+        let (w, h) = (1400u32, 106u32);
         let mut sheet = Pixmap::new(w, h * 4 * sets as u32).expect("sheet");
         let whole = IRect::new(0, 0, w as i32, sheet.height() as i32);
         for set in 0..sets {
@@ -545,7 +545,7 @@ mod tests {
             live.remember(&Feed::Layout(Some("us".into())));
             let items: Vec<_> = super::super::scene::load_items(&env, THEME).into_iter().filter(|i| KINDS.contains(&i.kind.as_str())).collect();
             let mut inputs = SceneInputs { items, palette: crate::theme::palette_from_json(THEME).expect("palette"), text: None, fire: Default::default(), fixed_time: None, live, build_output: None };
-            let mut scene = Scene::build(&mut inputs, (w * 4 / 9, h * 4 / 9), (w, h), 2.25).expect("scene");
+            let mut scene = Scene::build(&mut inputs, (w * 4 / 9, 47), (w, h), 2.25).expect("scene");
             for (state, (pct, plugged, signal, code, muted, lit)) in [(78, false, 72, "us", false, false), (41, true, 45, "ru", true, false), (9, false, 12, "ua", false, true), (100, true, 100, "us", false, true)].into_iter().enumerate() {
                 let reading = sysfs::Reading { pct, status: if plugged && pct < 100 { "Charging" } else { "Discharging" }.into(), plugged, health: None, ac_signature: String::new() };
                 let audio = pulse::AudioState { available: true, source_available: true, volume: pct as u32, muted, mic_muted: muted, recording: if lit { pulse::Recording::Yes } else { pulse::Recording::No }, ..pulse::AudioState::unavailable() };
