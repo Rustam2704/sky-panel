@@ -238,24 +238,43 @@ pub fn switch(ui: &Ui, pm: &mut Pixmap, r: R, on: bool, enabled: bool, dpr: f64)
     disc(pm, (cx, t.1 + radius), knob, colour, dpr);
 }
 
-/// `.sky-menu scale`: the trough, the part left of the thumb in the light colour, the 22 px thumb; the value is written in
-/// the last 40 px of the box (`value_pos RIGHT`). The thumb's centre runs from `r.0 + SLIDER_LEFT` over `r.2 - SLIDER_TRAVEL_LESS`.
+/// `.sky-menu scale`: the trough, the part left of the thumb in the light colour, the thumb; the value is written in the last
+/// 40 px of the box (`value_pos RIGHT`). The thumb's centre runs from `r.0 + SLIDER_LEFT` over `r.2 - SLIDER_TRAVEL_LESS`.
 pub const SLIDER_LEFT: f64 = 15.0;
 pub const SLIDER_TRAVEL_LESS: f64 = 75.0;
-/// Hover and keyboard focus light the trough; hover and a drag grow the thumb to 24 px, a drag adds a halo under it.
+
+/// The trough of a slider in `r` and where its thumb's centre is at `fraction`: the one geometry of every menu's slider.
+pub fn slider_trough(r: R, fraction: f64) -> (R, f64) {
+    let trough = (r.0 + scale::TROUGH_INSET, r.1 + (r.3 - scale::TROUGH) / 2.0, (r.2 - 67.0).max(1.0), scale::TROUGH);
+    (trough, r.0 + SLIDER_LEFT + (r.2 - SLIDER_TRAVEL_LESS) * fraction.clamp(0.0, 1.0))
+}
+
+/// The trough with its filled part up to `centre` in `lit`, outlined in `edge`.
+pub fn slider_track(pm: &mut Pixmap, trough: R, centre: f64, lit: [u8; 3], edge: [u8; 3], sky: &Sky, dpr: f64) {
+    boxed(pm, trough, trough.3 / 2.0, sky.surface, 1.0, edge, dpr);
+    fill(pm, (trough.0 + 1.0, trough.1 + 1.0, (centre - trough.0 - 1.0).max(0.0), trough.3 - 2.0), (trough.3 - 2.0) / 2.0, lit, 1.0, dpr);
+}
+
+/// The thumb at `centre` of the slider in `r`: bigger under the pointer and in a drag, with a halo in a drag.
+#[allow(clippy::too_many_arguments)]
+pub fn slider_thumb(pm: &mut Pixmap, r: R, centre: f64, held: bool, dragging: bool, colour: [u8; 3], sky: &Sky, dpr: f64) {
+    let middle = r.1 + r.3 / 2.0;
+    let halo = scale::THUMB_HALO;
+    if dragging { fill(pm, (centre - halo, middle - halo, 2.0 * halo, 2.0 * halo), halo, sky.light, 0.20, dpr); }
+    disc(pm, (centre, middle), if held || dragging { scale::THUMB_HELD } else { scale::THUMB }, colour, dpr);
+}
+
+/// Hover and keyboard focus light the trough; hover and a drag grow the thumb, a drag adds a halo under it.
 #[allow(clippy::too_many_arguments)]
 pub fn slider(ui: &mut Ui, pm: &mut Pixmap, r: R, fraction: f64, value_text: &str, look: Look, dragging: bool, mark: Option<f64>, dpr: f64) {
     let sky = ui.sky.clone();
-    let trough = (r.0 + scale::TROUGH_INSET, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
-    boxed(pm, trough, 4.0, sky.surface, 1.0, if look.hover || look.focus || dragging { sky.light } else { sky.border }, dpr);
+    let (trough, centre) = slider_trough(r, fraction);
+    slider_track(pm, trough, centre, sky.light, if look.hover || look.focus || dragging { sky.light } else { sky.border }, &sky, dpr);
     if let Some(mark) = mark {
-        let x = trough.0 + 4.0 + (trough.2 - 8.0) * mark.clamp(0.0, 1.0);
+        let (_, x) = slider_trough(r, mark);
         fill(pm, (x - 1.0, trough.1 + trough.3 + 3.0, 2.0, 5.0), 1.0, sky.muted, 1.0, dpr);
     }
-    let centre = trough.0 + 4.0 + (trough.2 - 8.0) * fraction.clamp(0.0, 1.0);
-    fill(pm, (trough.0 + 1.0, trough.1 + 1.0, (centre - trough.0 - 1.0).max(0.0), 6.0), 3.0, sky.light, 1.0, dpr);
-    if dragging { fill(pm, (centre - 17.0, r.1 + r.3 / 2.0 - 17.0, 34.0, 34.0), 17.0, sky.light, 0.20, dpr); }
-    disc(pm, (centre, r.1 + r.3 / 2.0), if look.hover || dragging { 12.0 } else { 11.0 }, sky.foreground, dpr);
+    slider_thumb(pm, r, centre, look.hover, dragging, sky.foreground, &sky, dpr);
     let style = style(ui, 10.0, sky.foreground, dpr);
     text(ui, pm, value_text, (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
 }
@@ -288,7 +307,13 @@ pub mod scale {
     pub const BUTTON: f64 = 32.0;
     /// A picture button with two states (a touch surface, the airplane) or one of several (the power modes), and its picture.
     pub const STATE_BUTTON: f64 = 40.0;
-    pub const STATE_ICON: f64 = 24.0;
+    pub const STATE_ICON: f64 = 28.0;
+    /// A slider: the height of its trough, the radius of its thumb at rest and under the pointer or in a drag, the radius of a
+    /// drag's halo (the mockup of 18.12: a trough of 6 px under a thumb of about 18).
+    pub const TROUGH: f64 = 6.0;
+    pub const THUMB: f64 = 9.0;
+    pub const THUMB_HELD: f64 = 10.0;
+    pub const THUMB_HALO: f64 = 15.0;
     /// An icon inside a row or a button.
     pub const ICON: f64 = 20.0;
     /// Corner radius of rows, buttons and fields.
@@ -399,7 +424,6 @@ pub fn plate(pm: &mut Pixmap, r: R, plate: Plate, look: Look, sky: &Sky, dpr: f6
     if plate == Plate::On {
         fill(pm, r, scale::RADIUS, sky.accent, scale::CHOSEN_ALPHA * opacity, dpr);
         outline_faded(pm, r, scale::RADIUS, sky.accent, 0.7 * opacity, None, dpr);
-        fill(pm, (r.0 + r.2 / 2.0 - 9.0, r.1 + r.3 - 5.0, 18.0, 3.0), 1.5, sky.light, opacity, dpr);
     } else {
         fill(pm, r, scale::RADIUS, sky.light, 0.03, dpr);
         outline_faded(pm, r, scale::RADIUS, sky.border, opacity, None, dpr);
@@ -435,11 +459,22 @@ pub fn state_picture(ui: &mut Ui, pm: &mut Pixmap, r: R, icon: &RowIcon, lit: Li
     let size = scale::STATE_ICON;
     let Some((mut picture, glyph)) = resolve_picture(ui, (icon.chosen.as_deref(), false), icon.auto, size as u32, dpr) else { return };
     if let Some(badge) = icon.badge { picture = menu_icons::with_badge(picture, badge, glyph, &pal); }
-    if lit != Lit::On { recolour(&mut picture, pal.secondary); }
+    if lit != Lit::On {
+        // a painted picture keeps its shapes and colours, dimmed, where a drawing becomes one flat colour
+        if glyph.is_some_and(menu_icons::Glyph::is_painted) { faded(&mut picture); } else { recolour(&mut picture, pal.secondary); }
+    }
     if lit == Lit::Struck { strike(&mut picture, pal.secondary); }
     let x = (r.0 + (r.2 - size) / 2.0) * dpr;
     let y = (r.1 + (r.3 - size) / 2.0) * dpr;
     pm.draw_pixmap(x.round() as i32, y.round() as i32, picture.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
+}
+
+/// The picture at half of its strength, colours kept: what a painted picture looks like while it is not the chosen one (its
+/// colours say which one it is: the red rocket, the green leaf).
+fn faded(picture: &mut Pixmap) {
+    for channel in picture.data_mut() {
+        *channel = (u16::from(*channel) * 128 / 255) as u8;
+    }
 }
 
 /// The picture's shape in one colour.

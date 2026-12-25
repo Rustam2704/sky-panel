@@ -93,17 +93,40 @@ fn screen(name: &str, output: &str, enabled: bool) -> InputDevice {
     InputDevice { output: output.into(), ..device(name, false, true, enabled) }
 }
 
+fn lit(name: &str, brightness: i32, max: i32) -> Display { Display { name: name.into(), label: name.into(), internal: true, brightness, max } }
+
+// owner 25.12: at 1 % the big screen was not dark enough. A display of PowerDevil goes by tenths of a percent down to 0.0 %, which
+// KWin turns into the lowest value of the backlight that is still lit
 #[test]
-fn conversion_matches_python() {
-    assert_eq!(raw_to_percent(0, 0), 1);
-    assert_eq!(percent_to_raw(50, 0), 0);
-    assert_eq!(raw_to_percent(0, 100), 1);
-    assert_eq!(raw_to_percent(1, 200), 1);
-    assert_eq!(raw_to_percent(3, 200), 2);
-    assert_eq!(raw_to_percent(300, 200), 100);
-    assert_eq!(percent_to_raw(1, 50), 1);
-    assert_eq!(percent_to_raw(101, 200), 200);
-    assert_eq!(percent_to_raw(0, 200), 0);
+fn a_display_goes_by_tenths_of_a_percent_down_to_zero() {
+    let at = |brightness| lit("display1", brightness, 10000);
+    assert_eq!(at(0).steps(), 1001);
+    assert_eq!([at(0).level(), at(19).level(), at(100).level(), at(3000).level(), at(10000).level(), at(20000).level()], [1, 3, 11, 301, 1001, 1001]);
+    assert_eq!([at(0).raw(1), at(0).raw(3), at(0).raw(11), at(0).raw(301), at(0).raw(1001), at(0).raw(5000)], [0, 20, 100, 3000, 10000, 10000]);
+    // every step is read back as itself
+    for level in 1..=1001 { assert_eq!(at(at(0).raw(level)).level(), level); }
+    assert_eq!([at(0).shown(1), at(0).shown(5), at(0).shown(10), at(0).shown(11), at(0).shown(16), at(0).shown(521), at(0).shown(1001)], ["0", "0.4", "0.9", "1", "2", "52", "100"]);
+    // a display that cannot be read has one step and asks for nothing
+    assert_eq!((lit("display1", 5, 0).level(), lit("display1", 5, 0).raw(7)), (1, 0));
+}
+
+// the last percent is walked one step at a time and never jumped over; above it the wheel moves a fiftieth of the travel, a key a percent
+#[test]
+fn the_dark_end_of_a_slider_is_walked_step_by_step() {
+    let d = lit("display1", 0, 10000);
+    assert_eq!((d.fine_top(), d.notch(11), d.notch(12), d.key_step(11), d.key_step(12)), (11, 1, 20, 1, 10));
+    assert_eq!([d.moved(31, -20), d.moved(21, -20), d.moved(11, -1), d.moved(1, -1), d.moved(1, 1), d.moved(11, 20), d.moved(995, 20)], [11, 11, 10, 1, 2, 31, 1001]);
+    // a drag lands on whole percents, and on 0.0 % at the dark end
+    assert_eq!([d.snapped(1), d.snapped(5), d.snapped(6), d.snapped(524), d.snapped(1001), d.snapped(4000)], [1, 1, 11, 521, 1001, 1001]);
+    // the brightness keys: 5 % a press down to 1 %, then fifths of a percent down to 0.0 %; up again by 5 %
+    let step = |brightness, percent| lit("display1", brightness, 10000).stepped(percent);
+    assert_eq!([step(1000, -5), step(500, -5), step(300, -5), step(100, -5), step(80, -5), step(20, -5), step(0, -5), step(0, 5)], [500, 100, 100, 80, 60, 0, 0, 500]);
+    // an own backlight keeps its raw values: single ones among its last 16, never 0
+    let pad = lit("backlight:pad", 20, 255);
+    assert_eq!((pad.steps(), pad.level(), pad.fine_top(), pad.notch(16), pad.notch(17), pad.key_step(100)), (255, 20, 16, 1, 5, 1));
+    assert_eq!([pad.moved(20, -5), pad.moved(16, -1), pad.moved(1, -1), pad.snapped(137)], [16, 15, 1, 137]);
+    assert_eq!((pad.raw(0), pad.stepped(-5)), (1, 7));
+    assert_eq!((pad.shown(137), pad.shown(1)), ("137".to_string(), "1".to_string()));
 }
 
 #[test]

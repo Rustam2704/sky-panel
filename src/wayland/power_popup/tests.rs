@@ -161,11 +161,11 @@ fn auto_marks_the_profile_tlp_runs() {
     let mut menu = menu(1, Some(true));
     menu.snapshot.active = Some(Mode::PowerSaver);
     let marks = |menu: &PowerMenu| -> Vec<(Mode, Plate, Option<Glyph>)> { menu.scene().items.iter().filter_map(|item| match (&item.draw, &item.hit) {
-        (scene::Draw::Mode { plate, runs, .. }, Some(Hit::Mode(mode))) => Some((*mode, *plate, *runs)),
+        (scene::Draw::Mode { plate, runs, .. }, Some(Hit::Mode(mode))) => Some((*mode, *plate, runs.as_ref().map(|icon| icon.auto))),
         _ => None,
     }).collect() };
     let off = |mode| (mode, Plate::Off, None);
-    assert_eq!(marks(&menu), [off(Mode::Performance), off(Mode::Balanced), (Mode::PowerSaver, Plate::Runs, None), (Mode::Auto, Plate::On, Some(Glyph::Eco))]);
+    assert_eq!(marks(&menu), [off(Mode::Performance), off(Mode::Balanced), (Mode::PowerSaver, Plate::Runs, None), (Mode::Auto, Plate::On, Some(Glyph::GlassEco))]);
     assert_eq!(menu.scene().hint(&Hit::Mode(Mode::Auto)).expect("hint").title, "Auto → Eco");
     let picks = [Mode::Auto, Mode::PowerSaver, Mode::Balanced];
     for mode in picks { click(&mut menu, Hit::Mode(mode)); }
@@ -185,11 +185,12 @@ fn drag_and_keyboard() {
     let mut menu = menu(1, Some(true));
     let y = 80.0;
     menu.input(Ev::Button { button: Button::Left, down: true, pos: (55.0, y) });
-    assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 1 }));
+    // the dark end of a display is 0.0 %: KWin keeps the screen lit there (owner 25.12: 1 % was not dark enough)
+    assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 0 }));
     menu.input(Ev::Motion((160.0, y)));
     assert_eq!(menu.sent.last(), Some(&PowerCommand::SetBrightness { display: "display0".into(), raw: 100 }));
     menu.snapshot.displays[0].brightness = 3;
-    assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(slider("display0"))).map(|i| &i.draw), Some(scene::Draw::Slider { level: 100, steps: 100 })));
+    assert!(matches!(menu.scene().items.iter().find(|i| i.hit == Some(slider("display0"))).map(|i| &i.draw), Some(scene::Draw::Slider { level: 1001, steps: 1001, .. })));
     menu.input(Ev::Button { button: Button::Left, down: false, pos: (160.0, y) });
     assert_eq!(menu.dragging, None);
     menu.snapshot.displays[0].brightness = 50;
@@ -358,7 +359,7 @@ fn mode_descriptions_come_from_the_tlp_keys_of_every_language() {
         ("ru", include_str!("../../../vendor/setup/desktop/share/sky-desktop/strings/ru.json")),
     ] {
         let dict: std::collections::HashMap<String, serde_json::Value> = serde_json::from_str(text).expect("strings file");
-        for (_, _, _, key) in scene::MODES {
+        for (_, _, key) in scene::MODES {
             assert!(dict.get(key).and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty()), "{lang}: {key}");
         }
         assert!(!dict.keys().any(|k| k.contains("whitebook")), "{lang}: a key still names the removed machine");

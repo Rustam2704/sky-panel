@@ -515,14 +515,15 @@ fn a_long_section_scrolls_with_the_wheel_and_the_last_row_is_reachable() {
     h.shell.output_devices(&duo);
     select_from_end(&mut h, 5);
     h.save_picture(1.0, &dir.join("battery-long-top.png"));
-    // 4 screens and the touchpad: 5 rows do not fit; the wheel over the section brings the touchpad row up
+    // 4 screens, the touchpad and the four power modes: 9 rows do not fit; the wheel over the section brings the last row up
     h.send(Ev::Move(500.0, 500.0));
-    h.send(Ev::Wheel(5.0));
+    h.send(Ev::Wheel(12.0));
     h.save_picture(1.0, &dir.join("battery-long-end.png"));
-    // scrolled to the end, the touchpad row is the last one: the region (y 448..602) ends with it, a row is 38 px
+    // scrolled to the end, the Auto mode's row is the last one: the region (y 448..602) ends with it, a row is 38 px. Its first
+    // picture is the stained glass, its second the line glyph
     h.click(MICONS_CHANGE_X, 602.0 - 19.0);
-    h.click(glyph_at(0).0, glyph_at(0).1);
-    assert_eq!(item_of(&h, "battery")["menu_icons"]["touchpad"], serde_json::json!("sky:touchpad"));
+    h.click(glyph_at(1).0, glyph_at(1).1);
+    assert_eq!(item_of(&h, "battery")["menu_icons"]["mode:auto"], serde_json::json!("sky:mode-auto"));
 }
 
 /// The weather item has two looks of its menu's sky under its Gap row; one is always marked.

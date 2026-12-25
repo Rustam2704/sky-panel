@@ -3,7 +3,7 @@ use tiny_skia::Pixmap;
 use super::scene::{Draw, Hit, Scene, WIDTH};
 use crate::render::text::{Raster, TextStyle};
 use crate::wayland::kit::scale::{BODY_PT, CAPTION_PT, STATE_ICON, TITLE_PT, VALUE_PT};
-use crate::wayland::kit::{self, Align, ButtonKind, Lit, Look, Plate, RowIcon};
+use crate::wayland::kit::{self, Align, ButtonKind, Lit, Look, Plate};
 use crate::wayland::surfaces::Ui;
 
 /// One line whose baseline is at `baseline` (logical px from the top of the picture); returns its width.
@@ -44,25 +44,24 @@ pub fn render(ui: &mut Ui, scene: &Scene, hover: Option<&Hit>, pressed: Option<&
                 kit::text(ui, &mut pm, text, r, Align::Left, &style);
             }
             Draw::BrightnessIcon(icon) => icon.paint(ui, &mut pm, r, dpr),
-            Draw::Slider { level, steps } => {
+            Draw::Slider { level, steps, shown } => {
                 let is_dragging = matches!(&item.hit, Some(Hit::Slider(name)) if dragging == Some(name.as_str()));
                 // the number is drawn here, in BODY and in cells of its own, in the last 40 px of the box (as the sound menu's)
                 kit::slider(ui, &mut pm, r, f64::from(level.saturating_sub(1)) / f64::from(steps.saturating_sub(1).max(1)), "", look, is_dragging, None, dpr);
                 let mut style = kit::style(ui, BODY_PT, sky.foreground, dpr);
                 style.tabular_figures = true;
-                kit::text(ui, &mut pm, &level.to_string(), (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
+                kit::text(ui, &mut pm, shown, (r.0 + r.2 - 40.0, r.1, 40.0, r.3), Align::Right, &style);
             }
             Draw::Mode { icon, plate, runs } => {
                 kit::plate(&mut pm, r, *plate, look, &sky, dpr);
                 let lit = if *plate == Plate::On { Lit::On } else { Lit::Dim };
                 match runs {
                     // the robot, an arrow, the mode it picked
-                    Some(glyph) => {
-                        let picked = RowIcon { chosen: None, auto: *glyph, badge: None, off: false };
+                    Some(picked) => {
                         let half = STATE_ICON / 2.0 + 10.0;
                         let centre = r.0 + r.2 / 2.0;
                         kit::state_picture(ui, &mut pm, (centre - 2.0 * half, r.1, 2.0 * half - 8.0, r.3), icon, lit, 1.0, dpr);
-                        kit::state_picture(ui, &mut pm, (centre + 8.0, r.1, 2.0 * half - 8.0, r.3), &picked, lit, 1.0, dpr);
+                        kit::state_picture(ui, &mut pm, (centre + 8.0, r.1, 2.0 * half - 8.0, r.3), picked, lit, 1.0, dpr);
                         let style = kit::style(ui, BODY_PT, sky.light, dpr);
                         kit::text(ui, &mut pm, "→", (centre - 8.0, r.1, 16.0, r.3), Align::Centre, &style);
                     }

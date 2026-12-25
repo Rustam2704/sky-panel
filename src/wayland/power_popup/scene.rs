@@ -48,9 +48,10 @@ pub enum Draw {
     /// The picture of a brightness slider (the screen and a sun).
     BrightnessIcon(RowIcon),
     /// The slider at step `level` of 1…`steps`.
-    Slider { level: u32, steps: u32 },
+    /// A brightness slider at `level` of `steps`, and what is written beside it.
+    Slider { level: u32, steps: u32, shown: String },
     /// A mode: `runs` on the chosen Auto is the picture of the mode that actually runs under it.
-    Mode { icon: RowIcon, plate: Plate, runs: Option<Glyph> },
+    Mode { icon: RowIcon, plate: Plate, runs: Option<RowIcon> },
     Switch { on: bool, icon: RowIcon },
     Button { label: String, danger: bool },
     Gear,
@@ -176,14 +177,19 @@ fn input_row(hit: &Hit, snap: &PowerSnapshot, view: &View<'_>, roles: &[(String,
     (label, icon)
 }
 
-/// The mode buttons in their order: the mode, its name, its picture, the key of its description in `strings/<lang>.json` (the TLP
-/// profiles of this machine).
-pub const MODES: [(Mode, &str, Glyph, &str); 4] = [
-    (Mode::Performance, "Turbo", Glyph::Turbo, "power.mode.performance.tlp.desc"),
-    (Mode::Balanced, "Balance", Glyph::Balance, "power.mode.balanced.tlp.desc"),
-    (Mode::PowerSaver, "Eco", Glyph::Eco, "power.mode.saver.tlp.desc"),
-    (Mode::Auto, "Auto", Glyph::Auto, "power.mode.auto.tlp.desc"),
+/// The mode buttons in their order: the mode, its name, the key of its description in `strings/<lang>.json` (the TLP profiles of
+/// this machine).
+pub const MODES: [(Mode, &str, &str); 4] = [
+    (Mode::Performance, "Turbo", "power.mode.performance.tlp.desc"),
+    (Mode::Balanced, "Balance", "power.mode.balanced.tlp.desc"),
+    (Mode::PowerSaver, "Eco", "power.mode.saver.tlp.desc"),
+    (Mode::Auto, "Auto", "power.mode.auto.tlp.desc"),
 ];
+
+/// The picture of a mode's button: the stored choice, else the mode's stained glass.
+fn mode_icon(mode: Mode, icons: &BTreeMap<String, String>) -> RowIcon {
+    RowIcon { chosen: icons.get(&Slot::Mode(mode).key()).cloned(), auto: Glyph::of_mode(mode)[0], badge: None, off: false }
+}
 
 /// The box of picture button `i` of a group whose first row is at `y`.
 fn button_box(i: usize, y: f64) -> R {
@@ -241,7 +247,7 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
         let level = view.dragging.filter(|(name, _)| *name == display.name).map_or_else(|| display.level(), |(_, value)| value);
         let name = screen.and_then(|sc| name_key(sc.role, view.screenpad)).map_or_else(|| display.label.clone(), |key| s.t(key).to_string());
         items.push(Item {
-            rect: (x + SLIDER_IN, y, COLUMN - SLIDER_IN, ROW), draw: Draw::Slider { level, steps: display.steps() }, hit: Some(Hit::Slider(display.name.clone())),
+            rect: (x + SLIDER_IN, y, COLUMN - SLIDER_IN, ROW), draw: Draw::Slider { level, steps: display.steps(), shown: display.shown(level) }, hit: Some(Hit::Slider(display.name.clone())),
             hint: Some((name, s.t("power.hint.brightness").to_string())),
         });
         focus.push(Hit::Slider(display.name.clone()));
@@ -249,14 +255,13 @@ pub fn build(view: &View<'_>, s: &Strings) -> Scene {
     }
     y += last_row + GROUP;
     let runs = (snap.mode == Mode::Auto).then_some(snap.active).flatten().filter(|active| *active != Mode::Auto);
-    for (i, (mode, title, glyph, desc)) in MODES.into_iter().enumerate() {
+    for (i, (mode, title, desc)) in MODES.into_iter().enumerate() {
         let hit = Hit::Mode(mode);
         // Auto shows the mode it picked, and that mode's own button is ringed
         let picked = runs.filter(|_| mode == Mode::Auto).and_then(|active| MODES.iter().find(|m| m.0 == active));
         let plate = if snap.mode == mode { Plate::On } else if runs == Some(mode) { Plate::Runs } else { Plate::Off };
-        let icon = RowIcon { chosen: None, auto: glyph, badge: None, off: false };
         let title = picked.map_or_else(|| title.to_string(), |m| format!("{title} → {}", m.1));
-        let draw = Draw::Mode { icon, plate, runs: picked.map(|m| m.2) };
+        let draw = Draw::Mode { icon: mode_icon(mode, view.icons), plate, runs: picked.map(|m| mode_icon(m.0, view.icons)) };
         items.push(Item { rect: button_box(i, y), draw, hit: Some(hit.clone()), hint: Some((title, s.t(desc).to_string())) });
         focus.push(hit);
     }

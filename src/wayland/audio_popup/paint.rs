@@ -98,14 +98,9 @@ pub fn render(ui: &mut Ui, scene: &Scene, state: Option<AudioState>, hover: Opti
 #[allow(clippy::too_many_arguments)]
 fn slider(ui: &mut Ui, pm: &mut Pixmap, r: kit::R, fraction: f64, look: Look, dragging: bool, dim: bool, mark: f64, dpr: f64) {
     let sky = ui.sky.clone();
-    // the geometry of `kit::slider`: the trough ends 56 px before the box's end, the number stands in the last 40
-    let trough = (r.0 + super::scene::TROUGH_INSET, r.1 + (r.3 - 8.0) / 2.0, (r.2 - 67.0).max(1.0), 8.0);
-    kit::boxed(pm, trough, 4.0, sky.surface, 1.0, if (look.hover || look.focus || dragging) && !dim { sky.light } else { sky.border }, dpr);
-    let travel = trough.2 - 8.0;
-    let centre = trough.0 + 4.0 + travel * fraction.clamp(0.0, 1.0);
-    kit::fill(pm, (trough.0 + 1.0, trough.1 + 1.0, (centre - trough.0 - 1.0).max(0.0), 6.0), 3.0, if dim { sky.muted } else { sky.light }, 1.0, dpr);
-    let x = trough.0 + 4.0 + travel * mark;
+    let (trough, centre) = kit::slider_trough(r, fraction);
+    kit::slider_track(pm, trough, centre, if dim { sky.muted } else { sky.light }, if (look.hover || look.focus || dragging) && !dim { sky.light } else { sky.border }, &sky, dpr);
+    let (_, x) = kit::slider_trough(r, mark);
     kit::fill(pm, (x - 0.75, trough.1 + (trough.3 - MARK_HEIGHT) / 2.0, 1.5, MARK_HEIGHT), 0.75, kit::secondary(&sky), 1.0, dpr);
-    if dragging { kit::fill(pm, (centre - 17.0, r.1 + r.3 / 2.0 - 17.0, 34.0, 34.0), 17.0, sky.light, 0.20, dpr); }
-    kit::disc(pm, (centre, r.1 + r.3 / 2.0), if look.hover || dragging { 12.0 } else { 11.0 }, if dim { sky.muted } else { sky.foreground }, dpr);
+    kit::slider_thumb(pm, r, centre, look.hover, dragging, if dim { sky.muted } else { sky.foreground }, &sky, dpr);
 }

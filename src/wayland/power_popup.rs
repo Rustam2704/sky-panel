@@ -18,6 +18,7 @@ use crate::log;
 
 mod paint;
 mod scene;
+pub(crate) use scene::MODES;
 use scene::{Hit, Scene, View};
 
 pub struct PowerMenu {
@@ -120,9 +121,10 @@ impl PowerMenu {
     }
     fn slider_at(&mut self, name: &str, x: f64) -> bool {
         let Some(r) = self.scene().rect(&Hit::Slider(name.to_string())) else { return false };
-        let Some(steps) = self.display(name).map(Display::steps) else { return false };
+        let Some(display) = self.display(name) else { return false };
         let along = ((x - (r.0 + super::kit::SLIDER_LEFT)) / (r.2 - super::kit::SLIDER_TRAVEL_LESS)).clamp(0.0, 1.0);
-        self.set_slider(name, (1.0 + along * f64::from(steps - 1)).round() as u32)
+        let level = display.snapped((1.0 + along * f64::from(display.steps() - 1)).round() as u32);
+        self.set_slider(name, level)
     }
     fn activate(&mut self, hit: Hit) -> After {
         match hit {
@@ -230,13 +232,13 @@ impl MenuBody for PowerMenu {
             }
             Ev::Wheel { steps, pos } => {
                 if let Some(Hit::Slider(name)) = self.scene().hit(pos)
-                    && let Some((old, all, own)) = self.display(&name).map(|d| (d.level(), d.steps(), d.is_own()))
+                    && let Some(display) = self.display(&name).cloned()
                 {
-                    // a fiftieth of the travel, single steps where the backlight is nearly out
-                    let notch = if old <= 16 && own { 1.0 } else { (f64::from(all) / 50.0).round() };
-                    let by = self.wheel.take(steps * notch);
+                    // a fiftieth of the travel, single steps where the screen is nearly dark
+                    let old = display.level();
+                    let by = self.wheel.take(steps * f64::from(display.notch(old)));
                     if by == 0 { return (false, After::Nothing); }
-                    let next = (i64::from(old) + i64::from(by)).clamp(1, i64::from(all)) as u32;
+                    let next = display.moved(old, i64::from(by));
                     return (self.set_slider(&name, next), After::Nothing);
                 }
                 (false, After::Nothing)
@@ -255,9 +257,11 @@ impl MenuBody for PowerMenu {
             MenuKey::BackTab | MenuKey::Up => self.focus = scene.focus.get(at.map_or(len - 1, |i| (i + len - 1) % len)).cloned(),
             MenuKey::Left | MenuKey::Right => {
                 if let Some(Hit::Slider(name)) = self.focus.clone()
-                    && let Some((old, all)) = self.display(&name).map(|d| (d.level(), d.steps()))
+                    && let Some(display) = self.display(&name)
                 {
-                    let next = if key == MenuKey::Left { old.saturating_sub(1).max(1) } else { (old + 1).min(all) };
+                    let old = display.level();
+                    let step = i64::from(display.key_step(old));
+                    let next = display.moved(old, if key == MenuKey::Left { -step } else { step });
                     return (self.set_slider(&name, next), After::Nothing);
                 }
             }

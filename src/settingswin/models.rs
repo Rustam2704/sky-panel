@@ -440,7 +440,7 @@ pub fn screen_entries(devices: &[crate::wayland::output_devices::OutputDevice]) 
 }
 
 /// The rows of a menu whose picture can be chosen, in the order of the menu: the power menu (`battery` item) has one per screen,
-/// then the touchpad; the sound menu (`audio`) the key sounds and the echo cancellation; no other item has any.
+/// then the touchpad and the four power modes; the sound menu (`audio`) the key sounds and the echo cancellation; no other item has any.
 pub fn menu_icon_slots(kind: &str, screens: &[ScreenEntry], screenpad: bool) -> Vec<(String, SlotName)> {
     use crate::render::menu_icons::Slot;
     match kind {
@@ -451,6 +451,7 @@ pub fn menu_icon_slots(kind: &str, screens: &[ScreenEntry], screenpad: bool) -> 
                 (Slot::Screen(name.clone()).key(), label)
             })
             .chain([(Slot::Touchpad.key(), SlotName::Key("power.touchpad"))])
+            .chain(crate::wayland::power_popup::MODES.into_iter().map(|(mode, title, _)| (Slot::Mode(mode).key(), SlotName::Plain(title.to_string()))))
             .collect(),
         "audio" => vec![(Slot::KeySounds.key(), SlotName::Key("audio.keysound")), (Slot::EchoCancel.key(), SlotName::Key("audio.echo"))],
         "wifi" => vec![(Slot::Airplane.key(), SlotName::Key("net.airplane")), (Slot::Hotspot.key(), SlotName::Key("net.hotspot"))],
@@ -469,6 +470,7 @@ pub fn auto_glyph(slot: &str, screens: &[ScreenEntry]) -> crate::render::menu_ic
             Some(Role::Laptop) => Glyph::Laptop,
             _ => Glyph::Monitor,
         },
+        Some(Slot::Mode(mode)) => Glyph::of_mode(mode)[0],
         Some(Slot::Touchpad) | None => Glyph::Touchpad,
         Some(Slot::KeySounds) => Glyph::KeySounds,
         Some(Slot::EchoCancel) => Glyph::EchoCancel,
@@ -642,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn the_power_menu_has_a_row_per_screen_and_the_touchpad() {
+    fn the_power_menu_has_a_row_per_screen_the_touchpad_and_the_modes() {
         use crate::data::screens::Role;
         let screens = [screen("DP-2", Role::Monitor, "Dell (DP-2)"), screen("eDP-1", Role::Upper, "x"), screen("DP-1", Role::Lower, "y")];
         let slots = menu_icon_slots("battery", &screens, true);
@@ -653,10 +655,19 @@ mod tests {
                 ("screen:eDP-1".to_string(), SlotName::Key("power.screen.main")),
                 ("screen:DP-1".to_string(), SlotName::Key("power.screen.screenpad")),
                 ("touchpad".to_string(), SlotName::Key("power.touchpad")),
+                ("mode:performance".to_string(), SlotName::Plain("Turbo".into())),
+                ("mode:balanced".to_string(), SlotName::Plain("Balance".into())),
+                ("mode:power-saver".to_string(), SlotName::Plain("Eco".into())),
+                ("mode:auto".to_string(), SlotName::Plain("Auto".into())),
             ]
         );
+        // a mode shows its stained glass until another picture is chosen, and is offered that and its line glyph
+        use crate::render::menu_icons::{Glyph, Slot};
+        assert_eq!(auto_glyph("mode:power-saver", &screens), Glyph::GlassEco);
+        assert_eq!(Glyph::choices(&Slot::Mode(crate::data::power_menu::Mode::PowerSaver)), [Glyph::GlassEco, Glyph::Eco]);
+        assert!(Glyph::choices(&Slot::Touchpad).iter().all(|g| !g.is_screen() && !g.is_painted()));
         assert_eq!(menu_icon_slots("battery", &screens, false)[2].1, SlotName::Key("power.screen.lower"));
-        assert_eq!(menu_icon_slots("battery", &[], false), vec![("touchpad".to_string(), SlotName::Key("power.touchpad"))]);
+        assert_eq!(menu_icon_slots("battery", &[], false).first(), Some(&("touchpad".to_string(), SlotName::Key("power.touchpad"))));
     }
 
     #[test]

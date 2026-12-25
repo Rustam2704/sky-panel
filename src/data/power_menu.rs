@@ -48,26 +48,71 @@ impl Display {
     /// A backlight the panel itself drives (`SystemPowerBus`: the ScreenPad's), not one of PowerDevil's displays.
     pub fn is_own(&self) -> bool { self.name.starts_with(OWN_PREFIX) }
     /// How many steps its slider has: an own backlight goes by its raw values 1…max (owner 18.12: 255 of them, so its dimmest ones
-    /// can be reached; never 0, which also kills the touchscreen), any other display by percent.
-    pub fn steps(&self) -> u32 { if self.is_own() { u32::try_from(self.max).unwrap_or(1).max(1) } else { 100 } }
+    /// can be reached; never 0, which also kills the touchscreen), any other display by tenths of a percent, 0.0 % … 100.0 %
+    /// (owner 25.12: at 1 % the big screen was not dark enough). A display of PowerDevil may be asked for 0: KWin keeps a built-in
+    /// screen's backlight at its lowest value that is still lit and a dimmed picture at 5 nits (KWin 6.8,
+    /// `ExternalBrightnessDeviceV1::setBrightness`, `DrmOutput`), so step 1 is the darkest picture, not a black screen.
+    pub fn steps(&self) -> u32 { if self.is_own() { u32::try_from(self.max).unwrap_or(1).max(1) } else { 100 * TENTHS + 1 } }
     /// The slider's step the display stands at, 1…[`Self::steps`].
     pub fn level(&self) -> u32 {
-        if self.is_own() { u32::try_from(self.brightness).unwrap_or(1).clamp(1, self.steps()) } else { raw_to_percent(self.brightness, self.max) }
+        if self.is_own() { return u32::try_from(self.brightness).unwrap_or(1).clamp(1, self.steps()); }
+        if self.max <= 0 { return 1; }
+        let tenths = (i64::from(self.brightness) * i64::from(100 * TENTHS) + i64::from(self.max) / 2) / i64::from(self.max);
+        1 + tenths.clamp(0, i64::from(100 * TENTHS)) as u32
     }
-    /// The raw value `percent` of the whole range away from the present one: at least one step, never dark.
+    /// The step below which the slider moves one step at a time: the last raw values of an own backlight, the last percent of any
+    /// other display. Its dimmest steps are reached one by one and never jumped over.
+    pub fn fine_top(&self) -> u32 { if self.is_own() { OWN_FINE.min(self.steps()) } else { TENTHS + 1 } }
+    /// How many steps one notch of the wheel is at `level`: a fiftieth of the travel, one step among the fine ones.
+    pub fn notch(&self, level: u32) -> u32 { if level <= self.fine_top() { 1 } else { ((f64::from(self.steps()) / 50.0).round() as u32).max(1) } }
+    /// How many steps one press of an arrow key is at `level`: a raw value of an own backlight, a percent of any other display,
+    /// one step among the fine ones.
+    pub fn key_step(&self, level: u32) -> u32 { if self.is_own() || level <= self.fine_top() { 1 } else { TENTHS } }
+    /// `level` moved by `by` steps. A move down from above the fine steps stops at their top first.
+    pub fn moved(&self, level: u32, by: i64) -> u32 {
+        let (top, fine, at) = (i64::from(self.steps()), i64::from(self.fine_top()), i64::from(level));
+        let low = if by < 0 && at > fine { fine } else { 1 };
+        at.saturating_add(by).clamp(low, top) as u32
+    }
+    /// The step a drag lands on: any step of an own backlight; a whole percent of any other display, and 0.0 % at the dark end.
+    pub fn snapped(&self, level: u32) -> u32 {
+        let level = level.clamp(1, self.steps());
+        if self.is_own() { return level; }
+        let percent = (level - 1 + TENTHS / 2) / TENTHS;
+        1 + percent * TENTHS
+    }
+    /// The raw value `percent` of the whole range away from the present one (the brightness keys, the wheel over the battery): at
+    /// least one step. An own backlight keeps its plain step; any other display, once at its last percent, goes down by fifths of
+    /// a percent, so the keys reach its darkest picture too.
     pub fn stepped(&self, percent: i32) -> i32 {
-        let steps = i32::try_from(self.steps()).unwrap_or(i32::MAX);
-        let by = (f64::from(steps) * f64::from(percent) / 100.0).round() as i32;
-        let by = if by == 0 { percent.signum() } else { by };
-        let level = i32::try_from(self.level()).unwrap_or(steps).saturating_add(by).clamp(1, steps);
-        self.raw(u32::try_from(level).unwrap_or(1))
+        let (level, steps) = (i64::from(self.level()), i64::from(self.steps()));
+        let by = (steps as f64 * f64::from(percent) / 100.0).round() as i64;
+        let by = if by == 0 { i64::from(percent.signum()) } else { by };
+        if self.is_own() { return self.raw((level + by).clamp(1, steps) as u32); }
+        let by = if percent < 0 && level <= i64::from(self.fine_top()) { -i64::from(TENTHS / 5) } else { by };
+        self.raw(self.moved(level as u32, by))
     }
     /// The brightness of a step.
     pub fn raw(&self, level: u32) -> i32 {
         let level = level.clamp(1, self.steps());
-        if self.is_own() { i32::try_from(level).unwrap_or(self.max) } else { percent_to_raw(level, self.max) }
+        if self.is_own() { return i32::try_from(level).unwrap_or(self.max); }
+        if self.max <= 0 { return 0; }
+        ((i64::from(level - 1) * i64::from(self.max) + i64::from(50 * TENTHS)) / i64::from(100 * TENTHS)) as i32
+    }
+    /// What the menu writes beside the slider at `level`: the raw value of an own backlight; the percent of any other display,
+    /// with its tenth below one percent (`0.4`).
+    pub fn shown(&self, level: u32) -> String {
+        let level = level.clamp(1, self.steps());
+        if self.is_own() { return level.to_string(); }
+        let tenths = level - 1;
+        if tenths < TENTHS && tenths > 0 { format!("0.{tenths}") } else { ((tenths + TENTHS / 2) / TENTHS).to_string() }
     }
 }
+
+/// Steps of a display's slider per percent.
+const TENTHS: u32 = 10;
+/// The raw values of an own backlight that the wheel walks one at a time (where the backlight is nearly out).
+const OWN_FINE: u32 = 16;
 
 /// How the name of an own backlight's display starts; the sysfs name follows.
 const OWN_PREFIX: &str = "backlight:";
@@ -174,18 +219,6 @@ impl PowerHandle {
 
     pub fn command(&self, c: PowerCommand) { let _ = self.tx.send(Message::Command(c)); }
     pub fn set_visible(&self, visible: bool) { let _ = self.tx.send(Message::Visible(visible)); }
-}
-
-/// `raw_to_percent`: rounded and clamped, with `MIN_BRIGHTNESS` at 1%.
-pub fn raw_to_percent(raw: i32, max: i32) -> u32 {
-    if max <= 0 { return 1; }
-    ((i64::from(raw) * 100 + i64::from(max) / 2) / i64::from(max)).clamp(1, 100) as u32
-}
-
-/// `percent_to_raw`: rounded and clamped to the hardware range.
-pub fn percent_to_raw(percent: u32, max: i32) -> i32 {
-    if max <= 0 { return 0; }
-    ((i64::from(percent.min(100)) * i64::from(max) + 50) / 100) as i32
 }
 
 /// How often a pick is given to TLP before the menu says that it failed.

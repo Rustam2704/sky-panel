@@ -1,11 +1,14 @@
 //! The pictures of the power and sound menus' rows: the panel's own glyphs (screens, touchpad, key sounds, echo cancellation),
 //! the badges that go over a corner of a picture (the sun of the backlight, the finger of the touch screen), and the stored
-//! choice of a picture per slot (`sky:<id>`, a theme icon name or a file).
+//! choice of a picture per slot (`sky:<id>`, a theme icon name or a file). The power modes have two pictures each: the stained glass
+//! of the sketch sheet of 18.12 (the rocket, the 67 shield, the leaf, the robot: painted pictures, shown as they are) and the line glyph.
 
 use std::path::PathBuf;
 
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
+use crate::data::power_menu::Mode;
+use crate::render::icons::foreign::{self, Ask, Kind};
 use crate::render::icons::rasterize_svg;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +33,16 @@ pub enum Glyph {
     Sync,
     Globe,
     Calendar,
+    GlassTurbo,
+    GlassBalance,
+    GlassEco,
+    GlassAuto,
+}
+
+/// What a glyph is drawn from: a drawing in the menu's colours or a painted picture.
+enum Art {
+    Svg(&'static str),
+    Png(&'static [u8]),
 }
 
 impl Glyph {
@@ -44,7 +57,7 @@ impl Glyph {
         match self { Glyph::Upper | Glyph::Laptop | Glyph::Monitor => 28, _ => 0 }
     }
 
-    pub const ALL: [Glyph; 20] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot, Glyph::Turbo, Glyph::Balance, Glyph::Eco, Glyph::Auto, Glyph::Mixer, Glyph::Place, Glyph::Browser, Glyph::SkyStyle, Glyph::Sync, Glyph::Globe, Glyph::Calendar];
+    pub const ALL: [Glyph; 24] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot, Glyph::Turbo, Glyph::Balance, Glyph::Eco, Glyph::Auto, Glyph::Mixer, Glyph::Place, Glyph::Browser, Glyph::SkyStyle, Glyph::Sync, Glyph::Globe, Glyph::Calendar, Glyph::GlassTurbo, Glyph::GlassBalance, Glyph::GlassEco, Glyph::GlassAuto];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -68,21 +81,50 @@ impl Glyph {
             Glyph::Sync => "sync",
             Glyph::Globe => "globe",
             Glyph::Calendar => "calendar",
+            Glyph::GlassTurbo => "glass-turbo",
+            Glyph::GlassBalance => "glass-balance",
+            Glyph::GlassEco => "glass-eco",
+            Glyph::GlassAuto => "glass-auto",
         }
     }
 
-    /// The picture stands for a row whose picture the user may choose. The others (the power modes, the mixer, the weather's buttons, the clock menu's rows) name an action of
-    /// their own menu and are no choice for another row.
-    pub fn is_choice(self) -> bool {
-        !matches!(self, Glyph::Turbo | Glyph::Balance | Glyph::Eco | Glyph::Auto | Glyph::Mixer | Glyph::Place | Glyph::Browser | Glyph::SkyStyle | Glyph::Sync | Glyph::Globe | Glyph::Calendar)
+    /// The two pictures of a power mode: the stained glass (what its button shows while nothing is chosen) and the line glyph.
+    pub fn of_mode(mode: Mode) -> [Glyph; 2] {
+        match mode {
+            Mode::Performance => [Glyph::GlassTurbo, Glyph::Turbo],
+            Mode::Balanced => [Glyph::GlassBalance, Glyph::Balance],
+            Mode::PowerSaver => [Glyph::GlassEco, Glyph::Eco],
+            Mode::Auto => [Glyph::GlassAuto, Glyph::Auto],
+        }
+    }
+
+    /// A painted picture with colours of its own: it is never recoloured, a state dims it instead.
+    pub fn is_painted(self) -> bool {
+        matches!(self, Glyph::GlassTurbo | Glyph::GlassBalance | Glyph::GlassEco | Glyph::GlassAuto)
+    }
+
+    /// The glyphs offered for a slot: a screen's row the screens, a power mode its two pictures, any other row the pictures of
+    /// the rows that are no screen. The others (the mixer, the weather's buttons, the clock menu's rows) name an action of their
+    /// own menu and are no choice for another row.
+    pub fn choices(slot: &Slot) -> Vec<Glyph> {
+        const ROWS: [Glyph; 9] = [Glyph::Upper, Glyph::Lower, Glyph::Laptop, Glyph::Monitor, Glyph::Touchpad, Glyph::KeySounds, Glyph::EchoCancel, Glyph::Airplane, Glyph::Hotspot];
+        match slot {
+            Slot::Mode(mode) => Glyph::of_mode(*mode).to_vec(),
+            Slot::Screen(_) => ROWS.into_iter().filter(|g| g.is_screen()).collect(),
+            _ => ROWS.into_iter().filter(|g| !g.is_screen()).collect(),
+        }
     }
 
     pub fn from_id(id: &str) -> Option<Glyph> {
         Glyph::ALL.into_iter().find(|g| g.id() == id)
     }
 
-    fn svg(self) -> &'static str {
-        match self {
+    fn art(self) -> Art {
+        Art::Svg(match self {
+            Glyph::GlassTurbo => return Art::Png(include_bytes!("menu_icons/glass/mode-turbo.png")),
+            Glyph::GlassBalance => return Art::Png(include_bytes!("menu_icons/glass/mode-balance.png")),
+            Glyph::GlassEco => return Art::Png(include_bytes!("menu_icons/glass/mode-eco.png")),
+            Glyph::GlassAuto => return Art::Png(include_bytes!("menu_icons/glass/mode-auto.png")),
             Glyph::Upper => include_str!("menu_icons/upper.svg"),
             Glyph::Lower => include_str!("menu_icons/lower.svg"),
             Glyph::Laptop => include_str!("menu_icons/laptop.svg"),
@@ -103,7 +145,7 @@ impl Glyph {
             Glyph::Sync => include_str!("menu_icons/sync.svg"),
             Glyph::Globe => include_str!("menu_icons/globe.svg"),
             Glyph::Calendar => include_str!("menu_icons/calendar.svg"),
-        }
+        })
     }
 }
 
@@ -192,7 +234,11 @@ pub fn builtin(glyph: Glyph, pal: &Palette, px: u32) -> Option<Pixmap> {
 
 /// [`builtin`] for a switch's row: `off` draws the state parts as an outline (see [`tokens_in`]).
 pub fn builtin_in(glyph: Glyph, pal: &Palette, px: u32, off: bool) -> Option<Pixmap> {
-    rasterize_svg(tokens_in(glyph.svg(), pal, off).as_bytes(), px, px)
+    match glyph.art() {
+        Art::Svg(svg) => rasterize_svg(tokens_in(svg, pal, off).as_bytes(), px, px),
+        // a painted picture has its own colours and no state parts: scaled as it is
+        Art::Png(bytes) => foreign::draw(&Ask { kind: Kind::Png, size: (px, px), bytes }),
+    }
 }
 
 /// A badge's SVG moved up by `lift` units of the 64 grid (its own drawing sits in the bottom-right corner).
@@ -257,6 +303,8 @@ pub enum Slot {
     EchoCancel,
     Airplane,
     Hotspot,
+    /// The button of a power mode.
+    Mode(Mode),
 }
 
 impl Slot {
@@ -268,6 +316,7 @@ impl Slot {
             Slot::EchoCancel => "echo_cancel".into(),
             Slot::Airplane => "airplane".into(),
             Slot::Hotspot => "hotspot".into(),
+            Slot::Mode(mode) => format!("mode:{}", mode.word()),
         }
     }
 
@@ -278,7 +327,10 @@ impl Slot {
             "echo_cancel" => Some(Slot::EchoCancel),
             "airplane" => Some(Slot::Airplane),
             "hotspot" => Some(Slot::Hotspot),
-            _ => key.strip_prefix("screen:").filter(|c| !c.is_empty()).map(|c| Slot::Screen(c.to_string())),
+            _ => match key.strip_prefix("mode:") {
+                Some(word) => Mode::from_word(word).map(Slot::Mode),
+                None => key.strip_prefix("screen:").filter(|c| !c.is_empty()).map(|c| Slot::Screen(c.to_string())),
+            },
         }
     }
 }
@@ -307,7 +359,9 @@ mod tests {
     fn all_tokens_are_replaced() {
         for g in Glyph::ALL {
             for off in [false, true] {
-                assert!(!tokens_in(g.svg(), &PAL, off).contains('@'), "{}", g.id());
+                if let Art::Svg(svg) = g.art() {
+                    assert!(!tokens_in(svg, &PAL, off).contains('@'), "{}", g.id());
+                }
             }
         }
         for b in [Badge::Sun, Badge::Touch] {
