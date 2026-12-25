@@ -5,13 +5,13 @@
 //! of padding (`:205-211`, `:230-233`), the width 300 + 2 * 6, the height `max(34, 36 * n - 2) + 12`.
 //!
 //! Translated: `enter`/`exit` (`:156-159`), `dragStarted` (`:161`), the `showTimer`/`hideTimer` handlers (`:302-303`), `showList`/`hideList`
-//! (`:279-300`), `refreshList` (`:123-127`), `slotGone` (`:129-137`), `openWindowMenu`/`windowMenuEnded` (`:176-184`), the `dropIn`/`dropOut`
+//! (`:279-300`), `refreshList` (`:123-127`), `slotGone` (`:129-137`), the `dropIn`/`dropOut`
 //! animations (`:270-278`, `NumberAnimation` OutCubic / InCubic over `dropMs`) and the list's `HoverHandler` (`:224`).
 //!
 //! `Qt.callLater` in `showList` (`:281-285`) re-calls it once the group's children are ready; rows carry their children here, so the call runs at once.
 
 use super::dock::{windows_of, WinRef};
-use super::dock_click::menu_entries;
+use super::dock_click::{menu_entries, MenuEntry, MenuId};
 use crate::notches::Notches;
 use crate::data::tasks::{Key, TopRow};
 
@@ -30,7 +30,14 @@ pub const ROW_STEP: f64 = 36.0;
 pub const PAD: f64 = 6.0;
 /// Space around the divider, the divider itself, and the action bar.
 pub const BAR_EXTRA: f64 = 4.0 + 1.0 + 4.0 + ROW_H;
-pub const BAR_GAP: f64 = 4.0;
+pub const BAR_NEW_W: f64 = 80.0;
+pub const BAR_PIN_W: f64 = 40.0;
+pub const BAR_CLOSE_W: f64 = 120.0;
+pub const BAR_GAP: f64 = 6.0;
+pub const BAR_SPACER: f64 = 16.0;
+pub const BAR_ICON: f64 = 20.0;
+pub const BAR_TEXT_PX: f64 = 13.0;
+pub const BAR_ICON_GAP: f64 = 6.0;
 /// `RowLayout`: `leftMargin: 10; rightMargin: 6; spacing: 8` (`:215`); the icon is 22 x 22, the close button 24 x 24.
 pub const ROW_LEFT: f64 = 10.0;
 pub const ROW_RIGHT: f64 = 6.0;
@@ -66,15 +73,52 @@ pub fn size(n: usize) -> (i32, i32) {
     ((ROW_W + 2.0 * PAD) as i32, ((ROW_H).max(ROW_STEP * n as f64 - 2.0) + 2.0 * PAD) as i32)
 }
 
-/// Button rectangles relative to the action bar's top-left corner.
-pub fn bar_cells(n: usize) -> impl Iterator<Item = (f64, f64, f64, f64)> {
-    let n = n.min(3);
-    let width = if n == 0 { 0.0 } else { (ROW_W - BAR_GAP * (n - 1) as f64) / n as f64 };
-    (0..n).map(move |i| (i as f64 * (width + BAR_GAP), 0.0, width, ROW_H))
+/// Which buttons belong to a slot, regardless of whether the pin says Pin or Unpin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bar { pub new: bool, pub pin: bool, pub close: bool }
+
+impl Bar {
+    pub fn of(entries: &[MenuEntry]) -> Self {
+        Self {
+            new: entries.iter().any(|e| e.id == MenuId::NewWindow),
+            pin: entries.iter().any(|e| matches!(e.id, MenuId::Pin | MenuId::Unpin)),
+            close: entries.iter().any(|e| e.id == MenuId::Close),
+        }
+    }
+    pub fn is_empty(self) -> bool { !self.new && !self.pin && !self.close }
+    pub fn len(self) -> usize { usize::from(self.new) + usize::from(self.pin) + usize::from(self.close) }
 }
 
-pub fn bar_cell_at(n: usize, p: (f64, f64)) -> Option<usize> {
-    bar_cells(n).position(|(x, y, w, h)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h)
+/// Button rectangles relative to the action bar's top-left corner. The close button
+/// follows the left group in a popup and reaches the right edge in a held list.
+pub fn bar_cells(bar: Bar, avail: Option<f64>) -> impl Iterator<Item = (MenuId, (f64, f64, f64, f64))> {
+    let mut cells = [None; 3];
+    let mut n = 0;
+    let mut left = 0.0;
+    if bar.new {
+        cells[n] = Some((MenuId::NewWindow, (left, 0.0, BAR_NEW_W, ROW_H)));
+        n += 1;
+        left += BAR_NEW_W;
+    }
+    if bar.pin {
+        if bar.new { left += BAR_GAP; }
+        cells[n] = Some((MenuId::Pin, (left, 0.0, BAR_PIN_W, ROW_H)));
+        n += 1;
+        left += BAR_PIN_W;
+    }
+    if bar.close {
+        let x = avail.map_or(left + if left > 0.0 { BAR_SPACER } else { 0.0 }, |w| w - BAR_CLOSE_W);
+        cells[n] = Some((MenuId::Close, (x, 0.0, BAR_CLOSE_W, ROW_H)));
+    }
+    cells.into_iter().flatten()
+}
+
+pub fn bar_width(bar: Bar) -> f64 {
+    bar_cells(bar, None).last().map_or(0.0, |(_, (x, _, w, _))| x + w)
+}
+
+pub fn bar_cell_at(bar: Bar, avail: Option<f64>, p: (f64, f64)) -> Option<usize> {
+    bar_cells(bar, avail).position(|(_, (x, y, w, h))| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h)
 }
 
 /// Whole visible rows and their position in the complete window list.
@@ -83,29 +127,29 @@ pub struct Viewport {
     pub count: usize,
     pub capacity: usize,
     pub first: usize,
-    pub bar_count: usize,
+    pub bar: Bar,
     /// the rows have the button that ends the program (`force_close` of the dock item)
     pub kill: bool,
 }
 
 impl Viewport {
     pub fn new(count: usize, capacity: usize) -> Self {
-        Self { count, capacity: capacity.max(1), first: 0, bar_count: 0, kill: false }
+        Self { count, capacity: capacity.max(1), first: 0, bar: Bar::default(), kill: false }
     }
 
     pub fn fitting(count: usize, room: i32) -> Option<Self> {
-        Self::fitting_bar(count, room, 0)
+        Self::fitting_bar(count, room, Bar::default())
     }
 
-    pub fn fitting_bar(count: usize, room: i32, bar_count: usize) -> Option<Self> {
-        let extra = if bar_count > 0 { BAR_EXTRA as i32 } else { 0 };
+    pub fn fitting_bar(count: usize, room: i32, bar: Bar) -> Option<Self> {
+        let extra = if !bar.is_empty() { BAR_EXTRA as i32 } else { 0 };
         if room < size(1).1 + extra { return None; }
         let capacity = 1 + ((room - size(1).1 - extra) / ROW_STEP as i32) as usize;
-        Some(Self::new(count, capacity).with_bar(bar_count))
+        Some(Self::new(count, capacity).with_bar(bar))
     }
 
-    pub fn with_bar(mut self, bar_count: usize) -> Self {
-        self.bar_count = bar_count.min(3);
+    pub fn with_bar(mut self, bar: Bar) -> Self {
+        self.bar = bar;
         self
     }
 
@@ -115,18 +159,18 @@ impl Viewport {
     }
 
     pub fn visible(self) -> usize { self.count.min(self.capacity) }
-    pub fn size(self) -> (i32, i32) { let (w, h) = size(self.visible()); (w, h + if self.bar_count > 0 { BAR_EXTRA as i32 } else { 0 }) }
+    pub fn size(self) -> (i32, i32) { let (w, h) = size(self.visible()); (w, h + if !self.bar.is_empty() { BAR_EXTRA as i32 } else { 0 }) }
     pub fn shown(self, offset: f64) -> i32 {
         let h = f64::from(self.size().1);
         (h + offset).round().clamp(0.0, h) as i32
     }
     /// The bar's rectangle in window coordinates, when present.
     pub fn bar_rect(self) -> Option<(f64, f64, f64, f64)> {
-        (self.bar_count > 0).then(|| (PAD, f64::from(size(self.visible()).1) - PAD + 9.0, ROW_W, ROW_H))
+        (!self.bar.is_empty()).then(|| (PAD, f64::from(size(self.visible()).1) - PAD + 9.0, ROW_W, ROW_H))
     }
     pub fn bar_at(self, p: (f64, f64)) -> Option<usize> {
         let (x, y, _, _) = self.bar_rect()?;
-        bar_cell_at(self.bar_count, (p.0 - x, p.1 - y))
+        bar_cell_at(self.bar, Some(ROW_W), (p.0 - x, p.1 - y))
     }
     pub fn has_scroll(self) -> bool { self.count > self.capacity }
     pub fn rows(self) -> impl Iterator<Item = (usize, usize)> {
@@ -163,7 +207,7 @@ impl Viewport {
     }
     pub fn mark(self, height: f64) -> Option<(f64, f64)> {
         if !self.has_scroll() { return None; }
-        let track = height - 2.0 * PAD - if self.bar_count > 0 { BAR_EXTRA } else { 0.0 };
+        let track = height - 2.0 * PAD - if !self.bar.is_empty() { BAR_EXTRA } else { 0.0 };
         let mark = (track * self.visible() as f64 / self.count as f64).max(18.0).min(track);
         let at = PAD + (track - mark) * self.first as f64 / (self.count - self.visible()) as f64;
         Some((at, mark))
@@ -203,12 +247,6 @@ pub fn part_of(i: usize, p: (f64, f64), kill: bool) -> Part {
     } else {
         Part::Body
     }
-}
-
-/// Where a menu opened for row `i` hangs (`RightPosedTopAlignedPopup` of `windowMenu`, `:309`): the row's right edge and top, window coordinates.
-pub fn window_menu_anchor(i: usize) -> (f64, f64) {
-    let r = row_rect(i);
-    (r.0 + r.2, r.1)
 }
 
 fn ease_out_cubic(t: f64) -> f64 {
@@ -356,7 +394,7 @@ impl ListModel {
         self.hover_row = None;
         self.list_hovered = false;
         self.held = false;
-        self.viewport = self.viewport.with_bar(0);
+        self.viewport = self.viewport.with_bar(Bar::default());
     }
 
     /// The ONE place where the model ends the list (`hideList(true)` and the end of `dropOut`): the window goes with it.
@@ -390,9 +428,9 @@ impl ListModel {
     /// `enter(slot)` (`:156`).
     pub fn enter(&mut self, slot: Option<Key>) -> Vec<Act> {
         // the pointer is on a slot: the list is its own from here on, and goes when it leaves
-        let had_bar = self.viewport.bar_count > 0;
+        let had_bar = !self.viewport.bar.is_empty();
         self.held = false;
-        self.viewport = self.viewport.with_bar(0);
+        self.viewport = self.viewport.with_bar(Bar::default());
         self.selected = slot.clone();
         self.hover = slot.clone();
         self.show_slot = slot;
@@ -457,10 +495,9 @@ impl ListModel {
         }
     }
 
-    /// `hideTimer.onTriggered: if (!listHover.hovered && !root.hoverSlot && !root.windowMenuOpen) root.hideList(false)` (`:303`).
-    /// `row_menu_open` is `windowMenuOpen`: whether the window of a row's menu exists.
-    pub fn hide_fired(&mut self, now: f64, up: bool, row_menu_open: bool) -> Vec<Act> {
-        if !self.list_hovered && self.hover.is_none() && !row_menu_open && !self.held { self.hide(false, now, up) } else { Vec::new() }
+    /// Hide the list when neither the list, slot nor a held gesture keeps it up.
+    pub fn hide_fired(&mut self, now: f64, up: bool) -> Vec<Act> {
+        if !self.list_hovered && self.hover.is_none() && !self.held { self.hide(false, now, up) } else { Vec::new() }
     }
 
     /// Not of the original: a finger held on `slot` asks for the list of its windows. It comes at once (the wait before the list is
@@ -496,8 +533,8 @@ impl ListModel {
         self.anchor = Some(slot.clone());
         let old = self.wins.len();
         self.wins = windows_of(rows, row.index, Some(row.index), ids);
-        let bar_count = if self.held { menu_entries(row, self.allow_pin).len() } else { 0 };
-        self.viewport = if moved { Viewport::new(self.wins.len(), self.viewport.capacity).with_kill(self.viewport.kill) } else { self.viewport.with_count(self.wins.len()) }.with_bar(bar_count);
+        let bar = if self.held { Bar::of(&menu_entries(row, self.allow_pin)) } else { Bar::default() };
+        self.viewport = if moved { Viewport::new(self.wins.len(), self.viewport.capacity).with_kill(self.viewport.kill) } else { self.viewport.with_count(self.wins.len()) }.with_bar(bar);
         if self.wins.is_empty() {
             return self.hide(false, now, up);
         }
@@ -557,13 +594,13 @@ impl ListModel {
             self.wins = wins;
             return self.hide(true, now, up);
         }
-        let bar_count = if self.held { menu_entries(row, self.allow_pin).len() } else { 0 };
-        if wins == self.wins && bar_count == self.viewport.bar_count {
+        let bar = if self.held { Bar::of(&menu_entries(row, self.allow_pin)) } else { Bar::default() };
+        if wins == self.wins && bar == self.viewport.bar {
             return Vec::new();
         }
-        let resize = wins.len() != self.wins.len() || bar_count != self.viewport.bar_count;
+        let resize = wins.len() != self.wins.len() || bar != self.viewport.bar;
         self.wins = wins;
-        self.viewport = self.viewport.with_count(self.wins.len()).with_bar(bar_count);
+        self.viewport = self.viewport.with_count(self.wins.len()).with_bar(bar);
         if self.hover_row.is_some_and(|r| r >= self.wins.len()) {
             self.hover_row = None;
         }
@@ -593,28 +630,12 @@ impl ListModel {
         acts
     }
 
-    // ------------------------------------------------------------------------------------------------ the window menu
-
-    /// `openWindowMenu(row)` (`:176-180`): `hideTimer.stop(); windowMenuOpen = true`.
-    /// Whether a row's menu is open is the menu WINDOW's fact; this only tells the list that one just opened.
-    pub fn window_menu_opened(&mut self) -> Vec<Act> {
-        vec![Act::CancelHide, Act::Redraw]
-    }
-
     /// The menus of the dock are gone and the pointer rests on a slot: its list is due as after `enter` (the show timer that fired
     /// under the menu showed nothing).
     pub fn menu_ended(&self) -> Vec<Act> {
         if self.hover.is_some() && self.show_slot.is_some() { vec![Act::ArmShow] } else { Vec::new() }
     }
 
-    /// `windowMenuEnded()` (`:182-186`): `if (!hoverSlot) hideList(false)`.
-    pub fn window_menu_ended(&mut self, now: f64, up: bool) -> Vec<Act> {
-        let mut acts = vec![Act::Redraw];
-        if self.hover.is_none() && !self.held {
-            acts.extend(self.hide(false, now, up));
-        }
-        acts
-    }
 }
 
 #[cfg(test)]
@@ -686,7 +707,6 @@ mod tests {
         assert_eq!(part_of(0, (6.0 + 243.0, 6.0 + 17.0), false), Part::Body);
         assert_eq!(part_of(0, (6.0 + 275.0, 6.0 + 17.0), false), Part::Close);
         assert_eq!(text_w(false), 222.0);
-        assert_eq!(window_menu_anchor(1), (306.0, 42.0));
     }
 
     #[test]
@@ -725,40 +745,54 @@ mod tests {
     }
 
     #[test]
-    fn action_bar_cells_share_width_and_gaps_have_no_hit() {
-        assert_eq!(bar_cells(0).count(), 0);
-        for n in 1..=3 {
-            let cells: Vec<_> = bar_cells(n).collect();
-            assert_eq!(cells.len(), n);
-            assert_eq!(cells[0].0, 0.0);
-            assert!((cells[n - 1].0 + cells[n - 1].2 - ROW_W).abs() < 1e-9);
-            for (i, &(x, y, w, h)) in cells.iter().enumerate() {
-                assert_eq!((y, h), (0.0, ROW_H));
-                assert_eq!(bar_cell_at(n, (x + w / 2.0, h / 2.0)), Some(i));
-                if i + 1 < n {
-                    assert!((cells[i + 1].0 - x - w - BAR_GAP).abs() < 1e-9);
-                    assert_eq!(bar_cell_at(n, (x + w + BAR_GAP / 2.0, h / 2.0)), None);
+    fn action_bar_cells_have_fixed_widths_and_empty_gaps() {
+        for mask in 0..8 {
+            let bar = Bar { new: mask & 1 != 0, pin: mask & 2 != 0, close: mask & 4 != 0 };
+            for avail in [None, Some(ROW_W)] {
+                let cells: Vec<_> = bar_cells(bar, avail).collect();
+                assert_eq!(cells.len(), bar.len());
+                assert_eq!(bar.is_empty(), mask == 0);
+                let ids: Vec<_> = cells.iter().map(|(id, _)| *id).collect();
+                let expected: Vec<_> = [bar.new.then_some(MenuId::NewWindow), bar.pin.then_some(MenuId::Pin), bar.close.then_some(MenuId::Close)].into_iter().flatten().collect();
+                assert_eq!(ids, expected);
+                for (i, &(id, (x, y, w, h))) in cells.iter().enumerate() {
+                    assert_eq!((y, h), (0.0, ROW_H));
+                    assert_eq!(w, match id { MenuId::NewWindow => BAR_NEW_W, MenuId::Pin => BAR_PIN_W, MenuId::Close => BAR_CLOSE_W, _ => unreachable!() });
+                    assert_eq!(bar_cell_at(bar, avail, (x + w / 2.0, h / 2.0)), Some(i));
+                    if i > 0 {
+                        let (_, (prev_x, _, prev_w, _)) = cells[i - 1];
+                        let gap = x - prev_x - prev_w;
+                        assert_eq!(gap, if id == MenuId::Close { if avail.is_some() { ROW_W - BAR_CLOSE_W - prev_x - prev_w } else { BAR_SPACER } } else { BAR_GAP });
+                        if gap > 0.0 { assert_eq!(bar_cell_at(bar, avail, (prev_x + prev_w + gap / 2.0, h / 2.0)), None); }
+                    }
                 }
+                if bar.close { assert_eq!(cells.last().unwrap().1.0 + BAR_CLOSE_W, avail.unwrap_or_else(|| bar_width(bar))); }
+                if bar.close && !bar.new && !bar.pin && avail.is_some() { assert_eq!(bar_cell_at(bar, avail, (0.0, 10.0)), None); }
+                assert_eq!(bar_cell_at(bar, avail, (-1.0, 10.0)), None);
+                assert_eq!(bar_cell_at(bar, avail, (10.0, ROW_H)), None);
             }
         }
-        assert_eq!(bar_cell_at(3, (-1.0, 10.0)), None);
-        assert_eq!(bar_cell_at(3, (10.0, ROW_H)), None);
+        assert_eq!(bar_width(Bar { new: true, pin: true, close: true }) + 2.0 * PAD, 274.0);
+        assert_eq!(bar_width(Bar { new: true, pin: true, close: false }) + 2.0 * PAD, 138.0);
+        assert_eq!(bar_width(Bar { new: true, pin: false, close: true }) + 2.0 * PAD, 228.0);
+        assert_eq!(bar_width(Bar { new: false, pin: false, close: true }) + 2.0 * PAD, 132.0);
     }
 
     #[test]
     fn held_viewport_reserves_room_and_hits_only_its_bar_cells() {
         let plain = Viewport::new(4, 2);
-        let view = plain.with_bar(3);
+        let bar = Bar { new: true, pin: true, close: true };
+        let view = plain.with_bar(bar);
         assert_eq!(view.size().1, plain.size().1 + BAR_EXTRA as i32);
         let (x, y, _, _) = view.bar_rect().unwrap();
         assert_eq!(view.part_at((x + 10.0, y + 10.0)), None);
         assert_eq!(view.bar_at((x + 10.0, y - 5.0)), None);
-        for (i, (cx, _, cw, _)) in bar_cells(3).enumerate() {
+        for (i, (_, (cx, _, cw, _))) in bar_cells(bar, Some(ROW_W)).enumerate() {
             assert_eq!(view.bar_at((x + cx + cw / 2.0, y + 17.0)), Some(i));
         }
-        assert_eq!(Viewport::fitting_bar(4, view.size().1, 3).unwrap().capacity, 2);
-        assert_eq!(Viewport::fitting_bar(4, view.size().1 - 1, 3).unwrap().capacity, 1);
-        assert!(Viewport::fitting_bar(4, size(1).1 + BAR_EXTRA as i32 - 1, 3).is_none());
+        assert_eq!(Viewport::fitting_bar(4, view.size().1, bar).unwrap().capacity, 2);
+        assert_eq!(Viewport::fitting_bar(4, view.size().1 - 1, bar).unwrap().capacity, 1);
+        assert!(Viewport::fitting_bar(4, size(1).1 + BAR_EXTRA as i32 - 1, bar).is_none());
         let (top, mark) = view.mark(f64::from(view.size().1)).unwrap();
         assert!(top + mark <= y);
     }
@@ -842,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hide_timer_hides_unless_the_list_the_slot_or_a_window_menu_holds_the_pointer() {
+    fn the_hide_timer_hides_unless_the_list_or_slot_holds_the_pointer() {
         let rows = vec![win(0, false)];
         let mut m = ListModel::default();
         m.enter(Some("w:0".into()));
@@ -851,12 +885,11 @@ mod tests {
         m.tick(40.0);
         m.exit(Some(&"w:0".to_string()));
         m.list_hover(true);
-        assert_eq!(m.hide_fired(50.0, up, false), [], "the pointer is on the list");
+        assert_eq!(m.hide_fired(50.0, up), [], "the pointer is on the list");
         m.list_hover(false);
-        assert_eq!(m.hide_fired(50.0, up, true), [], "a menu of a row is open");
-        assert_eq!(m.hide_fired(50.0, up, false), [Act::Animate], "the drop-out runs first");
+        assert_eq!(m.hide_fired(50.0, up), [Act::Animate], "the drop-out runs first");
         assert!(up);
-        assert_eq!(m.hide_fired(60.0, up, false), [], "already dropping out");
+        assert_eq!(m.hide_fired(60.0, up), [], "already dropping out");
         assert_eq!(track(m.tick(80.0), &mut up), [Act::Vanish, Act::Unmap], "the last picture is the empty one, then the window goes");
         assert!(!up);
         assert_eq!(m.anchor, None);
@@ -874,13 +907,11 @@ mod tests {
         assert_eq!(m.anchor, Some(slot.clone()));
         m.tick(40.0);
         // the finger is lifted: it rests nowhere, on the slot or on the list, and the list stays
-        assert_eq!(m.hide_fired(50.0, up, false), []);
+        assert_eq!(m.hide_fired(50.0, up), []);
         // a tap on a button of a row comes and goes over the list
         m.list_hover(true);
         m.list_hover(false);
-        assert_eq!(m.hide_fired(60.0, up, false), []);
-        // the menu of a row that closes leaves it too
-        assert_eq!(m.window_menu_ended(70.0, up), [Act::Redraw]);
+        assert_eq!(m.hide_fired(60.0, up), []);
         // a press on the panel ends it at once
         assert_eq!(track(m.press_beside(80.0, up), &mut up), [Act::Unmap]);
         assert!(!up && !m.held);
@@ -908,7 +939,7 @@ mod tests {
         m.enter(Some(slot.clone()));
         assert!(!m.held);
         m.exit(Some(&slot));
-        assert_eq!(m.hide_fired(50.0, up, false), [Act::Animate], "it hides as any list the pointer left");
+        assert_eq!(m.hide_fired(50.0, up), [Act::Animate], "it hides as any list the pointer left");
         // the compositor took the window of a held list (a tap on another program): the model keeps nothing of it
         let mut m = ListModel::default();
         let mut up = false;
@@ -927,7 +958,7 @@ mod tests {
         track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
         m.tick(30.0);
         m.exit(Some(&"w:0".to_string()));
-        m.hide_fired(100.0, up, false);
+        m.hide_fired(100.0, up);
         let mid = m.offset_at(112.0);
         assert!(mid < 0.0);
         m.enter(Some("w:0".into()));
@@ -1001,48 +1032,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_window_menu_hides_the_list_unless_the_slot_is_hovered() {
-        let rows = vec![win(0, false)];
-        let mut m = ListModel::default();
-        m.enter(Some("w:0".into()));
-        let mut up = false;
-        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
-        m.tick(40.0);
-        m.exit(Some(&"w:0".to_string()));
-        assert_eq!(m.window_menu_opened(), [Act::CancelHide, Act::Redraw]);
-        let acts = m.window_menu_ended(50.0, up);
-        assert_eq!(acts, [Act::Redraw, Act::Animate]);
-        // hovered: it stays
-        let mut m = ListModel::default();
-        let mut up = false;
-        m.enter(Some("w:0".into()));
-        track(m.show_fired(&rows, &[], 0.0, up, false), &mut up);
-        m.tick(40.0);
-        m.window_menu_opened();
-        assert_eq!(m.window_menu_ended(50.0, up), [Act::Redraw]);
-    }
-
-    #[test]
-    fn a_row_menu_that_never_opened_cannot_hold_the_list_up() {
-        // P1-1: `window_menu_opened` leaves no flag behind; whether a menu window exists comes in with each hide timer
-        let rows = vec![win(0, false)];
-        let mut m = ListModel::default();
-        m.enter(Some("w:0".into()));
-        m.show_fired(&rows, &[], 0.0, false, false);
-        m.tick(40.0);
-        m.exit(Some(&"w:0".to_string()));
-        m.window_menu_opened();
-        assert_eq!(m.hide_fired(50.0, true, false), [Act::Animate], "no menu window: the list hides");
-        let mut m = ListModel::default();
-        m.enter(Some("w:0".into()));
-        m.show_fired(&rows, &[], 0.0, false, false);
-        m.tick(40.0);
-        m.exit(Some(&"w:0".to_string()));
-        m.window_menu_opened();
-        assert_eq!(m.hide_fired(50.0, true, true), [], "a menu window exists: the list stays");
-    }
-
-    #[test]
     fn hide_now_with_a_window_up_always_unmaps() {
         // P12-5: the window is up, so the model ends it, whatever else it believes
         let rows = vec![win(0, false)];
@@ -1051,7 +1040,7 @@ mod tests {
         m.enter(Some("w:0".into()));
         m.show_fired(&rows, &[], 0.0, false, false);
         m.exit(Some(&"w:0".to_string()));
-        m.hide_fired(10.0, true, false);
+        m.hide_fired(10.0, true);
         assert!(m.animating());
         assert_eq!(m.hide(true, 15.0, true), [Act::Unmap], "mid drop-out");
         m.window_gone();

@@ -213,7 +213,7 @@ pub fn menu_entries(row: &TopRow, allow_pin: bool) -> Vec<MenuEntry> {
         }
     }
     if !row.is_launcher {
-        out.push(MenuEntry { id: MenuId::Close, label: "CLOSE ALL", icon: "window-close" });
+        out.push(MenuEntry { id: MenuId::Close, label: "Close ALL", icon: "window-close" });
     }
     out
 }
@@ -239,7 +239,7 @@ mod bar_tests {
         assert_eq!(entries.iter().map(|e| (e.id, e.label, e.icon)).collect::<Vec<_>>(), [
             (MenuId::NewWindow, "New", "list-add"),
             (MenuId::Pin, "Pin", "window-pin"),
-            (MenuId::Close, "CLOSE ALL", "window-close"),
+            (MenuId::Close, "Close ALL", "window-close"),
         ]);
         let pinned = menu_entries(&TopRow { pinned: true, ..row }, true);
         assert_eq!((pinned[1].id, pinned[1].label, pinned[1].icon), (MenuId::Unpin, "Unpin", "window-pin"));
@@ -587,7 +587,7 @@ mod tests {
         l.pinned = true;
         assert_eq!(ids(&l, true), [MenuId::NewWindow, MenuId::Unpin], "a launcher has no Close and no separator");
         let labels: Vec<_> = menu_entries(&running, true).iter().map(|e| (e.label, e.icon)).collect();
-        assert_eq!(labels, [("New", "list-add"), ("Unpin", "window-pin"), ("CLOSE ALL", "window-close")]);
+        assert_eq!(labels, [("New", "list-add"), ("Unpin", "window-pin"), ("Close ALL", "window-close")]);
     }
 
     #[test]

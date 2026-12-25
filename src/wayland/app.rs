@@ -680,8 +680,7 @@ impl App {
             // program's surface, so a press on the panel ends them here, as Qt ends its open popup on a press outside it. A right
             // press then opens its own menu: one menu at a time.
             self.surfaces.menu.close();
-            self.dock_close_menus(true);
-            self.dock_close_window_menu(true);
+            self.dock_close_menus();
             self.dock_press_beside_list();
             self.tray_panel_press(at, button, pos);
             self.wifi_open_at_press = self.wifi_popup.panel();
@@ -849,8 +848,7 @@ impl App {
                 self.own_menus.open_at_press = None;
                 // one menu at a time, as with a click on the bar
                 self.surfaces.menu.close();
-                self.dock_close_menus(true);
-                self.dock_close_window_menu(true);
+                self.dock_close_menus();
                 self.tray_close("shortcut");
                 // the key closes its menu on whatever screen it is
                 if menu == "wifi" && self.wifi_popup.is_open() { self.close_wifi(); return; }
