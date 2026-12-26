@@ -25,8 +25,8 @@ os.replace(out + ".new", out)
 PY
 }
 scenario_pre_panel() {
-    mkdir -p "$XDG_CONFIG_HOME/sky-desktop" "$SKY_DESKTOP_SHARE/bar/power/one" "$SKY_DESKTOP_SHARE/bar/power/two"
-    python3 - "$SKY_DESKTOP_SHARE/bar/power" <<'PY'
+    mkdir -p "$XDG_CONFIG_HOME/sky-desktop" "$XDG_DATA_HOME/sky-panel/bar/power/one" "$XDG_DATA_HOME/sky-panel/bar/power/two"
+    python3 - "$XDG_DATA_HOME/sky-panel/bar/power" <<'PY'
 import json, random, sys
 from PIL import Image
 random.seed(7)
