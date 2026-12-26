@@ -18,8 +18,8 @@ os.replace(out + ".new", out)
 PY
 }
 scenario_pre_panel() {
-    mkdir -p "$XDG_CONFIG_HOME/sky-desktop" "$SKY_DESKTOP_SHARE/bar/power/turn"
-    python3 - "$SKY_DESKTOP_SHARE/bar/power/turn" <<'PY'
+    mkdir -p "$XDG_CONFIG_HOME/sky-desktop" "$XDG_DATA_HOME/sky-panel/bar/power/turn"
+    python3 - "$XDG_DATA_HOME/sky-panel/bar/power/turn" <<'PY'
 import json, sys
 from PIL import Image
 d = sys.argv[1]

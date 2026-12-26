@@ -1,7 +1,7 @@
 //! The collection of pictures for the icons of the bar (owner 25.12.2026: every icon that was ever worked on stays to be chosen, and a
 //! person can add his own). The drawn icons are the panel's; every other one is a folder with an `icon.json` beside its pictures:
 //!
-//! `$SKY_DESKTOP_SHARE/bar/<item>/<id>/` (else `~/.local/share/sky-desktop/bar/...`), chosen with the item's setting `picture` = `<id>`.
+//! `~/.local/share/sky-panel/bar/<item>/<id>/` (`$XDG_DATA_HOME/sky-panel/...`), chosen with the item's setting `picture` = `<id>`.
 //! Those of the repository's `art/bar` are built in; a folder of the same name on disk takes their place.
 //!
 //! `icon.json`: `{"name": {"en": "...", "ru": "..."}, "how": "...", "height": 52.5, "order": 10}`; `height` is in the panel's reference px
@@ -23,7 +23,8 @@
 //! (without it: as high as the picture); `"halves": false` = the picture is never cut into a left and a right half for two cards
 //! (a figure): it shows the larger of the two loads.
 //!
-//! Pictures of the first Diablo are Blizzard's: they live on the owner's machine only and are no part of the panel.
+//! Pictures of the first Diablo are Blizzard's: they are in no published file of the project. On the owner's machine they are in its
+//! `private/share/bar` (not in this repository), and `make install` copies them to the folder above.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,7 +129,7 @@ impl Folder {
 
 /// Where the collection lives.
 pub fn dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    super::weather::icons_dir(env)?.parent().map(|share| share.join("bar"))
+    crate::data::clock::own_share_dir(env).map(|share| share.join("bar"))
 }
 
 /// A name of a folder that can be an id: nothing that leads out of the collection.
@@ -700,7 +701,7 @@ mod tests {
         assert_eq!(collection(shelf.0.path(), "layout", "en").iter().filter(|e| e.id == "glass").map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
     }
 
-    /// `XDG_CONFIG_HOME=<empty folder> SKY_DESKTOP_SHARE=<share> cargo test --lib bar_art_pictures -- --ignored` draws the bar as the
+    /// `XDG_CONFIG_HOME=<empty folder> cargo test --lib bar_art_pictures -- --ignored` draws the bar as the
     /// panel does, once for every choice of the collection, in three states, at rest and lit.
     #[test]
     #[ignore = "writes pictures of the person's own files for a look"]

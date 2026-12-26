@@ -72,6 +72,8 @@ if [[ ${PANEL_BENCH_INSIDE:-} != 1 ]]; then
     # Qt sends its messages to the USER'S journal when stderr is a file; the run's own logs are where they belong
     export QT_FORCE_STDERR_LOGGING=1
     mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$HOME" "$run_dir/bin"
+    # the cursor over the panel is a picture of the owner's (private/, not in the repository): the bench has one of the built-in pictures there
+    install -D -m 644 "$here/../art/bar/audio/relics/preview.png" "$XDG_DATA_HOME/sky-panel/cursor-diablo.png"
     # the fire sheets the panel reads from ~/.local/share/sky-desktop/fire (sky-genmond cuts them on the owner's machine): a copy, so
     # the private HOME has them and nothing in the bench can write into the owner's
     if [[ -d $BENCH_OWNER_HOME/.local/share/sky-desktop/fire ]]; then

@@ -3,4 +3,5 @@ target/
 __pycache__/
 work/
 secrets/
+private/
 wt/

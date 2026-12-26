@@ -424,7 +424,7 @@ impl App {
             Device::Pointer => {
                 let Ok(pointer) = self.seat_state.get_pointer(qh, seat) else { return };
                 let shape = self.globals.cursor_shape.as_ref().map(|m| m.get_pointer(&pointer, qh, Plain));
-                let source = crate::data::clock::share_dir(&crate::data::clock::process_env)
+                let source = crate::data::clock::own_share_dir(&crate::data::clock::process_env)
                     .and_then(|dir| Pixmap::load_png(dir.join("cursor-diablo.png")).ok());
                 let cursor = source.map(|source| {
                     let surface = self.compositor.create_surface(qh);

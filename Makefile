@@ -29,5 +29,9 @@ build:
 # it the installed build (the link ~/.local/bin/sky-panel, the unit in ~/.local/share/systemd/user): the update engine's
 # layout, so `sky-panel update --back` returns to the build before. Nothing is restarted here: the running panel keeps
 # its build until `systemctl --user restart sky-panel.service`.
+# The pictures of private/ (not in this repository: they may not be published) go to the panel's own share folder beside the
+# builds; a person's own folders there stay.
+OWN_SHARE := $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/sky-panel
 install:
 	cargo run --release --locked -p xtask -- install
+	@if [ -d private/share ]; then mkdir -p "$(OWN_SHARE)" && cp -r private/share/. "$(OWN_SHARE)/" && echo "private pictures: $(OWN_SHARE)"; fi

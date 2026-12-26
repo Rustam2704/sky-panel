@@ -290,6 +290,17 @@ pub fn share_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(data.join("sky-desktop"))
 }
 
+/// The panel's own share directory, `$XDG_DATA_HOME|~/.local/share` + `/sky-panel` (the update engine keeps the builds in it, under
+/// `versions/`): what belongs to the panel alone and is no part of the program, i.e. the person's pictures. [`share_dir`] is the folder
+/// of the whole desktop (project setup), which other programs read as well.
+pub fn own_share_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let data = match env("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute()) {
+        Some(d) => d,
+        None => PathBuf::from(env("HOME").filter(|h| !h.is_empty())?).join(".local/share"),
+    };
+    Some(data.join("sky-panel"))
+}
+
 /// The real environment.
 pub fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
@@ -307,6 +318,16 @@ mod tests {
         assert_eq!(Civil::parse_iso("2026-02-29"), Err("day 29 must be in range 1..28".to_string()));
         assert!(Civil::parse_iso("2024-02-29").is_ok());
         assert!(Civil::parse_iso("26-11-04").is_err());
+    }
+
+    /// The panel's own folder follows the data home alone: the folder of the desktop does not move it.
+    #[test]
+    fn the_panels_own_share_is_not_the_desktops() {
+        let of = |vars: &'static [(&str, &str)]| own_share_dir(&move |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()));
+        assert_eq!(of(&[("HOME", "/h"), ("SKY_DESKTOP_SHARE", "/desk")]), Some("/h/.local/share/sky-panel".into()));
+        assert_eq!(of(&[("HOME", "/h"), ("XDG_DATA_HOME", "/d")]), Some("/d/sky-panel".into()));
+        assert_eq!(of(&[("HOME", "/h"), ("XDG_DATA_HOME", "relative")]), Some("/h/.local/share/sky-panel".into()));
+        assert_eq!(of(&[]), None);
     }
 
     #[test]
