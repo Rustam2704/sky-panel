@@ -14,7 +14,7 @@ proj=$(cd "$here/.." && pwd -P)
 if common=$(git -C "$proj" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then main=$(dirname "$common"); else main=$proj; fi
 repo=$(cd "$main/../setup" && pwd -P)
 self="$here/run.sh"
-SCENARIOS='popup-client osk-wifi-key autostart-menu dock-list-long settings-raise smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks bar-art shortcuts windows telegram dock dock-list-close dock-force-close dock-bar dock-dnd ping-menu weather-menu calendar-menu time-menu strip sni identity popup idle memgrow input fullscreen kickoff tooltip tooltip-live tooltip-follow rclick cost touch touch-hold pen probe-desk-host probe-svc-panel probe-notify-look kickoff-host unit wifi-menu menu-keyboard dock-moves probe-shot probe-shot-dbus osd-badge probe-osd-old devnotifier-host'
+SCENARIOS='popup-client osk-wifi-key autostart-menu dock-list-long settings-raise settings-trial smoke layer surface outputs clamshell crash screen-off state-loss scene launchers clicks bar-art shortcuts windows telegram dock dock-list-close dock-force-close dock-bar dock-dnd ping-menu weather-menu calendar-menu time-menu strip sni identity popup idle memgrow input fullscreen kickoff tooltip tooltip-live tooltip-follow rclick cost touch touch-hold pen probe-desk-host probe-svc-panel probe-notify-look kickoff-host unit wifi-menu menu-keyboard dock-moves probe-shot probe-shot-dbus osd-badge probe-osd-old devnotifier-host'
 scenario=${PANEL_BENCH_SCENARIO:-${1:-}}
 
 live_plasmashell() {  # pids of plasmashell processes that are NOT inside a kwin-bench scope
