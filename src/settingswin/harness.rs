@@ -730,3 +730,23 @@ fn the_picture_of_a_bar_icon_is_chosen_in_a_dialog() {
         h.save_picture(1.5, &std::path::Path::new(&folder).join("battery-dialog.png"));
     }
 }
+
+/// The clock's face and the ping on the Wi-Fi icon are chosen on the Icons page (the clock is the second row from the end, the Wi-Fi
+/// item the twelfth), and the default of either leaves no key in the file.
+#[test]
+fn the_clock_face_and_the_wifi_ping_are_chosen_on_the_icons_page() {
+    let mut h = H::new();
+    select_from_end(&mut h, 1);
+    assert_eq!(item_of(&h, "clock")["face"], Value::Null);
+    h.click(482.0, 469.0);
+    assert_eq!(item_of(&h, "clock")["face"], serde_json::json!("diablo"));
+    h.click(342.0, 469.0);
+    assert_eq!(item_of(&h, "clock")["face"], Value::Null, "the seven-segment face is the default");
+    let mut h = H::new();
+    select_from_end(&mut h, 11);
+    assert_eq!(item_of(&h, "wifi")["ping"], Value::Null);
+    h.click(342.0, 503.0);
+    assert_eq!(item_of(&h, "wifi")["ping"], serde_json::json!(true));
+    h.click(342.0, 503.0);
+    assert_eq!(item_of(&h, "wifi")["ping"], Value::Null);
+}
