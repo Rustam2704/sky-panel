@@ -49,7 +49,7 @@ sky-panel icons rules [<item>]   # the table below, from the program you have
 | `animate` | | the states that move, see below |
 | `number` | | `battery`: `"inside"` = the percent stands in the picture, not beside it |
 | `bolt_height` | | `battery`: the height of `bolt.png`; without it the height of the set |
-| `cable_number` | | `wifi`: where the ping's number stands on `cable`, `[x, y]` as parts of its width and height; without it no number is written there |
+| `cable_number` | | `wifi`: where the middle of the ping's number stands on `cable`, `[x, y]` as parts of its width and height; without it no number is written there. The number has the letters and the size of the ping item (two digits are up to 66 % of the picture's width) |
 | `letters` | | `layout`: `true` = the code of the language is written over the picture |
 | `halves` | | `gpu`: `false` = with two cards the picture is not cut into two halves and shows the busier one |
 

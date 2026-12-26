@@ -19,6 +19,7 @@ use super::art::{self, LevelArt, Motion, Show, Wire};
 use super::gpu::GpuColors;
 use super::{Feed, Item, StaticCx};
 use super::clock::{faded, picture_box, Placed, Raster};
+use super::ping::PingArt;
 use crate::data::netq::{Art, Frame, NetColors, PingView, TETHER, TETHER_FAMILY, TETHER_SIZE, Tone};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
@@ -188,6 +189,8 @@ pub struct WifiItem {
     dbm: bool,
     /// the ping is written on the icon in place of dBm
     ping: bool,
+    /// the ping item's outlines for that
+    digits: Option<PingArt>,
     /// how many times the picture was rasterised
     pub renders: u32,
 }
@@ -200,7 +203,7 @@ impl WifiItem {
         let art: Placed = picture.into();
         let picture = art.picture;
         let (bounds, _) = picture_box(art, dpr);
-        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, worn: None, show: None, label: None, hover: false, motion: Motion::default(), dbm: true, ping: false, renders: 0 }
+        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, worn: None, show: None, label: None, hover: false, motion: Motion::default(), dbm: true, ping: false, digits: None, renders: 0 }
     }
 
     /// A picture of the collection in the place of the fan, as full as the signal is strong (`None`: the fan). The cable and the phone
@@ -223,6 +226,21 @@ impl WifiItem {
     pub fn with_ping(mut self, ping: bool) -> WifiItem {
         self.ping = ping;
         self
+    }
+
+    /// The outlines the ping is written with inside a picture of the collection (the ping item's own, [`PingArt::inside`]); without
+    /// them no ping is written there.
+    pub fn with_digits(mut self, digits: Option<PingArt>) -> WifiItem {
+        self.digits = digits;
+        self
+    }
+
+    /// The ping inside the picture of the collection: its middle on the part `at` of the picture.
+    fn ping_label(&mut self, view: &PingView, colour: &str, picture: Picture, at: (f64, f64)) -> Option<String> {
+        let Picture { w, h, .. } = picture;
+        let Some(digits) = self.digits.as_mut() else { return Some(String::new()) };
+        let body = digits.inside(view, colour, (w * at.0, h * at.1), w);
+        Some(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">{body}</svg>"))
     }
 
     fn number(&self, dbm: Option<i64>, ping: &PingView) -> String {
@@ -268,12 +286,22 @@ impl WifiItem {
                 let cable_number = self.worn().and_then(|art| art.cable_number.zip(art.cable()));
                 match (self.ping, show, cable_number) {
                     (true, Some(Show::Cable(wire)), Some((at, picture))) if wire != Wire::Down => {
-                        self.label(&self.number(None, &frame.ping), self.colors.hex(frame.ping_tone), picture, at)
+                        let colour = self.colors.hex(frame.ping_tone).to_string();
+                        self.ping_label(&frame.ping, &colour, picture, at)
                     }
                     _ => Some(String::new()),
                 }
             }
             (_, Some(_)) if !self.dbm && !self.ping => Some(String::new()),
+            // the ping is written with the ping item's own digits, the strength stays the small text it was
+            (Art::Fan { .. }, Some(_)) if self.ping => {
+                let colour = self.colors.hex(frame.ping_tone).to_string();
+                self.worn().map(LevelArt::natural).and_then(|natural| self.ping_label(&frame.ping, &colour, natural, (0.5, 0.5)))
+            }
+            (_, Some(_)) if self.ping => {
+                let colour = self.colors.accent.clone();
+                self.worn().map(LevelArt::natural).and_then(|natural| self.ping_label(&PingView::Off, &colour, natural, (0.5, 0.5)))
+            }
             (Art::Fan { dbm, .. }, Some(_)) => self.worn().and_then(|art| self.label(&self.number(*dbm, &frame.ping), self.colors.hex(frame.ping_tone), art.natural(), (0.5, 0.5))),
             (_, Some(_)) => self.worn().and_then(|art| self.label("off", &self.colors.accent, art.natural(), (0.5, 0.5))),
             (Art::Fan { signal, dbm }, None) if self.ping => Some(fan_svg(&self.colors, *signal, &self.number(*dbm, &frame.ping), true, self.colors.hex(frame.ping_tone))),
@@ -495,6 +523,35 @@ pub(super) mod tests {
         NetColors::from_theme(&std::fs::read_to_string(THEME).expect("theme")).expect("colours")
     }
 
+    /// The ping item's outlines at the panel's size (`Diablo 18` at 96 dpi).
+    fn digits() -> Option<PingArt> {
+        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/");
+        let glyphs = crate::render::glyphs::Glyphs::diablo(std::path::Path::new(&format!("{fonts}Diablo.ttf")), std::path::Path::new(&format!("{fonts}DiabloCyr.ttf"))).expect("fonts");
+        Some(PingArt::new(glyphs, colors(), "Diablo 18", 96.0).expect("digits"))
+    }
+
+    #[test]
+    fn the_ping_inside_a_picture_has_the_size_and_the_letters_of_the_ping_item() {
+        let mut art = digits().expect("digits");
+        let item_cap = art.reading_svg(Some(5.0));
+        // a sphere 60 px wide has room for two cells: the item's own scale
+        let wide = art.inside(&PingView::Reading(Some(56.0)), "#48daf9", (30.0, 30.0), 60.0);
+        let scale_of = |svg: &str| svg.split("scale(").nth(1).and_then(|s| s.split(' ').next()).map(str::to_string).expect("scale");
+        assert_eq!(scale_of(&wide), scale_of(&item_cap), "the same size as on the ping item");
+        assert!(wide.contains("stroke=\"#0c0806\"") && wide.contains("fill=\"#48daf9\""), "a dark edge under the ping's colour: {wide}");
+        // two digits stand with their middle on the place
+        let xs: Vec<f64> = wide.split("translate(").skip(1).filter_map(|s| s.split(' ').next()?.parse().ok()).collect();
+        assert_eq!(xs.len(), 4, "two digits, each in the edge and in the colour");
+        assert!(xs[0] < 30.0 && xs[1] > xs[0], "{xs:?}");
+        // a staff 14 px wide has not: the digits shrink to 66 % of its width
+        let narrow = art.inside(&PingView::Reading(Some(56.0)), "#48daf9", (7.0, 30.0), 14.0);
+        assert!(scale_of(&narrow).parse::<f64>().expect("number") < scale_of(&wide).parse::<f64>().expect("number"));
+        // a lost probe is the dash, measuring the three dots, off the word
+        assert_eq!(art.inside(&PingView::Reading(None), "#ff5f57", (30.0, 30.0), 60.0).matches("<rect").count(), 2);
+        assert_eq!(art.inside(&PingView::Measuring, "#5b6b76", (30.0, 30.0), 60.0).matches("<circle").count(), 6);
+        assert_eq!(art.inside(&PingView::Off, "#5b6b76", (30.0, 30.0), 60.0).matches("<path").count(), 6, "o, f, f twice");
+    }
+
     #[test]
     fn the_fan_lights_one_step_at_least_and_none_when_offline() {
         let c = colors();
@@ -545,13 +602,19 @@ pub(super) mod tests {
         Rc::get_mut(&mut set).expect("one owner").cable_number = Some((0.3, 0.8));
         let natural = picture_of(&Art::Cable, Some(&set)).expect("cable");
         let slot = LRect { x: 0.0, y: 0.0, w: natural.w, h: natural.h };
-        let mut item = WifiItem::new(slot, 1.0, colors(), None).with_art(Some(set.clone()), Some(natural)).with_ping(true);
+        let mut item = WifiItem::new(slot, 1.0, colors(), None).with_art(Some(set.clone()), Some(natural)).with_ping(true).with_digits(digits());
         let mut f = frame(Art::Cable);
         f.ping = PingView::Reading(Some(5.0));
         assert!(item.apply(&f).is_some());
         let good = item.drawn().expect("good cable").data().to_vec();
         let svg = item.svg().expect("number");
-        assert!(svg.contains("x=\"2.4\" y=\"21.0\"") && svg.contains(">5</text>"), "{svg}");
+        // the ping item's own digits with their middle on the place the set names, never a small text
+        let inside = digits().expect("digits").inside(&f.ping, &colors().accent, (natural.w * 0.3, natural.h * 0.8), natural.w);
+        assert!(svg.contains(&inside) && !svg.contains("<text"), "{svg}");
+        let unwritten = WifiItem::new(slot, 1.0, colors(), None).with_art(Some(set.clone()), Some(natural)).with_ping(true);
+        let mut unwritten = unwritten;
+        unwritten.apply(&f);
+        assert_eq!(unwritten.svg(), Some(""), "without the outlines nothing is written: no other letters stand in for them");
         f.ping_tone = Tone::Warn;
         assert_eq!(item.apply(&f), Some(item.bounds), "the wire state changes");
         f.ping_tone = Tone::Crit;
@@ -617,7 +680,8 @@ pub(super) mod tests {
             let natural = picture_of(&Art::Off, art.as_deref());
             let slot = natural.expect("Wi-Fi picture");
             let place = LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h };
-            let mut item = WifiItem::new(place, 1.0, colors(), None).with_art(art, natural).with_ping(true).with_dbm(false);
+            let worn = art.is_some();
+            let mut item = WifiItem::new(place, 1.0, colors(), None).with_art(art, natural).with_ping(true).with_dbm(false).with_digits(digits());
             for (ping, label) in [
                 (PingView::Reading(Some(23.4)), "23"),
                 (PingView::Reading(Some(250.0)), "00"),
@@ -629,8 +693,14 @@ pub(super) mod tests {
                 f.ping = ping;
                 assert_eq!(item.apply(&f), Some(item.bounds), "{label} changes the fan");
                 let svg = item.svg().expect("label SVG");
-                assert!(svg.contains(&format!(">{label}</text>")), "{label}: {svg}");
                 assert!(!svg.contains(">-52</text>"), "ping wins over dBm");
+                if worn {
+                    // on a picture of the collection: the ping item's own digits in the middle, in the colour of the ping
+                    let inside = digits().expect("digits").inside(&f.ping, colors().hex(f.ping_tone), (slot.w / 2.0, slot.h / 2.0), slot.w);
+                    assert!(svg.contains(&inside) && !svg.contains("<text"), "{label}: {svg}");
+                } else {
+                    assert!(svg.contains(&format!(">{label}</text>")), "{label}: {svg}");
+                }
             }
         }
     }
@@ -641,7 +711,7 @@ pub(super) mod tests {
         for art in [None, Some(picture)] {
             let natural = picture_of(&Art::Off, art.as_deref());
             let slot = natural.expect("Wi-Fi picture");
-            let mut item = WifiItem::new(LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h }, 1.0, colors(), None).with_art(art, natural).with_ping(true);
+            let mut item = WifiItem::new(LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h }, 1.0, colors(), None).with_art(art, natural).with_ping(true).with_digits(digits());
             let mut f = frame(Art::Fan { signal: Some(70), dbm: Some(-52) });
             f.ping = PingView::Reading(Some(23.4));
             assert_eq!(item.apply(&f), Some(item.bounds));
@@ -673,7 +743,7 @@ pub(super) mod tests {
             ].into_iter().enumerate() {
                 let natural = picture_of(&Art::Off, art.as_deref()).expect("Wi-Fi picture");
                 let slot = LRect { x: 10.0 + 80.0 * (i * 4 + j) as f64, y: (50.0 - natural.h) / 2.0, w: natural.w, h: natural.h };
-                let mut item = WifiItem::new(slot, dpr, colors(), None).with_art(art.clone(), Some(natural)).with_ping(ping.is_some());
+                let mut item = WifiItem::new(slot, dpr, colors(), None).with_art(art.clone(), Some(natural)).with_ping(ping.is_some()).with_digits(digits());
                 let mut f = frame(Art::Fan { signal: Some(70), dbm: Some(-52) });
                 if let Some(ping) = ping { f.ping = ping; }
                 item.apply(&f);
@@ -701,22 +771,36 @@ pub(super) mod tests {
             let natural = art.cable().expect("cable picture");
             let cable_dpr = 2.25;
             let gap = 24.0;
-            let logical_w = 6.0 * natural.w + 7.0 * gap;
-            let logical_h = natural.h + 2.0 * gap;
+            let level = art.natural();
+            let cell = natural.w.max(level.w);
+            let logical_w = 16.0 * cell + 17.0 * gap;
+            let logical_h = natural.h.max(level.h) + 2.0 * gap;
             let mut cable = Pixmap::new((logical_w * cable_dpr).round() as u32, (logical_h * cable_dpr).round() as u32).expect("canvas");
             cable.fill(tiny_skia::Color::from_rgba8(5, 8, 11, 255));
             let whole = IRect::new(0, 0, cable.width() as i32, cable.height() as i32);
-            for (i, (tone, ping, numbered, second)) in [
-                (Tone::Accent, PingView::Reading(Some(23.0)), false, false),
-                (Tone::Warn, PingView::Reading(Some(250.0)), false, false),
-                (Tone::Crit, PingView::Reading(Some(900.0)), false, false),
-                (Tone::Dim, PingView::Reading(None), false, false),
-                (Tone::Dim, PingView::Reading(None), false, true),
-                (Tone::Accent, PingView::Reading(Some(5.0)), true, false),
+            let air = Art::Fan { signal: Some(70), dbm: Some(-52) };
+            for (i, (shown, tone, ping, numbered, second)) in [
+                (Art::Cable, Tone::Accent, PingView::Reading(Some(23.0)), false, false),
+                (Art::Cable, Tone::Warn, PingView::Reading(Some(250.0)), false, false),
+                (Art::Cable, Tone::Crit, PingView::Reading(Some(900.0)), false, false),
+                (Art::Cable, Tone::Dim, PingView::Reading(None), false, false),
+                (Art::Cable, Tone::Dim, PingView::Reading(None), false, true),
+                (Art::Cable, Tone::Accent, PingView::Reading(Some(5.0)), true, false),
+                (Art::Cable, Tone::Accent, PingView::Reading(Some(23.0)), true, false),
+                (Art::Cable, Tone::Warn, PingView::Reading(Some(87.0)), true, false),
+                (Art::Cable, Tone::Crit, PingView::Reading(Some(250.0)), true, false),
+                (air.clone(), Tone::Accent, PingView::Reading(Some(6.0)), true, false),
+                (air.clone(), Tone::Accent, PingView::Reading(Some(23.0)), true, false),
+                (air.clone(), Tone::Warn, PingView::Reading(Some(87.0)), true, false),
+                (air.clone(), Tone::Crit, PingView::Reading(Some(250.0)), true, false),
+                (air.clone(), Tone::Crit, PingView::Reading(None), true, false),
+                (air.clone(), Tone::Dim, PingView::Measuring, true, false),
+                (Art::Off, Tone::Dim, PingView::Off, true, false),
             ].into_iter().enumerate() {
-                let slot = LRect { x: gap + i as f64 * (natural.w + gap), y: gap, w: natural.w, h: natural.h };
-                let mut item = WifiItem::new(slot, cable_dpr, colors(), None).with_art(Some(art.clone()), Some(natural)).with_ping(numbered);
-                let mut f = frame(Art::Cable);
+                let natural = if shown == Art::Cable { natural } else { level };
+                let slot = LRect { x: gap + i as f64 * (cell + gap), y: gap, w: natural.w, h: natural.h };
+                let mut item = WifiItem::new(slot, cable_dpr, colors(), None).with_art(Some(art.clone()), Some(natural)).with_ping(numbered).with_dbm(false).with_digits(digits());
+                let mut f = frame(shown);
                 f.ping_tone = tone;
                 f.ping = ping;
                 item.apply(&f);

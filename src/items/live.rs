@@ -313,9 +313,12 @@ impl Live {
         self.own_glyphs.get(kind).or(self.glyphs.as_ref()).cloned()
     }
 
-    fn ping_art(&self) -> Option<PingArt> {
+    fn ping_art(&self) -> Option<PingArt> { self.ping_art_of("ping") }
+
+    /// The ping's reading in the letters of the item `kind` (the Wi-Fi item writes it inside its picture).
+    fn ping_art_of(&self, kind: &str) -> Option<PingArt> {
         let theme = self.theme.as_ref()?;
-        PingArt::new(self.glyphs_of("ping")?, self.net_colors.clone()?, theme.get("panel_font")?.as_str()?, self.dpi)
+        PingArt::new(self.glyphs_of(kind)?, self.net_colors.clone()?, theme.get("panel_font")?.as_str()?, self.dpi)
     }
 
     /// The Wi-Fi item's picture for the last pass of the network loop.
@@ -755,7 +758,7 @@ impl Live {
                 if let Some(family) = &self.wifi_family {
                     colors.font.clone_from(family);
                 }
-                Box::new(WifiItem::new(placed, dpr, colors, self.ethernet.clone()).with_art(self.art.level(kind), self.wifi_picture()).with_dbm(self.item_cfg(kind).is_none_or(|i| i.dbm)).with_ping(self.item_cfg(kind).is_some_and(|i| i.ping)))
+                Box::new(WifiItem::new(placed, dpr, colors, self.ethernet.clone()).with_art(self.art.level(kind), self.wifi_picture()).with_dbm(self.item_cfg(kind).is_none_or(|i| i.dbm)).with_ping(self.item_cfg(kind).is_some_and(|i| i.ping)).with_digits(self.ping_art_of(kind)))
             }
             "ping" => {
                 Box::new(PingItem::new(self.ping_art()?, placed, dpr))

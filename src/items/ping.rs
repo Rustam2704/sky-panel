@@ -13,10 +13,17 @@ use super::clock::{faded, picture_box, Placed, Raster};
 use crate::data::netq::{Frame, NetColors, PingView, Tone, colour, fmt};
 use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
-use crate::render::glyphs::{DIGIT_GAP, Glyphs, TabularAt};
+use crate::render::glyphs::{DIGIT_GAP, Glyphs, PlacedPath, TabularAt};
 
 /// `HEIGHT`: canvas height of every panel picture, centred in the 66 px panel.
 pub const HEIGHT: f64 = 44.0;
+
+/// The dark edge of a reading that stands inside another item's picture (the colour of the battery's inside number), and how far
+/// it reaches around the ink.
+const EDGE: &str = "#0c0806";
+const EDGE_PX: f64 = 2.0;
+/// The part of a picture's width that two digit cells may take inside it (the battery's inside number keeps the same part).
+const INSIDE_PART: f64 = 0.66;
 
 /// `picture(width, body)`
 fn picture(width: f64, body: &str) -> String {
@@ -88,6 +95,42 @@ impl PingArt {
         let baseline = (HEIGHT + self.glyphs.cap() * scale) / 2.0;
         let body: String = self.glyphs.text_paths(word, (width - ink) / 2.0, baseline, scale).iter().map(|p| p.svg()).collect();
         picture(width, &format!("<g fill=\"{colour}\">{body}</g>"))
+    }
+
+    /// The reading inside another item's picture `width` px wide (the Wi-Fi item's sphere or staff, owner 26.12: the size and the
+    /// letters of the ping item itself, not a small text): the same outlines at the same size, smaller only where two digit cells
+    /// are wider than [`INSIDE_PART`] of the picture; its middle stands on `at`, `colour` over a dark edge. A part of an SVG.
+    pub fn inside(&mut self, view: &PingView, colour: &str, at: (f64, f64), width: f64) -> String {
+        let scale = self.scale * (INSIDE_PART * width / self.canvas()).min(1.0);
+        let cells = self.glyphs.tabular_width(2, scale, DIGIT_GAP);
+        let (cap, r) = (self.glyphs.cap() * scale, 2.2 * scale / self.scale);
+        let mut word = |text: &str| {
+            let fit = scale * (cells / self.glyphs.text_width(text, scale)).min(1.0);
+            let ink = self.glyphs.text_width(text, fit);
+            let baseline = at.1 + self.glyphs.cap() * fit / 2.0;
+            let paths: String = self.glyphs.text_paths(text, at.0 - ink / 2.0, baseline, fit).iter().map(PlacedPath::svg).collect();
+            let edge = 2.0 * EDGE_PX / fit;
+            format!("<g fill=\"{EDGE}\" stroke=\"{EDGE}\" stroke-width=\"{edge:.3}\" stroke-linejoin=\"round\">{paths}</g><g fill=\"{colour}\">{paths}</g>")
+        };
+        match view {
+            PingView::Off => word("off"),
+            PingView::Reading(Some(ms)) => word(&fmt(Some(*ms), true)),
+            // a lost probe: the dash of the item, as long as there
+            PingView::Reading(None) => {
+                let bar = |grow: f64, fill: &str| {
+                    let (w, h) = (cells * 0.6 + 2.0 * grow, 2.0 * r + 2.0 * grow);
+                    format!("<rect x=\"{:.3}\" y=\"{:.3}\" width=\"{w:.3}\" height=\"{h:.3}\" rx=\"{:.3}\" fill=\"{fill}\"/>", at.0 - w / 2.0, at.1 - h / 2.0, h / 2.0)
+                };
+                bar(EDGE_PX, EDGE) + &bar(0.0, colour)
+            }
+            // measuring: the three dots of the item on the line the digits stand on
+            PingView::Measuring => {
+                let dots = |grow: f64, fill: &str| -> String {
+                    (0..3).map(|i| format!("<circle cx=\"{:.3}\" cy=\"{:.3}\" r=\"{:.3}\" fill=\"{fill}\"/>", at.0 + (f64::from(i) - 1.0) * 4.5 * r, at.1 + cap / 2.0 - r, r + grow)).collect()
+                };
+                dots(EDGE_PX, EDGE) + &dots(0.0, colour)
+            }
+        }
     }
 
     /// The picture of a [`PingView`] (`text = word_svg("off", DIM)` / `word_svg("…", DIM)` / `reading_svg(now)`).
