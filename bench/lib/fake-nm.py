@@ -11,6 +11,9 @@ NM = "org.freedesktop.NetworkManager"
 ROOT = "/org/freedesktop/NetworkManager"
 DEV = ROOT + "/Devices/1"
 APS = {ROOT + "/AccessPoint/1": ("Bench Home", 90, 0x188), ROOT + "/AccessPoint/2": ("Bench Cafe", 80, 0x188), ROOT + "/AccessPoint/3": ("Bench Open", 60, 0)}
+# FAKE_NM_MORE=<n>: n more open networks, each weaker than the one before (a list long enough to be scrolled)
+for _n in range(int(os.environ.get("FAKE_NM_MORE", "0"))):
+    APS[ROOT + f"/AccessPoint/{4 + _n}"] = (f"Bench Far {_n + 1}", 50 - _n, 0)
 PROFILE = ROOT + "/Settings/1"
 state = {"WirelessEnabled": True, "WwanEnabled": True}
 
@@ -68,7 +71,7 @@ def prop(path, iface, name):
     ssid, strength, rsn = APS[path]
     return {"Ssid": GLib.Variant("ay", ssid.encode()), "Strength": GLib.Variant("y", strength), "Flags": GLib.Variant("u", 1 if rsn else 0),
             "WpaFlags": GLib.Variant("u", 0), "RsnFlags": GLib.Variant("u", rsn), "Mode": GLib.Variant("u", 2),
-            "HwAddress": GLib.Variant("s", "02:00:00:00:01:0" + path[-1]), "Frequency": GLib.Variant("u", 5180)}[name]
+            "HwAddress": GLib.Variant("s", "02:00:00:00:01:%02x" % int(path.rsplit("/", 1)[1])), "Frequency": GLib.Variant("u", 5180)}[name]
 
 
 def call(_bus, _sender, path, iface, method, params, invocation):
