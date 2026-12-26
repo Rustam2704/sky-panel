@@ -21,12 +21,27 @@ use rustix::fs::{FlockOperation, flock};
 
 use crate::settings::pyvalue::{self, Value, parse_py_int_wide, py_str_repr, round_half_even};
 use crate::settings::{
-    BUILTIN_ORDER, Config, Env, FcMatch, KeyOf, OWN_KINDS, SettingsError, SkyStyle, SystemFcMatch, config_dir, default_doc_raw, default_items_raw,
+    BUILTIN_ORDER, Config, Env, FaceStyle, FcMatch, KeyOf, OWN_KINDS, SettingsError, SkyStyle, SystemFcMatch, config_dir, default_doc_raw, default_items_raw,
     default_look_raw, is_hex_colour, is_strip_key, load_value_file, resolve_font, safe_key, unique_keys, validate,
 };
 
 /// The commands of `valid_commands`, in the original's order (the text of the "unknown command" error).
 const COMMANDS: [&str; 8] = ["get", "set", "move", "add", "remove", "reset", "restore", "adopt-order"];
+
+#[cfg(test)]
+mod face_tests {
+    use super::*;
+
+    #[test]
+    fn set_clock_face_accepts_diablo_and_rejects_invalid_choices() {
+        let env = Env { fc: &SystemFcMatch, cwd: PathBuf::from("/") };
+        let mut doc = pyvalue::parse(r#"{"items":[{"kind":"clock"},{"kind":"wifi"}]}"#).expect("doc");
+        assert!(set_item(&mut doc, "clock", "face", "diablo", &env).is_ok());
+        assert_eq!(items_vec(&mut doc)[0].get("face").and_then(Value::as_str), Some("diablo"));
+        assert!(matches!(set_item(&mut doc, "clock", "face", "gothic", &env), Err(Fail::Exit(message)) if message.contains("segments or diablo")));
+        assert!(matches!(set_item(&mut doc, "wifi", "face", "diablo", &env), Err(Fail::Exit(message)) if message.contains("only valid for clock")));
+    }
+}
 
 /// What the process would have done: exit code and the two streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,6 +397,13 @@ fn set_item(d: &mut Value, target: &str, prop: &str, val: &str, env: &Env) -> R<
             match SkyStyle::from_id(val) {
                 Some(style) => Value::Str(style.id().into()),
                 None => return fail(format!("sky must be epic or flat: {}", py_str_repr(val))),
+            }
+        }
+        "face" => {
+            only("face", "clock")?;
+            match FaceStyle::from_id(val) {
+                Some(style) => Value::Str(style.id().into()),
+                None => return fail(format!("face must be segments or diablo: {}", py_str_repr(val))),
             }
         }
         "gap" => match gap_int(val) {

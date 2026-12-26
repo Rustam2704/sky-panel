@@ -435,7 +435,8 @@ impl Live {
         // of the theme this run was started with, like every other look here: `theme.json` is not read again
         let file_look = |kind: &str| theme.clone().map(|t| dclock::Look::from_parts(kind, t, file_cfg)).ok_or_else(|| "the theme is not readable".to_string());
         self.date_style = file_look("date").and_then(|l| DateStyle::from_look(l, &env)).map_err(|e| warn("date-style", &e)).ok();
-        self.clock_style = file_look("clock").and_then(|l| ClockStyle::of_look(&l, &env, &SystemFcMatch)).map_err(|e| warn("clock-style", &e)).ok();
+        let face = self.item_cfg("clock").map_or(settings::FaceStyle::Segments, |item| item.face);
+        self.clock_style = file_look("clock").and_then(|l| ClockStyle::of_look_face(&l, &env, &SystemFcMatch, face)).map_err(|e| warn("clock-style", &e)).ok();
         self.clock_natural = self.clock_style.as_ref().and_then(|s| super::clock::natural_picture(s).ok());
         self.command_specs = command_specs(&cfg);
         // the text engine is made once, when the first command item shows up (at start or by a later change of the file)

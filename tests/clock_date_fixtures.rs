@@ -313,7 +313,7 @@ fn clock_and_date_pictures_are_byte_equal_to_the_qtsvg_references() {
 fn the_default_picture_sizes_of_the_owner_panel_are_the_layouts_placeholders() {
     // `items::placeholder_picture` (0.5 oracle: clock 121x44, date 235x44) are the pictures of the faces at the owner's 144 dpi:
     // today's date block is 234.6 px wide (live `panel-date.svg`), the clock 120.24 px
-    let face = ClockFace::load(&ClockStyle { font: PathBuf::from(FONT_FALLBACK), text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: 144.0 }).expect("face");
+    let face = ClockFace::load(&ClockStyle { font: PathBuf::from(FONT_FALLBACK), face: sky_panel::settings::FaceStyle::Segments, text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: 144.0 }).expect("face");
     assert_eq!((face.picture().w, face.picture().h), (121.0, 44.0));
 }
 

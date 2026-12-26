@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use super::list::Row;
-use crate::settings::SkyStyle;
+use crate::settings::{FaceStyle, SkyStyle};
 
 /// JS `Math.round`: halves go up.
 pub fn js_round(x: f64) -> f64 {
@@ -287,6 +287,26 @@ pub fn sky_of(it: &Value) -> SkyStyle {
 /// The look of the sky in the weather menu: `item.<key>.sky`.
 pub fn sky_call(key: &str, style: SkyStyle) -> Vec<(String, Option<String>)> {
     item_call(key, "sky", Some(style.id().to_string()))
+}
+
+/// The clock item's face (an absent key is the seven-segment face).
+pub fn face_of(it: &Value) -> FaceStyle {
+    it["face"].as_str().and_then(FaceStyle::from_id).unwrap_or_default()
+}
+
+/// The clock face on the bar and in its menu: `item.<key>.face`.
+pub fn face_call(key: &str, style: FaceStyle) -> Vec<(String, Option<String>)> {
+    item_call(key, "face", Some(style.id().to_string()))
+}
+
+#[cfg(test)]
+mod face_tests {
+    use super::*;
+
+    #[test]
+    fn missing_face_is_segments() {
+        assert_eq!(face_of(&serde_json::json!({"kind": "clock"})), FaceStyle::Segments);
+    }
 }
 
 /// The switch of the date item's calendar column: `item.<key>.week_numbers`.

@@ -43,9 +43,11 @@ pub type At = (u32, i32);
 pub const CHANGE_ZONE_EXIT: i32 = 10;
 
 /// The moment the menu shows: `HHMMSS`, the local day, the UTC offset in minutes.
-type Moment = (String, Civil, i32);
+type Moment = (String, Civil, i32, bool);
 /// The rasterised face: (`HHMMSS`, dpr bits, the picture and its device position).
-type FaceCache = (String, u64, Option<(Pixmap, (i32, i32))>);
+type FaceCache = (String, bool, u64, Option<(Pixmap, (i32, i32))>);
+
+fn colon_lit(secs: i64) -> bool { secs.rem_euclid(2) == 0 }
 
 pub struct TimeMenu {
     strings: Strings,
@@ -186,7 +188,7 @@ impl TimeMenu {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let local = clock::local(secs)?;
         let hhmmss = format!("{:02}{:02}{:02}", local.hour, local.minute, local.second);
-        Some((hhmmss, local.date, time_menu::local_offset_minutes(secs)))
+        Some((hhmmss, local.date, time_menu::local_offset_minutes(secs), colon_lit(secs)))
     }
 
     fn zone_line(&self, offset: i32) -> String { time_menu::zone_status_line(&self.strings, &self.state, offset) }
@@ -198,7 +200,7 @@ impl TimeMenu {
 
     /// The widest line of the main page: the face at its natural width, the date in the panel font.
     fn widest_line(&self, ui: &mut Ui) -> f64 {
-        let face = self.face.as_ref().and_then(|face| face.canvas_of(clock_ghost()).ok()).unwrap_or(0.0);
+        let face = self.face.as_ref().and_then(|face| face.canvas_seconds().ok()).unwrap_or(0.0);
         let date = self.moment().map_or(0.0, |m| {
             let text = time_menu::full_date(&self.strings, &m.1);
             let mut style = super::kit::style(ui, scene::DATE_PT, ui.sky.foreground, 1.0);
@@ -272,23 +274,26 @@ impl TimeMenu {
         }
     }
 
-    fn face_picture(&mut self, hhmmss: &str, dpr: f64) -> Option<(&Pixmap, (i32, i32))> {
-        let fresh = self.face_cache.as_ref().is_some_and(|c| c.0 == hhmmss && c.1 == dpr.to_bits());
+    fn face_picture(&mut self, hhmmss: &str, colon: bool, dpr: f64) -> Option<(&Pixmap, (i32, i32))> {
+        let fresh = self.face_cache.as_ref().is_some_and(|c| c.0 == hhmmss && c.1 == colon && c.2 == dpr.to_bits());
         if !fresh {
             let picture = self.face.as_ref().and_then(|face| {
-                let svg = face.svg_seconds(hhmmss).ok()?;
-                let (w, h) = (face.canvas_of(clock_ghost()).ok()? * scene::FACE_SCALE, f64::from(SECONDS_HEIGHT) * scene::FACE_SCALE);
-                let placed = Placed::from(LRect { x: scene::FACE_AT.0, y: scene::FACE_AT.1, w, h });
+                let svg = face.svg_seconds(hhmmss, colon).ok()?;
+                let natural = face.canvas_seconds().ok()?;
+                let centre = scene::FACE_AT.0 + face.reference_seconds_width() * scene::FACE_SCALE / 2.0;
+                let gear = self.scene.as_ref()?.rows.iter().find(|r| r.action == Action::Settings)?.rect.0;
+                let max_width = 2.0 * (centre - scene::FACE_AT.0).min(gear - centre).max(0.0);
+                let w = (natural * scene::FACE_SCALE).min(max_width);
+                let h = f64::from(SECONDS_HEIGHT) * w / natural;
+                let placed = Placed::from(LRect { x: centre - w / 2.0, y: scene::FACE_AT.1, w, h });
                 let (rect, _) = picture_box(placed, dpr);
                 Raster::new(&placed, dpr).svg(&svg).map(|pm| (pm, (rect.x0, rect.y0)))
             });
-            self.face_cache = Some((hhmmss.to_string(), dpr.to_bits(), picture));
+            self.face_cache = Some((hhmmss.to_string(), colon, dpr.to_bits(), picture));
         }
-        self.face_cache.as_ref().and_then(|c| c.2.as_ref()).map(|(pm, at)| (pm, *at))
+        self.face_cache.as_ref().and_then(|c| c.3.as_ref()).map(|(pm, at)| (pm, *at))
     }
 }
-
-fn clock_ghost() -> &'static str { crate::items::clock::SECONDS_GHOST }
 
 impl MenuBody for TimeMenu {
     fn size(&mut self, ui: &mut Ui) -> (i32, i32) {
@@ -387,7 +392,7 @@ impl MenuBody for TimeMenu {
         let family = ui.engine.families().into_iter().find(|f| f.eq_ignore_ascii_case(&self.date_family));
         let (hover, focus, busy) = (self.hover, self.focus, self.busy);
         let scene = self.scene.clone()?;
-        let face = match &moment { Some(m) => self.face_picture(&m.0, dpr), None => None };
+        let face = match &moment { Some(m) => self.face_picture(&m.0, m.3, dpr), None => None };
         paint::render(ui, &scene, &paint::Texts { date: &date, zone: &zone, status: &status, title: &title }, face, hover, focus, busy,
             family.as_deref(), dpr)
     }

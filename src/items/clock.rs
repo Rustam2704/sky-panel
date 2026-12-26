@@ -22,7 +22,7 @@ use crate::layout::{Picture, Rect as LRect};
 use crate::render::vector::gpu::View;
 use crate::render::frame::{IRect, blit_over};
 use crate::render::glyphs::OutlineFont;
-use crate::settings::{FcMatch, SystemFcMatch};
+use crate::settings::{FaceStyle, FcMatch, SystemFcMatch};
 use crate::theme::Rgb;
 
 pub const FONT_FILE: &str = "DSEG7Classic-BoldItalic.ttf";
@@ -56,6 +56,7 @@ pub fn dseg_font(look: &Look, fc: &dyn FcMatch) -> PathBuf {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClockStyle {
     pub font: PathBuf,
+    pub face: FaceStyle,
     pub text_scale: f64,
     /// `THEME["foreground"]` (ghost segments)
     pub foreground: String,
@@ -67,19 +68,34 @@ pub struct ClockStyle {
 impl ClockStyle {
     pub fn from_look(look: &Look, dpi: f64, fc: &dyn FcMatch) -> Result<ClockStyle, String> {
         let token = |name: &str| look.token(name).ok_or_else(|| format!("KeyError: '{name}' (theme.json)"));
-        Ok(ClockStyle { font: dseg_font(look, fc), text_scale: look.text_scale(), foreground: token("foreground")?, light: token("light")?, dpi })
+        Ok(ClockStyle { font: dseg_font(look, fc), face: FaceStyle::Segments, text_scale: look.text_scale(), foreground: token("foreground")?, light: token("light")?, dpi })
+    }
+
+    pub fn from_look_face(look: &Look, dpi: f64, fc: &dyn FcMatch, env: &dyn Fn(&str) -> Option<String>, face: FaceStyle) -> Result<ClockStyle, String> {
+        let mut style = Self::from_look(look, dpi, fc)?;
+        style.font = match face {
+            FaceStyle::Segments => style.font,
+            FaceStyle::Diablo => look.font_file().unwrap_or_else(|| clock::font_dir(env).unwrap_or_default().join("Diablo.ttf")),
+        };
+        style.face = face;
+        Ok(style)
     }
 
     /// This system: `theme.json`, `~/.Xresources`, fontconfig, and the `panel.json` the caller has read (`Some` only when the file
     /// exists).
     pub fn load_system_with(env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch, cfg: Option<&crate::settings::Config>) -> Result<ClockStyle, String> {
-        Self::of_look(&Look::load_system_with("clock", env, cfg)?, env, fc)
+        let face = cfg.and_then(|cfg| cfg.items.iter().find(|item| item.kind.name() == "clock")).map_or(FaceStyle::Segments, |item| item.face);
+        Self::of_look_face(&Look::load_system_with("clock", env, cfg)?, env, fc, face)
     }
 
     /// The same of a look already made (`Live`: its own theme and the accepted settings), with this system's fonts.
     pub fn of_look(look: &Look, env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch) -> Result<ClockStyle, String> {
+        Self::of_look_face(look, env, fc, FaceStyle::Segments)
+    }
+
+    pub fn of_look_face(look: &Look, env: &dyn Fn(&str) -> Option<String>, fc: &dyn FcMatch, face: FaceStyle) -> Result<ClockStyle, String> {
         let dpi = clock::system_dpi(env, &mut |line| crate::log::warn("dpi", &[("detail", line)]));
-        ClockStyle::from_look(look, dpi, fc)
+        ClockStyle::from_look_face(look, dpi, fc, env, face)
     }
 }
 
@@ -95,6 +111,12 @@ pub struct ClockFace {
     glyphs: BTreeMap<char, FaceGlyph>,
     em: f64,
     style: ClockStyle,
+    diablo_scale: f64,
+    eight_middle: f64,
+    /// how far up the colon is moved, in font units
+    colon_lift: f64,
+    digit_cell: f64,
+    reference_seconds_width: f64,
 }
 
 impl ClockFace {
@@ -106,7 +128,38 @@ impl ClockFace {
             glyphs.insert(ch, FaceGlyph { path: g.svg_path(), advance: g.advance, xmin: g.xmin, xmax: g.xmax });
         }
         let upem = f64::from(font.units_per_em());
-        Ok(ClockFace { glyphs, em: if upem > 0.0 { upem } else { EM }, style: style.clone() })
+        let em = if upem > 0.0 { upem } else { EM };
+        // a digit's cell: the widest ink of the ten and the font's smallest side bearing on either side of it. The advance of the
+        // widest digit would stand the others far apart (the zero of Diablo is half again as wide as its neighbours).
+        let digits = || (b'0'..=b'9').filter_map(|n| glyphs.get(&(n as char)));
+        let bearing = digits().map(|g| g.xmin).fold(f64::INFINITY, f64::min);
+        let digit_cell = digits().map(|g| g.xmax - g.xmin).fold(0.0, f64::max) + 2.0 * if bearing.is_finite() { bearing.max(0.0) } else { 0.0 };
+        let (ymin, ymax) = font.y_bounds_of('8').ok_or_else(|| "digit 8 has no ink".to_string())?;
+        // the colon stands at the middle of the digits' height, wherever the font has drawn it
+        let colon_lift = font.y_bounds_of(':').map_or(0.0, |(lo, hi)| (ymin + ymax) / 2.0 - (lo + hi) / 2.0);
+        let diablo_scale = match style.face {
+            FaceStyle::Segments => 0.0,
+            FaceStyle::Diablo => {
+                let dseg_height = OutlineFont::open(&PathBuf::from(FONT_FALLBACK)).ok()
+                    .and_then(|mut dseg| dseg.y_bounds_of('8').map(|(lo, hi)| (hi - lo) * POINTS * style.text_scale * style.dpi / 72.0 / f64::from(dseg.units_per_em())));
+                dseg_height.unwrap_or(0.36 * f64::from(HEIGHT) * style.text_scale * style.dpi / 144.0) / (ymax - ymin)
+            }
+        };
+        let reference_seconds_width = match style.face {
+            FaceStyle::Segments => {
+                let eight = &glyphs[&'8'];
+                let colon = &glyphs[&':'];
+                (5.0 * f64::from(eight.advance) + 2.0 * f64::from(colon.advance) + eight.xmax - eight.xmin)
+                    * POINTS * style.text_scale * style.dpi / 72.0 / em
+            }
+            FaceStyle::Diablo => OutlineFont::open(&PathBuf::from(FONT_FALLBACK)).ok().and_then(|mut dseg| {
+                let eight = dseg.glyph('8')?;
+                let colon = dseg.glyph(':')?;
+                Some((5.0 * f64::from(eight.advance) + 2.0 * f64::from(colon.advance) + eight.xmax - eight.xmin)
+                    * POINTS * style.text_scale * style.dpi / 72.0 / f64::from(dseg.units_per_em()))
+            }).unwrap_or(372.384 * style.text_scale * style.dpi / SECONDS_DPI),
+        };
+        Ok(ClockFace { glyphs, em, style: style.clone(), diablo_scale, eight_middle: (ymin + ymax) / 2.0, colon_lift, digit_cell, reference_seconds_width })
     }
 
     /// The style the face was made from.
@@ -126,6 +179,7 @@ impl ClockFace {
 
     /// `canvas(dpi)`: ink width of the complete ghost face in px.
     pub fn canvas(&self) -> f64 {
+        if self.style.face == FaceStyle::Diablo { return self.diablo_width(4, 1); }
         let ghost: Vec<char> = GHOST.chars().collect();
         let (first, last) = (&self.glyphs[&ghost[0]], &self.glyphs[&ghost[ghost.len() - 1]]);
         let advances: i32 = ghost[..ghost.len() - 1].iter().map(|c| self.glyphs[c].advance).sum();
@@ -142,31 +196,66 @@ impl ClockFace {
         Ok((f64::from(advances) + self.glyph(*last)?.xmax - self.glyph(*first)?.xmin) * self.scale())
     }
 
+    fn diablo_width(&self, digits: usize, colons: usize) -> f64 {
+        (digits as f64 * self.digit_cell + colons as f64 * f64::from(self.glyphs[&':'].advance)) * self.diablo_scale
+    }
+
+    pub fn canvas_seconds(&self) -> Result<f64, String> {
+        match self.style.face {
+            FaceStyle::Segments => self.canvas_of(SECONDS_GHOST),
+            FaceStyle::Diablo => Ok(self.diablo_width(6, 2)),
+        }
+    }
+
+    pub fn reference_seconds_width(&self) -> f64 { self.reference_seconds_width }
+
+    fn diablo_paths(&self, time: &str, colon_lit: bool, height: f64) -> Result<String, String> {
+        let s = self.diablo_scale;
+        let baseline = height / 2.0 + self.eight_middle * s;
+        let mut pen = 0.0;
+        let mut out = String::new();
+        for c in time.chars() {
+            let g = self.glyph(c)?;
+            let cell = if c == ':' { f64::from(g.advance) } else { self.digit_cell };
+            if c != ':' || colon_lit {
+                let x = pen * s;
+                let inner = (cell - g.xmin - g.xmax) / 2.0;
+                let lift = if c == ':' { self.colon_lift } else { 0.0 };
+                out.push_str(&format!("<path d=\"{}\" transform=\"translate({x:.3} {baseline:.3}) scale({s:.6} {negative:.6}) translate({inner:.3} {lift:.3})\"/>", g.path, negative = -s));
+            }
+            pen += cell;
+        }
+        Ok(format!("<g fill=\"{}\">{out}</g>", self.style.light))
+    }
+
     /// `_paths` on a canvas `height` px high (the baseline centres the em box in it), the pen starting at `-xmin(ghost[0])`.
-    fn paths_in(&self, text: &str, fill: &str, opacity: f64, ghost_first: char, height: f64) -> Result<String, String> {
+    fn paths_in(&self, text: &str, fill: &str, opacity: f64, ghost_first: char, height: f64, hide: &str) -> Result<String, String> {
         let s = self.scale();
         let baseline = (height + self.em * s) / 2.0;
         let mut pen = -self.glyph(ghost_first)?.xmin * s;
         let mut out = String::new();
         for c in text.chars() {
             let g = self.glyph(c)?;
-            out.push_str(&format!("<path d=\"{}\" transform=\"translate({:.3} {:.3}) scale({:.6} {:.6})\"/>", g.path, pen, baseline, s, -s));
+            if !hide.contains(c) { out.push_str(&format!("<path d=\"{}\" transform=\"translate({:.3} {:.3}) scale({:.6} {:.6})\"/>", g.path, pen, baseline, s, -s)); }
             pen += f64::from(g.advance) * s;
         }
         let fade = if opacity < 1.0 { format!(" fill-opacity=\"{opacity}\"") } else { String::new() };
         Ok(format!("<g fill=\"{fill}\"{fade}>{out}</g>"))
     }
 
-    /// `svg_seconds(hhmmss)` (the clock menu's face): ghost `88:88:88` at the ghost opacity, the time `HH:MM:SS` in `light` with
-    /// both colons lit, canvas [`SECONDS_HEIGHT`] px high. The style's `dpi` sets the scale (the menu uses 288).
-    pub fn svg_seconds(&self, hhmmss: &str) -> Result<String, String> {
+    /// `svg_seconds(hhmmss, colon_lit)` (the clock menu's face): the time `HH:MM:SS` with both colons in the same phase,
+    /// on a [`SECONDS_HEIGHT`] px canvas. Segments keep their ghost layer; Diablo has only lit outlines.
+    pub fn svg_seconds(&self, hhmmss: &str, colon_lit: bool) -> Result<String, String> {
         let digits: Vec<char> = hhmmss.chars().collect();
         if digits.len() != 6 { return Err(format!("not HHMMSS: {hhmmss:?}")); }
         let time: String = [&digits[0..2], &[':'], &digits[2..4], &[':'], &digits[4..6]].concat().into_iter().collect();
         let height = f64::from(SECONDS_HEIGHT);
-        let body = self.paths_in(SECONDS_GHOST, &self.style.foreground, GHOST_OPACITY, '8', height)?
-            + &self.paths_in(&time, &self.style.light, 1.0, '8', height)?;
-        let w = self.canvas_of(SECONDS_GHOST)?;
+        let body = match self.style.face {
+            FaceStyle::Segments => self.paths_in(SECONDS_GHOST, &self.style.foreground, GHOST_OPACITY, '8', height, "")?
+                + &self.paths_in(&time, &self.style.light, 1.0, '8', height, if colon_lit { "" } else { ":" })?,
+            FaceStyle::Diablo => self.diablo_paths(&time, colon_lit, height)?,
+        };
+        let w = self.canvas_seconds()?;
         Ok(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"{SECONDS_HEIGHT}\" viewBox=\"0 0 {w:.3} {SECONDS_HEIGHT}\">{body}</svg>"))
     }
 
@@ -197,7 +286,10 @@ impl ClockFace {
     pub fn svg(&self, hhmm: &str, colon_lit: bool) -> Result<String, String> {
         let split = hhmm.char_indices().nth(2).map_or(hhmm.len(), |(i, _)| i);
         let time = format!("{}:{}", &hhmm[..split], &hhmm[split..]);
-        let body = self.paths(GHOST, &self.style.foreground, GHOST_OPACITY, "")? + &self.paths(&time, &self.style.light, 1.0, if colon_lit { "" } else { ":" })?;
+        let body = match self.style.face {
+            FaceStyle::Segments => self.paths(GHOST, &self.style.foreground, GHOST_OPACITY, "")? + &self.paths(&time, &self.style.light, 1.0, if colon_lit { "" } else { ":" })?,
+            FaceStyle::Diablo => self.diablo_paths(&time, colon_lit, f64::from(HEIGHT))?,
+        };
         let w = self.canvas();
         Ok(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.3}\" height=\"{HEIGHT}\" viewBox=\"0 0 {w:.3} {HEIGHT}\">{body}</svg>"))
     }
@@ -417,7 +509,61 @@ mod tests {
     const THEME: &str = r##"{"foreground": "#dfe8ee", "light": "#48daf9"}"##;
 
     fn style(dpi: f64) -> ClockStyle {
-        ClockStyle { font: PathBuf::from(FONT_FALLBACK), text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi }
+        ClockStyle { font: PathBuf::from(FONT_FALLBACK), face: FaceStyle::Segments, text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi }
+    }
+
+    #[test]
+    fn diablo_has_fixed_digit_cells_and_no_ghost() {
+        let style = ClockStyle { font: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf")), face: FaceStyle::Diablo, ..style(144.0) };
+        let face = ClockFace::load(&style).expect("Diablo face");
+        let a = face.svg("1111", true).expect("1111");
+        let b = face.svg("0808", true).expect("0808");
+        let off = face.svg("0808", false).expect("colon off");
+        let width = |svg: &str| svg.split("width=\"").nth(1).expect("width").split('"').next().expect("value").to_string();
+        let fourth_x = |svg: &str| svg.split("translate(").nth(5).expect("fourth digit").split(' ').next().expect("x").to_string();
+        assert_eq!(width(&a), width(&b));
+        assert_eq!(width(&b), width(&off));
+        assert_eq!(fourth_x(&a), fourth_x(&b));
+        assert_eq!(off.matches("<path").count() + 1, b.matches("<path").count());
+        assert!(!a.contains("fill-opacity") && !b.contains("fill-opacity") && !off.contains("fill-opacity"));
+    }
+
+    #[test]
+    fn segment_seconds_hide_only_the_two_lit_colons() {
+        let face = ClockFace::load(&style(288.0)).expect("segments");
+        let on = face.svg_seconds("224443", true).expect("on");
+        let off = face.svg_seconds("224443", false).expect("off");
+        assert_eq!(on.matches("<path").count(), off.matches("<path").count() + 2);
+        let light_paths = |svg: &str| svg.split("</g>").nth(1).expect("light").split("<path").skip(1).map(|path| path.split("/>").next().expect("path").to_string()).collect::<Vec<_>>();
+        let on_paths = light_paths(&on);
+        let off_paths = light_paths(&off);
+        assert_eq!(off_paths, on_paths.into_iter().enumerate().filter_map(|(i, p)| (!matches!(i, 2 | 5)).then_some(p)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    #[ignore = "gallery"]
+    fn gallery_faces() {
+        use crate::wayland::gallery;
+        use tiny_skia::{PixmapPaint, Transform};
+        let dpr = gallery::DPR;
+        let mut canvas = Pixmap::new((550.0 * dpr) as u32, (110.0 * dpr) as u32).expect("canvas");
+        canvas.fill(tiny_skia::Color::from_rgba8(5, 8, 11, 255));
+        for (row, kind) in FaceStyle::ALL.into_iter().enumerate() {
+            let style = match kind {
+                FaceStyle::Segments => style(144.0),
+                FaceStyle::Diablo => ClockStyle { font: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf")), face: kind, ..style(144.0) },
+            };
+            let face = ClockFace::load(&style).expect("face");
+            for (col, (time, lit)) in [("1234", true), ("1234", false), ("0808", true), ("1111", true)].into_iter().enumerate() {
+                let picture = face.picture();
+                let placed = Placed::from(LRect { x: 10.0 + 135.0 * col as f64, y: 5.0 + 50.0 * row as f64, w: picture.w / dpr, h: picture.h / dpr });
+                let svg = face.svg(time, lit).expect("svg");
+                let pm = Raster::new(&placed, dpr).svg(&svg).expect("picture");
+                let (rect, _) = picture_box(placed, dpr);
+                canvas.draw_pixmap(rect.x0, rect.y0, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+        }
+        gallery::save(Some(canvas), "bar", "clock-faces");
     }
 
     fn item() -> ClockItem {

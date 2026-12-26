@@ -13,7 +13,7 @@ use super::models::{self, AddForm, AppEntry, OwnFields};
 use super::session::{Runner, Session};
 use super::wl::Waker;
 use crate::data::strings::Strings;
-use crate::settings::SkyStyle;
+use crate::settings::{FaceStyle, SkyStyle};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver};
 
@@ -577,6 +577,19 @@ impl IconsPage {
             _ => {}
         }
         match kind.as_str() {
+            "clock" => {
+                let label = format!("{}:", self.strings.t("settings.clock_style"));
+                g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &label, T::NORMAL, Align::Right);
+                let now = sel.as_ref().map(models::face_of).unwrap_or_default();
+                for (i, style) in FaceStyle::ALL.into_iter().enumerate() {
+                    let r = Rect::new(fx + i as f64 * 140.0, y, 134.0, FIELD_H);
+                    let name = self.strings.t(&format!("settings.clock_style.{}", style.id())).to_string();
+                    if g.checkbox(&format!("icons.face.{}", style.id()), r, now == style, form) == Some(true) {
+                        self.session.set(&models::face_call(&key, style));
+                    }
+                    g.text_in(Rect::new(r.x + 26.0, y, r.w - 26.0, FIELD_H), &name, T::NORMAL, Align::Left);
+                }
+            }
             "command" => {
                 g.text_in(Rect::new(ox, y, 126.0, FIELD_H), "Command:", T::NORMAL, Align::Left);
                 let mut text = std::mem::take(&mut self.own.exec);

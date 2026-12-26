@@ -188,6 +188,26 @@ impl SkyStyle {
     }
 }
 
+/// The clock's face on the bar and in its menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaceStyle {
+    #[default]
+    Segments,
+    Diablo,
+}
+
+impl FaceStyle {
+    pub const ALL: [FaceStyle; 2] = [FaceStyle::Segments, FaceStyle::Diablo];
+
+    pub fn id(self) -> &'static str {
+        match self { FaceStyle::Segments => "segments", FaceStyle::Diablo => "diablo" }
+    }
+
+    pub fn from_id(id: &str) -> Option<FaceStyle> {
+        Self::ALL.into_iter().find(|style| style.id() == id)
+    }
+}
+
 /// One validated item. Fields that do not exist for a kind in the original dict are `None`/absent here as well
 /// (a `gap` item has no gap/scale/visible/colour/font keys; only built-ins carry `tray`/`fixed`).
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +249,9 @@ pub struct Item {
     /// `sky` of the weather item: how the top of its menu shows the weather. A JSON `"flat"` is the drawn sky with a remark; anything
     /// else is read as the default, the scenic one.
     pub sky: SkyStyle,
+    /// `face` of the clock item: the look of the clock on the bar and in its menu. A JSON `"diablo"` is the Diablo letters;
+    /// anything else is the default, the seven-segment face.
+    pub face: FaceStyle,
     /// `menu_icons` of the battery (power menu) and audio (sound menu) items: the chosen picture of a row, by slot key
     /// (`screen:<connector>`, `touchpad`, `key_sounds`, `echo_cancel`) → `sky:<glyph>`, a theme icon name or a file.
     pub menu_icons: BTreeMap<String, String>,
@@ -293,6 +316,7 @@ impl Item {
             dbm: true,
             ping: false,
             sky: SkyStyle::Epic,
+            face: FaceStyle::Segments,
             menu_icons: BTreeMap::new(),
             layout_colors: BTreeMap::new(),
         })
@@ -371,6 +395,9 @@ impl Item {
                 }
                 if self.kind.name() == "weather" && self.sky == SkyStyle::Flat {
                     o.push(("sky".into(), Value::Str(self.sky.id().into())));
+                }
+                if self.kind.name() == "clock" && self.face != FaceStyle::Segments {
+                    o.push(("face".into(), Value::Str(self.face.id().into())));
                 }
                 if !self.menu_icons.is_empty() {
                     o.push(("menu_icons".into(), text_map_value(&self.menu_icons)));
@@ -828,6 +855,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 dbm: !(kind == "wifi" && matches!(obj_get(item, "dbm"), Some(Value::Bool(false)))),
                 ping: ping_of(kind, item),
                 sky: if kind == "weather" { obj_get(item, "sky").and_then(Value::as_str).and_then(SkyStyle::from_id).unwrap_or_default() } else { SkyStyle::Epic },
+                face: if kind == "clock" { obj_get(item, "face").and_then(Value::as_str).and_then(FaceStyle::from_id).unwrap_or_default() } else { FaceStyle::Segments },
                 menu_icons: if MENU_ICON_KINDS.contains(&kind) { text_map_of(item, "menu_icons") } else { BTreeMap::new() },
                 layout_colors: if kind == "layout" { text_map_of(item, "layout_colors") } else { BTreeMap::new() },
             });
@@ -874,6 +902,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 dbm: true,
                 ping: false,
                 sky: SkyStyle::Epic,
+                face: FaceStyle::Segments,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),
             });
@@ -914,6 +943,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 dbm: true,
                 ping: false,
                 sky: SkyStyle::Epic,
+                face: FaceStyle::Segments,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),
             });
@@ -943,6 +973,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 dbm: true,
                 ping: false,
                 sky: SkyStyle::Epic,
+                face: FaceStyle::Segments,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),
             });
@@ -1436,6 +1467,21 @@ mod tests {
         let theme = Value::Object(Vec::new());
         let eff = effective(&cfg, &theme, &DesktopDirs { dirs: Vec::new() }).ok().and_then(|rows| rows.into_iter().find(|r| r.kind == "date")).map(|r| r.to_value());
         (date.week_numbers, obj_get(&date.to_value(), "week_numbers").is_some(), eff)
+    }
+
+    #[test]
+    fn clock_face_is_read_only_for_the_clock() {
+        for (value, want) in [
+            (r#"{"kind":"clock","face":"diablo"}"#, FaceStyle::Diablo),
+            (r#"{"kind":"clock"}"#, FaceStyle::Segments),
+            (r#"{"kind":"clock","face":"gothic"}"#, FaceStyle::Segments),
+            (r#"{"kind":"wifi","face":"diablo"}"#, FaceStyle::Segments),
+        ] {
+            let items = read_items(value);
+            let item = items.iter().find(|item| item.kind.name() == if value.contains("wifi") { "wifi" } else { "clock" }).expect("item");
+            assert_eq!(item.face, want, "{value}");
+            assert_eq!(obj_get(&item.to_value(), "face").and_then(Value::as_str), (want == FaceStyle::Diablo).then_some("diablo"));
+        }
     }
 
     /// The items of a panel.json made of `items_json`, read leniently.

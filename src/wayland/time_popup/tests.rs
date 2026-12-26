@@ -6,6 +6,7 @@ use super::*;
 use crate::data::sessionconfig::SessionConfig;
 use crate::data::time_menu::{Output, Runner, Synced};
 use crate::items::clock::FONT_FALLBACK;
+use crate::settings::FaceStyle;
 
 /// The commands of `data::time_menu` answered without the system: the state read gives the zone the fake holds, a job
 /// succeeds or fails with two lines of stderr; a `set-timezone` changes the zone.
@@ -45,7 +46,7 @@ fn ui() -> Ui {
 }
 
 fn face() -> ClockFace {
-    let style = ClockStyle { font: PathBuf::from(FONT_FALLBACK), text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: SECONDS_DPI };
+    let style = ClockStyle { font: PathBuf::from(FONT_FALLBACK), face: FaceStyle::Segments, text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: SECONDS_DPI };
     ClockFace::load(&style).expect("face")
 }
 
@@ -113,7 +114,8 @@ fn the_gear_stands_beside_the_face_and_says_its_name() {
 fn the_face_has_seconds_at_288_dpi() {
     let face = face();
     assert!((face.scale() - 0.072).abs() < 1e-12);
-    let svg = face.svg_seconds("224443").expect("svg");
+    assert!((face.reference_seconds_width() - face.canvas_seconds().expect("width")).abs() < 1e-9);
+    let svg = face.svg_seconds("224443", true).expect("svg");
     assert!(svg.contains("width=\"372.384\" height=\"88\""), "{}", &svg[..120]);
     let groups: Vec<&str> = svg.split("<g ").skip(1).collect();
     assert_eq!(groups.len(), 2);
@@ -123,9 +125,16 @@ fn the_face_has_seconds_at_288_dpi() {
     assert!(groups.iter().all(|g| g.split("translate(").skip(1).all(|t| t.split(' ').nth(1).is_some_and(|b| b.starts_with("80.000)")))));
     assert!(groups[0].contains("fill-opacity=\"0.2\"") && groups[1].contains("fill=\"#48daf9\""));
     // the item's face is untouched
-    let item = ClockFace::load(&ClockStyle { font: PathBuf::from(FONT_FALLBACK), text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: 144.0 }).expect("item face");
+    let item = ClockFace::load(&ClockStyle { font: PathBuf::from(FONT_FALLBACK), face: FaceStyle::Segments, text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: 144.0 }).expect("item face");
     assert_eq!(item.svg("2244", true).expect("item svg").matches("<path").count(), 10);
     assert_eq!(item.picture().w, 121.0);
+}
+
+#[test]
+fn menu_colon_follows_epoch_parity() {
+    assert!(colon_lit(1_700_000_000));
+    assert!(!colon_lit(1_700_000_001));
+    assert!(!colon_lit(-1));
 }
 
 #[test]
@@ -266,7 +275,7 @@ fn a_result_while_closed_is_applied() {
 
 fn picture_menu(hhmmss: &str) -> TimeMenu {
     TimeMenu { face: Some(face()), state: State { zone: Some("Europe/Kyiv".into()), synced: Synced::Yes },
-        fixed: Some((hhmmss.into(), Civil { year: 2026, month: 11, day: 18 }, 120)), ..TimeMenu::default() }
+        fixed: Some((hhmmss.into(), Civil { year: 2026, month: 11, day: 18 }, 120, true)), ..TimeMenu::default() }
 }
 
 #[test]
@@ -338,7 +347,7 @@ fn gallery() {
     let mut ui = gallery::ui();
     let mut menu = picture_menu("143507");
     menu.strings = gallery::strings();
-    menu.fixed = Some(("143507".into(), Civil { year: 2026, month: 12, day: 16 }, 120));
+    menu.fixed = Some(("143507".into(), Civil { year: 2026, month: 12, day: 16 }, 120, false));
     let mut shot = |menu: &mut TimeMenu, limit: i32, state: &str| gallery::save_window(menu, &mut ui, limit, "time", state);
     shot(&mut menu, gallery::MAIN, "main");
     shot(&mut menu, gallery::SCREENPAD, "main-screenpad");
@@ -356,4 +365,17 @@ fn gallery() {
     menu.hover = Some(2);
     shot(&mut menu, gallery::MAIN, "zones-hover");
     shot(&mut menu, gallery::SCREENPAD, "zones-screenpad");
+}
+
+#[test]
+#[ignore = "gallery"]
+fn gallery_diablo() {
+    use crate::wayland::gallery;
+    let mut menu = picture_menu("143507");
+    menu.face = Some(ClockFace::load(&ClockStyle {
+        font: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share/fonts/Diablo.ttf")),
+        face: FaceStyle::Diablo, text_scale: 1.0, foreground: "#dfe8ee".into(), light: "#48daf9".into(), dpi: SECONDS_DPI,
+    }).expect("Diablo face"));
+    menu.strings = gallery::strings();
+    gallery::save_window(&mut menu, &mut gallery::ui(), gallery::MAIN, "time", "diablo");
 }
