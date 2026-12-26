@@ -4,34 +4,17 @@
 //! `~/.local/share/sky-panel/bar/<item>/<id>/` (`$XDG_DATA_HOME/sky-panel/...`), chosen with the item's setting `picture` = `<id>`.
 //! Those of the repository's `art/bar` are built in; a folder of the same name on disk takes their place.
 //!
-//! `icon.json`: `{"name": {"en": "...", "ru": "..."}, "how": "...", "height": 52.5, "order": 10}`; `height` is in the panel's reference px
-//! (44 = the drawn icons, 60 = the whole bar). `how` says what the pictures are (all pictures of a folder have one size):
-//!
-//! * `fill`: `full.png` up to the level over `empty.png` (without it: the picture itself, dark and grey);
-//! * `bands`: `full.png` in the four colours of a load, a quarter of the height each, dark above the level;
-//! * `steps`: `1.png`, `2.png`, ... from the lowest level to the highest; `charging.png` for a battery on the charger;
-//! * `tiers`: `1.png`, `2.png`, ... are one picture in other colours, from the lowest level to the highest: the one of the level is
-//!   shown up to the level, dark and grey above it;
-//! * `mask`: `full.png` is a silhouette, painted like the drawn GPU picture;
-//! * `glass`: `window.png`, a grey pane that takes the colour of the language behind each letter;
-//! * `codes`: `EN.png`, `RU.png`, `UA.png`; `"letters": true` writes the code over the picture;
-//! * `button`: `rest.png`, and under the pointer `lit.png` or the turning `lit-1.png`, `lit-2.png`, ...
-//!
-//! Beside `fill`, `bands` and `steps`: `mute.png` = the sound is off; `mic.png`, `mic-mute.png` = a microphone of the same style;
-//! `"number": "inside"` = the battery's number stands in the picture and not beside it; `bolt.png` = a picture in the place of the
-//! drawn bolt of a battery on the charger (it fills as the bolt does while the battery charges), `"bolt_height"` reference px high
-//! (without it: as high as the picture); `"halves": false` = the picture is never cut into a left and a right half for two cards
-//! (a figure): it shows the larger of the two loads.
+//! A set belongs to one item. Its `icon.json` says for which, what its pictures are (`how`), and which states move; the rules are in
+//! [`set`], written out for people and for other programs in `docs/bar-icons.md`. A set that breaks them is not worn: the settings window
+//! and `sky-panel icons check` say what is wrong with it.
 //!
 //! Pictures of the first Diablo are Blizzard's: they are in no published file of the project. On the owner's machine they are in its
 //! `private/share/bar` (not in this repository), and `make install` copies them to the folder above.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use serde::Deserialize;
 use tiny_skia::Pixmap;
 
 use super::gpu::{GpuColors, GpuMask, pillow};
@@ -39,92 +22,26 @@ use crate::layout::Picture;
 use crate::render::frame::{IRect, blit_over};
 use crate::theme::Rgb;
 
-/// The items that can wear a picture of the collection.
-pub const KINDS: [&str; 8] = ["battery", "wifi", "cpu", "memory", "gpu", "audio", "layout", "power"];
+pub mod command;
+pub mod set;
+
+pub use set::{How, KINDS, Number};
+use set::{BAR_ART, Folder, Spec, When};
+
 /// The id of the panel's own drawn icon: the default, never written to the settings.
 pub const DRAWN: &str = "drawn";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum How { Fill, Bands, Steps, Tiers, Mask, Glass, Codes, Button }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Number { #[default] Beside, Inside }
-
-#[derive(Clone, Debug, Deserialize)]
-struct Spec {
-    #[serde(default)]
-    name: BTreeMap<String, String>,
-    how: How,
-    #[serde(default = "drawn_height")]
-    height: f64,
-    #[serde(default)]
-    order: i32,
-    #[serde(default)]
-    number: Number,
-    #[serde(default)]
-    letters: bool,
-    #[serde(default)]
-    bolt_height: Option<f64>,
-    #[serde(default = "yes")]
-    halves: bool,
-}
-
-fn yes() -> bool { true }
-
-/// The canvas height of the drawn icons.
-fn drawn_height() -> f64 { 44.0 }
 
 /// One choice of an item.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: String,
     pub name: String,
+    /// a folder of the person's, not one that is built in
+    pub own: bool,
     /// the picture that shows the choice in the settings window (`None`: there is none)
     pub preview: Option<Pixmap>,
-}
-
-include!(concat!(env!("OUT_DIR"), "/bar_art_files.rs"));
-
-/// Where the files of one choice are.
-enum Folder {
-    Disk(PathBuf),
-    /// its path in [`BAR_ART`], with a slash at the end
-    BuiltIn(String),
-}
-
-impl Folder {
-    /// The folder of a choice: the person's own, else the built-in one.
-    fn of(dir: &Path, kind: &str, id: &str) -> Folder {
-        let own = dir.join(kind).join(id);
-        if own.is_dir() { Folder::Disk(own) } else { Folder::BuiltIn(format!("{kind}/{id}/")) }
-    }
-
-    fn has(&self, name: &str) -> bool {
-        match self {
-            Folder::Disk(dir) => dir.join(name).is_file(),
-            Folder::BuiltIn(_) => self.read(name).is_ok(),
-        }
-    }
-
-    fn read(&self, name: &str) -> Result<Cow<'static, [u8]>, String> {
-        match self {
-            Folder::Disk(dir) => std::fs::read(dir.join(name)).map(Cow::Owned).map_err(|e| format!("{name}: {e}")),
-            Folder::BuiltIn(prefix) => {
-                let found = BAR_ART.iter().find(|(path, _)| path.strip_prefix(prefix.as_str()) == Some(name));
-                found.map(|(_, bytes)| Cow::Borrowed(*bytes)).ok_or_else(|| format!("{name}: not there"))
-            }
-        }
-    }
-
-    fn picture(&self, name: &str) -> Result<Pixmap, String> {
-        Pixmap::decode_png(&self.read(name)?).map_err(|e| format!("{name}: {e}"))
-    }
-
-    fn spec(&self) -> Result<Spec, String> {
-        serde_json::from_slice(&self.read("icon.json")?).map_err(|e| format!("icon.json: {e}"))
-    }
+    /// what is wrong with the set: it cannot be worn
+    pub wrong: Vec<String>,
 }
 
 /// Where the collection lives.
@@ -137,23 +54,98 @@ pub fn is_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// The choices for an item besides the drawn icon, in their order. One without a readable `icon.json` is left out.
+/// The choices for an item besides the drawn icon: the built-in ones and then the person's own, each in their order. A set that breaks
+/// the rules is among them and says why.
 pub fn collection(dir: &Path, kind: &str, lang: &str) -> Vec<Entry> {
-    let on_disk = std::fs::read_dir(dir.join(kind)).into_iter().flatten().flatten().filter_map(|f| f.file_name().into_string().ok());
+    let folders = std::fs::read_dir(dir.join(kind)).into_iter().flatten().flatten().filter(|f| f.path().is_dir());
+    let on_disk = folders.filter_map(|f| f.file_name().into_string().ok()).filter(|id| !id.starts_with('.'));
     let built_in = BAR_ART.iter().filter_map(|(path, _)| path.strip_prefix(kind)?.strip_prefix('/')?.split_once('/')).map(|(id, _)| id.to_string());
-    let ids: BTreeSet<String> = on_disk.chain(built_in).filter(|id| is_id(id) && id != DRAWN).collect();
+    let ids: BTreeSet<String> = on_disk.chain(built_in).collect();
     let mut found: Vec<(i32, Entry)> = ids
         .into_iter()
-        .filter_map(|id| {
+        .map(|id| {
             let folder = Folder::of(dir, kind, &id);
-            let spec = folder.spec().ok()?;
-            let name = spec.name.get(lang).or_else(|| spec.name.get("en")).cloned().unwrap_or_else(|| id.clone());
-            Some((spec.order, Entry { preview: folder.picture("preview.png").ok(), id, name }))
+            let own = folder.is_own();
+            let opened = if id == DRAWN || !is_id(&id) {
+                Err(vec!["the name of the folder is made of a-z, A-Z, 0-9, - and _, at most 64 of them, and is not `drawn`".to_string()])
+            } else {
+                folder.open()
+            };
+            match opened {
+                Ok(spec) => {
+                    let name = spec.name.get(lang).or_else(|| spec.name.get("en")).cloned().unwrap_or_else(|| id.clone());
+                    (spec.order, Entry { preview: folder.preview(&spec), id, name, own, wrong: Vec::new() })
+                }
+                Err(wrong) => (i32::MAX, Entry { name: id.clone(), id, own, preview: None, wrong }),
+            }
         })
         .collect();
     // (the sort is stable: equal ones stay by their ids)
-    found.sort_by_key(|(order, _)| *order);
+    found.sort_by_key(|(order, entry)| (entry.own, *order));
     found.into_iter().map(|(_, entry)| entry).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// movement
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// How a picture moves: so many frames, each of them so long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moves { pub frames: usize, pub ms: u32 }
+
+/// The frame of a picture that moves now, told by its item's ticks. A movement begins at its first frame every time it starts
+/// (owner 26.12).
+#[derive(Debug, Default)]
+pub struct Motion {
+    moves: Option<Moves>,
+    /// the time of the first frame
+    began: Option<i64>,
+    frame: usize,
+}
+
+impl Motion {
+    /// What moves from now on (`None`: nothing does). True: another frame is seen than before.
+    pub fn set(&mut self, moves: Option<Moves>) -> bool {
+        if self.moves == moves {
+            return false;
+        }
+        (self.moves, self.began) = (moves, None);
+        std::mem::take(&mut self.frame) != 0
+    }
+
+    pub fn frame(&self) -> usize { self.frame }
+
+    /// How often it wants [`Self::tick`]; `None`: nothing moves, nothing is drawn again.
+    pub fn period_ms(&self) -> Option<u32> { self.moves.map(|m| m.ms) }
+
+    /// True: another frame is seen now.
+    pub fn tick(&mut self, now_ms: i64) -> bool {
+        let Some(Moves { frames, ms }) = self.moves else { return false };
+        // the first tick comes one period after the start: the second frame is due then
+        let began = *self.began.get_or_insert(now_ms - i64::from(ms));
+        let frame = (now_ms - began).div_euclid(i64::from(ms)).rem_euclid(frames as i64) as usize;
+        std::mem::replace(&mut self.frame, frame) != frame
+    }
+}
+
+/// The pictures of one state: a single one, or the frames it moves through.
+pub struct Reel { frames: Vec<Pixmap>, ms: u32 }
+
+impl Reel {
+    fn of(folder: &Folder, spec: &Spec, state: &str) -> Result<Option<Reel>, String> {
+        Ok(folder.free_state(spec, state)?.map(|frames| Reel { frames, ms: spec.animate.get(state).map_or(0, |a| a.ms) }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plain(frames: Vec<Pixmap>, ms: u32) -> Reel { Reel { frames, ms } }
+
+    pub fn at(&self, frame: usize) -> &Pixmap { &self.frames[frame % self.frames.len()] }
+
+    pub fn frames(&self) -> &[Pixmap] { &self.frames }
+
+    pub fn moves(&self) -> Option<Moves> {
+        (self.frames.len() > 1).then_some(Moves { frames: self.frames.len(), ms: self.ms })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -168,6 +160,8 @@ pub enum Show {
     Halves(f64, f64),
     Charging(f64),
     Muted,
+    /// the wired connection, no level at all
+    Cable,
     /// nothing is known, or there is nothing to show
     None,
 }
@@ -177,12 +171,20 @@ pub struct LevelArt {
     how: How,
     pub number: Number,
     height: f64,
-    /// `fill`: full and empty; `bands`: the picture; `steps` and `tiers`: all of them
+    /// `fill` and `bands`: the frames of the picture (one, when it does not move); `steps` and `tiers`: all levels
     pictures: Vec<Pixmap>,
-    charging: Option<Pixmap>,
+    /// `fill`: what is seen above the level, one for all frames or one for each
+    empty: Vec<Pixmap>,
+    /// how the main picture moves, and whether it does so without the pointer
+    moves: Option<Moves>,
+    always: bool,
+    charging: Option<Reel>,
     bolt: Option<Bolt>,
     mute: Option<Pixmap>,
     pub mic: Option<[Pixmap; 2]>,
+    /// a program records now
+    pub mic_live: Option<Reel>,
+    cable: Option<Pixmap>,
     /// the picture can be cut into a left and a right half that show two levels
     pub halves: bool,
     /// the rows of the picture that are not empty, as parts of its height: a level counts from the lowest to the highest of them
@@ -229,30 +231,52 @@ fn quarters(level: f64) -> f64 {
 
 impl LevelArt {
     fn load(folder: &Folder, spec: &Spec) -> Result<LevelArt, String> {
-        let read = |name: &str| folder.picture(name);
-        let maybe = |name: &str| folder.has(name).then(|| read(name)).transpose();
+        let maybe = |name: &str| folder.has(name).then(|| folder.picture(name)).transpose();
         let pictures = match spec.how {
-            How::Steps | How::Tiers => (1..=16).map(|n| format!("{n}.png")).take_while(|n| folder.has(n)).map(|n| read(&n)).collect::<Result<Vec<_>, _>>()?,
-            How::Fill => {
-                let full = read("full.png")?;
-                let empty = maybe("empty.png")?.unwrap_or_else(|| unlit(&full));
-                vec![full, empty]
-            }
-            _ => vec![read("full.png")?],
+            How::Steps | How::Tiers => folder.levels().iter().map(|n| folder.picture(n)).collect::<Result<Vec<_>, _>>()?,
+            _ => folder.state(spec, "full")?,
         };
-        let mic = maybe("mic.png")?.zip(maybe("mic-mute.png")?).map(|(a, b)| [a, b]);
-        let mut art = LevelArt::of(spec, pictures, maybe("charging.png")?, maybe("mute.png")?, mic)?;
+        let mut art = LevelArt::of(spec, pictures, maybe("empty.png")?)?;
+        art.charging = Reel::of(folder, spec, "charging")?;
+        art.mute = maybe("mute.png")?;
+        art.mic = maybe("mic.png")?.zip(maybe("mic-mute.png")?).map(|(a, b)| [a, b]);
+        art.mic_live = Reel::of(folder, spec, "mic-live")?;
+        art.cable = maybe("cable.png")?;
         art.bolt = maybe("bolt.png")?.map(|picture| Bolt { ink: ink(&picture), height: spec.bolt_height.unwrap_or(spec.height), picture });
         Ok(art)
     }
 
-    fn of(spec: &Spec, pictures: Vec<Pixmap>, charging: Option<Pixmap>, mute: Option<Pixmap>, mic: Option<[Pixmap; 2]>) -> Result<LevelArt, String> {
-        let first = pictures.first().ok_or("1.png: not there")?;
-        let ink = ink(first);
+    fn of(spec: &Spec, pictures: Vec<Pixmap>, empty: Option<Pixmap>) -> Result<LevelArt, String> {
+        let first = pictures.first().ok_or("no picture")?;
+        // (the level of a picture that moves stands still: it counts in the rows any frame reaches)
+        let ink = pictures.iter().map(ink).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or((0.0, 1.0));
         let mut lights: Vec<f64> = first.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 128).map(light).collect();
         lights.sort_by(f64::total_cmp);
         let bright = lights.get(lights.len() * 97 / 100).copied().unwrap_or(1.0).max(0.05);
-        Ok(LevelArt { how: spec.how, number: spec.number, height: spec.height, charging, bolt: None, mute, mic, halves: spec.halves, ink, bright, pictures })
+        let empty = match (spec.how, empty) {
+            (How::Fill, Some(empty)) => vec![empty],
+            (How::Fill, None) => pictures.iter().map(unlit).collect(),
+            _ => Vec::new(),
+        };
+        let animate = spec.animate.get("full");
+        Ok(LevelArt {
+            how: spec.how,
+            number: spec.number.unwrap_or_default(),
+            height: spec.height,
+            moves: animate.map(|a| Moves { frames: pictures.len(), ms: a.ms }),
+            always: animate.is_some_and(|a| a.when == Some(When::Always)),
+            pictures,
+            empty,
+            charging: None,
+            bolt: None,
+            mute: None,
+            mic: None,
+            mic_live: None,
+            cable: None,
+            halves: spec.halves.unwrap_or(true),
+            ink,
+            bright,
+        })
     }
 
     /// A one-coloured picture that fills (`json`: its description), over a dark one; with a white one for "muted".
@@ -267,6 +291,14 @@ impl LevelArt {
         Rc::new(LevelArt::plain_one(json, rgb, Some(bolt)))
     }
 
+    /// [`Self::plain`] with a one-coloured picture for the wired connection, 10 × 20 px.
+    #[cfg(test)]
+    pub(crate) fn plain_with_cable(json: &str, rgb: [u8; 3], cable: [u8; 3]) -> Rc<LevelArt> {
+        let mut art = LevelArt::plain_one(json, rgb, Some(cable));
+        art.cable = art.bolt.take().map(|b| b.picture);
+        Rc::new(art)
+    }
+
     #[cfg(test)]
     fn plain_one(json: &str, rgb: [u8; 3], bolt: Option<[u8; 3]>) -> LevelArt {
         let one = |rgb: [u8; 3], w: u32| {
@@ -275,7 +307,8 @@ impl LevelArt {
             p
         };
         let spec: Spec = serde_json::from_str(json).expect("icon.json");
-        let mut art = LevelArt::of(&spec, vec![one(rgb, 20), one([30, 30, 30], 20)], None, Some(one([255, 255, 255], 20)), None).expect("picture");
+        let mut art = LevelArt::of(&spec, vec![one(rgb, 20)], Some(one([30, 30, 30], 20))).expect("picture");
+        art.mute = Some(one([255, 255, 255], 20));
         art.bolt = bolt.map(|rgb| Bolt { ink: (0.0, 1.0), height: spec.bolt_height.unwrap_or(spec.height), picture: one(rgb, 8) });
         art
     }
@@ -284,6 +317,12 @@ impl LevelArt {
     pub fn natural(&self) -> Picture {
         let p = &self.pictures[0];
         Picture { w: (self.height * f64::from(p.width()) / f64::from(p.height())).round(), h: self.height, svg: true }
+    }
+
+    /// The place of its picture for the wired connection, reference px (`None`: it has none).
+    pub fn cable(&self) -> Option<Picture> {
+        let p = self.cable.as_ref()?;
+        Some(Picture { w: (self.height * f64::from(p.width()) / f64::from(p.height())).round(), h: self.height, svg: true })
     }
 
     /// Has it a picture of its own for a battery on the charger?
@@ -327,15 +366,25 @@ impl LevelArt {
         }
     }
 
-    /// The picture at `w` × `h` device px.
-    pub fn drawn(&self, show: Show, colours: &GpuColors, w: u32, h: u32) -> Option<Pixmap> {
-        match self.seen(show) {
-            Show::Muted => self.mute.as_ref().map_or_else(|| self.at(0.0, colours, w, h), |p| sized(p, w, h)),
-            Show::Charging(_) if self.charging.is_some() => sized(self.charging.as_ref()?, w, h),
-            Show::Level(v) | Show::Charging(v) => self.at(v, colours, w, h),
-            Show::None => self.at(0.0, colours, w, h),
-            Show::Halves(a, b) => {
-                let (mut out, right) = (self.at(a, colours, w, h)?, self.at(b, colours, w, h)?);
+    /// How the picture moves while it shows this (`None`: it stands). `hover`: the pointer is over the item.
+    pub fn moves(&self, show: Show, hover: bool) -> Option<Moves> {
+        match (show, &self.charging) {
+            (Show::Charging(_), Some(charging)) => charging.moves(),
+            (Show::Level(_) | Show::Halves(..) | Show::Charging(_), _) => self.moves.filter(|_| hover || self.always),
+            (Show::Muted | Show::Cable | Show::None, _) => None,
+        }
+    }
+
+    /// The picture at `w` × `h` device px. `frame`: the one that [`Motion`] tells for [`Self::moves`].
+    pub fn drawn(&self, show: Show, frame: usize, colours: &GpuColors, w: u32, h: u32) -> Option<Pixmap> {
+        match (self.seen(show), &self.mute, &self.charging) {
+            (Show::Muted, Some(mute), _) => sized(mute, w, h),
+            (Show::Cable, ..) => sized(self.cable.as_ref()?, w, h),
+            (Show::Charging(_), _, Some(charging)) => sized(charging.at(frame), w, h),
+            (Show::Level(v) | Show::Charging(v), ..) => self.at(v, frame, colours, w, h),
+            (Show::Muted | Show::None, ..) => self.at(0.0, 0, colours, w, h),
+            (Show::Halves(a, b), ..) => {
+                let (mut out, right) = (self.at(a, frame, colours, w, h)?, self.at(b, frame, colours, w, h)?);
                 let (gap, middle) = ((w / 26).max(1), w / 2);
                 let from = middle.saturating_sub(gap / 2);
                 let (row, right) = (w as usize * 4, right.data());
@@ -348,7 +397,7 @@ impl LevelArt {
         }
     }
 
-    fn at(&self, level: f64, colours: &GpuColors, w: u32, h: u32) -> Option<Pixmap> {
+    fn at(&self, level: f64, frame: usize, colours: &GpuColors, w: u32, h: u32) -> Option<Pixmap> {
         // the first row of the level, counted in the inked part
         let (top, bottom) = (self.ink.0 * f64::from(h), self.ink.1 * f64::from(h));
         let row_of = |v: f64| (bottom - (bottom - top) * v.clamp(0.0, 1.0)).round() as usize;
@@ -358,7 +407,8 @@ impl LevelArt {
                 sized(&self.pictures[((level * n as f64).ceil() as usize).clamp(1, n) - 1], w, h)
             }
             How::Fill => {
-                let (full, mut out) = (sized(&self.pictures[0], w, h)?, sized(&self.pictures[1], w, h)?);
+                let of = |all: &[Pixmap]| sized(&all[frame % all.len()], w, h);
+                let (full, mut out) = (of(&self.pictures)?, of(&self.empty)?);
                 let from = if level >= 1.0 { 0 } else { row_of(level) * w as usize * 4 };
                 out.data_mut()[from..].copy_from_slice(&full.data()[from..]);
                 Some(out)
@@ -373,7 +423,7 @@ impl LevelArt {
                 Some(out)
             }
             _ => {
-                let mut out = sized(&self.pictures[0], w, h)?;
+                let mut out = sized(&self.pictures[frame % self.pictures.len()], w, h)?;
                 for (y, row) in out.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
                     let band = (0..4).find(|i| y >= row_of(f64::from(i + 1) / 4.0)).unwrap_or(3);
                     let lit = f64::from(band) / 4.0 < level;
@@ -411,25 +461,22 @@ pub enum CodeArt {
     Codes { pictures: [Pixmap; 3], letters: bool, height: f64 },
 }
 
-/// The power button at rest and under the pointer (more than one picture there: they turn).
+/// The power button at rest and under the pointer.
 pub struct ButtonArt {
     pub rest: Pixmap,
-    pub lit: Vec<Pixmap>,
+    pub lit: Reel,
 }
 
 fn code_art(folder: &Folder, spec: &Spec) -> Result<CodeArt, String> {
-    let read = |name: &str| folder.picture(name);
     if spec.how == How::Glass {
-        return read("window.png").map(CodeArt::Glass);
+        return folder.picture("window.png").map(CodeArt::Glass);
     }
-    let [en, ru, ua] = super::layout::NAMES.map(|n| read(&format!("{n}.png")));
-    Ok(CodeArt::Codes { pictures: [en?, ru?, ua?], letters: spec.letters, height: spec.height })
+    let [en, ru, ua] = super::layout::NAMES.map(|n| folder.picture(&format!("{n}.png")));
+    Ok(CodeArt::Codes { pictures: [en?, ru?, ua?], letters: spec.letters.unwrap_or(false), height: spec.height })
 }
 
-fn button_art(folder: &Folder) -> Result<ButtonArt, String> {
-    let read = |name: &str| folder.picture(name);
-    let turning: Vec<Pixmap> = (1..=32).map(|n| format!("lit-{n}.png")).take_while(|n| folder.has(n)).map(|n| read(&n)).collect::<Result<_, _>>()?;
-    Ok(ButtonArt { rest: read("rest.png")?, lit: if turning.is_empty() { vec![read("lit.png")?] } else { turning } })
+fn button_art(folder: &Folder, spec: &Spec) -> Result<ButtonArt, String> {
+    Ok(ButtonArt { rest: folder.picture("rest.png")?, lit: Reel::of(folder, spec, "lit")?.ok_or("lit.png: not there")? })
 }
 
 /// The chosen pictures of all items.
@@ -456,15 +503,16 @@ impl BarArt {
     }
 
     fn take(&mut self, kind: &'static str, folder: &Folder) -> Result<(), String> {
-        let spec = folder.spec()?;
+        let spec = folder.open().map_err(|wrong| wrong.join("; "))?;
         match (kind, spec.how) {
             ("layout", How::Glass | How::Codes) => self.codes = Some(Rc::new(code_art(folder, &spec)?)),
-            ("power", How::Button) => self.button = Some(Rc::new(button_art(folder)?)),
+            ("power", How::Button) => self.button = Some(Rc::new(button_art(folder, &spec)?)),
             ("gpu", How::Mask) => self.mask = Some(GpuMask::from_png(&folder.read("full.png")?).ok_or("full.png: no picture")?),
             ("battery" | "wifi" | "cpu" | "memory" | "gpu" | "audio", How::Fill | How::Bands | How::Steps | How::Tiers) => {
                 self.levels.insert(kind, Rc::new(LevelArt::load(folder, &spec)?));
             }
-            (_, how) => return Err(format!("`{how:?}` is not for this item")),
+            // (`open` has refused every look the item does not have)
+            (_, how) => return Err(format!("`{}` is not for this item", how.word())),
         }
         Ok(())
     }
@@ -533,7 +581,8 @@ mod tests {
         fn put(&self, kind: &str, id: &str, json: &str, pictures: &[(&str, Pixmap)]) {
             let folder = self.0.path().join(kind).join(id);
             std::fs::create_dir_all(&folder).expect("folder");
-            std::fs::write(folder.join("icon.json"), json).expect("json");
+            // (what every set has to say; a test of just that writes the file itself)
+            std::fs::write(folder.join("icon.json"), json.replacen('{', &format!("{{\"for\":\"{kind}\","), 1)).expect("json");
             for (name, p) in pictures {
                 p.save_png(folder.join(name)).expect("png");
             }
@@ -561,14 +610,14 @@ mod tests {
         let red = plain(10, 20, [200, 0, 0, 255]);
         shelf.put("battery", "flask", r#"{"how":"fill","height":52.5}"#, &[("full.png", red.clone()), ("empty.png", plain(10, 20, [9, 9, 9, 255]))]);
         let flask = shelf.level("battery", "flask");
-        let lit = |v: f64| { let p = flask.drawn(Show::Level(v), &COLOURS, 10, 20).expect("p"); (0..20).filter(|y| row(&p, *y)[0] == 200).count() };
+        let lit = |v: f64| { let p = flask.drawn(Show::Level(v), 0, &COLOURS, 10, 20).expect("p"); (0..20).filter(|y| row(&p, *y)[0] == 200).count() };
         assert_eq!([0.0, 0.05, 0.5, 1.0, 7.0].map(lit), [0, 1, 10, 20, 20]);
-        assert_eq!(row(&flask.drawn(Show::Level(0.5), &COLOURS, 10, 20).expect("p"), 19), [200, 0, 0], "the liquid is at the bottom");
+        assert_eq!(row(&flask.drawn(Show::Level(0.5), 0, &COLOURS, 10, 20).expect("p"), 19), [200, 0, 0], "the liquid is at the bottom");
         assert_eq!((flask.natural().w, flask.natural().h), (26.0, 52.5));
 
         shelf.put("cpu", "brain", r#"{"how":"bands"}"#, &[("full.png", plain(10, 20, [180, 180, 180, 255]))]);
         let brain = shelf.level("cpu", "brain");
-        let at = |v: f64| { let p = brain.drawn(Show::Level(v), &COLOURS, 10, 20).expect("p"); [18, 13, 8, 2].map(|y| row(&p, y)) };
+        let at = |v: f64| { let p = brain.drawn(Show::Level(v), 0, &COLOURS, 10, 20).expect("p"); [18, 13, 8, 2].map(|y| row(&p, y)) };
         let dark = at(0.0)[0];
         assert!(dark.iter().all(|c| *c < 40));
         assert_eq!(at(0.3), [[0, 0, 200], [0, 200, 0], dark, dark]);
@@ -583,7 +632,7 @@ mod tests {
         let pictures = [("1.png", [120, 120, 120]), ("2.png", [200, 200, 0]), ("3.png", [200, 0, 0]), ("4.png", [0, 0, 200])].map(|(n, c)| (n, plain(10, 20, [c[0], c[1], c[2], 255])));
         shelf.put("gpu", "witch", r#"{"how":"tiers"}"#, &pictures);
         let witch = shelf.level("gpu", "witch");
-        let at = |v: f64| { let p = witch.drawn(Show::Level(v), &COLOURS, 10, 20).expect("p"); [19, 12, 7, 0].map(|y| row(&p, y)) };
+        let at = |v: f64| { let p = witch.drawn(Show::Level(v), 0, &COLOURS, 10, 20).expect("p"); [19, 12, 7, 0].map(|y| row(&p, y)) };
         let dark = at(0.0)[0];
         assert!(dark[0] < 100 && dark[0] == dark[1] && dark[1] == dark[2], "{dark:?}");
         assert_eq!(at(0.0), [dark; 4]);
@@ -619,7 +668,7 @@ mod tests {
     fn halves_have_their_own_levels_and_a_hole_between_them() {
         let shelf = Shelf::new();
         shelf.put("gpu", "shield", r#"{"how":"bands"}"#, &[("full.png", plain(52, 20, [180, 180, 180, 255]))]);
-        let p = shelf.level("gpu", "shield").drawn(Show::Halves(1.0, 0.0), &COLOURS, 52, 20).expect("p");
+        let p = shelf.level("gpu", "shield").drawn(Show::Halves(1.0, 0.0), 0, &COLOURS, 52, 20).expect("p");
         let px = |x: usize| p.pixels()[x];
         assert_eq!((px(5).red(), px(25).alpha()), (200, 0));
         assert!(px(45).red() < 40);
@@ -628,13 +677,66 @@ mod tests {
     #[test]
     fn steps_charging_and_mute_have_their_own_pictures() {
         let shelf = Shelf::new();
-        let pictures = [("1.png", 1), ("2.png", 2), ("3.png", 3), ("charging.png", 4), ("mute.png", 5)].map(|(n, v)| (n, plain(8, 8, [v * 10, 0, 0, 255])));
+        let pictures = [("1.png", 1), ("2.png", 2), ("3.png", 3), ("charging.png", 4)].map(|(n, v)| (n, plain(8, 8, [v * 10, 0, 0, 255])));
         shelf.put("battery", "bottle", r#"{"how":"steps"}"#, &pictures);
         let art = shelf.level("battery", "bottle");
-        let shown = |s: Show| row(&art.drawn(s, &COLOURS, 8, 8).expect("p"), 0)[0] / 10;
+        let shown = |s: Show| row(&art.drawn(s, 0, &COLOURS, 8, 8).expect("p"), 0)[0] / 10;
         assert_eq!([0.0, 0.2, 0.5, 0.9, 1.0].map(|v| shown(Show::Level(v))), [1, 1, 2, 3, 3]);
-        assert_eq!((shown(Show::Charging(0.1)), shown(Show::Muted), shown(Show::None)), (4, 5, 1));
-        assert!(art.has_mute() && art.has_charging());
+        assert_eq!((shown(Show::Charging(0.1)), shown(Show::None)), (4, 1));
+        assert!(art.has_charging() && !art.has_mute());
+        shelf.put("audio", "bottle", r#"{"how":"steps"}"#, &[("1.png", 1), ("2.png", 2), ("mute.png", 5)].map(|(n, v)| (n, plain(8, 8, [v * 10, 0, 0, 255]))));
+        let art = shelf.level("audio", "bottle");
+        assert!(art.has_mute());
+        assert_eq!(row(&art.drawn(Show::Muted, 0, &COLOURS, 8, 8).expect("p"), 0)[0], 50);
+    }
+
+    // owner 26.12: the panel decides by what the set says whether a picture moves
+    #[test]
+    fn a_picture_moves_when_its_set_says_so() {
+        let shelf = Shelf::new();
+        let frames = |of: &'static [&'static str]| of.iter().zip(1u8..).map(|(n, v)| (*n, plain(8, 8, [v * 20, 0, 0, 255]))).collect::<Vec<_>>();
+        let level = Show::Level(1.0);
+        shelf.put("cpu", "fire", r#"{"how":"fill","animate":{"full":{"frames":3,"ms":100}}}"#, &frames(&["full-1.png", "full-2.png", "full-3.png"]));
+        let fire = shelf.level("cpu", "fire");
+        let three = Some(Moves { frames: 3, ms: 100 });
+        assert_eq!((fire.moves(level, false), fire.moves(level, true), fire.moves(Show::None, true)), (None, three, None), "without a word about it: under the pointer");
+        let red = |art: &LevelArt, show: Show, frame: usize| row(&art.drawn(show, frame, &COLOURS, 8, 8).expect("p"), 7)[0];
+        assert_eq!([0, 1, 2, 3].map(|n| red(&fire, level, n)), [20, 40, 60, 20]);
+        shelf.put("cpu", "hell", r#"{"how":"bands","animate":{"full":{"frames":2,"ms":100,"when":"always"}}}"#, &frames(&["full-1.png", "full-2.png"]));
+        assert_eq!(shelf.level("cpu", "hell").moves(level, false), Some(Moves { frames: 2, ms: 100 }));
+        // a state moves as long as it lasts
+        shelf.put("battery", "healer", r#"{"how":"fill","animate":{"charging":{"frames":2,"ms":200}}}"#, &frames(&["full.png", "charging-1.png", "charging-2.png"]));
+        let healer = shelf.level("battery", "healer");
+        let charging = Show::Charging(0.5);
+        assert_eq!((healer.moves(level, true), healer.moves(charging, false)), (None, Some(Moves { frames: 2, ms: 200 })));
+        assert_eq!([0, 1].map(|n| red(&healer, charging, n)), [40, 60]);
+    }
+
+    // owner 26.12: a picture of the game for the wired connection
+    #[test]
+    fn the_wired_connection_has_a_picture_of_its_own_width() {
+        let shelf = Shelf::new();
+        let vessel = ("full.png", plain(20, 20, [0, 0, 200, 255]));
+        shelf.put("wifi", "mana", r#"{"how":"fill","height":60}"#, &[vessel.clone(), ("cable.png", plain(10, 40, [200, 0, 0, 255]))]);
+        let mana = shelf.level("wifi", "mana");
+        assert_eq!((mana.natural().w, mana.cable().map(|p| (p.w, p.h))), (60.0, Some((15.0, 60.0))));
+        assert_eq!(row(&mana.drawn(Show::Cable, 0, &COLOURS, 15, 60).expect("p"), 0), [200, 0, 0], "whole: it is no level");
+        shelf.put("wifi", "plain", r#"{"how":"fill"}"#, &[vessel]);
+        assert!(shelf.level("wifi", "plain").cable().is_none());
+    }
+
+    #[test]
+    fn a_movement_begins_at_its_first_frame_and_goes_by_the_clock() {
+        let mut motion = Motion::default();
+        let moves = Some(Moves { frames: 3, ms: 100 });
+        assert_eq!((motion.tick(5), motion.period_ms(), motion.set(moves)), (false, None, false));
+        assert_eq!(motion.period_ms(), Some(100));
+        assert!(motion.tick(1000) && motion.frame() == 1);
+        // the clock of another item ticks in between
+        assert!(!motion.tick(1050) && motion.tick(1100) && motion.frame() == 2);
+        assert!(!motion.set(moves) && motion.frame() == 2, "the same movement goes on");
+        assert!(motion.set(None) && motion.frame() == 0, "it ends: the first frame is seen again");
+        assert!(!motion.tick(1200) && !motion.set(moves) && motion.frame() == 0);
     }
 
     #[test]
@@ -645,12 +747,12 @@ mod tests {
         shelf.put("layout", "wrong", r#"{"how":"fill"}"#, &[("full.png", p.clone())]);
         shelf.put("layout", "broken", "{", &[]);
         shelf.put("layout", "half", r#"{"how":"codes"}"#, &[("EN.png", p.clone())]);
-        shelf.put("power", "star", r#"{"how":"button"}"#, &[("rest.png", p.clone()), ("lit-1.png", p.clone()), ("lit-2.png", p)]);
+        shelf.put("power", "star", r#"{"how":"button","animate":{"lit":{"frames":2}}}"#, &[("rest.png", p.clone()), ("lit-1.png", p.clone()), ("lit-2.png", p)]);
         assert!(shelf.load("layout", "glass").codes.is_some());
         for id in ["wrong", "broken", "half", "gone"] {
             assert!(shelf.load("layout", id).codes.is_none(), "{id}");
         }
-        assert_eq!(shelf.load("power", "star").button.expect("star").lit.len(), 2);
+        assert_eq!(shelf.load("power", "star").button.expect("star").lit.frames().len(), 2);
         assert!(shelf.load("power", DRAWN).button.is_none());
     }
 
@@ -664,7 +766,11 @@ mod tests {
         shelf.put("cpu", "broken", "[]", &[]);
         shelf.put("cpu", DRAWN, r#"{"how":"bands"}"#, &[]);
         let found = collection(shelf.0.path(), "cpu", "ru");
-        assert_eq!(found.iter().map(|e| (e.id.as_str(), e.name.as_str(), e.preview.is_some())).collect::<Vec<_>>(), [("b", "Мозг", true), ("a", "Flames", false), ("own", "own", false)]);
+        // (one without a preview shows its main picture; one that cannot be worn stands last and says why)
+        let seen: Vec<_> = found.iter().map(|e| (e.id.as_str(), e.name.as_str(), e.preview.is_some(), e.wrong.is_empty())).collect();
+        assert_eq!(seen, [("b", "Мозг", true, true), ("a", "Flames", true, true), ("broken", "broken", false, false), (DRAWN, DRAWN, false, false), ("own", "own", false, false)]);
+        assert!(found.iter().all(|e| e.own));
+        assert_eq!(found[4].wrong, ["full.png: not there (the whole picture, grey)"]);
         assert!(collection(shelf.0.path(), "memory", "ru").is_empty());
         assert!(!is_id("..") && !is_id("a/b") && is_id("flask-number"));
     }
@@ -696,9 +802,93 @@ mod tests {
             }
         }
         assert_eq!(seen, 25);
+        // the built-in ones stand before the person's own, whatever their numbers say
+        shelf.put("layout", "mine", r#"{"how":"glass","order":-5}"#, &[("window.png", plain(4, 4, [9, 9, 9, 255]))]);
+        let of = |own: bool| collection(shelf.0.path(), "layout", "en").iter().position(|e| e.own == own).expect("one");
+        assert!(of(false) == 0 && of(true) > 0);
         // a person's folder of the same name takes the place of the built-in one
         shelf.put("layout", "glass", r#"{"how":"glass","name":{"en":"Mine"}}"#, &[("window.png", plain(4, 4, [9, 9, 9, 255]))]);
         assert_eq!(collection(shelf.0.path(), "layout", "en").iter().filter(|e| e.id == "glass").map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
+    }
+
+    /// The whole way of a set from its folder to the bar, for every item with a level: it stands at rest, moves under the pointer, and
+    /// stands again at its first frame; the microphone moves while a program records.
+    #[test]
+    fn moving_sets_move_on_the_bar() {
+        use super::super::{Feed, live::Live, scene::{Scene, SceneInputs, load_items}};
+        use crate::data::{gpu, netq, proc, pulse, sysfs};
+        const THEME: &str = include_str!("../../vendor/setup/desktop/share/sky-desktop/theme.json");
+        const VENDOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/setup/desktop/share");
+        const LEVELS: [&str; 6] = ["battery", "wifi", "cpu", "memory", "gpu", "audio"];
+        thread_local!(static HOME: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) });
+        fn env(k: &str) -> Option<String> {
+            let home = |rest: &str| HOME.with_borrow(|h| Some(h.join(rest).display().to_string()));
+            match k {
+                "HOME" => home(""),
+                "XDG_CONFIG_HOME" => home("config"),
+                "XDG_DATA_HOME" => home("data"),
+                "SKY_DESKTOP_SHARE" => Some(format!("{VENDOR}/sky-desktop")),
+                "SKY_FONT_DIR" => Some(format!("{VENDOR}/fonts")),
+                _ => None,
+            }
+        }
+        let scratch = crate::scratch::ScratchDir::new("bar-moves");
+        HOME.set(scratch.path().to_path_buf());
+        for kind in LEVELS {
+            let folder = dir(&env).expect("share").join(kind).join("fire");
+            std::fs::create_dir_all(&folder).expect("folder");
+            let mic = if kind == "audio" { r#","mic-live":{"frames":2,"ms":100}"# } else { "" };
+            std::fs::write(folder.join("icon.json"), format!(r#"{{"for":"{kind}","how":"fill","animate":{{"full":{{"frames":3,"ms":100}}{mic}}}}}"#)).expect("json");
+            let mut names = vec!["full-1", "full-2", "full-3"];
+            if kind == "audio" { names.extend(["mic", "mic-mute", "mic-live-1", "mic-live-2"]); }
+            for (name, v) in names.into_iter().zip(1u8..) {
+                plain(12, 12, [v * 30, 0, 0, 255]).save_png(folder.join(format!("{name}.png"))).expect("png");
+            }
+        }
+        let panel = crate::settings::default_config_path(env);
+        std::fs::create_dir_all(panel.parent().expect("folder")).expect("folder");
+        let worn = LEVELS.map(|k| format!(r#"{{"kind":"{k}","visible":true,"gap":12,"picture":"fire"}}"#)).join(",");
+        std::fs::write(&panel, format!(r#"{{"items":[{worn}]}}"#)).expect("panel.json");
+        let (w, h) = (1400u32, 106u32);
+        let items: Vec<_> = load_items(&env, THEME).into_iter().filter(|i| LEVELS.contains(&i.kind.as_str())).collect();
+        let live = Live::load(env, THEME, "");
+        let mut inputs = SceneInputs { items, palette: crate::theme::palette_from_json(THEME).expect("palette"), text: None, fire: Default::default(), fixed_time: None, live, build_output: None };
+        let mut scene = Scene::build(&mut inputs, (w * 4 / 9, 47), (w, h), 2.25).expect("scene");
+        let audio = pulse::AudioState { available: true, source_available: true, volume: 80, mic: 50, ..pulse::AudioState::unavailable() };
+        for feed in [
+            Feed::Battery(Ok(sysfs::Reading { pct: 80, status: "Discharging".into(), plugged: false, health: None, ac_signature: String::new() })),
+            Feed::Audio(audio),
+            Feed::Proc(proc::Sample { cpu: Some(80), memory: proc::Memory { pct: 80, used_mb: 1, total_mb: 2 } }),
+            Feed::Gpu(gpu::Reading { level: 4, percent: Some(80.0), present: true, dgpu: gpu::Dgpu::None }),
+            Feed::Net(Box::new(super::super::wifi::tests::frame(netq::Art::Fan { signal: Some(80), dbm: Some(-50) }))),
+        ] {
+            scene.feed(&feed, 600);
+        }
+        let painted = |scene: &mut Scene| { let mut bar = Pixmap::new(w, h).expect("bar"); scene.paint_all(&mut bar, 0.0); bar.data().to_vec() };
+        let at_rest = painted(&mut scene);
+        assert_eq!((scene.tick_period_ms(), scene.on_tick(1000).is_empty()), (None, true), "at rest nothing is drawn again");
+        let mut moved = 0;
+        for area in 0..LEVELS.len() + 6 {
+            scene.set_hover(area, true);
+            if let Some(period) = scene.tick_period_ms() {
+                moved += 1;
+                assert_eq!(period, 100, "area {area}");
+                assert!(!scene.on_tick(2000).is_empty(), "area {area}: the second frame");
+                let second = painted(&mut scene);
+                assert_ne!(second, at_rest, "area {area}");
+                assert!(!scene.on_tick(2100).is_empty() && painted(&mut scene) != second, "area {area}: the third frame");
+            }
+            scene.set_hover(area, false);
+            assert!(scene.tick_period_ms().is_none() && painted(&mut scene) == at_rest, "area {area}: the first frame again");
+        }
+        assert_eq!(moved, LEVELS.len(), "every item with a level moved");
+        // the microphone: as long as a program records, with the pointer anywhere
+        scene.feed(&Feed::Audio(pulse::AudioState { recording: pulse::Recording::Yes, ..audio }), 600);
+        let first = painted(&mut scene);
+        assert!(first != at_rest && scene.tick_period_ms() == Some(100));
+        assert!(!scene.on_tick(3000).is_empty() && painted(&mut scene) != first);
+        scene.feed(&Feed::Audio(pulse::AudioState { recording: pulse::Recording::Yes, mic_muted: true, ..audio }), 600);
+        assert_eq!(scene.tick_period_ms(), None, "a microphone that is off records nothing");
     }
 
     /// `XDG_CONFIG_HOME=<empty folder> cargo test --lib bar_art_pictures -- --ignored` draws the bar as the

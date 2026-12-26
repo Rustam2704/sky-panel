@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
-use super::art::{LevelArt, Show};
+use super::art::{LevelArt, Motion, Show};
 use super::clock::{picture_box, Placed, Raster};
 use super::gpu::GpuColors;
 use crate::layout::Picture;
@@ -222,7 +222,28 @@ struct Worn {
     art: Rc<LevelArt>,
     colours: GpuColors,
     show: Show,
+    hover: bool,
+    motion: Motion,
+    /// device px
+    size: (u32, u32),
     drawn: Option<Pixmap>,
+}
+
+impl Worn {
+    /// It shows `show` now, with or without the pointer over it; is it another picture?
+    fn turn_to(&mut self, show: Show, hover: bool) -> bool {
+        let other = std::mem::replace(&mut self.show, show) != show;
+        self.hover = hover;
+        let moved = self.motion.set(self.art.moves(show, hover));
+        if other || moved {
+            self.draw();
+        }
+        other || moved
+    }
+
+    fn draw(&mut self) {
+        self.drawn = self.art.drawn(self.show, self.motion.frame(), &self.colours, self.size.0, self.size.1);
+    }
 }
 
 /// One band icon in the panel: the four level pictures at device size, the level on screen, the item's light.
@@ -249,23 +270,18 @@ impl BandIcon {
     /// A picture of the collection (`None`: the drawn one).
     pub fn with_art(mut self, art: Option<Rc<LevelArt>>, colors: &SysColors) -> BandIcon {
         let colours = GpuColors::of(colors.bands.each_ref().map(String::as_str), &colors.muted);
-        self.worn = art.zip(colours).map(|(art, colours)| Worn { show: Show::None, drawn: None, art, colours });
+        let size = (self.bounds.width() as u32, self.bounds.height() as u32);
+        self.worn = art.zip(colours).map(|(art, colours)| Worn { show: Show::None, hover: false, motion: Motion::default(), size, drawn: None, art, colours });
         self.wear(0.0);
         self
     }
 
     /// The worn picture shows `pct` now; is it another picture?
     fn wear(&mut self, pct: f64) -> bool {
-        let size = (self.bounds.width() as u32, self.bounds.height() as u32);
         let Some(worn) = &mut self.worn else { return false };
         // (like the drawn icons: the first band is never dark)
         let show = worn.art.seen(Show::Level((pct / 100.0).max(0.01)));
-        if show == worn.show {
-            return false;
-        }
-        worn.show = show;
-        worn.drawn = worn.art.drawn(show, &worn.colours, size.0, size.1);
-        true
+        worn.turn_to(show, worn.hover)
     }
 
     pub fn bounds(&self) -> IRect {
@@ -294,6 +310,25 @@ impl BandIcon {
             return None;
         }
         Some(self.bounds)
+    }
+
+    /// The pointer came or went: a picture of the collection can move under it.
+    pub fn set_hover(&mut self, hover: bool) -> Option<IRect> {
+        let worn = self.worn.as_mut()?;
+        worn.turn_to(worn.show, hover).then_some(self.bounds)
+    }
+
+    pub fn tick_period_ms(&self) -> Option<u32> {
+        self.worn.as_ref()?.motion.period_ms()
+    }
+
+    pub fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        let worn = self.worn.as_mut()?;
+        let moved = worn.motion.tick(now_ms);
+        if moved {
+            worn.draw();
+        }
+        moved.then_some(self.bounds)
     }
 
     pub fn set_lit(&mut self, lit: bool) -> Option<IRect> {

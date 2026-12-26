@@ -33,6 +33,10 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("weather-locate") {
         std::process::exit(sky_panel::data::weather_menu::locate_main());
     }
+    // the sets of pictures for the icons of the bar: list, check, rules
+    if args.get(1).map(String::as_str) == Some("icons") {
+        std::process::exit(sky_panel::items::art::command::main(&args[2..]));
+    }
     // `ExecStopPost=` of the unit: the mute keys of a panel that died without giving them back (no unwinding: SIGKILL, abort)
     if args.get(1).map(String::as_str) == Some("return-keys") {
         std::process::exit(sky_panel::dbus::kglobalaccel::return_keys_main());
@@ -51,7 +55,7 @@ fn main() {
         } else {
             ""
         };
-        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings [--page icons|look|updates] [--note <text>] open the settings window\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel return-keys            give plasma-pa's mute keys back after a panel that died (ExecStopPost=)\n       sky-panel weather-locate         find the place by Wi-Fi (Apple, then beacondb), store it, refresh the forecast; print the place\n{TELEGRAM}       sky-panel --version              print the build version\n       sky-panel platform               print the update platform\n       sky-panel package <dir>          seal a package and print its id\n       sky-panel install <dir> [--prefix <P>] install a package\n       sky-panel update [--check|--back] [--reopen-settings] check, install, or go back");
+        eprintln!("usage: sky-panel                         start the panel (one layer surface per output)\n       sky-panel set <command> [args]... write settings (no Wayland)\n         commands: get set move add remove reset restore adopt-order\n       sky-panel settings [--page icons|look|updates] [--note <text>] open the settings window\n       sky-panel icons [check|rules]    list, check and explain the sets of pictures for the icons of the bar\n       sky-panel datetime [<zone>]      open the date and time settings window\n       sky-panel keys                   show active shortcuts\n       sky-panel return-keys            give plasma-pa's mute keys back after a panel that died (ExecStopPost=)\n       sky-panel weather-locate         find the place by Wi-Fi (Apple, then beacondb), store it, refresh the forecast; print the place\n{TELEGRAM}       sky-panel --version              print the build version\n       sky-panel platform               print the update platform\n       sky-panel package <dir>          seal a package and print its id\n       sky-panel install <dir> [--prefix <P>] install a package\n       sky-panel update [--check|--back] [--reopen-settings] check, install, or go back");
         if !help {
             eprintln!("sky-panel: unknown argument {word:?}");
         }

@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
-use super::art::{self, LevelArt, Show};
+use super::art::{self, LevelArt, Motion, Show};
 use super::gpu::GpuColors;
 use super::{Feed, Item, StaticCx};
 use super::clock::{faded, picture_box, Placed, Raster};
@@ -179,6 +179,11 @@ pub struct WifiItem {
     laid_out: Option<Picture>,
     /// a picture of the collection in the place of the fan
     worn: Option<(Rc<LevelArt>, GpuColors)>,
+    /// what it shows (`None`: the cable or the phone stands in its place), the text over it, and how it moves
+    show: Option<Show>,
+    label: Option<Pixmap>,
+    hover: bool,
+    motion: Motion,
     /// the strength of the signal is written on the icon
     dbm: bool,
     /// the ping is written on the icon in place of dBm
@@ -195,7 +200,7 @@ impl WifiItem {
         let art: Placed = picture.into();
         let picture = art.picture;
         let (bounds, _) = picture_box(art, dpr);
-        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, worn: None, dbm: true, ping: false, renders: 0 }
+        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, worn: None, show: None, label: None, hover: false, motion: Motion::default(), dbm: true, ping: false, renders: 0 }
     }
 
     /// A picture of the collection in the place of the fan, as full as the signal is strong (`None`: the fan). The cable and the phone
@@ -241,7 +246,14 @@ impl WifiItem {
     pub fn apply(&mut self, frame: &Frame) -> Option<IRect> {
         self.tooltip = frame.wifi_tooltip.clone();
         let level = signal_level(&frame.art).filter(|_| self.worn.is_some());
+        // no network at all is an empty picture, the weakest one is not
+        let show = match &frame.art {
+            Art::Cable => self.worn().and_then(LevelArt::cable).map(|_| Show::Cable),
+            Art::Off => level.map(|_| Show::None),
+            _ => level.map(|level| Show::Level(level.max(0.01))),
+        };
         let svg = match (&frame.art, level) {
+            _ if show == Some(Show::Cable) => Some(String::new()),
             (_, Some(_)) if !self.dbm && !self.ping => Some(String::new()),
             (Art::Fan { dbm, .. }, Some(_)) => self.label(&self.number(*dbm, &frame.ping), self.colors.hex(frame.ping_tone)),
             (_, Some(_)) => self.label("off", &self.colors.accent),
@@ -254,30 +266,43 @@ impl WifiItem {
         if self.laid_out.is_none() {
             self.laid_out = self.natural;
         }
-        let unchanged = self.art.as_ref().is_some_and(|old| level.is_none() || signal_level(old) == level) && svg == self.svg;
+        let unchanged = self.art.is_some() && show == self.show && svg == self.svg;
         self.art = Some(frame.art.clone());
         if unchanged {
             return None;
         }
-        let label = svg.as_deref().filter(|s| !s.is_empty()).and_then(|s| self.raster_of.svg(s));
-        let raster = match (&self.worn, level) {
-            (Some((art, colours)), Some(level)) => {
-                // no network at all is an empty picture, the weakest one is not
-                let show = if frame.art == Art::Off { Show::None } else { Show::Level(level.max(0.01)) };
-                let picture = art.drawn(show, colours, self.bounds.width() as u32, self.bounds.height() as u32);
-                match label {
-                    Some(label) => picture.and_then(|p| art::under(&label, &p, (0, 0))),
-                    None => picture,
-                }
-            }
-            _ => label,
-        };
+        self.label = svg.as_deref().filter(|s| !s.is_empty()).and_then(|s| self.raster_of.svg(s));
+        self.show = show;
+        self.turn();
+        let raster = self.compose();
         let changed = raster.is_some() || self.raster.is_some();
         self.svg = svg;
         self.raster = raster;
         self.ready = None;
         self.renders += 1;
         changed.then_some(self.bounds)
+    }
+
+    /// The picture on screen: the drawn one, or the frame of the collection's that is seen now under its text.
+    fn compose(&self) -> Option<Pixmap> {
+        let Some(((art, colours), show)) = self.worn.as_ref().zip(self.show) else { return self.label.clone() };
+        let picture = art.drawn(show, self.motion.frame(), colours, self.bounds.width() as u32, self.bounds.height() as u32);
+        match &self.label {
+            Some(label) => picture.and_then(|p| art::under(label, &p, (0, 0))),
+            None => picture,
+        }
+    }
+
+    /// The movement of the picture for what it shows now; is another frame of it seen than before?
+    fn turn(&mut self) -> bool {
+        let moves = self.worn.as_ref().zip(self.show).and_then(|((art, _), show)| art.moves(show, self.hover));
+        self.motion.set(moves)
+    }
+
+    fn redrawn(&mut self) -> Option<IRect> {
+        self.raster = self.compose();
+        self.ready = None;
+        Some(self.bounds)
     }
 
     /// The strength in dBm over the picture, in the colour of the ping as on the fan, with a dark edge.
@@ -331,11 +356,12 @@ fn signal_level(art: &Art) -> Option<f64> {
     }
 }
 
-/// The natural picture of a state, `None` for the phone; `worn`: the picture in the place of the fan.
+/// The natural picture of a state, `None` for the phone; `worn`: the set in the place of the fan and, when it has one, of the cable.
 pub fn picture_of(art: &Art, worn: Option<&LevelArt>) -> Option<Picture> {
     match (art, worn) {
         (Art::Phone, _) => None,
         (Art::Off | Art::Fan { .. }, Some(worn)) => Some(worn.natural()),
+        (Art::Cable, Some(worn)) => Some(worn.cable().unwrap_or_else(natural_picture)),
         _ => Some(natural_picture()),
     }
 }
@@ -396,6 +422,19 @@ impl Item for WifiItem {
         self.lit = lit;
         self.ready = None;
         Some(self.bounds)
+    }
+
+    fn set_hover(&mut self, hover: bool) -> Option<IRect> {
+        self.hover = hover;
+        if self.turn() { self.redrawn() } else { None }
+    }
+
+    fn tick_period_ms(&self) -> Option<u32> {
+        self.motion.period_ms()
+    }
+
+    fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        if self.motion.tick(now_ms) { self.redrawn() } else { None }
     }
 
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
@@ -462,6 +501,23 @@ pub(super) mod tests {
     #[test]
     fn strip_attrs_removes_xmlns_viewbox_width_height_only() {
         assert_eq!(strip_attrs(" xmlns=\"a\" viewBox=\"0 0 1 1\" width=\"44\" height=\"44\" fill=\"none\" xmlns:x=\"b\""), " fill=\"none\" xmlns:x=\"b\"");
+    }
+
+    #[test]
+    fn a_set_with_a_cable_shows_it_and_the_level_comes_back_after_it() {
+        let set = LevelArt::plain_with_cable(r#"{"how":"fill","height":20}"#, [0, 0, 200], [200, 0, 0]);
+        assert_eq!(picture_of(&Art::Cable, Some(&set)).map(|p| (p.w, p.h)), Some((8.0, 20.0)));
+        assert_eq!(picture_of(&Art::Cable, Some(&LevelArt::plain(r#"{"how":"fill"}"#, [0; 3]))), Some(natural_picture()), "the drawn cable");
+        let slot = picture_of(&Art::Off, Some(&set)).expect("set");
+        // nothing is written on the icon: the text does not tell the states apart
+        let mut item = WifiItem::new(LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h }, 1.0, colors(), None).with_art(Some(set), Some(slot)).with_dbm(false);
+        let fan = frame(Art::Fan { signal: Some(100), dbm: None });
+        let red = |item: &WifiItem| item.drawn().map(|p| p.data()[0]);
+        assert!(item.apply(&fan).is_some() && red(&item) == Some(0));
+        assert!(item.apply(&frame(Art::Cable)).is_some() && red(&item) == Some(200));
+        assert_eq!(item.apply(&frame(Art::Cable)), None);
+        assert!(Item::needs_relayout(&item), "it has a width of its own");
+        assert!(item.apply(&fan).is_some() && red(&item) == Some(0));
     }
 
     #[test]
@@ -575,7 +631,7 @@ pub(super) mod tests {
                 let (w, h) = (item.bounds.width() as u32, item.bounds.height() as u32);
                 let label = rasterise(svg, w, h).expect("gallery label");
                 let raster = if let Some((art, colours)) = &item.worn {
-                    let picture = art.drawn(Show::Level(0.7), colours, w, h).expect("gallery picture");
+                    let picture = art.drawn(Show::Level(0.7), 0, colours, w, h).expect("gallery picture");
                     art::under(&label, &picture, (0, 0)).expect("gallery composite")
                 } else {
                     label

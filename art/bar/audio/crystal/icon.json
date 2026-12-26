@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Crystal",
-  "ru": "Кристалл",
-  "ua": "Кристал"
- },
- "how": "steps",
- "height": 44,
- "order": 103
+  "for": "audio",
+  "name": {"en": "Crystal", "ru": "Кристалл", "ua": "Кристал"},
+  "how": "steps",
+  "height": 44,
+  "order": 103
 }

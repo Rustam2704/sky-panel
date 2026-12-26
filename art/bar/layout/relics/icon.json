@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Relics",
-  "ru": "Реликвии",
-  "ua": "Реліквії"
- },
- "how": "codes",
- "height": 50,
- "order": 100
+  "for": "layout",
+  "name": {"en": "Relics", "ru": "Реликвии", "ua": "Реліквії"},
+  "how": "codes",
+  "height": 50,
+  "order": 100
 }

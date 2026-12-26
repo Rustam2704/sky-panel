@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Lamps",
-  "ru": "Лампы",
-  "ua": "Лампи"
- },
- "how": "codes",
- "height": 44,
- "order": 105
+  "for": "layout",
+  "name": {"en": "Lamps", "ru": "Лампы", "ua": "Лампи"},
+  "how": "codes",
+  "height": 44,
+  "order": 105
 }

@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Creatures",
-  "ru": "Существа",
-  "ua": "Істоти"
- },
- "how": "codes",
- "height": 44,
- "order": 102
+  "for": "layout",
+  "name": {"en": "Creatures", "ru": "Существа", "ua": "Істоти"},
+  "how": "codes",
+  "height": 44,
+  "order": 102
 }

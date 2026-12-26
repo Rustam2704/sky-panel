@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use tiny_skia::Pixmap;
 
-use super::art::{self, LevelArt, Number, Show};
+use super::art::{self, LevelArt, Motion, Number, Show};
 use super::gpu::GpuColors;
 use super::{Feed, Item};
 use crate::data::power_menu::Mode as PowerMode;
@@ -631,6 +631,8 @@ impl Prepared {
 /// The rasterised pictures of one [`Rendered`].
 struct Pictures {
     steady: Prepared,
+    /// the second and the further frames of a picture of the collection that moves
+    frames: Vec<Prepared>,
     off: Option<Prepared>,
     /// The distinct cropped bolt layers; frames that look the same (the hold, the empty pause) share one.
     bolt: Vec<Prepared>,
@@ -640,6 +642,11 @@ struct Pictures {
 }
 
 impl Pictures {
+    /// The whole picture without the bolt layer, in this frame of its movement.
+    fn steady_at(&self, frame: usize) -> &Prepared {
+        frame.checked_sub(1).and_then(|n| self.frames.get(n)).unwrap_or(&self.steady)
+    }
+
     fn bolt_layer(&self, frame: usize) -> Option<&Prepared> {
         self.bolt.get(*self.bolt_frame.get(frame)?)
     }
@@ -698,6 +705,8 @@ pub struct BatteryItem {
     art: Option<(Rc<LevelArt>, GpuColors)>,
     /// what the collection's picture shows in `pictures` (`None`: there is none)
     pictured: Option<Show>,
+    hover: bool,
+    motion: Motion,
 }
 
 impl BatteryItem {
@@ -705,7 +714,7 @@ impl BatteryItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, theme: BatteryTheme, glyphs: Glyphs, dpi: f64) -> BatteryItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false, art: None, pictured: None }
+        BatteryItem { bounds, raster_of: Raster::new(&art, dpr), theme, glyphs, dpi, reading: None, power: None, rendered: None, pictures: None, pick: Pick::Steady, lit: false, art: None, pictured: None, hover: false, motion: Motion::default() }
     }
 
     /// A picture of the collection in the place of the case (`None`: the case).
@@ -749,8 +758,15 @@ impl BatteryItem {
         let old_pick = self.pick;
         self.rendered = new;
         self.pick = self.rendered.as_ref().map_or(Pick::Steady, |r| pick(r.mode, now_ms));
+        let moved = self.turn();
         // a tooltip that changed alone draws nothing new
-        (!same_pictures || old_pick != self.pick).then_some(self.bounds)
+        (!same_pictures || old_pick != self.pick || moved).then_some(self.bounds)
+    }
+
+    /// The movement of a picture of the collection for what it shows now; is another frame of it seen than before?
+    fn turn(&mut self) -> bool {
+        let moves = self.art.as_ref().and_then(|(art, _)| art.moves(self.show(), self.hover));
+        self.motion.set(moves)
     }
 
     /// What a picture of the collection has to show for the reading.
@@ -767,11 +783,11 @@ impl BatteryItem {
             Some((self.art.as_ref()?.0.bolt_drawn(lit, at.2 - at.0, at.3 - at.1)?, at))
         };
         // `whole_bolt`: on the charger with nothing to fill, the picture in the bolt's place stands whole
-        let one = |svg: &str, whole_bolt: bool| {
+        let one = |svg: &str, whole_bolt: bool, frame: usize| {
             let mut full = self.raster_of.svg(svg)?;
             if let Some(((art, colours), place)) = self.art.as_ref().zip(self.theme.place) {
                 let px = f64::from(full.height()) / self.theme.canvas();
-                let mut picture = art.drawn(self.show(), colours, (place.w * px).round() as u32, (place.h * px).round() as u32)?;
+                let mut picture = art.drawn(self.show(), frame, colours, (place.w * px).round() as u32, (place.h * px).round() as u32)?;
                 let mut top = ((self.theme.canvas() - place.h) / 2.0 * px).round() as i32;
                 if let Some((bolt, at)) = own_bolt(&full, Some((0.0, 1.0))).filter(|_| whole_bolt) {
                     let whole = IRect::new(0, 0, full.width() as i32, full.height() as i32);
@@ -786,7 +802,10 @@ impl BatteryItem {
             Some(Prepared { full, compact })
         };
         let plugged = self.reading.as_ref().is_some_and(|r| r.plugged);
-        let steady = one(r.base.as_deref().unwrap_or(&r.steady), plugged && r.bolt.is_none())?;
+        let (base, whole_bolt) = (r.base.as_deref().unwrap_or(&r.steady), plugged && r.bolt.is_none());
+        let steady = one(base, whole_bolt, 0)?;
+        let moves = self.art.as_ref().and_then(|(art, _)| art.moves(self.show(), true));
+        let frames = (1..moves.map_or(1, |m| m.frames)).map(|n| one(base, whole_bolt, n)).collect::<Option<Vec<_>>>()?;
         let (mut bolt, mut bolt_frame) = (Vec::new(), Vec::new());
         let mut bolt_origin = (0, 0);
         if let Some(frames) = &r.bolt {
@@ -821,7 +840,8 @@ impl BatteryItem {
         }
         Some(Pictures {
             steady,
-            off: r.off.as_deref().and_then(|svg| one(svg, false)),
+            frames,
+            off: r.off.as_deref().and_then(|svg| one(svg, false, 0)),
             bolt,
             bolt_frame,
             bolt_origin,
@@ -831,20 +851,19 @@ impl BatteryItem {
     /// The wall clock moved (the item's own timer, [`Self::tick_period_ms`]): the frame or the blink phase may have changed.
     pub fn tick(&mut self, now_ms: i64) -> Option<IRect> {
         let want = self.rendered.as_ref().map_or(Pick::Steady, |r| pick(r.mode, now_ms));
-        if want == self.pick {
-            return None;
-        }
-        self.pick = want;
-        Some(self.bounds)
+        let moved = self.motion.tick(now_ms);
+        (std::mem::replace(&mut self.pick, want) != want || moved).then_some(self.bounds)
     }
 
-    /// How often the item wants [`Self::tick`] right now: 100 ms while charging, 1000 ms while blinking, else never.
+    /// How often the item wants [`Self::tick`] right now: 100 ms while charging, 1000 ms while blinking, else never; more often when a
+    /// picture of the collection moves faster.
     pub fn tick_period_ms(&self) -> Option<u32> {
-        match self.rendered.as_ref()?.mode {
+        let own = match self.rendered.as_ref()?.mode {
             Mode::Fill => Some(BOLT_FRAME_MS as u32),
             Mode::Blink => Some(1000),
             Mode::Steady => None,
-        }
+        };
+        own.into_iter().chain(self.motion.period_ms()).min()
     }
 
     /// The whole picture as `paint_dynamic` puts it on the canvas (the bolt layer over the static picture), for tests and previews.
@@ -888,7 +907,7 @@ impl BatteryItem {
             Pick::Bolt(_) => None,
             Pick::Steady => None,
         }
-        .unwrap_or(&pictures.steady);
+        .unwrap_or_else(|| pictures.steady_at(self.motion.frame()));
         Some(picture.at(self.lit))
     }
 }
@@ -915,6 +934,11 @@ impl Item for BatteryItem {
         self.tick(now_ms)
     }
 
+    fn set_hover(&mut self, hover: bool) -> Option<IRect> {
+        self.hover = hover;
+        self.turn().then_some(self.bounds)
+    }
+
     fn kind(&self) -> &str {
         "battery"
     }
@@ -938,7 +962,7 @@ impl Item for BatteryItem {
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
         if let Some(pictures) = &self.pictures {
             if let Pick::Bolt(index) = self.pick {
-                blit_over(canvas, pictures.steady.at(self.lit), self.bounds.x0, self.bounds.y0, clip);
+                blit_over(canvas, pictures.steady_at(self.motion.frame()).at(self.lit), self.bounds.x0, self.bounds.y0, clip);
                 if let Some(bolt) = pictures.bolt_layer(index) {
                     blit_over(canvas, bolt.at(self.lit), self.bounds.x0 + pictures.bolt_origin.0, self.bounds.y0 + pictures.bolt_origin.1, clip);
                 }

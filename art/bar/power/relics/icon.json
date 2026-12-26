@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Relics",
-  "ru": "Реликвии",
-  "ua": "Реліквії"
- },
- "how": "button",
- "height": 60,
- "order": 100
+  "for": "power",
+  "name": {"en": "Relics", "ru": "Реликвии", "ua": "Реліквії"},
+  "how": "button",
+  "height": 60,
+  "order": 100
 }

@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Lamps",
-  "ru": "Лампы",
-  "ua": "Лампи"
- },
- "how": "button",
- "height": 60,
- "order": 105
+  "for": "power",
+  "name": {"en": "Lamps", "ru": "Лампы", "ua": "Лампи"},
+  "how": "button",
+  "height": 60,
+  "order": 105
 }

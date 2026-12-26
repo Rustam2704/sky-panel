@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 
-use super::art::{LevelArt, Show};
+use super::art::{LevelArt, Motion, Show};
 use super::{Feed, Item};
 use crate::data::gpu::Reading;
 use crate::layout::{Picture, Rect as LRect};
@@ -378,6 +378,8 @@ pub struct GpuItem {
     split: bool,
     /// a picture of the collection in the place of the silhouette
     worn: Option<(Rc<LevelArt>, GpuColors)>,
+    hover: bool,
+    motion: Motion,
     pub paints: u32,
 }
 
@@ -400,6 +402,8 @@ impl GpuItem {
             lit: false,
             split: true,
             worn: None,
+            hover: false,
+            motion: Motion::default(),
             paints: 0,
         };
         item.drawn = item.make_picture(0, None);
@@ -414,6 +418,7 @@ impl GpuItem {
             let (x, y) = (self.shown_at.x0, self.shown_at.y0);
             self.shown_at = IRect::new(x, y, x + size(self.logical.0), y + size(self.logical.1));
             self.bounds = self.shown_at;
+            self.turn();
             let (level, right) = self.levels();
             self.drawn = self.make_picture(level, right);
         }
@@ -434,11 +439,28 @@ impl GpuItem {
         if halves { (first, second) } else { (first.max(second.unwrap_or(0)), None) }
     }
 
+    /// What a picture of the collection shows at these levels.
+    fn show(level: u8, right: Option<u8>) -> Show {
+        let part = |level: u8| f64::from(level) / 4.0;
+        right.map_or(Show::Level(part(level)), |right| Show::Halves(part(level), part(right)))
+    }
+
+    /// The movement of the picture for what it shows now; is another frame of it seen than before?
+    fn turn(&mut self) -> bool {
+        let (level, right) = self.levels();
+        let moves = self.worn.as_ref().and_then(|(art, _)| art.moves(Self::show(level, right), self.hover));
+        self.motion.set(moves)
+    }
+
+    fn redrawn(&mut self) -> Option<IRect> {
+        let (level, right) = self.levels();
+        self.drawn = self.make_picture(level, right);
+        Some(self.bounds)
+    }
+
     fn make_picture(&self, level: u8, right: Option<u8>) -> Option<Pixmap> {
         if let Some((art, colours)) = &self.worn {
-            let part = |level: u8| f64::from(level) / 4.0;
-            let show = right.map_or(Show::Level(part(level)), |right| Show::Halves(part(level), part(right)));
-            return art.drawn(show, colours, self.shown_at.width() as u32, self.shown_at.height() as u32);
+            return art.drawn(Self::show(level, right), self.motion.frame(), colours, self.shown_at.width() as u32, self.shown_at.height() as u32);
         }
         let art = self.art.as_ref()?;
         let device = crate::render::icons::picture_device_size(self.logical, self.dpr).0;
@@ -463,12 +485,11 @@ impl GpuItem {
         let before = self.levels();
         self.reading = reading;
         self.tip = None;
-        let (level, right) = self.levels();
-        if (level, right) == before {
+        if self.levels() == before {
             return None;
         }
-        self.drawn = self.make_picture(level, right);
-        Some(self.bounds)
+        self.turn();
+        self.redrawn()
     }
 
     /// The device pixels of the picture at the present level (tests and the oracle comparison).
@@ -512,6 +533,19 @@ impl Item for GpuItem {
         }
         self.lit = lit;
         Some(self.bounds)
+    }
+
+    fn set_hover(&mut self, hover: bool) -> Option<IRect> {
+        self.hover = hover;
+        if self.turn() { self.redrawn() } else { None }
+    }
+
+    fn tick_period_ms(&self) -> Option<u32> {
+        self.motion.period_ms()
+    }
+
+    fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        if self.motion.tick(now_ms) { self.redrawn() } else { None }
     }
 
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {

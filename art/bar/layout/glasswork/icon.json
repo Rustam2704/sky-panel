@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Glass",
-  "ru": "Стекло",
-  "ua": "Скло"
- },
- "how": "codes",
- "height": 50,
- "order": 104
+  "for": "layout",
+  "name": {"en": "Glass", "ru": "Стекло", "ua": "Скло"},
+  "how": "codes",
+  "height": 50,
+  "order": 104
 }

@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Crystal",
-  "ru": "Кристалл",
-  "ua": "Кристал"
- },
- "how": "button",
- "height": 60,
- "order": 103
+  "for": "power",
+  "name": {"en": "Crystal", "ru": "Кристалл", "ua": "Кристал"},
+  "how": "button",
+  "height": 60,
+  "order": 103
 }

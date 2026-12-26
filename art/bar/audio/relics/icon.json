@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Relics",
-  "ru": "Реликвии",
-  "ua": "Реліквії"
- },
- "how": "steps",
- "height": 44,
- "order": 100
+  "for": "audio",
+  "name": {"en": "Relics", "ru": "Реликвии", "ua": "Реліквії"},
+  "how": "steps",
+  "height": 44,
+  "order": 100
 }

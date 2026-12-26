@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Lamps",
-  "ru": "Лампы",
-  "ua": "Лампи"
- },
- "how": "steps",
- "height": 44,
- "order": 105
+  "for": "battery",
+  "name": {"en": "Lamps", "ru": "Лампы", "ua": "Лампи"},
+  "how": "steps",
+  "height": 44,
+  "order": 105
 }

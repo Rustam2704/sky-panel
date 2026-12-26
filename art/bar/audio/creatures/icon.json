@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Creatures",
-  "ru": "Существа",
-  "ua": "Істоти"
- },
- "how": "steps",
- "height": 44,
- "order": 102
+  "for": "audio",
+  "name": {"en": "Creatures", "ru": "Существа", "ua": "Істоти"},
+  "how": "steps",
+  "height": 44,
+  "order": 102
 }

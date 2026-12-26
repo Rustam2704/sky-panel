@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Lantern",
-  "ru": "Фонарь",
-  "ua": "Ліхтар"
- },
- "how": "button",
- "height": 60,
- "order": 101
+  "for": "power",
+  "name": {"en": "Lantern", "ru": "Фонарь", "ua": "Ліхтар"},
+  "how": "button",
+  "height": 60,
+  "order": 101
 }

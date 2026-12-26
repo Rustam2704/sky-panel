@@ -89,6 +89,18 @@ impl Item for MemoryItem {
         self.icon.set_lit(lit)
     }
 
+    fn set_hover(&mut self, hover: bool) -> Option<IRect> {
+        self.icon.set_hover(hover)
+    }
+
+    fn tick_period_ms(&self) -> Option<u32> {
+        self.icon.tick_period_ms()
+    }
+
+    fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        self.icon.on_tick(now_ms)
+    }
+
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
         self.icon.paint(canvas, clip);
     }

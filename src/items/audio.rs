@@ -26,7 +26,7 @@ use std::thread;
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 use zbus::blocking::Connection;
 
-use super::art::{LevelArt, Show, sized, tinted};
+use super::art::{LevelArt, Motion, Show, sized, tinted};
 use super::gpu::GpuColors;
 use super::{Feed, Item};
 use super::clock::{picture_box, Placed, Raster};
@@ -181,8 +181,13 @@ fn mic_room(art: &LevelArt) -> f64 {
     art.mic.as_ref().map_or(MIC_ROOM, |[mic, _]| (art.natural().h * f64::from(mic.width()) / f64::from(mic.height())).round())
 }
 
-/// The microphone (of the same style when the collection has one) and the picture beside it, `w` × `h` device px.
-fn with_art(style: &AudioStyle, art: &LevelArt, s: &AudioState, (w, h): (u32, u32)) -> Option<Pixmap> {
+/// Does a program record through a microphone that is on?
+fn records(s: &AudioState) -> bool {
+    s.recording == Recording::Yes && !s.mic_muted
+}
+
+/// The microphone (of the same style when the collection has one) and the picture beside it, `w` × `h` device px, each in its frame.
+fn with_art(style: &AudioStyle, art: &LevelArt, s: &AudioState, (frame, mic_frame): (usize, usize), (w, h): (u32, u32)) -> Option<Pixmap> {
     let c = &style.colors;
     // from the quiet to the loud, as the arcs of the speaker; red is kept for "the sound is off" and for a recording
     let colours = GpuColors::of([&c.warning, &c.success, &c.light, &c.foreground], &c.muted)?;
@@ -200,13 +205,16 @@ fn with_art(style: &AudioStyle, art: &LevelArt, s: &AudioState, (w, h): (u32, u3
     }
     let marks = rasterise(&format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">{svg}</svg>", whole.w, whole.h, whole.w, whole.h), w, h)?;
     let top = |height: f64| at((whole.h - height) / 2.0) as i32;
-    let picture = art.drawn(show(s), &colours, at(own.w) as u32, at(own.h) as u32)?;
+    let picture = art.drawn(show(s), frame, &colours, at(own.w) as u32, at(own.h) as u32)?;
     let mut out = Pixmap::new(w, h)?;
     let clip = IRect::new(0, 0, w as i32, h as i32);
     blit_over(&mut out, &picture, w as i32 - picture.width() as i32, top(own.h), clip);
     if let Some([mic, muted]) = &art.mic {
-        let mic = sized(if s.mic_muted { muted } else { mic }, at(room) as u32, at(own.h) as u32)?;
-        let mic = if s.recording == Recording::Yes && !s.mic_muted { tinted(&mic, [danger.0, danger.1, danger.2]) } else { mic };
+        let (live, size) = (art.mic_live.as_ref().filter(|_| records(s)), (at(room) as u32, at(own.h) as u32));
+        let picture = live.map_or(if s.mic_muted { muted } else { mic }, |live| live.at(mic_frame));
+        let mic = sized(picture, size.0, size.1)?;
+        // (a set without a picture of its own for a recording: the microphone in red)
+        let mic = if records(s) && live.is_none() { tinted(&mic, [danger.0, danger.1, danger.2]) } else { mic };
         blit_over(&mut out, &mic, 0, top(own.h), clip);
     }
     blit_over(&mut out, &marks, 0, 0, clip);
@@ -256,15 +264,17 @@ struct Key {
     muted: bool,
     recording: Recording,
     mic_muted: bool,
+    /// the frames of the picture and of the microphone
+    frames: (usize, usize),
 }
 
-fn key_of(s: &AudioState, art: Option<&LevelArt>) -> Key {
+fn key_of(s: &AudioState, art: Option<&LevelArt>, frames: (usize, usize)) -> Key {
     let lit = match art.map(|a| a.seen(show(s))) {
         Some(Show::Level(part)) => (part * 100.0).round() as usize,
         Some(_) => 0,
         None => lit_arcs(s.volume, s.muted, s.available),
     };
-    Key { lit, available: s.available, muted: s.muted, recording: s.recording, mic_muted: s.mic_muted }
+    Key { lit, available: s.available, muted: s.muted, recording: s.recording, mic_muted: s.mic_muted, frames }
 }
 
 pub struct AudioItem {
@@ -278,6 +288,9 @@ pub struct AudioItem {
     tooltip: String,
     lit: bool,
     art: Option<Rc<LevelArt>>,
+    hover: bool,
+    /// of the picture of the collection and of its microphone
+    motion: [Motion; 2],
 }
 
 impl AudioItem {
@@ -285,7 +298,7 @@ impl AudioItem {
     pub fn new(picture: impl Into<Placed>, dpr: f64, style: Rc<AudioStyle>) -> AudioItem {
         let art: Placed = picture.into();
         let (bounds, _) = picture_box(art, dpr);
-        AudioItem { bounds, raster_of: Raster::new(&art, dpr), style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false, art: None }
+        AudioItem { bounds, raster_of: Raster::new(&art, dpr), style, state: None, shown_key: None, cache: HashMap::new(), tooltip: String::new(), lit: false, art: None, hover: false, motion: Default::default() }
     }
 
     /// A picture of the collection in the place of the speaker (`None`: the speaker).
@@ -301,18 +314,34 @@ impl AudioItem {
         }
         self.state = Some(state);
         self.tooltip = tooltip(&state);
-        let key = (key_of(&state, self.art.as_deref()), Rc::clone(&self.style));
+        self.turn();
+        self.redraw()
+    }
+
+    /// The movement of the pictures of the collection for the state of now.
+    fn turn(&mut self) {
+        let of = self.art.as_ref().zip(self.state);
+        self.motion[0].set(of.and_then(|(art, s)| art.moves(show(&s), self.hover)));
+        self.motion[1].set(of.filter(|(_, s)| records(s)).and_then(|(art, _)| art.mic_live.as_ref()?.moves()));
+    }
+
+    /// The picture of the state and the frames of now, when it is another one than on screen.
+    fn redraw(&mut self) -> Option<IRect> {
+        let state = self.state?;
+        let frames = (self.motion[0].frame(), self.motion[1].frame());
+        let key = (key_of(&state, self.art.as_deref(), frames), Rc::clone(&self.style));
         if self.shown_key.as_ref() == Some(&key) {
             return None;
         }
         self.shown_key = Some(key.clone());
         if !self.cache.contains_key(&key) {
-            // a picture that shows every percent has a hundred of them: the few seen last are enough
-            if self.cache.len() >= 16 {
+            // a picture that shows every percent has a hundred of them: the few seen last are enough, with all frames of what moves
+            let room = if self.motion.iter().any(|m| m.period_ms().is_some()) { 64 } else { 16 };
+            if self.cache.len() >= room {
                 self.cache.clear();
             }
             let picture = match &self.art {
-                Some(art) => with_art(&self.style, art, &state, (self.bounds.width() as u32, self.bounds.height() as u32)),
+                Some(art) => with_art(&self.style, art, &state, frames, (self.bounds.width() as u32, self.bounds.height() as u32)),
                 None => self.raster_of.svg(&svg_for_state(&self.style, &state)),
             };
             self.cache.insert(key, picture);
@@ -351,6 +380,21 @@ impl Item for AudioItem {
             Feed::Audio(state) => self.apply(*state),
             _ => None,
         }
+    }
+
+    fn set_hover(&mut self, hover: bool) -> Option<IRect> {
+        self.hover = hover;
+        self.turn();
+        self.redraw()
+    }
+
+    fn tick_period_ms(&self) -> Option<u32> {
+        self.motion.iter().filter_map(Motion::period_ms).min()
+    }
+
+    fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
+        let moved = self.motion.each_mut().map(|m| m.tick(now_ms));
+        if moved.contains(&true) { self.redraw() } else { None }
     }
 
     fn kind(&self) -> &str {
@@ -560,7 +604,7 @@ mod tests {
         assert_ne!(idle, unknown);
         assert!(unknown.contains(&format!("stroke=\"{}\" stroke-linecap", style.colors().muted)));
         assert!(!unknown.contains(&style.colors().danger));
-        assert_ne!(key_of(&state(50, false), None), key_of(&AudioState { recording: Recording::Unknown, ..state(50, false) }, None));
+        assert_ne!(key_of(&state(50, false), None, (0, 0)), key_of(&AudioState { recording: Recording::Unknown, ..state(50, false) }, None, (0, 0)));
         let mut it = item();
         it.apply(state(50, false));
         assert!(it.apply(AudioState { recording: Recording::Unknown, ..state(50, false) }).is_some(), "the change repaints");

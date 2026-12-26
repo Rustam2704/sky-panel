@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Glass",
-  "ru": "Стекло",
-  "ua": "Скло"
- },
- "how": "steps",
- "height": 44,
- "order": 104
+  "for": "audio",
+  "name": {"en": "Glass", "ru": "Стекло", "ua": "Скло"},
+  "how": "steps",
+  "height": 44,
+  "order": 104
 }

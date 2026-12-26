@@ -419,23 +419,31 @@ fn select_from_end(h: &mut H, from_end: usize) {
     for _ in 0..from_end { h.key(Key::Up); }
 }
 
-/// The middle of the strip cell that wears the outline of the selected item.
+/// The middle of the strip cell that wears the outline of the selected item: the outline is the only thing of its colour that is a straight
+/// line across (the icons have the colour too).
 fn selected_strip_at(h: &H) -> (f64, f64) {
     let colour = h.pal.light;
     let pixels = h.pm.data();
-    let lit: Vec<(usize, usize)> = (8..LIST_Y as usize - 8).flat_map(|y| (180..892).map(move |x| (x, y))).filter(|&(x, y)| pixels[(y * 900 + x) * 4..][..4] == colour).collect();
-    assert!(!lit.is_empty(), "the selected strip cell must be on screen");
-    let (xs, ys) = (lit.iter().map(|p| p.0), lit.iter().map(|p| p.1));
-    let middle = |low: Option<usize>, high: Option<usize>| (low.unwrap_or(0) + high.unwrap_or(0)) as f64 / 2.0;
-    (middle(xs.clone().min(), xs.max()), middle(ys.clone().min(), ys.max()))
+    let lit = |x: usize, y: usize| pixels[(y * 900 + x) * 4..][..4] == colour;
+    let lines: Vec<(usize, usize, usize)> = (8..LIST_Y as usize - 8)
+        .flat_map(|y| (180..892).map(move |x| (x, y)))
+        .filter(|&(x, y)| lit(x, y) && !lit(x - 1, y))
+        .map(|(x, y)| (x, (x..892).take_while(|&x| lit(x, y)).count(), y))
+        .filter(|&(_, long, _)| long >= 20)
+        .collect();
+    let (Some(first), Some(last)) = (lines.first(), lines.last()) else { panic!("the selected strip cell must be on screen") };
+    assert!(last.2 - first.2 > 20, "the upper and the lower side of the outline: {lines:?}");
+    ((first.0 as f64 + first.1 as f64 / 2.0), (first.2 + last.2) as f64 / 2.0)
 }
 
 fn battery_art_fixture() -> crate::scratch::ScratchDir {
     let own = crate::scratch::ScratchDir::new("settings-strip-art");
     let folder = own.join("battery/flask");
     std::fs::create_dir_all(&folder).expect("folder");
-    std::fs::write(folder.join("icon.json"), r#"{"how":"fill","name":{"en":"Health"}}"#).expect("json");
-    tiny_skia::Pixmap::new(8, 8).expect("pixmap").save_png(folder.join("preview.png")).expect("png");
+    std::fs::write(folder.join("icon.json"), r#"{"for":"battery","how":"fill","name":{"en":"Health"}}"#).expect("json");
+    for name in ["full.png", "preview.png"] {
+        tiny_skia::Pixmap::new(8, 8).expect("pixmap").save_png(folder.join(name)).expect("png");
+    }
     own
 }
 
@@ -701,15 +709,18 @@ fn the_picture_of_a_bar_icon_is_chosen_in_a_dialog() {
     let own = crate::scratch::ScratchDir::new("settings-art");
     let folder = own.join("battery/flask");
     std::fs::create_dir_all(&folder).expect("folder");
-    std::fs::write(folder.join("icon.json"), r#"{"how":"fill","name":{"en":"Health"}}"#).expect("json");
-    tiny_skia::Pixmap::new(8, 8).expect("pixmap").save_png(folder.join("preview.png")).expect("png");
+    std::fs::write(folder.join("icon.json"), r#"{"for":"battery","how":"fill","name":{"en":"Health"}}"#).expect("json");
+    for name in ["full.png", "preview.png"] {
+        tiny_skia::Pixmap::new(8, 8).expect("pixmap").save_png(folder.join(name)).expect("png");
+    }
     let wear = |h: &mut H, shelf: &std::path::Path| {
         let shell = std::mem::replace(&mut h.shell, Shell::new(Box::new(super::session::system_runner)));
         h.shell = shell.with_art(Some(shelf.to_path_buf()));
         h.pass(None, true);
     };
-    // the row under Gap (y 454), «Change…» at x 563; the dialog of two lines of cells (the six built-in pictures and this one): 580 x 290, centred
-    let (change, drawn, flask) = ((610.0, 469.0), (240.0, 288.0), (376.0, 288.0));
+    // the row under Gap (y 454), «Change…» at x 563; the dialog, 580 x 457, centred: a heading, two lines of cells (the drawn icon and the
+    // six built-in sets), a heading with the folder of the person's own, a line of cells (this one)
+    let (change, drawn, flask) = ((610.0, 469.0), (240.0, 228.0), (240.0, 457.0));
     wear(&mut h, own.path());
     h.click(change.0, change.1);
     h.click(flask.0, flask.1);

@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Crystal",
-  "ru": "Кристалл",
-  "ua": "Кристал"
- },
- "how": "codes",
- "height": 44,
- "order": 103
+  "for": "layout",
+  "name": {"en": "Crystal", "ru": "Кристалл", "ua": "Кристал"},
+  "how": "codes",
+  "height": 44,
+  "order": 103
 }

@@ -1,10 +1,7 @@
 {
- "name": {
-  "en": "Glass",
-  "ru": "Стекло",
-  "ua": "Скло"
- },
- "how": "button",
- "height": 60,
- "order": 104
+  "for": "power",
+  "name": {"en": "Glass", "ru": "Стекло", "ua": "Скло"},
+  "how": "button",
+  "height": 60,
+  "order": 104
 }

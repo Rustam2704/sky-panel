@@ -13,7 +13,7 @@
 use tiny_skia::Pixmap;
 
 use super::apple::GlyphPicture;
-use super::art::{ButtonArt, sized};
+use super::art::{ButtonArt, Motion, Moves, sized};
 use super::clock::Placed;
 use super::Item;
 use crate::render::frame::{IRect, blit_over};
@@ -30,18 +30,13 @@ pub(crate) fn sign(ink: &str) -> String {
     )
 }
 
-/// How long one picture of a turning sign stands (the game turns its pentagram at 20 pictures a second; here it is calmer).
-const TURN_MS: u32 = 80;
-
 pub struct PowerItem {
     rest: GlyphPicture,
-    /// under the pointer: the disc, or the pictures of the collection that turn
+    /// under the pointer: the disc, or the picture of the collection with all its frames
     over: Vec<GlyphPicture>,
-    turn: usize,
+    moves: Option<Moves>,
+    motion: Motion,
     hover: bool,
-    /// The time of the first tick under the pointer: the turning begins there, at the first picture, every time the pointer
-    /// comes (owner 26.12).
-    began: Option<i64>,
 }
 
 impl PowerItem {
@@ -49,7 +44,7 @@ impl PowerItem {
     /// under the pointer too); `ink`: the theme's text colour.
     pub fn new(placed: impl Into<Placed>, dpr: f64, svg: Option<&str>, ink: &str) -> PowerItem {
         let (placed, sign) = (placed.into(), sign(ink));
-        PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), over: vec![GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign)))], turn: 0, hover: false, began: None }
+        PowerItem { rest: GlyphPicture::from_svg(placed, dpr, Some(&sign)), over: vec![GlyphPicture::from_svg(placed, dpr, svg.or(Some(&sign)))], moves: None, motion: Motion::default(), hover: false }
     }
 
     /// Pictures of the collection in the place of the sign and the disc (`None`: the sign and the disc).
@@ -67,13 +62,14 @@ impl PowerItem {
                 Some(out)
             };
             self.rest = GlyphPicture::from_pixmap(bounds, picture(&art.rest));
-            self.over = art.lit.iter().map(|p| GlyphPicture::from_pixmap(bounds, picture(p))).collect();
+            self.moves = art.lit.moves();
+            self.over = art.lit.frames().iter().map(|p| GlyphPicture::from_pixmap(bounds, picture(p))).collect();
         }
         self
     }
 
     fn glyph(&self) -> &GlyphPicture {
-        self.over.get(self.turn).filter(|_| self.hover).unwrap_or(&self.rest)
+        self.over.get(self.motion.frame()).filter(|_| self.hover).unwrap_or(&self.rest)
     }
 
     /// The picture on screen (premultiplied RGBA, before the item's opacity).
@@ -102,38 +98,34 @@ impl Item for PowerItem {
 
     fn set_hover(&mut self, hover: bool) -> Option<IRect> {
         let changed = std::mem::replace(&mut self.hover, hover) != hover;
-        if changed {
-            (self.turn, self.began) = (0, None);
-        }
+        self.motion.set(self.moves.filter(|_| hover));
         changed.then(|| self.bounds())
     }
 
     fn paint_dynamic(&mut self, canvas: &mut Pixmap, clip: IRect) {
-        match self.over.get_mut(self.turn).filter(|_| self.hover) {
+        match self.over.get_mut(self.motion.frame()).filter(|_| self.hover) {
             Some(over) => over.paint(canvas, clip),
             None => self.rest.paint(canvas, clip),
         }
     }
 
-    /// The pictures of the collection turn under the pointer, as in the game; at rest nothing is drawn again.
+    /// A picture of the collection moves under the pointer, as in the game; at rest nothing is drawn again.
     fn tick_period_ms(&self) -> Option<u32> {
-        (self.hover && self.over.len() > 1).then_some(TURN_MS)
+        self.motion.period_ms()
     }
 
     fn on_tick(&mut self, now_ms: i64) -> Option<IRect> {
-        self.tick_period_ms()?;
-        // the first tick comes one period after the pointer: the second picture is due then
-        let began = *self.began.get_or_insert(now_ms - i64::from(TURN_MS));
-        let turn = (now_ms - began).div_euclid(i64::from(TURN_MS)).rem_euclid(self.over.len() as i64) as usize;
-        (std::mem::replace(&mut self.turn, turn) != turn).then(|| self.bounds())
+        self.motion.tick(now_ms).then(|| self.bounds())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::items::art::Reel;
     use crate::layout::Rect as LRect;
 
+    const TURN_MS: u32 = 80;
     const DISC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle fill="#f44336" cx="32" cy="32" r="29"/></svg>"##;
 
     fn item(dpr: f64) -> PowerItem {
@@ -210,7 +202,7 @@ mod tests {
             p.data_mut().as_chunks_mut::<4>().0.fill([rgb[0], rgb[1], rgb[2], 255]);
             p
         };
-        let art = ButtonArt { rest: plain([200, 200, 200]), lit: vec![plain([200, 0, 0]), plain([0, 200, 0])] };
+        let art = ButtonArt { rest: plain([200, 200, 200]), lit: Reel::plain(vec![plain([200, 0, 0]), plain([0, 200, 0])], TURN_MS) };
         let mut power = item(1.0).with_art(Some(&art));
         assert_eq!((power.tick_period_ms(), red(&painted(&mut power))), (None, 0));
         // as wide as its room, not stretched to its height
@@ -232,22 +224,22 @@ mod tests {
             p.data_mut().as_chunks_mut::<4>().0.fill([rgb[0], rgb[1], rgb[2], 255]);
             p
         };
-        let art = ButtonArt { rest: plain([200, 200, 200]), lit: vec![plain([200, 0, 0]), plain([0, 200, 0]), plain([0, 0, 200])] };
+        let art = ButtonArt { rest: plain([200, 200, 200]), lit: Reel::plain(vec![plain([200, 0, 0]), plain([0, 200, 0]), plain([0, 0, 200])], TURN_MS) };
         let mut power = item(1.0).with_art(Some(&art));
         let period = i64::from(TURN_MS);
         power.set_hover(true);
         power.on_tick(1000);
         power.on_tick(1000 + period);
-        assert_eq!(power.turn, 2);
+        assert_eq!(power.motion.frame(), 2);
         power.set_hover(false);
         assert_eq!(power.set_hover(true), Some(power.bounds()));
-        assert_eq!(power.turn, 0, "the first picture stands under the pointer at once, not the one the last turning ended on");
+        assert_eq!(power.motion.frame(), 0, "the first picture stands under the pointer at once, not the one the last turning ended on");
         // the clock stands in the middle of a period of the old turning: the new one goes on from its own first picture
         assert_eq!(power.on_tick(1000 + period + 50), Some(power.bounds()));
-        assert_eq!(power.turn, 1);
-        assert_eq!((power.on_tick(1000 + 2 * period + 49), power.turn), (None, 1));
+        assert_eq!(power.motion.frame(), 1);
+        assert_eq!((power.on_tick(1000 + 2 * period + 49), power.motion.frame()), (None, 1));
         power.on_tick(1000 + 2 * period + 50);
         power.on_tick(1000 + 3 * period + 50);
-        assert_eq!(power.turn, 0, "after the last picture the first one again");
+        assert_eq!(power.motion.frame(), 0, "after the last picture the first one again");
     }
 }
