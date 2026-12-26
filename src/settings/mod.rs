@@ -224,6 +224,8 @@ pub struct Item {
     pub picture: Option<String>,
     /// `dbm` of the Wi-Fi item: the strength of the signal is written on its icon. On by default; a JSON `false` leaves the icon alone.
     pub dbm: bool,
+    /// `ping` of the Wi-Fi item: the ping stands on its icon in the place of the signal's dBm. Off by default; a JSON `true` turns it on.
+    pub ping: bool,
     /// `sky` of the weather item: how the top of its menu shows the weather. A JSON `"flat"` is the drawn sky with a remark; anything
     /// else is read as the default, the scenic one.
     pub sky: SkyStyle,
@@ -239,6 +241,30 @@ fn picture_of(kind: &str, v: Option<&Value>) -> Option<String> {
     use crate::items::art;
     let id = v.and_then(Value::as_str).filter(|id| art::KINDS.contains(&kind) && art::is_id(id) && *id != art::DRAWN)?;
     Some(id.to_string())
+}
+
+fn ping_of(kind: &str, item: &Value) -> bool {
+    kind == "wifi" && matches!(obj_get(item, "ping"), Some(Value::Bool(true)))
+}
+
+#[cfg(test)]
+mod ping_option_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_true_on_wifi_enables_ping() {
+        let item = |kind: &str, ping: Option<bool>| {
+            let mut fields = vec![("kind".into(), Value::Str(kind.into()))];
+            if let Some(ping) = ping {
+                fields.push(("ping".into(), Value::Bool(ping)));
+            }
+            Value::Object(fields)
+        };
+        assert!(ping_of("wifi", &item("wifi", Some(true))));
+        assert!(!ping_of("wifi", &item("wifi", None)));
+        assert!(!ping_of("wifi", &item("wifi", Some(false))));
+        assert!(!ping_of("ping", &item("ping", Some(true))));
+    }
 }
 
 impl Item {
@@ -265,6 +291,7 @@ impl Item {
             split: true,
             picture: None,
             dbm: true,
+            ping: false,
             sky: SkyStyle::Epic,
             menu_icons: BTreeMap::new(),
             layout_colors: BTreeMap::new(),
@@ -335,6 +362,9 @@ impl Item {
                 }
                 if self.kind.name() == "wifi" && !self.dbm {
                     o.push(("dbm".into(), Value::Bool(false)));
+                }
+                if self.kind.name() == "wifi" && self.ping {
+                    o.push(("ping".into(), Value::Bool(true)));
                 }
                 if self.kind.name() == "gpu" && !self.split {
                     o.push(("split".into(), Value::Bool(false)));
@@ -796,6 +826,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 split: !(kind == "gpu" && matches!(obj_get(item, "split"), Some(Value::Bool(false)))),
                 picture: picture_of(kind, obj_get(item, "picture")),
                 dbm: !(kind == "wifi" && matches!(obj_get(item, "dbm"), Some(Value::Bool(false)))),
+                ping: ping_of(kind, item),
                 sky: if kind == "weather" { obj_get(item, "sky").and_then(Value::as_str).and_then(SkyStyle::from_id).unwrap_or_default() } else { SkyStyle::Epic },
                 menu_icons: if MENU_ICON_KINDS.contains(&kind) { text_map_of(item, "menu_icons") } else { BTreeMap::new() },
                 layout_colors: if kind == "layout" { text_map_of(item, "layout_colors") } else { BTreeMap::new() },
@@ -841,6 +872,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 split: true,
                 picture: None,
                 dbm: true,
+                ping: false,
                 sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),
@@ -880,6 +912,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 split: true,
                 picture: None,
                 dbm: true,
+                ping: false,
                 sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),
@@ -908,6 +941,7 @@ pub fn validate(d: &Value, strict: bool, env: &Env) -> Result<Config, SettingsEr
                 split: true,
                 picture: None,
                 dbm: true,
+                ping: false,
                 sky: SkyStyle::Epic,
                 menu_icons: BTreeMap::new(),
                 layout_colors: BTreeMap::new(),

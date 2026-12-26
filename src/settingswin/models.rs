@@ -255,6 +255,25 @@ pub fn dbm_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
     item_call(key, "dbm", Some(on.to_string()))
 }
 
+/// The Wi-Fi item's `ping`: the ping is written on its icon (off by default).
+pub fn ping_of(it: &Value) -> bool {
+    it["ping"].as_bool().unwrap_or(false)
+}
+
+pub fn ping_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
+    item_call(key, "ping", Some(on.to_string()))
+}
+
+#[cfg(test)]
+mod ping_option_tests {
+    use super::*;
+
+    #[test]
+    fn absent_ping_is_off() {
+        assert!(!ping_of(&serde_json::json!({})));
+    }
+}
+
 /// Two halves of the GPU picture or one whole: `item.<key>.split`.
 pub fn split_call(key: &str, on: bool) -> Vec<(String, Option<String>)> {
     item_call(key, "split", Some(on.to_string()))

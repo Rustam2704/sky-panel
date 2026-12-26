@@ -754,7 +754,7 @@ impl Live {
                 if let Some(family) = &self.wifi_family {
                     colors.font.clone_from(family);
                 }
-                Box::new(WifiItem::new(placed, dpr, colors, self.ethernet.clone()).with_art(self.art.level(kind), self.wifi_picture()).with_dbm(self.item_cfg(kind).is_none_or(|i| i.dbm)))
+                Box::new(WifiItem::new(placed, dpr, colors, self.ethernet.clone()).with_art(self.art.level(kind), self.wifi_picture()).with_dbm(self.item_cfg(kind).is_none_or(|i| i.dbm)).with_ping(self.item_cfg(kind).is_some_and(|i| i.ping)))
             }
             "ping" => {
                 Box::new(PingItem::new(self.ping_art()?, placed, dpr))

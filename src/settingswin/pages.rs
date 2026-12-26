@@ -647,6 +647,14 @@ impl IconsPage {
                 if let Some(v) = g.checkbox("icons.dbm", Rect::new(fx, y, 22.0, FIELD_H), on, form) {
                     self.session.set(&models::dbm_call(&key, v));
                 }
+                y += 34.0;
+                let label = format!("{}:", self.strings.t("settings.wifi_ping"));
+                g.text_in(Rect::new(lx, y, LABEL_W, FIELD_H), &label, T::NORMAL, Align::Right);
+                let on = sel.as_ref().is_some_and(models::ping_of);
+                if let Some(v) = g.checkbox("icons.wifi_ping", Rect::new(fx, y, 22.0, FIELD_H), on, form) {
+                    self.session.set(&models::ping_call(&key, v));
+                }
+                y += 34.0;
             }
             "gpu" => {
                 // one half of the picture for each of two video cards, or the whole picture for the busier one

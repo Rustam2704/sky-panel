@@ -19,7 +19,7 @@ use super::art::{self, LevelArt, Show};
 use super::gpu::GpuColors;
 use super::{Feed, Item, StaticCx};
 use super::clock::{faded, picture_box, Placed, Raster};
-use crate::data::netq::{Art, Frame, NetColors, TETHER, TETHER_FAMILY, TETHER_SIZE, Tone};
+use crate::data::netq::{Art, Frame, NetColors, PingView, TETHER, TETHER_FAMILY, TETHER_SIZE, Tone};
 use crate::layout::{Picture, Rect as LRect};
 use crate::render::frame::{IRect, blit_over};
 
@@ -181,6 +181,8 @@ pub struct WifiItem {
     worn: Option<(Rc<LevelArt>, GpuColors)>,
     /// the strength of the signal is written on the icon
     dbm: bool,
+    /// the ping is written on the icon in place of dBm
+    ping: bool,
     /// how many times the picture was rasterised
     pub renders: u32,
 }
@@ -193,7 +195,7 @@ impl WifiItem {
         let art: Placed = picture.into();
         let picture = art.picture;
         let (bounds, _) = picture_box(art, dpr);
-        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, worn: None, dbm: true, renders: 0 }
+        WifiItem { colors, ethernet: ethernet_source, bounds, raster_of: Raster::new(&art, dpr), slot: picture, dpr, art: None, svg: None, raster: None, ready: None, tooltip: String::new(), lit: false, natural: None, laid_out: None, worn: None, dbm: true, ping: false, renders: 0 }
     }
 
     /// A picture of the collection in the place of the fan, as full as the signal is strong (`None`: the fan). The cable and the phone
@@ -212,6 +214,24 @@ impl WifiItem {
         self
     }
 
+    /// Write the ping on the Wi-Fi icon in place of dBm (off by default).
+    pub fn with_ping(mut self, ping: bool) -> WifiItem {
+        self.ping = ping;
+        self
+    }
+
+    fn number(&self, dbm: Option<i64>, ping: &PingView) -> String {
+        if self.ping {
+            match ping {
+                PingView::Off => "off".to_string(),
+                PingView::Measuring => "...".to_string(),
+                PingView::Reading(now) => crate::data::netq::fmt(*now, true),
+            }
+        } else {
+            dbm.map_or_else(|| "---".to_string(), |d| d.to_string())
+        }
+    }
+
     fn worn(&self) -> Option<&LevelArt> {
         self.worn.as_ref().map(|(art, _)| &**art)
     }
@@ -222,9 +242,10 @@ impl WifiItem {
         self.tooltip = frame.wifi_tooltip.clone();
         let level = signal_level(&frame.art).filter(|_| self.worn.is_some());
         let svg = match (&frame.art, level) {
-            (_, Some(_)) if !self.dbm => Some(String::new()),
-            (Art::Fan { dbm, .. }, Some(_)) => self.label(&dbm.map_or_else(|| "---".to_string(), |d| d.to_string()), self.colors.hex(frame.ping_tone)),
+            (_, Some(_)) if !self.dbm && !self.ping => Some(String::new()),
+            (Art::Fan { dbm, .. }, Some(_)) => self.label(&self.number(*dbm, &frame.ping), self.colors.hex(frame.ping_tone)),
             (_, Some(_)) => self.label("off", &self.colors.accent),
+            (Art::Fan { signal, dbm }, None) if self.ping => Some(fan_svg(&self.colors, *signal, &self.number(*dbm, &frame.ping), true, self.colors.hex(frame.ping_tone))),
             (Art::Fan { signal, .. }, None) if !self.dbm => Some(fan_svg(&self.colors, *signal, "", true, self.colors.hex(frame.ping_tone))),
             (Art::Off, None) if !self.dbm => Some(fan_svg(&self.colors, None, "", false, &self.colors.accent)),
             _ => art_svg(&self.colors, &frame.art, frame.ping_tone, self.ethernet.as_deref()),
@@ -481,6 +502,88 @@ pub(super) mod tests {
             numbered.apply(&fan(-52));
             assert!(numbered.svg().unwrap_or("").contains("-52") && numbered.apply(&fan(-61)).is_some());
         }
+    }
+
+    #[test]
+    fn ping_takes_the_place_of_dbm_on_the_fan_and_collection_picture() {
+        let picture = LevelArt::plain(r#"{"how":"fill","height":30}"#, [0, 0, 200]);
+        for art in [None, Some(picture)] {
+            let natural = picture_of(&Art::Off, art.as_deref());
+            let slot = natural.expect("Wi-Fi picture");
+            let place = LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h };
+            let mut item = WifiItem::new(place, 1.0, colors(), None).with_art(art, natural).with_ping(true).with_dbm(false);
+            for (ping, label) in [
+                (PingView::Reading(Some(23.4)), "23"),
+                (PingView::Reading(Some(250.0)), "00"),
+                (PingView::Measuring, "..."),
+                (PingView::Off, "off"),
+                (PingView::Reading(None), "—"),
+            ] {
+                let mut f = frame(Art::Fan { signal: Some(70), dbm: Some(-52) });
+                f.ping = ping;
+                assert_eq!(item.apply(&f), Some(item.bounds), "{label} changes the fan");
+                let svg = item.svg().expect("label SVG");
+                assert!(svg.contains(&format!(">{label}</text>")), "{label}: {svg}");
+                assert!(!svg.contains(">-52</text>"), "ping wins over dBm");
+            }
+        }
+    }
+
+    #[test]
+    fn ping_text_controls_damage_and_rasterisation() {
+        let picture = LevelArt::plain(r#"{"how":"fill","height":30}"#, [0, 0, 200]);
+        for art in [None, Some(picture)] {
+            let natural = picture_of(&Art::Off, art.as_deref());
+            let slot = natural.expect("Wi-Fi picture");
+            let mut item = WifiItem::new(LRect { x: 0.0, y: 0.0, w: slot.w, h: slot.h }, 1.0, colors(), None).with_art(art, natural).with_ping(true);
+            let mut f = frame(Art::Fan { signal: Some(70), dbm: Some(-52) });
+            f.ping = PingView::Reading(Some(23.4));
+            assert_eq!(item.apply(&f), Some(item.bounds));
+            let renders = item.renders;
+            f.art = Art::Fan { signal: Some(70), dbm: Some(-61) };
+            assert_eq!(item.apply(&f), None, "dBm alone does not change the label");
+            assert_eq!(item.renders, renders);
+            f.ping = PingView::Reading(Some(24.0));
+            assert_eq!(item.apply(&f), Some(item.bounds));
+            assert_eq!(item.renders, renders + 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "gallery"]
+    fn gallery_ping() {
+        use crate::wayland::gallery;
+        let dpr = gallery::DPR;
+        let picture = LevelArt::plain(r#"{"how":"fill","height":30}"#, [0, 0, 200]);
+        let mut canvas = Pixmap::new((660.0 * dpr) as u32, (50.0 * dpr) as u32).expect("canvas");
+        canvas.fill(tiny_skia::Color::from_rgba8(5, 8, 11, 255));
+        let whole = IRect::new(0, 0, canvas.width() as i32, canvas.height() as i32);
+        for (i, art) in [None, Some(picture)].into_iter().enumerate() {
+            for (j, ping) in [
+                None,
+                Some(PingView::Reading(Some(23.4))),
+                Some(PingView::Reading(Some(250.0))),
+                Some(PingView::Measuring),
+            ].into_iter().enumerate() {
+                let natural = picture_of(&Art::Off, art.as_deref()).expect("Wi-Fi picture");
+                let slot = LRect { x: 10.0 + 80.0 * (i * 4 + j) as f64, y: (50.0 - natural.h) / 2.0, w: natural.w, h: natural.h };
+                let mut item = WifiItem::new(slot, dpr, colors(), None).with_art(art.clone(), Some(natural)).with_ping(ping.is_some());
+                let mut f = frame(Art::Fan { signal: Some(70), dbm: Some(-52) });
+                if let Some(ping) = ping { f.ping = ping; }
+                item.apply(&f);
+                let svg = item.svg().expect("gallery SVG");
+                let (w, h) = (item.bounds.width() as u32, item.bounds.height() as u32);
+                let label = rasterise(svg, w, h).expect("gallery label");
+                let raster = if let Some((art, colours)) = &item.worn {
+                    let picture = art.drawn(Show::Level(0.7), colours, w, h).expect("gallery picture");
+                    art::under(&label, &picture, (0, 0)).expect("gallery composite")
+                } else {
+                    label
+                };
+                blit_over(&mut canvas, &raster, item.bounds.x0, item.bounds.y0, whole);
+            }
+        }
+        gallery::save(Some(canvas), "bar", "wifi-ping");
     }
 
     #[test]
