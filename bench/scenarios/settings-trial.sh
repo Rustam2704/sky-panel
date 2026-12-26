@@ -32,7 +32,7 @@ from PIL import Image
 random.seed(7)
 for n, base in (("one", (0, 0, 250)), ("two", (0, 160, 60))):
     d = f"{sys.argv[1]}/{n}"
-    json.dump({"how": "button", "height": 256}, open(d + "/icon.json", "w"))
+    json.dump({"for": "power", "how": "button", "height": 60, "animate": {"lit": {"frames": 8, "ms": 80}}}, open(d + "/icon.json", "w"))
     # pictures of a real set's size, not flat: a flat one costs the cache nothing
     def noisy(c): return Image.frombytes("RGBA", (256, 256), bytes(v for _ in range(256 * 256) for v in (c[0], c[1], c[2] ^ random.getrandbits(5), 255)))
     noisy(base).save(d + "/rest.png")

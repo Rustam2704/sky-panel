@@ -23,7 +23,7 @@ scenario_pre_panel() {
 import json, sys
 from PIL import Image
 d = sys.argv[1]
-json.dump({"how": "button", "height": 60}, open(d + "/icon.json", "w"))
+json.dump({"for": "power", "how": "button", "height": 60, "animate": {"lit": {"frames": 8, "ms": 80}}}, open(d + "/icon.json", "w"))
 Image.new("RGBA", (60, 60), (0, 0, 250, 255)).save(d + "/rest.png")
 for i in range(8): Image.new("RGBA", (60, 60), (250, 20 + 30 * i, 0, 255)).save(f"{d}/lit-{i + 1}.png")
 PY
